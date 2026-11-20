@@ -64,6 +64,7 @@ import type { VaultService } from "../domain/vaults/vault_service.ts";
 import {
   ContentRefNotStampedError,
   type ContentRefStamping,
+  createResourceIterator,
   createResourceReader,
   STAMP_CONTENT_REF,
 } from "../domain/models/data_writer.ts";
@@ -212,7 +213,7 @@ function createRemoteDataRepository(
       version,
     });
     if (result.found && result.contentPath !== undefined) {
-      yield await client.readArtifact(result.contentPath, signal);
+      yield* client.streamArtifact(result.contentPath, signal);
     }
   };
 
@@ -785,6 +786,19 @@ export function createRemoteMethodContext(
     options.resourceSpecs,
   );
 
+  const iterateResource = createResourceIterator(
+    dataRepository,
+    modelType,
+    execution.modelId,
+    (record) =>
+      createRemoteVaultService(options, redactor, {
+        name: record.name,
+        version: record.version,
+      }),
+    redactor,
+    options.resourceSpecs,
+  );
+
   const deleteResource = async (instanceName: string): Promise<void> => {
     await options.client.deleteResource({ name: instanceName }, signal);
   };
@@ -879,6 +893,7 @@ export function createRemoteMethodContext(
     dataQueryService,
     writeResource: writers.writeResource,
     readResource,
+    iterateResource,
     deleteResource,
     readModelData,
     queryData,

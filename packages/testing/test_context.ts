@@ -23,12 +23,15 @@ import type {
   DataHandleMetadata,
   DataWriter,
   DefinitionInfo,
+  IterateResourceOptions,
   LogLevel,
   MethodContext,
   MethodExecutionEvent,
+  ReadResourceOptions,
   ResourceWriteOverrides,
 } from "./types.ts";
 import { createExtensionCelEnvironment } from "./_cel_environment.ts";
+import { arrayAtPath, pruneToPaths } from "./_resource_paths.ts";
 
 /** A resource captured by the test context's writeResource. */
 export interface WrittenResource {
@@ -244,8 +247,9 @@ export function createModelTestContext<
 
   const readResource = (
     instanceName: string,
-    _version?: number,
+    versionOrOptions?: number | ReadResourceOptions,
   ): Promise<Record<string, unknown> | null> => {
+    const _version = versionOrOptions;
     if (typeof _version === "string") {
       throw new Error(
         `readResource(instanceName, version?) received a string as version: "${_version}". ` +
@@ -254,8 +258,33 @@ export function createModelTestContext<
           `Use readResource("${_version}") instead of readResource("${instanceName}", "${_version}").`,
       );
     }
-    const data = storedResources.get(instanceName) ?? null;
-    return Promise.resolve(data ? structuredClone(data) : null);
+    const paths = typeof versionOrOptions === "object"
+      ? versionOrOptions?.paths
+      : undefined;
+    try {
+      // checked before the lookup, as swamp refuses a malformed path unread
+      if (paths !== undefined) pruneToPaths({}, paths);
+      const data = storedResources.get(instanceName) ?? null;
+      if (!data) return Promise.resolve(null);
+      const copy = structuredClone(data);
+      return Promise.resolve(
+        paths === undefined
+          ? copy
+          : pruneToPaths(copy, paths) as Record<string, unknown>,
+      );
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  };
+
+  const iterateResource = async function* (
+    instanceName: string,
+    path: string,
+    _options?: IterateResourceOptions,
+  ): AsyncGenerator<unknown> {
+    const data = storedResources.get(instanceName);
+    const items = arrayAtPath(data ?? {}, path);
+    for (const item of items ?? []) yield structuredClone(item);
   };
 
   const createFileWriter = (specName: string, name: string): DataWriter => {
@@ -355,6 +384,7 @@ export function createModelTestContext<
     logger,
     writeResource,
     readResource,
+    iterateResource,
     createFileWriter,
     readModelData: () => Promise.resolve([]),
     findResource: options?.findResource ??

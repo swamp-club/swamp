@@ -58,6 +58,7 @@ import {
   carryContentRefStamp,
   createFileWriterFactory,
   createResourceDeleter,
+  createResourceIterator,
   createResourceReader,
   createResourceWriter,
   repoResourceSizePolicy,
@@ -394,6 +395,15 @@ export class InProcessExecutor {
       this.modelDef.resources,
     );
 
+    const iterateResource = createResourceIterator(
+      this.context.dataRepository,
+      this.context.modelType,
+      this.context.modelId,
+      this.context.vaultService,
+      this.context.redactor,
+      this.modelDef.resources,
+    );
+
     const deleteResource = createResourceDeleter(
       this.context.dataRepository,
       this.context.modelType,
@@ -462,6 +472,7 @@ export class InProcessExecutor {
         ) => dataWrites.track(writeResource(specName, name, data, overrides)),
       ),
       readResource,
+      iterateResource,
       deleteResource,
       readModelData,
       queryData,

@@ -123,6 +123,16 @@ export const FileOutputSpecSchema = z.object({
   display: z.boolean().optional(),
 });
 
+export interface ReadResourceOptions {
+  version?: number;
+  /** resource paths such as `status.phase` or `history[*].id` */
+  paths?: readonly string[];
+}
+
+export interface IterateResourceOptions {
+  version?: number;
+}
+
 export interface ResourceWriteOverrides {
   /** the resource is gone: the record written is its deletion marker */
   lifecycle?: "deleted";
@@ -246,10 +256,21 @@ export interface MethodContext {
     overrides?: ResourceWriteOverrides,
   ) => Promise<DataHandle>;
 
+  /**
+   * a number second argument is the version; `paths` returns only those
+   * places, so memory follows what is read, not the resource's size
+   */
   readResource?: (
     instanceName: string,
-    version?: number,
+    versionOrOptions?: number | ReadResourceOptions,
   ) => Promise<Record<string, unknown> | null>;
+
+  /** yields the elements of the array at path one at a time */
+  iterateResource?: (
+    instanceName: string,
+    path: string,
+    options?: IterateResourceOptions,
+  ) => AsyncIterable<unknown>;
 
   deleteResource?: (instanceName: string) => Promise<void>;
 

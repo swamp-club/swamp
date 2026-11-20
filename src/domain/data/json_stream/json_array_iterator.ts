@@ -1,0 +1,175 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { UserError } from "../../errors.ts";
+import { KEEP_ALL } from "./content_projection.ts";
+import { type JsonBuildStats, ProjectingBuilder } from "./json_projector.ts";
+import {
+  type JsonEventHandler,
+  JsonTokenizer,
+  type JsonTokenizerOptions,
+} from "./json_tokenizer.ts";
+import { ResourcePath } from "./resource_path.ts";
+
+interface Frame {
+  readonly isArray: boolean;
+  nextIndex: number;
+  key: string;
+}
+
+/** skips everything off the path and builds the target array one element at a time */
+class ArrayIteratingHandler implements JsonEventHandler {
+  readonly #keys: readonly string[];
+  readonly #path: string;
+  readonly #stats?: JsonBuildStats;
+  readonly #frames: Frame[] = [];
+  #out: unknown[] = [];
+  #element: ProjectingBuilder | null = null;
+  #targetPending = false;
+  #emitting = false;
+  #found = false;
+
+  constructor(path: ResourcePath, stats?: JsonBuildStats) {
+    this.#keys = path.memberKeys() as string[];
+    this.#path = path.toString();
+    this.#stats = stats;
+  }
+
+  drain(): unknown[] {
+    const out = this.#out;
+    this.#out = [];
+    return out;
+  }
+
+  keep(): boolean {
+    if (this.#element) return this.#element.keep();
+    if (this.#emitting) {
+      this.#element = new ProjectingBuilder(KEEP_ALL, this.#stats);
+      return this.#element.keep();
+    }
+    const depth = this.#frames.length;
+    if (depth === 0) return true;
+    const frame = this.#frames[depth - 1];
+    const member = frame.isArray ? String(frame.nextIndex++) : frame.key;
+    if (member !== this.#keys[depth - 1]) return false;
+    if (depth === this.#keys.length) {
+      if (this.#found) {
+        throw new UserError(
+          `Cannot iterate ${this.#path}: the resource names it more than once`,
+        );
+      }
+      this.#targetPending = true;
+    }
+    return true;
+  }
+
+  key(key: string): void {
+    if (this.#element) this.#element.key(key);
+    else this.#frames[this.#frames.length - 1].key = key;
+  }
+
+  startObject(): void {
+    if (this.#element) return this.#element.startObject();
+    this.#refuseNonArrayTarget("an object");
+    this.#frames.push({ isArray: false, nextIndex: 0, key: "" });
+  }
+
+  startArray(): void {
+    if (this.#element) return this.#element.startArray();
+    if (this.#targetPending) {
+      this.#targetPending = false;
+      this.#emitting = true;
+    }
+    this.#frames.push({ isArray: true, nextIndex: 0, key: "" });
+  }
+
+  endObject(): void {
+    if (this.#element) {
+      this.#element.endObject();
+      return this.#settleElement();
+    }
+    this.#frames.pop();
+  }
+
+  endArray(): void {
+    if (this.#element) {
+      this.#element.endArray();
+      return this.#settleElement();
+    }
+    if (this.#emitting) {
+      this.#emitting = false;
+      this.#found = true;
+    }
+    this.#frames.pop();
+  }
+
+  scalar(value: string | number | boolean | null): void {
+    if (this.#element) {
+      this.#element.scalar(value);
+      return this.#settleElement();
+    }
+    this.#refuseNonArrayTarget(value === null ? "null" : `a ${typeof value}`);
+  }
+
+  #settleElement(): void {
+    if (this.#element?.done) {
+      this.#out.push(this.#element.result);
+      this.#element = null;
+    }
+  }
+
+  #refuseNonArrayTarget(found: string): void {
+    if (!this.#targetPending) return;
+    throw new UserError(
+      `Cannot iterate ${this.#path}: it holds ${found}, not an array`,
+    );
+  }
+}
+
+export interface IterateOptions extends JsonTokenizerOptions {
+  stats?: JsonBuildStats;
+}
+
+/**
+ * yields the elements of the array at path as the input arrives; a path the
+ * document does not hold yields nothing
+ */
+export async function* iterateJsonArray(
+  chunks: AsyncIterable<Uint8Array>,
+  path: ResourcePath | string,
+  options: IterateOptions = {},
+): AsyncGenerator<unknown> {
+  const parsed = typeof path === "string" ? ResourcePath.parse(path) : path;
+  if (parsed.hasWildcard) {
+    throw new UserError(
+      `Cannot iterate ${parsed.toString()}: an iteration path names one array, without [*]`,
+    );
+  }
+  const handler = new ArrayIteratingHandler(parsed, options.stats);
+  const tokenizer = new JsonTokenizer(handler, options);
+  let bytes = 0;
+  for await (const chunk of chunks) {
+    bytes += chunk.length;
+    tokenizer.write(chunk);
+    yield* handler.drain();
+  }
+  if (bytes === 0) return;
+  tokenizer.end();
+  yield* handler.drain();
+}

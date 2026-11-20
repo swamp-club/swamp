@@ -349,8 +349,8 @@ the hard form and removes every version.
   which always reads the caller's own namespace
   ([data-query.md](../enablers/data-query.md)).
 - **In a method**: `context.readModelData(modelName, specName?)`,
-  `context.readResource(instanceName, version?)` (the behavior's own resource,
-  with vault references resolved) and `context.queryData(predicate, select?)`
+  `context.readResource(instanceName, versionOrOptions?)` (the behavior's own
+  resource, with vault references resolved) and `context.queryData(predicate, select?)`
   (`model.ts`). `DataAccessService` backs them
   (`src/domain/data/data_access_service.ts`). With a catalog, it scopes the
   predicate to the caller's namespace unless the name has one. The `modelName`
@@ -375,6 +375,28 @@ the hard form and removes every version.
   places; one that fails is returned in `invalid`, never thrown, since the
   writer only warns on a mismatch. The in-process executor binds it to
   `DataQueryService`, and a worker to the `queryData` data-plane call.
+- **Large resources in a method**: `context.readResource(name, { version?,
+  paths })` and `context.iterateResource(name, path, { version? })` read a
+  resource's stored bytes as a stream (`repo.stream`; on a worker
+  `DataPlaneClient.streamArtifact`, which skips the artifact cache), so memory
+  follows what is read, not the resource's size. `src/domain/data/json_stream/`
+  holds the incremental tokenizer, `ContentProjection` (the places a read
+  keeps) and `ResourcePath`, whose grammar is `a.b[0].c`, `history[*].id` and
+  `["dotted.key"]`; an index and a key of the same digits name the same member,
+  as a sensitive dot path does. `paths` returns the pruned object: unnamed
+  members are absent, unkept array elements are holes so kept ones keep their
+  indexes, and a scalar where a path reaches deeper is dropped. A path that
+  reaches into a sensitive place keeps the whole place, since a vaulted place is
+  stored as reference text; under `sensitiveOutput` (`*`) that is the whole
+  top-level key, so such a resource saves little. `iterateResource` yields the
+  array's elements one at a time and resolves a sensitive place inside an
+  element per element; a place that encloses the array, or `*`, is refused.
+  A missing resource or path yields nothing. A whole `readResource` of a record
+  larger than `STREAMED_WHOLE_READ_BYTES` (256 MiB), or one too large to decode
+  as a single string, builds the value from the stream instead of `JSON.parse`,
+  so it passes the V8 string limit at the full memory cost. The test context in
+  `packages/testing` mirrors the path grammar in `_resource_paths.ts`, and
+  `testing_projection_contract_test.ts` keeps the two copies agreeing.
 - **CLI**: `swamp data query '<predicate>' [--select] [--limit]` is the read
   path, e.g. `model("<m>") && name == "<n>"` with `--select content` for
   one item's content, or `workflowRunId`, `jobName` and `stepName` to pick one

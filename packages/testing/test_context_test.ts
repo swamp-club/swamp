@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertExists, assertThrows } from "@std/assert";
+import {
+  assertEquals,
+  assertExists,
+  assertRejects,
+  assertThrows,
+} from "@std/assert";
 import { createModelTestContext } from "./test_context.ts";
 import type { MethodContext } from "./types.ts";
 
@@ -612,4 +617,42 @@ Deno.test("createModelTestContext: exposes a caller for methods that refuse othe
   };
   const { context } = createModelTestContext({ calledBy });
   assertEquals(context.calledBy, calledBy);
+});
+
+Deno.test("readResource: paths return only those places from a stored resource", async () => {
+  const { context } = createModelTestContext({
+    storedResources: {
+      main: {
+        phase: "done",
+        history: [{ id: 1, log: "x" }, { id: 2, log: "y" }],
+      },
+    },
+  });
+  assertEquals(
+    await context.readResource("main", { paths: ["phase", "history[*].id"] }),
+    { phase: "done", history: [{ id: 1 }, { id: 2 }] },
+  );
+  assertEquals(await context.readResource("missing", { paths: ["a"] }), null);
+});
+
+Deno.test("readResource: a malformed path rejects, even for a missing resource", async () => {
+  const { context } = createModelTestContext({ storedResources: { main: {} } });
+  await assertRejects(() => context.readResource("main", { paths: ["a..b"] }));
+  await assertRejects(() => context.readResource("missing", { paths: [] }));
+});
+
+Deno.test("iterateResource: yields the elements of the array at the path", async () => {
+  const { context } = createModelTestContext({
+    storedResources: { main: { outer: { list: [1, { two: 2 }] } } },
+  });
+  const out: unknown[] = [];
+  for await (const item of context.iterateResource!("main", "outer.list")) {
+    out.push(item);
+  }
+  assertEquals(out, [1, { two: 2 }]);
+  const none: unknown[] = [];
+  for await (const item of context.iterateResource!("main", "absent")) {
+    none.push(item);
+  }
+  assertEquals(none, []);
 });

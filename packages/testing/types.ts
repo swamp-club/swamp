@@ -291,6 +291,21 @@ export interface AsCaller {
 }
 
 /**
+ * Options for `readResource`. `paths` such as `status.phase` or
+ * `history[*].id` return only those places, so a read of a large resource
+ * costs memory for what it keeps, not for the whole resource.
+ */
+export interface ReadResourceOptions {
+  version?: number;
+  paths?: readonly string[];
+}
+
+/** Options for `iterateResource`. */
+export interface IterateResourceOptions {
+  version?: number;
+}
+
+/**
  * The context object passed to extension model `execute` functions.
  *
  * This is the extension-author-facing subset of swamp's internal MethodContext.
@@ -362,8 +377,18 @@ export interface MethodContext<TGlobalArgs = Record<string, unknown>> {
    */
   readResource: (
     instanceName: string,
-    version?: number,
+    versionOrOptions?: number | ReadResourceOptions,
   ) => Promise<Record<string, unknown> | null>;
+  /**
+   * Iterate the array at `path` in a stored resource one element at a time,
+   * without loading the rest of the resource. A missing resource or path
+   * yields nothing.
+   */
+  iterateResource?: (
+    instanceName: string,
+    path: string,
+    options?: IterateResourceOptions,
+  ) => AsyncIterable<unknown>;
   /** Create a file writer for binary/streaming content. */
   createFileWriter: (specName: string, name: string) => DataWriter;
   /**

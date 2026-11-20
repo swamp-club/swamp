@@ -50,7 +50,9 @@ import type {
   DataWriterCallbacks,
   FileOutputSpec,
   FileWriterOverrides,
+  IterateResourceOptions,
   ModelDefinition,
+  ReadResourceOptions,
   ResolvedDataWriterOptions,
   ResourceOutputSpec,
   ResourceWriteOverrides,
@@ -61,7 +63,12 @@ import type { GarbageCollectionPolicy, Lifetime } from "../data/mod.ts";
 import type { VaultService } from "../vaults/vault_service.ts";
 import type { SecretReference } from "../vaults/secret_bag_registry.ts";
 import { isReservedVaultName } from "../vaults/vault_name.ts";
-import { markErrorPaths } from "../errors.ts";
+import { markErrorPaths, UserError } from "../errors.ts";
+import { ContentProjection } from "../data/json_stream/content_projection.ts";
+import { projectJson } from "../data/json_stream/json_projector.ts";
+import { iterateJsonArray } from "../data/json_stream/json_array_iterator.ts";
+import { JsonSyntaxError } from "../data/json_stream/json_tokenizer.ts";
+import { ResourcePath } from "../data/json_stream/resource_path.ts";
 import type {
   ExecutionOutputNames,
   SettleClaim,
@@ -2761,6 +2768,142 @@ async function resolveValueAtPath(
   return value;
 }
 
+/** past this size a whole read builds the value from chunks, not one string */
+export const STREAMED_WHOLE_READ_BYTES = 256 * 1024 * 1024;
+
+type ReaderVaultService = VaultService | ((record: Data) => VaultService);
+
+interface LocatedResource {
+  record: Data | null;
+  name: string;
+  version: number | undefined;
+}
+
+/** follows a rename: the record is read and authorized by its current name and pinned version */
+async function locateResource(
+  repo: UnifiedDataRepository,
+  modelType: ModelType,
+  modelId: string,
+  instanceName: string,
+  version: number | undefined,
+): Promise<LocatedResource> {
+  const record = await repo.findByName(
+    modelType,
+    modelId,
+    instanceName,
+    version,
+  );
+  return {
+    record,
+    name: record?.name ?? instanceName,
+    version: record?.version ?? version,
+  };
+}
+
+function readerVaultService(
+  vaultService: ReaderVaultService | undefined,
+  record: Data,
+): VaultService | undefined {
+  return typeof vaultService === "function"
+    ? vaultService(record)
+    : vaultService;
+}
+
+function notValidJson(instanceName: string, cause?: unknown): Error {
+  return new Error(
+    `Failed to parse stored data for instance '${instanceName}': content is not valid JSON`,
+    cause === undefined ? undefined : { cause },
+  );
+}
+
+function asResourceObject(
+  instanceName: string,
+  parsed: unknown,
+): Record<string, unknown> {
+  if (
+    parsed === null || typeof parsed !== "object" || Array.isArray(parsed)
+  ) {
+    throw new Error(
+      `Stored data for instance '${instanceName}' is not a JSON object`,
+    );
+  }
+  return parsed as Record<string, unknown>;
+}
+
+async function projectStored(
+  repo: UnifiedDataRepository,
+  modelType: ModelType,
+  modelId: string,
+  instanceName: string,
+  located: LocatedResource,
+  projection: ContentProjection,
+): Promise<unknown | undefined> {
+  try {
+    const { value, bytes } = await projectJson(
+      repo.stream(modelType, modelId, located.name, located.version),
+      projection,
+    );
+    return bytes === 0 ? undefined : value;
+  } catch (error) {
+    if (error instanceof JsonSyntaxError) {
+      throw notValidJson(instanceName, error);
+    }
+    throw error;
+  }
+}
+
+/** native parsing unless the content is too large to decode as one string */
+async function readWholeStored(
+  repo: UnifiedDataRepository,
+  modelType: ModelType,
+  modelId: string,
+  instanceName: string,
+  located: LocatedResource,
+): Promise<unknown | undefined> {
+  const streamWhole = () =>
+    projectStored(
+      repo,
+      modelType,
+      modelId,
+      instanceName,
+      located,
+      ContentProjection.everything(),
+    );
+  const loadGuard = resourceLoadGuardOf(repo);
+  const loadedItem = {
+    modelType: modelType.normalized,
+    modelName: located.record?.tags["modelName"],
+    dataName: located.name,
+    version: located.version,
+  };
+  const size = located.record ? logicalSizeOf(located.record) : undefined;
+  loadGuard.assertLoadable(loadedItem, size ?? 0);
+  if (size !== undefined && size > STREAMED_WHOLE_READ_BYTES) {
+    return await streamWhole();
+  }
+  const content = await repo.getContent(
+    modelType,
+    modelId,
+    located.name,
+    located.version,
+  );
+  if (!content || content.length === 0) return undefined;
+  loadGuard.assertParsable(loadedItem, content);
+  let text: string;
+  try {
+    text = new TextDecoder().decode(content);
+  } catch (error) {
+    // an unsized record past the string limit
+    if (error instanceof RangeError) return await streamWhole();
+    throw error;
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw notValidJson(instanceName);
+  }
+}
+
 /**
  * vault references resolve only in the fields getSensitiveFieldsForResolution
  * chooses, and a malformed tag fails the read; the worker's remote context
@@ -2770,83 +2913,198 @@ export function createResourceReader(
   repo: UnifiedDataRepository,
   modelType: ModelType,
   modelId: string,
-  vaultService?: VaultService | ((record: Data) => VaultService),
+  vaultService?: ReaderVaultService,
   redactor?: SecretRedactor,
   resourceSpecs?: Record<string, ResourceOutputSpec>,
 ): (
   instanceName: string,
-  version?: number,
+  versionOrOptions?: number | ReadResourceOptions,
 ) => Promise<Record<string, unknown> | null> {
   return async (
     instanceName: string,
-    version?: number,
+    versionOrOptions?: number | ReadResourceOptions,
   ): Promise<Record<string, unknown> | null> => {
-    const dataRecord = await repo.findByName(
+    const options = typeof versionOrOptions === "object" &&
+        versionOrOptions !== null
+      ? versionOrOptions
+      : { version: versionOrOptions };
+    // parsed before any read, so a malformed path never touches storage
+    const requested = options.paths === undefined
+      ? undefined
+      : ContentProjection.of(options.paths);
+    const located = await locateResource(
+      repo,
       modelType,
       modelId,
       instanceName,
-      version,
+      options.version,
     );
-    const resolvedVersion = dataRecord?.version;
-    const loadGuard = resourceLoadGuardOf(repo);
-    const loadedItem = {
-      modelType: modelType.normalized,
-      modelName: dataRecord?.tags["modelName"],
-      dataName: dataRecord?.name ?? instanceName,
-      version: resolvedVersion ?? version,
-    };
-    loadGuard.assertLoadable(
-      loadedItem,
-      (dataRecord && logicalSizeOf(dataRecord)) ?? 0,
-    );
+    const sensitiveFieldsOf = () =>
+      located.record
+        ? getSensitiveFieldsForResolution(
+          located.record.tags,
+          resourceSpecs,
+          instanceName,
+        )
+        : null;
 
-    // Follow a rename consistently: read and authorize the returned record
-    // by its current name and pinned version.
-    const content = await repo.getContent(
-      modelType,
-      modelId,
-      dataRecord?.name ?? instanceName,
-      resolvedVersion ?? version,
-    );
-    if (!content || content.length === 0) return null;
-    loadGuard.assertParsable(loadedItem, content);
     let parsed: unknown;
-    try {
-      parsed = JSON.parse(new TextDecoder().decode(content));
-    } catch {
-      throw new Error(
-        `Failed to parse stored data for instance '${instanceName}': content is not valid JSON`,
-      );
-    }
-    if (
-      parsed === null || typeof parsed !== "object" || Array.isArray(parsed)
-    ) {
-      throw new Error(
-        `Stored data for instance '${instanceName}' is not a JSON object`,
-      );
-    }
-    const data = parsed as Record<string, unknown>;
-    // Decided before any vault read, so a malformed tag refuses the read
-    // whether or not a vault service is wired.
-    const sensitiveFields = dataRecord
-      ? getSensitiveFieldsForResolution(
-        dataRecord.tags,
-        resourceSpecs,
+    let sensitiveFields: SensitiveFieldPath[] | "*" | null;
+    if (requested) {
+      sensitiveFields = sensitiveFieldsOf();
+      parsed = await projectStored(
+        repo,
+        modelType,
+        modelId,
         instanceName,
-      )
-      : null;
-    if (vaultService && sensitiveFields && dataRecord) {
+        located,
+        sensitiveFields ? requested.widenFor(sensitiveFields) : requested,
+      );
+      if (parsed === undefined) return null;
+    } else {
+      parsed = await readWholeStored(
+        repo,
+        modelType,
+        modelId,
+        instanceName,
+        located,
+      );
+      if (parsed === undefined) return null;
+      // decided before any vault read, so a malformed tag refuses the read
+      // whether or not a vault service is wired
+      sensitiveFields = sensitiveFieldsOf();
+    }
+    const data = asResourceObject(instanceName, parsed);
+    const service = located.record
+      ? readerVaultService(vaultService, located.record)
+      : undefined;
+    if (service && sensitiveFields) {
       await resolveSensitiveVaultRefs(
         data,
         sensitiveFields,
-        typeof vaultService === "function"
-          ? vaultService(dataRecord)
-          : vaultService,
+        service,
         redactor,
       );
     }
     return data;
   };
+}
+
+/**
+ * a place under the array is resolved per element; a place enclosing it is
+ * stored as reference text, so the elements cannot be read one at a time
+ */
+export function createResourceIterator(
+  repo: UnifiedDataRepository,
+  modelType: ModelType,
+  modelId: string,
+  vaultService?: ReaderVaultService,
+  redactor?: SecretRedactor,
+  resourceSpecs?: Record<string, ResourceOutputSpec>,
+): (
+  instanceName: string,
+  path: string,
+  options?: IterateResourceOptions,
+) => AsyncIterable<unknown> {
+  return async function* (
+    instanceName: string,
+    path: string,
+    options?: IterateResourceOptions,
+  ): AsyncGenerator<unknown> {
+    const target = ResourcePath.parse(path);
+    if (target.hasWildcard) {
+      throw new UserError(
+        `Cannot iterate ${target.toString()} in resource '${instanceName}': an iteration path names one array, without [*]`,
+      );
+    }
+    const located = await locateResource(
+      repo,
+      modelType,
+      modelId,
+      instanceName,
+      options?.version,
+    );
+    const sensitiveFields = located.record
+      ? getSensitiveFieldsForResolution(
+        located.record.tags,
+        resourceSpecs,
+        instanceName,
+      )
+      : null;
+    const perElement = elementPlaces(
+      instanceName,
+      target,
+      sensitiveFields,
+    );
+    const service = located.record && perElement.size > 0
+      ? readerVaultService(vaultService, located.record)
+      : undefined;
+    let index = 0;
+    try {
+      for await (
+        const element of iterateJsonArray(
+          repo.stream(modelType, modelId, located.name, located.version),
+          target,
+        )
+      ) {
+        const places = perElement.get(String(index++));
+        if (!service || !places) {
+          yield element;
+          continue;
+        }
+        const holder: Record<string, unknown> = { [ELEMENT_KEY]: element };
+        await resolveSensitiveVaultRefs(holder, places, service, redactor);
+        yield holder[ELEMENT_KEY];
+      }
+    } catch (error) {
+      if (error instanceof JsonSyntaxError) {
+        throw notValidJson(instanceName, error);
+      }
+      throw error;
+    }
+  };
+}
+
+const ELEMENT_KEY = "element";
+
+/** sensitive places under each element, rebased onto a holder object */
+function elementPlaces(
+  instanceName: string,
+  target: ResourcePath,
+  sensitiveFields: SensitiveFieldPath[] | "*" | null,
+): Map<string, SensitiveFieldPath[]> {
+  const byIndex = new Map<string, SensitiveFieldPath[]>();
+  if (sensitiveFields === null) return byIndex;
+  const arrayKeys = target.memberKeys() as string[];
+  const refuse = () =>
+    new UserError(
+      `Cannot iterate ${target.toString()} in resource '${instanceName}': a sensitive field encloses it; read the resource whole instead`,
+    );
+  if (sensitiveFields === SENSITIVE_FIELDS_ALL) throw refuse();
+  for (const place of sensitiveFields) {
+    const keys: (string | number)[] = typeof place === "string"
+      ? place.split(".")
+      : Array.isArray(place)
+      ? place
+      : place.keys;
+    const shared = Math.min(keys.length, arrayKeys.length);
+    let prefix = true;
+    for (let i = 0; i < shared && prefix; i++) {
+      prefix = String(keys[i]) === arrayKeys[i];
+    }
+    if (!prefix) continue;
+    if (keys.length <= arrayKeys.length) throw refuse();
+    const index = String(keys[arrayKeys.length]);
+    const rebasedKeys = [ELEMENT_KEY, ...keys.slice(arrayKeys.length + 1)];
+    const rebased: SensitiveFieldPath =
+      typeof place === "object" && !Array.isArray(place)
+        ? { keys: rebasedKeys, json: true }
+        : rebasedKeys;
+    const list = byIndex.get(index) ?? [];
+    list.push(rebased);
+    byIndex.set(index, list);
+  }
+  return byIndex;
 }
 
 /**

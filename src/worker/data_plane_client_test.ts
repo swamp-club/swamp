@@ -1140,3 +1140,58 @@ Deno.test("DataPlaneClient: loadSourceConfig posts the run's credential, and a r
     assertEquals(error.message.includes("zq-text"), false);
   }
 });
+
+Deno.test("DataPlaneClient.streamArtifact: yields the body in chunks without caching it", async () => {
+  const parts = ['{"a":', "[1,2", "]}"].map((p) => new TextEncoder().encode(p));
+  const { client, requests } = clientWith(() =>
+    new Response(ReadableStream.from(parts))
+  );
+  const chunks: Uint8Array[] = [];
+  for await (const chunk of client.streamArtifact("/data/t/m/n/1")) {
+    chunks.push(chunk);
+  }
+  assertEquals(chunks.length, 3);
+  assertEquals(
+    chunks.map((c) => new TextDecoder().decode(c)).join(""),
+    '{"a":[1,2]}',
+  );
+  assertEquals(client.cachedArtifactCount, 0);
+  for await (const _ of client.streamArtifact("/data/t/m/n/1")) {
+    // drain
+  }
+  assertEquals(requests.length, 2);
+});
+
+Deno.test("DataPlaneClient.streamArtifact: a body that fails mid-stream rejects, never ends short", async () => {
+  const failure = new Error("connection reset");
+  let reads = 0;
+  const { client } = clientWith(() =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (reads++ === 0) controller.enqueue(new Uint8Array([0x7b]));
+          else controller.error(failure);
+        },
+      }),
+    )
+  );
+  const error = await assertRejects(async () => {
+    for await (const _ of client.streamArtifact("/data/t/m/n/1")) {
+      // drain
+    }
+  });
+  assertEquals(error, failure);
+});
+
+Deno.test("DataPlaneClient.streamArtifact: serves an already cached artifact from the cache", async () => {
+  const { client, requests } = clientWith(() =>
+    new Response(new TextEncoder().encode("cached"))
+  );
+  await client.readArtifact("/data/t/m/n/1");
+  const chunks: Uint8Array[] = [];
+  for await (const chunk of client.streamArtifact("/data/t/m/n/1")) {
+    chunks.push(chunk);
+  }
+  assertEquals(new TextDecoder().decode(chunks[0]), "cached");
+  assertEquals(requests.length, 1);
+});

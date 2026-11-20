@@ -540,6 +540,21 @@ export class DataPlaneClient {
     return bytes;
   }
 
+  /** bypasses the artifact cache, so a large body is never held whole */
+  async *streamArtifact(
+    contentPath: string,
+    signal?: AbortSignal,
+  ): AsyncGenerator<Uint8Array> {
+    const cached = this.#artifactCache.get(contentPath);
+    if (cached !== undefined) {
+      yield cached;
+      return;
+    }
+    const response = await this.#request("GET", contentPath, { signal });
+    if (!response.body) return;
+    yield* response.body;
+  }
+
   async writeResource(
     body: {
       specName: string;

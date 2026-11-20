@@ -1004,6 +1004,46 @@ Deno.test("InProcessExecutor: wires deleteResource onto context", async () => {
   assertEquals(deletedName, "stale-resource");
 });
 
+Deno.test("InProcessExecutor: wires readResource paths and iterateResource onto context", async () => {
+  const bytes = new TextEncoder().encode(
+    JSON.stringify({ phase: "ok", items: [{ id: 1 }, { id: 2 }], big: "x" }),
+  );
+  const mockDataRepo = {
+    ...createMockDataRepo(),
+    findByName: () => Promise.resolve(null),
+    stream: async function* () {
+      for (let i = 0; i < bytes.length; i += 3) yield bytes.slice(i, i + 3);
+    },
+  } as unknown as UnifiedDataRepository;
+
+  let projected: unknown;
+  const iterated: unknown[] = [];
+  const executor: MethodExecutor = {
+    execute: async (_def, _method, context) => {
+      projected = await context.readResource!("state", { paths: ["phase"] });
+      for await (const item of context.iterateResource!("state", "items")) {
+        iterated.push(item);
+      }
+      return {};
+    },
+  };
+
+  const inProcessExecutor = new InProcessExecutor(
+    executor,
+    testDefinition,
+    testMethod,
+    testModelDef,
+    { ...createMockContext(), dataRepository: mockDataRepo },
+    "test",
+  );
+
+  const result = await inProcessExecutor.execute(createMockRequest());
+
+  assertEquals(result.status, "success");
+  assertEquals(projected, { phase: "ok" });
+  assertEquals(iterated, [{ id: 1 }, { id: 2 }]);
+});
+
 Deno.test("InProcessExecutor: wires approveWorkflowGate when workflowGateService is provided", async () => {
   let capturedOptions: WorkflowGateApproveOptions | undefined;
   let capturedCallerInfo:

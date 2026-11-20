@@ -33,6 +33,7 @@ import {
   carryContentRefStamp,
   createFileWriterFactory,
   createResourceDeleter,
+  createResourceIterator,
   createResourceReader,
   createResourceWriter,
   getSensitiveFieldsForResolution,
@@ -61,6 +62,7 @@ import {
   STAMP_CONTENT_REF,
   stampedTagWarningsOnce,
   stampsContentRef,
+  STREAMED_WHOLE_READ_BYTES,
 } from "./data_writer.ts";
 import type { DataWriter } from "./model.ts";
 import { STREAMING_JSON_SLICE_UNITS } from "./streaming_json.ts";
@@ -7885,4 +7887,305 @@ Deno.test("createResourceWriter: a write that fails brings no stored value warni
     "disk full",
   );
   assertEquals(events, []);
+});
+
+function streamingRepo(
+  text: string,
+  options: { record?: Data | null; chunkSize?: number } = {},
+) {
+  const bytes = new TextEncoder().encode(text);
+  const calls = {
+    stream: 0,
+    getContent: 0,
+    findVersion: [] as (number | undefined)[],
+  };
+  const repo: UnifiedDataRepository = {
+    ...createMockRepo(),
+    findByName: (_t, _m, _n, version?: number) => {
+      calls.findVersion.push(version);
+      return Promise.resolve(
+        options.record === undefined ? createMockDataEntity() : options.record,
+      );
+    },
+    getContent: () => {
+      calls.getContent++;
+      return Promise.resolve(bytes);
+    },
+    stream: async function* () {
+      calls.stream++;
+      const size = options.chunkSize ?? 5;
+      for (let i = 0; i < bytes.length; i += size) {
+        yield bytes.slice(i, i + size);
+      }
+    },
+  };
+  return { repo, calls };
+}
+
+const largeResource = {
+  phase: "done",
+  owner: { name: "a", team: "b" },
+  history: Array.from(
+    { length: 30 },
+    (_, i) => ({ id: i, log: "x".repeat(40) }),
+  ),
+};
+
+Deno.test("createResourceReader: paths return only those places, read from the stream", async () => {
+  const { repo, calls } = streamingRepo(JSON.stringify(largeResource));
+  const read = createResourceReader(repo, modelType, modelId);
+  const result = await read("main", { paths: ["phase", "history[*].id"] });
+  assertEquals(result, {
+    phase: "done",
+    history: largeResource.history.map((h) => ({ id: h.id })),
+  });
+  assertEquals(calls.stream, 1);
+  assertEquals(calls.getContent, 0);
+});
+
+Deno.test("createResourceReader: a number second argument is still the version, and options carry one too", async () => {
+  const { repo, calls } = streamingRepo(JSON.stringify({ a: 1 }));
+  const read = createResourceReader(repo, modelType, modelId);
+  assertEquals(await read("main", 4), { a: 1 });
+  assertEquals(await read("main", { version: 7, paths: ["a"] }), { a: 1 });
+  assertEquals(await read("main", { version: 2 }), { a: 1 });
+  assertEquals(calls.findVersion, [4, 7, 2]);
+  assertEquals(calls.getContent, 2);
+});
+
+Deno.test("createResourceReader: a malformed path is refused before storage is read", async () => {
+  const { repo, calls } = streamingRepo("{}");
+  const read = createResourceReader(repo, modelType, modelId);
+  await assertRejects(() => read("main", { paths: ["a..b"] }), UserError);
+  await assertRejects(() => read("main", { paths: [] }), UserError);
+  assertEquals(calls.findVersion.length, 0);
+});
+
+Deno.test("createResourceReader: a projected read of missing or empty content returns null", async () => {
+  const { repo } = streamingRepo("", { record: null });
+  const read = createResourceReader(repo, modelType, modelId);
+  assertEquals(await read("missing", { paths: ["a"] }), null);
+});
+
+Deno.test("createResourceReader: a projected read of invalid JSON or a non-object fails as a whole read does", async () => {
+  const invalid = createResourceReader(
+    streamingRepo('{"a": nope}').repo,
+    modelType,
+    modelId,
+  );
+  await assertRejects(
+    () => invalid("main", { paths: ["a"] }),
+    Error,
+    "content is not valid JSON",
+  );
+  const array = createResourceReader(
+    streamingRepo("[1]").repo,
+    modelType,
+    modelId,
+  );
+  await assertRejects(
+    () => array("main", { paths: ["a"] }),
+    Error,
+    "is not a JSON object",
+  );
+});
+
+Deno.test("createResourceReader: a path into a sensitive place keeps the whole place and resolves it", async () => {
+  const vaultService = createTestVaultService();
+  await vaultService.put("test-vault", "creds-key", "s3cret-value");
+  const stored = {
+    creds: "${{ vault.get('test-vault', 'creds-key') }}",
+    other: "unread",
+  };
+  const { repo } = streamingRepo(JSON.stringify(stored), {
+    record: createMockDataEntity({
+      [SENSITIVE_FIELDS_TAG]: JSON.stringify(["creds"]),
+    }),
+  });
+  const redactor = new SecretRedactor();
+  const read = createResourceReader(
+    repo,
+    modelType,
+    modelId,
+    vaultService,
+    redactor,
+  );
+  const result = await read("main", { paths: ["creds.user"] });
+  assertEquals(result, { creds: "s3cret-value" });
+  assertEquals(
+    redactor.redact("x s3cret-value y").includes("s3cret-value"),
+    false,
+  );
+});
+
+Deno.test("createResourceReader: a key-list place inside one array element resolves only when the path reaches it", async () => {
+  const vaultService = createTestVaultService();
+  await vaultService.put("test-vault", "tok", "element-token");
+  const stored = {
+    items: [
+      { name: "a", token: "plain" },
+      { name: "b", token: "${{ vault.get('test-vault', 'tok') }}" },
+    ],
+  };
+  const record = createMockDataEntity({
+    [SENSITIVE_FIELDS_TAG]: "[]",
+    [SENSITIVE_FIELD_KEYS_TAG]: JSON.stringify([["items", 1, "token"]]),
+  });
+  const read = createResourceReader(
+    streamingRepo(JSON.stringify(stored), { record }).repo,
+    modelType,
+    modelId,
+    vaultService,
+  );
+  assertEquals(await read("main", { paths: ["items[*].name"] }), {
+    items: [{ name: "a" }, { name: "b" }],
+  });
+  assertEquals(await read("main", { paths: ["items[*].token"] }), {
+    items: [{ token: "plain" }, { token: "element-token" }],
+  });
+});
+
+Deno.test("createResourceReader: under '*' a path keeps its whole top-level key", async () => {
+  const vaultService = createTestVaultService();
+  await vaultService.put("test-vault", "k", "top-secret");
+  const stored = {
+    block: { inner: "${{ vault.get('test-vault', 'k') }}", more: 1 },
+    skip: "x",
+  };
+  const read = createResourceReader(
+    streamingRepo(JSON.stringify(stored), {
+      record: createMockDataEntity({
+        [SENSITIVE_FIELDS_TAG]: SENSITIVE_FIELDS_ALL,
+      }),
+    }).repo,
+    modelType,
+    modelId,
+    vaultService,
+  );
+  assertEquals(await read("main", { paths: ["block.more"] }), {
+    block: { inner: "top-secret", more: 1 },
+  });
+});
+
+Deno.test("createResourceReader: a whole read past the size threshold builds the value from the stream", async () => {
+  const record = Data.create({
+    name: "big",
+    contentType: "application/json",
+    lifetime: "infinite",
+    garbageCollection: 5,
+    tags: { type: "resource" },
+    ownerDefinition: { ownerType: "model-method", ownerRef: "test/model:test" },
+    size: STREAMED_WHOLE_READ_BYTES + 1,
+  });
+  const { repo, calls } = streamingRepo(JSON.stringify(largeResource), {
+    record,
+  });
+  const read = createResourceReader(repo, modelType, modelId);
+  assertEquals(await read("big"), largeResource);
+  assertEquals(calls.getContent, 0);
+  assertEquals(calls.stream, 1);
+});
+
+async function collectIterated(iterable: AsyncIterable<unknown>) {
+  const out: unknown[] = [];
+  for await (const item of iterable) out.push(item);
+  return out;
+}
+
+Deno.test("createResourceIterator: yields the array's elements from the stream", async () => {
+  const { repo, calls } = streamingRepo(JSON.stringify(largeResource));
+  const iterate = createResourceIterator(repo, modelType, modelId);
+  assertEquals(
+    await collectIterated(iterate("main", "history")),
+    largeResource.history,
+  );
+  assertEquals(calls.getContent, 0);
+});
+
+Deno.test("createResourceIterator: a missing resource or path yields nothing", async () => {
+  const missing = createResourceIterator(
+    streamingRepo("", { record: null }).repo,
+    modelType,
+    modelId,
+  );
+  assertEquals(await collectIterated(missing("gone", "list")), []);
+  const noPath = createResourceIterator(
+    streamingRepo('{"a":1}').repo,
+    modelType,
+    modelId,
+  );
+  assertEquals(await collectIterated(noPath("main", "list")), []);
+});
+
+Deno.test("createResourceIterator: resolves a sensitive place inside each element and registers it", async () => {
+  const vaultService = createTestVaultService();
+  await vaultService.put("test-vault", "e1", "first-secret");
+  await vaultService.put("test-vault", "e2", "second-secret");
+  const stored = {
+    accounts: [
+      { id: 0, auth: { token: "${{ vault.get('test-vault', 'e1') }}" } },
+      { id: 1, auth: { token: "public" } },
+      { id: 2, auth: { token: "${{ vault.get('test-vault', 'e2') }}" } },
+    ],
+  };
+  const record = createMockDataEntity({
+    [SENSITIVE_FIELDS_TAG]: JSON.stringify(["accounts.0.auth.token"]),
+    [SENSITIVE_FIELD_KEYS_TAG]: JSON.stringify([["accounts", 2, "auth"]]),
+  });
+  const redactor = new SecretRedactor();
+  const iterate = createResourceIterator(
+    streamingRepo(JSON.stringify(stored), { record }).repo,
+    modelType,
+    modelId,
+    vaultService,
+    redactor,
+  );
+  assertEquals(await collectIterated(iterate("main", "accounts")), [
+    { id: 0, auth: { token: "first-secret" } },
+    { id: 1, auth: { token: "public" } },
+    { id: 2, auth: { token: "second-secret" } },
+  ]);
+  const redacted = redactor.redact("first-secret second-secret");
+  assertEquals(redacted.includes("first-secret"), false);
+  assertEquals(redacted.includes("second-secret"), false);
+});
+
+Deno.test("createResourceIterator: refuses a sensitive place that encloses the array, and '*'", async () => {
+  for (
+    const tags of [
+      { [SENSITIVE_FIELDS_TAG]: JSON.stringify(["outer"]) },
+      { [SENSITIVE_FIELDS_TAG]: JSON.stringify(["outer.list"]) },
+      { [SENSITIVE_FIELDS_TAG]: SENSITIVE_FIELDS_ALL },
+    ]
+  ) {
+    const iterate = createResourceIterator(
+      streamingRepo('{"outer":{"list":[1]}}', {
+        record: createMockDataEntity(tags),
+      }).repo,
+      modelType,
+      modelId,
+    );
+    await assertRejects(
+      () => collectIterated(iterate("main", "outer.list")),
+      UserError,
+      "a sensitive field encloses it",
+    );
+  }
+});
+
+Deno.test("createResourceIterator: refuses a wildcard path and reports invalid JSON as a read does", async () => {
+  const iterate = createResourceIterator(
+    streamingRepo('{"a":[1,}').repo,
+    modelType,
+    modelId,
+  );
+  await assertRejects(
+    () => collectIterated(iterate("main", "a[*]")),
+    UserError,
+  );
+  await assertRejects(
+    () => collectIterated(iterate("main", "a")),
+    Error,
+    "content is not valid JSON",
+  );
 });
