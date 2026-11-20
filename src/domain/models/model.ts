@@ -123,9 +123,8 @@ export const FileOutputSpecSchema = z.object({
   display: z.boolean().optional(),
 });
 
-export interface ReadResourceOptions {
+export interface ReadResourcePathsOptions {
   version?: number;
-  paths?: readonly string[];
 }
 
 export interface IterateResourceOptions {
@@ -255,13 +254,16 @@ export interface MethodContext {
     overrides?: ResourceWriteOverrides,
   ) => Promise<DataHandle>;
 
-  /**
-   * a number second argument is the version; `paths` returns only those
-   * places, so memory follows what is read, not the resource's size
-   */
   readResource?: (
     instanceName: string,
-    versionOrOptions?: number | ReadResourceOptions,
+    version?: number,
+  ) => Promise<Record<string, unknown> | null>;
+
+  /** only those places, so memory follows what is read, not the resource's size */
+  readResourcePaths?: (
+    instanceName: string,
+    paths: readonly string[],
+    options?: ReadResourcePathsOptions,
   ) => Promise<Record<string, unknown> | null>;
 
   iterateResource?: (

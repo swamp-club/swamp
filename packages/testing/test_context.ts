@@ -27,7 +27,7 @@ import type {
   LogLevel,
   MethodContext,
   MethodExecutionEvent,
-  ReadResourceOptions,
+  ReadResourcePathsOptions,
   ResourceWriteOverrides,
 } from "./types.ts";
 import { createExtensionCelEnvironment } from "./_cel_environment.ts";
@@ -247,30 +247,38 @@ export function createModelTestContext<
 
   const readResource = (
     instanceName: string,
-    versionOrOptions?: number | ReadResourceOptions,
+    _version?: number,
   ): Promise<Record<string, unknown> | null> => {
-    if (typeof versionOrOptions === "string") {
-      const named: string = versionOrOptions;
+    if (typeof _version === "string") {
       throw new Error(
-        `readResource(instanceName, version?) received a string as version: "${named}". ` +
+        `readResource(instanceName, version?) received a string as version: "${_version}". ` +
           `Unlike writeResource(specName, name, data), readResource does not take a specName — ` +
           `the first argument is the instance name (the "name" from writeResource). ` +
-          `Use readResource("${named}") instead of readResource("${instanceName}", "${named}").`,
+          `Use readResource("${_version}") instead of readResource("${instanceName}", "${_version}").`,
       );
     }
-    const paths = typeof versionOrOptions === "object"
-      ? versionOrOptions?.paths
-      : undefined;
+    if (typeof _version === "object" && _version !== null) {
+      throw new Error(
+        `readResource("${instanceName}", version?) takes a version number, not an object. ` +
+          `To read only some places use readResourcePaths("${instanceName}", paths, { version }).`,
+      );
+    }
+    const data = storedResources.get(instanceName) ?? null;
+    return Promise.resolve(data ? structuredClone(data) : null);
+  };
+
+  const readResourcePaths = (
+    instanceName: string,
+    paths: readonly string[],
+    _options?: ReadResourcePathsOptions,
+  ): Promise<Record<string, unknown> | null> => {
     try {
       // checked before the lookup, as swamp refuses a malformed path unread
-      if (paths !== undefined) pruneToPaths({}, paths);
-      const data = storedResources.get(instanceName) ?? null;
+      pruneToPaths({}, paths);
+      const data = storedResources.get(instanceName);
       if (!data) return Promise.resolve(null);
-      const copy = structuredClone(data);
       return Promise.resolve(
-        paths === undefined
-          ? copy
-          : pruneToPaths(copy, paths) as Record<string, unknown>,
+        pruneToPaths(structuredClone(data), paths) as Record<string, unknown>,
       );
     } catch (error) {
       return Promise.reject(error);
@@ -384,6 +392,7 @@ export function createModelTestContext<
     logger,
     writeResource,
     readResource,
+    readResourcePaths,
     iterateResource,
     createFileWriter,
     readModelData: () => Promise.resolve([]),

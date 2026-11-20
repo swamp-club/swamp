@@ -290,14 +290,9 @@ export interface AsCaller {
   close(): void;
 }
 
-/**
- * Options for `readResource`. `paths` such as `status.phase` or
- * `history[*].id` return only those places, so a read of a large resource
- * costs memory for what it keeps, not for the whole resource.
- */
-export interface ReadResourceOptions {
+/** Options for `readResourcePaths`. */
+export interface ReadResourcePathsOptions {
   version?: number;
-  paths?: readonly string[];
 }
 
 /** Options for `iterateResource`. */
@@ -368,7 +363,6 @@ export interface MethodContext<TGlobalArgs = Record<string, unknown>> {
     data: Record<string, unknown>,
     overrides?: ResourceWriteOverrides,
   ) => Promise<DataHandle>;
-  // method syntax, so a fake context written for (name, version?) still assigns
   /**
    * Read a previously stored resource by instance name.
    *
@@ -376,14 +370,26 @@ export interface MethodContext<TGlobalArgs = Record<string, unknown>> {
    * `specName`. For example, after `writeResource("state", "main", data)`,
    * read it back with `readResource("main")`.
    */
-  readResource(
+  readResource: (
     instanceName: string,
-    versionOrOptions?: number | ReadResourceOptions,
-  ): Promise<Record<string, unknown> | null>;
+    version?: number,
+  ) => Promise<Record<string, unknown> | null>;
+  /**
+   * Read only the places `paths` name, such as `status.phase` or
+   * `history[*].id`, so a read of a large resource costs memory for what it
+   * keeps, not for the whole resource. Absent on swamp releases before it was
+   * added: check `typeof context.readResourcePaths === "function"` and fall
+   * back to `readResource`.
+   */
+  readResourcePaths?: (
+    instanceName: string,
+    paths: readonly string[],
+    options?: ReadResourcePathsOptions,
+  ) => Promise<Record<string, unknown> | null>;
   /**
    * Iterate the array at `path` in a stored resource one element at a time,
    * without loading the rest of the resource. A missing resource or path
-   * yields nothing.
+   * yields nothing. Absent on swamp releases before it was added.
    */
   iterateResource?: (
     instanceName: string,

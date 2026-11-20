@@ -59,6 +59,7 @@ import {
   createFileWriterFactory,
   createResourceDeleter,
   createResourceIterator,
+  createResourcePathReader,
   createResourceReader,
   createResourceWriter,
   repoResourceSizePolicy,
@@ -395,6 +396,15 @@ export class InProcessExecutor {
       this.modelDef.resources,
     );
 
+    const readResourcePaths = createResourcePathReader(
+      this.context.dataRepository,
+      this.context.modelType,
+      this.context.modelId,
+      this.context.vaultService,
+      this.context.redactor,
+      this.modelDef.resources,
+    );
+
     const iterateResource = createResourceIterator(
       this.context.dataRepository,
       this.context.modelType,
@@ -472,6 +482,7 @@ export class InProcessExecutor {
         ) => dataWrites.track(writeResource(specName, name, data, overrides)),
       ),
       readResource,
+      readResourcePaths,
       iterateResource,
       deleteResource,
       readModelData,

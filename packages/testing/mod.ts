@@ -62,7 +62,7 @@ export type {
   MethodExecutionEvent,
   MethodResult,
   OwnerDefinition,
-  ReadResourceOptions,
+  ReadResourcePathsOptions,
   ReportedIssue,
   ResourceWriteOverrides,
 } from "./types.ts";

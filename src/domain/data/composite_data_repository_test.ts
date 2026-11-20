@@ -33,6 +33,7 @@ import { ResourceLoadGuard } from "./resource_load_guard.ts";
 import { ResourceSizePolicy } from "./resource_size_policy.ts";
 import {
   createResourceIterator,
+  createResourcePathReader,
   createResourceReader,
 } from "../models/data_writer.ts";
 
@@ -1078,7 +1079,12 @@ Deno.test("CompositeUnifiedDataRepository: a pinned projected read and iteration
     from: "persistent-2",
     list: ["persistent-2"],
   });
-  assertEquals(await read("test-data", { version: 2, paths: ["from"] }), {
+  const readPaths = createResourcePathReader(
+    composite,
+    TEST_TYPE,
+    TEST_MODEL_ID,
+  );
+  assertEquals(await readPaths("test-data", ["from"], { version: 2 }), {
     from: "persistent-2",
   });
   const iterate = createResourceIterator(composite, TEST_TYPE, TEST_MODEL_ID);

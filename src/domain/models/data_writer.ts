@@ -52,7 +52,7 @@ import type {
   FileWriterOverrides,
   IterateResourceOptions,
   ModelDefinition,
-  ReadResourceOptions,
+  ReadResourcePathsOptions,
   ResolvedDataWriterOptions,
   ResourceOutputSpec,
   ResourceWriteOverrides,
@@ -2910,6 +2910,79 @@ async function readWholeStored(
   }
 }
 
+interface ResourceReadDeps {
+  repo: UnifiedDataRepository;
+  modelType: ModelType;
+  modelId: string;
+  vaultService?: ReaderVaultService;
+  redactor?: SecretRedactor;
+  resourceSpecs?: Record<string, ResourceOutputSpec>;
+}
+
+async function readStoredResource(
+  deps: ResourceReadDeps,
+  instanceName: string,
+  version: number | undefined,
+  requested: ContentProjection | undefined,
+): Promise<Record<string, unknown> | null> {
+  const { repo, modelType, modelId } = deps;
+  const located = await locateResource(
+    repo,
+    modelType,
+    modelId,
+    instanceName,
+    version,
+  );
+  const sensitiveFieldsOf = () =>
+    located.record
+      ? getSensitiveFieldsForResolution(
+        located.record.tags,
+        deps.resourceSpecs,
+        instanceName,
+      )
+      : null;
+
+  let parsed: unknown;
+  let sensitiveFields: SensitiveFieldPath[] | "*" | null;
+  if (requested) {
+    sensitiveFields = sensitiveFieldsOf();
+    parsed = await projectStored(
+      repo,
+      modelType,
+      modelId,
+      instanceName,
+      located,
+      sensitiveFields ? requested.widenFor(sensitiveFields) : requested,
+    );
+    if (parsed === undefined) return null;
+  } else {
+    parsed = await readWholeStored(
+      repo,
+      modelType,
+      modelId,
+      instanceName,
+      located,
+    );
+    if (parsed === undefined) return null;
+    // decided before any vault read, so a malformed tag refuses the read
+    // whether or not a vault service is wired
+    sensitiveFields = sensitiveFieldsOf();
+  }
+  const data = asResourceObject(instanceName, parsed);
+  const service = located.record
+    ? readerVaultService(deps.vaultService, located.record)
+    : undefined;
+  if (service && sensitiveFields) {
+    await resolveSensitiveVaultRefs(
+      data,
+      sensitiveFields,
+      service,
+      deps.redactor,
+    );
+  }
+  return data;
+}
+
 /**
  * vault references resolve only in the fields getSensitiveFieldsForResolution
  * chooses, and a malformed tag fails the read; the worker's remote context
@@ -2924,75 +2997,65 @@ export function createResourceReader(
   resourceSpecs?: Record<string, ResourceOutputSpec>,
 ): (
   instanceName: string,
-  versionOrOptions?: number | ReadResourceOptions,
+  version?: number,
 ) => Promise<Record<string, unknown> | null> {
+  const deps = {
+    repo,
+    modelType,
+    modelId,
+    vaultService,
+    redactor,
+    resourceSpecs,
+  };
+  return async (instanceName: string, version?: number) => {
+    // untyped code may pass the options readResourcePaths takes, which would
+    // otherwise look up a version no record has and read as missing
+    if (typeof version === "object" && version !== null) {
+      throw new UserError(
+        `readResource('${instanceName}', version?) takes a version number, not an object; to read only some places use readResourcePaths('${instanceName}', paths, { version })`,
+      );
+    }
+    return await readStoredResource(deps, instanceName, version, undefined);
+  };
+}
+
+/**
+ * a method of its own rather than an option of readResource, whose second
+ * argument older releases take as a version unchecked and read as missing
+ */
+export function createResourcePathReader(
+  repo: UnifiedDataRepository,
+  modelType: ModelType,
+  modelId: string,
+  vaultService?: ReaderVaultService,
+  redactor?: SecretRedactor,
+  resourceSpecs?: Record<string, ResourceOutputSpec>,
+): (
+  instanceName: string,
+  paths: readonly string[],
+  options?: ReadResourcePathsOptions,
+) => Promise<Record<string, unknown> | null> {
+  const deps = {
+    repo,
+    modelType,
+    modelId,
+    vaultService,
+    redactor,
+    resourceSpecs,
+  };
   return async (
     instanceName: string,
-    versionOrOptions?: number | ReadResourceOptions,
+    paths: readonly string[],
+    options?: ReadResourcePathsOptions,
   ): Promise<Record<string, unknown> | null> => {
-    const options = typeof versionOrOptions === "object" &&
-        versionOrOptions !== null
-      ? versionOrOptions
-      : { version: versionOrOptions };
     // parsed before any read, so a malformed path never touches storage
-    const requested = options.paths === undefined
-      ? undefined
-      : ContentProjection.of(options.paths);
-    const located = await locateResource(
-      repo,
-      modelType,
-      modelId,
+    const requested = ContentProjection.of(paths);
+    return await readStoredResource(
+      deps,
       instanceName,
-      options.version,
+      options?.version,
+      requested,
     );
-    const sensitiveFieldsOf = () =>
-      located.record
-        ? getSensitiveFieldsForResolution(
-          located.record.tags,
-          resourceSpecs,
-          instanceName,
-        )
-        : null;
-
-    let parsed: unknown;
-    let sensitiveFields: SensitiveFieldPath[] | "*" | null;
-    if (requested) {
-      sensitiveFields = sensitiveFieldsOf();
-      parsed = await projectStored(
-        repo,
-        modelType,
-        modelId,
-        instanceName,
-        located,
-        sensitiveFields ? requested.widenFor(sensitiveFields) : requested,
-      );
-      if (parsed === undefined) return null;
-    } else {
-      parsed = await readWholeStored(
-        repo,
-        modelType,
-        modelId,
-        instanceName,
-        located,
-      );
-      if (parsed === undefined) return null;
-      // decided before any vault read, so a malformed tag refuses the read
-      // whether or not a vault service is wired
-      sensitiveFields = sensitiveFieldsOf();
-    }
-    const data = asResourceObject(instanceName, parsed);
-    const service = located.record
-      ? readerVaultService(vaultService, located.record)
-      : undefined;
-    if (service && sensitiveFields) {
-      await resolveSensitiveVaultRefs(
-        data,
-        sensitiveFields,
-        service,
-        redactor,
-      );
-    }
-    return data;
   };
 }
 

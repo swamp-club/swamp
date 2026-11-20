@@ -619,7 +619,7 @@ Deno.test("createModelTestContext: exposes a caller for methods that refuse othe
   assertEquals(context.calledBy, calledBy);
 });
 
-Deno.test("readResource: paths return only those places from a stored resource", async () => {
+Deno.test("readResourcePaths: returns only those places from a stored resource", async () => {
   const { context } = createModelTestContext({
     storedResources: {
       main: {
@@ -629,16 +629,25 @@ Deno.test("readResource: paths return only those places from a stored resource",
     },
   });
   assertEquals(
-    await context.readResource("main", { paths: ["phase", "history[*].id"] }),
+    await context.readResourcePaths!("main", ["phase", "history[*].id"]),
     { phase: "done", history: [{ id: 1 }, { id: 2 }] },
   );
-  assertEquals(await context.readResource("missing", { paths: ["a"] }), null);
+  assertEquals(await context.readResourcePaths!("missing", ["a"]), null);
 });
 
-Deno.test("readResource: a malformed path rejects, even for a missing resource", async () => {
+Deno.test("readResourcePaths: a malformed path rejects, even for a missing resource", async () => {
   const { context } = createModelTestContext({ storedResources: { main: {} } });
-  await assertRejects(() => context.readResource("main", { paths: ["a..b"] }));
-  await assertRejects(() => context.readResource("missing", { paths: [] }));
+  await assertRejects(() => context.readResourcePaths!("main", ["a..b"]));
+  await assertRejects(() => context.readResourcePaths!("missing", []));
+});
+
+Deno.test("readResource: an options object in place of the version throws", () => {
+  const { context } = createModelTestContext({ storedResources: { main: {} } });
+  assertThrows(
+    () => context.readResource("main", { paths: ["a"] } as unknown as number),
+    Error,
+    "use readResourcePaths",
+  );
 });
 
 Deno.test("iterateResource: yields the elements of the array at the path", async () => {
@@ -657,18 +666,17 @@ Deno.test("iterateResource: yields the elements of the array at the path", async
   assertEquals(none, []);
 });
 
-Deno.test("readResource: paths given as one string, or with a non-string entry, reject", async () => {
+Deno.test("readResourcePaths: paths given as one string, or with a non-string entry, reject", async () => {
   const { context } = createModelTestContext({
     storedResources: { main: { status: "ok" } },
   });
   await assertRejects(
-    () =>
-      context.readResource("main", { paths: "status" as unknown as string[] }),
+    () => context.readResourcePaths!("main", "status" as unknown as string[]),
     Error,
     "paths must be a list of resource paths",
   );
   await assertRejects(
-    () => context.readResource("main", { paths: [5] as unknown as string[] }),
+    () => context.readResourcePaths!("main", [5] as unknown as string[]),
     Error,
     "Each resource path must be a string",
   );

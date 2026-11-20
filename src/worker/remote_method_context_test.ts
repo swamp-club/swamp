@@ -412,7 +412,7 @@ Deno.test("remote context: readResource resolves vault references in sensitive f
   });
 });
 
-Deno.test("remote context: readResource with paths streams the artifact and resolves only what it keeps", async () => {
+Deno.test("remote context: readResourcePaths streams the artifact and resolves only what it keeps", async () => {
   await withScratch(async (dir) => {
     const h = harness(
       dir,
@@ -427,15 +427,13 @@ Deno.test("remote context: readResource with paths streams the artifact and reso
       { "_swamp.sensitiveFields": JSON.stringify(["refreshToken"]) },
     );
     assertEquals(
-      await h.context.readResource!("state-main", { paths: ["history[*].id"] }),
+      await h.context.readResourcePaths!("state-main", ["history[*].id"]),
       { history: [{ id: 1 }, { id: 2 }] },
     );
     assertEquals(h.calls.some((c) => c.method === "readArtifact"), false);
     assertEquals(h.calls.some((c) => c.method === "resolveSecret"), false);
     assertEquals(
-      await h.context.readResource!("state-main", {
-        paths: ["refreshToken"],
-      }),
+      await h.context.readResourcePaths!("state-main", ["refreshToken"]),
       { refreshToken: "s3cret" },
     );
   });

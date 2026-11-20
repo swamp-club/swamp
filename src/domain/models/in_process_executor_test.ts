@@ -1004,7 +1004,7 @@ Deno.test("InProcessExecutor: wires deleteResource onto context", async () => {
   assertEquals(deletedName, "stale-resource");
 });
 
-Deno.test("InProcessExecutor: wires readResource paths and iterateResource onto context", async () => {
+Deno.test("InProcessExecutor: wires readResourcePaths and iterateResource onto context", async () => {
   const bytes = new TextEncoder().encode(
     JSON.stringify({ phase: "ok", items: [{ id: 1 }, { id: 2 }], big: "x" }),
   );
@@ -1020,7 +1020,7 @@ Deno.test("InProcessExecutor: wires readResource paths and iterateResource onto 
   const iterated: unknown[] = [];
   const executor: MethodExecutor = {
     execute: async (_def, _method, context) => {
-      projected = await context.readResource!("state", { paths: ["phase"] });
+      projected = await context.readResourcePaths!("state", ["phase"]);
       for await (const item of context.iterateResource!("state", "items")) {
         iterated.push(item);
       }
