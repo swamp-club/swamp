@@ -20,7 +20,8 @@
 // The published package cannot import swamp's source, so this mirrors
 // ResourcePath and pruneValue; a contract test in src keeps the two agreeing.
 
-const WILDCARD = "\u0000*";
+const WILDCARD: unique symbol = Symbol("wildcard");
+type PathKey = string | typeof WILDCARD;
 
 type Node = { all: true } | {
   all: false;
@@ -31,14 +32,14 @@ type Node = { all: true } | {
 const ALL: Node = { all: true };
 
 /** parses `a.b[0][*]["quoted.key"]` into member keys, with a marker for `[*]` */
-export function parseResourcePath(text: string): string[] {
+export function parseResourcePath(text: string): PathKey[] {
   if (typeof text !== "string") {
     throw new Error(`A resource path must be a string, not a ${typeof text}`);
   }
   if (text.length === 0) {
     throw new Error("A resource path cannot be empty");
   }
-  const keys: string[] = [];
+  const keys: PathKey[] = [];
   let i = 0;
   const fail = (reason: string): never => {
     throw new Error(
@@ -92,11 +93,11 @@ export function parseResourcePath(text: string): string[] {
   return keys;
 }
 
-export function isWildcard(key: string): boolean {
+export function isWildcard(key: PathKey): key is typeof WILDCARD {
   return key === WILDCARD;
 }
 
-function insert(node: Node, keys: string[], i: number): Node {
+function insert(node: Node, keys: PathKey[], i: number): Node {
   if (node.all) return node;
   if (i === keys.length) return ALL;
   const key = keys[i];
@@ -218,7 +219,7 @@ export function arrayAtPath(
     );
   }
   let current = value;
-  for (const key of keys) {
+  for (const key of keys as string[]) {
     if (current === null || typeof current !== "object") return undefined;
     if (!Object.hasOwn(current, key)) return undefined;
     current = (current as Record<string, unknown>)[key];

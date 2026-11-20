@@ -8274,3 +8274,19 @@ Deno.test("createResourceIterator: a path that is not a string is refused", asyn
     "must be a string",
   );
 });
+
+Deno.test("createResourceIterator: a resource that is not a JSON object is refused, as a read refuses it", async () => {
+  for (const stored of ["[1,2]", "5", "null"]) {
+    const iterate = createResourceIterator(
+      streamingRepo(stored).repo,
+      modelType,
+      modelId,
+    );
+    await assertRejects(
+      () => collectIterated(iterate("main", "list")),
+      Error,
+      "is not a JSON object",
+      stored,
+    );
+  }
+});

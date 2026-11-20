@@ -21,6 +21,7 @@ import { assertEquals } from "@std/assert";
 import fc from "fast-check";
 import {
   arrayAtPath,
+  isWildcard,
   parseResourcePath,
   pruneToPaths,
 } from "../../../../packages/testing/_resource_paths.ts";
@@ -57,7 +58,7 @@ Deno.test("swamp-testing resource paths: parse the same texts as ResourcePath, t
         )
       );
       const theirs = outcome(() =>
-        parseResourcePath(text).map((k) => k === "\u0000*" ? "*wildcard*" : k)
+        parseResourcePath(text).map((k) => isWildcard(k) ? "*wildcard*" : k)
       );
       assertEquals(theirs.ok, ours.ok, text);
       if (ours.ok && theirs.ok) assertEquals(theirs.value, ours.value, text);
@@ -125,4 +126,13 @@ Deno.test("swamp-testing resource paths: refuse the same malformed paths lists a
     assertEquals(ours.ok, false, JSON.stringify(paths));
     assertEquals(theirs.ok, false, JSON.stringify(paths));
   }
+});
+
+Deno.test("swamp-testing resource paths: a quoted key is never the wildcard", () => {
+  const doc = { "\u0000*": { a: 1 }, other: { a: 2 } };
+  assertEquals(
+    pruneToPaths(doc, ['["\\u0000*"].a']),
+    pruneValue(doc, ContentProjection.of(['["\\u0000*"].a']).root),
+  );
+  assertEquals(pruneToPaths(doc, ['["\\u0000*"].a']), { "\u0000*": { a: 1 } });
 });

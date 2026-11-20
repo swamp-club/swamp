@@ -249,13 +249,13 @@ export function createModelTestContext<
     instanceName: string,
     versionOrOptions?: number | ReadResourceOptions,
   ): Promise<Record<string, unknown> | null> => {
-    const _version = versionOrOptions;
-    if (typeof _version === "string") {
+    if (typeof versionOrOptions === "string") {
+      const named: string = versionOrOptions;
       throw new Error(
-        `readResource(instanceName, version?) received a string as version: "${_version}". ` +
+        `readResource(instanceName, version?) received a string as version: "${named}". ` +
           `Unlike writeResource(specName, name, data), readResource does not take a specName — ` +
           `the first argument is the instance name (the "name" from writeResource). ` +
-          `Use readResource("${_version}") instead of readResource("${instanceName}", "${_version}").`,
+          `Use readResource("${named}") instead of readResource("${instanceName}", "${named}").`,
       );
     }
     const paths = typeof versionOrOptions === "object"

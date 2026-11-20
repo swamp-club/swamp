@@ -3051,6 +3051,11 @@ export function createResourceIterator(
         const element of iterateJsonArray(
           repo.stream(modelType, modelId, located.name, located.version),
           target,
+          {
+            onRoot: (kind) => {
+              if (kind !== "object") throw notAnObject(instanceName);
+            },
+          },
         )
       ) {
         const places = perElement.get(String(index++));

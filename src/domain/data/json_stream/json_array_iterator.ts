@@ -38,6 +38,7 @@ class ArrayIteratingHandler implements JsonEventHandler {
   readonly #keys: readonly string[];
   readonly #target: string;
   readonly #stats?: JsonBuildStats;
+  readonly #onRoot?: (kind: JsonRootKind) => void;
   readonly #frames: Frame[] = [];
   #out: unknown[] = [];
   #element: ProjectingBuilder | null = null;
@@ -45,10 +46,15 @@ class ArrayIteratingHandler implements JsonEventHandler {
   #emitting = false;
   #found = false;
 
-  constructor(path: ResourcePath, stats?: JsonBuildStats) {
+  constructor(
+    path: ResourcePath,
+    stats?: JsonBuildStats,
+    onRoot?: (kind: JsonRootKind) => void,
+  ) {
     this.#keys = path.memberKeys() as string[];
     this.#target = path.toString();
     this.#stats = stats;
+    this.#onRoot = onRoot;
   }
 
   drain(): unknown[] {
@@ -86,12 +92,14 @@ class ArrayIteratingHandler implements JsonEventHandler {
 
   startObject(): void {
     if (this.#element) return this.#element.startObject();
+    if (this.#frames.length === 0) this.#onRoot?.("object");
     this.#refuseNonArrayTarget("an object");
     this.#frames.push({ isArray: false, nextIndex: 0, key: "" });
   }
 
   startArray(): void {
     if (this.#element) return this.#element.startArray();
+    if (this.#frames.length === 0) this.#onRoot?.("array");
     if (this.#targetPending) {
       this.#targetPending = false;
       this.#emitting = true;
@@ -124,6 +132,7 @@ class ArrayIteratingHandler implements JsonEventHandler {
       this.#element.scalar(value);
       return this.#settleElement();
     }
+    if (this.#frames.length === 0) this.#onRoot?.("scalar");
     this.#refuseNonArrayTarget(value === null ? "null" : `a ${typeof value}`);
   }
 
@@ -142,8 +151,12 @@ class ArrayIteratingHandler implements JsonEventHandler {
   }
 }
 
+export type JsonRootKind = "object" | "array" | "scalar";
+
 export interface IterateOptions extends JsonTokenizerOptions {
   stats?: JsonBuildStats;
+  /** told the document root's kind as it opens; a throw stops the iteration */
+  onRoot?: (kind: JsonRootKind) => void;
 }
 
 /** a path the document does not hold yields nothing */
@@ -158,7 +171,11 @@ export async function* iterateJsonArray(
       `Cannot iterate ${parsed.toString()}: an iteration path names one array, without [*]`,
     );
   }
-  const handler = new ArrayIteratingHandler(parsed, options.stats);
+  const handler = new ArrayIteratingHandler(
+    parsed,
+    options.stats,
+    options.onRoot,
+  );
   const tokenizer = new JsonTokenizer(handler, options);
   let bytes = 0;
   for await (const chunk of chunks) {

@@ -31,6 +31,10 @@ import type {
 } from "./repositories.ts";
 import { ResourceLoadGuard } from "./resource_load_guard.ts";
 import { ResourceSizePolicy } from "./resource_size_policy.ts";
+import {
+  createResourceIterator,
+  createResourceReader,
+} from "../models/data_writer.ts";
 
 function createTestData(overrides: Partial<{
   name: string;
@@ -1023,4 +1027,64 @@ Deno.test("isStrayVersion: asks the persistent store, but never for a name the e
     new Uint8Array([1]),
   );
   assertEquals(await isStray("held", 4), false);
+});
+
+async function compositeWithVersionsInBothStores() {
+  const { composite, persistent, ephemeral } = createCompositeRepo();
+  const json = (from: string) =>
+    new TextEncoder().encode(JSON.stringify({ from, list: [from] }));
+  await ephemeral.save(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    createTestData(),
+    json("ephemeral-1"),
+  );
+  for (const version of [1, 2]) {
+    await persistent.save(
+      TEST_TYPE,
+      TEST_MODEL_ID,
+      createTestData({ lifetime: "infinite" }),
+      json(`persistent-${version}`),
+    );
+  }
+  return composite;
+}
+
+async function streamedText(
+  stream: AsyncIterable<Uint8Array>,
+): Promise<string> {
+  const chunks: Uint8Array[] = [];
+  for await (const chunk of stream) chunks.push(chunk);
+  return new TextDecoder().decode(
+    new Uint8Array(chunks.flatMap((c) => [...c])),
+  );
+}
+
+Deno.test("CompositeUnifiedDataRepository.stream: reaches the store that holds the requested version", async () => {
+  const composite = await compositeWithVersionsInBothStores();
+  const read = (version?: number) =>
+    streamedText(
+      composite.stream(TEST_TYPE, TEST_MODEL_ID, "test-data", version),
+    );
+  assertEquals(JSON.parse(await read()).from, "ephemeral-1");
+  assertEquals(JSON.parse(await read(1)).from, "ephemeral-1");
+  assertEquals(JSON.parse(await read(2)).from, "persistent-2");
+});
+
+Deno.test("CompositeUnifiedDataRepository: a pinned projected read and iteration find a version only the persistent store holds", async () => {
+  const composite = await compositeWithVersionsInBothStores();
+  const read = createResourceReader(composite, TEST_TYPE, TEST_MODEL_ID);
+  assertEquals(await read("test-data", 2), {
+    from: "persistent-2",
+    list: ["persistent-2"],
+  });
+  assertEquals(await read("test-data", { version: 2, paths: ["from"] }), {
+    from: "persistent-2",
+  });
+  const iterate = createResourceIterator(composite, TEST_TYPE, TEST_MODEL_ID);
+  const items: unknown[] = [];
+  for await (const item of iterate("test-data", "list", { version: 2 })) {
+    items.push(item);
+  }
+  assertEquals(items, ["persistent-2"]);
 });
