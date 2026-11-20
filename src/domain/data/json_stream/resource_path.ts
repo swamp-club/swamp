@@ -86,7 +86,12 @@ export class ResourcePath {
 export const WILDCARD: unique symbol = Symbol("wildcard");
 
 function parseSegments(text: string): ResourcePathSegment[] {
-  if (typeof text !== "string" || text.length === 0) {
+  if (typeof text !== "string") {
+    throw new UserError(
+      `A resource path must be a string, not a ${typeof text}`,
+    );
+  }
+  if (text.length === 0) {
     throw new UserError("A resource path cannot be empty");
   }
   const segments: ResourcePathSegment[] = [];

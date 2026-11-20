@@ -98,3 +98,11 @@ Deno.test("ResourcePath.equals: compares by value", () => {
     false,
   );
 });
+
+Deno.test("ResourcePath.parse: refuses a value that is not a string", () => {
+  assertThrows(
+    () => ResourcePath.parse(5 as unknown as string),
+    UserError,
+    "must be a string",
+  );
+});

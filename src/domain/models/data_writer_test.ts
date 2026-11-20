@@ -8245,3 +8245,32 @@ Deno.test("createResourceIterator: a dot-path place with an index inside the ele
     { cells: ["c", "d"] },
   ]);
 });
+
+Deno.test("createResourceReader: paths given as one string, or with a non-string entry, are refused unread", async () => {
+  const { repo, calls } = streamingRepo('{"status":{"phase":"done"}}');
+  const read = createResourceReader(repo, modelType, modelId);
+  await assertRejects(
+    () => read("main", { paths: "status" as unknown as string[] }),
+    UserError,
+    "paths must be a list of resource paths",
+  );
+  await assertRejects(
+    () => read("main", { paths: [5] as unknown as string[] }),
+    UserError,
+    "Each resource path must be a string",
+  );
+  assertEquals(calls.findVersion.length, 0);
+});
+
+Deno.test("createResourceIterator: a path that is not a string is refused", async () => {
+  const iterate = createResourceIterator(
+    streamingRepo('{"a":[1]}').repo,
+    modelType,
+    modelId,
+  );
+  await assertRejects(
+    () => collectIterated(iterate("main", ["a"] as unknown as string)),
+    UserError,
+    "must be a string",
+  );
+});

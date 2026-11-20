@@ -113,3 +113,16 @@ Deno.test("swamp-testing resource paths: arrayAtPath finds the array iteration y
   assertEquals(outcome(() => arrayAtPath(doc, "b")).ok, false);
   assertEquals(outcome(() => arrayAtPath(doc, "a[*]")).ok, false);
 });
+
+Deno.test("swamp-testing resource paths: refuse the same malformed paths lists as ContentProjection", () => {
+  for (const paths of ["status", null, [5], [null], [["a"]], []]) {
+    const ours = outcome(() =>
+      ContentProjection.of(paths as unknown as string[])
+    );
+    const theirs = outcome(() =>
+      pruneToPaths({}, paths as unknown as string[])
+    );
+    assertEquals(ours.ok, false, JSON.stringify(paths));
+    assertEquals(theirs.ok, false, JSON.stringify(paths));
+  }
+});

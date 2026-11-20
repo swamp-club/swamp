@@ -656,3 +656,20 @@ Deno.test("iterateResource: yields the elements of the array at the path", async
   }
   assertEquals(none, []);
 });
+
+Deno.test("readResource: paths given as one string, or with a non-string entry, reject", async () => {
+  const { context } = createModelTestContext({
+    storedResources: { main: { status: "ok" } },
+  });
+  await assertRejects(
+    () =>
+      context.readResource("main", { paths: "status" as unknown as string[] }),
+    Error,
+    "paths must be a list of resource paths",
+  );
+  await assertRejects(
+    () => context.readResource("main", { paths: [5] as unknown as string[] }),
+    Error,
+    "Each resource path must be a string",
+  );
+});

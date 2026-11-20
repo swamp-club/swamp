@@ -106,13 +106,13 @@ function hexValue(b: number): number {
 
 /**
  * a push parser for RFC 8259 JSON over byte chunks split anywhere; strings
- * decode as `JSON.parse(new TextDecoder().decode(bytes))` would read them,
- * including the leading BOM that decode drops
+ * decode as `JSON.parse(new TextDecoder().decode(bytes))` would read them: a
+ * BOM opening the document is dropped, a U+FEFF inside a string is kept
  */
 export class JsonTokenizer {
   readonly #handler: JsonEventHandler;
   readonly #maxDepth: number;
-  // the document BOM is skipped once above; a U+FEFF inside a string is text
+  // ignoreBOM: write() skips the document BOM; a U+FEFF inside a string is text
   readonly #decoder = new TextDecoder("utf-8", { ignoreBOM: true });
   #state = VALUE;
   readonly #stack: number[] = [];

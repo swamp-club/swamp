@@ -32,7 +32,10 @@ const ALL: Node = { all: true };
 
 /** parses `a.b[0][*]["quoted.key"]` into member keys, with a marker for `[*]` */
 export function parseResourcePath(text: string): string[] {
-  if (typeof text !== "string" || text.length === 0) {
+  if (typeof text !== "string") {
+    throw new Error(`A resource path must be a string, not a ${typeof text}`);
+  }
+  if (text.length === 0) {
     throw new Error("A resource path cannot be empty");
   }
   const keys: string[] = [];
@@ -175,11 +178,31 @@ export function pruneToPaths(
   value: unknown,
   paths: readonly string[],
 ): unknown {
+  if (!Array.isArray(paths)) {
+    throw new Error(
+      `paths must be a list of resource paths such as ["status.phase"], not ${
+        paths === null ? "null" : `a ${typeof paths}`
+      }`,
+    );
+  }
   if (paths.length === 0) {
     throw new Error("A projection needs at least one path");
   }
   let root: Node = { all: false, children: new Map() };
-  for (const path of paths) root = insert(root, parseResourcePath(path), 0);
+  for (const path of paths) {
+    if (typeof path !== "string") {
+      throw new Error(
+        `Each resource path must be a string, not ${
+          path === null
+            ? "null"
+            : Array.isArray(path)
+            ? "an array"
+            : `a ${typeof path}`
+        }`,
+      );
+    }
+    root = insert(root, parseResourcePath(path), 0);
+  }
   return prune(value, root);
 }
 

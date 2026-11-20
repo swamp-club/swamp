@@ -116,3 +116,20 @@ Deno.test("pruneValue: a __proto__ key stays an own member", () => {
   assertEquals(Object.hasOwn(pruned, "__proto__"), true);
   assertEquals(Object.getPrototypeOf(pruned), Object.prototype);
 });
+
+Deno.test("ContentProjection.of: refuses paths that are not a list of strings", () => {
+  for (const paths of ["status", null, 5, { 0: "a" }]) {
+    assertThrows(
+      () => ContentProjection.of(paths as unknown as string[]),
+      UserError,
+      "paths must be a list of resource paths",
+    );
+  }
+  for (const entry of [5, null, ["a"], {}]) {
+    assertThrows(
+      () => ContentProjection.of([entry] as unknown as string[]),
+      UserError,
+      "Each resource path must be a string",
+    );
+  }
+});

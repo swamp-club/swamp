@@ -47,12 +47,27 @@ export class ContentProjection {
   }
 
   static of(paths: readonly (string | ResourcePath)[]): ContentProjection {
+    // untyped extension code can pass one string, which would iterate as letters
+    if (!Array.isArray(paths)) {
+      throw new UserError(
+        `paths must be a list of resource paths such as ["status.phase"], not ${
+          describeValue(paths)
+        }`,
+      );
+    }
     if (paths.length === 0) {
       throw new UserError("A projection needs at least one path");
     }
     let root: ProjectionNode = { all: false, children: new Map() };
-    for (const path of paths) {
-      const parsed = typeof path === "string" ? ResourcePath.parse(path) : path;
+    for (const entry of paths) {
+      if (typeof entry !== "string" && !(entry instanceof ResourcePath)) {
+        throw new UserError(
+          `Each resource path must be a string, not ${describeValue(entry)}`,
+        );
+      }
+      const parsed = typeof entry === "string"
+        ? ResourcePath.parse(entry)
+        : entry;
       root = mergeNodes(root, nodeFor(parsed.memberKeys(), 0));
     }
     return new ContentProjection(root);
@@ -84,6 +99,12 @@ export class ContentProjection {
     }
     return root === this.root ? this : new ContentProjection(root);
   }
+}
+
+function describeValue(value: unknown): string {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "an array";
+  return `a ${typeof value}`;
 }
 
 export function placeKeys(place: SensitivePlace): string[] {
