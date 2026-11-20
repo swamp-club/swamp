@@ -7892,7 +7892,11 @@ Deno.test("createResourceWriter: a write that fails brings no stored value warni
 
 function streamingRepo(
   text: string,
-  options: { record?: Data | null; chunkSize?: number } = {},
+  options: {
+    record?: Data | null;
+    chunkSize?: number;
+    loadGuard?: ResourceLoadGuard;
+  } = {},
 ) {
   const bytes = new TextEncoder().encode(text);
   const calls = {
@@ -7902,6 +7906,7 @@ function streamingRepo(
   };
   const repo: UnifiedDataRepository = {
     ...createMockRepo(),
+    loadGuard: options.loadGuard,
     findByName: (_t, _m, _n, version?: number) => {
       calls.findVersion.push(version);
       return Promise.resolve(
@@ -8095,11 +8100,49 @@ Deno.test("createResourceReader: a whole read past the size threshold builds the
   });
   const { repo, calls } = streamingRepo(JSON.stringify(largeResource), {
     record,
+    loadGuard: new ResourceLoadGuard({
+      heapLimitBytes: () => Number.MAX_SAFE_INTEGER,
+      heapUsedBytes: () => 0,
+    }),
   });
   const read = createResourceReader(repo, modelType, modelId);
   assertEquals(await read("big"), largeResource);
   assertEquals(calls.getContent, 0);
   assertEquals(calls.stream, 1);
+});
+
+Deno.test("createResourceReader: the load guard refuses a whole read, while a path read and an iteration of the same item proceed", async () => {
+  const record = Data.create({
+    name: "big",
+    contentType: "application/json",
+    lifetime: "infinite",
+    garbageCollection: 5,
+    tags: { type: "resource", modelName: "big" },
+    ownerDefinition: { ownerType: "model-method", ownerRef: "test/model:test" },
+    size: 500,
+  });
+  const { repo, calls } = streamingRepo(JSON.stringify(largeResource), {
+    record,
+    loadGuard: new ResourceLoadGuard({
+      heapLimitBytes: () => 1000,
+      heapUsedBytes: () => 0,
+    }, 10),
+  });
+  await assertRejects(
+    () => createResourceReader(repo, modelType, modelId)("big"),
+    ResourceTooLargeToLoadError,
+  );
+  assertEquals(calls.getContent, 0);
+  assertEquals(
+    await createResourcePathReader(repo, modelType, modelId)("big", ["phase"]),
+    { phase: "done" },
+  );
+  assertEquals(
+    (await collectIterated(
+      createResourceIterator(repo, modelType, modelId)("big", "history"),
+    )).length,
+    largeResource.history.length,
+  );
 });
 
 async function collectIterated(iterable: AsyncIterable<unknown>) {
@@ -8212,7 +8255,12 @@ Deno.test("createResourceReader: an unsized record larger than the threshold is 
       return STREAMED_WHOLE_READ_BYTES + 1;
     }
   }
-  const { repo, calls } = streamingRepo(JSON.stringify(largeResource));
+  const { repo, calls } = streamingRepo(JSON.stringify(largeResource), {
+    loadGuard: new ResourceLoadGuard({
+      heapLimitBytes: () => Number.MAX_SAFE_INTEGER,
+      heapUsedBytes: () => 0,
+    }),
+  });
   const read = createResourceReader(
     { ...repo, getContent: () => Promise.resolve(new OversizedBytes(1)) },
     modelType,

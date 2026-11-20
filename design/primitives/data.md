@@ -483,7 +483,10 @@ follows it, so NDJSON or log text is not charged for every brace in it, and
 containers still open at the end are priced as if they closed there. Braces and
 commas inside strings cost only the string's length. The costs are measured on
 the Deno and V8 build swamp ships and would need re-measuring if V8 changed its
-layouts. Items under 64 MiB are never refused or scanned. A refusal is
+layouts. Items under 64 MiB are never refused or scanned.
+`readResourcePaths` and `iterateResource` never build the whole item, so the
+guard does not apply to them: they are the way to read a resource a whole read
+refuses. A refusal is
 `ResourceTooLargeToLoadError`, a user error naming the item and its size and
 pointing at `swamp data query ... --sort size:desc`, so a run ends with a
 diagnosis instead of a V8 abort. The heap figures go to the log only, as serve

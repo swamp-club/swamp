@@ -536,6 +536,9 @@ summarize: {
   every top-level key is sensitive, so a path keeps its whole top-level key.
 - `iterateResource` refuses an array inside a sensitive field; read it whole. A
   missing resource or path yields nothing.
+- A whole read too large for the memory left fails with
+  `ResourceTooLargeToLoadError`; `readResourcePaths` and `iterateResource` still
+  read that resource.
 
 ## Polling to Completion
 
