@@ -39,7 +39,6 @@ export type SensitivePlace = string | readonly (string | number)[] | {
   readonly keys: readonly (string | number)[];
 };
 
-/** the part of a resource a read keeps */
 export class ContentProjection {
   private constructor(readonly root: ProjectionNode) {}
 
@@ -95,7 +94,6 @@ export function placeKeys(place: SensitivePlace): string[] {
   return keys.map(String);
 }
 
-/** the node for one member: its own child merged with the wildcard */
 export function childNode(
   node: ProjectionNode,
   key: string,

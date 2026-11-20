@@ -125,7 +125,6 @@ export const FileOutputSpecSchema = z.object({
 
 export interface ReadResourceOptions {
   version?: number;
-  /** resource paths such as `status.phase` or `history[*].id` */
   paths?: readonly string[];
 }
 
@@ -265,7 +264,6 @@ export interface MethodContext {
     versionOrOptions?: number | ReadResourceOptions,
   ) => Promise<Record<string, unknown> | null>;
 
-  /** yields the elements of the array at path one at a time */
   iterateResource?: (
     instanceName: string,
     path: string,

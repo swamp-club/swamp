@@ -540,7 +540,7 @@ export class DataPlaneClient {
     return bytes;
   }
 
-  /** bypasses the artifact cache, so a large body is never held whole */
+  /** serves a cached body but never stores one, so a large body is not held whole */
   async *streamArtifact(
     contentPath: string,
     signal?: AbortSignal,
@@ -550,9 +550,59 @@ export class DataPlaneClient {
       yield cached;
       return;
     }
-    const response = await this.#request("GET", contentPath, { signal });
+    // the read bound runs only while serve owes bytes, never while the caller
+    // holds a chunk, so a slow consumer of a long stream is not cut off
+    const timeoutMs = this.#timeoutMs;
+    const route = contentPath;
+    const idle = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const awaitServe = async <T>(waiting: string, step: Promise<T>) => {
+      let onStall = () => {};
+      const stalled = new Promise<never>((_, reject) => {
+        onStall = () => reject(idle.signal.reason);
+        idle.signal.addEventListener("abort", onStall, { once: true });
+      });
+      timer = setTimeout(
+        () =>
+          idle.abort(
+            new Error(
+              `Serve ${waiting} GET ${route} within ${timeoutMs / 1000}s`,
+            ),
+          ),
+        timeoutMs,
+      );
+      try {
+        return await Promise.race([step, stalled]);
+      } catch (error) {
+        if (idle.signal.aborted && !signal?.aborted) throw idle.signal.reason;
+        throw error;
+      } finally {
+        clearTimeout(timer);
+        idle.signal.removeEventListener("abort", onStall);
+      }
+    };
+    const response = await awaitServe(
+      "did not answer",
+      this.#request("GET", contentPath, {
+        signal: combineSignals(idle.signal, signal),
+        timeoutMs: null,
+      }),
+    );
     if (!response.body) return;
-    yield* response.body;
+    const reader = response.body.getReader();
+    let done = false;
+    try {
+      while (true) {
+        const result = await awaitServe("sent no data for", reader.read());
+        if (result.done) {
+          done = true;
+          return;
+        }
+        yield result.value;
+      }
+    } finally {
+      if (!done) await reader.cancel().catch(() => {});
+    }
   }
 
   async writeResource(

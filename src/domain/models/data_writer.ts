@@ -2740,6 +2740,8 @@ async function resolveValueAtPath(
 
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i++) {
+      // a projected read leaves holes, which stay holes
+      if (!(i in value)) continue;
       value[i] = await resolveValueAtPath(
         value[i],
         `${fieldPath}.${i}`,
@@ -2816,6 +2818,12 @@ function notValidJson(instanceName: string, cause?: unknown): Error {
   );
 }
 
+function notAnObject(instanceName: string): Error {
+  return new Error(
+    `Stored data for instance '${instanceName}' is not a JSON object`,
+  );
+}
+
 function asResourceObject(
   instanceName: string,
   parsed: unknown,
@@ -2823,9 +2831,7 @@ function asResourceObject(
   if (
     parsed === null || typeof parsed !== "object" || Array.isArray(parsed)
   ) {
-    throw new Error(
-      `Stored data for instance '${instanceName}' is not a JSON object`,
-    );
+    throw notAnObject(instanceName);
   }
   return parsed as Record<string, unknown>;
 }
@@ -2843,7 +2849,10 @@ async function projectStored(
       repo.stream(modelType, modelId, located.name, located.version),
       projection,
     );
-    return bytes === 0 ? undefined : value;
+    if (bytes === 0) return undefined;
+    // a projection drops a scalar root, which a whole read refuses
+    if (value === undefined) throw notAnObject(instanceName);
+    return value;
   } catch (error) {
     if (error instanceof JsonSyntaxError) {
       throw notValidJson(instanceName, error);
@@ -2881,7 +2890,7 @@ async function readWholeStored(
   if (size !== undefined && size > STREAMED_WHOLE_READ_BYTES) {
     return await streamWhole();
   }
-  const content = await repo.getContent(
+  let content = await repo.getContent(
     modelType,
     modelId,
     located.name,
@@ -2889,16 +2898,13 @@ async function readWholeStored(
   );
   if (!content || content.length === 0) return undefined;
   loadGuard.assertParsable(loadedItem, content);
-  let text: string;
-  try {
-    text = new TextDecoder().decode(content);
-  } catch (error) {
-    // an unsized record past the string limit
-    if (error instanceof RangeError) return await streamWhole();
-    throw error;
+  if (content.length > STREAMED_WHOLE_READ_BYTES) {
+    // an unsized record: let the loaded bytes go before streaming them again
+    content = null;
+    return await streamWhole();
   }
   try {
-    return JSON.parse(text);
+    return JSON.parse(new TextDecoder().decode(content));
   } catch {
     throw notValidJson(instanceName);
   }
@@ -3067,7 +3073,6 @@ export function createResourceIterator(
 
 const ELEMENT_KEY = "element";
 
-/** sensitive places under each element, rebased onto a holder object */
 function elementPlaces(
   instanceName: string,
   target: ResourcePath,

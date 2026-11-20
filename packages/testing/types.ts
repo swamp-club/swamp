@@ -368,6 +368,7 @@ export interface MethodContext<TGlobalArgs = Record<string, unknown>> {
     data: Record<string, unknown>,
     overrides?: ResourceWriteOverrides,
   ) => Promise<DataHandle>;
+  // method syntax, so a fake context written for (name, version?) still assigns
   /**
    * Read a previously stored resource by instance name.
    *
@@ -375,10 +376,10 @@ export interface MethodContext<TGlobalArgs = Record<string, unknown>> {
    * `specName`. For example, after `writeResource("state", "main", data)`,
    * read it back with `readResource("main")`.
    */
-  readResource: (
+  readResource(
     instanceName: string,
     versionOrOptions?: number | ReadResourceOptions,
-  ) => Promise<Record<string, unknown> | null>;
+  ): Promise<Record<string, unknown> | null>;
   /**
    * Iterate the array at `path` in a stored resource one element at a time,
    * without loading the rest of the resource. A missing resource or path

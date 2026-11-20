@@ -68,6 +68,21 @@ Deno.test("JsonTokenizer: skips a leading BOM, as TextDecoder does", async () =>
   await assertRejectsSyntax(new Uint8Array([0xef, 0xbb, 0x7b, 0x7d]));
 });
 
+Deno.test("JsonTokenizer: keeps a U+FEFF that starts a string, follows an escape or starts a key", async () => {
+  const text = JSON.stringify({
+    csv: "\uFEFFa,b",
+    escaped: "\n\uFEFFx",
+    "\uFEFFid": 1,
+    id: 2,
+  });
+  for (const size of [1, 2, 3, 64]) {
+    assertEquals(await parse(text, size), JSON.parse(text));
+  }
+  const bom = new Uint8Array([0xef, 0xbb, 0xbf]);
+  const withDocumentBom = new Uint8Array([...bom, ...encoder.encode(text)]);
+  assertEquals(await parse(withDocumentBom), JSON.parse(text));
+});
+
 Deno.test("JsonTokenizer: a later duplicate key wins and __proto__ stays an own member", async () => {
   const text = '{"a":{"x":1},"__proto__":{"p":1},"a":2}';
   const value = await parse(text) as Record<string, unknown>;

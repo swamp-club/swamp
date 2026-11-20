@@ -7978,16 +7978,19 @@ Deno.test("createResourceReader: a projected read of invalid JSON or a non-objec
     Error,
     "content is not valid JSON",
   );
-  const array = createResourceReader(
-    streamingRepo("[1]").repo,
-    modelType,
-    modelId,
-  );
-  await assertRejects(
-    () => array("main", { paths: ["a"] }),
-    Error,
-    "is not a JSON object",
-  );
+  for (const stored of ["[1]", "5", '"text"', "null"]) {
+    const read = createResourceReader(
+      streamingRepo(stored).repo,
+      modelType,
+      modelId,
+    );
+    await assertRejects(
+      () => read("main", { paths: ["a"] }),
+      Error,
+      "is not a JSON object",
+      stored,
+    );
+  }
 });
 
 Deno.test("createResourceReader: a path into a sensitive place keeps the whole place and resolves it", async () => {
@@ -8188,4 +8191,57 @@ Deno.test("createResourceIterator: refuses a wildcard path and reports invalid J
     Error,
     "content is not valid JSON",
   );
+});
+
+Deno.test("createResourceReader: an unsized record larger than the threshold is streamed, not decoded whole", async () => {
+  class OversizedBytes extends Uint8Array {
+    override get length(): number {
+      return STREAMED_WHOLE_READ_BYTES + 1;
+    }
+  }
+  const { repo, calls } = streamingRepo(JSON.stringify(largeResource));
+  const read = createResourceReader(
+    { ...repo, getContent: () => Promise.resolve(new OversizedBytes(1)) },
+    modelType,
+    modelId,
+  );
+  assertEquals(await read("main"), largeResource);
+  assertEquals(calls.stream, 1);
+});
+
+Deno.test("resolveSensitiveVaultRefs: a hole in an array stays a hole", async () => {
+  const vaultService = createTestVaultService();
+  await vaultService.put("test-vault", "k", "resolved");
+  const items: unknown[] = [];
+  items[2] = "${{ vault.get('test-vault', 'k') }}";
+  const data: Record<string, unknown> = { items };
+  await resolveSensitiveVaultRefs(data, ["items"], vaultService);
+  assertEquals(0 in items, false);
+  assertEquals(1 in items, false);
+  assertEquals(items[2], "resolved");
+});
+
+Deno.test("createResourceIterator: a dot-path place with an index inside the element resolves per element", async () => {
+  const vaultService = createTestVaultService();
+  await vaultService.put("test-vault", "cell", "cell-secret");
+  const stored = {
+    rows: [
+      { cells: ["a", "${{ vault.get('test-vault', 'cell') }}"] },
+      { cells: ["c", "d"] },
+    ],
+  };
+  const iterate = createResourceIterator(
+    streamingRepo(JSON.stringify(stored), {
+      record: createMockDataEntity({
+        [SENSITIVE_FIELDS_TAG]: JSON.stringify(["rows.0.cells.1"]),
+      }),
+    }).repo,
+    modelType,
+    modelId,
+    vaultService,
+  );
+  assertEquals(await collectIterated(iterate("main", "rows")), [
+    { cells: ["a", "cell-secret"] },
+    { cells: ["c", "d"] },
+  ]);
 });

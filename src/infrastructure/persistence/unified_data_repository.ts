@@ -1653,7 +1653,9 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     );
     // ensures content first, so a never-pulled file does not stream as empty
     // and a stale one does not stream its old bytes
+    await this.assertModelReadPath(contentPath, type, modelId);
     await this.ensureContentFile(type, modelId, dataName, versionToRead);
+    await this.assertModelReadPath(contentPath, type, modelId);
 
     try {
       const file = await Deno.open(contentPath, { read: true });

@@ -59,7 +59,7 @@ export class ResourcePath {
     return this.segments.some((s) => s.kind === "wildcard");
   }
 
-  /** the member names a reader matches, with "*" for a wildcard */
+  /** member names, with the WILDCARD symbol for [*] */
   memberKeys(): (string | typeof WILDCARD)[] {
     return this.segments.map((s) =>
       s.kind === "key" ? s.key : s.kind === "index" ? String(s.index) : WILDCARD

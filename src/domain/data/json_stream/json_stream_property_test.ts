@@ -44,11 +44,21 @@ async function* from(chunks: Uint8Array[]) {
   yield* chunks;
 }
 
-const arbKey = fc.constantFrom("a", "b", "c", "0", "1", "é", "__proto__");
+const arbKey = fc.constantFrom(
+  "a",
+  "b",
+  "c",
+  "0",
+  "1",
+  "é",
+  "__proto__",
+  "\uFEFFa",
+);
 const arbJson = fc.letrec((tie) => ({
   value: fc.oneof(
     { depthSize: "small" },
     fc.string({ unit: "binary", maxLength: 6 }),
+    fc.string({ unit: "binary", maxLength: 4 }).map((t) => `\uFEFF${t}`),
     fc.double(),
     fc.integer(),
     fc.boolean(),

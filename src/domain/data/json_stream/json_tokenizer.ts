@@ -112,7 +112,8 @@ function hexValue(b: number): number {
 export class JsonTokenizer {
   readonly #handler: JsonEventHandler;
   readonly #maxDepth: number;
-  readonly #decoder = new TextDecoder();
+  // the document BOM is skipped once above; a U+FEFF inside a string is text
+  readonly #decoder = new TextDecoder("utf-8", { ignoreBOM: true });
   #state = VALUE;
   readonly #stack: number[] = [];
   #skipping = false;

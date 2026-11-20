@@ -29,7 +29,7 @@ import { withMockedEnv } from "../../infrastructure/persistence/path_test_helper
 import { RunSensitiveValues, SecretRedactor } from "../secrets/mod.ts";
 import { SecretDestinationRefusedError } from "./secret_destinations.ts";
 import type { OutputRepository } from "./repositories.ts";
-import type { SecretDestinationArgs } from "./model.ts";
+import type { ReadResourceOptions, SecretDestinationArgs } from "./model.ts";
 import { shellModel } from "./command/shell/shell_model.ts";
 import {
   assertEquals,
@@ -519,7 +519,7 @@ Deno.test("readResource is available on context during method execution", async 
 
   const mockReadResource = (
     _instanceName: string,
-    _version?: number,
+    _versionOrOptions?: number | ReadResourceOptions,
   ): Promise<Record<string, unknown> | null> => Promise.resolve(null);
 
   const { context } = createTestContext({ readResource: mockReadResource });

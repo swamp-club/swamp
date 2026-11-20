@@ -36,7 +36,7 @@ interface Frame {
 /** skips everything off the path and builds the target array one element at a time */
 class ArrayIteratingHandler implements JsonEventHandler {
   readonly #keys: readonly string[];
-  readonly #path: string;
+  readonly #target: string;
   readonly #stats?: JsonBuildStats;
   readonly #frames: Frame[] = [];
   #out: unknown[] = [];
@@ -47,7 +47,7 @@ class ArrayIteratingHandler implements JsonEventHandler {
 
   constructor(path: ResourcePath, stats?: JsonBuildStats) {
     this.#keys = path.memberKeys() as string[];
-    this.#path = path.toString();
+    this.#target = path.toString();
     this.#stats = stats;
   }
 
@@ -71,7 +71,7 @@ class ArrayIteratingHandler implements JsonEventHandler {
     if (depth === this.#keys.length) {
       if (this.#found) {
         throw new UserError(
-          `Cannot iterate ${this.#path}: the resource names it more than once`,
+          `Cannot iterate ${this.#target}: the resource names it more than once`,
         );
       }
       this.#targetPending = true;
@@ -137,7 +137,7 @@ class ArrayIteratingHandler implements JsonEventHandler {
   #refuseNonArrayTarget(found: string): void {
     if (!this.#targetPending) return;
     throw new UserError(
-      `Cannot iterate ${this.#path}: it holds ${found}, not an array`,
+      `Cannot iterate ${this.#target}: it holds ${found}, not an array`,
     );
   }
 }
@@ -146,10 +146,7 @@ export interface IterateOptions extends JsonTokenizerOptions {
   stats?: JsonBuildStats;
 }
 
-/**
- * yields the elements of the array at path as the input arrives; a path the
- * document does not hold yields nothing
- */
+/** a path the document does not hold yields nothing */
 export async function* iterateJsonArray(
   chunks: AsyncIterable<Uint8Array>,
   path: ResourcePath | string,
