@@ -79,7 +79,7 @@ async function hashFrom(
   repoDir: string,
   manifestPath: string,
   extensionsDir: string | undefined,
-  rootDir: "hashRoot" | "extensionsRoot" | "repoDir" = "hashRoot",
+  rootDir: "reviewHashRoot" | "extensionsRoot" | "repoDir" = "reviewHashRoot",
 ): Promise<string> {
   const { repoContext } = await requireInitializedRepoReadOnly({
     repoDir,
@@ -98,8 +98,8 @@ async function hashFrom(
   assertEquals(resolved.additionalFilePaths.length, 1);
   return await computePackageCacheHash({
     manifest: resolved.manifest,
-    rootDir: rootDir === "hashRoot"
-      ? resolved.hashRoot
+    rootDir: rootDir === "reviewHashRoot"
+      ? resolved.reviewHashRoot
       : rootDir === "extensionsRoot"
       ? resolved.extensionsRoot
       : repoDir,

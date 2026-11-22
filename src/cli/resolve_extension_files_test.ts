@@ -822,7 +822,7 @@ Deno.test("resolveExtensionFiles: a paths.base manifest extension inside the rep
       moduleGraphReader: graphReader,
     });
     assertPathEquals(result.extensionsRoot, dir);
-    assertPathEquals(result.hashRoot, ext);
+    assertPathEquals(result.reviewHashRoot, ext);
   });
 });
 
@@ -838,7 +838,7 @@ Deno.test("resolveExtensionFiles: a paths.base manifest extension hashes from it
       moduleGraphReader: graphReader,
     });
     assertPathEquals(result.extensionsRoot, join(dir, "publish_1"));
-    assertPathEquals(result.hashRoot, ext);
+    assertPathEquals(result.reviewHashRoot, ext);
   });
 });
 
@@ -1715,7 +1715,7 @@ Deno.test("resolveExtensionFiles without extensionsDir infers the extensions roo
       moduleGraphReader: graphReader,
     });
     assertEquals(result.extensionsRoot, extSubdir);
-    assertEquals(result.hashRoot, extSubdir);
+    assertEquals(result.reviewHashRoot, extSubdir);
     assertEquals(result.datastoresDir, datastoresDir);
     assertEquals(result.datastoreEntryPoints, [
       join(datastoresDir, "my_store.ts"),
@@ -2275,7 +2275,7 @@ Deno.test("resolveExtensionFiles: a sub-directory manifest whose model lives und
       moduleGraphReader: graphReader,
     });
     assertPathEquals(result.extensionsRoot, dir);
-    assertPathEquals(result.hashRoot, dir);
+    assertPathEquals(result.reviewHashRoot, dir);
     assertEquals(result.modelEntryPoints, [
       join(dir, "extensions", "models", "hello.ts"),
     ]);
