@@ -84,7 +84,7 @@ export interface ReviewFinding {
    * object instead of parsing message
    */
   skeleton?: ReviewReportSkeleton;
-  /** set only when a review of the same code exists under the earlier hash */
+  /** set only when a report of the same code exists under the extensions-root hash */
   previousReportPath?: string;
 }
 
@@ -569,10 +569,7 @@ export interface ReviewReportContext {
   report: ExtensionReviewReport | null;
   parseErrors?: string[];
   reportPath: string;
-  /**
-   * where earlier swamp keyed a review of this content; checkReviewRules keeps
-   * it only when a file exists there and never reads it
-   */
+  /** named only when a file exists there, never read, so it cannot satisfy the gate */
   previousReportPath?: string;
   extensionName: string;
   extensionVersion: string;

@@ -532,8 +532,7 @@ export const extensionPushCommand = new Command()
         symlinkedPaths: new Set(resolved.symlinkedPaths.keys()),
       };
       const cacheHash = await computePackageCacheHash(cacheHashInput);
-      // earlier swamp named these files from the extensions root; a review
-      // recorded under that hash is pointed to, never accepted
+      // a report under the extensions-root hash is only named, never accepted
       const previousContentHash = resolved.hashRoot !== resolved.extensionsRoot
         ? await computePackageCacheHash({
           ...cacheHashInput,

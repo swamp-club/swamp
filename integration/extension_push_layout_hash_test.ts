@@ -207,8 +207,7 @@ Deno.test("extension push and quality: a paths.base manifest extension hashes th
 
     assertEquals(fromSource, publish);
     assertEquals(fromWorktree, publish);
-    // The earlier scheme named files from the repo dir, so each folder hashed
-    // differently: that is the hash a review recorded before the change has.
+    // extensionsRoot labelling still varies by folder
     const previousSource = await hashFrom(
       repo,
       source,

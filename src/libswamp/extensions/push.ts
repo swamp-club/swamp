@@ -307,10 +307,7 @@ export interface ExtensionPushPrepareInput {
   graphDependencies: GraphDependencies;
   leftOutProjectFiles?: string[];
   contentHash?: string;
-  /**
-   * the hash earlier swamp gave the same content, so a review recorded under
-   * it can be named in the missing-report warning
-   */
+  /** the extensions-root hash of the same content; its report is named, never accepted */
   previousContentHash?: string;
   /**
    * the caller must validate that the cache key matches the current source
