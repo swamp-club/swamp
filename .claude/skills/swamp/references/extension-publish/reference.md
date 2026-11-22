@@ -170,7 +170,8 @@ is optional; ask for one only when it helps a reviewer. See
 
 A dry run prints the same `contentHash` CI's publish computes whenever the
 extensions root is the extension directory, including from a sibling swamp repo
-(`swamp extension push path/to/extension --dry-run --json`). See
+(`swamp extension push path/to/extension --dry-run --json`), and for a
+`paths.base: manifest` extension in any folder of the repo. See
 [reproducing the CI layout](references/publishing.md#reproducing-the-ci-layout).
 
 If private publication is requested, retain `visibility: private` in the

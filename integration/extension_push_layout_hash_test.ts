@@ -79,7 +79,7 @@ async function hashFrom(
   repoDir: string,
   manifestPath: string,
   extensionsDir: string | undefined,
-  rootDir: "extensionsRoot" | "repoDir" = "extensionsRoot",
+  rootDir: "hashRoot" | "extensionsRoot" | "repoDir" = "hashRoot",
 ): Promise<string> {
   const { repoContext } = await requireInitializedRepoReadOnly({
     repoDir,
@@ -98,7 +98,11 @@ async function hashFrom(
   assertEquals(resolved.additionalFilePaths.length, 1);
   return await computePackageCacheHash({
     manifest: resolved.manifest,
-    rootDir: rootDir === "extensionsRoot" ? resolved.extensionsRoot : repoDir,
+    rootDir: rootDir === "hashRoot"
+      ? resolved.hashRoot
+      : rootDir === "extensionsRoot"
+      ? resolved.extensionsRoot
+      : repoDir,
     manifestDir: dirname(manifestPath),
     modelFilePaths: resolved.allModelFiles,
     vaultFilePaths: resolved.allVaultFiles,
@@ -145,6 +149,80 @@ Deno.test("extension push and quality: a sibling repo hashes an extension like t
     // Labelled from the sibling repo dir, the same files hash differently:
     // the hash input must be the extensions root, not the repo dir.
     assertNotEquals(repoRelative, publish);
+  } finally {
+    await Deno.remove(parent, { recursive: true }).catch((error) => {
+      if (Deno.build.os !== "windows") throw error;
+    });
+  }
+});
+
+async function stageManifestBaseExtension(ext: string): Promise<string> {
+  await Deno.mkdir(join(ext, "hello-wf"), { recursive: true });
+  await Deno.writeTextFile(
+    join(ext, "hello.ts"),
+    'export const name = "hello";\n',
+  );
+  await Deno.writeTextFile(
+    join(ext, "hello-wf", "workflow.yaml"),
+    "name: hello-wf\njobs: {}\n",
+  );
+  await Deno.writeTextFile(join(ext, "README.md"), "# hello\n");
+  const manifestPath = join(ext, "manifest.yaml");
+  await Deno.writeTextFile(
+    manifestPath,
+    stringifyYaml({
+      manifestVersion: 1,
+      name: "@test/layout-hash-manifest-base",
+      version: "2026.11.21.1",
+      paths: { base: "manifest" },
+      models: ["hello.ts"],
+      workflows: ["hello-wf/workflow.yaml"],
+      additionalFiles: ["README.md"],
+    }),
+  );
+  return manifestPath;
+}
+
+Deno.test("extension push and quality: a paths.base manifest extension hashes the same in any folder of a repo and in the publish layout", async () => {
+  const parent = await Deno.realPath(
+    await Deno.makeTempDir({ prefix: "swamp-layout-hash-" }),
+  );
+  try {
+    const repo = join(parent, "repo");
+    await Deno.mkdir(repo);
+    await initRepo(repo);
+    const source = await stageManifestBaseExtension(
+      join(repo, "publish_1", "ext"),
+    );
+    const worktree = await stageManifestBaseExtension(
+      join(repo, ".claude", "worktrees", "ext"),
+    );
+    const pub = join(parent, "pub");
+    const published = await stageManifestBaseExtension(pub);
+    await initRepo(pub);
+
+    const fromSource = await hashFrom(repo, source, undefined);
+    const fromWorktree = await hashFrom(repo, worktree, undefined);
+    const publish = await hashFrom(pub, published, undefined);
+
+    assertEquals(fromSource, publish);
+    assertEquals(fromWorktree, publish);
+    // The earlier scheme named files from the repo dir, so each folder hashed
+    // differently: that is the hash a review recorded before the change has.
+    const previousSource = await hashFrom(
+      repo,
+      source,
+      undefined,
+      "extensionsRoot",
+    );
+    const previousWorktree = await hashFrom(
+      repo,
+      worktree,
+      undefined,
+      "extensionsRoot",
+    );
+    assertNotEquals(previousSource, fromSource);
+    assertNotEquals(previousSource, previousWorktree);
   } finally {
     await Deno.remove(parent, { recursive: true }).catch((error) => {
       if (Deno.build.os !== "windows") throw error;

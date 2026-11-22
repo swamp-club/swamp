@@ -126,6 +126,11 @@ export interface ResolvedExtensionFiles {
    */
   extensionsRoot: string;
   /**
+   * hashed files are named from here: the manifest dir under paths.base
+   * manifest, so the hash matches publish wherever the folder sits
+   */
+  hashRoot: string;
+  /**
    * push uses this base for the archive layout so archive sub-paths match the
    * manifest entries verbatim
    */
@@ -1293,6 +1298,7 @@ export async function resolveExtensionFiles(
     manifest,
     absoluteManifestPath,
     extensionsRoot,
+    hashRoot: useManifestBase ? manifestDir : extensionsRoot,
     modelsDir,
     ...(behaviorsDir !== undefined ? { behaviorsDir } : {}),
     modelEntryPoints,

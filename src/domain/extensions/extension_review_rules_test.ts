@@ -1189,3 +1189,106 @@ Deno.test("checkReviewRules: the missing-report finding carries the catalog reme
   );
   assertEquals(typeof missing?.remediation, "string");
 });
+
+function previousReportRequest(dims: ReviewDimension[]) {
+  return {
+    reportPath: "/reviews/b-new.json",
+    previousReportPath: "/reviews/b-old.json",
+    extensionName: "@a/b",
+    extensionVersion: "1",
+    applicableDimensions: dims,
+    skeleton: buildReviewReportSkeleton("@a/b", "1", dims),
+  };
+}
+
+Deno.test("evaluateReviewReport: a review under the previous hash is named, and the finding stays a warning", () => {
+  const dims = applicableDimensions(["model"]);
+  const findings = evaluateReviewReport({
+    ...previousReportRequest(dims),
+    report: null,
+  });
+  assertEquals(findings.length, 1);
+  assertEquals(findings[0].ruleId, "adversarial-review-report");
+  assertEquals(findings[0].severity, "medium");
+  assertEquals(findings[0].file, "/reviews/b-new.json");
+  assertEquals(findings[0].previousReportPath, "/reviews/b-old.json");
+  assertStringIncludes(findings[0].message, "/reviews/b-old.json");
+  assertStringIncludes(
+    findings[0].message,
+    "Rename that file to /reviews/b-new.json",
+  );
+  assertEquals(findings[0].message.includes("\n"), false);
+  assertEquals(
+    findings[0].skeleton,
+    buildReviewReportSkeleton("@a/b", "1", dims),
+  );
+});
+
+Deno.test("checkReviewRules: an existing previous report is named but never read and never satisfies the gate", async () => {
+  const dims = applicableDimensions(["model"]);
+  const read: string[] = [];
+  const result = await checkReviewRules(
+    { files: [], report: previousReportRequest(dims) },
+    DEFAULT_REVIEW_RULES,
+    {
+      readTextFile: (path) => {
+        read.push(path);
+        return Promise.reject(new Error("missing"));
+      },
+      fileExists: (path) => Promise.resolve(path === "/reviews/b-old.json"),
+    },
+  );
+  assertEquals(read, ["/reviews/b-new.json"]);
+  const missing = result.warnings.filter((w) =>
+    w.ruleId === "adversarial-review-report"
+  );
+  assertEquals(missing.length, 1);
+  assertEquals(missing[0].previousReportPath, "/reviews/b-old.json");
+  assertEquals(typeof missing[0].remediation, "string");
+});
+
+Deno.test("checkReviewRules: no file at the previous report path gives the plain missing-report warning", async () => {
+  const dims = applicableDimensions(["model"]);
+  const result = await checkReviewRules(
+    { files: [], report: previousReportRequest(dims) },
+    DEFAULT_REVIEW_RULES,
+    {
+      readTextFile: () => Promise.reject(new Error("missing")),
+      fileExists: () => Promise.resolve(false),
+    },
+  );
+  const missing = result.warnings.filter((w) =>
+    w.ruleId === "adversarial-review-report"
+  );
+  assertEquals(missing.length, 1);
+  assertEquals(missing[0].previousReportPath, undefined);
+  assertStringIncludes(
+    missing[0].message,
+    "No adversarial review recorded for the current code",
+  );
+});
+
+Deno.test("checkReviewRules: a report at the current path wins over a previous one", async () => {
+  const dims = applicableDimensions(["model"]);
+  const report = JSON.stringify({
+    extension: "@a/b",
+    version: "1",
+    reviewedAt: "now",
+    dimensions: dims.map((d) => ({ id: d.id, verdict: "pass" })),
+  });
+  const result = await checkReviewRules(
+    { files: [], report: previousReportRequest(dims) },
+    DEFAULT_REVIEW_RULES,
+    {
+      readTextFile: (path) =>
+        path === "/reviews/b-new.json"
+          ? Promise.resolve(report)
+          : Promise.reject(new Error("missing")),
+      fileExists: () => Promise.resolve(true),
+    },
+  );
+  assertEquals(
+    result.warnings.filter((w) => w.ruleId === "adversarial-review-report"),
+    [],
+  );
+});

@@ -487,7 +487,7 @@ export const extensionPushCommand = new Command()
       // from the same source; a miss packages from scratch.
       const cacheHashInput = {
         manifest,
-        rootDir: resolved.extensionsRoot,
+        rootDir: resolved.hashRoot,
         manifestDir,
         modelFilePaths: [
           ...allModelFiles,
@@ -532,6 +532,14 @@ export const extensionPushCommand = new Command()
         symlinkedPaths: new Set(resolved.symlinkedPaths.keys()),
       };
       const cacheHash = await computePackageCacheHash(cacheHashInput);
+      // earlier swamp named these files from the extensions root; a review
+      // recorded under that hash is pointed to, never accepted
+      const previousContentHash = resolved.hashRoot !== resolved.extensionsRoot
+        ? await computePackageCacheHash({
+          ...cacheHashInput,
+          rootDir: resolved.extensionsRoot,
+        })
+        : undefined;
       const cached = await cache.get(cacheHash);
       if (cached) {
         cliCtx.logger
@@ -585,6 +593,7 @@ export const extensionPushCommand = new Command()
           bareImports: resolved.bareImports,
           graphDependencies: resolved.graphDependencies,
           contentHash: cacheHash,
+          ...(previousContentHash !== undefined ? { previousContentHash } : {}),
           cachedArchive: cached?.archiveBytes,
           cachedArchiveIndex: cached?.metadata.archiveIndex,
         });

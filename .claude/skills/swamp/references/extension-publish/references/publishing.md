@@ -556,7 +556,10 @@ swamp extension push path/to/extension --dry-run --json
 Compare `contentHash` in the output with the hash CI reports. Any byte change in
 a packaged file, or a version bump, moves the hash. If the hashes differ only by
 layout, the extensions root resolved elsewhere (an extension whose typed entries
-resolve under the swamp repo dir keeps the repo dir as its root): pass
+resolve under the swamp repo dir keeps the repo dir as its root). Under
+`paths.base: manifest` files are labelled from the manifest directory, so the
+hash matches CI in any folder or worktree of the swamp repo, except for files
+and import targets reached outside that directory. Otherwise pass
 `--extensions-dir path/to/extension`, or run the dry run inside the extension
 directory (`swamp repo init --quiet --tool none` there first if it has no
 `.swamp.yaml`).

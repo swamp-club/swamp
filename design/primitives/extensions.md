@@ -293,6 +293,13 @@ the swamp repo dir, so it does not depend on where the swamp repo sits. CI
 publishes from a swamp repo initialised inside the extension directory; a dry
 run from a sibling repo, with the root inferred from the manifest or named by
 `--extensions-dir`, hashes the same (see the `swamp` skill's publish reference).
+Under `paths.base: manifest` files are labelled from the manifest directory
+instead, so the hash is the same in any folder or worktree of a swamp repo and
+matches publish; only files and import targets the extension reaches outside
+that directory keep a location-dependent `../` label. Push computes the hash
+the extensions-root labelling gave as well, and when a review report exists
+under that hash but not the current one, the missing-report warning names it
+(`previousReportPath`) without accepting it.
 
 ### Pull
 

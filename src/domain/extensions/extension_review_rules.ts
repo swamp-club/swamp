@@ -84,6 +84,8 @@ export interface ReviewFinding {
    * object instead of parsing message
    */
   skeleton?: ReviewReportSkeleton;
+  /** set only when a review of the same code exists under the earlier hash */
+  previousReportPath?: string;
 }
 
 export interface RuleDetection {
@@ -567,6 +569,11 @@ export interface ReviewReportContext {
   report: ExtensionReviewReport | null;
   parseErrors?: string[];
   reportPath: string;
+  /**
+   * where earlier swamp keyed a review of this content; checkReviewRules keeps
+   * it only when a file exists there and never reads it
+   */
+  previousReportPath?: string;
   extensionName: string;
   extensionVersion: string;
   applicableDimensions: ReviewDimension[];
@@ -602,6 +609,25 @@ export function evaluateReviewReport(
       message:
         `Review report has invalid content — ${ctx.parseErrors.join("; ")}. ` +
         `Allowed verdict values: ${allowed}.`,
+    });
+    return findings;
+  }
+
+  if (!ctx.report && ctx.previousReportPath !== undefined) {
+    findings.push({
+      ruleId: REVIEW_REPORT_RULE,
+      dimension: REVIEW_REPORT_DIMENSION,
+      severity: gate,
+      file: ctx.reportPath,
+      message:
+        `No adversarial review recorded under the current content hash, but a ` +
+        `review of this same code exists at ${ctx.previousReportPath}. An ` +
+        `earlier swamp named paths.base: manifest files by their folder in the ` +
+        `repo; swamp now names them from the manifest, so the hash changed ` +
+        `while the code did not. Rename that file to ${ctx.reportPath} to ` +
+        `reuse the review, or review again.`,
+      skeleton: ctx.skeleton,
+      previousReportPath: ctx.previousReportPath,
     });
     return findings;
   }
@@ -784,9 +810,13 @@ export async function checkReviewRules(
         parseErrors = parsed.errors;
       }
     }
+    const { previousReportPath, ...request } = input.report;
+    const previousFound = raw === null && previousReportPath !== undefined &&
+      await io.fileExists(previousReportPath);
     for (
       const finding of evaluateReviewReport({
-        ...input.report,
+        ...request,
+        ...(previousFound ? { previousReportPath } : {}),
         report,
         parseErrors,
       })

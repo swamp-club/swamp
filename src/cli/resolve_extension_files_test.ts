@@ -794,6 +794,54 @@ Deno.test("resolveExtensionFiles paths.base=manifest resolves models from manife
   });
 });
 
+async function stageManifestBaseExtension(dir: string): Promise<string> {
+  await Deno.mkdir(dir, { recursive: true });
+  await Deno.writeTextFile(join(dir, "foo.ts"), 'export const name = "foo";');
+  const manifestPath = join(dir, "manifest.yaml");
+  await Deno.writeTextFile(
+    manifestPath,
+    stringifyYaml({
+      manifestVersion: 1,
+      name: "@test/hashroot",
+      version: "2026.11.21.1",
+      paths: { base: "manifest" },
+      models: ["foo.ts"],
+    }),
+  );
+  return manifestPath;
+}
+
+Deno.test("resolveExtensionFiles: a paths.base manifest extension inside the repo hashes from its manifest dir, not the repo dir", async () => {
+  await withTempRepo(async (dir) => {
+    const ext = join(dir, "publish_1", "hashroot");
+    const result = await resolveExtensionFiles({
+      repoDir: dir,
+      manifestPath: await stageManifestBaseExtension(ext),
+      repoContext: stubRepoContext,
+      logger,
+      moduleGraphReader: graphReader,
+    });
+    assertPathEquals(result.extensionsRoot, dir);
+    assertPathEquals(result.hashRoot, ext);
+  });
+});
+
+Deno.test("resolveExtensionFiles: a paths.base manifest extension hashes from its manifest dir under --extensions-dir", async () => {
+  await withTempRepo(async (dir) => {
+    const ext = join(dir, "publish_1", "hashroot");
+    const result = await resolveExtensionFiles({
+      repoDir: dir,
+      manifestPath: await stageManifestBaseExtension(ext),
+      repoContext: stubRepoContext,
+      logger,
+      extensionsDir: join(dir, "publish_1"),
+      moduleGraphReader: graphReader,
+    });
+    assertPathEquals(result.extensionsRoot, join(dir, "publish_1"));
+    assertPathEquals(result.hashRoot, ext);
+  });
+});
+
 Deno.test("resolveExtensionFiles: apps resolve from extensions/apps beside a manifest in extensions/models", async () => {
   await withTempRepo(async (dir) => {
     const modelsDir = join(dir, "extensions", "models");
@@ -1667,6 +1715,7 @@ Deno.test("resolveExtensionFiles without extensionsDir infers the extensions roo
       moduleGraphReader: graphReader,
     });
     assertEquals(result.extensionsRoot, extSubdir);
+    assertEquals(result.hashRoot, extSubdir);
     assertEquals(result.datastoresDir, datastoresDir);
     assertEquals(result.datastoreEntryPoints, [
       join(datastoresDir, "my_store.ts"),
@@ -2226,6 +2275,7 @@ Deno.test("resolveExtensionFiles: a sub-directory manifest whose model lives und
       moduleGraphReader: graphReader,
     });
     assertPathEquals(result.extensionsRoot, dir);
+    assertPathEquals(result.hashRoot, dir);
     assertEquals(result.modelEntryPoints, [
       join(dir, "extensions", "models", "hello.ts"),
     ]);

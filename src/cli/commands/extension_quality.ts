@@ -209,7 +209,7 @@ export const extensionQualityCommand = new Command()
           },
           hashInput: {
             manifest: resolved.manifest,
-            rootDir: resolved.extensionsRoot,
+            rootDir: resolved.hashRoot,
             manifestDir,
             modelFilePaths: [
               ...resolved.allModelFiles,

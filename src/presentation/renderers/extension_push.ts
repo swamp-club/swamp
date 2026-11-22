@@ -59,12 +59,12 @@ import {
 
 /**
  * A review warning as it appears in the accepted-warnings record: the
- * finding without its report skeleton or remediation, which
- * `warnings.review` already carries in full.
+ * finding without its report skeleton, remediation or previous report path,
+ * which `warnings.review` already carries in full.
  */
 export type AcceptedReviewWarning = Omit<
   ReviewFinding,
-  "skeleton" | "remediation"
+  "skeleton" | "remediation" | "previousReportPath"
 >;
 
 /**

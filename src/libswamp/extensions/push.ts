@@ -308,6 +308,11 @@ export interface ExtensionPushPrepareInput {
   leftOutProjectFiles?: string[];
   contentHash?: string;
   /**
+   * the hash earlier swamp gave the same content, so a review recorded under
+   * it can be named in the missing-report warning
+   */
+  previousContentHash?: string;
+  /**
    * the caller must validate that the cache key matches the current source
    * state.
    */
@@ -2112,6 +2117,14 @@ export async function runQualityFindings(
     const dims = applicableDimensions(reviewKinds);
     reviewInput.report = {
       reportPath: reviewReportPath(input.manifest.name, input.contentHash),
+      ...(input.previousContentHash !== undefined
+        ? {
+          previousReportPath: reviewReportPath(
+            input.manifest.name,
+            input.previousContentHash,
+          ),
+        }
+        : {}),
       extensionName: input.manifest.name,
       extensionVersion: input.manifest.version,
       applicableDimensions: dims,
