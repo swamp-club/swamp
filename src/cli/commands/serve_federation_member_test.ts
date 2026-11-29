@@ -18,7 +18,6 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
-import { FEDERATION_GATE_VARIABLE } from "../../domain/serve/federation_gate.ts";
 import {
   buildServeFederationMember,
   memberWorkers,
@@ -49,7 +48,6 @@ Deno.test("memberWorkers: a team counts the shared worker records, so instances 
 
 Deno.test("buildServeFederationMember: an error while building is logged and leaves serve without a member", () => {
   const deps = {
-    env: (name: string) => name === FEDERATION_GATE_VARIABLE ? "1" : undefined,
     merged: { federation: { hub: "https://hub.example.com" } },
     instanceId: "not-a-uuid",
   } as unknown as ServeFederationMemberDeps;

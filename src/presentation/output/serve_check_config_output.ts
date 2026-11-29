@@ -31,9 +31,14 @@ import type {
 } from "../../domain/access/serve_auth_config.ts";
 import type { GrantFileCheckIssue } from "../../domain/access/grant_file_loader.ts";
 
+export interface Version2ReadinessData {
+  readonly ready: boolean;
+  readonly refusals: readonly { key: string; suggestion?: string }[];
+}
+
 export interface ServeCheckConfigData {
-  /** reported only with the federation gate on */
   readonly configVersion?: 1 | 2;
+  readonly version2?: Version2ReadinessData;
   readonly passed: boolean;
   readonly authMode: "none" | "token" | "oauth";
   readonly oauthProvider?: string;
@@ -130,6 +135,75 @@ function grantIssueLocation(issue: GrantFileCheckIssue): string {
   );
 }
 
+function version2Lines(readiness: Version2ReadinessData): string[] {
+  if (readiness.ready) {
+    return [
+      `${bold(cyan("Ready for version 2:"))} ${green("yes")} ${
+        dim("(swamp serve check-config --upgrade stamps it)")
+      }`,
+    ];
+  }
+  return [
+    `${bold(cyan("Ready for version 2:"))} ${yellow("no")} ${
+      dim("(version 2 refuses unknown keys)")
+    }`,
+    ...readiness.refusals.map((refusal) =>
+      `  ${yellow("•")} ${esc(refusal.key)}${
+        refusal.suggestion === undefined
+          ? ""
+          : dim(` (did you mean ${esc(refusal.suggestion)}?)`)
+      }`
+    ),
+  ];
+}
+
+export interface ServeConfigUpgradeData {
+  readonly path: string;
+  readonly fromVersion: 1 | 2;
+  /** where the upgraded file went: a path, "-" for stdout, or null when nothing was written */
+  readonly written: string | null;
+  readonly refusals: readonly { key: string; suggestion?: string }[];
+  /** the upgraded text, in JSON mode when it went to stdout */
+  readonly text?: string;
+}
+
+export function renderServeConfigUpgrade(
+  data: ServeConfigUpgradeData,
+  mode: OutputMode,
+  upgradedText: string | undefined,
+): void {
+  if (mode === "json") {
+    // deno-lint-ignore no-console
+    console.log(JSON.stringify(data, null, 2));
+    return;
+  }
+  if (data.written === "-" && upgradedText !== undefined) {
+    // the file itself, so it can be piped
+    writeOutput(upgradedText.replace(/\n$/, ""));
+    return;
+  }
+  if (data.fromVersion === 2) {
+    writeOutput(`${esc(data.path)} is already version 2; nothing to do.`);
+    return;
+  }
+  if (data.written === null) {
+    writeOutput(
+      [
+        `${red("✗")} Not upgraded: version 2 would refuse these keys in ${
+          esc(data.path)
+        }. Fix or remove them, then run --upgrade again.`,
+        ...version2Lines({ ready: false, refusals: data.refusals }).slice(1),
+      ].join("\n"),
+    );
+    return;
+  }
+  writeOutput(
+    `${green("✓")} ${esc(data.written)} is now version 2. ${
+      dim("Serve reads it at its next start or reload.")
+    }`,
+  );
+}
+
 export function renderServeCheckConfig(
   data: ServeCheckConfigData,
   mode: OutputMode,
@@ -145,6 +219,9 @@ export function renderServeCheckConfig(
     lines.push(
       `${bold(cyan("Config version:"))} ${esc(String(data.configVersion))}`,
     );
+  }
+  if (data.version2 !== undefined) {
+    for (const line of version2Lines(data.version2)) lines.push(line);
   }
   lines.push(`${bold(cyan("Auth mode:"))} ${bold(esc(data.authMode))}`);
 

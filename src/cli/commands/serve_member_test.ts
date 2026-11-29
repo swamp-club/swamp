@@ -21,8 +21,6 @@ import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { Command } from "@cliffy/command";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
-import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
-import { FEDERATION_GATE_VARIABLE } from "../../domain/serve/federation_gate.ts";
 import { UserError } from "../../domain/errors.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
 import { createRepoInitDeps, repoInit } from "../../libswamp/repo/init.ts";
@@ -67,23 +65,16 @@ async function withRepo(
   }
 }
 
-async function runJson(
-  gate: string | undefined,
-  args: string[],
-): Promise<unknown> {
+async function runJson(args: string[]): Promise<unknown> {
   const logs: string[] = [];
   const originalLog = console.log;
   console.log = (msg: string) => logs.push(msg);
   try {
-    await withMockedEnv(
-      { [FEDERATION_GATE_VARIABLE]: gate },
-      () =>
-        new Command()
-          .throwErrors()
-          .globalOption("--json", "JSON output")
-          .command("member", serveMemberCommand)
-          .parse(["member", ...args, "--json"]),
-    );
+    await new Command()
+      .throwErrors()
+      .globalOption("--json", "JSON output")
+      .command("member", serveMemberCommand)
+      .parse(["member", ...args, "--json"]);
   } finally {
     console.log = originalLog;
   }
@@ -108,17 +99,17 @@ Deno.test("serveMemberCommand: lists, gets and removes members, and manages join
   }
 });
 
-Deno.test("serve member: local mode refuses unless the gate is on and serve.yaml is a version 2 hub", async () => {
-  await withRepo(HUB_YAML, async (dir) => {
+Deno.test("serve member: local mode refuses unless serve.yaml is a version 2 hub", async () => {
+  await withRepo(HUB_YAML.replace("version: 2\n", ""), async (dir) => {
     await assertRejects(
-      () => runJson(undefined, ["token", "list", "--repo-dir", dir]),
+      () => runJson(["token", "list", "--repo-dir", dir]),
       UserError,
       "not a federation hub",
     );
   });
   await withRepo("port: 9090\n", async (dir) => {
     await assertRejects(
-      () => runJson("1", ["list", "--repo-dir", dir]),
+      () => runJson(["list", "--repo-dir", dir]),
       UserError,
       "not a federation hub",
     );
@@ -157,7 +148,7 @@ Deno.test("serve member: local mode refuses a v2 custom datastore, whose control
         ]
       ) {
         await assertRejects(
-          () => runJson("1", [...args, "--repo-dir", dir]),
+          () => runJson([...args, "--repo-dir", dir]),
           UserError,
           "shared control-plane store. Pass --server",
           args.join(" "),
@@ -171,12 +162,12 @@ Deno.test("serve member: local mode refuses a v2 custom datastore, whose control
 
 Deno.test({
   name:
-    "serve member token: on a gated hub, local create prints the token once, list shows it unused, revoke ends it",
+    "serve member token: on a hub, local create prints the token once, list shows it unused, revoke ends it",
   sanitizeResources: false,
   sanitizeOps: false,
   fn: async () => {
     await withRepo(HUB_YAML, async (dir) => {
-      const created = await runJson("1", [
+      const created = await runJson([
         "token",
         "create",
         "edge-1",
@@ -192,7 +183,7 @@ Deno.test({
         2 * 60 * 60 * 1000,
       );
 
-      const listed = await runJson("1", [
+      const listed = await runJson([
         "token",
         "list",
         "--repo-dir",
@@ -203,7 +194,7 @@ Deno.test({
       ]);
       assertEquals(JSON.stringify(listed).includes(created.joinToken), false);
 
-      const revoked = await runJson("1", [
+      const revoked = await runJson([
         "token",
         "revoke",
         "edge-1",
@@ -214,7 +205,7 @@ Deno.test({
 
       await assertRejects(
         () =>
-          runJson("1", [
+          runJson([
             "token",
             "create",
             "central",
@@ -226,7 +217,7 @@ Deno.test({
       );
       await assertRejects(
         () =>
-          runJson("1", [
+          runJson([
             "token",
             "create",
             "edge-2",
@@ -238,7 +229,7 @@ Deno.test({
         UserError,
         "at most 30d",
       );
-      const members = await runJson("1", ["list", "--repo-dir", dir]) as {
+      const members = await runJson(["list", "--repo-dir", dir]) as {
         members: unknown[];
         now: string;
       };
@@ -261,32 +252,28 @@ Deno.test({
         startedAt: "2026-11-26T11:00:00.000Z",
         ready: true,
       };
-      await withMockedEnv(
-        { [FEDERATION_GATE_VARIABLE]: "1" },
-        () =>
-          withLocalHubForMember(
-            { repoDir: dir, outputMode: "json" },
-            "edge-1",
-            async (hub) => {
-              const { plaintext } = await hub.createToken("edge-1");
-              const joined = await hub.join(
-                plaintext,
-                crypto.randomUUID(),
-                sampleFingerprint(),
-              );
-              if (joined.kind !== "joined") throw new Error(joined.kind);
-              const outcome = await hub.checkIn(
-                MemberCredential.parse(joined.credential),
-                instance,
-                sampleFingerprint(runtime),
-              );
-              assertEquals(outcome.kind, "checked-in");
-              await hub.settled();
-            },
-          ),
+      await withLocalHubForMember(
+        { repoDir: dir, outputMode: "json" },
+        "edge-1",
+        async (hub) => {
+          const { plaintext } = await hub.createToken("edge-1");
+          const joined = await hub.join(
+            plaintext,
+            crypto.randomUUID(),
+            sampleFingerprint(),
+          );
+          if (joined.kind !== "joined") throw new Error(joined.kind);
+          const outcome = await hub.checkIn(
+            MemberCredential.parse(joined.credential),
+            instance,
+            sampleFingerprint(runtime),
+          );
+          assertEquals(outcome.kind, "checked-in");
+          await hub.settled();
+        },
       );
 
-      const listed = await runJson("1", ["list", "--repo-dir", dir]) as {
+      const listed = await runJson(["list", "--repo-dir", dir]) as {
         members: Array<{ name: string; live: Record<string, unknown> }>;
       };
       assertEquals(listed.members.map((m) => m.name), ["edge-1"]);
@@ -300,7 +287,7 @@ Deno.test({
         runtime,
       }]);
 
-      const got = await runJson("1", ["get", "edge-1", "--repo-dir", dir]) as {
+      const got = await runJson(["get", "edge-1", "--repo-dir", dir]) as {
         member: { live: unknown };
       };
       assertEquals(got.member.live, live);

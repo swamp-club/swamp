@@ -275,27 +275,17 @@ bridge: 1
 capabilities: [federation:read, data:read]
 `;
 
-Deno.test("parseAppDescriptor: federation:read is an unknown capability unless the federation gate is on", () => {
-  for (const options of [undefined, {}, { federation: false }]) {
-    assertThrows(
-      () => parseAppDescriptor(FEDERATION_APP, "app.yaml", options),
-      UserError,
-      "app.yaml: capabilities.0: Unknown capability",
-    );
-  }
-  const descriptor = parseAppDescriptor(FEDERATION_APP, "app.yaml", {
-    federation: true,
-  });
+Deno.test("parseAppDescriptor: federation:read is an ordinary capability", () => {
+  const descriptor = parseAppDescriptor(FEDERATION_APP, "app.yaml");
   assertEquals(descriptor.capabilities, ["federation:read", "data:read"]);
 });
 
-Deno.test("parseAppDescriptor: the gate admits only gated capabilities, never an unknown name", () => {
+Deno.test("parseAppDescriptor: an unknown federation capability is still refused", () => {
   assertThrows(
     () =>
       parseAppDescriptor(
         FEDERATION_APP.replace("federation:read", "federation:write"),
         "app.yaml",
-        { federation: true },
       ),
     UserError,
     "Unknown capability",

@@ -3020,14 +3020,8 @@ export const serveCommand = new Command()
         restrictedCommands: merged.restrictedCommands,
         requestTypes: new Set(
           serverRequestPayloadFields({
-            federationHub: federationHubEnabled(
-              (name) => Deno.env.get(name),
-              merged.federation,
-            ),
-            federationMember: federationMemberEnabled(
-              (name) => Deno.env.get(name),
-              merged.federation,
-            ),
+            federationHub: federationHubEnabled(merged.federation),
+            federationMember: federationMemberEnabled(merged.federation),
           }).keys(),
         ),
         isKnownModelType: (type) => modelRegistry.has(type),
@@ -5725,8 +5719,7 @@ export const serveCommand = new Command()
     // Set when SIGTERM/SIGINT starts the shutdown; /ready reports 503 from
     // then on so load balancers stop routing here while runs drain.
     let shuttingDown = false;
-    const federationHub = await buildServeFederationHub({
-      env: (name) => Deno.env.get(name),
+    const federationHub = buildServeFederationHub({
       merged,
       serveYamlVersion: configFile?.version ?? 1,
       repoDir: resolvedRepoDir,
@@ -5750,7 +5743,6 @@ export const serveCommand = new Command()
       selfRecord.start(startWhenLeading);
     }
     const federationMember = buildServeFederationMember({
-      env: (name) => Deno.env.get(name),
       merged,
       serveYamlVersion: configFile?.version ?? 1,
       repoDir: resolvedRepoDir,

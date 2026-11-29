@@ -122,6 +122,7 @@ export const webhook = {
 
 ```yaml
 # .swamp/serve.yaml
+version: 2
 webhooks:
   - route: /hooks/my-provider
     workflow: handle-event

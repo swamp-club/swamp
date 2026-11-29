@@ -23,7 +23,6 @@ import {
   type ServeConfigFile,
 } from "./serve_config.ts";
 import { SERVE_ENV_MAP } from "./serve_env_map.ts";
-import { FEDERATION_GATE_VARIABLE } from "../domain/serve/federation_gate.ts";
 
 export type SettingReloadClass =
   | "applied"
@@ -318,20 +317,17 @@ export function classifyServeSettingChanges(
 ): SettingChanges {
   return classifySettingValueChanges({
     ...input,
-    before: fileSettingValues(input.before, input.envLookup),
-    after: fileSettingValues(input.after, input.envLookup),
+    before: fileSettingValues(input.before),
+    after: fileSettingValues(input.after),
   });
 }
 
 /** the settings a serve.yaml sets on its own, before flags and environment */
 export function fileSettingValues(
   config: ServeConfigFile | null,
-  envLookup: (name: string) => string | undefined,
 ): MergedServeOptions {
-  // only the federation gate reaches the merge; env overrides are judged apart
-  const gateOnly = (name: string) =>
-    name === FEDERATION_GATE_VARIABLE ? envLookup(name) : undefined;
-  return mergeServeOptions(config, {}, new Set(), gateOnly);
+  // env overrides are judged apart, so none reaches the merge
+  return mergeServeOptions(config, {}, new Set(), () => undefined);
 }
 
 export function classifySettingValueChanges(

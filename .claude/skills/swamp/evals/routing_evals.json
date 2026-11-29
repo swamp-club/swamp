@@ -238,5 +238,17 @@
   {
     "query": "White-label the swamp dashboard so it shows Acme Ops instead of Swamp",
     "expected_guide": "serve"
+  },
+  {
+    "query": "Join this swamp serve to our hub at https://hub.example.com, the join token is in join-token.txt",
+    "expected_guide": "serve"
+  },
+  {
+    "query": "Set up a swamp serve as a federation hub so we can see all our other serves",
+    "expected_guide": "serve"
+  },
+  {
+    "query": "Migrate my .swamp/serve.yaml to version 2",
+    "expected_guide": "serve"
   }
 ]

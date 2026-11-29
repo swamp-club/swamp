@@ -46,7 +46,6 @@ import {
 const logger = getSwampLogger(["serve", "federation", "member"]);
 
 export interface ServeFederationMemberDeps extends ServeFingerprintSources {
-  readonly env: (name: string) => string | undefined;
   readonly merged: MergedServeOptions;
   readonly store: ControlPlaneStore;
   /** the _token-secrets control-plane vault */
@@ -71,14 +70,14 @@ export interface ServeFederationMember {
 }
 
 /**
- * undefined, building nothing and reading nothing, unless the gate is on and
- * serve.yaml names a hub; building touches no store, vault, file or network
+ * undefined, building nothing and reading nothing, unless serve.yaml names a
+ * hub; building touches no store, vault, file or network
  */
 export function buildServeFederationMember(
   deps: ServeFederationMemberDeps,
 ): ServeFederationMember | undefined {
   const federation = deps.merged.federation;
-  if (!federationMemberEnabled(deps.env, federation)) return undefined;
+  if (!federationMemberEnabled(federation)) return undefined;
   try {
     const hubUrl = federation!.hub!;
     const links = new HubLinkStore(deps.store);

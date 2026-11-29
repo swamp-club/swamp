@@ -49,9 +49,6 @@ export interface LocalMemberOptions {
   readonly forget?: boolean;
 }
 
-const env = (name: string) => Deno.env.get(name);
-
-/** the hub serve.yaml names, or a refusal unless the gate is on and serve.yaml is a version 2 member */
 function localMemberHubUrl(
   options: LocalMemberOptions,
   resolution: DatastoreResolutionResult,
@@ -61,7 +58,7 @@ function localMemberHubUrl(
     {},
     new Set(),
   );
-  if (!federationMemberEnabled(env, merged.federation)) {
+  if (!federationMemberEnabled(merged.federation)) {
     throw new UserError(
       "This repository's serve is not a federation member: its serve.yaml needs " +
         "version: 2 and federation.hub." +

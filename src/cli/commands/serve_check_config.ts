@@ -42,6 +42,7 @@ import { SECRET_WITHOUT_CLIENT_ID_MESSAGE } from "../../serve/oauth_registration
 import { VaultService } from "../../domain/vaults/vault_service.ts";
 import {
   renderServeCheckConfig,
+  renderServeConfigUpgrade,
   type TokenSecretsKeyCheck,
   type WebhookRouteFileError,
   type WebhookRouteWarning,
@@ -61,7 +62,13 @@ import {
   parseTokenSecretsKeyConfig,
   resolveServePath,
   SERVE_CONFIG_PATH,
+  serveConfigVersion2Readiness,
 } from "../../serve/serve_config.ts";
+import {
+  stampVersion2,
+  writeServeConfig,
+} from "../../serve/serve_config_upgrade.ts";
+import type { OutputMode } from "../../presentation/output/output.ts";
 import {
   OAUTH_CLIENT_SECRET_FILE_FLAG,
   resolveOAuthClientSecret,
@@ -86,7 +93,6 @@ import type { RepoMarkerData } from "../../infrastructure/persistence/repo_marke
 import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
 import { webhookRouteExtensionDirs } from "./serve_startup_settings.ts";
-import { isServeFederationEnabled } from "../../domain/serve/federation_gate.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -193,10 +199,59 @@ export function checkOAuthClientSecret(
   return undefined;
 }
 
+/** --upgrade: version 2 only when it refuses nothing, and never a partial write */
+async function upgradeServeConfig(
+  configPath: string | undefined,
+  outputPath: string | undefined,
+  repoDir: string,
+  outputMode: OutputMode,
+): Promise<void> {
+  const readiness = serveConfigVersion2Readiness(configPath, repoDir);
+  if (readiness === null) {
+    throw new UserError(
+      "There is no serve.yaml to upgrade; a new one should start with version: 2",
+    );
+  }
+  const base = {
+    path: readiness.path,
+    fromVersion: readiness.version,
+    refusals: readiness.refusals,
+  };
+  if (!readiness.ready) {
+    renderServeConfigUpgrade({ ...base, written: null }, outputMode, undefined);
+    Deno.exitCode = 1;
+    return;
+  }
+  if (readiness.version === 2 && outputPath === undefined) {
+    renderServeConfigUpgrade({ ...base, written: null }, outputMode, undefined);
+    return;
+  }
+  const upgraded = stampVersion2(await Deno.readTextFile(readiness.path));
+  if (outputPath === "-") {
+    renderServeConfigUpgrade(
+      {
+        ...base,
+        written: "-",
+        ...(outputMode === "json" ? { text: upgraded } : {}),
+      },
+      outputMode,
+      upgraded,
+    );
+    return;
+  }
+  const target = outputPath === undefined
+    ? readiness.path
+    : resolveServePath(repoDir, outputPath);
+  await writeServeConfig(target, upgraded);
+  renderServeConfigUpgrade({ ...base, written: target }, outputMode, upgraded);
+}
+
 export const checkConfigCommand = new Command()
   .name("check-config")
   .description(
     "Check a serve config's auth settings and token secrets key without starting the server.\n\n" +
+      "For a version 1 serve.yaml it also lists every key version 2 would refuse; " +
+      "--upgrade then stamps version: 2 on the file, keeping every other line. " +
       "Loads the auth settings the same way 'swamp serve' does (flags, env vars, then the " +
       "config file), validates them, and in oauth mode looks up every admin and " +
       "allowed-user name on the OAuth provider. Exits non-zero if a name is unknown " +
@@ -219,11 +274,20 @@ export const checkConfigCommand = new Command()
       "key (or to a different key), and vaults whose configs arrive through the " +
       "datastore must be synced first; serve checks both at startup. Nothing is " +
       "written to the vault. Nothing is written to the repository either, except " +
+      "the serve.yaml that --upgrade stamps, and except " +
       "that checking a token-secrets key loads vault extensions, which can create " +
       "or refresh swamp's extension catalog (.swamp/_extension_catalog.db) and, " +
       "when the vault's type is not installed, install its extension.",
   )
   .example("Check the repository's serve config", "swamp serve check-config")
+  .example(
+    "Move a version 1 serve.yaml to version 2",
+    "swamp serve check-config --upgrade",
+  )
+  .example(
+    "Print the upgraded file for a pipeline to apply",
+    "swamp serve check-config --upgrade --output -",
+  )
   .example(
     "Check a config file before deploying it",
     "swamp serve check-config --config deploy/serve.yaml",
@@ -239,6 +303,15 @@ export const checkConfigCommand = new Command()
   .option(
     "--repo-dir <dir:string>",
     "Repository directory (env: SWAMP_REPO_DIR)",
+  )
+  .option(
+    "--upgrade",
+    "Stamp version: 2 on a version 1 serve.yaml, keeping every other line, only when version 2 would refuse none of its keys; runs no other check",
+  )
+  .option(
+    "--output <path:string>",
+    "With --upgrade, write the upgraded file here instead of in place; - prints it (a relative path resolves against the repository)",
+    { depends: ["upgrade"] },
   )
   .option(
     "--auth-mode <mode:string>",
@@ -292,6 +365,15 @@ export const checkConfigCommand = new Command()
       "check-config",
     ]);
     const repoDir = resolveRepoDir(options.repoDir as string | undefined);
+    if (options.upgrade === true) {
+      await upgradeServeConfig(
+        options.config as string | undefined,
+        options.output as string | undefined,
+        repoDir,
+        ctx.outputMode,
+      );
+      return;
+    }
     const configFile = loadServeConfig(
       options.config as string | undefined,
       repoDir,
@@ -301,9 +383,18 @@ export const checkConfigCommand = new Command()
       options,
       parseExplicitFlags(Deno.args),
     );
-    const versionReport = isServeFederationEnabled((name) => Deno.env.get(name))
-      ? { configVersion: configFile?.version ?? 1 }
-      : {};
+    const readiness = configFile !== null && configFile.version !== 2
+      ? serveConfigVersion2Readiness(
+        options.config as string | undefined,
+        repoDir,
+      )
+      : null;
+    const versionReport = {
+      configVersion: configFile?.version ?? 1,
+      ...(readiness === null ? {} : {
+        version2: { ready: readiness.ready, refusals: readiness.refusals },
+      }),
+    };
 
     // judged without loading the model registry so this stays read-only and
     // offline: a bare type is checked against built-in types only, serve checks
@@ -313,14 +404,8 @@ export const checkConfigCommand = new Command()
       restrictedCommands: merged.restrictedCommands,
       requestTypes: new Set(
         serverRequestPayloadFields({
-          federationHub: federationHubEnabled(
-            (name) => Deno.env.get(name),
-            merged.federation,
-          ),
-          federationMember: federationMemberEnabled(
-            (name) => Deno.env.get(name),
-            merged.federation,
-          ),
+          federationHub: federationHubEnabled(merged.federation),
+          federationMember: federationMemberEnabled(merged.federation),
         }).keys(),
       ),
       isBuiltInModelType: (type) => modelRegistry.isBuiltIn(type),

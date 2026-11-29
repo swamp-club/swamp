@@ -27,7 +27,7 @@ const SERVE = fromFileUrl(
 // a single node leads at once, so the hub's first beat reads readiness while serve is still starting
 Deno.test("serve startup: readiness is declared before the federation services that read it are built", async () => {
   const source = await Deno.readTextFile(SERVE);
-  const hub = source.indexOf("await buildServeFederationHub(");
+  const hub = source.indexOf("buildServeFederationHub(");
   const member = source.indexOf("buildServeFederationMember(");
   assert(
     hub > 0 && member > 0,

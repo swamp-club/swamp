@@ -21,11 +21,9 @@ import { assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { Command } from "@cliffy/command";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
-import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
 import { RepoService } from "../../domain/repo/repo_service.ts";
 import { VERSION } from "../../infrastructure/runtime/build_info.ts";
-import { FEDERATION_GATE_VARIABLE } from "../../domain/serve/federation_gate.ts";
 import type { DatastoreConfig } from "../../domain/datastore/datastore_config.ts";
 import type { DatastoreProvider } from "../../domain/datastore/datastore_provider.ts";
 import { fingerprintDatastoreFacts } from "./serve_fingerprint.ts";
@@ -132,15 +130,11 @@ async function fingerprintJson(dir: string): Promise<Record<string, unknown>> {
   const originalLog = console.log;
   console.log = (msg: string) => logs.push(msg);
   try {
-    await withMockedEnv(
-      { [FEDERATION_GATE_VARIABLE]: "1" },
-      () =>
-        new Command()
-          .throwErrors()
-          .globalOption("--json", "JSON output")
-          .command("fingerprint", serveFingerprintCommand)
-          .parse(["fingerprint", "--json", "--repo-dir", dir]),
-    );
+    await new Command()
+      .throwErrors()
+      .globalOption("--json", "JSON output")
+      .command("fingerprint", serveFingerprintCommand)
+      .parse(["fingerprint", "--json", "--repo-dir", dir]);
   } finally {
     console.log = originalLog;
   }
