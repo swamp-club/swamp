@@ -147,6 +147,10 @@ const orphan = (ref: ContentRef): ContentRef => ({
 });
 
 async function dataGetContent(f: Fixture): Promise<unknown> {
+  return (await dataGetData(f, true)).content;
+}
+
+async function dataGetData(f: Fixture, includeContent: boolean) {
   const events = await collect<DataGetEvent>(dataGet(
     createLibSwampContext(),
     createDataGetDeps(
@@ -160,13 +164,13 @@ async function dataGetContent(f: Fixture): Promise<unknown> {
     {
       modelIdOrName: "sh",
       dataName: "log",
-      includeContent: true,
+      includeContent,
       repoDir: f.repoDir,
     },
   ));
   const done = events[events.length - 1];
   if (done.kind !== "completed") throw new Error(`got ${done.kind}`);
-  return done.data.content;
+  return done.data;
 }
 
 const LOG_QUERY = 'modelName == "sh" && name == "log"';
@@ -175,6 +179,23 @@ Deno.test("referenced log: data get shows the log as written before references",
   await withFixture(async (f) => {
     const run = await f.write();
     assertEquals(await dataGetContent(f), decoder.decode(run.expected));
+  });
+});
+
+Deno.test("referenced log: data get without content shows an orphaned log's stored path rather than failing", async () => {
+  await withFixture(async (f) => {
+    const run = await f.write(orphan);
+    const data = await dataGetData(f, false);
+    const stored = f.dataRepo.getContentPath(
+      type,
+      f.sh.id,
+      "log",
+      run.logVersion,
+    );
+    assertEquals(
+      await Deno.readFile(join(f.repoDir, data.contentPath)),
+      await Deno.readFile(stored),
+    );
   });
 });
 
