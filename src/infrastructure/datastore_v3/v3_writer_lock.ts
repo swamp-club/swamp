@@ -583,8 +583,9 @@ export async function v3WriterLeaseHolder(
 }
 
 /**
- * the lease's lapse by this clock: 0 when unheld, undefined without a renewal
- * time; throws when the lease cannot be read
+ * the lease's lapse by this clock, past for an expired lease: 0 with no lease
+ * or a released one, undefined without a renewal time; throws when the lease
+ * cannot be read
  */
 export async function v3WriterLeaseExpiresAt(
   datastorePath: string,
@@ -593,12 +594,14 @@ export async function v3WriterLeaseExpiresAt(
     datastorePath,
     DEFAULT_LOCK_TTL_MS,
   )).inspect();
-  if (inspection === null || inspection.state !== "held") return 0;
+  if (inspection === null || inspection.state === "released") return 0;
   if (inspection.record === undefined || inspection.renewedAt === undefined) {
     return undefined;
   }
-  return Date.parse(inspection.renewedAt) + inspection.record.ttlMs +
+  const lapse = Date.parse(inspection.renewedAt) + inspection.record.ttlMs +
     WRITER_LEASE_CLOCK_SKEW_MS;
+  // a lease whose holder's process is gone lapses now, before its TTL
+  return inspection.state === "expired" ? Math.min(lapse, Date.now()) : lapse;
 }
 
 export type V3WriterLockHandle = Pick<

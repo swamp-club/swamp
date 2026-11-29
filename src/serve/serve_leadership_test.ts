@@ -1723,10 +1723,10 @@ Deno.test("ServeLeadership: a silent feed starts the restore before the holder's
   }
 });
 
-Deno.test("ServeLeadership: a restore that ends past the holder's lapse takes at once when the real lease reads the lapsed lease as 0 (swamp-club#5196)", async () => {
+Deno.test("ServeLeadership: a restore that ends past the holder's lapse takes at once against the real lease, which reads a lapsed lease as its lapse time (swamp-club#5196)", async () => {
   const dir = await Deno.makeTempDir({ prefix: "swamp-leadership-lapse-" });
   try {
-    // the real lease read: held until renewal + TTL + skew, then 0
+    // the real lease read: renewal + TTL + skew, held or lapsed
     const ttlMs = 1_000;
     const lapse = Date.now() + 2_000;
     const planted = await plantV3WriterLease(dir, {
@@ -1759,10 +1759,11 @@ Deno.test("ServeLeadership: a restore that ends past the holder's lapse takes at
       );
       assertEquals(lease.takes, 1);
       await waitFor(
-        async () => (await v3WriterLeaseExpiresAt(dir)) === 0,
-        "the planted lease to lapse and read as 0",
+        () => Date.now() > lapse + 1_500,
+        "the planted lease to lapse past its margin",
         { timeoutMs: 10_000 },
       );
+      assertEquals(await v3WriterLeaseExpiresAt(dir), lapse);
       refresh.end();
       // joins the tick the silence started
       await leadership.tick();
@@ -1770,6 +1771,79 @@ Deno.test("ServeLeadership: a restore that ends past the holder's lapse takes at
       assertEquals(lease.takes, 2);
     } finally {
       refresh.end();
+      await leadership.stop();
+    }
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("ServeLeadership: a restore cut past the real lease's lapse takes the lease soon after its left work settles, not a tick later (swamp-club#5196)", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-leadership-cut-" });
+  try {
+    const ttlMs = 1_000;
+    const lapse = Date.now() + 2_000;
+    const planted = await plantV3WriterLease(dir, {
+      pid: Deno.pid,
+      ttlMs,
+      acquiredAt: new Date(lapse - ttlMs - WRITER_LEASE_CLOCK_SKEW_MS),
+    });
+    const lease = new FakeLease();
+    lease.expiresAt = () => v3WriterLeaseExpiresAt(dir);
+    lease.freeFrom = { at: lapse, fence: planted.fence + 1 };
+    const feed = new SilentFeed();
+    // a restore that ignores its abort, so the cut leaves it running
+    const aborted = Promise.withResolvers<void>();
+    const settle = Promise.withResolvers<void>();
+    let calls = 0;
+    const leadership = new ServeLeadership({
+      instanceId: "me",
+      lease,
+      store: await storeNamingOther(planted.fence),
+      feed,
+      refreshCopy: async (signal) => {
+        calls++;
+        signal?.addEventListener("abort", () => aborted.resolve(), {
+          once: true,
+        });
+        await settle.promise;
+        signal?.throwIfAborted();
+      },
+      onLead: () => Promise.resolve(),
+      onLostLead: () => Promise.resolve(),
+      tickMs: 3_600_000,
+      refreshPastLapseMs: 200,
+    });
+    feed.silenceAfterMs = [100];
+    await leadership.start("follower");
+    try {
+      await waitFor(
+        () => calls === 1,
+        "the silence to start a restore",
+        { timeoutMs: 10_000 },
+      );
+      const takesBeforeCut = lease.takes;
+      await aborted.promise;
+      assert(Date.now() >= lapse, "cut only past the lapse");
+      // past the margin a scheduled retry waits on the left work
+      await waitFor(
+        () => Date.now() > lapse + 2_000,
+        "a while past the cut",
+        { timeoutMs: 10_000 },
+      );
+      assertEquals(lease.takes, takesBeforeCut, "no take while work is left");
+      const settledAt = Date.now();
+      settle.resolve();
+      await waitFor(
+        () => leadership.role === "leader",
+        "the lease to be taken once the left work settles",
+        { timeoutMs: 5_000 },
+      );
+      const after = Date.now() - settledAt;
+      assert(after < 2_000, `taken ${after} ms after the left work settled`);
+      assertEquals(lease.takes, takesBeforeCut + 1);
+    } finally {
+      settle.resolve();
       await leadership.stop();
     }
   } finally {
