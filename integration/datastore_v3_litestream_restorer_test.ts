@@ -49,9 +49,9 @@ type Mode =
   | "vanish-always"
   | "fallback-vanish-once";
 
-/** the stderr Litestream prints when a listed backup file is gone */
+/** the stderr Litestream prints once its own replans for a listed backup file that is gone are spent */
 const VANISHED =
-  "Error: decode database: decode header: decode header for input 885: reopen ltx file at offset 0: file does not exist";
+  "Error: restore plan retries exhausted for txid 0000000000000004: decode database: decode header: decode header for input 885: reopen ltx file at offset 0: file does not exist";
 
 async function fakeBinary(dir: string, source: string, mode: Mode) {
   const script = join(dir, "litestream");

@@ -379,7 +379,7 @@ async function runRestore(
   };
 }
 
-/** Litestream 0.5.17's wording for a backup file removed after it was listed */
+/** Litestream 0.5.18's wording once its own replans for a vanished backup file are spent */
 const VANISHED_FILE = /ltx file\b.*\bfile does not exist/i;
 
 const DAMAGED_FILE_CODES = new Set([11, 26]);
