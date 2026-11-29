@@ -20,6 +20,7 @@
 import type { Data } from "./data.ts";
 import type { UnifiedDataRepository } from "./repositories.ts";
 import type { ModelType } from "../models/model_type.ts";
+import { SHELL_MODEL_TYPE } from "../models/command/shell/shell_model.ts";
 import { UserError } from "../errors.ts";
 import {
   CONTENT_REF_KIND_SHELL_STDOUT,
@@ -161,6 +162,8 @@ export class ContentRefPins {
   }
 
   #model(type: ModelType, modelId: string): Promise<ModelPins> {
+    // only shell logs carry content refs, and a ref names its own model's data
+    if (!type.equals(SHELL_MODEL_TYPE)) return Promise.resolve(new ModelPins());
     const key = JSON.stringify([type.normalized, modelId]);
     let pins = this.#models.get(key);
     if (!pins) {

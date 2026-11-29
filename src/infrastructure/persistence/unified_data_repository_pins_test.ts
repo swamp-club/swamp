@@ -17,11 +17,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { FileSystemUnifiedDataRepository } from "./unified_data_repository.ts";
 import { CatalogStore } from "./catalog_store.ts";
 import type { MarkDirtyHook } from "../../domain/datastore/datastore_sync_service.ts";
+import { Data } from "../../domain/data/data.ts";
+import { ModelType } from "../../domain/models/model_type.ts";
 import {
   SHELL,
   shellNames,
@@ -204,4 +206,60 @@ Deno.test("collectDeclaredGarbageBatch: the log goes before its result, releasin
     assertEquals(await versionsOf(repo, modelId, "log"), [3]);
     assertEquals(await versionsOf(repo, modelId, "result"), [3]);
   });
+});
+
+/** counts the name listings a pin check starts its reads with */
+class CountingRepository extends FileSystemUnifiedDataRepository {
+  nameListings = 0;
+
+  override listDataNames(type: ModelType, modelId: string) {
+    this.nameListings++;
+    return super.listDataNames(type, modelId);
+  }
+}
+
+Deno.test("pins: a model of a type that writes no content refs prunes with no reads for pins, and a shell model still pins", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-pins-" });
+  const catalogStore = new CatalogStore(join(dir, "_catalog.db"));
+  try {
+    const repo = new CountingRepository(
+      dir,
+      undefined,
+      catalogStore,
+      undefined,
+      undefined,
+      undefined,
+      true,
+    );
+    const other = ModelType.create("test/plain");
+    const modelId = crypto.randomUUID();
+    const data = Data.create({
+      name: "state",
+      contentType: "application/json",
+      lifetime: "infinite",
+      garbageCollection: 1,
+      tags: { type: "resource" },
+      ownerDefinition: { ownerType: "model-method", ownerRef: "run" },
+    });
+    for (let i = 0; i < 3; i++) {
+      await repo.save(other, modelId, data, new TextEncoder().encode(`{"i":${i}}`));
+    }
+    await repo.collectGarbage(other, modelId);
+    assertEquals(await repo.listVersions(other, modelId, "state"), [3]);
+    assertEquals(repo.nameListings, 0);
+
+    const shellModel = crypto.randomUUID();
+    await writeRuns(repo, shellModel, { result: 1, log: 10 });
+    assert(repo.nameListings > 0);
+    assertEquals(await versionsOf(repo, shellModel, "result"), [1, 2, 3]);
+  } finally {
+    catalogStore.close();
+    if (Deno.build.os === "windows") {
+      // Best-effort: EBUSY can fire when V8 hasn't GC'd native
+      // sqlite handles yet. Temp dir is ephemeral, OS reclaims.
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
 });
