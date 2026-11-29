@@ -62,6 +62,7 @@ import {
   proxiedByEnvironment,
   type StreamedBody,
   streamedRequest,
+  StreamedTlsRefusedError,
   trustDiffersFromFetch,
 } from "./serve_chunk_upload.ts";
 import {
@@ -737,16 +738,24 @@ export class ServeDatastoreClient {
     ) {
       return await this.putChunk(sha256, await body.read(), signal, partition);
     }
-    const reply = await this.#json({
-      method: "PUT",
-      path: `chunks/${encodeURIComponent(sha256)}`,
-      query: partition === undefined
-        ? undefined
-        : { partition: partition.toString() },
-      headers: { "content-type": "application/octet-stream" },
-      streamedBody: body,
-      bulk: true,
-    }, signal);
+    let reply: Record<string, unknown>;
+    try {
+      reply = await this.#json({
+        method: "PUT",
+        path: `chunks/${encodeURIComponent(sha256)}`,
+        query: partition === undefined
+          ? undefined
+          : { partition: partition.toString() },
+        headers: { "content-type": "application/octet-stream" },
+        streamedBody: body,
+        bulk: true,
+      }, signal);
+    } catch (error) {
+      // a CA only fetch's store holds (the OS store, say): once more through
+      // fetch, under the same caCerts, before any byte was sent
+      if (!certificateRefusedBeforeSending(error)) throw error;
+      return await this.putChunk(sha256, await body.read(), signal, partition);
+    }
     if (typeof reply.sha256 !== "string" || typeof reply.size !== "number") {
       throw invalidReply("chunks/{sha256}", "sha256 and size");
     }
@@ -2468,6 +2477,19 @@ function neverConnected(error: Error): boolean {
   return error.message.includes("client error (Connect)") ||
     error.message.includes("dns error") ||
     error.message.includes("tcp connect error");
+}
+
+function certificateRefusedBeforeSending(error: unknown): boolean {
+  if (!(error instanceof ServeUnreachableError) || error.sent !== "never") {
+    return false;
+  }
+  let current: unknown = error.cause;
+  for (let depth = 0; depth < MAX_CAUSE_DEPTH; depth++) {
+    if (current instanceof StreamedTlsRefusedError) return true;
+    if (!(current instanceof Error)) return false;
+    current = current.cause;
+  }
+  return false;
 }
 
 /**

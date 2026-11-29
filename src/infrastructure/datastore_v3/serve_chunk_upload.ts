@@ -21,6 +21,7 @@ import http from "node:http";
 import https from "node:https";
 import { Readable } from "node:stream";
 import tls from "node:tls";
+import { tlsTrustSetBySwamp } from "../runtime/tls_trust.ts";
 
 /** a body of known length, read afresh for each attempt */
 export interface StreamedBody {
@@ -48,14 +49,37 @@ export class StreamedBodyChangedError extends Error {
   }
 }
 
+/** the server's certificate refused in the handshake, before any byte was sent */
+export class StreamedTlsRefusedError extends TypeError {
+  constructor(message: string, options: ErrorOptions) {
+    super(message, options);
+    this.name = "StreamedTlsRefusedError";
+  }
+}
+
+// the codes node's TLS client gives a certificate it does not verify
+const CERTIFICATE_REFUSALS: ReadonlySet<string> = new Set([
+  "UNABLE_TO_GET_ISSUER_CERT",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "UNABLE_TO_DECRYPT_CERT_SIGNATURE",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "CERT_UNTRUSTED",
+  "CERT_REJECTED",
+  "CERT_HAS_EXPIRED",
+  "CERT_NOT_YET_VALID",
+  "CERT_SIGNATURE_FAILURE",
+  "CERT_CHAIN_TOO_LONG",
+  "INVALID_CA",
+  "INVALID_PURPOSE",
+  "PATH_LENGTH_EXCEEDED",
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+]);
+
 const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
 
-/**
- * fetch's contract over node:http, which sends a streamed body with its
- * Content-Length (fetch sends one chunked, which serve's chunk route refuses);
- * a transport failure is worded as fetch words it, so it is classified as
- * fetch's: a failure before the connection (TLS included) was made was never sent
- */
+/** node:http, as fetch sends a streamed body chunked and serve's chunk route refuses that */
 export function streamedRequest(
   url: string,
   init: StreamedRequestInit,
@@ -85,6 +109,7 @@ export function streamedRequest(
         : {}),
     };
     const request = (secure ? https : http).request(options);
+    let reached = false;
     let connected = false;
     let answered = false;
     let settled = false;
@@ -103,6 +128,9 @@ export function streamedRequest(
     const forget = () => signal.removeEventListener("abort", onAbort);
 
     request.on("socket", (socket) => {
+      socket.once("connect", () => {
+        reached = true;
+      });
       socket.once(secure ? "secureConnect" : "connect", () => {
         connected = true;
       });
@@ -110,14 +138,20 @@ export function streamedRequest(
     request.on("error", (error: Error) => {
       if (answered) return;
       forget();
+      const code = (error as { code?: unknown }).code;
+      const certificateRefused = secure && reached && !connected &&
+        typeof code === "string" && CERTIFICATE_REFUSALS.has(code);
+      // worded as fetch words it, so the client classifies it as fetch's
+      const message = `error sending request for url (${url}): ${
+        connected ? "connection error" : "client error (Connect)"
+      }: ${error.message}`;
       settle(() =>
         reject(
-          signal.aborted ? signal.reason : new TypeError(
-            `error sending request for url (${url}): ${
-              connected ? "connection error" : "client error (Connect)"
-            }: ${error.message}`,
-            { cause: error },
-          ),
+          signal.aborted
+            ? signal.reason
+            : certificateRefused
+            ? new StreamedTlsRefusedError(message, { cause: error })
+            : new TypeError(message, { cause: error }),
         )
       );
     });
@@ -192,11 +226,7 @@ const PROXY_VARIABLES = {
   "https:": ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"],
 } as const;
 
-/**
- * whether fetch would send a request for `url` through a proxy the environment
- * names, which node:http never does; any NO_PROXY entry not read as an exact
- * host or a domain suffix counts as not matching, so a doubt keeps fetch
- */
+/** node:http takes no proxy; a NO_PROXY entry it cannot read keeps fetch */
 export function proxiedByEnvironment(
   url: string,
   env: (name: string) => string | undefined = (name) => Deno.env.get(name),
@@ -219,14 +249,19 @@ export function proxiedByEnvironment(
 }
 
 /**
- * a trust store node:https can not build as fetch builds it: DENO_CERT or a
- * system store is added to by fetch's caCerts, while node's ca replaces it
+ * fetch's caCerts add to a store the user chose (DENO_CERT, DENO_TLS_CA_STORE)
+ * while node's ca replaces it; the store swamp itself sets at startup is not the
+ * user's, and a CA only it holds is reached by the retry through fetch
  */
 export function trustDiffersFromFetch(
   caCerts: readonly string[] | undefined,
   env: (name: string) => string | undefined = (name) => Deno.env.get(name),
+  setBySwamp: Readonly<Record<string, string>> = tlsTrustSetBySwamp(),
 ): boolean {
   if (caCerts === undefined || caCerts.length === 0) return false;
-  return (env("DENO_CERT") ?? "") !== "" ||
-    (env("DENO_TLS_CA_STORE") ?? "") !== "";
+  const userSet = (name: string) => {
+    const value = env(name) ?? "";
+    return value !== "" && setBySwamp[name] !== value;
+  };
+  return userSet("DENO_CERT") || userSet("DENO_TLS_CA_STORE");
 }

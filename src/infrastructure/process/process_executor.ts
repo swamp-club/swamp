@@ -317,7 +317,6 @@ class OutputBytes {
   }
 }
 
-/** returns the new length */
 function appendNormalized(
   view: Uint8Array,
   length: number,

@@ -27,7 +27,12 @@ import {
   trustDiffersFromFetch,
 } from "./serve_chunk_upload.ts";
 import { ServeDatastoreClient } from "./serve_datastore_client.ts";
-import { ServeUnreachableError } from "./serve_upstream_errors.ts";
+import {
+  ServeUnreachableError,
+  ServeUpstreamError,
+} from "./serve_upstream_errors.ts";
+import { ProcessRuntime } from "../runtime/process_runtime.ts";
+import { recordTlsTrustSetBySwamp } from "../runtime/tls_trust.ts";
 import { FileSystemStorage } from "../persistence/fs_datastore_storage.ts";
 import { withMockedEnv } from "../persistence/path_test_helpers.ts";
 
@@ -52,6 +57,28 @@ RP0TBl52/i+aVjxEvfAqjmcA+mQnypcqMYGO5RIT74UDCNsFlbRGHan3wRI46ZN6
 uoba+iqD3VNKG4vyegFvosVaJmdf9ocDw26cKX+4Gatb9+JV+2qwWOTGWiCiD7h9
 10GvPc1O/97+Wx4onjqXr/Z13qy+lC6D5ZCWinsLSTcHXex43oZV5nob8+YfDlIA
 Vw==
+-----END CERTIFICATE-----
+`;
+// test-only: a CA that signed nothing here, so it verifies no test server
+const UNRELATED_CA = `-----BEGIN CERTIFICATE-----
+MIIDNzCCAh+gAwIBAgIUZJZLGxfAG1dTTfl/vypyE3EXMtcwDQYJKoZIhvcNAQEL
+BQAwKjEoMCYGA1UEAwwfc3dhbXAgY2h1bmsgdXBsb2FkIHVucmVsYXRlZCBDQTAg
+Fw0yNjExMjkwNTEwNThaGA8yMTI2MTEwNTA1MTA1OFowKjEoMCYGA1UEAwwfc3dh
+bXAgY2h1bmsgdXBsb2FkIHVucmVsYXRlZCBDQTCCASIwDQYJKoZIhvcNAQEBBQAD
+ggEPADCCAQoCggEBAJZ5tAfI2nXZsV4muFobrjtYsDqHtfSACZD9wsFrWTM6CvBX
+R9UOHoNTIBsUu7lBUQKHClgeB0DQolpDbPhtotfwcGwn94/U+YVJOteCLDuv8nKn
+ZemB8QFCcJvaIWeeCmJd/H0XM7oknPjQlDE42AU+rwQnRZPwFNfXlMy0w0lUu1AJ
+4ku19jWo/7rDP7lwGAv4ccGpJ/SvXS+FZfcLtjW9jvjiJIobWBxayOu2wEGvfgJY
+BzG8Y/EPn9uOLUypJvIfZEAJagSdLqx8qc+IAfpjAm1MyxgE7drBDjP2yuUwQ6wv
+r8HCXmdZNBvZha61nj6M+XjbuAsQAzfg/VO0Sp0CAwEAAaNTMFEwHQYDVR0OBBYE
+FK/M/ivuTW6FEAWdfl3EAq8zrBXmMB8GA1UdIwQYMBaAFK/M/ivuTW6FEAWdfl3E
+Aq8zrBXmMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggEBAGnEv+mS
+BX1jVp+mcyAzCthK7Dd1Kj0tN8EbDRUOoUltMPruAzth6m8fhi5mFXH04kekrSVs
+PFy4a8p4L9bVvKL6KlygLJWZzm/7vefaOb7PiN8EVc3QNXkoJLUlNCCs/Kk+i4ep
+JTVnWOc+TjeLNZwOjElsA3oay/ql2juUbWmgRP74yIrWmGJTW6qNVZ8rPejDvdrv
+p4BP5JMkC2ZWXRZ4K3chkdD8/i+FmqNjAtDTWq++w42TwXsUF/OgfmwKo5UdWnQy
+RgQHNDNgqC7dSU6VWA5OE/iMUn/hdKbJlSZ54KTt6FqBx/NGWgrGIbd2FXimervw
+S/RCvIpdKHGPLLU=
 -----END CERTIFICATE-----
 `;
 const SERVER_CERT = `-----BEGIN CERTIFICATE-----
@@ -156,6 +183,20 @@ function memoryBody(
  * a serve stub on port 0 that records each request and answers it as serve's
  * chunk route does; `answer` may delay or replace the reply
  */
+/** every variable a fallback reads, unset unless a case sets it */
+const FALLBACK_ENV_CLEAR: Record<string, undefined> = {
+  HTTP_PROXY: undefined,
+  http_proxy: undefined,
+  HTTPS_PROXY: undefined,
+  https_proxy: undefined,
+  ALL_PROXY: undefined,
+  all_proxy: undefined,
+  NO_PROXY: undefined,
+  no_proxy: undefined,
+  DENO_CERT: undefined,
+  DENO_TLS_CA_STORE: undefined,
+};
+
 async function withStub(
   fn: (origin: string, received: Received[]) => Promise<void>,
   options: {
@@ -192,7 +233,14 @@ async function withStub(
   });
   const scheme = options.tls === true ? "https" : "http";
   try {
-    await fn(`${scheme}://localhost:${server.addr.port}`, received);
+    // a runtime of its own and an environment with no proxy or trust store
+    // set, so another test file's startup leaves no mark on the decision
+    await new ProcessRuntime("chunk-upload-test").run(() =>
+      withMockedEnv(
+        FALLBACK_ENV_CLEAR,
+        () => fn(`${scheme}://localhost:${server.addr.port}`, received),
+      )
+    );
   } finally {
     await server.shutdown();
   }
@@ -490,20 +538,6 @@ Deno.test({
   },
 });
 
-/** every variable a fallback reads, unset unless a case sets it */
-const FALLBACK_ENV_CLEAR: Record<string, undefined> = {
-  HTTP_PROXY: undefined,
-  http_proxy: undefined,
-  HTTPS_PROXY: undefined,
-  https_proxy: undefined,
-  ALL_PROXY: undefined,
-  all_proxy: undefined,
-  NO_PROXY: undefined,
-  no_proxy: undefined,
-  DENO_CERT: undefined,
-  DENO_TLS_CA_STORE: undefined,
-};
-
 const PROXY = "http://127.0.0.1:9";
 
 interface FallbackCase {
@@ -684,16 +718,218 @@ Deno.test("proxiedByEnvironment: a proxy for the URL's scheme applies unless NO_
   }
 });
 
-Deno.test("trustDiffersFromFetch: only CA certificates beside DENO_CERT or a chosen store differ", () => {
+Deno.test("trustDiffersFromFetch: only CA certificates beside a DENO_CERT or store the user set differ; the store swamp set at startup does not", () => {
   const env = (vars: Record<string, string>) => (name: string) => vars[name];
+  const swampStore = { DENO_TLS_CA_STORE: "system,mozilla" };
   assertEquals(
-    trustDiffersFromFetch(undefined, env({ DENO_CERT: "x" })),
+    trustDiffersFromFetch(undefined, env({ DENO_CERT: "x" }), {}),
     false,
   );
-  assertEquals(trustDiffersFromFetch(["ca"], env({})), false);
-  assertEquals(trustDiffersFromFetch(["ca"], env({ DENO_CERT: "x" })), true);
+  assertEquals(trustDiffersFromFetch(["ca"], env({}), {}), false);
   assertEquals(
-    trustDiffersFromFetch(["ca"], env({ DENO_TLS_CA_STORE: "system" })),
+    trustDiffersFromFetch(["ca"], env({ DENO_CERT: "x" }), {}),
     true,
   );
+  assertEquals(
+    trustDiffersFromFetch(["ca"], env({ DENO_TLS_CA_STORE: "system" }), {}),
+    true,
+  );
+  assertEquals(
+    trustDiffersFromFetch(
+      ["ca"],
+      env({ DENO_TLS_CA_STORE: "system,mozilla" }),
+      swampStore,
+    ),
+    false,
+    "the store swamp set",
+  );
+  assertEquals(
+    trustDiffersFromFetch(
+      ["ca"],
+      env({ DENO_TLS_CA_STORE: "system" }),
+      swampStore,
+    ),
+    true,
+    "a store the user changed after",
+  );
+  assertEquals(
+    trustDiffersFromFetch(
+      ["ca"],
+      env({ DENO_TLS_CA_STORE: "system,mozilla", DENO_CERT: "x" }),
+      swampStore,
+    ),
+    true,
+    "the user's DENO_CERT beside swamp's store",
+  );
+});
+
+Deno.test("ServeDatastoreClient.putChunkFile: the trust store swamp set at startup keeps streaming; the same variable with the user's value goes through fetch", async () => {
+  const bytes = bytesOf(64 * 1024);
+  const sha256 = await sha256Hex(bytes);
+  await withStub(async (origin, received) => {
+    recordTlsTrustSetBySwamp({ DENO_TLS_CA_STORE: "system,mozilla" });
+    for (
+      const [store, throughFetch] of [
+        ["system,mozilla", false],
+        ["system", true],
+      ] as const
+    ) {
+      const fetched: string[] = [];
+      const client = new ServeDatastoreClient({
+        baseUrl: origin,
+        caCerts: [TEST_CA],
+        httpClient: () => Deno.createHttpClient({ caCerts: [TEST_CA] }),
+        streamChunkUploads: true,
+        fetch: (input, init) => {
+          fetched.push(String(input));
+          return fetch(input, init);
+        },
+      });
+      try {
+        await withMockedEnv(
+          { DENO_TLS_CA_STORE: store },
+          () => client.putChunkFile(sha256, memoryBody(bytes), NEVER),
+        );
+      } finally {
+        client.close();
+      }
+      assertEquals(fetched.length, throughFetch ? 1 : 0, store);
+    }
+    assertEquals(received.length, 2);
+    for (const entry of received) assertEquals(entry.sha256, sha256);
+  }, { tls: true });
+});
+
+/** a client whose node:https and fetch each trust what they are given */
+function retryingClient(
+  origin: string,
+  trust: { readonly node: string; readonly fetch: string },
+): {
+  readonly client: ServeDatastoreClient;
+  readonly fetched: (Deno.HttpClient | undefined)[];
+  readonly made: Deno.HttpClient[];
+} {
+  const fetched: (Deno.HttpClient | undefined)[] = [];
+  const made: Deno.HttpClient[] = [];
+  const client = new ServeDatastoreClient({
+    baseUrl: origin,
+    caCerts: [trust.node],
+    httpClient: () => {
+      const http = Deno.createHttpClient({ caCerts: [trust.fetch] });
+      made.push(http);
+      return http;
+    },
+    maxAttempts: 1,
+    streamChunkUploads: true,
+    fetch: (input, init) => {
+      fetched.push((init as { client?: Deno.HttpClient } | undefined)?.client);
+      return fetch(input, init);
+    },
+  });
+  return { client, fetched, made };
+}
+
+Deno.test("ServeDatastoreClient.putChunkFile: a certificate no configured CA signed is refused streamed, then through fetch under the same CA certificates, and serve receives nothing", async () => {
+  const bytes = bytesOf(64 * 1024);
+  const sha256 = await sha256Hex(bytes);
+  await withStub(async (origin, received) => {
+    const { client, fetched, made } = retryingClient(origin, {
+      node: UNRELATED_CA,
+      fetch: UNRELATED_CA,
+    });
+    try {
+      const error = await assertRejects(
+        () => client.putChunkFile(sha256, memoryBody(bytes), NEVER),
+        ServeUnreachableError,
+      );
+      assertEquals(error.sent, "never");
+    } finally {
+      client.close();
+    }
+    assertEquals(fetched.length, 1, "tried through fetch once");
+    assertEquals(made.length, 1);
+    assert(fetched[0] === made[0], "fetch used the client's own CA client");
+    assertEquals(received.length, 0);
+  }, { tls: true });
+});
+
+Deno.test("ServeDatastoreClient.putChunkFile: a CA only fetch's trust holds is reached by sending once more through fetch", async () => {
+  const bytes = bytesOf(256 * 1024 + 3);
+  const sha256 = await sha256Hex(bytes);
+  await withStub(async (origin, received) => {
+    const { client, fetched } = retryingClient(origin, {
+      node: UNRELATED_CA,
+      fetch: TEST_CA,
+    });
+    try {
+      assertEquals(
+        await client.putChunkFile(sha256, memoryBody(bytes), NEVER),
+        { sha256, size: bytes.byteLength },
+      );
+    } finally {
+      client.close();
+    }
+    assertEquals(fetched.length, 1);
+    assertEquals(received.length, 1);
+    assertEquals(received[0].sha256, sha256);
+    assertEquals(received[0].length, bytes.byteLength);
+  }, { tls: true });
+});
+
+Deno.test("ServeDatastoreClient.putChunkFile: a failure other than a refused certificate, or one after the upload began, is never sent again through fetch", async () => {
+  const bytes = bytesOf(64 * 1024);
+  const sha256 = await sha256Hex(bytes);
+  // a port nothing listens on: refused before any TLS
+  const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
+  const closedPort = (listener.addr as Deno.NetAddr).port;
+  listener.close();
+  const refused = retryingClient(`https://localhost:${closedPort}`, {
+    node: TEST_CA,
+    fetch: TEST_CA,
+  });
+  try {
+    const error = await assertRejects(
+      () =>
+        withMockedEnv(
+          FALLBACK_ENV_CLEAR,
+          () => refused.client.putChunkFile(sha256, memoryBody(bytes), NEVER),
+        ),
+      ServeUnreachableError,
+    );
+    assertEquals(error.sent, "never");
+  } finally {
+    refused.client.close();
+  }
+  assertEquals(refused.fetched.length, 0, "a refused connection");
+
+  await withStub(async (origin) => {
+    const failing = retryingClient(origin, { node: TEST_CA, fetch: TEST_CA });
+    try {
+      await assertRejects(
+        () => failing.client.putChunkFile(sha256, memoryBody(bytes), NEVER),
+        ServeUpstreamError,
+      );
+      await assertRejects(
+        () =>
+          failing.client.putChunkFile(
+            sha256,
+            memoryBody(bytes, bytes.byteLength + 9),
+            NEVER,
+          ),
+        StreamedBodyChangedError,
+      );
+    } finally {
+      failing.client.close();
+    }
+    assertEquals(failing.fetched.length, 0, "an answer or a changed body");
+  }, {
+    tls: true,
+    answer: () =>
+      Promise.resolve(
+        Response.json(
+          { error: { code: "internal_error", message: "store failed" } },
+          { status: 500 },
+        ),
+      ),
+  });
 });
