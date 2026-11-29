@@ -31,6 +31,7 @@ import { resolveSourceBaseDirs } from "../../infrastructure/persistence/git_work
 import { existsSync } from "@std/fs/exists";
 import { ExtensionCatalogStore } from "../../infrastructure/persistence/extension_catalog_store.ts";
 import { swampPath } from "../../infrastructure/persistence/paths.ts";
+import { canonicalizePathFor } from "../../infrastructure/persistence/canonicalize_path.ts";
 import { removeSourceSkills } from "./source_skills.ts";
 
 export interface SourceRemoveDeps {
@@ -40,6 +41,15 @@ export interface SourceRemoveDeps {
   purgeCatalogByPrefix: (prefix: string) => number;
   expandPath: (path: string) => Promise<string[]>;
   removeSkills: (skillNames: string[]) => Promise<void>;
+}
+
+/**
+ * the catalog keys rows by canonical path and matches a prefix with LIKE, so
+ * without the trailing slash source ext would also take rows under extensions
+ */
+export function catalogPrefixFor(path: string, isWindows: boolean): string {
+  const canonical = canonicalizePathFor(path, isWindows);
+  return canonical.endsWith("/") ? canonical : `${canonical}/`;
 }
 
 export async function createSourceRemoveDeps(
@@ -59,7 +69,9 @@ export async function createSourceRemoveDeps(
       if (!existsSync(dbPath)) return 0;
       const catalog = new ExtensionCatalogStore(dbPath);
       try {
-        return catalog.removeBySourcePrefix(prefix);
+        return catalog.removeBySourcePrefix(
+          catalogPrefixFor(prefix, Deno.build.os === "windows"),
+        );
       } finally {
         catalog.close();
       }
