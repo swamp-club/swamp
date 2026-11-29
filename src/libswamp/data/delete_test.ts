@@ -536,3 +536,45 @@ Deno.test("dataBatchDelete: an integration's record stays when the preview fails
   }
   assertEquals(removed, []);
 });
+
+Deno.test("dataDelete and dataBatchDelete: pass force to the service only when asked", async () => {
+  const forced: Array<boolean | undefined> = [];
+  const deps = makeDeps({
+    delete: (_ref, _name, _version, _byId, _expected, force) => {
+      forced.push(force);
+      return Promise.resolve({
+        modelId: "def-1",
+        modelName: "my-model",
+        modelType: "test/example",
+        dataName: "my-data",
+        versionsDeleted: 1,
+      });
+    },
+    batchDelete: (_ref, _filter, force) => {
+      forced.push(force);
+      return Promise.resolve({
+        modelId: "def-1",
+        modelName: "my-model",
+        modelType: "test/example",
+        deleted: [],
+        failed: [],
+        totalDeleted: 0,
+        totalVersionsDeleted: 0,
+      });
+    },
+  });
+  const ctx = createLibSwampContext();
+  await collect(dataDelete(ctx, deps, { modelIdOrName: "m", dataName: "d" }));
+  await collect(
+    dataDelete(ctx, deps, { modelIdOrName: "m", dataName: "d", force: true }),
+  );
+  await collect(
+    dataBatchDelete(ctx, deps, {
+      modelIdOrName: "m",
+      filter: { kind: "all" },
+      dryRun: false,
+      force: true,
+    }),
+  );
+  assertEquals(forced, [undefined, true, true]);
+});

@@ -23,6 +23,10 @@ import type { Data } from "./data.ts";
 import type { Lifetime } from "./data_metadata.ts";
 import { parseDataDuration } from "./duration.ts";
 import type { UnifiedDataRepository } from "./repositories.ts";
+import {
+  ContentRefPins,
+  deleteNameKeepingPinned,
+} from "./content_ref_pins.ts";
 import type { WorkflowRunRepository } from "../workflows/repositories.ts";
 import type { ModelType } from "../models/model_type.ts";
 import {
@@ -51,6 +55,8 @@ export interface LifecycleGCResult {
   dataEntriesExpired: number;
   versionsDeleted: number;
   bytesReclaimed: number;
+  /** versions kept past their lifetime or limit because a log still shows them */
+  versionsPinned?: number;
   dryRun: boolean;
   expiredEntries: Array<{
     type: string;
@@ -65,6 +71,8 @@ export interface DataRetentionResult {
   entriesDeleted: number;
   versionsDeleted: number;
   bytesReclaimed: number;
+  /** aged versions kept because a surviving log still shows them */
+  versionsPinned?: number;
   more: boolean;
   /**
    * names whose deletion failed and were skipped; retention left them in place,
@@ -117,6 +125,8 @@ export interface DeclaredLimitBatchResult {
   bytesReclaimed: number;
   touched: string[];
   failed: number;
+  /** kept for a surviving log; never counted as failed */
+  versionsPinned?: number;
   more: boolean;
 }
 
@@ -390,43 +400,62 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
 
     let versionsDeleted = 0;
     let bytesReclaimed = 0;
+    let versionsPinned = 0;
     const expiredEntries: LifecycleGCResult["expiredEntries"] = [];
+    const pins = new ContentRefPins(this.dataRepo);
 
-    for (const expired of expiredData) {
+    const expire = async (
+      expired: ExpiredDataInfo,
+      versions?: readonly number[],
+    ) => {
       const { type, modelId, dataName } = expired;
-
-      const versions = await this.dataRepo.listVersions(
+      const listed = versions ??
+        await this.dataRepo.listVersions(type, modelId, dataName);
+      // measured before the removal takes the files
+      const sizes = new Map<number, number>();
+      for (const version of listed) {
+        sizes.set(
+          version,
+          await this.storedSize(type, modelId, dataName, version),
+        );
+      }
+      const removal = await deleteNameKeepingPinned(
+        this.dataRepo,
+        pins,
         type,
         modelId,
         dataName,
+        { dryRun, versions: listed },
       );
-
-      for (const version of versions) {
-        const contentPath = this.dataRepo.getContentPath(
-          type,
-          modelId,
-          dataName,
-          version,
-        );
-        try {
-          const stat = await Deno.stat(contentPath);
-          bytesReclaimed += stat.size;
-        } catch {
-          // Ignore stat errors for missing files
-        }
+      for (const version of removal.deleted) {
+        bytesReclaimed += sizes.get(version) ?? 0;
       }
-      versionsDeleted += versions.length;
+      versionsDeleted += removal.deleted.length;
+      return removal;
+    };
 
-      if (!dryRun) {
-        await this.dataRepo.delete(type, modelId, dataName);
+    // a name kept for a log goes again after the rest, its log among them
+    const kept: Array<{ expired: ExpiredDataInfo; pinned: number[] }> = [];
+    const counts = new Map<ExpiredDataInfo, number>();
+    for (const expired of expiredData) {
+      const removal = await expire(expired);
+      counts.set(expired, removal.deleted.length);
+      if (removal.pinned.length > 0) {
+        kept.push({ expired, pinned: removal.pinned });
       }
-
+    }
+    for (const { expired, pinned } of kept) {
+      const removal = await expire(expired, pinned);
+      counts.set(expired, counts.get(expired)! + removal.deleted.length);
+      versionsPinned += removal.pinned.length;
+    }
+    for (const expired of expiredData) {
       expiredEntries.push({
-        type: type.toDirectoryPath(),
-        modelId,
-        dataName,
+        type: expired.type.toDirectoryPath(),
+        modelId: expired.modelId,
+        dataName: expired.dataName,
         reason: expired.reason,
-        versionCount: versions.length,
+        versionCount: counts.get(expired)!,
       });
     }
 
@@ -444,6 +473,7 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
         );
         versionsDeleted += result.versionsRemoved;
         bytesReclaimed += result.bytesReclaimed;
+        versionsPinned += result.versionsPinned ?? 0;
       } catch (error) {
         logger.error(
           "Error running GC on {path}",
@@ -456,9 +486,29 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
       dataEntriesExpired: expiredEntries.length,
       versionsDeleted,
       bytesReclaimed,
+      versionsPinned,
       dryRun,
       expiredEntries,
     };
+  }
+
+  private async storedSize(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version: number,
+  ): Promise<number> {
+    try {
+      const contentPath = this.dataRepo.getContentPath(
+        type,
+        modelId,
+        dataName,
+        version,
+      );
+      return (await Deno.stat(contentPath)).size;
+    } catch {
+      return 0;
+    }
   }
 
   async deleteDataOlderThan(
@@ -472,10 +522,15 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
       bytesReclaimed: 0,
       more: false,
       failed: 0,
+      versionsPinned: 0,
       dryRun,
     };
     const repo = this.dataRepo;
     if (!repo.findVersionsCreatedBefore) return result;
+    const pins = new ContentRefPins(repo);
+    const keep = (count: number) => {
+      result.versionsPinned = (result.versionsPinned ?? 0) + count;
+    };
 
     // Names already settled (deleted whole, or skipped) and versions already
     // counted. A dry run deletes nothing, so later pages list them again.
@@ -508,7 +563,7 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
         else groups.set(key, [aged]);
       }
 
-      for (const [nameKey, group] of groups) {
+      for (const [nameKey, group] of await this.logGroupsFirst(groups, pins, isExempt)) {
         if (settledNames.has(nameKey)) continue;
         const { type, modelId, dataName } = group[0];
         if (isExempt(type.normalized)) {
@@ -555,8 +610,15 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
             // the per-version path keeps it and re-points latest
             const listed = versions.filter((v) => v <= latestVersion)
               .sort((a, b) => a - b);
+            const pinned = await pins.pinnedVersions(
+              type,
+              modelId,
+              dataName,
+              listed,
+            );
+            const removable = listed.filter((v) => !pinned.has(v));
             let bytes = 0;
-            for (const version of listed) {
+            for (const version of removable) {
               bytes += sizes.get(version) ??
                 (await repo.findByName(type, modelId, dataName, version))
                   ?.size ??
@@ -575,14 +637,20 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
                   newest,
                 );
               }
-              for (const version of listed) {
+              for (const version of removable) {
                 await repo.delete(type, modelId, dataName, version);
+                await pins.release(type, modelId, dataName, version);
+              }
+            } else {
+              for (const version of removable) {
+                await pins.release(type, modelId, dataName, version);
               }
             }
             settledNames.add(nameKey);
-            result.entriesDeleted++;
-            result.versionsDeleted += listed.length;
+            if (pinned.size === 0) result.entriesDeleted++;
+            result.versionsDeleted += removable.length;
             result.bytesReclaimed += bytes;
+            keep(pinned.size);
             continue;
           }
 
@@ -597,10 +665,21 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
               result.more = true;
               return result;
             }
+            countedVersions.add(versionKey);
+            const pinned = await pins.pinnedVersions(
+              type,
+              modelId,
+              dataName,
+              [aged.version],
+            );
+            if (pinned.size > 0) {
+              keep(1);
+              continue;
+            }
             if (!dryRun) {
               await repo.delete(type, modelId, dataName, aged.version);
             }
-            countedVersions.add(versionKey);
+            await pins.release(type, modelId, dataName, aged.version);
             result.versionsDeleted++;
             result.bytesReclaimed += aged.size;
           }
@@ -628,6 +707,31 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
     return result;
   }
 
+  /**
+   * a page's names holding referencing logs go first, so a log aged out with
+   * its result releases it within the page
+   */
+  private async logGroupsFirst<T extends { type: ModelType; modelId: string; dataName: string }>(
+    groups: Map<string, T[]>,
+    pins: ContentRefPins,
+    isExempt: (modelType: string) => boolean,
+  ): Promise<Array<[string, T[]]>> {
+    const first: Array<[string, T[]]> = [];
+    const rest: Array<[string, T[]]> = [];
+    for (const entry of groups) {
+      const { type, modelId, dataName } = entry[1][0];
+      let holdsLogs = false;
+      try {
+        holdsLogs = !isExempt(type.normalized) &&
+          (await pins.logNames(type, modelId)).has(dataName);
+      } catch {
+        // the name's own pin check fails again and counts it failed
+      }
+      (holdsLogs ? first : rest).push(entry);
+    }
+    return [...first, ...rest];
+  }
+
   async deleteVersionsBeyondDeclaredLimits(options: {
     limit: number;
     scan: DeclaredLimitScan;
@@ -653,6 +757,7 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
       bytesReclaimed: batch.bytesReclaimed,
       touched: batch.touched,
       failed: batch.failed,
+      versionsPinned: batch.versionsPinned ?? 0,
       more: batch.cursor !== undefined,
     };
   }
@@ -739,14 +844,31 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
     let dataEntriesReclaimed = 0;
     const reclaimedModels: OrphanReclamationResult["reclaimedModels"] = [];
 
+    const pins = new ContentRefPins(this.dataRepo);
     for (const orphan of orphans) {
-      versionsDeleted += orphan.versionCount;
       bytesReclaimed += orphan.bytesReclaimed;
       dataEntriesReclaimed += orphan.dataNames.length;
 
-      if (!dryRun) {
-        for (const name of orphan.dataNames) {
-          await this.dataRepo.delete(orphan.type, orphan.modelId, name);
+      if (dryRun) {
+        versionsDeleted += orphan.versionCount;
+      } else {
+        // the model's logs go first, so each releases the result it shows
+        const names = await pins.logsFirst(
+          orphan.type,
+          orphan.modelId,
+          orphan.dataNames,
+          (name) => name,
+        );
+        for (const name of names) {
+          const removal = await deleteNameKeepingPinned(
+            this.dataRepo,
+            pins,
+            orphan.type,
+            orphan.modelId,
+            name,
+            { dryRun: false },
+          );
+          versionsDeleted += removal.deleted.length;
         }
       }
 

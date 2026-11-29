@@ -47,6 +47,8 @@ class FakeDataRepository {
     return Promise.resolve(this.versionsByName.get(dataName) ?? []);
   };
 
+  findByName = (): Promise<null> => Promise.resolve(null);
+
   findAllForModel = (
     _type: ModelType,
     _modelId: string,

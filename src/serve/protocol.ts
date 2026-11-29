@@ -566,6 +566,8 @@ export interface DataDeletePayload {
   modelIdOrName: string;
   dataName: string;
   version?: number;
+  /** delete a result a surviving log still shows */
+  force?: boolean;
 }
 
 export interface DataRenamePayload {

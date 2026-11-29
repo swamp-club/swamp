@@ -355,6 +355,13 @@ Deno.test("shellModel.type equals SHELL_MODEL_TYPE", () => {
   assertEquals(shellModel.type.equals(SHELL_MODEL_TYPE), true);
 });
 
+Deno.test("shellModel: the result keeps five more versions than the log", () => {
+  const log = shellModel.files?.["log"]?.garbageCollection;
+  const result = shellModel.resources?.["result"]?.garbageCollection;
+  assertEquals(typeof log, "number");
+  assertEquals(result, (log as number) + 5);
+});
+
 Deno.test("ShellInputAttributesSchema: run is declared foreign template text", () => {
   assertEquals(extractForeignTemplateFields(ShellInputAttributesSchema), [
     "run",
