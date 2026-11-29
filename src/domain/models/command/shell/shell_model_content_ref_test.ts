@@ -21,6 +21,7 @@ import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { join } from "@std/path";
 import fc from "fast-check";
 import { getLogger } from "@logtape/logtape";
+import { SecretRedactor } from "../../../secrets/mod.ts";
 import {
   outputLogStream,
   SHELL_MODEL_TYPE,
@@ -89,6 +90,8 @@ interface RunOptions {
   stderr?: string;
   exitCode?: number;
   behaviorName?: string;
+  /** a secret registered for the run, as a vault-using step has */
+  secret?: string;
   /** a writer as a context without the stamp hands out */
   plainFileWriter?: boolean;
   /** what the method's repository finds for the result's catalog record */
@@ -121,6 +124,11 @@ async function runShell(
   );
   const modelId = crypto.randomUUID();
   const behaviorName = options.behaviorName ?? BEHAVIOR;
+  const redactor = options.secret === undefined ? undefined : (() => {
+    const r = new SecretRedactor();
+    r.addSecret(options.secret!);
+    return r;
+  })();
   const { writeResource } = createResourceWriter(
     repo,
     SHELL_MODEL_TYPE,
@@ -131,6 +139,10 @@ async function runShell(
     undefined,
     undefined,
     BEHAVIOR,
+    undefined,
+    undefined,
+    undefined,
+    redactor,
   );
   const { createFileWriter } = createFileWriterFactory(
     repo,
@@ -159,6 +171,7 @@ async function runShell(
     },
     methodName: "execute",
     logger: getLogger(["test"]),
+    ...(redactor ? { redactor } : {}),
     dataRepository: options.catalogRecord
       ? Object.assign(Object.create(repo), {
         findByName: async (
@@ -409,6 +422,10 @@ posixOnlyTest(
     await withDir(async (dir) => {
       // a writer without swamp's stamp, as a remote worker's
       assertInline(await runShell(dir, stdout, { plainFileWriter: true }));
+      // a run with secrets, whose result the writer redacts again
+      assertInline(
+        await runShell(dir, `${stdout}"sec\nret"`, { secret: 'sec\nret"' }),
+      );
       // no checksum reported and no catalog record to take it from
       assertInline(
         await runShell(dir, stdout, {

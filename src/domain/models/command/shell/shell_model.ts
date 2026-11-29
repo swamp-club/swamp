@@ -498,6 +498,8 @@ async function referencingLog(
   stderr: string,
 ): Promise<Uint8Array | undefined> {
   if (!stampsContentRef(writer)) return undefined;
+  // the writer redacts the result's JSON text again, so its stdout can differ
+  if (context.redactor?.hasSecrets) return undefined;
   if (Object.hasOwn(result.tags, SENSITIVE_FIELDS_TAG)) return undefined;
   if (!utf8LengthExceeds(stdout, STORED_LOG_PAST_BYTES)) return undefined;
   const sha256 = result.sha256 ?? await catalogChecksum(context, result);
