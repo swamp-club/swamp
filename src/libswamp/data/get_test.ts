@@ -40,6 +40,10 @@ import {
   ResourceLoadGuard,
   ResourceTooLargeToLoadError,
 } from "../../domain/data/resource_load_guard.ts";
+import {
+  CONTENT_REF_KIND_SHELL_STDOUT,
+  contentRefTags,
+} from "../../domain/data/log_content_ref.ts";
 
 function makeModelType(): ModelType {
   return ModelType.create("model/type");
@@ -1114,3 +1118,59 @@ Deno.test("dataGet refuses workflow-scoped content on its byte length when no si
     "my-model/output",
   );
 });
+
+const REFERENCED_LOG_TAGS = contentRefTags({
+  kind: CONTENT_REF_KIND_SHELL_STDOUT,
+  modelType: "model/type",
+  modelId: "00000000-0000-4000-8000-000000000001",
+  dataId: "result-1",
+  name: "result",
+  version: 1,
+  sha256: "a".repeat(64),
+  logicalSize: 400,
+  logicalSha256: "b".repeat(64),
+});
+
+for (const scope of ["model", "workflow"] as const) {
+  Deno.test(`dataGet: a ${scope}-scoped referenced log is refused on its logical size before it is read`, async () => {
+    let reads = 0;
+    const log: DataItem = {
+      ...makeDataItem(),
+      name: "log",
+      contentType: "text/plain",
+      tags: { modelName: "my-model", ...REFERENCED_LOG_TAGS },
+      size: 40,
+    };
+    const deps = makeDeps({
+      // a heap of 1000 bytes refuses an item past a third of it: the stored
+      // 40 bytes pass, the logical 400 do not
+      loadGuard: new ResourceLoadGuard({
+        heapLimitBytes: () => 1000,
+        heapUsedBytes: () => 0,
+      }, 50),
+      findDataByName: () => Promise.resolve(log),
+      findDataInWorkflowRun: () =>
+        Promise.resolve({
+          item: {
+            data: log,
+            modelType: makeModelType(),
+            modelId: makeDefinition().id,
+            modelName: "my-model",
+            jobName: "main",
+            stepName: "build",
+            contentPath: "/abs/path/to/data",
+          },
+          otherProducers: [],
+        }),
+      getContent: () => {
+        reads++;
+        return Promise.resolve(new TextEncoder().encode("x"));
+      },
+    });
+    await assertRejects(
+      () => completedData(deps, scope),
+      ResourceTooLargeToLoadError,
+    );
+    assertEquals(reads, 0);
+  });
+}
