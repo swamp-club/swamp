@@ -9951,7 +9951,17 @@ offers a grant before it is committed. A reconcile that failed or was
 deferred still ends in that load. Spans time each part
 (`swamp.serve.lead.grant_config.*`, `swamp.access.grants_reconcile.*`,
 `swamp.access.policy.build` with its queue wait, reads and compile, and
-`swamp.serve.policy_release.write`). A node without the lease defers its
+`swamp.serve.policy_release.write`). A promoted node's Litestream sidecar,
+whose first full image competes with the lead's work for CPU and disk, starts
+only after the policy step and before the role flips
+(`holdV3Writer({ deferReplication })`, `startDeferredV3Replication`). Its
+lead commits land in the copy meanwhile, with the WAL kept, and the first image
+holds them; confirms wait for the sidecar's start. Nothing is acknowledged to
+a caller during the lead (its writes go to the leader it replaces), members see
+only confirmed commits, and a crash before the start loses only lead work the
+next leader redoes. Serve's own background confirms that do not finish warn
+that the change is committed locally and replicates with the next sync. A node
+without the lease defers its
 grants poller's reconcile (`"deferred"`), so the change is tried again at
 the next poll and applied once it leads. A follower's collective refresh
 writes nothing and still updates its own connections. A peer reconciliation

@@ -38,6 +38,7 @@ import type { ModelType } from "../domain/models/model_type.ts";
 import type { FileGrantStore } from "../domain/access/grant_file_reconciler.ts";
 import { GrantsDirectoryPoller } from "../domain/access/grants_directory_poller.ts";
 import { PolicySnapshotLoader } from "../domain/access/policy_snapshot_loader.ts";
+import { V3ReplicationError } from "../domain/datastore_v3/litestream_replication.ts";
 import {
   applyGrantConfigAtLead,
   applyGrantConfigThenBuildPolicy,
@@ -196,10 +197,34 @@ Deno.test("applyGrantConfigAtLead: a failed confirm still warns replicating fail
   });
   assertEquals(warnings.length, 1);
   assert(
-    warnings[0].includes("Replicating the grant config failed") &&
-      warnings[0].includes("bucket unreachable"),
+    warnings[0].includes(
+      "The grant config is committed locally and replicates with the next sync",
+    ) && warnings[0].includes("bucket unreachable"),
     warnings[0],
   );
+});
+
+Deno.test("applyGrantConfigAtLead: an unconfirmed grant config warns in serve's words, not a command's", async () => {
+  const publish = new GrantConfigPublish({
+    confirmReplicated: () =>
+      Promise.reject(
+        new V3ReplicationError("the sync did not finish within 10s"),
+      ),
+    timeoutMs: () => TIMEOUT_MS,
+    timer: new FakeTimer(),
+  });
+  const warnings = await capturingWarnings(async () => {
+    await applyGrantConfigAtLead({
+      commit: async () => {},
+      reconcile: async () => {},
+      publish,
+    });
+    await publish.settled();
+  });
+  assertEquals(warnings, [
+    "The grant config is committed locally and replicates with the next " +
+    "sync; its confirm did not finish: the sync did not finish within 10s",
+  ]);
 });
 
 Deno.test("GrantConfigPublish.settled: waits for the background confirm to settle", async () => {

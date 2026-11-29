@@ -825,6 +825,7 @@ import {
   keepV3WriterMarkers,
   onV3CommitOutcome,
   refreshV3FollowerCopy,
+  startDeferredV3Replication,
   startV3ReplicationUpkeep,
   v3CommitFeedSource,
   v3CommitMark,
@@ -9748,6 +9749,59 @@ export const serveCommand = new Command()
         serveFollowerFeed = followerFeed;
         serveFollowerEffectsReachNow = () => followerPolicy.effectsReachNow();
       }
+      // a promoted node's lead work, run while it still answers as a follower
+      const leadAsPromoted = async (stopped: () => boolean): Promise<void> => {
+        // a promotion that shutdown stops runs no further step: the lease
+        // is released beside it
+        const leaderStep = (what: string, step: () => Promise<void>) =>
+          stopped() ? Promise.resolve() : leaderStepOnce(what, step);
+        // Before its role flips: what its takeover restored reaches the
+        // catalog and policy before it leads on them.
+        await leaderStep(
+          "applying the commits the takeover restored",
+          async () => {
+            await connectionCtx.commitFeed?.datastore.catchUp();
+            serveCommitEffects?.poke();
+            await serveCommitEffects?.settled();
+          },
+        );
+        if (stopped()) return;
+        // armed detached so the leader's timers never join the takeover's trace
+        runDetached(() => {
+          v3Maintenance?.start();
+          v3Replication ??= startV3ReplicationUpkeep(
+            resolvedRepoDir,
+            location,
+          );
+        });
+        // Before any lease request or commit is taken as leader.
+        await adoptKeptLeases(location);
+        leaderWorkStarted = true;
+        for (const start of leaderStarts.splice(0)) runDetached(start);
+        await leaderStep(
+          "settling the runs left running",
+          async () =>
+            await settleLeftRuns(
+              await repoContext.workflowRunRepo.findGlobalByStatus("running"),
+            ),
+        );
+        await leaderStep(
+          "reconciling other instances' runs",
+          reconcileRemoteAtLead,
+        );
+        await leaderStep("replaying pending runs", replayPendingAtLead);
+        await leaderStep(
+          "continuing interrupted runs",
+          () => continueInterruptedAtLead("lead"),
+        );
+        // a takeover releases held changes, as a restart does: a follower's
+        // policy was the old leader's release, not the latest grants
+        await applyGrantConfigThenBuildPolicy({
+          applyGrantConfig: applyGrantConfigAtLead,
+          loader: policySnapshotLoader,
+          step: leaderStep,
+        });
+      };
       const leadership = new ServeLeadership({
         instanceId,
         ...(leaderAddress !== undefined ? { address: leaderAddress } : {}),
@@ -9780,6 +9834,8 @@ export const serveCommand = new Command()
               abandonFollowAfterMs: FOLLOW_HUNG_AFTER_MS,
               ownerCheck: { as: "serve", address: ownerAddress },
               ttlMs: SERVE_WRITER_LEASE_TTL_MS,
+              // its first full image would compete with the lead's work
+              deferReplication: true,
             }),
         },
         store: controlPlaneStore,
@@ -9792,56 +9848,13 @@ export const serveCommand = new Command()
             bootLead = false;
             return;
           }
-          // a promotion that shutdown stops runs no further step: the lease
-          // is released beside it
-          const leaderStep = (what: string, step: () => Promise<void>) =>
-            stopped() ? Promise.resolve() : leaderStepOnce(what, step);
-          // Before its role flips: what its takeover restored reaches the
-          // catalog and policy before it leads on them.
-          await leaderStep(
-            "applying the commits the takeover restored",
-            async () => {
-              await connectionCtx.commitFeed?.datastore.catchUp();
-              serveCommitEffects?.poke();
-              await serveCommitEffects?.settled();
-            },
-          );
-          if (stopped()) return;
-          // armed detached so the leader's timers never join the takeover's trace
-          runDetached(() => {
-            v3Maintenance?.start();
-            v3Replication ??= startV3ReplicationUpkeep(
-              resolvedRepoDir,
-              location,
-            );
-          });
-          // Before any lease request or commit is taken as leader.
-          await adoptKeptLeases(location);
-          leaderWorkStarted = true;
-          for (const start of leaderStarts.splice(0)) runDetached(start);
-          await leaderStep(
-            "settling the runs left running",
-            async () =>
-              await settleLeftRuns(
-                await repoContext.workflowRunRepo.findGlobalByStatus("running"),
-              ),
-          );
-          await leaderStep(
-            "reconciling other instances' runs",
-            reconcileRemoteAtLead,
-          );
-          await leaderStep("replaying pending runs", replayPendingAtLead);
-          await leaderStep(
-            "continuing interrupted runs",
-            () => continueInterruptedAtLead("lead"),
-          );
-          // a takeover releases held changes, as a restart does: a follower's
-          // policy was the old leader's release, not the latest grants
-          await applyGrantConfigThenBuildPolicy({
-            applyGrantConfig: applyGrantConfigAtLead,
-            loader: policySnapshotLoader,
-            step: leaderStep,
-          });
+          try {
+            await leadAsPromoted(stopped);
+          } finally {
+            // the sidecar's first full image starts after the lead's work and
+            // before the role flips; a stopping node's teardown drops it
+            if (!stopped()) startDeferredV3Replication(location.path);
+          }
         },
         // as the leader, so its writes and fire claims are not refused, and
         // after the grant config, which authorizes the catch-up run

@@ -81,6 +81,7 @@ import {
 import {
   peekDatastoreOwner,
   peekHighWaterCursor,
+  stopAutoCheckpointAt,
 } from "./sqlite_commit_store.ts";
 import { prewarmForBacklog } from "./recovery_prewarm.ts";
 import { minOf } from "../../domain/array_extrema.ts";
@@ -252,6 +253,14 @@ export function v3ServeControlPlaneAt(
   return v3NamespacedStore(v3ControlPlaneAt(location.path), location.namespace);
 }
 
+interface DeferredSidecar {
+  readonly start: () => Promise<void>;
+  /** settles once the sidecar is held, its start failed, or teardown dropped it */
+  readonly started: Promise<void>;
+  readonly settle: () => void;
+  running: Promise<void> | undefined;
+}
+
 /** this process runtime's handles, holds and serve registrations */
 interface RepoContextState {
   readonly opened: Map<string, V3Datastore>;
@@ -360,6 +369,8 @@ interface RepoContextState {
   >;
   /** the collections still running; each logs its own failure */
   readonly lineageCollections: Set<Promise<void>>;
+  /** serve's promotions whose sidecar waits for startDeferredV3Replication */
+  readonly deferredSidecars: Map<string, DeferredSidecar>;
   readonly groupCommits: Map<string, ReplicationGroupCommit>;
   /**
    * not reset when serve's lineage restarts: a restarted lineage's first head is
@@ -408,6 +419,7 @@ const repoState = processRuntimeSlot<RepoContextState>(() => ({
   publishing: new Map(),
   headPacers: new Map(),
   lineageCollections: new Set(),
+  deferredSidecars: new Map(),
   groupCommits: new Map(),
   publishedMarks: new Map(),
   publishListeners: new Map(),
@@ -1169,6 +1181,8 @@ export async function holdV3Writer(
     readonly catchUpAtLock?: boolean;
     /** the first hold in the process decides; later ones join it */
     readonly ttlMs?: number;
+    /** serve's promotion: the sidecar waits for startDeferredV3Replication */
+    readonly deferReplication?: boolean;
   } = {},
 ): Promise<"writer" | "follower"> {
   let role: "writer" | "follower";
@@ -1197,6 +1211,108 @@ export async function holdV3Writer(
     caughtUpFromServe.add(handle);
   }
   return role;
+}
+
+async function holdWriterSidecar(
+  repoDir: string,
+  config: V3DatastoreConfig,
+  key: string,
+  fence: number | undefined,
+): Promise<void> {
+  if (fence !== undefined && v3ReplicatesAt(config.path)) {
+    await withSpan(
+      "swamp.datastore.v3.hold.lineage",
+      {},
+      () =>
+        prepareV3WriterLineage(copyOf(repoDir, config), fence, {
+          restored: repoState().restoredCopies.has(key),
+        }),
+    );
+    repoState().restoredCopies.delete(key);
+  }
+  const replication = fence === undefined ? undefined : await withSpan(
+    "swamp.datastore.v3.hold.replication",
+    {},
+    () =>
+      acquireV3Replication(
+        v3DatastoreFor(repoDir, config).commitsDbPath,
+        config.path,
+        fence,
+      ),
+  );
+  if (replication !== undefined) {
+    const datastore = resolve(config.path);
+    repoState().replications.set(datastore, [
+      ...(repoState().replications.get(datastore) ?? []),
+      replication,
+    ]);
+  }
+}
+
+/**
+ * commits land in the copy meanwhile, with the WAL kept for the sidecar, and
+ * its first image holds them; nothing confirms them until it starts
+ */
+function deferWriterSidecar(
+  repoDir: string,
+  config: V3DatastoreConfig,
+  key: string,
+): void {
+  const datastore = resolve(config.path);
+  stopAutoCheckpointAt(v3DatastoreFor(repoDir, config).commitsDbPath);
+  let settle = (): void => {};
+  const started = new Promise<void>((resolve) => settle = resolve);
+  repoState().deferredSidecars.set(datastore, {
+    // the fence as the sidecar starts: a retake meanwhile moved it
+    start: () =>
+      holdWriterSidecar(repoDir, config, key, v3WriterFence(config.path)),
+    started,
+    settle,
+    running: undefined,
+  });
+  repoState().owedReplications.add(datastore);
+}
+
+/**
+ * starts the sidecar a serve promotion deferred, once its lead work is done; a
+ * start that fails is left to the replication upkeep's next probe
+ */
+export function startDeferredV3Replication(datastorePath: string): void {
+  const datastore = resolve(datastorePath);
+  const deferred = repoState().deferredSidecars.get(datastore);
+  if (deferred === undefined || deferred.running !== undefined) return;
+  deferred.running = withSpan(
+    "swamp.datastore.v3.deferred_replication",
+    {},
+    () => deferred.start(),
+  ).then(
+    () => {
+      if (repoState().replications.has(datastore)) {
+        repoState().owedReplications.delete(datastore);
+      }
+    },
+    (error) => {
+      logger
+        .warn`Starting the Litestream sidecar of the v3 datastore at ${datastorePath} after taking the lead failed; the next probe tries again: ${error}`;
+    },
+  ).finally(() => {
+    if (repoState().deferredSidecars.get(datastore) === deferred) {
+      repoState().deferredSidecars.delete(datastore);
+    }
+    deferred.settle();
+  });
+}
+
+/** waits for a deferred start already running; one not yet started is dropped */
+async function dropDeferredSidecar(datastore: string): Promise<void> {
+  const deferred = repoState().deferredSidecars.get(datastore);
+  if (deferred === undefined) return;
+  if (deferred.running !== undefined) {
+    await deferred.running;
+    return;
+  }
+  repoState().deferredSidecars.delete(datastore);
+  deferred.settle();
 }
 
 interface SectionedWriter {
@@ -1656,6 +1772,7 @@ async function takeV3WriterHold(
     readonly followSignal?: AbortSignal;
     readonly abandonFollowAfterMs?: number;
     readonly ttlMs?: number;
+    readonly deferReplication?: boolean;
   },
 ): Promise<"writer" | "follower"> {
   // before the lease and the recovery of an interrupted writer, which would
@@ -1817,33 +1934,13 @@ async function takeV3WriterHold(
     // a sidecar for this hold's fence once the checkout is recovered and
     // marked, when replication is on
     const fence = v3WriterFence(config.path);
-    if (fence !== undefined && v3ReplicatesAt(config.path)) {
-      await withSpan(
-        "swamp.datastore.v3.hold.lineage",
-        {},
-        () =>
-          prepareV3WriterLineage(copyOf(repoDir, config), fence, {
-            restored: repoState().restoredCopies.has(key),
-          }),
-      );
-      repoState().restoredCopies.delete(key);
-    }
-    const replication = fence === undefined ? undefined : await withSpan(
-      "swamp.datastore.v3.hold.replication",
-      {},
-      () =>
-        acquireV3Replication(
-          v3DatastoreFor(repoDir, config).commitsDbPath,
-          config.path,
-          fence,
-        ),
-    );
-    if (replication !== undefined) {
-      const datastore = resolve(config.path);
-      repoState().replications.set(datastore, [
-        ...(repoState().replications.get(datastore) ?? []),
-        replication,
-      ]);
+    if (
+      options.deferReplication === true && fence !== undefined &&
+      v3ReplicatesAt(config.path)
+    ) {
+      deferWriterSidecar(repoDir, config, key);
+    } else {
+      await holdWriterSidecar(repoDir, config, key, fence);
     }
   } catch (error) {
     if (marks) {
@@ -3012,6 +3109,9 @@ export async function closeV3Datastores(
   // one sync per datastore confirms every commit this process made,
   // compaction's included; before the stores close, since it makes Litestream
   // open commits.db and the WAL must survive for the next sidecar start
+  for (const datastore of [...repoState().deferredSidecars.keys()]) {
+    await dropDeferredSidecar(datastore);
+  }
   const heldEntries = [...repoState().replications.entries()];
   const held = heldEntries.map(([, uses]) => uses);
   const owed = [...repoState().owedReplications].filter((key) =>
@@ -3614,6 +3714,8 @@ async function syncForRequests(
   datastore: string,
   covering: number,
 ): Promise<number | undefined> {
+  // a promotion's sidecar starts after its lead work: a confirm waits for it
+  await repoState().deferredSidecars.get(datastore)?.started;
   const use = repoState().replications.get(datastore)?.[0];
   if (use === undefined) {
     // Released for a replacement, never got back, or closed: nothing can
@@ -3752,6 +3854,8 @@ export function startV3ReplicationUpkeep(
     // too: teardown is closing the stores it would touch
     const stale = () => retakes !== startedAt || stopping.signal.aborted;
     replacing = (async () => {
+      // a retake replaces whatever a promotion deferred
+      await dropDeferredSidecar(key);
       const uses = repoState().replications.get(key) ?? [];
       repoState().replications.delete(key);
       // This process's own shared hold goes first: a replacement waits for
@@ -3844,6 +3948,8 @@ export function startV3ReplicationUpkeep(
   });
   const timer = setInterval(() => {
     if (stopped || probing !== undefined || replacing !== undefined) return;
+    // a promotion's deferred sidecar is not dead: it starts once the lead is done
+    if (repoState().deferredSidecars.has(key)) return;
     probing = (async () => {
       const current = repoState().replications.get(key)?.[0];
       // A copy left not current (a replacement that failed after a retake)

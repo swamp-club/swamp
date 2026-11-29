@@ -93,8 +93,11 @@ const GUARDED_PINNED = [
   "src/infrastructure/datastore_v3/datastore_writer_lease_store.ts:datastoreWriterLeaseStore",
   "src/infrastructure/datastore_v3/v3_repo_context.ts:v3DatastoreConfigOf",
   "src/infrastructure/datastore_v3/v3_bucket_setup.ts:holdsV2RootData",
-  "src/infrastructure/datastore_v3/v3_repo_context.ts:takeV3WriterHold (x5)",
+  "src/infrastructure/datastore_v3/v3_repo_context.ts:takeV3WriterHold (x4)",
   "src/infrastructure/datastore_v3/v3_repo_context.ts:holdV3Writer",
+  // a writer hold's sidecar, started or deferred, behind takeV3WriterHold
+  "src/infrastructure/datastore_v3/v3_repo_context.ts:holdWriterSidecar",
+  "src/infrastructure/datastore_v3/v3_repo_context.ts:deferWriterSidecar",
   // reached only through holdV3Writer, whose callers ran the format guard
   "src/infrastructure/datastore_v3/v3_repo_context.ts:takeCommitSection (x3)",
   "src/infrastructure/datastore_v3/v3_repo_context.ts:outboxClean",

@@ -19,6 +19,7 @@
 
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import { withSpan } from "../infrastructure/tracing/mod.ts";
+import { unconfirmedReplicationDetail } from "./unconfirmed_replication.ts";
 import type { PolicyRebuildHold } from "../domain/access/policy_snapshot_loader.ts";
 
 const logger = getSwampLogger(["serve", "grant-config-publish"]);
@@ -79,7 +80,9 @@ export class GrantConfigPublish {
       } catch (error) {
         span.setAttributes({ "swamp.serve.grant_config.outcome": "failed" });
         logger
-          .warn`Replicating the grant config failed; it ships with the next sync: ${error}`;
+          .warn`The grant config is committed locally and replicates with the next sync; its confirm did not finish: ${
+          unconfirmedReplicationDetail(error)
+        }`;
       } finally {
         cancel?.();
       }
@@ -91,7 +94,9 @@ export class GrantConfigPublish {
     const task: Promise<void> = this.publish()
       .catch((error) => {
         logger
-          .warn`Replicating the grant config failed; it ships with the next sync: ${error}`;
+          .warn`The grant config is committed locally and replicates with the next sync; its confirm did not finish: ${
+          unconfirmedReplicationDetail(error)
+        }`;
       })
       .finally(() => this.#inBackground.delete(task));
     this.#inBackground.add(task);
