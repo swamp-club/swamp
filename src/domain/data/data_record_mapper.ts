@@ -492,7 +492,13 @@ export async function fromFileHandle(
       version: handle.version,
       createdAt: new Date().toISOString(),
       path: isContentRef(handle.tags)
-        ? await readableLogPath(handle, modelType, modelId, dataRepo, contentPath)
+        ? await readableLogPath(
+          handle,
+          modelType,
+          modelId,
+          dataRepo,
+          contentPath,
+        )
         : contentPath,
       size: stat.size,
       contentType: handle.metadata.contentType,

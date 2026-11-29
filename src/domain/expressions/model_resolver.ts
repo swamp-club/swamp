@@ -1445,11 +1445,9 @@ export class ModelResolver {
         });
         // Projections are opaque values, so a projected path is not
         // existence-checked; record results are.
-        return select
-          ? results
-          : await this.readablePathsOf(
-            dropMissingPaths(results as DataRecord[]),
-          );
+        return select ? results : await this.readablePathsOf(
+          dropMissingPaths(results as DataRecord[]),
+        );
       },
       invalidateLatest: (_modelName: string, _dataName: string): void => {
         // No-op — latest() always reads from disk; no cache to invalidate.
