@@ -22,6 +22,7 @@ import { ModelType } from "../../model_type.ts";
 import {
   type DataHandle,
   type DataSpliceArgs,
+  type DataWriter,
   defineModel,
   type MethodContext,
   type MethodResult,
@@ -52,6 +53,19 @@ import {
 import { processLockHolderMarker } from "../../../datastore/lock_holder_marker.ts";
 import { traceHeadersToEnv } from "../../execution_envelope.ts";
 import { selectShellStrategy } from "./shell_strategy.ts";
+import {
+  CONTENT_REF_KIND_SHELL_STDOUT,
+  type ContentRef,
+  ContentRefError,
+  digestStream,
+  formatStoredLog,
+  serializeContentRef,
+} from "../../../data/log_content_ref.ts";
+import {
+  SENSITIVE_FIELDS_TAG,
+  STAMP_CONTENT_REF,
+  stampsContentRef,
+} from "../../data_writer.ts";
 import {
   placeShellData,
   shellDialectFor,
@@ -442,9 +456,16 @@ async function writeOutputs(
   );
 
   const logWriter = context.createFileWriter!("log", "log");
-  const logHandle = await logWriter.writeStream(
-    outputLogStream(stdout, stderr),
+  const storedLog = await referencingLog(
+    context,
+    resultHandle,
+    logWriter,
+    stdout,
+    stderr,
   );
+  const logHandle = storedLog === undefined
+    ? await logWriter.writeStream(outputLogStream(stdout, stderr))
+    : await logWriter.writeAll(storedLog);
 
   if (exitCode !== 0 && !args.ignoreExitCode) {
     // the handles ride on the error; the execution service turns them into data
@@ -459,6 +480,88 @@ async function writeOutputs(
   }
 
   return { dataHandles: [resultHandle, logHandle] };
+}
+
+/** stdout at or below this many UTF-8 bytes stays inline in the log */
+export const STORED_LOG_PAST_BYTES = 64 * 1024;
+
+/**
+ * the stored log pointing at the result's stdout, with the writer stamped;
+ * undefined writes the whole log, as a writer that cannot stamp, a result
+ * without a checksum or a sensitive result could never be resolved
+ */
+async function referencingLog(
+  context: MethodContext,
+  result: DataHandle,
+  writer: DataWriter,
+  stdout: string | LongTextSource,
+  stderr: string,
+): Promise<Uint8Array | undefined> {
+  if (!stampsContentRef(writer)) return undefined;
+  if (Object.hasOwn(result.tags, SENSITIVE_FIELDS_TAG)) return undefined;
+  if (!utf8LengthExceeds(stdout, STORED_LOG_PAST_BYTES)) return undefined;
+  const sha256 = result.sha256 ?? await catalogChecksum(context, result);
+  if (sha256 === undefined) return undefined;
+  const logical = await digestStream(outputLogStream(stdout, stderr));
+  const ref: ContentRef = {
+    kind: CONTENT_REF_KIND_SHELL_STDOUT,
+    modelType: context.modelType.normalized,
+    modelId: context.modelId,
+    dataId: result.dataId,
+    name: result.name,
+    version: result.version,
+    sha256,
+    logicalSize: logical.size,
+    logicalSha256: logical.sha256,
+  };
+  let stored: Uint8Array;
+  try {
+    stored = formatStoredLog(ref, stderr, context.definition.name);
+  } catch (error) {
+    if (error instanceof ContentRefError) return undefined;
+    throw error;
+  }
+  writer[STAMP_CONTENT_REF](serializeContentRef(ref));
+  return stored;
+}
+
+/** the checksum the resolver matches, when the save did not report it */
+async function catalogChecksum(
+  context: MethodContext,
+  result: DataHandle,
+): Promise<string | undefined> {
+  const data = await context.dataRepository.findByName(
+    context.modelType,
+    context.modelId,
+    result.name,
+    result.version,
+  );
+  return data?.id === result.dataId ? data.checksum : undefined;
+}
+
+/** counts encoded bytes up to the limit, never encoding the text */
+function utf8LengthExceeds(
+  text: string | LongTextSource,
+  limit: number,
+): boolean {
+  if (isLongTextSource(text)) return text.byteLength > limit;
+  // every UTF-16 unit encodes to at least one byte
+  if (text.length > limit) return true;
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const unit = text.charCodeAt(i);
+    if (unit < 0x80) bytes += 1;
+    else if (unit < 0x800) bytes += 2;
+    else if (
+      isHighSurrogate(unit) && i + 1 < text.length &&
+      isLowSurrogate(text.charCodeAt(i + 1))
+    ) {
+      bytes += 4;
+      i++;
+    } else bytes += 3;
+    if (bytes > limit) return true;
+  }
+  return false;
 }
 
 /** UTF-16 units encoded at a time, so the log never holds a second whole copy of the output */
@@ -511,6 +614,10 @@ function* slicesOf(text: string, units: number): Generator<string> {
 
 function isHighSurrogate(unit: number): boolean {
   return unit >= 0xd800 && unit <= 0xdbff;
+}
+
+function isLowSurrogate(unit: number): boolean {
+  return unit >= 0xdc00 && unit <= 0xdfff;
 }
 
 export const shellModel: ModelDefinition = defineModel({
