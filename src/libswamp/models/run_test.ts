@@ -3438,6 +3438,22 @@ Deno.test("methodExecutionFailed: a serve outage in the cause reports its datast
   );
 });
 
+// deno-lint-ignore no-explicit-any
+function createHandlesExecutionService(handles: DataHandle[]): any {
+  return {
+    executeWorkflow: async (
+      _definition: unknown,
+      _modelDef: unknown,
+      _methodName: string,
+      _context: unknown,
+      options?: { onArgumentsValidated?: () => Promise<void> },
+    ) => {
+      await validatedArguments(options);
+      return { dataHandles: handles };
+    },
+  };
+}
+
 Deno.test("modelMethodRun: a referenced log's artifact path is its resolved copy; other data keep their version directory", async () => {
   const definition = createTestDefinition("test-model", "run");
   const modelDef = createTestModelDef("run");
@@ -3477,18 +3493,7 @@ Deno.test("modelMethodRun: a referenced log's artifact path is its resolved copy
   const readable: string[] = [];
   const deps: ModelMethodRunDeps = {
     ...createTestDeps(definition, modelDef),
-    createExecutionService: () => ({
-      executeWorkflow: async (
-        _definition: unknown,
-        _modelDef: unknown,
-        _methodName: string,
-        _context: unknown,
-        options?: { onArgumentsValidated?: () => Promise<void> },
-      ) => {
-        await validatedArguments(options);
-        return { dataHandles: handles };
-      },
-    }),
+    createExecutionService: () => createHandlesExecutionService(handles),
     dataRepo: {
       ...createFakeDataRepo(),
       readablePath: (

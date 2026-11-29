@@ -31,7 +31,11 @@ import {
   digestStream,
   formatStoredLog,
 } from "../src/domain/data/log_content_ref.ts";
-import { createDataGetDeps, dataGet, type DataGetEvent } from "../src/libswamp/data/get.ts";
+import {
+  createDataGetDeps,
+  dataGet,
+  type DataGetEvent,
+} from "../src/libswamp/data/get.ts";
 import { createLibSwampContext } from "../src/libswamp/context.ts";
 import { collect } from "../src/libswamp/testing.ts";
 import { CatalogStore } from "../src/infrastructure/persistence/catalog_store.ts";
@@ -49,7 +53,11 @@ const STDOUT = Array.from({ length: 5000 }, (_, i) => `row ${i} "q" \\\n`)
   .join("");
 const STDERR = "warn: slow\n";
 
-function owned(name: string, contentType: string, tags: Record<string, string>) {
+function owned(
+  name: string,
+  contentType: string,
+  tags: Record<string, string>,
+) {
   return Data.create({
     name,
     contentType,
