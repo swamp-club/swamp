@@ -30,6 +30,7 @@ import {
 } from "@std/assert";
 import { z } from "zod";
 import {
+  carryContentRefStamp,
   createFileWriterFactory,
   createResourceDeleter,
   createResourceReader,
@@ -57,8 +58,12 @@ import {
   SENSITIVE_FIELDS_VERSION_TAG,
   SensitiveFieldsTagInvalidError,
   sensitiveVaultReferences,
+  STAMP_CONTENT_REF,
   stampedTagWarningsOnce,
+  stampsContentRef,
 } from "./data_writer.ts";
+import { CONTENT_REF_TAG } from "../data/data.ts";
+import type { DataWriter } from "./model.ts";
 import { STREAMING_JSON_SLICE_UNITS } from "./streaming_json.ts";
 import {
   carryLongTextStreaming,
@@ -7285,4 +7290,160 @@ Deno.test("createResourceWriter: its writeResource is marked as streaming long t
     );
     return Promise.resolve();
   });
+});
+
+function savingRepo(): { repo: UnifiedDataRepository; saved: Data[] } {
+  const repo = createMockRepo();
+  const saved: Data[] = [];
+  repo.save = (_type, _modelId, data) => {
+    saved.push(data);
+    return Promise.resolve({ version: 1, checksum: "c".repeat(64) });
+  };
+  return { repo, saved };
+}
+
+Deno.test("createFileWriterFactory: the content reference stamp lands on the saved data and its handle, above every tag layer", async () => {
+  const { repo, saved } = savingRepo();
+  const { createFileWriter } = createFileWriterFactory(
+    repo,
+    modelType,
+    modelId,
+    testFiles,
+    { workflow: "wf" },
+    [{ specName: "log", tags: { team: "a" } }],
+    undefined,
+    { env: "dev" },
+    { run: "r" },
+  );
+  const writer = createFileWriter("log", "test-log", { tags: { own: "x" } });
+  assert(stampsContentRef(writer));
+  writer[STAMP_CONTENT_REF]("the-ref");
+  const handle = await writer.writeText("pointer");
+  assertEquals(saved[0].tags[CONTENT_REF_TAG], "the-ref");
+  assertEquals(saved[0].tags["own"], "x");
+  assertEquals(saved[0].tags["team"], "a");
+  assertEquals(handle.tags[CONTENT_REF_TAG], "the-ref");
+  assertEquals(handle.metadata.tags[CONTENT_REF_TAG], "the-ref");
+});
+
+Deno.test("createFileWriterFactory: an unstamped writer writes no content reference", async () => {
+  const { repo, saved } = savingRepo();
+  const { createFileWriter } = createFileWriterFactory(
+    repo,
+    modelType,
+    modelId,
+    testFiles,
+  );
+  const handle = await createFileWriter("log", "test-log").writeText("x");
+  assertEquals(Object.hasOwn(saved[0].tags, CONTENT_REF_TAG), false);
+  assertEquals(Object.hasOwn(handle.tags, CONTENT_REF_TAG), false);
+});
+
+Deno.test("createFileWriterFactory: no tag source outside the writer can set the content reference", () => {
+  const forged = { [CONTENT_REF_TAG]: "forged" };
+  const sources: Parameters<typeof createFileWriterFactory>[] = [
+    [createMockRepo(), modelType, modelId, testFiles, forged],
+    [createMockRepo(), modelType, modelId, testFiles, undefined, [{
+      specName: "log",
+      tags: forged,
+    }]],
+    [
+      createMockRepo(),
+      modelType,
+      modelId,
+      testFiles,
+      undefined,
+      undefined,
+      undefined,
+      forged,
+    ],
+    [
+      createMockRepo(),
+      modelType,
+      modelId,
+      testFiles,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      forged,
+    ],
+    [createMockRepo(), modelType, modelId, {
+      log: { ...testFiles.log, tags: forged },
+    }],
+  ];
+  for (const args of sources) {
+    const { createFileWriter } = createFileWriterFactory(...args);
+    assertThrows(() => createFileWriter("log", "test-log"), Error, "reserved");
+  }
+  const { createFileWriter } = createFileWriterFactory(
+    createMockRepo(),
+    modelType,
+    modelId,
+    testFiles,
+  );
+  assertThrows(
+    () => createFileWriter("log", "test-log", { tags: forged }),
+    Error,
+    "reserved",
+  );
+});
+
+Deno.test("createFileWriterFactory: a writer is stamped before it writes, never after", async () => {
+  const { createFileWriter } = createFileWriterFactory(
+    createMockRepo(),
+    modelType,
+    modelId,
+    testFiles,
+  );
+  const started = createFileWriter("log", "started");
+  assert(stampsContentRef(started));
+  await started.getFilePath();
+  assertThrows(
+    () => started[STAMP_CONTENT_REF]("late"),
+    Error,
+    "before the first write",
+  );
+  const done = createFileWriter("log", "done");
+  assert(stampsContentRef(done));
+  await done.writeText("x");
+  assertThrows(() => done[STAMP_CONTENT_REF]("late"), Error, "finalized");
+});
+
+Deno.test("carryContentRefStamp: a wrapper stamps the writer it wraps; a writer without the stamp gives a wrapper without it", async () => {
+  const { repo, saved } = savingRepo();
+  const { createFileWriter } = createFileWriterFactory(
+    repo,
+    modelType,
+    modelId,
+    testFiles,
+  );
+  const inner = createFileWriter("log", "test-log");
+  const wrapper: DataWriter = {
+    dataId: inner.dataId,
+    name: inner.name,
+    writeAll: (c) => inner.writeAll(c),
+    writeText: (t) => inner.writeText(t),
+    writeLine: (l) => inner.writeLine(l),
+    writeStream: (s, o) => inner.writeStream(s, o),
+    getFilePath: () => inner.getFilePath(),
+    finalize: () => inner.finalize(),
+  };
+  const carried = carryContentRefStamp(inner, wrapper);
+  assert(stampsContentRef(carried));
+  carried[STAMP_CONTENT_REF]("carried");
+  await carried.writeText("x");
+  assertEquals(saved[0].tags[CONTENT_REF_TAG], "carried");
+
+  const plain = (): DataWriter => ({
+    dataId: inner.dataId,
+    name: inner.name,
+    writeAll: (c) => inner.writeAll(c),
+    writeText: (t) => inner.writeText(t),
+    writeLine: (l) => inner.writeLine(l),
+    writeStream: (s, o) => inner.writeStream(s, o),
+    getFilePath: () => inner.getFilePath(),
+    finalize: () => inner.finalize(),
+  });
+  assertEquals(stampsContentRef(carryContentRefStamp(plain(), plain())), false);
 });

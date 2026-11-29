@@ -30,6 +30,7 @@ import {
 } from "../data/mod.ts";
 import type { DataId, OwnerDefinition } from "../data/mod.ts";
 import {
+  CONTENT_REF_TAG,
   findWriterStampedTagKeys,
   RECORD_KIND_TAG,
   SUMMARY_DISPLAY_HIDDEN,
@@ -102,13 +103,45 @@ import {
 import { escapeLogTemplate } from "../../infrastructure/logging/logger.ts";
 
 const logger = getLogger(["swamp", "data-writer"]);
+
+/**
+ * swamp's own stamp of a log's content reference, reached only through the
+ * writer object, so no tag override can set or clear it
+ */
+export const STAMP_CONTENT_REF: unique symbol = Symbol(
+  "swamp.stampContentRef",
+);
+
+export interface ContentRefStamping {
+  /** the serialized reference; before the writer's first write */
+  [STAMP_CONTENT_REF](serializedRef: string): void;
+}
+
+export function stampsContentRef(
+  writer: DataWriter,
+): writer is DataWriter & ContentRefStamping {
+  return typeof (writer as Partial<ContentRefStamping>)[STAMP_CONTENT_REF] ===
+    "function";
+}
+
+/** wrapper carries from's stamp, so wrapping a writer never drops it */
+export function carryContentRefStamp(
+  from: DataWriter,
+  wrapper: DataWriter,
+): DataWriter {
+  if (!stampsContentRef(from)) return wrapper;
+  return Object.assign(wrapper, {
+    [STAMP_CONTENT_REF]: (serializedRef: string) =>
+      from[STAMP_CONTENT_REF](serializedRef),
+  });
+}
 const resourceSizeLogger = getLogger(["swamp", "data", "resource-size"]);
 
 type AllocatedVersion = Awaited<
   ReturnType<UnifiedDataRepository["allocateVersion"]>
 >;
 
-export class DefaultDataWriter implements DataWriter {
+export class DefaultDataWriter implements DataWriter, ContentRefStamping {
   readonly dataId: DataId;
   readonly name: string;
 
@@ -130,6 +163,7 @@ export class DefaultDataWriter implements DataWriter {
   private pathHandedOut = false;
   private readonly deferred: boolean;
   private deferredReceipt: DeferredWriteReceipt | null = null;
+  private stampedTags: Record<string, string> = {};
 
   constructor(
     repo: UnifiedDataRepository,
@@ -151,6 +185,20 @@ export class DefaultDataWriter implements DataWriter {
 
   getDeferredReceipt(): DeferredWriteReceipt | null {
     return this.deferredReceipt;
+  }
+
+  [STAMP_CONTENT_REF](serializedRef: string): void {
+    this.ensureNotFinalized();
+    if (this.allocated) {
+      throw new Error(
+        `DataWriter "${this.name}" has started writing; its content reference is stamped before the first write`,
+      );
+    }
+    this.stampedTags = { [CONTENT_REF_TAG]: serializedRef };
+  }
+
+  private get tags(): Record<string, string> {
+    return { ...this.options.tags, ...this.stampedTags };
   }
 
   getPendingDeferredReceipt(): DeferredWriteReceipt | null {
@@ -461,7 +509,7 @@ export class DefaultDataWriter implements DataWriter {
       lifetime: this.options.lifetime,
       garbageCollection: this.options.garbageCollection,
       streaming: this.options.streaming ?? false,
-      tags: this.options.tags,
+      tags: this.tags,
       ownerDefinition: this.ownerDefinition,
     });
   }
@@ -479,13 +527,13 @@ export class DefaultDataWriter implements DataWriter {
       version,
       size,
       ...(sha256 !== undefined ? { sha256 } : {}),
-      tags: { ...this.options.tags },
+      tags: this.tags,
       metadata: {
         contentType: this.options.contentType,
         lifetime: this.options.lifetime,
         garbageCollection: this.options.garbageCollection,
         streaming: this.options.streaming ?? false,
-        tags: { ...this.options.tags },
+        tags: this.tags,
         ownerDefinition: { ...this.ownerDefinition },
       },
     };
