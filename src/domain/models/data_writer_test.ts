@@ -62,7 +62,6 @@ import {
   stampedTagWarningsOnce,
   stampsContentRef,
 } from "./data_writer.ts";
-import { CONTENT_REF_TAG } from "../data/data.ts";
 import type { DataWriter } from "./model.ts";
 import { STREAMING_JSON_SLICE_UNITS } from "./streaming_json.ts";
 import {
