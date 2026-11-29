@@ -23,7 +23,7 @@
  * copy costs one listing and no download
  */
 
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import { dirname, join, resolve } from "@std/path";
 import { markErrorPaths, UserError } from "../../../domain/errors.ts";
 import {
@@ -70,6 +70,7 @@ import {
   migrateCommitsDatabase,
   SqliteCommitStore,
 } from "../sqlite_commit_store.ts";
+import { type GatedDatabase, openGatedDatabase } from "../commits_db_gate.ts";
 import { READ_MODEL_STATE_FILE } from "../sqlite_read_model.ts";
 import { SqliteCommitOutbox } from "../sqlite_commit_outbox.ts";
 import { v3OutboxPath, v3SharedCommitsDbPath } from "../v3_datastore.ts";
@@ -225,6 +226,11 @@ export function makeV3CopyCurrent(
 export interface V3CopyRefreshOptions {
   readonly mode: "read" | "write";
   readonly openStore?: SqliteCommitStore;
+  /**
+   * the writer lease's fence, written into the installed content so a fenced
+   * writer's commits fed after the install are refused
+   */
+  readonly writerFence?: number;
   readonly lockWaitMs: number;
   /**
    * honoured only until the restored copy is installed: the temp file is
@@ -333,10 +339,13 @@ async function makeV3CopyCurrentNow(
     const before = cursor > 0 ? txnAt(paths.commitsDb, cursor) : undefined;
     const target = paths.commitsDb;
     const openStore = options.openStore;
-    const intoExisting = async (temp: string) => {
+    const fence = options.writerFence === undefined
+      ? {}
+      : { writerFence: options.writerFence };
+    const intoExisting = async (temp: string): Promise<V3InstallMethod> => {
       const store = SqliteCommitStore.open(target, { replicated: true });
       try {
-        await store.replaceContentFrom(temp);
+        return await store.installFileFrom(temp, fence);
       } finally {
         await store.close();
       }
@@ -345,14 +354,11 @@ async function makeV3CopyCurrentNow(
     // stopped waiting for the restore may have created an empty one, which
     // is then updated in place instead.
     const replace = openStore !== undefined
-      ? async (temp: string): Promise<V3InstallMethod> => {
-        await openStore.replaceContentFrom(temp);
-        return "rows";
-      }
+      ? (temp: string): Promise<V3InstallMethod> =>
+        openStore.installFileFrom(temp, fence)
       : async (temp: string): Promise<V3InstallMethod> => {
         if (await installByLink(temp, target)) return "link";
-        await intoExisting(temp);
-        return "rows";
+        return await intoExisting(temp);
       };
     // the copy's commits the restored lineage lacks are lost: its own, never
     // confirmed, when another checkout wrote first
@@ -583,9 +589,10 @@ function commitsIn(path: string): number {
     if (error instanceof Deno.errors.NotFound) return 0;
     throw error;
   }
-  let db: DatabaseSync | undefined;
+  let connection: GatedDatabase | undefined;
   try {
-    db = new DatabaseSync(path, { readOnly: true });
+    connection = openGatedDatabase(path, { readOnly: true });
+    const db = connection.db;
     db.exec("PRAGMA busy_timeout=5000");
     return (db.prepare("SELECT count(*) AS n FROM commits").get() as {
       n: number;
@@ -601,7 +608,7 @@ function commitsIn(path: string): number {
       [path],
     );
   } finally {
-    db?.close();
+    connection?.close();
   }
 }
 
@@ -656,9 +663,10 @@ export async function restartsBrokenLineage(
 }
 
 export function quickCheck(path: string): string {
-  let db: DatabaseSync | undefined;
+  let connection: GatedDatabase | undefined;
   try {
-    db = new DatabaseSync(path, { readOnly: true });
+    connection = openGatedDatabase(path, { readOnly: true });
+    const db = connection.db;
     db.exec("PRAGMA busy_timeout=5000");
     const rows = db.prepare("PRAGMA quick_check").all() as {
       quick_check: string;
@@ -667,7 +675,7 @@ export function quickCheck(path: string): string {
   } catch (error) {
     return messageOf(error);
   } finally {
-    db?.close();
+    connection?.close();
   }
 }
 
@@ -770,8 +778,16 @@ function droppedCommits(before: string, after: string): number {
   } catch {
     return 0;
   }
-  const old = new DatabaseSync(before, { readOnly: true });
-  const restored = new DatabaseSync(after, { readOnly: true });
+  const oldConnection = openGatedDatabase(before, { readOnly: true });
+  let restoredConnection: GatedDatabase;
+  try {
+    restoredConnection = openGatedDatabase(after, { readOnly: true });
+  } catch (error) {
+    oldConnection.close();
+    throw error;
+  }
+  const old = oldConnection.db;
+  const restored = restoredConnection.db;
   try {
     old.exec("PRAGMA busy_timeout=5000");
     restored.exec("PRAGMA busy_timeout=5000");
@@ -804,8 +820,8 @@ function droppedCommits(before: string, after: string): number {
     }
     return dropped;
   } finally {
-    restored.close();
-    old.close();
+    restoredConnection.close();
+    oldConnection.close();
   }
 }
 
@@ -821,8 +837,16 @@ function divergesThrough(
   } catch {
     return false;
   }
-  const old = new DatabaseSync(before, { readOnly: true });
-  const restored = new DatabaseSync(after, { readOnly: true });
+  const oldConnection = openGatedDatabase(before, { readOnly: true });
+  let restoredConnection: GatedDatabase;
+  try {
+    restoredConnection = openGatedDatabase(after, { readOnly: true });
+  } catch (error) {
+    oldConnection.close();
+    throw error;
+  }
+  const old = oldConnection.db;
+  const restored = restoredConnection.db;
   try {
     old.exec("PRAGMA busy_timeout=5000");
     restored.exec("PRAGMA busy_timeout=5000");
@@ -862,8 +886,8 @@ function divergesThrough(
       right.return?.();
     }
   } finally {
-    restored.close();
-    old.close();
+    restoredConnection.close();
+    oldConnection.close();
   }
 }
 
@@ -873,7 +897,8 @@ function txnAt(path: string, cursor: number): string | undefined {
   } catch {
     return undefined;
   }
-  const db = new DatabaseSync(path, { readOnly: true });
+  const connection = openGatedDatabase(path, { readOnly: true });
+  const db = connection.db;
   try {
     db.exec("PRAGMA busy_timeout=5000");
     const row = db.prepare(
@@ -885,7 +910,7 @@ function txnAt(path: string, cursor: number): string | undefined {
       ? undefined
       : JSON.stringify([row.namespace, row.partition, row.txn_id]);
   } finally {
-    db.close();
+    connection.close();
   }
 }
 

@@ -122,6 +122,8 @@ export type MachineRequest =
   | { readonly kind: "warnings" }
   /** the names of the spans ended since the last call */
   | { readonly kind: "spans" }
+  /** each install's method, in order, from the spans ended so far */
+  | { readonly kind: "installMethods" }
   /** the open copy's high-water cursor, without making it current */
   | { readonly kind: "highWater" }
   | { readonly kind: "changes"; readonly since: number }
@@ -431,6 +433,10 @@ async function handle(request: MachineRequest): Promise<unknown> {
       return warnings.splice(0);
     case "spans":
       return spans.ended.splice(0).map((span) => span.name);
+    case "installMethods":
+      return spans.ended
+        .filter((span) => span.name === "swamp.datastore.v3.restore.install")
+        .map((span) => span.attributes["swamp.datastore.v3.install_method"]);
     case "catchUp":
       await v3DatastoreFor(init!.repoDir, config()).catchUp();
       return undefined;

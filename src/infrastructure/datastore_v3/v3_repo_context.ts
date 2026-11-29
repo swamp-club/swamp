@@ -844,6 +844,20 @@ async function assertSweepReplicated(
   }
 }
 
+async function evictClosedHandle(
+  key: string,
+  handle: V3Datastore,
+): Promise<void> {
+  if (repoState().opened.get(key) === handle) repoState().opened.delete(key);
+  repoState().currentCopies.delete(key);
+  try {
+    await handle.close();
+  } catch (error) {
+    logger
+      .debug`Closing a v3 datastore handle whose store a failed install closed failed: ${error}`;
+  }
+}
+
 function copyOf(repoDir: string, config: { readonly path: string }): V3Copy {
   return {
     datastorePath: config.path,
@@ -893,12 +907,23 @@ async function ensureV3CopyCurrentNow(
   await Deno.mkdir(resolve(repoDir), { recursive: true });
   const copy = copyOf(repoDir, config);
   const handle = repoState().opened.get(key);
-  const refresh = await makeV3CopyCurrent(copy, {
-    mode,
-    ...(handle !== undefined ? { openStore: handle.commitStore } : {}),
-    lockWaitMs: resolveLockTimeoutMs(),
-    ...(options.signal !== undefined ? { signal: options.signal } : {}),
-  });
+  const writerFence = mode === "write" ? v3WriterFence(config.path) : undefined;
+  let refresh: V3CopyRefresh;
+  try {
+    refresh = await makeV3CopyCurrent(copy, {
+      mode,
+      ...(handle !== undefined ? { openStore: handle.commitStore } : {}),
+      ...(writerFence !== undefined ? { writerFence } : {}),
+      lockWaitMs: resolveLockTimeoutMs(),
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    });
+  } catch (error) {
+    // an install that failed midway closed the store: the next use opens anew
+    if (handle !== undefined && handle.commitStore.closed) {
+      await evictClosedHandle(key, handle);
+    }
+    throw error;
+  }
   const datastore = resolve(config.path);
   const copies = repoState().copiesByDatastore.get(datastore) ?? [];
   if (!copies.some((known) => known.key === key)) {

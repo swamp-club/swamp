@@ -32,11 +32,11 @@ import {
 
 Deno.test({
   name:
-    "v3 restore: serve's retake after another checkout wrote restores into its open store",
+    "v3 restore: serve's retake after another checkout wrote restores into its open store, by rename",
   ignore,
   async fn() {
     await withMachines(async (world) => {
-      const serve = await world.machine("serve");
+      const serve = await world.machine("serve", { captureSpans: true });
       await serve.send({ kind: "lease", ttlMs: 1_500, retake: true });
       await serve.send({ kind: "write", commits: 1, close: false });
       await serve.send({ kind: "upkeep", probeMs: 300 });
@@ -57,6 +57,7 @@ Deno.test({
         "serve's retake",
       );
       await serve.send({ kind: "write", commits: 1, close: false });
+      assertEquals(await serve.send({ kind: "installMethods" }), ["rename"]);
       await serve.send({ kind: "stopUpkeep" });
       await serve.send({ kind: "close" });
       const c = await world.machine("c");

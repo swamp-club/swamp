@@ -38,6 +38,7 @@ import {
   COMMIT_STORE_SCHEMA_VERSION,
   SqliteCommitStore,
 } from "../sqlite_commit_store.ts";
+import { commitsDbGatePath } from "../commits_db_gate.ts";
 import {
   litestreamReplicaPath,
   litestreamStateDirName,
@@ -471,7 +472,15 @@ async function truncateToMark(
 }
 
 async function removeDatabase(path: string): Promise<void> {
-  for (const file of [path, `${path}-wal`, `${path}-shm`, `${path}.tmp`]) {
+  for (
+    const file of [
+      path,
+      `${path}-wal`,
+      `${path}-shm`,
+      `${path}.tmp`,
+      commitsDbGatePath(path),
+    ]
+  ) {
     try {
       await Deno.remove(file);
     } catch (error) {

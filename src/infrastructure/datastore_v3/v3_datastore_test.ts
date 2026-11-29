@@ -1242,7 +1242,7 @@ Deno.test("restoreV3FormatMarker: refuses a commits.db that is missing, not a re
     await refused("is not a v3 commit log");
     await Deno.remove(commitsDb);
     const newer = openCommitsDatabase(commitsDb);
-    newer.exec(`PRAGMA user_version=${COMMIT_STORE_SCHEMA_VERSION + 1}`);
+    newer.db.exec(`PRAGMA user_version=${COMMIT_STORE_SCHEMA_VERSION + 1}`);
     newer.close();
     await refused(`newer than this swamp's ${COMMIT_STORE_SCHEMA_VERSION}`);
     await Deno.remove(commitsDb);

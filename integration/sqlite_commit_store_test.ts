@@ -413,7 +413,8 @@ Deno.test("SqliteCommitStore.leaseMarks: each data name's high-water mark and re
 
 Deno.test("SqliteCommitStore: opens with WAL, synchronous FULL and the default auto-checkpoint", async () => {
   await withTempDir((dir) => {
-    const db = openCommitsDatabase(join(dir, "commits.db"));
+    const connection = openCommitsDatabase(join(dir, "commits.db"));
+    const db = connection.db;
     try {
       const pragma = (name: string) =>
         Object.values(db.prepare(`PRAGMA ${name}`).get() as object)[0];
@@ -423,7 +424,7 @@ Deno.test("SqliteCommitStore: opens with WAL, synchronous FULL and the default a
       assertEquals(pragma("user_version"), COMMIT_STORE_SCHEMA_VERSION);
       assert((pragma("busy_timeout") as number) > 0);
     } finally {
-      db.close();
+      connection.close();
     }
   });
 });
@@ -450,7 +451,7 @@ Deno.test("SqliteCommitStore: a replicated store never checkpoints its own WAL (
 
 Deno.test("SqliteCommitStore: a replicated store turns auto-checkpoint off", async () => {
   await withTempDir((dir) => {
-    const db = openCommitsDatabase(join(dir, "commits.db"), {
+    const { db, close } = openCommitsDatabase(join(dir, "commits.db"), {
       replicated: true,
     });
     try {
@@ -461,7 +462,7 @@ Deno.test("SqliteCommitStore: a replicated store turns auto-checkpoint off", asy
         0,
       );
     } finally {
-      db.close();
+      close();
     }
   });
 });
