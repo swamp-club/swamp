@@ -159,12 +159,26 @@ Deno.test("litestreamAvailability: Windows below 0.5.18 is unavailable and names
   assert(availability.reason.includes("not available on Windows yet"));
 });
 
-Deno.test("litestreamAvailability: Windows at 0.5.18 or later is available", () => {
+Deno.test("litestreamAvailability: Windows at 0.5.18 or later stays unavailable while v3 is not enabled there", () => {
   for (const version of ["0.5.18", "0.6.0"]) {
     const availability = litestreamAvailability(
       LitestreamPin.from(pinData(version)),
       "windows",
       "x86_64",
+    );
+    assert(!availability.available);
+    assert(availability.reason.includes("not available on Windows yet"));
+    assert(availability.reason.includes("does not enable v3 on Windows"));
+  }
+});
+
+Deno.test("litestreamAvailability: Windows at 0.5.18 or later is available once v3 is enabled there", () => {
+  for (const version of ["0.5.18", "0.6.0"]) {
+    const availability = litestreamAvailability(
+      LitestreamPin.from(pinData(version)),
+      "windows",
+      "x86_64",
+      true,
     );
     assertEquals(availability, {
       available: true,

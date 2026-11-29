@@ -129,7 +129,9 @@ Built in swamp-club#3358, dormant until the sidecar uses it. The code is
   if the Dockerfile and the pin drift apart.
 - **Windows** needs Litestream 0.5.18 or later (litestream#1542). Below it the
   provider reports that v3 replication isn't available on Windows yet, and
-  Windows stays on v2. With 0.5.17 pinned, that is the case today.
+  Windows stays on v2. From 0.5.18 the pin can replicate there, but v3 on
+  Windows stays off (`LITESTREAM_WINDOWS_ENABLED`) until it is enabled as a
+  decision of its own.
 
 ## Measurements
 
