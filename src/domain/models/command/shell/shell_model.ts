@@ -33,7 +33,17 @@ import type { SecretBagRegistry } from "../../../vaults/secret_bag_registry.ts";
 import { secretOccurrencesOf } from "../../../vaults/secret_occurrences.ts";
 import { coerceMethodArgs } from "../../zod_type_coercion.ts";
 import { SecretDestinationRefusedError } from "../../secret_destinations.ts";
-import { executeProcess } from "../../../../infrastructure/process/process_executor.ts";
+import {
+  executeProcess,
+  STDOUT_SPOOL_PAST_BYTES,
+  stdoutSpoolDir,
+} from "../../../../infrastructure/process/process_executor.ts";
+import {
+  isLongTextSource,
+  type LongTextSource,
+  readLongText,
+  streamsLongText,
+} from "../../long_text_source.ts";
 import { withSpan } from "../../../../infrastructure/tracing/mod.ts";
 import {
   createSafeMethodEnv,
@@ -246,7 +256,8 @@ async function executeCommand(
   args: ShellInputAttributes,
   context: MethodContext,
 ): Promise<MethodResult> {
-  let stdout = "";
+  let stdout: string | LongTextSource = "";
+  let spool: AsyncDisposable | undefined;
   let stderr = "";
   let exitCode = 0;
   let durationMs = 0;
@@ -319,6 +330,16 @@ async function executeCommand(
     () => processLockHolderMarker.beginChildHandOff(),
   );
 
+  // redaction needs the whole string, and only the in-process writer stores a
+  // spool; a remote worker's or a wrapped writeResource never carries the mark
+  const spoolStdout = !context.redactor?.hasSecrets &&
+      streamsLongText(context.writeResource)
+    ? {
+      dir: stdoutSpoolDir(context.repoDir),
+      pastBytes: STDOUT_SPOOL_PAST_BYTES,
+    }
+    : undefined;
+
   try {
     const invocation = shellStrategy.buildInvocation(shellCommand);
     // This execution's own trace context and held locks override whatever
@@ -345,10 +366,17 @@ async function executeCommand(
           redactor: context.redactor,
           terminateProcessTree: true,
           normalizeCrlf: shellStrategy.normalizesCrlfOutput,
+          spoolStdout,
         }),
     );
 
-    stdout = redact(result.stdout);
+    spool = result.stdoutSpool;
+    // a secret registered while the command ran is redacted from the whole string
+    stdout = result.stdoutSpool === undefined
+      ? redact(result.stdout)
+      : context.redactor?.hasSecrets
+      ? redact(readLongText(result.stdoutSpool))
+      : result.stdoutSpool;
     stderr = redact(result.stderr);
     exitCode = result.exitCode;
     durationMs = result.durationMs;
@@ -359,6 +387,33 @@ async function executeCommand(
     stoppedByCancel = context.signal.aborted;
   }
 
+  try {
+    return await writeOutputs(
+      args,
+      context,
+      { exitCode, durationMs, stdout, stderr, stoppedByCancel },
+      lockHandOff,
+      redact,
+    );
+  } finally {
+    await spool?.[Symbol.asyncDispose]();
+  }
+}
+
+async function writeOutputs(
+  args: ShellInputAttributes,
+  context: MethodContext,
+  outcome: {
+    exitCode: number;
+    durationMs: number;
+    stdout: string | LongTextSource;
+    stderr: string;
+    stoppedByCancel: boolean;
+  },
+  lockHandOff: { end(signal?: AbortSignal): Promise<void> },
+  redact: (text: string) => string,
+): Promise<MethodResult> {
+  const { exitCode, durationMs, stdout, stderr, stoppedByCancel } = outcome;
   // take the locks back before writing under them; a cancel-stopped command
   // does not wait for work still under them, one that finished first does, so a
   // later cancel keeps its output
@@ -414,41 +469,44 @@ export const OUTPUT_LOG_SLICE_UNITS = 1024 * 1024;
  * leaving its section out, one slice at a time
  */
 export function outputLogStream(
-  stdout: string,
+  stdout: string | LongTextSource,
   stderr: string,
   sliceUnits: number = OUTPUT_LOG_SLICE_UNITS,
 ): ReadableStream<Uint8Array> {
-  const sections: string[] = [];
-  if (stdout) sections.push("[stdout]\n", stdout);
+  const sections: (string | LongTextSource)[] = [];
+  const stdoutUnits = isLongTextSource(stdout) ? stdout.units : stdout.length;
+  if (stdoutUnits > 0) sections.push("[stdout]\n", stdout);
   if (stderr) {
     sections.push(sections.length > 0 ? "\n[stderr]\n" : "[stderr]\n", stderr);
   }
   // two units, so a slice ending on a high surrogate still moves forward
   const units = Math.max(2, sliceUnits);
   const encoder = new TextEncoder();
-  let section = 0;
-  let offset = 0;
+  const slices = (function* (): Generator<string> {
+    for (const section of sections) {
+      yield* isLongTextSource(section)
+        ? section.textSlices(units)
+        : slicesOf(section, units);
+    }
+  })();
   return new ReadableStream<Uint8Array>({
     pull(controller) {
-      while (section < sections.length) {
-        const text = sections[section];
-        if (offset >= text.length) {
-          section++;
-          offset = 0;
-          continue;
-        }
-        let end = Math.min(text.length, offset + units);
-        // a pair split across slices would encode as two U+FFFD
-        if (end < text.length && isHighSurrogate(text.charCodeAt(end - 1))) {
-          end--;
-        }
-        controller.enqueue(encoder.encode(text.slice(offset, end)));
-        offset = end;
-        return;
-      }
-      controller.close();
+      const next = slices.next();
+      if (next.done) controller.close();
+      else controller.enqueue(encoder.encode(next.value));
     },
   });
+}
+
+function* slicesOf(text: string, units: number): Generator<string> {
+  let offset = 0;
+  while (offset < text.length) {
+    let end = Math.min(text.length, offset + units);
+    // a pair split across slices would encode as two U+FFFD
+    if (end < text.length && isHighSurrogate(text.charCodeAt(end - 1))) end--;
+    yield text.slice(offset, end);
+    offset = end;
+  }
 }
 
 function isHighSurrogate(unit: number): boolean {

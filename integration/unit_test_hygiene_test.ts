@@ -128,6 +128,8 @@ const PINNED_SUBPROCESS_SOCKET_TESTS: readonly string[] = [
   "src/domain/vaults/local_encryption_vault_provider_test.ts",
   "src/domain/workflows/workflow_run_summary_test.ts",
   "src/infrastructure/datastore_v3/litestream/litestream_control_client_test.ts",
+  // an adapter test: node:http chunk uploads against a localhost server on port 0
+  "src/infrastructure/datastore_v3/serve_chunk_upload_test.ts",
   "src/infrastructure/datastore_v3/serve_datastore_client_test.ts",
   "src/infrastructure/datastore_v3/serve_feed_client_test.ts",
   "src/infrastructure/datastore_v3/serve_lock_test.ts",

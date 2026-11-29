@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { streamsLongText } from "./long_text_source.ts";
 import {
   assertEquals,
   assertInstanceOf,
@@ -207,6 +208,26 @@ function createMockRequest(): ExecutionRequest {
     },
   };
 }
+
+Deno.test("InProcessExecutor: a method's writeResource streams long text, as the writer it tracks does", async () => {
+  let streams: boolean | undefined;
+  const executor: MethodExecutor = {
+    execute: (_def, _method, context) => {
+      streams = streamsLongText(context.writeResource);
+      return Promise.resolve({});
+    },
+  };
+  const inProcessExecutor = new InProcessExecutor(
+    executor,
+    testDefinition,
+    testMethod,
+    testModelDef,
+    createMockContext(),
+    "test",
+  );
+  await inProcessExecutor.execute(createMockRequest());
+  assertEquals(streams, true);
+});
 
 Deno.test("InProcessExecutor: collects writer handles when method returns no dataHandles", async () => {
   const executor: MethodExecutor = {

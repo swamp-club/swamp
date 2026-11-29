@@ -60,6 +60,12 @@ import {
   stampedTagWarningsOnce,
 } from "./data_writer.ts";
 import { STREAMING_JSON_SLICE_UNITS } from "./streaming_json.ts";
+import {
+  carryLongTextStreaming,
+  LONG_TEXT_SOURCE,
+  type LongTextSource,
+  streamsLongText,
+} from "./long_text_source.ts";
 import { ModelType } from "./model_type.ts";
 import { ResourceAttributeBudget } from "./resource_attribute_budget.ts";
 import { configure, type LogRecord, reset } from "@logtape/logtape";
@@ -7102,4 +7108,177 @@ Deno.test("createResourceWriter: a streamed resource past warnBytes warns as the
       assertEquals(streamed, whole);
     },
   );
+});
+
+/** as a spooled stdout behaves: stringified only through the writer's walk */
+class MemoryTextSource implements LongTextSource {
+  readonly [LONG_TEXT_SOURCE] = true as const;
+  constructor(private readonly text: string) {}
+  get byteLength(): number {
+    return new TextEncoder().encode(this.text).length;
+  }
+  get units(): number {
+    return this.text.length;
+  }
+  *textSlices(units: number): Generator<string> {
+    for (let at = 0; at < this.text.length; at += units) {
+      yield this.text.slice(at, at + units);
+    }
+  }
+  toJSON(): never {
+    throw new Error("a source reached JSON.stringify");
+  }
+}
+
+const LONG_TEXT = "line of output é\n".repeat(64);
+
+const longTextResources: Record<string, ResourceOutputSpec> = {
+  ...streamedResources,
+  nested: {
+    schema: z.object({ value: z.object({ inner: z.string() }) }),
+    lifetime: "infinite",
+    garbageCollection: 10,
+  },
+};
+
+function longTextWriter(
+  repo: UnifiedDataRepository,
+  events: MethodExecutionEvent[],
+  options: {
+    redactor?: SecretRedactor;
+    vaultService?: VaultService;
+    budget?: ResourceAttributeBudget;
+  } = {},
+) {
+  return createResourceWriter(
+    repo,
+    modelType,
+    modelId,
+    longTextResources,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    "big",
+    options.vaultService,
+    "write",
+    (event) => events.push(event),
+    options.redactor,
+    false,
+    Deno.build.os,
+    undefined,
+    options.budget ?? new ResourceAttributeBudget(),
+    repoResourceSizePolicy(repo),
+  );
+}
+
+Deno.test("createResourceWriter: a streamed long-text source is charged to the attribute budget, so a resource past the cap still closes it for later ones", async () => {
+  await withStreamingRepo(ResourceSizePolicy.DEFAULT, async (repo) => {
+    const spooledBytes = new TextEncoder().encode(
+      JSON.stringify({ value: LONG_TEXT }),
+    ).length;
+    const { writeResource } = longTextWriter(repo, [], {
+      budget: new ResourceAttributeBudget(spooledBytes - 1),
+    });
+    await writeResource("item", "spooled", {
+      value: new MemoryTextSource(LONG_TEXT),
+    });
+    const later = await writeResource("item", "later", { value: "hi" });
+    assertEquals(later.attributes, undefined);
+  });
+});
+
+Deno.test("createResourceWriter: a top-level long-text source streams the bytes JSON.stringify gives its text, validates as a string and is left off the handle", async () => {
+  await withStreamingRepo(ResourceSizePolicy.DEFAULT, async (repo) => {
+    const events: MethodExecutionEvent[] = [];
+    const handle = await longTextWriter(repo, events).writeResource(
+      "item",
+      "spooled",
+      { value: new MemoryTextSource(LONG_TEXT) },
+    );
+    const expected = new TextEncoder().encode(
+      JSON.stringify({ value: LONG_TEXT }),
+    );
+    assertEquals(repo.saves.length, 0);
+    assertEquals(await Deno.readFile(repo.streamed[0]), expected);
+    assertEquals(handle.size, expected.length);
+    assertEquals(handle.attributes, undefined);
+    assertEquals(
+      events.filter((e) => e.type === "schema_validation_warning"),
+      [],
+    );
+  });
+});
+
+Deno.test("createResourceWriter: a long-text source deeper than the top level is read into a string, so validation and the handle see today's value", async () => {
+  await withStreamingRepo(ResourceSizePolicy.DEFAULT, async (repo) => {
+    const events: MethodExecutionEvent[] = [];
+    const handle = await longTextWriter(repo, events).writeResource(
+      "nested",
+      "deep",
+      { value: { inner: new MemoryTextSource(LONG_TEXT) } },
+    );
+    const data = { value: { inner: LONG_TEXT } };
+    const written = repo.saves[0] ?? await Deno.readFile(repo.streamed[0]);
+    assertEquals(written, new TextEncoder().encode(JSON.stringify(data)));
+    assertEquals(handle.attributes, data);
+    assertEquals(
+      events.filter((e) => e.type === "schema_validation_warning"),
+      [],
+    );
+  });
+});
+
+Deno.test("createResourceWriter: with a secret registered or a vaulted field a long-text source is read into a string and takes today's whole path", async () => {
+  await withStreamingRepo(ResourceSizePolicy.DEFAULT, async (repo) => {
+    const redactor = new SecretRedactor();
+    redactor.addSecret("output é");
+    await longTextWriter(repo, [], { redactor }).writeResource(
+      "item",
+      "redacted",
+      { value: new MemoryTextSource(LONG_TEXT) },
+    );
+    await longTextWriter(repo, [], {
+      vaultService: createTestVaultService(),
+    }).writeResource("creds", "vaulted", {
+      secret: "s3cr3t",
+      value: new MemoryTextSource(LONG_TEXT),
+    });
+    assertEquals(repo.streamed.length, 0);
+    assertEquals(
+      repo.saves[0],
+      new TextEncoder().encode(
+        JSON.stringify({ value: redactor.redact(LONG_TEXT) }),
+      ),
+    );
+    const vaulted = JSON.parse(new TextDecoder().decode(repo.saves[1]));
+    assertEquals(vaulted.value, LONG_TEXT);
+    assert(!new TextDecoder().decode(repo.saves[1]).includes("s3cr3t"));
+  });
+});
+
+Deno.test("createResourceWriter: its writeResource is marked as streaming long text, a plain wrapper is not, and a carrying wrapper is", async () => {
+  await withStreamingRepo(ResourceSizePolicy.DEFAULT, (repo) => {
+    const { writeResource } = longTextWriter(repo, []);
+    type Args = Parameters<typeof writeResource>;
+    assertEquals(streamsLongText(writeResource), true);
+    const wrapped = (...args: Args) => writeResource(...args);
+    assertEquals(streamsLongText(wrapped), false);
+    assertEquals(
+      streamsLongText(
+        carryLongTextStreaming(wrapped, (...args: Args) => wrapped(...args)),
+      ),
+      false,
+    );
+    assertEquals(
+      streamsLongText(
+        carryLongTextStreaming(
+          writeResource,
+          (...args: Args) => writeResource(...args),
+        ),
+      ),
+      true,
+    );
+    return Promise.resolve();
+  });
 });
