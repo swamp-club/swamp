@@ -161,6 +161,7 @@ Deno.test("v3 opt-in: setup writes the marker first, then commits.db and _blobs,
       names.push(entry.name);
     }
     assertEquals(names.sort(), [
+      ".commits.db.open",
       "_blobs",
       "commits.db",
       "datastore-format.json",
