@@ -30,6 +30,7 @@ import type { Data } from "./data.ts";
 import { DefaultDataLifecycleService } from "./data_lifecycle_service.ts";
 import { DataDeleteService } from "./data_delete_service.ts";
 import { ContentRefError, resolveLog } from "./log_content_ref.ts";
+import { ModelType } from "../models/model_type.ts";
 import { FileSystemUnifiedDataRepository } from "../../infrastructure/persistence/unified_data_repository.ts";
 import { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts";
 import {
@@ -339,4 +340,27 @@ Deno.test("PinnedResultError: is a user error", () => {
   });
   assertInstanceOf(error, Error);
   assertEquals(error.name, "PinnedResultError");
+});
+
+Deno.test("ContentRefPins: a model of another type is answered with no read at all", async () => {
+  let reads = 0;
+  const counted = () => {
+    reads++;
+    return Promise.reject(new Error("no read expected"));
+  };
+  const pins = new ContentRefPins({
+    findByName: counted,
+    listVersions: counted,
+    findAllForModel: counted,
+    listDataNames: counted,
+  });
+  const other = ModelType.create("test/plain");
+
+  assertEquals(
+    (await pins.pinnedVersions(other, "m-1", "state", [1, 2])).size,
+    0,
+  );
+  assertEquals([...await pins.logNames(other, "m-1")], []);
+  await pins.release(other, "m-1", "state", 1);
+  assertEquals(reads, 0);
 });
