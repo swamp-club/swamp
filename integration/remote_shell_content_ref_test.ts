@@ -200,8 +200,9 @@ async function runRemoteShell(
     plane.releaseDispatch(dispatchId);
 
     const data = repo.repoContext.unifiedDataRepo;
-    const result =
-      (await data.findByName(SHELL_MODEL_TYPE, modelId, "result"))!;
+    const found = await data.findByName(SHELL_MODEL_TYPE, modelId, "result");
+    if (found === null) throw error ?? new Error("the run wrote no result");
+    const result = found;
     const log = (await data.findByName(SHELL_MODEL_TYPE, modelId, "log"))!;
     const parsed = JSON.parse(
       new TextDecoder().decode(
