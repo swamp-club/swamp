@@ -40,7 +40,9 @@ export const serveMemberTokenCommand = new Command()
 
 export const serveMemberCommand = new Command()
   .name("member")
-  .description("Manage the serves federated with this hub")
+  .description(
+    "Manage the serves federated with this hub (serve federation is a preview feature)",
+  )
   .error(unknownCommandErrorHandler)
   .action(groupCommandAction)
   .command("list", serveMemberListCommand)

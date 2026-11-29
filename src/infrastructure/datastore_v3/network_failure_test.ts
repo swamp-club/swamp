@@ -18,7 +18,11 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
-import { isAccessDenied, isNetworkFailure } from "./network_failure.ts";
+import {
+  isAccessDenied,
+  isNetworkFailure,
+  isTransientStorageFailure,
+} from "./network_failure.ts";
 
 function coded(code: string, message = `connect ${code}`): Error {
   return Object.assign(new Error(message), { code });
@@ -148,4 +152,82 @@ Deno.test("isAccessDenied: network failures, other codes and non-errors are not 
   assertEquals(isAccessDenied(new Error("plain")), false);
   assertEquals(isAccessDenied("EACCES"), false);
   assertEquals(isAccessDenied(undefined), false);
+});
+
+function gcsError(status: number, code = "backendError"): Error {
+  const error = Object.assign(
+    new Error(`GCS listObjects failed HTTP ${status} ${code}`),
+    { httpStatusCode: status, code },
+  );
+  error.name = "GcsOperationError";
+  return error;
+}
+
+Deno.test("isTransientStorageFailure: a GCS 503 backendError, as the extension throws it", () => {
+  assertEquals(isTransientStorageFailure(gcsError(503)), true);
+});
+
+Deno.test("isTransientStorageFailure: every 5xx and a 429, under httpStatusCode or status, on the error or its cause", () => {
+  for (const status of [500, 502, 503, 504, 599, 429]) {
+    assertEquals(
+      isTransientStorageFailure(gcsError(status)),
+      true,
+      `${status}`,
+    );
+    assertEquals(
+      isTransientStorageFailure(
+        Object.assign(new Error(`HTTP ${status}`), { status }),
+      ),
+      true,
+      `status ${status}`,
+    );
+    assertEquals(
+      isTransientStorageFailure(
+        new Error("reading the chunk failed", { cause: gcsError(status) }),
+      ),
+      true,
+      `cause ${status}`,
+    );
+  }
+});
+
+Deno.test("isTransientStorageFailure: a network failure or a timeout", () => {
+  assertEquals(isTransientStorageFailure(s3Wrapped(coded("ECONNRESET"))), true);
+  assertEquals(
+    isTransientStorageFailure(new DOMException("timed out", "TimeoutError")),
+    true,
+  );
+});
+
+Deno.test("isTransientStorageFailure: a 4xx, an abort, a bare error and a non-error are not transient", () => {
+  for (const status of [400, 401, 403, 404, 409, 412]) {
+    assertEquals(
+      isTransientStorageFailure(gcsError(status)),
+      false,
+      `${status}`,
+    );
+    assertEquals(
+      isTransientStorageFailure(
+        Object.assign(new Error(`HTTP ${status}`), { status }),
+      ),
+      false,
+      `status ${status}`,
+    );
+  }
+  assertEquals(
+    isTransientStorageFailure(new DOMException("aborted", "AbortError")),
+    false,
+  );
+  assertEquals(isTransientStorageFailure(new Error("boom")), false);
+  assertEquals(
+    isTransientStorageFailure(new TypeError("x is undefined")),
+    false,
+  );
+  assertEquals(isTransientStorageFailure({ httpStatusCode: 503 }), false);
+  assertEquals(
+    isTransientStorageFailure(
+      Object.assign(new Error("odd"), { httpStatusCode: "503" }),
+    ),
+    false,
+  );
 });

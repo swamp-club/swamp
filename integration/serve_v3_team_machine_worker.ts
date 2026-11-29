@@ -24,7 +24,6 @@
  */
 
 import { LOCK_TIMEOUT_ENV_VAR } from "../src/domain/datastore/datastore_config.ts";
-import { FEDERATION_GATE_VARIABLE } from "../src/domain/serve/federation_gate.ts";
 import type { FilesystemDatastoreConfig } from "../src/domain/datastore/datastore_config.ts";
 import {
   closeV3Datastores,
@@ -96,9 +95,7 @@ export type TeamNodeRequest =
       readonly windowMs: number;
       readonly release: boolean;
     };
-    /** a federation hub on this node, with the gate env passed in explicitly */
     readonly hub?: {
-      readonly gate: string;
       readonly name: string;
       readonly sweepIntervalMs: number;
     };
@@ -266,9 +263,7 @@ async function handle(request: TeamNodeRequest): Promise<unknown> {
         const { startTeamHubNode } = await import(
           "./serve_v3_team_hub_node.ts"
         );
-        const node = await startTeamHubNode({
-          env: (name) =>
-            name === FEDERATION_GATE_VARIABLE ? hubOptions.gate : undefined,
+        const node = startTeamHubNode({
           hubName: hubOptions.name,
           repoDir,
           config: config(),

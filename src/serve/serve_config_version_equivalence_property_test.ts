@@ -23,9 +23,7 @@ import { stringify as stringifyYaml } from "@std/yaml";
 import { join } from "@std/path";
 import fc from "fast-check";
 import { initializeLogging } from "../infrastructure/logging/logger.ts";
-import { withMockedEnv } from "../infrastructure/persistence/path_test_helpers.ts";
-import { FEDERATION_GATE_VARIABLE } from "../domain/serve/federation_gate.ts";
-import { loadServeConfig } from "./serve_config.ts";
+import { loadServeConfig, mergeServeOptions } from "./serve_config.ts";
 
 await initializeLogging({});
 
@@ -60,11 +58,21 @@ interface Outcome {
   warnings: string[];
 }
 
-async function outcome(
-  yaml: string,
-  gate: string | undefined,
-): Promise<Outcome> {
-  const dir = await Deno.makeTempDir({ prefix: "swamp-parity-" });
+async function withConfigDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-version-" });
+  try {
+    await Deno.mkdir(join(dir, ".swamp"), { recursive: true });
+    return await fn(dir);
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+}
+
+async function outcome(dir: string, yaml: string): Promise<Outcome> {
   const captured: LogRecord[] = [];
   await configure({
     sinks: { capture: (record: LogRecord) => captured.push(record) },
@@ -76,40 +84,42 @@ async function outcome(
     reset: true,
   });
   try {
-    await Deno.mkdir(join(dir, ".swamp"), { recursive: true });
     await Deno.writeTextFile(join(dir, ".swamp", "serve.yaml"), yaml);
     const out: Outcome = { warnings: [] };
     try {
-      out.result = withMockedEnv(
-        { [FEDERATION_GATE_VARIABLE]: gate },
-        () => loadServeConfig(undefined, dir),
-      );
+      out.result = loadServeConfig(undefined, dir);
     } catch (error) {
       out.error = error instanceof Error ? error.message : String(error);
     }
     out.warnings = captured.map((r) =>
       `${String(r.rawMessage)} ${JSON.stringify(r.properties)}`
-        .replaceAll(dir, "<dir>")
     );
-    if (out.error !== undefined) out.error = out.error.replaceAll(dir, "<dir>");
     return out;
   } finally {
     await initializeLogging({ _reset: true });
-    if (Deno.build.os === "windows") {
-      await Deno.remove(dir, { recursive: true }).catch(() => {});
-    } else {
-      await Deno.remove(dir, { recursive: true });
-    }
   }
 }
 
-Deno.test("loadServeConfig parity: every version 1 fixture loads the same with the gate off and on", async () => {
-  for (const yaml of FIXTURES) {
-    assertEquals(
-      await outcome(yaml, "1"),
-      await outcome(yaml, undefined),
-      yaml,
-    );
+function withoutVersion(out: Outcome): Outcome {
+  if (out.result === null || typeof out.result !== "object") return out;
+  const { version: _version, ...rest } = out.result as Record<string, unknown>;
+  return { ...out, result: rest };
+}
+
+// an empty file is no config at all, while version: 1 alone is an empty one
+function isMappingFixture(yaml: string): boolean {
+  return yaml !== "" && !yaml.startsWith("- ") && !/^version:/m.test(yaml);
+}
+
+Deno.test("loadServeConfig: a file with no version key loads exactly as the same file with version: 1", async () => {
+  for (const yaml of FIXTURES.filter(isMappingFixture)) {
+    await withConfigDir(async (dir) => {
+      assertEquals(
+        withoutVersion(await outcome(dir, `version: 1\n${yaml}`)),
+        await outcome(dir, yaml),
+        yaml,
+      );
+    });
   }
 });
 
@@ -126,7 +136,7 @@ const KNOWN_KEYS = [
   "federation",
 ];
 
-Deno.test("loadServeConfig parity property: generated version 1 files load the same with the gate off and on", async () => {
+Deno.test("loadServeConfig property: generated files load the same with no version key and with version: 1", async () => {
   await fc.assert(
     fc.asyncProperty(
       fc.dictionary(
@@ -144,15 +154,67 @@ Deno.test("loadServeConfig parity property: generated version 1 files load the s
         ),
         { maxKeys: 6 },
       ),
-      fc.constantFrom(undefined, 1),
-      async (mapping, version) => {
-        const config = version === undefined
-          ? mapping
-          : { ...mapping, version };
-        const yaml = stringifyYaml(config);
-        assertEquals(await outcome(yaml, "1"), await outcome(yaml, undefined));
+      async (mapping) => {
+        await withConfigDir(async (dir) => {
+          assertEquals(
+            withoutVersion(
+              await outcome(dir, stringifyYaml({ ...mapping, version: 1 })),
+            ),
+            await outcome(dir, stringifyYaml(mapping)),
+          );
+        });
       },
     ),
     { numRuns: 50 },
+  );
+});
+
+// valid values for settings both versions read, so version 2 accepts most files
+const settingsArb = fc.record({
+  port: fc.integer({ min: 1, max: 65535 }),
+  host: fc.constantFrom("127.0.0.1", "0.0.0.0", "localhost"),
+  schedule: fc.boolean(),
+  dashboard: fc.boolean(),
+  "remote-only": fc.boolean(),
+  "max-concurrent-runs": fc.integer({ min: 1, max: 500 }),
+  "max-run-duration": fc.constantFrom("1h", "30m", "6h"),
+  "auto-resume": fc.boolean(),
+  auth: fc.record({
+    mode: fc.constantFrom("none", "token"),
+    admins: fc.array(fc.constantFrom("alice", "bob"), { maxLength: 2 }),
+  }, { requiredKeys: [] }),
+}, { requiredKeys: [] });
+
+Deno.test("mergeServeOptions property: any file version 2 accepts yields the same settings under version 1", async () => {
+  await fc.assert(
+    fc.asyncProperty(
+      settingsArb,
+      fc.option(
+        fc.string({ minLength: 1 }).filter((key) => key !== "__proto__"),
+      ),
+      async (settings, strayKey) => {
+        const mapping: Record<string, unknown> = strayKey === null
+          ? { ...settings }
+          : { ...settings, [strayKey]: 1 };
+        await withConfigDir(async (dir) => {
+          const v2 = await outcome(
+            dir,
+            stringifyYaml({ version: 2, ...mapping }),
+          );
+          if (v2.error !== undefined) return;
+          const v1 = await outcome(dir, stringifyYaml(mapping));
+          assertEquals(v1.error, undefined);
+          const merge = (out: Outcome) =>
+            mergeServeOptions(
+              out.result as Parameters<typeof mergeServeOptions>[0],
+              {},
+              new Set(),
+              () => undefined,
+            );
+          assertEquals(merge(v1), merge(v2));
+        });
+      },
+    ),
+    { numRuns: 100 },
   );
 });

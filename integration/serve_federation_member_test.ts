@@ -30,8 +30,7 @@ import {
 import { FileSystemControlPlaneStore } from "../src/infrastructure/persistence/fs_control_plane_store.ts";
 import { swampPath } from "../src/infrastructure/persistence/paths.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
-import { FEDERATION_GATE_VARIABLE } from "../src/domain/serve/federation_gate.ts";
-import { registerFederationModelTypes } from "../src/domain/models/serve/federation_model_types.ts";
+import "../src/domain/models/serve/serve_member_model.ts";
 import {
   SERVE_MEMBER_DATA_NAME,
   SERVE_MEMBER_MODEL_TYPE,
@@ -61,8 +60,6 @@ import "../src/domain/models/models.ts";
 await initializeLogging({});
 
 const VERSION = "20261126.120000.0";
-const GATE_ON = (name: string) =>
-  name === FEDERATION_GATE_VARIABLE ? "1" : undefined;
 const FAST = 0.05;
 
 async function removeDir(dir: string): Promise<void> {
@@ -98,7 +95,6 @@ interface HubUnderTest extends AsyncDisposable {
 async function startHub(
   options: { now?: () => number } = {},
 ): Promise<HubUnderTest> {
-  assert(await registerFederationModelTypes(GATE_ON));
   const repoDir = await initRepo("swamp-federation-member-hub-");
   const repoContext = createRepositoryContext({ repoDir });
   const hub = new FederationHub({
@@ -184,10 +180,7 @@ interface MemberProcess extends AsyncDisposable {
   stop(): Promise<void>;
 }
 
-async function startMember(
-  dir: string,
-  options: { gate?: boolean } = {},
-): Promise<MemberProcess> {
+async function startMember(dir: string): Promise<MemberProcess> {
   const messages: MemberHostMessage[] = [];
   const host = startProcessHost<MemberHostRequest, MemberHostMessage>(
     "member",
@@ -197,7 +190,6 @@ async function startMember(
   host.postMessage({
     kind: "start",
     repoDir: dir,
-    gate: options.gate ?? true,
     maxIntervalSeconds: FAST,
   });
   await waitFor(() => messages.length > 0, "the member to start");
@@ -540,13 +532,19 @@ Deno.test("federation member: a different hub URL from the joined one makes no j
   );
 });
 
-Deno.test("federation member: with the gate off, a serve.yaml naming a hub makes no request", async () => {
+Deno.test("federation member: a version 1 serve.yaml with a federation block makes no request", async () => {
   resetRateLimitState();
   await using h = await startHub();
   await using repo = await memberRepo();
   const { plaintext } = await h.hub.createToken("edge");
   await repo.configure({ hubUrl: h.url, token: plaintext });
-  await using member = await startMember(repo.dir, { gate: false });
+  const path = join(repo.dir, ".swamp", "serve.yaml");
+  // version 1 warns about federation as an unknown key and ignores it
+  await Deno.writeTextFile(
+    path,
+    (await Deno.readTextFile(path)).replace("version: 2\n", ""),
+  );
+  await using member = await startMember(repo.dir);
   assertEquals(member.built, false);
   assertEquals(await memberNamed(h, "edge"), undefined);
   assertEquals(
@@ -681,3 +679,63 @@ Deno.test("federation member: two nodes on one store, the first losing its reply
   assertEquals(proxy.joinIds.length >= 2, true);
   assertEquals(new Set(proxy.joinIds).size, 1);
 });
+
+async function joinWithCommand(
+  dir: string,
+  hubUrl: string,
+  token: string,
+): Promise<void> {
+  const { Command } = await import("@cliffy/command");
+  const { serveHubCommand } = await import(
+    "../src/cli/commands/serve_hub.ts"
+  );
+  await Deno.writeTextFile(join(dir, "join-token.txt"), token);
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    await new Command()
+      .throwErrors()
+      .globalOption("--json", "JSON output")
+      .command("hub", serveHubCommand)
+      .parse([
+        "hub",
+        "join",
+        hubUrl,
+        "--token-file",
+        join(dir, "join-token.txt"),
+        "--repo-dir",
+        dir,
+        "--json",
+      ]);
+  } finally {
+    console.log = originalLog;
+  }
+}
+
+for (
+  const [label, before] of [
+    ["no serve.yaml", null],
+    ["a version 1 serve.yaml", "# the edge serve\nmax-run-duration: 6h\n"],
+  ] as const
+) {
+  Deno.test(`federation member: a serve whose ${label} was joined by swamp serve hub join checks in`, async () => {
+    resetRateLimitState();
+    await using h = await startHub();
+    await using repo = await memberRepo();
+    const path = join(repo.dir, ".swamp", "serve.yaml");
+    if (before === null) await Deno.remove(path).catch(() => {});
+    else await Deno.writeTextFile(path, before);
+    const { plaintext } = await h.hub.createToken("edge");
+    await joinWithCommand(repo.dir, h.url, plaintext);
+    const written = await Deno.readTextFile(path);
+    assert(written.startsWith("version: 2\n"));
+    if (before !== null) assert(written.includes(before));
+    await using member = await startMember(repo.dir);
+    assert(member.built);
+    await waitFor(
+      () => seenBy(h, member.instanceId),
+      "the member's first check-in",
+    );
+    assertEquals((await repo.link()).state, "joined");
+  });
+}

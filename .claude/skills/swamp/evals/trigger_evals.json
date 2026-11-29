@@ -343,5 +343,20 @@
     "query": "Rebrand the swamp dashboard with our org's logo, colours and font",
     "should_trigger": true,
     "note": "serve domain — white-label"
+  },
+  {
+    "query": "Join this swamp serve to our hub at https://hub.example.com, the join token is in join-token.txt",
+    "should_trigger": true,
+    "note": "serve federation — joining a hub"
+  },
+  {
+    "query": "Set up a swamp serve as a federation hub so we can see all our other serves",
+    "should_trigger": true,
+    "note": "serve federation — hub setup"
+  },
+  {
+    "query": "Migrate my .swamp/serve.yaml to version 2",
+    "should_trigger": true,
+    "note": "serve.yaml version 2 migration"
   }
 ]

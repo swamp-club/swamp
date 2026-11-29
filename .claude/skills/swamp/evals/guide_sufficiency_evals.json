@@ -352,5 +352,11 @@
     "guide": "workflow",
     "answerable_from_guide": false,
     "note": "rollout fields live in reference.md and remote-execution.md"
+  },
+  {
+    "query": "Migrate my .swamp/serve.yaml to version 2",
+    "guide": "serve",
+    "answerable_from_guide": true,
+    "note": "serve.yaml Version 2 section: check-config then --upgrade"
   }
 ]

@@ -179,18 +179,15 @@ Deno.test("decideAppRequest: prototype names as capabilities grant nothing", () 
   }
 });
 
-Deno.test("exposedRequestTypes: the gated reads appear only when asked for", () => {
-  const off = exposedRequestTypes();
-  const on = exposedRequestTypes({ gated: true });
-  assertEquals(off.has("federation.member.list"), false);
-  assertEquals(
-    [...on].filter((type) => !off.has(type)).sort(),
-    ["federation.member.get", "federation.member.list"],
-  );
+Deno.test("exposedRequestTypes: the member reads are exposed, and the deprecated gated option changes nothing", () => {
+  const plain = exposedRequestTypes();
+  assertEquals(plain.has("federation.member.list"), true);
+  assertEquals(plain.has("federation.member.get"), true);
+  assertEquals([...exposedRequestTypes({ gated: true })], [...plain]);
 });
 
-Deno.test("isAppReadCapability: federation:read is gated, never an ordinary read", () => {
-  assertEquals(isAppReadCapability("federation:read"), false);
-  assertEquals(isGatedAppReadCapability("federation:read"), true);
+Deno.test("isAppReadCapability: federation:read is an ordinary read, and nothing is gated", () => {
+  assertEquals(isAppReadCapability("federation:read"), true);
+  assertEquals(isGatedAppReadCapability("federation:read"), false);
   assertEquals(isGatedAppReadCapability("workers:read"), false);
 });

@@ -27,6 +27,7 @@ import type {
   HubLinkView,
 } from "../../domain/serve/hub_link.ts";
 import type { HubForgetData } from "../../libswamp/serve/hub_forget.ts";
+import type { HubJoinData } from "../../libswamp/serve/hub_join.ts";
 import type { OutputMode } from "./output.ts";
 
 function key(label: string): string {
@@ -135,7 +136,34 @@ export function renderHubForget(data: HubForgetData, mode: OutputMode): void {
       data.memberName !== null ? ` as ${bold(shown(data.memberName))}` : ""
     }, and its credential.`,
     dim(
-      "Set federation.hub and a join-token-file in serve.yaml, then start serve, to join a hub again.",
+      "Run swamp serve hub join <hub-url> --token-file <path>, then start serve, to join a hub again.",
     ),
   ].join("\n"));
+}
+
+export function renderHubJoin(data: HubJoinData, mode: OutputMode): void {
+  if (mode === "json") return json(data);
+  const action = data.fromVersion === "none"
+    ? "Wrote"
+    : data.fromVersion === 1
+    ? "Moved to version 2 and updated"
+    : "Updated";
+  const lines = [
+    `${green("✓")} ${action} ${shown(data.configPath)} to join ${
+      bold(shown(data.hubUrl))
+    } with the join token in ${shown(data.tokenFile)}.`,
+    dim(
+      "Start (or restart) serve to join: federation is read only at startup. Then run swamp serve hub to watch the join.",
+    ),
+  ];
+  if (!data.defaultConfig) {
+    lines.push(
+      yellow(
+        `Serve reads this file only when started with --config ${
+          shown(data.configPath)
+        }.`,
+      ),
+    );
+  }
+  writeOutput(lines.join("\n"));
 }

@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
+import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { initializeLogging } from "../logging/logger.ts";
 import { watchServeFeed } from "./serve_feed_client.ts";
@@ -385,4 +386,111 @@ Deno.test("watchServeFeed: a frame dispatched after stop reads nothing the comma
   assertEquals(reads, 0);
   assertEquals(catchUps, 0);
   assertEquals(socket.sent, []);
+});
+
+Deno.test("watchServeFeed: an error frame on the feed is logged at warn with its code, and the watch subscribes again after its backoff", async () => {
+  const captured: LogRecord[] = [];
+  await configure({
+    sinks: { capture: (record: LogRecord) => captured.push(record) },
+    loggers: [
+      {
+        category: ["datastore", "v3", "serve-feed"],
+        lowestLevel: "debug",
+        sinks: ["capture"],
+      },
+      { category: ["logtape", "meta"], lowestLevel: "error", sinks: [] },
+    ],
+    reset: true,
+  });
+  const sockets: {
+    readyState: number;
+    onopen: null | (() => void);
+    onmessage: null | ((event: { data: string }) => void);
+    onclose: null | (() => void);
+    onerror: null | (() => void);
+    sent: unknown[];
+    send(data: string): void;
+    close(): void;
+  }[] = [];
+  const watch = watchServeFeed({
+    target: {
+      serverUrl: "http://127.0.0.1:1",
+      token: undefined,
+      caCerts: undefined,
+      extraHeaders: {},
+    },
+    catchUp: () => Promise.resolve(),
+    openSocket: () => {
+      const socket = {
+        readyState: WebSocket.OPEN as number,
+        onopen: null,
+        onmessage: null,
+        onclose: null,
+        onerror: null,
+        sent: [] as unknown[],
+        send(data: string) {
+          this.sent.push(JSON.parse(data));
+        },
+        close() {
+          this.readyState = WebSocket.CLOSED;
+        },
+      };
+      sockets.push(socket);
+      return socket as unknown as WebSocket;
+    },
+  });
+  try {
+    const first = sockets[0];
+    first.onopen!();
+    first.onmessage!({
+      data: JSON.stringify({
+        type: "commits.head",
+        id: "head",
+        payload: { cursor: 7 },
+      }),
+    });
+    first.onmessage!({
+      data: JSON.stringify({
+        type: "error",
+        id: "feed",
+        error: {
+          code: "commit_feed_failed",
+          message: "The commit feed stopped on an unexpected error",
+          details: { cursor: 7 },
+        },
+      }),
+    });
+    assertEquals(first.readyState, WebSocket.CLOSED);
+    const warnings = captured
+      .filter((record) => record.level === "warning")
+      .map((record) => record.message.map((part) => String(part)).join(""));
+    assertEquals(warnings.length, 1);
+    assertEquals(warnings[0].includes("commit_feed_failed"), true);
+    assertEquals(
+      warnings[0].includes("The commit feed stopped on an unexpected error"),
+      true,
+    );
+    first.onclose!();
+    // the backoff timer, not the close, opens the next socket
+    assertEquals(sockets.length, 1);
+    await waitFor(() => sockets.length === 2, "the resubscribing socket");
+    const second = sockets[1];
+    second.onopen!();
+    second.onmessage!({
+      data: JSON.stringify({
+        type: "commits.head",
+        id: "head",
+        payload: { cursor: 7 },
+      }),
+    });
+    assertEquals(second.sent.at(-1), {
+      type: "commits.subscribe",
+      id: "feed",
+      payload: { cursor: 7 },
+    });
+  } finally {
+    await watch.stop();
+    await reset();
+    await initializeLogging({});
+  }
 });

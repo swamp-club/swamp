@@ -19,7 +19,6 @@
 
 import { z } from "zod";
 import type { ControlPlaneStore } from "../../domain/datastore/control_plane_store.ts";
-import { isServeFederationEnabled } from "../../domain/serve/federation_gate.ts";
 import {
   type Fingerprint,
   type FingerprintRuntime,
@@ -59,20 +58,18 @@ const SEEN_PREFIX = "federation/seen/";
 // a remote control plane answers each read in a round trip; no new store API is needed
 const SEEN_READ_CONCURRENCY = 8;
 
-/** the gate and a version 2 hub config together; nothing federation exists otherwise */
+/** a version 2 hub config; nothing federation exists otherwise */
 export function federationHubEnabled(
-  env: (name: string) => string | undefined,
   federation: FederationConfig | undefined,
 ): boolean {
-  return isServeFederationEnabled(env) && federation?.role === "hub";
+  return federation?.role === "hub";
 }
 
-/** the gate and a version 2 member config together; nothing of a member exists otherwise */
+/** a version 2 member config; nothing of a member exists otherwise */
 export function federationMemberEnabled(
-  env: (name: string) => string | undefined,
   federation: FederationConfig | undefined,
 ): boolean {
-  return isServeFederationEnabled(env) && federation?.hub !== undefined;
+  return federation?.hub !== undefined;
 }
 
 export interface MemberRecords {
@@ -297,7 +294,7 @@ export class FederationHub {
       if (token === null) {
         throw new FederationHubError(
           "not_found",
-          `No join token for '${validName.value}'`,
+          `No join token for '${validName.value}'; swamp serve member token list shows the tokens`,
         );
       }
       const now = this.#now();
@@ -333,7 +330,7 @@ export class FederationHub {
       if (existing === null || existing.role === "hub") {
         throw new FederationHubError(
           "not_found",
-          `No member named '${validName.value}'`,
+          `No member named '${validName.value}'; swamp serve member list shows the members`,
         );
       }
       const now = this.#now();

@@ -92,7 +92,11 @@ import {
   TouchedScopeJournal,
   WHOLE_CHECKOUT_SCOPE,
 } from "./touched_scope_journal.ts";
-import { datastoreKeyFilter, v3CacheRoot } from "./v3_datastore.ts";
+import {
+  chunkReadRetryPolicy,
+  datastoreKeyFilter,
+  v3CacheRoot,
+} from "./v3_datastore.ts";
 
 interface Env {
   readonly repoDir: string;
@@ -5935,3 +5939,75 @@ Deno.test("SqliteReadModel.removeNoLongerShown: after a restore drops a commit, 
     }
   });
 });
+
+// as the GCS extension throws a listObjects failure from a chunk get
+function gcsFailure(status: number): Error {
+  const error = Object.assign(
+    new Error(`GCS listObjects failed HTTP ${status} backendError`),
+    { httpStatusCode: status, code: "backendError" },
+  );
+  error.name = "GcsOperationError";
+  return error;
+}
+
+for (
+  const [status, applies] of [[503, true], [404, false]] as const
+) {
+  Deno.test(
+    `SqliteReadModel.catchUp: with serve's chunk read retry, one HTTP ${status} reading a chunk ${
+      applies
+        ? "is retried and the commit applied"
+        : "is not retried and fails the apply"
+    }`,
+    async () => {
+      await withEnv(async (env) => {
+        const storage = new MemoryStorage();
+        const sleeps: number[] = [];
+        const chunkStore = new ChunkStore(storage, {
+          readRetry: chunkReadRetryPolicy({
+            sleep: (ms) => {
+              sleeps.push(ms);
+              return Promise.resolve();
+            },
+          }),
+        });
+        const content = new Uint8Array(20_000).fill(7);
+        const blob = await chunkStore.write(SOLO_NAMESPACE, content, signal());
+        await env.append(1, "", [
+          await blobPut("a", 1, blob),
+          versionOp("a", 1),
+        ]);
+        let gets = 0;
+        let failures = 1;
+        const get = storage.get.bind(storage);
+        storage.get = (namespace, sha256, abort) => {
+          gets++;
+          if (failures-- > 0) return Promise.reject(gcsFailure(status));
+          return get(namespace, sha256, abort);
+        };
+        const readModel = env.open({ chunkStore });
+        try {
+          if (applies) {
+            await readModel.catchUp(signal());
+            assertEquals(
+              await Deno.readFile(env.contentPath("", "a", 1)),
+              content,
+            );
+            assertEquals(gets, 2);
+            assertEquals(sleeps.length, 1);
+          } else {
+            await assertRejects(
+              () => readModel.catchUp(signal()),
+              ReadModelApplyError,
+              `HTTP ${status}`,
+            );
+            assertEquals(gets, 1);
+            assertEquals(sleeps, []);
+          }
+        } finally {
+          await readModel.close();
+        }
+      });
+    },
+  );
+}

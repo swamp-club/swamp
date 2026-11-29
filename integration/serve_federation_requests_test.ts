@@ -21,8 +21,7 @@ import { assert, assertEquals } from "@std/assert";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { FileSystemControlPlaneStore } from "../src/infrastructure/persistence/fs_control_plane_store.ts";
 import { swampPath } from "../src/infrastructure/persistence/paths.ts";
-import { FEDERATION_GATE_VARIABLE } from "../src/domain/serve/federation_gate.ts";
-import { registerFederationModelTypes } from "../src/domain/models/serve/federation_model_types.ts";
+import "../src/domain/models/serve/serve_member_model.ts";
 import { sampleFingerprintProps } from "../src/domain/serve/federation_test_helpers.ts";
 import { Fingerprint } from "../src/domain/serve/fingerprint.ts";
 import { FederationHub } from "../src/serve/federation/federation_hub.ts";
@@ -42,9 +41,6 @@ import {
 import "../src/domain/models/models.ts";
 
 await initializeLogging({});
-
-const GATE_ON = (name: string) =>
-  name === FEDERATION_GATE_VARIABLE ? "1" : undefined;
 
 const FEDERATION_TYPES = [
   "federation.member.list",
@@ -92,7 +88,6 @@ Deno.test({
   sanitizeOps: false,
   sanitizeResources: false,
   fn: async () => {
-    assert(await registerFederationModelTypes(GATE_ON));
     await withServeRepo(async (repo) => {
       const hub = hubOver(repo);
       const ctx = createServeCtx(repo, [ADMIN], { federationHub: hub });

@@ -21,8 +21,6 @@ import { assertEquals, assertRejects } from "@std/assert";
 import type { MergedServeOptions, ServeConfigFile } from "./serve_config.ts";
 import { loadServeConfig, mergeServeOptions } from "./serve_config.ts";
 import { join } from "@std/path";
-import { withMockedEnv } from "../infrastructure/persistence/path_test_helpers.ts";
-import { FEDERATION_GATE_VARIABLE } from "../domain/serve/federation_gate.ts";
 import {
   type AppliedSettingKey,
   continuationSweepReloadReason,
@@ -133,14 +131,10 @@ Deno.test("createServeSettingsReloader: a version 2 typo refuses the reload and 
     const h = harness({ "max-concurrent-runs": 5 }, {
       load: () => loadServeConfig(undefined, dir),
     });
-    await withMockedEnv(
-      { [FEDERATION_GATE_VARIABLE]: "1" },
-      () =>
-        assertRejects(
-          () => createServeSettingsReloader(h.deps)(reload),
-          Error,
-          "Unknown key dashbord",
-        ),
+    await assertRejects(
+      () => createServeSettingsReloader(h.deps)(reload),
+      Error,
+      "Unknown key dashbord",
     );
     assertEquals(h.calls, []);
   } finally {
