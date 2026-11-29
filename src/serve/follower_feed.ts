@@ -37,7 +37,8 @@ import type { FollowerCopyFeed } from "./serve_leadership.ts";
 
 const logger = getSwampLogger(["serve", "follower-feed"]);
 
-export const FOLLOWER_FEED_SILENCE_MS = 15_000;
+/** two missed leader heartbeats */
+export const FOLLOWER_FEED_SILENCE_MS = 10_000;
 
 export const FOLLOWER_FEED_BARRIER_MS = 5_000;
 
@@ -157,6 +158,13 @@ export class FollowerFeed implements FollowerCopyFeed {
 
   get live(): boolean {
     return this.current(this.#leader);
+  }
+
+  /** when the followed leader's feed is past the silence bound; a frame moves it */
+  silentAt(): number | undefined {
+    if (this.#leader?.address === undefined) return undefined;
+    const since = this.#lastFrameAt ?? this.#followedAt;
+    return since === undefined ? undefined : since + FOLLOWER_FEED_SILENCE_MS;
   }
 
   /** why it is not current, for the log of the restore that replaces it */

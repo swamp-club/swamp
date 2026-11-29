@@ -32,6 +32,7 @@ import {
   followerUnreadyReason,
 } from "./follower_feed.ts";
 import type { LeaderLink } from "./leader_link.ts";
+import { COMMIT_FEED_HEARTBEAT_MS } from "./handlers/commit_feed_handlers.ts";
 
 await initializeLogging({});
 
@@ -194,6 +195,37 @@ Deno.test("FollowerFeed.staleReason: names what stopped a current feed: the sile
   );
   assertEquals(t.feed.staleReason(leader("a", 1)), "it failed");
   await t.feed.stop();
+});
+
+Deno.test("FollowerFeed.silentAt: a feed is silent 10 s, two missed 5 s heartbeats, after its last frame, and a frame moves it (swamp-club#5196)", async () => {
+  let now = 1_000_000;
+  const t = setup(() => now);
+  assertEquals(FOLLOWER_FEED_SILENCE_MS, 2 * COMMIT_FEED_HEARTBEAT_MS);
+  assertEquals(FOLLOWER_FEED_SILENCE_MS, 10_000);
+  assertEquals(t.feed.silentAt(), undefined, "it follows no leader");
+  t.feed.follow(leader("a", 1));
+  // a feed no frame reached yet is silent from when it began following
+  assertEquals(t.feed.silentAt(), now + 10_000);
+  await waitFor(() => t.sockets.length === 1, "the socket");
+  t.sockets[0].open();
+  t.sockets[0].deliver(frame([]));
+  await waitFor(() => t.fresh() === 1, "a heartbeat");
+  const frameAt = now;
+  assertEquals(t.feed.silentAt(), frameAt + 10_000);
+  now = frameAt + 10_000;
+  assertEquals(t.feed.current(leader("a", 1)), true);
+  now = frameAt + 10_001;
+  assertEquals(t.feed.current(leader("a", 1)), false);
+  t.sockets[0].deliver(frame([]));
+  await waitFor(() => t.fresh() === 2, "a second heartbeat");
+  assertEquals(t.feed.silentAt(), frameAt + 20_001);
+  assertEquals(t.feed.current(leader("a", 1)), true);
+  await t.feed.stop();
+  assertEquals(
+    t.feed.silentAt(),
+    undefined,
+    "a stopped feed follows no leader",
+  );
 });
 
 Deno.test("FollowerFeed: its subscribe names lease ops and step starts, so the leader sends them to this copy (swamp-club#4168)", async () => {

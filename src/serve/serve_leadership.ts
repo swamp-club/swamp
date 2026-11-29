@@ -114,6 +114,8 @@ export interface FollowerCopyFeed {
   staleReason(leader: ServeLeader | undefined): string | undefined;
   follow(leader: ServeLeader | undefined): void;
   stop(): Promise<void>;
+  /** when the feed counts as silent; a tick then restores before any lapse */
+  silentAt?(): number | undefined;
 }
 
 export interface ServeLeadershipDeps {
@@ -319,7 +321,10 @@ export class ServeLeadership {
   tick(): Promise<void> {
     if (this.#stopped) return Promise.resolve();
     if (this.#ticking !== undefined) return this.#ticking;
-    this.#ticking = this.#tickOnce().catch((error) => {
+    this.#ticking = this.#tickOnce().then(async (takeNow) => {
+      // once, so a take that loses paces its retries by the tick again
+      if (takeNow && !this.#stopped) await this.#tickOnce();
+    }).catch((error) => {
       logger.warn`Checking serve's lead on the datastore failed: ${error}`;
     }).finally(() => {
       this.#ticking = undefined;
@@ -464,6 +469,17 @@ export class ServeLeadership {
     if (this.#stopped || this.#role === "leader") return this.#tickMs;
     if (this.awaitingNewLeader) return AWAITING_LEASE_TRY_MS;
     this.#endAwaiting();
+    const leaseDelay = await this.#leaseDelay();
+    // the restore a silent feed needs overlaps the wait for the lapse; only
+    // take() decides the lease, so a false silence costs a restore
+    const silentAt = this.#deps.feed?.silentAt?.();
+    const now = this.#now();
+    if (silentAt === undefined || silentAt < now) return leaseDelay;
+    // current() still holds at silentAt itself
+    return Math.min(leaseDelay, silentAt - now + 1);
+  }
+
+  async #leaseDelay(): Promise<number> {
     const expiresAt = await Promise.resolve().then(() =>
       this.#deps.lease.expiresAt()
     ).catch(() => undefined);
@@ -481,12 +497,13 @@ export class ServeLeadership {
     return Math.min(this.#tickMs, untilExpiry + LEASE_EXPIRY_MARGIN_MS);
   }
 
-  async #tickOnce(): Promise<void> {
+  /** true when its refresh ran across a lapse its take ended before */
+  async #tickOnce(): Promise<boolean> {
     const lease = this.#deps.lease;
     if (this.#role === "leader") {
       if (lease.holdsCurrent()) {
         await this.#writeRecordIfMoved();
-        return;
+        return false;
       }
       logger
         .error`This serve node lost the datastore's writer lease to another node; it stops, to start again as a follower`;
@@ -501,7 +518,7 @@ export class ServeLeadership {
         .catch((error) => {
           logger.error`Stopping after losing the lead failed: ${error}`;
         });
-      return;
+      return false;
     }
     const { deadline, lapse } = await this.#followerDeadline();
     // a winner would wait on it holding the lease, and no other node could lead
@@ -512,7 +529,7 @@ export class ServeLeadership {
         "copy work left running",
         Promise.all(this.#leftWork),
       )).done
-    ) return;
+    ) return false;
     // A lease already taken, whose record write failed, is not taken again:
     // only the record is retried.
     this.#lastTakeAt = this.#now();
@@ -528,7 +545,8 @@ export class ServeLeadership {
     } finally {
       clearTimeout(followTimer);
     }
-    if (this.#stopped) return;
+    const takeEndedAt = this.#now();
+    if (this.#stopped) return false;
     if (taken === "writer") {
       // a pending lead's lapse read was this node's own lease
       const sinceLapse = !pending && lapse !== undefined
@@ -539,7 +557,7 @@ export class ServeLeadership {
         sinceLapse,
         () => this.#takeOver(),
       );
-      return;
+      return false;
     }
     const feed = this.#deps.feed;
     if (feed !== undefined) {
@@ -552,7 +570,7 @@ export class ServeLeadership {
           "reading the leader record",
           this.#readLeader(),
         )).done
-      ) return;
+      ) return false;
       // a wait begun with no leader known takes the first one named as the old
       if (this.awaitingNewLeader && this.#awaitingPast === undefined) {
         this.#awaitingPast = this.#leader?.fence;
@@ -563,13 +581,13 @@ export class ServeLeadership {
           this.#awaitingAfter === "closed" &&
           this.#leader?.fence === this.#awaitingPast
         ) this.#endAwaiting();
-        return;
+        return false;
       }
       // the fast cadence is for the lease; the copy is restored once a tick
       if (
         this.awaitingNewLeader && this.#refreshedAt !== undefined &&
         this.#now() - this.#refreshedAt < this.#tickMs
-      ) return;
+      ) return false;
       logger
         .info`Restoring this node's copy instead of following the leader's commit feed: ${
         feed.staleReason(this.#leader) ?? "it is not current"
@@ -582,12 +600,12 @@ export class ServeLeadership {
           .done
       ) {
         this.#leave(stopping);
-        return;
+        return false;
       }
     }
-    if (this.#stopped) return;
-    if (!await this.#refresh()) return;
-    if (this.#stopped || this.#role !== "follower") return;
+    if (this.#stopped) return false;
+    if (!await this.#refresh()) return false;
+    if (this.#stopped || this.#role !== "follower") return false;
     this.#refreshedAt = this.#now();
     if (
       !(await this.#within(
@@ -595,9 +613,12 @@ export class ServeLeadership {
         "reading the leader record",
         this.#readLeader(),
       )).done
-    ) return;
-    if (this.#stopped || this.#role !== "follower") return;
+    ) return false;
+    if (this.#stopped || this.#role !== "follower") return false;
     feed?.follow(this.#leader);
+    const lapsed = await this.#holderLapse();
+    return lapsed !== undefined && lapsed > 0 && takeEndedAt < lapsed &&
+      this.#now() >= lapsed + LEASE_EXPIRY_MARGIN_MS;
   }
 
   async #takeOver(): Promise<void> {

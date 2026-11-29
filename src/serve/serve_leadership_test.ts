@@ -1639,3 +1639,137 @@ Deno.test("ServeLeadership: a takeover is one root span from the lease won, time
     }
   });
 });
+
+/**
+ * each follow goes silent after the next of silenceAfterMs, as a feed whose
+ * leader stopped sending; past the list a followed feed stays current
+ */
+class SilentFeed extends FakeFeed {
+  silenceAfterMs: number[] = [];
+  silentAtMs: number | undefined;
+  override current = () =>
+    this.silentAtMs === undefined || Date.now() <= this.silentAtMs;
+  override follow = (leader: { instanceId: string } | undefined) => {
+    this.followed.push(leader?.instanceId);
+    const after = this.silenceAfterMs.shift();
+    this.silentAtMs = after === undefined ? undefined : Date.now() + after;
+  };
+  silentAt = () => this.silentAtMs;
+}
+
+async function storeNamingOther(fence: number) {
+  const store = memoryStore();
+  await store.put(
+    SERVE_LEADER_KEY,
+    serializeServeLeader({
+      instanceId: "other",
+      fence,
+      since: new Date().toISOString(),
+    }),
+  );
+  return store;
+}
+
+Deno.test("ServeLeadership: a silent feed starts the restore before the holder's lease lapses, and the lease is taken as soon as the restore ends past the lapse (swamp-club#5196)", async () => {
+  const lease = new FakeLease();
+  const feed = new SilentFeed();
+  const refresh = hangingRefresh();
+  const atRestore: { takes: number; held: boolean }[] = [];
+  const leadership = new ServeLeadership({
+    instanceId: "me",
+    lease,
+    store: await storeNamingOther(2),
+    feed,
+    refreshCopy: (signal) => {
+      atRestore.push({ takes: lease.takes, held: lease.holdsCurrent() });
+      return refresh.refreshCopy(signal);
+    },
+    onLead: () => Promise.resolve(),
+    onLostLead: () => Promise.resolve(),
+    tickMs: 3_600_000,
+  });
+  const expiry = Date.now() + 3_000;
+  lease.expiry = expiry;
+  lease.freeFrom = { at: expiry, fence: 3 };
+  feed.silenceAfterMs = [100];
+  await leadership.start("follower");
+  try {
+    await waitFor(
+      () => refresh.state.calls === 1,
+      "the silence to start a restore",
+      { timeoutMs: 10_000 },
+    );
+    // its take lost, as the lease had not lapsed, and the restore takes none
+    assertEquals(atRestore, [{ takes: 1, held: false }]);
+    assertEquals(leadership.role, "follower");
+    await waitFor(
+      () => Date.now() > expiry + 1_500,
+      "the lease to lapse past its margin",
+      { timeoutMs: 10_000 },
+    );
+    assertEquals(lease.takes, 1, "no take while the restore runs");
+    refresh.end();
+    // joins the tick the silence started
+    await leadership.tick();
+    assertEquals(leadership.role, "leader");
+    assertEquals(lease.takes, 2);
+    assertEquals(lease.fence(), 3);
+  } finally {
+    refresh.end();
+    await leadership.stop();
+  }
+});
+
+Deno.test("ServeLeadership: a false silence, while the leader keeps renewing, restores but never takes the lease, and the leader keeps leading at its fence (swamp-club#5196)", async () => {
+  const lease = new FakeLease();
+  lease.current = 2;
+  const feed = new SilentFeed();
+  const store = await storeNamingOther(2);
+  const events: string[] = [];
+  const leadership = new ServeLeadership({
+    instanceId: "me",
+    lease,
+    store,
+    feed,
+    refreshCopy: () => {
+      events.push("refresh");
+      return Promise.resolve();
+    },
+    onLead: () => {
+      events.push("lead");
+      return Promise.resolve();
+    },
+    onLostLead: () => Promise.resolve(),
+    abortForwards: () => {
+      events.push("abort-forwards");
+    },
+    tickMs: 3_600_000,
+  });
+  const renewing = setInterval(() => {
+    lease.expiry = Date.now() + 2_000;
+  }, 20);
+  lease.expiry = Date.now() + 2_000;
+  feed.silenceAfterMs = [50];
+  await leadership.start("follower");
+  try {
+    await waitFor(
+      () => events.includes("refresh") && feed.followed.length >= 2,
+      "the silence to restore the copy and follow the feed again",
+      { timeoutMs: 10_000 },
+    );
+    await leadership.tick();
+    assertEquals(events.filter((event) => event !== "refresh"), []);
+    assert(lease.takes >= 1);
+    assertEquals(lease.hold, undefined, "the lease was never taken");
+    assertEquals(leadership.role, "follower");
+    assertEquals(leadership.leader()?.instanceId, "other");
+    assertEquals(leadership.leader()?.fence, 2);
+    assertEquals(await lease.currentFence(), 2);
+    assertEquals(recorded(store)?.instanceId, "other");
+    assertEquals(recorded(store)?.fence, 2);
+    assertEquals(feed.followed, ["other", "other"]);
+  } finally {
+    clearInterval(renewing);
+    await leadership.stop();
+  }
+});
