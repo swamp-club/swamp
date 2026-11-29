@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { AuditQueryReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { createContext, type GlobalOptions } from "../context.ts";
 import {
@@ -124,6 +125,7 @@ export const auditLogCommand = withRemoteOptions(
         cursor: options.cursor,
       },
     },
+    AuditQueryReplySchema,
   );
 
   if (!options.follow) {

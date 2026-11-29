@@ -366,6 +366,7 @@ export async function resumeRunLocally(
     commandTarget: formatCommandTarget({
       repoDir: request.repoDirOption,
     }),
+    localOutput: true,
   });
 
   const traceparent = resolveTraceparent(

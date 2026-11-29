@@ -17,6 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  methodOutputLine,
+  SHELL_MODEL_TYPE,
+} from "../output/method_output_line.ts";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import type { ModelMethodRunEvent } from "../../libswamp/models/run.ts";
 import { userErrorFromSwampError } from "../../libswamp/errors.ts";
@@ -58,6 +62,8 @@ export interface ModelMethodRunRenderOpts {
   surface?: CommandSurface;
   /** with --last-evaluated: whether the stored evaluation's inputs were used */
   inputsReplayed?: boolean;
+  /** the method runs in this process, so a shell's output may keep its colour */
+  localOutput?: boolean;
 }
 
 export interface ModelMethodRunRenderer extends Renderer<ModelMethodRunEvent> {
@@ -74,8 +80,11 @@ class ConsoleModelMethodRunRenderer implements ModelMethodRunRenderer {
   private readonly surface: CommandSurface;
   private _failed = false;
   private outputBuffer: string[] = [];
+  private readonly localOutput: boolean;
+  private keepColor = false;
 
   constructor(opts: ModelMethodRunRenderOpts) {
+    this.localOutput = opts.localOutput ?? false;
     this.modelName = opts.modelName;
     this.methodName = opts.methodName;
     this.quiet = opts.quiet ?? false;
@@ -109,6 +118,7 @@ class ConsoleModelMethodRunRenderer implements ModelMethodRunRenderer {
       model_resolved: (e) => {
         this.modelName = e.modelName;
         this.methodName = e.methodName;
+        this.keepColor = this.localOutput && e.modelType === SHELL_MODEL_TYPE;
         writeGutterLine(
           "Resolved",
           STATUS_COLORS.info,
@@ -146,7 +156,7 @@ class ConsoleModelMethodRunRenderer implements ModelMethodRunRenderer {
         );
       },
       method_output: (e) => {
-        const line = escapeControlCharactersInText(e.line);
+        const line = methodOutputLine(e.line, this.keepColor);
         if (this.quiet) {
           this.outputBuffer.push(line);
           if (this.outputBuffer.length > QUIET_BUFFER_LIMIT) {

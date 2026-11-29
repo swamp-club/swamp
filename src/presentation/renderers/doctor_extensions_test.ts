@@ -667,3 +667,20 @@ Deno.test("doctor_extensions json renderer: missingExtensions is always present,
   );
   assertEquals(parsed.missingExtensions[0].missingFileCount, 5);
 });
+
+Deno.test("doctor_extensions renderers: loader errors print in both modes, and the empty object an older serve sends is none", async () => {
+  const report = (loaderErrors: Record<string, string>) =>
+    JSON.parse(JSON.stringify({ ...buildFailReport(), loaderErrors }));
+  for (const mode of ["log", "json"] as const) {
+    const cases: Record<string, string>[] = [{ vault: "broken vault" }, {}];
+    for (const errors of cases) {
+      const out = await captureStdout(async () => {
+        await createDoctorExtensionsRenderer(mode).handlers().completed({
+          kind: "completed",
+          report: report(errors),
+        });
+      });
+      assertEquals(out.includes("broken vault"), "vault" in errors, mode);
+    }
+  }
+});

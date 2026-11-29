@@ -36,12 +36,13 @@ interface AssertRecord {
 }
 
 const XML_ILLEGAL_CHARS = new RegExp(
-  "[\x00-\x08\x0B\x0C\x0E-\x1F]",
+  "[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]",
   "g",
 );
 
 export function escapeXml(str: string): string {
   return str
+    .replace(/\r\n?/g, "\n")
     .replace(XML_ILLEGAL_CHARS, "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
@@ -247,7 +248,7 @@ export class JUnitWorkflowRunRenderer implements WorkflowRunRenderer {
             }" type="ExpressionEvaluationError">`,
           );
           lines.push(
-            `severity: ${r.severity}\nexpr: ${escapeXml(r.expr)}`,
+            `severity: ${escapeXml(r.severity)}\nexpr: ${escapeXml(r.expr)}`,
           );
           lines.push(`      </error>`);
           lines.push(`    </testcase>`);
@@ -265,7 +266,7 @@ export class JUnitWorkflowRunRenderer implements WorkflowRunRenderer {
             }" type="AssertionFailure">`,
           );
           lines.push(
-            `severity: ${r.severity}\nexpr: ${escapeXml(r.expr)}`,
+            `severity: ${escapeXml(r.severity)}\nexpr: ${escapeXml(r.expr)}`,
           );
           lines.push(`      </failure>`);
           lines.push(`    </testcase>`);

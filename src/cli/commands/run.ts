@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { RunDoctorReplySchema } from "../../serve/reply_schemas.ts";
+import { RunHistoryReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import {
   createContext,
@@ -66,6 +68,7 @@ import {
 import { groupCommandAction } from "../group_action.ts";
 import { runGcCommand } from "./run_gc.ts";
 import {
+  MalformedServerReplyError,
   requestServerResponse,
   resolveServerTokenFromOptions,
   resolveServeUrl,
@@ -126,6 +129,12 @@ export async function serveRunHistoryOf(
     if (error instanceof ServerResponseError) {
       return { kind: "absent", reason: `serve refused (${error.code})` };
     }
+    if (error instanceof MalformedServerReplyError) {
+      return {
+        kind: "absent",
+        reason: "serve sent a reply this client cannot read",
+      };
+    }
     return { kind: "absent", reason: "serve is unreachable" };
   }
 }
@@ -185,6 +194,7 @@ const runHistoryCommand = withRemoteOptions(
               all: !!options.all,
             },
           },
+          RunHistoryReplySchema,
         );
         const runs = responseToActiveRuns(response);
         if (ctx.outputMode === "json") {
@@ -231,6 +241,7 @@ const runHistoryCommand = withRemoteOptions(
               type: "run.history",
               payload: { active: !!options.active, all: !!options.all },
             },
+            RunHistoryReplySchema,
           )
         );
         if (served.kind === "shown") {
@@ -417,6 +428,7 @@ const runDoctorCommand = withRemoteOptions(
             type: "run.doctor",
             payload: { fix: !!options.fix },
           },
+          RunDoctorReplySchema,
         );
         const activeRuns = responseToActiveRuns({
           runs: response.activeRuns ?? [],

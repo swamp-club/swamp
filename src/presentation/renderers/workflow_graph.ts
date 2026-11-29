@@ -23,6 +23,21 @@ import { escapeControlCharacters } from "../../domain/control_characters.ts";
 
 const ASCII_OPTIONS = { paddingX: 2, paddingY: 1, boxBorderPadding: 0 };
 
+// one column wide each, so the boxes stay aligned
+const MERMAID_LOOKALIKES: Record<string, string> = {
+  "[": "\u27e6",
+  "]": "\u27e7",
+  ";": "\u204f",
+};
+
+// the Mermaid renderer has no quoted labels and cuts one at these characters
+function nodeLabel(text: string): string {
+  return escapeControlCharacters(text).replace(
+    /[[\];]/g,
+    (c) => MERMAID_LOOKALIKES[c],
+  );
+}
+
 function taskLabel(task: { type: string; [key: string]: unknown }): string {
   switch (task.type) {
     case "model_method":
@@ -46,7 +61,7 @@ function buildJobDiagram(data: WorkflowGetData): string {
   for (const [i, job] of data.jobs.entries()) {
     const id = `j${i}`;
     ids.set(job.name, id);
-    lines.push(`  ${id}[${escapeControlCharacters(job.name)}]`);
+    lines.push(`  ${id}[${nodeLabel(job.name)}]`);
   }
   for (const job of data.jobs) {
     for (const dep of job.dependsOn) {
@@ -65,9 +80,7 @@ function buildStepDiagram(job: WorkflowGetData["jobs"][number]): string {
   const ids = new Map<string, string>();
   for (const [i, step] of job.steps.entries()) {
     const id = `s${i}`;
-    const label = `${escapeControlCharacters(step.name)} - ${
-      taskLabel(step.task)
-    }`;
+    const label = nodeLabel(`${step.name} - ${taskLabel(step.task)}`);
     ids.set(step.name, id);
     lines.push(`  ${id}[${label}]`);
   }

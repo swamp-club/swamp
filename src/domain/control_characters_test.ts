@@ -24,7 +24,9 @@ import {
   escapeControlCharacters,
   escapeControlCharactersInMessage,
   escapeControlCharactersInText,
+  escapeControlCharactersKeepingColor,
   hasControlCharacter,
+  lastRedraw,
 } from "./control_characters.ts";
 
 Deno.test("hasControlCharacter: true for C0, DEL and C1 characters", () => {
@@ -120,6 +122,56 @@ Deno.test("escapeControlCharactersInText: output holds no control character but 
     fc.property(fc.string({ unit: "binary" }), (value) => {
       const escaped = escapeControlCharactersInText(value);
       assert(!hasControlCharacter(escaped.replace(/[\n\t]/g, "")));
+    }),
+  );
+});
+
+Deno.test("lastRedraw: keeps the last redraw of each line", () => {
+  assertEquals(lastRedraw("10%\r20%\r30%"), "30%");
+  assertEquals(lastRedraw("10%\r20%\r"), "20%");
+  assertEquals(lastRedraw("a\r\nb\r\n"), "a\nb\n");
+  assertEquals(lastRedraw("plain"), "plain");
+});
+
+Deno.test("escapeControlCharactersKeepingColor: keeps colour within its own line and escapes the rest", () => {
+  const keep = (v: string) => escapeControlCharactersKeepingColor(v, true);
+  assertEquals(
+    keep("\x1b[31mred\nnext\x1b]0;t\x07\x1b[2J\x9b31m"),
+    "\x1b[31mred\x1b[0m\nnext\\x1b]0;t\\x07\\x1b[2J\\x9b31m",
+  );
+  assertEquals(keep("plain"), "plain");
+  assertEquals(
+    escapeControlCharactersKeepingColor("\x1b[31mred\x1b[0m\x07", false),
+    "red\\x07",
+  );
+});
+
+Deno.test("escapeControlCharactersKeepingColor: drops conceal and blink but not the 8 of an extended colour", () => {
+  const keep = (v: string) => escapeControlCharactersKeepingColor(v, true);
+  for (const hidden of ["8", "08", "5", "6", "8:1"]) {
+    assertEquals(keep(`\x1b[${hidden}mx`), "x", hidden);
+  }
+  assertEquals(keep("\x1b[1;8;31mx"), "\x1b[1;31mx\x1b[0m");
+  for (const color of ["38;5;8", "48;2;8;5;6", "38:5:8", "38;5;8;1"]) {
+    assertEquals(keep(`\x1b[${color}mx`), `\x1b[${color}mx\x1b[0m`);
+  }
+  assertEquals(keep("\x1b[38;5;8;8mx"), "\x1b[38;5;8mx\x1b[0m");
+});
+
+Deno.test("escapeControlCharactersKeepingColor: no control character but colour, newline and tab gets through", () => {
+  const unit = fc.oneof(
+    fc.constantFrom("\x1b", "[", "m", ";", ":", "8", "3", "\r", "\n", "\x9b"),
+    fc.fullUnicode(),
+  );
+  fc.assert(
+    fc.property(fc.string({ unit }), fc.boolean(), (value, color) => {
+      const out = escapeControlCharactersKeepingColor(value, color);
+      // deno-lint-ignore no-control-regex
+      const rest = out.replace(/\x1b\[[0-9;:]*m/g, color ? "" : "\x1b");
+      assert(!hasControlCharacter(rest.replace(/[\n\t]/g, "")));
+      for (const line of out.split("\n")) {
+        assert(!line.includes("\x1b") || line.endsWith("\x1b[0m"));
+      }
     }),
   );
 });

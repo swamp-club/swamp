@@ -24,7 +24,7 @@ import {
 } from "../../domain/behavior_wording.ts";
 import { envVarWarningText } from "../../domain/models/validation_service.ts";
 import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
-import { setColorEnabled } from "@std/fmt/colors";
+import { getColorEnabled, setColorEnabled } from "@std/fmt/colors";
 import { consumeStream } from "../../libswamp/stream.ts";
 import type { ModelMethodRunEvent } from "../../libswamp/models/run.ts";
 import type { ModelMethodRunView } from "../../libswamp/models/model_method_run_view.ts";
@@ -975,4 +975,71 @@ Deno.test("JsonModelMethodRunRenderer: a stamped tag warning goes to stderr as o
     modelName: "test-model",
     message: STAMPED_MESSAGE,
   }]);
+});
+
+async function capturedWithColor(
+  color: boolean,
+  fn: () => Promise<void>,
+): Promise<string> {
+  const lines: string[] = [];
+  const { log } = console;
+  const before = getColorEnabled();
+  console.log = (line: string) => lines.push(line);
+  setColorEnabled(color);
+  try {
+    await fn();
+  } finally {
+    console.log = log;
+    setColorEnabled(before);
+  }
+  return lines.join("\n");
+}
+
+const COLORED = "10%\r\x1b[31mred\x1b]0;t\x07";
+const KEPT = "\x1b[31mred\\x1b]0;t\\x07\x1b[0m";
+const STRIPPED = "red\\x1b]0;t\\x07";
+const ESCAPED = "\\x1b[31mred\\x1b]0;t\\x07";
+
+// local, model type, quiet, colour, what shows
+const COLOR_CASES: [boolean, string, boolean, boolean, string][] = [
+  [true, "command/shell", false, true, KEPT],
+  [true, "command/shell", true, true, KEPT],
+  [true, "command/shell", false, false, STRIPPED],
+  [false, "command/shell", false, true, ESCAPED],
+  [true, "@evil/ext", false, true, ESCAPED],
+  [true, "swamp/group", false, true, ESCAPED],
+];
+
+Deno.test("ConsoleModelMethodRunRenderer: only a local shell's output keeps its colour, and every redraw collapses", async () => {
+  for (const [localOutput, modelType, quiet, color, shown] of COLOR_CASES) {
+    const out = await capturedWithColor(color, async () => {
+      await consumeStream(
+        toStream([
+          {
+            kind: "model_resolved",
+            modelName: "m",
+            modelType,
+            modelId: "i",
+            methodName: "run",
+          },
+          {
+            kind: "method_output",
+            modelName: "m",
+            methodName: "run",
+            stream: "stdout",
+            line: COLORED,
+          },
+          { kind: "completed", run: makeRunView("failed") },
+        ]),
+        createModelMethodRunRenderer("log", {
+          modelName: "m",
+          methodName: "run",
+          quiet,
+          localOutput,
+        }).handlers(),
+      );
+    });
+    assertStringIncludes(out, shown, `${localOutput} ${modelType} ${quiet}`);
+    assertEquals(out.includes("10%"), false);
+  }
 });

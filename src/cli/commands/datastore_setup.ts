@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { DatastoreSetupReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { isAbsolute, join, resolve } from "@std/path";
 import {
@@ -354,6 +355,7 @@ const datastoreSetupExtensionCommand = withRemoteOptions(
           timeout: options.timeout,
         },
       },
+      DatastoreSetupReplySchema,
     );
     const renderer = createDatastoreSetupRenderer(cliCtx.outputMode);
     await consumeStream(

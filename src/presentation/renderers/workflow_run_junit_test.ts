@@ -51,7 +51,6 @@ Deno.test("escapeXml: strips XML 1.0 illegal control characters", () => {
 Deno.test("escapeXml: preserves legal whitespace", () => {
   assertEquals(escapeXml("line\nbreak"), "line\nbreak");
   assertEquals(escapeXml("tab\there"), "tab\there");
-  assertEquals(escapeXml("cr\rhere"), "cr\rhere");
 });
 
 function makeRunView(
@@ -240,6 +239,36 @@ Deno.test("JUnitWorkflowRunRenderer: an assert after a reattach is timed between
       xml,
       'name="check" classname="test-workflow.verify" time="8.0"',
     );
+  } finally {
+    await Deno.remove(outFile);
+  }
+});
+
+Deno.test("escapeXml: turns CRLF and lone CR into newline and drops DEL and C1", () => {
+  assertEquals(escapeXml("a\r\nb\rc"), "a\nb\nc");
+  assertEquals(escapeXml("a\x7fb\x9bc\x85d"), "abcd");
+});
+
+Deno.test("JUnitWorkflowRunRenderer: escapes the severity of an assertion", async () => {
+  const outFile = await Deno.makeTempFile({ suffix: ".xml" });
+  try {
+    const h = new JUnitWorkflowRunRenderer({ outFile }).handlers();
+    h.started({ kind: "started", runId: "r", workflowName: "w", jobs: [] });
+    h.assert_result({
+      kind: "assert_result",
+      jobId: "verify",
+      stepId: "s",
+      passed: false,
+      message: "m",
+      severity: "high\x1b[2J</failure>" as never,
+      expr: "1 == 2",
+      error: "e",
+    });
+    await h.completed({ kind: "completed", run: makeRunView("failed") });
+    const xml = await Deno.readTextFile(outFile);
+    assertStringIncludes(xml, "severity: high[2J&lt;/failure&gt;");
+    assertEquals(xml.includes("\x1b"), false);
+    assertEquals(xml.includes("high[2J</failure>"), false);
   } finally {
     await Deno.remove(outFile);
   }

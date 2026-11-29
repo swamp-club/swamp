@@ -1046,3 +1046,13 @@ Deno.test("missingExtensionsDoctorDep: a lockfile that stays unreadable becomes 
     }
   }
 });
+
+Deno.test("doctorExtensions: loader errors survive the JSON a serve replies in", async () => {
+  resetExtensionLoadWarnings();
+  const { deps } = buildDeps({ throwForRegistry: "vault" });
+  const completed = (await collect(doctorExtensions(deps))).at(-1)!;
+  if (completed.kind !== "completed") throw new Error("expected completed");
+  const received = JSON.parse(JSON.stringify(completed.report));
+  assertEquals(Object.keys(received.loaderErrors), ["vault"]);
+  assertEquals(received.loaderErrors.vault.includes("stub-throw-vault"), true);
+});

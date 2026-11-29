@@ -137,7 +137,8 @@ export interface DoctorExtensionsReport {
   repairReport?: RepairReport;
   rescanSkipped?: DoctorRescanSkipped;
   recentTransitions: readonly ReconcileTransition[];
-  loaderErrors?: ReadonlyMap<DoctorRegistryName, string>;
+  /** a record, since a Map does not survive the JSON a serve replies in */
+  loaderErrors?: Partial<Record<DoctorRegistryName, string>>;
   /** advisory only: overallStatus is unchanged by warnings */
   warnings: readonly DoctorWarning[];
   memberCollisions: readonly DoctorMemberCollision[];
@@ -395,7 +396,9 @@ export async function* doctorExtensions(
       repairReport,
       rescanSkipped: deps.rescanSkipped,
       recentTransitions,
-      loaderErrors: loaderErrors.size > 0 ? loaderErrors : undefined,
+      loaderErrors: loaderErrors.size > 0
+        ? Object.fromEntries(loaderErrors)
+        : undefined,
       warnings,
       memberCollisions,
     },

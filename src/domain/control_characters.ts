@@ -64,6 +64,62 @@ export function escapeControlCharactersInText(value: string): string {
   );
 }
 
+/** a carriage return rewinds over what came before, so only the last redraw of a line shows */
+export function lastRedraw(value: string): string {
+  return value.split("\n").map((line) =>
+    line.split("\r").findLast((segment) => segment !== "") ?? ""
+  ).join("\n");
+}
+
+// deno-lint-ignore no-control-regex
+const SGR_SEQUENCE = /\x1b\[([0-9;:]*)m/;
+const SGR_RESET = "\x1b[0m";
+
+// blink and conceal
+const DROPPED_SGR = new Set([5, 6, 8]);
+
+// how many parameters follow 38, 48 or 58, whose values are not codes themselves
+const EXTENDED_COLOR_LENGTH: Record<string, number> = { "5": 2, "2": 4 };
+
+function keptSgr(parameters: string): string {
+  const codes = parameters.split(";");
+  const kept: string[] = [];
+  for (let i = 0; i < codes.length; i++) {
+    const code = Number(codes[i].split(":")[0]);
+    if (code === 38 || code === 48 || code === 58) {
+      const more = codes[i].includes(":")
+        ? 0
+        : EXTENDED_COLOR_LENGTH[codes[i + 1]] ?? 0;
+      kept.push(codes.slice(i, i + more + 1).join(";"));
+      i += more;
+    } else if (!DROPPED_SGR.has(code)) {
+      kept.push(codes[i]);
+    }
+  }
+  return kept.length === 0 ? "" : `\x1b[${kept.join(";")}m`;
+}
+
+/**
+ * for output of a process this machine ran: colour survives but ends with its
+ * own line, and every other control character is escaped
+ */
+export function escapeControlCharactersKeepingColor(
+  value: string,
+  color: boolean,
+): string {
+  return value.replace(/\r\n?/g, "\n").split("\n").map((line) => {
+    let colored = false;
+    // the capture group puts each sequence's parameters at the odd indices
+    const shown = line.split(SGR_SEQUENCE).map((part, i) => {
+      if (i % 2 === 0) return escapeControlCharactersInText(part);
+      const sgr = color ? keptSgr(part) : "";
+      if (sgr !== "") colored = true;
+      return sgr;
+    }).join("");
+    return colored ? shown + SGR_RESET : shown;
+  }).join("\n");
+}
+
 function escapeControlCharacter(character: string): string {
   return `\\x${character.charCodeAt(0).toString(16).padStart(2, "0")}`;
 }

@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { WorkerListReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import {
   createContext,
@@ -77,6 +78,7 @@ export const workerListCommand = withRemoteOptions(
         type: "worker.list",
         payload: { showAll },
       },
+      WorkerListReplySchema,
     );
     renderWorkerList(
       response.data as unknown as WorkerListData,

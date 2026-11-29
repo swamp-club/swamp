@@ -689,6 +689,7 @@ export const workflowRunCommand = new Command()
                     repoDir: options.repoDir as string | undefined,
                   }),
                   inputsReplayed: evaluationCheck?.stands,
+                  localOutput: true,
                 });
               const eventStream = workflowRun(libCtx, deps, {
                 workflowIdOrName,

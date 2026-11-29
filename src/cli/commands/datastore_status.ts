@@ -17,6 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  DatastoreServeSectionReplySchema,
+  DatastoreStatusReplySchema,
+} from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import {
@@ -38,6 +42,7 @@ import {
   v3LocationOf,
 } from "../repo_context.ts";
 import {
+  MalformedServerReplyError,
   requestServerResponse,
   resolveServerTokenFromOptions,
   resolveServeUrl,
@@ -75,6 +80,7 @@ async function serveSectionOf(
     const response = await requestServerResponse<DatastoreStatusResponse>(
       { server: serverUrl, token, timeoutMs: SERVE_SECTION_TIMEOUT_MS },
       { type: "datastore.status", payload: {} },
+      DatastoreServeSectionReplySchema,
     );
     const data = response.data as unknown as DatastoreStatusData;
     return {
@@ -91,6 +97,12 @@ async function serveSectionOf(
     }
     if (error instanceof ServerResponseError) {
       return { kind: "absent", reason: `serve refused (${error.code})` };
+    }
+    if (error instanceof MalformedServerReplyError) {
+      return {
+        kind: "absent",
+        reason: "serve sent a reply this client cannot read",
+      };
     }
     return { kind: "absent", reason: "serve is unreachable" };
   }
@@ -175,6 +187,7 @@ export const datastoreStatusCommand = withRemoteOptions(
         type: "datastore.status",
         payload: {},
       },
+      DatastoreStatusReplySchema,
     );
     const renderer = createDatastoreStatusRenderer(cliCtx.outputMode);
     await consumeStream(

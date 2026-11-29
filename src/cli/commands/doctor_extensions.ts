@@ -21,6 +21,7 @@
 // no-op. Managed config resolution may warm datastoreTypeRegistry first; the
 // service reloads it, and that second run is what the report shows.
 
+import { DoctorExtensionsReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { bold, dim } from "@std/fmt/colors";
 import {
@@ -221,6 +222,7 @@ export const doctorExtensionsCommand = withRemoteOptions(
         type: "doctor.extensions",
         payload: {},
       },
+      DoctorExtensionsReplySchema,
     );
     const verbose = options.verbose === true;
     const renderer = createDoctorExtensionsRenderer(cliCtx.outputMode, {

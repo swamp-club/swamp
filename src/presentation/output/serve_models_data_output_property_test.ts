@@ -23,6 +23,7 @@ import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 import {
   escapeControlCharacters,
   escapeControlCharactersInText,
+  lastRedraw,
 } from "../../domain/control_characters.ts";
 import type { ActiveRun } from "../../domain/models/active_run.ts";
 import type { Sink } from "./json_stream.ts";
@@ -489,7 +490,7 @@ Deno.test("model method run: names, method output, warnings and errors an extens
             t.instanceName,
             t.reportName,
           ],
-          [t.line, t.error, t.message, `r${t.reason}`],
+          [lastRedraw(t.line), t.error, t.message, `r${t.reason}`],
         );
       },
     ),
