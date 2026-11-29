@@ -2163,7 +2163,7 @@ Deno.test("v3DatastoreFor: a checkout opened without lazy model files still drai
   });
 });
 
-Deno.test("ensureV3CopyCurrent: a reader's restore that moved the read model without the lease owes its repair, which the next write-mode refresh finishes under the lease, once (swamp-club#5196)", async () => {
+Deno.test("ensureV3CopyCurrent: a follower's join restore that moved the read model without the lease owes the take nothing, so the take rebuilds nothing (swamp-club#5196)", async () => {
   await withTempDir(async (dir) => {
     const datastorePath = join(dir, "datastore");
     await initializeV3Datastore(datastorePath, "test");
@@ -2210,10 +2210,16 @@ Deno.test("ensureV3CopyCurrent: a reader's restore that moved the read model wit
           assert(release !== undefined, "the lease is free once released");
           try {
             next = {};
-            await ensureV3CopyCurrent(repoDir, config, "write");
-            assertEquals(repairs, ["replay", "rebuild"]);
-            await ensureV3CopyCurrent(repoDir, config, "write");
-            assertEquals(repairs, ["replay", "rebuild"], "finished once");
+            await withCapturedSpans(async (spans) => {
+              await ensureV3CopyCurrent(repoDir, config, "write");
+              assertEquals(
+                spans.filter((span) =>
+                  span.name === "swamp.datastore.v3.copy.rebuild"
+                ).length,
+                0,
+              );
+            });
+            assertEquals(repairs, ["replay"]);
           } finally {
             await release();
           }
@@ -2342,7 +2348,7 @@ Deno.test("ensureV3CopyCurrent: a restore that dropped only a tail repairs the p
           }]);
           assertEquals(scopes, [["partitions", 1]]);
 
-          // a reader's restore that moved more than a tail owes a rebuild
+          // a later restore that moved more than a tail clears what was owed
           repairs.length = 0;
           scopes.length = 0;
           const again = await plantV3WriterLease(datastorePath, {
@@ -2361,8 +2367,8 @@ Deno.test("ensureV3CopyCurrent: a restore that dropped only a tail repairs the p
           } finally {
             await last();
           }
-          assertEquals(repairs, ["replay", "replay", "rebuild"], "once");
-          assertEquals(scopes, [["full", 0]]);
+          assertEquals(repairs, ["replay", "replay"]);
+          assertEquals(scopes, []);
         } finally {
           await closeV3Datastores().catch(() => {});
         }

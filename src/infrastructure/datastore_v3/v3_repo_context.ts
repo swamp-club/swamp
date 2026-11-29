@@ -1060,18 +1060,22 @@ async function ensureV3CopyCurrentNow(
             // the replay removes only files still holding what the read model
             // showed; the repair owed finishes the rest under the lease
             const owed = repoState().repairOwed;
-            const prior = owed.has(key) ? owed.get(key) : [];
             const tail = refresh.restored?.droppedTail;
-            owed.set(
-              key,
-              prior === undefined || tail === undefined
-                ? undefined
-                // replayed below, the read model holds none of them
-                : mergeDroppedPartitions(
+            if (tail === undefined) {
+              // a join or foreign restore owes the take nothing: a full rebuild
+              // there would hold the lead for minutes on a large datastore
+              owed.delete(key);
+            } else {
+              const prior = owed.has(key) ? owed.get(key) : [];
+              owed.set(
+                key,
+                prior === undefined ? undefined : mergeDroppedPartitions(
                   prior,
+                  // replayed below, the read model holds none of them
                   tail.partitions.map(({ minCursor: _, ...rest }) => rest),
                 ),
-            );
+              );
+            }
             await rebuilt.replayEveryCommit();
           }
         } finally {
