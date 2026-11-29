@@ -8479,9 +8479,19 @@ makes each commit durable until it lands.
 
 1. A commit is built on the higher of the copy's head and serve's recorded
    head.
-2. `chunks/has` names what serve lacks. Up to 1,024 of those ride in the
-   frame from the cache; any more go first as `PUT chunks/{sha256}?partition=`.
-   No checkout upload ever omits the partition, so none needs `admin`.
+2. `chunks/has` names what serve lacks. Those ride in the frame from the
+   cache while they fit `MAX_INLINE_CARRIED_BYTES` (32 MiB, one budget for a
+   whole batch) and 1,024 chunks; the rest go first as
+   `PUT chunks/{sha256}?partition=`, `PUT_AHEAD_CONCURRENCY` (4) at once. A
+   chunk's size is read from its cache file before any byte is, and one put
+   ahead is sent from that file over node:http with its `Content-Length`
+   (fetch sends a streamed body chunked, which the route refuses), so a large
+   save never holds its chunks whole. Behind a proxy for serve, or with swamp's
+   CA setting combined with `DENO_CERT` or `DENO_TLS_CA_STORE`, large saves
+   upload through fetch as before and use the memory they did before. A batch
+   of one that falls back to the single route reuses its `chunks/has` answer
+   and its reads. No checkout upload ever omits the partition, so none needs
+   `admin`.
 3. The envelope carries `expectedSeq`, `txnId` and `ops` only.
 4. On `{seq}`, or a duplicate's, the copy stores serve's stamped commit,
    never the one built locally: from the reply when its parent is the copy's

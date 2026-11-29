@@ -32,6 +32,7 @@ import type { Commit } from "../../domain/datastore_v3/commit.ts";
 import type { CommitOutbox } from "../../domain/datastore_v3/commit_outbox.ts";
 import type { CommitStoreAppendResult } from "../../domain/datastore_v3/commit_store.ts";
 import type { DatastoreStorage } from "../../domain/datastore/datastore_storage.ts";
+import type { StreamedBody } from "./serve_chunk_upload.ts";
 import type { PartitionKey } from "../../domain/datastore_v3/partition_key.ts";
 import { CommitRejectedError } from "../../domain/datastore_v3/partition.ts";
 import { ServeNotLeaderError } from "../../domain/datastore_v3/serve_leader.ts";
@@ -88,10 +89,10 @@ export const MAX_RELEASE_CARRIED_BYTES = 1024 * 1024;
 export const MAX_CARRIED_CHUNKS = 1024;
 
 /**
- * chunk bytes one request carries, a commit alone or a whole batch, four chunks
- * as serve stores four at once; the rest go ahead, so a large output is never held whole
+ * chunk bytes one request carries, a commit alone or a whole batch, two chunks;
+ * the rest go ahead from their files, so a large output is never held whole
  */
-export const MAX_INLINE_CARRIED_BYTES = 64 * 1024 * 1024;
+export const MAX_INLINE_CARRIED_BYTES = 32 * 1024 * 1024;
 
 /** chunks put ahead at once, so a slow bucket still takes them in parallel */
 export const PUT_AHEAD_CONCURRENCY = 4;
@@ -111,6 +112,11 @@ export const SERVE_SEQ_GAP_ATTEMPTS = 8;
 /** a may-land is re-sent this many times, each under the client's response deadline */
 export const MAY_LAND_RESENDS = 2;
 
+/** a cached chunk's open file, its size known before any byte is read */
+export interface CachedChunkFile extends StreamedBody {
+  close(): void;
+}
+
 export interface ServeCommitSinkOptions {
   readonly client:
     & Pick<
@@ -120,7 +126,10 @@ export interface ServeCommitSinkOptions {
     & Partial<
       Pick<
         ServeDatastoreClient,
-        "takesStepStarts" | "postCommits" | "takesCommitBatches"
+        | "takesStepStarts"
+        | "postCommits"
+        | "takesCommitBatches"
+        | "putChunkFile"
       >
     >;
   readonly commitStore: Pick<
@@ -130,7 +139,16 @@ export interface ServeCommitSinkOptions {
   readonly catchUp:
     & Pick<ServeCatchUp, "catchUpPartition" | "headOf" | "recordServeHead">
     & Partial<Pick<ServeCatchUp, "applyStamped" | "recordLanded">>;
-  readonly chunkCache: Pick<DatastoreStorage, "get">;
+  readonly chunkCache:
+    & Pick<DatastoreStorage, "get">
+    & {
+      /** null when the chunk is not in the cache's own files */
+      openChunk?(
+        namespace: string,
+        sha256: string,
+        signal: AbortSignal,
+      ): Promise<CachedChunkFile | null>;
+    };
   readonly outbox: CommitOutbox;
   readonly sweepBatch?: () => Promise<void>;
   readonly signal: () => AbortSignal;
@@ -250,6 +268,10 @@ export function createServeCommitSink(
     return chunks;
   };
 
+  // a batch of one that falls back to the single route hands it the chunks it
+  // already checked, put and read; taken once, and cleared when the batch ends
+  const preparedCarried = new Map<string, CommitChunk[]>();
+
   const carriedFailures = new Map<
     string,
     { count: number; error: unknown }
@@ -262,12 +284,12 @@ export function createServeCommitSink(
   };
   const noteCarriedFailure = (
     commit: Commit,
-    chunks: readonly CommitChunk[],
+    carriedCount: number,
     error: unknown,
   ): void => {
     // only serve failing to store, never a refusal or one that clears on its own
     if (
-      chunks.length === 0 || !(error instanceof ServeUpstreamError) ||
+      carriedCount === 0 || !(error instanceof ServeUpstreamError) ||
       error.status < 500 || error instanceof ServeCommitMayLandError
     ) {
       return;
@@ -277,8 +299,9 @@ export function createServeCommitSink(
   };
 
   /**
-   * each missing chunk is read once: carried in the request while it fits
-   * the byte budget, otherwise put ahead and let go
+   * each missing chunk is sized before it is read: carried in the request while
+   * it fits the byte budget, otherwise put ahead from its cached file, read
+   * only as it is sent; one not in the cache's files is read whole as before
    */
   const inlineOrPut = async (
     commit: Commit,
@@ -289,43 +312,82 @@ export function createServeCommitSink(
     const inline: CommitChunk[] = [];
     let bytes = 0;
     const inFlight = new Set<Promise<void>>();
-    let failed: { chunk: CommitChunk; error: unknown } | undefined;
+    let failed: { error: unknown } | undefined;
+    const fits = (size: number) =>
+      inline.length < MAX_CARRIED_CHUNKS && bytes + size <= budgetBytes;
+    const putAhead = async (send: () => Promise<unknown>) => {
+      while (inFlight.size >= PUT_AHEAD_CONCURRENCY) {
+        await Promise.race(inFlight);
+      }
+      const put: Promise<void> = send().then(
+        () => {},
+        (error: unknown) => {
+          failed ??= { error };
+        },
+      ).finally(() => {
+        inFlight.delete(put);
+      });
+      inFlight.add(put);
+    };
     try {
       for (const sha256 of missing) {
         if (failed !== undefined) break;
-        const [chunk] = await chunksOf(commit, [sha256]);
-        if (
-          inline.length < MAX_CARRIED_CHUNKS &&
-          bytes + chunk.bytes.byteLength <= budgetBytes
-        ) {
-          inline.push(chunk);
-          bytes += chunk.bytes.byteLength;
+        const file = await chunkCache.openChunk?.(
+          storageNamespaceOf(commit.namespace),
+          sha256,
+          signal,
+        ) ?? null;
+        if (file === null) {
+          const [chunk] = await chunksOf(commit, [sha256]);
+          if (fits(chunk.bytes.byteLength)) {
+            inline.push(chunk);
+            bytes += chunk.bytes.byteLength;
+            continue;
+          }
+          await putAhead(() =>
+            client.putChunk(
+              chunk.sha256,
+              chunk.bytes,
+              signal,
+              commit.partition,
+            )
+          );
           continue;
         }
-        while (inFlight.size >= PUT_AHEAD_CONCURRENCY) {
-          await Promise.race(inFlight);
+        let owned = true;
+        try {
+          if (fits(file.size)) {
+            const chunk = { sha256, bytes: await file.read() };
+            inline.push(chunk);
+            bytes += chunk.bytes.byteLength;
+            continue;
+          }
+          const putFile = client.putChunkFile?.bind(client);
+          owned = false;
+          await putAhead(async () => {
+            try {
+              return putFile !== undefined
+                ? await putFile(sha256, file, signal, commit.partition)
+                : await client.putChunk(
+                  sha256,
+                  await file.read(),
+                  signal,
+                  commit.partition,
+                );
+            } finally {
+              file.close();
+            }
+          });
+        } finally {
+          if (owned) file.close();
         }
-        const put: Promise<void> = client.putChunk(
-          chunk.sha256,
-          chunk.bytes,
-          signal,
-          commit.partition,
-        ).then(
-          () => {},
-          (error: unknown) => {
-            failed ??= { chunk, error };
-          },
-        ).finally(() => {
-          inFlight.delete(put);
-        });
-        inFlight.add(put);
       }
     } finally {
       // a failed cache read must not leave uploads running past this call
       await Promise.allSettled(inFlight);
     }
     if (failed !== undefined) {
-      noteCarriedFailure(commit, [failed.chunk], failed.error);
+      noteCarriedFailure(commit, 1, failed.error);
       throw failed.error;
     }
     return { inline, bytes };
@@ -534,6 +596,9 @@ export function createServeCommitSink(
     commit: Commit,
     leaseId: string | undefined,
   ): Promise<CommitStoreAppendResult> => {
+    // taken first, so no path below leaves it for a later send
+    const prepared = preparedCarried.get(commit.txnId);
+    preparedCarried.delete(commit.txnId);
     const exhausted = exhaustedFailure(commit);
     if (exhausted !== undefined) throw exhausted.error;
     try {
@@ -544,7 +609,7 @@ export function createServeCommitSink(
     const signal = options.signal();
     const envelope = envelopeOf(commit, leaseId);
     const refs = [...new Set(commit.chunkRefs())];
-    let chunks = await withSpan(
+    let chunks = prepared ?? await withSpan(
       "swamp.datastore.v3.serve.carry_chunks",
       {},
       () => carried(commit, refs),
@@ -595,7 +660,7 @@ export function createServeCommitSink(
         }
       }
     } catch (error) {
-      noteCarriedFailure(commit, chunks, error);
+      noteCarriedFailure(commit, chunks.length, error);
       throw await refusedWith(commit, error, signal);
     }
     return await landedWith(commit, leaseId, reply, signal);
@@ -692,6 +757,17 @@ export function createServeCommitSink(
     waiting: readonly Waiting[],
     release: string | undefined,
   ): Promise<void> => {
+    try {
+      await sendBatchIn(waiting, release);
+    } finally {
+      for (const entry of waiting) preparedCarried.delete(entry.commit.txnId);
+    }
+  };
+
+  const sendBatchIn = async (
+    waiting: readonly Waiting[],
+    release: string | undefined,
+  ): Promise<void> => {
     if (waiting.length === 0) return;
     // one commit and nothing to end goes on the single route, as does one
     // that has used up its uploads: alone, it fails without sending
@@ -730,7 +806,10 @@ export function createServeCommitSink(
           ) {
             quieted = release;
           }
-          if (waiting.length === 1 && quieted === undefined) return undefined;
+          if (waiting.length === 1 && quieted === undefined) {
+            preparedCarried.set(waiting[0].commit.txnId, chunks[0]);
+            return undefined;
+          }
           const commits: BatchedCommit[] = waiting.map((entry, index) => ({
             partition: entry.commit.partition,
             envelope: envelopeOf(entry.commit, entry.lease?.leaseId),
@@ -758,7 +837,11 @@ export function createServeCommitSink(
         latchServeUnreachable(client.baseUrl, error);
       }
       for (const [index, entry] of waiting.entries()) {
-        noteCarriedFailure(entry.commit, sentChunks[index] ?? [], error);
+        noteCarriedFailure(
+          entry.commit,
+          sentChunks[index]?.length ?? 0,
+          error,
+        );
         if (mayHaveEnded) noteMayHaveRun(entry.commit, error);
         entry.reject(await refusedWith(entry.commit, error, signal));
       }
@@ -808,7 +891,11 @@ export function createServeCommitSink(
           );
         } else {
           const error = outcome.error;
-          noteCarriedFailure(entry.commit, sentChunks[index] ?? [], error);
+          noteCarriedFailure(
+            entry.commit,
+            sentChunks[index]?.length ?? 0,
+            error,
+          );
           entry.resolve(
             await underLease(entry.commit, entry.lease, async () => {
               throw await refusedWith(entry.commit, error, signal);

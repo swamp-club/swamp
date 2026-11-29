@@ -51,8 +51,10 @@ import {
   MAX_CARRIED_CHUNKS,
   MAX_INLINE_CARRIED_BYTES,
   MAY_LAND_RESENDS,
+  PUT_AHEAD_CONCURRENCY,
   SERVE_SEQ_GAP_ATTEMPTS,
 } from "./serve_commit_sink.ts";
+import type { StreamedBody } from "./serve_chunk_upload.ts";
 import {
   CachedServeStorage,
   ServeChunkStorage,
@@ -1353,6 +1355,9 @@ Deno.test("createServeCommitSink: a batch whose new chunks pass the batch budget
 });
 
 const BIG_CHUNK_BYTES = 10 * 1024 * 1024;
+const BIG_INLINE_CHUNKS = Math.floor(
+  MAX_INLINE_CARRIED_BYTES / BIG_CHUNK_BYTES,
+);
 
 /** a commit of count 10 MiB chunks, cached here */
 async function bigChunkedCommit(
@@ -1385,8 +1390,8 @@ async function bigChunkedCommit(
 
 Deno.test("createServeCommitSink: chunks serve lost before the commit are resent within the inline budget, the rest put ahead (swamp-club#5180)", async () => {
   await withCheckout(async ({ serve, cache, sink }) => {
-    // thirteen chunks: six ride inline, seven go ahead and are then lost, so
-    // the resend names more than one commit's inline budget
+    // thirteen chunks: the inline budget's ride inline, the rest go ahead and
+    // are then lost, so the resend names more than one commit's inline budget
     const { commit, hashes } = await bigChunkedCommit(cache, 13);
     serve.postFaults.push({ kind: "collect", hashes });
 
@@ -1433,8 +1438,8 @@ Deno.test("createServeCommitSink: a failed upload on the resend of lost chunks c
       "internal_error",
       "Internal error",
     );
-    // the first send's seven uploads land; every one after fails
-    serve.failsPutsAfter = 7;
+    // the first send's uploads land; every one after fails
+    serve.failsPutsAfter = 13 - BIG_INLINE_CHUNKS;
     for (let attempt = 1; attempt <= CARRIED_SEND_ATTEMPTS; attempt++) {
       const uploads = serve.requests.putChunk;
       await assertRejects(() => sink.append(commit));
@@ -1450,7 +1455,8 @@ Deno.test("createServeCommitSink: a failed upload on the resend of lost chunks c
 
 Deno.test("createServeCommitSink: a cache read that fails while chunks are put ahead returns only once those uploads have settled (swamp-club#5180)", async () => {
   await withCheckout(async ({ serve, cache, sink }) => {
-    // six ride inline, four go ahead, and the eleventh cannot be read
+    // the inline budget's ride inline, the next go ahead four at a time, and
+    // the eleventh cannot be read
     const { commit, hashes } = await bigChunkedCommit(cache, 13);
     const put = serve.putChunk.bind(serve);
     let started = 0;
@@ -1462,14 +1468,172 @@ Deno.test("createServeCommitSink: a cache read that fails while chunks are put a
       settled++;
       return await put(sha256, bytes, signal, partition);
     };
-    const get = cache.get.bind(cache);
-    cache.get = (namespace, sha256, signal) =>
+    const open = cache.openChunk.bind(cache);
+    cache.openChunk = (namespace, sha256, signal) =>
       sha256 === hashes[10]
         ? Promise.reject(new Error("cache read failed"))
-        : get(namespace, sha256, signal);
+        : open(namespace, sha256, signal);
 
     await assertRejects(() => sink.append(commit), Error, "cache read failed");
-    assertEquals(started, 4, "four uploads were in flight");
+    assertEquals(
+      started,
+      10 - BIG_INLINE_CHUNKS,
+      "every chunk before the unreadable one went ahead",
+    );
     assertEquals(settled, started, "no upload outlived the send");
+  });
+});
+
+/** serve takes uploads from a cached file, read a piece at a time */
+function streamsUploads(serve: FakeServe): { readonly streamed: string[] } {
+  const streamed: string[] = [];
+  Object.assign(serve, {
+    putChunkFile: async (
+      sha256: string,
+      body: StreamedBody,
+      signal: AbortSignal,
+      partition?: PartitionKey,
+    ) => {
+      streamed.push(sha256);
+      const pieces: Uint8Array[] = [];
+      for await (const piece of body.chunks()) pieces.push(piece);
+      const bytes = new Uint8Array(body.size);
+      let at = 0;
+      for (const piece of pieces) {
+        bytes.set(piece, at);
+        at += piece.byteLength;
+      }
+      return await serve.putChunk(sha256, bytes, signal, partition);
+    },
+  });
+  return { streamed };
+}
+
+/** every whole read of a cached chunk, through get or an opened file */
+function countWholeReads(cache: CachedServeStorage): Map<string, number> {
+  const reads = new Map<string, number>();
+  const count = (sha256: string) =>
+    reads.set(sha256, (reads.get(sha256) ?? 0) + 1);
+  const get = cache.get.bind(cache);
+  cache.get = (namespace, sha256, signal) => {
+    count(sha256);
+    return get(namespace, sha256, signal);
+  };
+  const open = cache.openChunk.bind(cache);
+  cache.openChunk = async (namespace, sha256, signal) => {
+    const file = await open(namespace, sha256, signal);
+    if (file === null) return null;
+    const read = file.read.bind(file);
+    file.read = () => {
+      count(sha256);
+      return read();
+    };
+    return file;
+  };
+  return reads;
+}
+
+Deno.test("createServeCommitSink: inline carrying is two chunks' worth, put ahead four at a time", () => {
+  assertEquals(MAX_INLINE_CARRIED_BYTES, 32 * 1024 * 1024);
+  assertEquals(PUT_AHEAD_CONCURRENCY, 4);
+});
+
+Deno.test("createServeCommitSink: a chunk put ahead goes from its cached file, never read whole; only inline chunks are read (swamp-club#5191)", async () => {
+  await withCheckout(async ({ serve, cache, sink }) => {
+    const { streamed } = streamsUploads(serve);
+    const reads = countWholeReads(cache);
+    const { commit, hashes } = await bigChunkedCommit(cache, 6);
+    assertEquals(await sink.append(commit), { kind: "appended", seq: 1 });
+
+    const [posted] = serve.posted;
+    assertEquals(posted.chunks.length, BIG_INLINE_CHUNKS);
+    assertEquals(
+      new Set(streamed),
+      new Set(hashes.filter((hash) => !posted.chunks.includes(hash))),
+    );
+    assertEquals(serve.requests.putChunk, streamed.length);
+    assertEquals([...reads.keys()].sort(), [...posted.chunks].sort());
+    for (const hash of hashes) {
+      assert(serve.chunks.has(hash), "serve holds every chunk");
+    }
+  });
+});
+
+Deno.test("createServeCommitSink: a chunk not in the cache's own files is read and put as before (swamp-club#5191)", async () => {
+  await withCheckout(async ({ serve, cache, sink }) => {
+    const { streamed } = streamsUploads(serve);
+    const { commit, hashes } = await bigChunkedCommit(cache, 6);
+    const open = cache.openChunk.bind(cache);
+    cache.openChunk = (namespace, sha256, signal) =>
+      sha256 === hashes[5]
+        ? Promise.resolve(null)
+        : open(namespace, sha256, signal);
+
+    assertEquals(await sink.append(commit), { kind: "appended", seq: 1 });
+    assert(!streamed.includes(hashes[5]), "not sent from a file");
+    assert(
+      serve.uploads.some((upload) => upload.sha256 === hashes[5]),
+      "put as bytes",
+    );
+  });
+});
+
+Deno.test("createServeCommitSink: uploads from cached files serve keeps failing count toward the commit's attempts, then it fails without sending (swamp-club#5191)", async () => {
+  await withCheckout(async ({ serve, cache, sink }) => {
+    const { streamed } = streamsUploads(serve);
+    const { commit } = await bigChunkedCommit(cache, 6);
+    serve.failsPuts = new ServeUpstreamError(
+      500,
+      "internal_error",
+      "Internal error",
+    );
+    for (let attempt = 1; attempt <= CARRIED_SEND_ATTEMPTS; attempt++) {
+      await assertRejects(() => sink.append(commit), ServeUpstreamError);
+    }
+    const uploadsWhenSpent = streamed.length;
+    assert(uploadsWhenSpent >= CARRIED_SEND_ATTEMPTS);
+    await assertRejects(() => sink.append(commit), ServeUpstreamError);
+    assertEquals(streamed.length, uploadsWhenSpent, "no upload after");
+    assertEquals(serve.requests.postCommit, 0);
+  });
+});
+
+Deno.test("createServeCommitSink: a batch of one that falls back to the single route asks chunks/has once and reads each inline chunk once (swamp-club#5191)", async () => {
+  await withCheckout(async ({ serve, cache, sink }) => {
+    serve.takesBatches = true;
+    streamsUploads(serve);
+    const reads = countWholeReads(cache);
+    const { commit } = await bigChunkedCommit(cache, 5);
+    // a release this process never offered cannot be quieted, so the batch
+    // of one goes on the single route
+    const batch = (await sink.beginBatch!(1, { release: "not-offered" }))!;
+    assertEquals(await batch.append(0, commit), { kind: "appended", seq: 1 });
+
+    assertEquals(serve.batches.length, 0, "sent alone");
+    assertEquals(serve.requests.hasChunks, 1);
+    assertEquals(serve.posted.length, 1);
+    assertEquals(serve.posted[0].chunks.length, BIG_INLINE_CHUNKS);
+    for (const hash of serve.posted[0].chunks) {
+      assertEquals(reads.get(hash), 1, "read once");
+    }
+  });
+});
+
+Deno.test("createServeCommitSink: what a batch of one checked is not kept past its send, so a later send of the commit checks again (swamp-club#5191)", async () => {
+  await withCheckout(async ({ serve, cache, sink }) => {
+    serve.takesBatches = true;
+    const { commit } = await bigChunkedCommit(cache, 2);
+    serve.failsCarried = new ServeUpstreamError(
+      500,
+      "internal_error",
+      "Internal error",
+    );
+    const batch = (await sink.beginBatch!(1, { release: "not-offered" }))!;
+    await assertRejects(() => batch.append(0, commit), ServeUpstreamError);
+    assertEquals(serve.requests.hasChunks, 1);
+
+    serve.failsCarried = undefined;
+    assertEquals(await sink.append(commit), { kind: "appended", seq: 1 });
+    assertEquals(serve.requests.hasChunks, 2, "checked again");
   });
 });
