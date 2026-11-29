@@ -71,7 +71,9 @@ Deno.test("a restore that moves the read model clears the output summaries befor
   const code = await Deno.readTextFile(
     join(SRC_DIR, "infrastructure/datastore_v3/v3_repo_context.ts"),
   );
-  const start = code.indexOf("if (refresh.restored.readModelMoved) {");
+  const start = code.indexOf(
+    "if (refresh.restored?.readModelMoved === true || repairOwed) {",
+  );
   assertEquals(start >= 0, true);
   const branch = code.slice(start, code.indexOf("} else if (handle", start));
   const finallyAt = branch.lastIndexOf("} finally {");
