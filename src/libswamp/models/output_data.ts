@@ -107,6 +107,7 @@ interface DataMeta {
   version: number;
   contentType: string;
   size?: number;
+  tags?: Readonly<Record<string, string>>;
 }
 
 export interface ModelOutputDataDeps
@@ -374,7 +375,10 @@ export async function* modelOutputData(
         dataName: dataArtifact.name,
         version,
       };
-      const sizeRefusal = loadGuard.refusalFor(item, logicalSizeOf(data) ?? 0);
+      const sizeRefusal = loadGuard.refusalFor(
+        item,
+        logicalSizeOf({ size: data.size, tags: { ...data.tags } }) ?? 0,
+      );
       if (sizeRefusal) throw sizeRefusal;
       const content = await deps.getContent(
         type,

@@ -287,7 +287,10 @@ export async function* modelOutputLogs(
         if (dataResult !== null) {
           const sizeRefusal = loadGuard.refusalFor(
             item,
-            logicalSizeOf(dataResult) ?? 0,
+            logicalSizeOf({
+              size: dataResult.size,
+              tags: { ...dataResult.tags },
+            }) ?? 0,
             heldBytes,
             remedy,
           );
