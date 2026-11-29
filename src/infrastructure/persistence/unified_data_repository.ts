@@ -3292,6 +3292,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     const allData = await this.findAllForModel(type, modelId);
     const pins = new ContentRefPins(this);
     let versionsPinned = 0;
+    const pinnedVersions: Array<{ dataName: string; version: number }> = [];
     // a name kept for a log is tried again once the other names, its log
     // among them, have had their turn
     const pinnedNames: Array<{ data: Data; counted: Set<number> }> = [];
@@ -3321,9 +3322,12 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       versionsRemoved += result.versionsRemoved;
       bytesReclaimed += result.bytesReclaimed;
       versionsPinned += result.versionsPinned;
+      for (const version of result.pinned) {
+        pinnedVersions.push({ dataName: data.name, version });
+      }
     }
 
-    return { versionsRemoved, bytesReclaimed, versionsPinned };
+    return { versionsRemoved, bytesReclaimed, versionsPinned, pinnedVersions };
   }
 
   async collectDeclaredGarbageBatch(
@@ -3452,6 +3456,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     GarbageCollectionResult & {
       finished: boolean;
       versionsPinned: number;
+      pinned: number[];
       removed: number[];
     }
   > {
@@ -3460,6 +3465,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       versionsRemoved: 0,
       bytesReclaimed: 0,
       versionsPinned: 0,
+      pinned: [] as number[],
       removed: [] as number[],
     };
     let versionsRemoved = 0;
@@ -3656,6 +3662,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       bytesReclaimed,
       finished,
       versionsPinned: pinned.size,
+      pinned: [...pinned.keys()],
       removed: counted,
     };
   }

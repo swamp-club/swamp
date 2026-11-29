@@ -1240,3 +1240,44 @@ Deno.test("dataGet: the Path of a referenced log is its resolved copy, shown abs
     ".swamp/data/model/type/id/output/1/raw",
   );
 });
+
+for (const scope of ["model", "workflow"] as const) {
+  Deno.test(`dataGet: a ${scope}-scoped referenced log carries its logical size beside the stored size; other data carry none`, async () => {
+    const depsFor = (item: DataItem) =>
+      makeDeps({
+        findDataByName: () => Promise.resolve(item),
+        findDataInWorkflowRun: () =>
+          Promise.resolve({
+            item: {
+              data: item,
+              modelType: makeModelType(),
+              modelId: makeDefinition().id,
+              modelName: "my-model",
+              jobName: "main",
+              stepName: "build",
+              contentPath: "/abs/path/to/data",
+            },
+            otherProducers: [],
+          }),
+      });
+    const log: DataItem = {
+      ...makeDataItem(),
+      name: "log",
+      contentType: "text/plain",
+      tags: { modelName: "my-model", ...REFERENCED_LOG_TAGS },
+      size: 40,
+    };
+
+    const referenced = await completedData(depsFor(log), scope, false);
+    assertEquals(referenced.size, 40);
+    assertEquals(referenced.logicalSize, 400);
+
+    const plain = await completedData(
+      depsFor({ ...log, tags: { modelName: "my-model" } }),
+      scope,
+      false,
+    );
+    assertEquals(plain.size, 40);
+    assertEquals("logicalSize" in plain, false);
+  });
+}

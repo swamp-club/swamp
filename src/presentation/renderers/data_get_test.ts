@@ -34,6 +34,10 @@ import {
   withCommandTarget,
 } from "./data_get.ts";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
+import {
+  CONTENT_REF_KIND_SHELL_STDOUT,
+  contentRefTags,
+} from "../../domain/data/log_content_ref.ts";
 
 // noColor: true selects LogTape's text formatter, so a captured record is
 // one pre-rendered string.
@@ -517,4 +521,79 @@ Deno.test("renderDataGet: resolves only after the whole document is written", as
   );
   parts.push(decoder.decode());
   assertEquals(JSON.parse(parts.join("")).content, largeContent);
+});
+
+const referencedLog = {
+  ...testData,
+  name: "log",
+  contentType: "text/plain",
+  tags: contentRefTags({
+    kind: CONTENT_REF_KIND_SHELL_STDOUT,
+    modelType: "command/shell",
+    modelId: "def-1",
+    dataId: "result-1",
+    name: "result",
+    version: 1,
+    sha256: "a".repeat(64),
+    logicalSize: 212_441_498,
+    logicalSha256: "b".repeat(64),
+  }),
+  size: 204,
+  logicalSize: 212_441_498,
+};
+
+function contentLine(output: string): string | undefined {
+  return output.split("\n").find((line) => line.startsWith("Content:"));
+}
+
+Deno.test("LogDataGetRenderer: a referenced log shows its logical size with the stored size labelled", async () => {
+  const output = await captureRender("log", {
+    kind: "completed",
+    data: referencedLog,
+  });
+  assertEquals(
+    contentLine(output),
+    "Content: text/plain, 202.6MB (stored 204B; stdout read from result v1)",
+  );
+});
+
+Deno.test("LogDataGetRenderer: a plain log's Content line is unchanged", async () => {
+  const { logicalSize: _logicalSize, ...plain } = referencedLog;
+  const output = await captureRender("log", {
+    kind: "completed",
+    data: { ...plain, tags: {} },
+  });
+  assertEquals(contentLine(output), "Content: text/plain, 204B");
+});
+
+Deno.test("LogDataGetRenderer: the binary notice names the logical size", async () => {
+  const output = await captureRender("log", {
+    kind: "completed",
+    data: { ...binaryData, logicalSize: 2048 },
+  });
+  assertStringIncludes(
+    output,
+    "(binary data, 2.0KB — use --json to get it base64-encoded)",
+  );
+});
+
+Deno.test("JsonDataGetRenderer: a referenced log adds logicalSize and keeps size as stored; a plain log adds nothing", async () => {
+  const referenced = JSON.parse(
+    await captureRender("json", { kind: "completed", data: referencedLog }),
+  );
+  assertEquals(referenced.size, 204);
+  assertEquals(referenced.logicalSize, 212_441_498);
+
+  const { logicalSize: _logicalSize, ...plainLog } = referencedLog;
+  const plain = JSON.parse(
+    await captureRender("json", {
+      kind: "completed",
+      data: { ...plainLog, tags: {} },
+    }),
+  );
+  assertEquals(
+    Object.keys(referenced).filter((key) => !(key in plain)),
+    ["logicalSize"],
+  );
+  assertEquals(plain.size, 204);
 });

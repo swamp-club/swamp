@@ -20,9 +20,11 @@
 import { assertEquals } from "@std/assert";
 import { collect } from "../testing.ts";
 import { createLibSwampContext } from "../context.ts";
+import { join } from "@std/path";
 import {
   autoGc,
   type AutoGcLifecycleDeps,
+  createDataGcDepsFrom,
   dataGc,
   type DataGcDeps,
   type DataGcEvent,
@@ -31,6 +33,14 @@ import {
 import { ModelType } from "../../domain/models/model_type.ts";
 import type { GarbageCollectionResult } from "../../domain/data/repositories.ts";
 import type { Data } from "../../domain/data/data.ts";
+import { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts";
+import { FileSystemUnifiedDataRepository } from "../../infrastructure/persistence/unified_data_repository.ts";
+import { YamlWorkflowRunRepository } from "../../infrastructure/persistence/yaml_workflow_run_repository.ts";
+import {
+  SHELL,
+  shellNames,
+  writeRun,
+} from "../../domain/data/content_ref_pins_test_helpers.ts";
 
 function makeDeps(overrides: Partial<DataGcDeps> = {}): DataGcDeps {
   return {
@@ -444,4 +454,118 @@ Deno.test("autoGc: catches per-entry errors without failing the whole run", asyn
 
   assertEquals(result?.versionsRemoved, 2);
   assertEquals(result?.dataEntriesExpired, 0);
+});
+
+function completedOf(events: DataGcEvent[]) {
+  const completed = events.find((e) => e.kind === "completed");
+  if (completed?.kind !== "completed") throw new Error("no completed event");
+  return completed.data;
+}
+
+Deno.test("dataGc: returns the result versions a surviving log keeps, dry run and real", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-gc-pins-" });
+  const catalogStore = new CatalogStore(join(dir, "_catalog.db"));
+  try {
+    const repo = new FileSystemUnifiedDataRepository(
+      dir,
+      undefined,
+      catalogStore,
+    );
+    const modelId = crypto.randomUUID();
+    const names = shellNames({ result: 1, log: 10 });
+    for (const stdout of ["one", "two", "three"]) {
+      await writeRun(repo, names, modelId, stdout);
+    }
+    const deps = createDataGcDepsFrom(
+      catalogStore,
+      repo,
+      new YamlWorkflowRunRepository(dir),
+    );
+    const kept = [1, 2].map((version) => ({
+      modelType: SHELL.normalized,
+      modelId,
+      dataName: "result",
+      version,
+    }));
+
+    for (const dryRun of [true, false]) {
+      const data = completedOf(
+        await collect<DataGcEvent>(
+          dataGc(createLibSwampContext(), deps, {
+            dryRun,
+            dataRetentionMs: 24 * 60 * 60 * 1000,
+          }),
+        ),
+      );
+      assertEquals(data.dryRun, dryRun);
+      assertEquals(data.versionsDeleted, 0);
+      assertEquals(data.versionsPinned, 2);
+      assertEquals(data.pinnedVersions, kept);
+    }
+    assertEquals(await repo.listVersions(SHELL, modelId, "result"), [1, 2, 3]);
+  } finally {
+    catalogStore.close();
+    if (Deno.build.os === "windows") {
+      // Best-effort: EBUSY can fire when V8 hasn't GC'd native
+      // sqlite handles yet. Temp dir is ephemeral, OS reclaims.
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+});
+
+Deno.test("dataGc: a version both retention and expiry kept is reported once", async () => {
+  const pin = (dataName: string, version: number) => ({
+    modelType: "command/shell",
+    modelId: "m1",
+    dataName,
+    version,
+  });
+  const deps = makeDeps({
+    deleteDataOlderThan: (_cutoff, opts) =>
+      Promise.resolve({
+        entriesDeleted: 0,
+        versionsDeleted: 0,
+        bytesReclaimed: 0,
+        versionsPinned: 1,
+        pinnedVersions: [pin("result", 1)],
+        more: false,
+        failed: 0,
+        dryRun: opts.dryRun,
+      }),
+    deleteExpiredData: (opts) =>
+      Promise.resolve({
+        dataEntriesExpired: 0,
+        versionsDeleted: 0,
+        bytesReclaimed: 0,
+        versionsPinned: 2,
+        pinnedVersions: [pin("result", 1), pin("result", 2)],
+        dryRun: opts.dryRun,
+        expiredEntries: [],
+      }),
+  });
+
+  const data = completedOf(
+    await collect<DataGcEvent>(
+      dataGc(createLibSwampContext(), deps, {
+        dryRun: false,
+        dataRetentionMs: 1000,
+      }),
+    ),
+  );
+
+  assertEquals(data.versionsPinned, 2);
+  assertEquals(data.pinnedVersions, [pin("result", 1), pin("result", 2)]);
+});
+
+Deno.test("dataGc: reports no kept versions when nothing is pinned", async () => {
+  const data = completedOf(
+    await collect<DataGcEvent>(
+      dataGc(createLibSwampContext(), makeDeps(), { dryRun: true }),
+    ),
+  );
+
+  assertEquals(data.versionsPinned, 0);
+  assertEquals(data.pinnedVersions, []);
 });

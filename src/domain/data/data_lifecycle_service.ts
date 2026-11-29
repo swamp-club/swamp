@@ -48,12 +48,21 @@ export interface VersionGcPreviewInfo {
   bytesWouldBeReclaimed: number;
 }
 
+/** a version kept because a surviving log still shows it */
+export interface PinnedVersionId {
+  modelType: string;
+  modelId: string;
+  dataName: string;
+  version: number;
+}
+
 export interface LifecycleGCResult {
   dataEntriesExpired: number;
   versionsDeleted: number;
   bytesReclaimed: number;
   /** versions kept past their lifetime or limit because a log still shows them */
   versionsPinned?: number;
+  pinnedVersions?: PinnedVersionId[];
   dryRun: boolean;
   expiredEntries: Array<{
     type: string;
@@ -70,6 +79,7 @@ export interface DataRetentionResult {
   bytesReclaimed: number;
   /** aged versions kept because a surviving log still shows them */
   versionsPinned?: number;
+  pinnedVersions?: PinnedVersionId[];
   more: boolean;
   /**
    * names whose deletion failed and were skipped; retention left them in place,
@@ -398,6 +408,7 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
     let versionsDeleted = 0;
     let bytesReclaimed = 0;
     let versionsPinned = 0;
+    const pinnedVersions: PinnedVersionId[] = [];
     const expiredEntries: LifecycleGCResult["expiredEntries"] = [];
     const pins = new ContentRefPins(this.dataRepo);
 
@@ -445,6 +456,14 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
       const removal = await expire(expired, pinned);
       counts.set(expired, counts.get(expired)! + removal.deleted.length);
       versionsPinned += removal.pinned.length;
+      for (const version of removal.pinned) {
+        pinnedVersions.push({
+          modelType: expired.type.normalized,
+          modelId: expired.modelId,
+          dataName: expired.dataName,
+          version,
+        });
+      }
     }
     for (const expired of expiredData) {
       expiredEntries.push({
@@ -471,6 +490,14 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
         versionsDeleted += result.versionsRemoved;
         bytesReclaimed += result.bytesReclaimed;
         versionsPinned += result.versionsPinned ?? 0;
+        for (const { dataName, version } of result.pinnedVersions ?? []) {
+          pinnedVersions.push({
+            modelType: modelType.normalized,
+            modelId,
+            dataName,
+            version,
+          });
+        }
       } catch (error) {
         logger.error(
           "Error running GC on {path}",
@@ -484,6 +511,7 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
       versionsDeleted,
       bytesReclaimed,
       versionsPinned,
+      pinnedVersions,
       dryRun,
       expiredEntries,
     };
@@ -513,6 +541,7 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
     options: DeleteDataOlderThanOptions,
   ): Promise<DataRetentionResult> {
     const { dryRun, limit, isExempt } = options;
+    const pinnedVersions: PinnedVersionId[] = [];
     const result: DataRetentionResult = {
       entriesDeleted: 0,
       versionsDeleted: 0,
@@ -520,13 +549,27 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
       more: false,
       failed: 0,
       versionsPinned: 0,
+      pinnedVersions,
       dryRun,
     };
     const repo = this.dataRepo;
     if (!repo.findVersionsCreatedBefore) return result;
     const pins = new ContentRefPins(repo);
-    const keep = (count: number) => {
-      result.versionsPinned = (result.versionsPinned ?? 0) + count;
+    const keep = (
+      type: ModelType,
+      modelId: string,
+      dataName: string,
+      versions: Iterable<number>,
+    ) => {
+      for (const version of versions) {
+        result.versionsPinned = (result.versionsPinned ?? 0) + 1;
+        pinnedVersions.push({
+          modelType: type.normalized,
+          modelId,
+          dataName,
+          version,
+        });
+      }
     };
 
     // Names already settled (deleted whole, or skipped) and versions already
@@ -653,7 +696,7 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
             if (pinned.size === 0) result.entriesDeleted++;
             result.versionsDeleted += removable.length;
             result.bytesReclaimed += bytes;
-            keep(pinned.size);
+            keep(type, modelId, dataName, pinned.keys());
             continue;
           }
 
@@ -676,7 +719,7 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
               [aged.version],
             );
             if (pinned.size > 0) {
-              keep(1);
+              keep(type, modelId, dataName, [aged.version]);
               continue;
             }
             if (!dryRun) {

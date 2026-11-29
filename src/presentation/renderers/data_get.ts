@@ -38,6 +38,11 @@ import {
   escapeControlCharacters,
   escapeControlCharactersInText,
 } from "../../domain/control_characters.ts";
+import {
+  type ContentRef,
+  ContentRefError,
+  readRef,
+} from "../../domain/data/log_content_ref.ts";
 
 // JSON.stringify leaves DEL and C1 raw
 function* escapedChunks(chunks: Iterable<string>): Generator<string> {
@@ -49,6 +54,26 @@ function formatSize(bytes?: number): string {
   if (bytes < 1024) return `${bytes}B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
+}
+
+function refOf(tags: Record<string, string>): ContentRef | undefined {
+  try {
+    return readRef(tags);
+  } catch (error) {
+    if (error instanceof ContentRefError) return undefined;
+    throw error;
+  }
+}
+
+function contentSize(data: DataGetData): string {
+  if (data.logicalSize === undefined) return formatSize(data.size);
+  const ref = refOf(data.tags);
+  const source = ref === undefined
+    ? ""
+    : `; stdout read from ${escapeControlCharacters(ref.name)} v${ref.version}`;
+  return `${formatSize(data.logicalSize)} ${
+    dim(`(stored ${formatSize(data.size)}${source})`)
+  }`;
 }
 
 export interface DataGetRenderOptions {
@@ -127,7 +152,7 @@ class LogDataGetRenderer implements Renderer<DataGetEvent> {
         );
         writeOutput(
           `Content: ${escapeControlCharacters(data.contentType)}, ${
-            formatSize(data.size)
+            contentSize(data)
           }`,
         );
         writeOutput(
@@ -155,7 +180,7 @@ class LogDataGetRenderer implements Renderer<DataGetEvent> {
         if (data.content !== undefined) {
           writeOutput("");
           if (data.contentEncoding === "base64") {
-            const size = formatSize(data.size);
+            const size = formatSize(data.logicalSize ?? data.size);
             writeOutput(
               dim(
                 `(binary data, ${size} — use --json to get it base64-encoded)`,

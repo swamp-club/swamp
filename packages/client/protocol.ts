@@ -1545,6 +1545,8 @@ export interface DataGetData {
   };
   createdAt: string;
   size?: number;
+  /** a referenced log's resolved size; size stays the stored pointer's */
+  logicalSize?: number;
   checksum?: string;
   contentPath: string;
   /** Present unless the request set `includeContent: false`. */
