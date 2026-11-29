@@ -866,7 +866,7 @@ export class DataPlane {
       headers.set("content-length", String(logicalSizeOf(data)));
       return new Response(resolved.stream(), { headers });
     }
-    const stream = repo.streamStored(
+    const stream = repo.stream(
       type,
       modelId,
       dataName,
