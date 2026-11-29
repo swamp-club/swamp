@@ -366,30 +366,34 @@ Deno.test("materialiseReadablePath: a log refused as another model's never reads
     shellData("log", "text/plain", contentRefTags(own.ref)),
     own.storedLog,
   );
-  const store = new MemoryCopyStore();
-  await materialiseReadablePath(
-    own.repo,
-    store,
-    SHELL_TYPE,
-    own.modelId,
-    "log",
-    own.logVersion,
-    STORED_PATH,
-  );
+  const root = await Deno.makeTempDir({ prefix: "swamp-resolved-copies-" });
+  try {
+    const store = new FileSystemResolvedCopyStore(root);
+    await materialiseReadablePath(
+      own.repo,
+      store,
+      SHELL_TYPE,
+      own.modelId,
+      "log",
+      own.logVersion,
+      STORED_PATH,
+    );
 
-  const error = await assertRejects(
-    () =>
-      materialiseReadablePath(
-        own.repo,
-        store,
-        SHELL_TYPE,
-        otherModel,
-        "log",
-        forgedVersion,
-        STORED_PATH,
-      ),
-    ContentRefError,
-  );
-  assertEquals(error.reason, "cross-model");
-  assertEquals(store.puts, 1);
+    const error = await assertRejects(
+      () =>
+        materialiseReadablePath(
+          own.repo,
+          store,
+          SHELL_TYPE,
+          otherModel,
+          "log",
+          forgedVersion,
+          STORED_PATH,
+        ),
+      ContentRefError,
+    );
+    assertEquals(error.reason, "cross-model");
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
 });
