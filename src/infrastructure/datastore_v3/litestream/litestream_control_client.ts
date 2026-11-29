@@ -88,10 +88,9 @@ export const unixLitestreamControl: LitestreamControl = {
     const response = await controlRequest(socketPath, "POST", "/sync", {
       deadlineMs,
       ...(signal === undefined ? {} : { signal }),
-      // Litestream's own wait outlasts ours, so a slow upload ends at this
-      // client's deadline, a timeout that leaves the sidecar uploading.
-      // Litestream's own timeout answer would read as a definite failure
-      // and get the sidecar replaced mid-upload.
+      // Litestream's wait outlasts ours: its timeout answer would get the sidecar
+      // replaced. Our close cancels only this request's sync; the sidecar's own
+      // replication goes on uploading.
       body: {
         path: dbPath,
         wait: true,

@@ -778,6 +778,37 @@ Deno.test("v3WriterLeaseExpiresAt: 0 with no lease or a released one; a held lea
   });
 });
 
+Deno.test("v3WriterLeaseExpiresAt: a lease expired by its TTL reads as its past lapse, not 0; one whose holder is gone lapses now; a released one reads 0", async () => {
+  await withTempDir(async (dir) => {
+    const ttlMs = 1_000;
+    const acquiredAt = new Date(
+      Date.now() - 60_000 - ttlMs - WRITER_LEASE_CLOCK_SKEW_MS,
+    );
+    const expired = await plantV3WriterLease(dir, {
+      pid: Deno.pid,
+      ttlMs,
+      acquiredAt,
+    });
+    assertEquals(
+      await v3WriterLeaseExpiresAt(dir),
+      acquiredAt.getTime() + ttlMs + WRITER_LEASE_CLOCK_SKEW_MS,
+    );
+    await expired.release();
+    assertEquals(await v3WriterLeaseExpiresAt(dir), 0);
+
+    const before = Date.now();
+    const gone = await plantV3WriterLease(dir, { pid: 2147483647 });
+    const expiresAt = await v3WriterLeaseExpiresAt(dir);
+    assert(
+      expiresAt !== undefined && expiresAt >= before &&
+        expiresAt <= Date.now(),
+      `${expiresAt} within [${before}, now]`,
+    );
+    await gone.release();
+    assertEquals(await v3WriterLeaseExpiresAt(dir), 0);
+  });
+});
+
 Deno.test("stopV3WriterRenewal: the hold lapses unrenewed, and a release still ends it", async () => {
   await withTempDir(async (dir) => {
     const ttlMs = 300;

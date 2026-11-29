@@ -46,11 +46,7 @@
  * @module
  */
 
-import {
-  DatabaseSync,
-  type SQLInputValue,
-  type StatementSync,
-} from "node:sqlite";
+import type { DatabaseSync, SQLInputValue, StatementSync } from "node:sqlite";
 import { dirname, resolve } from "@std/path";
 import { ensureDirSync } from "@std/fs";
 import { maxOf } from "../../domain/array_extrema.ts";
@@ -131,6 +127,12 @@ import {
   type SqliteMigration,
 } from "./sqlite_migration.ts";
 import { useWalJournal } from "./sqlite_wal.ts";
+import {
+  type CommitsDbGate,
+  commitsDbGatePath,
+  type GatedDatabase,
+  openGatedDatabase,
+} from "./commits_db_gate.ts";
 
 /**
  * The schema migrations, in order. Migration `i` takes a database at
@@ -605,18 +607,18 @@ function readOwner(db: DatabaseSync): DatastoreOwner | undefined {
  * read under the lease, decides.
  */
 export function peekDatastoreOwner(path: string): DatastoreOwner | undefined {
-  let db: DatabaseSync;
+  let connection: GatedDatabase;
   try {
-    db = new DatabaseSync(path, { readOnly: true });
+    connection = openGatedDatabase(path, { readOnly: true });
   } catch {
     return undefined;
   }
   try {
-    return readOwner(db);
+    return readOwner(connection.db);
   } catch {
     return undefined;
   } finally {
-    db.close();
+    connection.close();
   }
 }
 
@@ -625,12 +627,13 @@ export function peekDatastoreOwner(path: string): DatastoreOwner | undefined {
  * open as a store (a restored replica); undefined when it cannot be read
  */
 export function peekHighWaterCursor(path: string): number | undefined {
-  let db: DatabaseSync;
+  let connection: GatedDatabase;
   try {
-    db = new DatabaseSync(path, { readOnly: true });
+    connection = openGatedDatabase(path, { readOnly: true });
   } catch {
     return undefined;
   }
+  const db = connection.db;
   try {
     db.exec("BEGIN");
     try {
@@ -647,7 +650,7 @@ export function peekHighWaterCursor(path: string): number | undefined {
   } catch {
     return undefined;
   } finally {
-    db.close();
+    connection.close();
   }
 }
 
@@ -740,6 +743,39 @@ export interface SqliteCommitStoreOptions {
    * (`integration/datastore_v3_rules_test.ts`).
    */
   readonly follower?: boolean;
+  /** for tests: called before each step of {@link SqliteCommitStore.installFileFrom}; a throw is a fault there */
+  readonly installFault?: (step: InstallFileStep) => void;
+  /** for tests: awaited between the pages of a paged commit read */
+  readonly betweenReadPages?: () => Promise<void>;
+}
+
+export type InstallFileStep =
+  | "prepare"
+  | "close"
+  | "rename"
+  | "sync"
+  | "reopen";
+
+export type FileInstallMethod = "rename" | "rows";
+
+/**
+ * the store's file was replaced while a paged read was under way, so the pages
+ * read so far describe another file; reading again from the start is safe
+ */
+export class CommitStoreReplacedError extends Error {
+  readonly retryable = true;
+
+  constructor() {
+    super("commits.db was replaced while it was read; read it again");
+    this.name = "CommitStoreReplacedError";
+  }
+}
+
+/** a base index and the file generation and point it was built at */
+interface BuiltBaseIndex {
+  readonly generation: number;
+  readonly point: number;
+  readonly entries: readonly BaseIndexEntry[];
 }
 
 /**
@@ -839,7 +875,15 @@ interface CommitRow {
  * {@link GROUP_COMMIT_MAX_COMMITS} share one.
  */
 export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
-  readonly #db: DatabaseSync;
+  #db: DatabaseSync;
+  /** held shared for the connection's life; undefined only for a store opened without one */
+  #gate: CommitsDbGate | undefined;
+  /** {@link SqliteCommitStoreOptions.replicated} as opened */
+  #replicated = false;
+  /** moves whenever the file under the connection is replaced: by rename or by rows */
+  #generation = 0;
+  #installFault: ((step: InstallFileStep) => void) | undefined;
+  #betweenReadPages: (() => Promise<void>) | undefined;
   readonly #cachedPartitions: number;
   readonly #snapshotInterval: number;
   /** Rebuilt partitions, least recently used first. */
@@ -849,14 +893,15 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
   readonly #afterAppendWrites: ((commit: Commit) => void) | undefined;
   /** {@link SqliteCommitStoreOptions.follower}. */
   readonly #follower: boolean;
-  readonly #indexCache = new Map<
-    string,
-    { point: number; entries: readonly BaseIndexEntry[] }
-  >();
+  readonly #indexCache = new Map<string, BuiltBaseIndex>();
   /** base index builds under way, one per namespace, joined by every request for that point */
   readonly #indexBuilds = new Map<
     string,
-    { point: number; build: Promise<readonly BaseIndexEntry[]> }
+    {
+      generation: number;
+      point: number;
+      build: Promise<readonly BaseIndexEntry[]>;
+    }
   >();
   #connectionKey: string | undefined;
   /** Append transactions committed; see {@link appendTransactions}. */
@@ -873,40 +918,42 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
    */
   #openGroup: PendingAppend[] | undefined;
   #closed = false;
+  /** set by an install that failed midway, which closed the connection itself */
+  #connectionClosed = false;
 
-  readonly #selectHead: StatementSync;
-  readonly #selectTxnSeq: StatementSync;
-  readonly #selectTxnUpTo: StatementSync;
-  readonly #selectTxnAtSeq: StatementSync;
-  readonly #selectMaxSeq: StatementSync;
-  readonly #insertCommit: StatementSync;
-  readonly #selectHeadCursor: StatementSync;
-  readonly #selectLastCursor: StatementSync;
+  #selectHead!: StatementSync;
+  #selectTxnSeq!: StatementSync;
+  #selectTxnUpTo!: StatementSync;
+  #selectTxnAtSeq!: StatementSync;
+  #selectMaxSeq!: StatementSync;
+  #insertCommit!: StatementSync;
+  #selectHeadCursor!: StatementSync;
+  #selectLastCursor!: StatementSync;
   /**
    * the cursor of the newest commit that changes what other commits are judged
    * against; set at insert, so one rolled back may leave it past the last
    * cursor, which authorityCursor clamps
    */
   #authorityCursor: number;
-  readonly #upsertHead: StatementSync;
-  readonly #selectPartitionPage: StatementSync;
-  readonly #selectNewestAfter: StatementSync;
-  readonly #selectChanges: StatementSync;
-  readonly #selectSnapshot: StatementSync;
-  readonly #upsertSnapshot: StatementSync;
-  readonly #insertChunkRef: StatementSync;
-  readonly #insertChunkPartition: StatementSync;
-  readonly #selectChunkPartitions: StatementSync;
-  readonly #selectChunkPartitionsAfter: StatementSync;
-  readonly #selectBaseKeysNaming: StatementSync;
+  #upsertHead!: StatementSync;
+  #selectPartitionPage!: StatementSync;
+  #selectNewestAfter!: StatementSync;
+  #selectChanges!: StatementSync;
+  #selectSnapshot!: StatementSync;
+  #upsertSnapshot!: StatementSync;
+  #insertChunkRef!: StatementSync;
+  #insertChunkPartition!: StatementSync;
+  #selectChunkPartitions!: StatementSync;
+  #selectChunkPartitionsAfter!: StatementSync;
+  #selectBaseKeysNaming!: StatementSync;
   /** `referencedChunks` for a full page of {@link REF_LOOKUP_PAGE} hashes. */
-  readonly #selectRefPage: StatementSync;
-  readonly #selectPoint: StatementSync;
-  readonly #selectCompactedSeq: StatementSync;
-  readonly #selectWriterFence: StatementSync;
-  readonly #upsertWriterFence: StatementSync;
+  #selectRefPage!: StatementSync;
+  #selectPoint!: StatementSync;
+  #selectCompactedSeq!: StatementSync;
+  #selectWriterFence!: StatementSync;
+  #upsertWriterFence!: StatementSync;
   /** The compacted base's tables (swamp-club#3258). */
-  readonly #base: SqliteCompactedBase;
+  #base!: SqliteCompactedBase;
 
   private constructor(
     db: DatabaseSync,
@@ -924,6 +971,15 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     this.#groupCommit = groupCommit;
     this.#boundTxnIds = boundTxnIds;
     this.#afterAppendWrites = afterAppendWrites;
+    this.#bind(db);
+    // Opened with history whose kind is not known: every commit so far counts.
+    this.#authorityCursor = this.lastCursor();
+  }
+
+  /** points the connection, every prepared statement and the base at `db` */
+  #bind(db: DatabaseSync): void {
+    this.#db = db;
+    const follower = this.#follower;
     this.#selectHead = db.prepare(
       "SELECT seq, highest_fence FROM partition_heads WHERE namespace = ? AND partition = ?",
     );
@@ -957,8 +1013,6 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     this.#selectLastCursor = db.prepare(
       "SELECT MAX(cursor) AS cursor FROM commits",
     );
-    // Opened with history whose kind is not known: every commit so far counts.
-    this.#authorityCursor = this.lastCursor();
     this.#upsertHead = db.prepare(
       "INSERT INTO partition_heads (namespace, partition, seq, highest_fence) VALUES (?, ?, ?, ?) " +
         "ON CONFLICT (namespace, partition) DO UPDATE SET seq = excluded.seq, highest_fence = excluded.highest_fence",
@@ -1046,18 +1100,29 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
       DEFAULT_SNAPSHOT_INTERVAL;
     requirePositive(snapshotInterval, "snapshotInterval");
     const key = resolve(path);
-    const store = new SqliteCommitStore(
-      openCommitsDatabase(path, {
-        replicated: options.replicated === true ||
-          autoCheckpointOffAt.has(key),
-      }),
-      cachedPartitions,
-      snapshotInterval,
-      options.groupCommit ?? true,
-      options.boundTxnIds ?? true,
-      options.afterAppendWrites,
-      options.follower === true,
-    );
+    const connection = openCommitsDatabase(path, {
+      replicated: options.replicated === true ||
+        autoCheckpointOffAt.has(key),
+    });
+    let store: SqliteCommitStore;
+    try {
+      store = new SqliteCommitStore(
+        connection.db,
+        cachedPartitions,
+        snapshotInterval,
+        options.groupCommit ?? true,
+        options.boundTxnIds ?? true,
+        options.afterAppendWrites,
+        options.follower === true,
+      );
+    } catch (error) {
+      connection.close();
+      throw error;
+    }
+    store.#gate = connection.gate;
+    store.#replicated = options.replicated === true;
+    store.#installFault = options.installFault;
+    store.#betweenReadPages = options.betweenReadPages;
     store.#connectionKey = key;
     let connections = storeConnections.get(key);
     if (connections === undefined) {
@@ -3026,16 +3091,42 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     this.#assertOpen();
     requirePositive(fromSeq, "fromSeq");
     requirePositive(limit, "limit");
+    for (let attempt = 1;; attempt++) {
+      const read = await this.#readPartitionOfNamesOnce(
+        namespace,
+        partition,
+        fromSeq,
+        limit,
+        names,
+      );
+      if (read !== undefined) return read;
+      if (attempt === REPLACED_READ_ATTEMPTS) {
+        throw new CommitStoreReplacedError();
+      }
+    }
+  }
+
+  /** undefined when the file was replaced mid-read: its pages are dropped */
+  async #readPartitionOfNamesOnce(
+    namespace: string,
+    partition: PartitionKey,
+    fromSeq: number,
+    limit: number,
+    names: ReadonlySet<string>,
+  ): Promise<PartitionPageOfNames | undefined> {
     // in pieces, each checked from where it starts; filled to the limit, so a
     // short page still means the partition's end
     const slice = new TimeSlice(undefined, FOLD_SLICE_MS);
     const changes: CommitChange[] = [];
     const seqs: number[] = [];
+    const generation = this.#generation;
     let from = fromSeq;
     while (seqs.length < limit) {
       if (slice.over) await slice.next();
+      if (from !== fromSeq) await this.#betweenReadPages?.();
       const want = Math.min(REBUILD_PAGE, limit - seqs.length);
       const rows = this.#readTransaction(() => {
+        if (this.#generation !== generation) return undefined;
         const compacted = this.#compactedSeq(namespace, partition.toString());
         if (from <= compacted) {
           throw new CommitsCompactedError(
@@ -3051,6 +3142,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
           want,
         ) as unknown as CommitRow[];
       });
+      if (rows === undefined) return undefined;
       for (const row of rows) {
         if (slice.over) await slice.next();
         seqs.push(row.seq);
@@ -3166,15 +3258,32 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
       throw new Error(`cursor must be a non-negative integer: ${cursor}`);
     }
     requirePositive(limit, "limit");
+    for (let attempt = 1;; attempt++) {
+      const read = await this.#changesSinceOnce(cursor, limit);
+      if (read !== undefined) return read;
+      if (attempt === REPLACED_READ_ATTEMPTS) {
+        throw new CommitStoreReplacedError();
+      }
+    }
+  }
+
+  /** undefined when the file was replaced mid-read: its pages are dropped */
+  async #changesSinceOnce(
+    cursor: number,
+    limit: number,
+  ): Promise<CommitChange[] | undefined> {
     // read in pieces, each checked against the point from where it starts:
     // stored commits above the point never change, so the pieces join up
     const changes: CommitChange[] = [];
     const slice = new TimeSlice(undefined, FOLD_SLICE_MS);
+    const generation = this.#generation;
     let from = cursor;
     while (changes.length < limit) {
       if (slice.over) await slice.next();
+      if (from !== cursor) await this.#betweenReadPages?.();
       const want = Math.min(REBUILD_PAGE, limit - changes.length);
       const rows = this.#readTransaction(() => {
+        if (this.#generation !== generation) return undefined;
         const point = this.#point();
         if (from < point) {
           throw new CommitsCompactedError(
@@ -3184,6 +3293,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
         }
         return this.#selectChanges.all(from, want) as unknown as CommitRow[];
       });
+      if (rows === undefined) return undefined;
       for (const row of rows) {
         if (slice.over) await slice.next();
         changes.push({ cursor: row.cursor, commit: await parseRow(row) });
@@ -3583,17 +3693,26 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     slice: BaseIndexSlice = BASE_INDEX_SLICE,
   ): Promise<readonly BaseIndexEntry[]> {
     if (this.#closed) throw closedError();
-    // the base changes only when a fold moves the point, so one build per point
+    // the base changes only when a fold moves the point or the file is
+    // replaced, so one build per point of one file
+    const generation = this.#generation;
     const point = this.#readTransaction(() => this.#point());
     const cached = this.#indexCache.get(namespace);
-    if (cached?.point === point) return cached.entries;
+    if (cached?.point === point && cached.generation === generation) {
+      return cached.entries;
+    }
     const running = this.#indexBuilds.get(namespace);
-    if (running?.point === point) return await running.build;
+    if (running?.point === point && running.generation === generation) {
+      return await running.build;
+    }
     const build = this.#buildBaseIndex(namespace, slice).then((built) => {
-      this.#indexCache.set(namespace, built);
+      // a build that finished after the file was replaced describes the old one
+      if (built.generation === this.#generation) {
+        this.#indexCache.set(namespace, built);
+      }
       return built.entries;
     });
-    this.#indexBuilds.set(namespace, { point, build });
+    this.#indexBuilds.set(namespace, { generation, point, build });
     try {
       return await build;
     } finally {
@@ -3610,13 +3729,14 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
   async #buildBaseIndex(
     namespace: string,
     slice: BaseIndexSlice,
-  ): Promise<{ point: number; entries: readonly BaseIndexEntry[] }> {
+  ): Promise<BuiltBaseIndex> {
     for (let attempt = 1; attempt <= BASE_INDEX_BUILD_ATTEMPTS; attempt++) {
       const built = await this.#buildBaseIndexAt(namespace, slice);
       if (built !== undefined) return built;
     }
     // folds outran every sliced build: one blocking read is still correct
     return this.#readTransaction(() => ({
+      generation: this.#generation,
       point: this.#point(),
       entries: this.#base.readIndex(namespace),
     }));
@@ -3625,15 +3745,17 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
   async #buildBaseIndexAt(
     namespace: string,
     slice: BaseIndexSlice,
-  ): Promise<
-    { point: number; entries: readonly BaseIndexEntry[] } | undefined
-  > {
+  ): Promise<BuiltBaseIndex | undefined> {
     let point = 0;
+    const generation = this.#generation;
+    // a slice after a fold or a file replacement starts the build again
     const sliceAt = async <T>(body: () => T): Promise<T | undefined> => {
       await yieldToLoop();
       if (this.#closed) throw closedError();
       return this.#readTransaction(() =>
-        this.#point() === point ? body() : undefined
+        this.#point() === point && this.#generation === generation
+          ? body()
+          : undefined
       );
     };
     const first = this.#readTransaction(() => {
@@ -3675,6 +3797,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
       after = page.last;
     }
     return {
+      generation,
       point,
       entries: partitions.map((row) => ({
         partition: row.partition,
@@ -4293,15 +4416,185 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
    * Every table is copied row by row from a connection to the restored
    * file (ATTACH DATABASE needs full permissions for the path, which the
    * compiled binary does not have), `sqlite_sequence` last so cursors are
-   * never reused, and `writer_fence` like any other (the caller raises it
-   * after).
+   * never reused, and `writer_fence` like any other, raised to `writerFence`
+   * in the same transaction when given.
    * Queued behind appends in flight. Rebuilt partitions are dropped.
    */
-  replaceContentFrom(path: string): Promise<void> {
+  replaceContentFrom(
+    path: string,
+    options: { readonly writerFence?: number } = {},
+  ): Promise<void> {
     if (this.#closed) return Promise.reject(closedError());
-    return this.#enqueue(() => this.#replaceContent(path)).finally(() =>
-      this.#notifyHeadMoved(true)
-    );
+    try {
+      requireFence(options.writerFence);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    return this.#enqueue(() => this.#replaceContent(path, options.writerFence))
+      .finally(() => this.#notifyHeadMoved(true));
+  }
+
+  /**
+   * by rename, else by {@link replaceContentFrom} wherever another connection
+   * could stay on the old file; a failure after the old connection closed
+   * leaves the store {@link closed} on the old file or the new one, whole
+   */
+  installFileFrom(
+    temp: string,
+    options: { readonly writerFence?: number } = {},
+  ): Promise<FileInstallMethod> {
+    if (this.#closed) return Promise.reject(closedError());
+    try {
+      requireFence(options.writerFence);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    return this.#enqueue(() => this.#installFile(temp, options.writerFence))
+      .finally(() => this.#notifyHeadMoved(true));
+  }
+
+  /** true once closed, by {@link close} or by an install that failed midway */
+  get closed(): boolean {
+    return this.#closed;
+  }
+
+  #installFile(
+    temp: string,
+    writerFence: number | undefined,
+  ): FileInstallMethod {
+    const rows = (): FileInstallMethod => {
+      this.#replaceContent(temp, writerFence);
+      return "rows";
+    };
+    const key = this.#connectionKey;
+    const gate = this.#gate;
+    if (
+      Deno.build.os === "windows" || key === undefined || gate === undefined
+    ) {
+      return rows();
+    }
+    if (!this.#prepareInstall(temp, key, writerFence)) return rows();
+    if (storeConnections.get(key)?.size !== 1) return rows();
+    if (!gate.tryExclusive()) return rows();
+    let swapped: boolean;
+    try {
+      swapped = this.#swapFile(temp, key, gate);
+    } finally {
+      if (!gate.released) gate.shared();
+    }
+    return swapped ? "rename" : rows();
+  }
+
+  /**
+   * the temp opened read-write as its last connection, so its WAL is
+   * checkpointed and removed at close; false when it cannot go in by rename
+   */
+  #prepareInstall(
+    temp: string,
+    target: string,
+    writerFence: number | undefined,
+  ): boolean {
+    this.#installFault?.("prepare");
+    const connection = openGatedDatabase(temp);
+    try {
+      const db = connection.db;
+      db.exec("PRAGMA busy_timeout=5000");
+      const version = (db.prepare("PRAGMA user_version").get() as {
+        user_version: number;
+      }).user_version;
+      // the rows path migrates an older file and refuses a newer one
+      if (version !== COMMIT_STORE_SCHEMA_VERSION) return false;
+      if (writerFence !== undefined) {
+        db.prepare(
+          "INSERT INTO writer_fence (id, fence) VALUES (1, ?) " +
+            "ON CONFLICT (id) DO UPDATE SET fence = max(fence, excluded.fence)",
+        ).run(writerFence);
+      }
+      db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
+    } finally {
+      connection.close();
+    }
+    if (pathExists(`${temp}-wal`)) return false;
+    const mode = Deno.statSync(target).mode;
+    if (mode !== null) Deno.chmodSync(temp, mode & 0o7777);
+    return true;
+  }
+
+  /**
+   * synchronous from the close to the rebind, so nothing in this process reads
+   * between; false, with the old file reopened, when it cannot rename
+   */
+  #swapFile(temp: string, key: string, gate: CommitsDbGate): boolean {
+    const reopen = () => {
+      const db = openCommitsDatabase(key, {
+        replicated: this.#replicated || autoCheckpointOffAt.has(key),
+        heldGate: gate,
+      }).db;
+      const connections = storeConnections.get(key);
+      connections?.delete(this.#db);
+      this.#bind(db);
+      connections?.add(db);
+    };
+    try {
+      this.#installFault?.("close");
+      this.#db.close();
+      // a connection this process cannot see keeps the WAL: it would go on
+      // with the old inode
+      if (pathExists(`${key}-wal`)) {
+        reopen();
+        return false;
+      }
+      try {
+        this.#installFault?.("rename");
+        Deno.renameSync(temp, key);
+      } catch {
+        reopen();
+        return false;
+      }
+      this.#installFault?.("sync");
+      syncDirectorySync(dirname(key));
+      this.#installFault?.("reopen");
+      reopen();
+      this.#replaced();
+      return true;
+    } catch (error) {
+      this.#failInternally();
+      throw error;
+    }
+  }
+
+  #replaced(): void {
+    this.#dropReadState();
+    this.#authorityCursor = this.lastCursor();
+  }
+
+  /** what was read from the file before it was replaced no longer holds */
+  #dropReadState(): void {
+    this.#cache.clear();
+    this.#indexCache.clear();
+    this.#indexBuilds.clear();
+    this.#generation++;
+  }
+
+  /** closed, deregistered and the gate released: the caller evicts the store */
+  #failInternally(): void {
+    this.#closed = true;
+    this.#connectionClosed = true;
+    this.#dropReadState();
+    try {
+      this.#db.close();
+    } catch {
+      // already closed by the step that failed
+    }
+    const key = this.#connectionKey;
+    const connections = key === undefined
+      ? undefined
+      : storeConnections.get(key);
+    connections?.delete(this.#db);
+    if (key !== undefined && connections?.size === 0) {
+      storeConnections.delete(key);
+    }
+    this.#gate?.release();
   }
 
   /**
@@ -4362,9 +4655,10 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     }).finally(() => this.#notifyHeadMoved(true));
   }
 
-  #replaceContent(path: string): void {
+  #replaceContent(path: string, writerFence?: number): void {
     // Opened as open() opens a store: migrated, or refused when newer.
-    const restored = openCommitsDatabase(path);
+    const connection = openCommitsDatabase(path);
+    const restored = connection.db;
     try {
       // Read from a connection of its own: ATTACH DATABASE is disabled
       // without full permissions for the path, which the compiled binary
@@ -4401,15 +4695,20 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
             insert.run(...columns.map((column) => values[column]));
           }
         }
+        if (writerFence !== undefined) {
+          const stored = this.#storedWriterFence();
+          this.#upsertWriterFence.run(Math.max(stored ?? 0, writerFence));
+        }
         this.#db.exec("COMMIT");
       } catch (error) {
         rollbackQuietly(this.#db);
         throw error;
       }
+      this.#authorityCursor = this.lastCursor();
     } finally {
-      this.#cache.clear();
+      this.#dropReadState();
       rollbackQuietly(restored);
-      restored.close();
+      connection.close();
     }
   }
 
@@ -4417,6 +4716,8 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     if (this.#closed) return;
     this.#closed = true;
     await this.#queue;
+    // an install that failed while this waited closed it already
+    if (this.#connectionClosed) return;
     this.#cache.clear();
     const key = this.#connectionKey;
     const connections = key === undefined
@@ -4426,7 +4727,11 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     if (key !== undefined && connections?.size === 0) {
       storeConnections.delete(key);
     }
-    this.#db.close();
+    try {
+      this.#db.close();
+    } finally {
+      this.#gate?.release();
+    }
   }
 
   #assertOpen(): void {
@@ -4463,15 +4768,23 @@ export function storeConnectionsAt(path: string): readonly DatabaseSync[] {
  * and its schema when absent: WAL, `synchronous=FULL` so a commit is durable
  * when append returns, a busy timeout, and SQLite's default auto-checkpoint,
  * off when Litestream replicates the file
- * ({@link SqliteCommitStoreOptions.replicated}). Exported for tests, which
- * check these settings on the store's own connection.
+ * ({@link SqliteCommitStoreOptions.replicated}); under the file's gate, held
+ * until the connection's close. Exported for tests, which check these
+ * settings on the store's own connection.
  */
 export function openCommitsDatabase(
   path: string,
-  options: { readonly replicated?: boolean } = {},
-): DatabaseSync {
+  options: {
+    readonly replicated?: boolean;
+    readonly heldGate?: CommitsDbGate;
+  } = {},
+): GatedDatabase {
   ensureDirSync(dirname(path));
-  const db = new DatabaseSync(path);
+  const connection = openGatedDatabase(
+    path,
+    options.heldGate === undefined ? {} : { heldGate: options.heldGate },
+  );
+  const db = connection.db;
   try {
     db.exec("PRAGMA busy_timeout=5000");
     useWalJournal(db);
@@ -4479,9 +4792,9 @@ export function openCommitsDatabase(
     if (options.replicated === true) db.exec("PRAGMA wal_autocheckpoint=0");
     migrate(db);
     db.exec(RUN_TAIL_INDEX);
-    return db;
+    return connection;
   } catch (error) {
-    db.close();
+    connection.close();
     throw error;
   }
 }
@@ -4567,8 +4880,44 @@ export const BASE_INDEX_SLICE: BaseIndexSlice = {
 
 const BASE_INDEX_BUILD_ATTEMPTS = 3;
 
+// a paged read restarted on a file replaced this often gives up, retryable
+const REPLACED_READ_ATTEMPTS = 3;
+
 function yieldToLoop(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function requireFence(fence: number | undefined): void {
+  if (fence !== undefined && (!Number.isSafeInteger(fence) || fence < 1)) {
+    throw new Error(`A writer fence must be an integer from 1: ${fence}`);
+  }
+}
+
+function pathExists(path: string): boolean {
+  try {
+    Deno.statSync(path);
+    return true;
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw error;
+  }
+}
+
+function syncDirectorySync(dir: string): void {
+  let file: Deno.FsFile;
+  try {
+    file = Deno.openSync(dir, { read: true });
+  } catch {
+    // a directory that cannot be opened cannot be synced; the rename stands
+    return;
+  }
+  try {
+    file.syncSync();
+  } catch {
+    // not every filesystem syncs a directory; the rename is still atomic
+  } finally {
+    file.close();
+  }
 }
 
 function closedError(): Error {
@@ -5813,6 +6162,7 @@ export interface ObservedBaseFileRows {
  */
 export class ObservedBaseStaging {
   readonly path: string;
+  readonly #connection: GatedDatabase;
   readonly #db: DatabaseSync;
   readonly #namespace: string;
   /** Each partition's compacted seq and its data names' marks. */
@@ -5822,18 +6172,28 @@ export class ObservedBaseStaging {
   >();
   #closed = false;
 
-  private constructor(path: string, db: DatabaseSync, namespace: string) {
+  private constructor(
+    path: string,
+    connection: GatedDatabase,
+    namespace: string,
+  ) {
     this.path = path;
-    this.#db = db;
+    this.#connection = connection;
+    this.#db = connection.db;
     this.#namespace = namespace;
   }
 
   /** A fresh staging file at `path`, removing whatever a cut-off load left. */
   static create(path: string, namespace: string): ObservedBaseStaging {
     removeDatabaseFiles(path);
-    const db = openCommitsDatabase(path);
-    db.exec(STAGING_PROGRESS_SCHEMA);
-    return new ObservedBaseStaging(path, db, namespace);
+    const connection = openCommitsDatabase(path);
+    try {
+      connection.db.exec(STAGING_PROGRESS_SCHEMA);
+    } catch (error) {
+      connection.close();
+      throw error;
+    }
+    return new ObservedBaseStaging(path, connection, namespace);
   }
 
   /**
@@ -5851,9 +6211,10 @@ export class ObservedBaseStaging {
     } catch {
       return undefined;
     }
-    let db: DatabaseSync | undefined;
+    let connection: GatedDatabase | undefined;
     try {
-      db = openCommitsDatabase(path);
+      connection = openCommitsDatabase(path);
+      const db = connection.db;
       const check = db.prepare("PRAGMA quick_check").get() as
         | { quick_check: string }
         | undefined;
@@ -5874,11 +6235,11 @@ export class ObservedBaseStaging {
         row === undefined || row.namespace !== namespace ||
         row.serve !== serve
       ) {
-        db.close();
+        connection.close();
         removeDatabaseFiles(path);
         return undefined;
       }
-      const staging = new ObservedBaseStaging(path, db, namespace);
+      const staging = new ObservedBaseStaging(path, connection, namespace);
       for (
         const partition of db.prepare(
           "SELECT partition, seq, names FROM staging_partitions",
@@ -5896,7 +6257,7 @@ export class ObservedBaseStaging {
     } catch {
       // unreadable: the load starts over
       try {
-        db?.close();
+        connection?.close();
       } catch { /* already closed */ }
       removeDatabaseFiles(path);
       return undefined;
@@ -6124,7 +6485,7 @@ export class ObservedBaseStaging {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
-    this.#db.close();
+    this.#connection.close();
   }
 
   #assertOpen(): void {
@@ -6173,11 +6534,15 @@ function copyRows(
   }
 }
 
-/** Removes a SQLite database file and its journals, if there. */
 function removeDatabaseFiles(path: string): void {
-  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+  for (
+    const file of [
+      ...["", "-wal", "-shm", "-journal"].map((suffix) => path + suffix),
+      commitsDbGatePath(path),
+    ]
+  ) {
     try {
-      Deno.removeSync(path + suffix);
+      Deno.removeSync(file);
     } catch (error) {
       if (!(error instanceof Deno.errors.NotFound)) throw error;
     }

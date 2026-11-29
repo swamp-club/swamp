@@ -25,6 +25,10 @@
 
 import { DatabaseSync } from "node:sqlite";
 import { configure } from "@logtape/logtape";
+import { context } from "@opentelemetry/api";
+import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
+import { BasicTracerProvider } from "@opentelemetry/sdk-trace-base";
+import { SpanRecorder } from "../src/infrastructure/tracing/span_test_helpers.ts";
 import { dirname, join } from "@std/path";
 import { LOCK_TIMEOUT_ENV_VAR } from "../src/domain/datastore/datastore_config.ts";
 import { V3_REPLICA_ENV } from "../src/infrastructure/datastore_v3/litestream/replica_setting.ts";
@@ -63,6 +67,9 @@ import {
   type LeaderChange,
   v3FollowerCopyCursor,
 } from "../src/infrastructure/datastore_v3/serve_feed.ts";
+import { ModelChanges } from "../src/domain/datastore_v3/repository_changes.ts";
+import { MODEL_TYPE } from "../src/domain/datastore_v3/v3_test_helpers.ts";
+import type { CommitLogUnitOfWork } from "../src/domain/datastore_v3/commit_log_unit_of_work.ts";
 
 export type MachineRequest =
   | {
@@ -81,6 +88,8 @@ export type MachineRequest =
      */
     readonly gated?: boolean;
     readonly captureWarnings?: boolean;
+    /** records the spans this machine ends, for `spans` */
+    readonly captureSpans?: boolean;
     readonly binaryMissing?: boolean;
   }
   | {
@@ -93,6 +102,8 @@ export type MachineRequest =
     readonly commits: number;
     readonly close: boolean;
     readonly definition?: string;
+    /** each commit saves version 1 of this data name of this model instead */
+    readonly data?: { readonly model: string; readonly name: string };
   }
   | { readonly kind: "close" }
   | { readonly kind: "claim"; readonly address: string }
@@ -115,9 +126,22 @@ export type MachineRequest =
   | { readonly kind: "count" }
   | { readonly kind: "readModel" }
   | { readonly kind: "warnings" }
+  /** the names of the spans ended since the last call */
+  | { readonly kind: "spans" }
+  /** each install's method, in order, from the spans ended so far */
+  | { readonly kind: "installMethods" }
+  /** each read model rebuild's scope and partition count, from the spans ended so far */
+  | { readonly kind: "rebuildScopes" }
+  /** the data files the read model wrote, relative to the checkout */
+  | { readonly kind: "dataFiles" }
   /** the open copy's high-water cursor, without making it current */
   | { readonly kind: "highWater" }
-  | { readonly kind: "changes"; readonly since: number }
+  | {
+    readonly kind: "changes";
+    readonly since: number;
+    /** read from the open copy as it is: no refresh, and no closing sync */
+    readonly open?: boolean;
+  }
   /** as a serve follower applies a frame of its leader's feed, once its hold is lost */
   | { readonly kind: "follow"; readonly changes: readonly LeaderChange[] }
   /** as a serve follower restores its copy when its feed is not current */
@@ -147,6 +171,7 @@ let upkeep: V3ReplicationUpkeep | undefined;
 let leaseRelease: (() => Promise<void>) | undefined;
 const launched = new Set<number>();
 const warnings: string[] = [];
+const spans = new SpanRecorder();
 
 function config(): FilesystemDatastoreConfig {
   return {
@@ -228,6 +253,33 @@ function count(path: string): number {
   }
 }
 
+async function commitData(
+  data: { readonly model: string; readonly name: string },
+  commits: number,
+): Promise<void> {
+  const engine = v3DatastoreFor(init!.repoDir, config()).engineFor(
+    () => Promise.resolve(),
+    () => {
+      throw new Error("no run repository needed");
+    },
+  );
+  const changes = new ModelChanges(MODEL_TYPE, data.model);
+  for (let i = 0; i < commits; i++) {
+    await engine.runRoot({}, async () => {
+      const unit = engine.openUnit() as unknown as CommitLogUnitOfWork;
+      await unit.stageOps([
+        changes.writeContent(
+          { kind: "data.save" },
+          data.name,
+          1,
+          new TextEncoder().encode(crypto.randomUUID()),
+        ),
+      ]);
+      await unit.commit();
+    });
+  }
+}
+
 async function handle(request: MachineRequest): Promise<unknown> {
   switch (request.kind) {
     case "init": {
@@ -274,6 +326,14 @@ async function handle(request: MachineRequest): Promise<unknown> {
           ],
         });
       }
+      if (request.captureSpans === true) {
+        const provider = new BasicTracerProvider();
+        provider.addSpanProcessor(spans);
+        context.setGlobalContextManager(
+          new AsyncLocalStorageContextManager().enable(),
+        );
+        provider.register();
+      }
       setV3ReplicationForTesting({
         processes: {
           ...hostLitestreamProcesses,
@@ -309,12 +369,16 @@ async function handle(request: MachineRequest): Promise<unknown> {
     case "write":
       return await inEnv(async () => {
         await holdV3Writer(config(), init!.repoDir);
-        await commitIn(
-          { repoDir: init!.repoDir, config: config() },
-          request.commits,
-          64,
-          request.definition,
-        );
+        if (request.data !== undefined) {
+          await commitData(request.data, request.commits);
+        } else {
+          await commitIn(
+            { repoDir: init!.repoDir, config: config() },
+            request.commits,
+            64,
+            request.definition,
+          );
+        }
         if (request.close) await closeV3Datastores();
       });
     case "confirm":
@@ -427,6 +491,37 @@ async function handle(request: MachineRequest): Promise<unknown> {
       return count(v3CommitsDbPath(init!.datastorePath, init!.repoDir));
     case "warnings":
       return warnings.splice(0);
+    case "spans":
+      return spans.ended.splice(0).map((span) => span.name);
+    case "installMethods":
+      return spans.ended
+        .filter((span) => span.name === "swamp.datastore.v3.restore.install")
+        .map((span) => span.attributes["swamp.datastore.v3.install_method"]);
+    case "rebuildScopes":
+      return spans.ended
+        .filter((span) => span.name === "swamp.datastore.v3.copy.rebuild")
+        .map((span) => ({
+          scope: span.attributes["swamp.datastore.v3.copy.rebuild.scope"],
+          partitions:
+            span.attributes["swamp.datastore.v3.copy.rebuild.partitions"],
+        }));
+    case "dataFiles": {
+      const root = join(init!.repoDir, ".swamp", "data");
+      const found: string[] = [];
+      const walk = async (dir: string, prefix: string) => {
+        try {
+          for await (const entry of Deno.readDir(dir)) {
+            const rel = prefix === "" ? entry.name : `${prefix}/${entry.name}`;
+            if (entry.isDirectory) await walk(join(dir, entry.name), rel);
+            else found.push(rel);
+          }
+        } catch (error) {
+          if (!(error instanceof Deno.errors.NotFound)) throw error;
+        }
+      };
+      await walk(root, "");
+      return found.sort();
+    }
     case "catchUp":
       await v3DatastoreFor(init!.repoDir, config()).catchUp();
       return undefined;
@@ -446,10 +541,12 @@ async function handle(request: MachineRequest): Promise<unknown> {
         .highWaterMark().cursor;
     case "changes":
       return await inEnv(async () => {
-        await ensureV3CopyCurrent(init!.repoDir, config(), "read");
+        if (request.open !== true) {
+          await ensureV3CopyCurrent(init!.repoDir, config(), "read");
+        }
         const changes = await v3DatastoreFor(init!.repoDir, config())
           .commitStore.changesSince(request.since, 1000);
-        await closeV3Datastores();
+        if (request.open !== true) await closeV3Datastores();
         return changes.map((change) => ({
           cursor: change.cursor,
           commit: change.commit.toJSON(),

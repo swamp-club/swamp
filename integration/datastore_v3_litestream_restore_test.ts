@@ -507,6 +507,35 @@ Deno.test({
 
 Deno.test({
   name:
+    "v3 restore: an open copy whose read model the restore keeps is caught up under its own span, not rebuilt",
+  ignore,
+  async fn() {
+    await withMachines(async (world) => {
+      const a = await world.machine("a", { captureSpans: true });
+      await a.send({ kind: "write", commits: 2, close: true });
+      // as serve, which keeps its copy open across refreshes
+      await a.send({ kind: "refresh" });
+      const b = await world.machine("b");
+      await b.send({ kind: "write", commits: 1, close: true });
+      await a.send({ kind: "spans" });
+      await a.send({ kind: "refresh" });
+      const spans = await a.send({ kind: "spans" }) as string[];
+      for (
+        const name of [
+          "swamp.datastore.v3.restore",
+          "swamp.datastore.v3.restore.compare",
+          "swamp.datastore.v3.copy.catch_up",
+        ]
+      ) {
+        assert(spans.includes(name), `${name} in ${spans.join(", ")}`);
+      }
+      assert(!spans.includes("swamp.datastore.v3.copy.rebuild"));
+    });
+  },
+});
+
+Deno.test({
+  name:
     "v3 restore: a copy left as an empty file is restored over (swamp-club#3565)",
   ignore,
   async fn() {

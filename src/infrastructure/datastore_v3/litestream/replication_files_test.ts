@@ -24,8 +24,10 @@ import {
   assertStringIncludes,
   assertThrows,
 } from "@std/assert";
+import { DatabaseSync } from "node:sqlite";
 import { join } from "@std/path";
 import { UserError } from "../../../domain/errors.ts";
+import { peekHighWaterCursor } from "../sqlite_commit_store.ts";
 import {
   clearReplacementMarks,
   clearVerifyLeftovers,
@@ -259,6 +261,7 @@ Deno.test({
         "verify-notes.db",
         "verify-0000.db",
         "replica-verify.json",
+        ".commits.db.open",
       ].map((name) => join(paths.sharedDir, name));
       for (const file of kept) await Deno.writeTextFile(file, "");
       await clearVerifyLeftovers(paths);
@@ -267,6 +270,34 @@ Deno.test({
         left.push(join(paths.sharedDir, entry.name));
       }
       assertEquals(left.sort(), kept.sort());
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "verify temp files: a gated read of a verify temp leaves nothing once its files are removed (swamp-club#5196)",
+  ignore: !UNIX,
+  async fn() {
+    await withTempDir(async (dir) => {
+      const paths = await replicationPathsFor(
+        await database(dir),
+        join(dir, "priv"),
+      );
+      await ensureSharedDir(paths);
+      const temp = verifyTempPath(paths);
+      const db = new DatabaseSync(temp);
+      db.exec("PRAGMA journal_mode=WAL; CREATE TABLE t (x INTEGER)");
+      db.close();
+      peekHighWaterCursor(temp);
+      for (const file of verifyTempFiles(temp)) {
+        await Deno.remove(file).catch(() => {});
+      }
+      const left: string[] = [];
+      for await (const entry of Deno.readDir(paths.sharedDir)) {
+        left.push(entry.name);
+      }
+      assertEquals(left, []);
     });
   },
 });
@@ -340,6 +371,20 @@ Deno.test("renderLitestreamConfig: snapshots hourly by default and at a configur
   assertEquals(
     renderLitestreamRestoreConfig("/d/commits.db", replica, "/r/x")
       .includes("snapshot"),
+    false,
+  );
+});
+
+Deno.test("renderLitestreamConfig: compaction levels are written out at 30s, 5m and 1h; the restore config sets none", () => {
+  const paths = { commitsDb: "/d/commits.db", socket: "/s" };
+  const replica = { type: "file", path: "/r" } as const;
+  assertStringIncludes(
+    renderLitestreamConfig(paths, replica, "/r/_litestream/000000000001"),
+    "\nlevels:\n  - interval: 30s\n  - interval: 5m\n  - interval: 1h\nlogging:\n",
+  );
+  assertEquals(
+    renderLitestreamRestoreConfig("/d/commits.db", replica, "/r/x")
+      .includes("levels"),
     false,
   );
 });

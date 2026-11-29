@@ -98,6 +98,9 @@ export async function applyV3LeaderChanges(
           `the leader sent a commit of namespace ${commit.namespace}`,
         );
       }
+      // per change, just before it is queued: a lease taken while this batch
+      // applies makes the rest a fenced writer's commits
+      if (holdsCurrentV3WriterLease(config.path)) return;
       await handle.commitStore.appendFromLeader({
         cursor: change.cursor,
         commit,

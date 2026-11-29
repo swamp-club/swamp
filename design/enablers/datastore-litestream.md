@@ -56,11 +56,12 @@ and the `_control/` records this layout sits beside.
    [What changes for Phase 4D and 4E](#what-changes-for-phase-4d-and-4e)); in
    team mode the serve leader's fence. Litestream 0.5 has no generations, and
    a second writer on the same path corrupts the replica.
-6. **Windows: a supported target, gated on an upstream fix.** Litestream 0.5.16
-   and 0.5.17 cannot replicate on Windows (litestream#1542, fixed on main by
-   #1548, not yet released). Deno has no AF_UNIX client on Windows, so swamp
-   reaches the socket there through `litestream sync`. Phase 4 must not pin a
-   build from main. See [Windows and macOS](#windows-and-macos-q7).
+6. **Windows: off until enabled.** Litestream 0.5.16 and 0.5.17 cannot
+   replicate on Windows (litestream#1542); 0.5.18, the pinned release, has the
+   fix (#1548). v3 on Windows stays off (`LITESTREAM_WINDOWS_ENABLED`) until
+   swamp's Windows path is built and turned on as a decision of its own: Deno
+   has no AF_UNIX client on Windows, so swamp would reach the socket there
+   through `litestream sync`. See [Windows and macOS](#windows-and-macos-q7).
 
 ## Why a sidecar
 
@@ -129,7 +130,9 @@ Built in swamp-club#3358, dormant until the sidecar uses it. The code is
   if the Dockerfile and the pin drift apart.
 - **Windows** needs Litestream 0.5.18 or later (litestream#1542). Below it the
   provider reports that v3 replication isn't available on Windows yet, and
-  Windows stays on v2. With 0.5.17 pinned, that is the case today.
+  Windows stays on v2. From 0.5.18 the pin can replicate there, but v3 on
+  Windows stays off (`LITESTREAM_WINDOWS_ENABLED`) until it is enabled as a
+  decision of its own.
 
 ## Measurements
 
@@ -1505,9 +1508,9 @@ of 3, restored at the head's exact TXID and at the latest state:
 
 0.5.17's `CalcRestorePlan` builds the same plan for the head's exact TXID and
 for the latest state, so `-txid` is not what made that restore slow. Its per-TXID
-cost is near the uncompacted plan's (about 45 ms per file here), which points
-to a plan of uncompacted L0 files. That is inferred, not reproduced on GCS, and
-no config was changed: the next dogfood failover rounds measure it again.
+cost is near the uncompacted plan's (about 45 ms per file here): the plan was
+of uncompacted L0 files, because 0.5.17 on GCS never compacts them away (see
+[Litestream 0.5.18](#litestream-0518-and-takeover-time-swamp-club5179)).
 
 #### The snapshot interval
 
@@ -1539,9 +1542,9 @@ through the v3 bucket binding, and `datastore setup` keeps it across a re-run.
 A running sidecar keeps the interval it started with. The restore config leaves
 the key out, since only replication takes snapshots.
 
-Compaction levels stay at 0.5.17's defaults (L1 30 s, L2 5 min, L3 1 h). They
-are revisited only if the long-history gate round shows the 1-hour snapshot is
-not enough.
+The replication config also writes Litestream's compaction levels out
+(top-level `levels:`, L1 30 s, L2 5 min, L3 1 h, its defaults), so an
+upstream default change cannot move them; the restore config leaves them out.
 
 **The interval and team failover.** A follower that takes over from a stopped
 leader restores the lineage before it leads, so the restore sits inside the
@@ -1568,6 +1571,49 @@ minutes is about 1.8 GB a day for a 12 MB snapshot, and about 42 GB a day at
 585 MB, against about 7 GB a day at 1 hour. So `10m` is a recommendation for a
 small team datastore that must fail over within a minute, not a default.
 
+#### Litestream 0.5.18 and takeover time (swamp-club#5179)
+
+**The 0.5.17 GCS seek bug.** 0.5.17's GCS client lists a level's LTX files
+from a seek TXID by adding it to the object name prefix
+(`gs/replica_client.go`, `prefix += seek`) instead of starting the listing
+there. The compactor lists each level from its last compacted TXID, so it
+merges about one file per tick and never catches up; L0 files are never
+deleted, since their retention waits for compaction; and every restore
+fetches every L0 file since the snapshot: the 1,480 files at about 47 ms each
+in the `1h` row above. S3 and the file replica list from the offset, which is
+why the local plans above stay at 4 to 8 files.
+
+**0.5.18**, which swamp pins, fixes the listing (24ead772, litestream#1461)
+and opens a restore plan's files 32 at a time (#1568), so a faster takeover is
+not the seek fix alone. Two other changes reach swamp:
+
+- A restore replans itself up to 3 times when a listed file vanishes, then
+  fails with `restore plan retries exhausted for txid …: … file does not
+  exist`. The restorer matches that wording and keeps its own one retry,
+  which also covers a lineage the writer switched.
+- `POST /sync` cancels its sync when the client disconnects. A sync that
+  outlasts swamp's deadline still keeps the sidecar, whose own replication
+  goes on uploading.
+
+A 0.5.18 follower taking over a 0.5.17-written GCS lineage still restores its
+L0 backlog once, and that lineage's first 0.5.18 compaction opens the whole
+backlog at once: a one-off cost of the upgrade.
+
+**Spans.** A takeover is one `swamp.serve.takeover` root, opened only once the
+lease is won, with `since_lapse_ms` from the old holder's lapse and children
+`feed_stop`, `record` and `lead`, a `swamp.serve.lead.step` per leader step
+beneath `lead`. The restore attributes its phases: `restore.attempt`
+(`restore_outcome`, `restore_bytes`), `restore.integrity_check` (`db_bytes`),
+`restore.install` (`install_method`: `rows` into an open store, `link` for a
+new copy) with `restore.compare` (the dropped-commit and divergence reads)
+beneath it, and `copy.rebuild` or `copy.catch_up` after it.
+
+**Deferred** until those spans on a 0.5.18 bench show they matter: installing
+by rename inside the open store instead of the row copy, and prewarming the
+restored file before the integrity check (`prewarmForRecovery`, in
+`restoreV3Copy` only, since `restoreAndCheck` also serves the leader's replica
+check).
+
 **Tests.** The `integration/datastore_v3_litestream_restore*_test.ts` files,
 sharing `datastore_v3_litestream_restore_helpers.ts`, run real Litestream with
 a file replica, each "machine" a worker with its own module state, host name
@@ -1591,7 +1637,8 @@ nothing unacknowledged but a failed writer's published head.
   restore commits whose command failed, and they become durable in its
   lineage. This is the head-first trade-off above. Chunk collection waits
   while such a lineage is registered (swamp-club#3491).
-- Windows stays unavailable while the pin is below 0.5.18.
+- Windows stays unavailable until v3 is enabled there
+  (`LITESTREAM_WINDOWS_ENABLED`).
 
 ## Phase 4F: the commit outbox and replication (swamp-club#3490)
 
@@ -2310,9 +2357,8 @@ for Phase 4:
 
 - **Litestream 0.5.16 and 0.5.17 can't replicate on Windows.** Directory fsync
   fails with `Access is denied`: the first two LTX files land, then every sync
-  fails, and restore fails the same way (litestream#1542). The fix (#1548) is
-  merged on main but not released. **The pinned version must be 0.5.18 or later
-  on Windows.**
+  fails, and restore fails the same way (litestream#1542). The fix (#1548)
+  shipped in 0.5.18, which swamp pins.
 - **Deno 2.9.7 has no AF_UNIX client on Windows**
   (`op_net_connect_unix not supported on non-unix platforms`). Litestream's
   socket itself works there (curl reaches it). swamp uses
@@ -2352,18 +2398,16 @@ the sidecar did not survive its parent being killed, but that probe signals the
 child with `Deno.kill(pid, "SIGTERM")`, so on Windows the result is
 **undetermined**. Phase 4's pidfile guard covers both outcomes.
 
-**Verdict: Windows is supported from Litestream 0.5.18 on** (the first release
-with #1548). That version doesn't exist yet: as of 2026-10-11 the latest release
-is v0.5.17 (2026-08-31). Phase 4 must not pin a build from main. If 0.5.18 is
-still unreleased when Phase 4 ships, the fallback below applies. Use the
-`litestream sync` subprocess client there. A write command costs about 110–150
-ms locally, against 17–30 ms on Linux and macOS arm64. Follow mode on Windows
-also needs the fixed build.
+**Verdict: Litestream can replicate on Windows from 0.5.18** (the first
+release with #1548), which swamp pins, but v3 on Windows stays off
+(`LITESTREAM_WINDOWS_ENABLED`) until swamp's own Windows path, the
+`litestream sync` subprocess client among it, is built and enabled as a
+decision of its own. A write command there would cost about 110–150 ms
+locally, against 17–30 ms on Linux and macOS arm64.
 
-**Fallback, if Windows replication can't be shipped:** solo mode on Windows
-stays on the v2 datastore, with a warning when v3 is requested. Team mode
-doesn't depend on Windows clients, because the serve leader runs on Linux or
-macOS.
+**Until then** solo mode on Windows stays on the v2 datastore, with a warning
+when v3 is requested. Team mode doesn't depend on Windows clients, because the
+serve leader runs on Linux or macOS.
 
 ## Risks
 

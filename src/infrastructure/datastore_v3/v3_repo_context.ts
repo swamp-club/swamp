@@ -83,8 +83,13 @@ import {
   peekHighWaterCursor,
 } from "./sqlite_commit_store.ts";
 import { prewarmForBacklog } from "./recovery_prewarm.ts";
+import { minOf } from "../../domain/array_extrema.ts";
 import { readModelStateDir, v3CatalogPath } from "./record_path_guard.ts";
-import { READ_MODEL_STATE_FILE } from "./sqlite_read_model.ts";
+import {
+  type DroppedCommitsRepair,
+  type DroppedPartition,
+  READ_MODEL_STATE_FILE,
+} from "./sqlite_read_model.ts";
 import { countPendingOutboxEntries } from "./sqlite_commit_outbox.ts";
 import {
   judgeRecordedProcess,
@@ -284,6 +289,12 @@ interface RepoContextState {
   /** restored copies, so their writers restart a lineage */
   readonly restoredCopies: Set<string>;
   /**
+   * copies a reader's restore moved the read model of without the lease, so
+   * only replayed: the next write-mode refresh repairs the partitions the
+   * dropped commits wrote under the lease, or rebuilds whole when undefined
+   */
+  readonly repairOwed: Map<string, readonly DroppedPartition[] | undefined>;
+  /**
    * following copies read as they were though they needed a restore: no
    * leader's feed is followed from them
    */
@@ -364,6 +375,7 @@ interface RepoContextState {
   /** a follower's copy work in flight, by handle key */
   readonly follows: Map<string, V3FollowInFlight>;
   followWorkForTesting: ((signal: AbortSignal) => Promise<void>) | undefined;
+  copyRefreshForTesting: typeof makeV3CopyCurrent | undefined;
   teardownTiming: { probeGraceMs: number; releaseBoundMs: number };
 }
 
@@ -379,6 +391,7 @@ const repoState = processRuntimeSlot<RepoContextState>(() => ({
   lineageListening: false,
   currentCopies: new Set(),
   restoredCopies: new Set(),
+  repairOwed: new Map(),
   unrestoredFollowerCopies: new Set(),
   copiesByDatastore: new Map(),
   releases: [],
@@ -403,6 +416,7 @@ const repoState = processRuntimeSlot<RepoContextState>(() => ({
   commitOutcomeListeners: new Set(),
   follows: new Map(),
   followWorkForTesting: undefined,
+  copyRefreshForTesting: undefined,
   teardownTiming: {
     probeGraceMs: STORAGE_PROBE_GRACE_MS,
     releaseBoundMs: UNREACHABLE_RELEASE_BOUND_MS,
@@ -438,6 +452,18 @@ export function setV3FollowWorkForTesting(
   work: ((signal: AbortSignal) => Promise<void>) | undefined,
 ): void {
   repoState().followWorkForTesting = work;
+}
+
+/** stands in for the restore a refresh runs; disposing puts the real one back */
+export function setV3CopyRefreshForTesting(
+  refresh: typeof makeV3CopyCurrent,
+): Disposable {
+  repoState().copyRefreshForTesting = refresh;
+  return {
+    [Symbol.dispose]: () => {
+      repoState().copyRefreshForTesting = undefined;
+    },
+  };
 }
 
 export type V3CommitOutcomeListener = (
@@ -866,6 +892,20 @@ async function assertSweepReplicated(
   }
 }
 
+async function evictClosedHandle(
+  key: string,
+  handle: V3Datastore,
+): Promise<void> {
+  if (repoState().opened.get(key) === handle) repoState().opened.delete(key);
+  repoState().currentCopies.delete(key);
+  try {
+    await handle.close();
+  } catch (error) {
+    logger
+      .debug`Closing a v3 datastore handle whose store a failed install closed failed: ${error}`;
+  }
+}
+
 function copyOf(repoDir: string, config: { readonly path: string }): V3Copy {
   return {
     datastorePath: config.path,
@@ -917,13 +957,27 @@ async function ensureV3CopyCurrentNow(
   await Deno.mkdir(resolve(repoDir), { recursive: true });
   const copy = copyOf(repoDir, config);
   const handle = repoState().opened.get(key);
-  const refresh = await makeV3CopyCurrent(copy, {
-    mode,
-    ...(handle !== undefined ? { openStore: handle.commitStore } : {}),
-    lockWaitMs: resolveLockTimeoutMs(),
-    ...(options.signal !== undefined ? { signal: options.signal } : {}),
-    ...(options.following === true ? { following: true } : {}),
-  });
+  const writerFence = mode === "write" ? v3WriterFence(config.path) : undefined;
+  let refresh: V3CopyRefresh;
+  try {
+    refresh = await (repoState().copyRefreshForTesting ?? makeV3CopyCurrent)(
+      copy,
+      {
+        mode,
+        ...(handle !== undefined ? { openStore: handle.commitStore } : {}),
+        ...(writerFence !== undefined ? { writerFence } : {}),
+        lockWaitMs: resolveLockTimeoutMs(),
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
+        ...(options.following === true ? { following: true } : {}),
+      },
+    );
+  } catch (error) {
+    // an install that failed midway closed the store: the next use opens anew
+    if (handle !== undefined && handle.commitStore.closed) {
+      await evictClosedHandle(key, handle);
+    }
+    throw error;
+  }
   if (options.following === true) {
     if (refresh.followRestoreSkipped !== undefined) {
       repoState().unrestoredFollowerCopies.add(key);
@@ -942,45 +996,151 @@ async function ensureV3CopyCurrentNow(
   // later refresh may find the copy current and restore nothing.
   const stale = options.stillCurrent?.() === false;
   if (!stale) repoState().currentCopies.add(key);
-  if (refresh.restored !== undefined) {
-    if (refresh.restored.readModelMoved) {
-      // rebuild from the restored commits and remove files no commit owns,
-      // under the writer lease; a reader that cannot take it replays instead,
-      // removing only what the read model itself showed for dropped commits
-      const rebuilt = handle ?? v3DatastoreFor(repoDir, config);
-      // Before as well as after the replay: this branch does not run again
-      // once the copy state names the restore, so a process killed during
-      // the replay must already have cleared them.
-      await removeStaleOutputSummaries(repoDir);
-      try {
-        const release = mode === "write"
-          ? undefined
-          : await tryAcquireV3WriterLock(config.path, { fenceStore: rebuilt });
-        if (mode === "write" || release !== undefined) {
-          try {
-            await rebuilt.recoverInterruptedWriter(0, undefined, {
-              entry: "rebuilt",
-            });
-          } catch (error) {
-            if (release !== undefined) {
-              await releaseAfterFailure(release, error);
-            }
-            throw error;
-          }
-          await release?.();
-        } else {
-          await rebuilt.replayEveryCommit();
-        }
-      } finally {
-        // Either way a replay may have put back the records of dropped
-        // commits' parents, beneath rows of what they dropped.
+  // a write is under the lease, so it finishes what a reader's replay left
+  const repairOwed = mode === "write" && !stale &&
+    repoState().repairOwed.has(key);
+  if (refresh.restored !== undefined || repairOwed) {
+    if (refresh.restored?.readModelMoved === true || repairOwed) {
+      await withSpan("swamp.datastore.v3.copy.rebuild", {}, async (span) => {
+        // rebuild from the restored commits and remove files no commit owns,
+        // under the writer lease; a reader that cannot take it replays instead,
+        // removing only what the read model itself showed for dropped commits
+        const rebuilt = handle ?? v3DatastoreFor(repoDir, config);
+        // Before as well as after the replay: this branch does not run again
+        // once the copy state names the restore, so a process killed during
+        // the replay must already have cleared them.
         await removeStaleOutputSummaries(repoDir);
-      }
+        try {
+          const release = mode === "write"
+            ? undefined
+            : await tryAcquireV3WriterLock(config.path, {
+              fenceStore: rebuilt,
+            });
+          if (mode === "write" || release !== undefined) {
+            // a reader that took the lease finishes what an earlier one owed
+            const repair = droppedCommitsRepairOf(
+              refresh.restored,
+              repoState().repairOwed.has(key),
+              repoState().repairOwed.get(key),
+            );
+            let scope: "partitions" | "full" = "full";
+            try {
+              if (
+                repair !== undefined &&
+                rebuilt.repairDroppedCommits !== undefined
+              ) {
+                try {
+                  scope = await rebuilt.repairDroppedCommits(repair);
+                } catch (error) {
+                  // its state replays at the next catch-up; only a rebuild
+                  // removes the dropped commits' files
+                  repoState().repairOwed.set(key, undefined);
+                  throw error;
+                }
+              } else {
+                await rebuilt.recoverInterruptedWriter(0, undefined, {
+                  entry: "rebuilt",
+                });
+              }
+            } catch (error) {
+              if (release !== undefined) {
+                await releaseAfterFailure(release, error);
+              }
+              throw error;
+            }
+            span.setAttributes({
+              "swamp.datastore.v3.copy.rebuild.scope": scope,
+              "swamp.datastore.v3.copy.rebuild.partitions": scope === "full"
+                ? 0
+                : repair?.partitions.length ?? 0,
+            });
+            await release?.();
+            repoState().repairOwed.delete(key);
+          } else {
+            // the replay removes only files still holding what the read model
+            // showed; the repair owed finishes the rest under the lease
+            const owed = repoState().repairOwed;
+            const tail = refresh.restored?.droppedTail;
+            if (tail === undefined) {
+              // a join or foreign restore owes the take nothing: a full rebuild
+              // there would hold the lead for minutes on a large datastore
+              owed.delete(key);
+            } else {
+              const prior = owed.has(key) ? owed.get(key) : [];
+              owed.set(
+                key,
+                prior === undefined ? undefined : mergeDroppedPartitions(
+                  prior,
+                  // replayed below, the read model holds none of them
+                  tail.partitions.map(({ minCursor: _, ...rest }) => rest),
+                ),
+              );
+            }
+            await rebuilt.replayEveryCommit();
+          }
+        } finally {
+          // Either way a replay may have put back the records of dropped
+          // commits' parents, beneath rows of what they dropped.
+          await removeStaleOutputSummaries(repoDir);
+        }
+      });
     } else if (handle !== undefined) {
-      await handle.catchUp();
+      await withSpan(
+        "swamp.datastore.v3.copy.catch_up",
+        {},
+        () => handle.catchUp(),
+      );
     }
   }
   return stale ? { ...refresh, stale: true } : refresh;
+}
+
+/**
+ * undefined when the read model must be rebuilt whole: the restore moved it by
+ * more than a dropped tail, or a reader's repair owed names no partitions
+ */
+function droppedCommitsRepairOf(
+  restored: V3CopyRefresh["restored"],
+  owed: boolean,
+  owedPartitions: readonly DroppedPartition[] | undefined,
+): DroppedCommitsRepair | undefined {
+  if (owed && owedPartitions === undefined) return undefined;
+  const prior = owed ? owedPartitions ?? [] : [];
+  if (restored?.readModelMoved !== true) return { partitions: prior };
+  const tail = restored.droppedTail;
+  if (tail === undefined) return undefined;
+  return {
+    partitions: mergeDroppedPartitions(prior, tail.partitions),
+    applied: { restoredMax: tail.restoredMax, copyMax: tail.copyMax },
+  };
+}
+
+function mergeDroppedPartitions(
+  first: readonly DroppedPartition[],
+  second: readonly DroppedPartition[],
+): DroppedPartition[] {
+  const merged = new Map<string, DroppedPartition>();
+  for (const dropped of [...first, ...second]) {
+    const id = JSON.stringify([dropped.namespace, dropped.partition]);
+    const known = merged.get(id);
+    if (known === undefined) {
+      merged.set(id, dropped);
+      continue;
+    }
+    const minCursor = minOf(
+      [known.minCursor, dropped.minCursor].filter((
+        cursor,
+      ): cursor is number => cursor !== undefined),
+    );
+    merged.set(id, {
+      namespace: dropped.namespace,
+      partition: dropped.partition,
+      keys: [...new Set([...known.keys, ...dropped.keys])].sort(),
+      names: [...new Set([...known.names, ...dropped.names])].sort(),
+      ...(minCursor !== undefined ? { minCursor } : {}),
+    });
+  }
+  return [...merged.values()];
 }
 
 /**

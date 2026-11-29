@@ -27,12 +27,21 @@ import {
   SERVE_LEADER_KEY,
   type ServeLeader,
 } from "../domain/datastore_v3/serve_leader.ts";
+import { WRITER_LEASE_CLOCK_SKEW_MS } from "../domain/datastore_v3/writer_lease.ts";
 import { initializeLogging } from "../infrastructure/logging/logger.ts";
+import { v3WriterLeaseExpiresAt } from "../infrastructure/datastore_v3/v3_writer_lock.ts";
+import { plantV3WriterLease } from "../infrastructure/datastore_v3/v3_writer_lock_test_helpers.ts";
+import {
+  findSpan,
+  isChildOf,
+  withCapturedSpans,
+} from "../infrastructure/tracing/span_test_helpers.ts";
 import {
   AWAIT_NEW_LEADER_MS,
   type FollowerCopyFeed,
   type LeadershipLease,
   ServeLeadership,
+  withLeadStepSpan,
 } from "./serve_leadership.ts";
 
 await initializeLogging({});
@@ -1577,5 +1586,321 @@ Deno.test("ServeLeadership: a node that wins the lease but cannot stop the old l
     assertEquals(leadership.role, "follower");
   } finally {
     await leadership.stop().catch(() => {});
+  }
+});
+
+Deno.test("ServeLeadership: a takeover is one root span from the lease won, timed from the lapse, with its feed stop, record and lead steps beneath it; a follower tick that loses opens none", async () => {
+  await withCapturedSpans(async (spans) => {
+    const lease = new FakeLease();
+    const feed = new FakeFeed();
+    feed.current_ = true;
+    const leadership = new ServeLeadership({
+      instanceId: "me",
+      lease,
+      store: memoryStore(),
+      feed,
+      refreshCopy: () => Promise.resolve(),
+      onLead: async () => {
+        await withLeadStepSpan("settling", () => Promise.resolve());
+      },
+      onLostLead: () => Promise.resolve(),
+      tickMs: 3_600_000,
+    });
+    await leadership.start("follower");
+    try {
+      await leadership.tick();
+      assertEquals(lease.takes, 1);
+      assertEquals(
+        spans.filter((span) => span.name.startsWith("swamp.serve.")),
+        [],
+      );
+      lease.expiry = Date.now() - 5_000;
+      lease.free = 4;
+      await leadership.tick();
+      assertEquals(leadership.role, "leader");
+      const takeover = findSpan(spans, "swamp.serve.takeover");
+      assertEquals(takeover.parentSpanId, undefined);
+      assert(
+        (takeover
+          .attributes["swamp.serve.takeover.since_lapse_ms"] as number) >=
+          5_000,
+      );
+      for (
+        const name of [
+          "swamp.serve.takeover.feed_stop",
+          "swamp.serve.takeover.record",
+          "swamp.serve.takeover.lead",
+        ]
+      ) {
+        assert(isChildOf(findSpan(spans, name), takeover), name);
+      }
+      const step = findSpan(spans, "swamp.serve.lead.step");
+      assertEquals(step.attributes["swamp.serve.lead.step.name"], "settling");
+      assert(isChildOf(step, findSpan(spans, "swamp.serve.takeover.lead")));
+    } finally {
+      await leadership.stop();
+    }
+  });
+});
+
+/**
+ * each follow goes silent after the next of silenceAfterMs, as a feed whose
+ * leader stopped sending; past the list a followed feed stays current
+ */
+class SilentFeed extends FakeFeed {
+  silenceAfterMs: number[] = [];
+  silentAtMs: number | undefined;
+  override current = () =>
+    this.silentAtMs === undefined || Date.now() <= this.silentAtMs;
+  override follow = (leader: { instanceId: string } | undefined) => {
+    this.followed.push(leader?.instanceId);
+    const after = this.silenceAfterMs.shift();
+    this.silentAtMs = after === undefined ? undefined : Date.now() + after;
+  };
+  silentAt = () => this.silentAtMs;
+}
+
+async function storeNamingOther(fence: number) {
+  const store = memoryStore();
+  await store.put(
+    SERVE_LEADER_KEY,
+    serializeServeLeader({
+      instanceId: "other",
+      fence,
+      since: new Date().toISOString(),
+    }),
+  );
+  return store;
+}
+
+Deno.test("ServeLeadership: a silent feed starts the restore before the holder's lease lapses, and the lease is taken as soon as the restore ends past the lapse (swamp-club#5196)", async () => {
+  const lease = new FakeLease();
+  const feed = new SilentFeed();
+  const refresh = hangingRefresh();
+  const atRestore: { takes: number; held: boolean }[] = [];
+  const leadership = new ServeLeadership({
+    instanceId: "me",
+    lease,
+    store: await storeNamingOther(2),
+    feed,
+    refreshCopy: (signal) => {
+      atRestore.push({ takes: lease.takes, held: lease.holdsCurrent() });
+      return refresh.refreshCopy(signal);
+    },
+    onLead: () => Promise.resolve(),
+    onLostLead: () => Promise.resolve(),
+    tickMs: 3_600_000,
+  });
+  const expiry = Date.now() + 3_000;
+  lease.expiry = expiry;
+  lease.freeFrom = { at: expiry, fence: 3 };
+  feed.silenceAfterMs = [100];
+  await leadership.start("follower");
+  try {
+    await waitFor(
+      () => refresh.state.calls === 1,
+      "the silence to start a restore",
+      { timeoutMs: 10_000 },
+    );
+    // its take lost, as the lease had not lapsed, and the restore takes none
+    assertEquals(atRestore, [{ takes: 1, held: false }]);
+    assertEquals(leadership.role, "follower");
+    await waitFor(
+      () => Date.now() > expiry + 1_500,
+      "the lease to lapse past its margin",
+      { timeoutMs: 10_000 },
+    );
+    assertEquals(lease.takes, 1, "no take while the restore runs");
+    refresh.end();
+    // joins the tick the silence started
+    await leadership.tick();
+    assertEquals(leadership.role, "leader");
+    assertEquals(lease.takes, 2);
+    assertEquals(lease.fence(), 3);
+  } finally {
+    refresh.end();
+    await leadership.stop();
+  }
+});
+
+Deno.test("ServeLeadership: a restore that ends past the holder's lapse takes at once against the real lease, which reads a lapsed lease as its lapse time (swamp-club#5196)", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-leadership-lapse-" });
+  try {
+    // the real lease read: renewal + TTL + skew, held or lapsed
+    const ttlMs = 1_000;
+    const lapse = Date.now() + 2_000;
+    const planted = await plantV3WriterLease(dir, {
+      pid: Deno.pid,
+      ttlMs,
+      acquiredAt: new Date(lapse - ttlMs - WRITER_LEASE_CLOCK_SKEW_MS),
+    });
+    const lease = new FakeLease();
+    lease.expiresAt = () => v3WriterLeaseExpiresAt(dir);
+    lease.freeFrom = { at: lapse, fence: planted.fence + 1 };
+    const feed = new SilentFeed();
+    const refresh = hangingRefresh();
+    const leadership = new ServeLeadership({
+      instanceId: "me",
+      lease,
+      store: await storeNamingOther(planted.fence),
+      feed,
+      refreshCopy: (signal) => refresh.refreshCopy(signal),
+      onLead: () => Promise.resolve(),
+      onLostLead: () => Promise.resolve(),
+      tickMs: 3_600_000,
+    });
+    feed.silenceAfterMs = [100];
+    await leadership.start("follower");
+    try {
+      await waitFor(
+        () => refresh.state.calls === 1,
+        "the silence to start a restore",
+        { timeoutMs: 10_000 },
+      );
+      assertEquals(lease.takes, 1);
+      await waitFor(
+        () => Date.now() > lapse + 1_500,
+        "the planted lease to lapse past its margin",
+        { timeoutMs: 10_000 },
+      );
+      assertEquals(await v3WriterLeaseExpiresAt(dir), lapse);
+      refresh.end();
+      // joins the tick the silence started
+      await leadership.tick();
+      assertEquals(leadership.role, "leader");
+      assertEquals(lease.takes, 2);
+    } finally {
+      refresh.end();
+      await leadership.stop();
+    }
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("ServeLeadership: a restore cut past the real lease's lapse takes the lease soon after its left work settles, not a tick later (swamp-club#5196)", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-leadership-cut-" });
+  try {
+    const ttlMs = 1_000;
+    const lapse = Date.now() + 2_000;
+    const planted = await plantV3WriterLease(dir, {
+      pid: Deno.pid,
+      ttlMs,
+      acquiredAt: new Date(lapse - ttlMs - WRITER_LEASE_CLOCK_SKEW_MS),
+    });
+    const lease = new FakeLease();
+    lease.expiresAt = () => v3WriterLeaseExpiresAt(dir);
+    lease.freeFrom = { at: lapse, fence: planted.fence + 1 };
+    const feed = new SilentFeed();
+    // a restore that ignores its abort, so the cut leaves it running
+    const aborted = Promise.withResolvers<void>();
+    const settle = Promise.withResolvers<void>();
+    let calls = 0;
+    const leadership = new ServeLeadership({
+      instanceId: "me",
+      lease,
+      store: await storeNamingOther(planted.fence),
+      feed,
+      refreshCopy: async (signal) => {
+        calls++;
+        signal?.addEventListener("abort", () => aborted.resolve(), {
+          once: true,
+        });
+        await settle.promise;
+        signal?.throwIfAborted();
+      },
+      onLead: () => Promise.resolve(),
+      onLostLead: () => Promise.resolve(),
+      tickMs: 3_600_000,
+      refreshPastLapseMs: 200,
+    });
+    feed.silenceAfterMs = [100];
+    await leadership.start("follower");
+    try {
+      await waitFor(
+        () => calls === 1,
+        "the silence to start a restore",
+        { timeoutMs: 10_000 },
+      );
+      const takesBeforeCut = lease.takes;
+      await aborted.promise;
+      assert(Date.now() >= lapse, "cut only past the lapse");
+      // past the margin a scheduled retry waits on the left work
+      await waitFor(
+        () => Date.now() > lapse + 2_000,
+        "a while past the cut",
+        { timeoutMs: 10_000 },
+      );
+      assertEquals(lease.takes, takesBeforeCut, "no take while work is left");
+      const settledAt = Date.now();
+      settle.resolve();
+      await waitFor(
+        () => leadership.role === "leader",
+        "the lease to be taken once the left work settles",
+        { timeoutMs: 5_000 },
+      );
+      const after = Date.now() - settledAt;
+      assert(after < 2_000, `taken ${after} ms after the left work settled`);
+      assertEquals(lease.takes, takesBeforeCut + 1);
+    } finally {
+      settle.resolve();
+      await leadership.stop();
+    }
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("ServeLeadership: a false silence, while the leader keeps renewing, restores but never takes the lease, and the leader keeps leading at its fence (swamp-club#5196)", async () => {
+  const lease = new FakeLease();
+  lease.current = 2;
+  const feed = new SilentFeed();
+  const store = await storeNamingOther(2);
+  const events: string[] = [];
+  const leadership = new ServeLeadership({
+    instanceId: "me",
+    lease,
+    store,
+    feed,
+    refreshCopy: () => {
+      events.push("refresh");
+      return Promise.resolve();
+    },
+    onLead: () => {
+      events.push("lead");
+      return Promise.resolve();
+    },
+    onLostLead: () => Promise.resolve(),
+    abortForwards: () => {
+      events.push("abort-forwards");
+    },
+    tickMs: 3_600_000,
+  });
+  const renewing = setInterval(() => {
+    lease.expiry = Date.now() + 2_000;
+  }, 20);
+  lease.expiry = Date.now() + 2_000;
+  feed.silenceAfterMs = [50];
+  await leadership.start("follower");
+  try {
+    await waitFor(
+      () => events.includes("refresh") && feed.followed.length >= 2,
+      "the silence to restore the copy and follow the feed again",
+      { timeoutMs: 10_000 },
+    );
+    await leadership.tick();
+    assertEquals(events.filter((event) => event !== "refresh"), []);
+    assert(lease.takes >= 1);
+    assertEquals(lease.hold, undefined, "the lease was never taken");
+    assertEquals(leadership.role, "follower");
+    assertEquals(leadership.leader()?.instanceId, "other");
+    assertEquals(leadership.leader()?.fence, 2);
+    assertEquals(await lease.currentFence(), 2);
+    assertEquals(recorded(store)?.instanceId, "other");
+    assertEquals(recorded(store)?.fence, 2);
+    assertEquals(feed.followed, ["other", "other"]);
+  } finally {
+    clearInterval(renewing);
+    await leadership.stop();
   }
 });

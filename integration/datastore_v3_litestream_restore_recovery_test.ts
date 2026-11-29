@@ -156,14 +156,97 @@ Deno.test({
       // a's lead ended with its process: a follower starts on its checkout
       await a.stopSidecars();
       await a.crash();
-      const follower = await world.machine("a2", { checkout: "a" });
+      const follower = await world.machine("a2", {
+        checkout: "a",
+        captureSpans: true,
+      });
       // a second refresh restores nothing: a read model left behind fails again
       assertEquals(await follower.send({ kind: "refresh" }), own + 2);
+      const spans = await follower.send({ kind: "spans" }) as string[];
+      for (
+        const name of [
+          "swamp.datastore.v3.restore.compare",
+          "swamp.datastore.v3.copy.rebuild",
+        ]
+      ) {
+        assert(spans.includes(name), `${name} in ${spans.join(", ")}`);
+      }
+      assertEquals(spans.includes("swamp.datastore.v3.copy.catch_up"), false);
       assertEquals(await follower.send({ kind: "refresh" }), own + 2);
       const files = await follower.send({ kind: "files" }) as string[];
       assert(
         files.includes(`${definition}.yaml`),
         "the definition b wrote is applied after the restore",
+      );
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "v3 restore: a takeover that drops only a fed tail repairs the partitions it wrote, and the commit reusing a dropped cursor is applied (swamp-club#5196)",
+  ignore,
+  async fn() {
+    await withMachines(async (world) => {
+      const model = crypto.randomUUID();
+      const a = await world.machine("a");
+      await a.send({ kind: "write", commits: 2, close: true });
+      const f = await world.machine("f", { captureSpans: true });
+      // as serve's follower: restored, its handle kept open for the feed
+      assertEquals(await f.send({ kind: "refresh" }), 2);
+      await a.send({ kind: "lease", ttlMs: 1_500 });
+      await a.send({ kind: "write", commits: 1, close: false });
+      await a.send({ kind: "confirm" });
+      // never confirmed: the replica the takeover restores ends before it
+      await a.send({
+        kind: "write",
+        commits: 1,
+        close: false,
+        data: { model, name: "dropped" },
+      });
+      // a closing sync would publish the commit as acknowledged
+      const fed = await a.send({ kind: "changes", since: 2, open: true }) as {
+        cursor: number;
+        commit: unknown;
+      }[];
+      assertEquals(fed.map((change) => change.cursor), [3, 4]);
+      await f.send({ kind: "follow", changes: fed });
+      await f.send({ kind: "catchUp" });
+      const before = await f.send({ kind: "dataFiles" }) as string[];
+      assert(
+        before.some((file) => file.endsWith(`${model}/dropped/1/raw`)),
+        `the fed commit's file is applied: ${before.join(", ")}`,
+      );
+      await a.stopSidecars();
+      await a.crash();
+      await f.send({
+        kind: "write",
+        commits: 1,
+        close: true,
+        data: { model, name: "kept" },
+      });
+      assertEquals(await f.send({ kind: "rebuildScopes" }), [
+        { scope: "partitions", partitions: 1 },
+      ]);
+      const changes = await f.send({ kind: "changes", since: 3 }) as {
+        cursor: number;
+      }[];
+      assertEquals(
+        changes.map((change) => change.cursor),
+        [4],
+        "the takeover's commit sits at the dropped one's cursor",
+      );
+      // caught up from the restored copy's last position, not the dropped one's
+      assertEquals(await f.send({ kind: "refresh" }), 4);
+      const after = await f.send({ kind: "dataFiles" }) as string[];
+      assertEquals(
+        after.some((file) => file.endsWith(`${model}/dropped/1/raw`)),
+        false,
+        `the dropped commit's file is removed: ${after.join(", ")}`,
+      );
+      assert(
+        after.some((file) => file.endsWith(`${model}/kept/1/raw`)),
+        `the takeover's commit is applied: ${after.join(", ")}`,
       );
     });
   },

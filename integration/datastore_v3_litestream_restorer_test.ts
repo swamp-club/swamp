@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
 import type { LineageHead } from "../src/domain/datastore_v3/published_lineage.ts";
@@ -29,12 +34,14 @@ import {
 import { SqliteCommitStore } from "../src/infrastructure/datastore_v3/sqlite_commit_store.ts";
 import {
   installByRename,
+  restoreAndCheck,
   restoreV3Copy,
   V3RestoredDatabaseCorruptError,
   V3RestoreError,
 } from "../src/infrastructure/datastore_v3/litestream/litestream_restorer.ts";
 import {
   findSpan,
+  isChildOf,
   withCapturedSpans,
 } from "../src/infrastructure/tracing/span_test_helpers.ts";
 
@@ -49,9 +56,9 @@ type Mode =
   | "vanish-always"
   | "fallback-vanish-once";
 
-/** the stderr Litestream prints when a listed backup file is gone */
+/** the stderr Litestream prints once its own replans for a listed backup file that is gone are spent */
 const VANISHED =
-  "Error: decode database: decode header: decode header for input 885: reopen ltx file at offset 0: file does not exist";
+  "Error: restore plan retries exhausted for txid 0000000000000004: decode database: decode header: decode header for input 885: reopen ltx file at offset 0: file does not exist";
 
 async function fakeBinary(dir: string, source: string, mode: Mode) {
   const script = join(dir, "litestream");
@@ -254,6 +261,23 @@ Deno.test({
         ) {
           findSpan(spans, name);
         }
+        const size = (await Deno.stat(join(dir, "source.db"))).size;
+        assertEquals(
+          attempts.map((span) =>
+            span.attributes["swamp.datastore.v3.restore_bytes"]
+          ),
+          [undefined, size],
+        );
+        assertEquals(
+          findSpan(spans, "swamp.datastore.v3.restore.integrity_check")
+            .attributes["swamp.datastore.v3.db_bytes"],
+          size,
+        );
+        assertEquals(
+          findSpan(spans, "swamp.datastore.v3.restore.install")
+            .attributes["swamp.datastore.v3.install_method"],
+          "rename",
+        );
       });
     });
   },
@@ -474,6 +498,80 @@ Deno.test({
       );
       assertStringIncludes(overdue.message, "did not finish");
       assertEquals(await leftovers(dir), []);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "restoreV3Copy: the restored file is read sequentially before its integrity check (swamp-club#5196)",
+  ignore,
+  async fn() {
+    await withDir(async (dir) => {
+      await storeWith(join(dir, "source.db"), 5);
+      await withCapturedSpans(async (spans) => {
+        await restore(dir, "exact", withPartition(3));
+        const prewarm = findSpan(spans, "swamp.datastore.v3.restore.prewarm");
+        const check = findSpan(
+          spans,
+          "swamp.datastore.v3.restore.integrity_check",
+        );
+        assertEquals(
+          prewarm.attributes["swamp.datastore.v3.restore.prewarm.bytes_read"],
+          (await Deno.stat(join(dir, "source.db"))).size,
+        );
+        // finished spans are kept in the order they end
+        assert(
+          spans.indexOf(prewarm) < spans.indexOf(check) &&
+            !isChildOf(prewarm, check),
+          "the prewarm ends before the integrity check, outside it",
+        );
+      });
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "restoreAndCheck: without the prewarm option nothing is read ahead, and too little free memory reads nothing (swamp-club#5196)",
+  ignore,
+  async fn() {
+    await withDir(async (dir) => {
+      const source = join(dir, "source.db");
+      await storeWith(source, 2);
+      const binary = await fakeBinary(dir, source, "exact");
+      const checkOf = async (
+        prewarm?: { readonly availableMemory: () => number },
+      ) => {
+        const temp = join(dir, `restored-${crypto.randomUUID()}.db`);
+        await restoreAndCheck({
+          binary,
+          config: join(dir, "unused.yml"),
+          source,
+          temp,
+          txid: "0000000000000004",
+          lineageFence: 3,
+          replicaType: "file",
+          signal: new AbortController().signal,
+          ...(prewarm !== undefined ? { prewarm } : {}),
+        });
+      };
+      await withCapturedSpans(async (spans) => {
+        await checkOf();
+        findSpan(spans, "swamp.datastore.v3.restore.integrity_check");
+        assertEquals(
+          spans.filter((span) => span.name.endsWith(".prewarm")).length,
+          0,
+        );
+      });
+      await withCapturedSpans(async (spans) => {
+        await checkOf({ availableMemory: () => 0 });
+        assertEquals(
+          findSpan(spans, "swamp.datastore.v3.restore.prewarm")
+            .attributes["swamp.datastore.v3.restore.prewarm.bytes_read"],
+          0,
+        );
+      });
     });
   },
 });

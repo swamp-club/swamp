@@ -24,6 +24,11 @@ import {
 } from "./serve_compaction_follow.ts";
 import { processRuntimeSlot } from "../runtime/process_runtime.ts";
 import { DatabaseSync } from "node:sqlite";
+import {
+  commitsDbGatePath,
+  openGatedDatabase,
+  withGatedDatabase,
+} from "./commits_db_gate.ts";
 import { ensureDirSync } from "@std/fs";
 import { createHash } from "node:crypto";
 import { basename, dirname, join, resolve } from "@std/path";
@@ -228,6 +233,7 @@ import {
   SqliteCommitStore,
 } from "./sqlite_commit_store.ts";
 import {
+  type DroppedCommitsRepair,
   NOT_RELEASED,
   READ_MODEL_STATE_FILE,
   type RecoveryEntry,
@@ -797,6 +803,15 @@ export interface V3Datastore {
       readonly deadInstances?: readonly string[];
     },
   ): Promise<string[]>;
+  /**
+   * a restore's rebuild limited to the partitions its dropped commits wrote,
+   * whole when that cannot be shown equal; run only while this process holds
+   * the writer lock
+   */
+  repairDroppedCommits?(
+    repair: DroppedCommitsRepair,
+    signal?: AbortSignal,
+  ): Promise<"partitions" | "full">;
   droppedWork():
     | { readonly since: number; readonly openUnits: number }
     | undefined;
@@ -1908,6 +1923,14 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         targeted: true,
       });
     },
+    repairDroppedCommits(repair, signal) {
+      // as a restore's rebuild, which is not run again once the copy names it
+      return readModel.repairDroppedCommits(namespace, repair, {
+        since: 0,
+        admits,
+        signal: signal ?? lifetime.signal,
+      });
+    },
     droppedWork() {
       return units.droppedSince === undefined
         ? undefined
@@ -2295,6 +2318,7 @@ export async function isFreshV3Skeleton(
     COMMITS_DB_FILE,
     `${COMMITS_DB_FILE}-wal`,
     `${COMMITS_DB_FILE}-shm`,
+    basename(commitsDbGatePath(COMMITS_DB_FILE)),
     "_blobs",
     // a writer's Litestream sidecar state, present only when replication is on
     replicationDirName(COMMITS_DB_FILE),
@@ -2391,23 +2415,19 @@ export function listV3Namespaces(
     if (error instanceof Deno.errors.NotFound) return [];
     throw error;
   }
-  return queryNamespaces(new DatabaseSync(path, { readOnly: true }));
+  return withGatedDatabase(path, { readOnly: true }, queryNamespaces);
 }
 
 function queryNamespaces(db: DatabaseSync): string[] {
-  try {
-    // A reader can meet a writer's lock while the WAL index is rebuilt.
-    db.exec("PRAGMA busy_timeout=5000");
-    // A partition head is written with every commit and never deleted, so
-    // it names each namespace that ever committed, compacted or not.
-    const rows = db.prepare(
-      "SELECT DISTINCT namespace FROM partition_heads WHERE namespace != '' " +
-        "ORDER BY namespace",
-    ).all() as { namespace: string }[];
-    return rows.map((row) => row.namespace);
-  } finally {
-    db.close();
-  }
+  // A reader can meet a writer's lock while the WAL index is rebuilt.
+  db.exec("PRAGMA busy_timeout=5000");
+  // A partition head is written with every commit and never deleted, so
+  // it names each namespace that ever committed, compacted or not.
+  const rows = db.prepare(
+    "SELECT DISTINCT namespace FROM partition_heads WHERE namespace != '' " +
+      "ORDER BY namespace",
+  ).all() as { namespace: string }[];
+  return rows.map((row) => row.namespace);
 }
 
 /**
@@ -2645,7 +2665,8 @@ interface CommitLogFacts {
  * read-only open refuses to do; its schema is never changed
  */
 function readCommitLogFacts(path: string): CommitLogFacts {
-  const db = new DatabaseSync(path);
+  const connection = openGatedDatabase(path);
+  const db = connection.db;
   try {
     db.exec("PRAGMA busy_timeout=5000");
     const schemaVersion =
@@ -2677,7 +2698,7 @@ function readCommitLogFacts(path: string): CommitLogFacts {
         get("PRAGMA journal_mode") === "wal");
     return { schemaVersion, partitionHeads, compactionPoint, unschemaed };
   } finally {
-    db.close();
+    connection.close();
   }
 }
 

@@ -38,6 +38,11 @@ import {
   COMMIT_STORE_SCHEMA_VERSION,
   SqliteCommitStore,
 } from "../sqlite_commit_store.ts";
+import { commitsDbGatePath } from "../commits_db_gate.ts";
+import {
+  prewarmForRecovery,
+  type RecoveryPrewarmOptions,
+} from "../recovery_prewarm.ts";
 import {
   litestreamReplicaPath,
   litestreamStateDirName,
@@ -50,11 +55,13 @@ export interface V3RestoreRequest {
   readonly replica: V3ReplicaSetting;
   readonly head: LineageHead;
   readonly target: string;
-  install(temp: string): Promise<void>;
+  install(temp: string): Promise<V3InstallMethod>;
   readonly configDir: string;
   readonly deadlineMs: number;
   readonly signal?: AbortSignal;
 }
+
+export type V3InstallMethod = "rows" | "link" | "rename";
 
 export interface V3RestoreResult {
   readonly exactTxid: boolean;
@@ -136,6 +143,7 @@ export async function restoreV3Copy(
       lineageFence: request.head.fence,
       replicaType: request.replica.type,
       signal,
+      prewarm: {},
     });
     request.signal?.throwIfAborted();
     const truncated = await withSpan(
@@ -147,9 +155,12 @@ export async function restoreV3Copy(
     // runs to its end
     request.signal?.throwIfAborted();
     installing = true;
-    await withSpan("swamp.datastore.v3.restore.install", {}, async () => {
+    await withSpan("swamp.datastore.v3.restore.install", {}, async (span) => {
       await syncFile(temp);
-      await request.install(temp);
+      span.setAttribute(
+        "swamp.datastore.v3.install_method",
+        await request.install(temp),
+      );
     });
     // Litestream's local state described the copy just replaced.
     await Deno.remove(
@@ -185,6 +196,12 @@ export interface RestoreAndCheckRequest {
   readonly lineageFence: number;
   readonly replicaType: LitestreamReplicaType;
   readonly signal: AbortSignal;
+  /**
+   * reads the restored file sequentially before its integrity check; a copy's
+   * restore asks for it, the writer's own replica check does not, so it never
+   * evicts the leader's hot pages
+   */
+  readonly prewarm?: Pick<RecoveryPrewarmOptions, "availableMemory">;
 }
 
 /**
@@ -236,10 +253,35 @@ export async function restoreAndCheck(
     );
   }
   request.signal.throwIfAborted();
+  if (request.prewarm !== undefined) {
+    const prewarm = request.prewarm;
+    await withSpan(
+      "swamp.datastore.v3.restore.prewarm",
+      {},
+      async (span) => {
+        const report = await prewarmForRecovery({
+          paths: [request.temp],
+          signal: request.signal,
+          ...prewarm,
+        });
+        span.setAttribute(
+          "swamp.datastore.v3.restore.prewarm.bytes_read",
+          report.bytesRead,
+        );
+      },
+    );
+    request.signal.throwIfAborted();
+  }
   await withSpan(
     "swamp.datastore.v3.restore.integrity_check",
     {},
-    () => Promise.resolve(checkDatabase(request.temp)),
+    async (span) => {
+      span.setAttribute(
+        "swamp.datastore.v3.db_bytes",
+        (await Deno.stat(request.temp)).size,
+      );
+      checkDatabase(request.temp);
+    },
   );
   return { exactTxid };
 }
@@ -278,11 +320,12 @@ export async function installByLink(
  */
 export function installByRename(
   target: string,
-): (temp: string) => Promise<void> {
+): (temp: string) => Promise<V3InstallMethod> {
   return async (temp) => {
     await removeDatabase(target);
     await Deno.rename(temp, target);
     await syncFile(dirname(target));
+    return "rename";
   };
 }
 
@@ -316,6 +359,12 @@ function runRestoreAttempt(
       replicaType,
     );
     span.setAttribute("swamp.datastore.v3.restore_outcome", outcome.kind);
+    if (outcome.kind === "ok") {
+      span.setAttribute(
+        "swamp.datastore.v3.restore_bytes",
+        (await Deno.stat(temp)).size,
+      );
+    }
     return outcome;
   });
 }
@@ -360,7 +409,7 @@ async function runRestore(
   };
 }
 
-/** Litestream 0.5.17's wording for a backup file removed after it was listed */
+/** Litestream 0.5.18's wording once its own replans for a vanished backup file are spent */
 const VANISHED_FILE = /ltx file\b.*\bfile does not exist/i;
 
 const DAMAGED_FILE_CODES = new Set([11, 26]);
@@ -452,7 +501,15 @@ async function truncateToMark(
 }
 
 async function removeDatabase(path: string): Promise<void> {
-  for (const file of [path, `${path}-wal`, `${path}-shm`, `${path}.tmp`]) {
+  for (
+    const file of [
+      path,
+      `${path}-wal`,
+      `${path}-shm`,
+      `${path}.tmp`,
+      commitsDbGatePath(path),
+    ]
+  ) {
     try {
       await Deno.remove(file);
     } catch (error) {

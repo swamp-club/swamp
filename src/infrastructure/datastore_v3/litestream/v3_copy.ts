@@ -23,7 +23,7 @@
  * copy costs one listing and no download
  */
 
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import { dirname, join, resolve } from "@std/path";
 import { markErrorPaths, UserError } from "../../../domain/errors.ts";
 import {
@@ -71,7 +71,13 @@ import {
   peekHighWaterCursor,
   SqliteCommitStore,
 } from "../sqlite_commit_store.ts";
-import { READ_MODEL_STATE_FILE } from "../sqlite_read_model.ts";
+import { type GatedDatabase, openGatedDatabase } from "../commits_db_gate.ts";
+import {
+  type DroppedPartition,
+  type DroppedTail,
+  READ_MODEL_STATE_FILE,
+} from "../sqlite_read_model.ts";
+import { catalogNamesOfRawCommit } from "../../../domain/datastore_v3/name_history_replay.ts";
 import { SqliteCommitOutbox } from "../sqlite_commit_outbox.ts";
 import { v3OutboxPath, v3SharedCommitsDbPath } from "../v3_datastore.ts";
 import { LineageRegistry } from "./lineage_registry.ts";
@@ -79,6 +85,7 @@ import {
   installByLink,
   restoreV3Copy,
   V3_RESTORE_FAILED_CODE,
+  type V3InstallMethod,
   V3RestoreError,
   type V3RestoreResult,
 } from "./litestream_restorer.ts";
@@ -189,6 +196,12 @@ export interface V3CopyRefresh {
      * rebuilt from the commits, removing files no commit owns.
      */
     readonly readModelMoved: boolean;
+    /**
+     * set when the read model moved only by commits the restore dropped above
+     * what it kept, all still read from the copy before it was replaced: the
+     * partitions they wrote are all the read model must repair
+     */
+    readonly droppedTail?: DroppedTail;
   };
   /**
    * why a following copy's needed restore did not run: its copy state may be
@@ -230,6 +243,11 @@ export function makeV3CopyCurrent(
 export interface V3CopyRefreshOptions {
   readonly mode: "read" | "write";
   readonly openStore?: SqliteCommitStore;
+  /**
+   * the writer lease's fence, written into the installed content so a fenced
+   * writer's commits fed after the install are refused
+   */
+  readonly writerFence?: number;
   readonly lockWaitMs: number;
   /**
    * honoured only until the restored copy is installed: the temp file is
@@ -355,10 +373,13 @@ async function makeV3CopyCurrentNow(
     const before = cursor > 0 ? txnAt(paths.commitsDb, cursor) : undefined;
     const target = paths.commitsDb;
     const openStore = options.openStore;
-    const intoExisting = async (temp: string) => {
+    const fence = options.writerFence === undefined
+      ? {}
+      : { writerFence: options.writerFence };
+    const intoExisting = async (temp: string): Promise<V3InstallMethod> => {
       const store = SqliteCommitStore.open(target, { replicated: true });
       try {
-        await store.replaceContentFrom(temp);
+        return await store.installFileFrom(temp, fence);
       } finally {
         await store.close();
       }
@@ -367,32 +388,54 @@ async function makeV3CopyCurrentNow(
     // stopped waiting for the restore may have created an empty one, which
     // is then updated in place instead.
     const replace = openStore !== undefined
-      ? (temp: string) => openStore.replaceContentFrom(temp)
-      : async (temp: string) => {
-        if (!await installByLink(temp, target)) await intoExisting(temp);
+      ? (temp: string): Promise<V3InstallMethod> =>
+        openStore.installFileFrom(temp, fence)
+      : async (temp: string): Promise<V3InstallMethod> => {
+        if (await installByLink(temp, target)) return "link";
+        return await intoExisting(temp);
       };
     // the copy's commits the restored lineage lacks are lost: its own, never
     // confirmed, when another checkout wrote first
     let dropped = 0;
     let diverged = false;
+    let droppedTail: DroppedTail | undefined;
     const install = async (temp: string) => {
-      // Only a warning depends on it: a copy that cannot be read (an empty
-      // file a reader created) never stops the restore.
-      try {
-        dropped = droppedCommits(target, temp);
-      } catch (error) {
-        logger
-          .debug`Counting the commits a restore drops from ${target} failed: ${error}`;
-      }
-      if (cursor > 0) {
+      withSyncSpan("swamp.datastore.v3.restore.compare", {}, () => {
+        // Only a warning depends on it: a copy that cannot be read (an empty
+        // file a reader created) never stops the restore.
         try {
-          diverged = divergesThrough(target, temp, cursor);
-        } catch {
-          // unjudged, the read model is rebuilt
-          diverged = true;
+          dropped = droppedCommits(target, temp);
+        } catch (error) {
+          logger
+            .debug`Counting the commits a restore drops from ${target} failed: ${error}`;
         }
-      }
-      await replace(temp);
+        if (cursor > 0) {
+          // read now: the install replaces the only file that holds them
+          try {
+            droppedTail = droppedTailOf(target, temp);
+          } catch (error) {
+            logger
+              .debug`Reading the commits a restore drops from ${target} failed: ${error}`;
+          }
+          // a tail read agrees with the restored copy through its last
+          // position, so only a dropped commit at or below the cursor diverges
+          // and the history is not compared a second time
+          if (droppedTail !== undefined) {
+            diverged = cursor > droppedTail.restoredMax &&
+              droppedTail.partitions.some((partition) =>
+                (partition.minCursor ?? Infinity) <= cursor
+              );
+          } else {
+            try {
+              diverged = divergesThrough(target, temp, cursor);
+            } catch {
+              // unjudged, the read model is rebuilt
+              diverged = true;
+            }
+          }
+        }
+      });
+      return await replace(temp);
     };
     // makes the first-clone cost visible: a restore downloads the whole lineage
     // before the command runs
@@ -484,6 +527,7 @@ async function makeV3CopyCurrentNow(
         ...restored,
         lineageFence: decision.lineage.fence,
         readModelMoved,
+        ...(readModelMoved && droppedTail !== undefined ? { droppedTail } : {}),
       },
     };
   } finally {
@@ -602,9 +646,10 @@ function commitsIn(path: string): number {
     if (error instanceof Deno.errors.NotFound) return 0;
     throw error;
   }
-  let db: DatabaseSync | undefined;
+  let connection: GatedDatabase | undefined;
   try {
-    db = new DatabaseSync(path, { readOnly: true });
+    connection = openGatedDatabase(path, { readOnly: true });
+    const db = connection.db;
     db.exec("PRAGMA busy_timeout=5000");
     return (db.prepare("SELECT count(*) AS n FROM commits").get() as {
       n: number;
@@ -620,7 +665,7 @@ function commitsIn(path: string): number {
       [path],
     );
   } finally {
-    db?.close();
+    connection?.close();
   }
 }
 
@@ -675,9 +720,10 @@ export async function restartsBrokenLineage(
 }
 
 export function quickCheck(path: string): string {
-  let db: DatabaseSync | undefined;
+  let connection: GatedDatabase | undefined;
   try {
-    db = new DatabaseSync(path, { readOnly: true });
+    connection = openGatedDatabase(path, { readOnly: true });
+    const db = connection.db;
     db.exec("PRAGMA busy_timeout=5000");
     const rows = db.prepare("PRAGMA quick_check").all() as {
       quick_check: string;
@@ -686,7 +732,7 @@ export function quickCheck(path: string): string {
   } catch (error) {
     return messageOf(error);
   } finally {
-    db?.close();
+    connection?.close();
   }
 }
 
@@ -799,8 +845,16 @@ function droppedCommits(before: string, after: string): number {
   } catch {
     return 0;
   }
-  const old = new DatabaseSync(before, { readOnly: true });
-  const restored = new DatabaseSync(after, { readOnly: true });
+  const oldConnection = openGatedDatabase(before, { readOnly: true });
+  let restoredConnection: GatedDatabase;
+  try {
+    restoredConnection = openGatedDatabase(after, { readOnly: true });
+  } catch (error) {
+    oldConnection.close();
+    throw error;
+  }
+  const old = oldConnection.db;
+  const restored = restoredConnection.db;
   try {
     old.exec("PRAGMA busy_timeout=5000");
     restored.exec("PRAGMA busy_timeout=5000");
@@ -833,8 +887,8 @@ function droppedCommits(before: string, after: string): number {
     }
     return dropped;
   } finally {
-    restored.close();
-    old.close();
+    restoredConnection.close();
+    oldConnection.close();
   }
 }
 
@@ -850,8 +904,16 @@ function divergesThrough(
   } catch {
     return false;
   }
-  const old = new DatabaseSync(before, { readOnly: true });
-  const restored = new DatabaseSync(after, { readOnly: true });
+  const oldConnection = openGatedDatabase(before, { readOnly: true });
+  let restoredConnection: GatedDatabase;
+  try {
+    restoredConnection = openGatedDatabase(after, { readOnly: true });
+  } catch (error) {
+    oldConnection.close();
+    throw error;
+  }
+  const old = oldConnection.db;
+  const restored = restoredConnection.db;
   try {
     old.exec("PRAGMA busy_timeout=5000");
     restored.exec("PRAGMA busy_timeout=5000");
@@ -891,8 +953,128 @@ function divergesThrough(
       right.return?.();
     }
   } finally {
-    restored.close();
-    old.close();
+    restoredConnection.close();
+    oldConnection.close();
+  }
+}
+
+/** past this many dropped commits the whole read model is rebuilt */
+const MAX_DROPPED_TAIL_COMMITS = 10_000;
+
+/**
+ * the partitions the commits above the restored copy's last position wrote,
+ * when the copy holds every one of them and agrees with the restored copy
+ * through that position; undefined otherwise, so the read model is rebuilt
+ */
+export function droppedTailOf(
+  before: string,
+  after: string,
+): DroppedTail | undefined {
+  try {
+    Deno.statSync(before);
+  } catch {
+    return undefined;
+  }
+  const lastOf = (db: DatabaseSync) => {
+    const row = db.prepare(
+      "SELECT cursor FROM commits ORDER BY cursor DESC LIMIT 1",
+    ).get() as { cursor: number } | undefined;
+    return row?.cursor ?? pointOf(db);
+  };
+  const oldConnection = openGatedDatabase(before, { readOnly: true });
+  let restoredConnection: GatedDatabase;
+  try {
+    restoredConnection = openGatedDatabase(after, { readOnly: true });
+  } catch (error) {
+    oldConnection.close();
+    throw error;
+  }
+  const old = oldConnection.db;
+  const restored = restoredConnection.db;
+  let restoredMax: number;
+  let copyMax: number;
+  const partitions = new Map<
+    string,
+    {
+      namespace: string;
+      partition: string;
+      keys: Set<string>;
+      names: Set<string>;
+      minCursor: number;
+    }
+  >();
+  try {
+    old.exec("PRAGMA busy_timeout=5000");
+    restored.exec("PRAGMA busy_timeout=5000");
+    old.exec("BEGIN");
+    try {
+      restoredMax = lastOf(restored);
+      copyMax = lastOf(old);
+      // compacted, a dropped commit's writes can no longer be read
+      if (pointOf(old) > restoredMax) return undefined;
+      let count = 0;
+      for (
+        const row of old.prepare(
+          "SELECT cursor, namespace, partition, body FROM commits " +
+            "WHERE cursor > ? ORDER BY cursor",
+        ).iterate(restoredMax) as Iterable<{
+          cursor: number;
+          namespace: string;
+          partition: string;
+          body: string;
+        }>
+      ) {
+        if (++count > MAX_DROPPED_TAIL_COMMITS) return undefined;
+        const raw = JSON.parse(row.body) as { ops?: unknown };
+        const names = catalogNamesOfRawCommit(raw);
+        if (names === undefined || !Array.isArray(raw.ops)) return undefined;
+        const id = JSON.stringify([row.namespace, row.partition]);
+        const entry = partitions.get(id) ?? {
+          namespace: row.namespace,
+          partition: row.partition,
+          keys: new Set<string>(),
+          names: new Set<string>(),
+          minCursor: row.cursor,
+        };
+        partitions.set(id, entry);
+        for (const op of raw.ops as Record<string, unknown>[]) {
+          if (op.kind !== "put" && op.kind !== "tombstone") continue;
+          if (typeof op.key !== "string") return undefined;
+          entry.keys.add(op.key);
+        }
+        for (const name of names) entry.names.add(name);
+      }
+    } finally {
+      old.exec("COMMIT");
+    }
+  } finally {
+    restoredConnection.close();
+    oldConnection.close();
+  }
+  // a commit the restored copy holds in place of one the copy kept is not a
+  // dropped tail
+  if (divergesThrough(before, after, restoredMax)) return undefined;
+  return {
+    restoredMax,
+    copyMax,
+    partitions: [...partitions.values()].map((entry): DroppedPartition => ({
+      namespace: entry.namespace,
+      partition: entry.partition,
+      keys: [...entry.keys].sort(),
+      names: [...entry.names].sort(),
+      minCursor: entry.minCursor,
+    })),
+  };
+}
+
+function pointOf(db: DatabaseSync): number {
+  try {
+    return (db.prepare("SELECT point FROM compaction WHERE id = 1").get() as
+      | { point: number }
+      | undefined)?.point ?? 0;
+  } catch (error) {
+    if (/no such table: compaction/.test(String(error))) return 0;
+    throw error;
   }
 }
 
@@ -902,7 +1084,8 @@ function txnAt(path: string, cursor: number): string | undefined {
   } catch {
     return undefined;
   }
-  const db = new DatabaseSync(path, { readOnly: true });
+  const connection = openGatedDatabase(path, { readOnly: true });
+  const db = connection.db;
   try {
     db.exec("PRAGMA busy_timeout=5000");
     const row = db.prepare(
@@ -914,7 +1097,7 @@ function txnAt(path: string, cursor: number): string | undefined {
       ? undefined
       : JSON.stringify([row.namespace, row.partition, row.txn_id]);
   } finally {
-    db.close();
+    connection.close();
   }
 }
 

@@ -1024,7 +1024,12 @@ Deno.test("initializeV3Datastore: a resume racing another resume past a blank ma
         `otherWrote=${otherWrote}`,
       );
       assertEquals(synced.at(-1), dir, "the marker's directory is synced");
-      assertEquals(await names(dir), ["_blobs", COMMITS_DB_FILE, MARKER]);
+      assertEquals(await names(dir), [
+        `.${COMMITS_DB_FILE}.open`,
+        "_blobs",
+        COMMITS_DB_FILE,
+        MARKER,
+      ]);
       assert(await isFreshV3Skeleton(dir));
     });
   }
@@ -1044,7 +1049,12 @@ Deno.test("restoreV3FormatMarker: a restore past a blank marker never deletes th
       },
     });
     assertEquals(await Deno.readTextFile(path), winner);
-    assertEquals(await names(dir), ["_blobs", COMMITS_DB_FILE, MARKER]);
+    assertEquals(await names(dir), [
+      `.${COMMITS_DB_FILE}.open`,
+      "_blobs",
+      COMMITS_DB_FILE,
+      MARKER,
+    ]);
   });
 });
 
@@ -1242,7 +1252,7 @@ Deno.test("restoreV3FormatMarker: refuses a commits.db that is missing, not a re
     await refused("is not a v3 commit log");
     await Deno.remove(commitsDb);
     const newer = openCommitsDatabase(commitsDb);
-    newer.exec(`PRAGMA user_version=${COMMIT_STORE_SCHEMA_VERSION + 1}`);
+    newer.db.exec(`PRAGMA user_version=${COMMIT_STORE_SCHEMA_VERSION + 1}`);
     newer.close();
     await refused(`newer than this swamp's ${COMMIT_STORE_SCHEMA_VERSION}`);
     await Deno.remove(commitsDb);

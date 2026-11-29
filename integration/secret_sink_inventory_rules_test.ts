@@ -271,27 +271,7 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       "Holds only serve's feed cursor and partition heads: integers and partition keys, never a value derived from an expression.",
     "src/infrastructure/datastore_v3/litestream/litestream_restorer.ts: checkDatabase":
       READ_ONLY_DB,
-    "src/infrastructure/datastore_v3/litestream/v3_copy.ts: commitsIn":
-      READ_ONLY_DB,
-    "src/infrastructure/datastore_v3/litestream/v3_copy.ts: droppedCommits":
-      READ_ONLY_DB,
-    "src/infrastructure/datastore_v3/litestream/v3_copy.ts: divergesThrough":
-      READ_ONLY_DB,
-    "src/infrastructure/datastore_v3/litestream/v3_copy.ts: quickCheck":
-      READ_ONLY_DB,
-    "src/infrastructure/datastore_v3/litestream/v3_copy.ts: txnAt":
-      READ_ONLY_DB,
-    "src/infrastructure/datastore_v3/v3_datastore.ts: listV3Namespaces":
-      READ_ONLY_DB,
-    "src/infrastructure/datastore_v3/sqlite_commit_store.ts: peekDatastoreOwner":
-      READ_ONLY_DB,
-    "src/infrastructure/datastore_v3/sqlite_commit_store.ts: peekHighWaterCursor":
-      READ_ONLY_DB,
     "src/infrastructure/datastore_v3/sqlite_commit_outbox.ts: countPendingOutboxEntries":
-      READ_ONLY_DB,
-    "src/infrastructure/datastore_v3/v3_datastore.ts: readCommitLogFacts":
-      READ_ONLY_DB,
-    "src/infrastructure/datastore_v3/v3_content_inspection.ts: inspectV3Content":
       READ_ONLY_DB,
     "src/infrastructure/datastore_v3/v3_datastore.ts: v3CheckoutFilterRefusal":
       READ_ONLY_DB,
