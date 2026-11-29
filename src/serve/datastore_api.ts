@@ -1546,21 +1546,12 @@ class DatastoreApi {
     let authorization;
     try {
       authorization = await commitStage("authorize", async () => {
+        // access facts move only with exclusive commits, which #freshFor sees
         if (!inBatch || !this.#freshFor([partition])) await this.#catchUp();
-        const verdict = await authorizeCommit(
-          partition,
-          ops,
-          this.#resolver,
-          this.#writeAuthority(),
-          "deferred",
-        );
-        // a batch never refuses on commits it has not applied yet
-        if (verdict.ok || !inBatch || !this.#readModelBehind()) return verdict;
-        await this.#catchUp();
         return await authorizeCommit(
           partition,
           ops,
-          memoized(serveResolver(this.#deps.ctx, this.#v3)),
+          this.#resolver,
           this.#writeAuthority(),
           "deferred",
         );

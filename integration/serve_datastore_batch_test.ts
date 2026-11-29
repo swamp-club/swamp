@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assert, assertEquals } from "@std/assert";
+import { stringify as stringifyYaml } from "@std/yaml";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { partitionOf } from "../src/domain/datastore_v3/partition_key.ts";
 import { Commit } from "../src/domain/datastore_v3/commit.ts";
@@ -547,6 +548,76 @@ Deno.test({
         server.v3.commitStore.lastCursor(),
       );
     });
+  },
+});
+
+function runRecordCommit(workflowId: string, runId: string): Uint8Array {
+  const bytes = new TextEncoder().encode(stringifyYaml({
+    id: runId,
+    workflowId,
+    workflowName: "deploy",
+    status: "running",
+    tags: {},
+    jobs: [],
+    initiatedBy: "user:caller",
+  }));
+  return commitBody({
+    expectedSeq: 0,
+    txnId: crypto.randomUUID(),
+    ops: [{
+      kind: "put",
+      intent: { kind: "run.create", run: { workflowId, runId } },
+      key: `workflow-runs/${workflowId}/workflow-run-${runId}.yaml`,
+      inline: btoa(String.fromCharCode(...bytes)),
+    }],
+    chunks: [],
+  });
+}
+
+Deno.test({
+  name:
+    "datastore batch: a run id an earlier commit of the batch claimed is refused to another workflow as the single route refuses it",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const runs = [
+      grant({
+        actions: ["read", "run"],
+        resource: { kind: "workflow", pattern: "*" },
+      }),
+    ];
+    await withServer(
+      runs,
+      async (server) => {
+        const runId = crypto.randomUUID();
+        const [first, second, alone] = [
+          crypto.randomUUID(),
+          crypto.randomUUID(),
+          crypto.randomUUID(),
+        ];
+        const runPartition = (workflowId: string) =>
+          partitionOf({ kind: "run", workflowId, runId }).toString();
+        const batch = await postBatch(server, "alice-token", [
+          runRecordCommit(first, runId),
+          runRecordCommit(second, runId),
+        ], { partitions: [runPartition(first), runPartition(second)] });
+        assertEquals(batch.status, 200, JSON.stringify(batch.json));
+        const single = await post(
+          `${server.url}/partitions/${
+            encodeURIComponent(runPartition(alone))
+          }/commits`,
+          "alice-token",
+          runRecordCommit(alone, runId),
+        );
+        assertEquals(
+          batch.results.map((result) => [result.status, result.body.code]),
+          [[200, undefined], [single.status, single.json.code]],
+          JSON.stringify(batch.results),
+        );
+      },
+      undefined,
+      { managedConfig: true },
+    );
   },
 });
 
