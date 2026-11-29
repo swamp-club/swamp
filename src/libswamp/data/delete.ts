@@ -78,6 +78,8 @@ export interface DataDeleteInput {
    * guaranteed unique, so only a model with this name and the id matches.
    */
   expectedName?: string;
+  /** delete a result a surviving log still shows; that log then reads as gone */
+  force?: boolean;
 }
 
 export interface DataDeleteDeps {
@@ -87,6 +89,7 @@ export interface DataDeleteDeps {
     version?: number,
     byId?: boolean,
     expectedName?: string,
+    force?: boolean,
   ) => Promise<DeleteResult>;
   preview: (
     modelIdOrName: string,
@@ -97,6 +100,7 @@ export interface DataDeleteDeps {
   batchDelete: (
     modelIdOrName: string,
     filter: BatchDeleteFilter,
+    force?: boolean,
   ) => Promise<BatchDeleteResult>;
   batchPreview: (
     modelIdOrName: string,
@@ -138,15 +142,16 @@ export function createDataDeleteDeps(
     );
   const service = new DataDeleteService(dataRepo, definitionRepo);
   return {
-    delete: (modelIdOrName, dataName, version, byId, expectedName) =>
+    delete: (modelIdOrName, dataName, version, byId, expectedName, force) =>
       service.delete(modelIdOrName, dataName, version, {
         byId,
         expectedName,
+        force,
       }),
     preview: (modelIdOrName, dataName, byId, expectedName) =>
       service.previewDelete(modelIdOrName, dataName, { byId, expectedName }),
-    batchDelete: (modelIdOrName, filter) =>
-      service.batchDelete(modelIdOrName, filter),
+    batchDelete: (modelIdOrName, filter, force) =>
+      service.batchDelete(modelIdOrName, filter, { force }),
     batchPreview: (modelIdOrName, filter) =>
       service.batchPreviewDelete(modelIdOrName, filter),
   };
@@ -205,6 +210,7 @@ export async function* dataDelete(
             input.version,
             input.byId,
             input.expectedName,
+            input.force,
           );
         } catch (error) {
           yield {
@@ -262,6 +268,7 @@ export interface DataBatchDeleteInput {
   modelIdOrName: string;
   filter: BatchDeleteFilter;
   dryRun: boolean;
+  force?: boolean;
 }
 
 export { type BatchDeleteFilter } from "../../domain/data/data_delete_service.ts";
@@ -339,7 +346,11 @@ export async function* dataBatchDelete(
 
         let result: BatchDeleteResult;
         try {
-          result = await deps.batchDelete(input.modelIdOrName, input.filter);
+          result = await deps.batchDelete(
+            input.modelIdOrName,
+            input.filter,
+            input.force,
+          );
         } catch (error) {
           yield {
             kind: "error" as const,

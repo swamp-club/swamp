@@ -54,6 +54,10 @@ import type {
 import type { ModelType } from "../../domain/models/model_type.ts";
 import type { DataLifecycleService } from "../../domain/data/data_lifecycle_service.ts";
 import { getLogger } from "@logtape/logtape";
+import {
+  ContentRefPins,
+  deleteNameKeepingPinned,
+} from "../../domain/data/content_ref_pins.ts";
 
 export interface DataGcPreviewItem {
   type: string;
@@ -299,7 +303,12 @@ export interface AutoGcResult extends GarbageCollectionResult {
 }
 
 export interface AutoGcLifecycleDeps {
-  dataRepo: Pick<UnifiedDataRepository, "findAllForModel" | "delete">;
+  dataRepo:
+    & Pick<
+      UnifiedDataRepository,
+      "findAllForModel" | "delete" | "listVersions" | "findByName"
+    >
+    & Pick<Partial<UnifiedDataRepository>, "listDataNames">;
   lifecycleService: Pick<DataLifecycleService, "isExpired">;
 }
 
@@ -329,20 +338,43 @@ export async function autoGc(
         type,
         modelId,
       );
+      const pins = new ContentRefPins(lifecycleDeps.dataRepo);
+      // a name kept for a log goes again after the rest, its log among them
+      const kept: string[] = [];
+      const expire = async (name: string) => {
+        try {
+          const removal = await deleteNameKeepingPinned(
+            lifecycleDeps.dataRepo,
+            pins,
+            type,
+            modelId,
+            name,
+            { dryRun: false },
+          );
+          if (removal.pinned.length === 0) dataEntriesExpired++;
+          return removal.pinned.length > 0;
+        } catch (err) {
+          logger
+            .warn`Auto-GC lifetime check failed for ${type.normalized}/${modelId}/${name}: ${
+            err instanceof Error ? err.message : String(err)
+          }`;
+          return false;
+        }
+      };
       for (const data of allData) {
         if (data.isDeleted) continue;
+        let expired = false;
         try {
-          if (await lifecycleDeps.lifecycleService.isExpired(data)) {
-            await lifecycleDeps.dataRepo.delete(type, modelId, data.name);
-            dataEntriesExpired++;
-          }
+          expired = await lifecycleDeps.lifecycleService.isExpired(data);
         } catch (err) {
           logger
             .warn`Auto-GC lifetime check failed for ${type.normalized}/${modelId}/${data.name}: ${
             err instanceof Error ? err.message : String(err)
           }`;
         }
+        if (expired && await expire(data.name)) kept.push(data.name);
       }
+      for (const name of kept) await expire(name);
     }
 
     logger

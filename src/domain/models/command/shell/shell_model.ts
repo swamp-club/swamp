@@ -622,6 +622,14 @@ function isLowSurrogate(unit: number): boolean {
   return unit >= 0xdc00 && unit <= 0xdfff;
 }
 
+export const SHELL_LOG_VERSION_LIMIT = 10;
+
+/**
+ * a released swamp's GC has no pin, so the result keeps more versions than the
+ * log and such a GC reaches a referenced result only after its log
+ */
+export const SHELL_RESULT_VERSION_LIMIT = SHELL_LOG_VERSION_LIMIT + 5;
+
 export const shellModel: ModelDefinition = defineModel({
   type: SHELL_MODEL_TYPE,
   version: "2026.02.09.1",
@@ -631,7 +639,7 @@ export const shellModel: ModelDefinition = defineModel({
         "Shell command execution result (exit code, timing, command)",
       schema: ShellDataAttributesSchema,
       lifetime: "infinite",
-      garbageCollection: 10,
+      garbageCollection: SHELL_RESULT_VERSION_LIMIT,
     },
   },
   files: {
@@ -639,7 +647,7 @@ export const shellModel: ModelDefinition = defineModel({
       description: "Shell command output (stdout and stderr)",
       contentType: "text/plain",
       lifetime: "infinite",
-      garbageCollection: 10,
+      garbageCollection: SHELL_LOG_VERSION_LIMIT,
       streaming: true,
     },
   },

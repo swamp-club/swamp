@@ -126,6 +126,7 @@ import {
   garbageCollectionToColumn,
 } from "../../domain/data/data_metadata.ts";
 import { assertKindContinues } from "../../domain/data/data_kind.ts";
+import { ContentRefPins } from "../../domain/data/content_ref_pins.ts";
 import { computeLatestFlags } from "../../domain/data/data_query_service.ts";
 import {
   isRestatement,
@@ -1134,6 +1135,15 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         .debug`findAllForModel called with model name ${modelId} instead of a UUID — use context.readModelData(${modelId}) for cross-model access by name`;
     }
     return await this.collectModelData(coerceModelType(type), modelId);
+  }
+
+  async listDataNames(type: ModelType, modelId: string): Promise<string[]> {
+    try {
+      return await listSubdirectories(this.getModelDataDir(type, modelId));
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) return [];
+      throw error;
+    }
   }
 
   async *iterateForModel(
@@ -3263,6 +3273,11 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     }
 
     const allData = await this.findAllForModel(type, modelId);
+    const pins = new ContentRefPins(this);
+    let versionsPinned = 0;
+    // a name kept for a log is tried again once the other names, its log
+    // among them, have had their turn
+    const pinnedNames: Array<{ data: Data; counted: Set<number> }> = [];
 
     for (const data of allData) {
       const result = await this.collectNameGarbage(
@@ -3270,13 +3285,28 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         modelId,
         data.name,
         data.garbageCollection,
-        { dryRun },
+        { dryRun, pins },
       );
       versionsRemoved += result.versionsRemoved;
       bytesReclaimed += result.bytesReclaimed;
+      if (result.versionsPinned > 0) {
+        pinnedNames.push({ data, counted: new Set(result.removed) });
+      }
+    }
+    for (const { data, counted } of pinnedNames) {
+      const result = await this.collectNameGarbage(
+        type,
+        modelId,
+        data.name,
+        data.garbageCollection,
+        { dryRun, pins, counted },
+      );
+      versionsRemoved += result.versionsRemoved;
+      bytesReclaimed += result.bytesReclaimed;
+      versionsPinned += result.versionsPinned;
     }
 
-    return { versionsRemoved, bytesReclaimed };
+    return { versionsRemoved, bytesReclaimed, versionsPinned };
   }
 
   async collectDeclaredGarbageBatch(
@@ -3287,7 +3317,11 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       bytesReclaimed: 0,
       touched: [],
       failed: 0,
+      versionsPinned: 0,
     };
+    // one view of the referencing logs per batch, so a log removed earlier in
+    // the batch lets its result go later in it
+    const pins = new ContentRefPins(this);
     type NameKey = {
       typeNormalized: string;
       modelId: string;
@@ -3338,6 +3372,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
               "latest-on-disk",
               {
                 dryRun: false,
+                pins,
                 maxRemove: remaining,
                 now: options.now,
                 createdAt: async (version) =>
@@ -3352,6 +3387,8 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
             );
             result.versionsRemoved += named.versionsRemoved;
             result.bytesReclaimed += named.bytesReclaimed;
+            result.versionsPinned = (result.versionsPinned ?? 0) +
+              named.versionsPinned;
             if (named.versionsRemoved > 0) {
               result.touched.push(
                 [row.type_normalized, row.model_id, row.data_name].join("\0"),
@@ -3387,13 +3424,27 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     gc: GarbageCollectionPolicy | "latest-on-disk",
     options: {
       dryRun: boolean;
+      pins: ContentRefPins;
       maxRemove?: number;
       createdAt?: (version: number) => Promise<Date | undefined>;
       now?: number;
+      /** versions an earlier round of this dry run already counted */
+      counted?: ReadonlySet<number>;
     },
-  ): Promise<GarbageCollectionResult & { finished: boolean }> {
+  ): Promise<
+    GarbageCollectionResult & {
+      finished: boolean;
+      versionsPinned: number;
+      removed: number[];
+    }
+  > {
     const dryRun = options.dryRun;
-    const nothing = { versionsRemoved: 0, bytesReclaimed: 0 };
+    const nothing = {
+      versionsRemoved: 0,
+      bytesReclaimed: 0,
+      versionsPinned: 0,
+      removed: [] as number[],
+    };
     let versionsRemoved = 0;
     let bytesReclaimed = 0;
     const createdAtOf = options.createdAt ??
@@ -3447,6 +3498,21 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       }
     }
 
+    if (options.counted) {
+      const counted = options.counted;
+      versionsToRemove = versionsToRemove.filter((v) => !counted.has(v));
+    }
+    // a pinned version is kept, not failed, so it never holds a pass open
+    const pinned = versionsToRemove.length === 0
+      ? new Map<number, unknown>()
+      : await options.pins.pinnedVersions(
+        type,
+        modelId,
+        dataName,
+        versionsToRemove,
+      );
+    versionsToRemove = versionsToRemove.filter((v) => !pinned.has(v));
+
     versionsToRemove.sort((a, b) => a - b);
     const finished = options.maxRemove === undefined ||
       versionsToRemove.length <= options.maxRemove;
@@ -3460,6 +3526,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       versionDir: this.getPath(type, modelId, dataName, version),
     }));
     const removed: number[] = [];
+    const counted: number[] = [];
 
     const GC_BATCH_CONCURRENCY = 20;
     for (let i = 0; i < removalTasks.length; i += GC_BATCH_CONCURRENCY) {
@@ -3492,6 +3559,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         if (result.status === "fulfilled") {
           bytesReclaimed += result.value;
           versionsRemoved++;
+          counted.push(batch[index].version);
           if (!dryRun) removed.push(batch[index].version);
         } else {
           logger
@@ -3511,6 +3579,10 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         computeLatestFlags,
       );
       this.catalogStore.recordLocalWrite();
+    }
+    // only a log really removed (or counted as removed, in a dry run) lets go
+    for (const version of counted) {
+      await options.pins.release(type, modelId, dataName, version);
     }
     // staged after the parallel removals, outside allSettled, so a v3 staging
     // error surfaces; one batch per version
@@ -3562,7 +3634,13 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       await this.stageLatestAfterRemoval("data.gc", type, modelId, dataName);
     }
 
-    return { versionsRemoved, bytesReclaimed, finished };
+    return {
+      versionsRemoved,
+      bytesReclaimed,
+      finished,
+      versionsPinned: pinned.size,
+      removed: counted,
+    };
   }
 
   private getBaseDir(): string {
@@ -3805,11 +3883,20 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     if (promoted.length < cap) return;
     // Room for the version being written: cap - 1 prior observations stay,
     // restatements among them not counted.
-    const toRemove = await versionsBeyondKeep(
+    const beyond = await versionsBeyondKeep(
       promoted,
       cap - 1,
       this.restatesIn(type, modelId, dataName),
     );
+    const pinned = beyond.length === 0
+      ? new Map<number, unknown>()
+      : await new ContentRefPins(this).pinnedVersions(
+        type,
+        modelId,
+        dataName,
+        beyond,
+      );
+    const toRemove = beyond.filter((v) => !pinned.has(v));
     for (const version of toRemove) {
       const versionDir = this.getPath(type, modelId, dataName, version);
       await this.staged({ kind: "remove", path: versionDir }, async () => {

@@ -89,7 +89,11 @@ export const dataDeleteCommand = withRemoteOptions(
     )
     .example(
       "Skip the confirmation prompt",
-      "swamp data delete my-server hetzner-state --force",
+      "swamp data delete my-server hetzner-state --yes",
+    )
+    .example(
+      "Delete a result a log still shows (the log then says its output is gone)",
+      "swamp data delete my-shell result --version 3 --force",
     )
     .arguments("[behavior_id_or_name:string] [data_name:string]")
     .option(
@@ -112,7 +116,10 @@ export const dataDeleteCommand = withRemoteOptions(
     .option("--all", "Delete all data for the behavior")
     .option("--dry-run", "Show what would be deleted without deleting")
     .option("-y, --yes", "Skip confirmation prompt")
-    .option("-f, --force", "Skip confirmation prompt (alias for --yes)"),
+    .option(
+      "-f, --force",
+      "Skip confirmation, and delete even a result a log still shows",
+    ),
 ).action(
   async function (
     options: AnyOptions,
@@ -191,6 +198,7 @@ export const dataDeleteCommand = withRemoteOptions(
             modelIdOrName: modelIdOrName!,
             dataName: dataName!,
             version: options.version as number | undefined,
+            ...(options.force ? { force: true } : {}),
           },
         },
       );
@@ -306,6 +314,7 @@ export const dataDeleteCommand = withRemoteOptions(
               modelIdOrName: modelIdOrName!,
               filter,
               dryRun: dryRun ?? false,
+              force: options.force === true,
             }),
             renderer.handlers(),
           );
@@ -342,6 +351,7 @@ export const dataDeleteCommand = withRemoteOptions(
               modelIdOrName: modelIdOrName!,
               dataName: dataName!,
               version: options.version,
+              force: options.force === true,
             }),
             renderer.handlers(),
           );

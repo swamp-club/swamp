@@ -98,6 +98,8 @@ export class EphemeralBudgetExceededError extends Error {
 export interface GarbageCollectionResult {
   versionsRemoved: number;
   bytesReclaimed: number;
+  /** versions past their limit kept because a surviving log still shows them */
+  versionsPinned?: number;
 }
 
 export interface FinalizeVersionOptions {
@@ -173,6 +175,8 @@ export interface DeclaredGarbageBatchResult {
   /** names that lost versions, so a pass can count each name once */
   touched: string[];
   failed: number;
+  /** versions past their limit kept because a surviving log still shows them */
+  versionsPinned?: number;
   /** absent once every name has been examined */
   cursor?: string;
 }
@@ -228,6 +232,12 @@ export interface UnifiedDataRepository {
   ): Promise<number[]>;
 
   findAllForModel(type: ModelTypeInput, modelId: string): Promise<Data[]>;
+
+  /**
+   * every data name stored under the model, including one renamed away;
+   * absent where only findAllForModel can list names
+   */
+  listDataNames?(type: ModelType, modelId: string): Promise<string[]>;
 
   /**
    * reads each data name only when the consumer asks for it, so a caller that

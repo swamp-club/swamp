@@ -19,6 +19,7 @@
 
 import type { Data } from "./data.ts";
 import { assertKindContinues } from "./data_kind.ts";
+import { dataNamesOf } from "./content_ref_pins.ts";
 import type { DataId } from "./data_id.ts";
 import type { ModelType, ModelTypeInput } from "../models/model_type.ts";
 import { coerceModelType } from "../models/model_type.ts";
@@ -225,6 +226,14 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
     options?: { dryRun?: boolean },
   ): Promise<GarbageCollectionResult> {
     return this.persistent.collectGarbage(type, modelId, options);
+  }
+
+  async listDataNames(type: ModelType, modelId: string): Promise<string[]> {
+    const names = new Set([
+      ...await dataNamesOf(this.persistent, type, modelId),
+      ...await dataNamesOf(this.ephemeral, type, modelId),
+    ]);
+    return [...names];
   }
 
   // Ephemeral data lives only as long as the process, so data retention

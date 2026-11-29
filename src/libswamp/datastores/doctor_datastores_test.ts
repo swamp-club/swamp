@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { OrphanedLog } from "../../domain/data/orphaned_logs.ts";
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { join, SEPARATOR } from "@std/path";
 import { collect } from "../testing.ts";
@@ -3038,4 +3039,43 @@ Deno.test("doctorDatastores: a mixed_kind_names scan that throws fails the check
   );
   assertEquals(finding.passed, false);
   assertStringIncludes(finding.message, "catalog locked");
+});
+
+async function orphanedLogsCheck(scan: () => Promise<OrphanedLog[]>) {
+  const events = await collect<DoctorDatastoresEvent>(
+    doctorDatastores(createLibSwampContext(), {
+      ...makeDeps(
+        filesystemConfig,
+        { healthy: true, message: "ok", latencyMs: 1 },
+        [],
+      ),
+      checkOrphanedLogs: scan,
+    }),
+  );
+  const completed = events.find((e) => e.kind === "completed");
+  assert(completed?.kind === "completed");
+  return completed.data.healthFindings.find((f) =>
+    f.check === "orphaned_logs"
+  )!;
+}
+
+Deno.test("doctorDatastores: the orphaned_logs check names a log whose output is no longer stored", async () => {
+  const passing = await orphanedLogsCheck(() => Promise.resolve([]));
+  assertEquals(passing.passed, true);
+
+  const finding = await orphanedLogsCheck(() =>
+    Promise.resolve([{
+      modelType: "command/shell",
+      modelId: "m-1",
+      modelName: "my-shell",
+      dataName: "log",
+      version: 3,
+      reason: "missing",
+      message:
+        "the log's stdout is stored in result v3, which is no longer stored",
+    }])
+  );
+  assertEquals(finding.passed, false);
+  assertStringIncludes(finding.message, "my-shell/log v3");
+  assertStringIncludes(finding.message, "swamp data delete");
 });
