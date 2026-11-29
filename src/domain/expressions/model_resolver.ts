@@ -88,6 +88,7 @@ export function buildEnvContext(): Record<string, string> {
 import type { FileDataRecord } from "../data/data_record.ts";
 import { resourceLoadGuardOf } from "../data/resource_load_guard.ts";
 import { logicalSizeOf } from "../data/log_content_ref.ts";
+import { readableOrStoredSync } from "../data/resolved_content.ts";
 export type { DataRecord, FileDataRecord } from "../data/data_record.ts";
 
 function escapeCelString(s: string): string {
@@ -1549,11 +1550,30 @@ export class ModelResolver {
         version: resolvedVersion,
       };
       loadGuard.assertLoadable(item, logicalSizeOf(data) ?? 0);
-      const rawBytes = this.dataRepo.getContentSync(
-        modelType,
+      const dataRepo = this.dataRepo;
+      const at = {
+        type: modelType,
         modelId,
         dataName,
-        resolvedVersion,
+        version: resolvedVersion,
+      };
+      // a lookup shows an orphaned log's stored pointer rather than failing
+      const rawBytes = readableOrStoredSync(
+        at,
+        () =>
+          dataRepo.getContentSync(
+            modelType,
+            modelId,
+            dataName,
+            resolvedVersion,
+          ),
+        () =>
+          dataRepo.getStoredContentSync(
+            modelType,
+            modelId,
+            dataName,
+            resolvedVersion,
+          ),
       );
       if (rawBytes) {
         if (data.contentType === "application/json") {

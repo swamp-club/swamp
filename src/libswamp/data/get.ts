@@ -33,7 +33,11 @@ import {
   type ResourceLoadGuard,
   resourceLoadGuardOf,
 } from "../../domain/data/resource_load_guard.ts";
-import { logicalSizeOf } from "../../domain/data/log_content_ref.ts";
+import { getLogger } from "@logtape/logtape";
+import {
+  ContentRefError,
+  logicalSizeOf,
+} from "../../domain/data/log_content_ref.ts";
 import {
   type ContentEncoding,
   type EncodedContent,
@@ -70,6 +74,8 @@ import type { RetentionWatermarkRepository } from "../../domain/retention/retent
 
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 import { v3RunArtifactCheck } from "./run_artifact_check.ts";
+const logger = getLogger(["swamp", "data", "get"]);
+
 export interface DataGetData {
   id: string;
   name: string;
@@ -407,12 +413,24 @@ export function createDataGetDeps(
 }
 
 // a resolved copy lives outside the repository, so it is shown absolute
-function displayedPath(
+/**
+ * resolved after the content read, so the size guard decides first; a log
+ * whose output is gone shows its stored path rather than failing the read
+ */
+async function readableDisplayedPath(
   repoDir: string,
   deps: Pick<DataGetDeps, "toRelativePath">,
   storedPath: string,
-  readable: string | undefined,
-): string {
+  read: () => Promise<string> | undefined,
+): Promise<string> {
+  let readable: string | undefined;
+  try {
+    readable = await read();
+  } catch (error) {
+    if (!(error instanceof ContentRefError)) throw error;
+    logger
+      .warn`The path of ${storedPath} names its stored log: ${error.message}`;
+  }
   if (readable === undefined || readable === storedPath) {
     return deps.toRelativePath(repoDir, storedPath);
   }
@@ -697,17 +715,7 @@ async function* workflowScopedGet(
     createdAt: item.data.createdAt.toISOString(),
     size: item.data.size,
     checksum: item.data.checksum,
-    contentPath: displayedPath(
-      repoDir,
-      deps,
-      item.contentPath,
-      await deps.readablePath?.(
-        item.modelType,
-        item.modelId,
-        item.data.name,
-        item.data.version,
-      ),
-    ),
+    contentPath: deps.toRelativePath(repoDir, item.contentPath),
   };
 
   if (input.includeContent) {
@@ -733,6 +741,18 @@ async function* workflowScopedGet(
       output.contentEncoding = encoded.contentEncoding;
     }
   }
+  output.contentPath = await readableDisplayedPath(
+    repoDir,
+    deps,
+    item.contentPath,
+    () =>
+      deps.readablePath?.(
+        item.modelType,
+        item.modelId,
+        item.data.name,
+        item.data.version,
+      ),
+  );
 
   const replacement = replacementFor(
     item.data,
@@ -839,17 +859,7 @@ async function* modelScopedGet(
     createdAt: data.createdAt.toISOString(),
     size: data.size,
     checksum: data.checksum,
-    contentPath: displayedPath(
-      repoDir,
-      deps,
-      absoluteContentPath,
-      await deps.readablePath?.(
-        modelType,
-        owner.modelId,
-        resolvedName,
-        data.version,
-      ),
-    ),
+    contentPath: deps.toRelativePath(repoDir, absoluteContentPath),
   };
 
   if (includeContent) {
@@ -870,6 +880,18 @@ async function* modelScopedGet(
       output.contentEncoding = encoded.contentEncoding;
     }
   }
+  output.contentPath = await readableDisplayedPath(
+    repoDir,
+    deps,
+    absoluteContentPath,
+    () =>
+      deps.readablePath?.(
+        modelType,
+        owner.modelId,
+        resolvedName,
+        data.version,
+      ),
+  );
 
   const replacement = replacementFor(
     data,
