@@ -468,10 +468,7 @@ Deno.test({
   ignore,
   async fn() {
     await withMachines(async (world) => {
-      const a = await world.machine("a", {
-        captureWarnings: true,
-        captureSpans: true,
-      });
+      const a = await world.machine("a", { captureWarnings: true });
       await a.send({ kind: "write", commits: 2, close: true });
       await a.send({ kind: "write", commits: 1, close: false });
       const sidecars = await a.send({ kind: "pids" }) as number[];
@@ -494,18 +491,7 @@ Deno.test({
       await a.send({ kind: "warnings" });
       const b = await world.machine("b");
       await b.send({ kind: "write", commits: 1, close: true });
-      await a.send({ kind: "spans" });
       await a.send({ kind: "write", commits: 1, close: true });
-      const spans = await a.send({ kind: "spans" }) as string[];
-      for (
-        const name of [
-          "swamp.datastore.v3.restore.compare",
-          "swamp.datastore.v3.copy.rebuild",
-        ]
-      ) {
-        assert(spans.includes(name), `${name} in ${spans.join(", ")}`);
-      }
-      assert(!spans.includes("swamp.datastore.v3.copy.catch_up"));
       const warned = await a.send({ kind: "warnings" }) as string[];
       assert(
         warned.some((message) =>
@@ -527,7 +513,8 @@ Deno.test({
     await withMachines(async (world) => {
       const a = await world.machine("a", { captureSpans: true });
       await a.send({ kind: "write", commits: 2, close: true });
-      await a.send({ kind: "catchUp" });
+      // as serve, which keeps its copy open across refreshes
+      await a.send({ kind: "refresh" });
       const b = await world.machine("b");
       await b.send({ kind: "write", commits: 1, close: true });
       await a.send({ kind: "spans" });

@@ -152,9 +152,22 @@ Deno.test({
       // a's lead ended with its process: a follower starts on its checkout
       await a.stopSidecars();
       await a.crash();
-      const follower = await world.machine("a2", { checkout: "a" });
+      const follower = await world.machine("a2", {
+        checkout: "a",
+        captureSpans: true,
+      });
       // a second refresh restores nothing: a read model left behind fails again
       assertEquals(await follower.send({ kind: "refresh" }), own + 2);
+      const spans = await follower.send({ kind: "spans" }) as string[];
+      for (
+        const name of [
+          "swamp.datastore.v3.restore.compare",
+          "swamp.datastore.v3.copy.rebuild",
+        ]
+      ) {
+        assert(spans.includes(name), `${name} in ${spans.join(", ")}`);
+      }
+      assertEquals(spans.includes("swamp.datastore.v3.copy.catch_up"), false);
       assertEquals(await follower.send({ kind: "refresh" }), own + 2);
       const files = await follower.send({ kind: "files" }) as string[];
       assert(
