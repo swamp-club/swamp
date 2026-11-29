@@ -64,17 +64,19 @@ export function escapeControlCharactersInText(value: string): string {
   );
 }
 
-// deno-lint-ignore no-control-regex
-const STYLING = /\x1b\[[0-9;:]*[mK]/g;
+// whole CSI and string sequences, then two-byte escapes and lone controls
+const NOT_TEXT = new RegExp(
+  "(?:\\x1b\\[|\\x9b)[0-?]*[ -/]*[@-~]" +
+    "|(?:\\x1b[\\]PX^_]|[\\x90\\x98\\x9d-\\x9f])[^\\x07\\x1b\\x9c]*(?:\\x07|\\x1b\\\\|\\x9c)?" +
+    `|\\x1b[ -/]*[0-~]|[${CONTROL_CHARACTER_CLASS}]`,
+  "g",
+);
 
 function hasText(segment: string): boolean {
-  return segment.replace(STYLING, "").trim() !== "";
+  return segment.replace(NOT_TEXT, "").trim() !== "";
 }
 
-/**
- * a carriage return rewinds over what came before, so only a line's last redraw
- * with any text shows; trailing styling or blanks leave that text on screen
- */
+/** a line's last redraw that holds text, so what a tool prints to tidy up never hides it */
 export function lastRedraw(value: string): string {
   return value.split("\n").map((line) => {
     const segments = line.split("\r");
@@ -102,8 +104,11 @@ function keptSgr(parameters: string): string {
       const more = codes[i].includes(":")
         ? 0
         : EXTENDED_COLOR_LENGTH[codes[i + 1]] ?? 0;
-      // a terminal that does not know 58 may read its values as codes
-      if (code !== 58) kept.push(codes.slice(i, i + more + 1).join(";"));
+      // a terminal that does not know 58, or the mode, may read the values as codes
+      const known = more > 0 || codes[i].includes(":");
+      if (code !== 58 && known) {
+        kept.push(codes.slice(i, i + more + 1).join(";"));
+      }
       i += more;
     } else if (!DROPPED_SGR.has(code)) {
       kept.push(codes[i]);

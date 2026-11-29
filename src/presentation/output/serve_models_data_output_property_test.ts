@@ -80,11 +80,12 @@ function assertEscaped(
   single: readonly string[],
   multiLine: readonly string[] = [],
 ): void {
-  // text printed across lines keeps its tabs, and table rows are trimmed at the end
+  // text printed across lines keeps its tabs
   assertNoControlCharacters(
     multiLine.length > 0 ? output.replaceAll("\t", "") : output,
   );
   for (const value of single) {
+    // table rows are trimmed at the end
     const escaped = escapeControlCharacters(value).trimEnd();
     assert(
       output.includes(escaped),

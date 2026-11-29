@@ -131,7 +131,24 @@ Deno.test("lastRedraw: keeps the last redraw of each line", () => {
   assertEquals(lastRedraw("10%\r20%\r"), "20%");
   assertEquals(lastRedraw("a\r\nb\r\n"), "a\nb\n");
   assertEquals(lastRedraw("plain"), "plain");
-  for (const tail of ["\x1b[0m", " ", "\x1b[K", "\x1b[0m \r"]) {
+  for (
+    const tail of [
+      "\x1b[0m",
+      " ",
+      "\x1b[K",
+      "\x1b[0m \r",
+      "\x1b[?25h",
+      "\x1b[?2004l",
+      "\x1b[1G",
+      "\x07",
+      "\x1b]0;t\x07",
+      "\x1b]8;;u\x1b\\",
+      "\x1b(B",
+      "\x1b7",
+      "\x9b2K",
+      "\x9d0;t\x9c",
+    ]
+  ) {
     assertEquals(lastRedraw(`disk full\r${tail}`), "disk full");
   }
   assertEquals(lastRedraw("\r \r"), " ");
@@ -162,6 +179,8 @@ Deno.test("escapeControlCharactersKeepingColor: drops conceal and blink but not 
   for (const underline of ["58;5;8", "58;2;8;5;6", "58:5:8"]) {
     assertEquals(keep(`\x1b[${underline}mx`), "x", underline);
   }
+  assertEquals(keep("\x1b[38;8;38;5;8mx"), "\x1b[38;5;8mx\x1b[0m");
+  assertEquals(keep("\x1b[48mx"), "x");
   assertEquals(keep("\x1b[38;5;8;8mx"), "\x1b[38;5;8mx\x1b[0m");
 });
 
@@ -180,5 +199,32 @@ Deno.test("escapeControlCharactersKeepingColor: no control character but colour,
         assert(!line.includes("\x1b") || line.endsWith("\x1b[0m"));
       }
     }),
+  );
+});
+
+Deno.test("lastRedraw: no run of non-printing sequences after a carriage return hides the text before it", () => {
+  const csi = fc.tuple(
+    fc.constantFrom("\x1b[", "\x9b"),
+    fc.stringOf(fc.constantFrom(..."0123456789;:<=>?")),
+    fc.constantFrom(..."@ABCDGHJKPXhlmqsu~"),
+  ).map((parts) => parts.join(""));
+  const other = fc.constantFrom(
+    "\x1b]0;t\x07",
+    "\x1b]8;;u\x1b\\",
+    "\x1bPq\x1b\\",
+    "\x1b(B",
+    "\x1b7",
+    "\x1b=",
+    "\x07",
+    "\x08",
+    "\x7f",
+    "\r",
+    " ",
+  );
+  fc.assert(
+    fc.property(fc.array(fc.oneof(csi, other)), (tail) => {
+      assertEquals(lastRedraw(`disk full\r${tail.join("")}`), "disk full");
+    }),
+    { numRuns: 1000 },
   );
 });

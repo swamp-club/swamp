@@ -56,10 +56,8 @@ type Mutable<T> = T extends readonly (infer U)[] ? Mutable<U>[]
   : T extends object ? { -readonly [K in keyof T]: Mutable<T[K]> }
   : T;
 
-/**
- * fails to compile when the schema's input type does not take a T. A field is
- * required only when a command or renderer reads it, so an older serve passes
- */
+// a field is required only when a command or renderer reads it, so an older serve passes
+/** fails to compile when the schema's input type does not take a T */
 function accepting<T>() {
   return <S extends z.ZodType>(
     schema: S & ([Mutable<T>] extends [z.input<S>] ? unknown : never),
