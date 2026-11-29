@@ -199,10 +199,12 @@ Deno.test("deleteDataOlderThan: an aged result a newer log shows is kept, whole 
       (await repo.findByName(SHELL, trimmed, "result", 2))!,
     );
     await repo.save(SHELL, trimmed, trimNames.result, resultJson("c"));
-    for (const [modelId, names, outputs] of [
-      [whole, wholeNames, ["a", "b"]],
-      [trimmed, trimNames, ["a", "b", "c"]],
-    ] as const) {
+    for (
+      const [modelId, names, outputs] of [
+        [whole, wholeNames, ["a", "b"]],
+        [trimmed, trimNames, ["a", "b", "c"]],
+      ] as const
+    ) {
       for (const [index, stdout] of outputs.entries()) {
         await saveLog(
           repo,

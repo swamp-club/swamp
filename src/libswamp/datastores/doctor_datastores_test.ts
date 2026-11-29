@@ -3071,7 +3071,8 @@ Deno.test("doctorDatastores: the orphaned_logs check names a log whose output is
       dataName: "log",
       version: 3,
       reason: "missing",
-      message: "the log's stdout is stored in result v3, which is no longer stored",
+      message:
+        "the log's stdout is stored in result v3, which is no longer stored",
     }])
   );
   assertEquals(finding.passed, false);

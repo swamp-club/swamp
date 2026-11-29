@@ -23,10 +23,7 @@ import type { Data } from "./data.ts";
 import type { Lifetime } from "./data_metadata.ts";
 import { parseDataDuration } from "./duration.ts";
 import type { UnifiedDataRepository } from "./repositories.ts";
-import {
-  ContentRefPins,
-  deleteNameKeepingPinned,
-} from "./content_ref_pins.ts";
+import { ContentRefPins, deleteNameKeepingPinned } from "./content_ref_pins.ts";
 import type { WorkflowRunRepository } from "../workflows/repositories.ts";
 import type { ModelType } from "../models/model_type.ts";
 import {
@@ -563,7 +560,13 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
         else groups.set(key, [aged]);
       }
 
-      for (const [nameKey, group] of await this.logGroupsFirst(groups, pins, isExempt)) {
+      for (
+        const [nameKey, group] of await this.logGroupsFirst(
+          groups,
+          pins,
+          isExempt,
+        )
+      ) {
         if (settledNames.has(nameKey)) continue;
         const { type, modelId, dataName } = group[0];
         if (isExempt(type.normalized)) {
@@ -711,7 +714,9 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
    * a page's names holding referencing logs go first, so a log aged out with
    * its result releases it within the page
    */
-  private async logGroupsFirst<T extends { type: ModelType; modelId: string; dataName: string }>(
+  private async logGroupsFirst<
+    T extends { type: ModelType; modelId: string; dataName: string },
+  >(
     groups: Map<string, T[]>,
     pins: ContentRefPins,
     isExempt: (modelType: string) => boolean,

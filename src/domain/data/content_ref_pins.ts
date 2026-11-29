@@ -37,7 +37,10 @@ export interface PinningLog {
 }
 
 export type ContentRefPinReader =
-  & Pick<UnifiedDataRepository, "findByName" | "listVersions" | "findAllForModel">
+  & Pick<
+    UnifiedDataRepository,
+    "findByName" | "listVersions" | "findAllForModel"
+  >
   & Pick<Partial<UnifiedDataRepository>, "listDataNames">;
 
 /** every data name a model holds, renamed-away names included where listable */
@@ -154,7 +157,9 @@ export class ContentRefPins {
   async #load(type: ModelType, modelId: string): Promise<ModelPins> {
     const pins = new ModelPins();
     for (const name of await dataNamesOf(this.#repo, type, modelId)) {
-      for (const version of await this.#repo.listVersions(type, modelId, name)) {
+      for (
+        const version of await this.#repo.listVersions(type, modelId, name)
+      ) {
         const data = await this.#repo.findByName(type, modelId, name, version);
         if (data === null || data.isDeleted) continue;
         const ref = refOf(data);

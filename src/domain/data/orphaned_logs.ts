@@ -20,8 +20,8 @@
 import type { UnifiedDataRepository } from "./repositories.ts";
 import type { ModelType } from "../models/model_type.ts";
 import {
-  type ContentRefFailure,
   ContentRefError,
+  type ContentRefFailure,
   type ContentRefReader,
   isContentRef,
   resolveLog,

@@ -137,5 +137,9 @@ export async function writeRun(
     resultJson(stdout),
   );
   const ref = await refTo(repo, modelId, version, stdout);
-  return { result: version, log: await saveLog(repo, names, modelId, ref), ref };
+  return {
+    result: version,
+    log: await saveLog(repo, names, modelId, ref),
+    ref,
+  };
 }

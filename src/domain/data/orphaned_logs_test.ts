@@ -19,7 +19,10 @@
 
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import { join } from "@std/path";
-import { orphanedLogsFindingMessage, scanOrphanedLogs } from "./orphaned_logs.ts";
+import {
+  orphanedLogsFindingMessage,
+  scanOrphanedLogs,
+} from "./orphaned_logs.ts";
 import { FileSystemUnifiedDataRepository } from "../../infrastructure/persistence/unified_data_repository.ts";
 import { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts";
 import {
@@ -52,7 +55,10 @@ Deno.test("scanOrphanedLogs: reports a log whose result is gone, and only that l
       [[modelId, "log", 2, "missing"]],
     );
     assertEquals(orphans[0].modelName, BEHAVIOR_NAME);
-    assertStringIncludes(orphanedLogsFindingMessage(orphans), "my-shell/log v2");
+    assertStringIncludes(
+      orphanedLogsFindingMessage(orphans),
+      "my-shell/log v2",
+    );
   } finally {
     catalogStore.close();
     if (Deno.build.os === "windows") {
