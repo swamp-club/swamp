@@ -1604,15 +1604,85 @@ lease is won, with `since_lapse_ms` from the old holder's lapse and children
 `feed_stop`, `record` and `lead`, a `swamp.serve.lead.step` per leader step
 beneath `lead`. The restore attributes its phases: `restore.attempt`
 (`restore_outcome`, `restore_bytes`), `restore.integrity_check` (`db_bytes`),
-`restore.install` (`install_method`: `rows` into an open store, `link` for a
-new copy) with `restore.compare` (the dropped-commit and divergence reads)
-beneath it, and `copy.rebuild` or `copy.catch_up` after it.
+`restore.prewarm` (`bytes_read`), `restore.install` (`install_method`:
+`rename` into an open store, `rows` when a guard refuses the rename, `link` for
+a new copy) with `restore.compare` (the dropped-commit and divergence reads)
+beneath it, and `copy.rebuild` (`scope`: `partitions` or `full`) or
+`copy.catch_up` after it.
 
-**Deferred** until those spans on a 0.5.18 bench show they matter: installing
-by rename inside the open store instead of the row copy, and prewarming the
-restored file before the integrity check (`prewarmForRecovery`, in
-`restoreV3Copy` only, since `restoreAndCheck` also serves the leader's replica
-check).
+#### The takeover cut (swamp-club#5196)
+
+**Install by rename.** A restore into an open copy swaps the file inside the
+same `SqliteCommitStore` object (`installFileFrom`), since the store is held by
+the read model, the feed, serve's commit effects and more. It replaces the row
+copy, which took about 15 s at 585 MB; the rename takes about 0.2 s.
+
+- Every connection to a `commits.db`, read-only ones included, opens through
+  `openGatedDatabase`, which holds `.<name>.open` shared (flock) until it
+  closes; `integration/datastore_v3_commit_db_gate_rules_test.ts` pins it. The
+  install takes the gate exclusive, so no other opener can bind the old inode
+  to the new file's WAL by name.
+- The restored temp is opened read-write and checkpointed (`TRUNCATE`) first,
+  since the compare's read-only opens leave a WAL behind it.
+- Close, check that no `-wal` is left, rename, fsync the directory and reopen
+  run with no await between them, so no read in this process sees a closed
+  connection. A generation counter invalidates the index caches and the base
+  index builds.
+- The copy's row install falls back when a guard fails: Windows, another
+  connection, the gate held elsewhere, a WAL left after the close, or a rename
+  error.
+- The new lease's writer fence is written into the temp before the rename (and
+  in the row install's transaction), and `applyV3LeaderChanges` checks the lease
+  for each change. A fenced old leader's frames fed after the install are
+  refused, where before they passed against the installed file's old fence.
+- `changesSince` and `readPartitionOfNames` restart from their start, up to 3
+  attempts, when an install swaps the file between their pages. One result never
+  mixes two files, and a member's pull from a restoring follower still
+  completes, or sees `commits_compacted` as on a moved compaction point.
+
+**Restore at feed silence.** A follower judges the leader's feed silent at
+12 s (`FOLLOWER_FEED_SILENCE_MS`: two missed 5 s heartbeats plus slack) and
+restores then, overlapping the wait for the lease to lapse. Only `take()`
+decides the lease, under its lapse and fence, so a false silence costs a
+restore, never a takeover; a full lineage restore while the leader still
+renews is bounded only by how often that happens (swamp-club#5200).
+
+- The writer lease adapter reads an expired lease as its lapse time (renewal
+  plus TTL plus the 10 s skew allowance, capped at now) and only a missing or
+  released lease as 0. A tick then tries a lapse no take has tried about a
+  second later, including after a refresh cut past its cap once that refresh's
+  work settles.
+- A follower's restore that moved its read model, made without the lease,
+  replays and owes the take a repair only when it dropped a tail with known
+  partitions. A join or foreign restore owes nothing.
+
+**Partial read-model repair.** When a restore drops only a fed tail, the
+commits above the restored copy's last one that the replica never confirmed,
+the read model repairs just the partitions those commits wrote
+(`repairDroppedCommits`) and moves its cursor back. It rebuilds whole when the
+dropped commits were compacted away, the copy diverges below the restored
+point, or a repair is owed without partitions.
+`integration/datastore_v3_read_model_dropped_tail_property_test.ts` checks the
+repair equals a full rebuild, with a reader's replay and the #5145 sweep first.
+
+**Prewarm.** A restore into a copy reads the restored file sequentially
+(`prewarmForRecovery`) before its integrity check, so a cold check reads
+sequentially instead of at random. The leader's replica verifier, which shares
+`restoreAndCheck`, does not prewarm.
+
+**Measured** on a 585 MB team store, injected through `replaceContentFrom`
+by a bench harness, with writes up to each freeze, frozen leader to "leads":
+
+| Build | Takeovers | Restore | Lost acknowledged writes |
+| --- | --- | --- | --- |
+| main, Litestream 0.5.17 | 92 s | 52.4 s (fetch 50.8 s) | not measured |
+| #5196 | 60, 75, 56 and 70 s | 20.5-28.3 s (fetch 18.4-26.0 s, prewarm 0.2-0.3 s, check 1.0-1.2 s, rename 0.2 s) | 0 of 162 |
+
+No takeover rebuilt its read model whole, and no member pull from the
+restoring follower failed. The rest is the lead steps (8.6-26 s: the grant
+config, policy loads and the new leader's first replication), followed up in
+swamp-club#5208. The injected store's data bodies are not in its bucket, so one
+lead step re-checks them: 2-15 s a real store does not pay.
 
 **Tests.** The `integration/datastore_v3_litestream_restore*_test.ts` files,
 sharing `datastore_v3_litestream_restore_helpers.ts`, run real Litestream with
