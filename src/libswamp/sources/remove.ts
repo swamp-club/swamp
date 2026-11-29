@@ -47,7 +47,9 @@ export async function createSourceRemoveDeps(
   skillsDirs?: string[],
 ): Promise<SourceRemoveDeps> {
   const dirs = skillsDirs?.length ? skillsDirs : [];
-  const { baseDir, legacyBaseDir } = await resolveSourceBaseDirs(repoDir);
+  const { baseDir, legacyBaseDir, workingTree } = await resolveSourceBaseDirs(
+    repoDir,
+  );
   return {
     readSources: () => readSwampSources(repoDir),
     writeSources: (config) => writeSwampSources(repoDir, config),
@@ -63,13 +65,25 @@ export async function createSourceRemoveDeps(
       }
     },
     expandPath: async (path: string) => {
-      const expanded = await expandSourcePaths(
+      const paths = (await expandSourcePaths(
         { sources: [{ path }] },
         repoDir,
         baseDir,
         legacyBaseDir,
+      )).map((s) => s.path);
+      if (workingTree === undefined) return paths;
+      // rows may be keyed under either resolution, so both are purged
+      const own = await expandSourcePaths(
+        { sources: [{ path }] },
+        repoDir,
+        baseDir,
+        legacyBaseDir,
+        workingTree,
       );
-      return expanded.map((s) => s.path);
+      for (const source of own) {
+        if (!paths.includes(source.path)) paths.push(source.path);
+      }
+      return paths;
     },
     removeSkills: async (skillNames) => {
       for (const dir of dirs) {

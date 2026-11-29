@@ -2448,15 +2448,15 @@ async function runInvocation(
   // serve as upstream: only an explicit --server sends them to serve
   setImplicitServeRouting(!runsLocallyWithServeUpstream(marker, commandInfo));
 
-  // relative paths resolve against the repo's place in the git main working
-  // tree, so worktrees see the same sibling sources as the main checkout
+  // see resolveSourceBaseDirs and expandSourcePaths for where sources resolve
   let resolvedSources: ResolvedSourceDirs[] = [];
   if (!hookMode) {
     const sourcesConfig = await readSwampSources(repoDir);
     if (sourcesConfig) {
-      const { baseDir, legacyBaseDir } = await resolveSourceBaseDirs(
-        repoDir,
-      );
+      const { baseDir, legacyBaseDir, workingTree } =
+        await resolveSourceBaseDirs(
+          repoDir,
+        );
       // logging starts only after Cliffy parses, so buffer the warning for a
       // source still resolved against the git root
       if (legacyBaseDir !== undefined) await bufferStartupWarnings();
@@ -2465,6 +2465,7 @@ async function runInvocation(
         repoDir,
         baseDir,
         legacyBaseDir,
+        workingTree,
       );
       const { resolved } = await resolveSourceExtensionDirs(
         expanded,

@@ -364,12 +364,15 @@ export async function getSourceWorkflowDirs(
     sourceWorkflowDirCache.set(repoDir, []);
     return [];
   }
-  const { baseDir, legacyBaseDir } = await resolveSourceBaseDirs(repoDir);
+  const { baseDir, legacyBaseDir, workingTree } = await resolveSourceBaseDirs(
+    repoDir,
+  );
   const expanded = await expandSourcePaths(
     sourcesConfig,
     repoDir,
     baseDir,
     legacyBaseDir,
+    workingTree,
   );
   const { resolved } = await resolveSourceExtensionDirs(expanded);
   const dirs = collectDirsForKind(resolved, "workflows");

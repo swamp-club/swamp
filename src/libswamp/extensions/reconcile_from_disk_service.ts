@@ -486,14 +486,16 @@ export class ReconcileFromDiskService {
 
     const config = await readSwampSources(this.repoDir);
     if (config) {
-      const { baseDir, legacyBaseDir } = await resolveSourceBaseDirs(
-        this.repoDir,
-      );
+      const { baseDir, legacyBaseDir, workingTree } =
+        await resolveSourceBaseDirs(
+          this.repoDir,
+        );
       const expanded = await expandSourcePaths(
         config,
         this.repoDir,
         baseDir,
         legacyBaseDir,
+        workingTree,
       );
       const { resolved } = await resolveSourceExtensionDirs(expanded);
       for (const sourceDirs of resolved) {
