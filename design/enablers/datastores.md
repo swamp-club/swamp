@@ -9943,7 +9943,15 @@ replication sooner. It is safe because commits replicate in order, so a
 replicated prefix that holds a write holds the grants that authorised it, and
 followers narrow before they widen (`PolicySnapshotLoader.narrowRelease`
 applies a replicated deny at once and holds a widening for the leader's
-release). A node without the lease defers its
+release). A node taking the lead loads its policy once: its grant-config
+reconcile writes without loading (`reconcileNow({ lead: true })`), grant
+events' rebuilds are held (`PolicySnapshotLoader.holdRebuilds`), and the
+"building the policy" step loads after the writes commit, so no release
+offers a grant before it is committed. A reconcile that failed or was
+deferred still ends in that load. Spans time each part
+(`swamp.serve.lead.grant_config.*`, `swamp.access.grants_reconcile.*`,
+`swamp.access.policy.build` with its queue wait, reads and compile, and
+`swamp.serve.policy_release.write`). A node without the lease defers its
 grants poller's reconcile (`"deferred"`), so the change is tried again at
 the next poll and applied once it leads. A follower's collective refresh
 writes nothing and still updates its own connections. A peer reconciliation

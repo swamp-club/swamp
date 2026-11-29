@@ -704,6 +704,7 @@ import {
 } from "../../serve/grant_write_tracking.ts";
 import {
   applyGrantConfigAtLead as applyGrantConfigAtLeadSteps,
+  applyGrantConfigThenBuildPolicy,
   GrantConfigPublish,
 } from "../../serve/grant_config_publish.ts";
 import {
@@ -4452,9 +4453,7 @@ export const serveCommand = new Command()
               grantSettingsReload.leadOptions(),
             );
           }),
-        reconcile: async () => {
-          await grantsDirectoryPoller?.reconcileNow();
-        },
+        reconcile: () => grantsDirectoryPoller.reconcileNow({ lead: true }),
         publish: grantConfigPublish,
       });
 
@@ -9813,18 +9812,13 @@ export const serveCommand = new Command()
             "continuing interrupted runs",
             () => continueInterruptedAtLead("lead"),
           );
-          await leaderStep(
-            "applying the grant config",
-            applyGrantConfigAtLead,
-          );
           // a takeover releases held changes, as a restart does: a follower's
           // policy was the old leader's release, not the latest grants
-          await leaderStep(
-            "building the policy from the latest grants",
-            async () => {
-              await policySnapshotLoader.load();
-            },
-          );
+          await applyGrantConfigThenBuildPolicy({
+            applyGrantConfig: applyGrantConfigAtLead,
+            loader: policySnapshotLoader,
+            step: leaderStep,
+          });
         },
         // as the leader, so its writes and fire claims are not refused, and
         // after the grant config, which authorizes the catch-up run
