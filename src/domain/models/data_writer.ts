@@ -92,6 +92,7 @@ import {
   ResourceTooLargeError,
 } from "../data/resource_size_policy.ts";
 import { resourceLoadGuardOf } from "../data/resource_load_guard.ts";
+import { logicalSizeOf } from "../data/log_content_ref.ts";
 import { StreamingJson } from "./streaming_json.ts";
 import {
   isLongTextSource,
@@ -2527,7 +2528,10 @@ export function createResourceReader(
       dataName: dataRecord?.name ?? instanceName,
       version: resolvedVersion ?? version,
     };
-    loadGuard.assertLoadable(loadedItem, dataRecord?.size ?? 0);
+    loadGuard.assertLoadable(
+      loadedItem,
+      (dataRecord && logicalSizeOf(dataRecord)) ?? 0,
+    );
 
     // Follow a rename consistently: read and authorize the returned record
     // by its current name and pinned version.

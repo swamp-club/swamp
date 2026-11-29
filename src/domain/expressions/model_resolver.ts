@@ -85,6 +85,7 @@ export function buildEnvContext(): Record<string, string> {
 // location. Importing here too so this file can use them locally.
 import type { FileDataRecord } from "../data/data_record.ts";
 import { resourceLoadGuardOf } from "../data/resource_load_guard.ts";
+import { logicalSizeOf } from "../data/log_content_ref.ts";
 export type { DataRecord, FileDataRecord } from "../data/data_record.ts";
 
 function escapeCelString(s: string): string {
@@ -1445,7 +1446,7 @@ export class ModelResolver {
         dataName,
         version: resolvedVersion,
       };
-      loadGuard.assertLoadable(item, data.size ?? 0);
+      loadGuard.assertLoadable(item, logicalSizeOf(data) ?? 0);
       const rawBytes = this.dataRepo.getContentSync(
         modelType,
         modelId,

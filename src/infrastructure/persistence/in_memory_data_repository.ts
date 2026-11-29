@@ -41,6 +41,10 @@ import {
   type UnifiedDataRepository,
 } from "../../domain/data/repositories.ts";
 import type { CatalogStore } from "./catalog_store.ts";
+import {
+  readableContentSync,
+  readableStream,
+} from "../../domain/data/resolved_content.ts";
 import { maxOf } from "../../domain/array_extrema.ts";
 import { garbageCollectionToColumn } from "../../domain/data/data_metadata.ts";
 import {
@@ -702,7 +706,7 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     version?: number,
   ): Promise<ContentAvailability> {
     this.ensureNotDisposed();
-    const content = this.getContentSync(
+    const content = this.getStoredContentSync(
       coerceModelType(type),
       modelId,
       dataName,
@@ -722,10 +726,14 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     version?: number,
   ): AsyncIterable<Uint8Array> {
     this.ensureNotDisposed();
-    const content = this.getContentSync(type, modelId, dataName, version);
-    if (content) {
-      yield content;
-    }
+    const versionToRead = version ??
+      this.getLatestVersionNumber(type, modelId, dataName);
+    if (versionToRead === null) return;
+    yield* readableStream(
+      { type, modelId, dataName, version: versionToRead },
+      this.streamStored(type, modelId, dataName, versionToRead),
+      this,
+    );
   }
 
   getStoredContent(
@@ -1078,7 +1086,14 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     dataName: string,
     version?: number,
   ): Uint8Array | null {
-    return this.getStoredContentSync(type, modelId, dataName, version);
+    const versionToRead = version ??
+      this.getLatestVersionNumber(type, modelId, dataName);
+    if (versionToRead === null) return null;
+    return readableContentSync(
+      { type, modelId, dataName, version: versionToRead },
+      this.getStoredContentSync(type, modelId, dataName, versionToRead),
+      this,
+    );
   }
 
   getStoredContentSync(

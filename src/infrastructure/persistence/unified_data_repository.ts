@@ -107,6 +107,13 @@ import {
   type UnifiedDataRepository,
 } from "../../domain/data/repositories.ts";
 import type { ResourceLoadGuard } from "../../domain/data/resource_load_guard.ts";
+import { STORED_LOG_MARKER } from "../../domain/data/log_content_ref.ts";
+import {
+  readableContent,
+  readableContentSync,
+  readablePrefix,
+  readableStream,
+} from "../../domain/data/resolved_content.ts";
 import { ResourceSizePolicy } from "../../domain/data/resource_size_policy.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
 import {
@@ -1549,7 +1556,14 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     dataName: string,
     version?: number,
   ): AsyncIterable<Uint8Array> {
-    yield* this.streamStored(type, modelId, dataName, version);
+    const versionToRead = version ??
+      await this.getLatestVersion(type, modelId, dataName);
+    if (versionToRead === null) return;
+    yield* readableStream(
+      { type, modelId, dataName, version: versionToRead },
+      this.streamStored(type, modelId, dataName, versionToRead),
+      this,
+    );
   }
 
   async *streamStored(
@@ -1593,13 +1607,21 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     }
   }
 
-  getContent(
+  async getContent(
     type: ModelTypeInput,
     modelId: string,
     dataName: string,
     version?: number,
   ): Promise<Uint8Array | null> {
-    return this.getStoredContent(type, modelId, dataName, version);
+    type = coerceModelType(type);
+    const versionToRead = version ??
+      await this.getLatestVersion(type, modelId, dataName);
+    if (versionToRead === null) return null;
+    return await readableContent(
+      { type, modelId, dataName, version: versionToRead },
+      await this.getStoredContent(type, modelId, dataName, versionToRead),
+      this,
+    );
   }
 
   async getStoredContent(
@@ -1653,7 +1675,29 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     version: number,
     maxBytes: number,
   ): Promise<Uint8Array | null> {
-    type = coerceModelType(type);
+    const modelType = coerceModelType(type);
+    return await readablePrefix(
+      { type: modelType, modelId, dataName, version },
+      await this.storedContentPrefix(
+        modelType,
+        modelId,
+        dataName,
+        version,
+        Math.max(maxBytes, STORED_LOG_MARKER.length),
+      ),
+      maxBytes,
+      () => this.getStoredContent(modelType, modelId, dataName, version),
+      this,
+    );
+  }
+
+  private async storedContentPrefix(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version: number,
+    maxBytes: number,
+  ): Promise<Uint8Array | null> {
     const contentPath = this.getContentPath(type, modelId, dataName, version);
     await this.assertModelReadPath(contentPath, type, modelId);
     await this.ensureContentFile(type, modelId, dataName, version);
@@ -2961,7 +3005,14 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     dataName: string,
     version?: number,
   ): Uint8Array | null {
-    return this.getStoredContentSync(type, modelId, dataName, version);
+    const versionToRead = version ??
+      this.getLatestVersionSync(type, modelId, dataName);
+    if (versionToRead === null) return null;
+    return readableContentSync(
+      { type, modelId, dataName, version: versionToRead },
+      this.getStoredContentSync(type, modelId, dataName, versionToRead),
+      this,
+    );
   }
 
   getStoredContentSync(
