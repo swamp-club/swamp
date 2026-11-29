@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import type { Logger } from "@logtape/logtape";
+import { getLogger, type Logger } from "@logtape/logtape";
 import type { SecretRedactor } from "../../domain/secrets/mod.ts";
 import { escapeLogTemplate } from "../logging/logger.ts";
 import {
@@ -34,6 +34,8 @@ import {
   type StdoutSpoolOptions,
   StdoutSpoolWriter,
 } from "./spooled_stdout.ts";
+
+const spoolLogger = getLogger(["process", "stdout-spool"]);
 
 /** owned by the repo's .swamp, on the disk its data is stored on, never TMPDIR */
 export function stdoutSpoolDir(repoDir: string): string {
@@ -231,7 +233,7 @@ class OutputBytes {
 
   constructor(
     private readonly normalizeCrlf: boolean,
-    private readonly spoolRequest?: StdoutSpoolRequest,
+    private spoolRequest?: StdoutSpoolRequest,
   ) {}
 
   append(chunk: Uint8Array): Promise<void> | undefined {
@@ -266,10 +268,19 @@ class OutputBytes {
   }
 
   private async startSpool(request: StdoutSpoolRequest): Promise<void> {
-    const spool = await StdoutSpoolWriter.create(request);
+    let spool: StdoutSpoolWriter | undefined;
+    try {
+      spool = await StdoutSpoolWriter.create(request);
+      await spool.write(this.view.subarray(0, this.length - 1));
+    } catch (error) {
+      // the bytes are still in memory, so the output stays there as it did
+      // before it could be spooled
+      await spool?.discard().catch(() => {});
+      this.stopSpooling(error);
+      return;
+    }
     this.spool = spool;
     this.held = this.view[this.length - 1];
-    await spool.write(this.view.subarray(0, this.length - 1));
     this.buffer = new ArrayBuffer(0, { maxByteLength: 0 });
     this.view = new Uint8Array(this.buffer);
   }
@@ -278,9 +289,38 @@ class OutputBytes {
     const out = new Uint8Array(chunk.byteLength + 1);
     out[0] = this.held;
     const end = appendNormalized(out, 1, chunk, this.normalizeCrlf);
+    try {
+      await this.spool!.write(out.subarray(0, end - 1));
+    } catch (error) {
+      await this.backToMemory(error);
+      this.append(chunk);
+      return;
+    }
     this.length += end - 1;
     this.held = out[end - 1];
-    await this.spool!.write(out.subarray(0, end - 1));
+  }
+
+  /** the spooled bytes and the held one come back into memory, which keeps the rest */
+  private async backToMemory(error: unknown): Promise<void> {
+    const spool = this.spool!;
+    this.spool = undefined;
+    const spooled = await spool.recover();
+    this.buffer = new ArrayBuffer(spooled.length + 1, {
+      maxByteLength: MAX_OUTPUT_BYTES,
+    });
+    this.view = new Uint8Array(this.buffer);
+    this.view.set(spooled);
+    this.view[spooled.length] = this.held;
+    this.length = spooled.length + 1;
+    this.stopSpooling(error);
+  }
+
+  private stopSpooling(error: unknown): void {
+    this.spoolRequest = undefined;
+    spoolLogger.warn(
+      "Large stdout is kept in memory: its spool could not be written ({reason})",
+      { reason: error instanceof Error ? error.message : String(error) },
+    );
   }
 
   /** the LF ending the output is dropped, as joining its lines drops it */
@@ -306,8 +346,8 @@ class OutputBytes {
     try {
       await spool.write(Uint8Array.of(this.held));
     } catch (error) {
-      await spool.discard();
-      throw error;
+      await this.backToMemory(error);
+      return this.text();
     }
     return await spool.finish();
   }

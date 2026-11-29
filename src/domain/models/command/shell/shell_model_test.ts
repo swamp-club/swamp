@@ -2170,10 +2170,17 @@ async function runSpooledShell(
     wrapped?: boolean;
     redactor?: SecretRedactor;
     logger?: MethodContext["logger"];
+    /** a file where the spool directory goes, so no spool can be created */
+    spoolBlocked?: boolean;
   },
 ): Promise<SpooledShellRun> {
   const repoDir = await Deno.makeTempDir({ prefix: "swamp-shell-spool-" });
   try {
+    const spool = join(repoDir, ".swamp", "cache", "stdout-spool");
+    if (options.spoolBlocked) {
+      await Deno.mkdir(join(repoDir, ".swamp", "cache"), { recursive: true });
+      await Deno.writeTextFile(spool, "");
+    }
     const { context, getResults } = createTestContext({
       repoDir,
       ...(options.redactor ? { redactor: options.redactor } : {}),
@@ -2211,7 +2218,7 @@ async function runSpooledShell(
       outcome.error = error;
     }
     outcome.results = getResults();
-    const spool = join(repoDir, ".swamp", "cache", "stdout-spool");
+    if (options.spoolBlocked) return outcome;
     try {
       for await (const entry of Deno.readDir(spool)) {
         throw new Error(`spool left behind: ${entry.name}`);
@@ -2257,6 +2264,26 @@ posixOnlyTest(
       { ...expected, executedAt: "", durationMs: 0 },
     );
     assertEquals(logContent(spooled), logContent(today));
+  },
+);
+
+posixOnlyTest(
+  "shellModel: with no spool possible under .swamp/cache the command still succeeds, its stdout kept in memory and its result and log byte-identical",
+  async () => {
+    const today = await runSpooledShell(SPOOLED_RUN, { streams: false });
+    const blocked = await runSpooledShell(SPOOLED_RUN, {
+      streams: true,
+      spoolBlocked: true,
+    });
+    assertEquals(blocked.error, undefined);
+    assertEquals(typeof blocked.stdout, "string");
+    const stored = JSON.parse(new TextDecoder().decode(resultContent(blocked)));
+    const expected = JSON.parse(new TextDecoder().decode(resultContent(today)));
+    assertEquals(
+      { ...stored, executedAt: "", durationMs: 0 },
+      { ...expected, executedAt: "", durationMs: 0 },
+    );
+    assertEquals(logContent(blocked), logContent(today));
   },
 );
 
