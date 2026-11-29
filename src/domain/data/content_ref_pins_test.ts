@@ -168,6 +168,14 @@ Deno.test("deleteExpiredData: an expired result a live log shows is kept past it
     assertEquals(dry.versionsPinned, 2);
     assertEquals(real.versionsDeleted, 0);
     assertEquals(real.versionsPinned, 2);
+    const kept = [1, 2].map((version) => ({
+      modelType: SHELL.normalized,
+      modelId,
+      dataName: "result",
+      version,
+    }));
+    assertEquals(dry.pinnedVersions, kept);
+    assertEquals(real.pinnedVersions, kept);
     assertEquals(await versionsOf(repo, modelId, "result"), [1, 2]);
   });
 });
@@ -226,6 +234,16 @@ Deno.test("deleteDataOlderThan: an aged result a newer log shows is kept, whole 
     assertEquals(result.versionsDeleted, 0);
     assertEquals(result.entriesDeleted, 0);
     assertEquals(result.versionsPinned, 4);
+    assertEquals(
+      result.pinnedVersions?.map((p) => [p.modelId, p.dataName, p.version])
+        .sort(),
+      [
+        [trimmed, "result", 1],
+        [trimmed, "result", 2],
+        [whole, "result", 1],
+        [whole, "result", 2],
+      ].sort(),
+    );
     assertEquals(await versionsOf(repo, whole, "result"), [1, 2]);
     assertEquals(await versionsOf(repo, trimmed, "result"), [1, 2, 3]);
   });

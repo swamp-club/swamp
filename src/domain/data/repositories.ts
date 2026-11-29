@@ -100,6 +100,8 @@ export interface GarbageCollectionResult {
   bytesReclaimed: number;
   /** versions past their limit kept because a surviving log still shows them */
   versionsPinned?: number;
+  /** the versions versionsPinned counts */
+  pinnedVersions?: Array<{ dataName: string; version: number }>;
 }
 
 export interface FinalizeVersionOptions {

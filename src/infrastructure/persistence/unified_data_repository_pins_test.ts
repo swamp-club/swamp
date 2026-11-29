@@ -92,6 +92,10 @@ Deno.test("collectGarbage: a result a surviving log shows outlives its version l
 
     assertEquals(result.versionsRemoved, 0);
     assertEquals(result.versionsPinned, 2);
+    assertEquals(result.pinnedVersions, [
+      { dataName: "result", version: 1 },
+      { dataName: "result", version: 2 },
+    ]);
     assertEquals(await versionsOf(repo, modelId, "result"), [1, 2, 3]);
   });
 });

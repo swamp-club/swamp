@@ -25,6 +25,7 @@ import {
   DefaultDataLifecycleService,
   type ExpiredDataInfo,
   type LifecycleGCResult,
+  type PinnedVersionId,
   type VersionGcPreviewInfo,
 } from "../../domain/data/data_lifecycle_service.ts";
 import { DataQueryService } from "../../domain/data/data_query_service.ts";
@@ -96,6 +97,9 @@ export interface DataGcData {
   agedOutEntries?: number;
   agedOutVersions?: number;
   agedOutBytes?: number;
+  // dataGc always sets these too; a server older than log references omits them
+  versionsPinned?: number;
+  pinnedVersions?: DataGcPinnedVersion[];
   dryRun: boolean;
   expiredEntries: Array<{
     type: string;
@@ -103,6 +107,32 @@ export interface DataGcData {
     dataName: string;
     reason: string;
   }>;
+}
+
+/** a version gc kept because a log still shows it */
+export interface DataGcPinnedVersion {
+  modelType: string;
+  modelId: string;
+  dataName: string;
+  version: number;
+}
+
+/** retention and expiry may each keep the same version; it is reported once */
+function keptForLogs(
+  ...passes: Array<PinnedVersionId[] | undefined>
+): DataGcPinnedVersion[] {
+  const kept = new Map<string, DataGcPinnedVersion>();
+  for (const pinned of passes) {
+    for (const { modelType, modelId, dataName, version } of pinned ?? []) {
+      kept.set(JSON.stringify([modelType, modelId, dataName, version]), {
+        modelType,
+        modelId,
+        dataName,
+        version,
+      });
+    }
+  }
+  return [...kept.values()];
 }
 
 export type DataGcEvent =
@@ -278,6 +308,10 @@ export async function* dataGc(
         const result = await deps.deleteExpiredData({ dryRun: input.dryRun });
 
         const compact = !input.dryRun ? deps.compactCatalog?.() : undefined;
+        const pinnedVersions = keptForLogs(
+          agedOut?.pinnedVersions,
+          result.pinnedVersions,
+        );
 
         yield {
           kind: "completed" as const,
@@ -288,6 +322,8 @@ export async function* dataGc(
             agedOutEntries: agedOut?.entriesDeleted ?? 0,
             agedOutVersions: agedOut?.versionsDeleted ?? 0,
             agedOutBytes: agedOut?.bytesReclaimed ?? 0,
+            versionsPinned: pinnedVersions.length,
+            pinnedVersions,
             dryRun: result.dryRun,
             expiredEntries: result.expiredEntries,
             walPagesTotal: compact?.walPagesTotal ?? 0,
