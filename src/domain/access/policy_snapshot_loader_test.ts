@@ -50,6 +50,7 @@ import type { ModelType } from "../models/model_type.ts";
 import {
   conditionReferencesField,
   createConditionEvaluator,
+  POLICY_BUILD_SPAN,
   PolicySnapshotLoader,
   retainedUnreadableGrant,
   withoutAllowsToGroups,
@@ -62,6 +63,7 @@ import type { PrincipalContext } from "./principal_context.ts";
 import { withDiagnosticArea } from "../diagnostics/diagnostic_phase.ts";
 import {
   diagnosticPhases,
+  withCapturedSpans,
   withObservedSpans,
 } from "../../infrastructure/tracing/span_test_helpers.ts";
 import { waitFor } from "@swamp-club/swamp-testing";
@@ -2376,4 +2378,115 @@ Deno.test("PolicySnapshotLoader.narrowRelease: with no new release, a revoke app
   assertEquals(told, []);
   await leader.dispose();
   await follower.dispose();
+});
+
+Deno.test("PolicySnapshotLoader: every build, narrow and applied release records its kind, queue wait, reads and compile", async () => {
+  await withCapturedSpans(async (spans) => {
+    const loader = new PolicySnapshotLoader(
+      accessDataRepo(),
+      new EventBus(),
+      "manual",
+    );
+    try {
+      await loader.load();
+      await loader.applyRelease(loader.release());
+      await loader.narrowRelease();
+    } finally {
+      await loader.dispose();
+    }
+    const builds = spans.filter((s) => s.name === POLICY_BUILD_SPAN);
+    assertEquals(
+      builds.map((s) => s.attributes["swamp.access.policy.kind"]),
+      ["load", "apply", "narrow"],
+    );
+    for (const build of builds) {
+      for (
+        const key of [
+          "swamp.access.policy.queue_wait_ms",
+          "swamp.access.policy.read_ms",
+          "swamp.access.policy.compile_ms",
+        ]
+      ) {
+        assertEquals(typeof build.attributes[key], "number", key);
+      }
+      assertEquals(build.attributes["swamp.access.policy.grant_count"], 2);
+      assertEquals(build.attributes["swamp.access.policy.group_count"], 1);
+    }
+  });
+});
+
+Deno.test("PolicySnapshotLoader.holdRebuilds: an access event during the hold builds nothing until load, which builds once and covers it", async () => {
+  const { dataRepo, grantReads } = countingGrantRepo();
+  const eventBus = new EventBus();
+  const loader = new PolicySnapshotLoader(dataRepo, eventBus, "auto");
+  const offers: number[] = [];
+  loader.onBuilt(() => offers.push(grantReads()));
+  try {
+    await loader.load();
+    const hold = loader.holdRebuilds();
+    await eventBus.publish(createModelUpdated("swamp/grant", "g1", "g"));
+    // past the rebuild's 500 ms debounce, as the event-driven tests wait
+    await delay(700);
+    assertEquals(grantReads(), 1, "no build while the hold lasts");
+    assertEquals(offers, [1]);
+    await hold.load();
+    assertEquals(grantReads(), 2);
+    await delay(700);
+    assertEquals(grantReads(), 2, "the held event was covered by the load");
+    hold.cancel();
+    await delay(700);
+    assertEquals(grantReads(), 2);
+    assertEquals(offers, [1, 2]);
+  } finally {
+    await loader.dispose();
+  }
+});
+
+Deno.test("PolicySnapshotLoader.holdRebuilds: a failed load leaves the held rebuild to run", async () => {
+  let reads = 0;
+  let failNext = false;
+  const dataRepo = {
+    findAllForType(type: ModelType) {
+      if (type.normalized !== GRANT_MODEL_TYPE.normalized) {
+        return Promise.resolve([]);
+      }
+      reads++;
+      if (failNext) {
+        failNext = false;
+        return Promise.reject(new Error("the store is busy"));
+      }
+      return Promise.resolve([]);
+    },
+    getContent() {
+      return Promise.resolve(null);
+    },
+  } as unknown as UnifiedDataRepository;
+  const eventBus = new EventBus();
+  const loader = new PolicySnapshotLoader(dataRepo, eventBus, "auto");
+  try {
+    await loader.load();
+    const hold = loader.holdRebuilds();
+    await eventBus.publish(createModelUpdated("swamp/grant", "g1", "g"));
+    failNext = true;
+    await assertRejects(() => hold.load());
+    assertEquals(reads, 2);
+    await waitFor(() => reads >= 3, "the held rebuild");
+  } finally {
+    await loader.dispose();
+  }
+});
+
+Deno.test("PolicySnapshotLoader.holdRebuilds: a hold cancelled with an event held rebuilds as the event would have", async () => {
+  const { dataRepo, grantReads } = countingGrantRepo();
+  const eventBus = new EventBus();
+  const loader = new PolicySnapshotLoader(dataRepo, eventBus, "auto");
+  try {
+    await loader.load();
+    const hold = loader.holdRebuilds();
+    await eventBus.publish(createModelUpdated("swamp/grant", "g1", "g"));
+    hold.cancel();
+    await waitFor(() => grantReads() >= 2, "the held rebuild");
+  } finally {
+    await loader.dispose();
+  }
 });

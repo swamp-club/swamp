@@ -36,8 +36,14 @@ import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import type { RepositoryContext } from "../src/infrastructure/persistence/repository_factory.ts";
 import {
   createPolicyReleaseWriter,
+  POLICY_RELEASE_WRITE_SPAN,
   PolicyReleasePublisher,
 } from "../src/serve/policy_release_publisher.ts";
+import {
+  findSpan,
+  withCapturedSpans,
+} from "../src/infrastructure/tracing/span_test_helpers.ts";
+import { withSpan } from "../src/infrastructure/tracing/mod.ts";
 import { withServeRepo } from "./serve_request_harness.ts";
 
 await initializeLogging({});
@@ -157,5 +163,57 @@ Deno.test("policy release: a held grant reaches no follower until the leader reb
       await leader.dispose();
       await follower.dispose();
     }
+  });
+});
+
+Deno.test("policy release: each write is a root span timing its lock wait, commit and confirm", async () => {
+  await withCapturedSpans(async (spans) => {
+    await withServeRepo(async (repo) => {
+      const { repoContext, repoDir } = repo;
+      let confirms = 0;
+      const publisher = new PolicyReleasePublisher({
+        fence: () => 3,
+        write: createPolicyReleaseWriter({
+          repoDir,
+          repoContext,
+          lock: () =>
+            Promise.resolve({
+              synced: false,
+              push: () => Promise.resolve(),
+              release: () => Promise.resolve(),
+            }),
+          confirmReplicated: () => {
+            confirms++;
+            return Promise.resolve();
+          },
+        }),
+      });
+      const leader = new PolicySnapshotLoader(
+        repoContext.unifiedDataRepo,
+        repoContext.eventBus,
+        "manual",
+      );
+      leader.onBuilt((release) => publisher.offer(release));
+      try {
+        await saveGrant(repoContext, "g-adam", grant("g1", "adam"));
+        await withSpan("swamp.serve.lead.step", {}, () => leader.load());
+        await publisher.settled();
+      } finally {
+        await publisher.stop();
+        await leader.dispose();
+      }
+      assertEquals(confirms, 1);
+      const write = findSpan(spans, POLICY_RELEASE_WRITE_SPAN);
+      assertEquals(write.parentSpanId, undefined);
+      for (
+        const key of [
+          "swamp.serve.policy_release.lock_wait_ms",
+          "swamp.serve.policy_release.commit_ms",
+          "swamp.serve.policy_release.confirm_ms",
+        ]
+      ) {
+        assertEquals(typeof write.attributes[key], "number", key);
+      }
+    });
   });
 });

@@ -25,6 +25,7 @@ import {
   startDiagnosticPhase,
 } from "../diagnostics/diagnostic_phase.ts";
 import { Environment } from "cel-js";
+import { getTracer } from "../../infrastructure/tracing/mod.ts";
 import { registerArithmeticOverloads } from "../../infrastructure/cel/cel_evaluator.ts";
 import {
   type ConditionTypeLiteralReader,
@@ -282,6 +283,40 @@ function snapshotSignature(
   ]);
 }
 
+export const POLICY_BUILD_SPAN = "swamp.access.policy.build";
+
+/** how a policy build changed what is enforced: a full load, a narrow or an applied release */
+export type PolicyBuildKind = "load" | "narrow" | "apply";
+
+interface BuildTimings {
+  readMs: number;
+  compileMs: number;
+}
+
+function buildSpanAttributes(
+  timings: BuildTimings,
+  grantCount: number,
+  groupCount: number,
+): Record<string, number> {
+  return {
+    "swamp.access.policy.read_ms": Math.round(timings.readMs),
+    "swamp.access.policy.compile_ms": Math.round(timings.compileMs),
+    "swamp.access.policy.grant_count": grantCount,
+    "swamp.access.policy.group_count": groupCount,
+  };
+}
+
+/**
+ * holds event-driven rebuilds while a caller writes grants, so the one build
+ * it runs afterwards is the first to offer a release of them
+ */
+export interface PolicyRebuildHold {
+  /** ends the hold and builds once; a failed build leaves the held rebuild to run */
+  load(): Promise<PolicySnapshot>;
+  /** ends the hold if still held; a rebuild held meanwhile runs as usual */
+  cancel(): void;
+}
+
 export class PolicySnapshotLoader {
   readonly #dataRepo: UnifiedDataRepository;
   readonly #unsubscribers: (() => void)[] = [];
@@ -295,6 +330,8 @@ export class PolicySnapshotLoader {
   #builds: Promise<void> = Promise.resolve();
   #buildsAhead = 0;
   #rebuildTimer: ReturnType<typeof setTimeout> | null = null;
+  #rebuildHolds = 0;
+  #rebuildHeld = false;
   #cachedDecisionService: GrantBasedAccessDecisionService | null = null;
   #decisionOptions: GrantBasedAccessDecisionServiceOptions;
   /** this process's own settings; a release overrides them only until its next build */
@@ -424,7 +461,14 @@ export class PolicySnapshotLoader {
       this.#cachedDecisionService = null;
       this.#appliedRelease = release;
     };
-    const result = this.#builds.then(apply);
+    const result = this.#queued("apply", () => {
+      apply();
+      return Promise.resolve({
+        timings: { readMs: 0, compileMs: 0 },
+        grantCount: release.grants.length,
+        groupCount: release.groups.length,
+      });
+    }).then(() => {});
     this.#builds = result.catch(() => {});
     return result;
   }
@@ -437,9 +481,10 @@ export class PolicySnapshotLoader {
   narrowRelease(): Promise<void> {
     const release = this.#appliedRelease;
     if (release === undefined) return this.load().then(() => {});
-    const narrow = async () => {
-      await observeDiagnosticPhase("snapshot_build", {}, async (phase) => {
-        await this.#buildSnapshotWithCounts(phase);
+    const narrow = () =>
+      observeDiagnosticPhase("snapshot_build", {}, async (phase) => {
+        const built = await this.#buildSnapshotWithCounts(phase);
+        const compileStarted = performance.now();
         const policy = narrowedPolicy(release, {
           grants: this.#enforcedGrants,
           groups: this.#enforcedGroups,
@@ -456,11 +501,87 @@ export class PolicySnapshotLoader {
         this.#enforcedGrants = policy.grants;
         this.#enforcedGroups = policy.groups;
         this.#cachedDecisionService = null;
+        return {
+          timings: {
+            readMs: built.timings.readMs,
+            compileMs: built.timings.compileMs + performance.now() -
+              compileStarted,
+          },
+          grantCount: policy.grants.length,
+          groupCount: policy.groups.length,
+        };
       });
-    };
-    const result = this.#builds.then(narrow);
+    const result = this.#queued("narrow", narrow).then(() => {});
     this.#builds = result.catch(() => {});
     return result;
+  }
+
+  /**
+   * a build queued behind the ones before it, timed by a span its own work
+   * does not nest under, so the access poll's phases stay children of its cycle
+   */
+  #queued<
+    T extends {
+      timings: BuildTimings;
+      grantCount: number;
+      groupCount: number;
+    },
+  >(kind: PolicyBuildKind, run: () => Promise<T>): Promise<T> {
+    const queuedAt = performance.now();
+    return this.#builds.then(async () => {
+      const span = getTracer().startSpan(POLICY_BUILD_SPAN, {
+        attributes: {
+          "swamp.access.policy.kind": kind,
+          "swamp.access.policy.queue_wait_ms": Math.round(
+            performance.now() - queuedAt,
+          ),
+        },
+      });
+      try {
+        const result = await run();
+        span.setAttributes(
+          buildSpanAttributes(
+            result.timings,
+            result.grantCount,
+            result.groupCount,
+          ),
+        );
+        return result;
+      } catch (error) {
+        // no status message: a build's error can name the records it read
+        span.setAttributes({ "swamp.access.policy.failed": true });
+        throw error;
+      } finally {
+        span.end();
+      }
+    });
+  }
+
+  holdRebuilds(): PolicyRebuildHold {
+    this.#rebuildHolds++;
+    let held = true;
+    const end = (): boolean => {
+      if (!held) return false;
+      held = false;
+      this.#rebuildHolds--;
+      if (this.#rebuildHolds > 0 || !this.#rebuildHeld) return false;
+      this.#rebuildHeld = false;
+      return true;
+    };
+    return {
+      load: async () => {
+        const pending = end();
+        try {
+          return await this.load();
+        } catch (error) {
+          if (pending && !this.#disposed) this.#scheduleRebuild();
+          throw error;
+        }
+      },
+      cancel: () => {
+        if (end() && !this.#disposed) this.#scheduleRebuild();
+      },
+    };
   }
 
   #offerRelease(): void {
@@ -475,7 +596,12 @@ export class PolicySnapshotLoader {
 
   #subscribe(): void {
     const onEvent = (event: { modelType: string }) => {
-      if (this.#isAccessModel(event.modelType)) this.#scheduleRebuild();
+      if (!this.#isAccessModel(event.modelType)) return;
+      if (this.#rebuildHolds > 0) {
+        this.#rebuildHeld = true;
+        return;
+      }
+      this.#scheduleRebuild();
     };
     this.#unsubscribers.push(
       this.#eventBus.subscribe<ModelCreated>("ModelCreated", onEvent),
@@ -562,7 +688,7 @@ export class PolicySnapshotLoader {
         },
       );
     };
-    const result = this.#builds.then(build);
+    const result = this.#queued("load", build);
     const settled = () => {
       this.#buildsAhead--;
     };
@@ -595,8 +721,10 @@ export class PolicySnapshotLoader {
     snapshot: PolicySnapshot;
     grantCount: number;
     groupCount: number;
+    timings: BuildTimings;
   }> {
     const { tally } = phase;
+    const readStarted = performance.now();
     const skippedGrants: UnreadableModelRecord[] = [];
     const skippedGroups: UnreadableModelRecord[] = [];
     // One measurement: the two listings run concurrently.
@@ -720,6 +848,8 @@ export class PolicySnapshotLoader {
         ),
       );
     }
+    const readMs = performance.now() - readStarted;
+    const compileStarted = performance.now();
     grants = withoutAllowsToGroups(grants, suspendedGroups);
     tally.add("unreadable", unreadable.length);
     if (!this.#built && unreadable.length > 0) {
@@ -774,6 +904,7 @@ export class PolicySnapshotLoader {
       snapshot,
       grantCount: grants.length,
       groupCount: groups.length,
+      timings: { readMs, compileMs: performance.now() - compileStarted },
     };
   }
 
