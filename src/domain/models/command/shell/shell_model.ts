@@ -62,6 +62,8 @@ import {
   serializeContentRef,
 } from "../../../data/log_content_ref.ts";
 import {
+  ContentRefNotStampedError,
+  referencedChecksum,
   SENSITIVE_FIELDS_TAG,
   STAMP_CONTENT_REF,
   stampsContentRef,
@@ -465,7 +467,7 @@ async function writeOutputs(
   );
   const logHandle = storedLog === undefined
     ? await logWriter.writeStream(outputLogStream(stdout, stderr))
-    : await logWriter.writeAll(storedLog);
+    : await writeReferencingLog(context, logWriter, storedLog, stdout, stderr);
 
   if (exitCode !== 0 && !args.ignoreExitCode) {
     // the handles ride on the error; the execution service turns them into data
@@ -502,7 +504,12 @@ async function referencingLog(
   if (context.redactor?.hasSecrets) return undefined;
   if (Object.hasOwn(result.tags, SENSITIVE_FIELDS_TAG)) return undefined;
   if (!utf8LengthExceeds(stdout, STORED_LOG_PAST_BYTES)) return undefined;
-  const sha256 = result.sha256 ?? await catalogChecksum(context, result);
+  const sha256 = await referencedChecksum(
+    context.dataRepository,
+    context.modelType,
+    context.modelId,
+    result,
+  );
   if (sha256 === undefined) return undefined;
   const logical = await digestStream(outputLogStream(stdout, stderr));
   const ref: ContentRef = {
@@ -527,18 +534,22 @@ async function referencingLog(
   return stored;
 }
 
-/** the checksum the resolver matches, when the save did not report it */
-async function catalogChecksum(
+/** a store that took the open without the reference gets today's whole log */
+async function writeReferencingLog(
   context: MethodContext,
-  result: DataHandle,
-): Promise<string | undefined> {
-  const data = await context.dataRepository.findByName(
-    context.modelType,
-    context.modelId,
-    result.name,
-    result.version,
-  );
-  return data?.id === result.dataId ? data.checksum : undefined;
+  writer: DataWriter,
+  storedLog: Uint8Array,
+  stdout: string | LongTextSource,
+  stderr: string,
+): Promise<DataHandle> {
+  try {
+    return await writer.writeAll(storedLog);
+  } catch (error) {
+    if (!(error instanceof ContentRefNotStampedError)) throw error;
+    return await context.createFileWriter!("log", "log").writeStream(
+      outputLogStream(stdout, stderr),
+    );
+  }
 }
 
 /** counts encoded bytes up to the limit, never encoding the text */

@@ -26,6 +26,7 @@ import {
 import { join } from "@std/path";
 import { waitFor } from "@swamp-club/swamp-testing";
 import {
+  enrolledDataPlaneCapabilities,
   enrolledDataPlaneUrl,
   releaseWorkerCacheDir,
   runWorker,
@@ -1233,5 +1234,21 @@ Deno.test("enrolledDataPlaneUrl: only the origin of an explicit data plane URL i
       {},
     ),
     "https://dp:9443/",
+  );
+});
+
+Deno.test("enrolledDataPlaneCapabilities: an orchestrator that sends none, or no list, offers none", () => {
+  assertEquals(enrolledDataPlaneCapabilities({}), []);
+  assertEquals(
+    enrolledDataPlaneCapabilities({
+      capabilities: "data.contentRef" as unknown as string[],
+    }),
+    [],
+  );
+  assertEquals(
+    enrolledDataPlaneCapabilities({
+      capabilities: ["data.contentRef", 7 as unknown as string],
+    }),
+    ["data.contentRef"],
   );
 });

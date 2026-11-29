@@ -27,6 +27,7 @@ import { DispatchParamsSchema } from "../domain/remote/protocol.ts";
 export const RunnerBootstrapParamsSchema = z.object({
   sessionCredential: z.string().min(1),
   dataPlaneUrl: z.string().min(1),
+  dataPlaneCapabilities: z.array(z.string().min(1).max(64)).max(32).optional(),
   cacheDirPath: z.string().min(1),
   /**
    * made by the supervisor and removed once the runner exits, so a killed
