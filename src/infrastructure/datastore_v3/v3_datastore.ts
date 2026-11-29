@@ -33,7 +33,10 @@ import {
   ReadModelApplyRefusedError,
   ReadModelCatchUpUnreachableError,
 } from "../../domain/datastore_v3/read_model.ts";
-import { isNetworkFailure } from "./network_failure.ts";
+import {
+  isNetworkFailure,
+  isTransientStorageFailure,
+} from "./network_failure.ts";
 import { CommitRejectedError } from "../../domain/datastore_v3/partition.ts";
 import {
   V3_SERVE_UNREACHABLE_CODE,
@@ -65,7 +68,10 @@ import {
   type ChunkCollectionReport,
   ChunkCollector,
 } from "../../domain/datastore_v3/chunk_collector.ts";
-import { ChunkStore } from "../../domain/datastore_v3/chunk_store.ts";
+import {
+  type ChunkReadRetryPolicy,
+  ChunkStore,
+} from "../../domain/datastore_v3/chunk_store.ts";
 import type { ConfigEditBases } from "../../domain/datastore_v3/config_edit_bases.ts";
 import { PartitionKey } from "../../domain/datastore_v3/partition_key.ts";
 import { RecordKey } from "../../domain/datastore_v3/record_key.ts";
@@ -291,6 +297,26 @@ export function v3OutboxPath(commitsDbPath: string): string {
 }
 
 const logger = getSwampLogger(["datastore", "v3"]);
+
+/**
+ * under 24 s of backoff in all: a catch-up holds the read model while it waits,
+ * and an outage outlasting this still fails the read
+ */
+export function chunkReadRetryPolicy(
+  overrides: Partial<ChunkReadRetryPolicy> = {},
+): ChunkReadRetryPolicy {
+  return {
+    attempts: 8,
+    baseDelayMs: 250,
+    maxDelayMs: 8_000,
+    isTransient: isTransientStorageFailure,
+    onRetry: ({ namespace, sha256, attempt, attempts, delayMs, error }) => {
+      logger
+        .warn`Reading chunk ${sha256} of storage namespace ${namespace} failed (attempt ${attempt} of ${attempts}); retrying in ${delayMs} ms: ${error}`;
+    },
+    ...overrides,
+  };
+}
 
 /**
  * a compacted version's file larger than this is not restated for an offline
@@ -1051,7 +1077,9 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
   const storage =
     datastoreProcessState().faultsForTesting?.wrapStorage?.(baseStorage) ??
       baseStorage;
-  const chunkStore = new ChunkStore(storage);
+  const chunkStore = new ChunkStore(storage, {
+    readRetry: chunkReadRetryPolicy(),
+  });
   const stateDir = readModelStateDir(repoDir);
   ensureDirSync(stateDir);
   const units = checkoutUnitsFor(stateDir);

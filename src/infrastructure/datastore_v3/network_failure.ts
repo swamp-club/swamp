@@ -63,6 +63,37 @@ export function isNetworkFailure(error: unknown): boolean {
   return false;
 }
 
+/**
+ * worth trying again: a network failure, a timeout, or an HTTP 5xx or 429 the
+ * error or its cause carries as a numeric httpStatusCode or status; the first
+ * status found decides, and an unknown shape is not transient
+ */
+export function isTransientStorageFailure(error: unknown): boolean {
+  if (isNetworkFailure(error)) return true;
+  let current = error;
+  for (let depth = 0; depth < MAX_DEPTH; depth++) {
+    if (!(current instanceof Error)) return false;
+    if (current.name === "TimeoutError") return true;
+    const status = httpStatusOf(current);
+    if (status !== undefined) {
+      return status === 429 || (status >= 500 && status <= 599);
+    }
+    current = current.cause;
+  }
+  return false;
+}
+
+function httpStatusOf(error: Error): number | undefined {
+  const { httpStatusCode, status } = error as {
+    httpStatusCode?: unknown;
+    status?: unknown;
+  };
+  for (const value of [httpStatusCode, status]) {
+    if (typeof value === "number" && Number.isInteger(value)) return value;
+  }
+  return undefined;
+}
+
 const ACCESS_DENIED_CODES: ReadonlySet<string> = new Set([
   "EACCES",
   "EPERM",

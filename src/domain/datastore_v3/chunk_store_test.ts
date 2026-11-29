@@ -30,6 +30,8 @@ import {
   ChunkIntegrityError,
   ChunkMissingError,
   ChunkPutError,
+  type ChunkReadRetry,
+  type ChunkReadRetryPolicy,
   ChunkStore,
   type ContentRangeReader,
   storageNamespaceOf,
@@ -835,4 +837,187 @@ Deno.test("ChunkStore.prefetch: a storage that does not keep what it fetches is 
     new AbortController().signal,
   );
   assertEquals(reads, []);
+});
+
+const httpError = (status: number, message = `HTTP ${status}`) =>
+  Object.assign(new Error(message), { httpStatusCode: status });
+
+// throws the queued failures, one per get, before reading the chunk
+function failingGets(storage: MemoryStorage, failures: unknown[]): {
+  gets: () => number;
+} {
+  let gets = 0;
+  const get = storage.get.bind(storage);
+  storage.get = (namespace, sha256, signal) => {
+    gets++;
+    if (failures.length > 0) return Promise.reject(failures.shift());
+    return get(namespace, sha256, signal);
+  };
+  return { gets: () => gets };
+}
+
+function retryPolicy(
+  sleeps: number[],
+  overrides: Partial<ChunkReadRetryPolicy> = {},
+): ChunkReadRetryPolicy {
+  return {
+    attempts: 4,
+    baseDelayMs: 100,
+    maxDelayMs: 300,
+    isTransient: (error) => {
+      const status = (error as { httpStatusCode?: unknown }).httpStatusCode;
+      return typeof status === "number" && status >= 500;
+    },
+    sleep: (ms) => {
+      sleeps.push(ms);
+      return Promise.resolve();
+    },
+    ...overrides,
+  };
+}
+
+Deno.test("ChunkStore.read: a transient failure is retried after a backoff and the content delivered", async () => {
+  const storage = new MemoryStorage();
+  const sleeps: number[] = [];
+  const retries: ChunkReadRetry[] = [];
+  const store = new ChunkStore(storage, {
+    readRetry: retryPolicy(sleeps, { onRetry: (r) => retries.push(r) }),
+  });
+  const content = bytesOf(10);
+  const ref = await store.write(NS, content, live());
+  const unavailable = httpError(503);
+  const { gets } = failingGets(storage, [unavailable]);
+  assertEquals(await readAll(store.read(NS, ref, live())), content);
+  assertEquals(gets(), 2);
+  assertEquals(sleeps.length, 1);
+  assert(sleeps[0] >= 50 && sleeps[0] <= 100, `${sleeps[0]} within [50, 100]`);
+  assertEquals(
+    retries.map(({ sha256, attempt, attempts, error }) => ({
+      sha256,
+      attempt,
+      attempts,
+      error,
+    })),
+    [{ sha256: ref.sha256, attempt: 1, attempts: 4, error: unavailable }],
+  );
+});
+
+Deno.test("ChunkStore.read: a missing chunk, an integrity mismatch and a 4xx are read once, never retried", async () => {
+  const sleeps: number[] = [];
+  const missing = new MemoryStorage();
+  const missingStore = new ChunkStore(missing, {
+    readRetry: retryPolicy(sleeps),
+  });
+  const ref = await missingStore.write(NS, bytesOf(10), live());
+  missing.chunks.clear();
+  const missingGets = failingGets(missing, []);
+  await assertRejects(
+    () => readAll(missingStore.read(NS, ref, live())),
+    ChunkMissingError,
+  );
+  assertEquals(missingGets.gets(), 1);
+
+  const corrupt = new MemoryStorage();
+  const corruptStore = new ChunkStore(corrupt, {
+    readRetry: retryPolicy(sleeps),
+  });
+  await corruptStore.write(NS, bytesOf(10), live());
+  corrupt.chunks.set(`team-a/${ref.sha256}`, bytesOf(10).fill(1));
+  const corruptGets = failingGets(corrupt, []);
+  await assertRejects(
+    () => readAll(corruptStore.read(NS, ref, live())),
+    ChunkIntegrityError,
+  );
+  assertEquals(corruptGets.gets(), 1);
+
+  const refused = new MemoryStorage();
+  const refusedStore = new ChunkStore(refused, {
+    readRetry: retryPolicy(sleeps),
+  });
+  await refusedStore.write(NS, bytesOf(10), live());
+  const notFound = httpError(404);
+  const refusedGets = failingGets(refused, [notFound]);
+  const error = await assertRejects(() =>
+    readAll(refusedStore.read(NS, ref, live()))
+  );
+  assertEquals(error, notFound);
+  assertEquals(refusedGets.gets(), 1);
+  assertEquals(sleeps, []);
+});
+
+Deno.test("ChunkStore.read: retries stop at the attempt limit with backoff growing to its cap, and the last failure surfaces", async () => {
+  const storage = new MemoryStorage();
+  const sleeps: number[] = [];
+  const store = new ChunkStore(storage, { readRetry: retryPolicy(sleeps) });
+  const ref = await store.write(NS, bytesOf(10), live());
+  const { gets } = failingGets(
+    storage,
+    [1, 2, 3, 4, 5].map((n) => httpError(503, `failure ${n}`)),
+  );
+  await assertRejects(
+    () => readAll(store.read(NS, ref, live())),
+    Error,
+    "failure 4",
+  );
+  assertEquals(gets(), 4);
+  assertEquals(sleeps.length, 3);
+  sleeps.forEach((ms, index) => {
+    const ceiling = Math.min(300, 100 * 2 ** index);
+    assert(
+      ms >= ceiling / 2 && ms <= ceiling,
+      `retry ${index + 1}: ${ms} within [${ceiling / 2}, ${ceiling}]`,
+    );
+  });
+});
+
+Deno.test("ChunkStore.read: an abort during the backoff rejects at once with its reason", async () => {
+  const storage = new MemoryStorage();
+  const controller = new AbortController();
+  const store = new ChunkStore(storage, {
+    readRetry: {
+      attempts: 6,
+      baseDelayMs: 60_000,
+      maxDelayMs: 60_000,
+      isTransient: () => true,
+      // aborted only once the backoff's wait has begun
+      onRetry: () =>
+        queueMicrotask(() => controller.abort(new Error("stopped"))),
+    },
+  });
+  const ref = await store.write(NS, bytesOf(10), live());
+  const { gets } = failingGets(storage, [httpError(503), httpError(503)]);
+  await assertRejects(
+    () => readAll(store.read(NS, ref, controller.signal)),
+    Error,
+    "stopped",
+  );
+  assertEquals(gets(), 1);
+});
+
+Deno.test("ChunkStore.read: without a retry policy a failed read surfaces at once", async () => {
+  const storage = new MemoryStorage();
+  const store = new ChunkStore(storage);
+  const ref = await store.write(NS, bytesOf(10), live());
+  const unavailable = httpError(503);
+  const { gets } = failingGets(storage, [unavailable]);
+  const error = await assertRejects(() => readAll(store.read(NS, ref, live())));
+  assertEquals(error, unavailable);
+  assertEquals(gets(), 1);
+});
+
+Deno.test("ChunkStore: refuses a read retry with no attempts or a cap below its base delay", () => {
+  for (
+    const policy of [
+      retryPolicy([], { attempts: 0 }),
+      retryPolicy([], { attempts: 1.5 }),
+      retryPolicy([], { baseDelayMs: -1 }),
+      retryPolicy([], { maxDelayMs: 50 }),
+    ]
+  ) {
+    assertThrows(
+      () => new ChunkStore(new MemoryStorage(), { readRetry: policy }),
+      Error,
+      "chunk read retry",
+    );
+  }
 });
