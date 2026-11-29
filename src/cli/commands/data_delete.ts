@@ -118,7 +118,7 @@ export const dataDeleteCommand = withRemoteOptions(
     .option("-y, --yes", "Skip confirmation prompt")
     .option(
       "-f, --force",
-      "Skip confirmation, and delete even a result a log still shows",
+      "Skip confirmation, and delete even a result a log still shows (not an alias for --yes)",
     ),
 ).action(
   async function (
