@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { createHash } from "node:crypto";
+import { yieldToEventLoop } from "../stream/async_queue.ts";
 import { existsSync } from "@std/fs";
 import { join, relative, resolve, SEPARATOR } from "@std/path";
 import { dirname as posixDirname } from "@std/path/posix";
@@ -94,6 +96,7 @@ import {
   type DeclaredGarbageBatchOptions,
   type DeclaredGarbageBatchResult,
   type DeferredWriteReceipt,
+  type FinalizeVersionOptions,
   type FindAllForTypeOptions,
   type FindAllGlobalOptions,
   type FindVersionsCreatedBeforeOptions,
@@ -253,6 +256,21 @@ function hasVersionMetadataSync(versionDir: string): boolean {
  * data name, so it cannot collide
  */
 export const VERSION_FLOOR_SUFFIX = "..version-floor";
+
+const CHECKSUM_SLICE_BYTES = 16 * 1024 * 1024;
+
+/**
+ * hashed in place, a slice at a time with an event-loop turn between: a copy
+ * of a large record doubles its memory, and one long hash starves a lease's renewal
+ */
+export async function checksumOf(content: Uint8Array): Promise<string> {
+  const hash = createHash("sha256");
+  for (let at = 0; at < content.byteLength; at += CHECKSUM_SLICE_BYTES) {
+    if (at > 0) await yieldToEventLoop();
+    hash.update(content.subarray(at, at + CHECKSUM_SLICE_BYTES));
+  }
+  return hash.digest("hex");
+}
 
 export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
   private readonly baseDir: string;
@@ -2244,7 +2262,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       contentPath: string;
       priorVersions: number[];
       durable?: boolean;
-      syncContent?: (file: Deno.FsFile) => Promise<void>;
+      syncContent?: (file: Deno.FsFile, temp?: string) => Promise<void>;
     }
   > {
     if (isReservedDataName(data.name)) {
@@ -2306,8 +2324,8 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         priorVersions,
         durable: sync !== undefined,
         ...(syncFile === undefined ? {} : {
-          syncContent: (file: Deno.FsFile) =>
-            syncFile(file, { temp: contentPath, target: contentPath }),
+          syncContent: (file: Deno.FsFile, temp?: string) =>
+            syncFile(file, { temp: temp ?? contentPath, target: contentPath }),
         }),
       };
     });
@@ -2319,8 +2337,8 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     data: Data,
     version: number,
     priorVersions?: number[],
-    options?: { contentSynced?: boolean },
-  ): Promise<{ size: number; checksum: string }> {
+    options?: FinalizeVersionOptions,
+  ): Promise<{ size: number; checksum: string; sha256?: string }> {
     return await this.staged({
       kind: "write",
       path: this.getPath(type, modelId, data.name, version),
@@ -2332,9 +2350,8 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         version,
       );
 
-      const content = await Deno.readFile(contentPath);
-      const size = content.length;
-      const checksum = await this.computeChecksum(content);
+      const { size, checksum } = options?.written ??
+        await this.measureContent(type, modelId, data.name, version);
       const sync = this.durableSync({
         type,
         modelId,
@@ -2417,8 +2434,40 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         );
       }
 
-      return { size, checksum };
+      return typedStagingActive(this.markDirty)
+        ? { size, checksum, sha256: checksum }
+        : { size, checksum };
     });
+  }
+
+  private async measureContent(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version: number,
+  ): Promise<{ size: number; checksum: string }> {
+    const content = await this.readContentForFinalize(
+      type,
+      modelId,
+      dataName,
+      version,
+    );
+    return {
+      size: content.length,
+      checksum: await this.computeChecksum(content),
+    };
+  }
+
+  /** a seam, so a test can count the reads finalize makes */
+  protected readContentForFinalize(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version: number,
+  ): Promise<Uint8Array> {
+    return Deno.readFile(
+      this.getContentPath(type, modelId, dataName, version),
+    );
   }
 
   async finalizeVersionDeferred(
@@ -2427,7 +2476,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     data: Data,
     version: number,
     _priorVersions?: number[],
-    options?: { contentSynced?: boolean },
+    options?: FinalizeVersionOptions,
   ): Promise<
     { receipt: DeferredWriteReceipt; size: number; checksum: string }
   > {
@@ -2441,9 +2490,8 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         data.name,
         version,
       );
-      const content = await Deno.readFile(contentPath);
-      const size = content.length;
-      const checksum = await this.computeChecksum(content);
+      const { size, checksum } = options?.written ??
+        await this.measureContent(type, modelId, data.name, version);
       const sync = this.durableSync({
         type,
         modelId,
@@ -4606,14 +4654,8 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     );
   }
 
-  private async computeChecksum(content: Uint8Array): Promise<string> {
-    const buffer = new ArrayBuffer(content.length);
-    new Uint8Array(buffer).set(content);
-    const hashBuffer = await crypto.subtle.digest("SHA-256", buffer);
-    const hashArray = new Uint8Array(hashBuffer);
-    return Array.from(hashArray)
-      .map((b) => b.toString(16).padStart(2, "0"))
-      .join("");
+  private computeChecksum(content: Uint8Array): Promise<string> {
+    return checksumOf(content);
   }
 }
 

@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { createHash } from "node:crypto";
+import { dirname, join } from "@std/path";
 import { z } from "zod";
 import { getLogger } from "@logtape/logtape";
 import {
@@ -90,10 +92,15 @@ import {
   ResourceTooLargeError,
 } from "../data/resource_size_policy.ts";
 import { resourceLoadGuardOf } from "../data/resource_load_guard.ts";
+import { StreamingJson } from "./streaming_json.ts";
 import { escapeLogTemplate } from "../../infrastructure/logging/logger.ts";
 
 const logger = getLogger(["swamp", "data-writer"]);
 const resourceSizeLogger = getLogger(["swamp", "data", "resource-size"]);
+
+type AllocatedVersion = Awaited<
+  ReturnType<UnifiedDataRepository["allocateVersion"]>
+>;
 
 export class DefaultDataWriter implements DataWriter {
   readonly dataId: DataId;
@@ -105,15 +112,7 @@ export class DefaultDataWriter implements DataWriter {
   private readonly options: ResolvedDataWriterOptions;
   private readonly callbacks: DataWriterCallbacks;
 
-  private allocated:
-    | {
-      version: number;
-      contentPath: string;
-      priorVersions: number[];
-      durable?: boolean;
-      syncContent?: (file: Deno.FsFile) => Promise<void>;
-    }
-    | null = null;
+  private allocated: AllocatedVersion | null = null;
   /**
    * whether writeStream synced the content on its own handle, so finalize need
    * not have the repository sync it
@@ -251,72 +250,128 @@ export class DefaultDataWriter implements DataWriter {
 
     const data = this.createDataEntity();
     this.data = data;
-    this.allocated = await this.repo.allocateVersion(
+    const allocated = await this.repo.allocateVersion(
       this.modelType,
       this.modelId,
       data,
       { deferred: this.deferred },
     );
-
-    const file = await Deno.open(this.allocated.contentPath, {
-      write: true,
-      create: true,
-      truncate: true,
-    });
+    this.allocated = allocated;
 
     try {
-      const reader = stream.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
+      const written = await this.streamContent(
+        allocated,
+        stream,
+        options?.onLine,
+      );
+      return await this.finalizeAllocated(written);
+    } catch (error) {
+      await this.rollBackAllocated(allocated.version);
+      throw error;
+    }
+  }
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
+  /**
+   * written to a temp file renamed over contentPath once whole, as readers take
+   * a short content file for one still to hydrate; hashed and counted as it goes
+   */
+  private async streamContent(
+    allocated: AllocatedVersion,
+    stream: ReadableStream<Uint8Array>,
+    onLine: ((line: string) => void) | undefined,
+  ): Promise<{ size: number; checksum: string }> {
+    const { contentPath } = allocated;
+    const tempPath = join(dirname(contentPath), `.${crypto.randomUUID()}.tmp`);
+    const hash = createHash("sha256");
+    let size = 0;
+    try {
+      const file = await Deno.open(tempPath, { write: true, createNew: true });
+      try {
+        const reader = stream.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
 
-        await file.write(value);
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
 
-        if (options?.onLine || this.callbacks.onLine) {
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split("\n");
-
-          for (let i = 0; i < lines.length - 1; i++) {
-            const line = lines[i];
-            options?.onLine?.(line);
-            this.callbacks.onLine?.(this.name, line);
+          hash.update(value);
+          size += value.byteLength;
+          let flushed = 0;
+          while (flushed < value.byteLength) {
+            flushed += await file.write(value.subarray(flushed));
           }
 
-          buffer = lines[lines.length - 1];
-        }
-      }
+          if (onLine || this.callbacks.onLine) {
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split("\n");
 
-      if (buffer && (options?.onLine || this.callbacks.onLine)) {
-        options?.onLine?.(buffer);
-        this.callbacks.onLine?.(this.name, buffer);
-      }
+            for (let i = 0; i < lines.length - 1; i++) {
+              const line = lines[i];
+              onLine?.(line);
+              this.callbacks.onLine?.(this.name, line);
+            }
 
-      // sync on the writing handle through the repository policy, as Linux
-      // reports a write-back error only to handles open at the time; outside
-      // finally so a sync error never hides a stream error
-      if (this.allocated.durable) {
-        try {
-          await (this.allocated.syncContent ?? ((f) => f.sync()))(file);
-        } catch (error) {
-          const reason = error instanceof Error ? error.message : String(error);
-          throw markErrorPaths(
-            new Error(
-              `Could not sync ${this.allocated.contentPath} to disk: ${reason}.`,
-              { cause: error },
-            ),
-            [this.allocated.contentPath],
-          );
+            buffer = lines[lines.length - 1];
+          }
         }
-        this.contentSynced = true;
+
+        if (buffer && (onLine || this.callbacks.onLine)) {
+          onLine?.(buffer);
+          this.callbacks.onLine?.(this.name, buffer);
+        }
+
+        // sync on the writing handle through the repository policy, as Linux
+        // reports a write-back error only to handles open at the time; outside
+        // finally so a sync error never hides a stream error
+        if (allocated.durable) {
+          try {
+            await (allocated.syncContent ?? ((f) => f.sync()))(file, tempPath);
+          } catch (error) {
+            const reason = error instanceof Error
+              ? error.message
+              : String(error);
+            throw markErrorPaths(
+              new Error(
+                `Could not sync ${contentPath} to disk: ${reason}.`,
+                { cause: error },
+              ),
+              [contentPath],
+            );
+          }
+          this.contentSynced = true;
+        }
+      } finally {
+        file.close();
       }
-    } finally {
-      file.close();
+      await Deno.rename(tempPath, contentPath);
+    } catch (error) {
+      await Deno.remove(tempPath).catch(() => {});
+      throw error;
     }
+    return { size, checksum: hash.digest("hex") };
+  }
 
-    return this.finalize();
+  /**
+   * a failed streamed save leaves no version; a rollback error is logged so
+   * the save's own error reaches the caller
+   */
+  private async rollBackAllocated(version: number): Promise<void> {
+    try {
+      await this.repo.rollbackVersions([{
+        type: this.modelType,
+        modelId: this.modelId,
+        dataName: this.name,
+        version,
+      }]);
+    } catch (rollbackError) {
+      logger
+        .warn`Rolling back ${this.name} v${version} after its write failed failed: ${rollbackError}`;
+      return;
+    }
+    this.allocated = null;
+    this.data = null;
+    this.contentSynced = false;
   }
 
   async getFilePath(): Promise<string> {
@@ -337,7 +392,13 @@ export class DefaultDataWriter implements DataWriter {
     return this.allocated.contentPath;
   }
 
-  async finalize(): Promise<DataHandle> {
+  finalize(): Promise<DataHandle> {
+    return this.finalizeAllocated(undefined);
+  }
+
+  private async finalizeAllocated(
+    written: { size: number; checksum: string } | undefined,
+  ): Promise<DataHandle> {
     this.ensureNotFinalized();
 
     if (!this.allocated || !this.data) {
@@ -353,24 +414,29 @@ export class DefaultDataWriter implements DataWriter {
         this.data,
         this.allocated.version,
         this.allocated.priorVersions,
-        { contentSynced: this.contentSynced },
+        { contentSynced: this.contentSynced, ...(written ? { written } : {}) },
       );
       this.deferredReceipt = receipt;
       this.finalized = true;
       return this.buildHandle(this.allocated.version, size);
     }
 
-    const { size, checksum: _checksum } = await this.repo.finalizeVersion(
+    const { size, sha256 } = await this.repo.finalizeVersion(
       this.modelType,
       this.modelId,
       this.data,
       this.allocated.version,
       this.allocated.priorVersions,
-      { contentSynced: this.contentSynced },
+      { contentSynced: this.contentSynced, ...(written ? { written } : {}) },
     );
 
     this.finalized = true;
-    return this.buildHandle(this.allocated.version, size);
+    // as writeAll reports it: only what was hashed as it was written
+    return this.buildHandle(
+      this.allocated.version,
+      size,
+      written ? sha256 : undefined,
+    );
   }
 
   private get ownerDefinition(): OwnerDefinition {
@@ -1401,33 +1467,45 @@ export function createResourceWriter(
       sensitiveVaultReferences(value, sensitiveFields)
         .map((ref) => JSON.stringify([ref.vaultName, ref.key])).sort();
     const generatedReferences = referenceIds(data);
-    const serialized = redactor?.hasSecrets
-      ? redactOutsideVaultReferences(
-        data,
-        vaultedPaths,
-        redactor,
-        effectiveSpec.sensitiveOutput === true,
-      )
-      : JSON.stringify(data);
-    if (vaultedPaths.length > 0) {
-      // redaction keeps the payload valid JSON
-      const persisted: unknown = JSON.parse(serialized);
-      if (
-        persisted === null || typeof persisted !== "object" ||
-        Array.isArray(persisted) ||
-        JSON.stringify(referenceIds(persisted as Record<string, unknown>)) !==
-          JSON.stringify(generatedReferences)
-      ) {
-        throw new Error(
-          "Cannot persist sensitive data: serialization or redaction changed the generated vault references.",
-        );
+    // the whole path redacts and checks references on the whole text; anything
+    // else streams, so a large resource is never held as JSON text and bytes
+    let encoded: Uint8Array | undefined;
+    let json: StreamingJson | undefined;
+    if (redactor?.hasSecrets || vaultedPaths.length > 0) {
+      const serialized = redactor?.hasSecrets
+        ? redactOutsideVaultReferences(
+          data,
+          vaultedPaths,
+          redactor,
+          effectiveSpec.sensitiveOutput === true,
+        )
+        : JSON.stringify(data);
+      if (vaultedPaths.length > 0) {
+        // redaction keeps the payload valid JSON
+        const persisted: unknown = JSON.parse(serialized);
+        if (
+          persisted === null || typeof persisted !== "object" ||
+          Array.isArray(persisted) ||
+          JSON.stringify(
+              referenceIds(persisted as Record<string, unknown>),
+            ) !==
+            JSON.stringify(generatedReferences)
+        ) {
+          throw new Error(
+            "Cannot persist sensitive data: serialization or redaction changed the generated vault references.",
+          );
+        }
+        resolvedTags[SENSITIVE_FIELDS_VERSION_TAG] = SENSITIVE_FIELDS_VERSION;
       }
-      resolvedTags[SENSITIVE_FIELDS_VERSION_TAG] = SENSITIVE_FIELDS_VERSION;
+      encoded = new TextEncoder().encode(serialized);
+    } else {
+      json = StreamingJson.resolve(data);
+      if (!json.streams) encoded = json.bytes();
     }
+    const byteLength = encoded?.length ?? json!.byteLength();
 
-    const encoded = new TextEncoder().encode(serialized);
     const policy = await effectiveSizePolicy();
-    const verdict = policy.classify(encoded.length);
+    const verdict = policy.classify(byteLength);
     if (verdict !== "ok") {
       const written = {
         modelType: modelType.normalized,
@@ -1439,7 +1517,7 @@ export function createResourceWriter(
       if (verdict === "refuse") {
         throw new ResourceTooLargeError(
           written,
-          encoded.length,
+          byteLength,
           policy.maxBytes!,
         );
       }
@@ -1448,7 +1526,7 @@ export function createResourceWriter(
         sizeWarned.add(warnKey);
         resourceSizeLogger.warn(escapeLogTemplate(
           `${describeWrittenResource(written)} is ${
-            describeByteCount(encoded.length)
+            describeByteCount(byteLength)
           }, past the ${
             describeByteCount(policy.warnBytes)
           } warning threshold; runs that load many resources this large together can run out of memory. ` +
@@ -1495,7 +1573,9 @@ export function createResourceWriter(
       deferred,
     );
 
-    const handle = await writer.writeAll(encoded);
+    const handle = encoded
+      ? await writer.writeAll(encoded)
+      : await writer.writeStream(ReadableStream.from(json!.chunks()));
     if (!attributeBudget || attributeBudget.admit(handle.size)) {
       handle.attributes = { ...data };
     } else if (!attributesOmittedLogged) {
@@ -2699,13 +2779,9 @@ export function createFileWriterFactory(
     writers.push(writer);
 
     const originalWriteAll = writer.writeAll.bind(writer);
+    const originalWriteStream = writer.writeStream.bind(writer);
     const originalFinalize = writer.finalize.bind(writer);
-
-    // Only wrap the terminal methods (writeAll, finalize) — writeText delegates
-    // to writeAll and writeStream delegates to finalize, so wrapping those too
-    // would record each handle twice.
-    writer.writeAll = async (content: Uint8Array) => {
-      const handle = await originalWriteAll(content);
+    const recorded = (handle: DataHandle): DataHandle => {
       handles.push(handle);
       const receipt = writer.getDeferredReceipt();
       if (receipt) {
@@ -2714,15 +2790,13 @@ export function createFileWriterFactory(
       return handle;
     };
 
-    writer.finalize = async () => {
-      const handle = await originalFinalize();
-      handles.push(handle);
-      const receipt = writer.getDeferredReceipt();
-      if (receipt) {
-        deferredReceipts.push(receipt);
-      }
-      return handle;
-    };
+    // Only the terminal methods are wrapped: writeText delegates to writeAll,
+    // so wrapping it too would record its handle twice.
+    writer.writeAll = async (content: Uint8Array) =>
+      recorded(await originalWriteAll(content));
+    writer.writeStream = async (stream, options) =>
+      recorded(await originalWriteStream(stream, options));
+    writer.finalize = async () => recorded(await originalFinalize());
 
     return writer;
   };

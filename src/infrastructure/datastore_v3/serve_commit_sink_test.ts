@@ -22,7 +22,7 @@ import { ServeNotLeaderError } from "../../domain/datastore_v3/serve_leader.ts";
 import { join } from "@std/path";
 import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { BlobRef } from "../../domain/datastore_v3/blob_ref.ts";
-import type { Commit } from "../../domain/datastore_v3/commit.ts";
+import { Commit } from "../../domain/datastore_v3/commit.ts";
 import { CommitRejectedError } from "../../domain/datastore_v3/partition.ts";
 import {
   blobPut,
@@ -49,6 +49,7 @@ import {
   CommitOutcomeUnknownError,
   createServeCommitSink,
   MAX_CARRIED_CHUNKS,
+  MAX_INLINE_CARRIED_BYTES,
   MAY_LAND_RESENDS,
   SERVE_SEQ_GAP_ATTEMPTS,
 } from "./serve_commit_sink.ts";
@@ -1283,4 +1284,192 @@ Deno.test("createServeCommitSink: a forwarded commit that may have run is sent o
     clearServeUnreachableLatches();
     resetCommandLandedForTesting();
   }
+});
+
+const LARGE_CONTENT_BYTES = 70 * 1024 * 1024;
+
+Deno.test("createServeCommitSink: a commit sent alone carries at most its inline byte budget and puts the rest ahead (swamp-club#5180)", async () => {
+  await withCheckout(async ({ serve, cache, sink }) => {
+    const uow = createCommitLogUnitOfWork(
+      contextHook(),
+      unitOptions(sink, cache),
+    );
+    await uow.stageOp({
+      partition: MODEL,
+      put: {
+        intent: modelIntent({ kind: "data.save", name: "big", version: 1 }),
+        key: dataKey("big", 1),
+        content: bytesOf(LARGE_CONTENT_BYTES),
+      },
+    });
+    await uow.commit();
+
+    const [posted] = serve.posted;
+    const inlineBytes = posted.chunks.reduce(
+      (total, sha256) => total + serve.chunks.get(sha256)!.byteLength,
+      0,
+    );
+    assert(
+      inlineBytes <= MAX_INLINE_CARRIED_BYTES,
+      `carried ${inlineBytes} bytes inline`,
+    );
+    assert(serve.uploads.length > 0, "the rest went ahead");
+    const refs = (await Commit.fromJSON(serve.commitAt(MODEL, 1)!)).chunkRefs();
+    const sent = [...posted.chunks, ...serve.uploads.map((u) => u.sha256)];
+    assertEquals(new Set(sent), new Set(refs), "every chunk reached serve");
+    assertEquals(sent.length, new Set(refs).size, "each chunk sent once");
+  });
+});
+
+Deno.test("createServeCommitSink: a batch whose new chunks pass the batch budget still goes as one batch, carrying at most the budget and putting the rest ahead (swamp-club#5180)", async () => {
+  await withCheckout(async ({ serve, cache, sink }) => {
+    serve.takesBatches = true;
+    const uow = createCommitLogUnitOfWork(
+      contextHook(),
+      unitOptions(sink, cache),
+    );
+    await uow.stageOp({
+      partition: MODEL,
+      put: {
+        intent: modelIntent({ kind: "data.save", name: "big", version: 1 }),
+        key: dataKey("big", 1),
+        content: bytesOf(LARGE_CONTENT_BYTES),
+      },
+    });
+    await uow.stageOp({ partition: runPartition(), op: await runPut("r") });
+    await uow.commit();
+
+    assertEquals(serve.batches.length, 1, "sent as a batch, not given up");
+    assert(serve.uploads.length > 0, "chunks past the budget went ahead");
+    const inlineBytes = serve.posted.flatMap((posted) => posted.chunks).reduce(
+      (total, sha256) => total + serve.chunks.get(sha256)!.byteLength,
+      0,
+    );
+    assert(
+      inlineBytes <= MAX_INLINE_CARRIED_BYTES,
+      `the batch carried ${inlineBytes} bytes inline`,
+    );
+  });
+});
+
+const BIG_CHUNK_BYTES = 10 * 1024 * 1024;
+
+/** a commit of count 10 MiB chunks, cached here */
+async function bigChunkedCommit(
+  cache: CachedServeStorage,
+  count = 5,
+): Promise<{ commit: Commit; hashes: string[] }> {
+  const signal = new AbortController().signal;
+  const parts: { sha256: string; size: number }[] = [];
+  for (let i = 0; i < count; i++) {
+    const bytes = new Uint8Array(BIG_CHUNK_BYTES).fill(i + 1);
+    const digest = new Uint8Array(
+      await crypto.subtle.digest("SHA-256", bytes),
+    );
+    const sha256 = Array.from(digest, (b) => b.toString(16).padStart(2, "0"))
+      .join("");
+    await cache.put("_default", sha256, bytes, signal);
+    parts.push({ sha256, size: BIG_CHUNK_BYTES });
+  }
+  const blob = BlobRef.create({
+    sha256: await sha256Of("big-whole"),
+    size: parts.length * BIG_CHUNK_BYTES,
+    parts,
+  });
+  const commit = modelCommit(1, [await blobPut("big", 1, blob)], {
+    fence: 3,
+    principal: "local-should-not-be-sent",
+  });
+  return { commit, hashes: parts.map((part) => part.sha256) };
+}
+
+Deno.test("createServeCommitSink: chunks serve lost before the commit are resent within the inline budget, the rest put ahead (swamp-club#5180)", async () => {
+  await withCheckout(async ({ serve, cache, sink }) => {
+    // thirteen chunks: six ride inline, seven go ahead and are then lost, so
+    // the resend names more than one commit's inline budget
+    const { commit, hashes } = await bigChunkedCommit(cache, 13);
+    serve.postFaults.push({ kind: "collect", hashes });
+
+    assertEquals(await sink.append(commit), { kind: "appended", seq: 1 });
+    assertEquals(serve.posted.length, 2, "sent, then resent once");
+    for (const posted of serve.posted) {
+      assert(
+        posted.chunks.length * BIG_CHUNK_BYTES <= MAX_INLINE_CARRIED_BYTES,
+        `carried ${posted.chunks.length} chunks inline`,
+      );
+    }
+    for (const hash of hashes) {
+      assert(serve.chunks.has(hash), "serve holds every chunk");
+    }
+  });
+});
+
+Deno.test("createServeCommitSink: chunk uploads serve keeps failing count toward the commit's attempts, then it fails without sending (swamp-club#5180)", async () => {
+  await withCheckout(async ({ serve, cache, sink }) => {
+    const { commit } = await bigChunkedCommit(cache, 13);
+    serve.failsPuts = new ServeUpstreamError(
+      500,
+      "internal_error",
+      "Internal error",
+    );
+    for (let attempt = 1; attempt <= CARRIED_SEND_ATTEMPTS; attempt++) {
+      const error = await assertRejects(() => sink.append(commit));
+      assert(error instanceof ServeUpstreamError, `attempt ${attempt}`);
+    }
+    const uploadsWhenSpent = serve.requests.putChunk;
+    assert(uploadsWhenSpent >= CARRIED_SEND_ATTEMPTS);
+    await assertRejects(() => sink.append(commit), ServeUpstreamError);
+    assertEquals(serve.requests.putChunk, uploadsWhenSpent, "no upload after");
+    assertEquals(serve.requests.postCommit, 0);
+  });
+});
+
+Deno.test("createServeCommitSink: a failed upload on the resend of lost chunks counts once toward the commit's attempts (swamp-club#5180)", async () => {
+  await withCheckout(async ({ serve, cache, sink }) => {
+    const { commit, hashes } = await bigChunkedCommit(cache, 13);
+    serve.postFaults.push({ kind: "collect", hashes });
+    serve.failsPuts = new ServeUpstreamError(
+      500,
+      "internal_error",
+      "Internal error",
+    );
+    // the first send's seven uploads land; every one after fails
+    serve.failsPutsAfter = 7;
+    for (let attempt = 1; attempt <= CARRIED_SEND_ATTEMPTS; attempt++) {
+      const uploads = serve.requests.putChunk;
+      await assertRejects(() => sink.append(commit));
+      assert(serve.requests.putChunk > uploads, `attempt ${attempt} uploads`);
+    }
+    const uploadsWhenSpent = serve.requests.putChunk;
+    const postsWhenSpent = serve.requests.postCommit;
+    await assertRejects(() => sink.append(commit), ServeUpstreamError);
+    assertEquals(serve.requests.putChunk, uploadsWhenSpent, "no upload after");
+    assertEquals(serve.requests.postCommit, postsWhenSpent, "no post after");
+  });
+});
+
+Deno.test("createServeCommitSink: a cache read that fails while chunks are put ahead returns only once those uploads have settled (swamp-club#5180)", async () => {
+  await withCheckout(async ({ serve, cache, sink }) => {
+    // six ride inline, four go ahead, and the eleventh cannot be read
+    const { commit, hashes } = await bigChunkedCommit(cache, 13);
+    const put = serve.putChunk.bind(serve);
+    let started = 0;
+    let settled = 0;
+    serve.putChunk = async (sha256, bytes, signal, partition) => {
+      started++;
+      // a macrotask later, so a caller that stops waiting returns first
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      settled++;
+      return await put(sha256, bytes, signal, partition);
+    };
+    const get = cache.get.bind(cache);
+    cache.get = (namespace, sha256, signal) =>
+      sha256 === hashes[10]
+        ? Promise.reject(new Error("cache read failed"))
+        : get(namespace, sha256, signal);
+
+    await assertRejects(() => sink.append(commit), Error, "cache read failed");
+    assertEquals(started, 4, "four uploads were in flight");
+    assertEquals(settled, started, "no upload outlived the send");
+  });
 });

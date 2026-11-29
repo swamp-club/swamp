@@ -79,9 +79,6 @@ import { withSpan } from "../tracing/tracer.ts";
 
 const logger = getSwampLogger(["datastore", "v3", "serve"]);
 
-/** chunks one batch carries at most; past it each commit goes alone */
-export const MAX_BATCH_CARRIED_BYTES = 64 * 1024 * 1024;
-
 /**
  * chunks a batch that ends the lease may carry: its hold stops renewing for the
  * request, so a larger one keeps renewing and the lease is released after
@@ -89,6 +86,15 @@ export const MAX_BATCH_CARRIED_BYTES = 64 * 1024 * 1024;
 export const MAX_RELEASE_CARRIED_BYTES = 1024 * 1024;
 
 export const MAX_CARRIED_CHUNKS = 1024;
+
+/**
+ * chunk bytes one request carries, a commit alone or a whole batch, four chunks
+ * as serve stores four at once; the rest go ahead, so a large output is never held whole
+ */
+export const MAX_INLINE_CARRIED_BYTES = 64 * 1024 * 1024;
+
+/** chunks put ahead at once, so a slow bucket still takes them in parallel */
+export const PUT_AHEAD_CONCURRENCY = 4;
 
 /**
  * how many times one process uploads a commit's chunks that serve answers
@@ -270,6 +276,61 @@ export function createServeCommitSink(
     carriedFailures.set(commit.txnId, { count, error });
   };
 
+  /**
+   * each missing chunk is read once: carried in the request while it fits
+   * the byte budget, otherwise put ahead and let go
+   */
+  const inlineOrPut = async (
+    commit: Commit,
+    missing: readonly string[],
+    budgetBytes: number,
+    signal: AbortSignal,
+  ): Promise<{ inline: CommitChunk[]; bytes: number }> => {
+    const inline: CommitChunk[] = [];
+    let bytes = 0;
+    const inFlight = new Set<Promise<void>>();
+    let failed: { chunk: CommitChunk; error: unknown } | undefined;
+    try {
+      for (const sha256 of missing) {
+        if (failed !== undefined) break;
+        const [chunk] = await chunksOf(commit, [sha256]);
+        if (
+          inline.length < MAX_CARRIED_CHUNKS &&
+          bytes + chunk.bytes.byteLength <= budgetBytes
+        ) {
+          inline.push(chunk);
+          bytes += chunk.bytes.byteLength;
+          continue;
+        }
+        while (inFlight.size >= PUT_AHEAD_CONCURRENCY) {
+          await Promise.race(inFlight);
+        }
+        const put: Promise<void> = client.putChunk(
+          chunk.sha256,
+          chunk.bytes,
+          signal,
+          commit.partition,
+        ).then(
+          () => {},
+          (error: unknown) => {
+            failed ??= { chunk, error };
+          },
+        ).finally(() => {
+          inFlight.delete(put);
+        });
+        inFlight.add(put);
+      }
+    } finally {
+      // a failed cache read must not leave uploads running past this call
+      await Promise.allSettled(inFlight);
+    }
+    if (failed !== undefined) {
+      noteCarriedFailure(commit, [failed.chunk], failed.error);
+      throw failed.error;
+    }
+    return { inline, bytes };
+  };
+
   const carried = async (
     commit: Commit,
     hashes: readonly string[],
@@ -279,16 +340,12 @@ export function createServeCommitSink(
       ? new Set<string>()
       : await client.hasChunks(hashes, signal);
     const missing = hashes.filter((hash) => !held.has(hash));
-    const framed = missing.slice(0, MAX_CARRIED_CHUNKS);
-    for (const chunk of await chunksOf(commit, missing.slice(framed.length))) {
-      await client.putChunk(
-        chunk.sha256,
-        chunk.bytes,
-        signal,
-        commit.partition,
-      );
-    }
-    return await chunksOf(commit, framed);
+    return (await inlineOrPut(
+      commit,
+      missing,
+      MAX_INLINE_CARRIED_BYTES,
+      signal,
+    )).inline;
   };
 
   const leaseOf = options.leaseOf ?? (() => undefined);
@@ -505,7 +562,14 @@ export function createServeCommitSink(
         // send the named ones once more.
         if (!(error instanceof ServeChunksMissingError)) throw error;
         const named = new Set(error.missing);
-        chunks = await chunksOf(commit, refs.filter((hash) => named.has(hash)));
+        // inlineOrPut counts a failed upload itself; the caller's count must not see the first send's chunks
+        chunks = [];
+        chunks = (await inlineOrPut(
+          commit,
+          refs.filter((hash) => named.has(hash)),
+          MAX_INLINE_CARRIED_BYTES,
+          signal,
+        )).inline;
         return await client.postCommit(
           commit.partition,
           envelope,
@@ -575,20 +639,18 @@ export function createServeCommitSink(
       ? new Set<string>()
       : await client.hasChunks(all, signal);
     const framed: CommitChunk[][] = [];
+    // one budget for the whole batch, so it never loads more than it sends
+    let left = MAX_INLINE_CARRIED_BYTES;
     for (const [index, commit] of commits.entries()) {
       const missing = refsOf[index].filter((hash) => !held.has(hash));
-      const inFrame = missing.slice(0, MAX_CARRIED_CHUNKS);
-      for (
-        const chunk of await chunksOf(commit, missing.slice(inFrame.length))
-      ) {
-        await client.putChunk(
-          chunk.sha256,
-          chunk.bytes,
-          signal,
-          commit.partition,
-        );
-      }
-      framed.push(await chunksOf(commit, inFrame));
+      const { inline, bytes } = await inlineOrPut(
+        commit,
+        missing,
+        left,
+        signal,
+      );
+      left -= bytes;
+      framed.push(inline);
     }
     return framed;
   };
@@ -659,7 +721,6 @@ export function createServeCommitSink(
             (total, chunk) => total + chunk.bytes.byteLength,
             0,
           );
-          if (carriedBytes > MAX_BATCH_CARRIED_BYTES) return undefined;
           // the hold renews through every upload: it is quieted only for a
           // small request, just before it goes, since serve may end the lease
           if (

@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { join } from "@std/path";
+import { dirname, join } from "@std/path";
 import { SecretBagRegistry } from "../vaults/secret_bag_registry.ts";
 import { VaultSecretBag } from "../vaults/vault_secret_bag.ts";
 import {
@@ -59,6 +59,7 @@ import {
   sensitiveVaultReferences,
   stampedTagWarningsOnce,
 } from "./data_writer.ts";
+import { STREAMING_JSON_SLICE_UNITS } from "./streaming_json.ts";
 import { ModelType } from "./model_type.ts";
 import { ResourceAttributeBudget } from "./resource_attribute_budget.ts";
 import { configure, type LogRecord, reset } from "@logtape/logtape";
@@ -74,7 +75,10 @@ import {
 import type { ResourceOutputSpec } from "./model.ts";
 import type { MethodExecutionEvent } from "./method_events.ts";
 import { sensitiveOutputTargetVaults } from "./sensitive_output_vault.ts";
-import type { UnifiedDataRepository } from "../data/repositories.ts";
+import type {
+  FinalizeVersionOptions,
+  UnifiedDataRepository,
+} from "../data/repositories.ts";
 import { SOLO_NAMESPACE } from "../data/namespace.ts";
 import {
   Data,
@@ -6206,12 +6210,12 @@ async function withDurableAllocation(
   durable: boolean | undefined,
   fn: (
     repo: UnifiedDataRepository,
-    finalized: ({ contentSynced?: boolean } | undefined)[],
+    finalized: (FinalizeVersionOptions | undefined)[],
   ) => Promise<void>,
-  syncContent?: (file: Deno.FsFile) => Promise<void>,
+  syncContent?: (file: Deno.FsFile, temp?: string) => Promise<void>,
 ): Promise<void> {
   const tmpFile = await Deno.makeTempFile();
-  const finalized: ({ contentSynced?: boolean } | undefined)[] = [];
+  const finalized: (FinalizeVersionOptions | undefined)[] = [];
   try {
     const repo: UnifiedDataRepository = {
       ...createMockRepo(),
@@ -6256,13 +6260,19 @@ Deno.test("DataWriter.writeStream: on a durable allocation, syncs its own handle
     await createFileWriter("log", "test-log").writeStream(
       streamOf("a\n", "b\n"),
     );
-    assertEquals(finalized, [{ contentSynced: true }]);
+    assertEquals(finalized.map((options) => options?.contentSynced), [true]);
   });
 });
 
 Deno.test("DataWriter.writeStream: syncs through the allocation's syncContent when it has one (swamp-club#4032)", async () => {
-  let synced = 0;
+  const synced: (string | undefined)[] = [];
+  let contentPath = "";
   await withDurableAllocation(true, async (repo, finalized) => {
+    contentPath = (await repo.allocateVersion(
+      modelType,
+      modelId,
+      createMockDataEntity(),
+    )).contentPath;
     const { createFileWriter } = createFileWriterFactory(
       repo,
       modelType,
@@ -6270,12 +6280,14 @@ Deno.test("DataWriter.writeStream: syncs through the allocation's syncContent wh
       testFiles,
     );
     await createFileWriter("log", "test-log").writeStream(streamOf("a\n"));
-    assertEquals(synced, 1);
-    assertEquals(finalized, [{ contentSynced: true }]);
-  }, () => {
-    synced++;
+    assertEquals(finalized.map((options) => options?.contentSynced), [true]);
+  }, (_file, temp) => {
+    synced.push(temp);
     return Promise.resolve();
   });
+  assertEquals(synced.length, 1);
+  assert(synced[0] !== undefined && synced[0] !== contentPath);
+  assertEquals(dirname(synced[0]), dirname(contentPath), "beside the content");
 });
 
 Deno.test("DataWriter.writeStream: a failed syncContent names the content path once", async () => {
@@ -6305,7 +6317,7 @@ Deno.test("DataWriter.writeStream: without a durable allocation, does not claim 
       testFiles,
     );
     await createFileWriter("log", "test-log").writeStream(streamOf("a\n"));
-    assertEquals(finalized, [{ contentSynced: false }]);
+    assertEquals(finalized.map((options) => options?.contentSynced), [false]);
   });
 });
 
@@ -6913,5 +6925,181 @@ Deno.test("stampedTagWarningsOnce: a method's resource and file writers report o
   assertEquals(
     events.filter((e) => e.type === "data_name_portability_warning").length,
     1,
+  );
+});
+
+// past the length at which a string is escaped a slice at a time
+const STREAMED_VALUE = 'é😀"\n'.repeat(STREAMING_JSON_SLICE_UNITS / 4 + 7);
+
+async function withStreamingRepo(
+  policy: ResourceSizePolicy,
+  fn: (
+    repo: UnifiedDataRepository & {
+      saves: Uint8Array[];
+      streamed: string[];
+    },
+  ) => Promise<void>,
+): Promise<void> {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-streamed-resource-" });
+  try {
+    const repo = {
+      ...createMockRepo(),
+      saves: [] as Uint8Array[],
+      streamed: [] as string[],
+      resolveResourceSizePolicy: () => Promise.resolve(policy),
+    };
+    repo.save = (_type, _modelId, _data, content) => {
+      repo.saves.push(content);
+      return Promise.resolve({ version: 1 });
+    };
+    repo.allocateVersion = () => {
+      const contentPath = join(dir, `content-${repo.streamed.length}`);
+      repo.streamed.push(contentPath);
+      return Promise.resolve({ version: 1, contentPath, priorVersions: [] });
+    };
+    repo.finalizeVersion = (...args) =>
+      Promise.resolve({
+        size: args[5]?.written?.size ?? 0,
+        checksum: args[5]?.written?.checksum ?? "",
+      });
+    await fn(repo);
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+}
+
+const streamedResources: Record<string, ResourceOutputSpec> = {
+  item: {
+    schema: z.object({ value: z.string() }),
+    lifetime: "infinite",
+    garbageCollection: 10,
+  },
+  creds: {
+    schema: z.object({
+      secret: z.string().meta({ sensitive: true }),
+      value: z.string(),
+    }),
+    lifetime: "infinite",
+    garbageCollection: 10,
+  },
+};
+
+function streamedWriter(
+  repo: UnifiedDataRepository,
+  options: { redactor?: SecretRedactor; vaultService?: VaultService } = {},
+) {
+  return createResourceWriter(
+    repo,
+    modelType,
+    modelId,
+    streamedResources,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    "big",
+    options.vaultService,
+    "write",
+    undefined,
+    options.redactor,
+    false,
+    Deno.build.os,
+    undefined,
+    undefined,
+    repoResourceSizePolicy(repo),
+  );
+}
+
+/** a secret absent from the data, so the whole path writes what streaming would */
+function absentSecretRedactor(): SecretRedactor {
+  const redactor = new SecretRedactor();
+  redactor.addSecret("absent-secret-value");
+  return redactor;
+}
+
+Deno.test("createResourceWriter: a resource with a long string streams its exact JSON bytes through writeStream, never whole through save", async () => {
+  await withStreamingRepo(ResourceSizePolicy.DEFAULT, async (repo) => {
+    const data = { value: STREAMED_VALUE };
+    const handle = await streamedWriter(repo).writeResource(
+      "item",
+      "blob",
+      data,
+    );
+    const expected = new TextEncoder().encode(JSON.stringify(data));
+    assertEquals(repo.saves.length, 0);
+    assertEquals(repo.streamed.length, 1);
+    assertEquals(await Deno.readFile(repo.streamed[0]), expected);
+    assertEquals(handle.size, expected.length);
+    assertEquals(handle.attributes, data);
+  });
+});
+
+Deno.test("createResourceWriter: registered secrets or vaulted fields keep the whole path, so redaction and reference checks see the whole text", async () => {
+  await withStreamingRepo(ResourceSizePolicy.DEFAULT, async (repo) => {
+    await streamedWriter(repo, { redactor: absentSecretRedactor() })
+      .writeResource("item", "redacted", { value: STREAMED_VALUE });
+    await streamedWriter(repo, { vaultService: createTestVaultService() })
+      .writeResource("creds", "vaulted", {
+        secret: "s3cr3t",
+        value: STREAMED_VALUE,
+      });
+    assertEquals(repo.streamed.length, 0);
+    assertEquals(repo.saves.length, 2);
+    assertEquals(
+      repo.saves[0],
+      new TextEncoder().encode(JSON.stringify({ value: STREAMED_VALUE })),
+    );
+    assert(!new TextDecoder().decode(repo.saves[1]).includes("s3cr3t"));
+  });
+});
+
+Deno.test("createResourceWriter: a streamed resource past maxBytes is refused as the whole path refuses it, before any version is allocated", async () => {
+  await withStreamingRepo(
+    ResourceSizePolicy.create({ warnBytes: 50, maxBytes: 100 }),
+    async (repo) => {
+      const data = { value: STREAMED_VALUE };
+      const streamed = await assertRejects(
+        () => streamedWriter(repo).writeResource("item", "blob", data),
+        ResourceTooLargeError,
+      );
+      const whole = await assertRejects(
+        () =>
+          streamedWriter(repo, { redactor: absentSecretRedactor() })
+            .writeResource("item", "blob", data),
+        ResourceTooLargeError,
+      );
+      assertEquals(
+        streamed.bytes,
+        new TextEncoder().encode(JSON.stringify(data)).length,
+      );
+      assertEquals(streamed.message, whole.message);
+      assertEquals(streamed.bytes, whole.bytes);
+      assertEquals(repo.streamed.length, 0);
+      assertEquals(repo.saves.length, 0);
+    },
+  );
+});
+
+Deno.test("createResourceWriter: a streamed resource past warnBytes warns as the whole path warns", async () => {
+  await withStreamingRepo(
+    ResourceSizePolicy.create({ warnBytes: 100 }),
+    async (repo) => {
+      const data = { value: STREAMED_VALUE };
+      const streamed = await capturingResourceSizeWarnings(async () => {
+        await streamedWriter(repo).writeResource("item", "blob", data);
+      });
+      const whole = await capturingResourceSizeWarnings(async () => {
+        await streamedWriter(repo, { redactor: absentSecretRedactor() })
+          .writeResource("item", "blob", data);
+      });
+      assertEquals(repo.streamed.length, 1);
+      assertEquals(repo.saves.length, 1);
+      assertEquals(streamed.length, 1);
+      assertEquals(streamed, whole);
+    },
   );
 });
