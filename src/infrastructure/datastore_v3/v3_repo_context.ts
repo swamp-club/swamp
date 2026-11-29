@@ -912,43 +912,51 @@ async function ensureV3CopyCurrentNow(
   if (!stale) repoState().currentCopies.add(key);
   if (refresh.restored !== undefined) {
     if (refresh.restored.readModelMoved) {
-      // rebuild from the restored commits and remove files no commit owns,
-      // under the writer lease; a reader that cannot take it replays instead,
-      // leaving the dropped commits' files until a rebuild
-      const rebuilt = handle ?? v3DatastoreFor(repoDir, config);
-      // Before as well as after the replay: this branch does not run again
-      // once the copy state names the restore, so a process killed during
-      // the replay must already have cleared them.
-      await removeStaleOutputSummaries(repoDir);
-      try {
-        const release = mode === "write"
-          ? undefined
-          : await tryAcquireV3WriterLock(config.path, { fenceStore: rebuilt });
-        if (mode === "write" || release !== undefined) {
-          try {
-            await rebuilt.recoverInterruptedWriter(0, undefined, {
-              entry: "rebuilt",
-            });
-          } catch (error) {
-            if (release !== undefined) {
-              await releaseAfterFailure(release, error);
-            }
-            throw error;
-          }
-          await release?.();
-        } else {
-          // files only dropped commits wrote may stay: they go only when the
-          // restored store has compacted history, and then possibly by a reader
-          // without the writer lease
-          await rebuilt.replayEveryCommit();
-        }
-      } finally {
-        // Either way a replay may have put back the records of dropped
-        // commits' parents, beneath rows of what they dropped.
+      await withSpan("swamp.datastore.v3.copy.rebuild", {}, async () => {
+        // rebuild from the restored commits and remove files no commit owns,
+        // under the writer lease; a reader that cannot take it replays instead,
+        // leaving the dropped commits' files until a rebuild
+        const rebuilt = handle ?? v3DatastoreFor(repoDir, config);
+        // Before as well as after the replay: this branch does not run again
+        // once the copy state names the restore, so a process killed during
+        // the replay must already have cleared them.
         await removeStaleOutputSummaries(repoDir);
-      }
+        try {
+          const release = mode === "write"
+            ? undefined
+            : await tryAcquireV3WriterLock(config.path, {
+              fenceStore: rebuilt,
+            });
+          if (mode === "write" || release !== undefined) {
+            try {
+              await rebuilt.recoverInterruptedWriter(0, undefined, {
+                entry: "rebuilt",
+              });
+            } catch (error) {
+              if (release !== undefined) {
+                await releaseAfterFailure(release, error);
+              }
+              throw error;
+            }
+            await release?.();
+          } else {
+            // files only dropped commits wrote may stay: they go only when the
+            // restored store has compacted history, and then possibly by a reader
+            // without the writer lease
+            await rebuilt.replayEveryCommit();
+          }
+        } finally {
+          // Either way a replay may have put back the records of dropped
+          // commits' parents, beneath rows of what they dropped.
+          await removeStaleOutputSummaries(repoDir);
+        }
+      });
     } else if (handle !== undefined) {
-      await handle.catchUp();
+      await withSpan(
+        "swamp.datastore.v3.copy.catch_up",
+        {},
+        () => handle.catchUp(),
+      );
     }
   }
   return stale ? { ...refresh, stale: true } : refresh;

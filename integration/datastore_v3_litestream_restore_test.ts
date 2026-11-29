@@ -468,7 +468,10 @@ Deno.test({
   ignore,
   async fn() {
     await withMachines(async (world) => {
-      const a = await world.machine("a", { captureWarnings: true });
+      const a = await world.machine("a", {
+        captureWarnings: true,
+        captureSpans: true,
+      });
       await a.send({ kind: "write", commits: 2, close: true });
       await a.send({ kind: "write", commits: 1, close: false });
       const sidecars = await a.send({ kind: "pids" }) as number[];
@@ -491,7 +494,18 @@ Deno.test({
       await a.send({ kind: "warnings" });
       const b = await world.machine("b");
       await b.send({ kind: "write", commits: 1, close: true });
+      await a.send({ kind: "spans" });
       await a.send({ kind: "write", commits: 1, close: true });
+      const spans = await a.send({ kind: "spans" }) as string[];
+      for (
+        const name of [
+          "swamp.datastore.v3.restore.compare",
+          "swamp.datastore.v3.copy.rebuild",
+        ]
+      ) {
+        assert(spans.includes(name), `${name} in ${spans.join(", ")}`);
+      }
+      assert(!spans.includes("swamp.datastore.v3.copy.catch_up"));
       const warned = await a.send({ kind: "warnings" }) as string[];
       assert(
         warned.some((message) =>
@@ -501,6 +515,34 @@ Deno.test({
       );
       const c = await world.machine("c");
       assertEquals((await read(c)).commits, 4);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "v3 restore: an open copy whose read model the restore keeps is caught up under its own span, not rebuilt",
+  ignore,
+  async fn() {
+    await withMachines(async (world) => {
+      const a = await world.machine("a", { captureSpans: true });
+      await a.send({ kind: "write", commits: 2, close: true });
+      await a.send({ kind: "catchUp" });
+      const b = await world.machine("b");
+      await b.send({ kind: "write", commits: 1, close: true });
+      await a.send({ kind: "spans" });
+      await a.send({ kind: "refresh" });
+      const spans = await a.send({ kind: "spans" }) as string[];
+      for (
+        const name of [
+          "swamp.datastore.v3.restore",
+          "swamp.datastore.v3.restore.compare",
+          "swamp.datastore.v3.copy.catch_up",
+        ]
+      ) {
+        assert(spans.includes(name), `${name} in ${spans.join(", ")}`);
+      }
+      assert(!spans.includes("swamp.datastore.v3.copy.rebuild"));
     });
   },
 });

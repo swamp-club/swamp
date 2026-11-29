@@ -25,6 +25,10 @@
 
 import { DatabaseSync } from "node:sqlite";
 import { configure } from "@logtape/logtape";
+import { context } from "@opentelemetry/api";
+import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
+import { BasicTracerProvider } from "@opentelemetry/sdk-trace-base";
+import { SpanRecorder } from "../src/infrastructure/tracing/span_test_helpers.ts";
 import { dirname, join } from "@std/path";
 import { LOCK_TIMEOUT_ENV_VAR } from "../src/domain/datastore/datastore_config.ts";
 import { V3_REPLICA_ENV } from "../src/infrastructure/datastore_v3/litestream/replica_setting.ts";
@@ -80,6 +84,8 @@ export type MachineRequest =
      */
     readonly gated?: boolean;
     readonly captureWarnings?: boolean;
+    /** records the spans this machine ends, for `spans` */
+    readonly captureSpans?: boolean;
     readonly binaryMissing?: boolean;
   }
   | {
@@ -114,6 +120,8 @@ export type MachineRequest =
   | { readonly kind: "count" }
   | { readonly kind: "readModel" }
   | { readonly kind: "warnings" }
+  /** the names of the spans ended since the last call */
+  | { readonly kind: "spans" }
   /** the open copy's high-water cursor, without making it current */
   | { readonly kind: "highWater" }
   | { readonly kind: "changes"; readonly since: number }
@@ -135,6 +143,7 @@ let upkeep: V3ReplicationUpkeep | undefined;
 let leaseRelease: (() => Promise<void>) | undefined;
 const launched = new Set<number>();
 const warnings: string[] = [];
+const spans = new SpanRecorder();
 
 function config(): FilesystemDatastoreConfig {
   return {
@@ -260,6 +269,14 @@ async function handle(request: MachineRequest): Promise<unknown> {
             { category: ["logtape", "meta"], sinks: [], lowestLevel: "fatal" },
           ],
         });
+      }
+      if (request.captureSpans === true) {
+        const provider = new BasicTracerProvider();
+        provider.addSpanProcessor(spans);
+        context.setGlobalContextManager(
+          new AsyncLocalStorageContextManager().enable(),
+        );
+        provider.register();
       }
       setV3ReplicationForTesting({
         processes: {
@@ -412,6 +429,8 @@ async function handle(request: MachineRequest): Promise<unknown> {
       return count(v3CommitsDbPath(init!.datastorePath, init!.repoDir));
     case "warnings":
       return warnings.splice(0);
+    case "spans":
+      return spans.ended.splice(0).map((span) => span.name);
     case "catchUp":
       await v3DatastoreFor(init!.repoDir, config()).catchUp();
       return undefined;

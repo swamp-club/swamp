@@ -78,6 +78,7 @@ import {
   installByLink,
   restoreV3Copy,
   V3_RESTORE_FAILED_CODE,
+  type V3InstallMethod,
   V3RestoreError,
   type V3RestoreResult,
 } from "./litestream_restorer.ts";
@@ -344,32 +345,39 @@ async function makeV3CopyCurrentNow(
     // stopped waiting for the restore may have created an empty one, which
     // is then updated in place instead.
     const replace = openStore !== undefined
-      ? (temp: string) => openStore.replaceContentFrom(temp)
-      : async (temp: string) => {
-        if (!await installByLink(temp, target)) await intoExisting(temp);
+      ? async (temp: string): Promise<V3InstallMethod> => {
+        await openStore.replaceContentFrom(temp);
+        return "rows";
+      }
+      : async (temp: string): Promise<V3InstallMethod> => {
+        if (await installByLink(temp, target)) return "link";
+        await intoExisting(temp);
+        return "rows";
       };
     // the copy's commits the restored lineage lacks are lost: its own, never
     // confirmed, when another checkout wrote first
     let dropped = 0;
     let diverged = false;
     const install = async (temp: string) => {
-      // Only a warning depends on it: a copy that cannot be read (an empty
-      // file a reader created) never stops the restore.
-      try {
-        dropped = droppedCommits(target, temp);
-      } catch (error) {
-        logger
-          .debug`Counting the commits a restore drops from ${target} failed: ${error}`;
-      }
-      if (cursor > 0) {
+      withSyncSpan("swamp.datastore.v3.restore.compare", {}, () => {
+        // Only a warning depends on it: a copy that cannot be read (an empty
+        // file a reader created) never stops the restore.
         try {
-          diverged = divergesThrough(target, temp, cursor);
-        } catch {
-          // unjudged, the read model is rebuilt
-          diverged = true;
+          dropped = droppedCommits(target, temp);
+        } catch (error) {
+          logger
+            .debug`Counting the commits a restore drops from ${target} failed: ${error}`;
         }
-      }
-      await replace(temp);
+        if (cursor > 0) {
+          try {
+            diverged = divergesThrough(target, temp, cursor);
+          } catch {
+            // unjudged, the read model is rebuilt
+            diverged = true;
+          }
+        }
+      });
+      return await replace(temp);
     };
     // makes the first-clone cost visible: a restore downloads the whole lineage
     // before the command runs

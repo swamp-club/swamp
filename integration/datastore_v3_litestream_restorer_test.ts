@@ -254,6 +254,23 @@ Deno.test({
         ) {
           findSpan(spans, name);
         }
+        const size = (await Deno.stat(join(dir, "source.db"))).size;
+        assertEquals(
+          attempts.map((span) =>
+            span.attributes["swamp.datastore.v3.restore_bytes"]
+          ),
+          [undefined, size],
+        );
+        assertEquals(
+          findSpan(spans, "swamp.datastore.v3.restore.integrity_check")
+            .attributes["swamp.datastore.v3.db_bytes"],
+          size,
+        );
+        assertEquals(
+          findSpan(spans, "swamp.datastore.v3.restore.install")
+            .attributes["swamp.datastore.v3.install_method"],
+          "rename",
+        );
       });
     });
   },

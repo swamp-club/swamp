@@ -50,11 +50,14 @@ export interface V3RestoreRequest {
   readonly replica: V3ReplicaSetting;
   readonly head: LineageHead;
   readonly target: string;
-  install(temp: string): Promise<void>;
+  install(temp: string): Promise<V3InstallMethod>;
   readonly configDir: string;
   readonly deadlineMs: number;
   readonly signal?: AbortSignal;
 }
+
+/** how a checked restore replaced the copy, for the install span */
+export type V3InstallMethod = "rows" | "link" | "rename";
 
 export interface V3RestoreResult {
   readonly exactTxid: boolean;
@@ -147,9 +150,12 @@ export async function restoreV3Copy(
     // runs to its end
     request.signal?.throwIfAborted();
     installing = true;
-    await withSpan("swamp.datastore.v3.restore.install", {}, async () => {
+    await withSpan("swamp.datastore.v3.restore.install", {}, async (span) => {
       await syncFile(temp);
-      await request.install(temp);
+      span.setAttribute(
+        "swamp.datastore.v3.install_method",
+        await request.install(temp),
+      );
     });
     // Litestream's local state described the copy just replaced.
     await Deno.remove(
@@ -239,7 +245,13 @@ export async function restoreAndCheck(
   await withSpan(
     "swamp.datastore.v3.restore.integrity_check",
     {},
-    () => Promise.resolve(checkDatabase(request.temp)),
+    async (span) => {
+      span.setAttribute(
+        "swamp.datastore.v3.db_bytes",
+        (await Deno.stat(request.temp)).size,
+      );
+      checkDatabase(request.temp);
+    },
   );
   return { exactTxid };
 }
@@ -278,11 +290,12 @@ export async function installByLink(
  */
 export function installByRename(
   target: string,
-): (temp: string) => Promise<void> {
+): (temp: string) => Promise<V3InstallMethod> {
   return async (temp) => {
     await removeDatabase(target);
     await Deno.rename(temp, target);
     await syncFile(dirname(target));
+    return "rename";
   };
 }
 
@@ -316,6 +329,12 @@ function runRestoreAttempt(
       replicaType,
     );
     span.setAttribute("swamp.datastore.v3.restore_outcome", outcome.kind);
+    if (outcome.kind === "ok") {
+      span.setAttribute(
+        "swamp.datastore.v3.restore_bytes",
+        (await Deno.stat(temp)).size,
+      );
+    }
     return outcome;
   });
 }

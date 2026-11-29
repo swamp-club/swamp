@@ -1112,6 +1112,17 @@ Deno.test({
               .attributes["swamp.datastore.v3.restore_outcome"],
             "ok",
           );
+          const install = findSpan(spans, "swamp.datastore.v3.restore.install");
+          assertEquals(
+            install.attributes["swamp.datastore.v3.install_method"],
+            "link",
+          );
+          assert(
+            isChildOf(
+              findSpan(spans, "swamp.datastore.v3.restore.compare"),
+              install,
+            ),
+          );
           const catchUps = spans.filter((span) =>
             span.name === "swamp.datastore.v3.readmodel.catchup" &&
             (span.attributes["swamp.datastore.v3.commits"] as number) > 0

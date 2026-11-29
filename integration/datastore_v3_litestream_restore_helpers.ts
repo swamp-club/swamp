@@ -75,6 +75,7 @@ export interface World {
       readonly checkout?: string;
       readonly gated?: boolean;
       readonly captureWarnings?: boolean;
+      readonly captureSpans?: boolean;
       readonly lockTimeoutMs?: number;
       readonly binaryMissing?: boolean;
     },
@@ -192,6 +193,7 @@ export async function withMachines(
         ...(machineOptions.captureWarnings === true
           ? { captureWarnings: true }
           : {}),
+        ...(machineOptions.captureSpans === true ? { captureSpans: true } : {}),
         ...(machineOptions.binaryMissing === true
           ? { binaryMissing: true }
           : {}),
