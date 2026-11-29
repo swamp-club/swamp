@@ -309,6 +309,7 @@ function harness(
     signal: new AbortController().signal,
     onEvent,
     redactor,
+    dataPlaneCapabilities: [],
   });
   return {
     context,
@@ -1349,7 +1350,7 @@ function stampingHarness(
     dispatch: dispatch(),
     scratchDir: "/tmp/unused",
     signal: new AbortController().signal,
-    ...(capabilities ? { dataPlaneCapabilities: capabilities } : {}),
+    dataPlaneCapabilities: capabilities ?? [],
   });
   return { context, opens, uploads };
 }

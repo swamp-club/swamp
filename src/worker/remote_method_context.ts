@@ -136,7 +136,7 @@ export interface RemoteContextOptions {
    */
   redactor?: SecretRedactor;
   /** DataPlaneCapability values the orchestrator offered at enrollment */
-  dataPlaneCapabilities?: readonly string[];
+  dataPlaneCapabilities: readonly string[];
 }
 
 function createRemoteDataRepository(
@@ -489,9 +489,9 @@ interface RemoteWriters {
 function createRemoteWriters(options: RemoteContextOptions): RemoteWriters {
   const { client, scratchDir, signal } = options;
   const handles: DataHandle[] = [];
-  const stampsContentRefs =
-    options.dataPlaneCapabilities?.includes(DataPlaneCapability.contentRef) ??
-      false;
+  const stampsContentRefs = options.dataPlaneCapabilities.includes(
+    DataPlaneCapability.contentRef,
+  );
 
   const writeResource: RemoteWriters["writeResource"] = async (
     specName,
