@@ -199,6 +199,9 @@ Deno.test("referenced log: one orphaned log shows its stored pointer in a query 
     const stored = [decoder.decode(run.stored)];
     assertEquals(await dqs.query(LOG_QUERY, { select: "content" }), stored);
     assertEquals(dqs.querySync(LOG_QUERY, { select: "content" }), stored);
+    const pointer = `${LOG_QUERY} && content.contains("[swamp:stdout-ref v1]")`;
+    assertEquals(await dqs.query(pointer, { select: "name" }), ["log"]);
+    assertEquals(dqs.querySync(pointer, { select: "name" }), ["log"]);
   });
 });
 
