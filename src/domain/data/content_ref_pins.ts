@@ -72,6 +72,24 @@ function resultKey(
   });
 }
 
+/**
+ * a version whose metadata cannot be read names no reference and holds no
+ * identity a reference could match, so it neither pins nor is pinned
+ */
+async function readable(
+  repo: Pick<UnifiedDataRepository, "findByName">,
+  type: ModelType,
+  modelId: string,
+  name: string,
+  version: number,
+): Promise<Data | null> {
+  try {
+    return await repo.findByName(type, modelId, name, version);
+  } catch {
+    return null;
+  }
+}
+
 function logId(name: string, version: number): string {
   return `${name}\0${version}`;
 }
@@ -160,7 +178,7 @@ export class ContentRefPins {
       for (
         const version of await this.#repo.listVersions(type, modelId, name)
       ) {
-        const data = await this.#repo.findByName(type, modelId, name, version);
+        const data = await readable(this.#repo, type, modelId, name, version);
         if (data === null || data.isDeleted) continue;
         const ref = refOf(data);
         // a log shows only its own behavior's data, so a ref elsewhere pins nothing
@@ -204,7 +222,7 @@ export class ContentRefPins {
       const log = await this.pinningLog(
         type,
         modelId,
-        await this.#repo.findByName(type, modelId, name, version),
+        await readable(this.#repo, type, modelId, name, version),
       );
       if (log !== undefined) pinned.set(version, log);
     }
