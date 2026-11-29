@@ -9951,7 +9951,11 @@ offers a grant before it is committed. A reconcile that failed or was
 deferred still ends in that load. Spans time each part
 (`swamp.serve.lead.grant_config.*`, `swamp.access.grants_reconcile.*`,
 `swamp.access.policy.build` with its queue wait, reads and compile, and
-`swamp.serve.policy_release.write`). A node without the lease defers its
+`swamp.serve.policy_release.write`). A new
+lineage's first confirm logs its size, the copy's `commits.db`, and the time
+since the lease was taken (`swamp.datastore.v3.lineage.first_image`). Serve's
+own background confirms that do not finish warn that the change is committed
+locally and replicates with the next sync. A node without the lease defers its
 grants poller's reconcile (`"deferred"`), so the change is tried again at
 the next poll and applied once it leads. A follower's collective refresh
 writes nothing and still updates its own connections. A peer reconciliation
