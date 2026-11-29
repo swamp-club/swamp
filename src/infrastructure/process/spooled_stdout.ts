@@ -131,6 +131,10 @@ export interface StdoutSpoolOptions {
   readonly dir: string;
   readonly maxUnits?: number;
   readonly os?: typeof Deno.build.os;
+  readonly open?: (
+    path: string,
+    options: Deno.OpenOptions,
+  ) => Promise<Deno.FsFile>;
 }
 
 /** appends decoded-to-be bytes to an owner-only file, counting their text */
@@ -160,7 +164,7 @@ export class StdoutSpoolWriter {
       options.dir,
       `${STDOUT_SPOOL_PREFIX}${crypto.randomUUID()}`,
     );
-    const file = await Deno.open(path, {
+    const file = await (options.open ?? Deno.open)(path, {
       read: true,
       write: true,
       createNew: true,
@@ -217,6 +221,25 @@ export class StdoutSpoolWriter {
     // the LF ending the output is dropped, as joining its lines drops it
     const units = this.#endsWithLf ? this.#units - 1 : this.#units;
     return new SpooledStdout(this.file, this.path, this.#bytes, units, this.os);
+  }
+
+  /** the bytes every completed write stored, read back; the spool is then discarded */
+  async recover(): Promise<Uint8Array> {
+    try {
+      const bytes = new Uint8Array(this.#bytes);
+      await this.file.seek(0, Deno.SeekMode.Start);
+      let read = 0;
+      while (read < bytes.length) {
+        const n = await this.file.read(bytes.subarray(read));
+        if (n === null) {
+          throw new Error("The stdout spool ended before its written bytes.");
+        }
+        read += n;
+      }
+      return bytes;
+    } finally {
+      await this.discard();
+    }
   }
 
   async discard(): Promise<void> {
