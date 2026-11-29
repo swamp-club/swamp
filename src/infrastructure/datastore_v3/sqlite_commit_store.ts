@@ -747,7 +747,6 @@ export interface SqliteCommitStoreOptions {
   readonly installFault?: (step: InstallFileStep) => void;
 }
 
-/** the steps of an install by rename, in order */
 export type InstallFileStep =
   | "prepare"
   | "close"
@@ -755,7 +754,6 @@ export type InstallFileStep =
   | "sync"
   | "reopen";
 
-/** how {@link SqliteCommitStore.installFileFrom} installed the file */
 export type FileInstallMethod = "rename" | "rows";
 
 /**
@@ -4861,7 +4859,6 @@ function pathExists(path: string): boolean {
   }
 }
 
-/** makes a rename in `dir` durable */
 function syncDirectorySync(dir: string): void {
   let file: Deno.FsFile;
   try {
@@ -6493,7 +6490,6 @@ function copyRows(
   }
 }
 
-/** Removes a SQLite database file, its journals and its gate, if there. */
 function removeDatabaseFiles(path: string): void {
   for (
     const file of [

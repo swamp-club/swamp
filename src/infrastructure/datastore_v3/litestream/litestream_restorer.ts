@@ -57,7 +57,6 @@ export interface V3RestoreRequest {
   readonly signal?: AbortSignal;
 }
 
-/** how a checked restore replaced the copy, for the install span */
 export type V3InstallMethod = "rows" | "link" | "rename";
 
 export interface V3RestoreResult {
