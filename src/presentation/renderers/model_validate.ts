@@ -200,13 +200,14 @@ class LogModelValidateRenderer implements ModelValidateRenderer {
       } ${dim(`(${escapeControlCharacters(data.type)})`)}`,
     );
     lines.push(...formatValidationLines(data.validations));
-    if (data.warnings.length > 0) {
-      lines.push(...formatWarningLines(data.warnings, this.surface));
+    const warnings = data.warnings ?? [];
+    for (const line of formatWarningLines(warnings, this.surface)) {
+      lines.push(line);
     }
 
     const passedCount = data.validations.filter((v) => v.passed).length;
     const totalCount = data.validations.length;
-    const warningCount = data.warnings.length;
+    const warningCount = warnings.length;
     const summaryParts = [`${passedCount}/${totalCount} validations passed`];
     if (warningCount > 0) {
       summaryParts.push(
@@ -232,8 +233,9 @@ class LogModelValidateRenderer implements ModelValidateRenderer {
         }`,
       );
       lines.push(...formatValidationLines(model.validations));
-      if (model.warnings.length > 0) {
-        lines.push(...formatWarningLines(model.warnings, this.surface));
+      const warnings = model.warnings ?? [];
+      for (const line of formatWarningLines(warnings, this.surface)) {
+        lines.push(line);
       }
       lines.push(formatResult(model.passed, "Result"));
     }

@@ -64,6 +64,80 @@ export function escapeControlCharactersInText(value: string): string {
   );
 }
 
+// whole CSI and string sequences, then two-byte escapes and lone controls
+const NOT_TEXT = new RegExp(
+  "(?:\\x1b\\[|\\x9b)[0-?]*[ -/]*[@-~]" +
+    "|(?:\\x1b[\\]PX^_]|[\\x90\\x98\\x9d-\\x9f])[^\\x07\\x1b\\x9c]*(?:\\x07|\\x1b\\\\|\\x9c)?" +
+    `|\\x1b[ -/]*[0-~]|[${CONTROL_CHARACTER_CLASS}]`,
+  "g",
+);
+
+function hasText(segment: string): boolean {
+  return segment.replace(NOT_TEXT, "").trim() !== "";
+}
+
+/** a line's last redraw that holds text, so what a tool prints to tidy up never hides it */
+export function lastRedraw(value: string): string {
+  return value.split("\n").map((line) => {
+    const segments = line.split("\r");
+    return segments.findLast(hasText) ??
+      segments.findLast((segment) => segment !== "") ?? "";
+  }).join("\n");
+}
+
+// deno-lint-ignore no-control-regex
+const SGR_SEQUENCE = /\x1b\[([0-9;:]*)m/;
+const SGR_RESET = "\x1b[0m";
+
+// blink and conceal
+const DROPPED_SGR = new Set([5, 6, 8]);
+
+// how many parameters follow 38, 48 or 58, whose values are not codes themselves
+const EXTENDED_COLOR_LENGTH: Record<string, number> = { "5": 2, "2": 4 };
+
+function keptSgr(parameters: string): string {
+  const codes = parameters.split(";");
+  const kept: string[] = [];
+  for (let i = 0; i < codes.length; i++) {
+    const code = Number(codes[i].split(":")[0]);
+    if (code === 38 || code === 48 || code === 58) {
+      const more = codes[i].includes(":")
+        ? 0
+        : EXTENDED_COLOR_LENGTH[codes[i + 1]] ?? 0;
+      // a terminal that does not know 58, or the mode, may read the values as codes
+      const known = more > 0 || codes[i].includes(":");
+      if (code !== 58 && known) {
+        kept.push(codes.slice(i, i + more + 1).join(";"));
+      }
+      i += more;
+    } else if (!DROPPED_SGR.has(code)) {
+      kept.push(codes[i]);
+    }
+  }
+  return kept.length === 0 ? "" : `\x1b[${kept.join(";")}m`;
+}
+
+/**
+ * for output of a process this machine ran: of its escape sequences only colour
+ * and style survive, when color is set, and never past the end of their line
+ */
+export function escapeControlCharactersKeepingColor(
+  value: string,
+  color: boolean,
+): string {
+  return value.replace(/\r\n?/g, "\n").split("\n").map((line) => {
+    let colored = false;
+    // the capture group puts each sequence's parameters at the odd indices
+    const shown = line.split(SGR_SEQUENCE).map((part, i) => {
+      if (i % 2 === 0) return escapeControlCharactersInText(part);
+      const sgr = color ? keptSgr(part) : "";
+      if (sgr !== "") colored = true;
+      return sgr;
+    }).join("");
+    return colored ? shown + SGR_RESET : shown;
+  }).join("\n");
+}
+
 function escapeControlCharacter(character: string): string {
   return `\\x${character.charCodeAt(0).toString(16).padStart(2, "0")}`;
 }

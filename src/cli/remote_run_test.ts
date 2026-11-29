@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { z } from "zod";
 import {
   assertEquals,
   assertInstanceOf,
@@ -42,6 +43,7 @@ import {
   formatCommandTarget,
   getEnvCaCerts,
   implicitServeUrl,
+  MalformedServerReplyError,
   probeHandshakeStatus,
   probeServeRestarting,
   readTokenFile,
@@ -5699,4 +5701,59 @@ Deno.test("requestServerResponse: sends the request as given, without asking for
     { type: "data.query", payload: { predicate: "true" } },
   );
   assertEquals(JSON.parse(calls[0].body).payload, { predicate: "true" });
+});
+
+Deno.test({
+  name:
+    "requestServerResponse: with a schema, returns the reply itself, and refuses a mismatch once without saying the request failed",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    let requests = 0;
+    let payload: unknown = { z: 1, groups: [], added: true };
+    const server = scriptedServer((request, reply) => {
+      requests++;
+      reply({ type: "access.group.list", id: request.id, payload });
+    });
+    const schema = z.object({ groups: z.array(z.unknown()) });
+    const send = () =>
+      requestServerResponse<Record<string, unknown>>(
+        { server: server.url },
+        { type: "access.group.list" },
+        schema,
+      );
+    try {
+      // zod's copy would hold groups alone
+      assertEquals(JSON.stringify(await send()), JSON.stringify(payload));
+
+      payload = { groups: "none" };
+      requests = 0;
+      const error = await assertRejects(send, MalformedServerReplyError);
+      assertEquals(requests, 1);
+      assertEquals(error.code, "malformed_server_reply");
+      assertStringIncludes(error.message, "access.group.list");
+      assertStringIncludes(error.message, "at groups");
+      assertStringIncludes(error.message, "may have taken effect");
+
+      payload = { groups: "none" };
+      const unchecked = await requestServerResponse(
+        { server: server.url },
+        { type: "access.group.list" },
+      );
+      assertEquals(unchecked, payload);
+
+      await assertRejects(
+        () =>
+          requestNewerServerResponse(
+            "groups",
+            { server: server.url },
+            { type: "access.group.list" },
+            schema,
+          ),
+        MalformedServerReplyError,
+      );
+    } finally {
+      await server.shutdown();
+    }
+  },
 });

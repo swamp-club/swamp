@@ -109,6 +109,11 @@ characters can fake or hide output, set the window title, or write links.
 - Text printed across lines (bodies, errors, log lines, method output):
   `escapeControlCharactersInText`, which keeps newline and tab and turns CRLF
   into newline.
+- Method output goes through `methodOutputLine`
+  (`src/presentation/output/method_output_line.ts`), which keeps only a line's
+  last carriage-return redraw. `command/shell execute` in this process, never
+  over `--server`, also keeps its colour, reset at the end of each line; all
+  other method output is fully escaped.
 - Values interpolated into a LogTape template or `{prop}` are already escaped. A
   string passed as the message itself is not, so pass remote text as a value.
 - Markdown renderers, `renderError`, `logTextBlock` and `PipeWriter` escape

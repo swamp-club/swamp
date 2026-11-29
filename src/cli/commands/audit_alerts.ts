@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { AuditAlertsReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { createContext, type GlobalOptions } from "../context.ts";
 import {
@@ -58,6 +59,7 @@ export const auditAlertsCommand = withRemoteOptions(
   const response = await requestServerResponse<AuditAlertsResponse>(
     { server, token },
     { type: "audit.alerts" },
+    AuditAlertsReplySchema,
   );
 
   renderAuditAlerts(response, ctx.outputMode);

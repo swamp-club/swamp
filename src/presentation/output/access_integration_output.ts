@@ -177,7 +177,7 @@ export function renderIntegrationList(
       ...rows.map((row) =>
         row.map((cell, i) => {
           const padded = cell.padEnd(widths[i]);
-          return i === 1 ? padded.replace(cell, stateText(cell)) : padded;
+          return i === 1 ? padded.replace(cell, () => stateText(cell)) : padded;
         }).join("  ").trimEnd()
       ),
     ].join("\n"),

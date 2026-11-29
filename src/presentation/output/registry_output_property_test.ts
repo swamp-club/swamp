@@ -352,7 +352,7 @@ function doctorReportOf(d: DoctorFields): DoctorExtensionsReport {
       toState: "Indexed",
       reason: d.transitionReason,
     }],
-    loaderErrors: new Map([["model", d.loaderError]]),
+    loaderErrors: { model: d.loaderError },
     warnings: [{
       sourcePath: d.warningPath,
       category: "Other",

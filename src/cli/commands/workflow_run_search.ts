@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { WorkflowRunSearchReplySchema } from "../../serve/reply_schemas.ts";
 import { listWorkflows } from "../../domain/workflows/workflow_listing.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
@@ -110,6 +111,7 @@ export async function workflowRunSearchAction(
           limit: options.limit as number | undefined,
         },
       },
+      WorkflowRunSearchReplySchema,
     );
     // a remote search prints a plain list and never starts the picker
     const renderer = createWorkflowRunSearchRenderer(

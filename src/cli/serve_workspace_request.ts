@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { z } from "zod";
 import { redactServerUrl } from "../domain/auth/server_url.ts";
 import { UserError } from "../domain/errors.ts";
 import { parseWorkspaceName } from "../domain/workspace/workspace_name.ts";
@@ -53,6 +54,7 @@ export interface WorkspaceRequestDeps {
   request<T>(
     options: RequestResponseOptions,
     request: WorkspaceRequest,
+    schema?: z.ZodType,
   ): Promise<T>;
   resolveToken(
     server: string,
@@ -95,6 +97,7 @@ export async function sendWorkspaceRequest<T>(
   options: WorkspaceRequestOptions,
   request: WorkspaceRequest,
   deps: WorkspaceRequestDeps = defaultWorkspaceRequestDeps,
+  schema?: z.ZodType,
 ): Promise<T> {
   const server = resolveServeUrl(
     typeof options.server === "string" ? options.server : undefined,
@@ -110,6 +113,7 @@ export async function sendWorkspaceRequest<T>(
     return await deps.request<T>(
       { server, ...(token ? { token } : {}) },
       request,
+      schema,
     );
   } catch (error) {
     throw explainRefusal(error, server);

@@ -23,6 +23,7 @@ import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 import {
   escapeControlCharacters,
   escapeControlCharactersInText,
+  lastRedraw,
 } from "../../domain/control_characters.ts";
 import type { WorkflowRunEvent } from "../../libswamp/workflows/run.ts";
 import type { WorkflowRunView } from "../../libswamp/workflows/workflow_run_view.ts";
@@ -311,7 +312,13 @@ Deno.test("ConsoleWorkflowRunRenderer: no remote control character reaches the t
           f.reason,
           f.worker,
         ],
-        [f.line, f.schemaError, f.warning, f.assertMessage, f.reportError],
+        [
+          lastRedraw(f.line),
+          f.schemaError,
+          f.warning,
+          f.assertMessage,
+          f.reportError,
+        ],
       );
     }),
     { numRuns: NUM_RUNS },
@@ -363,7 +370,7 @@ Deno.test("ConsoleWorkflowRunRenderer: a quiet run replays a failed step's outpu
           ),
         )
       );
-      assertEscaped(replayed, [f.stepId, f.workflowName], [f.line]);
+      assertEscaped(replayed, [f.stepId, f.workflowName], [lastRedraw(f.line)]);
 
       const nested = createWorkflowRunRenderer("log", {
         workflowName: "wf",

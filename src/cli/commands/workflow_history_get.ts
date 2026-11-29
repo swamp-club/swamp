@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { WorkflowHistoryGetReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
@@ -72,6 +73,7 @@ export async function workflowHistoryGetAction(
         type: "workflow.history.get",
         payload: { workflowIdOrName: runIdOrWorkflow },
       },
+      WorkflowHistoryGetReplySchema,
     );
     const renderer = createWorkflowHistoryGetRenderer(cliCtx.outputMode);
     await consumeStream(

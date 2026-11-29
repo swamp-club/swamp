@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { ModelOutputSearchReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import {
   type CommandSyntax,
@@ -109,6 +110,7 @@ export async function modelOutputSearchAction(
         type: "model.output.search",
         payload: { query },
       },
+      ModelOutputSearchReplySchema,
     );
     // a remote search prints a plain list and never starts the picker.
     const renderer = createModelOutputSearchRenderer(

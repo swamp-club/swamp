@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { WorkflowHistoryGetReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { createLibSwampContext } from "../../libswamp/context.ts";
 import {
@@ -96,6 +97,7 @@ export async function workflowHistoryOutputsAction(
         type: "workflow.history.get",
         payload: { workflowIdOrName: runIdOrWorkflow, allAttributes: true },
       },
+      WorkflowHistoryGetReplySchema,
     );
     runView = response.data as unknown as WorkflowRunView;
   } else {

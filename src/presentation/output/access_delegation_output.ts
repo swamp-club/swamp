@@ -281,7 +281,7 @@ export function renderDelegationList(
       ...rows.map((row) =>
         row.map((cell, i) => {
           const padded = cell.padEnd(widths[i]);
-          return i === 2 ? padded.replace(cell, stateText(cell)) : padded;
+          return i === 2 ? padded.replace(cell, () => stateText(cell)) : padded;
         }).join("  ").trimEnd()
       ),
     ].join("\n"),

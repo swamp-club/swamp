@@ -319,14 +319,17 @@ class LogDoctorExtensionsRenderer implements DoctorExtensionsRenderer {
         writeOutput("");
         for (const name of DOCTOR_REGISTRY_ORDER) {
           const reg = e.report.registries[name];
+          // an older serve knows fewer registries
+          if (reg === undefined) continue;
           writeOutput(`${iconFor(reg.status)} ${bold(reg.registry)}`);
         }
 
-        if (e.report.loaderErrors && e.report.loaderErrors.size > 0) {
+        const loaderErrors = Object.entries(e.report.loaderErrors ?? {});
+        if (loaderErrors.length > 0) {
           writeOutput("");
-          for (const [registry, message] of e.report.loaderErrors) {
+          for (const [registry, message] of loaderErrors) {
             writeOutput(
-              `    ${red("•")} ${registry} loader error: ${
+              `    ${red("•")} ${esc(registry)} loader error: ${
                 escapeControlCharactersInText(message)
               }`,
             );
@@ -532,9 +535,7 @@ class JsonDoctorExtensionsRenderer implements DoctorExtensionsRenderer {
         if (e.report.rescanSkipped) {
           output.rescanSkipped = e.report.rescanSkipped;
         }
-        output.loaderErrors = e.report.loaderErrors
-          ? Object.fromEntries(e.report.loaderErrors)
-          : {};
+        output.loaderErrors = e.report.loaderErrors ?? {};
         output.warnings = e.report.warnings;
         output.memberCollisions = e.report.memberCollisions;
         output.recentTransitions = e.report.recentTransitions.map((t) => ({

@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { ModelValidateReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import {
   type CommandSyntax,
@@ -115,6 +116,7 @@ export function createModelValidateCommand(syntax: CommandSyntax) {
             type: "model.validate",
             payload: { modelIdOrName, labels, method },
           },
+          ModelValidateReplySchema,
         );
         const renderer = createModelValidateRenderer(
           cliCtx.outputMode,

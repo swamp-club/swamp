@@ -979,6 +979,7 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
                     {
                       modelName: modelIdOrName,
                       methodName,
+                      localOutput: true,
                       quiet: ctx.verbosity === "quiet",
                       verbose: ctx.verbosity === "verbose",
                       surface: syntax.surface,
