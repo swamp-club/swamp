@@ -422,7 +422,7 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
         type,
         modelId,
         dataName,
-        { dryRun, versions: listed },
+        { dryRun, ...(versions === undefined ? {} : { versions }) },
       );
       for (const version of removal.deleted) {
         bytesReclaimed += sizes.get(version) ?? 0;
