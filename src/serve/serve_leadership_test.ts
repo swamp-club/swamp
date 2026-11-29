@@ -2069,6 +2069,8 @@ async function silenceSeen(
   s: SilenceSetup,
   horizon = LEASE_HORIZON_MS,
 ): Promise<void> {
+  // a frame after the follow, so it moves when the feed falls silent
+  s.advance(1);
   s.feed.frame();
   s.advance(FOLLOWER_FEED_SILENCE_MS + 1);
   s.renew(horizon);
@@ -2109,7 +2111,7 @@ Deno.test("ServeLeadership: repeated false silences while the holder renews rest
     const restoredAt = s.now();
     let held = 0;
     while (
-      s.now() + FOLLOWER_FEED_SILENCE_MS + 1 + SILENCE_RENEWAL_RECHECK_MS -
+      s.now() + FOLLOWER_FEED_SILENCE_MS + 2 + SILENCE_RENEWAL_RECHECK_MS -
           restoredAt < SILENCE_RESTORE_WINDOW_MS
     ) {
       const follows = s.feed.follows.length;
