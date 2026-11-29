@@ -97,7 +97,11 @@ export async function ensureReferencedResultLocal(
   repo: ReadablePathReader,
   type: ModelType,
   modelId: string,
-  log: { readonly name: string; readonly version: number; tags: Record<string, string> },
+  log: {
+    readonly name: string;
+    readonly version: number;
+    tags: Record<string, string>;
+  },
 ): Promise<void> {
   let ref;
   try {
@@ -107,7 +111,12 @@ export async function ensureReferencedResultLocal(
     throw error;
   }
   if (ref === undefined) return;
-  const stored = await repo.getStoredContent(type, modelId, log.name, log.version);
+  const stored = await repo.getStoredContent(
+    type,
+    modelId,
+    log.name,
+    log.version,
+  );
   if (stored === null) return;
   let resultVersion: number;
   try {
