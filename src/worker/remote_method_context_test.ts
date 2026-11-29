@@ -31,6 +31,7 @@ import {
   UnsupportedOnRemoteWorkerError,
 } from "./remote_method_context.ts";
 import { SecretRedactor } from "../domain/secrets/mod.ts";
+import { streamsLongText } from "../domain/models/long_text_source.ts";
 import { definitionFromExecution } from "./exec_dispatch.ts";
 import { z } from "zod";
 import { DefaultMethodExecutionService } from "../domain/models/method_execution_service.ts";
@@ -568,6 +569,13 @@ Deno.test("remote context: vault getAnnotation registers nothing with the redact
     const h = harness(dir);
     await h.context.vaultService!.getAnnotation("local", "k");
     assertEquals(h.context.redactor!.hasSecrets, false);
+  });
+});
+
+Deno.test("remote context: writeResource sends whole JSON, so it never claims to stream a spooled output", async () => {
+  await withScratch((dir) => {
+    assertEquals(streamsLongText(harness(dir).context.writeResource), false);
+    return Promise.resolve();
   });
 });
 

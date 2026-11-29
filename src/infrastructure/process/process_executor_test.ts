@@ -30,11 +30,14 @@ import {
   executeProcess,
   killLiveProcessGroups,
   streamLines,
+  streamOutput,
 } from "./process_executor.ts";
 import { setProcessGroupIsolation } from "./process_group_policy.ts";
 import { isProcessAlive } from "./process_kill.ts";
 import type { ProcessJob } from "./windows_job.ts";
 import { SecretRedactor } from "../../domain/secrets/mod.ts";
+import { readLongText } from "../../domain/models/long_text_source.ts";
+import { DECODE_TOO_LONG_MESSAGE } from "./spooled_stdout.ts";
 
 Deno.test("streamLines processes complete lines", async () => {
   const encoder = new TextEncoder();
@@ -1245,4 +1248,220 @@ Deno.test("streamLines: returns the same text however the output is split into r
     ),
     { numRuns: 300 },
   );
+});
+
+// the Windows branch keeps the file on disk until it is removed, so an empty
+// directory shows the spool was removed on that path
+async function withVisibleSpool(
+  fn: (spoolStdout: {
+    dir: string;
+    pastBytes: number;
+    os: typeof Deno.build.os;
+  }, remaining: () => Promise<string[]>) => Promise<void>,
+): Promise<void> {
+  const root = await Deno.makeTempDir({ prefix: "swamp-exec-spool-" });
+  const dir = `${root}/spool`;
+  const remaining = async () => {
+    const names: string[] = [];
+    try {
+      for await (const entry of Deno.readDir(dir)) names.push(entry.name);
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
+    return names;
+  };
+  try {
+    await fn({ dir, pastBytes: 1024, os: "windows" }, remaining);
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+}
+
+const SPOOLED_OUTPUT =
+  "head -c 70000 /dev/zero | tr '\\0' a; printf 'é\\r\\nend\\n'";
+
+Deno.test({
+  name:
+    "executeProcess: stdout past the threshold comes back as a spool holding today's text, and below it as a string",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withVisibleSpool(async (spoolStdout, remaining) => {
+      const plain = await executeProcess({
+        command: "sh",
+        args: ["-c", SPOOLED_OUTPUT],
+        normalizeCrlf: true,
+      });
+      for (const timeoutMs of [undefined, 30_000]) {
+        const result = await executeProcess({
+          command: "sh",
+          args: ["-c", SPOOLED_OUTPUT],
+          normalizeCrlf: true,
+          timeoutMs,
+          spoolStdout,
+        });
+        assertEquals(result.stdout, "");
+        const spool = result.stdoutSpool!;
+        assertEquals(readLongText(spool), plain.stdout);
+        assertEquals((await remaining()).length, 1);
+        await spool[Symbol.asyncDispose]();
+        assertEquals(await remaining(), []);
+      }
+      const small = await executeProcess({
+        command: "sh",
+        args: ["-c", "echo small"],
+        spoolStdout,
+      });
+      assertEquals(small.stdout, "small");
+      assertEquals(small.stdoutSpool, undefined);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "executeProcess: a timeout, an abort or a throwing line handler removes the spool before it throws",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withVisibleSpool(async (spoolStdout, remaining) => {
+      const run = `${SPOOLED_OUTPUT}; sleep 30`;
+      await assertRejects(
+        () =>
+          executeProcess({
+            command: "sh",
+            args: ["-c", run],
+            timeoutMs: 1500,
+            terminateProcessTree: true,
+            spoolStdout,
+          }),
+        Error,
+        "timed out",
+      );
+      assertEquals(await remaining(), []);
+
+      for (const timeoutMs of [undefined, 30_000]) {
+        const controller = new AbortController();
+        let lines = 0;
+        await assertRejects(
+          () =>
+            executeProcess({
+              command: "sh",
+              args: ["-c", run],
+              timeoutMs,
+              signal: controller.signal,
+              terminateProcessTree: true,
+              logger: {
+                info: () => {
+                  if (++lines === 2) controller.abort();
+                },
+                warn: () => {},
+              } as unknown as Parameters<typeof executeProcess>[0]["logger"],
+              spoolStdout,
+            }),
+          DOMException,
+        );
+        assertEquals(await remaining(), []);
+      }
+
+      for (const timeoutMs of [undefined, 30_000]) {
+        let lines = 0;
+        await assertRejects(
+          () =>
+            executeProcess({
+              command: "sh",
+              args: ["-c", `${SPOOLED_OUTPUT}; sleep 1; echo late >&2`],
+              timeoutMs,
+              terminateProcessTree: true,
+              logger: {
+                info: () => {},
+                warn: () => {
+                  if (++lines === 1) throw new Error("sink failed");
+                },
+              } as unknown as Parameters<typeof executeProcess>[0]["logger"],
+              spoolStdout,
+            }),
+          Error,
+          "sink failed",
+        );
+        assertEquals(await remaining(), []);
+      }
+
+      // the spooled stream's own handler fails, after the spool was made; with
+      // a timeout a reader's failure surfaces once the child exits
+      for (const timeoutMs of [undefined, 30_000]) {
+        let lines = 0;
+        await assertRejects(
+          () =>
+            executeProcess({
+              command: "sh",
+              args: ["-c", `${SPOOLED_OUTPUT}; sleep 1`],
+              timeoutMs,
+              terminateProcessTree: true,
+              logger: {
+                info: () => {
+                  if (++lines === 2) throw new Error("stdout sink failed");
+                },
+                warn: () => {},
+              } as unknown as Parameters<typeof executeProcess>[0]["logger"],
+              spoolStdout,
+            }),
+          Error,
+          "stdout sink failed",
+        );
+        assertEquals(await remaining(), []);
+      }
+    });
+  },
+});
+
+Deno.test("streamOutput: a CR ending one read after the spool began is still dropped before the next read's LF", async () => {
+  const root = await Deno.makeTempDir({ prefix: "swamp-spool-crlf-" });
+  try {
+    const pieces = ["ab\r", "\ncd\r", "\r\n", "e\r\n"].map((p) =>
+      new TextEncoder().encode(p)
+    );
+    const stream = () =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const piece of pieces) controller.enqueue(piece);
+          controller.close();
+        },
+      });
+    const plain = await streamLines(stream(), undefined, undefined, {
+      normalizeCrlf: true,
+    });
+    const spooled = await streamOutput(stream(), undefined, undefined, {
+      normalizeCrlf: true,
+      spool: { dir: `${root}/spool`, pastBytes: 1 },
+    });
+    assert(typeof spooled !== "string");
+    try {
+      assertEquals(plain, "ab\ncd\r\ne");
+      assertEquals(readLongText(spooled), plain);
+    } finally {
+      await spooled[Symbol.asyncDispose]();
+    }
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test({
+  name:
+    "executeProcess: a spooled stdout too long for one string throws what the whole decode throws and leaves no spool",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withVisibleSpool(async (spoolStdout, remaining) => {
+      await assertRejects(
+        () =>
+          executeProcess({
+            command: "sh",
+            args: ["-c", SPOOLED_OUTPUT],
+            spoolStdout: { ...spoolStdout, maxUnits: 50_000 },
+          }),
+        TypeError,
+        DECODE_TOO_LONG_MESSAGE,
+      );
+      assertEquals(await remaining(), []);
+    });
+  },
 });

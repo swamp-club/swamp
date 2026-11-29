@@ -17,6 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  isLongTextSource,
+  type LongTextSource,
+  replaceLongTextSources,
+} from "./long_text_source.ts";
+
 export const STREAMING_JSON_SLICE_UNITS = 1024 * 1024;
 
 export interface StreamingJsonOptions {
@@ -30,7 +36,7 @@ export class StreamingJson {
   private constructor(
     /** the JSON text between long strings; one more than `longStrings` */
     private readonly texts: readonly string[],
-    private readonly longStrings: readonly string[],
+    private readonly longStrings: readonly (string | LongTextSource)[],
     private readonly sliceUnits: number,
   ) {}
 
@@ -49,8 +55,22 @@ export class StreamingJson {
     // the engine walks the value, so key order, toJSON, boxed primitives and
     // every error are its own; the token is unseen by any code in the value
     const token = `"swamp-long-string-${crypto.randomUUID()}"`;
-    const longStrings: string[] = [];
-    const text = JSON.stringify(value, (_key, child: unknown) => {
+    // a source is swapped for a marker before the engine sees it, so its
+    // toJSON, which throws, is never called; the replacer then queues it in
+    // the order the engine writes it
+    const markers = new Map<string, LongTextSource>();
+    const marked = replaceLongTextSources(value, (source) => {
+      const marker = `${token.slice(1, -1)}:${markers.size}`;
+      markers.set(marker, source);
+      return marker;
+    });
+    const longStrings: (string | LongTextSource)[] = [];
+    const text = JSON.stringify(marked, (_key, child: unknown) => {
+      const source = typeof child === "string" ? markers.get(child) : undefined;
+      if (source !== undefined) {
+        longStrings.push(source);
+        return token.slice(1, -1);
+      }
       if (typeof child === "string" && child.length > longStringUnits) {
         longStrings.push(child);
         return token.slice(1, -1);
@@ -107,9 +127,11 @@ export class StreamingJson {
     for (let i = 0; i < this.texts.length; i++) {
       if (i > 0) {
         yield '"';
-        for (
-          const slice of slicesOf(this.longStrings[i - 1], this.sliceUnits)
-        ) {
+        const long = this.longStrings[i - 1];
+        const slices = isLongTextSource(long)
+          ? long.textSlices(this.sliceUnits)
+          : slicesOf(long, this.sliceUnits);
+        for (const slice of slices) {
           // a slice holds no split pair, so a lone surrogate in it is lone in
           // the whole string and escapes as the engine escapes it
           yield JSON.stringify(slice).slice(1, -1);
