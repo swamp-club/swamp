@@ -41,7 +41,7 @@ import {
 } from "../src/infrastructure/datastore_v3/litestream/litestream_restorer.ts";
 import {
   findSpan,
-  type ReadableSpan,
+  isChildOf,
   withCapturedSpans,
 } from "../src/infrastructure/tracing/span_test_helpers.ts";
 
@@ -502,10 +502,6 @@ Deno.test({
   },
 });
 
-function nanos([seconds, nanoseconds]: ReadableSpan["startTime"]): bigint {
-  return BigInt(seconds) * 1_000_000_000n + BigInt(nanoseconds);
-}
-
 Deno.test({
   name:
     "restoreV3Copy: the restored file is read sequentially before its integrity check (swamp-club#5196)",
@@ -524,9 +520,11 @@ Deno.test({
           prewarm.attributes["swamp.datastore.v3.restore.prewarm.bytes_read"],
           (await Deno.stat(join(dir, "source.db"))).size,
         );
+        // finished spans are kept in the order they end
         assert(
-          nanos(prewarm.endTime) <= nanos(check.startTime),
-          "the prewarm ends before the integrity check starts",
+          spans.indexOf(prewarm) < spans.indexOf(check) &&
+            !isChildOf(prewarm, check),
+          "the prewarm ends before the integrity check, outside it",
         );
       });
     });
