@@ -31,6 +31,7 @@ import {
   findDefinitionByIdOrName,
 } from "../models/model_lookup.ts";
 import { wordedError, wordedText } from "../behavior_wording.ts";
+import { ContentRefPins, PinnedResultError } from "./content_ref_pins.ts";
 
 export interface DeleteResult {
   modelType: string;
@@ -84,7 +85,12 @@ function matchesFilter(
   }
 }
 
-export interface ModelRefOptions {
+export interface DeleteOptions {
+  /** deletes a result a surviving log still shows; that log then reads as gone */
+  force?: boolean;
+}
+
+export interface ModelRefOptions extends DeleteOptions {
   byId?: boolean;
   /**
    * ids are not guaranteed unique, so with byId only a model with this name and
@@ -167,6 +173,16 @@ export class DataDeleteService {
       );
     }
 
+    if (!options.force) {
+      await this.refusePinned(
+        new ContentRefPins(this.dataRepo),
+        modelType,
+        definition.id,
+        dataName,
+        version !== undefined ? [version] : versions,
+      );
+    }
+
     await this.dataRepo.delete(modelType, definition.id, dataName, version);
 
     return {
@@ -219,9 +235,24 @@ export class DataDeleteService {
     };
   }
 
+  private async refusePinned(
+    pins: ContentRefPins,
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    versions: readonly number[],
+  ): Promise<void> {
+    const pinned = await pins.pinnedVersions(type, modelId, dataName, versions);
+    const oldest = [...pinned].sort(([a], [b]) => a - b)[0];
+    if (oldest !== undefined) {
+      throw new PinnedResultError(dataName, oldest[0], oldest[1]);
+    }
+  }
+
   async batchDelete(
     modelRef: string,
     filter: BatchDeleteFilter,
+    options: DeleteOptions = {},
   ): Promise<BatchDeleteResult> {
     const lookup = await findDefinitionByIdOrName(
       this.definitionRepo,
@@ -256,14 +287,36 @@ export class DataDeleteService {
     const failed: Array<{ dataName: string; error: string }> = [];
     let totalVersionsDeleted = 0;
 
-    for (const data of matching) {
+    const pins = new ContentRefPins(this.dataRepo);
+    // logs first, so a result whose log goes in the same batch goes too
+    const ordered = options.force ? matching : await pins.logsFirst(
+      modelType,
+      definition.id,
+      matching,
+      (d) => d.name,
+    );
+    for (const data of ordered) {
       try {
         const versions = await this.dataRepo.listVersions(
           modelType,
           definition.id,
           data.name,
         );
+        if (!options.force) {
+          await this.refusePinned(
+            pins,
+            modelType,
+            definition.id,
+            data.name,
+            versions,
+          );
+        }
         await this.dataRepo.delete(modelType, definition.id, data.name);
+        if (!options.force) {
+          for (const version of versions) {
+            await pins.release(modelType, definition.id, data.name, version);
+          }
+        }
         deleted.push({
           dataName: data.name,
           versionsDeleted: versions.length,

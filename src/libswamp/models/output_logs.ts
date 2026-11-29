@@ -50,6 +50,7 @@ import {
   type ResourceLoadGuard,
   resourceLoadGuardOf,
 } from "../../domain/data/resource_load_guard.ts";
+import { logicalSizeOf } from "../../domain/data/log_content_ref.ts";
 import {
   type OutputArtifactCheck,
   outputArtifactCheck,
@@ -286,7 +287,10 @@ export async function* modelOutputLogs(
         if (dataResult !== null) {
           const sizeRefusal = loadGuard.refusalFor(
             item,
-            dataResult.size ?? 0,
+            logicalSizeOf({
+              size: dataResult.size,
+              tags: { ...dataResult.tags },
+            }) ?? 0,
             heldBytes,
             remedy,
           );

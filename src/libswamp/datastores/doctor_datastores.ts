@@ -53,6 +53,10 @@ import {
 } from "./retention_check.ts";
 import type { UnreadableDataVersion } from "../../domain/data/unreadable_data_version.ts";
 import type { MixedKindDataName } from "../../domain/data/mixed_kind_data_name.ts";
+import {
+  type OrphanedLog,
+  orphanedLogsFindingMessage,
+} from "../../domain/data/orphaned_logs.ts";
 
 export interface DatastoreHealthFinding {
   check: string;
@@ -344,6 +348,8 @@ export interface DoctorDatastoresDeps {
   checkUnreadableVersions?: () => Promise<UnreadableDataVersion[]>;
   /** read-only over the catalog; like checkCatalogCompleteness it never issues a data query */
   checkMixedKindNames?: () => Promise<MixedKindDataName[]>;
+  /** read-only: logs whose stdout reference no longer finds the result */
+  checkOrphanedLogs?: () => Promise<OrphanedLog[]>;
   checkRetention?: () => Promise<RetentionCheckSummary>;
   checkV3Content?: (config: DatastoreConfig) => Promise<V3ContentSummary>;
   checkV3Filter?: (config: DatastoreConfig) => Promise<string | undefined>;
@@ -573,6 +579,23 @@ export async function* doctorDatastores(
           message: names === undefined
             ? `Could not check data names for versions of both kinds: ${failure}`
             : mixedKindNamesFindingMessage(names),
+        });
+      }
+
+      if (deps.checkOrphanedLogs) {
+        let orphans: OrphanedLog[] | undefined;
+        let failure: string | undefined;
+        try {
+          orphans = await deps.checkOrphanedLogs();
+        } catch (error) {
+          failure = error instanceof Error ? error.message : String(error);
+        }
+        healthFindings.push({
+          check: "orphaned_logs",
+          passed: orphans !== undefined && orphans.length === 0,
+          message: orphans === undefined
+            ? `Could not check logs for output that is no longer stored: ${failure}`
+            : orphanedLogsFindingMessage(orphans),
         });
       }
 

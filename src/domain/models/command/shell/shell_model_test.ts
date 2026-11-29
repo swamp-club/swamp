@@ -240,6 +240,8 @@ function createMockDataRepo(): UnifiedDataRepository {
     save: () => Promise.resolve({ version: 1 }),
     append: () => Promise.resolve(),
     stream: async function* () {},
+    streamStored: async function* () {},
+    getStoredContent: () => Promise.resolve(null),
     getContent: () => Promise.resolve(null),
     ensureContentLocal: () => Promise.resolve("current" as const),
     isContentAcceptedSync: () => true,
@@ -248,6 +250,7 @@ function createMockDataRepo(): UnifiedDataRepository {
     nextId: () => generateDataId(),
     getPath: () => "",
     getContentPath: () => "",
+    readablePath: () => Promise.resolve(""),
     collectGarbage: () =>
       Promise.resolve({ versionsRemoved: 0, bytesReclaimed: 0 }),
     allocateVersion: () =>
@@ -262,6 +265,7 @@ function createMockDataRepo(): UnifiedDataRepository {
     findByNameSync: () => null,
     listVersionsSync: () => [],
     getContentSync: () => null,
+    getStoredContentSync: () => null,
     findAllForModelSync: () => [],
     findAllGlobalSync: () => [],
     findByTaggedName: () => Promise.resolve([]),
@@ -349,6 +353,13 @@ Deno.test("shellModel has correct version", () => {
 
 Deno.test("shellModel.type equals SHELL_MODEL_TYPE", () => {
   assertEquals(shellModel.type.equals(SHELL_MODEL_TYPE), true);
+});
+
+Deno.test("shellModel: the result keeps five more versions than the log", () => {
+  const log = shellModel.files?.["log"]?.garbageCollection;
+  const result = shellModel.resources?.["result"]?.garbageCollection;
+  assertEquals(typeof log, "number");
+  assertEquals(result, (log as number) + 5);
 });
 
 Deno.test("ShellInputAttributesSchema: run is declared foreign template text", () => {

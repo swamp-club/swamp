@@ -24,6 +24,7 @@ import { ModelType } from "../models/model_type.ts";
 
 class MockDataRepository {
   findByName = () => Promise.resolve(null);
+  findAllForModel = (): Promise<Data[]> => Promise.resolve([]);
   findAllGlobal: () => Promise<
     Array<{ data: Data; modelType: ModelType; modelId: string }>
   > = () => Promise.resolve([]);

@@ -40,9 +40,16 @@ import type {
   ResourceOutputSpec,
 } from "../domain/models/model.ts";
 import { ResourceSensitiveFieldsInvalidError } from "../domain/vaults/secret_reference_errors.ts";
-import { RECORD_KIND_TAG } from "../domain/models/data_writer.ts";
+import {
+  ContentRefNotStampedError,
+  RECORD_KIND_TAG,
+  STAMP_CONTENT_REF,
+  stampsContentRef,
+} from "../domain/models/data_writer.ts";
 import { RpcChannel, RpcError } from "../domain/remote/rpc_channel.ts";
 import {
+  CONTENT_REF_STAMPED,
+  DataPlaneCapability,
   type DispatchParams,
   type DispatchSecretLoadReference,
   LEGACY_PLAINTEXT_PROTOCOL_VERSION,
@@ -302,6 +309,7 @@ function harness(
     signal: new AbortController().signal,
     onEvent,
     redactor,
+    dataPlaneCapabilities: [],
   });
   return {
     context,
@@ -1289,4 +1297,127 @@ Deno.test("remote context: output list reads go over the data plane, single read
       ],
     );
   });
+});
+
+/** a remote context whose data plane acks a content reference only when `acks` */
+function stampingHarness(
+  capabilities: readonly string[] | undefined,
+  acks: boolean,
+) {
+  const opens: Record<string, unknown>[] = [];
+  const uploads: string[] = [];
+  const client = {
+    openWriter: (body: Record<string, unknown>) => {
+      opens.push(body);
+      return Promise.resolve({
+        writerId: `w-${opens.length}`,
+        dataId: crypto.randomUUID(),
+        ...(acks && body.contentRef !== undefined
+          ? { contentRef: CONTENT_REF_STAMPED }
+          : {}),
+      });
+    },
+    writeContent: (writerId: string) => {
+      uploads.push(writerId);
+      return Promise.resolve({
+        dataId: crypto.randomUUID(),
+        name: "log",
+        specName: "log",
+        kind: "file" as const,
+        version: 1,
+        size: 1,
+        sha256: "c".repeat(64),
+        tags: {},
+      });
+    },
+    writeLine: () => Promise.resolve(),
+    writeResource: () =>
+      Promise.resolve({
+        dataId: crypto.randomUUID(),
+        name: "result",
+        specName: "result",
+        kind: "resource" as const,
+        version: 2,
+        size: 1,
+        sha256: "d".repeat(64),
+        tags: {},
+      }),
+  } as unknown as DataPlaneClient;
+  const channel = new RpcChannel({ send: () => {} });
+  const { context } = createRemoteMethodContext({
+    channel,
+    client,
+    dispatch: dispatch(),
+    scratchDir: "/tmp/unused",
+    signal: new AbortController().signal,
+    dataPlaneCapabilities: capabilities ?? [],
+  });
+  return { context, opens, uploads };
+}
+
+Deno.test("remote context: a file writer offers the content reference stamp only when serve offered references at enrollment", () => {
+  for (const capabilities of [undefined, [], ["token.rotate"]]) {
+    const { context } = stampingHarness(capabilities, true);
+    assertEquals(
+      stampsContentRef(context.createFileWriter!("log", "log")),
+      false,
+      JSON.stringify(capabilities),
+    );
+  }
+  const { context } = stampingHarness([DataPlaneCapability.contentRef], true);
+  assertEquals(stampsContentRef(context.createFileWriter!("log", "log")), true);
+});
+
+Deno.test("remote context: a stamped writer sends its reference at open and writes once serve acknowledges it", async () => {
+  const { context, opens, uploads } = stampingHarness(
+    [DataPlaneCapability.contentRef],
+    true,
+  );
+  const writer = context.createFileWriter!("log", "log");
+  if (!stampsContentRef(writer)) throw new Error("no stamp");
+  writer[STAMP_CONTENT_REF]("the-ref");
+  await writer.writeText("pointer");
+  assertEquals(opens, [{
+    specName: "log",
+    name: "log",
+    contentRef: "the-ref",
+  }]);
+  assertEquals(uploads, ["w-1"]);
+
+  const plain = context.createFileWriter!("log", "other");
+  await plain.writeText("x");
+  assertEquals(opens[1], { specName: "log", name: "other" });
+});
+
+Deno.test("remote context: a stamped writer whose open serve did not acknowledge uploads nothing and says so", async () => {
+  const { context, uploads } = stampingHarness(
+    [DataPlaneCapability.contentRef],
+    false,
+  );
+  const writer = context.createFileWriter!("log", "log");
+  if (!stampsContentRef(writer)) throw new Error("no stamp");
+  writer[STAMP_CONTENT_REF]("the-ref");
+  await assertRejects(
+    () => writer.writeAll(new TextEncoder().encode("pointer")),
+    ContentRefNotStampedError,
+  );
+  assertEquals(uploads, []);
+});
+
+Deno.test("remote context: a writer is stamped before it opens, never after", async () => {
+  const { context } = stampingHarness([DataPlaneCapability.contentRef], true);
+  const writer = context.createFileWriter!("log", "log");
+  if (!stampsContentRef(writer)) throw new Error("no stamp");
+  await writer.writeLine("started");
+  assertThrows(
+    () => writer[STAMP_CONTENT_REF]("late"),
+    Error,
+    "before the first write",
+  );
+});
+
+Deno.test("remote context: writeResource keeps the checksum serve reported on the handle", async () => {
+  const { context } = stampingHarness([DataPlaneCapability.contentRef], true);
+  const handle = await context.writeResource!("result", "result", {});
+  assertEquals(handle.sha256, "d".repeat(64));
 });

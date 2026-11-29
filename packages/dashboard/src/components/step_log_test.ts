@@ -167,3 +167,26 @@ Deno.test("readsByName: falls back to the behavior name without run tags or when
     false,
   );
 });
+
+Deno.test("parseLog: a resolved log reads as the sections the shell wrote", () => {
+  const resolved = '[stdout]\nrow 0 "q" é 😀\n\n[stderr]\nwarn: slow\n';
+  assertEquals(parseLog(resolved), {
+    lines: [
+      { text: 'row 0 "q" é 😀', stream: "stdout" },
+      { text: "", stream: "stdout" },
+      { text: "warn: slow", stream: "stderr" },
+    ],
+    truncated: 0,
+  });
+});
+
+Deno.test("parseLog: a log's stored pointer line is plain text, not a section marker", () => {
+  const pointer =
+    `[swamp:stdout-ref v1] stdout is stored once, in sh's data "result" version 1 (sha256 ${
+      "a".repeat(64)
+    }); read it with: swamp data get sh result --version 1\n[stderr]\nwarn\n`;
+  const { lines } = parseLog(pointer);
+  assertEquals(lines[0].stream, null);
+  assertEquals(lines[0].text.startsWith("[swamp:stdout-ref v1]"), true);
+  assertEquals(lines.slice(1), [{ text: "warn", stream: "stderr" }]);
+});

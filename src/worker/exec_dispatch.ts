@@ -257,6 +257,7 @@ export async function runDispatchRunner(
       resourceSpecs: modelDef.resources,
       signal,
       redactor,
+      dataPlaneCapabilities: params.dataPlaneCapabilities ?? [],
       onEvent: (event) => {
         channel.call("runner.event", { event: { ...event } }, {
           timeoutMs: null,

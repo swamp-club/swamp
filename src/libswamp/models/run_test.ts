@@ -74,6 +74,10 @@ import { EventBus } from "../../domain/events/event_bus.ts";
 import type { ModelUpdated } from "../../domain/events/types.ts";
 import type { DataHandle } from "../../domain/models/model.ts";
 import { generateDataId } from "../../domain/data/data_id.ts";
+import {
+  CONTENT_REF_KIND_SHELL_STDOUT,
+  contentRefTags,
+} from "../../domain/data/log_content_ref.ts";
 import { withRemoteOutputs } from "../../domain/remote/remote_dispatch.ts";
 import { reportRegistry } from "../../domain/reports/report_registry.ts";
 import type { ActiveRun } from "../../domain/models/active_run.ts";
@@ -3432,4 +3436,90 @@ Deno.test("methodExecutionFailed: a serve outage in the cause reports its datast
     methodExecutionFailed(new Error("boom")).code,
     "method_execution_failed",
   );
+});
+
+// deno-lint-ignore no-explicit-any
+function createHandlesExecutionService(handles: DataHandle[]): any {
+  return {
+    executeWorkflow: async (
+      _definition: unknown,
+      _modelDef: unknown,
+      _methodName: string,
+      _context: unknown,
+      options?: { onArgumentsValidated?: () => Promise<void> },
+    ) => {
+      await validatedArguments(options);
+      return { dataHandles: handles };
+    },
+  };
+}
+
+Deno.test("modelMethodRun: a referenced log's artifact path is its resolved copy; other data keep their version directory", async () => {
+  const definition = createTestDefinition("test-model", "run");
+  const modelDef = createTestModelDef("run");
+  const ref = {
+    kind: CONTENT_REF_KIND_SHELL_STDOUT,
+    modelType: TEST_MODEL_TYPE.normalized,
+    modelId: definition.id,
+    dataId: generateDataId(),
+    name: "result",
+    version: 1,
+    sha256: "a".repeat(64),
+    logicalSize: 10,
+    logicalSha256: "b".repeat(64),
+  } as const;
+  const handles = [
+    {
+      dataId: generateDataId(),
+      name: "result",
+      specName: "result",
+      kind: "resource" as const,
+      version: 1,
+      size: 42,
+      tags: {},
+      metadata: { contentType: "text/plain" },
+    },
+    {
+      dataId: generateDataId(),
+      name: "log",
+      specName: "log",
+      kind: "file" as const,
+      version: 1,
+      size: 42,
+      tags: contentRefTags(ref),
+      metadata: { contentType: "text/plain" },
+    },
+  ] as unknown as DataHandle[];
+  const readable: string[] = [];
+  const deps: ModelMethodRunDeps = {
+    ...createTestDeps(definition, modelDef),
+    createExecutionService: () => createHandlesExecutionService(handles),
+    dataRepo: {
+      ...createFakeDataRepo(),
+      readablePath: (
+        _type: ModelType,
+        _modelId: string,
+        dataName: string,
+        version: number,
+      ) => {
+        readable.push(dataName);
+        return Promise.resolve(`/copies/${dataName}-v${version}.log`);
+      },
+    },
+  };
+  const events = await collect<ModelMethodRunEvent>(
+    modelMethodRun(
+      createLibSwampContext(),
+      deps,
+      createTestInput("test-model", "run"),
+    ),
+  );
+  const saved = events.flatMap((e) =>
+    e.kind === "data_artifact_saved" ? [[e.name, e.path]] : []
+  );
+  assertEquals(saved, [
+    ["result", "/data/result/v1"],
+    ["log", "/copies/log-v1.log"],
+  ]);
+  assertEquals(readable, ["log"]);
 });

@@ -542,6 +542,7 @@ const DataDeleteRequestSchema = z.object({
     modelIdOrName: z.string(),
     dataName: z.string(),
     version: z.number().optional(),
+    force: z.boolean().optional(),
   }),
 });
 
