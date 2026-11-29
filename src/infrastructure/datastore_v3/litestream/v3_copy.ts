@@ -68,6 +68,7 @@ import { readModelStateDir } from "../record_path_guard.ts";
 import { ReadModelState } from "../read_model_state.ts";
 import {
   migrateCommitsDatabase,
+  peekHighWaterCursor,
   SqliteCommitStore,
 } from "../sqlite_commit_store.ts";
 import { READ_MODEL_STATE_FILE } from "../sqlite_read_model.ts";
@@ -189,6 +190,11 @@ export interface V3CopyRefresh {
      */
     readonly readModelMoved: boolean;
   };
+  /**
+   * why a following copy's needed restore did not run: its copy state may be
+   * one a full disk never wrote, so no feed is followed from it
+   */
+  readonly followRestoreSkipped?: string;
 }
 
 /**
@@ -230,6 +236,8 @@ export interface V3CopyRefreshOptions {
    * removed and the copy left as it was; after that the refresh runs to its end
    */
   readonly signal?: AbortSignal;
+  /** the copy follows another writer's lineage: see decideLocalCopy */
+  readonly following?: boolean;
 }
 
 /**
@@ -283,7 +291,13 @@ async function makeV3CopyCurrentNow(
   // The cheap check, without any lock: a current copy stops here.
   const published = await registry.read(root);
   refuseForeignLineage(copy, published, root);
-  const first = decideLocalCopy(await localState(paths), published, root);
+  const following = options.following === true;
+  const first = decideLocalCopy(
+    await localState(paths, following),
+    published,
+    root,
+    { following },
+  );
   if (first.kind === "none") {
     // A bucket datastore has no shared commits.db to seed from.
     return options.mode === "write" &&
@@ -302,29 +316,38 @@ async function makeV3CopyCurrentNow(
   let quiesced: (() => void) | undefined;
   try {
     if (!await pollLock(lock, options.lockWaitMs, signal)) {
-      return refuseOrSkip(
-        options.mode,
-        copy,
-        "another swamp process is restoring this checkout's copy",
-        // As the copy stands now: that process may have restored it.
-        { neverRestored: copyNeverRestored(await localState(paths)) },
+      const reason = "another swamp process is restoring this checkout's copy";
+      return skippedWhileFollowing(
+        following,
+        reason,
+        refuseOrSkip(
+          options.mode,
+          copy,
+          reason,
+          // As the copy stands now: that process may have restored it.
+          { neverRestored: copyNeverRestored(await localState(paths)) },
+        ),
       );
     }
     // Another process may have restored while this one waited.
-    const local = await localState(paths);
+    const local = await localState(paths, following);
     const lineagesNow = await registry.read(root);
     refuseForeignLineage(copy, lineagesNow, root);
-    const decision = decideLocalCopy(local, lineagesNow, root);
+    const decision = decideLocalCopy(local, lineagesNow, root, { following });
     if (decision.kind === "none" || decision.kind === "current") return {};
     const neverRestored = copyNeverRestored(local);
     signal?.throwIfAborted();
     try {
       quiesced = await v3Replicator().quiesce(copy.commitsDb);
     } catch (error) {
-      return refuseOrSkip(options.mode, copy, reasonOf(error), {
-        cause: error,
-        neverRestored,
-      });
+      return skippedWhileFollowing(
+        following,
+        reasonOf(error),
+        refuseOrSkip(options.mode, copy, reasonOf(error), {
+          cause: error,
+          neverRestored,
+        }),
+      );
     }
     signal?.throwIfAborted();
     await ensurePrivateDir(paths);
@@ -422,7 +445,11 @@ async function makeV3CopyCurrentNow(
       // copy unchanged, and so does a reader of a copy that never was: it
       // would read as an empty datastore.
       if (options.mode === "read" && !neverRestored) {
-        return refuseOrSkip("read", copy, messageOf(error), { cause: error });
+        return skippedWhileFollowing(
+          following,
+          messageOf(error),
+          refuseOrSkip("read", copy, messageOf(error), { cause: error }),
+        );
       }
       // A reader's refusal carries the restore's code whatever stopped it
       // (the binary missing, the install failing).
@@ -712,14 +739,24 @@ function refuseOrSkip(
   return {};
 }
 
-async function localState(paths: ReplicationPaths) {
+async function localState(paths: ReplicationPaths, withHeld = false) {
   if (!await exists(paths.commitsDb)) return undefined;
   const copy = await readCopyState(paths);
   const lineage = await readLineage(paths);
+  const held = withHeld ? peekHighWaterCursor(paths.commitsDb) : undefined;
   return {
     ...(copy !== undefined ? { copy } : {}),
     ...(lineage !== undefined ? { lineage } : {}),
+    ...(held !== undefined ? { held } : {}),
   };
+}
+
+function skippedWhileFollowing(
+  following: boolean,
+  reason: string,
+  skipped: V3CopyRefresh,
+): V3CopyRefresh {
+  return following ? { ...skipped, followRestoreSkipped: reason } : skipped;
 }
 
 async function pollLock(
