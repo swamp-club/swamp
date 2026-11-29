@@ -77,7 +77,13 @@ async function streamed(
   for await (const chunk of repo.stream(SHELL, modelId, name, version)) {
     parts.push(chunk);
   }
-  return await new Blob(parts).bytes();
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.byteLength, 0));
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.byteLength;
+  }
+  return out;
 }
 
 Deno.test("byte reads: a referenced log reads as the log written before references", async () => {
