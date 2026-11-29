@@ -59,6 +59,9 @@ import {
   writeReferencedRun,
 } from "../src/domain/data/referenced_log_test_helpers.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
+import { createResourceReader } from "../src/domain/models/data_writer.ts";
+import { modelMethodResourceResult } from "../src/domain/workflows/model_method_result.ts";
+import { createDataRepositoryAttributeReader } from "../src/domain/workflows/step_output_resolver.ts";
 
 await initializeLogging({});
 
@@ -299,6 +302,61 @@ Deno.test("referenced log: the load guard judges a referenced log on its logical
     );
     await assertRejects(
       () => outputLogLines(f, run.logVersion),
+      ResourceTooLargeToLoadError,
+      "log@v1",
+    );
+  }, logicalGuard());
+});
+
+Deno.test("referenced log: expression, query predicate, resource and step reads judge a referenced log on its logical size", async () => {
+  await withFixture(async (f) => {
+    const run = await f.write(orphan);
+    const resolver = new ModelResolver(f.definitionRepo, {
+      repoDir: f.repoDir,
+      dataRepo: f.dataRepo,
+      dataQueryService: new DataQueryService(f.catalog, f.dataRepo),
+    });
+    const ctx = await resolver.buildContext(new RunSensitiveValues());
+    await assertRejects(
+      () =>
+        new CelEvaluator().evaluateAsync(
+          'data.latest("sh", "log").content',
+          ctx as unknown as Record<string, unknown>,
+        ),
+      Error,
+      "log@v1",
+    );
+    const dqs = new DataQueryService(f.catalog, f.dataRepo);
+    assertThrows(
+      () => dqs.querySync(`${LOG_QUERY} && content.contains("row")`),
+      ResourceTooLargeToLoadError,
+      "log@v1",
+    );
+    await assertRejects(
+      () => createResourceReader(f.dataRepo, type, f.sh.id)("log"),
+      ResourceTooLargeToLoadError,
+      "log@v1",
+    );
+    await assertRejects(
+      () => modelMethodResourceResult(f.dataRepo, type, f.sh.id, "log", "sh"),
+      ResourceTooLargeToLoadError,
+      "log@v1",
+    );
+    const log = (await f.dataRepo.findByName(type, f.sh.id, "log"))!;
+    await assertRejects(
+      () =>
+        createDataRepositoryAttributeReader(f.dataRepo)({
+          dataId: log.id,
+          name: "log",
+          version: run.logVersion,
+          modelType: type.normalized,
+          modelId: f.sh.id,
+          modelName: "sh",
+          specName: "log",
+          contentType: "text/plain",
+          tags: log.tags,
+          size: log.size,
+        }),
       ResourceTooLargeToLoadError,
       "log@v1",
     );
