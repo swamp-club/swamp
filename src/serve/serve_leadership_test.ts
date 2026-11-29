@@ -27,7 +27,10 @@ import {
   SERVE_LEADER_KEY,
   type ServeLeader,
 } from "../domain/datastore_v3/serve_leader.ts";
+import { WRITER_LEASE_CLOCK_SKEW_MS } from "../domain/datastore_v3/writer_lease.ts";
 import { initializeLogging } from "../infrastructure/logging/logger.ts";
+import { v3WriterLeaseExpiresAt } from "../infrastructure/datastore_v3/v3_writer_lock.ts";
+import { plantV3WriterLease } from "../infrastructure/datastore_v3/v3_writer_lock_test_helpers.ts";
 import {
   findSpan,
   isChildOf,
@@ -1717,6 +1720,60 @@ Deno.test("ServeLeadership: a silent feed starts the restore before the holder's
   } finally {
     refresh.end();
     await leadership.stop();
+  }
+});
+
+Deno.test("ServeLeadership: a restore that ends past the holder's lapse takes at once when the real lease reads the lapsed lease as 0 (swamp-club#5196)", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-leadership-lapse-" });
+  try {
+    // the real lease read: held until renewal + TTL + skew, then 0
+    const ttlMs = 1_000;
+    const lapse = Date.now() + 2_000;
+    const planted = await plantV3WriterLease(dir, {
+      pid: Deno.pid,
+      ttlMs,
+      acquiredAt: new Date(lapse - ttlMs - WRITER_LEASE_CLOCK_SKEW_MS),
+    });
+    const lease = new FakeLease();
+    lease.expiresAt = () => v3WriterLeaseExpiresAt(dir);
+    lease.freeFrom = { at: lapse, fence: planted.fence + 1 };
+    const feed = new SilentFeed();
+    const refresh = hangingRefresh();
+    const leadership = new ServeLeadership({
+      instanceId: "me",
+      lease,
+      store: await storeNamingOther(planted.fence),
+      feed,
+      refreshCopy: (signal) => refresh.refreshCopy(signal),
+      onLead: () => Promise.resolve(),
+      onLostLead: () => Promise.resolve(),
+      tickMs: 3_600_000,
+    });
+    feed.silenceAfterMs = [100];
+    await leadership.start("follower");
+    try {
+      await waitFor(
+        () => refresh.state.calls === 1,
+        "the silence to start a restore",
+        { timeoutMs: 10_000 },
+      );
+      assertEquals(lease.takes, 1);
+      await waitFor(
+        async () => (await v3WriterLeaseExpiresAt(dir)) === 0,
+        "the planted lease to lapse and read as 0",
+        { timeoutMs: 10_000 },
+      );
+      refresh.end();
+      // joins the tick the silence started
+      await leadership.tick();
+      assertEquals(leadership.role, "leader");
+      assertEquals(lease.takes, 2);
+    } finally {
+      refresh.end();
+      await leadership.stop();
+    }
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
   }
 });
 

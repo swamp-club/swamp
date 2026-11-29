@@ -617,8 +617,11 @@ export class ServeLeadership {
     if (this.#stopped || this.#role !== "follower") return false;
     feed?.follow(this.#leader);
     const lapsed = await this.#holderLapse();
-    return lapsed !== undefined && lapsed > 0 && takeEndedAt < lapsed &&
-      this.#now() >= lapsed + LEASE_EXPIRY_MARGIN_MS;
+    // a lease that has lapsed or was released reads 0: it has passed
+    return lapsed !== undefined &&
+      (lapsed === 0 ||
+        (takeEndedAt < lapsed &&
+          this.#now() >= lapsed + LEASE_EXPIRY_MARGIN_MS));
   }
 
   async #takeOver(): Promise<void> {
