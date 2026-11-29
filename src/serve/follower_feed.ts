@@ -37,8 +37,8 @@ import type { FollowerCopyFeed } from "./serve_leadership.ts";
 
 const logger = getSwampLogger(["serve", "follower-feed"]);
 
-/** two missed leader heartbeats */
-export const FOLLOWER_FEED_SILENCE_MS = 10_000;
+/** two missed leader heartbeats plus slack, so one late heartbeat costs no restore */
+export const FOLLOWER_FEED_SILENCE_MS = 12_000;
 
 export const FOLLOWER_FEED_BARRIER_MS = 5_000;
 
