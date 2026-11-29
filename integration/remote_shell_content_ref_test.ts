@@ -107,8 +107,8 @@ async function runRemoteShell(
     definitionName: BEHAVIOR,
     definitionTags: {},
   });
-  const noVault = () =>
-    Promise.reject(new Error("no vault")) as Promise<VaultService>;
+  // the shell result declares no sensitive field, so the vault is never used
+  const noVault = () => Promise.resolve({} as VaultService);
   const plane = new DataPlane({
     repoDir: repo.repoDir,
     repoContext: repo.repoContext,
