@@ -60,6 +60,12 @@ import {
   writeReferencedRun,
 } from "../src/domain/data/referenced_log_test_helpers.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
+import {
+  createModelOutputDataDeps,
+  modelOutputData,
+  type ModelOutputDataEvent,
+} from "../src/libswamp/models/output_data.ts";
+import { fromData } from "../src/domain/data/data_record_mapper.ts";
 import { createResourceReader } from "../src/domain/models/data_writer.ts";
 import { modelMethodResourceResult } from "../src/domain/workflows/model_method_result.ts";
 import { createDataRepositoryAttributeReader } from "../src/domain/workflows/step_output_resolver.ts";
@@ -410,5 +416,68 @@ Deno.test("referenced log: renaming the result still resolves the log, by the ol
       f.dataRepo.getContentSync(type, f.sh.id, "log"),
       run.expected,
     );
+  });
+});
+
+async function outputData(f: Fixture, logVersion: number) {
+  const output = ModelOutput.create({
+    definitionId: f.sh.id as DefinitionId,
+    methodName: "execute",
+    provenance: {
+      definitionHash: "abc",
+      modelVersion: "1",
+      triggeredBy: "manual",
+    },
+  });
+  output.markRunning();
+  output.addDataArtifact({
+    dataId: crypto.randomUUID(),
+    name: "log",
+    version: logVersion,
+    tags: { type: "file" },
+  });
+  output.markSucceeded();
+  const events = await collect<ModelOutputDataEvent>(modelOutputData(
+    createLibSwampContext(),
+    {
+      ...createModelOutputDataDeps(f.repoDir, undefined, f.dataRepo),
+      matchOutputByPartialId: () =>
+        Promise.resolve({
+          status: "found" as const,
+          match: { output, type },
+        }),
+    },
+    { outputIdArg: output.id, name: "log" },
+  ));
+  const done = events[events.length - 1];
+  if (done.kind === "error") throw done.error;
+  return done;
+}
+
+Deno.test("referenced log: behavior output data and the record mapper judge a referenced log on its logical size", async () => {
+  await withFixture(async (f) => {
+    const run = await f.write(orphan);
+    await assertRejects(
+      () => outputData(f, run.logVersion),
+      ResourceTooLargeToLoadError,
+      "log@v1",
+    );
+    const log = (await f.dataRepo.findByName(type, f.sh.id, "log"))!;
+    await assertRejects(
+      () => fromData(log, type, f.sh.id, f.dataRepo, { modelName: "sh" }),
+      ResourceTooLargeToLoadError,
+      "log@v1",
+    );
+  }, logicalGuard());
+});
+
+Deno.test("referenced log: the record mapper reads the resolved log", async () => {
+  await withFixture(async (f) => {
+    const run = await f.write();
+    const log = (await f.dataRepo.findByName(type, f.sh.id, "log"))!;
+    const record = await fromData(log, type, f.sh.id, f.dataRepo, {
+      modelName: "sh",
+    });
+    assertEquals(record?.content, decoder.decode(run.expected));
   });
 });
