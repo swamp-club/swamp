@@ -46,11 +46,7 @@
  * @module
  */
 
-import {
-  DatabaseSync,
-  type SQLInputValue,
-  type StatementSync,
-} from "node:sqlite";
+import type { DatabaseSync, SQLInputValue, StatementSync } from "node:sqlite";
 import { dirname, resolve } from "@std/path";
 import { ensureDirSync } from "@std/fs";
 import { maxOf } from "../../domain/array_extrema.ts";

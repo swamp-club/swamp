@@ -45,7 +45,9 @@ import {
 
 const onWindows = Deno.build.os === "windows";
 
-async function withDir(fn: (dir: string) => Promise<void>): Promise<void> {
+async function withDir(
+  fn: (dir: string) => void | Promise<void>,
+): Promise<void> {
   const dir = await Deno.makeTempDir({ prefix: "swamp-install-file-" });
   try {
     await fn(dir);
@@ -137,7 +139,7 @@ function inode(path: string): number | null {
 }
 
 Deno.test("DatabaseSync: the last connection's close removes the WAL and shared memory, even with statements still prepared", async () => {
-  await withDir(async (dir) => {
+  await withDir((dir) => {
     const path = join(dir, "c.db");
     const db = new DatabaseSync(path);
     db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0");
@@ -155,7 +157,7 @@ Deno.test("DatabaseSync: the last connection's close removes the WAL and shared 
 });
 
 Deno.test("DatabaseSync: a read-only connection leaves the WAL and shared memory behind", async () => {
-  await withDir(async (dir) => {
+  await withDir((dir) => {
     const path = join(dir, "c.db");
     const db = new DatabaseSync(path);
     db.exec("PRAGMA journal_mode=WAL; CREATE TABLE t (x INTEGER)");

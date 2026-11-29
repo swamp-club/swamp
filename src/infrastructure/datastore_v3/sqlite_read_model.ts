@@ -1216,10 +1216,8 @@ export class SqliteReadModel implements ReadModel {
   }
 
   /**
-   * repairs only the partitions a restore's dropped commits wrote, then moves
-   * the cursor back to the restored copy's last position; rebuilds whole as
-   * recover's "rebuilt" entry does whenever any partition's repair cannot be
-   * shown equal to it. Run only under the writer lock
+   * repairs the partitions dropped commits wrote, or rebuilds whole when that
+   * cannot be shown equal to a rebuild; writer lock only
    */
   repairDroppedCommits(
     namespace: string,

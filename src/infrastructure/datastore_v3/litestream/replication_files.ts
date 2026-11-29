@@ -44,6 +44,7 @@ import {
 } from "../../../domain/datastore_v3/replica_verification.ts";
 import { DEFAULT_SNAPSHOT_INTERVAL_MS } from "../../../domain/datastore/datastore_config.ts";
 import { atomicWriteTextFile } from "../../persistence/atomic_write.ts";
+import { commitsDbGatePath } from "../commits_db_gate.ts";
 import type { V3ReplicaSetting } from "./replica_setting.ts";
 
 export function replicationDirName(commitsDbFile: string): string {
@@ -367,11 +368,17 @@ export function verifyTempPath(
 }
 
 export function verifyTempFiles(temp: string): string[] {
-  return [temp, `${temp}-wal`, `${temp}-shm`, `${temp}.tmp`];
+  return [
+    temp,
+    `${temp}-wal`,
+    `${temp}-shm`,
+    `${temp}.tmp`,
+    commitsDbGatePath(temp),
+  ];
 }
 
 const VERIFY_TEMP_NAME =
-  /^verify-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.db(-wal|-shm|\.tmp)?$/;
+  /^\.?verify-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.db(-wal|-shm|\.tmp|\.open)?$/;
 
 /**
  * only a new supervisor calls it, under the supervisor lock, so no check is
