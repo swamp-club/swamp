@@ -2077,6 +2077,10 @@ async function silenceSeen(
   await s.leadership.tick();
 }
 
+/** a false silence seen, then its re-check */
+const SILENCE_CYCLE_MS = FOLLOWER_FEED_SILENCE_MS + 2 +
+  SILENCE_RENEWAL_RECHECK_MS;
+
 /** the re-check one renewal later, with the holder renewed or not */
 async function renewalRechecked(
   s: SilenceSetup,
@@ -2111,8 +2115,7 @@ Deno.test("ServeLeadership: repeated false silences while the holder renews rest
     const restoredAt = s.now();
     let held = 0;
     while (
-      s.now() + FOLLOWER_FEED_SILENCE_MS + 2 + SILENCE_RENEWAL_RECHECK_MS -
-          restoredAt < SILENCE_RESTORE_WINDOW_MS
+      s.now() + SILENCE_CYCLE_MS - restoredAt < SILENCE_RESTORE_WINDOW_MS
     ) {
       const follows = s.feed.follows.length;
       await silenceSeen(s);
@@ -2136,7 +2139,10 @@ Deno.test("ServeLeadership: false silences that go on past the window restore on
     await restoredOnFirstSilence(s);
     const firstAt = s.now();
     const restoredAfter: number[] = [];
-    while (s.now() - firstAt < 2 * SILENCE_RESTORE_WINDOW_MS) {
+    // the last cycle ends inside the window the second restore opens
+    while (
+      s.now() + SILENCE_CYCLE_MS - firstAt < 2 * SILENCE_RESTORE_WINDOW_MS
+    ) {
       const before = s.restores();
       await silenceSeen(s);
       if (s.restores() === before) await renewalRechecked(s, true);
