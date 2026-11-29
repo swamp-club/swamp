@@ -534,7 +534,7 @@ async function referencingLog(
   return stored;
 }
 
-/** a store that took the open without the reference gets today's whole log */
+/** a store that took the open without the reference gets the whole inline log */
 async function writeReferencingLog(
   context: MethodContext,
   writer: DataWriter,

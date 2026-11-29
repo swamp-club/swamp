@@ -103,10 +103,9 @@ function isDigit(c: string): boolean {
 }
 
 /**
- * push-driven tokenizer over one JSON object that hands back the unescaped
- * value of one top-level string attribute in slices of at most maxSliceUnits,
- * never ending a slice inside a surrogate pair; the rest is validated and
- * dropped
+ * hands back one top-level string attribute's unescaped value in slices of at
+ * most maxSliceUnits, never splitting a surrogate pair; the rest of the object
+ * is validated and dropped
  */
 export class JsonStringAttributeExtractor {
   readonly #attribute: string;

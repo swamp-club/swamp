@@ -70,8 +70,8 @@ const versionsOf = (
 /** a cutoff after newest, polling the clock rather than sleeping */
 function cutoffAfter(newest: Data): Date {
   const cutoff = newest.createdAt.getTime() + 1;
+  // deno-lint-ignore no-empty
   while (Date.now() < cutoff) {
-    // poll the clock until it reaches the cutoff
   }
   return new Date(cutoff);
 }

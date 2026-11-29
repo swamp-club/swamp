@@ -33,7 +33,7 @@ export interface ReferencedRun {
   readonly ref: ContentRef;
   /** the log's bytes as stored: the reference line and stderr */
   readonly stored: Uint8Array;
-  /** what the log held before references, which every reader must return */
+  /** the whole sectioned log, which every reader must return */
   readonly expected: Uint8Array;
   readonly logVersion: number;
   readonly resultVersion: number;
@@ -137,7 +137,7 @@ export async function writeReferencedRun(
   };
 }
 
-/** a plain log, written as before references */
+/** a log holding no reference: the whole inline log */
 export async function writePlainLog(
   repo: Pick<UnifiedDataRepository, "save">,
   type: ModelType,

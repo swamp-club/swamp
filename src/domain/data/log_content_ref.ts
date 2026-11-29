@@ -38,7 +38,6 @@ export const STORED_LOG_MARKER = "[swamp:stdout-ref v1]";
 
 export const CONTENT_REF_KIND_SHELL_STDOUT = "shell-stdout";
 
-/** the result attribute a shell-stdout reference reads */
 export const SHELL_STDOUT_ATTRIBUTE = "stdout";
 
 const STDOUT_HEADER = "[stdout]\n";
@@ -72,14 +71,13 @@ export interface ContentRef {
   /** normalized type of the behavior that owns both the log and the result */
   readonly modelType: string;
   readonly modelId: string;
-  /** the result's data id */
   readonly dataId: string;
   /** the result's data name when the log was written */
   readonly name: string;
   readonly version: number;
   /** the result version's stored bytes, as its catalog checksum records them */
   readonly sha256: string;
-  /** the resolved log, byte for byte what the log held before references */
+  /** the resolved log: the whole `[stdout]`/`[stderr]` sectioned log, byte for byte */
   readonly logicalSize: number;
   readonly logicalSha256: string;
 }
@@ -169,7 +167,6 @@ export function readRef(tags: Record<string, string>): ContentRef | undefined {
   return parseContentRef(tags[CONTENT_REF_TAG]);
 }
 
-/** the tag a writer stamps for ref */
 export function contentRefTags(ref: ContentRef): Record<string, string> {
   return { [CONTENT_REF_TAG]: serializeContentRef(ref) };
 }
@@ -242,8 +239,8 @@ export function storedLogHeader(ref: ContentRef, behaviorName: string): string {
 }
 
 /**
- * the stored log: the reference line, then the stderr section the log kept
- * before references, left out when stderr is empty
+ * the stored log: the reference line, then the sectioned log's `[stderr]`
+ * section, left out when stderr is empty
  */
 export function formatStoredLog(
   ref: ContentRef,
@@ -284,7 +281,6 @@ function startsWith(bytes: Uint8Array, prefix: Uint8Array, at = 0): boolean {
   return true;
 }
 
-/** the stderr bytes a stored log carries after its reference line */
 export function storedLogStderr(
   stored: Uint8Array,
   ref?: ContentRef,
@@ -335,9 +331,9 @@ export interface ResolvedLog {
   /** what stream() yields in all, from the reference */
   readonly size: number;
   /**
-   * `[stdout]\n<stdout>` then `\n[stderr]\n<stderr>`, exactly as the log was
-   * written before references; errors at its end when the bytes do not match
-   * the reference's size and digest
+   * `[stdout]\n<stdout>` then `\n[stderr]\n<stderr>`, the whole sectioned log;
+   * errors at its end when the bytes do not match the reference's size and
+   * digest
    */
   stream(): ReadableStream<Uint8Array>;
 }

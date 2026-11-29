@@ -59,7 +59,6 @@ export function shellNames(
   };
 }
 
-/** the result bytes; JSON whose stdout attribute the reference reads */
 export function resultJson(stdout: string): Uint8Array {
   return encoder.encode(JSON.stringify({
     exitCode: 0,
@@ -71,7 +70,6 @@ export function resultJson(stdout: string): Uint8Array {
   }));
 }
 
-/** the reference a log stamps for one stored result version */
 export async function refTo(
   repo: Pick<UnifiedDataRepository, "findByName">,
   modelId: string,

@@ -287,7 +287,7 @@ export interface NameRemoval {
 
 /**
  * removes a name except the versions a surviving log still shows; with none
- * pinned the whole name goes as before. A dry run releases what it would
+ * pinned the whole name goes at once. A dry run releases what it would
  * remove, so its count matches a real pass.
  */
 export async function deleteNameKeepingPinned(

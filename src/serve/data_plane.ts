@@ -854,10 +854,8 @@ export class DataPlane {
       }
     }
 
-    // A (dataId, version) pair is immutable forever — a strong ETag lets the
-    // worker (and any intermediary) cache it unconditionally. A resolved body
-    // is another representation, so a cache filled with the stored pointer
-    // never answers for it.
+    // the -r1 suffix keeps a cache filled with the stored pointer from
+    // answering for a resolved body
     const etag = resolved
       ? `"${data.id}-v${data.version}-r1"`
       : `"${data.id}-v${data.version}"`;

@@ -78,11 +78,10 @@ interface ShellRun {
   log: Data;
   resultStdout: string;
   resultStderr: string;
-  /** the log's bytes as stored */
   storedLog: Uint8Array;
-  /** the log as it was written before references, from the result's own text */
+  /** the whole sectioned log, built from the result's own text */
   todaysLog: Uint8Array;
-  /** S0's resolution of the stored log, or the stored log when it holds no reference */
+  /** the stored log resolved through its reference, or as stored when it holds none */
   readLog(): Promise<Uint8Array>;
 }
 
@@ -291,7 +290,7 @@ function utf8Length(text: string): number {
   return new TextEncoder().encode(text).byteLength;
 }
 
-/** asserts the run stored a reference log naming its result, in S0's format */
+/** asserts the run stored a reference log naming its result, in the stored-log format */
 function assertReferenced(run: ShellRun, behaviorName = BEHAVIOR): void {
   const ref = readRef(run.log.tags);
   assert(ref !== undefined, "the log carries no content reference");
@@ -308,7 +307,7 @@ function assertReferenced(run: ShellRun, behaviorName = BEHAVIOR): void {
   );
 }
 
-/** asserts the run stored the whole log, as before references */
+/** asserts the run stored the whole inline log */
 function assertInline(run: ShellRun): void {
   assertEquals(Object.hasOwn(run.log.tags, CONTENT_REF_TAG), false);
   assertEquals(run.storedLog, run.todaysLog);
