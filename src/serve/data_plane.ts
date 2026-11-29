@@ -1051,8 +1051,11 @@ export class DataPlane {
         error instanceof Error ? error.message : String(error),
       );
     }
-    const stamped = contentRef !== undefined && stampsContentRef(writer);
-    if (stamped) writer[STAMP_CONTENT_REF](contentRef!);
+    let stamped = false;
+    if (contentRef !== undefined && stampsContentRef(writer)) {
+      writer[STAMP_CONTENT_REF](contentRef);
+      stamped = true;
+    }
     const writerId = crypto.randomUUID();
     this.#writers.set(writerId, {
       writer,
