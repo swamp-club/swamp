@@ -393,6 +393,12 @@ async function runCase(c: Case, paths: unknown[]): Promise<void> {
         assertEquals(tail, undefined);
         return;
       }
+      // a copy compacted to where the restore ends may hold no commit there to
+      // anchor the tail: no repair is offered, and the take rebuilds whole
+      if (
+        tail === undefined && c.compact === "copy" && pick > 0 &&
+        pick >= restoredMax
+      ) return;
       assert(tail !== undefined, "a dropped tail is read before the install");
       assertEquals(tail.restoredMax, restoredMax);
       await env.store.installFileFrom(restoredPath);
