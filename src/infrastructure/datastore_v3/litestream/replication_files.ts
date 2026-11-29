@@ -510,6 +510,11 @@ export function renderLitestreamConfig(
     // Only replication takes snapshots, so the restore config leaves it out.
     "snapshot:",
     `  interval: ${goMinutes(snapshotIntervalMs)}`,
+    // Litestream's defaults, written out so an upstream change cannot move them
+    "levels:",
+    "  - interval: 30s",
+    "  - interval: 5m",
+    "  - interval: 1h",
     ...databaseConfigLines(paths.commitsDb, replica, replicaPath),
   ].join("\n") + "\n";
 }

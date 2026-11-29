@@ -344,6 +344,20 @@ Deno.test("renderLitestreamConfig: snapshots hourly by default and at a configur
   );
 });
 
+Deno.test("renderLitestreamConfig: compaction levels are written out at 30s, 5m and 1h; the restore config sets none", () => {
+  const paths = { commitsDb: "/d/commits.db", socket: "/s" };
+  const replica = { type: "file", path: "/r" } as const;
+  assertStringIncludes(
+    renderLitestreamConfig(paths, replica, "/r/_litestream/000000000001"),
+    "\nlevels:\n  - interval: 30s\n  - interval: 5m\n  - interval: 1h\nlogging:\n",
+  );
+  assertEquals(
+    renderLitestreamRestoreConfig("/d/commits.db", replica, "/r/x")
+      .includes("levels"),
+    false,
+  );
+});
+
 Deno.test("renderLitestreamConfig: an s3 replica with an endpoint uses path-style requests", () => {
   const config = renderLitestreamConfig(
     { commitsDb: "/d/commits.db", socket: "/s" },
