@@ -117,11 +117,44 @@ export interface ContentRefStamping {
   [STAMP_CONTENT_REF](serializedRef: string): void;
 }
 
+/**
+ * the writer's store took the content without its reference, so the caller
+ * writes the whole content through another writer instead
+ */
+export class ContentRefNotStampedError extends Error {
+  constructor(name: string) {
+    super(
+      `DataWriter "${name}" was opened without its content reference: the orchestrator does not stamp one`,
+    );
+    this.name = "ContentRefNotStampedError";
+  }
+}
+
 export function stampsContentRef(
   writer: DataWriter,
 ): writer is DataWriter & ContentRefStamping {
   return typeof (writer as Partial<ContentRefStamping>)[STAMP_CONTENT_REF] ===
     "function";
+}
+
+/**
+ * the checksum a content reference to handle's data records: the save's own,
+ * else the catalog's, which a save outside a typed unit does not report
+ */
+export async function referencedChecksum(
+  repo: Pick<UnifiedDataRepository, "findByName">,
+  modelType: ModelType,
+  modelId: string,
+  handle: DataHandle,
+): Promise<string | undefined> {
+  if (handle.sha256 !== undefined) return handle.sha256;
+  const data = await repo.findByName(
+    modelType,
+    modelId,
+    handle.name,
+    handle.version,
+  );
+  return data?.id === handle.dataId ? data.checksum : undefined;
 }
 
 /** wrapper carries from's stamp, so wrapping a writer never drops it */

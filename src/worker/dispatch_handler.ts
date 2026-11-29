@@ -91,6 +91,8 @@ export interface DispatchHandlerOptions {
   channel: RpcChannel;
   sessionCredential: () => string;
   dataPlaneUrl: () => string;
+  /** the orchestrator's DataPlaneCapability values; none when absent */
+  dataPlaneCapabilities?: () => readonly string[];
   cacheDirPath: string;
   caCerts?: string[];
   capacity: number;
@@ -209,13 +211,18 @@ export function buildRunnerBootstrapParams(
   dispatchCredential: string | undefined,
   options: Pick<
     DispatchHandlerOptions,
-    "sessionCredential" | "dataPlaneUrl" | "cacheDirPath" | "caCerts"
+    | "sessionCredential"
+    | "dataPlaneUrl"
+    | "dataPlaneCapabilities"
+    | "cacheDirPath"
+    | "caCerts"
   >,
   scratchDirPath?: string,
 ): RunnerBootstrapParams {
   return {
     sessionCredential: dispatchCredential ?? options.sessionCredential(),
     dataPlaneUrl: options.dataPlaneUrl(),
+    dataPlaneCapabilities: [...(options.dataPlaneCapabilities?.() ?? [])],
     cacheDirPath: options.cacheDirPath,
     ...(scratchDirPath !== undefined ? { scratchDirPath } : {}),
     dispatch: params,

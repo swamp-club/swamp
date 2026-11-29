@@ -47,8 +47,17 @@ import type { WrittenVersion } from "../domain/datastore/datastore_sync_service.
 import {
   createFileWriterFactory,
   createResourceWriter,
+  referencedChecksum,
   repoResourceSizePolicy,
+  STAMP_CONTENT_REF,
+  stampsContentRef,
 } from "../domain/models/data_writer.ts";
+import {
+  ContentRefError,
+  parseContentRef,
+  serializeContentRef,
+} from "../domain/data/log_content_ref.ts";
+import { CONTENT_REF_STAMPED } from "../domain/remote/protocol.ts";
 import {
   describeByteCount,
   ResourceSizePolicy,
@@ -235,6 +244,7 @@ function handleToJson(handle: DataHandle): Record<string, unknown> {
     kind: handle.kind,
     version: handle.version,
     size: handle.size,
+    ...(handle.sha256 !== undefined ? { sha256: handle.sha256 } : {}),
     tags: handle.tags,
   };
 }
@@ -931,7 +941,16 @@ export class DataPlane {
     } finally {
       done();
     }
-    return json(handleToJson(handle));
+    // a worker's log can reference only a result whose checksum it was told
+    const sha256 = await referencedChecksum(
+      repo,
+      dispatch.modelType,
+      dispatch.modelId,
+      handle,
+    );
+    return json(
+      handleToJson(sha256 === undefined ? handle : { ...handle, sha256 }),
+    );
   }
 
   async #deleteResource(
@@ -972,6 +991,7 @@ export class DataPlane {
       specName?: string;
       name?: string;
       overrides?: unknown;
+      contentRef?: unknown;
     };
     if (!body.specName || !body.name) {
       return errorResponse(400, "Expected { specName, name }");
@@ -979,6 +999,29 @@ export class DataPlane {
     const overrides = parseOverrides(FileWriterOverridesSchema, body.overrides);
     if (!overrides.ok) {
       return errorResponse(400, overrides.error);
+    }
+    let contentRef: string | undefined;
+    if (body.contentRef !== undefined) {
+      const refused = (why: string) =>
+        errorResponse(400, `Refused the log's content reference: ${why}`);
+      if (typeof body.contentRef !== "string") {
+        return refused("it is not a string");
+      }
+      let ref;
+      try {
+        ref = parseContentRef(body.contentRef);
+      } catch (error) {
+        if (error instanceof ContentRefError) return refused(error.message);
+        throw error;
+      }
+      // a worker stamps only its own behavior's logs, with its own data
+      if (
+        ref.modelType !== dispatch.modelType.normalized ||
+        ref.modelId !== dispatch.modelId
+      ) {
+        return refused("it names another behavior's data");
+      }
+      contentRef = serializeContentRef(ref);
     }
 
     const repo = this.#repoForWorker(workerName, dispatchId);
@@ -1008,13 +1051,19 @@ export class DataPlane {
         error instanceof Error ? error.message : String(error),
       );
     }
+    const stamped = contentRef !== undefined && stampsContentRef(writer);
+    if (stamped) writer[STAMP_CONTENT_REF](contentRef!);
     const writerId = crypto.randomUUID();
     this.#writers.set(writerId, {
       writer,
       workerName,
       dispatchId: dispatch.dispatchId,
     });
-    return json({ writerId, dataId: writer.dataId });
+    return json({
+      writerId,
+      dataId: writer.dataId,
+      ...(stamped ? { contentRef: CONTENT_REF_STAMPED } : {}),
+    });
   }
 
   async #writerAction(

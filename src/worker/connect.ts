@@ -476,6 +476,16 @@ interface GateState {
 }
 
 /** Only the origin of an explicit --data-plane-url is used; its path is ignored. */
+/** an enroll reply's capabilities, none from an orchestrator that sends none */
+export function enrolledDataPlaneCapabilities(
+  result: Pick<EnrollResult, "capabilities">,
+): readonly string[] {
+  const offered: unknown = result.capabilities;
+  return Array.isArray(offered)
+    ? offered.filter((c): c is string => typeof c === "string")
+    : [];
+}
+
 export function enrolledDataPlaneUrl(
   options: Pick<RunWorkerOptions, "url" | "dataPlaneUrl">,
   result: Pick<EnrollResult, "forwardedPrefix">,
@@ -587,6 +597,7 @@ function connectOnce(args: ConnectOnceArgs): Promise<string> {
       ready.promise.catch(() => {});
       // per connection: a reconnect may enroll with a serve that reports no prefix
       let dataPlaneUrl: string | undefined;
+      let dataPlaneCapabilities: readonly string[] = [];
       const handle = registerDispatchHandler({
         lifecycleTrace,
         channel,
@@ -597,6 +608,7 @@ function connectOnce(args: ConnectOnceArgs): Promise<string> {
           }
           return dataPlaneUrl;
         },
+        dataPlaneCapabilities: () => dataPlaneCapabilities,
         cacheDirPath: args.cacheDirPath,
         caCerts: options.caCerts,
         capacity: args.concurrency,
@@ -638,6 +650,7 @@ function connectOnce(args: ConnectOnceArgs): Promise<string> {
         session.credential = result.sessionCredential;
         session.expiresAtMs = result.sessionExpiresAtMs;
         dataPlaneUrl = enrolledDataPlaneUrl(options, result);
+        dataPlaneCapabilities = enrolledDataPlaneCapabilities(result);
         // until admitted, a reconnect asks for a pass again and a refusal
         // stops the worker (fails closed)
         const admitGatePass = options.admitGatePass;
