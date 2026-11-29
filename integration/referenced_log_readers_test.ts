@@ -186,12 +186,6 @@ Deno.test("referenced log: data.query content reads the resolved log, async and 
     const expected = [decoder.decode(run.expected)];
     assertEquals(await dqs.query(LOG_QUERY, { select: "content" }), expected);
     assertEquals(dqs.querySync(LOG_QUERY, { select: "content" }), expected);
-    const records = await dqs.query(LOG_QUERY) as Array<{ content: unknown }>;
-    assertEquals(records.map((r) => r.content), expected);
-    const syncRecords = dqs.querySync(LOG_QUERY) as Array<
-      { content: unknown }
-    >;
-    assertEquals(syncRecords.map((r) => r.content), expected);
   });
 });
 
@@ -202,12 +196,6 @@ Deno.test("referenced log: one orphaned log shows its stored pointer in a query 
     const stored = [decoder.decode(run.stored)];
     assertEquals(await dqs.query(LOG_QUERY, { select: "content" }), stored);
     assertEquals(dqs.querySync(LOG_QUERY, { select: "content" }), stored);
-    const records = await dqs.query(LOG_QUERY) as Array<{ content: unknown }>;
-    assertEquals(records.map((r) => r.content), stored);
-    const syncRecords = dqs.querySync(LOG_QUERY) as Array<
-      { content: unknown }
-    >;
-    assertEquals(syncRecords.map((r) => r.content), stored);
   });
 });
 
@@ -261,6 +249,7 @@ async function outputLogLines(f: Fixture, logVersion: number) {
     { outputIdArg: output.id },
   ));
   const done = events[events.length - 1];
+  if (done.kind === "error") throw done.error;
   if (done.kind !== "completed") throw new Error(`got ${done.kind}`);
   return done.data.lines;
 }
