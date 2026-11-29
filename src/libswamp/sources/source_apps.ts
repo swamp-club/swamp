@@ -19,6 +19,7 @@
 
 import type { SwampSource } from "../../domain/repo/swamp_sources.ts";
 import { expandSourcePaths } from "../../infrastructure/persistence/swamp_sources_repository.ts";
+import type { WorkingTree } from "../../infrastructure/persistence/git_worktree.ts";
 import { hasAppDescriptors } from "../../infrastructure/persistence/filesystem_app_catalog.ts";
 
 /** the app catalog ignores `only`, so apps count even when no kind resolves */
@@ -26,12 +27,14 @@ export async function resolveSourceHasApps(
   source: SwampSource,
   baseDir: string,
   legacyBaseDir?: string,
+  workingTree?: WorkingTree,
 ): Promise<boolean> {
   const expanded = await expandSourcePaths(
     { sources: [source] },
     baseDir,
     baseDir,
     legacyBaseDir,
+    workingTree,
   );
   for (const entry of expanded) {
     try {

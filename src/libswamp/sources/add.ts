@@ -70,15 +70,29 @@ export async function createSourceAddDeps(
   const dirs = skillsDirs?.length ? skillsDirs : [];
   // new entries resolve from the repository only, never the git-root fallback,
   // so the legacy form is not recorded again
-  const { baseDir: sourceBaseDir } = await resolveSourceBaseDirs(repoDir);
+  const { baseDir: sourceBaseDir, workingTree } = await resolveSourceBaseDirs(
+    repoDir,
+  );
   return {
     readSources: () => readSwampSources(repoDir),
     writeSources: (config) => writeSwampSources(repoDir, config),
     resolveKinds: (source) =>
-      resolveExtensionKindsForSource(source, sourceBaseDir),
-    hasApps: (source) => resolveSourceHasApps(source, sourceBaseDir),
+      resolveExtensionKindsForSource(
+        source,
+        sourceBaseDir,
+        undefined,
+        workingTree,
+      ),
+    hasApps: (source) =>
+      resolveSourceHasApps(source, sourceBaseDir, undefined, workingTree),
     expandSource: (source) =>
-      expandSourcePaths({ sources: [source] }, repoDir, sourceBaseDir),
+      expandSourcePaths(
+        { sources: [source] },
+        repoDir,
+        sourceBaseDir,
+        undefined,
+        workingTree,
+      ),
     resolveSkills: (sourcePath) =>
       resolveSourceSkills(sourcePath, resolvedTools),
     copySkills: async (skills) => {

@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { isAbsolute, relative, resolve } from "@std/path";
+import { isAbsolute, isGlob, relative, resolve } from "@std/path";
 import { walk } from "@std/fs";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
 import { getConfig, getLogger } from "@logtape/logtape";
@@ -25,7 +25,11 @@ import { expandEnvVars } from "./env_path.ts";
 import { expandSourceGlob } from "./source_glob_expander.ts";
 import { swampSourcesPath } from "./paths.ts";
 import { atomicWriteTextFile } from "./atomic_write.ts";
-import { resolveSourceBaseDirs } from "./git_worktree.ts";
+import {
+  resolveSourceBaseDirs,
+  type WorkingTree,
+  workingTreeCounterpart,
+} from "./git_worktree.ts";
 import {
   detectKindFromSource,
   EXTENSION_KINDS,
@@ -85,19 +89,45 @@ export async function removeSwampSources(repoDir: string): Promise<void> {
 /**
  * a relative path matching nothing under sourceBaseDir but found under
  * legacyBaseDir resolves there with a warning, so sources recorded relative to
- * the git root keep loading
+ * the git root keep loading; with workingTree, see overlayWorkingTree
  */
 export async function expandSourcePaths(
   sources: SwampSourcesConfig,
   repoDir: string,
   sourceBaseDir?: string,
   legacyBaseDir?: string,
+  workingTree?: WorkingTree,
 ): Promise<SwampSource[]> {
   const expanded: SwampSource[] = [];
   const baseDir = sourceBaseDir ?? repoDir;
 
   for (const source of sources.sources) {
     const expandedPath = expandEnvVars(source.path);
+    if (workingTree !== undefined && !isAbsolute(expandedPath)) {
+      const found = await expandSourcePaths(
+        { sources: [source] },
+        repoDir,
+        baseDir,
+        legacyBaseDir,
+      );
+      const own = workingTreeCounterpart(
+        resolve(baseDir, expandedPath),
+        workingTree,
+      );
+      // a checkout path with glob characters in it cannot be expanded safely
+      const ownBase = workingTreeCounterpart(baseDir, workingTree);
+      const glob = isGlobPattern(expandedPath);
+      const paths = await overlayWorkingTree(
+        found.map((s) => s.path),
+        own,
+        glob && ownBase !== undefined && !isGlob(ownBase),
+        workingTree,
+      );
+      for (const path of paths) {
+        expanded.push({ path, only: source.only });
+      }
+      continue;
+    }
     const absolutePath = isAbsolute(expandedPath)
       ? expandedPath
       : resolve(baseDir, expandedPath);
@@ -126,6 +156,50 @@ export async function expandSourcePaths(
   }
 
   return expanded;
+}
+
+/**
+ * each path's checkout copy loads just before it, so a branch's edits win type
+ * conflicts and all the main resolution loads still loads; a missing main path
+ * is dropped once a copy exists, and checkout-only glob matches come last
+ */
+async function overlayWorkingTree(
+  paths: string[],
+  own: string | undefined,
+  expandOwnGlob: boolean,
+  tree: WorkingTree,
+): Promise<string[]> {
+  const result: string[] = [];
+  const add = (path: string) => {
+    if (!result.includes(path)) result.push(path);
+  };
+  const counterparts = new Set<string>();
+  if (own !== undefined && !expandOwnGlob && !isGlobPattern(own)) {
+    // the repository-relative copy leads, even when the main side fell back
+    // to the git root
+    counterparts.add(own);
+    if (await isDirectory(own)) add(own);
+  }
+  for (const path of paths) {
+    const copy = workingTreeCounterpart(path, tree);
+    if (copy !== undefined) {
+      counterparts.add(copy);
+      if (await isDirectory(copy)) add(copy);
+    }
+    if (result.length === 0 || !await isMissing(path)) add(path);
+  }
+  if (!expandOwnGlob || own === undefined) return result;
+  let ownMatches: string[];
+  try {
+    ownMatches = await expandSourceGlob(own);
+  } catch {
+    // an unreadable folder only the checkout has adds nothing
+    return result;
+  }
+  for (const match of ownMatches) {
+    if (!counterparts.has(match)) add(match);
+  }
+  return result;
 }
 
 async function isDirectory(path: string): Promise<boolean> {
@@ -447,12 +521,15 @@ export async function resolveMountedSourceDirs(
 ): Promise<string[]> {
   const config = await readSwampSources(repoDir);
   if (!config) return [];
-  const { baseDir, legacyBaseDir } = await resolveSourceBaseDirs(repoDir);
+  const { baseDir, legacyBaseDir, workingTree } = await resolveSourceBaseDirs(
+    repoDir,
+  );
   const expanded = await expandSourcePaths(
     config,
     repoDir,
     baseDir,
     legacyBaseDir,
+    workingTree,
   );
   const { resolved } = await resolveSourceExtensionDirs(expanded, {
     quiet: true,
@@ -466,12 +543,15 @@ export async function resolveMountedSourceRoots(
 ): Promise<string[]> {
   const config = await readSwampSources(repoDir);
   if (!config) return [];
-  const { baseDir, legacyBaseDir } = await resolveSourceBaseDirs(repoDir);
+  const { baseDir, legacyBaseDir, workingTree } = await resolveSourceBaseDirs(
+    repoDir,
+  );
   const expanded = await expandSourcePaths(
     config,
     repoDir,
     baseDir,
     legacyBaseDir,
+    workingTree,
   );
   const { resolved } = await resolveSourceExtensionDirs(expanded, {
     quiet: true,
@@ -488,6 +568,7 @@ export async function resolveExtensionKindsForSource(
   source: SwampSource,
   repoDir: string,
   legacyBaseDir?: string,
+  workingTree?: WorkingTree,
 ): Promise<ExtensionKind[]> {
   const only = source.only ?? EXTENSION_KINDS;
   const onlySet = new Set<ExtensionKind>(only);
@@ -498,6 +579,7 @@ export async function resolveExtensionKindsForSource(
     repoDir,
     repoDir,
     legacyBaseDir,
+    workingTree,
   );
 
   for (const ex of expanded) {

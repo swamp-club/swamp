@@ -917,12 +917,39 @@ matching kind directory.
 ### Source Path Resolution
 
 A relative `path` in `.swamp-sources.yaml` is relative to the swamp repository
-directory, the same base the duplicate check against default extension
-directories in `extension source add` assumes. In a linked git worktree it
-resolves against the repository's counterpart in the main checkout
-(`resolveSourceBaseDirs`), so a worktree mounts the same sibling sources as the
-main checkout (swamp-club#1174). For a repository at the git root the two are
-the same directory.
+directory (the one holding `.swamp.yaml`), not the git root. The duplicate check
+against default extension directories in `extension source add` assumes the same
+base. For a repository at the git root the two are the same directory. A shared
+folder at the git root of a monorepo is reached from a nested repository with a
+`../` path.
+
+Resolution happens in two steps (`resolveSourceBaseDirs`, `expandSourcePaths`):
+
+1. The path resolves against the repository's place under the git common dir's
+   parent. In a linked worktree that is the repository's counterpart in the
+   main checkout, so a worktree mounts the same sibling sources as the main
+   checkout (swamp-club#1174). For an ordinary checkout it is the repository
+   itself, and nothing else happens.
+2. When the repository sits in a different checkout from that parent (a linked
+   worktree, a submodule, a separate git dir), the checkout's own copy of each
+   resolved path is mounted just before it whenever that copy is a folder
+   (`overlayWorkingTree`). The main path stays mounted behind it, unless it does
+   not exist. A glob keeps every match from step 1 in its order, each preceded
+   by its copy, then adds matches only the checkout has. A path leaving the
+   parent has no copy and resolves as in step 1.
+
+Mounts load in order and an earlier mount wins a type conflict, so a branch's
+edits to a source load in its worktree, a source only that branch has can be
+added and loaded, and everything step 1 mounts still loads behind it: an
+untracked or generated file in the main checkout's copy, an uninitialised
+submodule's contents, an extension the branch's copy lacks. One consequence: an
+extension the branch deleted still loads from the main checkout, as it did
+before swamp-club#5197, when a worktree always loaded only the main checkout's
+copy.
+
+A repository run with `--repo-dir` (or `SWAMP_REPO_DIR`) pointing at the main
+checkout, as when a worktree holds only code, resolves from the main checkout
+and never reaches step 2.
 
 Releases from swamp-club#1174 until swamp-club#4027 resolved relative paths
 against the git root even when the swamp repository sat below it, so `..` from

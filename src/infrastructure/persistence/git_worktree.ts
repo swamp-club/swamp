@@ -20,9 +20,8 @@
 import { dirname, isAbsolute, join, relative, resolve } from "@std/path";
 
 export interface SourceBaseDirs {
-  /** The swamp repository directory as it sits in the git main working
-   * tree, so a linked worktree resolves the same sources as the main
-   * checkout. */
+  /** The swamp repository directory as it sits under the git common dir's
+   * parent: in a linked worktree, its counterpart in the main checkout. */
   baseDir: string;
   /**
    * the git main working tree root, set only when it differs from baseDir (a
@@ -30,6 +29,18 @@ export interface SourceBaseDirs {
    * git root by earlier releases still resolve
    */
   legacyBaseDir?: string;
+  /**
+   * set only when the checkout holding the repository is not the git common
+   * dir's parent (a linked worktree, a submodule, a separate git dir)
+   */
+  workingTree?: WorkingTree;
+}
+
+export interface WorkingTree {
+  /** the git toplevel of the checkout the repository is in */
+  treeRoot: string;
+  /** the parent of the git common dir, which baseDir is resolved under */
+  root: string;
 }
 
 const cache = new Map<string, SourceBaseDirs>();
@@ -75,12 +86,44 @@ async function probeSourceBaseDirs(dir: string): Promise<SourceBaseDirs> {
       below === "" || below.split(/[\\/]/)[0] === ".." ||
       isAbsolute(below)
     ) {
-      return { baseDir: mainRoot };
+      return await withWorkingTree({ baseDir: mainRoot }, below, topLevel);
     }
-    return { baseDir: join(mainRoot, below), legacyBaseDir: mainRoot };
+    return await withWorkingTree(
+      { baseDir: join(mainRoot, below), legacyBaseDir: mainRoot },
+      below,
+      topLevel,
+    );
   } catch {
     return { baseDir: dir };
   }
+}
+
+async function withWorkingTree(
+  dirs: SourceBaseDirs,
+  below: string,
+  topLevel: string,
+): Promise<SourceBaseDirs> {
+  if (below.split(/[\\/]/)[0] === ".." || isAbsolute(below)) return dirs;
+  const mainRoot = dirs.legacyBaseDir ?? dirs.baseDir;
+  // an unreadable path, or one place spelled two ways, keeps resolution as is
+  try {
+    if (await Deno.realPath(mainRoot) === await Deno.realPath(topLevel)) {
+      return dirs;
+    }
+  } catch {
+    return dirs;
+  }
+  return { ...dirs, workingTree: { treeRoot: topLevel, root: mainRoot } };
+}
+
+/** undefined for a path outside root, which has no copy in the checkout */
+export function workingTreeCounterpart(
+  path: string,
+  tree: WorkingTree,
+): string | undefined {
+  const rel = relative(resolve(tree.root), resolve(path));
+  if (rel.split(/[\\/]/)[0] === ".." || isAbsolute(rel)) return undefined;
+  return join(tree.treeRoot, rel);
 }
 
 export function clearGitWorktreeCache(): void {
