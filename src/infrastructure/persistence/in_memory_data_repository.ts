@@ -686,14 +686,15 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     yield* await this.findAllForModel(type, modelId);
   }
 
-  getContent(
+  // async, so a refused reference rejects rather than throwing at the call
+  async getContent(
     type: ModelTypeInput,
     modelId: string,
     dataName: string,
     version?: number,
   ): Promise<Uint8Array | null> {
     this.ensureNotDisposed();
-    return Promise.resolve(
+    return await Promise.resolve(
       this.getContentSync(coerceModelType(type), modelId, dataName, version),
     );
   }
