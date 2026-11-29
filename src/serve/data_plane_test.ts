@@ -67,7 +67,6 @@ import { generateDataId } from "../domain/data/data_id.ts";
 import { SOLO_NAMESPACE } from "../domain/data/namespace.ts";
 import { InMemoryUnifiedDataRepository } from "../infrastructure/persistence/in_memory_data_repository.ts";
 import { CatalogStore } from "../infrastructure/persistence/catalog_store.ts";
-import type { ContentRef } from "../domain/data/log_content_ref.ts";
 import {
   writePlainLog,
   writeReferencedRun,

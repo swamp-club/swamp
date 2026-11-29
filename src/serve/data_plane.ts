@@ -54,7 +54,10 @@ import {
 } from "../domain/models/data_writer.ts";
 import {
   ContentRefError,
+  isContentRef,
+  logicalSizeOf,
   parseContentRef,
+  type ResolvedLog,
   serializeContentRef,
 } from "../domain/data/log_content_ref.ts";
 import { CONTENT_REF_STAMPED } from "../domain/remote/protocol.ts";
@@ -78,12 +81,6 @@ import {
   withSpan,
 } from "../infrastructure/tracing/mod.ts";
 import type { UnifiedDataRepository } from "../domain/data/repositories.ts";
-import {
-  ContentRefError,
-  isContentRef,
-  logicalSizeOf,
-  type ResolvedLog,
-} from "../domain/data/log_content_ref.ts";
 import { resolveIfReferenced } from "../domain/data/resolved_content.ts";
 import {
   DispatchSecretLoads,
