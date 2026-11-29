@@ -39,6 +39,8 @@ import {
 } from "../data/data_access_service.ts";
 import { isTextContentType } from "../data/content_type.ts";
 import { localContentPath } from "../data/data_record_mapper.ts";
+import { ContentRefError, isContentRef } from "../data/log_content_ref.ts";
+import { ensureReferencedResultLocal } from "../data/readable_path.ts";
 import { ModelNotFoundError } from "./errors.ts";
 import { isUuid } from "../models/model_lookup.ts";
 import { parseNamespacedModelName } from "../data/namespace.ts";
@@ -85,6 +87,8 @@ export function buildEnvContext(): Record<string, string> {
 // location. Importing here too so this file can use them locally.
 import type { FileDataRecord } from "../data/data_record.ts";
 import { resourceLoadGuardOf } from "../data/resource_load_guard.ts";
+import { logicalSizeOf } from "../data/log_content_ref.ts";
+import { readableOrStoredSync } from "../data/resolved_content.ts";
 export type { DataRecord, FileDataRecord } from "../data/data_record.ts";
 
 function escapeCelString(s: string): string {
@@ -431,6 +435,7 @@ function populateFromItems(
   defName: string,
   overrideModelType?: ModelType,
   overrideModelId?: string,
+  readableOf: (storedPath: string) => string = (storedPath) => storedPath,
 ): void {
   for (const data of items) {
     if (data.isRenamed) continue;
@@ -462,7 +467,7 @@ function populateFromItems(
           id: latestRecord.id,
           version: latestRecord.version,
           createdAt: latestRecord.createdAt,
-          path: contentPath,
+          path: readableOf(contentPath),
           size: stat.size,
           contentType: latestRecord.tags["contentType"] ??
             "application/octet-stream",
@@ -488,6 +493,8 @@ export class ModelResolver {
    * once; a stale entry only falls back to or adds to the name-tag read
    */
   private readonly identityLookups = new Map<string, ModelCoordinates[]>();
+  /** a referenced log's stored path to its resolved copy, for synchronous readers */
+  private readonly readablePaths = new Map<string, string>();
   private readonly pendingIdentityLookups = new Map<
     string,
     Promise<ModelCoordinates[]>
@@ -606,6 +613,8 @@ export class ModelResolver {
 
       const dataRepo = this.dataRepo;
       const boundDataToRecord = this.dataToRecord.bind(this);
+      const readableOf = (storedPath: string) =>
+        this.readablePaths.get(storedPath) ?? storedPath;
       let orphanData:
         | Array<{ data: Data; modelType: ModelType; modelId: string }>
         | null = null;
@@ -635,6 +644,7 @@ export class ModelResolver {
               defName,
               mt,
               mid,
+              readableOf,
             );
           }
 
@@ -662,6 +672,7 @@ export class ModelResolver {
                 defName,
                 mt,
                 mid,
+                readableOf,
               );
             }
           }
@@ -709,6 +720,7 @@ export class ModelResolver {
               defName,
               item.modelType,
               item.modelId,
+              readableOf,
             );
           }
           // only changed items are replaced; records a step merged in after the
@@ -836,6 +848,40 @@ export class ModelResolver {
       }`;
     }
     if (!fileExists(record.path)) record.path = "";
+    await this.readablePathOf(record);
+  }
+
+  /**
+   * a referenced log's path becomes its resolved copy; a log whose output is
+   * gone keeps its stored path and warns, so one orphan never fails a lookup
+   */
+  private async readablePathOf(record: DataRecord | null): Promise<void> {
+    const dataRepo = this.dataRepo;
+    if (
+      !record?.path || !dataRepo || !isContentRef(record.tags) ||
+      record.namespace !== dataRepo.namespace
+    ) return;
+    const storedPath = record.path;
+    try {
+      record.path = await dataRepo.readablePath(
+        ModelType.create(record.modelType),
+        record.modelId,
+        record.name,
+        record.version,
+      );
+      this.readablePaths.set(storedPath, record.path);
+    } catch (error) {
+      if (!(error instanceof ContentRefError)) throw error;
+      getLogger(["swamp", "expressions"])
+        .warn`The path of ${record.modelName}/${record.name}@v${record.version} names its stored log: ${error.message}`;
+    }
+  }
+
+  private async readablePathsOf(
+    records: DataRecord[],
+  ): Promise<DataRecord[]> {
+    for (const record of records) await this.readablePathOf(record);
+    return records;
   }
 
   /**
@@ -907,13 +953,54 @@ export class ModelResolver {
               worded.modelText,
             );
           }
-          if (localFileSize(contentPath) !== before) {
+          let readableChanged = false;
+          if (isContentRef(data.tags)) {
+            readableChanged = await this.prepareReadableLog(
+              dataRepo,
+              modelType,
+              modelId,
+              data,
+              contentPath,
+            );
+          }
+          if (localFileSize(contentPath) !== before || readableChanged) {
             changed.push({ data, modelType, modelId });
           }
         }
         for (const key of keys) state.ensured.add(key);
       }
       if (changed.length > 0) state.refreshers.get(ref)?.(changed);
+    }
+  }
+
+  /**
+   * makes a referenced log's result local and its resolved copy ready, so the
+   * synchronous file namespace reads the full log; true when the path changed
+   */
+  private async prepareReadableLog(
+    dataRepo: UnifiedDataRepository,
+    modelType: ModelType,
+    modelId: string,
+    data: Data,
+    storedPath: string,
+  ): Promise<boolean> {
+    await ensureReferencedResultLocal(dataRepo, modelType, modelId, data);
+    const before = this.readablePaths.get(storedPath);
+    try {
+      const readable = await dataRepo.readablePath(
+        modelType,
+        modelId,
+        data.name,
+        data.version,
+      );
+      this.readablePaths.set(storedPath, readable);
+      return readable !== before;
+    } catch (error) {
+      if (!(error instanceof ContentRefError)) throw error;
+      getLogger(["swamp", "expressions"])
+        .warn`The file ${data.name}@v${data.version} reads as its stored log: ${error.message}`;
+      this.readablePaths.delete(storedPath);
+      return before !== undefined;
     }
   }
 
@@ -1120,6 +1207,14 @@ export class ModelResolver {
                     data.version,
                     data.size,
                   ) !== "missing";
+                  if (available) {
+                    await ensureReferencedResultLocal(
+                      this.dataRepo,
+                      modelType,
+                      modelId,
+                      data,
+                    );
+                  }
                 } catch (error) {
                   if (isUnreadableContentError(error)) throw error;
                   getLogger(["swamp", "expressions"])
@@ -1140,6 +1235,7 @@ export class ModelResolver {
                 if (record?.path && (!available || !fileExists(record.path))) {
                   record.path = "";
                 }
+                await this.readablePathOf(record);
                 return record;
               }
             }
@@ -1254,7 +1350,9 @@ export class ModelResolver {
           includeContentPath: true,
           latestPerStep: true,
         }) as DataRecord[];
-        return dropMissingPaths(deduplicateByName(results));
+        return await this.readablePathsOf(
+          dropMissingPaths(deduplicateByName(results)),
+        );
       },
       findBySpec: async (
         rawSpecModelName: string,
@@ -1304,12 +1402,16 @@ export class ModelResolver {
                 record.modelType === modelType.normalized &&
                 record.modelId === modelId
               );
-            return dropMissingPaths(
-              deduplicateByName(results, ns.modelName, ownRecord),
+            return await this.readablePathsOf(
+              dropMissingPaths(
+                deduplicateByName(results, ns.modelName, ownRecord),
+              ),
             );
           }
         }
-        return dropMissingPaths(deduplicateByName(results));
+        return await this.readablePathsOf(
+          dropMissingPaths(deduplicateByName(results)),
+        );
       },
       specInstanceNames: (
         rawModelName: string,
@@ -1345,7 +1447,9 @@ export class ModelResolver {
         });
         // Projections are opaque values, so a projected path is not
         // existence-checked; record results are.
-        return select ? results : dropMissingPaths(results as DataRecord[]);
+        return select ? results : await this.readablePathsOf(
+          dropMissingPaths(results as DataRecord[]),
+        );
       },
       invalidateLatest: (_modelName: string, _dataName: string): void => {
         // No-op — latest() always reads from disk; no cache to invalidate.
@@ -1445,12 +1549,31 @@ export class ModelResolver {
         dataName,
         version: resolvedVersion,
       };
-      loadGuard.assertLoadable(item, data.size ?? 0);
-      const rawBytes = this.dataRepo.getContentSync(
-        modelType,
+      loadGuard.assertLoadable(item, logicalSizeOf(data) ?? 0);
+      const dataRepo = this.dataRepo;
+      const at = {
+        type: modelType,
         modelId,
         dataName,
-        resolvedVersion,
+        version: resolvedVersion,
+      };
+      // a lookup shows an orphaned log's stored pointer rather than failing
+      const rawBytes = readableOrStoredSync(
+        at,
+        () =>
+          dataRepo.getContentSync(
+            modelType,
+            modelId,
+            dataName,
+            resolvedVersion,
+          ),
+        () =>
+          dataRepo.getStoredContentSync(
+            modelType,
+            modelId,
+            dataName,
+            resolvedVersion,
+          ),
       );
       if (rawBytes) {
         if (data.contentType === "application/json") {

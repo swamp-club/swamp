@@ -46,7 +46,9 @@ type AnyOptions = any;
 export const serveMemberTokenRevokeCommand = withRemoteOptions(
   new Command()
     .name("revoke")
-    .description("Revoke an unused join token, so no member can join with it")
+    .description(
+      "Revoke the unused join token for a member name, so no serve can join with it",
+    )
     .example(
       "Revoke the token for edge-1",
       "swamp serve member token revoke edge-1",

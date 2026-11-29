@@ -66,6 +66,7 @@ import {
   type ResourceLoadGuard,
   resourceLoadGuardOf,
 } from "../../domain/data/resource_load_guard.ts";
+import { logicalSizeOf } from "../../domain/data/log_content_ref.ts";
 export interface ModelOutputDataData {
   outputId: string;
   methodName: string;
@@ -106,6 +107,7 @@ interface DataMeta {
   version: number;
   contentType: string;
   size?: number;
+  tags?: Readonly<Record<string, string>>;
 }
 
 export interface ModelOutputDataDeps
@@ -373,7 +375,10 @@ export async function* modelOutputData(
         dataName: dataArtifact.name,
         version,
       };
-      const sizeRefusal = loadGuard.refusalFor(item, data.size ?? 0);
+      const sizeRefusal = loadGuard.refusalFor(
+        item,
+        logicalSizeOf({ size: data.size, tags: { ...data.tags } }) ?? 0,
+      );
       if (sizeRefusal) throw sizeRefusal;
       const content = await deps.getContent(
         type,

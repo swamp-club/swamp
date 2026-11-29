@@ -402,7 +402,7 @@ export interface FederationLeaderForward {
 }
 
 export interface FederationServeDeps {
-  /** undefined unless the gate is on and this serve is a hub */
+  /** undefined unless this serve is a hub */
   readonly hub: FederationHub | undefined;
   readonly clientAddress: () => string;
   readonly audit?: FederationAudit;

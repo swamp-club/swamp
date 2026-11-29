@@ -42,7 +42,17 @@ import {
   dataPlaneOperation,
   type WorkerReads,
 } from "./data_plane.ts";
-import { MAX_WORKER_READ_BODY_BYTES } from "../domain/remote/protocol.ts";
+import {
+  CONTENT_REF_STAMPED,
+  MAX_WORKER_READ_BODY_BYTES,
+} from "../domain/remote/protocol.ts";
+import {
+  CONTENT_REF_KIND_SHELL_STDOUT,
+  CONTENT_REF_TAG,
+  type ContentRef,
+  readRef,
+  serializeContentRef,
+} from "../domain/data/log_content_ref.ts";
 import { type ActiveDispatch, DispatchRegistry } from "./dispatch_registry.ts";
 import { BundleRegistry, hashAssetBytes } from "./bundle_registry.ts";
 import { ModelType } from "../domain/models/model_type.ts";
@@ -52,8 +62,15 @@ import type { RepositoryContext } from "../infrastructure/persistence/repository
 import type { UnifiedDataRepository } from "../domain/data/repositories.ts";
 import type { Data } from "../domain/data/data.ts";
 import { assertKindContinues } from "../domain/data/data_kind.ts";
+import { SHELL_MODEL_TYPE } from "../domain/models/command/shell/shell_model.ts";
 import { generateDataId } from "../domain/data/data_id.ts";
 import { SOLO_NAMESPACE } from "../domain/data/namespace.ts";
+import { InMemoryUnifiedDataRepository } from "../infrastructure/persistence/in_memory_data_repository.ts";
+import { CatalogStore } from "../infrastructure/persistence/catalog_store.ts";
+import {
+  writePlainLog,
+  writeReferencedRun,
+} from "../domain/data/referenced_log_test_helpers.ts";
 import { CompositeUnifiedDataRepository } from "../domain/data/composite_data_repository.ts";
 import { createEphemeralStore } from "../infrastructure/persistence/ephemeral_store.ts";
 import {
@@ -109,6 +126,7 @@ function createInMemoryRepo(tempDir: string): {
           version: entry.version,
           contentType: "application/octet-stream",
           size: entry.content.length,
+          tags: {},
           checksum: "test",
         } as unknown as Data,
       );
@@ -250,11 +268,14 @@ async function withHarness(
     onVault?: (h: { dispatches: DispatchRegistry; plane: DataPlane }) => void;
     workerReads?: Partial<WorkerReads>;
     sizePolicy?: ResourceSizePolicy;
+    repo?: UnifiedDataRepository;
   } = {},
 ): Promise<void> {
   const tempDir = await Deno.makeTempDir({ prefix: "swamp-data-plane-test" });
   try {
-    const { repo, stored } = createInMemoryRepo(tempDir);
+    const fake = createInMemoryRepo(tempDir);
+    const repo = options.repo ?? fake.repo;
+    const stored = fake.stored;
     const sizePolicy = options.sizePolicy;
     if (sizePolicy !== undefined) {
       repo.resolveResourceSizePolicy = () => Promise.resolve(sizePolicy);
@@ -2323,5 +2344,249 @@ Deno.test("DataPlane: a page source that throws when opened is a sanitized 400",
         throw new Error("ENOENT: /home/someone/.swamp/data/x");
       },
     },
+  });
+});
+
+const REFERENCED_STDOUT = Array.from(
+  { length: 2000 },
+  (_, i) => `out ${i} "q" é 😀\n`,
+).join("");
+
+function referencedPath(version: number): string {
+  return `/data/${
+    encodeURIComponent(MODEL_TYPE.normalized)
+  }/m-1/log/${version}`;
+}
+
+Deno.test("DataPlane: a referenced log is served resolved, sized by its logical size, under its own ETag", async () => {
+  const repo = new InMemoryUnifiedDataRepository(new CatalogStore(":memory:"));
+  await withHarness(async (h) => {
+    h.dispatches.register(activeDispatch());
+    const run = await writeReferencedRun(
+      repo,
+      MODEL_TYPE,
+      "m-1",
+      REFERENCED_STDOUT,
+      "warn\n",
+    );
+    const log = await repo.findByName(MODEL_TYPE, "m-1", "log");
+    const path = referencedPath(run.logVersion);
+    const response = await h.plane.handle(request(path));
+    assertEquals(response?.status, 200);
+    assertEquals(new Uint8Array(await response!.arrayBuffer()), run.expected);
+    assertEquals(
+      response?.headers.get("content-length"),
+      String(run.ref.logicalSize),
+    );
+    const etag = `"${log!.id}-v${run.logVersion}-r1"`;
+    assertEquals(response?.headers.get("etag"), etag);
+
+    const cached = await h.plane.handle(
+      request(path, { headers: { "if-none-match": etag } }),
+    );
+    assertEquals(cached?.status, 304);
+    // a cache filled with the stored pointer is never answered as current
+    const stale = await h.plane.handle(
+      request(path, {
+        headers: { "if-none-match": `"${log!.id}-v${run.logVersion}"` },
+      }),
+    );
+    assertEquals(stale?.status, 200);
+    assertEquals(new Uint8Array(await stale!.arrayBuffer()), run.expected);
+  }, { repo });
+});
+
+Deno.test("DataPlane: a plain log keeps its stored size and ETag", async () => {
+  const repo = new InMemoryUnifiedDataRepository(new CatalogStore(":memory:"));
+  await withHarness(async (h) => {
+    h.dispatches.register(activeDispatch());
+    const content = new TextEncoder().encode("[stdout]\nhello\n");
+    const version = await writePlainLog(repo, MODEL_TYPE, "m-1", content);
+    const log = await repo.findByName(MODEL_TYPE, "m-1", "log");
+    const response = await h.plane.handle(request(referencedPath(version)));
+    assertEquals(response?.status, 200);
+    assertEquals(new Uint8Array(await response!.arrayBuffer()), content);
+    assertEquals(response?.headers.get("content-length"), "15");
+    assertEquals(response?.headers.get("etag"), `"${log!.id}-v${version}"`);
+  }, { repo });
+});
+
+Deno.test("DataPlane: a referenced log that cannot be resolved is a status before any byte", async () => {
+  const cases: Array<[number, (ref: ContentRef) => Partial<ContentRef>]> = [
+    [409, () => ({ sha256: "0".repeat(64) })],
+    [404, () => ({ dataId: crypto.randomUUID() })],
+    [403, () => ({ modelId: crypto.randomUUID() })],
+  ];
+  for (const [status, edit] of cases) {
+    const repo = new InMemoryUnifiedDataRepository(
+      new CatalogStore(":memory:"),
+    );
+    await withHarness(async (h) => {
+      h.dispatches.register(activeDispatch());
+      const run = await writeReferencedRun(
+        repo,
+        MODEL_TYPE,
+        "m-1",
+        REFERENCED_STDOUT,
+        "",
+        { editRef: (ref) => ({ ...ref, ...edit(ref) }) },
+      );
+      const response = await h.plane.handle(
+        request(referencedPath(run.logVersion)),
+      );
+      assertEquals(response?.status, status);
+      assertEquals(response?.headers.get("etag"), null);
+      await response?.body?.cancel();
+    }, { repo });
+  }
+});
+
+/** a shell behavior's dispatch, the only kind whose log may reference its result */
+function shellDispatch(): ActiveDispatch {
+  return { ...activeDispatch(), modelType: SHELL_MODEL_TYPE };
+}
+
+function contentRefFor(
+  overrides: Partial<ContentRef> = {},
+): ContentRef {
+  return {
+    kind: CONTENT_REF_KIND_SHELL_STDOUT,
+    modelType: SHELL_MODEL_TYPE.normalized,
+    modelId: "m-1",
+    dataId: crypto.randomUUID(),
+    name: "result",
+    version: 1,
+    sha256: "a".repeat(64),
+    logicalSize: 70_000,
+    logicalSha256: "b".repeat(64),
+    ...overrides,
+  };
+}
+
+async function openWriter(
+  h: Harness,
+  extra: Record<string, unknown>,
+): Promise<Response> {
+  return (await h.plane.handle(
+    request("/data/writers", {
+      method: "POST",
+      body: JSON.stringify({ specName: "log", name: "log", ...extra }),
+    }),
+  ))!;
+}
+
+Deno.test("DataPlane: a resource write's reply carries the checksum a log reference records, from the catalog when the save reported none", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register(activeDispatch());
+    const ok = await h.plane.handle(
+      request("/data/resource", {
+        method: "POST",
+        body: JSON.stringify({
+          specName: "result",
+          name: "result",
+          data: { value: "x" },
+        }),
+      }),
+    );
+    assertEquals(ok?.status, 200);
+    assertEquals((await ok!.json()).sha256, "test");
+  });
+});
+
+Deno.test("DataPlane: a file writer opened with the dispatch's own content reference is stamped with it and acknowledges it", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register(shellDispatch());
+    const ref = contentRefFor();
+    const open = await openWriter(h, { contentRef: serializeContentRef(ref) });
+    assertEquals(open.status, 200);
+    const { writerId, contentRef } = await open.json();
+    assertEquals(contentRef, CONTENT_REF_STAMPED);
+
+    const content = await h.plane.handle(
+      request(`/data/writers/${writerId}/content`, {
+        method: "POST",
+        body: "pointer",
+      }),
+    );
+    assertEquals(content?.status, 200);
+    const handle = await content!.json();
+    assertEquals(readRef(handle.tags), ref);
+    const saved = h.stored.get(`${SHELL_MODEL_TYPE.normalized}/m-1/log`)!
+      .saved!;
+    assertEquals(readRef(saved.tags), ref);
+  });
+});
+
+Deno.test("DataPlane: a file writer opened without a content reference acknowledges none and stamps none", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register(shellDispatch());
+    const open = await openWriter(h, {});
+    const reply = await open.json();
+    assertEquals(Object.hasOwn(reply, "contentRef"), false);
+    const content = await h.plane.handle(
+      request(`/data/writers/${reply.writerId}/content`, {
+        method: "POST",
+        body: "whole log",
+      }),
+    );
+    const handle = await content!.json();
+    assertEquals(Object.hasOwn(handle.tags, CONTENT_REF_TAG), false);
+  });
+});
+
+Deno.test("DataPlane: a content reference naming another behavior's data, or malformed, is refused and opens no writer", async () => {
+  const refused: Record<string, unknown>[] = [
+    { contentRef: serializeContentRef(contentRefFor({ modelId: "m-2" })) },
+    {
+      contentRef: serializeContentRef(
+        contentRefFor({ modelType: "swamp/other" }),
+      ),
+    },
+    { contentRef: "{not json" },
+    { contentRef: JSON.stringify({ ...contentRefFor(), extra: 1 }) },
+    { contentRef: { ...contentRefFor() } },
+  ];
+  for (const body of refused) {
+    await withHarness(async (h) => {
+      h.dispatches.register(shellDispatch());
+      const open = await openWriter(h, body);
+      assertEquals(open.status, 400, JSON.stringify(body));
+      assertStringIncludes(
+        await open.text(),
+        "Refused the log's content reference",
+      );
+      assertEquals(h.plane.openWriterCount, 0);
+    });
+  }
+});
+
+Deno.test("DataPlane: the content reference tag stays reserved in a file writer's tag overrides", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register(shellDispatch());
+    const open = await openWriter(h, {
+      overrides: {
+        tags: { [CONTENT_REF_TAG]: serializeContentRef(contentRefFor()) },
+      },
+    });
+    assertEquals(open.status, 400);
+    assertStringIncludes(await open.text(), "is reserved");
+    assertEquals(h.plane.openWriterCount, 0);
+  });
+});
+
+Deno.test("DataPlane: a content reference from a behavior other than command/shell is refused and opens no writer", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register(activeDispatch());
+    const open = await openWriter(h, {
+      contentRef: serializeContentRef(
+        contentRefFor({ modelType: MODEL_TYPE.normalized }),
+      ),
+    });
+    assertEquals(open.status, 400);
+    assertStringIncludes(
+      await open.text(),
+      "only command/shell logs reference their result",
+    );
+    assertEquals(h.plane.openWriterCount, 0);
   });
 });

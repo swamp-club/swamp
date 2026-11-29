@@ -17,7 +17,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { getLogger } from "@logtape/logtape";
 import { isAbsolute } from "@std/path";
+import { ContentRefError, isContentRef } from "./log_content_ref.ts";
 import type { CatalogRow } from "../../infrastructure/persistence/catalog_store.ts";
 import type { DataRecord, FileDataRecord } from "./data_record.ts";
 import type { Data } from "./data.ts";
@@ -34,6 +36,8 @@ import {
   resourceLoadGuardOf,
   type TooLargeToLoad,
 } from "./resource_load_guard.ts";
+import { logicalSizeOf } from "./log_content_ref.ts";
+import { readableOrStoredSync } from "./resolved_content.ts";
 import {
   garbageCollectionFromColumn,
   lifecycleFromColumn,
@@ -190,6 +194,13 @@ export function fromRow(
     ((loadAttributes && isJsonMediaType(row.content_type)) ||
       (loadContent && isTextContentType(row.content_type)));
 
+  let tags: Record<string, string> = {};
+  try {
+    tags = JSON.parse(row.tags) as Record<string, string>;
+  } catch {
+    // Invalid tags JSON, use empty
+  }
+
   let rawBytes: Uint8Array | null = null;
   if (needsBytes) {
     const loadGuard = resourceLoadGuardOf(dataRepo);
@@ -199,12 +210,27 @@ export function fromRow(
       dataName: row.data_name,
       version: row.version,
     };
-    loadGuard.assertLoadable(item, row.size);
-    rawBytes = dataRepo.getContentSync(
-      ModelType.create(row.type_normalized),
-      row.model_id,
-      row.data_name,
-      row.version,
+    loadGuard.assertLoadable(
+      item,
+      logicalSizeOf({ size: row.size, tags }) ?? row.size,
+    );
+    const at = {
+      type: ModelType.create(row.type_normalized),
+      modelId: row.model_id,
+      dataName: row.data_name,
+      version: row.version,
+    };
+    rawBytes = readableOrStoredSync(
+      at,
+      () =>
+        dataRepo.getContentSync(at.type, at.modelId, at.dataName, at.version),
+      () =>
+        dataRepo.getStoredContentSync(
+          at.type,
+          at.modelId,
+          at.dataName,
+          at.version,
+        ),
     );
     if (rawBytes !== null) {
       if (loadAttributes && isJsonMediaType(row.content_type)) {
@@ -235,13 +261,6 @@ export function fromRow(
       version: row.version,
     },
   );
-
-  let tags: Record<string, string> = {};
-  try {
-    tags = JSON.parse(row.tags) as Record<string, string>;
-  } catch {
-    // Invalid tags JSON, use empty
-  }
 
   return {
     id: row.id,
@@ -312,7 +331,7 @@ export async function fromData(
       dataName: resolvedName,
       version: resolvedVersion,
     };
-    loadGuard.assertLoadable(item, data.size ?? 0);
+    loadGuard.assertLoadable(item, logicalSizeOf(data) ?? 0);
     rawBytes = await dataRepo.getContent(
       modelType,
       modelId,
@@ -489,11 +508,42 @@ export async function fromFileHandle(
       id: handle.dataId,
       version: handle.version,
       createdAt: new Date().toISOString(),
-      path: contentPath,
+      path: isContentRef(handle.tags)
+        ? await readableLogPath(
+          handle,
+          modelType,
+          modelId,
+          dataRepo,
+          contentPath,
+        )
+        : contentPath,
       size: stat.size,
       contentType: handle.metadata.contentType,
     };
   } catch {
     return null;
+  }
+}
+
+/** a log whose output is gone keeps its stored path and warns */
+async function readableLogPath(
+  handle: DataHandle,
+  modelType: ModelType,
+  modelId: string,
+  dataRepo: UnifiedDataRepository,
+  storedPath: string,
+): Promise<string> {
+  try {
+    return await dataRepo.readablePath(
+      modelType,
+      modelId,
+      handle.name,
+      handle.version,
+    );
+  } catch (error) {
+    if (!(error instanceof ContentRefError)) throw error;
+    getLogger(["swamp", "data"])
+      .warn`The path of ${handle.name}@v${handle.version} names its stored log: ${error.message}`;
+    return storedPath;
   }
 }

@@ -446,7 +446,8 @@ export interface CommitsSubscribePayload {
 /**
  * cursor moves past commits the caller may not read; head is the last cursor
  * the feed may send now; the stream ends with commits_compacted (reload base
- * from point) or commits_lagged (resubscribe from last cursor)
+ * from point), or commits_lagged or commit_feed_failed (resubscribe from last
+ * cursor)
  */
 export interface CommitsSubscribeFrame {
   changes: { cursor: number; commit: Record<string, unknown> }[];
@@ -566,6 +567,8 @@ export interface DataDeletePayload {
   modelIdOrName: string;
   dataName: string;
   version?: number;
+  /** delete a result a surviving log still shows */
+  force?: boolean;
 }
 
 export interface DataRenamePayload {

@@ -30,6 +30,7 @@ import {
 } from "../data/mod.ts";
 import type { DataId, OwnerDefinition } from "../data/mod.ts";
 import {
+  CONTENT_REF_TAG,
   findWriterStampedTagKeys,
   RECORD_KIND_TAG,
   SUMMARY_DISPLAY_HIDDEN,
@@ -92,6 +93,7 @@ import {
   ResourceTooLargeError,
 } from "../data/resource_size_policy.ts";
 import { resourceLoadGuardOf } from "../data/resource_load_guard.ts";
+import { logicalSizeOf } from "../data/log_content_ref.ts";
 import { StreamingJson } from "./streaming_json.ts";
 import {
   isLongTextSource,
@@ -102,13 +104,78 @@ import {
 import { escapeLogTemplate } from "../../infrastructure/logging/logger.ts";
 
 const logger = getLogger(["swamp", "data-writer"]);
+
+/**
+ * swamp's own stamp of a log's content reference, reached only through the
+ * writer object, so no tag override can set or clear it
+ */
+export const STAMP_CONTENT_REF: unique symbol = Symbol(
+  "swamp.stampContentRef",
+);
+
+export interface ContentRefStamping {
+  /** the serialized reference; before the writer's first write */
+  [STAMP_CONTENT_REF](serializedRef: string): void;
+}
+
+/**
+ * the writer's store took the content without its reference, so the caller
+ * writes the whole content through another writer instead
+ */
+export class ContentRefNotStampedError extends Error {
+  constructor(name: string) {
+    super(
+      `DataWriter "${name}" was opened without its content reference: the orchestrator does not stamp one`,
+    );
+    this.name = "ContentRefNotStampedError";
+  }
+}
+
+export function stampsContentRef(
+  writer: DataWriter,
+): writer is DataWriter & ContentRefStamping {
+  return typeof (writer as Partial<ContentRefStamping>)[STAMP_CONTENT_REF] ===
+    "function";
+}
+
+/**
+ * the checksum a content reference to handle's data records: the save's own,
+ * else the catalog's, which a save outside a typed unit does not report
+ */
+export async function referencedChecksum(
+  repo: Pick<UnifiedDataRepository, "findByName">,
+  modelType: ModelType,
+  modelId: string,
+  handle: DataHandle,
+): Promise<string | undefined> {
+  if (handle.sha256 !== undefined) return handle.sha256;
+  const data = await repo.findByName(
+    modelType,
+    modelId,
+    handle.name,
+    handle.version,
+  );
+  return data?.id === handle.dataId ? data.checksum : undefined;
+}
+
+/** wrapper carries from's stamp, so wrapping a writer never drops it */
+export function carryContentRefStamp(
+  from: DataWriter,
+  wrapper: DataWriter,
+): DataWriter {
+  if (!stampsContentRef(from)) return wrapper;
+  return Object.assign(wrapper, {
+    [STAMP_CONTENT_REF]: (serializedRef: string) =>
+      from[STAMP_CONTENT_REF](serializedRef),
+  });
+}
 const resourceSizeLogger = getLogger(["swamp", "data", "resource-size"]);
 
 type AllocatedVersion = Awaited<
   ReturnType<UnifiedDataRepository["allocateVersion"]>
 >;
 
-export class DefaultDataWriter implements DataWriter {
+export class DefaultDataWriter implements DataWriter, ContentRefStamping {
   readonly dataId: DataId;
   readonly name: string;
 
@@ -130,6 +197,7 @@ export class DefaultDataWriter implements DataWriter {
   private pathHandedOut = false;
   private readonly deferred: boolean;
   private deferredReceipt: DeferredWriteReceipt | null = null;
+  private stampedTags: Record<string, string> = {};
 
   constructor(
     repo: UnifiedDataRepository,
@@ -151,6 +219,26 @@ export class DefaultDataWriter implements DataWriter {
 
   getDeferredReceipt(): DeferredWriteReceipt | null {
     return this.deferredReceipt;
+  }
+
+  [STAMP_CONTENT_REF](serializedRef: string): void {
+    this.ensureNotFinalized();
+    // retention reads pins only for command/shell, so no other type may hold one
+    if (this.modelType.normalized !== "command/shell") {
+      throw new Error(
+        `DataWriter "${this.name}" belongs to behavior type '${this.modelType.normalized}'; only command/shell stamps a content reference`,
+      );
+    }
+    if (this.allocated) {
+      throw new Error(
+        `DataWriter "${this.name}" has started writing; its content reference is stamped before the first write`,
+      );
+    }
+    this.stampedTags = { [CONTENT_REF_TAG]: serializedRef };
+  }
+
+  private get tags(): Record<string, string> {
+    return { ...this.options.tags, ...this.stampedTags };
   }
 
   getPendingDeferredReceipt(): DeferredWriteReceipt | null {
@@ -461,7 +549,7 @@ export class DefaultDataWriter implements DataWriter {
       lifetime: this.options.lifetime,
       garbageCollection: this.options.garbageCollection,
       streaming: this.options.streaming ?? false,
-      tags: this.options.tags,
+      tags: this.tags,
       ownerDefinition: this.ownerDefinition,
     });
   }
@@ -479,13 +567,13 @@ export class DefaultDataWriter implements DataWriter {
       version,
       size,
       ...(sha256 !== undefined ? { sha256 } : {}),
-      tags: { ...this.options.tags },
+      tags: this.tags,
       metadata: {
         contentType: this.options.contentType,
         lifetime: this.options.lifetime,
         garbageCollection: this.options.garbageCollection,
         streaming: this.options.streaming ?? false,
-        tags: { ...this.options.tags },
+        tags: this.tags,
         ownerDefinition: { ...this.ownerDefinition },
       },
     };
@@ -2527,7 +2615,10 @@ export function createResourceReader(
       dataName: dataRecord?.name ?? instanceName,
       version: resolvedVersion ?? version,
     };
-    loadGuard.assertLoadable(loadedItem, dataRecord?.size ?? 0);
+    loadGuard.assertLoadable(
+      loadedItem,
+      (dataRecord && logicalSizeOf(dataRecord)) ?? 0,
+    );
 
     // Follow a rename consistently: read and authorize the returned record
     // by its current name and pinned version.

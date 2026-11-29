@@ -48,6 +48,8 @@ function createMockRepo(): UnifiedDataRepository {
     save: () => Promise.resolve({ version: 1 }),
     append: () => Promise.resolve(),
     stream: async function* () {},
+    streamStored: async function* () {},
+    getStoredContent: () => Promise.resolve(null),
     getContent: () => Promise.resolve(null),
     ensureContentLocal: () => Promise.resolve("current" as const),
     isContentAcceptedSync: () => true,
@@ -56,6 +58,7 @@ function createMockRepo(): UnifiedDataRepository {
     nextId: () => generateDataId(),
     getPath: () => "",
     getContentPath: () => "",
+    readablePath: () => Promise.resolve(""),
     collectGarbage: () =>
       Promise.resolve({ versionsRemoved: 0, bytesReclaimed: 0 }),
     allocateVersion: () =>
@@ -70,6 +73,7 @@ function createMockRepo(): UnifiedDataRepository {
     findByNameSync: () => null,
     listVersionsSync: () => [],
     getContentSync: () => null,
+    getStoredContentSync: () => null,
     findAllForModelSync: () => [],
     findAllGlobalSync: () => [],
     findByTaggedName: () => Promise.resolve([]),

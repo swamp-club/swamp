@@ -54,28 +54,16 @@ function storedText(t: TestHub): string {
     .join("\n");
 }
 
-Deno.test("federationHubEnabled: only with the gate on and role hub", () => {
-  const on = (name: string) =>
-    name === "SWAMP_EXPERIMENTAL_FEDERATION" ? "1" : undefined;
-  const off = () => undefined;
-  assertEquals(federationHubEnabled(on, { role: "hub" }), true);
-  assertEquals(federationHubEnabled(off, { role: "hub" }), false);
-  assertEquals(federationHubEnabled(on, undefined), false);
-  assertEquals(
-    federationHubEnabled(on, { hub: "https://hub.example" }),
-    false,
-  );
+Deno.test("federationHubEnabled: only with role hub", () => {
+  assertEquals(federationHubEnabled({ role: "hub" }), true);
+  assertEquals(federationHubEnabled(undefined), false);
+  assertEquals(federationHubEnabled({ hub: "https://hub.example" }), false);
 });
 
-Deno.test("federationMemberEnabled: only with the gate on and a hub URL", () => {
-  const on = (name: string) =>
-    name === "SWAMP_EXPERIMENTAL_FEDERATION" ? "1" : undefined;
-  const off = () => undefined;
-  const member = { hub: "https://hub.example" };
-  assertEquals(federationMemberEnabled(on, member), true);
-  assertEquals(federationMemberEnabled(off, member), false);
-  assertEquals(federationMemberEnabled(on, undefined), false);
-  assertEquals(federationMemberEnabled(on, { role: "hub" }), false);
+Deno.test("federationMemberEnabled: only with a hub URL", () => {
+  assertEquals(federationMemberEnabled({ hub: "https://hub.example" }), true);
+  assertEquals(federationMemberEnabled(undefined), false);
+  assertEquals(federationMemberEnabled({ role: "hub" }), false);
 });
 
 Deno.test("FederationHub.createToken: stores the hash only, under the member's name", async () => {
@@ -575,6 +563,7 @@ Deno.test("FederationHub.revokeToken and listTokens: only an unused token is rev
     FederationHubError,
   );
   assertEquals(missing.code, "not_found");
+  assert(missing.message.includes("swamp serve member token list"));
   t.clock.now += 2000;
   const listed = await t.hub.listTokens();
   assertEquals(
@@ -787,4 +776,14 @@ Deno.test("FederationHub.checkIn: a member that moves to a value this hub does n
       .deploymentMode,
     "edge",
   );
+});
+
+Deno.test("FederationHub.removeMember: an unknown name points at the member list", async () => {
+  const t = createTestHub();
+  const missing = await assertRejects(
+    () => t.hub.removeMember("nobody"),
+    FederationHubError,
+  );
+  assertEquals(missing.code, "not_found");
+  assert(missing.message.includes("swamp serve member list"));
 });

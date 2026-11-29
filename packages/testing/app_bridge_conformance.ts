@@ -106,6 +106,18 @@ export function appBridgeConformanceSuite(
     assertEquals((await reply).payload, { data: { total: 3 } });
   });
 
+  test("answers a hub's member list for federation:read", async () => {
+    const session = open(
+      harness.start(
+        { capabilities: ["federation:read"], run: [] },
+        { "federation.member.list": { data: { members: [] } } },
+      ),
+    );
+    const reply = session.reply("f");
+    session.send({ type: "federation.member.list", id: "f" });
+    assertEquals((await reply).payload, { data: { members: [] } });
+  });
+
   test("refuses a request no capability allows", async () => {
     const session = open(
       harness.start({ capabilities: ["runs:read"], run: [] }, {
@@ -134,6 +146,7 @@ export function appBridgeConformanceSuite(
               "catalog:read",
               "health:read",
               "workers:read",
+              "federation:read",
             ],
             run: [],
           },

@@ -59,6 +59,12 @@ export const RESTATES_TAG = `${RESERVED_TAG_PREFIX}restates`;
  */
 export const RECORD_KIND_TAG = `${RESERVED_TAG_PREFIX}kind`;
 
+/**
+ * stamped by swamp only, on a log whose stdout is read from a result; holds a
+ * content reference as JSON (see log_content_ref.ts)
+ */
+export const CONTENT_REF_TAG = `${RESERVED_TAG_PREFIX}contentRef`;
+
 /** stamped by both writers when the spec sets display: false; summaries skip it */
 export const SUMMARY_DISPLAY_TAG = `${RESERVED_TAG_PREFIX}display`;
 export const SUMMARY_DISPLAY_HIDDEN = "hidden";

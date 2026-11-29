@@ -27,6 +27,7 @@ import {
   ResourceTooLargeToLoadError,
   type TooLargeToLoad,
 } from "../data/resource_load_guard.ts";
+import { logicalSizeOf } from "../data/log_content_ref.ts";
 import { readSensitiveFieldPlaces } from "../models/data_writer.ts";
 import type {
   StepOutputGroup,
@@ -429,7 +430,7 @@ export function createDataRepositoryAttributeReader(
       dataName: ref.name,
       version: ref.version,
     };
-    const sizeRefusal = loadGuard.refusalFor(item, ref.size ?? 0);
+    const sizeRefusal = loadGuard.refusalFor(item, logicalSizeOf(ref) ?? 0);
     if (sizeRefusal) throw sizeRefusal;
     let content: Uint8Array | null;
     try {

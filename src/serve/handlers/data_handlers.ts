@@ -1213,6 +1213,7 @@ export async function handleDataDelete(
             expectedName: model.expectedName,
             dataName: payload.dataName,
             version: payload.version,
+            force: payload.force,
           }),
           {
             deleting: () => {},

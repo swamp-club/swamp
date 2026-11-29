@@ -174,6 +174,8 @@ export interface DataDeletePayload {
   modelIdOrName: string;
   dataName: string;
   version?: number;
+  /** delete a result a surviving log still shows */
+  force?: boolean;
 }
 
 export interface DataRenamePayload {
@@ -2215,7 +2217,7 @@ export interface WorkerListReply {
   data: WorkerListData;
 }
 
-// federation.member.list, federation.member.get (behind the federation gate)
+// federation.member.list, federation.member.get (a hub only)
 
 /** What a running serve last reported; never part of the member's record history. */
 export interface FederationMemberRuntime {
@@ -2405,12 +2407,12 @@ export interface AppRequestMap {
     payload: WorkerListPayload | undefined;
     reply: WorkerListReply;
   };
-  /** Needs `federation:read`, which serve offers only behind the federation gate. Added in platform 1.5. */
+  /** Needs `federation:read`; answered only by a hub. */
   "federation.member.list": {
     payload: Record<string, never> | undefined;
     reply: FederationMemberListReply;
   };
-  /** Needs `federation:read`, which serve offers only behind the federation gate. Added in platform 1.5. */
+  /** Needs `federation:read`; answered only by a hub. */
   "federation.member.get": {
     payload: FederationMemberGetPayload;
     reply: FederationMemberGetReply;

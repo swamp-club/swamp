@@ -400,8 +400,8 @@ Deno.test("serve team mode: a node that never answers fails its request, naming 
   });
 });
 
-Deno.test("serve team mode: a gated hub applies a member's join and check-in sent to the follower on the leader, which alone sweeps and writes the hub's own record", async () => {
-  const hub = { gate: "1", name: "central", sweepIntervalMs: 50 };
+Deno.test("serve team mode: a hub applies a member's join and check-in sent to the follower on the leader, which alone sweeps and writes the hub's own record", async () => {
+  const hub = { name: "central", sweepIntervalMs: 50 };
   await withTeam(async (team) => {
     const a = await team.node("a");
     assertEquals(

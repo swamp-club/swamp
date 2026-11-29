@@ -30,7 +30,10 @@ import {
   readSwampSources,
   resolveExtensionKindsForSource,
 } from "../../infrastructure/persistence/swamp_sources_repository.ts";
-import { resolveSourceBaseDirs } from "../../infrastructure/persistence/git_worktree.ts";
+import {
+  resolveSourceBaseDirs,
+  type WorkingTree,
+} from "../../infrastructure/persistence/git_worktree.ts";
 import { resolveSourceHasApps } from "./source_apps.ts";
 
 export interface SourceListDeps {
@@ -42,6 +45,7 @@ export interface SourceListDeps {
    * the repository; see resolveSourceBaseDirs
    */
   legacyBaseDir?: string;
+  workingTree?: WorkingTree;
   resolveKinds: (source: SwampSource) => Promise<ExtensionKind[]>;
   hasApps: (source: SwampSource) => Promise<boolean>;
 }
@@ -49,15 +53,24 @@ export interface SourceListDeps {
 export async function createSourceListDeps(
   repoDir: string,
 ): Promise<SourceListDeps> {
-  const { baseDir, legacyBaseDir } = await resolveSourceBaseDirs(repoDir);
+  const { baseDir, legacyBaseDir, workingTree } = await resolveSourceBaseDirs(
+    repoDir,
+  );
   return {
     readSources: () => readSwampSources(repoDir),
     repoDir,
     sourceBaseDir: baseDir,
     legacyBaseDir,
+    workingTree,
     resolveKinds: (source) =>
-      resolveExtensionKindsForSource(source, baseDir, legacyBaseDir),
-    hasApps: (source) => resolveSourceHasApps(source, baseDir, legacyBaseDir),
+      resolveExtensionKindsForSource(
+        source,
+        baseDir,
+        legacyBaseDir,
+        workingTree,
+      ),
+    hasApps: (source) =>
+      resolveSourceHasApps(source, baseDir, legacyBaseDir, workingTree),
   };
 }
 
@@ -93,6 +106,7 @@ export async function* sourceList(
           deps.repoDir,
           deps.sourceBaseDir,
           deps.legacyBaseDir,
+          deps.workingTree,
         );
         entry.expandedPaths = expanded.map((s) => s.path);
         if (expanded.length === 0) {
@@ -103,13 +117,20 @@ export async function* sourceList(
       } else {
         // A path that becomes a glob only after env expansion can expand
         // to nothing.
-        const [first] = await expandSourcePaths(
+        const expanded = await expandSourcePaths(
           { sources: [source] },
           deps.repoDir,
           deps.sourceBaseDir,
           deps.legacyBaseDir,
+          deps.workingTree,
         );
-        entry.expandedPaths = first ? [first.path] : [];
+        const [first] = expanded;
+        // in a working tree a source mounts its checkout copy and the main one
+        entry.expandedPaths = deps.workingTree !== undefined
+          ? expanded.map((s) => s.path)
+          : first
+          ? [first.path]
+          : [];
 
         let exists = false;
         if (first) {

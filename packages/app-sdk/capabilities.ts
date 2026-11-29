@@ -24,21 +24,23 @@ export const APP_READ_CAPABILITIES = [
   "catalog:read",
   "health:read",
   "workers:read",
+  "federation:read",
 ] as const;
 
 export type AppReadCapability = typeof APP_READ_CAPABILITIES[number];
 
 /**
- * Reads behind an experimental gate. Serve accepts one in `app.yaml` only
- * while the gate is on, so a grant never carries it otherwise.
+ * @deprecated No read is gated any more; `federation:read` is in
+ * `APP_READ_CAPABILITIES` from platform 1.6. Kept so the platform surface only adds.
  */
-export const GATED_APP_READ_CAPABILITIES = ["federation:read"] as const;
+export const GATED_APP_READ_CAPABILITIES = [] as const;
 
-export type GatedAppReadCapability = typeof GATED_APP_READ_CAPABILITIES[number];
+/** @deprecated See `GATED_APP_READ_CAPABILITIES`. */
+export type GatedAppReadCapability = never;
 
 /** Requests each capability lets through; anything absent is refused. */
 export const CAPABILITY_REQUESTS: Readonly<
-  Record<AppReadCapability | GatedAppReadCapability, readonly string[]>
+  Record<AppReadCapability, readonly string[]>
 > = {
   "runs:read": [
     "workflow.run.search",
@@ -105,23 +107,22 @@ export function isAppReadCapability(
   return (APP_READ_CAPABILITIES as readonly string[]).includes(value);
 }
 
-/** A gated read, which `app.yaml` may name only while its gate is on. */
+/** @deprecated Always false: no read is gated. */
 export function isGatedAppReadCapability(
-  value: string,
-): value is GatedAppReadCapability {
-  return (GATED_APP_READ_CAPABILITIES as readonly string[]).includes(value);
+  _value: string,
+): _value is GatedAppReadCapability {
+  return false;
 }
 
 /** Every request type some capability can reach, for the fitness tests. */
 export function exposedRequestTypes(
-  options: { readonly gated?: boolean } = {},
+  /** @deprecated ignored: no read is gated */
+  _options: { readonly gated?: boolean } = {},
 ): ReadonlySet<string> {
-  const capabilities: readonly (AppReadCapability | GatedAppReadCapability)[] =
-    options.gated === true
-      ? [...APP_READ_CAPABILITIES, ...GATED_APP_READ_CAPABILITIES]
-      : APP_READ_CAPABILITIES;
   return new Set([
-    ...capabilities.flatMap((capability) => CAPABILITY_REQUESTS[capability]),
+    ...APP_READ_CAPABILITIES.flatMap((capability) =>
+      CAPABILITY_REQUESTS[capability]
+    ),
     ...ALWAYS_ALLOWED_REQUESTS,
     RUN_REQUEST,
     METHOD_REQUEST,

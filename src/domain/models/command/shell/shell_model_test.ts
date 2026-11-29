@@ -240,6 +240,8 @@ function createMockDataRepo(): UnifiedDataRepository {
     save: () => Promise.resolve({ version: 1 }),
     append: () => Promise.resolve(),
     stream: async function* () {},
+    streamStored: async function* () {},
+    getStoredContent: () => Promise.resolve(null),
     getContent: () => Promise.resolve(null),
     ensureContentLocal: () => Promise.resolve("current" as const),
     isContentAcceptedSync: () => true,
@@ -248,6 +250,7 @@ function createMockDataRepo(): UnifiedDataRepository {
     nextId: () => generateDataId(),
     getPath: () => "",
     getContentPath: () => "",
+    readablePath: () => Promise.resolve(""),
     collectGarbage: () =>
       Promise.resolve({ versionsRemoved: 0, bytesReclaimed: 0 }),
     allocateVersion: () =>
@@ -262,6 +265,7 @@ function createMockDataRepo(): UnifiedDataRepository {
     findByNameSync: () => null,
     listVersionsSync: () => [],
     getContentSync: () => null,
+    getStoredContentSync: () => null,
     findAllForModelSync: () => [],
     findAllGlobalSync: () => [],
     findByTaggedName: () => Promise.resolve([]),
@@ -349,6 +353,13 @@ Deno.test("shellModel has correct version", () => {
 
 Deno.test("shellModel.type equals SHELL_MODEL_TYPE", () => {
   assertEquals(shellModel.type.equals(SHELL_MODEL_TYPE), true);
+});
+
+Deno.test("shellModel: the result keeps five more versions than the log", () => {
+  const log = shellModel.files?.["log"]?.garbageCollection;
+  const result = shellModel.resources?.["result"]?.garbageCollection;
+  assertEquals(typeof log, "number");
+  assertEquals(result, (log as number) + 5);
 });
 
 Deno.test("ShellInputAttributesSchema: run is declared foreign template text", () => {
@@ -2170,10 +2181,17 @@ async function runSpooledShell(
     wrapped?: boolean;
     redactor?: SecretRedactor;
     logger?: MethodContext["logger"];
+    /** a file where the spool directory goes, so no spool can be created */
+    spoolBlocked?: boolean;
   },
 ): Promise<SpooledShellRun> {
   const repoDir = await Deno.makeTempDir({ prefix: "swamp-shell-spool-" });
   try {
+    const spool = join(repoDir, ".swamp", "cache", "stdout-spool");
+    if (options.spoolBlocked) {
+      await Deno.mkdir(join(repoDir, ".swamp", "cache"), { recursive: true });
+      await Deno.writeTextFile(spool, "");
+    }
     const { context, getResults } = createTestContext({
       repoDir,
       ...(options.redactor ? { redactor: options.redactor } : {}),
@@ -2211,7 +2229,7 @@ async function runSpooledShell(
       outcome.error = error;
     }
     outcome.results = getResults();
-    const spool = join(repoDir, ".swamp", "cache", "stdout-spool");
+    if (options.spoolBlocked) return outcome;
     try {
       for await (const entry of Deno.readDir(spool)) {
         throw new Error(`spool left behind: ${entry.name}`);
@@ -2257,6 +2275,26 @@ posixOnlyTest(
       { ...expected, executedAt: "", durationMs: 0 },
     );
     assertEquals(logContent(spooled), logContent(today));
+  },
+);
+
+posixOnlyTest(
+  "shellModel: with no spool possible under .swamp/cache the command still succeeds, its stdout kept in memory and its result and log byte-identical",
+  async () => {
+    const today = await runSpooledShell(SPOOLED_RUN, { streams: false });
+    const blocked = await runSpooledShell(SPOOLED_RUN, {
+      streams: true,
+      spoolBlocked: true,
+    });
+    assertEquals(blocked.error, undefined);
+    assertEquals(typeof blocked.stdout, "string");
+    const stored = JSON.parse(new TextDecoder().decode(resultContent(blocked)));
+    const expected = JSON.parse(new TextDecoder().decode(resultContent(today)));
+    assertEquals(
+      { ...stored, executedAt: "", durationMs: 0 },
+      { ...expected, executedAt: "", durationMs: 0 },
+    );
+    assertEquals(logContent(blocked), logContent(today));
   },
 );
 

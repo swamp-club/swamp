@@ -355,6 +355,8 @@ Deno.test("autoGc: deletes expired data when lifecycle deps provided", async () 
   const deletedNames: string[] = [];
   const lifecycleDeps: AutoGcLifecycleDeps = {
     dataRepo: {
+      listVersions: () => Promise.resolve([1]),
+      findByName: () => Promise.resolve(null),
       findAllForModel: () =>
         Promise.resolve([
           { name: "expired-cache", isDeleted: false, lifetime: "15m" },
@@ -389,6 +391,8 @@ Deno.test("autoGc: skips deleted data entries", async () => {
   const deletedNames: string[] = [];
   const lifecycleDeps: AutoGcLifecycleDeps = {
     dataRepo: {
+      listVersions: () => Promise.resolve([1]),
+      findByName: () => Promise.resolve(null),
       findAllForModel: () =>
         Promise.resolve([
           { name: "deleted-entry", isDeleted: true, lifetime: "15m" },
@@ -418,6 +422,8 @@ Deno.test("autoGc: catches per-entry errors without failing the whole run", asyn
   const repo = makeFakeDataRepo({ versionsRemoved: 2, bytesReclaimed: 512 });
   const lifecycleDeps: AutoGcLifecycleDeps = {
     dataRepo: {
+      listVersions: () => Promise.resolve([1]),
+      findByName: () => Promise.resolve(null),
       findAllForModel: () =>
         Promise.resolve([
           { name: "trouble", isDeleted: false },

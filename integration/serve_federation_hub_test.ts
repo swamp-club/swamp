@@ -28,8 +28,7 @@ import {
 import { FileSystemControlPlaneStore } from "../src/infrastructure/persistence/fs_control_plane_store.ts";
 import { swampPath } from "../src/infrastructure/persistence/paths.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
-import { FEDERATION_GATE_VARIABLE } from "../src/domain/serve/federation_gate.ts";
-import { registerFederationModelTypes } from "../src/domain/models/serve/federation_model_types.ts";
+import "../src/domain/models/serve/serve_member_model.ts";
 import { sampleFingerprintProps } from "../src/domain/serve/federation_test_helpers.ts";
 import {
   SERVE_MEMBER_DATA_NAME,
@@ -59,8 +58,6 @@ import "../src/domain/models/models.ts";
 await initializeLogging({});
 
 const VERSION = "20261126.120000.0";
-const GATE_ON = (name: string) =>
-  name === FEDERATION_GATE_VARIABLE ? "1" : undefined;
 
 interface HubUnderTest extends AsyncDisposable {
   readonly hub: FederationHub;
@@ -70,7 +67,6 @@ interface HubUnderTest extends AsyncDisposable {
 }
 
 async function startHub(): Promise<HubUnderTest> {
-  assert(await registerFederationModelTypes(GATE_ON));
   const repoDir = await Deno.makeTempDir({ prefix: "swamp-federation-hub-" });
   const removeRepo = async () => {
     if (Deno.build.os === "windows") {

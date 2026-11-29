@@ -7530,7 +7530,7 @@ are stamped `@anonymous`.
 | `PUT chunks/{sha256}?partition={p}` | One chunk for a commit to `{p}`, hashed as it streams in, recorded in the upload ledger; needs the partition's least write access (below), `admin` with no partition |
 | `GET chunks/{sha256}` | A chunk's bytes, with one `Range`; 404 to a caller who may not read it; 503 `chunk_access_undecided` when that could not be decided within the request's limits |
 | `POST partitions/{p}/commits` | One commit and the chunks it carries: `{seq, commit?, parentTxnId?}` (the commit as serve stamped it, and the txnId before it, when the caller may read them), or a conflict |
-| `POST commits` | Several partitions' commits in one request (feature `commit-batch`): a header `{items: [{partition}], release?}`, then each commit framed as above. Applied in order through the single route's checks, stopping at the first that does not land; confirmed as replicated once; `{results: [{status, body}], released?}` with each result what the single route would have answered. `release` ends the caller's own command lease once every commit landed and is confirmed, never an explicit lease |
+| `POST commits` | Several partitions' commits in one request (feature `commit-batch`): a header `{items: [{partition}], release?}`, then each commit framed as above. Applied in order through the single route's checks, stopping at the first that does not land; serve's read model is caught up once for the batch, a commit skipping its own catch-ups while the read model is current for what it is judged against (a commit to an integration, delegation or policy behavior still catches up and reloads at once); confirmed as replicated once; `{results: [{status, body}], released?}` with each result what the single route would have answered. `release` ends the caller's own command lease once every commit landed and is confirmed, never an explicit lease |
 | `GET partitions/{p}/commits?after=&limit=` | A partition's commits after a seq, and its head: catch-up |
 | `GET changes?cursor=&limit=&anchor*=` | Commits after a feed cursor in this namespace, filtered to what the caller may read; with `anchorNamespace`, `anchorPartition`, `anchorSeq` and `anchorTxnId`, also `anchor: {verdict}` (`held`, `unchecked`, `behind` with `serveHead`, `other-commit` with `serveTxnId`), checked as the caller would check it |
 | `GET base?after=&limit=` | The compacted base of this namespace, a page at a time, filtered to what the caller may read: `{point, entries, next?}` |
@@ -8516,7 +8516,8 @@ makes each commit durable until it lands.
    round of distinct partitions in their order (run partitions last), each
    group appending under its own partition lock while one batch per sink is
    filled, so two batches never wait on each other's locks. Each commit's
-   outcome is handled as its single send's would be; one serve did not try
+   outcome is handled as its single send's would be, the landed ones taken
+   into the copy together (in order within a partition); one serve did not try
    stays pending for the flush to decide, so a run commit is still held
    behind a refusal. The flush that closes a hold (a step's lock flush, a
    method run root's last checkpoint) names the command's lease, which serve
@@ -9930,10 +9931,19 @@ follower starts them when it first leads. Grant config (`admins` and the
 grant files) is applied only by the node that leads: at boot, and when it
 takes the lead, where it re-reads its grant sources as they are then
 (`GrantsDirectoryPoller.reconcileNow`), never its boot snapshot, which
-would bring back a grant revoked since. It then waits, bounded by the lock
-timeout, for the grant commits to be replicated and published
-(swamp-club#4207). A follower restores the published head, and one restored
-without the grants would start with none. A node without the lease defers its
+would bring back a grant revoked since. At boot and on a reload it then
+waits, bounded by the lock timeout, for the grant commits to be replicated and
+published (swamp-club#4207). A follower restores the published head, and one
+restored without the grants would start with none. A node taking the lead does
+not wait: it enforces its grant config once committed and replicates it with
+its next sync, while its lead steps go on (`GrantConfigPublish`, awaited only
+at shutdown; swamp-club#5206). A new leader's first sync uploads a full image,
+which on a large store outlasts the bound, and the wait never made
+replication sooner. It is safe because commits replicate in order, so a
+replicated prefix that holds a write holds the grants that authorised it, and
+followers narrow before they widen (`PolicySnapshotLoader.narrowRelease`
+applies a replicated deny at once and holds a widening for the leader's
+release). A node without the lease defers its
 grants poller's reconcile (`"deferred"`), so the change is tried again at
 the next poll and applied once it leads. A follower's collective refresh
 writes nothing and still updates its own connections. A peer reconciliation
@@ -10141,7 +10151,9 @@ the payload's `features` (at most 16), as a datastore API request names it in
 5 s, so a subscriber tells a quiet feed from a dead one. A cursor below the
 compaction point ends the stream with `commits_compacted` (load the base,
 as for the 410); a subscriber further behind than its socket can buffer is
-ended with a resumable `commits_lagged`. A subscription on a follower ends
+ended with a resumable `commits_lagged`. A subscription that stops on an
+unexpected error ends with a resumable `commit_feed_failed` carrying the last
+cursor, so its subscriber resubscribes. A subscription on a follower ends
 with `serve_not_leader` once the follower's copy goes stale, as a new one
 would be refused. `commits.head` answers the last
 cursor the feed may send. A replicating leader sends only what it

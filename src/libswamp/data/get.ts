@@ -33,6 +33,11 @@ import {
   type ResourceLoadGuard,
   resourceLoadGuardOf,
 } from "../../domain/data/resource_load_guard.ts";
+import { getLogger } from "@logtape/logtape";
+import {
+  ContentRefError,
+  logicalSizeOf,
+} from "../../domain/data/log_content_ref.ts";
 import {
   type ContentEncoding,
   type EncodedContent,
@@ -69,6 +74,8 @@ import type { RetentionWatermarkRepository } from "../../domain/retention/retent
 
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 import { v3RunArtifactCheck } from "./run_artifact_check.ts";
+const logger = getLogger(["swamp", "data", "get"]);
+
 export interface DataGetData {
   id: string;
   name: string;
@@ -270,6 +277,16 @@ export interface DataGetDeps extends DataOwnerLookupDeps {
     name: string,
     version: number,
   ) => string;
+  /**
+   * the file a user reads, a resolved copy for a referenced log; absent means
+   * the stored content path
+   */
+  readablePath?: (
+    modelType: ModelType,
+    modelId: string,
+    name: string,
+    version: number,
+  ) => Promise<string>;
   toRelativePath: (repoDir: string, absolutePath: string) => string;
   /**
    * where retention records how far it has reaped; with it, a not-found data
@@ -389,8 +406,35 @@ export function createDataGetDeps(
     loadGuard: dataRepo.loadGuard,
     getContentPath: (modelType, modelId, name, version) =>
       dataRepo.getContentPath(modelType, modelId, name, version),
+    readablePath: (modelType, modelId, name, version) =>
+      dataRepo.readablePath(modelType, modelId, name, version),
     toRelativePath,
   };
+}
+
+// a resolved copy lives outside the repository, so it is shown absolute
+/**
+ * resolved after the content read, so the size guard decides first; a log
+ * whose output is gone shows its stored path rather than failing the read
+ */
+async function readableDisplayedPath(
+  repoDir: string,
+  deps: Pick<DataGetDeps, "toRelativePath">,
+  storedPath: string,
+  read: () => Promise<string> | undefined,
+): Promise<string> {
+  let readable: string | undefined;
+  try {
+    readable = await read();
+  } catch (error) {
+    if (!(error instanceof ContentRefError)) throw error;
+    logger
+      .warn`The path of ${storedPath} names its stored log: ${error.message}`;
+  }
+  if (readable === undefined || readable === storedPath) {
+    return deps.toRelativePath(repoDir, storedPath);
+  }
+  return readable;
 }
 
 // the recorded size is decided before the read; the byte length covers an
@@ -683,7 +727,7 @@ async function* workflowScopedGet(
         dataName: item.data.name,
         version: item.data.version,
       },
-      item.data.size,
+      logicalSizeOf(item.data),
       () =>
         deps.getContent(
           item.modelType,
@@ -697,6 +741,18 @@ async function* workflowScopedGet(
       output.contentEncoding = encoded.contentEncoding;
     }
   }
+  output.contentPath = await readableDisplayedPath(
+    repoDir,
+    deps,
+    item.contentPath,
+    () =>
+      deps.readablePath?.(
+        item.modelType,
+        item.modelId,
+        item.data.name,
+        item.data.version,
+      ),
+  );
 
   const replacement = replacementFor(
     item.data,
@@ -815,7 +871,7 @@ async function* modelScopedGet(
         dataName: resolvedName,
         version: data.version,
       },
-      data.size,
+      logicalSizeOf(data),
       () =>
         deps.getContent(modelType, owner.modelId, resolvedName, data.version),
     );
@@ -824,6 +880,18 @@ async function* modelScopedGet(
       output.contentEncoding = encoded.contentEncoding;
     }
   }
+  output.contentPath = await readableDisplayedPath(
+    repoDir,
+    deps,
+    absoluteContentPath,
+    () =>
+      deps.readablePath?.(
+        modelType,
+        owner.modelId,
+        resolvedName,
+        data.version,
+      ),
+  );
 
   const replacement = replacementFor(
     data,

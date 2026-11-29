@@ -225,6 +225,7 @@ async function withFixture(
         scratchDir: dir,
         resourceSpecs: RESOURCE_SPECS,
         signal: abort.signal,
+        dataPlaneCapabilities: [],
       });
       await fn({
         o,

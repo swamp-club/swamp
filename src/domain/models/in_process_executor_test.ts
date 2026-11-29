@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { streamsLongText } from "./long_text_source.ts";
+import { stampsContentRef } from "./data_writer.ts";
 import {
   assertEquals,
   assertInstanceOf,
@@ -1409,4 +1410,33 @@ Deno.test("wrapLoggerWithOutput: holds the backpressure an output event's delive
   assertEquals(pendingOutputBackpressure(wrapped), tagged);
   wrapped.info("third, an untagged promise");
   assertEquals(pendingOutputBackpressure(wrapped), tagged);
+});
+
+Deno.test("InProcessExecutor: a method's file writer keeps the content reference stamp through the in-flight tracking", async () => {
+  let stamps: boolean | undefined;
+  const executor: MethodExecutor = {
+    execute: (_def, _method, context) => {
+      stamps = stampsContentRef(context.createFileWriter!("blob", "out"));
+      return Promise.resolve({});
+    },
+  };
+  const modelDef: ModelDefinition = {
+    ...testModelDef,
+    files: {
+      blob: {
+        contentType: "text/plain",
+        lifetime: "ephemeral",
+        garbageCollection: 10,
+      },
+    },
+  };
+  await new InProcessExecutor(
+    executor,
+    testDefinition,
+    testMethod,
+    modelDef,
+    createMockContext(),
+    "test",
+  ).execute(createMockRequest());
+  assertEquals(stamps, true);
 });

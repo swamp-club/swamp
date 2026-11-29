@@ -29,8 +29,7 @@ import {
 import { FileSystemControlPlaneStore } from "../src/infrastructure/persistence/fs_control_plane_store.ts";
 import { swampPath } from "../src/infrastructure/persistence/paths.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
-import { FEDERATION_GATE_VARIABLE } from "../src/domain/serve/federation_gate.ts";
-import { registerFederationModelTypes } from "../src/domain/models/serve/federation_model_types.ts";
+import "../src/domain/models/serve/serve_member_model.ts";
 import { sampleFingerprintProps } from "../src/domain/serve/federation_test_helpers.ts";
 import {
   SERVE_MEMBER_DATA_NAME,
@@ -53,8 +52,6 @@ import "../src/domain/models/models.ts";
 await initializeLogging({});
 
 const VERSION = "20261126.120000.0";
-const GATE_ON = (name: string) =>
-  name === FEDERATION_GATE_VARIABLE ? "1" : undefined;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -86,7 +83,6 @@ const startNewerHub: ProcessHost<NewerHubRequest, NewerHubMessage> = (
 };
 
 async function rewriteAsNewer(request: NewerHubRequest): Promise<void> {
-  assert(await registerFederationModelTypes(GATE_ON));
   const repoContext = createRepositoryContext({ repoDir: request.repoDir });
   try {
     const member = await repoMemberRecords(repoContext).get(request.name);
@@ -164,7 +160,6 @@ function post(path: string, body: unknown, credential?: string): Request {
 
 Deno.test("federation version skew: records a newer hub wrote are read, swept and rewritten with their fields and fingerprint values, and a newer member's fingerprint field is dropped", async () => {
   resetRateLimitState();
-  assert(await registerFederationModelTypes(GATE_ON));
   const repoDir = await Deno.makeTempDir({ prefix: "swamp-federation-skew-" });
   let repoContext: RepositoryContext | undefined;
   try {

@@ -130,7 +130,7 @@ export function createServeSettingsReloader<S, P>(
   const envLookup = (name: string) => deps.envLookup(name);
   // the file's values this process runs: a setting not applied keeps its old
   // value here, so every reload reports it until a restart or a revert
-  let running = fileSettingValues(deps.initialConfig, envLookup);
+  let running = fileSettingValues(deps.initialConfig);
   // settings whose follow-up failed; every reload tries them again
   const retry = new Set<AppliedSettingKey>();
   return async (context) => {
@@ -138,7 +138,7 @@ export function createServeSettingsReloader<S, P>(
     const merged = deps.merge(file);
     const startup = deps.resolve(merged);
     const candidate: ReloadCandidate<S> = { file, merged, startup };
-    const fileValues = fileSettingValues(file, envLookup);
+    const fileValues = fileSettingValues(file);
     const changes = classifySettingValueChanges({
       before: running,
       after: fileValues,

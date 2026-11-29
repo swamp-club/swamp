@@ -82,6 +82,8 @@ import {
 } from "./resource_load_guard.ts";
 import { ModelType } from "../models/model_type.ts";
 import type { Data } from "./data.ts";
+import { isContentRef } from "./log_content_ref.ts";
+import { ensureReferencedResultLocal } from "./readable_path.ts";
 import {
   decodeRecordContent,
   fromRow,
@@ -89,6 +91,12 @@ import {
 } from "./data_record_mapper.ts";
 import { specNameClashRemedy } from "./spec_name_clash.ts";
 import { garbageCollectionToColumn } from "./data_metadata.ts";
+import { logicalSizeOf } from "./log_content_ref.ts";
+import {
+  readableOrStored,
+  readableOrStoredSync,
+  type StoredVersion,
+} from "./resolved_content.ts";
 
 export { type QueryProgram, type QueryView, QueryViewRefusal };
 
@@ -195,6 +203,15 @@ const backfillsByCatalog = new WeakMap<
 >();
 
 const BACKFILL_CHUNK_ROWS = 1000;
+
+function storedVersionOf(record: DataRecord): StoredVersion {
+  return {
+    type: ModelType.create(record.modelType),
+    modelId: record.modelId,
+    dataName: record.name,
+    version: record.version,
+  };
+}
 
 function yieldToEventLoop(): Promise<void> {
   return new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -571,7 +588,7 @@ export class DataQueryService {
    * only, fetches the raw file instead of the row being mistaken for stale
    */
   private async rowHasContent(row: CatalogRow): Promise<boolean> {
-    const content = await this.dataRepo.getContent(
+    const content = await this.dataRepo.getStoredContent(
       ModelType.create(row.type_normalized),
       row.model_id,
       row.data_name,
@@ -759,7 +776,7 @@ export class DataQueryService {
     // fromRow's does, so it is fetched and refused there
     const sizeRefusal = guard.refusalFor(
       item,
-      record.size ?? 0,
+      logicalSizeOf(record) ?? 0,
       heldBytes,
       remedy,
     );
@@ -844,9 +861,14 @@ export class DataQueryService {
       name: row.data_name,
       version: row.version,
       size: row.size,
+      tags: row.tags,
     });
   }
 
+  /**
+   * a referenced log's result is made local with it, as the synchronous
+   * readers resolve the log from the result
+   */
   private async ensureContentOf(item: {
     namespace: string;
     modelType: string;
@@ -854,18 +876,31 @@ export class DataQueryService {
     name: string;
     version: number;
     size: number;
+    tags?: string | Record<string, string>;
   }): Promise<ContentAvailability | undefined> {
     if (
       item.namespace !== this.dataRepo.namespace ||
       typeof this.dataRepo.ensureContentLocal !== "function"
     ) return undefined;
-    return await this.dataRepo.ensureContentLocal(
-      ModelType.create(item.modelType),
+    const type = ModelType.create(item.modelType);
+    const availability = await this.dataRepo.ensureContentLocal(
+      type,
       item.modelId,
       item.name,
       item.version,
       item.size,
     );
+    const tags = typeof item.tags === "string"
+      ? parseRowTags(item.tags)
+      : item.tags;
+    if (availability !== "missing" && tags && isContentRef(tags)) {
+      await ensureReferencedResultLocal(this.dataRepo, type, item.modelId, {
+        name: item.name,
+        version: item.version,
+        tags,
+      });
+    }
+    return availability;
   }
 
   private async scopedBackfill(
@@ -1882,7 +1917,7 @@ export class DataQueryService {
   ): void {
     const refusal = resourceLoadGuardOf(this.dataRepo).refusalFor(
       loadedItemOf(record),
-      record.size ?? 0,
+      logicalSizeOf(record) ?? 0,
       heldBytes,
       remedy,
     );
@@ -1916,12 +1951,24 @@ export class DataQueryService {
     if (known) return known;
     this.assertProjectable(record, heldBytes, remedy);
     let bytes: Uint8Array | null = null;
+    const at = storedVersionOf(record);
     try {
-      bytes = this.dataRepo.getContentSync(
-        ModelType.create(record.modelType),
-        record.modelId,
-        record.name,
-        record.version,
+      bytes = readableOrStoredSync(
+        at,
+        () =>
+          this.dataRepo.getContentSync(
+            at.type,
+            at.modelId,
+            at.dataName,
+            at.version,
+          ),
+        () =>
+          this.dataRepo.getStoredContentSync(
+            at.type,
+            at.modelId,
+            at.dataName,
+            at.version,
+          ),
       );
     } catch (error) {
       logger
@@ -1981,16 +2028,29 @@ export class DataQueryService {
         name: record.name,
         version: record.version,
         size: record.size,
+        tags: record.tags,
       });
+      const at = storedVersionOf(record);
       hold(
         record,
         this.encodeProjected(
           record,
-          await this.dataRepo.getContent(
-            ModelType.create(record.modelType),
-            record.modelId,
-            record.name,
-            record.version,
+          await readableOrStored(
+            at,
+            () =>
+              this.dataRepo.getContent(
+                at.type,
+                at.modelId,
+                at.dataName,
+                at.version,
+              ),
+            () =>
+              this.dataRepo.getStoredContent(
+                at.type,
+                at.modelId,
+                at.dataName,
+                at.version,
+              ),
           ),
           heldBytes,
           remedy,
@@ -2282,5 +2342,16 @@ export class DataQueryService {
       step_name: data.ownerDefinition.stepName ?? "",
       source: data.ownerDefinition.source ?? "",
     };
+  }
+}
+
+function parseRowTags(raw: string): Record<string, string> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed !== null && typeof parsed === "object"
+      ? parsed as Record<string, string>
+      : undefined;
+  } catch {
+    return undefined;
   }
 }

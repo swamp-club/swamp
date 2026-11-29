@@ -98,6 +98,8 @@ export class EphemeralBudgetExceededError extends Error {
 export interface GarbageCollectionResult {
   versionsRemoved: number;
   bytesReclaimed: number;
+  /** versions past their limit kept because a surviving log still shows them */
+  versionsPinned?: number;
 }
 
 export interface FinalizeVersionOptions {
@@ -173,6 +175,8 @@ export interface DeclaredGarbageBatchResult {
   /** names that lost versions, so a pass can count each name once */
   touched: string[];
   failed: number;
+  /** versions past their limit kept because a surviving log still shows them */
+  versionsPinned?: number;
   /** absent once every name has been examined */
   cursor?: string;
 }
@@ -230,6 +234,12 @@ export interface UnifiedDataRepository {
   findAllForModel(type: ModelTypeInput, modelId: string): Promise<Data[]>;
 
   /**
+   * every data name stored under the model, including one renamed away;
+   * absent where only findAllForModel can list names
+   */
+  listDataNames?(type: ModelType, modelId: string): Promise<string[]>;
+
+  /**
    * reads each data name only when the consumer asks for it, so a caller that
    * stops early does not pay for the rest
    */
@@ -262,6 +272,24 @@ export interface UnifiedDataRepository {
     dataName: string,
     version?: number,
   ): Promise<Uint8Array | null>;
+
+  /**
+   * the bytes as stored, never resolved through a content reference: for
+   * checksums, copies and restatement of the version itself
+   */
+  getStoredContent(
+    type: ModelTypeInput,
+    modelId: string,
+    dataName: string,
+    version?: number,
+  ): Promise<Uint8Array | null>;
+
+  streamStored(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version?: number,
+  ): AsyncIterable<Uint8Array>;
 
   /**
    * a lazily hydrating cache can hold metadata without content, or older
@@ -382,12 +410,24 @@ export interface UnifiedDataRepository {
     version: number,
   ): string;
 
+  /** the stored content's file, never a resolved copy */
   getContentPath(
     type: ModelType,
     modelId: string,
     dataName: string,
     version: number,
   ): string;
+
+  /**
+   * a local file holding what getContent returns: the stored file, or for a
+   * referenced log a resolved copy materialised on first use
+   */
+  readablePath(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version: number,
+  ): Promise<string>;
 
   collectGarbage(
     type: ModelType,
@@ -429,6 +469,13 @@ export interface UnifiedDataRepository {
   ): number[];
 
   getContentSync(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version?: number,
+  ): Uint8Array | null;
+
+  getStoredContentSync(
     type: ModelType,
     modelId: string,
     dataName: string,
@@ -487,4 +534,39 @@ export interface UnifiedDataRepository {
     modelId: string,
     dataName: string,
   ): Promise<boolean>;
+}
+
+/**
+ * which log version a copy resolves, and from which bytes: one log's copy
+ * never answers for another's, and a copy is never stale
+ */
+export interface ResolvedCopyKey {
+  readonly modelType: string;
+  readonly modelId: string;
+  readonly logDataId: string;
+  readonly logVersion: number;
+  readonly storedChecksum: string;
+  readonly resultSha256: string;
+}
+
+/**
+ * per-machine files holding resolved logs for path readers, evicted least
+ * recently used; kept outside every cache and directory a datastore syncs
+ */
+export interface ResolvedCopyStore {
+  /** a complete copy's path, marked as used; null when there is none */
+  lookup(key: ResolvedCopyKey): Promise<string | null>;
+
+  /**
+   * writes content to a temp file renamed in once it matches expected, then
+   * evicts beyond the store's budget, never the copy just written
+   */
+  put(
+    key: ResolvedCopyKey,
+    content: ReadableStream<Uint8Array>,
+    expected: { readonly size: number; readonly sha256: string },
+  ): Promise<string>;
+
+  /** the copy gone, if there was one */
+  remove(key: ResolvedCopyKey): Promise<void>;
 }

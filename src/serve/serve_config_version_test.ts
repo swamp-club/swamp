@@ -22,11 +22,7 @@ import { configure, type LogRecord } from "@logtape/logtape";
 import { stringify as stringifyYaml } from "@std/yaml";
 import { join } from "@std/path";
 import { initializeLogging } from "../infrastructure/logging/logger.ts";
-import {
-  assertPathEquals,
-  withMockedEnv,
-} from "../infrastructure/persistence/path_test_helpers.ts";
-import { FEDERATION_GATE_VARIABLE } from "../domain/serve/federation_gate.ts";
+import { assertPathEquals } from "../infrastructure/persistence/path_test_helpers.ts";
 import {
   DEFAULT_HUB_NAME,
   hubName,
@@ -37,9 +33,6 @@ import {
 } from "./serve_config.ts";
 
 await initializeLogging({});
-
-const GATE_ON = { [FEDERATION_GATE_VARIABLE]: "1" };
-const GATE_OFF = { [FEDERATION_GATE_VARIABLE]: undefined };
 
 function withTempDir<T>(fn: (dir: string) => T): T {
   const dir = Deno.makeTempDirSync();
@@ -56,27 +49,21 @@ function withTempDir<T>(fn: (dir: string) => T): T {
   }
 }
 
-function load(
-  env: Record<string, string | undefined>,
-  config: Record<string, unknown>,
-): ServeConfigFile | null {
+function load(config: Record<string, unknown>): ServeConfigFile | null {
   return withTempDir((dir) => {
     const swampDir = join(dir, ".swamp");
     Deno.mkdirSync(swampDir, { recursive: true });
     Deno.writeTextFileSync(join(swampDir, "serve.yaml"), stringifyYaml(config));
-    return withMockedEnv(env, () => loadServeConfig(undefined, dir));
+    return loadServeConfig(undefined, dir);
   });
 }
 
-function loadYaml(
-  env: Record<string, string | undefined>,
-  yaml: string,
-): ServeConfigFile | null {
+function loadYaml(yaml: string): ServeConfigFile | null {
   return withTempDir((dir) => {
     const swampDir = join(dir, ".swamp");
     Deno.mkdirSync(swampDir, { recursive: true });
     Deno.writeTextFileSync(join(swampDir, "serve.yaml"), yaml);
-    return withMockedEnv(env, () => loadServeConfig(undefined, dir));
+    return loadServeConfig(undefined, dir);
   });
 }
 
@@ -182,27 +169,10 @@ const AUDIT_TYPOS: [Record<string, unknown>, string][] = [
   ],
 ];
 
-Deno.test("loadServeConfig: gate off, version and federation are unknown keys that are ignored", async () => {
-  const keys = await unknownKeyWarnings(() => {
-    const config = load(GATE_OFF, {
-      version: 2,
-      federation: { role: "hub" },
-      port: 9000,
-    });
-    assertEquals(config?.port, 9000);
-  });
-  assertEquals(keys, ["version", "federation"]);
-});
-
-Deno.test("loadServeConfig: gate off, a version 3 or non-integer version is not read", () => {
-  assertEquals(load(GATE_OFF, { version: 3 })?.version, 3 as never);
-  assertEquals(load(GATE_OFF, { version: "two" })?.version, "two" as never);
-});
-
-Deno.test("loadServeConfig: gate on, a version 1 file keeps version and federation as unknown keys", async () => {
+Deno.test("loadServeConfig: a version 1 file reads its version key and keeps federation as an unknown key", async () => {
   for (const version of [undefined, 1]) {
     const keys = await unknownKeyWarnings(() => {
-      load(GATE_ON, {
+      load({
         ...(version === undefined ? {} : { version }),
         federation: { bogus: true },
         webhooks: [{
@@ -213,40 +183,37 @@ Deno.test("loadServeConfig: gate on, a version 1 file keeps version and federati
         }],
       });
     });
-    assertEquals(
-      keys,
-      version === undefined ? ["federation"] : ["version", "federation"],
-    );
+    assertEquals(keys, ["federation"]);
   }
 });
 
-Deno.test("loadServeConfig: gate on, version 2 loads with a federation block", () => {
-  const config = load(GATE_ON, v2({ federation: { role: "hub" } }));
+Deno.test("loadServeConfig: version 2 loads with a federation block", () => {
+  const config = load(v2({ federation: { role: "hub" } }));
   assertEquals(config?.version, 2);
   assertEquals(config?.federation, { role: "hub" });
 });
 
-Deno.test("loadServeConfig: gate on, YAML 2.0 reads as version 2 and a quoted 2 is refused", () => {
-  assertEquals(loadYaml(GATE_ON, "version: 2.0\n")?.version, 2);
+Deno.test("loadServeConfig: YAML 2.0 reads as version 2 and a quoted 2 is refused", () => {
+  assertEquals(loadYaml("version: 2.0\n")?.version, 2);
   assertThrows(
-    () => loadYaml(GATE_ON, 'version: "2"\n'),
+    () => loadYaml('version: "2"\n'),
     Error,
     "Invalid version",
   );
 });
 
-Deno.test("loadServeConfig: gate on, a newer version needs a newer swamp", () => {
+Deno.test("loadServeConfig: a newer version needs a newer swamp", () => {
   assertThrows(
-    () => load(GATE_ON, { version: 3 }),
+    () => load({ version: 3 }),
     Error,
     "serve.yaml version 3 needs a newer swamp",
   );
 });
 
-Deno.test("loadServeConfig: gate on, a non-integer or non-positive version is refused naming version", () => {
+Deno.test("loadServeConfig: a non-integer or non-positive version is refused naming version", () => {
   for (const version of [1.5, 0, -1, "two", true, [2]]) {
     assertThrows(
-      () => load(GATE_ON, { version }),
+      () => load({ version }),
       Error,
       "Invalid version",
       JSON.stringify(version),
@@ -295,11 +262,11 @@ Deno.test("loadServeConfig: version 2 refuses an unknown key at every closed map
     ],
   ];
   for (const [extra, message] of cases) {
-    assertThrows(() => load(GATE_ON, v2(extra)), Error, message);
+    assertThrows(() => load(v2(extra)), Error, message);
   }
   for (const [audit, key] of AUDIT_TYPOS) {
     assertThrows(
-      () => load(GATE_ON, v2({ audit })),
+      () => load(v2({ audit })),
       Error,
       `Unknown key ${key} in`,
     );
@@ -308,7 +275,6 @@ Deno.test("loadServeConfig: version 2 refuses an unknown key at every closed map
 
 Deno.test("loadServeConfig: version 2 accepts every known key in the audit mappings", () => {
   const config = load(
-    GATE_ON,
     v2({
       audit: {
         stores: [STORE],
@@ -353,19 +319,16 @@ Deno.test("loadServeConfig: version 2 accepts every known key in the audit mappi
 });
 
 Deno.test("loadServeConfig: version 1 adds no unknown-key warnings for the audit mappings", async () => {
-  for (const env of [GATE_ON, GATE_OFF]) {
-    for (const [audit] of AUDIT_TYPOS) {
-      const keys = await unknownKeyWarnings(() => {
-        load(env, { audit });
-      });
-      assertEquals(keys, [], JSON.stringify(audit));
-    }
+  for (const [audit] of AUDIT_TYPOS) {
+    const keys = await unknownKeyWarnings(() => {
+      load({ audit });
+    });
+    assertEquals(keys, [], JSON.stringify(audit));
   }
 });
 
 Deno.test("loadServeConfig: version 2 leaves free-form maps open", () => {
   const config = load(
-    GATE_ON,
     v2({
       triggers: { nightly: { inputs: { anything: 1, else: "x" } } },
       webhooks: [{
@@ -402,7 +365,7 @@ Deno.test("validateTriggerOverrideEntry and validateWebhookEntries: other caller
 Deno.test("loadServeConfig: federation needs exactly one of role and hub", () => {
   for (const federation of [{}, { role: "hub", hub: "https://hub.example" }]) {
     assertThrows(
-      () => load(GATE_ON, v2({ federation })),
+      () => load(v2({ federation })),
       Error,
       "set exactly one of role: hub or hub: <url>",
     );
@@ -412,7 +375,7 @@ Deno.test("loadServeConfig: federation needs exactly one of role and hub", () =>
 Deno.test("loadServeConfig: federation must be a mapping", () => {
   for (const federation of ["hub", ["hub"], null]) {
     assertThrows(
-      () => load(GATE_ON, v2({ federation })),
+      () => load(v2({ federation })),
       Error,
       "Invalid federation",
     );
@@ -421,7 +384,7 @@ Deno.test("loadServeConfig: federation must be a mapping", () => {
 
 Deno.test("loadServeConfig: federation.role accepts only hub", () => {
   assertThrows(
-    () => load(GATE_ON, v2({ federation: { role: "member" } })),
+    () => load(v2({ federation: { role: "member" } })),
     Error,
     "the only role is hub",
   );
@@ -431,7 +394,6 @@ Deno.test("loadServeConfig: a hub refuses join-token-file", () => {
   assertThrows(
     () =>
       load(
-        GATE_ON,
         v2({ federation: { role: "hub", "join-token-file": "t" } }),
       ),
     Error,
@@ -441,7 +403,6 @@ Deno.test("loadServeConfig: a hub refuses join-token-file", () => {
 
 Deno.test("loadServeConfig: a hub may name itself", () => {
   const config = load(
-    GATE_ON,
     v2({ federation: { role: "hub", name: "core-1" } }),
   );
   assertEquals(config?.federation, { role: "hub", name: "core-1" });
@@ -449,7 +410,7 @@ Deno.test("loadServeConfig: a hub may name itself", () => {
 });
 
 Deno.test("hubName: a hub without a name is called hub", () => {
-  const config = load(GATE_ON, v2({ federation: { role: "hub" } }));
+  const config = load(v2({ federation: { role: "hub" } }));
   assertEquals(hubName(config?.federation ?? {}), DEFAULT_HUB_NAME);
   assertEquals(DEFAULT_HUB_NAME, "hub");
 });
@@ -464,14 +425,14 @@ Deno.test("loadServeConfig: federation.name follows the member name rule", () =>
   ];
   for (const [name, message] of cases) {
     const error = assertThrows(
-      () => load(GATE_ON, v2({ federation: { role: "hub", name } })),
+      () => load(v2({ federation: { role: "hub", name } })),
       Error,
       message,
     );
     assertEquals(error.message.includes("federation.name"), true);
   }
   assertEquals(
-    load(GATE_ON, v2({ federation: { role: "hub", name: "a".repeat(64) } }))
+    load(v2({ federation: { role: "hub", name: "a".repeat(64) } }))
       ?.federation?.name,
     "a".repeat(64),
   );
@@ -481,7 +442,6 @@ Deno.test("loadServeConfig: a member config refuses federation.name", () => {
   assertThrows(
     () =>
       load(
-        GATE_ON,
         v2({ federation: { hub: "https://hub.example", name: "edge" } }),
       ),
     Error,
@@ -502,10 +462,7 @@ Deno.test("loadServeConfig: join-token-file resolves against the repository", ()
         },
       })),
     );
-    const config = withMockedEnv(
-      GATE_ON,
-      () => loadServeConfig(undefined, dir),
-    );
+    const config = loadServeConfig(undefined, dir);
     assertPathEquals(
       config?.federation?.["join-token-file"] ?? "",
       join(dir, "secrets", "join"),
@@ -514,7 +471,6 @@ Deno.test("loadServeConfig: join-token-file resolves against the repository", ()
   assertThrows(
     () =>
       load(
-        GATE_ON,
         v2({ federation: { hub: "https://h", "join-token-file": 3 } }),
       ),
     Error,
@@ -535,7 +491,7 @@ Deno.test("loadServeConfig: the hub URL accepts https, loopback http and a path 
   ];
   for (const [hub, normalised] of cases) {
     assertEquals(
-      load(GATE_ON, v2({ federation: { hub } }))?.federation?.hub,
+      load(v2({ federation: { hub } }))?.federation?.hub,
       normalised,
       hub,
     );
@@ -554,7 +510,7 @@ Deno.test("loadServeConfig: the hub URL refuses non-loopback http, other schemes
     ]
   ) {
     assertThrows(
-      () => load(GATE_ON, v2({ federation: { hub } })),
+      () => load(v2({ federation: { hub } })),
       Error,
       "expected https://, or http:// to a loopback host",
       hub,
@@ -573,7 +529,7 @@ Deno.test("loadServeConfig: the hub URL refuses credentials, a query and a fragm
   ];
   for (const [hub, message] of cases) {
     const error = assertThrows(
-      () => load(GATE_ON, v2({ federation: { hub } })),
+      () => load(v2({ federation: { hub } })),
       Error,
       message,
     );
@@ -583,7 +539,7 @@ Deno.test("loadServeConfig: the hub URL refuses credentials, a query and a fragm
 
 Deno.test("loadServeConfig: a non-string hub is refused without echoing it", () => {
   const error = assertThrows(
-    () => load(GATE_ON, v2({ federation: { hub: 4815162342 } })),
+    () => load(v2({ federation: { hub: 4815162342 } })),
     Error,
     "expected a URL string, got number",
   );

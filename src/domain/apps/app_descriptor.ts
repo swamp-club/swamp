@@ -19,10 +19,7 @@
 
 import { parse as parseYaml } from "@std/yaml";
 import { z } from "zod";
-import {
-  isAppReadCapability,
-  isGatedAppReadCapability,
-} from "@swamp-club/app-sdk/capabilities";
+import { isAppReadCapability } from "@swamp-club/app-sdk/capabilities";
 import { BRIDGE_VERSION } from "@swamp-club/app-sdk/bridge";
 import { markErrorPaths, UserError } from "../errors.ts";
 import { PlatformFieldSchema } from "./app_platform.ts";
@@ -114,21 +111,11 @@ function descriptorSchema(acceptsCapability: (value: string) => boolean) {
 
 export const AppDescriptorSchema = descriptorSchema(isAppReadCapability);
 
-const FederationAppDescriptorSchema = descriptorSchema((value) =>
-  isAppReadCapability(value) || isGatedAppReadCapability(value)
-);
-
 export type AppDescriptor = z.infer<typeof AppDescriptorSchema>;
-
-export interface AppDescriptorParseOptions {
-  /** the federation gate; off, a gated capability is refused as unknown */
-  readonly federation?: boolean;
-}
 
 export function parseAppDescriptor(
   text: string,
   source: string,
-  options: AppDescriptorParseOptions = {},
 ): AppDescriptor {
   let value: unknown;
   try {
@@ -143,10 +130,7 @@ export function parseAppDescriptor(
       [source],
     );
   }
-  const schema = options.federation === true
-    ? FederationAppDescriptorSchema
-    : AppDescriptorSchema;
-  const parsed = schema.safeParse(value);
+  const parsed = AppDescriptorSchema.safeParse(value);
   if (!parsed.success) {
     const issue = parsed.error.issues[0];
     throw markErrorPaths(

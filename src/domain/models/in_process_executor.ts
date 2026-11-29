@@ -43,6 +43,7 @@ import type {
 import type { WorkflowGateService } from "./workflow_gate_service.ts";
 import type { SecretRedactor } from "../secrets/mod.ts";
 import {
+  carryContentRefStamp,
   createFileWriterFactory,
   createResourceDeleter,
   createResourceReader,
@@ -159,7 +160,7 @@ function trackedDataWriter(
   writer: DataWriter,
   dataWrites: InFlightDataWrites,
 ): DataWriter {
-  return {
+  return carryContentRefStamp(writer, {
     get dataId() {
       return writer.dataId;
     },
@@ -173,7 +174,7 @@ function trackedDataWriter(
       dataWrites.track(writer.writeStream(stream, options)),
     getFilePath: () => writer.getFilePath(),
     finalize: () => dataWrites.track(writer.finalize()),
-  };
+  });
 }
 
 /**

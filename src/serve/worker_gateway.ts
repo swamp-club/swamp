@@ -36,6 +36,7 @@ import {
 } from "../domain/remote/rpc_channel.ts";
 import type { RpcTransport } from "../domain/remote/rpc_channel.ts";
 import {
+  DataPlaneCapability,
   type DispatchParams,
   type DispatchResult,
   DispatchResultSchema,
@@ -1831,6 +1832,7 @@ export class WorkerGateway {
               ...(state.forwardedPrefix === undefined
                 ? {}
                 : { forwardedPrefix: state.forwardedPrefix }),
+              capabilities: [DataPlaneCapability.contentRef],
             };
           },
         ).catch((error: unknown) => {

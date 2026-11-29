@@ -164,6 +164,28 @@ Deno.test("FollowerFeed: an error frame stops the feed, and it is no longer curr
   await t.feed.stop();
 });
 
+Deno.test("FollowerFeed: a leader whose feed stopped on an unexpected error (commit_feed_failed) fails the feed, and it is no longer current", async () => {
+  const t = setup();
+  t.feed.follow(leader("a", 1));
+  await waitFor(() => t.sockets.length === 1, "the socket");
+  t.sockets[0].open();
+  t.sockets[0].deliver(frame([]));
+  await waitFor(() => t.fresh() === 1, "a heartbeat");
+  t.sockets[0].deliver({
+    type: "error",
+    id: "follower-feed",
+    error: {
+      code: "commit_feed_failed",
+      message: "The commit feed stopped on an unexpected error",
+      details: { cursor: 0 },
+    },
+  });
+  await waitFor(() => !t.feed.current(leader("a", 1)), "the feed stopped");
+  assertEquals(t.feed.staleReason(leader("a", 1)), "it failed");
+  assertEquals(t.feed.localApplyFailures, 0);
+  await t.feed.stop();
+});
+
 Deno.test("FollowerFeed.staleReason: names what stopped a current feed: the silence and how long, a failure, a leader change (swamp-club#4981)", async () => {
   let now = 1_000_000;
   const t = setup(() => now);

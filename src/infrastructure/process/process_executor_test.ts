@@ -1445,6 +1445,113 @@ Deno.test("streamOutput: a CR ending one read after the spool began is still dro
   }
 });
 
+/** a spool file that stores `budget` bytes, then fails as a full disk does */
+function fullDiskAfter(budget: number) {
+  return async (path: string, options: Deno.OpenOptions) => {
+    const file = await Deno.open(path, options);
+    const write = file.write.bind(file);
+    let left = budget;
+    file.write = async (bytes: Uint8Array) => {
+      if (left === 0) throw new Error("No space left on device (os error 28)");
+      const n = await write(bytes.subarray(0, Math.min(left, bytes.length)));
+      left -= n;
+      return n;
+    };
+    return file;
+  };
+}
+
+const FALLBACK_PIECES = [
+  "ab\r",
+  "\ncd\r",
+  "\r\n",
+  "é€\r",
+  "\n😀 x\r\n",
+  "tail\n",
+];
+
+function fallbackStream(): ReadableStream<Uint8Array> {
+  return chunkedStream(FALLBACK_PIECES);
+}
+
+Deno.test("streamOutput: a spool that cannot be created leaves the output in memory, the same text as without a spool", async () => {
+  const root = await Deno.makeTempDir({ prefix: "swamp-spool-blocked-" });
+  try {
+    const blocker = join(root, "not-a-dir");
+    await Deno.writeTextFile(blocker, "");
+    const plain = await streamLines(fallbackStream(), undefined, undefined, {
+      normalizeCrlf: true,
+    });
+    const output = await streamOutput(fallbackStream(), undefined, undefined, {
+      normalizeCrlf: true,
+      spool: { dir: join(blocker, "spool"), pastBytes: 1 },
+    });
+    assertEquals(output, plain);
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("streamOutput: after a spool fails the output stays in memory without trying another spool", async () => {
+  const root = await Deno.makeTempDir({ prefix: "swamp-spool-once-" });
+  try {
+    let opens = 0;
+    const output = await streamOutput(fallbackStream(), undefined, undefined, {
+      normalizeCrlf: true,
+      spool: {
+        dir: join(root, "spool"),
+        pastBytes: 1,
+        open: () => {
+          opens++;
+          return Promise.reject(new Error("Permission denied (os error 13)"));
+        },
+      },
+    });
+    assertEquals(typeof output, "string");
+    assertEquals(opens, 1);
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("streamOutput: a spool write failing at any point, a partial write included, brings the output back into memory unchanged and leaves no spool", async () => {
+  const root = await Deno.makeTempDir({ prefix: "swamp-spool-full-" });
+  try {
+    const dir = join(root, "spool");
+    const plain = await streamLines(fallbackStream(), undefined, undefined, {
+      normalizeCrlf: true,
+    });
+    const total = new TextEncoder().encode(FALLBACK_PIECES.join("")).length;
+    for (let budget = 0; budget <= total; budget++) {
+      const output = await streamOutput(
+        fallbackStream(),
+        undefined,
+        undefined,
+        {
+          normalizeCrlf: true,
+          spool: {
+            dir,
+            pastBytes: 1,
+            os: "windows",
+            open: fullDiskAfter(budget),
+          },
+        },
+      );
+      try {
+        const text = typeof output === "string" ? output : readLongText(output);
+        assertEquals(text, plain, `budget ${budget}`);
+      } finally {
+        if (typeof output !== "string") await output[Symbol.asyncDispose]();
+      }
+      const left: string[] = [];
+      for await (const entry of Deno.readDir(dir)) left.push(entry.name);
+      assertEquals(left, [], `budget ${budget}`);
+    }
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
 Deno.test({
   name:
     "executeProcess: a spooled stdout too long for one string throws what the whole decode throws and leaves no spool",

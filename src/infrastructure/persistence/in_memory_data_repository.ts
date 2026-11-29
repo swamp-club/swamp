@@ -41,6 +41,10 @@ import {
   type UnifiedDataRepository,
 } from "../../domain/data/repositories.ts";
 import type { CatalogStore } from "./catalog_store.ts";
+import {
+  readableContentSync,
+  readableStream,
+} from "../../domain/data/resolved_content.ts";
 import { maxOf } from "../../domain/array_extrema.ts";
 import { garbageCollectionToColumn } from "../../domain/data/data_metadata.ts";
 import {
@@ -682,14 +686,15 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     yield* await this.findAllForModel(type, modelId);
   }
 
-  getContent(
+  // async, so a refused reference rejects rather than throwing at the call
+  async getContent(
     type: ModelTypeInput,
     modelId: string,
     dataName: string,
     version?: number,
   ): Promise<Uint8Array | null> {
     this.ensureNotDisposed();
-    return Promise.resolve(
+    return await Promise.resolve(
       this.getContentSync(coerceModelType(type), modelId, dataName, version),
     );
   }
@@ -702,7 +707,7 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     version?: number,
   ): Promise<ContentAvailability> {
     this.ensureNotDisposed();
-    const content = this.getContentSync(
+    const content = this.getStoredContentSync(
       coerceModelType(type),
       modelId,
       dataName,
@@ -722,7 +727,46 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     version?: number,
   ): AsyncIterable<Uint8Array> {
     this.ensureNotDisposed();
-    const content = this.getContentSync(type, modelId, dataName, version);
+    const versionToRead = version ??
+      this.getLatestVersionNumber(type, modelId, dataName);
+    if (versionToRead === null) return;
+    yield* readableStream(
+      { type, modelId, dataName, version: versionToRead },
+      this.streamStored(type, modelId, dataName, versionToRead),
+      this,
+    );
+  }
+
+  getStoredContent(
+    type: ModelTypeInput,
+    modelId: string,
+    dataName: string,
+    version?: number,
+  ): Promise<Uint8Array | null> {
+    this.ensureNotDisposed();
+    return Promise.resolve(
+      this.getStoredContentSync(
+        coerceModelType(type),
+        modelId,
+        dataName,
+        version,
+      ),
+    );
+  }
+
+  async *streamStored(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version?: number,
+  ): AsyncIterable<Uint8Array> {
+    this.ensureNotDisposed();
+    const content = this.getStoredContentSync(
+      type,
+      modelId,
+      dataName,
+      version,
+    );
     if (content) {
       yield content;
     }
@@ -936,6 +980,17 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     return `ephemeral://${type.normalized}/${modelId}/${dataName}/${version}/raw`;
   }
 
+  readablePath(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version: number,
+  ): Promise<string> {
+    return Promise.resolve(
+      this.getContentPath(type, modelId, dataName, version),
+    );
+  }
+
   nextId(): DataId {
     return generateDataId();
   }
@@ -1027,6 +1082,22 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
   }
 
   getContentSync(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version?: number,
+  ): Uint8Array | null {
+    const versionToRead = version ??
+      this.getLatestVersionNumber(type, modelId, dataName);
+    if (versionToRead === null) return null;
+    return readableContentSync(
+      { type, modelId, dataName, version: versionToRead },
+      this.getStoredContentSync(type, modelId, dataName, versionToRead),
+      this,
+    );
+  }
+
+  getStoredContentSync(
     type: ModelType,
     modelId: string,
     dataName: string,

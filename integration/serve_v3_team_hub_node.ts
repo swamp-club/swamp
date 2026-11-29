@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { FilesystemDatastoreConfig } from "../src/domain/datastore/datastore_config.ts";
-import { registerFederationModelTypes } from "../src/domain/models/serve/federation_model_types.ts";
+import "../src/domain/models/serve/serve_member_model.ts";
 import { Fingerprint } from "../src/domain/serve/fingerprint.ts";
 import { sampleFingerprintProps } from "../src/domain/serve/federation_test_helpers.ts";
 import {
@@ -67,17 +67,13 @@ export interface TeamHubNode {
   close(): Promise<void>;
 }
 
-export async function startTeamHubNode(options: {
-  readonly env: (name: string) => string | undefined;
+export function startTeamHubNode(options: {
   readonly hubName: string;
   readonly repoDir: string;
   readonly config: FilesystemDatastoreConfig;
   readonly leader: FederationLeaderForward;
   readonly sweepIntervalMs: number;
-}): Promise<TeamHubNode> {
-  if (!await registerFederationModelTypes(options.env)) {
-    throw new Error("the federation gate is off in this node");
-  }
+}): TeamHubNode {
   const { repoDir, config } = options;
   // opened on first use: a follower forwards every write, so only a leader opens it
   let opened: Promise<RepositoryContext> | undefined;

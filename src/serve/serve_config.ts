@@ -42,9 +42,9 @@ import { SERVE_ENV_MAP } from "./serve_env_map.ts";
 import { TOKEN_SECRETS_VAULT_NAME } from "../domain/vaults/control_plane_vault_provider.ts";
 import type { TokenSecretsKeyRef } from "../domain/vaults/token_secrets_key.ts";
 import { FILTER_KEYS, validateSinkFilter } from "../domain/serve_audit/mod.ts";
-import { isServeFederationEnabled } from "../domain/serve/federation_gate.ts";
 import { MemberName } from "../domain/serve/member_name.ts";
 import { isLoopbackHost } from "../domain/serve/loopback.ts";
+import { findClosestMatch } from "../domain/string_distance.ts";
 
 /** the path is marked so telemetry removes it exactly */
 function configError(path: string, message: string): UserError {
@@ -325,9 +325,14 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
   "token-secrets",
 ]);
 
-const KNOWN_V2_TOP_LEVEL_KEYS: ReadonlySet<string> = new Set([
+// version 1 reads its own version key; federation stays unknown there
+const KNOWN_V1_TOP_LEVEL_KEYS: ReadonlySet<string> = new Set([
   ...KNOWN_TOP_LEVEL_KEYS,
   "version",
+]);
+
+const KNOWN_V2_TOP_LEVEL_KEYS: ReadonlySet<string> = new Set([
+  ...KNOWN_V1_TOP_LEVEL_KEYS,
   "federation",
 ]);
 
@@ -370,10 +375,10 @@ export function resolveServePath(
   return resolve(repoDir, configuredPath);
 }
 
-export function loadServeConfig(
+function readServeConfigMapping(
   configPath: string | undefined,
   repoDir: string,
-): ServeConfigFile | null {
+): { path: string; raw: Record<string, unknown> } | null {
   const path = configPath === undefined
     ? join(repoDir, DEFAULT_CONFIG_PATH)
     : resolveServePath(repoDir, configPath);
@@ -395,6 +400,14 @@ export function loadServeConfig(
     );
   }
 
+  const raw = parseServeConfigMapping(content, path);
+  return raw === null ? null : { path, raw };
+}
+
+function parseServeConfigMapping(
+  content: string,
+  path: string,
+): Record<string, unknown> | null {
   let parsed: unknown;
   try {
     parsed = parseYaml(content);
@@ -418,17 +431,38 @@ export function loadServeConfig(
     );
   }
 
-  const raw = parsed as Record<string, unknown>;
+  return parsed as Record<string, unknown>;
+}
 
-  // gate off never reads the version key, so any value there stays an ignored unknown key
-  const version = isServeFederationEnabled((name) => Deno.env.get(name))
-    ? readConfigVersion(raw.version, path)
-    : 1;
-  const policy: UnknownKeyPolicy = version === 2 ? "reject" : "warn";
+export function loadServeConfig(
+  configPath: string | undefined,
+  repoDir: string,
+): ServeConfigFile | null {
+  const read = readServeConfigMapping(configPath, repoDir);
+  if (read === null) return null;
+  const { path, raw } = read;
+  const version = readConfigVersion(raw.version, path);
+  validateServeConfigMapping(
+    raw,
+    path,
+    repoDir,
+    version,
+    version === 2 ? "reject" : "warn",
+  );
+  logger.info`Loaded serve config from ${path}`;
+  return raw as unknown as ServeConfigFile;
+}
 
+function validateServeConfigMapping(
+  raw: Record<string, unknown>,
+  path: string,
+  repoDir: string,
+  version: ServeConfigVersion,
+  policy: UnknownKeyPolicy,
+): void {
   checkUnknownKeys(
     raw,
-    version === 2 ? KNOWN_V2_TOP_LEVEL_KEYS : KNOWN_TOP_LEVEL_KEYS,
+    version === 2 ? KNOWN_V2_TOP_LEVEL_KEYS : KNOWN_V1_TOP_LEVEL_KEYS,
     path,
     "",
     policy,
@@ -469,16 +503,99 @@ export function loadServeConfig(
   validateConfigValues(raw, path, policy);
 
   if (version === 2 && raw.federation !== undefined) {
-    raw.federation = validateFederationConfig(raw.federation, path, repoDir);
+    if (policy instanceof UnknownKeyCollector) {
+      // version 1 only warned about this block, so its errors are refusals here
+      try {
+        raw.federation = validateFederationConfig(
+          raw.federation,
+          path,
+          repoDir,
+          policy,
+        );
+      } catch {
+        policy.refusals.push({ key: "federation" });
+      }
+    } else {
+      raw.federation = validateFederationConfig(
+        raw.federation,
+        path,
+        repoDir,
+        policy === "warn" ? "reject" : policy,
+      );
+    }
   }
-
-  logger.info`Loaded serve config from ${path}`;
-
-  return raw as unknown as ServeConfigFile;
 }
 
-/** version 1 warns about an unknown key; version 2 refuses it */
-export type UnknownKeyPolicy = "warn" | "reject";
+export interface Version2Refusal {
+  /** the full key path, e.g. auth.mod */
+  readonly key: string;
+  /** the known key it most resembles, when one is close */
+  readonly suggestion?: string;
+}
+
+export interface Version2Readiness {
+  readonly path: string;
+  readonly version: ServeConfigVersion;
+  readonly ready: boolean;
+  readonly refusals: readonly Version2Refusal[];
+}
+
+/** an error version 1 also raises still throws; null means there is no file */
+export function serveConfigVersion2Readiness(
+  configPath: string | undefined,
+  repoDir: string,
+): Version2Readiness | null {
+  const read = readServeConfigMapping(configPath, repoDir);
+  if (read === null) return null;
+  return version2ReadinessOf(read.raw, read.path, repoDir);
+}
+
+/** the same report for text in hand, so a caller judges exactly what it edits */
+export function serveConfigTextVersion2Readiness(
+  text: string,
+  path: string,
+  repoDir: string,
+): Version2Readiness | null {
+  const raw = parseServeConfigMapping(text, path);
+  return raw === null ? null : version2ReadinessOf(raw, path, repoDir);
+}
+
+function version2ReadinessOf(
+  raw: Record<string, unknown>,
+  path: string,
+  repoDir: string,
+): Version2Readiness {
+  const version = readConfigVersion(raw.version, path);
+  if (version === 2) {
+    validateServeConfigMapping(raw, path, repoDir, 2, "reject");
+    return { path, version, ready: true, refusals: [] };
+  }
+  const collector = new UnknownKeyCollector();
+  validateServeConfigMapping({ ...raw }, path, repoDir, 2, collector);
+  return {
+    path,
+    version,
+    ready: collector.refusals.length === 0,
+    refusals: collector.refusals,
+  };
+}
+
+export class UnknownKeyCollector {
+  readonly refusals: Version2Refusal[] = [];
+
+  add(key: string, known: ReadonlySet<string>): void {
+    const leaf = key.slice(key.lastIndexOf(".") + 1);
+    const suggestion = findClosestMatch(leaf, [...known]);
+    const prefix = key.slice(0, key.length - leaf.length);
+    this.refusals.push(
+      suggestion === undefined
+        ? { key }
+        : { key, suggestion: prefix + suggestion },
+    );
+  }
+}
+
+export type UnknownKeyPolicy = "warn" | "reject" | UnknownKeyCollector;
 
 function checkUnknownKeys(
   obj: Record<string, unknown>,
@@ -489,6 +606,10 @@ function checkUnknownKeys(
 ): void {
   for (const key of Object.keys(obj)) {
     if (known.has(key)) continue;
+    if (policy instanceof UnknownKeyCollector) {
+      policy.add(`${prefix}${key}`, known);
+      continue;
+    }
     if (policy === "reject") {
       throw configError(
         path,
@@ -540,6 +661,7 @@ function validateFederationConfig(
   value: unknown,
   path: string,
   repoDir: string,
+  policy: "reject" | UnknownKeyCollector,
 ): FederationConfig {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw configError(
@@ -550,7 +672,7 @@ function validateFederationConfig(
     );
   }
   const obj = value as Record<string, unknown>;
-  checkUnknownKeys(obj, KNOWN_FEDERATION_KEYS, path, "federation.", "reject");
+  checkUnknownKeys(obj, KNOWN_FEDERATION_KEYS, path, "federation.", policy);
   const hasRole = obj.role !== undefined;
   const hasHub = obj.hub !== undefined;
   if (hasRole === hasHub) {
@@ -601,13 +723,15 @@ function validateFederationConfig(
 }
 
 // the value is never echoed: it may carry credentials
-function validateHubUrl(value: unknown, path: string): string {
+export function validateHubUrl(
+  value: unknown,
+  path: string,
+  subject = `federation.hub in ${path}`,
+): string {
   if (typeof value !== "string") {
     throw configError(
       path,
-      `Invalid federation.hub in ${path}: expected a URL string, got ${
-        yamlTypeName(value)
-      }`,
+      `Invalid ${subject}: expected a URL string, got ${yamlTypeName(value)}`,
     );
   }
   let url: URL;
@@ -616,25 +740,25 @@ function validateHubUrl(value: unknown, path: string): string {
   } catch {
     throw configError(
       path,
-      `Invalid federation.hub in ${path}: not a URL`,
+      `Invalid ${subject}: not a URL`,
     );
   }
   if (url.username !== "" || url.password !== "") {
     throw configError(
       path,
-      `Invalid federation.hub in ${path}: credentials are not allowed in the URL`,
+      `Invalid ${subject}: credentials are not allowed in the URL`,
     );
   }
   if (url.search !== "" || value.includes("?")) {
     throw configError(
       path,
-      `Invalid federation.hub in ${path}: a query string is not allowed`,
+      `Invalid ${subject}: a query string is not allowed`,
     );
   }
   if (url.hash !== "" || value.includes("#")) {
     throw configError(
       path,
-      `Invalid federation.hub in ${path}: a fragment is not allowed`,
+      `Invalid ${subject}: a fragment is not allowed`,
     );
   }
   const loopback = isLoopbackHost(url.hostname);
@@ -643,7 +767,7 @@ function validateHubUrl(value: unknown, path: string): string {
   ) {
     throw configError(
       path,
-      `Invalid federation.hub in ${path}: expected https://, or http:// to a loopback host`,
+      `Invalid ${subject}: expected https://, or http:// to a loopback host`,
     );
   }
   return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
@@ -897,7 +1021,7 @@ function validateConfigValues(
   validateWebhookEntries(
     raw.webhooks,
     path,
-    policy === "reject" ? "reject" : "ignore",
+    policy === "warn" ? "ignore" : policy,
   );
 
   validateStringList("trusted-hosts", raw["trusted-hosts"], path);
@@ -997,7 +1121,7 @@ const KNOWN_WEBHOOK_ENTRY_KEYS = new Set([
 ]);
 
 /** version 1 does not check webhook entry keys, so the default ignores them */
-export type WebhookEntryKeyPolicy = "ignore" | "reject";
+export type WebhookEntryKeyPolicy = "ignore" | "reject" | UnknownKeyCollector;
 
 export function validateWebhookEntries(
   value: unknown,
@@ -1017,13 +1141,13 @@ export function validateWebhookEntries(
       path,
       `webhook at index ${i} in ${path}`,
     );
-    if (unknownKeys === "reject") {
+    if (unknownKeys !== "ignore") {
       checkUnknownKeys(
         value[i] as Record<string, unknown>,
         KNOWN_WEBHOOK_ENTRY_KEYS,
         path,
         `webhooks[${i}].`,
-        "reject",
+        unknownKeys,
       );
     }
   }
@@ -1126,6 +1250,13 @@ export function validateTriggerOverrideEntry(
   const obj = entry as Record<string, unknown>;
   for (const key of Object.keys(obj)) {
     if (!KNOWN_TRIGGER_OVERRIDE_KEYS.has(key)) {
+      if (unknownKeys instanceof UnknownKeyCollector) {
+        unknownKeys.add(
+          `triggers.${workflowName}.${key}`,
+          KNOWN_TRIGGER_OVERRIDE_KEYS,
+        );
+        continue;
+      }
       if (unknownKeys === "reject") {
         throw configError(
           path,
@@ -1319,7 +1450,7 @@ export interface MergedServeOptions {
   reusePort: boolean;
   dashboard: boolean;
   autoResume: boolean;
-  /** set only with the federation gate on and a version 2 file */
+  /** set only by a version 2 file */
   federation?: FederationConfig;
 }
 
@@ -1870,10 +2001,7 @@ export function mergeServeOptions(
       ? config.triggers
       : undefined;
 
-  const federation =
-    isServeFederationEnabled(envLookup) && config?.version === 2
-      ? config.federation
-      : undefined;
+  const federation = config?.version === 2 ? config.federation : undefined;
 
   return {
     port,
@@ -2007,6 +2135,17 @@ export async function writeServeConfigFile(
       if (!(error instanceof Deno.errors.NotFound)) throw error;
     }
   }
+  await writeServeConfigText(
+    target,
+    stringifyYaml(config as unknown as Record<string, unknown>),
+  );
+}
+
+/** an existing file keeps its permission bits, so a 0600 file holding webhook secrets stays private */
+export async function writeServeConfigText(
+  target: string,
+  content: string,
+): Promise<void> {
   let mode: number | undefined;
   try {
     mode = (await Deno.stat(target)).mode ?? undefined;
@@ -2014,9 +2153,6 @@ export async function writeServeConfigFile(
     if (!(error instanceof Deno.errors.NotFound)) throw error;
   }
   await Deno.mkdir(dirname(target), { recursive: true });
-  const content = stringifyYaml(
-    config as unknown as Record<string, unknown>,
-  );
   await atomicWriteTextFile(
     target,
     content,
@@ -2078,7 +2214,7 @@ const KNOWN_AUDIT_SINK_BATCH_KEYS = new Set(["size", "interval-ms"]);
 const KNOWN_AUDIT_SINK_RETRY_KEYS = new Set(["max-attempts", "backoff-ms"]);
 const KNOWN_AUDIT_SINK_FILTER_KEYS: ReadonlySet<string> = new Set(FILTER_KEYS);
 
-// acts only under "reject", so it adds no version 1 warnings; non-mappings are skipped
+// never acts under "warn", so it adds no version 1 warnings; non-mappings are skipped
 function rejectUnknownKeys(
   value: unknown,
   known: ReadonlySet<string>,
@@ -2086,7 +2222,7 @@ function rejectUnknownKeys(
   prefix: string,
   policy: UnknownKeyPolicy,
 ): void {
-  if (policy !== "reject") return;
+  if (policy === "warn") return;
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return;
   }
@@ -2095,7 +2231,7 @@ function rejectUnknownKeys(
     known,
     path,
     prefix,
-    "reject",
+    policy,
   );
 }
 

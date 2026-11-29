@@ -47,7 +47,12 @@ import type { DefinitionRepository } from "../domain/definitions/repositories.ts
 import type { OutputRepository } from "../domain/models/repositories.ts";
 import type { DataQueryService } from "../domain/data/data_query_service.ts";
 import type { VaultService } from "../domain/vaults/vault_service.ts";
-import { createResourceReader } from "../domain/models/data_writer.ts";
+import {
+  ContentRefNotStampedError,
+  type ContentRefStamping,
+  createResourceReader,
+  STAMP_CONTENT_REF,
+} from "../domain/models/data_writer.ts";
 import { wrapLoggerWithOutput } from "../domain/models/in_process_executor.ts";
 import { SecretRedactor } from "../domain/secrets/mod.ts";
 import { VaultSecretBag } from "../domain/vaults/vault_secret_bag.ts";
@@ -56,6 +61,8 @@ import type { RpcChannel } from "../domain/remote/rpc_channel.ts";
 import { markErrorPaths, UserError } from "../domain/errors.ts";
 import { resolveExtensionFile } from "../domain/extensions/extension_file_resolver.ts";
 import {
+  CONTENT_REF_STAMPED,
+  DataPlaneCapability,
   type DispatchParams,
   type GetDataResult,
   RemoteMethod,
@@ -102,6 +109,7 @@ function toDataHandle(remote: RemoteDataHandle): DataHandle {
     kind: remote.kind,
     version: remote.version,
     size: remote.size,
+    ...(typeof remote.sha256 === "string" ? { sha256: remote.sha256 } : {}),
     tags: remote.tags ?? {},
     metadata: {} as DataHandle["metadata"],
   };
@@ -127,6 +135,8 @@ export interface RemoteContextOptions {
    * before anything runs; without one the context makes its own
    */
   redactor?: SecretRedactor;
+  /** DataPlaneCapability values the orchestrator offered at enrollment */
+  dataPlaneCapabilities: readonly string[];
 }
 
 function createRemoteDataRepository(
@@ -152,6 +162,43 @@ function createRemoteDataRepository(
       isDeleted: false,
     }) as unknown as Data;
 
+  const getContent: UnifiedDataRepository["getContent"] = async (
+    type,
+    modelId,
+    dataName,
+    version,
+  ) => {
+    const result = await getData({
+      modelType: (typeof type === "string" ? ModelType.create(type) : type)
+        .normalized,
+      modelId,
+      dataName,
+      version,
+    });
+    if (!result.found || result.contentPath === undefined) {
+      return null;
+    }
+    return await client.readArtifact(result.contentPath, signal);
+  };
+
+  const stream: UnifiedDataRepository["stream"] = async function* (
+    type,
+    modelId,
+    dataName,
+    version,
+  ) {
+    const result = await getData({
+      modelType: (typeof type === "string" ? ModelType.create(type) : type)
+        .normalized,
+      modelId,
+      dataName,
+      version,
+    });
+    if (result.found && result.contentPath !== undefined) {
+      yield await client.readArtifact(result.contentPath, signal);
+    }
+  };
+
   return {
     namespace: SOLO_NAMESPACE,
     findByName: async (type, modelId, dataName, version) => {
@@ -173,31 +220,11 @@ function createRemoteDataRepository(
       });
       return result.found ? toData(result) : null;
     },
-    getContent: async (type, modelId, dataName, version) => {
-      const result = await getData({
-        modelType: (typeof type === "string" ? ModelType.create(type) : type)
-          .normalized,
-        modelId,
-        dataName,
-        version,
-      });
-      if (!result.found || result.contentPath === undefined) {
-        return null;
-      }
-      return await client.readArtifact(result.contentPath, signal);
-    },
-    stream: async function* (type, modelId, dataName, version) {
-      const result = await getData({
-        modelType: (typeof type === "string" ? ModelType.create(type) : type)
-          .normalized,
-        modelId,
-        dataName,
-        version,
-      });
-      if (result.found && result.contentPath !== undefined) {
-        yield await client.readArtifact(result.contentPath, signal);
-      }
-    },
+    getContent,
+    stream,
+    // serve's data plane sends the stored bytes for now, so both reads agree
+    getStoredContent: getContent,
+    streamStored: stream,
     listVersions: (type, modelId, dataName) =>
       channel.call<number[]>(RemoteMethod.listVersions, {
         modelType: type.normalized,
@@ -235,6 +262,7 @@ function createRemoteDataRepository(
     collectGarbage: () => unsupported("dataRepository.collectGarbage"),
     getPath: () => unsupported("dataRepository.getPath"),
     getContentPath: () => unsupported("dataRepository.getContentPath"),
+    readablePath: () => unsupported("dataRepository.readablePath"),
     // Serve makes content current before it streams an artifact to a
     // worker, so the worker has no cache of its own to ensure.
     ensureContentLocal: () => unsupported("dataRepository.ensureContentLocal"),
@@ -244,6 +272,8 @@ function createRemoteDataRepository(
     findByNameSync: () => unsupported("dataRepository.findByNameSync"),
     listVersionsSync: () => unsupported("dataRepository.listVersionsSync"),
     getContentSync: () => unsupported("dataRepository.getContentSync"),
+    getStoredContentSync: () =>
+      unsupported("dataRepository.getStoredContentSync"),
     isContentAcceptedSync: () =>
       unsupported("dataRepository.isContentAcceptedSync"),
     findAllForModelSync: () =>
@@ -459,6 +489,9 @@ interface RemoteWriters {
 function createRemoteWriters(options: RemoteContextOptions): RemoteWriters {
   const { client, scratchDir, signal } = options;
   const handles: DataHandle[] = [];
+  const stampsContentRefs = options.dataPlaneCapabilities.includes(
+    DataPlaneCapability.contentRef,
+  );
 
   const writeResource: RemoteWriters["writeResource"] = async (
     specName,
@@ -483,13 +516,27 @@ function createRemoteWriters(options: RemoteContextOptions): RemoteWriters {
     let opened: Promise<{ writerId: string; dataId: string }> | null = null;
     let spoolPath: string | null = null;
     let finalized = false;
+    let contentRef: string | undefined;
     const placeholderDataId = generateDataId();
 
     const open = () => {
       opened ??= client.openWriter(
-        { specName, name, ...(overrides ? { overrides } : {}) },
+        {
+          specName,
+          name,
+          ...(overrides ? { overrides } : {}),
+          ...(contentRef !== undefined ? { contentRef } : {}),
+        },
         signal,
-      );
+      ).then((reply) => {
+        // a leader that predates references drops the field and acks nothing
+        if (
+          contentRef !== undefined && reply.contentRef !== CONTENT_REF_STAMPED
+        ) {
+          throw new ContentRefNotStampedError(name);
+        }
+        return reply;
+      });
       return opened;
     };
     const track = (remote: RemoteDataHandle): DataHandle => {
@@ -558,7 +605,19 @@ function createRemoteWriters(options: RemoteContextOptions): RemoteWriters {
         return track(await client.finalizeWriter(writerId, signal));
       },
     };
-    return writer;
+    if (!stampsContentRefs) return writer;
+    const stamping: DataWriter & ContentRefStamping = Object.assign(writer, {
+      [STAMP_CONTENT_REF]: (serializedRef: string) => {
+        ensureNotFinalized();
+        if (opened !== null) {
+          throw new Error(
+            `DataWriter "${name}" has started writing; its content reference is stamped before the first write`,
+          );
+        }
+        contentRef = serializedRef;
+      },
+    });
+    return stamping;
   };
 
   return { writeResource, createFileWriter, getHandles: () => [...handles] };

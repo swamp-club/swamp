@@ -225,6 +225,35 @@ export interface ReleasingStorage {
   releaseFetched(signal: AbortSignal): Promise<void>;
 }
 
+export interface ChunkReadRetry {
+  readonly namespace: string;
+  readonly sha256: string;
+  /** the attempt that failed, from 1 */
+  readonly attempt: number;
+  readonly attempts: number;
+  readonly delayMs: number;
+  readonly error: unknown;
+}
+
+/**
+ * a chunk read that fails transiently is tried again after a backoff; a chunk
+ * the storage lacks or holds wrongly is never retried, so loss is not hidden
+ */
+export interface ChunkReadRetryPolicy {
+  /** every read, the first included */
+  readonly attempts: number;
+  readonly baseDelayMs: number;
+  readonly maxDelayMs: number;
+  isTransient(error: unknown): boolean;
+  readonly onRetry?: (retry: ChunkReadRetry) => void;
+  /** rejects with the signal's reason once it aborts */
+  readonly sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+}
+
+export interface ChunkStoreOptions {
+  readonly readRetry?: ChunkReadRetryPolicy;
+}
+
 export class ChunkStore {
   readonly chunkBytes: number;
   readonly #storage: DatastoreStorage;
@@ -232,8 +261,9 @@ export class ChunkStore {
   readonly #stat: ChunkStatReader | undefined;
   readonly #directorySync: ChunkDirectorySync | undefined;
   readonly #staging: ChunkStaging | undefined;
+  readonly #readRetry: ChunkReadRetryPolicy | undefined;
 
-  constructor(storage: DatastoreStorage) {
+  constructor(storage: DatastoreStorage, options: ChunkStoreOptions = {}) {
     if (storage.contract !== STORAGE_CONTRACT) {
       throw new Error(
         `Storage declares contract ${
@@ -260,6 +290,18 @@ export class ChunkStore {
     this.#stat = isChunkStatReader(storage) ? storage : undefined;
     this.#directorySync = isChunkDirectorySync(storage) ? storage : undefined;
     this.#staging = isChunkStaging(storage) ? storage : undefined;
+    const readRetry = options.readRetry;
+    if (
+      readRetry !== undefined &&
+      (!Number.isSafeInteger(readRetry.attempts) || readRetry.attempts < 1 ||
+        !(readRetry.baseDelayMs >= 0) ||
+        !(readRetry.maxDelayMs >= readRetry.baseDelayMs))
+    ) {
+      throw new Error(
+        "A chunk read retry needs a positive whole number of attempts and 0 <= baseDelayMs <= maxDelayMs",
+      );
+    }
+    this.#readRetry = readRetry;
   }
 
   beginBatch(namespace: Namespace): ChunkBatch {
@@ -482,12 +524,15 @@ export class ChunkStore {
     const parts = ref.parts ?? [{ sha256: ref.sha256, size: ref.size }];
     const whole = ref.parts === undefined ? undefined : createHash("sha256");
     const storage = this.#storage;
+    const readRetry = this.#readRetry;
     let next = 0;
     return new ReadableStream<Uint8Array>({
       async pull(controller) {
         signal.throwIfAborted();
         const part = parts[next++];
-        const bytes = await storage.get(ns, part.sha256, signal);
+        const bytes = readRetry === undefined
+          ? await storage.get(ns, part.sha256, signal)
+          : await getRetrying(storage, ns, part.sha256, signal, readRetry);
         if (bytes === null) throw new ChunkMissingError(ns, part.sha256);
         if (bytes.length !== part.size) {
           throw new ChunkIntegrityError(
@@ -578,6 +623,64 @@ export class ChunkStore {
     if (batch !== undefined) await batch.put(sha256, bytes, signal);
     else await this.#storage.put(ns, sha256, bytes, signal);
   }
+}
+
+async function getRetrying(
+  storage: DatastoreStorage,
+  ns: string,
+  sha256: string,
+  signal: AbortSignal,
+  policy: ChunkReadRetryPolicy,
+): Promise<Uint8Array | null> {
+  for (let attempt = 1;; attempt++) {
+    try {
+      return await storage.get(ns, sha256, signal);
+    } catch (error) {
+      if (
+        signal.aborted || attempt >= policy.attempts ||
+        !policy.isTransient(error)
+      ) {
+        throw error;
+      }
+      const delayMs = backoffDelayMs(policy, attempt);
+      policy.onRetry?.({
+        namespace: ns,
+        sha256,
+        attempt,
+        attempts: policy.attempts,
+        delayMs,
+        error,
+      });
+      await (policy.sleep ?? abortableSleep)(delayMs, signal);
+    }
+  }
+}
+
+// equal jitter: at least half the exponential step, so retries stay spaced
+function backoffDelayMs(policy: ChunkReadRetryPolicy, attempt: number): number {
+  const ceiling = Math.min(
+    policy.maxDelayMs,
+    policy.baseDelayMs * 2 ** (attempt - 1),
+  );
+  return Math.round(ceiling / 2 + Math.random() * (ceiling / 2));
+}
+
+function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function partsOf(ref: BlobRef): readonly BlobPart[] {

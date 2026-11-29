@@ -165,6 +165,10 @@ import type { Namespace } from "../../domain/data/namespace.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
 import type { UnreadableDataVersion } from "../../domain/data/unreadable_data_version.ts";
 import { scanUnreadableVersions } from "../../infrastructure/persistence/unreadable_data_versions.ts";
+import {
+  type OrphanedLog,
+  scanOrphanedLogs,
+} from "../../domain/data/orphaned_logs.ts";
 import { scanMixedKindNames } from "../../infrastructure/persistence/mixed_kind_data_names.ts";
 import type { MixedKindDataName } from "../../domain/data/mixed_kind_data_name.ts";
 import {
@@ -401,7 +405,10 @@ async function createDoctorDatastoresDeps(
     // only where every file is local: lazy hydration leaves files missing on
     // purpose, and a v3 checkout has its own content check.
     ...(v2Filesystem
-      ? { checkUnreadableVersions: () => scanRepoUnreadableVersions(repoDir) }
+      ? {
+        checkUnreadableVersions: () => scanRepoUnreadableVersions(repoDir),
+        checkOrphanedLogs: () => scanRepoOrphanedLogs(repoDir),
+      }
       : {}),
     checkRetention: () => checkRetention(repoDir, outputMode),
     // checkout-local state and chunk stats only.
@@ -650,6 +657,29 @@ async function scanRepoUnreadableVersions(
       namespace,
     );
     return await scanUnreadableVersions(dataRepo, catalogStore, namespace);
+  } finally {
+    // Released before a later repair stage removes the catalog file, which
+    // Windows refuses while a connection is open.
+    catalogStore.close();
+  }
+}
+
+async function scanRepoOrphanedLogs(repoDir: string): Promise<OrphanedLog[]> {
+  const marker = await new RepoMarkerRepository().read(
+    RepoPath.create(repoDir),
+  );
+  const config = await resolveDatastoreConfig(marker, undefined, repoDir);
+  const datastoreResolver = new DefaultDatastorePathResolver(repoDir, config);
+  const catalogStore = createCatalogStore(repoDir, datastoreResolver);
+  try {
+    const dataRepo = createUnifiedDataRepository(
+      repoDir,
+      catalogStore,
+      catalogCompletenessDataDir(datastoreResolver),
+      undefined,
+      namespaceFromResolver(datastoreResolver),
+    );
+    return await scanOrphanedLogs(dataRepo);
   } finally {
     // Released before a later repair stage removes the catalog file, which
     // Windows refuses while a connection is open.

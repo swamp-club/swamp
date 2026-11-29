@@ -20,7 +20,6 @@
 import { UserError } from "../../domain/errors.ts";
 import { isCustomDatastoreConfig } from "../../domain/datastore/datastore_config.ts";
 import { SERVE_MEMBER_MODEL_TYPE } from "../../domain/models/serve/serve_member_names.ts";
-import { registerFederationModelTypes } from "../../domain/models/serve/federation_model_types.ts";
 import {
   pushBoundOf,
   pushNamespace,
@@ -56,16 +55,13 @@ export interface LocalHubOptions {
   readonly outputMode: OutputMode;
 }
 
-const env = (name: string) => Deno.env.get(name);
-
-/** the hub's name, or a refusal unless the gate is on and serve.yaml is a version 2 hub */
 async function localHubName(options: LocalHubOptions): Promise<string> {
   const merged = mergeServeOptions(
     loadServeConfig(options.config, options.repoDir),
     {},
     new Set(),
   );
-  if (!federationHubEnabled(env, merged.federation)) {
+  if (!federationHubEnabled(merged.federation)) {
     throw new UserError(
       "This repository's serve is not a federation hub: its serve.yaml needs " +
         "version: 2 and federation.role: hub. Pass --server to ask a running hub.",
@@ -88,7 +84,6 @@ async function localHubName(options: LocalHubOptions): Promise<string> {
         "Pass --server to ask the running hub.",
     );
   }
-  await registerFederationModelTypes(env);
   return hubName(merged.federation!);
 }
 

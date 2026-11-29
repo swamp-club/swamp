@@ -61,6 +61,8 @@ export interface RemoteDataHandle {
   kind: "resource" | "file";
   version: number;
   size: number;
+  /** absent from an orchestrator that predates it */
+  sha256?: string;
   tags: Record<string, string>;
 }
 
@@ -409,16 +411,26 @@ export class DataPlaneClient {
   }
 
   async openWriter(
-    body: { specName: string; name: string; overrides?: FileWriterOverrides },
+    body: {
+      specName: string;
+      name: string;
+      overrides?: FileWriterOverrides;
+      /** a serialized content reference; sent only to a serve that stamps it */
+      contentRef?: string;
+    },
     signal?: AbortSignal,
-  ): Promise<{ writerId: string; dataId: string }> {
+  ): Promise<{ writerId: string; dataId: string; contentRef?: string }> {
     const response = await this.#request("POST", "/data/writers", {
       body: JSON.stringify(body),
       headers: { "content-type": "application/json" },
       signal,
       write: true,
     });
-    return await response.json() as { writerId: string; dataId: string };
+    return await response.json() as {
+      writerId: string;
+      dataId: string;
+      contentRef?: string;
+    };
   }
 
   /** Durable once resolved — the live-log append contract. */

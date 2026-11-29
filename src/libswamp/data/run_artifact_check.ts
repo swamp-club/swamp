@@ -45,11 +45,12 @@ export async function sha256Hex(content: Uint8Array): Promise<string> {
 
 export function v3RunArtifactCheck(
   datastoreResolver: DatastorePathResolver | undefined,
-  dataRepo: Pick<UnifiedDataRepository, "getContent">,
+  dataRepo: Pick<UnifiedDataRepository, "getStoredContent">,
 ): RunArtifactCheck | undefined {
   if (resolverEngine(datastoreResolver) !== "v3") return undefined;
   return async (artifact, data, owner, run) => {
-    const content = await dataRepo.getContent(
+    // the ref records the stored bytes, so a referenced log is checked unresolved
+    const content = await dataRepo.getStoredContent(
       owner.modelType,
       owner.modelId,
       data.name,
@@ -81,7 +82,7 @@ export type OutputArtifactCheck = (
 
 // the caller chooses the engine; this is wired only on a v3 datastore
 export function outputArtifactCheck(
-  dataRepo: Pick<UnifiedDataRepository, "findByName" | "getContent">,
+  dataRepo: Pick<UnifiedDataRepository, "findByName" | "getStoredContent">,
 ): OutputArtifactCheck {
   return async (type, definitionId, ref, producer) => {
     const data = await dataRepo.findByName(
@@ -90,7 +91,7 @@ export function outputArtifactCheck(
       ref.name,
       ref.version,
     );
-    const content = data === null ? null : await dataRepo.getContent(
+    const content = data === null ? null : await dataRepo.getStoredContent(
       type,
       definitionId,
       ref.name,

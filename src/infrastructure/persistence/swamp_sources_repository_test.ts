@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { basename, dirname, join } from "@std/path";
 import {
   collectDirsForKind,
@@ -32,6 +32,7 @@ import {
   writeSwampSources,
 } from "./swamp_sources_repository.ts";
 import type { ExtensionKind } from "../../domain/repo/swamp_sources.ts";
+import { type WorkingTree, workingTreeCounterpart } from "./git_worktree.ts";
 import { assertPathEquals } from "./path_test_helpers.ts";
 import { withMockedCommand } from "@swamp-club/swamp-testing";
 import { configure, type LogRecord, reset } from "@logtape/logtape";
@@ -1312,4 +1313,219 @@ Deno.test("resolveMountedSourceRoots: returns nothing without a sources file", a
   } finally {
     await Deno.remove(tmpDir, { recursive: true });
   }
+});
+
+type PlaceState = "missing" | "file" | "empty" | "content";
+const PLACE_STATES: PlaceState[] = ["missing", "file", "empty", "content"];
+
+async function makePlace(path: string, state: PlaceState): Promise<void> {
+  if (state === "missing") return;
+  await Deno.mkdir(dirname(path), { recursive: true });
+  if (state === "file") return await Deno.writeTextFile(path, "");
+  await Deno.mkdir(path, { recursive: true });
+  if (state === "empty") return;
+  await Deno.mkdir(join(path, "extensions", "models"), { recursive: true });
+  await Deno.writeTextFile(
+    join(path, "extensions", "models", "m.ts"),
+    'export const model = { type: "@r/m" };',
+  );
+}
+
+async function withCheckouts(
+  fn: (main: string, wt: string, tree: WorkingTree) => Promise<void>,
+): Promise<void> {
+  const tmp = await Deno.realPath(
+    await Deno.makeTempDir({ prefix: "swamp_sources_wt_" }),
+  );
+  try {
+    const main = join(tmp, "main");
+    const wt = join(tmp, "wt");
+    await Deno.mkdir(join(main, "repo"), { recursive: true });
+    await Deno.mkdir(join(wt, "repo"), { recursive: true });
+    await fn(main, wt, { treeRoot: wt, root: main });
+  } finally {
+    await Deno.remove(tmp, { recursive: true });
+  }
+}
+
+async function resolveBoth(
+  main: string,
+  tree: WorkingTree,
+  path: string,
+  nested: boolean,
+): Promise<{ before: string[]; after: string[] }> {
+  const repo = nested ? join(main, "repo") : main;
+  const legacy = nested ? main : undefined;
+  const config = { sources: [{ path }] };
+  const before = await expandSourcePaths(config, repo, repo, legacy);
+  const after = await expandSourcePaths(config, repo, repo, legacy, tree);
+  return {
+    before: before.map((s) => s.path),
+    after: after.map((s) => s.path),
+  };
+}
+
+/**
+ * the overlay's invariants: everything resolved before is still there (unless
+ * it does not exist and the checkout has a copy), each copy sits just before
+ * its main path, nothing else is added, and earlier paths keep their order
+ */
+function assertOverlay(
+  before: string[],
+  after: string[],
+  tree: WorkingTree,
+  isDir: (path: string) => boolean,
+  exists: (path: string) => boolean,
+  label: string,
+): void {
+  const copyOf = (p: string) => workingTreeCounterpart(p, tree);
+  for (const was of before) {
+    const copy = copyOf(was);
+    const hasCopy = copy !== undefined && isDir(copy);
+    if (exists(was) || !hasCopy) {
+      assert(after.includes(was), `${label}: lost ${was}`);
+    }
+    if (hasCopy) {
+      assert(after.includes(copy!), `${label}: copy of ${was} not loaded`);
+      if (after.includes(was)) {
+        assert(
+          after.indexOf(copy!) < after.indexOf(was),
+          `${label}: copy of ${was} does not lead`,
+        );
+      }
+    }
+  }
+  const kept = after.filter((p) => before.includes(p));
+  assertEquals(kept, before.filter((p) => after.includes(p)), label);
+  for (const now of after.filter((p) => !before.includes(p))) {
+    assert(now.startsWith(tree.treeRoot), `${label}: added ${now}`);
+    assert(isDir(now), `${label}: added ${now}, not a folder`);
+  }
+}
+
+Deno.test("expandSourcePaths: in a working tree the checkout's copy overlays every earlier resolution, across every layout", async () => {
+  for (const nested of [true, false]) {
+    const places = nested ? ["repo/ext", "ext"] : ["ext"];
+    const layouts = places.flatMap(() => [0, 1]).reduce<PlaceState[][]>(
+      (acc) => acc.flatMap((l) => PLACE_STATES.map((s) => [...l, s])),
+      [[]],
+    );
+    for (const layout of layouts) {
+      await withCheckouts(async (main, wt, tree) => {
+        const stateOf = new Map<string, PlaceState>();
+        for (const [i, place] of places.entries()) {
+          for (const [j, root] of [main, wt].entries()) {
+            const state = layout[i * 2 + j];
+            stateOf.set(join(root, place), state);
+            await makePlace(join(root, place), state);
+          }
+        }
+        const label = `nested=${nested} ${layout.join(",")}`;
+        const state = (p: string) => stateOf.get(p) ?? "missing";
+        const isDir = (p: string) =>
+          state(p) === "empty" || state(p) === "content";
+        const exists = (p: string) => state(p) !== "missing";
+        const { before, after } = await resolveBoth(main, tree, "ext", nested);
+        assertOverlay(before, after, tree, isDir, exists, label);
+        const own = join(wt, places[0]);
+        if (isDir(own)) assertEquals(after[0], own, label);
+        if (!after.some(isDir)) assertEquals(after, before, label);
+      });
+    }
+  }
+});
+
+Deno.test("expandSourcePaths: in a working tree a glob overlays every earlier match in order, across every layout", async () => {
+  const states: PlaceState[] = ["missing", "empty", "content"];
+  const names = ["a", "b"];
+  const layouts = [0, 1, 2, 3].reduce<PlaceState[][]>(
+    (acc) => acc.flatMap((l) => states.map((s) => [...l, s])),
+    [[]],
+  );
+  for (const layout of layouts) {
+    await withCheckouts(async (main, wt, tree) => {
+      const stateOf = new Map<string, PlaceState>();
+      for (const [i, name] of names.entries()) {
+        for (const [j, root] of [main, wt].entries()) {
+          const path = join(root, "repo", "exts", name);
+          stateOf.set(path, layout[i * 2 + j]);
+          await makePlace(path, layout[i * 2 + j]);
+        }
+      }
+      const label = layout.join(",");
+      const state = (p: string) => stateOf.get(p) ?? "missing";
+      const isDir = (p: string) => state(p) !== "missing";
+      const { before, after } = await resolveBoth(main, tree, "exts/*", true);
+      assertOverlay(before, after, tree, isDir, isDir, label);
+      for (const name of names) {
+        const own = join(wt, "repo", "exts", name);
+        if (isDir(own)) assert(after.includes(own), `${label}: ${own}`);
+      }
+    });
+  }
+});
+
+Deno.test("expandSourcePaths: a working tree adds and loads a source only its branch has", async () => {
+  await withCheckouts(async (main, wt, tree) => {
+    await makePlace(join(wt, "repo", "ext"), "content");
+    const { after } = await resolveBoth(main, tree, "ext", true);
+    assertEquals(after, [join(wt, "repo", "ext")]);
+  });
+});
+
+Deno.test("expandSourcePaths: glob characters in the working tree's path never turn a literal source into a pattern", async () => {
+  const tmp = await Deno.realPath(
+    await Deno.makeTempDir({ prefix: "swamp_sources_wt_" }),
+  );
+  try {
+    const main = join(tmp, "main");
+    const wt = join(tmp, "wt[1]");
+    await Deno.mkdir(join(main, "repo"), { recursive: true });
+    await Deno.mkdir(join(wt, "repo"), { recursive: true });
+    await makePlace(join(main, "repo", "ext"), "content");
+    await makePlace(join(main, "repo", "exts", "a"), "content");
+    // matches wt[1] read as a pattern
+    await makePlace(join(tmp, "wt1", "repo", "ext"), "content");
+    await makePlace(join(tmp, "wt1", "repo", "exts", "z"), "content");
+    const tree = { treeRoot: wt, root: main };
+    assertEquals((await resolveBoth(main, tree, "ext", true)).after, [
+      join(main, "repo", "ext"),
+    ]);
+    assertEquals((await resolveBoth(main, tree, "exts/*", true)).after, [
+      join(main, "repo", "exts", "a"),
+    ]);
+    await makePlace(join(wt, "repo", "ext"), "content");
+    assertEquals((await resolveBoth(main, tree, "ext", true)).after, [
+      join(wt, "repo", "ext"),
+      join(main, "repo", "ext"),
+    ]);
+  } finally {
+    await Deno.remove(tmp, { recursive: true });
+  }
+});
+
+Deno.test({
+  name:
+    "expandSourcePaths: an unreadable folder only the working tree has never fails a glob",
+  // root reads a folder whatever its mode
+  ignore: Deno.build.os === "windows" || Deno.uid() === 0,
+  fn: async () => {
+    await withCheckouts(async (main, wt, tree) => {
+      await makePlace(join(main, "repo", "exts", "a"), "content");
+      const locked = join(wt, "repo", "exts");
+      await makePlace(join(locked, "b"), "content");
+      await Deno.chmod(locked, 0o000);
+      try {
+        const { before, after } = await resolveBoth(
+          main,
+          tree,
+          "exts/*",
+          true,
+        );
+        assertEquals(after, before);
+      } finally {
+        await Deno.chmod(locked, 0o755);
+      }
+    });
+  },
 });

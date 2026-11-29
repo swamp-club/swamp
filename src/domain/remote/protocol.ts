@@ -209,6 +209,15 @@ export const WorkerCapability = {
   tokenRotate: "token.rotate",
 } as const;
 
+/** what a serve's data plane offers beyond its protocol version */
+export const DataPlaneCapability = {
+  /** openWriter stamps a log's content reference and acknowledges it */
+  contentRef: "data.contentRef",
+} as const;
+
+/** openWriter's acknowledgement that it stamped the requested reference */
+export const CONTENT_REF_STAMPED = "stamped";
+
 export const RotateTokenParamsSchema = z.object({
   // written verbatim into the operator's token file
   token: z.string().min(1).max(4096).regex(/^\S+$/),
@@ -267,6 +276,11 @@ export interface EnrollResult {
    * without it the worker keeps its data plane at the root
    */
   forwardedPrefix?: string;
+  /**
+   * DataPlaneCapability values; absent from an orchestrator that predates
+   * them, so a worker offers none of them
+   */
+  capabilities?: string[];
 }
 
 export interface SessionRefreshResult {

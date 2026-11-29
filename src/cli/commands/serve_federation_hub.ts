@@ -26,7 +26,6 @@ import type {
   FingerprintRuntime,
 } from "../../domain/serve/fingerprint.ts";
 import { InstanceId } from "../../domain/serve/instance_id.ts";
-import { registerFederationModelTypes } from "../../domain/models/serve/federation_model_types.ts";
 import type { AuditEmitter } from "../../domain/serve_audit/audit_emitter.ts";
 import type { RepositoryContext } from "../../infrastructure/persistence/repository_factory.ts";
 import { hubName, type MergedServeOptions } from "../../serve/serve_config.ts";
@@ -47,7 +46,6 @@ import {
 } from "./serve_federation_fingerprint.ts";
 
 export interface ServeFederationHubDeps {
-  readonly env: (name: string) => string | undefined;
   readonly merged: MergedServeOptions;
   readonly serveYamlVersion: 1 | 2;
   readonly repoDir: string;
@@ -75,13 +73,11 @@ export interface ServeFederationHub {
   readonly selfRecord: HubSelfRecord;
 }
 
-/** undefined, building and registering nothing, unless the gate is on and this serve is a hub */
-export async function buildServeFederationHub(
+export function buildServeFederationHub(
   deps: ServeFederationHubDeps,
-): Promise<ServeFederationHub | undefined> {
+): ServeFederationHub | undefined {
   const federation = deps.merged.federation;
-  if (!federationHubEnabled(deps.env, federation)) return undefined;
-  await registerFederationModelTypes(deps.env);
+  if (!federationHubEnabled(federation)) return undefined;
   const audit = new FederationAudit({
     auditEmitter: deps.auditEmitter,
     instanceId: deps.instanceId,
