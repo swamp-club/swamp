@@ -115,6 +115,7 @@ import {
   V3LineageOutrankedError,
   v3ReplicaCheckOf,
 } from "./litestream/v3_copy.ts";
+import { V3RestoreError } from "./litestream/litestream_restorer.ts";
 import { BrokenLineageMoveGuard } from "../../domain/datastore_v3/broken_lineage_move.ts";
 import { isLineageBroken } from "../../domain/datastore_v3/replica_verification.ts";
 import { atomicWriteTextFile } from "../persistence/atomic_write.ts";
@@ -283,6 +284,11 @@ interface RepoContextState {
   /** restored copies, so their writers restart a lineage */
   readonly restoredCopies: Set<string>;
   /**
+   * following copies read as they were though they needed a restore: no
+   * leader's feed is followed from them
+   */
+  readonly unrestoredFollowerCopies: Set<string>;
+  /**
    * kept across teardowns, so a later lease in the process still finds its copy's
    * lineage
    */
@@ -373,6 +379,7 @@ const repoState = processRuntimeSlot<RepoContextState>(() => ({
   lineageListening: false,
   currentCopies: new Set(),
   restoredCopies: new Set(),
+  unrestoredFollowerCopies: new Set(),
   copiesByDatastore: new Map(),
   releases: [],
   markedCheckouts: new Map(),
@@ -556,13 +563,28 @@ export async function refreshV3FollowerCopy(
     repoState().currentCopies.delete(key);
     // A retake by a lost hold's renewal meanwhile makes the copy the
     // writer's: the refresh then leaves it to the retake's own restore.
-    await ensureV3CopyCurrent(repoDir, config, "read", {
+    const refresh = await ensureV3CopyCurrent(repoDir, config, "read", {
       stillCurrent: () => !holdsCurrentV3WriterLease(config.path),
+      following: true,
       ...(signal !== undefined ? { signal } : {}),
     });
+    // the tick then follows no feed until a restore runs
+    if (refresh.followRestoreSkipped !== undefined) {
+      throw new V3RestoreError(
+        `this node's copy must be restored from the lineage before it follows the leader, and the restore did not run: ${refresh.followRestoreSkipped}`,
+      );
+    }
   }
   signal?.throwIfAborted();
   await repoState().opened.get(key)?.catchUp();
+}
+
+/** a following boot or refresh skipped a restore it needed; a restore clears it */
+export function v3FollowerCopyUnrestored(
+  repoDir: string,
+  config: V3DatastoreConfig,
+): boolean {
+  return repoState().unrestoredFollowerCopies.has(handleKey(repoDir, config));
 }
 
 /**
@@ -879,6 +901,8 @@ export async function ensureV3CopyCurrent(
 
 interface EnsureV3CopyOptions {
   readonly stillCurrent?: () => boolean;
+  /** see decideLocalCopy: only a serve follower's boot and refresh */
+  readonly following?: boolean;
   /** honoured until the restore is installed; the rebuild after it completes */
   readonly signal?: AbortSignal;
 }
@@ -898,7 +922,15 @@ async function ensureV3CopyCurrentNow(
     ...(handle !== undefined ? { openStore: handle.commitStore } : {}),
     lockWaitMs: resolveLockTimeoutMs(),
     ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    ...(options.following === true ? { following: true } : {}),
   });
+  if (options.following === true) {
+    if (refresh.followRestoreSkipped !== undefined) {
+      repoState().unrestoredFollowerCopies.add(key);
+    } else {
+      repoState().unrestoredFollowerCopies.delete(key);
+    }
+  }
   const datastore = resolve(config.path);
   const copies = repoState().copiesByDatastore.get(datastore) ?? [];
   if (!copies.some((known) => known.key === key)) {
@@ -914,7 +946,7 @@ async function ensureV3CopyCurrentNow(
     if (refresh.restored.readModelMoved) {
       // rebuild from the restored commits and remove files no commit owns,
       // under the writer lease; a reader that cannot take it replays instead,
-      // leaving the dropped commits' files until a rebuild
+      // removing only what the read model itself showed for dropped commits
       const rebuilt = handle ?? v3DatastoreFor(repoDir, config);
       // Before as well as after the replay: this branch does not run again
       // once the copy state names the restore, so a process killed during
@@ -937,9 +969,6 @@ async function ensureV3CopyCurrentNow(
           }
           await release?.();
         } else {
-          // files only dropped commits wrote may stay: they go only when the
-          // restored store has compacted history, and then possibly by a reader
-          // without the writer lease
           await rebuilt.replayEveryCommit();
         }
       } finally {
@@ -1788,12 +1817,12 @@ async function followV3Datastore(
   signal?: AbortSignal,
 ): Promise<void> {
   repoState().serveFollowerCopies.add(handleKey(repoDir, config));
-  await ensureV3CopyCurrent(
-    repoDir,
-    config,
-    "read",
-    signal === undefined ? {} : { signal },
-  );
+  // a restore that fails here leaves the copy read as it was, so serve still
+  // boots; its feed is not followed until a tick's refresh restores it
+  await ensureV3CopyCurrent(repoDir, config, "read", {
+    following: true,
+    ...(signal === undefined ? {} : { signal }),
+  });
   const handle = v3DatastoreFor(repoDir, config);
   const refusal = claimRefusal(
     handle.commitStore.owner(),

@@ -28,6 +28,7 @@ import { createHash } from "node:crypto";
 import { basename, dirname, join, relative, SEPARATOR } from "@std/path";
 import { DataMetadataSchema } from "../../domain/data/data_metadata.ts";
 import {
+  type CatalogAction,
   type CatalogProjection,
   type LiveDataVersion,
   projectCatalog,
@@ -126,6 +127,7 @@ import {
   ReadModelState,
   type RecordContent,
   REPLAY_PENDING,
+  type ShownOutputs,
   type StoredAtRiskCopy,
   type StoredUnreadableRecord,
   type UnsyncedFile,
@@ -912,6 +914,82 @@ export class SqliteReadModel implements ReadModel {
    */
   markReplayPending(): void {
     this.#state.markReplayPending();
+  }
+
+  /** read before a replay, for removeNoLongerShown after it */
+  shownOutputs(): ShownOutputs {
+    return this.#state.shownOutputs();
+  }
+
+  // needs no writer lock: only a file still holding the content this read
+  // model wrote is removed, so another writer's file at that path is left
+  removeNoLongerShown(
+    before: ShownOutputs,
+    signal: AbortSignal,
+  ): Promise<void> {
+    return this.#exclusive(async () => {
+      if (!this.#state.isComplete()) return;
+      const now = this.#state.shownOutputs();
+      const present = new Set(
+        now.files.map((file) => JSON.stringify([file.namespace, file.key])),
+      );
+      const batch = new DurableWriteBatch();
+      try {
+        for (const file of before.files) {
+          signal.throwIfAborted();
+          if (present.has(JSON.stringify([file.namespace, file.key]))) continue;
+          const path = join(
+            this.#cacheRoot(file.namespace),
+            ...file.key.split("/"),
+          );
+          if (await fileDigest(path) !== file.sha256) continue;
+          await this.#removeRecord(
+            file.namespace,
+            file.key,
+            path,
+            batch,
+            signal,
+            NO_COMMIT,
+          );
+        }
+        await batch.barrier();
+      } finally {
+        batch.discard();
+      }
+      const live = new Set(
+        now.versions.map((v) =>
+          JSON.stringify([v.namespace, v.partition, v.name, v.version])
+        ),
+      );
+      const stale = new Map<string, CatalogAction[]>();
+      for (const v of before.versions) {
+        if (
+          live.has(
+            JSON.stringify([v.namespace, v.partition, v.name, v.version]),
+          )
+        ) {
+          continue;
+        }
+        const group = JSON.stringify([v.namespace, v.partition]);
+        stale.set(group, [
+          ...stale.get(group) ?? [],
+          { kind: "remove-version", name: v.name, version: v.version },
+        ]);
+      }
+      if (stale.size === 0) return;
+      this.#catalog.beginBatch();
+      try {
+        for (const [group, actions] of stale) {
+          const [namespace, partition] = JSON.parse(group) as [string, string];
+          const key = PartitionKey.parse(partition);
+          if (key.identity.kind !== "model") continue;
+          this.#catalog.apply(namespace, key, actions);
+        }
+        await this.#commitCatalog(signal);
+      } finally {
+        this.#catalog.rollbackBatch();
+      }
+    }, signal);
   }
 
   #warnOutsideReset(recorded: number, generation: number): void {
