@@ -7302,11 +7302,30 @@ function savingRepo(): { repo: UnifiedDataRepository; saved: Data[] } {
   return { repo, saved };
 }
 
+// only command/shell writers stamp a content reference
+const shellType = ModelType.create("command/shell");
+
+Deno.test("createFileWriterFactory: a writer of any type but command/shell refuses a content reference stamp", () => {
+  const { createFileWriter } = createFileWriterFactory(
+    createMockRepo(),
+    modelType,
+    modelId,
+    testFiles,
+  );
+  const writer = createFileWriter("log", "test-log");
+  assert(stampsContentRef(writer));
+  assertThrows(
+    () => writer[STAMP_CONTENT_REF]("forged"),
+    Error,
+    "only command/shell stamps a content reference",
+  );
+});
+
 Deno.test("createFileWriterFactory: the content reference stamp lands on the saved data and its handle, above every tag layer", async () => {
   const { repo, saved } = savingRepo();
   const { createFileWriter } = createFileWriterFactory(
     repo,
-    modelType,
+    shellType,
     modelId,
     testFiles,
     { workflow: "wf" },
@@ -7330,7 +7349,7 @@ Deno.test("createFileWriterFactory: an unstamped writer writes no content refere
   const { repo, saved } = savingRepo();
   const { createFileWriter } = createFileWriterFactory(
     repo,
-    modelType,
+    shellType,
     modelId,
     testFiles,
   );
@@ -7378,7 +7397,7 @@ Deno.test("createFileWriterFactory: no tag source outside the writer can set the
   }
   const { createFileWriter } = createFileWriterFactory(
     createMockRepo(),
-    modelType,
+    shellType,
     modelId,
     testFiles,
   );
@@ -7392,7 +7411,7 @@ Deno.test("createFileWriterFactory: no tag source outside the writer can set the
 Deno.test("createFileWriterFactory: a writer is stamped before it writes, never after", async () => {
   const { createFileWriter } = createFileWriterFactory(
     createMockRepo(),
-    modelType,
+    shellType,
     modelId,
     testFiles,
   );
@@ -7414,7 +7433,7 @@ Deno.test("carryContentRefStamp: a wrapper stamps the writer it wraps; a writer 
   const { repo, saved } = savingRepo();
   const { createFileWriter } = createFileWriterFactory(
     repo,
-    modelType,
+    shellType,
     modelId,
     testFiles,
   );

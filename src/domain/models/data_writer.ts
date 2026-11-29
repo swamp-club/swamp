@@ -190,6 +190,12 @@ export class DefaultDataWriter implements DataWriter, ContentRefStamping {
 
   [STAMP_CONTENT_REF](serializedRef: string): void {
     this.ensureNotFinalized();
+    // retention reads pins only for command/shell, so no other type may hold one
+    if (this.modelType.normalized !== "command/shell") {
+      throw new Error(
+        `DataWriter "${this.name}" belongs to behavior type '${this.modelType.normalized}'; only command/shell stamps a content reference`,
+      );
+    }
     if (this.allocated) {
       throw new Error(
         `DataWriter "${this.name}" has started writing; its content reference is stamped before the first write`,
