@@ -58,6 +58,7 @@ import {
   serializeContentRef,
 } from "../domain/data/log_content_ref.ts";
 import { CONTENT_REF_STAMPED } from "../domain/remote/protocol.ts";
+import { SHELL_MODEL_TYPE } from "../domain/models/command/shell/shell_model.ts";
 import {
   describeByteCount,
   ResourceSizePolicy,
@@ -1013,6 +1014,12 @@ export class DataPlane {
       } catch (error) {
         if (error instanceof ContentRefError) return refused(error.message);
         throw error;
+      }
+      // only a shell log may hold one, so retention reads no other type's tags
+      if (!dispatch.modelType.equals(SHELL_MODEL_TYPE)) {
+        return refused(
+          `only ${SHELL_MODEL_TYPE.normalized} logs reference their result`,
+        );
       }
       // a worker stamps only its own behavior's logs, with its own data
       if (

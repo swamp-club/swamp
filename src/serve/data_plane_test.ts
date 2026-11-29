@@ -62,6 +62,7 @@ import type { RepositoryContext } from "../infrastructure/persistence/repository
 import type { UnifiedDataRepository } from "../domain/data/repositories.ts";
 import type { Data } from "../domain/data/data.ts";
 import { assertKindContinues } from "../domain/data/data_kind.ts";
+import { SHELL_MODEL_TYPE } from "../domain/models/command/shell/shell_model.ts";
 import { generateDataId } from "../domain/data/data_id.ts";
 import { SOLO_NAMESPACE } from "../domain/data/namespace.ts";
 import { CompositeUnifiedDataRepository } from "../domain/data/composite_data_repository.ts";
@@ -2336,12 +2337,17 @@ Deno.test("DataPlane: a page source that throws when opened is a sanitized 400",
   });
 });
 
+/** a shell behavior's dispatch, the only kind whose log may reference its result */
+function shellDispatch(): ActiveDispatch {
+  return { ...activeDispatch(), modelType: SHELL_MODEL_TYPE };
+}
+
 function contentRefFor(
   overrides: Partial<ContentRef> = {},
 ): ContentRef {
   return {
     kind: CONTENT_REF_KIND_SHELL_STDOUT,
-    modelType: MODEL_TYPE.normalized,
+    modelType: SHELL_MODEL_TYPE.normalized,
     modelId: "m-1",
     dataId: crypto.randomUUID(),
     name: "result",
@@ -2385,7 +2391,7 @@ Deno.test("DataPlane: a resource write's reply carries the checksum a log refere
 
 Deno.test("DataPlane: a file writer opened with the dispatch's own content reference is stamped with it and acknowledges it", async () => {
   await withHarness(async (h) => {
-    h.dispatches.register(activeDispatch());
+    h.dispatches.register(shellDispatch());
     const ref = contentRefFor();
     const open = await openWriter(h, { contentRef: serializeContentRef(ref) });
     assertEquals(open.status, 200);
@@ -2401,14 +2407,15 @@ Deno.test("DataPlane: a file writer opened with the dispatch's own content refer
     assertEquals(content?.status, 200);
     const handle = await content!.json();
     assertEquals(readRef(handle.tags), ref);
-    const saved = h.stored.get(`${MODEL_TYPE.normalized}/m-1/log`)!.saved!;
+    const saved = h.stored.get(`${SHELL_MODEL_TYPE.normalized}/m-1/log`)!
+      .saved!;
     assertEquals(readRef(saved.tags), ref);
   });
 });
 
 Deno.test("DataPlane: a file writer opened without a content reference acknowledges none and stamps none", async () => {
   await withHarness(async (h) => {
-    h.dispatches.register(activeDispatch());
+    h.dispatches.register(shellDispatch());
     const open = await openWriter(h, {});
     const reply = await open.json();
     assertEquals(Object.hasOwn(reply, "contentRef"), false);
@@ -2437,7 +2444,7 @@ Deno.test("DataPlane: a content reference naming another behavior's data, or mal
   ];
   for (const body of refused) {
     await withHarness(async (h) => {
-      h.dispatches.register(activeDispatch());
+      h.dispatches.register(shellDispatch());
       const open = await openWriter(h, body);
       assertEquals(open.status, 400, JSON.stringify(body));
       assertStringIncludes(
@@ -2451,7 +2458,7 @@ Deno.test("DataPlane: a content reference naming another behavior's data, or mal
 
 Deno.test("DataPlane: the content reference tag stays reserved in a file writer's tag overrides", async () => {
   await withHarness(async (h) => {
-    h.dispatches.register(activeDispatch());
+    h.dispatches.register(shellDispatch());
     const open = await openWriter(h, {
       overrides: {
         tags: { [CONTENT_REF_TAG]: serializeContentRef(contentRefFor()) },
@@ -2459,6 +2466,23 @@ Deno.test("DataPlane: the content reference tag stays reserved in a file writer'
     });
     assertEquals(open.status, 400);
     assertStringIncludes(await open.text(), "is reserved");
+    assertEquals(h.plane.openWriterCount, 0);
+  });
+});
+
+Deno.test("DataPlane: a content reference from a behavior other than command/shell is refused and opens no writer", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register(activeDispatch());
+    const open = await openWriter(h, {
+      contentRef: serializeContentRef(
+        contentRefFor({ modelType: MODEL_TYPE.normalized }),
+      ),
+    });
+    assertEquals(open.status, 400);
+    assertStringIncludes(
+      await open.text(),
+      "only command/shell logs reference their result",
+    );
     assertEquals(h.plane.openWriterCount, 0);
   });
 });
