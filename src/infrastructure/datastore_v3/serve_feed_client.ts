@@ -147,6 +147,7 @@ export function watchServeFeed(options: ServeFeedWatchOptions): ServeFeedWatch {
         type?: unknown;
         id?: unknown;
         payload?: { cursor?: unknown; changes?: unknown };
+        error?: { code?: unknown; message?: unknown };
       };
       try {
         frame = JSON.parse(event.data);
@@ -174,6 +175,9 @@ export function watchServeFeed(options: ServeFeedWatchOptions): ServeFeedWatch {
       }
       if (frame.id !== "feed") return;
       if (frame.type === "error") {
+        logger.warn`Serve ended its commit feed (${
+          String(frame.error?.code)
+        }), subscribing again: ${String(frame.error?.message)}`;
         current.close(1000, "resubscribing");
         return;
       }

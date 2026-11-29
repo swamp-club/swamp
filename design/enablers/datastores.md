@@ -10142,7 +10142,9 @@ the payload's `features` (at most 16), as a datastore API request names it in
 5 s, so a subscriber tells a quiet feed from a dead one. A cursor below the
 compaction point ends the stream with `commits_compacted` (load the base,
 as for the 410); a subscriber further behind than its socket can buffer is
-ended with a resumable `commits_lagged`. A subscription on a follower ends
+ended with a resumable `commits_lagged`. A subscription that stops on an
+unexpected error ends with a resumable `commit_feed_failed` carrying the last
+cursor, so its subscriber resubscribes. A subscription on a follower ends
 with `serve_not_leader` once the follower's copy goes stale, as a new one
 would be refused. `commits.head` answers the last
 cursor the feed may send. A replicating leader sends only what it
