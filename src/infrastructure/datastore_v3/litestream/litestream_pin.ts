@@ -25,37 +25,37 @@ import { LitestreamPin } from "../../../domain/datastore_v3/litestream_release.t
 
 /** The Litestream release this swamp build downloads and runs. */
 export const LITESTREAM_PIN: LitestreamPin = LitestreamPin.from({
-  version: "0.5.17",
+  version: "0.5.18",
   targets: {
     "darwin-arm64": {
       archiveSha256:
-        "e211f68ff7658d19f193f2914417afdf8f89a053ff8f263e5d6b3b1d3bbc7b08",
+        "6d3e0875e5416628ef3d274e8f7bb0ecc2a19cbbe76b9ba43efe9901d82a5c84",
       binarySha256:
-        "205b4c315d61a7f5709c4ab9001084eadfa8c9d36e1c198f9887417c2d88bb73",
+        "37b5332f214f2d66310fbff8d2f30f005d71a5d8f6a0dbc05ad6defb5d9395b3",
     },
     "darwin-x86_64": {
       archiveSha256:
-        "891875af09db152e93a4b31a8a79f538ce7ce702c132803cfe0a831e7cb1b7db",
+        "25846be4fc4a4e0b4fd9ac5d0e019c10ec70a4dc12fe84255f5607b8b9a520e0",
       binarySha256:
-        "72d0341185fd2ddcd5229efa9e8aa4d395b6812760b95d0e3660f88c682c313a",
+        "337f732fff231085965878de1089e7906c03f4ab08d39b1fbe9e8f5984b20cdf",
     },
     "linux-arm64": {
       archiveSha256:
-        "f8ca4a050095c1efbda2c4365172e61bf9d955ea0d9ac42f448b52e51819baa5",
+        "922a09e6a7ac67f2095571894dc6382e94e1dd4cdd9674883ddf1a8e74ab982d",
       binarySha256:
-        "47baa971c744f3f0d3ca1f4fe82a7883fc8d4bf67ebe3d673c89ec71364920eb",
+        "ef2d17746771d4c4a727717e9ea82eb90f7041667f829dfe41a9426f7c660c48",
     },
     "linux-x86_64": {
       archiveSha256:
-        "cfb371176d164437ae869f8351cfde49bd1804ae71c61923f75c9cba9c9c006d",
+        "d3687b9fd0f2e9426bbd3da828429ff3f1dfc5c9b74d54fdf028e4ee510e7dea",
       binarySha256:
-        "200e4248a4cc83da2ca52babe66774f1a71afa993d31373adb0ce0fe12154647",
+        "f2d452c1527be81f06d5f135655b81b0e8d9a338cb4c2825cf2243134bc2dbd6",
     },
     "windows-x86_64": {
       archiveSha256:
-        "6f5532687d71c452e0099a9087e51da65f9935664fb11549abc0a5a34cb1d34e",
+        "7cc9115cb3ff2ee4800d476a328ffca6e8f3504da15e010b8c9c8ef1b9ab811f",
       binarySha256:
-        "271ecb4ec49a4895a98a8fdd884113034dacc9d75b4a8d7a1b02322bae7fc7b7",
+        "d017f3d94c75a268409f548848903541b0e5a99b4b15f77a361134f92a1f6851",
     },
   },
 });
