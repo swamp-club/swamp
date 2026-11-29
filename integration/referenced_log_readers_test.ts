@@ -233,7 +233,7 @@ async function outputLogLines(f: Fixture, logVersion: number) {
     dataId: crypto.randomUUID(),
     name: "log",
     version: logVersion,
-    tags: { type: "file" },
+    tags: { type: "log" },
   });
   output.markSucceeded();
   const events = await collect<ModelOutputLogsEvent>(modelOutputLogs(
