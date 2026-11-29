@@ -82,6 +82,8 @@ import {
 } from "./resource_load_guard.ts";
 import { ModelType } from "../models/model_type.ts";
 import type { Data } from "./data.ts";
+import { isContentRef } from "./log_content_ref.ts";
+import { ensureReferencedResultLocal } from "./readable_path.ts";
 import {
   decodeRecordContent,
   fromRow,
@@ -844,9 +846,14 @@ export class DataQueryService {
       name: row.data_name,
       version: row.version,
       size: row.size,
+      tags: row.tags,
     });
   }
 
+  /**
+   * a referenced log's result is made local with it, as the synchronous
+   * readers resolve the log from the result
+   */
   private async ensureContentOf(item: {
     namespace: string;
     modelType: string;
@@ -854,18 +861,31 @@ export class DataQueryService {
     name: string;
     version: number;
     size: number;
+    tags?: string | Record<string, string>;
   }): Promise<ContentAvailability | undefined> {
     if (
       item.namespace !== this.dataRepo.namespace ||
       typeof this.dataRepo.ensureContentLocal !== "function"
     ) return undefined;
-    return await this.dataRepo.ensureContentLocal(
-      ModelType.create(item.modelType),
+    const type = ModelType.create(item.modelType);
+    const availability = await this.dataRepo.ensureContentLocal(
+      type,
       item.modelId,
       item.name,
       item.version,
       item.size,
     );
+    const tags = typeof item.tags === "string"
+      ? parseRowTags(item.tags)
+      : item.tags;
+    if (availability !== "missing" && tags && isContentRef(tags)) {
+      await ensureReferencedResultLocal(this.dataRepo, type, item.modelId, {
+        name: item.name,
+        version: item.version,
+        tags,
+      });
+    }
+    return availability;
   }
 
   private async scopedBackfill(
@@ -1981,6 +2001,7 @@ export class DataQueryService {
         name: record.name,
         version: record.version,
         size: record.size,
+        tags: record.tags,
       });
       hold(
         record,
@@ -2282,5 +2303,16 @@ export class DataQueryService {
       step_name: data.ownerDefinition.stepName ?? "",
       source: data.ownerDefinition.source ?? "",
     };
+  }
+}
+
+function parseRowTags(raw: string): Record<string, string> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed !== null && typeof parsed === "object"
+      ? parsed as Record<string, string>
+      : undefined;
+  } catch {
+    return undefined;
   }
 }

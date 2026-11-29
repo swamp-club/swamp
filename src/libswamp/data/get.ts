@@ -270,6 +270,16 @@ export interface DataGetDeps extends DataOwnerLookupDeps {
     name: string,
     version: number,
   ) => string;
+  /**
+   * the file a user reads, a resolved copy for a referenced log; absent means
+   * the stored content path
+   */
+  readablePath?: (
+    modelType: ModelType,
+    modelId: string,
+    name: string,
+    version: number,
+  ) => Promise<string>;
   toRelativePath: (repoDir: string, absolutePath: string) => string;
   /**
    * where retention records how far it has reaped; with it, a not-found data
@@ -389,8 +399,23 @@ export function createDataGetDeps(
     loadGuard: dataRepo.loadGuard,
     getContentPath: (modelType, modelId, name, version) =>
       dataRepo.getContentPath(modelType, modelId, name, version),
+    readablePath: (modelType, modelId, name, version) =>
+      dataRepo.readablePath(modelType, modelId, name, version),
     toRelativePath,
   };
+}
+
+// a resolved copy lives outside the repository, so it is shown absolute
+function displayedPath(
+  repoDir: string,
+  deps: Pick<DataGetDeps, "toRelativePath">,
+  storedPath: string,
+  readable: string | undefined,
+): string {
+  if (readable === undefined || readable === storedPath) {
+    return deps.toRelativePath(repoDir, storedPath);
+  }
+  return readable;
 }
 
 // the recorded size is decided before the read; the byte length covers an
@@ -671,7 +696,17 @@ async function* workflowScopedGet(
     createdAt: item.data.createdAt.toISOString(),
     size: item.data.size,
     checksum: item.data.checksum,
-    contentPath: deps.toRelativePath(repoDir, item.contentPath),
+    contentPath: displayedPath(
+      repoDir,
+      deps,
+      item.contentPath,
+      await deps.readablePath?.(
+        item.modelType,
+        item.modelId,
+        item.data.name,
+        item.data.version,
+      ),
+    ),
   };
 
   if (input.includeContent) {
@@ -803,7 +838,17 @@ async function* modelScopedGet(
     createdAt: data.createdAt.toISOString(),
     size: data.size,
     checksum: data.checksum,
-    contentPath: deps.toRelativePath(repoDir, absoluteContentPath),
+    contentPath: displayedPath(
+      repoDir,
+      deps,
+      absoluteContentPath,
+      await deps.readablePath?.(
+        modelType,
+        owner.modelId,
+        resolvedName,
+        data.version,
+      ),
+    ),
   };
 
   if (includeContent) {
