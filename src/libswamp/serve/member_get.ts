@@ -58,7 +58,9 @@ export function memberGet(
     async () => {
       const member = await deps.admin.getMember(input.name);
       if (member === null) {
-        throw new MemberNotFoundError(`No member named '${input.name}'`);
+        throw new MemberNotFoundError(
+          `No member named '${input.name}'; swamp serve member list shows the members`,
+        );
       }
       const sightings = await deps.admin.sightings(member.memberId);
       return {

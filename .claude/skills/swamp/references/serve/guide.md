@@ -4,7 +4,31 @@ Expose a swamp repo over the network with authentication, authorization, and
 grant-based access control.
 
 For a team writing one v3 datastore through serve (team mode), see
-[team-mode.md](team-mode.md).
+[team-mode.md](team-mode.md). To join serves to a hub that sees them all (serve
+federation), see [federation.md](federation.md).
+
+## serve.yaml Version 2
+
+Write every new `.swamp/serve.yaml` as version 2: `version: 2` as its first
+line. Version 2 means exactly the settings version 1 means; it refuses unknown
+keys instead of ignoring them (so a misspelt key fails at startup rather than
+being silently dropped), and it is the only version that takes a `federation`
+block. A file with no `version` key is version 1, which stays supported.
+
+Before editing an existing version 1 file, move it to version 2:
+
+```bash
+swamp serve check-config            # "Ready for version 2", or the keys it would refuse
+swamp serve check-config --upgrade  # stamps version: 2, keeping every other line
+```
+
+Fix or remove each key `check-config` lists (it suggests the key you probably
+meant), then run `--upgrade`. It writes nothing while any key would be refused,
+and never deletes a key. For a file swamp cannot write in place (an image, a
+ConfigMap, GitOps), `--upgrade --output -` prints the upgraded file and
+`--output <path>` writes a copy. Serve reads the change at its next start or
+`swamp serve reload`. Deleting the `version: 2` line returns the file to version
+1 unchanged.
 
 ## Auth Modes
 
@@ -734,6 +758,7 @@ in a user vault whose storage is outside the datastore, and name it in
 `serve.yaml`:
 
 ```yaml
+version: 2
 token-secrets:
   vault: prod-secrets
   key: swamp-token-secrets-key
@@ -898,10 +923,12 @@ runs signalled by a local command. Things to know:
 
 ## When to Use What
 
-| Scenario                           | Approach                  |
-| ---------------------------------- | ------------------------- |
-| A few grants for a small team      | CLI commands              |
-| Policy for a production deployment | `grants/` directory files |
-| Team on swamp-club                 | `--auth-mode oauth`       |
-| Air-gapped or no swamp-club        | `--auth-mode token`       |
-| Limit which vaults a bot can read  | `allow read vault:<name>` |
+| Scenario                           | Approach                       |
+| ---------------------------------- | ------------------------------ |
+| A few grants for a small team      | CLI commands                   |
+| Policy for a production deployment | `grants/` directory files      |
+| Team on swamp-club                 | `--auth-mode oauth`            |
+| Air-gapped or no swamp-club        | `--auth-mode token`            |
+| Limit which vaults a bot can read  | `allow read vault:<name>`      |
+| An existing serve.yaml to edit     | `check-config --upgrade`       |
+| See several serves from one place  | [federation.md](federation.md) |

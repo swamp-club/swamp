@@ -21,11 +21,9 @@ import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { Command } from "@cliffy/command";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
-import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
 import { FileSystemControlPlaneStore } from "../../infrastructure/persistence/fs_control_plane_store.ts";
 import { swampPath } from "../../infrastructure/persistence/paths.ts";
 import { UserError } from "../../domain/errors.ts";
-import { FEDERATION_GATE_VARIABLE } from "../../domain/serve/federation_gate.ts";
 import { HubLink } from "../../domain/serve/hub_link.ts";
 import { MemberCredential } from "../../domain/serve/member_credential.ts";
 import { ControlPlaneVaultProvider } from "../../domain/vaults/control_plane_vault_provider.ts";
@@ -73,23 +71,16 @@ async function withRepo(
   }
 }
 
-async function run(
-  gate: string | undefined,
-  args: string[],
-): Promise<string[]> {
+async function run(args: string[]): Promise<string[]> {
   const logs: string[] = [];
   const originalLog = console.log;
   console.log = (msg: string) => logs.push(msg);
   try {
-    await withMockedEnv(
-      { [FEDERATION_GATE_VARIABLE]: gate },
-      () =>
-        new Command()
-          .throwErrors()
-          .globalOption("--json", "JSON output")
-          .command("hub", serveHubCommand)
-          .parse(["hub", ...args, "--json"]),
-    );
+    await new Command()
+      .throwErrors()
+      .globalOption("--json", "JSON output")
+      .command("hub", serveHubCommand)
+      .parse(["hub", ...args, "--json"]);
   } finally {
     console.log = originalLog;
   }
@@ -136,28 +127,33 @@ function instance(aliveAt: string, stoppedAt: string | null) {
   };
 }
 
-Deno.test("serveHubCommand: shows the link, takes --server, and has a forget subcommand", () => {
+Deno.test("serveHubCommand: shows the link, takes --server, and has join and forget subcommands", () => {
   assert(serveHubCommand.getOption("server"));
   assertEquals(serveHubCommand.getCommands().map((c) => c.getName()), [
+    "join",
     "forget",
   ]);
+  assertEquals(
+    serveHubCommand.getCommand("join")!.getOption("server"),
+    undefined,
+  );
   assertEquals(
     serveHubCommand.getCommand("forget")!.getOption("server"),
     undefined,
   );
 });
 
-Deno.test("serve hub: local mode refuses unless the gate is on and serve.yaml is a version 2 member", async () => {
-  await withRepo(MEMBER_YAML, async (dir) => {
+Deno.test("serve hub: local mode refuses unless serve.yaml is a version 2 member", async () => {
+  await withRepo(MEMBER_YAML.replace("version: 2\n", ""), async (dir) => {
     await assertRejects(
-      () => run(undefined, ["--repo-dir", dir]),
+      () => run(["--repo-dir", dir]),
       Error,
       "not a federation member",
     );
   });
   await withRepo("version: 2\nfederation:\n  role: hub\n", async (dir) => {
     await assertRejects(
-      () => run("1", ["--repo-dir", dir]),
+      () => run(["--repo-dir", dir]),
       Error,
       "not a federation member",
     );
@@ -170,7 +166,7 @@ Deno.test("serve hub: local mode reports the link and instances, and no credenti
     await member.links.writeInstance(
       instance(new Date().toISOString(), null),
     );
-    const logs = await run("1", ["--repo-dir", dir]);
+    const logs = await run(["--repo-dir", dir]);
     const output = logs.join("\n");
     const { link } = JSON.parse(logs.at(-1)!);
     assertEquals(link.state, "joined");
@@ -186,7 +182,7 @@ Deno.test("serve hub: local mode reports the link and instances, and no credenti
 Deno.test("serve hub forget: a non-member's refusal does not point at --server, which forget lacks", async () => {
   await withRepo("version: 2\nfederation:\n  role: hub\n", async (dir) => {
     const error = await assertRejects(
-      () => run("1", ["forget", "-y", "--repo-dir", dir]),
+      () => run(["forget", "-y", "--repo-dir", dir]),
       Error,
       "not a federation member",
     );
@@ -198,7 +194,7 @@ Deno.test("serve hub forget: needs --yes in JSON mode", async () => {
   await withRepo(MEMBER_YAML, async (dir) => {
     await joined(dir);
     await assertRejects(
-      () => run("1", ["forget", "--repo-dir", dir]),
+      () => run(["forget", "--repo-dir", dir]),
       Error,
       "--yes",
     );
@@ -212,7 +208,7 @@ Deno.test("serve hub forget: refused while a serve on the link is running", asyn
       instance(new Date().toISOString(), null),
     );
     await assertRejects(
-      () => run("1", ["forget", "--yes", "--repo-dir", dir]),
+      () => run(["forget", "--yes", "--repo-dir", dir]),
       Error,
       "checked in within the last",
     );
@@ -226,7 +222,7 @@ Deno.test("serve hub forget: clears the link and the credential once serve stopp
     const member = await joined(dir);
     const now = new Date().toISOString();
     await member.links.writeInstance(instance(now, now));
-    const logs = await run("1", ["forget", "--yes", "--repo-dir", dir]);
+    const logs = await run(["forget", "--yes", "--repo-dir", dir]);
     assertEquals(JSON.parse(logs.at(-1)!), {
       forgot: true,
       hubUrl: HUB,
@@ -250,7 +246,7 @@ Deno.test("serve hub forget: a running serve is refused before the repository is
       `${MEMBER_YAML}token-secrets:\n  vault: missing-vault\n  key: missing-key\n`,
     );
     const error = await assertRejects(
-      () => run("1", ["forget", "--yes", "--repo-dir", dir]),
+      () => run(["forget", "--yes", "--repo-dir", dir]),
       UserError,
       "Stop it first",
     );
@@ -265,9 +261,79 @@ Deno.test("serve hub: an unreadable link keeps its error code in JSON mode", asy
       new TextEncoder().encode("{}"),
     );
     const error = await assertRejects(
-      () => run("1", ["--repo-dir", dir]),
+      () => run(["--repo-dir", dir]),
       UserError,
     );
     assertEquals(error.code, "hub_link_get_failed");
+  });
+});
+
+Deno.test("serve hub join: writes a member serve.yaml naming the token file relative to the repository", async () => {
+  await withRepo("port: 9090\n", async (dir) => {
+    await Deno.writeTextFile(join(dir, "join-token.txt"), "edge.secret");
+    const logs = await run([
+      "join",
+      HUB,
+      "--token-file",
+      join(dir, "join-token.txt"),
+      "--repo-dir",
+      dir,
+    ]);
+    const data = JSON.parse(logs.at(-1)!);
+    assertEquals(data.fromVersion, 1);
+    assertEquals(data.defaultConfig, true);
+    const written = await Deno.readTextFile(join(dir, ".swamp", "serve.yaml"));
+    assert(written.startsWith("version: 2\nport: 9090\n"));
+    assert(written.includes('join-token-file: "join-token.txt"'));
+    assert(!written.includes("edge.secret"));
+  });
+});
+
+Deno.test("serve hub join: --config writes that file and says serve must be started with it", async () => {
+  await withRepo("port: 9090\n", async (dir) => {
+    await Deno.writeTextFile(join(dir, "join-token.txt"), "t");
+    const logs = await run([
+      "join",
+      HUB,
+      "--token-file",
+      join(dir, "join-token.txt"),
+      "--config",
+      "deploy/serve.yaml",
+      "--repo-dir",
+      dir,
+    ]);
+    assertEquals(JSON.parse(logs.at(-1)!).defaultConfig, false);
+    assertEquals(
+      await Deno.readTextFile(join(dir, ".swamp", "serve.yaml")),
+      "port: 9090\n",
+    );
+    assert(
+      (await Deno.readTextFile(join(dir, "deploy", "serve.yaml"))).includes(
+        "federation:",
+      ),
+    );
+  });
+});
+
+Deno.test("serve hub join: a serve that already belongs to a hub is refused", async () => {
+  await withRepo(MEMBER_YAML, async (dir) => {
+    await Deno.writeTextFile(join(dir, "join-token.txt"), "t");
+    await assertRejects(
+      () =>
+        run([
+          "join",
+          "https://other.example.com",
+          "--token-file",
+          join(dir, "join-token.txt"),
+          "--repo-dir",
+          dir,
+        ]),
+      UserError,
+      "already has a federation block",
+    );
+    assertEquals(
+      await Deno.readTextFile(join(dir, ".swamp", "serve.yaml")),
+      MEMBER_YAML,
+    );
   });
 });

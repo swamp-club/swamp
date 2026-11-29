@@ -17,8 +17,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-// importing this registers the type: production loads it only through registerFederationModelTypes
-
 import { z } from "zod";
 import {
   SERVE_MEMBER_DATA_NAME,

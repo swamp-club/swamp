@@ -32,8 +32,6 @@ import {
 } from "./arch_fitness_helpers.ts";
 import { CONTROL_PLANE_MODEL_TYPES } from "../src/domain/models/control_plane_types.ts";
 import { modelRegistry } from "../src/domain/models/models.ts";
-import { FEDERATION_GATE_VARIABLE } from "../src/domain/serve/federation_gate.ts";
-import { registerFederationModelTypes } from "../src/domain/models/serve/federation_model_types.ts";
 
 /** Built-in swamp/* types that hold user data; each holds no secret material. */
 const USER_DATA_SWAMP_TYPES: readonly string[] = ["swamp/serve-member"];
@@ -88,22 +86,8 @@ Deno.test("control-plane types: every registered built-in swamp/* type is in CON
   assertEquals(registeredSwampTypesOutsideTheLists(), []);
 });
 
-Deno.test("control-plane types: models.ts leaves the federation types unregistered", async () => {
-  const source = await Deno.readTextFile(
-    new URL("../src/domain/models/models.ts", import.meta.url),
-  );
-  assertEquals(source.includes("serve_member_model"), false);
-  assertEquals(modelRegistry.has("swamp/serve-member"), false);
-});
-
-Deno.test("control-plane types: with the gate on, the federation types are listed too", async () => {
-  try {
-    await registerFederationModelTypes((name) =>
-      name === FEDERATION_GATE_VARIABLE ? "1" : undefined
-    );
-    assertEquals(modelRegistry.has("swamp/serve-member"), true);
-    assertEquals(registeredSwampTypesOutsideTheLists(), []);
-  } finally {
-    modelRegistry.invalidateType("swamp/serve-member");
-  }
+Deno.test("control-plane types: models.ts registers swamp/serve-member like the other built-in types", () => {
+  assertEquals(modelRegistry.has("swamp/serve-member"), true);
+  assertEquals(modelRegistry.isBuiltIn("swamp/serve-member"), true);
+  assertEquals(registeredSwampTypesOutsideTheLists(), []);
 });

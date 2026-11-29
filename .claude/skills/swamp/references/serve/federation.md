@@ -1,0 +1,87 @@
+# Serve Federation
+
+One serve, the **hub**, sees the serves that joined it (**members**): their
+version, configuration fingerprint, instances and last check-ins. Serve
+federation is a preview feature; it only shows the fleet (it does not change
+members). It needs `serve.yaml` version 2 on the hub and on every member (see
+[guide.md](guide.md#serveyaml-version-2)).
+
+## Contents
+
+- [Set up a hub](#set-up-a-hub)
+- [Join a serve to a hub](#join-a-serve-to-a-hub)
+- [Watch and manage members](#watch-and-manage-members)
+- [The serve-hub app](#the-serve-hub-app)
+- [Rules](#rules)
+
+## Set up a hub
+
+```yaml
+# .swamp/serve.yaml on the hub
+version: 2
+federation:
+  role: hub
+  name: central # optional; defaults to hub
+```
+
+Restart serve (`federation` is read only at startup). Then mint one single-use
+join token per member, on the hub or against it with `--server`:
+
+```bash
+swamp serve member token create edge-1 --duration 1h   # plaintext shown once
+swamp serve member token list
+swamp serve member token revoke edge-1
+```
+
+Creating a token again for a name replaces its unused token.
+
+## Join a serve to a hub
+
+Save the token to a file on the member, then:
+
+```bash
+swamp serve hub join https://hub.example.com --token-file join-token.txt
+```
+
+Never hand-write the `federation` block. `join` writes it: it creates a version
+2 `serve.yaml` when there is none, moves a version 1 file to version 2 first
+(refusing, with the keys listed, if version 2 would refuse any), and refuses a
+file that is already a hub or a member. It never reads the token or starts
+serve. The hub URL must be `https://`, or `http://` to a loopback host, with no
+credentials, query or fragment. Restart the member serve; it joins on startup.
+
+```bash
+swamp serve hub          # this member's link: joining, joined, mismatched or refused
+```
+
+## Watch and manage members
+
+```bash
+swamp serve member list                # status online / stale / offline, live instances
+swamp serve member get edge-1          # fingerprint, instances, history
+swamp serve member remove edge-1       # the member must rejoin with a new token
+```
+
+A member that misses check-ins turns `stale` after about three intervals and
+`offline` after 10 minutes. Listing and getting members needs `read` on
+`access:swamp/federation`; join tokens and removal need `admin` on it.
+
+## The serve-hub app
+
+`@swamp/serve-hub` is the hub's dashboard: a fleet map, a member table and each
+member's history. Install it on the hub
+(`swamp extension pull
+@swamp/serve-hub`, then
+`swamp app approve @swamp/serve-hub`) and open it from the hub's dashboard. An
+app that reads members asks for `federation:read` (`app.yaml` `platform: "1.6"`
+or newer); the viewer still needs `read` on `access:swamp/federation`, and
+`data:read` on `swamp/serve-member` for history.
+
+## Rules
+
+- A member belongs to exactly one hub. To move it: `swamp serve member remove`
+  on the old hub, stop the member, `swamp serve hub forget --yes`, delete its
+  `federation` block, then `swamp serve hub join` the new hub.
+- Remove members with `swamp serve member remove`, never by deleting their data.
+- Every serve and CLI that uses federation runs the same swamp release or later.
+- Viewing the hub's dashboard needs HTTPS or `localhost`.

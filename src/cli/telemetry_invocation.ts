@@ -95,6 +95,8 @@ export const REDACTED_ARGUMENTS: ReadonlySet<string> = new Set([
   "extra",
   // Access groups and their members: a principal can be an email address.
   "group",
+  // `serve hub join <hub-url>`: a URL, like url.
+  "hub-url",
   "manifest-path",
   "path",
   "predicate",

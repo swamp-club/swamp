@@ -18,13 +18,11 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { join } from "@std/path";
-import { FEDERATION_GATE_VARIABLE } from "../src/domain/serve/federation_gate.ts";
 import { ControlPlaneVaultProvider } from "../src/domain/vaults/control_plane_vault_provider.ts";
 import { createRepositoryContext } from "../src/infrastructure/persistence/repository_factory.ts";
 import { FileSystemControlPlaneStore } from "../src/infrastructure/persistence/fs_control_plane_store.ts";
 import { swampPath } from "../src/infrastructure/persistence/paths.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
-import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
 import { resolveDatastoreForRepo } from "../src/cli/repo_context.ts";
 import { buildServeFederationMember } from "../src/cli/commands/serve_federation_member.ts";
 import {
@@ -37,7 +35,6 @@ export type MemberHostRequest =
   | {
     readonly kind: "start";
     readonly repoDir: string;
-    readonly gate: boolean;
     /** test-only cap on the hub's interval, so a check-in takes milliseconds */
     readonly maxIntervalSeconds: number;
   }
@@ -71,11 +68,7 @@ export const startMemberHost: ProcessHost<
       );
       return;
     }
-    // serve reads the gate from its env while it loads serve.yaml and runs
-    withMockedEnv(
-      { [FEDERATION_GATE_VARIABLE]: request.gate ? "1" : undefined },
-      () => start(request),
-    ).then(
+    start(request).then(
       (started) => {
         stop = started.stop;
         post({
@@ -93,16 +86,11 @@ async function start(
   request: Extract<MemberHostRequest, { kind: "start" }>,
 ): Promise<{ built: boolean; instanceId: string; stop: () => Promise<void> }> {
   await initializeLogging({});
-  const env = (name: string) =>
-    name === FEDERATION_GATE_VARIABLE
-      ? (request.gate ? "1" : undefined)
-      : undefined;
   const repoDir = request.repoDir;
   const merged = mergeServeOptions(
     loadServeConfig(undefined, repoDir),
     {},
     new Set(),
-    env,
   );
   const repoContext = createRepositoryContext({ repoDir });
   const resolution = await resolveDatastoreForRepo(repoDir);
@@ -111,7 +99,6 @@ async function start(
   await vault.initialize();
   const instanceId = crypto.randomUUID();
   const member = buildServeFederationMember({
-    env,
     merged,
     serveYamlVersion: 2,
     repoDir,

@@ -96,7 +96,7 @@ export async function fingerprintDatastoreFacts(
 export const serveFingerprintCommand = new Command()
   .name("fingerprint")
   .description(
-    "Print this serve's fingerprint: the allowlisted facts it reports about itself.\n\n" +
+    "Print this serve's fingerprint: the allowlisted facts it reports about itself to a federation hub (serve federation is a preview feature).\n\n" +
       "Reads the serve config, datastore, vaults, extension lockfile and worker " +
       "records the same way 'swamp serve' does, without starting a server or " +
       "syncing the datastore. The hash covers configuration only: the worker pool " +

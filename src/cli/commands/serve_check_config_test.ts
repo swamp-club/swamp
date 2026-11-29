@@ -17,12 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { Command } from "@cliffy/command";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
-import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
-import { FEDERATION_GATE_VARIABLE } from "../../domain/serve/federation_gate.ts";
 
 import "../../domain/models/models.ts";
 
@@ -30,7 +28,6 @@ await initializeLogging({});
 
 async function checkConfigJson(
   serveYaml: string,
-  gate: string | undefined,
 ): Promise<Record<string, unknown>> {
   const dir = await Deno.makeTempDir({ prefix: "swamp-check-config-" });
   try {
@@ -41,15 +38,11 @@ async function checkConfigJson(
     const originalLog = console.log;
     console.log = (msg: string) => logs.push(msg);
     try {
-      await withMockedEnv(
-        { [FEDERATION_GATE_VARIABLE]: gate },
-        () =>
-          new Command()
-            .throwErrors()
-            .globalOption("--json", "JSON output")
-            .command("check-config", checkConfigCommand)
-            .parse(["check-config", "--json", "--repo-dir", dir]),
-      );
+      await new Command()
+        .throwErrors()
+        .globalOption("--json", "JSON output")
+        .command("check-config", checkConfigCommand)
+        .parse(["check-config", "--json", "--repo-dir", dir]);
     } finally {
       console.log = originalLog;
       Deno.exitCode = 0;
@@ -64,18 +57,10 @@ async function checkConfigJson(
   }
 }
 
-Deno.test("checkConfigCommand: with the gate off, JSON carries no config version", async () => {
-  const data = await checkConfigJson("port: 9090\n", undefined);
-  assertEquals("configVersion" in data, false);
-});
-
-Deno.test("checkConfigCommand: with the gate on, JSON reports the config version", async () => {
+Deno.test("checkConfigCommand: JSON reports the config version", async () => {
+  assertEquals((await checkConfigJson("port: 9090\n")).configVersion, 1);
   assertEquals(
-    (await checkConfigJson("port: 9090\n", "1")).configVersion,
-    1,
-  );
-  assertEquals(
-    (await checkConfigJson("version: 2\nport: 9090\n", "1")).configVersion,
+    (await checkConfigJson("version: 2\nport: 9090\n")).configVersion,
     2,
   );
 });
@@ -88,26 +73,169 @@ function restrictionEntries(data: Record<string, unknown>): string[] {
     .map((warning) => warning.entry);
 }
 
-Deno.test("checkConfigCommand: with the gate off, a federation request type in restricted-commands warns as an unknown type does", async () => {
-  const plain = await checkConfigJson(RESTRICTED, undefined);
-  assertEquals(restrictionEntries(plain), [
+Deno.test("checkConfigCommand: a version 2 hub knows the federation request types; any other serve does not", async () => {
+  const hubYaml = "version: 2\nfederation:\n  role: hub\n" + RESTRICTED;
+  assertEquals(restrictionEntries(await checkConfigJson(hubYaml)), [
+    "federation.made.up",
+  ]);
+  assertEquals(restrictionEntries(await checkConfigJson(RESTRICTED)), [
     "federation.token.create",
     "federation.made.up",
   ]);
-  const hubYaml = "version: 2\nfederation:\n  role: hub\n" + RESTRICTED;
-  assertEquals(
-    (await checkConfigJson(hubYaml, undefined)).restrictionWarnings,
-    plain.restrictionWarnings,
-  );
 });
 
-Deno.test("checkConfigCommand: a gated version 2 hub knows the federation request types; any other serve does not", async () => {
-  const hubYaml = "version: 2\nfederation:\n  role: hub\n" + RESTRICTED;
-  assertEquals(restrictionEntries(await checkConfigJson(hubYaml, "1")), [
-    "federation.made.up",
+async function runUpgrade(
+  serveYaml: string | null,
+  args: string[],
+  outputMode: "json" | "log" = "json",
+): Promise<
+  {
+    logs: string[];
+    exitCode: number;
+    file: string | null;
+    dir: string;
+    error?: string;
+  }
+> {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-check-config-upgrade-" });
+  await Deno.mkdir(join(dir, ".swamp"), { recursive: true });
+  const path = join(dir, ".swamp", "serve.yaml");
+  if (serveYaml !== null) await Deno.writeTextFile(path, serveYaml);
+  const { checkConfigCommand } = await import("./serve_check_config.ts");
+  const logs: string[] = [];
+  const originalLog = console.log;
+  console.log = (msg: string) => logs.push(msg);
+  let exitCode = 0;
+  let error: string | undefined;
+  try {
+    await new Command()
+      .throwErrors()
+      .globalOption("--json", "JSON output")
+      .command("check-config", checkConfigCommand)
+      .parse([
+        "check-config",
+        ...(outputMode === "json" ? ["--json"] : []),
+        "--repo-dir",
+        dir,
+        ...args,
+      ]);
+    exitCode = Number(Deno.exitCode ?? 0);
+  } catch (cause) {
+    error = cause instanceof Error ? cause.message : String(cause);
+  } finally {
+    console.log = originalLog;
+    Deno.exitCode = 0;
+  }
+  const file = await Deno.readTextFile(path).catch(() => null);
+  return {
+    logs,
+    exitCode,
+    file,
+    dir,
+    ...(error === undefined ? {} : { error }),
+  };
+}
+
+async function removeDir(dir: string): Promise<void> {
+  if (Deno.build.os === "windows") {
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  } else {
+    await Deno.remove(dir, { recursive: true });
+  }
+}
+
+const COMMENTED_V1 =
+  "# eu edge\nport: 9090 # load balancer\nauth:\n  mode: token\n";
+
+Deno.test("checkConfigCommand: a version 1 file reports whether version 2 would load it", async () => {
+  assertEquals((await checkConfigJson("port: 9090\n")).version2, {
+    ready: true,
+    refusals: [],
+  });
+  assertEquals((await checkConfigJson("prot: 9090\n")).version2, {
+    ready: false,
+    refusals: [{ key: "prot", suggestion: "port" }],
+  });
+  assertEquals("version2" in await checkConfigJson("version: 2\n"), false);
+});
+
+Deno.test("checkConfigCommand --upgrade: stamps version 2 in place and keeps every other line", async () => {
+  const run = await runUpgrade(COMMENTED_V1, ["--upgrade"]);
+  try {
+    assertEquals(run.exitCode, 0);
+    assertEquals(run.file, `version: 2\n${COMMENTED_V1}`);
+    const data = JSON.parse(run.logs.at(-1)!);
+    assertEquals(data.fromVersion, 1);
+    assertEquals(data.refusals, []);
+    assertEquals(typeof data.written, "string");
+  } finally {
+    await removeDir(run.dir);
+  }
+});
+
+Deno.test("checkConfigCommand --upgrade: writes nothing and fails when version 2 would refuse a key", async () => {
+  const run = await runUpgrade("prot: 9090\n", ["--upgrade"]);
+  try {
+    assertEquals(run.exitCode, 1);
+    assertEquals(run.file, "prot: 9090\n");
+    const data = JSON.parse(run.logs.at(-1)!);
+    assertEquals(data.written, null);
+    assertEquals(data.refusals, [{ key: "prot", suggestion: "port" }]);
+  } finally {
+    await removeDir(run.dir);
+  }
+});
+
+Deno.test("checkConfigCommand --upgrade --output -: prints the upgraded file and leaves it alone", async () => {
+  const json = await runUpgrade(COMMENTED_V1, ["--upgrade", "--output", "-"]);
+  const log = await runUpgrade(
+    COMMENTED_V1,
+    ["--upgrade", "--output", "-"],
+    "log",
+  );
+  try {
+    assertEquals(json.file, COMMENTED_V1);
+    assertEquals(
+      JSON.parse(json.logs.at(-1)!).text,
+      `version: 2\n${COMMENTED_V1}`,
+    );
+    assertEquals(log.logs.join("\n"), `version: 2\n${COMMENTED_V1}`.trimEnd());
+  } finally {
+    await removeDir(json.dir);
+    await removeDir(log.dir);
+  }
+});
+
+Deno.test("checkConfigCommand --upgrade --output <path>: writes the copy there", async () => {
+  const run = await runUpgrade(COMMENTED_V1, [
+    "--upgrade",
+    "--output",
+    "deploy/serve.yaml",
   ]);
-  assertEquals(restrictionEntries(await checkConfigJson(RESTRICTED, "1")), [
-    "federation.token.create",
-    "federation.made.up",
-  ]);
+  try {
+    assertEquals(run.error, undefined);
+    assertEquals(run.file, COMMENTED_V1);
+    assertEquals(
+      await Deno.readTextFile(join(run.dir, "deploy", "serve.yaml")),
+      `version: 2\n${COMMENTED_V1}`,
+    );
+  } finally {
+    await removeDir(run.dir);
+  }
+});
+
+Deno.test("checkConfigCommand --upgrade: a version 2 file is left as it is, and no file is an error", async () => {
+  const run = await runUpgrade("version: 2\nport: 1\n", ["--upgrade"]);
+  try {
+    assertEquals(run.file, "version: 2\nport: 1\n");
+    assertEquals(JSON.parse(run.logs.at(-1)!).fromVersion, 2);
+  } finally {
+    await removeDir(run.dir);
+  }
+  const missing = await runUpgrade(null, ["--upgrade"]);
+  try {
+    assert(missing.error?.includes("no serve.yaml to upgrade"));
+  } finally {
+    await removeDir(missing.dir);
+  }
 });

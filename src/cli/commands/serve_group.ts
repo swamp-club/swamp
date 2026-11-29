@@ -24,7 +24,7 @@ import {
   selectSubcommandWithRest,
 } from "../command_routes.ts";
 import { SERVE_DESCRIPTION } from "./serve_options.ts";
-import { resolveServeRoutes } from "./serve_routes.ts";
+import { SERVE_ROUTES } from "./serve_routes.ts";
 
 /**
  * rest, the argv after the group word, narrows the group to one subcommand;
@@ -33,7 +33,7 @@ import { resolveServeRoutes } from "./serve_routes.ts";
 export async function createServeCommand(
   rest: readonly string[] = [],
 ): Promise<AnyCommand> {
-  const routes = resolveServeRoutes((name) => Deno.env.get(name));
+  const routes = SERVE_ROUTES;
   // serve declares no global options or error handler, so a shell loses nothing a subcommand sees
   const group: AnyCommand = selectSubcommandWithRest(routes, rest)
     ? new Command().name("serve").description(SERVE_DESCRIPTION)

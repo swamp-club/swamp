@@ -1,5 +1,5 @@
 {
-  "minor": 5,
+  "minor": 6,
   "exports": {
     "sdk": [
       "APP_READY_MESSAGE",

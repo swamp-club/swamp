@@ -687,6 +687,14 @@ export {
   serveRunningRefusal,
 } from "./serve/hub_forget.ts";
 export {
+  ALREADY_FEDERATED_CODE,
+  hubJoin,
+  type HubJoinData,
+  type HubJoinDeps,
+  type HubJoinEvent,
+  type HubJoinInput,
+} from "./serve/hub_join.ts";
+export {
   memberTokenCreate,
   type MemberTokenCreateData,
   type MemberTokenCreateEvent,

@@ -59,9 +59,14 @@ connection outbound; serve never connects to a worker
 precedence: **explicit flag > environment variable > `.swamp/serve.yaml` >
 built-in default**. Only options in `SERVE_ENV_MAP` have an env var (`port` and
 `host` do not). Explicit flags are read from `Deno.args`, so a flag set to its
-default still beats the file (`parseExplicitFlags`). Unknown YAML keys are
-warned about and ignored (`warnUnknownKeys` against `KNOWN_TOP_LEVEL_KEYS`,
-`KNOWN_AUTH_KEYS`, `KNOWN_TLS_KEYS`). A known key of the wrong type — a scalar
+default still beats the file (`parseExplicitFlags`). A file with no `version`
+key, or `version: 1`, is version 1: unknown YAML keys are warned about and
+ignored. `version: 2` means the same settings with the same defaults, refuses an
+unknown key in any mapping the file defines, and is the only version that takes
+a `federation` block ([serve federation](../enablers/serve-federation.md)).
+`swamp serve check-config` lists what version 2 would refuse in a version 1
+file, and `--upgrade` stamps `version: 2` when nothing would be (`--output`
+writes a copy or prints it); serve never rewrites the file itself. A known key of the wrong type — a scalar
 where a list or mapping belongs, or a list entry that is not a string — stops
 `serve` and `serve check-config` with an error naming the key
 (`validateConfigValues`); an empty key is unset. `--config` names another file;

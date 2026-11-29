@@ -40,6 +40,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import { serveHubForgetCommand } from "./serve_hub_forget.ts";
+import { serveHubJoinCommand } from "./serve_hub_join.ts";
 import { openLocalHubLink } from "./serve_hub_local.ts";
 
 // deno-lint-ignore no-explicit-any
@@ -49,7 +50,7 @@ export const serveHubCommand = withRemoteOptions(
   new Command()
     .name("hub")
     .description(
-      "Show this member serve's link to its federation hub and each instance's last check-in",
+      "Show this member serve's link to its federation hub and each instance's last check-in (serve federation is a preview feature)",
     )
     .example("Show the hub link", "swamp serve hub")
     .option(
@@ -96,4 +97,5 @@ export const serveHubCommand = withRemoteOptions(
       }),
     );
   })
+  .command("join", serveHubJoinCommand)
   .command("forget", serveHubForgetCommand);

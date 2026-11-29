@@ -49,7 +49,7 @@ export const serveMemberTokenCreateCommand = withRemoteOptions(
   new Command()
     .name("create")
     .description(
-      "Mint a single-use join token for a member serve; the plaintext is shown once",
+      "Mint a single-use join token for a member serve; the plaintext is shown once, and creating one again for a name replaces the unused token",
     )
     .example(
       "Mint a token for a member named edge-1",

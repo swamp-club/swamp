@@ -1,16 +1,15 @@
 ---
 audience: maintainer, operator
 enables: [serve]
-last-verified: 2026-11-26 @ e2ab2c52e
+last-verified: 2026-11-29 @ ca0e3cf3e
 ---
 
 # Serve Federation
 
 Serve Federation joins swamp serves to a hub. The hub records what each member
-reports about itself. It is being built in five units behind an experimental
-gate. This doc describes slice 1. Unit 1 (the gate, `serve.yaml` version 2 and
-the fingerprint), Unit 2 (the hub) and Unit 3 (the member) are in the code. The
-rest is the design the later units build.
+reports about itself. It is a preview feature: available without any flag, and
+its surface may change as later slices add rollouts. This doc describes slice 1,
+which is all in the code; user docs and acceptance journeys follow it.
 
 ## Goal of slice 1
 
@@ -42,12 +41,12 @@ running jobs on members, and a hub of hubs.
 
 ## Invariants
 
-1. **Gate off means no change.** With `SWAMP_EXPERIMENTAL_FEDERATION` not set to
-   exactly `1`, swamp behaves as it did before slice 1. Commands, help schema,
-   config parsing and warnings, registered types, routes and JSON output are
-   all the same.
+1. **Federation is off unless serve.yaml turns it on.** A serve builds a hub or
+   a member only from a version 2 `serve.yaml` with a `federation` block; any
+   other serve runs, parses and answers exactly as before slice 1.
 2. **Version 1 forever.** A `serve.yaml` with no `version` key, or `version: 1`,
-   parses exactly as before, gate on or off.
+   parses exactly as before. Migration to version 2 is always an explicit act;
+   serve never rewrites a file.
 3. Members pull. The hub never connects out.
 4. The hub changes nothing on a member in slice 1.
 5. A serve is a hub, a member, or neither. There is no hub of hubs.
@@ -63,46 +62,68 @@ running jobs on members, and a hub of hubs.
     the value exactly as received, and join and check-in never refuse a value
     for a control character. The renderers' property test is the guard.
 
-## The experimental gate
+## Release: a preview without a gate
 
-`SWAMP_EXPERIMENTAL_FEDERATION=1` turns the feature on. Any other value, or no
-value, leaves it off. One pure function, `isServeFederationEnabled`, decides
-this from an env lookup. No other code reads the variable.
+Slice 1 was built behind `SWAMP_EXPERIMENTAL_FEDERATION` and released without
+it; the variable is no longer read. Federation is labelled preview in command
+help, here and in the `@swamp/serve-hub` description.
 
-With the gate off:
+- The federation `swamp serve` subcommands (`fingerprint`, `member`, `hub`) are
+  ordinary rows of `SERVE_ROUTES`.
+- `swamp/serve-member` registers on import from `models.ts`, like every other
+  built-in type.
+- `federation:read` is an ordinary app read from platform 1.6.
+  `GATED_APP_READ_CAPABILITIES` stays exported, empty and deprecated, so the
+  platform surface only adds.
+- **Requests stay scoped by role, not folded into the general schema.** Only a
+  serve that built a hub validates the `federation.*` hub requests, through a
+  hub-only request schema, and only a member validates `federation.link.get`.
+  Every other serve refuses them exactly as a made-up request type, and its
+  `serverRequestPayloadFields()` is unchanged. This keeps the request union of a
+  serve that is neither as it was.
 
-- the federation `swamp serve` subcommands are not registered. They live in
-  `SERVE_FEDERATION_ROUTES`, which is added to `SERVE_ROUTES` only with the gate
-  on;
-- `serve.yaml` is parsed by the version 1 path, so `version` and `federation`
-  are unknown keys that are warned about and ignored;
-- `federation` never appears in a reload report;
-- `swamp serve check-config` output is unchanged, including its warnings for
-  `restricted-commands` entries;
-- `swamp/serve-member` is not registered. `models.ts` never imports it, and
-  `registerFederationModelTypes` registers it only with the gate on;
-- no hub is built, so `/federation/v1/*` falls through to the 404 it gets today
-  and its spans carry no route;
-- the `federation.*` requests are refused exactly as a made-up request type is.
-  Only a serve that built a hub validates them, through a hub-only request
-  schema. Every other serve keeps today's schema and today's
-  `serverRequestPayloadFields()`.
+**What changed for a file that already had a `version` key.** Before the
+release, without the gate, `version` was an ignored unknown key. Now it is
+always read: a file that already says `version: 2` becomes strict and its
+`federation` block takes effect, and a version above 2 or a non-integer is
+refused. A file with no `version` key is unaffected, and `version: 1` now loads
+without the "unknown key version" warning.
 
-A hub is built only with the gate on and a version 2 `serve.yaml` with
-`federation.role: hub`.
+## Moving to version 2
 
-The gate fitness test keeps one list of federation surfaces and asserts that
-none is reachable with the gate off. Each unit adds the surfaces it builds.
-The last unit removes the gate and the test together.
-`src/domain/serve/federation_gate.ts`,
-`integration/serve_federation_gate_rules_test.ts`.
+Version 2 means exactly the settings version 1 means, with the same defaults;
+it adds only strictness and the `federation` block. So moving a file is a stamp,
+and a property test holds it: for any file version 2 accepts, the merged serve
+options under version 1 and version 2 are equal. Rollback is safe both ways:
+deleting `version: 2` restores version 1 behaviour, and a swamp without
+federation warns about and ignores `version` and `federation`.
+
+- `swamp serve check-config` reports, for a version 1 file, every key version 2
+  would refuse with its full path and the known key it most resembles, or that
+  the file is ready.
+- `swamp serve check-config --upgrade` stamps `version: 2` as the first key,
+  every other byte kept, only when nothing would be refused; otherwise it writes
+  nothing, lists the keys and exits non-zero. It never deletes a key.
+  `--output <path>` writes a copy and `--output -` prints it, for files swamp
+  cannot write in place.
+- `swamp serve hub join <hub-url> --token-file <path>` is the on-ramp: with no
+  file it writes a minimal version 2 member file; a version 1 file is checked,
+  stamped and given the `federation` block; a file that is already a hub or a
+  member is refused with the way to move. It validates the URL with
+  `validateHubUrl` (never echoing it), checks the token file exists without
+  reading it, and never starts serve.
+- Edits are text edits checked by re-parsing: the result must parse to the
+  original mapping plus exactly the intended change, or nothing is written.
+  Writes are atomic.
+
+`src/serve/serve_config.ts` (`serveConfigVersion2Readiness`),
+`src/serve/serve_config_upgrade.ts`, `src/libswamp/serve/hub_join.ts`.
 
 ## Configuration: `serve.yaml` version 2
 
-- **No `version`, or `version: 1`:** the version 1 parser, gate on or off. In
-  such a file `version` and `federation` stay unknown-key warnings and are
-  ignored, never refused.
-- **`version: 2`, gate on:** every version 1 key keeps its name and meaning. An
+- **No `version`, or `version: 1`:** the version 1 parser. In such a file
+  `federation` stays an unknown-key warning and is ignored, never refused.
+- **`version: 2`:** every version 1 key keeps its name and meaning. An
   unknown key in any mapping whose keys `serve.yaml` defines is an error naming
   the full key path. That covers the top level, `auth`, `tls`, `token-secrets`,
   `audit`, `audit.hmac`, `audit.stores[i]` and its `retention`, `audit.policy`
@@ -150,8 +171,8 @@ allowed and is stored without a trailing slash.
 
 Anything that writes `serve.yaml` back keeps `version` and `federation`.
 `federation` is a restart-only entry in the reload catalogue. It is a merged
-option only with the gate on and a version 2 file. `swamp serve check-config`
-reports the config version with the gate on. `src/serve/serve_config.ts`,
+option only from a version 2 file. `swamp serve check-config` reports the config
+version, and for a version 1 file its version 2 readiness. `src/serve/serve_config.ts`,
 `src/serve/serve_settings_reload.ts`.
 
 ## Domain model
@@ -395,8 +416,7 @@ fails with a named error rather than guess the mode.
 
 ## Protocol (`/federation/v1`)
 
-Plain HTTPS JSON on serve's existing listener. It is mounted only on a hub with
-the gate on.
+Plain HTTPS JSON on serve's existing listener. It is mounted only on a hub.
 
 - `POST /federation/v1/join` takes `{ joinToken, joinId, fingerprint,
   protocolVersion, capabilities }`. It returns `{ memberId, memberName,
@@ -442,8 +462,9 @@ A new resource, `access:swamp/federation`. `read` lists and gets members.
 
 An app reads the live view through the `federation:read` capability, which
 allows `federation.member.list` and `.get` and nothing else, under the viewer's
-`read` on the same resource. It exists only with the gate on: off, `app.yaml`
-naming it is refused as an unknown capability. Member history comes from
+`read` on the same resource. It is an ordinary app read from platform 1.6 (it
+was gated in 1.5), and a serve that is not a hub refuses the two requests as
+unknown. Member history comes from
 `data:read` on `swamp/serve-member`, so viewing it also needs data read on that
 type. See `design/surfaces/apps.md`.
 
@@ -459,8 +480,7 @@ member-only request schema, and is answered by any node.
 
 ## Commands
 
-All are under `swamp serve`, in `SERVE_FEDERATION_ROUTES`, and registered only
-with the gate on.
+All are under `swamp serve`, as ordinary rows of `SERVE_ROUTES`.
 
 | Command                                           | Runs on   | Unit |
 | ------------------------------------------------- | --------- | ---- |
@@ -468,6 +488,8 @@ with the gate on.
 | `swamp serve member token create, list, revoke`   | hub       | 2    |
 | `swamp serve member list, get, remove`            | hub       | 2    |
 | `swamp serve hub`, `swamp serve hub forget`       | member    | 3    |
+| `swamp serve hub join`                            | member    | 5    |
+| `swamp serve check-config --upgrade`              | any repo  | 5    |
 
 `swamp serve fingerprint` prints the fingerprint and its hash. In JSON mode it
 prints `{ fingerprint, hash }` with runtime fields `null`, since only a running
@@ -476,8 +498,8 @@ worker records without starting a server or syncing.
 `src/cli/commands/serve_fingerprint.ts`, `src/libswamp/serve/fingerprint.ts`.
 
 `swamp serve member` sends the `federation.*` requests with `--server`. Without
-it, it opens the store serve uses locally. Local mode refuses unless the gate is
-on and `serve.yaml` is a version 2 hub, on a checkout that writes through
+it, it opens the store serve uses locally. Local mode refuses unless `serve.yaml`
+is a version 2 hub, on a checkout that writes through
 serve, and on a v2 extension datastore, where serve may keep the control-plane
 store remotely. `token create` prints the join token once.
 `src/cli/commands/serve_member*.ts`.
@@ -506,30 +528,33 @@ gets it rather than the writer's lock.
 | 3. Member        | `hub:` config, join, credential storage, the check-in loop, `swamp serve hub`                         |
 | 4.1 Live view    | The live member view in the replies and `swamp serve member list/get`, `federation:read`, client types |
 | 4.2 Hub app      | The `@swamp/serve-hub` dashboard app, built in swamp-extensions, with `[federation:read, data:read]`   |
-| 5. Release       | A live check, removing the gate, user docs, UAT journeys, the bundled skill update, publishing the app |
+| 5. Release       | A live check, removing the gate, the version 2 migration path and `serve hub join`, the bundled skill update, publishing the app |
+| 6. Docs and UAT  | User docs and the swamp-uat journeys                                                                  |
 
 ## Why
 
 | Decision                                                             | Reason                                                                                                                                                                                                                                      |
 | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| An experimental env gate, not long-lived branches                    | Every merge to main ships. The gate lets small changes merge while nobody can reach a half-built feature.                                                                                                                                   |
+| An experimental env gate while it was built, not long-lived branches | Every merge to main ships. The gate let small changes merge while nobody could reach a half-built feature; it was removed at release.                                                                                                                                   |
 | Commands under `swamp serve`                                         | It is a serve feature configured in `serve.yaml`.                                                                                                                                                                                           |
 | HTTPS polling, not a WebSocket                                       | Members pull state. Polling passes load balancers, and slice 2 jobs fit the same pull.                                                                                                                                                      |
 | Member records as swamp data, written only on change                 | History and queries come from the data layer, without a data write per check-in.                                                                                                                                                            |
 | The fingerprint is an allowlist with no hostnames                    | It settles data residency up front. Members are named by the join token.                                                                                                                                                                    |
 | Version 2 closes every mapping `serve.yaml` defines                  | A typo should fail closed. A misspelt webhook `scheme` or `header` silently falls back to default verification in version 1. A misspelt audit sink secret key such as `tokne` sends an empty credential. Only version 2 files are affected. |
 | Workers are a pool field, outside the hash, counted from all records | The hash means "configuration changed". Workers joining or reconnecting are not configuration drift. Counting records keeps it stable across restarts.                                                                                      |
-| Federation routes sit in their own route table                       | The default table stays exactly as before, so the gate-off tree is unchanged. The gated table is added only when the gate is on.                                                                                                            |
-| Join tokens are not a model type                                     | Listing a new type in `CONTROL_PLANE_MODEL_TYPES` would change gate-off behaviour for grants, extensions and requests naming it.                                                                                                            |
+| Federation routes were a separate table until release                | It kept the gate-off tree unchanged while gated; at release the rows joined `SERVE_ROUTES`.                                                                                                            |
+| Join tokens are not a model type                                     | Listing a new type in `CONTROL_PLANE_MODEL_TYPES` would change behaviour for grants, extensions and requests naming it on every serve.                                                                                                            |
 | Credential hashes in the control-plane store, not the member record  | The record is user data, readable with `data:read`. It holds no secret or hash of one.                                                                                                                                                      |
-| `swfm1.<memberId>.<secret>` credentials                              | The member id finds the hash without a scan. The prefix is not reserved as a token name, so gate-off token handling is unchanged.                                                                                                           |
+| `swfm1.<memberId>.<secret>` credentials                              | The member id finds the hash without a scan. The prefix is not reserved as a token name, so token handling on other serves is unchanged.                                                                                                           |
 | Last-seen times outside the record                                   | A check-in would otherwise write a data version every 30 seconds.                                                                                                                                                                           |
 | Runtime facts in the seen record                                     | The live view needs them, and the write already happens each check-in; in the record they would add a data version.                                                                                                                         |
 | Live state through `federation:read`, history through `data:read`    | An app needs current last-seen times, which data never holds. Replaces the earlier decision that the app needs only `data:read`.                                                                                                            |
-| The app gate decided at `app.yaml` parse, not in the SDK             | The broker runs in the browser and cannot see the gate; a grant only exists for a descriptor serve accepted.                                                                                                                                |
+| `federation:read` gated at `app.yaml` parse while gated, ungated at platform 1.6 | The broker runs in the browser and could not see the gate; at release the capability joined the ordinary reads, and the minor bump gives an older swamp a version message, not "unknown capability". |                                                                                                                                |
 | Instance ids are UUIDs, at most 64 per member                        | Untrusted ids build control-plane keys, and one member cannot grow its record without bound.                                                                                                                                                |
 | The burst limit on join only                                         | A member's instances check in from one address. Failed check-ins still count, per member and address.                                                                                                                                       |
 | A hub-only request schema                                            | With no hub, today's schema and payload-field list apply, so `federation.*` gets today's `invalid_request`.                                                                                                                                 |
+| Version 1 `serve.yaml` stays supported; migration is explicit        | Existing serves must not break or be nagged. Joining a hub is when people need version 2, so `serve hub join` does it for them; `check-config --upgrade` covers the rest. Serve never rewrites a file. |
+| Edits to `serve.yaml` are text edits checked by re-parsing           | Comments, quoting and layout are the operator's; a YAML round trip would rewrite them. The re-parse refuses any edit that would change another setting. |
 | Span routes for `/federation/v1/*` only on a hub                     | The fixed route table stays as before. Elsewhere those paths are unknown and carry no route.                                                                                                                                                |
 | No new v3 write intents                                              | Member writes are model-method `data.save` writes, and token and credential writes are control-plane writes, admin by type.                                                                                                                 |
 | Join spends the token first; remove marks the record first           | A crash never leaves a reusable token or a credential for a removed member.                                                                                                                                                                 |
