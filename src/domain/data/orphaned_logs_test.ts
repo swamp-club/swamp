@@ -52,7 +52,7 @@ Deno.test("scanOrphanedLogs: reports a log whose result is gone, and only that l
 
     assertEquals(
       orphans.map((o) => [o.modelId, o.dataName, o.version, o.reason]),
-      [[modelId, "log", 2, "missing"]],
+      [[modelId, "log", 2, "mismatched"]],
     );
     assertEquals(orphans[0].modelName, BEHAVIOR_NAME);
     assertStringIncludes(
