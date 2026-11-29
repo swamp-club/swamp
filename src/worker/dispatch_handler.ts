@@ -219,10 +219,11 @@ export function buildRunnerBootstrapParams(
   >,
   scratchDirPath?: string,
 ): RunnerBootstrapParams {
+  const dataPlaneCapabilities = [...(options.dataPlaneCapabilities?.() ?? [])];
   return {
     sessionCredential: dispatchCredential ?? options.sessionCredential(),
     dataPlaneUrl: options.dataPlaneUrl(),
-    dataPlaneCapabilities: [...(options.dataPlaneCapabilities?.() ?? [])],
+    ...(dataPlaneCapabilities.length > 0 ? { dataPlaneCapabilities } : {}),
     cacheDirPath: options.cacheDirPath,
     ...(scratchDirPath !== undefined ? { scratchDirPath } : {}),
     dispatch: params,

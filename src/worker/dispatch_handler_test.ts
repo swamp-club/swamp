@@ -616,8 +616,5 @@ Deno.test("buildRunnerBootstrapParams: carries the data plane capabilities serve
     dataPlaneUrl: () => "https://orch.internal:4443/",
     cacheDirPath: "/tmp/test-cache",
   });
-  assertEquals(
-    RunnerBootstrapParamsSchema.parse(none).dataPlaneCapabilities,
-    [],
-  );
+  assertEquals("dataPlaneCapabilities" in none, false);
 });
