@@ -192,7 +192,7 @@ Deno.test("ModelResolver: file.contents of a referenced log reads the whole log"
 Deno.test("ModelResolver: a model's file record of a referenced log names the resolved copy, with its stored size", async () => {
   await withReferencedLog(async (f) => {
     const ctx = await f.resolver.buildContext(new RunSensitiveValues());
-    await ctx.data!.prepare!('model.sh.file.log.log.path');
+    await ctx.data!.prepare!("model.sh.file.log.log.path");
     const file = ctx.model.sh.file!.log.log;
     assert(inCopies(f, file.path), file.path);
     assertEquals(await Deno.readTextFile(file.path), f.expected);
@@ -219,6 +219,9 @@ Deno.test("ModelResolver: a log whose output is gone keeps its stored path inste
       record.path,
       f.dataRepo.getContentPath(type, f.modelId, "log", f.logVersion),
     );
-    assertEquals(decoder.decode(await Deno.readFile(record.path)), decoder.decode(f.stored));
+    assertEquals(
+      decoder.decode(await Deno.readFile(record.path)),
+      decoder.decode(f.stored),
+    );
   });
 });

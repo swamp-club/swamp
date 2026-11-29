@@ -53,7 +53,11 @@ function shellData(
     contentType,
     lifetime: "infinite",
     garbageCollection: 10,
-    tags: { type: name === "log" ? "file" : "resource", specName: name, ...tags },
+    tags: {
+      type: name === "log" ? "file" : "resource",
+      specName: name,
+      ...tags,
+    },
     ownerDefinition: { ownerType: "model-method", ownerRef: "run" },
   });
 }
@@ -223,7 +227,7 @@ Deno.test("materialiseReadablePath: with no catalog checksum the key uses the st
     listVersions: (...args) => run.repo.listVersions(...args),
     streamStored: (...args) => run.repo.streamStored(...args),
     getStoredContent: (...args) => run.repo.getStoredContent(...args),
-    ensureContentLocal: (...args) => run.repo.ensureContentLocal(...args),
+    ensureContentLocal: (t, m, n, v) => run.repo.ensureContentLocal(t, m, n, v),
   };
   const store = new MemoryCopyStore();
   const path = await materialiseReadablePath(
