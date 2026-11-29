@@ -1492,6 +1492,28 @@ Deno.test("streamOutput: a spool that cannot be created leaves the output in mem
   }
 });
 
+Deno.test("streamOutput: after a spool fails the output stays in memory without trying another spool", async () => {
+  const root = await Deno.makeTempDir({ prefix: "swamp-spool-once-" });
+  try {
+    let opens = 0;
+    const output = await streamOutput(fallbackStream(), undefined, undefined, {
+      normalizeCrlf: true,
+      spool: {
+        dir: join(root, "spool"),
+        pastBytes: 1,
+        open: () => {
+          opens++;
+          return Promise.reject(new Error("Permission denied (os error 13)"));
+        },
+      },
+    });
+    assertEquals(typeof output, "string");
+    assertEquals(opens, 1);
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
 Deno.test("streamOutput: a spool write failing at any point, a partial write included, brings the output back into memory unchanged and leaves no spool", async () => {
   const root = await Deno.makeTempDir({ prefix: "swamp-spool-full-" });
   try {
