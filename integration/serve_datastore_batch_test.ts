@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assert, assertEquals } from "@std/assert";
+import { stringify as stringifyYaml } from "@std/yaml";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { partitionOf } from "../src/domain/datastore_v3/partition_key.ts";
 import { Commit } from "../src/domain/datastore_v3/commit.ts";
@@ -25,6 +26,7 @@ import { MAX_BATCH_COMMITS } from "../src/infrastructure/datastore_v3/serve_data
 import { grant } from "./serve_request_harness.ts";
 import type { Grant } from "../src/domain/models/access/grant_model.ts";
 import {
+  blobSaveOps,
   call,
   commitBody,
   fencedLease,
@@ -482,6 +484,167 @@ Deno.test({
       });
       assertEquals(malformed.status, 400);
       assertEquals(server.locks.list().length, 0, "no lease was granted");
+    });
+  },
+});
+
+async function dataCommitFor(
+  server: Server,
+  modelId: string,
+): Promise<Uint8Array> {
+  const content = new TextEncoder().encode(crypto.randomUUID());
+  return commitBody({
+    expectedSeq: 0,
+    txnId: crypto.randomUUID(),
+    ops: await blobSaveOps(server, "vpc", 1, content, modelId),
+    chunks: [{ sha256: await sha256Hex(content), size: content.length }],
+  }, [content]);
+}
+
+function modelPartitionOf(server: Server, id: string): string {
+  return partitionOf({ kind: "model", type: server.modelType, id }).toString();
+}
+
+function countApplyingCatchUps(server: Server): { count: number } {
+  const counted = { count: 0 };
+  const v3 = server.v3;
+  const original = v3.catchUp.bind(v3);
+  Object.assign(v3, {
+    catchUp: async (...args: Parameters<typeof v3.catchUp>) => {
+      const before = v3.readModel.cursor();
+      await original(...args);
+      if (v3.readModel.cursor() > before) counted.count++;
+    },
+  });
+  return counted;
+}
+
+Deno.test({
+  name:
+    "datastore batch: commits to distinct behaviors are caught up into serve's read model once for the batch, not once each",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withServer(writer(), async (server) => {
+      const ids = Array.from({ length: 8 }, () => crypto.randomUUID());
+      const commits = await Promise.all(
+        ids.map((id) => dataCommitFor(server, id)),
+      );
+      const catchUps = countApplyingCatchUps(server);
+      const batch = await postBatch(server, "alice-token", commits, {
+        partitions: ids.map((id) => modelPartitionOf(server, id)),
+      });
+      assertEquals(batch.status, 200, JSON.stringify(batch.json));
+      assertEquals(
+        batch.results.map((result) => result.status),
+        ids.map(() => 200),
+      );
+      assert(
+        batch.results.every((result) => result.body.warning === undefined),
+      );
+      assertEquals(catchUps.count, 1);
+      assertEquals(
+        server.v3.readModel.cursor(),
+        server.v3.commitStore.lastCursor(),
+      );
+    });
+  },
+});
+
+function runRecordCommit(workflowId: string, runId: string): Uint8Array {
+  const bytes = new TextEncoder().encode(stringifyYaml({
+    id: runId,
+    workflowId,
+    workflowName: "deploy",
+    status: "running",
+    tags: {},
+    jobs: [],
+    initiatedBy: "user:caller",
+  }));
+  return commitBody({
+    expectedSeq: 0,
+    txnId: crypto.randomUUID(),
+    ops: [{
+      kind: "put",
+      intent: { kind: "run.create", run: { workflowId, runId } },
+      key: `workflow-runs/${workflowId}/workflow-run-${runId}.yaml`,
+      inline: btoa(String.fromCharCode(...bytes)),
+    }],
+    chunks: [],
+  });
+}
+
+Deno.test({
+  name:
+    "datastore batch: a run id an earlier commit of the batch claimed is refused to another workflow as the single route refuses it",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const runs = [
+      grant({
+        actions: ["read", "run"],
+        resource: { kind: "workflow", pattern: "*" },
+      }),
+    ];
+    await withServer(
+      runs,
+      async (server) => {
+        const runId = crypto.randomUUID();
+        const [first, second, alone] = [
+          crypto.randomUUID(),
+          crypto.randomUUID(),
+          crypto.randomUUID(),
+        ];
+        const runPartition = (workflowId: string) =>
+          partitionOf({ kind: "run", workflowId, runId }).toString();
+        const batch = await postBatch(server, "alice-token", [
+          runRecordCommit(first, runId),
+          runRecordCommit(second, runId),
+        ], { partitions: [runPartition(first), runPartition(second)] });
+        assertEquals(batch.status, 200, JSON.stringify(batch.json));
+        const single = await post(
+          `${server.url}/partitions/${
+            encodeURIComponent(runPartition(alone))
+          }/commits`,
+          "alice-token",
+          runRecordCommit(alone, runId),
+        );
+        assertEquals(
+          batch.results.map((result) => [result.status, result.body.code]),
+          [[200, undefined], [single.status, single.json.code]],
+          JSON.stringify(batch.results),
+        );
+      },
+      undefined,
+      { managedConfig: true },
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "datastore batch: a batch whose closing catch-up fails answers each commit it deferred as landed, with the catch-up warning",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withServer(writer(), async (server) => {
+      const ids = [crypto.randomUUID(), crypto.randomUUID()];
+      const commits = await Promise.all(
+        ids.map((id) => dataCommitFor(server, id)),
+      );
+      // the read model is current for both partitions, so only the batch's
+      // own closing catch-up runs
+      Object.assign(server.v3, {
+        catchUp: () => Promise.reject(new Error("read model unavailable")),
+      });
+      const batch = await postBatch(server, "alice-token", commits, {
+        partitions: ids.map((id) => modelPartitionOf(server, id)),
+      });
+      assertEquals(batch.status, 200, JSON.stringify(batch.json));
+      assertEquals(
+        batch.results.map((result) => [result.status, result.body.warning]),
+        [[200, "catch_up_failed"], [200, "catch_up_failed"]],
+      );
     });
   },
 });
