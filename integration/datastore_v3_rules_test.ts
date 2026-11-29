@@ -585,12 +585,12 @@ const CHECKPOINT = /wal_(?:auto)?checkpoint/i;
 const PINNED_V3_CHECKPOINTS: readonly string[] = [
   // A restored temp file, never replicated, checkpointed so it holds the whole
   // database before an install renames it into place.
-  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:4472",
+  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:4513",
   // Off on every open connection before this node's sidecar starts on a copy
   // a serve follower opened with the default.
-  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:4716",
+  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:4757",
   // Auto-checkpoint off on a copy Litestream replicates (swamp-club#3935).
-  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:4751",
+  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:4792",
 ];
 
 Deno.test("datastore v3: no v3 code forces or tunes a WAL checkpoint", async () => {

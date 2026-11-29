@@ -745,6 +745,8 @@ export interface SqliteCommitStoreOptions {
   readonly follower?: boolean;
   /** for tests: called before each step of {@link SqliteCommitStore.installFileFrom}; a throw is a fault there */
   readonly installFault?: (step: InstallFileStep) => void;
+  /** for tests: awaited between the pages of a paged commit read */
+  readonly betweenReadPages?: () => Promise<void>;
 }
 
 export type InstallFileStep =
@@ -881,6 +883,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
   /** moves whenever the file under the connection is replaced: by rename or by rows */
   #generation = 0;
   #installFault: ((step: InstallFileStep) => void) | undefined;
+  #betweenReadPages: (() => Promise<void>) | undefined;
   readonly #cachedPartitions: number;
   readonly #snapshotInterval: number;
   /** Rebuilt partitions, least recently used first. */
@@ -1119,6 +1122,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     store.#gate = connection.gate;
     store.#replicated = options.replicated === true;
     store.#installFault = options.installFault;
+    store.#betweenReadPages = options.betweenReadPages;
     store.#connectionKey = key;
     let connections = storeConnections.get(key);
     if (connections === undefined) {
@@ -3087,6 +3091,29 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     this.#assertOpen();
     requirePositive(fromSeq, "fromSeq");
     requirePositive(limit, "limit");
+    for (let attempt = 1;; attempt++) {
+      const read = await this.#readPartitionOfNamesOnce(
+        namespace,
+        partition,
+        fromSeq,
+        limit,
+        names,
+      );
+      if (read !== undefined) return read;
+      if (attempt === REPLACED_READ_ATTEMPTS) {
+        throw new CommitStoreReplacedError();
+      }
+    }
+  }
+
+  /** undefined when the file was replaced mid-read: its pages are dropped */
+  async #readPartitionOfNamesOnce(
+    namespace: string,
+    partition: PartitionKey,
+    fromSeq: number,
+    limit: number,
+    names: ReadonlySet<string>,
+  ): Promise<PartitionPageOfNames | undefined> {
     // in pieces, each checked from where it starts; filled to the limit, so a
     // short page still means the partition's end
     const slice = new TimeSlice(undefined, FOLD_SLICE_MS);
@@ -3096,11 +3123,10 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     let from = fromSeq;
     while (seqs.length < limit) {
       if (slice.over) await slice.next();
+      if (from !== fromSeq) await this.#betweenReadPages?.();
       const want = Math.min(REBUILD_PAGE, limit - seqs.length);
       const rows = this.#readTransaction(() => {
-        if (this.#generation !== generation) {
-          throw new CommitStoreReplacedError();
-        }
+        if (this.#generation !== generation) return undefined;
         const compacted = this.#compactedSeq(namespace, partition.toString());
         if (from <= compacted) {
           throw new CommitsCompactedError(
@@ -3116,6 +3142,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
           want,
         ) as unknown as CommitRow[];
       });
+      if (rows === undefined) return undefined;
       for (const row of rows) {
         if (slice.over) await slice.next();
         seqs.push(row.seq);
@@ -3231,6 +3258,20 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
       throw new Error(`cursor must be a non-negative integer: ${cursor}`);
     }
     requirePositive(limit, "limit");
+    for (let attempt = 1;; attempt++) {
+      const read = await this.#changesSinceOnce(cursor, limit);
+      if (read !== undefined) return read;
+      if (attempt === REPLACED_READ_ATTEMPTS) {
+        throw new CommitStoreReplacedError();
+      }
+    }
+  }
+
+  /** undefined when the file was replaced mid-read: its pages are dropped */
+  async #changesSinceOnce(
+    cursor: number,
+    limit: number,
+  ): Promise<CommitChange[] | undefined> {
     // read in pieces, each checked against the point from where it starts:
     // stored commits above the point never change, so the pieces join up
     const changes: CommitChange[] = [];
@@ -3239,11 +3280,10 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     let from = cursor;
     while (changes.length < limit) {
       if (slice.over) await slice.next();
+      if (from !== cursor) await this.#betweenReadPages?.();
       const want = Math.min(REBUILD_PAGE, limit - changes.length);
       const rows = this.#readTransaction(() => {
-        if (this.#generation !== generation) {
-          throw new CommitStoreReplacedError();
-        }
+        if (this.#generation !== generation) return undefined;
         const point = this.#point();
         if (from < point) {
           throw new CommitsCompactedError(
@@ -3253,6 +3293,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
         }
         return this.#selectChanges.all(from, want) as unknown as CommitRow[];
       });
+      if (rows === undefined) return undefined;
       for (const row of rows) {
         if (slice.over) await slice.next();
         changes.push({ cursor: row.cursor, commit: await parseRow(row) });
@@ -4838,6 +4879,9 @@ export const BASE_INDEX_SLICE: BaseIndexSlice = {
 };
 
 const BASE_INDEX_BUILD_ATTEMPTS = 3;
+
+// a paged read restarted on a file replaced this often gives up, retryable
+const REPLACED_READ_ATTEMPTS = 3;
 
 function yieldToLoop(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));

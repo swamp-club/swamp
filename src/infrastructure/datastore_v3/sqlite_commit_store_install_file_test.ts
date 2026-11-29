@@ -30,6 +30,7 @@ import {
   savePut,
   versionOp,
 } from "../../domain/datastore_v3/v3_test_helpers.ts";
+import { CommitsCompactedError } from "../../domain/datastore_v3/commit_store.ts";
 import { commitsDbGatePath } from "./commits_db_gate.ts";
 import {
   COMMIT_STORE_SCHEMA_NEWER_CODE,
@@ -501,45 +502,116 @@ Deno.test("SqliteCommitStore.installFileFrom: a base index cached or being built
   });
 });
 
-Deno.test("SqliteCommitStore.changesSince and readPartitionOfNames: a read that straddles an install throws a retryable error (swamp-club#5196)", async () => {
+async function commitsOf(prefix: string, count: number): Promise<Commit[]> {
   const commits: Commit[] = [];
-  for (let seq = 1; seq <= 120; seq++) {
-    commits.push(await save("a", seq, `old-${seq}`));
+  for (let seq = 1; seq <= count; seq++) {
+    commits.push(await save("a", seq, `${prefix}-${seq}`));
   }
-  const readers = {
-    changes: (store: SqliteCommitStore) => store.changesSince(0, 1000),
-    names: (store: SqliteCommitStore) =>
-      store.readPartitionOfNames("", modelPartition(), 1, 1000, new Set(["a"])),
-  };
+  return commits;
+}
+
+const PAGED_READERS = {
+  changes: async (store: SqliteCommitStore) =>
+    (await store.changesSince(0, 500)).map((change) => change.commit),
+  names: async (store: SqliteCommitStore) =>
+    (await store.readPartitionOfNames(
+      "",
+      modelPartition(),
+      1,
+      500,
+      new Set(["a"]),
+    )).changes.map((change) => change.commit),
+};
+
+/** the old file stays open beside the store for "rows", so the install copies */
+async function withPagedReadInstall(
+  fn: (
+    store: SqliteCommitStore,
+    temp: string,
+    label: string,
+    read: (store: SqliteCommitStore) => Promise<Commit[]>,
+  ) => Promise<void>,
+): Promise<void> {
+  const old = await commitsOf("old", 120);
   await withDir(async (dir) => {
     for (const how of ["rename", "rows"] as const) {
-      for (const [reader, read] of Object.entries(readers)) {
+      for (const [reader, read] of Object.entries(PAGED_READERS)) {
         const target = join(dir, `${how}-${reader}.db`);
-        const temp = join(dir, `${how}-${reader}-restored.db`);
-        const store = await openWith(target, commits);
+        const store = await openWith(target, old);
         const other = how === "rows"
           ? SqliteCommitStore.open(target)
           : undefined;
         try {
-          await restoredFile(temp, await newContent());
-          const reading = read(store);
-          const installed = store.installFileFrom(temp);
-          const error = await assertRejects(
-            () => reading,
-            CommitStoreReplacedError,
-          );
-          assertEquals(error.retryable, true);
-          await installed;
-          const again = await read(store);
-          assertEquals(
-            "seqs" in again ? again.seqs.length : again.length,
-            2,
+          await fn(
+            store,
+            join(dir, `${how}-${reader}-restored.db`),
             `${how} ${reader}`,
+            read,
           );
         } finally {
           await other?.close();
           await store.close();
         }
+      }
+    }
+  });
+}
+
+Deno.test("SqliteCommitStore.changesSince and readPartitionOfNames: a read that straddles an install restarts on the new file and answers its commits alone (swamp-club#5196)", async () => {
+  const fresh = await commitsOf("new", 130);
+  await withPagedReadInstall(async (store, temp, label, read) => {
+    await restoredFile(temp, fresh);
+    const reading = read(store);
+    const installed = store.installFileFrom(temp);
+    const commits = await reading;
+    await installed;
+    assertEquals(
+      commits.map((commit) => commit.txnId),
+      fresh.map((commit) => commit.txnId),
+      label,
+    );
+  });
+});
+
+Deno.test("SqliteCommitStore.changesSince and readPartitionOfNames: a read that straddles an install of a file compacted past where it started is refused as compacted (swamp-club#5196)", async () => {
+  const fresh = await commitsOf("new", 130);
+  await withPagedReadInstall(async (store, temp, label, read) => {
+    const restored = await openWith(temp, fresh);
+    await restored.compactHistory(60);
+    await restored.close();
+    const reading = read(store);
+    const installed = store.installFileFrom(temp);
+    await assertRejects(() => reading, CommitsCompactedError, undefined, label);
+    await installed;
+  });
+});
+
+Deno.test("SqliteCommitStore.changesSince and readPartitionOfNames: a read whose file is replaced on every attempt gives up after three, retryably (swamp-club#5196)", async () => {
+  const old = await commitsOf("old", 120);
+  await withDir(async (dir) => {
+    for (const [reader, read] of Object.entries(PAGED_READERS)) {
+      const target = join(dir, `${reader}.db`);
+      const temp = join(dir, `${reader}-restored.db`);
+      await restoredFile(temp, await commitsOf("new", 120));
+      let installs = 0;
+      const store: SqliteCommitStore = await openWith(target, old, {
+        betweenReadPages: async () => {
+          installs++;
+          await store.installFileFrom(temp);
+        },
+      });
+      // a second connection keeps the temp in place: each install copies it
+      const other = SqliteCommitStore.open(target);
+      try {
+        const error = await assertRejects(
+          () => read(store),
+          CommitStoreReplacedError,
+        );
+        assertEquals(error.retryable, true, reader);
+        assertEquals(installs, 3, reader);
+      } finally {
+        await other.close();
+        await store.close();
       }
     }
   });
