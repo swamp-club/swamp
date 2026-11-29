@@ -188,7 +188,8 @@ Deno.test({
       const a = await world.machine("a");
       await a.send({ kind: "write", commits: 2, close: true });
       const f = await world.machine("f", { captureSpans: true });
-      assertEquals((await read(f)).commits, 2);
+      // as serve's follower: restored, its handle kept open for the feed
+      assertEquals(await f.send({ kind: "refresh" }), 2);
       await a.send({ kind: "lease", ttlMs: 1_500 });
       await a.send({ kind: "write", commits: 1, close: false });
       await a.send({ kind: "confirm" });
@@ -199,7 +200,8 @@ Deno.test({
         close: false,
         data: { model, name: "dropped" },
       });
-      const fed = await a.send({ kind: "changes", since: 2 }) as {
+      // a closing sync would publish the commit as acknowledged
+      const fed = await a.send({ kind: "changes", since: 2, open: true }) as {
         cursor: number;
         commit: unknown;
       }[];
@@ -230,10 +232,8 @@ Deno.test({
         [4],
         "the takeover's commit sits at the dropped one's cursor",
       );
-      assertEquals(await f.send({ kind: "readModel" }), {
-        cursor: 4,
-        populated: true,
-      });
+      // caught up from the restored copy's last position, not the dropped one's
+      assertEquals(await f.send({ kind: "refresh" }), 4);
       const after = await f.send({ kind: "dataFiles" }) as string[];
       assertEquals(
         after.some((file) => file.endsWith(`${model}/dropped/1/raw`)),

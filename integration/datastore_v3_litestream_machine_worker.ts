@@ -135,7 +135,12 @@ export type MachineRequest =
   | { readonly kind: "dataFiles" }
   /** the open copy's high-water cursor, without making it current */
   | { readonly kind: "highWater" }
-  | { readonly kind: "changes"; readonly since: number }
+  | {
+    readonly kind: "changes";
+    readonly since: number;
+    /** read from the open copy as it is: no refresh, and no closing sync */
+    readonly open?: boolean;
+  }
   /** as a serve follower applies a frame of its leader's feed, once its hold is lost */
   | { readonly kind: "follow"; readonly changes: readonly LeaderChange[] }
   /** as a serve follower restores its copy when its feed is not current */
@@ -521,10 +526,12 @@ async function handle(request: MachineRequest): Promise<unknown> {
         .highWaterMark().cursor;
     case "changes":
       return await inEnv(async () => {
-        await ensureV3CopyCurrent(init!.repoDir, config(), "read");
+        if (request.open !== true) {
+          await ensureV3CopyCurrent(init!.repoDir, config(), "read");
+        }
         const changes = await v3DatastoreFor(init!.repoDir, config())
           .commitStore.changesSince(request.since, 1000);
-        await closeV3Datastores();
+        if (request.open !== true) await closeV3Datastores();
         return changes.map((change) => ({
           cursor: change.cursor,
           commit: change.commit.toJSON(),

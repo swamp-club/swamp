@@ -369,6 +369,11 @@ async function runCase(c: Case, paths: unknown[]): Promise<void> {
         await env.store.compactHistory(pick);
       }
       const tail = droppedTailOf(commitsDbOf(env), restoredPath);
+      // a restored copy compacted whole holds no commit to compare with
+      if (c.compact === "restored" && pick > 0 && pick === restoredMax) {
+        assertEquals(tail, undefined);
+        return;
+      }
       assert(tail !== undefined, "a dropped tail is read before the install");
       assertEquals(tail.restoredMax, restoredMax);
       await env.store.installFileFrom(restoredPath);

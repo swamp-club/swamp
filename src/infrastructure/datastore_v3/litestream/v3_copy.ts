@@ -387,18 +387,28 @@ async function makeV3CopyCurrentNow(
             .debug`Counting the commits a restore drops from ${target} failed: ${error}`;
         }
         if (cursor > 0) {
-          try {
-            diverged = divergesThrough(target, temp, cursor);
-          } catch {
-            // unjudged, the read model is rebuilt
-            diverged = true;
-          }
           // read now: the install replaces the only file that holds them
           try {
             droppedTail = droppedTailOf(target, temp);
           } catch (error) {
             logger
               .debug`Reading the commits a restore drops from ${target} failed: ${error}`;
+          }
+          // a tail read agrees with the restored copy through its last
+          // position, so only a dropped commit at or below the cursor diverges
+          // and the history is not compared a second time
+          if (droppedTail !== undefined) {
+            diverged = cursor > droppedTail.restoredMax &&
+              droppedTail.partitions.some((partition) =>
+                (partition.minCursor ?? Infinity) <= cursor
+              );
+          } else {
+            try {
+              diverged = divergesThrough(target, temp, cursor);
+            } catch {
+              // unjudged, the read model is rebuilt
+              diverged = true;
+            }
           }
         }
       });
