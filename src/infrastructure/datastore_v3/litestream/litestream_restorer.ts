@@ -40,6 +40,10 @@ import {
 } from "../sqlite_commit_store.ts";
 import { commitsDbGatePath } from "../commits_db_gate.ts";
 import {
+  prewarmForRecovery,
+  type RecoveryPrewarmOptions,
+} from "../recovery_prewarm.ts";
+import {
   litestreamReplicaPath,
   litestreamStateDirName,
   renderLitestreamRestoreConfig,
@@ -139,6 +143,7 @@ export async function restoreV3Copy(
       lineageFence: request.head.fence,
       replicaType: request.replica.type,
       signal,
+      prewarm: {},
     });
     request.signal?.throwIfAborted();
     const truncated = await withSpan(
@@ -191,6 +196,12 @@ export interface RestoreAndCheckRequest {
   readonly lineageFence: number;
   readonly replicaType: LitestreamReplicaType;
   readonly signal: AbortSignal;
+  /**
+   * reads the restored file sequentially before its integrity check; a copy's
+   * restore asks for it, the writer's own replica check does not, so it never
+   * evicts the leader's hot pages
+   */
+  readonly prewarm?: Pick<RecoveryPrewarmOptions, "availableMemory">;
 }
 
 /**
@@ -242,6 +253,25 @@ export async function restoreAndCheck(
     );
   }
   request.signal.throwIfAborted();
+  if (request.prewarm !== undefined) {
+    const prewarm = request.prewarm;
+    await withSpan(
+      "swamp.datastore.v3.restore.prewarm",
+      {},
+      async (span) => {
+        const report = await prewarmForRecovery({
+          paths: [request.temp],
+          signal: request.signal,
+          ...prewarm,
+        });
+        span.setAttribute(
+          "swamp.datastore.v3.restore.prewarm.bytes_read",
+          report.bytesRead,
+        );
+      },
+    );
+    request.signal.throwIfAborted();
+  }
   await withSpan(
     "swamp.datastore.v3.restore.integrity_check",
     {},

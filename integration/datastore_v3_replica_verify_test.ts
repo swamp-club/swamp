@@ -37,6 +37,10 @@ import {
   writeCopyState,
 } from "../src/infrastructure/datastore_v3/litestream/replication_files.ts";
 import { verifyReplica } from "../src/infrastructure/datastore_v3/litestream/replica_verifier.ts";
+import {
+  findSpan,
+  withCapturedSpans,
+} from "../src/infrastructure/tracing/span_test_helpers.ts";
 import { readNewestSnapshotTxid } from "../src/infrastructure/datastore_v3/litestream/replica_snapshot.ts";
 import { lineageRegistryFor } from "../src/infrastructure/datastore_v3/litestream/v3_copy.ts";
 import {
@@ -512,6 +516,62 @@ Deno.test({
         assertEquals(await verifyLeftovers(paths), []);
         assertEquals(await readReplicaVerification(paths), undefined);
       }
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+    }
+  },
+});
+
+Deno.test({
+  name:
+    "v3 replica check: the writer's own replica check reads nothing ahead of its integrity check (swamp-club#5196)",
+  ignore: Deno.build.os === "windows",
+  async fn() {
+    // Under /tmp: the replication paths include a control socket, and
+    // macOS TMPDIR is too long for one.
+    const dir = await Deno.realPath(
+      await Deno.makeTempDir({ dir: "/tmp", prefix: "swamp-verify-prewarm-" }),
+    );
+    try {
+      const commitsDb = join(dir, "ds", "commits.db");
+      await Deno.mkdir(dirname(commitsDb));
+      const paths = await replicationPathsFor(commitsDb, join(dir, "priv"));
+      await ensureSharedDir(paths);
+      await ensurePrivateDir(paths);
+      await writeCopyState(paths, {
+        replicaRoot: "file:/r",
+        lineageFence: 2,
+        txid: "0000000000000005",
+      });
+      const source = join(dir, "source.db");
+      const db = new DatabaseSync(source);
+      try {
+        db.exec("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);");
+      } finally {
+        db.close();
+      }
+      const binary = join(dir, "litestream");
+      await Deno.writeTextFile(
+        binary,
+        `#!/bin/sh\nwhile [ "$1" != "-o" ]; do shift; done\ncp "${source}" "$2"\n`,
+      );
+      await Deno.chmod(binary, 0o755);
+      await withCapturedSpans(async (spans) => {
+        const verdict = await verifyReplica({
+          paths,
+          lineageFence: 2,
+          replicaType: "file",
+          binary,
+          now: () => Date.now(),
+          signal: new AbortController().signal,
+        });
+        assertEquals(verdict?.ok, true);
+        findSpan(spans, "swamp.datastore.v3.restore.integrity_check");
+        assertEquals(
+          spans.filter((span) => span.name.endsWith(".prewarm")).length,
+          0,
+        );
+      });
     } finally {
       await Deno.remove(dir, { recursive: true });
     }

@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
 import type { LineageHead } from "../src/domain/datastore_v3/published_lineage.ts";
@@ -29,12 +34,14 @@ import {
 import { SqliteCommitStore } from "../src/infrastructure/datastore_v3/sqlite_commit_store.ts";
 import {
   installByRename,
+  restoreAndCheck,
   restoreV3Copy,
   V3RestoredDatabaseCorruptError,
   V3RestoreError,
 } from "../src/infrastructure/datastore_v3/litestream/litestream_restorer.ts";
 import {
   findSpan,
+  type ReadableSpan,
   withCapturedSpans,
 } from "../src/infrastructure/tracing/span_test_helpers.ts";
 
@@ -491,6 +498,82 @@ Deno.test({
       );
       assertStringIncludes(overdue.message, "did not finish");
       assertEquals(await leftovers(dir), []);
+    });
+  },
+});
+
+function nanos([seconds, nanoseconds]: ReadableSpan["startTime"]): bigint {
+  return BigInt(seconds) * 1_000_000_000n + BigInt(nanoseconds);
+}
+
+Deno.test({
+  name:
+    "restoreV3Copy: the restored file is read sequentially before its integrity check (swamp-club#5196)",
+  ignore,
+  async fn() {
+    await withDir(async (dir) => {
+      await storeWith(join(dir, "source.db"), 5);
+      await withCapturedSpans(async (spans) => {
+        await restore(dir, "exact", withPartition(3));
+        const prewarm = findSpan(spans, "swamp.datastore.v3.restore.prewarm");
+        const check = findSpan(
+          spans,
+          "swamp.datastore.v3.restore.integrity_check",
+        );
+        assertEquals(
+          prewarm.attributes["swamp.datastore.v3.restore.prewarm.bytes_read"],
+          (await Deno.stat(join(dir, "source.db"))).size,
+        );
+        assert(
+          nanos(prewarm.endTime) <= nanos(check.startTime),
+          "the prewarm ends before the integrity check starts",
+        );
+      });
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "restoreAndCheck: without the prewarm option nothing is read ahead, and too little free memory reads nothing (swamp-club#5196)",
+  ignore,
+  async fn() {
+    await withDir(async (dir) => {
+      const source = join(dir, "source.db");
+      await storeWith(source, 2);
+      const binary = await fakeBinary(dir, source, "exact");
+      const checkOf = async (
+        prewarm?: { readonly availableMemory: () => number },
+      ) => {
+        const temp = join(dir, `restored-${crypto.randomUUID()}.db`);
+        await restoreAndCheck({
+          binary,
+          config: join(dir, "unused.yml"),
+          source,
+          temp,
+          txid: "0000000000000004",
+          lineageFence: 3,
+          replicaType: "file",
+          signal: new AbortController().signal,
+          ...(prewarm !== undefined ? { prewarm } : {}),
+        });
+      };
+      await withCapturedSpans(async (spans) => {
+        await checkOf();
+        findSpan(spans, "swamp.datastore.v3.restore.integrity_check");
+        assertEquals(
+          spans.filter((span) => span.name.endsWith(".prewarm")).length,
+          0,
+        );
+      });
+      await withCapturedSpans(async (spans) => {
+        await checkOf({ availableMemory: () => 0 });
+        assertEquals(
+          findSpan(spans, "swamp.datastore.v3.restore.prewarm")
+            .attributes["swamp.datastore.v3.restore.prewarm.bytes_read"],
+          0,
+        );
+      });
     });
   },
 });
