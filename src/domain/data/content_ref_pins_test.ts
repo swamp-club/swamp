@@ -25,8 +25,12 @@ import {
   assertStringIncludes,
 } from "@std/assert";
 import { join } from "@std/path";
-import { ContentRefPins, PinnedResultError } from "./content_ref_pins.ts";
-import type { Data } from "./data.ts";
+import {
+  ContentRefPins,
+  deleteNameKeepingPinned,
+  PinnedResultError,
+} from "./content_ref_pins.ts";
+import { Data } from "./data.ts";
 import { DefaultDataLifecycleService } from "./data_lifecycle_service.ts";
 import { DataDeleteService } from "./data_delete_service.ts";
 import { ContentRefError, resolveLog } from "./log_content_ref.ts";
@@ -363,4 +367,36 @@ Deno.test("ContentRefPins: a model of another type is answered with no read at a
   assertEquals([...await pins.logNames(other, "m-1")], []);
   await pins.release(other, "m-1", "state", 1);
   assertEquals(reads, 0);
+});
+
+Deno.test("deleteNameKeepingPinned: given a subset of versions, a version written after it was read survives", async () => {
+  await withRepo(async (repo) => {
+    const modelId = crypto.randomUUID();
+    const state = Data.create({
+      name: "state",
+      contentType: "application/json",
+      lifetime: "infinite",
+      garbageCollection: 10,
+      tags: { type: "resource", specName: "state" },
+      ownerDefinition: { ownerType: "model-method", ownerRef: "run" },
+    });
+    const write = (i: number) =>
+      repo.save(SHELL, modelId, state, new TextEncoder().encode(`{"i":${i}}`));
+    await write(1);
+    await write(2);
+    const versions = await repo.listVersions(SHELL, modelId, "state");
+    await write(3);
+
+    const removal = await deleteNameKeepingPinned(
+      repo,
+      new ContentRefPins(repo),
+      SHELL,
+      modelId,
+      "state",
+      { dryRun: false, versions },
+    );
+
+    assertEquals(removal, { deleted: [1, 2], pinned: [] });
+    assertEquals(await repo.listVersions(SHELL, modelId, "state"), [3]);
+  });
 });

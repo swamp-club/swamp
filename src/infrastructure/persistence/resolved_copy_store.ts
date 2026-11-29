@@ -38,7 +38,14 @@ export function defaultResolvedCopyRoot(): string {
 
 function fileName(key: ResolvedCopyKey): string {
   return createHash("sha256")
-    .update(JSON.stringify([key.storedChecksum, key.resultSha256]))
+    .update(JSON.stringify([
+      key.modelType,
+      key.modelId,
+      key.logDataId,
+      key.logVersion,
+      key.storedChecksum,
+      key.resultSha256,
+    ]))
     .digest("hex") + COPY_SUFFIX;
 }
 
@@ -110,6 +117,14 @@ export class FileSystemResolvedCopyStore implements ResolvedCopyStore {
     }
     await this.evict(path);
     return path;
+  }
+
+  async remove(key: ResolvedCopyKey): Promise<void> {
+    try {
+      await Deno.remove(join(this.root, fileName(key)));
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
   }
 
   /** oldest-used first until the store fits its budget; the kept copy is never removed */

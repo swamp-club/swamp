@@ -19,6 +19,8 @@
 
 import { assertEquals, assertNotEquals, assertRejects } from "@std/assert";
 import { createHash } from "node:crypto";
+import { exists } from "@std/fs";
+import { FileSystemResolvedCopyStore } from "../../infrastructure/persistence/resolved_copy_store.ts";
 import { InMemoryUnifiedDataRepository } from "../../infrastructure/persistence/in_memory_data_repository.ts";
 import { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts";
 import { Data } from "./data.ts";
@@ -84,8 +86,13 @@ class MemoryCopyStore implements ResolvedCopyStore {
     return path;
   }
 
+  remove(key: ResolvedCopyKey): Promise<void> {
+    this.copies.delete(this.pathOf(key));
+    return Promise.resolve();
+  }
+
   private pathOf(key: ResolvedCopyKey): string {
-    return `/copies/${key.storedChecksum}-${key.resultSha256}`;
+    return `/copies/${JSON.stringify(key)}`;
   }
 }
 
@@ -194,7 +201,7 @@ Deno.test("materialiseReadablePath: a referenced log's path holds the log as it 
   );
 });
 
-Deno.test("materialiseReadablePath: a second read reuses the copy, keyed by the stored checksum and the result's sha256", async () => {
+Deno.test("materialiseReadablePath: a second read reuses the copy, keyed by the log version, its stored checksum and the result's sha256", async () => {
   const run = await writeReferencedRun("out", "");
   const store = new MemoryCopyStore();
   const read = () =>
@@ -210,7 +217,12 @@ Deno.test("materialiseReadablePath: a second read reuses the copy, keyed by the 
   const first = await read();
   assertEquals(await read(), first);
   assertEquals(store.puts, 1);
+  const log = (await run.repo.findByName(SHELL_TYPE, run.modelId, "log"))!;
   assertEquals(store.keys[0], {
+    modelType: SHELL_TYPE.normalized,
+    modelId: run.modelId,
+    logDataId: log.id,
+    logVersion: run.logVersion,
     storedChecksum: sha256(run.storedLog),
     resultSha256: run.ref.sha256,
   });
@@ -305,4 +317,79 @@ Deno.test("ensureReferencedResultLocal: an orphaned log is left for its reader t
     run.logVersion,
   );
   await ensureReferencedResultLocal(run.repo, SHELL_TYPE, run.modelId, log!);
+});
+
+Deno.test("materialiseReadablePath: once the result is deleted the copy goes too and the read is refused", async () => {
+  const run = await writeReferencedRun("out", "err");
+  const root = await Deno.makeTempDir({ prefix: "swamp-resolved-copies-" });
+  try {
+    const store = new FileSystemResolvedCopyStore(root);
+    const read = () =>
+      materialiseReadablePath(
+        run.repo,
+        store,
+        SHELL_TYPE,
+        run.modelId,
+        "log",
+        run.logVersion,
+        STORED_PATH,
+      );
+    const copy = await read();
+    assertEquals(await Deno.readFile(copy), run.expected);
+
+    await run.repo.delete(SHELL_TYPE, run.modelId, "result", run.ref.version);
+
+    const error = await assertRejects(read, ContentRefError);
+    assertEquals(error.reason, "missing");
+    assertEquals(await exists(copy), false);
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("materialiseReadablePath: a log refused as another model's never reads a copy made for that model's own log", async () => {
+  const own = await writeReferencedRun("out", "err");
+  const otherModel = crypto.randomUUID();
+  // the same result bytes, so the same sha256, under another model
+  await own.repo.save(
+    SHELL_TYPE,
+    otherModel,
+    shellData("result", "application/json"),
+    encoder.encode(
+      JSON.stringify({ exitCode: 0, stdout: "out", stderr: "err" }),
+    ),
+  );
+  // the same stored bytes, but its tag names the first model's result
+  const { version: forgedVersion } = await own.repo.save(
+    SHELL_TYPE,
+    otherModel,
+    shellData("log", "text/plain", contentRefTags(own.ref)),
+    own.storedLog,
+  );
+  const store = new MemoryCopyStore();
+  await materialiseReadablePath(
+    own.repo,
+    store,
+    SHELL_TYPE,
+    own.modelId,
+    "log",
+    own.logVersion,
+    STORED_PATH,
+  );
+
+  const error = await assertRejects(
+    () =>
+      materialiseReadablePath(
+        own.repo,
+        store,
+        SHELL_TYPE,
+        otherModel,
+        "log",
+        forgedVersion,
+        STORED_PATH,
+      ),
+    ContentRefError,
+  );
+  assertEquals(error.reason, "cross-model");
+  assertEquals(store.puts, 1);
 });

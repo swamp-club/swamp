@@ -62,26 +62,41 @@ export async function materialiseReadablePath(
         repo.streamStored(type, modelId, dataName, data.version),
       ),
     )).sha256;
-  const key = { storedChecksum, resultSha256: ref.sha256 };
+  const key = {
+    modelType: type.normalized,
+    modelId,
+    logDataId: data.id,
+    logVersion: data.version,
+    storedChecksum,
+    resultSha256: ref.sha256,
+  };
+  // the owner, sensitivity and presence checks run on every read, so a copy
+  // never outlives its result or answers a read the reference refuses
+  let resolved;
+  try {
+    const stored = await repo.getStoredContent(
+      type,
+      modelId,
+      dataName,
+      data.version,
+    );
+    if (stored === null) {
+      throw new ContentRefError(
+        "missing",
+        `the log ${dataName} v${data.version} is no longer stored`,
+        ref,
+      );
+    }
+    resolved = await resolveLog(
+      { type, modelId, tags: data.tags, stored },
+      repo,
+    );
+  } catch (error) {
+    if (error instanceof ContentRefError) await store.remove(key);
+    throw error;
+  }
   const existing = await store.lookup(key);
   if (existing !== null) return existing;
-  const stored = await repo.getStoredContent(
-    type,
-    modelId,
-    dataName,
-    data.version,
-  );
-  if (stored === null) {
-    throw new ContentRefError(
-      "missing",
-      `the log ${dataName} v${data.version} is no longer stored`,
-      ref,
-    );
-  }
-  const resolved = await resolveLog(
-    { type, modelId, tags: data.tags, stored },
-    repo,
-  );
   return await store.put(key, resolved.stream(), {
     size: ref.logicalSize,
     sha256: ref.logicalSha256,

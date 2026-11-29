@@ -57,6 +57,10 @@ function expectedOf(bytes: Uint8Array): { size: number; sha256: string } {
 
 function key(n: number) {
   return {
+    modelType: "command/shell",
+    modelId: "m-1",
+    logDataId: "log-1",
+    logVersion: 1,
     storedChecksum: n.toString(16).padStart(64, "0"),
     resultSha256: "f".repeat(64),
   };
@@ -160,5 +164,27 @@ Deno.test("FileSystemResolvedCopyStore: eviction never takes the bytes from a co
     await store.put(key(2), streamOf(second), expectedOf(second));
     const read = await new Response(reader.readable).bytes();
     assertEquals(read, first);
+  });
+});
+
+Deno.test("FileSystemResolvedCopyStore: a copy answers only for its own log, however alike the bytes, and remove takes it", async () => {
+  await withTempDir(async (dir) => {
+    const store = new FileSystemResolvedCopyStore(join(dir, "copies"));
+    const bytes = encoder.encode("[stdout]\nhello\n");
+    const path = await store.put(key(1), streamOf(bytes), expectedOf(bytes));
+    for (
+      const other of [
+        { ...key(1), modelType: "command/other" },
+        { ...key(1), modelId: "m-2" },
+        { ...key(1), logDataId: "log-2" },
+        { ...key(1), logVersion: 2 },
+      ]
+    ) {
+      assertEquals(await store.lookup(other), null, JSON.stringify(other));
+    }
+    await store.remove(key(1));
+    assertEquals(await store.lookup(key(1)), null);
+    assertEquals(await Deno.stat(path).catch(() => null), null);
+    await store.remove(key(1));
   });
 });

@@ -286,9 +286,9 @@ export interface NameRemoval {
 }
 
 /**
- * removes a name except the versions a surviving log still shows; with none
- * pinned the whole name goes at once. A dry run releases what it would
- * remove, so its count matches a real pass.
+ * removes a name's versions except those a surviving log still shows; given
+ * no subset and none pinned, the whole name goes at once. A dry run releases
+ * what it would remove, so its count matches a real pass.
  */
 export async function deleteNameKeepingPinned(
   repo: Pick<UnifiedDataRepository, "listVersions" | "delete">,
@@ -302,7 +302,7 @@ export async function deleteNameKeepingPinned(
     await repo.listVersions(type, modelId, name);
   const pinned = await pins.pinnedVersions(type, modelId, name, versions);
   const deleted = versions.filter((v) => !pinned.has(v));
-  if (pinned.size === 0) {
+  if (pinned.size === 0 && options.versions === undefined) {
     if (!options.dryRun) await repo.delete(type, modelId, name);
     for (const version of deleted) {
       await pins.release(type, modelId, name, version);

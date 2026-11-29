@@ -537,10 +537,14 @@ export interface UnifiedDataRepository {
 }
 
 /**
- * which resolved copy a file holds: the stored log's checksum and the
- * result's, so a copy is never stale and needs no removal with the version
+ * which log version a copy resolves, and from which bytes: one log's copy
+ * never answers for another's, and a copy is never stale
  */
 export interface ResolvedCopyKey {
+  readonly modelType: string;
+  readonly modelId: string;
+  readonly logDataId: string;
+  readonly logVersion: number;
   readonly storedChecksum: string;
   readonly resultSha256: string;
 }
@@ -562,4 +566,7 @@ export interface ResolvedCopyStore {
     content: ReadableStream<Uint8Array>,
     expected: { readonly size: number; readonly sha256: string },
   ): Promise<string>;
+
+  /** the copy gone, if there was one */
+  remove(key: ResolvedCopyKey): Promise<void>;
 }
