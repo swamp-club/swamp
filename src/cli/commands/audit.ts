@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { AuditTimelineReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { isAbsolute, join, resolve } from "@std/path";
 import {
@@ -294,6 +295,7 @@ export const auditCommand = withRemoteOptions(
           includeDiagnostic: options.includeDiagnostic ?? false,
         },
       },
+      AuditTimelineReplySchema,
     );
     const renderer = createAuditTimelineRenderer(ctx.outputMode);
     renderer.handlers().completed({

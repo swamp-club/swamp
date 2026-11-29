@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { DataListReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import {
   createContext,
@@ -96,6 +97,7 @@ export const dataListCommand = withRemoteOptions(
             typeFilter: options.type as string | undefined,
           },
         },
+        DataListReplySchema,
       );
       const renderer = createDataListRenderer(cliCtx.outputMode, false);
       renderer.handlers().completed({

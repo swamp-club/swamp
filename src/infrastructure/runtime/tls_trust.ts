@@ -23,6 +23,8 @@
  * setting them before the first network call suffices
  */
 
+import { processRuntimeSlot } from "./process_runtime.ts";
+
 const DENO_TLS_CA_STORE = "DENO_TLS_CA_STORE";
 const DENO_CERT = "DENO_CERT";
 const SSL_CERT_FILE = "SSL_CERT_FILE";
@@ -61,6 +63,25 @@ export function computeTlsTrustEnv(
   return mutations;
 }
 
+const setBySwamp = processRuntimeSlot((): Record<string, string> => ({}));
+
+/**
+ * the trust choices swamp made itself, not the user: the default store; a
+ * DENO_CERT mapped from SSL_CERT_FILE names the user's own file, so it is theirs
+ */
+export function recordTlsTrustSetBySwamp(
+  mutations: Readonly<Record<string, string>>,
+): void {
+  const recorded = setBySwamp();
+  for (const [key, value] of Object.entries(mutations)) {
+    if (key === DENO_TLS_CA_STORE) recorded[key] = value;
+  }
+}
+
+export function tlsTrustSetBySwamp(): Readonly<Record<string, string>> {
+  return setBySwamp();
+}
+
 /**
  * Apply the TLS trust configuration to the current process environment. Must be
  * called before any network I/O so Deno picks up the values when it first
@@ -76,4 +97,5 @@ export function configureTlsTrust(): void {
   for (const [key, value] of Object.entries(mutations)) {
     Deno.env.set(key, value);
   }
+  recordTlsTrustSetBySwamp(mutations);
 }

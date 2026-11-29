@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { DoctorDatastoresReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import {
   cacheWipeRefusal,
@@ -1307,6 +1308,7 @@ export const doctorDatastoresCommand = withRemoteOptions(
         type: "doctor.datastores",
         payload: options.retention ? { retention: true } : {},
       },
+      DoctorDatastoresReplySchema,
     );
     const renderer = createDoctorDatastoresRenderer(cliCtx.outputMode);
     await consumeStream(

@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { z } from "zod";
 import { processRuntimeSlot } from "../infrastructure/runtime/process_runtime.ts";
 import type { Command } from "@cliffy/command";
 import { getLogger } from "@logtape/logtape";
@@ -252,6 +253,36 @@ export class ServerResponseError extends UserError {
     ) {
       this.retryAfterSeconds = error.retryAfterSeconds;
     }
+  }
+}
+
+export const MALFORMED_SERVER_REPLY_CODE = "malformed_server_reply";
+
+/** a union's own issue only says "Invalid input"; the branch that got furthest says where */
+function deepestIssue(
+  issue: z.core.$ZodIssue,
+): { message: string; path: PropertyKey[] } {
+  if (issue.code !== "invalid_union") return issue;
+  const [furthest] = issue.errors.flatMap((branch) => branch.slice(0, 1))
+    .map(deepestIssue).sort((a, b) => b.path.length - a.path.length);
+  return furthest === undefined
+    ? issue
+    : { message: furthest.message, path: [...issue.path, ...furthest.path] };
+}
+
+/** the request may have landed, so this never says it failed */
+export class MalformedServerReplyError extends UserError {
+  constructor(server: string, requestType: string, issue: z.core.$ZodIssue) {
+    const { message, path } = deepestIssue(issue);
+    const at = path.length > 0 ? ` at ${path.join(".")}` : "";
+    super(
+      `The server at ${
+        redactServerUrl(server) ?? "the given URL"
+      } answered ${requestType}, but this client cannot read the reply (${message}${at}). ` +
+        `The request may have taken effect. The server and client versions may differ: compare them with 'swamp version --server <url>'.`,
+      MALFORMED_SERVER_REPLY_CODE,
+    );
+    this.name = "UserError";
   }
 }
 
@@ -921,9 +952,10 @@ export async function requestNewerServerResponse<T>(
   feature: string,
   options: RequestResponseOptions,
   request: { type: string; id?: string; payload?: unknown },
+  schema?: z.ZodType,
 ): Promise<T> {
   try {
-    return await requestServerResponse<T>(options, request);
+    return await requestServerResponse<T>(options, request, schema);
   } catch (error) {
     if (error instanceof UserError && error.code === "invalid_request") {
       throw new UserError(
@@ -972,8 +1004,21 @@ async function gunzipFrame(data: ArrayBuffer): Promise<string> {
 export async function requestServerResponse<T>(
   options: RequestResponseOptions,
   request: { type: string; id?: string; payload?: unknown },
+  schema?: z.ZodType,
 ): Promise<T> {
-  return (await requestServerParts<T>(options, request)).payload;
+  const { payload } = await requestServerParts<T>(options, request);
+  if (schema !== undefined) {
+    const parsed = schema.safeParse(payload);
+    if (!parsed.success) {
+      throw new MalformedServerReplyError(
+        options.server,
+        request.type,
+        parsed.error.issues[0],
+      );
+    }
+  }
+  // the reply itself, not zod's copy, which drops and reorders keys
+  return payload;
 }
 
 export interface ServerReplyInParts<T> {

@@ -93,6 +93,12 @@ import {
 } from "../data/resource_size_policy.ts";
 import { resourceLoadGuardOf } from "../data/resource_load_guard.ts";
 import { StreamingJson } from "./streaming_json.ts";
+import {
+  isLongTextSource,
+  markStreamsLongText,
+  readLongText,
+  replaceLongTextSources,
+} from "./long_text_source.ts";
 import { escapeLogTemplate } from "../../infrastructure/logging/logger.ts";
 
 const logger = getLogger(["swamp", "data-writer"]);
@@ -1264,7 +1270,7 @@ export function createResourceWriter(
     ...(definitionName ? [definitionName] : []),
   ]);
 
-  const writeResource = (
+  const writeResource = markStreamsLongText((
     specName: string,
     name: string,
     data: Record<string, unknown>,
@@ -1275,15 +1281,22 @@ export function createResourceWriter(
       () => claimed.settle,
       writeClaimedResource(specName, name, data, overrides, claimed),
     );
-  };
+  });
 
   const writeClaimedResource = async (
     specName: string,
     name: string,
-    data: Record<string, unknown>,
+    written: Record<string, unknown>,
     overrides: ResourceWriteOverrides | undefined,
     claimed: { settle?: SettleClaim },
   ): Promise<DataHandle> => {
+    // only a top-level source streams, as only there an empty string stands
+    // in for it exactly in validation; a deeper one is read into a string
+    let data = replaceLongTextSources(
+      written,
+      (source, atTopLevel) => atTopLevel ? source : readLongText(source),
+    ) as Record<string, unknown>;
+    const streamsLongText = Object.values(data).some(isLongTextSource);
     const spec = resources[specName];
     if (!spec) {
       const declared = Object.keys(resources).join(", ");
@@ -1296,7 +1309,11 @@ export function createResourceWriter(
     }
 
     // Validate data against schema (warn on failure, don't throw)
-    const validationResult = spec.schema.safeParse(data);
+    const validationResult = spec.schema.safeParse(
+      streamsLongText
+        ? replaceLongTextSources(data, () => "") as Record<string, unknown>
+        : data,
+    );
     if (!validationResult.success) {
       const formattedError = validationResult.error instanceof z.ZodError
         ? validationResult.error.issues.map((i: z.ZodIssue) =>
@@ -1410,6 +1427,17 @@ export function createResourceWriter(
 
     const hasSensitiveFields = effectiveSpec.sensitiveOutput ||
       schemaHoldsSensitiveFields(effectiveSpec.schema);
+    let streamsSource = streamsLongText;
+    // redaction and vaulting work on the whole text, so they get it whole
+    const readSources = () => {
+      if (!streamsSource) return;
+      streamsSource = false;
+      data = replaceLongTextSources(data, readLongText) as Record<
+        string,
+        unknown
+      >;
+    };
+    if (redactor?.hasSecrets || hasSensitiveFields) readSources();
     if (hasSensitiveFields && !vaultService) {
       const detail = effectiveSpec.sensitiveOutput
         ? `resource '${specName}' is marked sensitiveOutput`
@@ -1472,6 +1500,7 @@ export function createResourceWriter(
     let encoded: Uint8Array | undefined;
     let json: StreamingJson | undefined;
     if (redactor?.hasSecrets || vaultedPaths.length > 0) {
+      readSources();
       const serialized = redactor?.hasSecrets
         ? redactOutsideVaultReferences(
           data,
@@ -1576,7 +1605,15 @@ export function createResourceWriter(
     const handle = encoded
       ? await writer.writeAll(encoded)
       : await writer.writeStream(ReadableStream.from(json!.chunks()));
-    if (!attributeBudget || attributeBudget.admit(handle.size)) {
+    if (streamsSource) {
+      // a source is read from disk that its owner removes, and is never
+      // stringified; it is charged to the budget like any resource its size
+      attributeBudget?.admit(handle.size);
+      writerLogger.debug(
+        "Resource attributes holding a spooled output are left off their handle: {specName} {name}",
+        { specName, name: instanceName },
+      );
+    } else if (!attributeBudget || attributeBudget.admit(handle.size)) {
       handle.attributes = { ...data };
     } else if (!attributesOmittedLogged) {
       attributesOmittedLogged = true;

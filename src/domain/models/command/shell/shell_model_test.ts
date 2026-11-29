@@ -41,6 +41,11 @@ import {
   shellModel,
 } from "./shell_model.ts";
 import { UserError } from "../../../errors.ts";
+import {
+  isLongTextSource,
+  markStreamsLongText,
+} from "../../long_text_source.ts";
+import { StreamingJson } from "../../streaming_json.ts";
 import { secretOccurrencesOf } from "../../../vaults/secret_occurrences.ts";
 import { SecretDestinationRefusedError } from "../../secret_destinations.ts";
 import { extractFieldsWithMetadata } from "../../zod_field_metadata.ts";
@@ -2144,3 +2149,168 @@ Deno.test("outputLogStream: a lone surrogate encodes as the joined log encoded i
     );
   }
 });
+
+// past the 16 MiB spool threshold, cut inside a multi-byte character
+const SPOOLED_RUN = "yes 'héllo wörld €😀 \\ \"q\"' | head -c 17000001";
+
+interface SpooledShellRun {
+  results: MockWriterResult[];
+  /** what reached writeResource as stdout */
+  stdout: unknown;
+  error?: unknown;
+  /** a spool was asked for: its directory is made before the command starts */
+  spoolRequested: boolean;
+}
+
+/** the writer streams as the in-process writer does, marked unless `wrapped` */
+async function runSpooledShell(
+  run: string,
+  options: {
+    streams: boolean;
+    wrapped?: boolean;
+    redactor?: SecretRedactor;
+    logger?: MethodContext["logger"];
+  },
+): Promise<SpooledShellRun> {
+  const repoDir = await Deno.makeTempDir({ prefix: "swamp-shell-spool-" });
+  try {
+    const { context, getResults } = createTestContext({
+      repoDir,
+      ...(options.redactor ? { redactor: options.redactor } : {}),
+      ...(options.logger ? { logger: options.logger } : {}),
+    });
+    const outcome: SpooledShellRun = {
+      results: [],
+      stdout: undefined,
+      spoolRequested: false,
+    };
+    const inner = context.writeResource!;
+    const streaming = async (
+      specName: string,
+      name: string,
+      data: Record<string, unknown>,
+    ) => {
+      outcome.stdout = data.stdout;
+      if (!isLongTextSource(data.stdout)) {
+        return await inner(specName, name, data);
+      }
+      const handle = await inner(specName, name, {});
+      const content = await new Response(
+        ReadableStream.from(StreamingJson.resolve(data).chunks()),
+      ).bytes();
+      getResults()[getResults().length - 1].content = content;
+      return handle;
+    };
+    const marked = options.streams ? markStreamsLongText(streaming) : streaming;
+    context.writeResource = options.wrapped
+      ? (specName, name, data) => marked(specName, name, data)
+      : marked;
+    try {
+      await shellModel.methods.execute.execute({ run }, context);
+    } catch (error) {
+      outcome.error = error;
+    }
+    outcome.results = getResults();
+    const spool = join(repoDir, ".swamp", "cache", "stdout-spool");
+    try {
+      for await (const entry of Deno.readDir(spool)) {
+        throw new Error(`spool left behind: ${entry.name}`);
+      }
+      outcome.spoolRequested = true;
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
+    return outcome;
+  } finally {
+    await Deno.remove(repoDir, { recursive: true });
+  }
+}
+
+function resultContent(run: SpooledShellRun): Uint8Array {
+  return run.results.find((r) => r.handle.specName === "result")!.content;
+}
+
+function logContent(run: SpooledShellRun): Uint8Array {
+  return run.results.find((r) => r.handle.specName === "log")!.content;
+}
+
+function assertSpoolRemoved(source: unknown): void {
+  assert(isLongTextSource(source));
+  assertThrows(() => [...source.textSlices(16)], Error, "already removed");
+}
+
+posixOnlyTest(
+  "shellModel: a stdout past 16 MiB is spooled, and its stored result and log are byte-identical to today's, the spool removed after both writes",
+  async () => {
+    const today = await runSpooledShell(SPOOLED_RUN, { streams: false });
+    const spooled = await runSpooledShell(SPOOLED_RUN, { streams: true });
+    assertEquals(typeof today.stdout, "string");
+    assertEquals(today.spoolRequested, false);
+    assertSpoolRemoved(spooled.stdout);
+
+    const stored = resultContent(spooled);
+    const parsed = JSON.parse(new TextDecoder().decode(stored));
+    assertEquals(stored, new TextEncoder().encode(JSON.stringify(parsed)));
+    const expected = JSON.parse(new TextDecoder().decode(resultContent(today)));
+    assertEquals(
+      { ...parsed, executedAt: "", durationMs: 0 },
+      { ...expected, executedAt: "", durationMs: 0 },
+    );
+    assertEquals(logContent(spooled), logContent(today));
+  },
+);
+
+posixOnlyTest(
+  "shellModel: a failed command's spooled output is still written, then removed",
+  async () => {
+    const failed = await runSpooledShell(`${SPOOLED_RUN}; exit 3`, {
+      streams: true,
+    });
+    assertStringIncludes(String(failed.error), "exited with code 3");
+    assertSpoolRemoved(failed.stdout);
+    assert(logContent(failed).length > 17_000_000);
+  },
+);
+
+posixOnlyTest(
+  "shellModel: no spool when secrets are registered or the writer is wrapped, as only redaction-free in-process writes stream it",
+  async () => {
+    const redactor = new SecretRedactor();
+    redactor.addSecret("not-in-the-output");
+    const withSecrets = await runSpooledShell(SPOOLED_RUN, {
+      streams: true,
+      redactor,
+    });
+    assertEquals(typeof withSecrets.stdout, "string");
+    assertEquals(withSecrets.spoolRequested, false);
+    const wrapped = await runSpooledShell(SPOOLED_RUN, {
+      streams: true,
+      wrapped: true,
+    });
+    assertEquals(typeof wrapped.stdout, "string");
+    assertEquals(wrapped.spoolRequested, false);
+  },
+);
+
+posixOnlyTest(
+  "shellModel: a secret registered while the command runs falls back to today's string, redacted in the result and the log",
+  async () => {
+    const redactor = new SecretRedactor();
+    const logger = {
+      info: () => {
+        if (!redactor.hasSecrets) redactor.addSecret("wörld");
+      },
+      warn: () => {},
+      debug: () => {},
+      error: () => {},
+    } as unknown as MethodContext["logger"];
+    const run = await runSpooledShell(SPOOLED_RUN, {
+      streams: true,
+      redactor,
+      logger,
+    });
+    assertEquals(typeof run.stdout, "string");
+    assert(!(run.stdout as string).includes("wörld"));
+    assert(!new TextDecoder().decode(logContent(run)).includes("wörld"));
+  },
+);

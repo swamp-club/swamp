@@ -342,6 +342,25 @@ interface Case {
   readonly after: readonly Action[];
   readonly compact: "none" | "copy" | "restored";
   readonly compactPick: number;
+  /**
+   * a reader without the lease replays first, removing what the read model
+   * showed for the dropped commits, and a later write repairs what it owes
+   */
+  readonly reader?: boolean;
+}
+
+/** what replayEveryCommit does to a reader's read model after a restore */
+async function replayAsReader(readModel: SqliteReadModel): Promise<void> {
+  const shown = readModel.shownOutputs();
+  readModel.markReplayPending();
+  await readModel.catchUp(signal());
+  await readModel.removeNoLongerShown(shown, signal());
+}
+
+function owedRepair(tail: DroppedTail): DroppedCommitsRepair {
+  return {
+    partitions: tail.partitions.map(({ minCursor: _, ...rest }) => rest),
+  };
 }
 
 async function runCase(c: Case, paths: unknown[]): Promise<void> {
@@ -377,10 +396,18 @@ async function runCase(c: Case, paths: unknown[]): Promise<void> {
       assert(tail !== undefined, "a dropped tail is read before the install");
       assertEquals(tail.restoredMax, restoredMax);
       await env.store.installFileFrom(restoredPath);
-      const repaired = await repairDropped(readModel, appliedRepair(tail));
-      paths.push(repaired.path);
-      // the takeover's own commits reuse the dropped positions
-      for (const action of c.after) await landAction(env.store, ids, action);
+      if (c.reader === true) {
+        await replayAsReader(readModel);
+        // the new leader's commits reuse the dropped positions before the write
+        for (const action of c.after) await landAction(env.store, ids, action);
+        const repaired = await repairDropped(readModel, owedRepair(tail));
+        paths.push(repaired.path);
+      } else {
+        const repaired = await repairDropped(readModel, appliedRepair(tail));
+        paths.push(repaired.path);
+        // the takeover's own commits reuse the dropped positions
+        for (const action of c.after) await landAction(env.store, ids, action);
+      }
       await readModel.catchUp(signal());
       await assertMatchesFresh(env);
       const before = await snapshotOf(env);
@@ -397,7 +424,7 @@ async function runCase(c: Case, paths: unknown[]): Promise<void> {
   });
 }
 
-Deno.test("SqliteReadModel.repairDroppedCommits: repairing the partitions a restore's dropped tail wrote equals a full rebuild, across ownership moves, deletes and compaction (swamp-club#5196)", async () => {
+Deno.test("SqliteReadModel.repairDroppedCommits: repairing the partitions a restore's dropped tail wrote equals a full rebuild, across ownership moves, deletes, compaction and a reader's replay first (swamp-club#5196)", async () => {
   const paths: unknown[] = [];
   await fc.assert(
     fc.asyncProperty(
@@ -413,10 +440,11 @@ Deno.test("SqliteReadModel.repairDroppedCommits: repairing the partitions a rest
           "restored" as const,
         ),
         compactPick: fc.nat(30),
+        reader: fc.boolean(),
       }),
       (c) => runCase(c, paths),
     ),
-    { numRuns: 40 },
+    { numRuns: 60 },
   );
   assert(
     paths.includes("partitions"),
@@ -548,7 +576,7 @@ Deno.test("SqliteReadModel.repairDroppedCommits: a read model past the positions
   }
 });
 
-Deno.test("SqliteReadModel.repairDroppedCommits: a read model replayed since the restore repairs the owed partitions after catching up, removing the dropped commits' files (swamp-club#5196)", async () => {
+Deno.test("SqliteReadModel.repairDroppedCommits: a read model whose replay since the restore removed what it showed for the dropped commits repairs the owed partitions after catching up (swamp-club#5196)", async () => {
   await withV3Env(async (env) => {
     const ids = IDS.slice(0, 2);
     await landAction(env.store, ids, save(0, 0));
@@ -562,13 +590,17 @@ Deno.test("SqliteReadModel.repairDroppedCommits: a read model replayed since the
       assert(tail !== undefined);
       await env.store.installFileFrom(restoredPath);
       // a reader without the lease replays every commit and owes the rest
-      readModel.markReplayPending();
-      await readModel.catchUp(signal());
+      await replayAsReader(readModel);
+      assertEquals(
+        [...(await readTree(env.cacheRoot(""))).keys()].some((path) =>
+          path.includes(`${IDS[0]}/b/`)
+        ),
+        false,
+        "the replay removed the file the read model showed for the dropped commit",
+      );
       await landAction(env.store, ids, save(1, 2));
       assertEquals(
-        await repairDropped(readModel, {
-          partitions: tail.partitions.map(({ minCursor: _, ...rest }) => rest),
-        }),
+        await repairDropped(readModel, owedRepair(tail)),
         { path: "partitions", fallback: undefined },
       );
       await assertMatchesFresh(env);

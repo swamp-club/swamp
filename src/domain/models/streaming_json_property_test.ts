@@ -20,6 +20,7 @@
 import { assertEquals } from "@std/assert";
 import fc from "fast-check";
 import { StreamingJson } from "./streaming_json.ts";
+import { LONG_TEXT_SOURCE, type LongTextSource } from "./long_text_source.ts";
 
 // lone and paired surrogates, escapes and multi-byte characters, often enough
 // to land on a slice edge
@@ -87,6 +88,81 @@ Deno.test("StreamingJson: writes exactly the bytes JSON.stringify encodes to, an
         assertEquals(await bytesOf(json), expected);
         assertEquals(json.byteLength(), expected.length);
         if (!json.streams) assertEquals(json.bytes(), expected);
+      },
+    ),
+    { numRuns: 3000 },
+  );
+});
+
+let sourcesStringify = false;
+let sourceToJsonCalls = 0;
+
+/** in memory; its toJSON gives its text only when the expected JSON is built */
+class TextSource implements LongTextSource {
+  readonly [LONG_TEXT_SOURCE] = true as const;
+  constructor(private readonly text: string) {}
+  get byteLength(): number {
+    return new TextEncoder().encode(this.text).length;
+  }
+  get units(): number {
+    return this.text.length;
+  }
+  *textSlices(units: number): Generator<string> {
+    let offset = 0;
+    while (offset < this.text.length) {
+      let end = Math.min(this.text.length, offset + Math.max(2, units));
+      const unit = this.text.charCodeAt(end - 1);
+      if (end < this.text.length && unit >= 0xd800 && unit <= 0xdbff) end--;
+      yield this.text.slice(offset, end);
+      offset = end;
+    }
+  }
+  toJSON(): string {
+    if (sourcesStringify) return this.text;
+    sourceToJsonCalls++;
+    throw new Error("a source reached the engine");
+  }
+}
+
+const { sourced } = fc.letrec<{ sourced: unknown }>((tie) => ({
+  sourced: fc.oneof(
+    { depthSize: "small", withCrossShrink: true },
+    text.map((t) => new TextSource(t)),
+    text,
+    fc.double(),
+    fc.constantFrom(null, true, undefined),
+    fc.date(),
+    fc.sparseArray(tie("sourced"), { maxLength: 6 }),
+    fc.array(tie("sourced"), { maxLength: 6 }),
+    fc.dictionary(text, tie("sourced"), { maxKeys: 6 }),
+    fc.dictionary(text, tie("sourced"), { maxKeys: 4 }).map((d) =>
+      Object.freeze(Object.assign(Object.create(null), d))
+    ),
+  ),
+}));
+
+Deno.test("StreamingJson: a long-text source writes the bytes JSON.stringify gives its text, at any depth and slice size, and resolve never calls its toJSON", async () => {
+  await fc.assert(
+    fc.asyncProperty(
+      fc.dictionary(text, sourced, { maxKeys: 6 }),
+      fc.integer({ min: 0, max: 8 }),
+      fc.integer({ min: 1, max: 9 }),
+      async (data, longStringUnits, sliceUnits) => {
+        sourcesStringify = true;
+        let expected: Uint8Array;
+        try {
+          expected = new TextEncoder().encode(JSON.stringify(data));
+        } finally {
+          sourcesStringify = false;
+        }
+        sourceToJsonCalls = 0;
+        const json = StreamingJson.resolve(data, {
+          longStringUnits,
+          sliceUnits,
+        });
+        assertEquals(await bytesOf(json), expected);
+        assertEquals(json.byteLength(), expected.length);
+        assertEquals(sourceToJsonCalls, 0);
       },
     ),
     { numRuns: 3000 },

@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { WorkflowScheduleListReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { userErrorFromSwampError } from "../../libswamp/errors.ts";
@@ -66,6 +67,7 @@ export const workflowScheduleListCommand = withRemoteOptions(
     const response = await requestServerResponse<WorkflowScheduleListResponse>(
       { server, token },
       { type: "workflow.schedule.list", payload: {} },
+      WorkflowScheduleListReplySchema,
     );
     renderWorkflowScheduleList(cliCtx.outputMode, response.data);
     return;

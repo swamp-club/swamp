@@ -17,7 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertStringIncludes } from "@std/assert";
+import { assertEquals, assertStringIncludes } from "@std/assert";
+import { unicodeWidth } from "@std/cli/unicode-width";
 import type { WorkflowGetData } from "../../libswamp/workflows/get.ts";
 import { renderWorkflowGraph } from "./workflow_graph.ts";
 
@@ -142,5 +143,29 @@ Deno.test("renderWorkflowGraph: skips job DAG when no job dependencies", () => {
   const hasJobsSection = output.includes("Jobs:");
   if (hasJobsSection) {
     throw new Error("Expected no Jobs section for single job without deps");
+  }
+});
+
+Deno.test("renderWorkflowGraph: a name with brackets or a semicolon keeps its whole label", () => {
+  const job = singleJobWorkflow.jobs[0];
+  const out = renderWorkflowGraph({
+    ...singleJobWorkflow,
+    jobs: [
+      {
+        ...job,
+        name: "build [x]; all",
+        steps: [
+          { ...job.steps[0], name: "compile [y]" },
+          { ...job.steps[0], dependsOn: [{ step: "compile [y]" }] },
+        ] as never,
+      },
+      { ...job, dependsOn: [{ job: "build [x]; all" }] } as never,
+    ],
+  });
+  assertStringIncludes(out, "build \u27e6x\u27e7\u204f all");
+  assertStringIncludes(out, "compile \u27e6y\u27e7");
+  const boxes = out.split("\n").filter((line) => /^[┌│└]/.test(line));
+  for (const line of boxes) {
+    assertEquals(unicodeWidth(line), line.length);
   }
 });

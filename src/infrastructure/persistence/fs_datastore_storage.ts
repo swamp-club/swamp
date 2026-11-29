@@ -256,6 +256,38 @@ export class FileSystemStorage
     }
   }
 
+  /**
+   * the chunk's file held open, its size read from the open file, so a chunk
+   * moved or replaced after this still reads as it was; null when not stored
+   */
+  async openChunk(
+    namespace: string,
+    sha256: string,
+    signal: AbortSignal,
+  ): Promise<OpenedChunk | null> {
+    signal.throwIfAborted();
+    let file: Deno.FsFile;
+    try {
+      file = await Deno.open(this.#chunkPath(namespace, sha256), {
+        read: true,
+      });
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) return null;
+      throw error;
+    }
+    try {
+      const info = await file.stat();
+      if (!info.isFile) {
+        file.close();
+        return null;
+      }
+      return new OpenedChunk(file, info.size);
+    } catch (error) {
+      file.close();
+      throw error;
+    }
+  }
+
   /** Sizes read with `stat`; a non-file entry counts as not stored. */
   async statChunks(
     namespace: string,
@@ -700,4 +732,51 @@ async function forEachBounded<T>(
     Array.from({ length: Math.min(SYNC_PARALLELISM, items.length) }, worker),
   );
   if (failure !== undefined) throw failure.error;
+}
+
+const OPENED_CHUNK_READ_BYTES = 1024 * 1024;
+
+/** a stored chunk's open file; every read starts at its first byte */
+export class OpenedChunk implements Disposable {
+  #closed = false;
+
+  constructor(private readonly file: Deno.FsFile, readonly size: number) {}
+
+  async *chunks(): AsyncGenerator<Uint8Array> {
+    await this.file.seek(0, Deno.SeekMode.Start);
+    while (true) {
+      const buffer = new Uint8Array(OPENED_CHUNK_READ_BYTES);
+      const read = await this.file.read(buffer);
+      if (read === null) return;
+      yield buffer.subarray(0, read);
+    }
+  }
+
+  /** one buffer of the size opened; a file that changed size since is refused */
+  async read(): Promise<Uint8Array> {
+    await this.file.seek(0, Deno.SeekMode.Start);
+    const bytes = new Uint8Array(this.size);
+    let at = 0;
+    while (at < this.size) {
+      const read = await this.file.read(bytes.subarray(at));
+      if (read === null) break;
+      at += read;
+    }
+    if (at !== this.size || await this.file.read(new Uint8Array(1)) !== null) {
+      throw new Error(
+        `A stored chunk changed size while it was read: ${this.size} bytes when opened`,
+      );
+    }
+    return bytes;
+  }
+
+  close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.file.close();
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
+  }
 }

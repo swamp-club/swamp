@@ -59,6 +59,13 @@ import { type Span, withSpan } from "../tracing/tracer.ts";
 import { injectTraceContext } from "../tracing/propagation.ts";
 import { isNetworkFailure } from "./network_failure.ts";
 import {
+  proxiedByEnvironment,
+  type StreamedBody,
+  streamedRequest,
+  StreamedTlsRefusedError,
+  trustDiffersFromFetch,
+} from "./serve_chunk_upload.ts";
+import {
   SERVE_READ_REFUSAL_BUDGET_MS,
   SERVE_REQUEST_SYNC_DEADLINE_MS,
 } from "./serve_request_deadlines.ts";
@@ -99,7 +106,9 @@ export const SERVE_COMMIT_RESPONSE_BASE_MS = SERVE_REQUEST_SYNC_DEADLINE_MS +
 /** the slowest upload a request's deadline allows for, past its flat timeout */
 export const MIN_SERVE_UPLOAD_BYTES_PER_SECOND = 256 * 1024;
 
-function bodyBytesOf(body: RequestSpec["body"]): number {
+function bodyBytesOf(spec: RequestSpec): number {
+  if (spec.streamedBody !== undefined) return spec.streamedBody.size;
+  const body = spec.body;
   if (body === undefined) return 0;
   return typeof body === "string" ? body.length : body.byteLength;
 }
@@ -361,6 +370,13 @@ export interface ServeDatastoreClientOptions {
    * they go through the same client as every other request.
    */
   readonly bulkHttpClient?: () => Deno.HttpClient;
+  /** the CA certificates the HTTP clients trust, for a chunk upload sent over node:https */
+  readonly caCerts?: readonly string[];
+  /**
+   * a chunk held in a file is sent from it; off when `fetch` is given, so a
+   * test's fetch sees every request
+   */
+  readonly streamChunkUploads?: boolean;
   readonly timeoutMs?: number;
   readonly extraHeaders?: Readonly<Record<string, string>>;
   readonly fetch?: typeof fetch;
@@ -543,6 +559,8 @@ interface RequestSpec {
   readonly bulk?: boolean;
   /** the most the reply may carry, which the deadline allows for like a body */
   readonly replyBytes?: number;
+  /** sent over node:http with its Content-Length, never through fetch */
+  readonly streamedBody?: StreamedBody;
 }
 
 function isTimeout(error: unknown): boolean {
@@ -582,6 +600,8 @@ export class ServeDatastoreClient {
   #httpClient: Deno.HttpClient | undefined;
   readonly #makeBulkHttpClient: (() => Deno.HttpClient) | undefined;
   #bulkHttpClient: Deno.HttpClient | undefined;
+  readonly #caCerts: readonly string[] | undefined;
+  readonly #streamChunkUploads: boolean;
   // a client whose connection timed out, failed or reached a node that refused
   // as not serving takes no new request; requests in flight on it finish there,
   // and it closes once they have
@@ -617,6 +637,9 @@ export class ServeDatastoreClient {
     this.#token = options.token === "" ? undefined : options.token;
     this.#makeHttpClient = options.httpClient;
     this.#makeBulkHttpClient = options.bulkHttpClient;
+    this.#caCerts = options.caCerts;
+    this.#streamChunkUploads = options.streamChunkUploads ??
+      options.fetch === undefined;
     this.#timeoutMs = options.timeoutMs ?? serveRequestTimeoutMs();
     this.#extraHeaders = options.extraHeaders ?? {};
     this.#fetch = options.fetch ??
@@ -696,6 +719,47 @@ export class ServeDatastoreClient {
       throw invalidReply("chunks/{sha256}", "sha256 and size");
     }
     return { sha256: body.sha256, size: body.size };
+  }
+
+  /**
+   * putChunk from a body read afresh on each attempt, so the chunk is never
+   * held whole; read whole and sent as putChunk sends it where fetch would
+   * reach serve another way (a proxy, a trust store node:https can not match)
+   */
+  async putChunkFile(
+    sha256: string,
+    body: StreamedBody,
+    signal: AbortSignal,
+    partition?: PartitionKey,
+  ): Promise<ChunkDeclaration> {
+    if (
+      !this.#streamChunkUploads || proxiedByEnvironment(this.baseUrl) ||
+      trustDiffersFromFetch(this.#caCerts)
+    ) {
+      return await this.putChunk(sha256, await body.read(), signal, partition);
+    }
+    let reply: Record<string, unknown>;
+    try {
+      reply = await this.#json({
+        method: "PUT",
+        path: `chunks/${encodeURIComponent(sha256)}`,
+        query: partition === undefined
+          ? undefined
+          : { partition: partition.toString() },
+        headers: { "content-type": "application/octet-stream" },
+        streamedBody: body,
+        bulk: true,
+      }, signal);
+    } catch (error) {
+      // a CA only fetch's store holds (the OS store, say): once more through
+      // fetch, under the same caCerts, before any byte was sent
+      if (!certificateRefusedBeforeSending(error)) throw error;
+      return await this.putChunk(sha256, await body.read(), signal, partition);
+    }
+    if (typeof reply.sha256 !== "string" || typeof reply.size !== "number") {
+      throw invalidReply("chunks/{sha256}", "sha256 and size");
+    }
+    return { sha256: reply.sha256, size: reply.size };
   }
 
   async getChunk(
@@ -1716,7 +1780,7 @@ export class ServeDatastoreClient {
           this.#timeoutSignal(
             serveRequestDeadlineMs(
               this.#timeoutMs,
-              bodyBytesOf(spec.body) + (spec.replyBytes ?? 0),
+              bodyBytesOf(spec) + (spec.replyBytes ?? 0),
             ),
           ),
           latch,
@@ -1725,7 +1789,7 @@ export class ServeDatastoreClient {
             ? [this.#timeoutSignal(Math.max(1, this.#refusalBudgetLeft()))]
             : []),
         ]);
-        const bodyBytes = bodyBytesOf(spec.body);
+        const bodyBytes = bodyBytesOf(spec);
         const responseMs = serveResponseDeadlineMs(
           spec.responseBaseMs ??
             (answersWithoutConfirm(spec.method, spec.path)
@@ -1749,13 +1813,23 @@ export class ServeDatastoreClient {
         let response: Response;
         const sentAt = Date.now();
         try {
-          response = await this.#fetch(url, {
-            method: spec.method,
-            headers,
-            ...(spec.body === undefined ? {} : { body: spec.body }),
-            signal: AbortSignal.any([timed, unanswered.signal]),
-            ...clientInit,
-          });
+          response = spec.streamedBody !== undefined
+            ? await streamedRequest(url, {
+              method: spec.method,
+              headers,
+              body: spec.streamedBody,
+              signal: AbortSignal.any([timed, unanswered.signal]),
+              ...(this.#caCerts !== undefined
+                ? { caCerts: this.#caCerts }
+                : {}),
+            })
+            : await this.#fetch(url, {
+              method: spec.method,
+              headers,
+              ...(spec.body === undefined ? {} : { body: spec.body }),
+              signal: AbortSignal.any([timed, unanswered.signal]),
+              ...clientInit,
+            });
         } catch (error) {
           if (latch.aborted && !signal.aborted) {
             throw this.#latched("maybe", latch.reason, spec);
@@ -1938,7 +2012,7 @@ export class ServeDatastoreClient {
     return reason instanceof ServeLeaseLapsedLatch
       ? new ServeLeaseLapsedRequestError(this.baseUrl, sent, reason, {
         route: `${spec.method} ${routeTemplate(spec.path)}`,
-        bodyBytes: bodyBytesOf(spec.body),
+        bodyBytes: bodyBytesOf(spec),
       })
       : new ServeUnreachableError(this.baseUrl, sent, reason);
   }
@@ -2012,9 +2086,11 @@ export class ServeDatastoreClient {
   }
 
   #clientInit(spec: RequestSpec): { client?: Deno.HttpClient } {
+    // its own node:http connection, never a fetch client's
+    if (spec.streamedBody !== undefined) return {};
     if (
       spec.bulk === true && this.#makeBulkHttpClient !== undefined &&
-      bodyBytesOf(spec.body) >= BULK_MIN_BODY_BYTES
+      bodyBytesOf(spec) >= BULK_MIN_BODY_BYTES
     ) {
       this.#bulkHttpClient ??= this.#makeBulkHttpClient();
       return { client: this.#bulkHttpClient };
@@ -2403,6 +2479,19 @@ function neverConnected(error: Error): boolean {
     error.message.includes("tcp connect error");
 }
 
+function certificateRefusedBeforeSending(error: unknown): boolean {
+  if (!(error instanceof ServeUnreachableError) || error.sent !== "never") {
+    return false;
+  }
+  let current: unknown = error.cause;
+  for (let depth = 0; depth < MAX_CAUSE_DEPTH; depth++) {
+    if (current instanceof StreamedTlsRefusedError) return true;
+    if (!(current instanceof Error)) return false;
+    current = current.cause;
+  }
+  return false;
+}
+
 /**
  * ownConnection keeps the client off the shared fetch pool, so its requests
  * never queue behind another client's upload
@@ -2418,6 +2507,7 @@ export function serveDatastoreClientFor(
   return new ServeDatastoreClient({
     baseUrl: target.serverUrl,
     namespace,
+    ...(caCerts !== undefined ? { caCerts } : {}),
     ...(target.token !== undefined ? { token: target.token } : {}),
     extraHeaders: target.extraHeaders,
     ...(caCerts !== undefined || options.ownConnection === true

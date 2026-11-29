@@ -17,6 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  isShellExecute,
+  methodOutputLine,
+} from "../output/method_output_line.ts";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import {
   extractFirstStepError,
@@ -78,6 +82,8 @@ export interface WorkflowRunRenderOpts {
   overServer?: boolean;
   /** with --last-evaluated: whether the stored evaluation's inputs were used */
   inputsReplayed?: boolean;
+  /** the run is in this process, so a shell step's output may keep its colour */
+  localOutput?: boolean;
   clock?: RenderClock;
 }
 
@@ -108,6 +114,8 @@ const QUIET_BUFFER_LIMIT = 500;
 const HEARTBEAT_INTERVAL_MS = 10_000;
 
 class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
+  private readonly localOutput: boolean;
+  private readonly shellSteps = new Set<string>();
   private workflowName: string;
   private quiet: boolean;
   private verbose: boolean;
@@ -150,6 +158,7 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
   private assertStepIds = new Set<string>();
 
   constructor(opts: WorkflowRunRenderOpts) {
+    this.localOutput = opts.localOutput ?? false;
     this.workflowName = opts.workflowName;
     this.quiet = opts.quiet ?? false;
     this.verbose = opts.verbose ?? false;
@@ -310,9 +319,7 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
         ),
       );
       for (const line of buffer) {
-        writeOutput(
-          this.pipe.line(displayName, escapeControlCharactersInText(line)),
-        );
+        writeOutput(this.pipe.line(displayName, line));
       }
       writeOutput(
         this.pipe.line(displayName, dim("─────────────────────────────────")),
@@ -728,6 +735,12 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
         this.writeSignalByKey(name, waitWorkflow, e.key);
       },
       model_resolved: (e) => {
+        const key = this.stepKey(e.jobId, e.stepId);
+        if (this.localOutput && isShellExecute(e)) {
+          this.shellSteps.add(key);
+        } else {
+          this.shellSteps.delete(key);
+        }
         if (!this.pipe) return;
         const displayName = this.forEachDisplayNames.get(
           this.stepKey(e.jobId, e.stepId),
@@ -776,12 +789,14 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
           this.stepKey(e.jobId, e.stepId),
         ) ?? e.jobId;
         this.resetHeartbeat(e.jobId, e.stepId, this.eventTime(e));
+        const line = methodOutputLine(
+          e.line,
+          this.shellSteps.has(this.stepKey(e.jobId, e.stepId)),
+        );
         if (this.quiet) {
-          this.bufferOutput(e.jobId, e.stepId, e.line);
+          this.bufferOutput(e.jobId, e.stepId, line);
         } else {
-          writeOutput(
-            this.pipe.line(displayName, escapeControlCharactersInText(e.line)),
-          );
+          writeOutput(this.pipe.line(displayName, line));
         }
       },
       method_event: (e) => {

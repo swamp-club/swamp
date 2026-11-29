@@ -5895,3 +5895,43 @@ Deno.test("SqliteReadModel.repairPartition: a repair cut short after the rollbac
     }
   }, FOLLOWER);
 });
+
+Deno.test("SqliteReadModel.removeNoLongerShown: after a restore drops a commit, the replay's sweep removes its catalog version and file, and keeps a file someone else rewrote (swamp-club#5145)", async () => {
+  await withEnv(async (env) => {
+    await env.append(1, "", [await savePut("a", 1), versionOp("a", 1)]);
+    const mark = env.store.highWaterMark();
+    await env.append(2, "", [
+      await savePut("a", 2),
+      versionOp("a", 2),
+      await savePut("b", 1),
+      versionOp("b", 1),
+    ]);
+    const readModel = env.open();
+    try {
+      await readModel.catchUp(signal());
+      assertEquals(
+        env.catalogRows().map((row) => row.slice(0, 3)),
+        [["", "a", 1], ["", "a", 2], ["", "b", 1]],
+      );
+      // another writer's content at the path of a dropped commit's file
+      await writeLocal(env.contentPath("", "b", 1), "another writer's");
+      await env.store.truncateAfter(mark);
+      const shown = readModel.shownOutputs();
+      readModel.markReplayPending();
+      await readModel.catchUp(signal());
+      await readModel.removeNoLongerShown(shown, signal());
+      assertEquals(
+        env.catalogRows().map((row) => row.slice(0, 3)),
+        [["", "a", 1]],
+      );
+      assertEquals(await readOrAbsent(env.contentPath("", "a", 1)), "a@1");
+      assertEquals(await readOrAbsent(env.contentPath("", "a", 2)), undefined);
+      assertEquals(
+        await readOrAbsent(env.contentPath("", "b", 1)),
+        "another writer's",
+      );
+    } finally {
+      await readModel.close();
+    }
+  });
+});

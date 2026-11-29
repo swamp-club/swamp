@@ -584,7 +584,7 @@ const CHECKPOINT = /wal_(?:auto)?checkpoint/i;
 /** v3 files that mention a checkpoint pragma, as `file:line`. */
 const PINNED_V3_CHECKPOINTS: readonly string[] = [
   // A restored temp file, never replicated, checkpointed so it holds the whole
-  // database before an install renames it into place (swamp-club#5196).
+  // database before an install renames it into place.
   "src/infrastructure/datastore_v3/sqlite_commit_store.ts:4478",
   // Off on every open connection before this node's sidecar starts on a copy
   // a serve follower opened with the default.

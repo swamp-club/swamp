@@ -337,6 +337,21 @@ export interface StagedFile extends LoadKey {
   readonly present: boolean;
 }
 
+/** what the read model shows: its present files with their content, its live versions */
+export interface ShownOutputs {
+  readonly files: readonly {
+    readonly namespace: string;
+    readonly key: string;
+    readonly sha256: string;
+  }[];
+  readonly versions: readonly {
+    readonly namespace: string;
+    readonly partition: string;
+    readonly name: string;
+    readonly version: number;
+  }[];
+}
+
 export interface LoadResume {
   readonly point: number;
   readonly boot: string;
@@ -1172,6 +1187,19 @@ export class ReadModelState {
 
   recordSkipped(cursor: number): void {
     this.#transaction(() => this.#advanceCursor(cursor));
+  }
+
+  shownOutputs(): ShownOutputs {
+    this.#requireOpen();
+    const files = this.#db.prepare(
+      "SELECT m.namespace, m.record_key AS key, l.sha256 FROM materialised_keys AS m " +
+        "JOIN live_records AS l ON l.namespace = m.namespace AND l.partition = m.owner " +
+        "AND l.record_key = m.record_key WHERE m.present = 1",
+    ).all() as unknown as ShownOutputs["files"];
+    const versions = this.#db.prepare(
+      "SELECT namespace, partition, name, version FROM data_versions",
+    ).all() as unknown as ShownOutputs["versions"];
+    return { files, versions };
   }
 
   /**

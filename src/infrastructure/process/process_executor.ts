@@ -28,6 +28,24 @@ import { pendingOutputBackpressure } from "../../domain/models/method_events.ts"
 import { shouldIsolateProcessGroup } from "./process_group_policy.ts";
 import { isProcessAlive } from "./process_kill.ts";
 import { attachProcessJob, type ProcessJob } from "./windows_job.ts";
+import { swampPath } from "../persistence/paths.ts";
+import {
+  type SpooledStdout,
+  type StdoutSpoolOptions,
+  StdoutSpoolWriter,
+} from "./spooled_stdout.ts";
+
+/** owned by the repo's .swamp, on the disk its data is stored on, never TMPDIR */
+export function stdoutSpoolDir(repoDir: string): string {
+  return swampPath(repoDir, "cache", "stdout-spool");
+}
+
+/** the resource attribute budget: past it a whole stdout is never kept in memory */
+export const STDOUT_SPOOL_PAST_BYTES = 16 * 1024 * 1024;
+
+export interface StdoutSpoolRequest extends StdoutSpoolOptions {
+  readonly pastBytes: number;
+}
 
 export interface ProcessExecutorOptions {
   command: string;
@@ -56,6 +74,11 @@ export interface ProcessExecutorOptions {
    */
   normalizeCrlf?: boolean;
   attachJob?: (pid: number) => ProcessJob | undefined;
+  /**
+   * stdout past `pastBytes` goes to a file returned as `stdoutSpool`, with
+   * `stdout` empty; the caller disposes it, and every throw removes it
+   */
+  spoolStdout?: StdoutSpoolRequest;
 }
 
 export interface ProcessResult {
@@ -64,7 +87,10 @@ export interface ProcessResult {
   stdout: string;
   stderr: string;
   durationMs: number;
+  stdoutSpool?: SpooledStdout;
 }
+
+type StreamedOutput = string | SpooledStdout;
 
 /**
  * on abort returns the output accumulated so far; with normalizeCrlf only a CR
@@ -75,18 +101,34 @@ export async function streamLines(
   stream: ReadableStream<Uint8Array>,
   onLine?: (line: string) => void,
   signal?: AbortSignal,
-  options: {
-    normalizeCrlf?: boolean;
-    /** a consumer far behind on this output: the next chunk waits for it */
-    backpressure?: () => Promise<void> | undefined;
-  } = {},
+  options: Omit<StreamLinesOptions, "spool"> = {},
 ): Promise<string> {
+  return await streamOutput(stream, onLine, signal, options) as string;
+}
+
+export interface StreamLinesOptions {
+  normalizeCrlf?: boolean;
+  /** a consumer far behind on this output: the next chunk waits for it */
+  backpressure?: () => Promise<void> | undefined;
+  spool?: StdoutSpoolRequest;
+}
+
+/** as streamLines; output past `spool.pastBytes` comes back as a spool the caller disposes */
+export async function streamOutput(
+  stream: ReadableStream<Uint8Array>,
+  onLine?: (line: string) => void,
+  signal?: AbortSignal,
+  options: StreamLinesOptions = {},
+): Promise<StreamedOutput> {
   const reader = stream.getReader();
   let sliceStart = performance.now();
   const decoder = new TextDecoder();
   // the output is kept as the bytes read and decoded once at the end, so no
   // per-read strings outlive their lines
-  const output = new OutputBytes(options.normalizeCrlf === true);
+  const output = new OutputBytes(
+    options.normalizeCrlf === true,
+    options.spool,
+  );
   // the unterminated line's pieces, joined once it ends: re-splitting a growing
   // buffer on every read is quadratic in a long line
   let open: string[] = [];
@@ -117,7 +159,8 @@ export async function streamLines(
         : await reader.read();
       if (done) break;
 
-      output.append(value);
+      const spooling = output.append(value);
+      if (spooling !== undefined) await spooling;
       if (onLine) {
         const text = decoder.decode(value, { stream: true });
         let start = 0;
@@ -146,6 +189,9 @@ export async function streamLines(
 
     const rest = open.join("");
     if (rest) onLine?.(rest);
+  } catch (error) {
+    await output.discard();
+    throw error;
   } finally {
     try {
       await reader.cancel();
@@ -159,7 +205,7 @@ export async function streamLines(
     }
   }
 
-  return output.text();
+  return await output.finish();
 }
 
 /**
@@ -168,24 +214,34 @@ export async function streamLines(
  */
 const MAX_OUTPUT_BYTES = 3 * 2 ** 29;
 
-/** the bytes read, grown in place, with a CR before an LF dropped if asked */
+/**
+ * the bytes read, grown in place, with a CR before an LF dropped if asked;
+ * past a spool's threshold they go to its file instead
+ */
 class OutputBytes {
-  private readonly buffer = new ArrayBuffer(0, {
+  private buffer = new ArrayBuffer(0, {
     maxByteLength: MAX_OUTPUT_BYTES,
   });
   private view = new Uint8Array(this.buffer);
   private length = 0;
   private overflowed = false;
+  private spool: StdoutSpoolWriter | undefined;
+  // kept back from the spool, so a CR before the next read's LF can still go
+  private held = 0;
 
-  constructor(private readonly normalizeCrlf: boolean) {}
+  constructor(
+    private readonly normalizeCrlf: boolean,
+    private readonly spoolRequest?: StdoutSpoolRequest,
+  ) {}
 
-  append(chunk: Uint8Array): void {
+  append(chunk: Uint8Array): Promise<void> | undefined {
     if (this.overflowed) return;
     const needed = this.length + chunk.byteLength;
     if (needed > MAX_OUTPUT_BYTES) {
       this.overflowed = true;
       return;
     }
+    if (this.spool !== undefined) return this.appendToSpool(chunk);
     if (needed > this.buffer.byteLength) {
       this.buffer.resize(
         Math.min(
@@ -195,29 +251,36 @@ class OutputBytes {
       );
       this.view = new Uint8Array(this.buffer);
     }
-    if (!this.normalizeCrlf) {
-      this.view.set(chunk, this.length);
-      this.length = needed;
-      return;
-    }
-    let from = 0;
-    for (
-      let lf = chunk.indexOf(0x0a);
-      lf !== -1;
-      lf = chunk.indexOf(0x0a, lf + 1)
+    this.length = appendNormalized(
+      this.view,
+      this.length,
+      chunk,
+      this.normalizeCrlf,
+    );
+    if (
+      this.spoolRequest !== undefined &&
+      this.length > this.spoolRequest.pastBytes
     ) {
-      this.view.set(chunk.subarray(from, lf), this.length);
-      this.length += lf - from;
-      // a CR is one byte and ends any sequence it interrupts, so dropping its
-      // byte decodes as dropping it from the text
-      if (this.length > 0 && this.view[this.length - 1] === 0x0d) {
-        this.length--;
-      }
-      this.view[this.length++] = 0x0a;
-      from = lf + 1;
+      return this.startSpool(this.spoolRequest);
     }
-    this.view.set(chunk.subarray(from), this.length);
-    this.length += chunk.byteLength - from;
+  }
+
+  private async startSpool(request: StdoutSpoolRequest): Promise<void> {
+    const spool = await StdoutSpoolWriter.create(request);
+    this.spool = spool;
+    this.held = this.view[this.length - 1];
+    await spool.write(this.view.subarray(0, this.length - 1));
+    this.buffer = new ArrayBuffer(0, { maxByteLength: 0 });
+    this.view = new Uint8Array(this.buffer);
+  }
+
+  private async appendToSpool(chunk: Uint8Array): Promise<void> {
+    const out = new Uint8Array(chunk.byteLength + 1);
+    out[0] = this.held;
+    const end = appendNormalized(out, 1, chunk, this.normalizeCrlf);
+    this.length += end - 1;
+    this.held = out[end - 1];
+    await this.spool!.write(out.subarray(0, end - 1));
   }
 
   /** the LF ending the output is dropped, as joining its lines drops it */
@@ -231,6 +294,57 @@ class OutputBytes {
     );
     return text.endsWith("\n") ? text.slice(0, -1) : text;
   }
+
+  /** throws what text() would, having removed any spool */
+  async finish(): Promise<StreamedOutput> {
+    const spool = this.spool;
+    if (spool === undefined) return this.text();
+    if (this.overflowed) {
+      await spool.discard();
+      throw new RangeError("Invalid string length");
+    }
+    try {
+      await spool.write(Uint8Array.of(this.held));
+    } catch (error) {
+      await spool.discard();
+      throw error;
+    }
+    return await spool.finish();
+  }
+
+  async discard(): Promise<void> {
+    await this.spool?.discard();
+  }
+}
+
+function appendNormalized(
+  view: Uint8Array,
+  length: number,
+  chunk: Uint8Array,
+  normalizeCrlf: boolean,
+): number {
+  if (!normalizeCrlf) {
+    view.set(chunk, length);
+    return length + chunk.byteLength;
+  }
+  let from = 0;
+  for (
+    let lf = chunk.indexOf(0x0a);
+    lf !== -1;
+    lf = chunk.indexOf(0x0a, lf + 1)
+  ) {
+    view.set(chunk.subarray(from, lf), length);
+    length += lf - from;
+    // a CR is one byte and ends any sequence it interrupts, so dropping its
+    // byte decodes as dropping it from the text
+    if (length > 0 && view[length - 1] === 0x0d) {
+      length--;
+    }
+    view[length++] = 0x0a;
+    from = lf + 1;
+  }
+  view.set(chunk.subarray(from), length);
+  return length + chunk.byteLength - from;
 }
 
 const PIPE_DRAIN_GRACE_MS = 5000;
@@ -496,7 +610,9 @@ export async function executeProcess(
     liveProcessGroups.delete(child.pid);
   };
 
-  let stdout: string;
+  const stdoutOptions = { ...lineOptions, spool: options.spoolStdout };
+
+  let stdout: StreamedOutput;
   let stderr: string;
   let exitCode: number;
 
@@ -535,11 +651,11 @@ export async function executeProcess(
     }
 
     // Start pipe reading immediately (prevents buffer deadlock)
-    const stdoutPromise = streamLines(
+    const stdoutPromise = streamOutput(
       process.stdout,
       stdoutOnLine,
       pipeAbort.signal,
-      lineOptions,
+      stdoutOptions,
     );
     const stderrPromise = streamLines(
       process.stderr,
@@ -547,6 +663,10 @@ export async function executeProcess(
       pipeAbort.signal,
       lineOptions,
     );
+    // awaited only once the child exits, so a reader failing first must not
+    // be reported unhandled before then
+    stdoutPromise.catch(() => {});
+    stderrPromise.catch(() => {});
 
     let timedOut = false;
     const timeoutId = setTimeout(() => {
@@ -588,93 +708,77 @@ export async function executeProcess(
         clearTimeout(graceTimeout);
       }
     } catch (err) {
-      await Promise.all([
-        stdoutPromise.catch(() => {}),
-        stderrPromise.catch(() => {}),
-      ]);
+      await disposeSettled([stdoutPromise, stderrPromise]);
       throw err;
     } finally {
       clearTimeout(timeoutId);
       detachAbort();
       await release(process, terminator);
     }
-  } else if (options.logger) {
-    const spawned = spawn();
-    const process = spawned.child;
-    const terminator = createTerminator(spawned, mode, graceMs);
-    const pipeAbort = new AbortController();
-
-    const detachAbort = onSignalAbort(options.signal, () => {
-      terminator.terminate();
-      pipeAbort.abort();
-    });
-
-    try {
-      const logger = options.logger;
-      const redact = (line: string) =>
-        options.redactor?.hasSecrets ? options.redactor.redact(line) : line;
-      const onOutput = options.onOutput;
-      const [stdoutResult, stderrResult, status] = await Promise.all([
-        streamLines(
-          process.stdout,
-          (line) => {
-            const redacted = redact(line);
-            if (onOutput) onOutput(redacted, "stdout");
-            logger.info(escapeLogTemplate(redacted));
-          },
-          pipeAbort.signal,
-          lineOptions,
-        ),
-        streamLines(
-          process.stderr,
-          (line) => {
-            const redacted = redact(line);
-            if (onOutput) onOutput(redacted, "stderr");
-            logger.warn(escapeLogTemplate(redacted));
-          },
-          pipeAbort.signal,
-          lineOptions,
-        ),
-        terminator.status,
-      ]);
-
-      stdout = stdoutResult;
-      stderr = stderrResult;
-      exitCode = status.code;
-    } finally {
-      detachAbort();
-      await release(process, terminator);
-    }
-
-    if (options.signal?.aborted) {
-      throw new DOMException("The operation was aborted.", "AbortError");
-    }
   } else {
     const spawned = spawn();
     const process = spawned.child;
     const terminator = createTerminator(spawned, mode, graceMs);
     const pipeAbort = new AbortController();
-
-    const detachAbort = onSignalAbort(options.signal, () => {
+    const stop = () => {
       terminator.terminate();
       pipeAbort.abort();
-    });
+    };
 
+    const detachAbort = onSignalAbort(options.signal, stop);
+
+    let stdoutOnLine: ((line: string) => void) | undefined;
+    let stderrOnLine: ((line: string) => void) | undefined;
+    if (options.logger) {
+      const logger = options.logger;
+      const redact = (line: string) =>
+        options.redactor?.hasSecrets ? options.redactor.redact(line) : line;
+      const onOutput = options.onOutput;
+      stdoutOnLine = (line) => {
+        const redacted = redact(line);
+        if (onOutput) onOutput(redacted, "stdout");
+        logger.info(escapeLogTemplate(redacted));
+      };
+      stderrOnLine = (line) => {
+        const redacted = redact(line);
+        if (onOutput) onOutput(redacted, "stderr");
+        logger.warn(escapeLogTemplate(redacted));
+      };
+    }
+
+    const stdoutPromise = streamOutput(
+      process.stdout,
+      stdoutOnLine,
+      pipeAbort.signal,
+      stdoutOptions,
+    );
+    const stderrPromise = streamLines(
+      process.stderr,
+      stderrOnLine,
+      pipeAbort.signal,
+      lineOptions,
+    );
     try {
       const [stdoutResult, stderrResult, status] = await Promise.all([
-        streamLines(process.stdout, undefined, pipeAbort.signal, lineOptions),
-        streamLines(process.stderr, undefined, pipeAbort.signal, lineOptions),
+        stdoutPromise,
+        stderrPromise,
         terminator.status,
       ]);
       stdout = stdoutResult;
       stderr = stderrResult;
       exitCode = status.code;
+    } catch (error) {
+      // the reader still running may yet return a spool, which is removed
+      stop();
+      await disposeSettled([stdoutPromise, stderrPromise]);
+      throw error;
     } finally {
       detachAbort();
       await release(process, terminator);
     }
 
     if (options.signal?.aborted) {
+      await disposeSettled([stdout]);
       throw new DOMException("The operation was aborted.", "AbortError");
     }
   }
@@ -684,8 +788,20 @@ export async function executeProcess(
   return {
     exitCode,
     success: exitCode === 0,
-    stdout,
+    stdout: typeof stdout === "string" ? stdout : "",
     stderr,
     durationMs,
+    ...(typeof stdout === "string" ? {} : { stdoutSpool: stdout }),
   };
+}
+
+/** waits for every reader, so no spool is created after this returns, and removes any */
+async function disposeSettled(
+  outputs: readonly (StreamedOutput | Promise<StreamedOutput>)[],
+): Promise<void> {
+  for (const result of await Promise.allSettled(outputs)) {
+    if (result.status === "fulfilled" && typeof result.value !== "string") {
+      await result.value[Symbol.asyncDispose]();
+    }
+  }
 }

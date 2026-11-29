@@ -24,7 +24,7 @@ import {
   assertStringIncludes,
   assertThrows,
 } from "@std/assert";
-import { setColorEnabled } from "@std/fmt/colors";
+import { getColorEnabled, setColorEnabled } from "@std/fmt/colors";
 import { consumeStream } from "../../libswamp/stream.ts";
 import type { WorkflowRunEvent } from "../../libswamp/workflows/run.ts";
 import type { WorkflowRunView } from "../../libswamp/workflows/workflow_run_view.ts";
@@ -4478,4 +4478,79 @@ Deno.test("JsonWorkflowRunRenderer: a stamped tag warning goes to stderr as one 
     modelName: "deploy-shell",
     message: STAMPED_MESSAGE,
   }]);
+});
+
+async function capturedWithColor(
+  color: boolean,
+  fn: () => Promise<void>,
+): Promise<string> {
+  const lines: string[] = [];
+  const { log } = console;
+  const before = getColorEnabled();
+  console.log = (line: string) => lines.push(line);
+  setColorEnabled(color);
+  try {
+    await fn();
+  } finally {
+    console.log = log;
+    setColorEnabled(before);
+  }
+  return lines.join("\n");
+}
+
+const COLORED = "10%\r\x1b[31mred\x1b]0;t\x07";
+const KEPT = "\x1b[31mred\\x1b]0;t\\x07\x1b[0m";
+const STRIPPED = "red\\x1b]0;t\\x07";
+const ESCAPED = "\\x1b[31mred\\x1b]0;t\\x07";
+
+// setColorEnabled cannot turn colour on under NO_COLOR
+const COLORABLE = Deno.noColor ? STRIPPED : KEPT;
+
+// local, model type and method, quiet, colour, what shows
+const COLOR_CASES: [boolean, string, boolean, boolean, string][] = [
+  [true, "command/shell execute", false, true, COLORABLE],
+  [true, "command/shell execute", true, true, COLORABLE],
+  [true, "command/shell execute", false, false, STRIPPED],
+  [false, "command/shell execute", false, true, ESCAPED],
+  [true, "command/shell addedByExtension", false, true, ESCAPED],
+  [true, "@evil/ext execute", false, true, ESCAPED],
+  [true, "swamp/group execute", false, true, ESCAPED],
+];
+
+Deno.test("ConsoleWorkflowRunRenderer: only a local shell step's output keeps its colour, and every redraw collapses", async () => {
+  for (const [localOutput, ran, quiet, color, shown] of COLOR_CASES) {
+    const [modelType, methodName] = ran.split(" ");
+    const events = simpleEvents(makeRunView("failed")).flatMap((
+      e,
+    ): WorkflowRunEvent[] => {
+      switch (e.kind) {
+        case "model_resolved":
+          return [{ ...e, modelType, methodName }];
+        case "method_output":
+          return [{ ...e, line: COLORED }];
+        case "step_completed":
+          return [{
+            kind: "step_failed",
+            jobId: "extract",
+            stepId: "fetch",
+            error: "x",
+            allowedFailure: false,
+          }];
+        default:
+          return [e];
+      }
+    });
+    const out = await capturedWithColor(color, async () => {
+      await consumeStream(
+        toStream(events),
+        createWorkflowRunRenderer("log", {
+          workflowName: "w",
+          quiet,
+          localOutput,
+        }).handlers(),
+      );
+    });
+    assertStringIncludes(out, shown, `${localOutput} ${ran} ${quiet}`);
+    assertEquals(out.includes("10%"), false);
+  }
 });

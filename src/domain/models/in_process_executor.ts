@@ -36,6 +36,7 @@ import type {
   MethodDefinition,
   MethodResult,
   ModelDefinition,
+  ResourceWriteOverrides,
   WorkflowGateApproveOptions,
   WorkflowGateRejectOptions,
 } from "./model.ts";
@@ -55,6 +56,7 @@ import {
   processDataWrites,
 } from "../data/in_flight_data_writes.ts";
 import { withConsoleGuard } from "./console_guard.ts";
+import { carryLongTextStreaming } from "./long_text_source.ts";
 import { processTraceEnv } from "./process_trace_env.ts";
 import {
   RESOURCE_ATTRIBUTE_CAP_BYTES,
@@ -306,8 +308,15 @@ export class InProcessExecutor {
         this.context.onEvent,
         this.context.redactor,
       ),
-      writeResource: (specName, name, data, overrides) =>
-        dataWrites.track(writeResource(specName, name, data, overrides)),
+      writeResource: carryLongTextStreaming(
+        writeResource,
+        (
+          specName: string,
+          name: string,
+          data: Record<string, unknown>,
+          overrides?: ResourceWriteOverrides,
+        ) => dataWrites.track(writeResource(specName, name, data, overrides)),
+      ),
       readResource,
       deleteResource,
       readModelData,

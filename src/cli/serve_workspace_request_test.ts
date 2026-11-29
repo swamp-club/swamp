@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { z } from "zod";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { UserError } from "../domain/errors.ts";
 import { withMockedEnv } from "../infrastructure/persistence/path_test_helpers.ts";
@@ -302,4 +303,23 @@ Deno.test("sendWorkspaceRequest: any other error passes through unchanged", asyn
     )
   );
   assert(downError === unreachable);
+});
+
+Deno.test("sendWorkspaceRequest: hands the schema to the request", async () => {
+  const schema = z.object({ workspaces: z.array(z.unknown()) });
+  let given: unknown;
+  await withMockedEnv(
+    NO_SERVER_ENV,
+    () =>
+      sendWorkspaceRequest({ server: "http://localhost:1" }, {
+        type: "workspace.list",
+      }, {
+        request: <T>(_o: unknown, _r: unknown, s?: z.ZodType) => {
+          given = s;
+          return Promise.resolve({} as T);
+        },
+        resolveToken: () => Promise.resolve(undefined),
+      }, schema),
+  );
+  assertEquals(given, schema);
 });

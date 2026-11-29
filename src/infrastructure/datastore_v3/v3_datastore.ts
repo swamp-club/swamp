@@ -699,7 +699,10 @@ export interface V3Datastore {
   readonly namespace: string;
   readonly writer: CommitWriter;
   catchUp(signal?: AbortSignal, options?: CatchUpOptions): Promise<void>;
-  /** a catch-up that first resets the read model to apply every commit again */
+  /**
+   * a catch-up that first resets the read model to apply every commit again,
+   * then removes the files and catalog versions only dropped commits held
+   */
   replayEveryCommit(signal?: AbortSignal): Promise<void>;
   /**
    * with mayGoOffline, a copy that has read serve's feed puts the checkout
@@ -1772,12 +1775,14 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
       );
     },
     async replayEveryCommit(signal) {
+      const shown = readModel.shownOutputs();
       // Before any await: a restore does not run again once its copy state is written.
       readModel.markReplayPending();
       await catchUpFromServe(catchUpSignal(signal), "read");
       await unreachableAsCatchUpError(() =>
         readModel.catchUp(catchUpSignal(signal))
       );
+      await readModel.removeNoLongerShown(shown, catchUpSignal(signal));
     },
     ...(serveCatchUp !== undefined
       ? {
