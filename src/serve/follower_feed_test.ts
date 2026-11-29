@@ -250,6 +250,53 @@ Deno.test("FollowerFeed.silentAt: a feed is silent 12 s, two missed 5 s heartbea
   );
 });
 
+Deno.test("FollowerFeed.silent: false while connecting, true past silentAt on the leader and fence it follows, false for another, after a failure or after a stop (swamp-club#5200)", async () => {
+  let now = 1_000_000;
+  const t = setup(() => now);
+  assertEquals(t.feed.silent(leader("a", 1)), false, "it follows no leader");
+  t.feed.follow(leader("a", 1));
+  assertEquals(t.feed.silent(leader("a", 1)), false, "connecting");
+  await waitFor(() => t.sockets.length === 1, "the socket");
+  now += FOLLOWER_FEED_SILENCE_MS;
+  assertEquals(t.feed.silent(leader("a", 1)), false, "at silentAt itself");
+  now += 1;
+  assertEquals(t.feed.silent(leader("a", 1)), true, "no first page in time");
+  t.sockets[0].open();
+  t.sockets[0].deliver(frame([]));
+  await waitFor(() => t.fresh() === 1, "a heartbeat");
+  assertEquals(t.feed.silent(leader("a", 1)), false, "a frame arrived");
+  now += FOLLOWER_FEED_SILENCE_MS + 1;
+  assertEquals(t.feed.silent(leader("a", 1)), true);
+  assertEquals(t.feed.silent(leader("a", 2)), false, "another fence");
+  assertEquals(t.feed.silent(leader("b", 1)), false, "another leader");
+  assertEquals(t.feed.silent(undefined), false, "no leader named");
+  t.sockets[0].deliver({
+    type: "error",
+    id: "follower-feed",
+    error: { code: "commits_compacted", message: "compacted" },
+  });
+  await waitFor(
+    () => t.feed.staleReason(leader("a", 1)) === "it failed",
+    "the failure",
+  );
+  assertEquals(t.feed.silent(leader("a", 1)), false, "failed");
+  t.feed.follow(leader("a", 1));
+  await waitFor(() => t.sockets.length === 2, "the second socket");
+  now += FOLLOWER_FEED_SILENCE_MS + 1;
+  assertEquals(t.feed.silent(leader("a", 1)), true);
+  await t.feed.stop();
+  assertEquals(t.feed.silent(leader("a", 1)), false, "stopped");
+});
+
+Deno.test("FollowerFeed.silent: a leader named without an address is never silent (swamp-club#5200)", () => {
+  let now = 1_000_000;
+  const t = setup(() => now);
+  const { address: _address, ...unaddressed } = leader("a", 1);
+  t.feed.follow(unaddressed);
+  now += FOLLOWER_FEED_SILENCE_MS + 1;
+  assertEquals(t.feed.silent(unaddressed), false);
+});
+
 Deno.test("FollowerFeed: its subscribe names lease ops and step starts, so the leader sends them to this copy (swamp-club#4168)", async () => {
   const t = setup();
   t.feed.follow(leader("a", 1));
