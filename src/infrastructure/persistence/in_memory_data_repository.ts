@@ -728,6 +728,41 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     }
   }
 
+  getStoredContent(
+    type: ModelTypeInput,
+    modelId: string,
+    dataName: string,
+    version?: number,
+  ): Promise<Uint8Array | null> {
+    this.ensureNotDisposed();
+    return Promise.resolve(
+      this.getStoredContentSync(
+        coerceModelType(type),
+        modelId,
+        dataName,
+        version,
+      ),
+    );
+  }
+
+  async *streamStored(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version?: number,
+  ): AsyncIterable<Uint8Array> {
+    this.ensureNotDisposed();
+    const content = this.getStoredContentSync(
+      type,
+      modelId,
+      dataName,
+      version,
+    );
+    if (content) {
+      yield content;
+    }
+  }
+
   delete(
     type: ModelType,
     modelId: string,
@@ -936,6 +971,17 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     return `ephemeral://${type.normalized}/${modelId}/${dataName}/${version}/raw`;
   }
 
+  readablePath(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version: number,
+  ): Promise<string> {
+    return Promise.resolve(
+      this.getContentPath(type, modelId, dataName, version),
+    );
+  }
+
   nextId(): DataId {
     return generateDataId();
   }
@@ -1027,6 +1073,15 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
   }
 
   getContentSync(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version?: number,
+  ): Uint8Array | null {
+    return this.getStoredContentSync(type, modelId, dataName, version);
+  }
+
+  getStoredContentSync(
     type: ModelType,
     modelId: string,
     dataName: string,

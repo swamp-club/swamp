@@ -264,6 +264,24 @@ export interface UnifiedDataRepository {
   ): Promise<Uint8Array | null>;
 
   /**
+   * the bytes as stored, never resolved through a content reference: for
+   * checksums, copies and restatement of the version itself
+   */
+  getStoredContent(
+    type: ModelTypeInput,
+    modelId: string,
+    dataName: string,
+    version?: number,
+  ): Promise<Uint8Array | null>;
+
+  streamStored(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version?: number,
+  ): AsyncIterable<Uint8Array>;
+
+  /**
    * a lazily hydrating cache can hold metadata without content, or older
    * content; a missing or short file is downloaded via the hydrate hook.
    * acceptedShort: still short after a refresh, so the remote's is short too
@@ -382,12 +400,24 @@ export interface UnifiedDataRepository {
     version: number,
   ): string;
 
+  /** the stored content's file, never a resolved copy */
   getContentPath(
     type: ModelType,
     modelId: string,
     dataName: string,
     version: number,
   ): string;
+
+  /**
+   * a local file holding what getContent returns: the stored file, or for a
+   * referenced log a resolved copy materialised on first use
+   */
+  readablePath(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version: number,
+  ): Promise<string>;
 
   collectGarbage(
     type: ModelType,
@@ -429,6 +459,13 @@ export interface UnifiedDataRepository {
   ): number[];
 
   getContentSync(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version?: number,
+  ): Uint8Array | null;
+
+  getStoredContentSync(
     type: ModelType,
     modelId: string,
     dataName: string,
@@ -487,4 +524,32 @@ export interface UnifiedDataRepository {
     modelId: string,
     dataName: string,
   ): Promise<boolean>;
+}
+
+/**
+ * which resolved copy a file holds: the stored log's checksum and the
+ * result's, so a copy is never stale and needs no removal with the version
+ */
+export interface ResolvedCopyKey {
+  readonly storedChecksum: string;
+  readonly resultSha256: string;
+}
+
+/**
+ * per-machine files holding resolved logs for path readers, evicted least
+ * recently used; kept outside every cache and directory a datastore syncs
+ */
+export interface ResolvedCopyStore {
+  /** a complete copy's path, marked as used; null when there is none */
+  lookup(key: ResolvedCopyKey): Promise<string | null>;
+
+  /**
+   * writes content to a temp file renamed in once it matches expected, then
+   * evicts beyond the store's budget, never the copy just written
+   */
+  put(
+    key: ResolvedCopyKey,
+    content: ReadableStream<Uint8Array>,
+    expected: { readonly size: number; readonly sha256: string },
+  ): Promise<string>;
 }

@@ -71,7 +71,7 @@ async function scan(): Promise<Scan> {
     lines.forEach((line, i) => {
       if (isCommentLine(line)) return;
       const unit = `${rel}#${units[i]}`;
-      if (/\.getContentSync\(/.test(line)) syncReaders.add(unit);
+      if (/\.get(?:Stored)?ContentSync\(/.test(line)) syncReaders.add(unit);
       if (/\.getContentPath\(/.test(line)) unitsCallingPath.add(unit);
       if (
         /\bDeno\.(?:readFile|readFileSync|readTextFile|readTextFileSync|open|openSync)\(/
@@ -103,6 +103,10 @@ const POLICY =
 const PINNED_SYNC_READERS: readonly string[] = [
   // Delegates to the ephemeral or persistent repository.
   "src/domain/data/composite_data_repository.ts#CompositeUnifiedDataRepository.getContentSync",
+  "src/domain/data/composite_data_repository.ts#CompositeUnifiedDataRepository.getStoredContentSync",
+  // Behind a synchronous read of a referenced log; whatever made the log
+  // local must make its result local too.
+  "src/domain/data/log_content_ref.ts#resolveLogSync",
   // The querySync projection path, behind data.query() in a synchronous CEL
   // context; documented as unable to download.
   "src/domain/data/data_query_service.ts#DataQueryService.projectedContent",
@@ -113,7 +117,12 @@ const PINNED_SYNC_READERS: readonly string[] = [
   // In-memory content is always complete.
   "src/infrastructure/persistence/in_memory_data_repository.ts#InMemoryUnifiedDataRepository.ensureContentLocal",
   "src/infrastructure/persistence/in_memory_data_repository.ts#InMemoryUnifiedDataRepository.getContent",
+  "src/infrastructure/persistence/in_memory_data_repository.ts#InMemoryUnifiedDataRepository.getContentSync",
+  "src/infrastructure/persistence/in_memory_data_repository.ts#InMemoryUnifiedDataRepository.getStoredContent",
   "src/infrastructure/persistence/in_memory_data_repository.ts#InMemoryUnifiedDataRepository.stream",
+  "src/infrastructure/persistence/in_memory_data_repository.ts#InMemoryUnifiedDataRepository.streamStored",
+  // Delegates to the stored read beside it.
+  "src/infrastructure/persistence/unified_data_repository.ts#FileSystemUnifiedDataRepository.getContentSync",
 ];
 
 /**
@@ -123,11 +132,11 @@ const PINNED_SYNC_READERS: readonly string[] = [
  */
 const PINNED_CONTENT_PATH_READERS: readonly string[] = [
   "src/infrastructure/persistence/unified_data_repository.ts#FileSystemUnifiedDataRepository.append",
-  "src/infrastructure/persistence/unified_data_repository.ts#FileSystemUnifiedDataRepository.getContent",
   "src/infrastructure/persistence/unified_data_repository.ts#FileSystemUnifiedDataRepository.getContentPrefix",
-  "src/infrastructure/persistence/unified_data_repository.ts#FileSystemUnifiedDataRepository.getContentSync",
+  "src/infrastructure/persistence/unified_data_repository.ts#FileSystemUnifiedDataRepository.getStoredContent",
+  "src/infrastructure/persistence/unified_data_repository.ts#FileSystemUnifiedDataRepository.getStoredContentSync",
   "src/infrastructure/persistence/unified_data_repository.ts#FileSystemUnifiedDataRepository.readContentForFinalize",
-  "src/infrastructure/persistence/unified_data_repository.ts#FileSystemUnifiedDataRepository.stream",
+  "src/infrastructure/persistence/unified_data_repository.ts#FileSystemUnifiedDataRepository.streamStored",
   // v3 only: reads back a version this repository just wrote, finalized,
   // appended to or promoted, so its content is local
   "src/infrastructure/persistence/unified_data_repository.ts#FileSystemUnifiedDataRepository.writtenVersionChanges",

@@ -1549,6 +1549,15 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     dataName: string,
     version?: number,
   ): AsyncIterable<Uint8Array> {
+    yield* this.streamStored(type, modelId, dataName, version);
+  }
+
+  async *streamStored(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version?: number,
+  ): AsyncIterable<Uint8Array> {
     const versionToRead = version ??
       await this.getLatestVersion(type, modelId, dataName);
     if (versionToRead === null) return;
@@ -1584,7 +1593,16 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     }
   }
 
-  async getContent(
+  getContent(
+    type: ModelTypeInput,
+    modelId: string,
+    dataName: string,
+    version?: number,
+  ): Promise<Uint8Array | null> {
+    return this.getStoredContent(type, modelId, dataName, version);
+  }
+
+  async getStoredContent(
     type: ModelTypeInput,
     modelId: string,
     dataName: string,
@@ -2815,6 +2833,17 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     return join(this.getPath(type, modelId, dataName, version), "raw");
   }
 
+  readablePath(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version: number,
+  ): Promise<string> {
+    return Promise.resolve(
+      this.getContentPath(type, modelId, dataName, version),
+    );
+  }
+
   getLatestVersionSync(
     type: ModelType,
     modelId: string,
@@ -2927,6 +2956,15 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
   }
 
   getContentSync(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version?: number,
+  ): Uint8Array | null {
+    return this.getStoredContentSync(type, modelId, dataName, version);
+  }
+
+  getStoredContentSync(
     type: ModelType,
     modelId: string,
     dataName: string,

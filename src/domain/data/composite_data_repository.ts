@@ -434,6 +434,22 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
     return this.persistent.getContent(type, modelId, dataName, version);
   }
 
+  async getStoredContent(
+    type: ModelTypeInput,
+    modelId: string,
+    dataName: string,
+    version?: number,
+  ): Promise<Uint8Array | null> {
+    const ephContent = await this.ephemeral.getStoredContent(
+      type,
+      modelId,
+      dataName,
+      version,
+    );
+    if (ephContent) return ephContent;
+    return this.persistent.getStoredContent(type, modelId, dataName, version);
+  }
+
   ensureContentLocal(
     type: ModelTypeInput,
     modelId: string,
@@ -498,6 +514,19 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
     yield* this.persistent.stream(type, modelId, dataName, version);
   }
 
+  async *streamStored(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version?: number,
+  ): AsyncIterable<Uint8Array> {
+    if (this.ephemeral.getLatestVersionSync(type, modelId, dataName) !== null) {
+      yield* this.ephemeral.streamStored(type, modelId, dataName, version);
+      return;
+    }
+    yield* this.persistent.streamStored(type, modelId, dataName, version);
+  }
+
   getPath(
     type: ModelType,
     modelId: string,
@@ -520,6 +549,18 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
       return this.ephemeral.getContentPath(type, modelId, dataName, version);
     }
     return this.persistent.getContentPath(type, modelId, dataName, version);
+  }
+
+  readablePath(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version: number,
+  ): Promise<string> {
+    if (this.ephemeral.getLatestVersionSync(type, modelId, dataName) !== null) {
+      return this.ephemeral.readablePath(type, modelId, dataName, version);
+    }
+    return this.persistent.readablePath(type, modelId, dataName, version);
   }
 
   nextId(): DataId {
@@ -584,6 +625,27 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
     );
     if (ephContent) return ephContent;
     return this.persistent.getContentSync(type, modelId, dataName, version);
+  }
+
+  getStoredContentSync(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version?: number,
+  ): Uint8Array | null {
+    const ephContent = this.ephemeral.getStoredContentSync(
+      type,
+      modelId,
+      dataName,
+      version,
+    );
+    if (ephContent) return ephContent;
+    return this.persistent.getStoredContentSync(
+      type,
+      modelId,
+      dataName,
+      version,
+    );
   }
 
   findAllForModelSync(type: ModelType, modelId: string): Data[] {

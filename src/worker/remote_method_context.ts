@@ -152,6 +152,43 @@ function createRemoteDataRepository(
       isDeleted: false,
     }) as unknown as Data;
 
+  const getContent: UnifiedDataRepository["getContent"] = async (
+    type,
+    modelId,
+    dataName,
+    version,
+  ) => {
+    const result = await getData({
+      modelType: (typeof type === "string" ? ModelType.create(type) : type)
+        .normalized,
+      modelId,
+      dataName,
+      version,
+    });
+    if (!result.found || result.contentPath === undefined) {
+      return null;
+    }
+    return await client.readArtifact(result.contentPath, signal);
+  };
+
+  const stream: UnifiedDataRepository["stream"] = async function* (
+    type,
+    modelId,
+    dataName,
+    version,
+  ) {
+    const result = await getData({
+      modelType: (typeof type === "string" ? ModelType.create(type) : type)
+        .normalized,
+      modelId,
+      dataName,
+      version,
+    });
+    if (result.found && result.contentPath !== undefined) {
+      yield await client.readArtifact(result.contentPath, signal);
+    }
+  };
+
   return {
     namespace: SOLO_NAMESPACE,
     findByName: async (type, modelId, dataName, version) => {
@@ -173,31 +210,11 @@ function createRemoteDataRepository(
       });
       return result.found ? toData(result) : null;
     },
-    getContent: async (type, modelId, dataName, version) => {
-      const result = await getData({
-        modelType: (typeof type === "string" ? ModelType.create(type) : type)
-          .normalized,
-        modelId,
-        dataName,
-        version,
-      });
-      if (!result.found || result.contentPath === undefined) {
-        return null;
-      }
-      return await client.readArtifact(result.contentPath, signal);
-    },
-    stream: async function* (type, modelId, dataName, version) {
-      const result = await getData({
-        modelType: (typeof type === "string" ? ModelType.create(type) : type)
-          .normalized,
-        modelId,
-        dataName,
-        version,
-      });
-      if (result.found && result.contentPath !== undefined) {
-        yield await client.readArtifact(result.contentPath, signal);
-      }
-    },
+    getContent,
+    stream,
+    // serve's data plane sends the stored bytes for now, so both reads agree
+    getStoredContent: getContent,
+    streamStored: stream,
     listVersions: (type, modelId, dataName) =>
       channel.call<number[]>(RemoteMethod.listVersions, {
         modelType: type.normalized,
@@ -235,6 +252,7 @@ function createRemoteDataRepository(
     collectGarbage: () => unsupported("dataRepository.collectGarbage"),
     getPath: () => unsupported("dataRepository.getPath"),
     getContentPath: () => unsupported("dataRepository.getContentPath"),
+    readablePath: () => unsupported("dataRepository.readablePath"),
     // Serve makes content current before it streams an artifact to a
     // worker, so the worker has no cache of its own to ensure.
     ensureContentLocal: () => unsupported("dataRepository.ensureContentLocal"),
@@ -244,6 +262,8 @@ function createRemoteDataRepository(
     findByNameSync: () => unsupported("dataRepository.findByNameSync"),
     listVersionsSync: () => unsupported("dataRepository.listVersionsSync"),
     getContentSync: () => unsupported("dataRepository.getContentSync"),
+    getStoredContentSync: () =>
+      unsupported("dataRepository.getStoredContentSync"),
     isContentAcceptedSync: () =>
       unsupported("dataRepository.isContentAcceptedSync"),
     findAllForModelSync: () =>
