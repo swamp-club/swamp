@@ -757,6 +757,7 @@ import {
 import {
   FOLLOW_HUNG_AFTER_MS,
   ServeLeadership,
+  withLeadStepSpan,
 } from "../../serve/serve_leadership.ts";
 import { FileSystemControlPlaneStore } from "../../infrastructure/persistence/fs_control_plane_store.ts";
 import { ControlPlaneSchedulePauseRepository } from "../../infrastructure/persistence/control_plane_schedule_pause_repository.ts";
@@ -9671,7 +9672,7 @@ export const serveCommand = new Command()
         step: () => Promise<void>,
       ) => {
         try {
-          await step();
+          await withLeadStepSpan(what, step);
         } catch (error) {
           logger.warn`Taking the lead: ${what} failed: ${error}`;
         }
@@ -9796,15 +9797,18 @@ export const serveCommand = new Command()
             },
           );
           if (stopped()) return;
-          v3Maintenance?.start();
-          v3Replication ??= startV3ReplicationUpkeep(
-            resolvedRepoDir,
-            location,
-          );
+          // armed detached so the leader's timers never join the takeover's trace
+          runDetached(() => {
+            v3Maintenance?.start();
+            v3Replication ??= startV3ReplicationUpkeep(
+              resolvedRepoDir,
+              location,
+            );
+          });
           // Before any lease request or commit is taken as leader.
           await adoptKeptLeases(location);
           leaderWorkStarted = true;
-          for (const start of leaderStarts.splice(0)) start();
+          for (const start of leaderStarts.splice(0)) runDetached(start);
           await leaderStep(
             "settling the runs left running",
             async () =>

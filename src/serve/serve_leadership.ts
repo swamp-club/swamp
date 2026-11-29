@@ -24,6 +24,7 @@
  */
 
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
+import { withRootSpan, withSpan } from "../infrastructure/tracing/tracer.ts";
 import type { ControlPlaneStore } from "../domain/datastore/control_plane_store.ts";
 import {
   parseServeLeader,
@@ -67,6 +68,18 @@ export const FOLLOW_HUNG_AFTER_MS = 2 * REFRESH_PAST_LAPSE_MS;
 export const DEFAULT_FOLLOWER_STALE_AFTER_MS = 3 * DEFAULT_LEADERSHIP_TICK_MS;
 
 export type ServeRole = "leader" | "follower";
+
+/** one step of a promoted node's leader work, under the takeover's span */
+export function withLeadStepSpan(
+  what: string,
+  step: () => Promise<void>,
+): Promise<void> {
+  return withSpan(
+    "swamp.serve.lead.step",
+    { "swamp.serve.lead.step.name": what },
+    step,
+  );
+}
 
 export interface LeadershipLease {
   holdsCurrent(): boolean;
@@ -382,7 +395,9 @@ export class ServeLeadership {
    * Past it a follower's tick stops waiting for anything but the lease: the
    * next tick, at most a tick later, tries the lease again.
    */
-  async #followerDeadline(): Promise<number> {
+  async #followerDeadline(): Promise<
+    { readonly deadline: number; readonly lapse: number | undefined }
+  > {
     const start = this.#now();
     const tickEnd = start + this.#tickMs;
     const expiresAt = await this.#within(
@@ -392,13 +407,17 @@ export class ServeLeadership {
         undefined
       ),
     );
-    if (
-      expiresAt.done && expiresAt.value !== undefined &&
-      Number.isFinite(expiresAt.value) && expiresAt.value > start
-    ) {
-      return Math.min(tickEnd, expiresAt.value + LEASE_EXPIRY_MARGIN_MS);
+    const lapse = expiresAt.done && expiresAt.value !== undefined &&
+        Number.isFinite(expiresAt.value) && expiresAt.value > 0
+      ? expiresAt.value
+      : undefined;
+    if (lapse !== undefined && lapse > start) {
+      return {
+        deadline: Math.min(tickEnd, lapse + LEASE_EXPIRY_MARGIN_MS),
+        lapse,
+      };
     }
-    return tickEnd;
+    return { deadline: tickEnd, lapse };
   }
 
   /**
@@ -484,7 +503,7 @@ export class ServeLeadership {
         });
       return;
     }
-    const deadline = await this.#followerDeadline();
+    const { deadline, lapse } = await this.#followerDeadline();
     // a winner would wait on it holding the lease, and no other node could lead
     if (
       this.#leftWork.size > 0 &&
@@ -503,33 +522,23 @@ export class ServeLeadership {
       Math.max(0, deadline - this.#now()),
     );
     let taken: "writer" | "follower";
+    const pending = this.#leadPending && lease.holdsCurrent();
     try {
-      taken = this.#leadPending && lease.holdsCurrent()
-        ? "writer"
-        : await lease.take(follow.signal);
+      taken = pending ? "writer" : await lease.take(follow.signal);
     } finally {
       clearTimeout(followTimer);
     }
     if (this.#stopped) return;
     if (taken === "writer") {
-      this.#deps.abortForwards?.();
-      // the old leader's commits must not apply after this node leads; one
-      // that cannot stop them gives the lease up rather than hold it unled
-      const feed = this.#deps.feed;
-      if (feed !== undefined) {
-        const stopping = feed.stop();
-        const stopped = await this.#within(
-          this.#now() + PROMOTION_FEED_STOP_MS,
-          "stopping the old leader's commit feed",
-          stopping,
-        );
-        if (!stopped.done) {
-          this.#leave(stopping);
-          this.#abandonLead("the old leader's commit feed did not stop");
-          return;
-        }
-      }
-      await this.#lead();
+      // a pending lead's lapse read was this node's own lease
+      const sinceLapse = !pending && lapse !== undefined
+        ? { "swamp.serve.takeover.since_lapse_ms": this.#now() - lapse }
+        : {};
+      await withRootSpan(
+        "swamp.serve.takeover",
+        sinceLapse,
+        () => this.#takeOver(),
+      );
       return;
     }
     const feed = this.#deps.feed;
@@ -589,6 +598,32 @@ export class ServeLeadership {
     ) return;
     if (this.#stopped || this.#role !== "follower") return;
     feed?.follow(this.#leader);
+  }
+
+  async #takeOver(): Promise<void> {
+    this.#deps.abortForwards?.();
+    // the old leader's commits must not apply after this node leads; one
+    // that cannot stop them gives the lease up rather than hold it unled
+    const feed = this.#deps.feed;
+    if (feed !== undefined) {
+      const stopping = feed.stop();
+      const stopped = await withSpan(
+        "swamp.serve.takeover.feed_stop",
+        {},
+        () =>
+          this.#within(
+            this.#now() + PROMOTION_FEED_STOP_MS,
+            "stopping the old leader's commit feed",
+            stopping,
+          ),
+      );
+      if (!stopped.done) {
+        this.#leave(stopping);
+        this.#abandonLead("the old leader's commit feed did not stop");
+        return;
+      }
+    }
+    await this.#lead();
   }
 
   #leave(work: Promise<unknown>): void {
@@ -708,7 +743,13 @@ export class ServeLeadership {
     // Not before the record is written: a leader that took the lead from
     // this node, and has not noticed yet, judges its peers by it. The next
     // tick, still holding the lease, tries again.
-    if (!await this.#writeRecord()) {
+    if (
+      !await withSpan(
+        "swamp.serve.takeover.record",
+        {},
+        () => this.#writeRecord(),
+      )
+    ) {
       this.#since = undefined;
       this.#leadPending = true;
       return;
@@ -716,7 +757,11 @@ export class ServeLeadership {
     this.#leadPending = false;
     // stopped mid-promotion: the lease taken goes with the closing release
     if (this.#stopped) return;
-    await this.#deps.onLead(() => this.#stopped);
+    await withSpan(
+      "swamp.serve.takeover.lead",
+      {},
+      () => this.#deps.onLead(() => this.#stopped),
+    );
     if (this.#stopped) return;
     // what was forwarded while the leader work ran went to the old leader too
     this.#deps.abortForwards?.();

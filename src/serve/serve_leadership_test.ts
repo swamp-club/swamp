@@ -29,10 +29,16 @@ import {
 } from "../domain/datastore_v3/serve_leader.ts";
 import { initializeLogging } from "../infrastructure/logging/logger.ts";
 import {
+  findSpan,
+  isChildOf,
+  withCapturedSpans,
+} from "../infrastructure/tracing/span_test_helpers.ts";
+import {
   AWAIT_NEW_LEADER_MS,
   type FollowerCopyFeed,
   type LeadershipLease,
   ServeLeadership,
+  withLeadStepSpan,
 } from "./serve_leadership.ts";
 
 await initializeLogging({});
@@ -1578,4 +1584,58 @@ Deno.test("ServeLeadership: a node that wins the lease but cannot stop the old l
   } finally {
     await leadership.stop().catch(() => {});
   }
+});
+
+Deno.test("ServeLeadership: a takeover is one root span from the lease won, timed from the lapse, with its feed stop, record and lead steps beneath it; a follower tick that loses opens none", async () => {
+  await withCapturedSpans(async (spans) => {
+    const lease = new FakeLease();
+    const feed = new FakeFeed();
+    feed.current_ = true;
+    const leadership = new ServeLeadership({
+      instanceId: "me",
+      lease,
+      store: memoryStore(),
+      feed,
+      refreshCopy: () => Promise.resolve(),
+      onLead: async () => {
+        await withLeadStepSpan("settling", () => Promise.resolve());
+      },
+      onLostLead: () => Promise.resolve(),
+      tickMs: 3_600_000,
+    });
+    await leadership.start("follower");
+    try {
+      await leadership.tick();
+      assertEquals(lease.takes, 1);
+      assertEquals(
+        spans.filter((span) => span.name.startsWith("swamp.serve.")),
+        [],
+      );
+      lease.expiry = Date.now() - 5_000;
+      lease.free = 4;
+      await leadership.tick();
+      assertEquals(leadership.role, "leader");
+      const takeover = findSpan(spans, "swamp.serve.takeover");
+      assertEquals(takeover.parentSpanId, undefined);
+      assert(
+        (takeover
+          .attributes["swamp.serve.takeover.since_lapse_ms"] as number) >=
+          5_000,
+      );
+      for (
+        const name of [
+          "swamp.serve.takeover.feed_stop",
+          "swamp.serve.takeover.record",
+          "swamp.serve.takeover.lead",
+        ]
+      ) {
+        assert(isChildOf(findSpan(spans, name), takeover), name);
+      }
+      const step = findSpan(spans, "swamp.serve.lead.step");
+      assertEquals(step.attributes["swamp.serve.lead.step.name"], "settling");
+      assert(isChildOf(step, findSpan(spans, "swamp.serve.takeover.lead")));
+    } finally {
+      await leadership.stop();
+    }
+  });
 });
