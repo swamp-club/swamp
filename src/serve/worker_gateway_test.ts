@@ -62,6 +62,7 @@ import {
 } from "../domain/models/worker/worker_model.ts";
 import { createInMemoryWorkerContext } from "../domain/models/worker/worker_test_helpers.ts";
 import {
+  DataPlaneCapability,
   type DispatchParams,
   type EnrollResult,
   GATE_PASS_UNAVAILABLE,
@@ -5133,4 +5134,11 @@ Deno.test("WorkerGateway: an enrollment in flight when shutdown starts arms no t
 
   assertEquals(h.gateway.pendingExpiryTimers, 0);
   h.gateway.dispose();
+});
+
+Deno.test("WorkerGateway: enrollment tells the worker its data plane stamps log content references", async () => {
+  const h = createHarness();
+  const { workerChannel } = connectWorkerSocket(h.gateway);
+  const result = await enroll(workerChannel);
+  assertEquals(result.capabilities, [DataPlaneCapability.contentRef]);
 });

@@ -42,7 +42,17 @@ import {
   dataPlaneOperation,
   type WorkerReads,
 } from "./data_plane.ts";
-import { MAX_WORKER_READ_BODY_BYTES } from "../domain/remote/protocol.ts";
+import {
+  CONTENT_REF_STAMPED,
+  MAX_WORKER_READ_BODY_BYTES,
+} from "../domain/remote/protocol.ts";
+import {
+  CONTENT_REF_KIND_SHELL_STDOUT,
+  CONTENT_REF_TAG,
+  type ContentRef,
+  readRef,
+  serializeContentRef,
+} from "../domain/data/log_content_ref.ts";
 import { type ActiveDispatch, DispatchRegistry } from "./dispatch_registry.ts";
 import { BundleRegistry, hashAssetBytes } from "./bundle_registry.ts";
 import { ModelType } from "../domain/models/model_type.ts";
@@ -2323,5 +2333,132 @@ Deno.test("DataPlane: a page source that throws when opened is a sanitized 400",
         throw new Error("ENOENT: /home/someone/.swamp/data/x");
       },
     },
+  });
+});
+
+function contentRefFor(
+  overrides: Partial<ContentRef> = {},
+): ContentRef {
+  return {
+    kind: CONTENT_REF_KIND_SHELL_STDOUT,
+    modelType: MODEL_TYPE.normalized,
+    modelId: "m-1",
+    dataId: crypto.randomUUID(),
+    name: "result",
+    version: 1,
+    sha256: "a".repeat(64),
+    logicalSize: 70_000,
+    logicalSha256: "b".repeat(64),
+    ...overrides,
+  };
+}
+
+async function openWriter(
+  h: Harness,
+  extra: Record<string, unknown>,
+): Promise<Response> {
+  return (await h.plane.handle(
+    request("/data/writers", {
+      method: "POST",
+      body: JSON.stringify({ specName: "log", name: "log", ...extra }),
+    }),
+  ))!;
+}
+
+Deno.test("DataPlane: a resource write's reply carries the checksum a log reference records, from the catalog when the save reported none", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register(activeDispatch());
+    const ok = await h.plane.handle(
+      request("/data/resource", {
+        method: "POST",
+        body: JSON.stringify({
+          specName: "result",
+          name: "result",
+          data: { value: "x" },
+        }),
+      }),
+    );
+    assertEquals(ok?.status, 200);
+    assertEquals((await ok!.json()).sha256, "test");
+  });
+});
+
+Deno.test("DataPlane: a file writer opened with the dispatch's own content reference is stamped with it and acknowledges it", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register(activeDispatch());
+    const ref = contentRefFor();
+    const open = await openWriter(h, { contentRef: serializeContentRef(ref) });
+    assertEquals(open.status, 200);
+    const { writerId, contentRef } = await open.json();
+    assertEquals(contentRef, CONTENT_REF_STAMPED);
+
+    const content = await h.plane.handle(
+      request(`/data/writers/${writerId}/content`, {
+        method: "POST",
+        body: "pointer",
+      }),
+    );
+    assertEquals(content?.status, 200);
+    const handle = await content!.json();
+    assertEquals(readRef(handle.tags), ref);
+    const saved = h.stored.get(`${MODEL_TYPE.normalized}/m-1/log`)!.saved!;
+    assertEquals(readRef(saved.tags), ref);
+  });
+});
+
+Deno.test("DataPlane: a file writer opened without a content reference acknowledges none and stamps none", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register(activeDispatch());
+    const open = await openWriter(h, {});
+    const reply = await open.json();
+    assertEquals(Object.hasOwn(reply, "contentRef"), false);
+    const content = await h.plane.handle(
+      request(`/data/writers/${reply.writerId}/content`, {
+        method: "POST",
+        body: "whole log",
+      }),
+    );
+    const handle = await content!.json();
+    assertEquals(Object.hasOwn(handle.tags, CONTENT_REF_TAG), false);
+  });
+});
+
+Deno.test("DataPlane: a content reference naming another behavior's data, or malformed, is refused and opens no writer", async () => {
+  const refused: Record<string, unknown>[] = [
+    { contentRef: serializeContentRef(contentRefFor({ modelId: "m-2" })) },
+    {
+      contentRef: serializeContentRef(
+        contentRefFor({ modelType: "swamp/other" }),
+      ),
+    },
+    { contentRef: "{not json" },
+    { contentRef: JSON.stringify({ ...contentRefFor(), extra: 1 }) },
+    { contentRef: { ...contentRefFor() } },
+  ];
+  for (const body of refused) {
+    await withHarness(async (h) => {
+      h.dispatches.register(activeDispatch());
+      const open = await openWriter(h, body);
+      assertEquals(open.status, 400, JSON.stringify(body));
+      assertStringIncludes(
+        await open.text(),
+        "Refused the log's content reference",
+      );
+      assertEquals(h.plane.openWriterCount, 0);
+    });
+  }
+});
+
+Deno.test("DataPlane: the content reference tag stays reserved in a file writer's tag overrides", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register(activeDispatch());
+    const open = await openWriter(h, {
+      overrides: {
+        tags: { [CONTENT_REF_TAG]: serializeContentRef(contentRefFor()) },
+      },
+    });
+    assertEquals(open.status, 400);
+    assertStringIncludes(await open.text(), "is reserved");
+    assertEquals(h.plane.openWriterCount, 0);
   });
 });

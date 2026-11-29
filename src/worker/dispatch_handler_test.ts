@@ -30,6 +30,7 @@ import {
 import { SecretRedactor } from "../domain/secrets/mod.ts";
 import { RpcChannel, type RpcError } from "../domain/remote/rpc_channel.ts";
 import {
+  DataPlaneCapability,
   DispatchParamsSchema,
   REMOTE_PROTOCOL_VERSION,
   WorkerMethod,
@@ -595,5 +596,28 @@ Deno.test("buildRunnerBootstrapParams: reads the data plane URL when the dispatc
   assertEquals(
     buildRunnerBootstrapParams(dispatch, undefined, options).dataPlaneUrl,
     "https://h/w/x/",
+  );
+});
+
+Deno.test("buildRunnerBootstrapParams: carries the data plane capabilities serve offered, none when it offered none", () => {
+  const dispatch = DispatchParamsSchema.parse(dispatchParams());
+  const offered = buildRunnerBootstrapParams(dispatch, undefined, {
+    sessionCredential: () => "session-cred",
+    dataPlaneUrl: () => "https://orch.internal:4443/",
+    dataPlaneCapabilities: () => [DataPlaneCapability.contentRef],
+    cacheDirPath: "/tmp/test-cache",
+  });
+  assertEquals(
+    RunnerBootstrapParamsSchema.parse(offered).dataPlaneCapabilities,
+    [DataPlaneCapability.contentRef],
+  );
+  const none = buildRunnerBootstrapParams(dispatch, undefined, {
+    sessionCredential: () => "session-cred",
+    dataPlaneUrl: () => "https://orch.internal:4443/",
+    cacheDirPath: "/tmp/test-cache",
+  });
+  assertEquals(
+    RunnerBootstrapParamsSchema.parse(none).dataPlaneCapabilities,
+    [],
   );
 });
