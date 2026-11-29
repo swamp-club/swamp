@@ -89,6 +89,12 @@ import {
 } from "./data_record_mapper.ts";
 import { specNameClashRemedy } from "./spec_name_clash.ts";
 import { garbageCollectionToColumn } from "./data_metadata.ts";
+import { logicalSizeOf } from "./log_content_ref.ts";
+import {
+  readableOrStored,
+  readableOrStoredSync,
+  type StoredVersion,
+} from "./resolved_content.ts";
 
 export { type QueryProgram, type QueryView, QueryViewRefusal };
 
@@ -195,6 +201,15 @@ const backfillsByCatalog = new WeakMap<
 >();
 
 const BACKFILL_CHUNK_ROWS = 1000;
+
+function storedVersionOf(record: DataRecord): StoredVersion {
+  return {
+    type: ModelType.create(record.modelType),
+    modelId: record.modelId,
+    dataName: record.name,
+    version: record.version,
+  };
+}
 
 function yieldToEventLoop(): Promise<void> {
   return new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -571,7 +586,7 @@ export class DataQueryService {
    * only, fetches the raw file instead of the row being mistaken for stale
    */
   private async rowHasContent(row: CatalogRow): Promise<boolean> {
-    const content = await this.dataRepo.getContent(
+    const content = await this.dataRepo.getStoredContent(
       ModelType.create(row.type_normalized),
       row.model_id,
       row.data_name,
@@ -759,7 +774,7 @@ export class DataQueryService {
     // fromRow's does, so it is fetched and refused there
     const sizeRefusal = guard.refusalFor(
       item,
-      record.size ?? 0,
+      logicalSizeOf(record) ?? 0,
       heldBytes,
       remedy,
     );
@@ -1882,7 +1897,7 @@ export class DataQueryService {
   ): void {
     const refusal = resourceLoadGuardOf(this.dataRepo).refusalFor(
       loadedItemOf(record),
-      record.size ?? 0,
+      logicalSizeOf(record) ?? 0,
       heldBytes,
       remedy,
     );
@@ -1916,12 +1931,24 @@ export class DataQueryService {
     if (known) return known;
     this.assertProjectable(record, heldBytes, remedy);
     let bytes: Uint8Array | null = null;
+    const at = storedVersionOf(record);
     try {
-      bytes = this.dataRepo.getContentSync(
-        ModelType.create(record.modelType),
-        record.modelId,
-        record.name,
-        record.version,
+      bytes = readableOrStoredSync(
+        at,
+        () =>
+          this.dataRepo.getContentSync(
+            at.type,
+            at.modelId,
+            at.dataName,
+            at.version,
+          ),
+        () =>
+          this.dataRepo.getStoredContentSync(
+            at.type,
+            at.modelId,
+            at.dataName,
+            at.version,
+          ),
       );
     } catch (error) {
       logger
@@ -1982,15 +2009,27 @@ export class DataQueryService {
         version: record.version,
         size: record.size,
       });
+      const at = storedVersionOf(record);
       hold(
         record,
         this.encodeProjected(
           record,
-          await this.dataRepo.getContent(
-            ModelType.create(record.modelType),
-            record.modelId,
-            record.name,
-            record.version,
+          await readableOrStored(
+            at,
+            () =>
+              this.dataRepo.getContent(
+                at.type,
+                at.modelId,
+                at.dataName,
+                at.version,
+              ),
+            () =>
+              this.dataRepo.getStoredContent(
+                at.type,
+                at.modelId,
+                at.dataName,
+                at.version,
+              ),
           ),
           heldBytes,
           remedy,

@@ -23,6 +23,7 @@ import type { DataRecord } from "../data/data_record.ts";
 import type { Data } from "../data/data.ts";
 import type { UnifiedDataRepository } from "../data/repositories.ts";
 import { resourceLoadGuardOf } from "../data/resource_load_guard.ts";
+import { logicalSizeOf } from "../data/log_content_ref.ts";
 import type { ModelType } from "../models/model_type.ts";
 
 /**
@@ -102,7 +103,7 @@ export async function modelMethodResourceResult(
     dataName,
     version: data?.version,
   };
-  guard.assertLoadable(item, data?.size ?? 0);
+  guard.assertLoadable(item, (data && logicalSizeOf(data)) ?? 0);
   const raw = await dataRepo.getContent(type, modelId, dataName, data?.version);
   if (!raw) return undefined;
   // any content type is tried as JSON below, so the parse is always priced

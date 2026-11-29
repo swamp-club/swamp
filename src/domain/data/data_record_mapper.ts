@@ -34,6 +34,8 @@ import {
   resourceLoadGuardOf,
   type TooLargeToLoad,
 } from "./resource_load_guard.ts";
+import { logicalSizeOf } from "./log_content_ref.ts";
+import { readableOrStoredSync } from "./resolved_content.ts";
 import {
   garbageCollectionFromColumn,
   lifecycleFromColumn,
@@ -190,6 +192,13 @@ export function fromRow(
     ((loadAttributes && isJsonMediaType(row.content_type)) ||
       (loadContent && isTextContentType(row.content_type)));
 
+  let tags: Record<string, string> = {};
+  try {
+    tags = JSON.parse(row.tags) as Record<string, string>;
+  } catch {
+    // Invalid tags JSON, use empty
+  }
+
   let rawBytes: Uint8Array | null = null;
   if (needsBytes) {
     const loadGuard = resourceLoadGuardOf(dataRepo);
@@ -199,12 +208,27 @@ export function fromRow(
       dataName: row.data_name,
       version: row.version,
     };
-    loadGuard.assertLoadable(item, row.size);
-    rawBytes = dataRepo.getContentSync(
-      ModelType.create(row.type_normalized),
-      row.model_id,
-      row.data_name,
-      row.version,
+    loadGuard.assertLoadable(
+      item,
+      logicalSizeOf({ size: row.size, tags }) ?? row.size,
+    );
+    const at = {
+      type: ModelType.create(row.type_normalized),
+      modelId: row.model_id,
+      dataName: row.data_name,
+      version: row.version,
+    };
+    rawBytes = readableOrStoredSync(
+      at,
+      () =>
+        dataRepo.getContentSync(at.type, at.modelId, at.dataName, at.version),
+      () =>
+        dataRepo.getStoredContentSync(
+          at.type,
+          at.modelId,
+          at.dataName,
+          at.version,
+        ),
     );
     if (rawBytes !== null) {
       if (loadAttributes && isJsonMediaType(row.content_type)) {
@@ -235,13 +259,6 @@ export function fromRow(
       version: row.version,
     },
   );
-
-  let tags: Record<string, string> = {};
-  try {
-    tags = JSON.parse(row.tags) as Record<string, string>;
-  } catch {
-    // Invalid tags JSON, use empty
-  }
 
   return {
     id: row.id,
@@ -312,7 +329,7 @@ export async function fromData(
       dataName: resolvedName,
       version: resolvedVersion,
     };
-    loadGuard.assertLoadable(item, data.size ?? 0);
+    loadGuard.assertLoadable(item, logicalSizeOf(data) ?? 0);
     rawBytes = await dataRepo.getContent(
       modelType,
       modelId,

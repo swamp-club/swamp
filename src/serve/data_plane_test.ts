@@ -54,6 +54,13 @@ import type { Data } from "../domain/data/data.ts";
 import { assertKindContinues } from "../domain/data/data_kind.ts";
 import { generateDataId } from "../domain/data/data_id.ts";
 import { SOLO_NAMESPACE } from "../domain/data/namespace.ts";
+import { InMemoryUnifiedDataRepository } from "../infrastructure/persistence/in_memory_data_repository.ts";
+import { CatalogStore } from "../infrastructure/persistence/catalog_store.ts";
+import type { ContentRef } from "../domain/data/log_content_ref.ts";
+import {
+  writePlainLog,
+  writeReferencedRun,
+} from "../domain/data/referenced_log_test_helpers.ts";
 import { CompositeUnifiedDataRepository } from "../domain/data/composite_data_repository.ts";
 import { createEphemeralStore } from "../infrastructure/persistence/ephemeral_store.ts";
 import {
@@ -109,6 +116,7 @@ function createInMemoryRepo(tempDir: string): {
           version: entry.version,
           contentType: "application/octet-stream",
           size: entry.content.length,
+          tags: {},
           checksum: "test",
         } as unknown as Data,
       );
@@ -250,11 +258,14 @@ async function withHarness(
     onVault?: (h: { dispatches: DispatchRegistry; plane: DataPlane }) => void;
     workerReads?: Partial<WorkerReads>;
     sizePolicy?: ResourceSizePolicy;
+    repo?: UnifiedDataRepository;
   } = {},
 ): Promise<void> {
   const tempDir = await Deno.makeTempDir({ prefix: "swamp-data-plane-test" });
   try {
-    const { repo, stored } = createInMemoryRepo(tempDir);
+    const fake = createInMemoryRepo(tempDir);
+    const repo = options.repo ?? fake.repo;
+    const stored = fake.stored;
     const sizePolicy = options.sizePolicy;
     if (sizePolicy !== undefined) {
       repo.resolveResourceSizePolicy = () => Promise.resolve(sizePolicy);
@@ -2324,4 +2335,98 @@ Deno.test("DataPlane: a page source that throws when opened is a sanitized 400",
       },
     },
   });
+});
+
+const REFERENCED_STDOUT = Array.from(
+  { length: 2000 },
+  (_, i) => `out ${i} "q" é 😀\n`,
+).join("");
+
+function referencedPath(version: number): string {
+  return `/data/${
+    encodeURIComponent(MODEL_TYPE.normalized)
+  }/m-1/log/${version}`;
+}
+
+Deno.test("DataPlane: a referenced log is served resolved, sized by its logical size, under its own ETag", async () => {
+  const repo = new InMemoryUnifiedDataRepository(new CatalogStore(":memory:"));
+  await withHarness(async (h) => {
+    h.dispatches.register(activeDispatch());
+    const run = await writeReferencedRun(
+      repo,
+      MODEL_TYPE,
+      "m-1",
+      REFERENCED_STDOUT,
+      "warn\n",
+    );
+    const log = await repo.findByName(MODEL_TYPE, "m-1", "log");
+    const path = referencedPath(run.logVersion);
+    const response = await h.plane.handle(request(path));
+    assertEquals(response?.status, 200);
+    assertEquals(new Uint8Array(await response!.arrayBuffer()), run.expected);
+    assertEquals(
+      response?.headers.get("content-length"),
+      String(run.ref.logicalSize),
+    );
+    const etag = `"${log!.id}-v${run.logVersion}-r1"`;
+    assertEquals(response?.headers.get("etag"), etag);
+
+    const cached = await h.plane.handle(
+      request(path, { headers: { "if-none-match": etag } }),
+    );
+    assertEquals(cached?.status, 304);
+    // a cache filled with the stored pointer is never answered as current
+    const stale = await h.plane.handle(
+      request(path, {
+        headers: { "if-none-match": `"${log!.id}-v${run.logVersion}"` },
+      }),
+    );
+    assertEquals(stale?.status, 200);
+    assertEquals(new Uint8Array(await stale!.arrayBuffer()), run.expected);
+  }, { repo });
+});
+
+Deno.test("DataPlane: a plain log keeps its stored size and ETag", async () => {
+  const repo = new InMemoryUnifiedDataRepository(new CatalogStore(":memory:"));
+  await withHarness(async (h) => {
+    h.dispatches.register(activeDispatch());
+    const content = new TextEncoder().encode("[stdout]\nhello\n");
+    const version = await writePlainLog(repo, MODEL_TYPE, "m-1", content);
+    const log = await repo.findByName(MODEL_TYPE, "m-1", "log");
+    const response = await h.plane.handle(request(referencedPath(version)));
+    assertEquals(response?.status, 200);
+    assertEquals(new Uint8Array(await response!.arrayBuffer()), content);
+    assertEquals(response?.headers.get("content-length"), "15");
+    assertEquals(response?.headers.get("etag"), `"${log!.id}-v${version}"`);
+  }, { repo });
+});
+
+Deno.test("DataPlane: a referenced log that cannot be resolved is a status before any byte", async () => {
+  const cases: Array<[number, (ref: ContentRef) => Partial<ContentRef>]> = [
+    [409, () => ({ sha256: "0".repeat(64) })],
+    [404, () => ({ dataId: crypto.randomUUID() })],
+    [403, () => ({ modelId: crypto.randomUUID() })],
+  ];
+  for (const [status, edit] of cases) {
+    const repo = new InMemoryUnifiedDataRepository(
+      new CatalogStore(":memory:"),
+    );
+    await withHarness(async (h) => {
+      h.dispatches.register(activeDispatch());
+      const run = await writeReferencedRun(
+        repo,
+        MODEL_TYPE,
+        "m-1",
+        REFERENCED_STDOUT,
+        "",
+        { editRef: (ref) => ({ ...ref, ...edit(ref) }) },
+      );
+      const response = await h.plane.handle(
+        request(referencedPath(run.logVersion)),
+      );
+      assertEquals(response?.status, status);
+      assertEquals(response?.headers.get("etag"), null);
+      await response?.body?.cancel();
+    }, { repo });
+  }
 });

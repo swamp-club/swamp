@@ -33,6 +33,7 @@ import {
   type ResourceLoadGuard,
   resourceLoadGuardOf,
 } from "../../domain/data/resource_load_guard.ts";
+import { logicalSizeOf } from "../../domain/data/log_content_ref.ts";
 import {
   type ContentEncoding,
   type EncodedContent,
@@ -683,7 +684,7 @@ async function* workflowScopedGet(
         dataName: item.data.name,
         version: item.data.version,
       },
-      item.data.size,
+      logicalSizeOf(item.data),
       () =>
         deps.getContent(
           item.modelType,
@@ -815,7 +816,7 @@ async function* modelScopedGet(
         dataName: resolvedName,
         version: data.version,
       },
-      data.size,
+      logicalSizeOf(data),
       () =>
         deps.getContent(modelType, owner.modelId, resolvedName, data.version),
     );

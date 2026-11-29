@@ -69,6 +69,13 @@ import {
 } from "../infrastructure/tracing/mod.ts";
 import type { UnifiedDataRepository } from "../domain/data/repositories.ts";
 import {
+  ContentRefError,
+  isContentRef,
+  logicalSizeOf,
+  type ResolvedLog,
+} from "../domain/data/log_content_ref.ts";
+import { resolveIfReferenced } from "../domain/data/resolved_content.ts";
+import {
   DispatchSecretLoads,
   type DispatchSecretLoadsAudit,
   isDispatchSecretsRoute,
@@ -135,6 +142,18 @@ function json(body: unknown, status = 200): Response {
 // the write body wraps the resource with its spec, name and overrides, so it
 // runs a little past the resource's own serialized length
 const RESOURCE_BODY_ENVELOPE_BYTES = 64 * 1024;
+
+function contentRefStatus(error: ContentRefError): number {
+  switch (error.reason) {
+    case "missing":
+      return 404;
+    case "cross-model":
+    case "sensitive":
+      return 403;
+    default:
+      return 409;
+  }
+}
 
 function errorResponse(status: number, message: string): Response {
   return json({ error: message }, status);
@@ -801,24 +820,58 @@ export class DataPlane {
     );
     if (data === null) return notFound();
 
+    // resolved and checked before any header, so a gone result is a status,
+    // never a truncated body
+    let resolved: ResolvedLog | undefined;
+    if (isContentRef(data.tags)) {
+      const stored = await repo.getStoredContent(
+        type,
+        modelId,
+        dataName,
+        version,
+      );
+      if (stored === null) return notFound();
+      try {
+        resolved = await resolveIfReferenced(
+          { type, modelId, dataName, version },
+          data.tags,
+          stored,
+          repo,
+        );
+      } catch (error) {
+        if (error instanceof ContentRefError) {
+          return errorResponse(contentRefStatus(error), error.message);
+        }
+        throw error;
+      }
+    }
+
     // A (dataId, version) pair is immutable forever — a strong ETag lets the
-    // worker (and any intermediary) cache it unconditionally.
-    const etag = `"${data.id}-v${data.version}"`;
+    // worker (and any intermediary) cache it unconditionally. A resolved body
+    // is another representation, so a cache filled with the stored pointer
+    // never answers for it.
+    const etag = resolved
+      ? `"${data.id}-v${data.version}-r1"`
+      : `"${data.id}-v${data.version}"`;
     if (req.headers.get("if-none-match") === etag) {
       return new Response(null, { status: 304, headers: { etag } });
     }
 
+    const headers = new Headers({
+      "content-type": data.contentType,
+      etag,
+      "cache-control": "immutable, max-age=31536000",
+    });
+    if (resolved) {
+      headers.set("content-length", String(logicalSizeOf(data)));
+      return new Response(resolved.stream(), { headers });
+    }
     const stream = repo.stream(
       type,
       modelId,
       dataName,
       version,
     );
-    const headers = new Headers({
-      "content-type": data.contentType,
-      etag,
-      "cache-control": "immutable, max-age=31536000",
-    });
     if (data.size !== undefined) {
       headers.set("content-length", String(data.size));
     }

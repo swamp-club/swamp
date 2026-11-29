@@ -119,7 +119,6 @@ const PINNED_SYNC_READERS: readonly string[] = [
   "src/infrastructure/persistence/in_memory_data_repository.ts#InMemoryUnifiedDataRepository.getContent",
   "src/infrastructure/persistence/in_memory_data_repository.ts#InMemoryUnifiedDataRepository.getContentSync",
   "src/infrastructure/persistence/in_memory_data_repository.ts#InMemoryUnifiedDataRepository.getStoredContent",
-  "src/infrastructure/persistence/in_memory_data_repository.ts#InMemoryUnifiedDataRepository.stream",
   "src/infrastructure/persistence/in_memory_data_repository.ts#InMemoryUnifiedDataRepository.streamStored",
   // Delegates to the stored read beside it.
   "src/infrastructure/persistence/unified_data_repository.ts#FileSystemUnifiedDataRepository.getContentSync",
@@ -132,7 +131,7 @@ const PINNED_SYNC_READERS: readonly string[] = [
  */
 const PINNED_CONTENT_PATH_READERS: readonly string[] = [
   "src/infrastructure/persistence/unified_data_repository.ts#FileSystemUnifiedDataRepository.append",
-  "src/infrastructure/persistence/unified_data_repository.ts#FileSystemUnifiedDataRepository.getContentPrefix",
+  "src/infrastructure/persistence/unified_data_repository.ts#FileSystemUnifiedDataRepository.storedContentPrefix",
   "src/infrastructure/persistence/unified_data_repository.ts#FileSystemUnifiedDataRepository.getStoredContent",
   "src/infrastructure/persistence/unified_data_repository.ts#FileSystemUnifiedDataRepository.getStoredContentSync",
   "src/infrastructure/persistence/unified_data_repository.ts#FileSystemUnifiedDataRepository.readContentForFinalize",
