@@ -46,10 +46,7 @@ const NETWORK = [
   "SSL_CERT_DIR",
 ];
 
-/**
- * what a child process needs to start on Windows; kept though replication is
- * refused there while the pin is below the Windows minimum
- */
+/** what a child process needs to start on Windows; kept though v3 stays off there until enabled */
 const WINDOWS = [
   "SYSTEMROOT",
   "WINDIR",
