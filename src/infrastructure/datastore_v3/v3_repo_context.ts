@@ -83,6 +83,7 @@ import {
   peekHighWaterCursor,
 } from "./sqlite_commit_store.ts";
 import { prewarmForBacklog } from "./recovery_prewarm.ts";
+import { minOf } from "../../domain/array_extrema.ts";
 import { readModelStateDir, v3CatalogPath } from "./record_path_guard.ts";
 import {
   type DroppedCommitsRepair,
@@ -1091,15 +1092,17 @@ function mergeDroppedPartitions(
       merged.set(id, dropped);
       continue;
     }
-    const cursors = [known.minCursor, dropped.minCursor].filter((
-      cursor,
-    ): cursor is number => cursor !== undefined);
+    const minCursor = minOf(
+      [known.minCursor, dropped.minCursor].filter((
+        cursor,
+      ): cursor is number => cursor !== undefined),
+    );
     merged.set(id, {
       namespace: dropped.namespace,
       partition: dropped.partition,
       keys: [...new Set([...known.keys, ...dropped.keys])].sort(),
       names: [...new Set([...known.names, ...dropped.names])].sort(),
-      ...(cursors.length > 0 ? { minCursor: Math.min(...cursors) } : {}),
+      ...(minCursor !== undefined ? { minCursor } : {}),
     });
   }
   return [...merged.values()];
