@@ -87,6 +87,7 @@ import type {
 } from "../data/repositories.ts";
 import { SOLO_NAMESPACE } from "../data/namespace.ts";
 import {
+  CONTENT_REF_TAG,
   Data,
   SUMMARY_DISPLAY_HIDDEN,
   SUMMARY_DISPLAY_TAG,
@@ -3767,6 +3768,12 @@ const FORGED_TAGS: ForgedTag[] = [
   {
     key: RECORD_KIND_TAG,
     value: "forged-kind",
+    reason: "tag keys starting with '_swamp.' are written by swamp alone",
+  },
+  // a forged reference would pin a result and make a log show another's bytes
+  {
+    key: CONTENT_REF_TAG,
+    value: "forged-ref",
     reason: "tag keys starting with '_swamp.' are written by swamp alone",
   },
   // a forged specName would point an untagged record at a sensitive spec, so

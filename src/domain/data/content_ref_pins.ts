@@ -20,7 +20,6 @@
 import type { Data } from "./data.ts";
 import type { UnifiedDataRepository } from "./repositories.ts";
 import type { ModelType } from "../models/model_type.ts";
-import { SHELL_MODEL_TYPE } from "../models/command/shell/shell_model.ts";
 import { UserError } from "../errors.ts";
 import {
   CONTENT_REF_KIND_SHELL_STDOUT,
@@ -29,6 +28,9 @@ import {
   contentRefKey,
   readRef,
 } from "./log_content_ref.ts";
+
+// command/shell's type, named here so the pins never load the shell model
+const SHELL_TYPE = "command/shell";
 
 /** a log version whose reference keeps a result version stored */
 export interface PinningLog {
@@ -162,8 +164,8 @@ export class ContentRefPins {
   }
 
   #model(type: ModelType, modelId: string): Promise<ModelPins> {
-    // only shell logs carry content refs, and a ref names its own model's data
-    if (!type.equals(SHELL_MODEL_TYPE)) return Promise.resolve(new ModelPins());
+    // only shell logs carry _swamp.contentRef, and a ref names its own model's data
+    if (type.normalized !== SHELL_TYPE) return Promise.resolve(new ModelPins());
     const key = JSON.stringify([type.normalized, modelId]);
     let pins = this.#models.get(key);
     if (!pins) {

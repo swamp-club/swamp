@@ -242,7 +242,12 @@ Deno.test("pins: a model of a type that writes no content refs prunes with no re
       ownerDefinition: { ownerType: "model-method", ownerRef: "run" },
     });
     for (let i = 0; i < 3; i++) {
-      await repo.save(other, modelId, data, new TextEncoder().encode(`{"i":${i}}`));
+      await repo.save(
+        other,
+        modelId,
+        data,
+        new TextEncoder().encode(`{"i":${i}}`),
+      );
     }
     await repo.collectGarbage(other, modelId);
     assertEquals(await repo.listVersions(other, modelId, "state"), [3]);
