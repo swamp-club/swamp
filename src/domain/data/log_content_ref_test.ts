@@ -170,7 +170,10 @@ Deno.test("formatStoredLog: the reference line, then the stderr section only whe
       "a".repeat(64)
     }); read it with: swamp data get my-shell result --version 7`;
   assertEquals(storedLogHeader(SAMPLE_REF, BEHAVIOR_NAME), header);
-  assertEquals(decoder.decode(formatStoredLog(SAMPLE_REF, "", BEHAVIOR_NAME)), header);
+  assertEquals(
+    decoder.decode(formatStoredLog(SAMPLE_REF, "", BEHAVIOR_NAME)),
+    header,
+  );
   assertEquals(
     decoder.decode(formatStoredLog(SAMPLE_REF, "warn\n", BEHAVIOR_NAME)),
     `${header}\n[stderr]\nwarn\n`,
@@ -178,7 +181,9 @@ Deno.test("formatStoredLog: the reference line, then the stderr section only whe
 });
 
 Deno.test("formatStoredLog: the first line is not a log section marker and needs no other line", () => {
-  const stored = decoder.decode(formatStoredLog(SAMPLE_REF, "e", BEHAVIOR_NAME));
+  const stored = decoder.decode(
+    formatStoredLog(SAMPLE_REF, "e", BEHAVIOR_NAME),
+  );
   const first = stored.split("\n")[0];
   assert(first.startsWith("[swamp:"));
   assert(!/^\[(stdout|stderr)\]\s*$/.test(first));
@@ -195,7 +200,7 @@ Deno.test("storedLogHeader: quotes names for the shell and refuses one that woul
     ContentRefError,
   );
   assertEquals(error.reason, "malformed");
-  assertThrows(() => storedLogHeader(SAMPLE_REF, "a b"), ContentRefError);
+  assertThrows(() => storedLogHeader(SAMPLE_REF, "a\u2028b"), ContentRefError);
 });
 
 Deno.test("storedLogStderr: returns the stderr bytes and refuses a stored log that is not a reference", () => {
@@ -205,11 +210,19 @@ Deno.test("storedLogStderr: returns the stderr bytes and refuses a stored log th
   );
   assertEquals(
     decoder.decode(
-      storedLogStderr(formatStoredLog(SAMPLE_REF, "é\n[stderr]\nx", BEHAVIOR_NAME)),
+      storedLogStderr(
+        formatStoredLog(SAMPLE_REF, "é\n[stderr]\nx", BEHAVIOR_NAME),
+      ),
     ),
     "é\n[stderr]\nx",
   );
-  for (const text of ["[stdout]\nx", "[swamp:stdout-ref v1] x\nmore", "[swamp:stdout-ref v1] x\n[stderr]\n"]) {
+  for (
+    const text of [
+      "[stdout]\nx",
+      "[swamp:stdout-ref v1] x\nmore",
+      "[swamp:stdout-ref v1] x\n[stderr]\n",
+    ]
+  ) {
     const error = assertThrows(
       () => storedLogStderr(encoder.encode(text)),
       ContentRefError,
@@ -235,7 +248,9 @@ Deno.test("contentRefTags: any valid reference round-trips", () => {
   fc.assert(
     fc.property(
       fc.record({
-        kind: fc.constant(CONTENT_REF_KIND_SHELL_STDOUT),
+        kind: fc.constant<typeof CONTENT_REF_KIND_SHELL_STDOUT>(
+          CONTENT_REF_KIND_SHELL_STDOUT,
+        ),
         modelType: name,
         modelId: name,
         dataId: name,
@@ -304,9 +319,15 @@ Deno.test("contentRefKey: identity is behavior, result data id and sha256; name,
 });
 
 Deno.test("logicalSizeOf: the reference's size for a referenced log, the stored size otherwise", () => {
-  assertEquals(logicalSizeOf({ size: 10, tags: contentRefTags(SAMPLE_REF) }), 1234);
+  assertEquals(
+    logicalSizeOf({ size: 10, tags: contentRefTags(SAMPLE_REF) }),
+    1234,
+  );
   assertEquals(logicalSizeOf({ size: 10, tags: {} }), 10);
-  assertEquals(logicalSizeOf({ size: 10, tags: { [CONTENT_REF_TAG]: "x" } }), 10);
+  assertEquals(
+    logicalSizeOf({ size: 10, tags: { [CONTENT_REF_TAG]: "x" } }),
+    10,
+  );
 });
 
 const text = fc.string({
@@ -448,11 +469,16 @@ Deno.test("resolveLog: bytes that do not match the recorded digest fail the stre
     ContentRefError,
   );
   assertEquals(error.reason, "corrupt");
-  assertThrows(() => resolveLogSync(logFor(wrong, "err"), run.repo), ContentRefError);
+  assertThrows(
+    () => resolveLogSync(logFor(wrong, "err"), run.repo),
+    ContentRefError,
+  );
 });
 
 Deno.test("resolveLog: a result without a string stdout is corrupt", async () => {
-  for (const resultJson of ['{"stdout":5}', '{"stderr":"x"}', '{"stdout":"x"']) {
+  for (
+    const resultJson of ['{"stdout":5}', '{"stderr":"x"}', '{"stdout":"x"']
+  ) {
     const run = await writeReferencedRun("x", "", { resultJson });
     const resolved = await resolveLog(run.log, run.repo);
     const error = await assertRejects(

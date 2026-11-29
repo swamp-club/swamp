@@ -128,6 +128,7 @@ export class JsonStringAttributeExtractor {
   #key = "";
   #keyOverflow = false;
   #nextValueIsTarget = false;
+  #inKey = false;
   #found = false;
   #held = "";
   #out: string[] = [];
@@ -259,14 +260,13 @@ export class JsonStringAttributeExtractor {
   }
 
   #valueDone(): void {
-    this.#expect = this.#stack.length === 0
-      ? EXPECT_DONE
-      : EXPECT_COMMA_OR_END;
+    this.#expect = this.#stack.length === 0 ? EXPECT_DONE : EXPECT_COMMA_OR_END;
   }
 
   #startKey(): void {
     this.#token = TOKEN_STRING;
     this.#escape = ESCAPE_NONE;
+    this.#inKey = true;
     if (this.#stack.length === 1) {
       this.#role = ROLE_TOP_KEY;
       this.#key = "";
@@ -403,26 +403,30 @@ export class JsonStringAttributeExtractor {
     this.#token = TOKEN_NONE;
     const role = this.#role;
     this.#role = ROLE_OTHER;
-    if (role === ROLE_TOP_KEY) {
-      const matched = !this.#keyOverflow && this.#key === this.#attribute;
-      this.#key = "";
-      if (matched) {
-        // a second one would replace the first, which has already gone out
-        if (this.#found) {
-          throw new JsonStringExtractionError(
-            "duplicate",
-            this.#attribute,
-            `the JSON object has the "${this.#attribute}" attribute twice`,
-          );
-        }
-        this.#found = true;
-        this.#nextValueIsTarget = true;
-      }
+    if (this.#inKey) {
+      this.#inKey = false;
       this.#expect = EXPECT_COLON;
+      if (role === ROLE_TOP_KEY) this.#topKeyDone();
       return;
     }
     if (role === ROLE_TARGET) this.#emitHeld(true);
     this.#valueDone();
+  }
+
+  #topKeyDone(): void {
+    const matched = !this.#keyOverflow && this.#key === this.#attribute;
+    this.#key = "";
+    if (!matched) return;
+    // a second one would replace the first, which has already gone out
+    if (this.#found) {
+      throw new JsonStringExtractionError(
+        "duplicate",
+        this.#attribute,
+        `the JSON object has the "${this.#attribute}" attribute twice`,
+      );
+    }
+    this.#found = true;
+    this.#nextValueIsTarget = true;
   }
 
   #inLiteral(text: string, start: number): number {

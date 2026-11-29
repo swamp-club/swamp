@@ -129,7 +129,7 @@ Deno.test("JsonStringAttributeExtractor: refuses malformed JSON", () => {
     '{"a":[1,],"stdout":"x"}',
     '{"a":[1}],"stdout":"x"}',
     '{"a":{"b":1],"stdout":"x"}',
-    '﻿{"stdout":"x"}',
+    '\ufeff{"stdout":"x"}',
   ];
   for (const text of cases) {
     assertEquals(failure(text), "malformed", text);
@@ -148,7 +148,10 @@ Deno.test("JsonStringAttributeExtractor: invalid UTF-8 is malformed", () => {
     0xff,
     ...encoder.encode('"}'),
   ]);
-  const error = assertThrows(() => extractAll(bytes), JsonStringExtractionError);
+  const error = assertThrows(
+    () => extractAll(bytes),
+    JsonStringExtractionError,
+  );
   assertEquals(error.reason, "malformed");
 });
 

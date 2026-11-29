@@ -222,7 +222,7 @@ function shellWord(word: string): string {
 }
 
 // deno-lint-ignore no-control-regex
-const LINE_BREAKING = /[\u0000-\u001f\u007f  ]/;
+const LINE_BREAKING = /[\u0000-\u001f\u007f\u2028\u2029]/;
 
 /**
  * the first line of the stored log; throws when a name would break the line,
@@ -234,7 +234,9 @@ export function storedLogHeader(ref: ContentRef, behaviorName: string): string {
     throw malformed("a name holds a control character", ref);
   }
   return `${STORED_LOG_MARKER} stdout is stored once, in ${behaviorName}'s data ` +
-    `${JSON.stringify(ref.name)} version ${ref.version} (sha256 ${ref.sha256}); ` +
+    `${
+      JSON.stringify(ref.name)
+    } version ${ref.version} (sha256 ${ref.sha256}); ` +
     `read it with: swamp data get ${shellWord(behaviorName)} ` +
     `${shellWord(ref.name)} --version ${ref.version}`;
 }
@@ -283,9 +285,15 @@ function startsWith(bytes: Uint8Array, prefix: Uint8Array, at = 0): boolean {
 }
 
 /** the stderr bytes a stored log carries after its reference line */
-export function storedLogStderr(stored: Uint8Array, ref?: ContentRef): Uint8Array {
+export function storedLogStderr(
+  stored: Uint8Array,
+  ref?: ContentRef,
+): Uint8Array {
   if (!startsWith(stored, MARKER_BYTES)) {
-    throw malformed("the stored log does not start with the reference line", ref);
+    throw malformed(
+      "the stored log does not start with the reference line",
+      ref,
+    );
   }
   const lineEnd = stored.indexOf(0x0a);
   if (lineEnd === -1) return new Uint8Array();
@@ -294,7 +302,10 @@ export function storedLogStderr(stored: Uint8Array, ref?: ContentRef): Uint8Arra
     !startsWith(stored, STDERR_HEADER_BYTES, sectionStart) ||
     stored.length === sectionStart + STDERR_HEADER_BYTES.length
   ) {
-    throw malformed("the stored log has no stderr section after the reference line", ref);
+    throw malformed(
+      "the stored log has no stderr section after the reference line",
+      ref,
+    );
   }
   return stored.subarray(sectionStart + STDERR_HEADER_BYTES.length);
 }
@@ -374,7 +385,12 @@ async function locate(
   ref: ContentRef,
 ): Promise<Data> {
   let sawOtherBytes = false;
-  const hinted = await repo.findByName(type, ref.modelId, ref.name, ref.version);
+  const hinted = await repo.findByName(
+    type,
+    ref.modelId,
+    ref.name,
+    ref.version,
+  );
   const first = matchOf(hinted, ref);
   if (first === "match") return hinted!;
   sawOtherBytes = first === "other-bytes";
@@ -536,18 +552,20 @@ export function resolveLogSync(
   );
   if (content === null) throw gone(ref, "missing");
   const assembler = new ResolvedLogAssembler(ref, stderr);
-  const parts: Uint8Array[] = [];
+  let parts: Uint8Array[][];
   try {
     const extractor = new JsonStringAttributeExtractor(SHELL_STDOUT_ATTRIBUTE);
-    parts.push(...assembler.stdout(extractor.push(content)));
-    parts.push(...assembler.stdout(extractor.finish()));
+    parts = [
+      assembler.stdout(extractor.push(content)),
+      assembler.stdout(extractor.finish()),
+    ];
   } catch (error) {
     throw extractionFailure(ref, error);
   }
-  parts.push(...assembler.end());
+  parts.push(assembler.end());
   const out = new Uint8Array(ref.logicalSize);
   let offset = 0;
-  for (const part of parts) {
+  for (const part of parts.flat()) {
     out.set(part, offset);
     offset += part.byteLength;
   }

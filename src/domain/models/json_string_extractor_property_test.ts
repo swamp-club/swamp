@@ -36,8 +36,13 @@ const DECOYS = [
 const unit = fc.oneof(
   { weight: 4, arbitrary: fc.fullUnicode() },
   { weight: 2, arbitrary: fc.char16bits() },
-  { weight: 1, arbitrary: fc.integer({ min: 0, max: 0x1f }).map((c) => String.fromCharCode(c)) },
-  { weight: 1, arbitrary: fc.constantFrom('"', "\\", "/", " ") },
+  {
+    weight: 1,
+    arbitrary: fc.integer({ min: 0, max: 0x1f }).map((c) =>
+      String.fromCharCode(c)
+    ),
+  },
+  { weight: 1, arbitrary: fc.constantFrom('"', "\\", "/", "\u2028") },
 );
 
 const text = fc.oneof(
@@ -89,7 +94,7 @@ function serialize(
   // strings alone, splitting surrogate pairs into two \u escapes
   return doc.escapeNonAscii
     ? json.replace(
-      /[\u007f-￿]/g,
+      /[\u007f-\uffff]/g,
       (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
     )
     : json;
@@ -97,6 +102,10 @@ function serialize(
 
 function isHighSurrogate(unit: number): boolean {
   return unit >= 0xd800 && unit <= 0xdbff;
+}
+
+function isLowSurrogate(unit: number): boolean {
+  return unit >= 0xdc00 && unit <= 0xdfff;
 }
 
 function chunks(bytes: Uint8Array, cuts: number[]): Uint8Array[] {
@@ -134,7 +143,11 @@ Deno.test("JsonStringAttributeExtractor: equals JSON.parse for any object, chunk
         slices.forEach((slice, i) => {
           assert(slice.length > 0 && slice.length <= maxSliceUnits);
           if (i < slices.length - 1) {
-            assert(!isHighSurrogate(slice.charCodeAt(slice.length - 1)));
+            assert(
+              !(isHighSurrogate(slice.charCodeAt(slice.length - 1)) &&
+                isLowSurrogate(slices[i + 1].charCodeAt(0))),
+              "a surrogate pair split across slices",
+            );
           }
         });
       },
