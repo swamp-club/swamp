@@ -371,7 +371,7 @@ async function executeCommand(
     );
 
     spool = result.stdoutSpool;
-    // a secret registered while the command ran is redacted as today
+    // a secret registered while the command ran is redacted from the whole string
     stdout = result.stdoutSpool === undefined
       ? redact(result.stdout)
       : context.redactor?.hasSecrets

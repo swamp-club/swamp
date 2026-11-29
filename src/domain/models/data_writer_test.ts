@@ -7144,7 +7144,11 @@ const longTextResources: Record<string, ResourceOutputSpec> = {
 function longTextWriter(
   repo: UnifiedDataRepository,
   events: MethodExecutionEvent[],
-  options: { redactor?: SecretRedactor; vaultService?: VaultService } = {},
+  options: {
+    redactor?: SecretRedactor;
+    vaultService?: VaultService;
+    budget?: ResourceAttributeBudget;
+  } = {},
 ) {
   return createResourceWriter(
     repo,
@@ -7163,10 +7167,26 @@ function longTextWriter(
     false,
     Deno.build.os,
     undefined,
-    new ResourceAttributeBudget(),
+    options.budget ?? new ResourceAttributeBudget(),
     repoResourceSizePolicy(repo),
   );
 }
+
+Deno.test("createResourceWriter: a streamed long-text source is charged to the attribute budget, so a resource past the cap still closes it for later ones", async () => {
+  await withStreamingRepo(ResourceSizePolicy.DEFAULT, async (repo) => {
+    const spooledBytes = new TextEncoder().encode(
+      JSON.stringify({ value: LONG_TEXT }),
+    ).length;
+    const { writeResource } = longTextWriter(repo, [], {
+      budget: new ResourceAttributeBudget(spooledBytes - 1),
+    });
+    await writeResource("item", "spooled", {
+      value: new MemoryTextSource(LONG_TEXT),
+    });
+    const later = await writeResource("item", "later", { value: "hi" });
+    assertEquals(later.attributes, undefined);
+  });
+});
 
 Deno.test("createResourceWriter: a top-level long-text source streams the bytes JSON.stringify gives its text, validates as a string and is left off the handle", async () => {
   await withStreamingRepo(ResourceSizePolicy.DEFAULT, async (repo) => {

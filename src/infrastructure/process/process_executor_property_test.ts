@@ -19,6 +19,7 @@
 
 import { assert, assertEquals } from "@std/assert";
 import fc from "fast-check";
+import { join } from "@std/path";
 import { streamLines, streamOutput } from "./process_executor.ts";
 import { readLongText } from "../../domain/models/long_text_source.ts";
 import { SecretRedactor } from "../../domain/secrets/secret_redactor.ts";
@@ -296,7 +297,7 @@ async function spoolEntries(dir: string): Promise<string[]> {
 
 Deno.test("streamOutput: a spooled output decodes to the text streamLines returns, for any bytes in any reads, CRLF on a read edge, invalid UTF-8, an LF before a cut-off sequence and abort included", async () => {
   const root = await Deno.makeTempDir({ prefix: "swamp-spool-property-" });
-  const dir = `${root}/spool`;
+  const dir = join(root, "spool");
   try {
     const byte = fc.oneof(
       fc.constantFrom(

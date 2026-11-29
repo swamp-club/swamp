@@ -1428,7 +1428,7 @@ export function createResourceWriter(
     const hasSensitiveFields = effectiveSpec.sensitiveOutput ||
       schemaHoldsSensitiveFields(effectiveSpec.schema);
     let streamsSource = streamsLongText;
-    // redaction and vaulting work on the whole text, so they get it as today
+    // redaction and vaulting work on the whole text, so they get it whole
     const readSources = () => {
       if (!streamsSource) return;
       streamsSource = false;
@@ -1607,7 +1607,8 @@ export function createResourceWriter(
       : await writer.writeStream(ReadableStream.from(json!.chunks()));
     if (streamsSource) {
       // a source is read from disk that its owner removes, and is never
-      // stringified; the in-process budget leaves an output this size off anyway
+      // stringified; it is charged to the budget like any resource its size
+      attributeBudget?.admit(handle.size);
       writerLogger.debug(
         "Resource attributes holding a spooled output are left off their handle: {specName} {name}",
         { specName, name: instanceName },

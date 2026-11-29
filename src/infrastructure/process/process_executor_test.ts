@@ -23,7 +23,7 @@ import {
   assertRejects,
   assertStringIncludes,
 } from "@std/assert";
-import { basename } from "@std/path";
+import { basename, join } from "@std/path";
 import fc from "fast-check";
 import { waitFor } from "@swamp-club/swamp-testing";
 import {
@@ -1260,7 +1260,7 @@ async function withVisibleSpool(
   }, remaining: () => Promise<string[]>) => Promise<void>,
 ): Promise<void> {
   const root = await Deno.makeTempDir({ prefix: "swamp-exec-spool-" });
-  const dir = `${root}/spool`;
+  const dir = join(root, "spool");
   const remaining = async () => {
     const names: string[] = [];
     try {
@@ -1431,7 +1431,7 @@ Deno.test("streamOutput: a CR ending one read after the spool began is still dro
     });
     const spooled = await streamOutput(stream(), undefined, undefined, {
       normalizeCrlf: true,
-      spool: { dir: `${root}/spool`, pastBytes: 1 },
+      spool: { dir: join(root, "spool"), pastBytes: 1 },
     });
     assert(typeof spooled !== "string");
     try {
