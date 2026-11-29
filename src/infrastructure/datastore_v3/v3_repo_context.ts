@@ -283,6 +283,11 @@ interface RepoContextState {
   /** restored copies, so their writers restart a lineage */
   readonly restoredCopies: Set<string>;
   /**
+   * copies a reader's restore moved the read model of without the lease, so
+   * only replayed: the next write-mode refresh rebuilds them under the lease
+   */
+  readonly repairOwed: Set<string>;
+  /**
    * kept across teardowns, so a later lease in the process still finds its copy's
    * lineage
    */
@@ -358,6 +363,7 @@ interface RepoContextState {
   /** a follower's copy work in flight, by handle key */
   readonly follows: Map<string, V3FollowInFlight>;
   followWorkForTesting: ((signal: AbortSignal) => Promise<void>) | undefined;
+  copyRefreshForTesting: typeof makeV3CopyCurrent | undefined;
   teardownTiming: { probeGraceMs: number; releaseBoundMs: number };
 }
 
@@ -373,6 +379,7 @@ const repoState = processRuntimeSlot<RepoContextState>(() => ({
   lineageListening: false,
   currentCopies: new Set(),
   restoredCopies: new Set(),
+  repairOwed: new Set(),
   copiesByDatastore: new Map(),
   releases: [],
   markedCheckouts: new Map(),
@@ -396,6 +403,7 @@ const repoState = processRuntimeSlot<RepoContextState>(() => ({
   commitOutcomeListeners: new Set(),
   follows: new Map(),
   followWorkForTesting: undefined,
+  copyRefreshForTesting: undefined,
   teardownTiming: {
     probeGraceMs: STORAGE_PROBE_GRACE_MS,
     releaseBoundMs: UNREACHABLE_RELEASE_BOUND_MS,
@@ -431,6 +439,18 @@ export function setV3FollowWorkForTesting(
   work: ((signal: AbortSignal) => Promise<void>) | undefined,
 ): void {
   repoState().followWorkForTesting = work;
+}
+
+/** stands in for the restore a refresh runs; disposing puts the real one back */
+export function setV3CopyRefreshForTesting(
+  refresh: typeof makeV3CopyCurrent,
+): Disposable {
+  repoState().copyRefreshForTesting = refresh;
+  return {
+    [Symbol.dispose]: () => {
+      repoState().copyRefreshForTesting = undefined;
+    },
+  };
 }
 
 export type V3CommitOutcomeListener = (
@@ -893,12 +913,13 @@ async function ensureV3CopyCurrentNow(
   await Deno.mkdir(resolve(repoDir), { recursive: true });
   const copy = copyOf(repoDir, config);
   const handle = repoState().opened.get(key);
-  const refresh = await makeV3CopyCurrent(copy, {
-    mode,
-    ...(handle !== undefined ? { openStore: handle.commitStore } : {}),
-    lockWaitMs: resolveLockTimeoutMs(),
-    ...(options.signal !== undefined ? { signal: options.signal } : {}),
-  });
+  const refresh = await (repoState().copyRefreshForTesting ??
+    makeV3CopyCurrent)(copy, {
+      mode,
+      ...(handle !== undefined ? { openStore: handle.commitStore } : {}),
+      lockWaitMs: resolveLockTimeoutMs(),
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    });
   const datastore = resolve(config.path);
   const copies = repoState().copiesByDatastore.get(datastore) ?? [];
   if (!copies.some((known) => known.key === key)) {
@@ -910,8 +931,11 @@ async function ensureV3CopyCurrentNow(
   // later refresh may find the copy current and restore nothing.
   const stale = options.stillCurrent?.() === false;
   if (!stale) repoState().currentCopies.add(key);
-  if (refresh.restored !== undefined) {
-    if (refresh.restored.readModelMoved) {
+  // a write is under the lease, so it finishes what a reader's replay left
+  const repairOwed = mode === "write" && !stale &&
+    repoState().repairOwed.has(key);
+  if (refresh.restored !== undefined || repairOwed) {
+    if (refresh.restored?.readModelMoved === true || repairOwed) {
       await withSpan("swamp.datastore.v3.copy.rebuild", {}, async () => {
         // rebuild from the restored commits and remove files no commit owns,
         // under the writer lease; a reader that cannot take it replays instead,
@@ -939,10 +963,12 @@ async function ensureV3CopyCurrentNow(
               throw error;
             }
             await release?.();
+            repoState().repairOwed.delete(key);
           } else {
             // files only dropped commits wrote may stay: they go only when the
             // restored store has compacted history, and then possibly by a reader
             // without the writer lease
+            repoState().repairOwed.add(key);
             await rebuilt.replayEveryCommit();
           }
         } finally {

@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { setV3ClosingDeadline } from "./litestream/v3_replication.ts";
+import {
+  setV3ClosingDeadline,
+  setV3ReplicationForTesting,
+} from "./litestream/v3_replication.ts";
+import type { V3CopyRefresh } from "./litestream/v3_copy.ts";
+import { V3_REPLICA_ENV } from "./litestream/replica_setting.ts";
 import {
   assert,
   assertEquals,
@@ -52,12 +57,15 @@ import {
   compactQuietly,
   compactRetentionQuietly,
   drainAllV3Owed,
+  ensureV3CopyCurrent,
   holdV3Writer,
   hydrateV3BehaviorPartition,
   hydrateV3RunPartitions,
+  refreshV3FollowerCopy,
   registerV3LazyCheckoutForTesting,
   SERVE_CHUNK_VERIFY_BYTES,
   SERVE_COMPACTION_TIMEOUT_MS,
+  setV3CopyRefreshForTesting,
   trackV3LineageCollectionForTesting,
   V3_RESERVED_NAMESPACE_CODE,
   v3CommandCommits,
@@ -2147,6 +2155,70 @@ Deno.test("v3DatastoreFor: a checkout opened without lazy model files still drai
       assertEquals(after.owedCount(), 0);
     } finally {
       after.close();
+    }
+  });
+});
+
+Deno.test("ensureV3CopyCurrent: a reader's restore that moved the read model without the lease owes its repair, which the next write-mode refresh finishes under the lease, once (swamp-club#5196)", async () => {
+  await withTempDir(async (dir) => {
+    const datastorePath = join(dir, "datastore");
+    await initializeV3Datastore(datastorePath, "test");
+    const config = { type: "filesystem" as const, path: datastorePath };
+    const repoDir = join(dir, "repo");
+    let next: V3CopyRefresh = {};
+    using _refresh = setV3CopyRefreshForTesting(() => Promise.resolve(next));
+    setV3ReplicationForTesting({ privateRoot: join(dir, "priv") });
+    try {
+      await withMockedEnv({
+        [V3_REPLICA_ENV]: JSON.stringify({
+          type: "file",
+          path: join(dir, "replica"),
+        }),
+      }, async () => {
+        try {
+          await ensureV3CopyCurrent(repoDir, config, "read");
+          const handle = v3DatastoreFor(repoDir, config);
+          const repairs: string[] = [];
+          handle.replayEveryCommit = () => {
+            repairs.push("replay");
+            return Promise.resolve();
+          };
+          handle.recoverInterruptedWriter = () => {
+            repairs.push("rebuild");
+            return Promise.resolve([]);
+          };
+          handle.catchUp = () => Promise.resolve();
+
+          // another serve leads, so this follower's restore cannot take the lease
+          const leader = await plantV3WriterLease(datastorePath, {
+            pid: Deno.ppid,
+          });
+          next = {
+            restored: { exactTxid: true, truncated: 0, readModelMoved: true },
+          };
+          await refreshV3FollowerCopy(repoDir, config);
+          assertEquals(repairs, ["replay"]);
+          assertEquals(holdsV3WriterLock(datastorePath), false);
+
+          // the take: the lease, then a refresh that restores nothing
+          await leader.release();
+          const release = await tryAcquireV3WriterLock(datastorePath);
+          assert(release !== undefined, "the lease is free once released");
+          try {
+            next = {};
+            await ensureV3CopyCurrent(repoDir, config, "write");
+            assertEquals(repairs, ["replay", "rebuild"]);
+            await ensureV3CopyCurrent(repoDir, config, "write");
+            assertEquals(repairs, ["replay", "rebuild"], "finished once");
+          } finally {
+            await release();
+          }
+        } finally {
+          await closeV3Datastores().catch(() => {});
+        }
+      });
+    } finally {
+      setV3ReplicationForTesting(undefined);
     }
   });
 });
