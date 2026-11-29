@@ -177,3 +177,73 @@ Deno.test({
     });
   },
 });
+
+Deno.test({
+  name:
+    "v3 restore: a takeover that drops only a fed tail repairs the partitions it wrote, and the commit reusing a dropped cursor is applied (swamp-club#5196)",
+  ignore,
+  async fn() {
+    await withMachines(async (world) => {
+      const model = crypto.randomUUID();
+      const a = await world.machine("a");
+      await a.send({ kind: "write", commits: 2, close: true });
+      const f = await world.machine("f", { captureSpans: true });
+      assertEquals((await read(f)).commits, 2);
+      await a.send({ kind: "lease", ttlMs: 1_500 });
+      await a.send({ kind: "write", commits: 1, close: false });
+      await a.send({ kind: "confirm" });
+      // never confirmed: the replica the takeover restores ends before it
+      await a.send({
+        kind: "write",
+        commits: 1,
+        close: false,
+        data: { model, name: "dropped" },
+      });
+      const fed = await a.send({ kind: "changes", since: 2 }) as {
+        cursor: number;
+        commit: unknown;
+      }[];
+      assertEquals(fed.map((change) => change.cursor), [3, 4]);
+      await f.send({ kind: "follow", changes: fed });
+      await f.send({ kind: "catchUp" });
+      const before = await f.send({ kind: "dataFiles" }) as string[];
+      assert(
+        before.some((file) => file.endsWith(`${model}/dropped/1/raw`)),
+        `the fed commit's file is applied: ${before.join(", ")}`,
+      );
+      await a.stopSidecars();
+      await a.crash();
+      await f.send({
+        kind: "write",
+        commits: 1,
+        close: true,
+        data: { model, name: "kept" },
+      });
+      assertEquals(await f.send({ kind: "rebuildScopes" }), [
+        { scope: "partitions", partitions: 1 },
+      ]);
+      const changes = await f.send({ kind: "changes", since: 3 }) as {
+        cursor: number;
+      }[];
+      assertEquals(
+        changes.map((change) => change.cursor),
+        [4],
+        "the takeover's commit sits at the dropped one's cursor",
+      );
+      assertEquals(await f.send({ kind: "readModel" }), {
+        cursor: 4,
+        populated: true,
+      });
+      const after = await f.send({ kind: "dataFiles" }) as string[];
+      assertEquals(
+        after.some((file) => file.endsWith(`${model}/dropped/1/raw`)),
+        false,
+        `the dropped commit's file is removed: ${after.join(", ")}`,
+      );
+      assert(
+        after.some((file) => file.endsWith(`${model}/kept/1/raw`)),
+        `the takeover's commit is applied: ${after.join(", ")}`,
+      );
+    });
+  },
+});

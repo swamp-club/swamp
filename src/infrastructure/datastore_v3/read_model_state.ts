@@ -1080,7 +1080,26 @@ export class ReadModelState {
   }
 
   partitionRepairPending(): boolean {
-    return this.#meta(PARTITION_REPAIR_MARKER) !== undefined;
+    return this.#meta(PARTITION_REPAIR_MARKER) !== undefined ||
+      this.#meta(DROPPED_TAIL_REPAIR_MARKER) !== undefined;
+  }
+
+  // marked before the first partition's rollback and cleared after the last,
+  // so one cut short anywhere is replayed in full; the cursor moves back with
+  // the mark, as the restored copy hands the dropped positions out again
+  beginDroppedTailRepair(cursor: number | undefined): void {
+    this.#transaction(() => {
+      if (cursor !== undefined) this.#upsertMeta.run("cursor", cursor);
+      this.#upsertMeta.run(DROPPED_TAIL_REPAIR_MARKER, 1);
+    });
+  }
+
+  finishDroppedTailRepair(): void {
+    this.#transaction(() =>
+      this.#db.prepare("DELETE FROM meta WHERE key = ?").run(
+        DROPPED_TAIL_REPAIR_MARKER,
+      )
+    );
   }
 
   finishPartitionRepair(): void {
@@ -2042,6 +2061,7 @@ export class ReadModelState {
 export const REPLAY_PENDING = -1;
 
 const PARTITION_REPAIR_MARKER = "partition_repair";
+const DROPPED_TAIL_REPAIR_MARKER = "dropped_tail_repair";
 
 function migrate(db: DatabaseSync): void {
   const read = () =>

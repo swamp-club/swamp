@@ -71,7 +71,12 @@ import {
   SqliteCommitStore,
 } from "../sqlite_commit_store.ts";
 import { type GatedDatabase, openGatedDatabase } from "../commits_db_gate.ts";
-import { READ_MODEL_STATE_FILE } from "../sqlite_read_model.ts";
+import {
+  type DroppedPartition,
+  type DroppedTail,
+  READ_MODEL_STATE_FILE,
+} from "../sqlite_read_model.ts";
+import { catalogNamesOfRawCommit } from "../../../domain/datastore_v3/name_history_replay.ts";
 import { SqliteCommitOutbox } from "../sqlite_commit_outbox.ts";
 import { v3OutboxPath, v3SharedCommitsDbPath } from "../v3_datastore.ts";
 import { LineageRegistry } from "./lineage_registry.ts";
@@ -190,6 +195,12 @@ export interface V3CopyRefresh {
      * rebuilt from the commits, removing files no commit owns.
      */
     readonly readModelMoved: boolean;
+    /**
+     * set when the read model moved only by commits the restore dropped above
+     * what it kept, all still read from the copy before it was replaced: the
+     * partitions they wrote are all the read model must repair
+     */
+    readonly droppedTail?: DroppedTail;
   };
 }
 
@@ -364,6 +375,7 @@ async function makeV3CopyCurrentNow(
     // confirmed, when another checkout wrote first
     let dropped = 0;
     let diverged = false;
+    let droppedTail: DroppedTail | undefined;
     const install = async (temp: string) => {
       withSyncSpan("swamp.datastore.v3.restore.compare", {}, () => {
         // Only a warning depends on it: a copy that cannot be read (an empty
@@ -380,6 +392,13 @@ async function makeV3CopyCurrentNow(
           } catch {
             // unjudged, the read model is rebuilt
             diverged = true;
+          }
+          // read now: the install replaces the only file that holds them
+          try {
+            droppedTail = droppedTailOf(target, temp);
+          } catch (error) {
+            logger
+              .debug`Reading the commits a restore drops from ${target} failed: ${error}`;
           }
         }
       });
@@ -471,6 +490,7 @@ async function makeV3CopyCurrentNow(
         ...restored,
         lineageFence: decision.lineage.fence,
         readModelMoved,
+        ...(readModelMoved && droppedTail !== undefined ? { droppedTail } : {}),
       },
     };
   } finally {
@@ -888,6 +908,126 @@ function divergesThrough(
   } finally {
     restoredConnection.close();
     oldConnection.close();
+  }
+}
+
+/** past this many dropped commits the whole read model is rebuilt */
+const MAX_DROPPED_TAIL_COMMITS = 10_000;
+
+/**
+ * the partitions the commits above the restored copy's last position wrote,
+ * when the copy holds every one of them and agrees with the restored copy
+ * through that position; undefined otherwise, so the read model is rebuilt
+ */
+export function droppedTailOf(
+  before: string,
+  after: string,
+): DroppedTail | undefined {
+  try {
+    Deno.statSync(before);
+  } catch {
+    return undefined;
+  }
+  const lastOf = (db: DatabaseSync) => {
+    const row = db.prepare(
+      "SELECT cursor FROM commits ORDER BY cursor DESC LIMIT 1",
+    ).get() as { cursor: number } | undefined;
+    return row?.cursor ?? pointOf(db);
+  };
+  const oldConnection = openGatedDatabase(before, { readOnly: true });
+  let restoredConnection: GatedDatabase;
+  try {
+    restoredConnection = openGatedDatabase(after, { readOnly: true });
+  } catch (error) {
+    oldConnection.close();
+    throw error;
+  }
+  const old = oldConnection.db;
+  const restored = restoredConnection.db;
+  let restoredMax: number;
+  let copyMax: number;
+  const partitions = new Map<
+    string,
+    {
+      namespace: string;
+      partition: string;
+      keys: Set<string>;
+      names: Set<string>;
+      minCursor: number;
+    }
+  >();
+  try {
+    old.exec("PRAGMA busy_timeout=5000");
+    restored.exec("PRAGMA busy_timeout=5000");
+    old.exec("BEGIN");
+    try {
+      restoredMax = lastOf(restored);
+      copyMax = lastOf(old);
+      // compacted, a dropped commit's writes can no longer be read
+      if (pointOf(old) > restoredMax) return undefined;
+      let count = 0;
+      for (
+        const row of old.prepare(
+          "SELECT cursor, namespace, partition, body FROM commits " +
+            "WHERE cursor > ? ORDER BY cursor",
+        ).iterate(restoredMax) as Iterable<{
+          cursor: number;
+          namespace: string;
+          partition: string;
+          body: string;
+        }>
+      ) {
+        if (++count > MAX_DROPPED_TAIL_COMMITS) return undefined;
+        const raw = JSON.parse(row.body) as { ops?: unknown };
+        const names = catalogNamesOfRawCommit(raw);
+        if (names === undefined || !Array.isArray(raw.ops)) return undefined;
+        const id = JSON.stringify([row.namespace, row.partition]);
+        const entry = partitions.get(id) ?? {
+          namespace: row.namespace,
+          partition: row.partition,
+          keys: new Set<string>(),
+          names: new Set<string>(),
+          minCursor: row.cursor,
+        };
+        partitions.set(id, entry);
+        for (const op of raw.ops as Record<string, unknown>[]) {
+          if (op.kind !== "put" && op.kind !== "tombstone") continue;
+          if (typeof op.key !== "string") return undefined;
+          entry.keys.add(op.key);
+        }
+        for (const name of names) entry.names.add(name);
+      }
+    } finally {
+      old.exec("COMMIT");
+    }
+  } finally {
+    restoredConnection.close();
+    oldConnection.close();
+  }
+  // a commit the restored copy holds in place of one the copy kept is not a
+  // dropped tail
+  if (divergesThrough(before, after, restoredMax)) return undefined;
+  return {
+    restoredMax,
+    copyMax,
+    partitions: [...partitions.values()].map((entry): DroppedPartition => ({
+      namespace: entry.namespace,
+      partition: entry.partition,
+      keys: [...entry.keys].sort(),
+      names: [...entry.names].sort(),
+      minCursor: entry.minCursor,
+    })),
+  };
+}
+
+function pointOf(db: DatabaseSync): number {
+  try {
+    return (db.prepare("SELECT point FROM compaction WHERE id = 1").get() as
+      | { point: number }
+      | undefined)?.point ?? 0;
+  } catch (error) {
+    if (/no such table: compaction/.test(String(error))) return 0;
+    throw error;
   }
 }
 

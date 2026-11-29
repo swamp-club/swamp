@@ -125,7 +125,11 @@ import {
 } from "../../domain/datastore_v3/read_model.ts";
 import { readModelStateDir } from "./record_path_guard.ts";
 import { ReadModelState } from "./read_model_state.ts";
-import { READ_MODEL_STATE_FILE } from "./sqlite_read_model.ts";
+import {
+  type DroppedCommitsRepair,
+  type DroppedTail,
+  READ_MODEL_STATE_FILE,
+} from "./sqlite_read_model.ts";
 import { READ_MODEL_LOCK_FILE } from "./sqlite_read_model.ts";
 import { DatabaseSync } from "node:sqlite";
 import {
@@ -2213,6 +2217,152 @@ Deno.test("ensureV3CopyCurrent: a reader's restore that moved the read model wit
           } finally {
             await release();
           }
+        } finally {
+          await closeV3Datastores().catch(() => {});
+        }
+      });
+    } finally {
+      setV3ReplicationForTesting(undefined);
+    }
+  });
+});
+
+function droppedTail(
+  partition: string,
+  keys: readonly string[],
+  minCursor: number,
+): DroppedTail {
+  return {
+    restoredMax: minCursor - 1,
+    copyMax: minCursor + 1,
+    partitions: [{ namespace: "", partition, keys, names: [], minCursor }],
+  };
+}
+
+Deno.test("ensureV3CopyCurrent: a restore that dropped only a tail repairs the partitions it wrote; one that moved the read model otherwise, or a repair owed without partitions, rebuilds whole (swamp-club#5196)", async () => {
+  await withTempDir(async (dir) => {
+    const datastorePath = join(dir, "datastore");
+    await initializeV3Datastore(datastorePath, "test");
+    const config = { type: "filesystem" as const, path: datastorePath };
+    const repoDir = join(dir, "repo");
+    let next: V3CopyRefresh = {};
+    using _refresh = setV3CopyRefreshForTesting(() => Promise.resolve(next));
+    setV3ReplicationForTesting({ privateRoot: join(dir, "priv") });
+    const moved = (tail?: DroppedTail): V3CopyRefresh => ({
+      restored: {
+        exactTxid: true,
+        truncated: 0,
+        readModelMoved: true,
+        ...(tail !== undefined ? { droppedTail: tail } : {}),
+      },
+    });
+    try {
+      await withMockedEnv({
+        [V3_REPLICA_ENV]: JSON.stringify({
+          type: "file",
+          path: join(dir, "replica"),
+        }),
+      }, async () => {
+        try {
+          await ensureV3CopyCurrent(repoDir, config, "read");
+          const handle = v3DatastoreFor(repoDir, config);
+          const repairs: (string | DroppedCommitsRepair)[] = [];
+          handle.replayEveryCommit = () => {
+            repairs.push("replay");
+            return Promise.resolve();
+          };
+          handle.recoverInterruptedWriter = () => {
+            repairs.push("rebuild");
+            return Promise.resolve([]);
+          };
+          handle.repairDroppedCommits = (repair) => {
+            repairs.push(repair);
+            return Promise.resolve("partitions" as const);
+          };
+          handle.catchUp = () => Promise.resolve();
+          const scopes: unknown[] = [];
+          const writeRefresh = async (refresh: V3CopyRefresh) => {
+            next = refresh;
+            await withCapturedSpans(async (spans) => {
+              await ensureV3CopyCurrent(repoDir, config, "write");
+              for (const span of spans) {
+                if (span.name !== "swamp.datastore.v3.copy.rebuild") continue;
+                scopes.push([
+                  span.attributes["swamp.datastore.v3.copy.rebuild.scope"],
+                  span.attributes["swamp.datastore.v3.copy.rebuild.partitions"],
+                ]);
+              }
+            });
+          };
+
+          const tail = droppedTail("model/a", ["k1"], 5);
+          const release = await tryAcquireV3WriterLock(datastorePath);
+          assert(release !== undefined);
+          try {
+            await writeRefresh(moved(tail));
+            await writeRefresh(moved());
+          } finally {
+            await release();
+          }
+          assertEquals(repairs, [
+            {
+              partitions: tail.partitions,
+              applied: { restoredMax: 4, copyMax: 6 },
+            },
+            "rebuild",
+          ]);
+          assertEquals(scopes, [["partitions", 1], ["full", 0]]);
+
+          // a reader's owed partitions, merged across its restores
+          repairs.length = 0;
+          scopes.length = 0;
+          const leader = await plantV3WriterLease(datastorePath, {
+            pid: Deno.ppid,
+          });
+          next = moved(droppedTail("model/a", ["k1"], 5));
+          await refreshV3FollowerCopy(repoDir, config);
+          next = moved(droppedTail("model/a", ["k2"], 3));
+          await refreshV3FollowerCopy(repoDir, config);
+          assertEquals(repairs, ["replay", "replay"]);
+          await leader.release();
+          const taken = await tryAcquireV3WriterLock(datastorePath);
+          assert(taken !== undefined);
+          try {
+            await writeRefresh({});
+          } finally {
+            await taken();
+          }
+          assertEquals(repairs, ["replay", "replay", {
+            partitions: [{
+              namespace: "",
+              partition: "model/a",
+              keys: ["k1", "k2"],
+              names: [],
+            }],
+          }]);
+          assertEquals(scopes, [["partitions", 1]]);
+
+          // a reader's restore that moved more than a tail owes a rebuild
+          repairs.length = 0;
+          scopes.length = 0;
+          const again = await plantV3WriterLease(datastorePath, {
+            pid: Deno.ppid,
+          });
+          next = moved(droppedTail("model/a", ["k1"], 5));
+          await refreshV3FollowerCopy(repoDir, config);
+          next = moved();
+          await refreshV3FollowerCopy(repoDir, config);
+          await again.release();
+          const last = await tryAcquireV3WriterLock(datastorePath);
+          assert(last !== undefined);
+          try {
+            await writeRefresh({});
+            await writeRefresh({});
+          } finally {
+            await last();
+          }
+          assertEquals(repairs, ["replay", "replay", "rebuild"], "once");
+          assertEquals(scopes, [["full", 0]]);
         } finally {
           await closeV3Datastores().catch(() => {});
         }

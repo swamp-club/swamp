@@ -84,7 +84,11 @@ import {
 } from "./sqlite_commit_store.ts";
 import { prewarmForBacklog } from "./recovery_prewarm.ts";
 import { readModelStateDir, v3CatalogPath } from "./record_path_guard.ts";
-import { READ_MODEL_STATE_FILE } from "./sqlite_read_model.ts";
+import {
+  type DroppedCommitsRepair,
+  type DroppedPartition,
+  READ_MODEL_STATE_FILE,
+} from "./sqlite_read_model.ts";
 import { countPendingOutboxEntries } from "./sqlite_commit_outbox.ts";
 import {
   judgeRecordedProcess,
@@ -284,9 +288,10 @@ interface RepoContextState {
   readonly restoredCopies: Set<string>;
   /**
    * copies a reader's restore moved the read model of without the lease, so
-   * only replayed: the next write-mode refresh rebuilds them under the lease
+   * only replayed: the next write-mode refresh repairs the partitions the
+   * dropped commits wrote under the lease, or rebuilds whole when undefined
    */
-  readonly repairOwed: Set<string>;
+  readonly repairOwed: Map<string, readonly DroppedPartition[] | undefined>;
   /**
    * kept across teardowns, so a later lease in the process still finds its copy's
    * lineage
@@ -379,7 +384,7 @@ const repoState = processRuntimeSlot<RepoContextState>(() => ({
   lineageListening: false,
   currentCopies: new Set(),
   restoredCopies: new Set(),
-  repairOwed: new Set(),
+  repairOwed: new Map(),
   copiesByDatastore: new Map(),
   releases: [],
   markedCheckouts: new Map(),
@@ -963,7 +968,7 @@ async function ensureV3CopyCurrentNow(
     repoState().repairOwed.has(key);
   if (refresh.restored !== undefined || repairOwed) {
     if (refresh.restored?.readModelMoved === true || repairOwed) {
-      await withSpan("swamp.datastore.v3.copy.rebuild", {}, async () => {
+      await withSpan("swamp.datastore.v3.copy.rebuild", {}, async (span) => {
         // rebuild from the restored commits and remove files no commit owns,
         // under the writer lease; a reader that cannot take it replays instead,
         // leaving the dropped commits' files until a rebuild
@@ -979,23 +984,62 @@ async function ensureV3CopyCurrentNow(
               fenceStore: rebuilt,
             });
           if (mode === "write" || release !== undefined) {
+            // a reader that took the lease finishes what an earlier one owed
+            const repair = droppedCommitsRepairOf(
+              refresh.restored,
+              repoState().repairOwed.has(key),
+              repoState().repairOwed.get(key),
+            );
+            let scope: "partitions" | "full" = "full";
             try {
-              await rebuilt.recoverInterruptedWriter(0, undefined, {
-                entry: "rebuilt",
-              });
+              if (
+                repair !== undefined &&
+                rebuilt.repairDroppedCommits !== undefined
+              ) {
+                try {
+                  scope = await rebuilt.repairDroppedCommits(repair);
+                } catch (error) {
+                  // its state replays at the next catch-up; only a rebuild
+                  // removes the dropped commits' files
+                  repoState().repairOwed.set(key, undefined);
+                  throw error;
+                }
+              } else {
+                await rebuilt.recoverInterruptedWriter(0, undefined, {
+                  entry: "rebuilt",
+                });
+              }
             } catch (error) {
               if (release !== undefined) {
                 await releaseAfterFailure(release, error);
               }
               throw error;
             }
+            span.setAttributes({
+              "swamp.datastore.v3.copy.rebuild.scope": scope,
+              "swamp.datastore.v3.copy.rebuild.partitions": scope === "full"
+                ? 0
+                : repair?.partitions.length ?? 0,
+            });
             await release?.();
             repoState().repairOwed.delete(key);
           } else {
             // files only dropped commits wrote may stay: they go only when the
             // restored store has compacted history, and then possibly by a reader
             // without the writer lease
-            repoState().repairOwed.add(key);
+            const owed = repoState().repairOwed;
+            const prior = owed.has(key) ? owed.get(key) : [];
+            const tail = refresh.restored?.droppedTail;
+            owed.set(
+              key,
+              prior === undefined || tail === undefined
+                ? undefined
+                // replayed below, the read model holds none of them
+                : mergeDroppedPartitions(
+                  prior,
+                  tail.partitions.map(({ minCursor: _, ...rest }) => rest),
+                ),
+            );
             await rebuilt.replayEveryCommit();
           }
         } finally {
@@ -1013,6 +1057,52 @@ async function ensureV3CopyCurrentNow(
     }
   }
   return stale ? { ...refresh, stale: true } : refresh;
+}
+
+/**
+ * undefined when the read model must be rebuilt whole: the restore moved it by
+ * more than a dropped tail, or a reader's repair owed names no partitions
+ */
+function droppedCommitsRepairOf(
+  restored: V3CopyRefresh["restored"],
+  owed: boolean,
+  owedPartitions: readonly DroppedPartition[] | undefined,
+): DroppedCommitsRepair | undefined {
+  if (owed && owedPartitions === undefined) return undefined;
+  const prior = owed ? owedPartitions ?? [] : [];
+  if (restored?.readModelMoved !== true) return { partitions: prior };
+  const tail = restored.droppedTail;
+  if (tail === undefined) return undefined;
+  return {
+    partitions: mergeDroppedPartitions(prior, tail.partitions),
+    applied: { restoredMax: tail.restoredMax, copyMax: tail.copyMax },
+  };
+}
+
+function mergeDroppedPartitions(
+  first: readonly DroppedPartition[],
+  second: readonly DroppedPartition[],
+): DroppedPartition[] {
+  const merged = new Map<string, DroppedPartition>();
+  for (const dropped of [...first, ...second]) {
+    const id = JSON.stringify([dropped.namespace, dropped.partition]);
+    const known = merged.get(id);
+    if (known === undefined) {
+      merged.set(id, dropped);
+      continue;
+    }
+    const cursors = [known.minCursor, dropped.minCursor].filter((
+      cursor,
+    ): cursor is number => cursor !== undefined);
+    merged.set(id, {
+      namespace: dropped.namespace,
+      partition: dropped.partition,
+      keys: [...new Set([...known.keys, ...dropped.keys])].sort(),
+      names: [...new Set([...known.names, ...dropped.names])].sort(),
+      ...(cursors.length > 0 ? { minCursor: Math.min(...cursors) } : {}),
+    });
+  }
+  return [...merged.values()];
 }
 
 /**

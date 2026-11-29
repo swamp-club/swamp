@@ -67,7 +67,7 @@ Deno.test("every direct recovery of a v3 handle is in a file that clears the out
   assertEquals(sites >= 3, true);
 });
 
-Deno.test("a restore that moves the read model clears the output summaries before its replay and in a finally, on both its paths", async () => {
+Deno.test("a restore that moves the read model clears the output summaries before its repair or replay and in a finally, on each of its paths", async () => {
   const code = await Deno.readTextFile(
     join(SRC_DIR, "infrastructure/datastore_v3/v3_repo_context.ts"),
   );
@@ -78,9 +78,12 @@ Deno.test("a restore that moves the read model clears the output summaries befor
   const branch = code.slice(start, code.indexOf("} else if (handle", start));
   const finallyAt = branch.lastIndexOf("} finally {");
   assertEquals(finallyAt >= 0, true);
-  for (
-    const path of ["recoverInterruptedWriter(0,", "rebuilt.replayEveryCommit()"]
-  ) {
+  const paths = [
+    "rebuilt.repairDroppedCommits(repair)",
+    "recoverInterruptedWriter(0,",
+    "rebuilt.replayEveryCommit()",
+  ];
+  for (const path of paths) {
     const at = branch.indexOf(path);
     assertEquals(at >= 0 && at < finallyAt, true, path);
   }
@@ -90,10 +93,7 @@ Deno.test("a restore that moves the read model clears the output summaries befor
   );
   // And before them: a process killed during the replay never reaches finally,
   // and this branch does not run again once the copy state names the restore.
-  const replayAt = Math.min(
-    branch.indexOf("recoverInterruptedWriter(0,"),
-    branch.indexOf("rebuilt.replayEveryCommit()"),
-  );
+  const replayAt = Math.min(...paths.map((path) => branch.indexOf(path)));
   const firstClear = branch.indexOf("removeStaleOutputSummaries(repoDir)");
   assertEquals(firstClear >= 0 && firstClear < replayAt, true);
 });

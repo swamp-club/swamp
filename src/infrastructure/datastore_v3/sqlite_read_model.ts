@@ -609,6 +609,40 @@ export interface PartitionRepairScope {
   readonly minCursor: number;
 }
 
+/** what commits a restore dropped wrote in one partition */
+export interface DroppedPartition {
+  readonly namespace: string;
+  readonly partition: string;
+  readonly keys: readonly string[];
+  readonly names: readonly string[];
+  /**
+   * the least position a dropped commit held in the copy the read model
+   * applied it from; absent when the read model was replayed since, so holds
+   * nothing of them
+   */
+  readonly minCursor?: number;
+}
+
+/**
+ * a restore that kept the copy's commits through restoredMax and dropped only
+ * those above it, read from the copy before the restore replaced it
+ */
+export interface DroppedTail {
+  readonly restoredMax: number;
+  /** the copy's last position when its dropped commits were read */
+  readonly copyMax: number;
+  readonly partitions: readonly DroppedPartition[];
+}
+
+export interface DroppedCommitsRepair {
+  readonly partitions: readonly DroppedPartition[];
+  /**
+   * set when the read model still holds the dropped commits as applied from
+   * the copy before the restore
+   */
+  readonly applied?: { readonly restoredMax: number; readonly copyMax: number };
+}
+
 export interface RepairPartitionOptions {
   /** where a full rebuild's sweep starts, should the repair need one */
   readonly since: number;
@@ -1101,6 +1135,149 @@ export class SqliteReadModel implements ReadModel {
         ),
       options.signal,
     );
+  }
+
+  /**
+   * repairs only the partitions a restore's dropped commits wrote, then moves
+   * the cursor back to the restored copy's last position; rebuilds whole as
+   * recover's "rebuilt" entry does whenever any partition's repair cannot be
+   * shown equal to it. Run only under the writer lock
+   */
+  repairDroppedCommits(
+    namespace: string,
+    repair: DroppedCommitsRepair,
+    options: RepairPartitionOptions,
+  ): Promise<"partitions" | "full"> {
+    return this.#exclusive(
+      () =>
+        this.#counted(
+          "swamp.datastore.v3.readmodel.repair_dropped",
+          async (span) => {
+            options.signal.throwIfAborted();
+            span.setAttribute(
+              "swamp.datastore.v3.readmodel.repair_dropped.partitions",
+              repair.partitions.length,
+            );
+            let fallback: RecoveryFallback;
+            try {
+              await this.#repairDroppedTargeted(repair, options);
+              span.setAttribute(
+                "swamp.datastore.v3.readmodel.repair_dropped.path",
+                "partitions",
+              );
+              return "partitions" as const;
+            } catch (error) {
+              if (!(error instanceof TargetedRecoveryFallback)) {
+                if (options.signal.aborted) throw options.signal.reason;
+                if (!fallsBackToFull(error)) throw error;
+              }
+              fallback = error instanceof TargetedRecoveryFallback
+                ? error.reason
+                : "error";
+              logger
+                .info`Repairing only the partitions a restore dropped commits of could not be shown sound (${
+                errorMessage(error)
+              }); rebuilding the whole read model instead`;
+            }
+            span.setAttributes({
+              "swamp.datastore.v3.readmodel.repair_dropped.path": "full",
+              "swamp.datastore.v3.readmodel.repair_dropped.fallback": fallback,
+            });
+            await this.#recoverFull(
+              namespace,
+              { ...options, entry: "rebuilt" },
+              span,
+              this.#state.rebuildInProgress(),
+              false,
+              fallback,
+            );
+            return "full" as const;
+          },
+        ),
+      options.signal,
+    );
+  }
+
+  async #repairDroppedTargeted(
+    repair: DroppedCommitsRepair,
+    options: RepairPartitionOptions,
+  ): Promise<void> {
+    const refuse = (reason: RecoveryFallback, detail: string) =>
+      new TargetedRecoveryFallback(reason, detail);
+    if (this.#resetInSection) {
+      throw refuse("state_reset", "the read model's state was reset");
+    }
+    const applied = repair.applied;
+    if (applied === undefined) {
+      // replayed since the restore: what it lacks of the store is applied
+      // first, so each partition stands at its head
+      await this.#catchUpFeed(options.signal);
+      if (this.#resetInSection) {
+        throw refuse("state_reset", "the read model's state was reset");
+      }
+    } else {
+      const cursor = this.#state.cursor();
+      // a position past the read is a commit whose partition was not read
+      if (cursor > applied.copyMax) {
+        throw refuse(
+          "scope_incomplete",
+          `the read model applied position ${cursor}, past the ${applied.copyMax} read`,
+        );
+      }
+      // a commit landed since the install holds a position the cursor skips
+      if (
+        (await this.#commitStore.changesSince(applied.restoredMax, 1))
+          .length > 0
+      ) {
+        throw refuse(
+          "head_moved",
+          `the copy holds commits past position ${applied.restoredMax}`,
+        );
+      }
+    }
+    this.#state.beginDroppedTailRepair(
+      applied !== undefined && this.#state.cursor() > applied.restoredMax
+        ? applied.restoredMax
+        : undefined,
+    );
+    const ordered = [...repair.partitions].sort((a, b) =>
+      a.namespace === b.namespace
+        ? (a.partition < b.partition ? -1 : a.partition > b.partition ? 1 : 0)
+        : (a.namespace < b.namespace ? -1 : 1)
+    );
+    for (const dropped of ordered) {
+      options.signal.throwIfAborted();
+      let partition: PartitionKey;
+      try {
+        partition = PartitionKey.parse(dropped.partition);
+      } catch {
+        throw refuse(
+          "partition_kind",
+          `${dropped.partition} is not a partition key`,
+        );
+      }
+      const keep =
+        (await this.#commitStore.head(dropped.namespace, partition)).seq;
+      await withSpan(
+        "swamp.datastore.v3.readmodel.repair_partition",
+        {},
+        (partitionSpan) =>
+          this.#repairPartitionTargeted(
+            dropped.namespace,
+            partition,
+            keep,
+            {
+              keys: dropped.keys,
+              names: dropped.names,
+              // nothing past the store's last position is the read model's
+              minCursor: dropped.minCursor ?? Number.MAX_SAFE_INTEGER,
+            },
+            options,
+            partitionSpan,
+          ),
+      );
+    }
+    this.#state.finishDroppedTailRepair();
   }
 
   async #repairPartitionTargeted(

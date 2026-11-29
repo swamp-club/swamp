@@ -227,6 +227,7 @@ import {
   SqliteCommitStore,
 } from "./sqlite_commit_store.ts";
 import {
+  type DroppedCommitsRepair,
   NOT_RELEASED,
   READ_MODEL_STATE_FILE,
   type RecoveryEntry,
@@ -773,6 +774,15 @@ export interface V3Datastore {
       readonly deadInstances?: readonly string[];
     },
   ): Promise<string[]>;
+  /**
+   * a restore's rebuild limited to the partitions its dropped commits wrote,
+   * whole when that cannot be shown equal; run only while this process holds
+   * the writer lock
+   */
+  repairDroppedCommits?(
+    repair: DroppedCommitsRepair,
+    signal?: AbortSignal,
+  ): Promise<"partitions" | "full">;
   droppedWork():
     | { readonly since: number; readonly openUnits: number }
     | undefined;
@@ -1878,6 +1888,14 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           ? { deadInstances: recoverOptions.deadInstances }
           : {}),
         targeted: true,
+      });
+    },
+    repairDroppedCommits(repair, signal) {
+      // as a restore's rebuild, which is not run again once the copy names it
+      return readModel.repairDroppedCommits(namespace, repair, {
+        since: 0,
+        admits,
+        signal: signal ?? lifetime.signal,
       });
     },
     droppedWork() {
