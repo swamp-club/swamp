@@ -17,7 +17,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { getLogger } from "@logtape/logtape";
 import { isAbsolute } from "@std/path";
+import { ContentRefError, isContentRef } from "./log_content_ref.ts";
 import type { CatalogRow } from "../../infrastructure/persistence/catalog_store.ts";
 import type { DataRecord, FileDataRecord } from "./data_record.ts";
 import type { Data } from "./data.ts";
@@ -506,11 +508,42 @@ export async function fromFileHandle(
       id: handle.dataId,
       version: handle.version,
       createdAt: new Date().toISOString(),
-      path: contentPath,
+      path: isContentRef(handle.tags)
+        ? await readableLogPath(
+          handle,
+          modelType,
+          modelId,
+          dataRepo,
+          contentPath,
+        )
+        : contentPath,
       size: stat.size,
       contentType: handle.metadata.contentType,
     };
   } catch {
     return null;
+  }
+}
+
+/** a log whose output is gone keeps its stored path and warns */
+async function readableLogPath(
+  handle: DataHandle,
+  modelType: ModelType,
+  modelId: string,
+  dataRepo: UnifiedDataRepository,
+  storedPath: string,
+): Promise<string> {
+  try {
+    return await dataRepo.readablePath(
+      modelType,
+      modelId,
+      handle.name,
+      handle.version,
+    );
+  } catch (error) {
+    if (!(error instanceof ContentRefError)) throw error;
+    getLogger(["swamp", "data"])
+      .warn`The path of ${handle.name}@v${handle.version} names its stored log: ${error.message}`;
+    return storedPath;
   }
 }

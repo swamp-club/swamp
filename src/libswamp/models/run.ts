@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { isContentRef } from "../../domain/data/log_content_ref.ts";
 import type { DeferredExpression } from "../../domain/expressions/deferred_expression.ts";
 import {
   datastoreOutageOf,
@@ -1764,12 +1765,21 @@ export async function* modelMethodRun(
               );
               if (execResult.dataHandles && execResult.dataHandles.length > 0) {
                 for (const handle of execResult.dataHandles) {
-                  const dataPath = deps.dataRepo.getPath(
-                    modelType,
-                    definition.id,
-                    handle.name,
-                    handle.version,
-                  );
+                  // a referenced log is shown as its resolved copy, the file
+                  // that holds the whole log
+                  const dataPath = isContentRef(handle.tags)
+                    ? await deps.dataRepo.readablePath(
+                      modelType,
+                      definition.id,
+                      handle.name,
+                      handle.version,
+                    )
+                    : deps.dataRepo.getPath(
+                      modelType,
+                      definition.id,
+                      handle.name,
+                      handle.version,
+                    );
 
                   output.addDataArtifact({
                     dataId: handle.dataId,

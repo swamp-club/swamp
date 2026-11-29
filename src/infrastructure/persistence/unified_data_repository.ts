@@ -64,6 +64,8 @@ import {
   resolveRealPath,
 } from "./safe_path.ts";
 import { verifiedContentStream } from "./verified_content_stream.ts";
+import { FileSystemResolvedCopyStore } from "./resolved_copy_store.ts";
+import { materialiseReadablePath } from "../../domain/data/readable_path.ts";
 import { isProcessGone, processHostIdentity } from "../runtime/process.ts";
 import { getSwampLogger } from "../logging/logger.ts";
 import {
@@ -104,6 +106,7 @@ import {
   type GarbageCollectionResult,
   OwnershipValidationError,
   type RenameForward,
+  type ResolvedCopyStore,
   type UnifiedDataRepository,
 } from "../../domain/data/repositories.ts";
 import type { ResourceLoadGuard } from "../../domain/data/resource_load_guard.ts";
@@ -2888,13 +2891,27 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     return join(this.getPath(type, modelId, dataName, version), "raw");
   }
 
-  readablePath(
+  private resolvedCopies?: ResolvedCopyStore;
+
+  /** the per-machine store by default; tests hand in one under a temp dir */
+  useResolvedCopyStore(store: ResolvedCopyStore): void {
+    this.resolvedCopies = store;
+  }
+
+  async readablePath(
     type: ModelType,
     modelId: string,
     dataName: string,
     version: number,
   ): Promise<string> {
-    return Promise.resolve(
+    this.resolvedCopies ??= new FileSystemResolvedCopyStore();
+    return await materialiseReadablePath(
+      this,
+      this.resolvedCopies,
+      type,
+      modelId,
+      dataName,
+      version,
       this.getContentPath(type, modelId, dataName, version),
     );
   }

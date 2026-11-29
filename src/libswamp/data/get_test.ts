@@ -1174,3 +1174,69 @@ for (const scope of ["model", "workflow"] as const) {
     assertEquals(reads, 0);
   });
 }
+
+Deno.test("dataGet: the Path of a referenced log is its resolved copy, shown absolute; other data keep the stored path", async () => {
+  const copy = "/home/user/.swamp/resolved-logs/abc.log";
+  const asked: Array<[string, number]> = [];
+  const deps = makeDeps({
+    getContentPath: () => "/repo/.swamp/data/model/type/id/output/1/raw",
+    toRelativePath: (_repoDir, absolutePath) =>
+      absolutePath.replace("/repo/", ""),
+    readablePath: (_type, _modelId, name, version) => {
+      asked.push([name, version]);
+      return Promise.resolve(copy);
+    },
+  });
+  const modelScoped = await collect<DataGetEvent>(
+    dataGet(createLibSwampContext(), deps, {
+      modelIdOrName: "my-model",
+      dataName: "output",
+      includeContent: false,
+      repoDir: "/repo",
+    }),
+  );
+  const completed = modelScoped.at(-1) as Extract<
+    DataGetEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(completed.data.contentPath, copy);
+  assertEquals(asked, [["output", 1]]);
+
+  const workflowScoped = await collect<DataGetEvent>(
+    dataGet(createLibSwampContext(), deps, {
+      workflowName: "wf",
+      dataName: "output",
+      includeContent: false,
+      repoDir: "/repo",
+    }),
+  );
+  const fromRun = workflowScoped.at(-1) as Extract<
+    DataGetEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(fromRun.data.contentPath, copy);
+
+  const stored = await collect<DataGetEvent>(
+    dataGet(
+      createLibSwampContext(),
+      makeDeps({
+        getContentPath: () => "/repo/.swamp/data/model/type/id/output/1/raw",
+        toRelativePath: (_repoDir, absolutePath) =>
+          absolutePath.replace("/repo/", ""),
+        readablePath: () =>
+          Promise.resolve("/repo/.swamp/data/model/type/id/output/1/raw"),
+      }),
+      {
+        modelIdOrName: "my-model",
+        dataName: "output",
+        includeContent: false,
+        repoDir: "/repo",
+      },
+    ),
+  );
+  assertEquals(
+    (stored.at(-1) as Extract<DataGetEvent, { kind: "completed" }>).data
+      .contentPath,
+    ".swamp/data/model/type/id/output/1/raw",
+  );
+});
