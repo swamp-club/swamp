@@ -703,6 +703,10 @@ import {
   createGrantWriteTracking,
 } from "../../serve/grant_write_tracking.ts";
 import {
+  applyGrantConfigAtLead as applyGrantConfigAtLeadSteps,
+  GrantConfigPublish,
+} from "../../serve/grant_config_publish.ts";
+import {
   commitsThroughCommitLog,
   runInRootUnitOfWork,
 } from "../../infrastructure/persistence/repo_unit_of_work.ts";
@@ -4193,30 +4197,11 @@ export const serveCommand = new Command()
     // publish the grant config commits before serving as leader: a follower
     // restoring the published head without them loads a policy with no grants;
     // the wait is bounded and unconfirmed commits ship with the next sync
-    const publishGrantConfig = async (): Promise<void> => {
-      if (confirmReplicated === undefined) return;
-      const timeoutMs = resolveLockTimeoutMs();
-      const confirmed = confirmReplicated();
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        const outcome = await Promise.race([
-          confirmed.then(() => "confirmed" as const),
-          new Promise<"timeout">((done) => {
-            timer = setTimeout(() => done("timeout"), timeoutMs);
-          }),
-        ]);
-        if (outcome === "timeout") {
-          logger
-            .warn`The grant config was not confirmed replicated within ${timeoutMs}ms; it ships with the next sync`;
-          confirmed.catch(() => {});
-        }
-      } catch (error) {
-        logger
-          .warn`Replicating the grant config failed; it ships with the next sync: ${error}`;
-      } finally {
-        clearTimeout(timer);
-      }
-    };
+    const grantConfigPublish = new GrantConfigPublish({
+      confirmReplicated,
+      timeoutMs: resolveLockTimeoutMs,
+    });
+    const publishGrantConfig = () => grantConfigPublish.publish();
 
     // one unit under the exclusive sync gate: a pull landing between these
     // writes and their push can undo them; a failed push only warns, since
@@ -4455,18 +4440,22 @@ export const serveCommand = new Command()
         connectionCtx.grantsDir = sources.externalGrantsDir;
       },
     });
-    const applyGrantConfigAtLead = async (): Promise<void> => {
-      await commitGrantWrites(async () => {
-        await materializeAdmins(
-          authConfig.mode,
-          authConfig.admins,
-          grantWrites.adminGrantStore,
-          grantSettingsReload.leadOptions(),
-        );
+    const applyGrantConfigAtLead = () =>
+      applyGrantConfigAtLeadSteps({
+        commit: () =>
+          commitGrantWrites(async () => {
+            await materializeAdmins(
+              authConfig.mode,
+              authConfig.admins,
+              grantWrites.adminGrantStore,
+              grantSettingsReload.leadOptions(),
+            );
+          }),
+        reconcile: async () => {
+          await grantsDirectoryPoller?.reconcileNow();
+        },
+        publish: grantConfigPublish,
       });
-      await grantsDirectoryPoller?.reconcileNow();
-      await publishGrantConfig();
-    };
 
     accessDataPoller?.start();
     integrationDataPoller?.start();
@@ -9155,6 +9144,13 @@ export const serveCommand = new Command()
           "awaited",
         );
       }
+      // a lead's grant config confirm waits on the replication stopped below;
+      // it caps itself at the lock timeout
+      await stages.run(
+        "grant config publish",
+        () => grantConfigPublish.settled(),
+        "awaited",
+      );
       // no sidecar replacement runs past here; the closing sync and lease
       // release get what the shutdown deadline has left when each starts
       if (v3Replication) {

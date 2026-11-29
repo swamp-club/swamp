@@ -9931,10 +9931,19 @@ follower starts them when it first leads. Grant config (`admins` and the
 grant files) is applied only by the node that leads: at boot, and when it
 takes the lead, where it re-reads its grant sources as they are then
 (`GrantsDirectoryPoller.reconcileNow`), never its boot snapshot, which
-would bring back a grant revoked since. It then waits, bounded by the lock
-timeout, for the grant commits to be replicated and published
-(swamp-club#4207). A follower restores the published head, and one restored
-without the grants would start with none. A node without the lease defers its
+would bring back a grant revoked since. At boot and on a reload it then
+waits, bounded by the lock timeout, for the grant commits to be replicated and
+published (swamp-club#4207). A follower restores the published head, and one
+restored without the grants would start with none. A node taking the lead does
+not wait: it enforces its grant config once committed and replicates it with
+its next sync, while its lead steps go on (`GrantConfigPublish`, awaited only
+at shutdown; swamp-club#5206). A new leader's first sync uploads a full image,
+which on a large store outlasts the bound, and the wait never made
+replication sooner. It is safe because commits replicate in order, so a
+replicated prefix that holds a write holds the grants that authorised it, and
+followers narrow before they widen (`PolicySnapshotLoader.narrowRelease`
+applies a replicated deny at once and holds a widening for the leader's
+release). A node without the lease defers its
 grants poller's reconcile (`"deferred"`), so the change is tried again at
 the next poll and applied once it leads. A follower's collective refresh
 writes nothing and still updates its own connections. A peer reconciliation
