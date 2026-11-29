@@ -18,7 +18,12 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { getLogger } from "@logtape/logtape";
-import { withPollCycleSpan } from "../../infrastructure/tracing/mod.ts";
+import {
+  getTracer,
+  type Span,
+  withPollCycleSpan,
+  withSpan,
+} from "../../infrastructure/tracing/mod.ts";
 import { join } from "@std/path";
 import {
   readGrantsDirSource,
@@ -88,6 +93,14 @@ export interface GrantsReconcileOutcome {
   readonly error?: string;
 }
 
+export interface ReconcileNowOptions {
+  /**
+   * serve taking the lead: the reconcile joins the lead's trace and writes
+   * without loading the policy, which the lead loads once its writes commit
+   */
+  readonly lead?: boolean;
+}
+
 export class GrantsDirectoryPoller {
   readonly #grantsDir: string;
   #externalGrantsFile: string | undefined;
@@ -147,9 +160,14 @@ export class GrantsDirectoryPoller {
    * (swamp-club#4096), since a follower's polls applied nothing. Waits for a
    * poll in flight first.
    */
-  reconcileNow(): Promise<GrantsReconcileOutcome> {
+  reconcileNow(
+    options: ReconcileNowOptions = {},
+  ): Promise<GrantsReconcileOutcome> {
     const run = this.#pendingReconcile.then(() => {
       this.#contentHash = "";
+      if (options.lead === true) {
+        return this.#checkAndReconcile({ loadPolicy: false });
+      }
       return withPollCycleSpan(
         "grants_directory",
         () => this.#checkAndReconcile(),
@@ -213,7 +231,9 @@ export class GrantsDirectoryPoller {
     });
   }
 
-  async #checkAndReconcile(): Promise<GrantsReconcileOutcome> {
+  async #checkAndReconcile(
+    { loadPolicy }: { readonly loadPolicy: boolean } = { loadPolicy: true },
+  ): Promise<GrantsReconcileOutcome> {
     this.#reconciling = true;
     const held = new Map<string, string>();
     const hold = (source: string, reason: string) => {
@@ -221,8 +241,13 @@ export class GrantsDirectoryPoller {
     };
     const heldList = () =>
       [...held].map(([source, reason]) => ({ source, reason }));
+    let sourcesSpan: Span | undefined;
     try {
-      const newHash = await this.#computeContentHash();
+      const newHash = await withSpan(
+        "swamp.access.grants_reconcile.hash",
+        {},
+        () => this.#computeContentHash(),
+      );
       if (newHash === this.#contentHash) {
         return { status: "unchanged", held: [] };
       }
@@ -242,6 +267,9 @@ export class GrantsDirectoryPoller {
       let externalDirUnavailable = false;
       const emptySources = new Set<string>();
 
+      sourcesSpan = getTracer().startSpan(
+        "swamp.access.grants_reconcile.read_sources",
+      );
       const grantFileResults = await readGrantFiles(
         this.#grantsDir,
         this.#validateCondition,
@@ -325,6 +353,12 @@ export class GrantsDirectoryPoller {
         }
       }
 
+      sourcesSpan.setAttributes({
+        "swamp.access.grants_reconcile.sources": parsed.size,
+      });
+      sourcesSpan.end();
+      sourcesSpan = undefined;
+
       // A file being rewritten in place reads as empty between its truncate and
       // its write, so one empty read is not enough to revoke its grants, which
       // would fail open for a deny (swamp-club#4272). The next poll revokes
@@ -349,10 +383,15 @@ export class GrantsDirectoryPoller {
 
       // Resolved after every source is read, so a pin is forgotten only when
       // no source is held back for a read or parse error.
-      const resolution = await resolveGrantFileUsernames(
-        parsed,
-        this.#usernameResolver,
-        { complete: unavailable.size === 0 && !externalDirUnavailable },
+      const resolution = await withSpan(
+        "swamp.access.grants_reconcile.resolve_usernames",
+        { "swamp.access.grants_reconcile.sources": parsed.size },
+        () =>
+          resolveGrantFileUsernames(
+            parsed,
+            this.#usernameResolver,
+            { complete: unavailable.size === 0 && !externalDirUnavailable },
+          ),
       );
       const validEntries = new Map<string, GrantFileEntry[]>();
       for (const [source, resolved] of resolution.sources) {
@@ -371,10 +410,25 @@ export class GrantsDirectoryPoller {
         (externalDirUnavailable && isGrantsDirSourceName(filename));
 
       const committed = await this.#commitReconcile(async () => {
-        const reconcileResult = await reconcileAllFileGrants(
-          validEntries,
-          this.#fileGrantStore,
-          { isSourceUnavailable },
+        const reconcileResult = await withSpan(
+          "swamp.access.grants_reconcile.write",
+          {},
+          async (span) => {
+            const result = await reconcileAllFileGrants(
+              validEntries,
+              this.#fileGrantStore,
+              { isSourceUnavailable },
+            );
+            span.setAttributes({
+              "swamp.access.grants_reconcile.created": result.totalCreated,
+              "swamp.access.grants_reconcile.updated": result.totalUpdated,
+              "swamp.access.grants_reconcile.revoked": result.totalRevoked,
+              "swamp.access.grants_reconcile.reactivated":
+                result.totalReactivated,
+              "swamp.access.grants_reconcile.unchanged": result.totalUnchanged,
+            });
+            return result;
+          },
         );
 
         if (
@@ -386,7 +440,13 @@ export class GrantsDirectoryPoller {
             .info`Grants auto-reload reconciled (${reconcileResult.filesProcessed} file(s)): ${reconcileResult.totalCreated} created, ${reconcileResult.totalRevoked} revoked, ${reconcileResult.totalReactivated} reactivated, ${reconcileResult.totalUnchanged} unchanged`;
         }
 
-        await this.#policySnapshotLoader.load();
+        if (loadPolicy) {
+          await withSpan(
+            "swamp.access.grants_reconcile.policy_load",
+            {},
+            () => this.#policySnapshotLoader.load(),
+          );
+        }
       });
       // Deferred (a serve follower, which writes nothing): the change is not
       // applied, so the next poll tries it again.
@@ -402,6 +462,8 @@ export class GrantsDirectoryPoller {
         error: error instanceof Error ? error.message : String(error),
       };
     } finally {
+      // a read that threw ends its span here
+      sourcesSpan?.end();
       this.#reconciling = false;
     }
   }
