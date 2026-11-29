@@ -53,6 +53,7 @@ import {
 import {
   type ContentRef,
   ContentRefError,
+  readRef,
 } from "../src/domain/data/log_content_ref.ts";
 import {
   type ReferencedRun,
@@ -364,4 +365,50 @@ Deno.test("referenced log: expression, query predicate, resource and step reads 
       "log@v1",
     );
   }, logicalGuard());
+});
+
+Deno.test("referenced log: the stale-row check of an unpopulated catalog keeps an orphaned log, checked on its stored bytes", async () => {
+  await withFixture(async (f) => {
+    await f.write(orphan);
+    f.catalog.invalidate();
+    const dqs = new DataQueryService(f.catalog, f.dataRepo);
+    const record = await dqs.getLatestRecord("sh", "log");
+    assertEquals(record?.name, "log");
+  });
+});
+
+Deno.test("referenced log: a renamed log keeps its stored bytes and reference, and still resolves", async () => {
+  await withFixture(async (f) => {
+    const run = await f.write();
+    await f.dataRepo.rename(type, f.sh.id, "log", "log-renamed");
+    const renamed = (await f.dataRepo.findByName(
+      type,
+      f.sh.id,
+      "log-renamed",
+    ))!;
+    assertEquals(
+      await f.dataRepo.getStoredContent(type, f.sh.id, "log-renamed"),
+      run.stored,
+    );
+    assertEquals(readRef(renamed.tags), run.ref);
+    assertEquals(
+      await f.dataRepo.getContent(type, f.sh.id, "log-renamed"),
+      run.expected,
+    );
+  });
+});
+
+Deno.test("referenced log: renaming the result still resolves the log, by the old name's versions and digest", async () => {
+  await withFixture(async (f) => {
+    const run = await f.write();
+    await f.dataRepo.rename(type, f.sh.id, "result", "result-renamed");
+    assertEquals(
+      await f.dataRepo.getContent(type, f.sh.id, "log"),
+      run.expected,
+    );
+    assertEquals(
+      f.dataRepo.getContentSync(type, f.sh.id, "log"),
+      run.expected,
+    );
+  });
 });

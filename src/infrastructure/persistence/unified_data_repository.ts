@@ -2129,7 +2129,8 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         throw new Error(`Data "${newName}" already exists`);
       }
 
-      const content = await this.getContent(
+      // the stored bytes, so a renamed log keeps its reference and tag
+      const content = await this.getStoredContent(
         type,
         modelId,
         oldName,
