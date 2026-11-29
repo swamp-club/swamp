@@ -76,7 +76,10 @@ function steppedClock(): { now: () => Date; tick: () => void } {
 Deno.test("defaultResolvedCopyRoot: lives under SWAMP_HOME, outside any repository", async () => {
   await withTempDir(async (home) => {
     await withMockedEnv({ SWAMP_HOME: home }, () => {
-      assertEquals(defaultResolvedCopyRoot(), join(home, "resolved-logs"));
+      assertEquals(
+        defaultResolvedCopyRoot(),
+        join(home, "cache", "resolved-logs"),
+      );
       return Promise.resolve();
     });
   });

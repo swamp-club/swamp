@@ -33,7 +33,7 @@ const TEMP_PREFIX = ".tmp-";
 
 /** under SWAMP_HOME (or ~/.swamp), never inside a repository's .swamp or a datastore cache */
 export function defaultResolvedCopyRoot(): string {
-  return join(getSwampDataDir(), "resolved-logs");
+  return join(getSwampDataDir(), "cache", "resolved-logs");
 }
 
 function fileName(key: ResolvedCopyKey): string {
