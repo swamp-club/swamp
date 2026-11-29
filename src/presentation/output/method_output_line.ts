@@ -24,8 +24,13 @@ import {
   lastRedraw,
 } from "../../domain/control_characters.ts";
 
-/** the one built-in type that prints a user process's output; no extension can replace it */
-export const SHELL_MODEL_TYPE = "command/shell";
+/** a type and a method: an extension cannot replace execute, but can add methods beside it */
+export function isShellExecute(
+  resolved: { modelType: string; methodName: string },
+): boolean {
+  return resolved.modelType === "command/shell" &&
+    resolved.methodName === "execute";
+}
 
 export function methodOutputLine(line: string, keepColor: boolean): string {
   const shown = lastRedraw(line);

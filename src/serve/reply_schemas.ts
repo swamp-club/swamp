@@ -52,14 +52,14 @@ import type { JoinTokenView } from "../domain/serve/join_token.ts";
 import type { ServeMemberRecord } from "../domain/serve/serve_member.ts";
 import type { WorkflowScheduleListEntry } from "./protocol.ts";
 
-// Only what a command or renderer dereferences is required, so a reply an older
-// serve sends still passes; the reply itself is used, never zod's copy.
-
 type Mutable<T> = T extends readonly (infer U)[] ? Mutable<U>[]
   : T extends object ? { -readonly [K in keyof T]: Mutable<T[K]> }
   : T;
 
-/** fails to compile when the schema would refuse a value of T */
+/**
+ * fails to compile when the schema's input type does not take a T. A field is
+ * required only when a command or renderer reads it, so an older serve passes
+ */
 function accepting<T>() {
   return <S extends z.ZodType>(
     schema: S & ([Mutable<T>] extends [z.input<S>] ? unknown : never),
@@ -145,7 +145,7 @@ const progress = z.object({
 });
 
 const doctorRun = run.extend({
-  progress: z.array(progress).nullish(),
+  progress: z.array(progress).optional(),
   progressScope: optText,
 });
 
@@ -259,7 +259,8 @@ export const DoctorExtensionsReplySchema = dataOf(z.object({
     vault: registry,
     datastore: registry,
     report: registry,
-    webhook: registry,
+    // absent from an older serve
+    webhook: registry.optional(),
   }),
   loaderErrors: textMap.nullish(),
   orphanFiles: z.array(z.object({ extensionName: text, path: text })),

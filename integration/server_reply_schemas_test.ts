@@ -141,7 +141,6 @@ const CASES: Record<string, Case> = {
           vault: registry,
           datastore: registry,
           report: registry,
-          webhook: registry,
         },
         orphanFiles: [{ extensionName: "e", path: "p" }],
         warnings: [{ sourcePath: "p", category: "c", message: "m" }],
@@ -371,6 +370,21 @@ const CASES: Record<string, Case> = {
     render: (r: { groups: never }) =>
       createAccessGroupIdpRenderer("log").renderList(r.groups),
   },
+  "run doctor": {
+    schema: schemas.RunDoctorReplySchema,
+    minimal: { reaped: 1 },
+    render: () => {},
+  },
+  "grant list": {
+    schema: schemas.AccessGrantListReplySchema,
+    minimal: { grants: [{}] },
+    render: () => {},
+  },
+  "group list": {
+    schema: schemas.AccessGroupListReplySchema,
+    minimal: { groups: [{}] },
+    render: () => {},
+  },
   "run history": {
     schema: schemas.RunHistoryReplySchema,
     minimal: {
@@ -498,4 +512,22 @@ Deno.test("MalformedServerReplyError: a reply no branch of a union accepts names
     parsed.error.issues[0],
   );
   assert(error.message.includes("at data.validations.0.name"), error.message);
+});
+
+Deno.test("reply schemas: a checkout's datastore status reads only serve's leases and quarantine", () => {
+  const { DatastoreServeSectionReplySchema: schema } = schemas;
+  assert(schema.safeParse({ data: {} }).success);
+  assert(!schema.safeParse({ data: { explicitLeases: "x" } }).success);
+  assert(!schema.safeParse({ data: { quarantine: [{}] } }).success);
+});
+
+Deno.test("reply schemas: a null where a command tests only for undefined is refused", () => {
+  const schema = schemas.RunDoctorReplySchema;
+  const [history] = (CASES["run history"].minimal as { runs: object[] }).runs;
+  const reply = (progress: unknown) => ({
+    reaped: 0,
+    activeRuns: [{ ...history, progress }],
+  });
+  assert(schema.safeParse(reply(undefined)).success);
+  assert(!schema.safeParse(reply(null)).success);
 });

@@ -131,6 +131,10 @@ Deno.test("lastRedraw: keeps the last redraw of each line", () => {
   assertEquals(lastRedraw("10%\r20%\r"), "20%");
   assertEquals(lastRedraw("a\r\nb\r\n"), "a\nb\n");
   assertEquals(lastRedraw("plain"), "plain");
+  for (const tail of ["\x1b[0m", " ", "\x1b[K", "\x1b[0m \r"]) {
+    assertEquals(lastRedraw(`disk full\r${tail}`), "disk full");
+  }
+  assertEquals(lastRedraw("\r \r"), " ");
 });
 
 Deno.test("escapeControlCharactersKeepingColor: keeps colour within its own line and escapes the rest", () => {
@@ -154,6 +158,9 @@ Deno.test("escapeControlCharactersKeepingColor: drops conceal and blink but not 
   assertEquals(keep("\x1b[1;8;31mx"), "\x1b[1;31mx\x1b[0m");
   for (const color of ["38;5;8", "48;2;8;5;6", "38:5:8", "38;5;8;1"]) {
     assertEquals(keep(`\x1b[${color}mx`), `\x1b[${color}mx\x1b[0m`);
+  }
+  for (const underline of ["58;5;8", "58;2;8;5;6", "58:5:8"]) {
+    assertEquals(keep(`\x1b[${underline}mx`), "x", underline);
   }
   assertEquals(keep("\x1b[38;5;8;8mx"), "\x1b[38;5;8mx\x1b[0m");
 });

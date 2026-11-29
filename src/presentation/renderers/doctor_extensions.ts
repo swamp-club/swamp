@@ -319,6 +319,8 @@ class LogDoctorExtensionsRenderer implements DoctorExtensionsRenderer {
         writeOutput("");
         for (const name of DOCTOR_REGISTRY_ORDER) {
           const reg = e.report.registries[name];
+          // an older serve knows fewer registries
+          if (reg === undefined) continue;
           writeOutput(`${iconFor(reg.status)} ${bold(reg.registry)}`);
         }
 

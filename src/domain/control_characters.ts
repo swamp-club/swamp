@@ -64,11 +64,23 @@ export function escapeControlCharactersInText(value: string): string {
   );
 }
 
-/** a carriage return rewinds over what came before, so only the last redraw of a line shows */
+// deno-lint-ignore no-control-regex
+const STYLING = /\x1b\[[0-9;:]*[mK]/g;
+
+function hasText(segment: string): boolean {
+  return segment.replace(STYLING, "").trim() !== "";
+}
+
+/**
+ * a carriage return rewinds over what came before, so only a line's last redraw
+ * with any text shows; trailing styling or blanks leave that text on screen
+ */
 export function lastRedraw(value: string): string {
-  return value.split("\n").map((line) =>
-    line.split("\r").findLast((segment) => segment !== "") ?? ""
-  ).join("\n");
+  return value.split("\n").map((line) => {
+    const segments = line.split("\r");
+    return segments.findLast(hasText) ??
+      segments.findLast((segment) => segment !== "") ?? "";
+  }).join("\n");
 }
 
 // deno-lint-ignore no-control-regex
@@ -90,7 +102,8 @@ function keptSgr(parameters: string): string {
       const more = codes[i].includes(":")
         ? 0
         : EXTENDED_COLOR_LENGTH[codes[i + 1]] ?? 0;
-      kept.push(codes.slice(i, i + more + 1).join(";"));
+      // a terminal that does not know 58 may read its values as codes
+      if (code !== 58) kept.push(codes.slice(i, i + more + 1).join(";"));
       i += more;
     } else if (!DROPPED_SGR.has(code)) {
       kept.push(codes[i]);
@@ -100,8 +113,8 @@ function keptSgr(parameters: string): string {
 }
 
 /**
- * for output of a process this machine ran: colour survives but ends with its
- * own line, and every other control character is escaped
+ * for output of a process this machine ran: of its escape sequences only colour
+ * and style survive, when color is set, and never past the end of their line
  */
 export function escapeControlCharactersKeepingColor(
   value: string,

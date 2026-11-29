@@ -18,8 +18,8 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import {
+  isShellExecute,
   methodOutputLine,
-  SHELL_MODEL_TYPE,
 } from "../output/method_output_line.ts";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import {
@@ -736,7 +736,7 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
       },
       model_resolved: (e) => {
         const key = this.stepKey(e.jobId, e.stepId);
-        if (this.localOutput && e.modelType === SHELL_MODEL_TYPE) {
+        if (this.localOutput && isShellExecute(e)) {
           this.shellSteps.add(key);
         } else {
           this.shellSteps.delete(key);

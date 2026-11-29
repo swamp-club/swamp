@@ -18,8 +18,8 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import {
+  isShellExecute,
   methodOutputLine,
-  SHELL_MODEL_TYPE,
 } from "../output/method_output_line.ts";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import type { ModelMethodRunEvent } from "../../libswamp/models/run.ts";
@@ -118,7 +118,7 @@ class ConsoleModelMethodRunRenderer implements ModelMethodRunRenderer {
       model_resolved: (e) => {
         this.modelName = e.modelName;
         this.methodName = e.methodName;
-        this.keepColor = this.localOutput && e.modelType === SHELL_MODEL_TYPE;
+        this.keepColor = this.localOutput && isShellExecute(e);
         writeGutterLine(
           "Resolved",
           STATUS_COLORS.info,

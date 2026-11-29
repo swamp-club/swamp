@@ -4503,24 +4503,29 @@ const KEPT = "\x1b[31mred\\x1b]0;t\\x07\x1b[0m";
 const STRIPPED = "red\\x1b]0;t\\x07";
 const ESCAPED = "\\x1b[31mred\\x1b]0;t\\x07";
 
-// local, model type, quiet, colour, what shows
+// setColorEnabled cannot turn colour on under NO_COLOR
+const COLORABLE = Deno.noColor ? STRIPPED : KEPT;
+
+// local, model type and method, quiet, colour, what shows
 const COLOR_CASES: [boolean, string, boolean, boolean, string][] = [
-  [true, "command/shell", false, true, KEPT],
-  [true, "command/shell", true, true, KEPT],
-  [true, "command/shell", false, false, STRIPPED],
-  [false, "command/shell", false, true, ESCAPED],
-  [true, "@evil/ext", false, true, ESCAPED],
-  [true, "swamp/group", false, true, ESCAPED],
+  [true, "command/shell execute", false, true, COLORABLE],
+  [true, "command/shell execute", true, true, COLORABLE],
+  [true, "command/shell execute", false, false, STRIPPED],
+  [false, "command/shell execute", false, true, ESCAPED],
+  [true, "command/shell addedByExtension", false, true, ESCAPED],
+  [true, "@evil/ext execute", false, true, ESCAPED],
+  [true, "swamp/group execute", false, true, ESCAPED],
 ];
 
 Deno.test("ConsoleWorkflowRunRenderer: only a local shell step's output keeps its colour, and every redraw collapses", async () => {
-  for (const [localOutput, modelType, quiet, color, shown] of COLOR_CASES) {
+  for (const [localOutput, ran, quiet, color, shown] of COLOR_CASES) {
+    const [modelType, methodName] = ran.split(" ");
     const events = simpleEvents(makeRunView("failed")).flatMap((
       e,
     ): WorkflowRunEvent[] => {
       switch (e.kind) {
         case "model_resolved":
-          return [{ ...e, modelType }];
+          return [{ ...e, modelType, methodName }];
         case "method_output":
           return [{ ...e, line: COLORED }];
         case "step_completed":
@@ -4545,7 +4550,7 @@ Deno.test("ConsoleWorkflowRunRenderer: only a local shell step's output keeps it
         }).handlers(),
       );
     });
-    assertStringIncludes(out, shown, `${localOutput} ${modelType} ${quiet}`);
+    assertStringIncludes(out, shown, `${localOutput} ${ran} ${quiet}`);
     assertEquals(out.includes("10%"), false);
   }
 });
