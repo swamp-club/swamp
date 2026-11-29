@@ -260,7 +260,8 @@ Deno.test("referenced log: behavior output logs shows the resolved log's lines",
     const lines = await outputLogLines(f, run.logVersion);
     assertEquals(
       lines,
-      decoder.decode(run.expected).replace(/\n$/, "").split("\n"),
+      // output logs shows non-empty lines
+      decoder.decode(run.expected).split("\n").filter((line) => line !== ""),
     );
   });
 });
