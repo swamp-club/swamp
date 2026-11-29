@@ -772,20 +772,44 @@ export function createServeCommitSink(
       await sendAlone(waiting);
       return;
     }
-    // In order, as each would have been sent alone: a commit's landing is in
-    // the copy before the next is looked at.
+    // distinct partitions land together, so the copy's store shares
+    // transactions; one partition's commits land in order
+    const outcomes = batch.outcomes;
+    const landedByPartition = new Map<string, number[]>();
     for (const [index, entry] of waiting.entries()) {
-      const outcome = batch.outcomes[index];
+      if (outcomes[index].kind !== "landed") continue;
+      const key = entry.commit.partition.toString();
+      landedByPartition.set(key, [
+        ...(landedByPartition.get(key) ?? []),
+        index,
+      ]);
+    }
+    await Promise.all(
+      [...landedByPartition.values()].map(async (indexes) => {
+        for (const index of indexes) {
+          const entry = waiting[index];
+          const outcome = outcomes[index];
+          if (outcome.kind !== "landed") continue;
+          try {
+            entry.resolve(
+              await landedWith(
+                entry.commit,
+                entry.lease?.leaseId,
+                outcome.reply,
+                signal,
+              ),
+            );
+          } catch (error) {
+            entry.reject(error);
+          }
+        }
+      }),
+    );
+    for (const [index, entry] of waiting.entries()) {
+      const outcome = outcomes[index];
       try {
         if (outcome.kind === "landed") {
-          entry.resolve(
-            await landedWith(
-              entry.commit,
-              entry.lease?.leaseId,
-              outcome.reply,
-              signal,
-            ),
-          );
+          continue;
         } else if (outcome.kind === "not-tried") {
           noteNeverSent(entry.commit.txnId);
           entry.reject(

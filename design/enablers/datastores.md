@@ -7525,7 +7525,7 @@ are stamped `@anonymous`.
 | `PUT chunks/{sha256}?partition={p}` | One chunk for a commit to `{p}`, hashed as it streams in, recorded in the upload ledger; needs the partition's least write access (below), `admin` with no partition |
 | `GET chunks/{sha256}` | A chunk's bytes, with one `Range`; 404 to a caller who may not read it; 503 `chunk_access_undecided` when that could not be decided within the request's limits |
 | `POST partitions/{p}/commits` | One commit and the chunks it carries: `{seq, commit?, parentTxnId?}` (the commit as serve stamped it, and the txnId before it, when the caller may read them), or a conflict |
-| `POST commits` | Several partitions' commits in one request (feature `commit-batch`): a header `{items: [{partition}], release?}`, then each commit framed as above. Applied in order through the single route's checks, stopping at the first that does not land; confirmed as replicated once; `{results: [{status, body}], released?}` with each result what the single route would have answered. `release` ends the caller's own command lease once every commit landed and is confirmed, never an explicit lease |
+| `POST commits` | Several partitions' commits in one request (feature `commit-batch`): a header `{items: [{partition}], release?}`, then each commit framed as above. Applied in order through the single route's checks, stopping at the first that does not land; serve's read model is caught up once for the batch, a commit skipping its own catch-ups while the read model is current for what it is judged against (a commit to an integration, delegation or policy behavior still catches up and reloads at once); confirmed as replicated once; `{results: [{status, body}], released?}` with each result what the single route would have answered. `release` ends the caller's own command lease once every commit landed and is confirmed, never an explicit lease |
 | `GET partitions/{p}/commits?after=&limit=` | A partition's commits after a seq, and its head: catch-up |
 | `GET changes?cursor=&limit=&anchor*=` | Commits after a feed cursor in this namespace, filtered to what the caller may read; with `anchorNamespace`, `anchorPartition`, `anchorSeq` and `anchorTxnId`, also `anchor: {verdict}` (`held`, `unchecked`, `behind` with `serveHead`, `other-commit` with `serveTxnId`), checked as the caller would check it |
 | `GET base?after=&limit=` | The compacted base of this namespace, a page at a time, filtered to what the caller may read: `{point, entries, next?}` |
@@ -8501,7 +8501,8 @@ makes each commit durable until it lands.
    round of distinct partitions in their order (run partitions last), each
    group appending under its own partition lock while one batch per sink is
    filled, so two batches never wait on each other's locks. Each commit's
-   outcome is handled as its single send's would be; one serve did not try
+   outcome is handled as its single send's would be, the landed ones taken
+   into the copy together (in order within a partition); one serve did not try
    stays pending for the flush to decide, so a run commit is still held
    behind a refusal. The flush that closes a hold (a step's lock flush, a
    method run root's last checkpoint) names the command's lease, which serve

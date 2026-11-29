@@ -1338,6 +1338,7 @@ class DatastoreApi {
             partition,
             req.signal,
             index === header.items.length - 1,
+            true,
           );
       } catch (error) {
         this.#deps.ctx.commitHealth?.recordFailure(error);
@@ -1350,6 +1351,21 @@ class DatastoreApi {
         break;
       }
       landed.push(outcome);
+    }
+    if (landed.some((commit) => commit.caughtUp === false)) {
+      const warning = await withSpan(
+        "swamp.serve.datastore.after_commit",
+        { "swamp.serve.datastore.commits": landed.length },
+        () => this.#catchUpAfterBatch(),
+      );
+      for (const [index, commit] of landed.entries()) {
+        if (commit.caughtUp !== false) continue;
+        landed[index] = {
+          partition: commit.partition,
+          result: commit.result,
+          ...(warning === undefined ? {} : { warning }),
+        };
+      }
     }
     const unconfirmed = landed.length === 0
       ? undefined
@@ -1487,6 +1503,7 @@ class DatastoreApi {
     partition: PartitionKey,
     signal: AbortSignal,
     last: boolean,
+    inBatch = false,
   ): Promise<Response | LandedCommit> {
     // reading the envelope waits on the client's upload
     const read = await commitStage("envelope", async () => {
@@ -1529,11 +1546,21 @@ class DatastoreApi {
     let authorization;
     try {
       authorization = await commitStage("authorize", async () => {
+        if (!inBatch || !this.#freshFor([partition])) await this.#catchUp();
+        const verdict = await authorizeCommit(
+          partition,
+          ops,
+          this.#resolver,
+          this.#writeAuthority(),
+          "deferred",
+        );
+        // a batch never refuses on commits it has not applied yet
+        if (verdict.ok || !inBatch || !this.#readModelBehind()) return verdict;
         await this.#catchUp();
         return await authorizeCommit(
           partition,
           ops,
-          this.#resolver,
+          memoized(serveResolver(this.#deps.ctx, this.#v3)),
           this.#writeAuthority(),
           "deferred",
         );
@@ -1609,51 +1636,73 @@ class DatastoreApi {
       () => landedForwardedCommit(this.#v3, request),
     );
     if (landedBefore === undefined) {
-      await commitStage("content_catch_up", () => this.#catchUp());
-      const resolver = memoized(serveResolver(this.#deps.ctx, this.#v3));
-      // Possession is decided once, before the content check reads any of
-      // it, so a chunk the budget cannot decide is answered as not
-      // provided (the client sends its bytes) rather than refused as
-      // content (swamp-club#4260).
-      const uncarried = referenced.filter((hash) => !carried.has(hash)).length;
-      const possession = this.#commitVouchBudget(uncarried);
-      const vouched = new Set<string>();
-      const refused = new Set<string>();
-      const undecided = await commitStage("possession", async () => {
-        for (const hash of referenced) {
-          if (carried.has(hash)) continue;
-          const vouch = await this.#mayReference(hash, possession, resolver);
-          if (vouch === "vouched") vouched.add(hash);
-          else if (vouch === "refused") refused.add(hash);
-          else return hash;
-        }
-        return undefined;
-      });
-      if (undecided !== undefined) return chunkNotProvided(undecided);
-      const judging = new ForwardedContentAuthority({
-        ctx: this.#deps.ctx,
-        v3: this.#v3,
-        partition,
-        caller: this.#caller.access,
-        requestId: this.#requestId,
-        resolver,
-        possesses: async (hash) =>
-          carried.has(hash) || vouched.has(hash) ||
-          (!refused.has(hash) &&
-            await this.#mayReference(hash, possession, resolver) ===
-              "vouched"),
-        signal: signal,
-      });
-      content = judging;
-      const checked = await commitStage("content_check", () =>
-        authorizeCommit(
+      const judge = async (): Promise<Response | ForwardedContentAuthority> => {
+        const resolver = memoized(serveResolver(this.#deps.ctx, this.#v3));
+        // decided once: a chunk the budget cannot decide is not provided,
+        // never refused as content
+        const uncarried = referenced.filter((hash) =>
+          !carried.has(hash)
+        ).length;
+        const possession = this.#commitVouchBudget(uncarried);
+        const vouched = new Set<string>();
+        const refused = new Set<string>();
+        const undecided = await commitStage("possession", async () => {
+          for (const hash of referenced) {
+            if (carried.has(hash)) continue;
+            const vouch = await this.#mayReference(hash, possession, resolver);
+            if (vouch === "vouched") vouched.add(hash);
+            else if (vouch === "refused") refused.add(hash);
+            else return hash;
+          }
+          return undefined;
+        });
+        if (undecided !== undefined) return chunkNotProvided(undecided);
+        const judging = new ForwardedContentAuthority({
+          ctx: this.#deps.ctx,
+          v3: this.#v3,
           partition,
-          ops,
+          caller: this.#caller.access,
+          requestId: this.#requestId,
           resolver,
-          this.#writeAuthority(),
-          judging,
-        ));
-      if (!checked.ok) return refusalResponse(checked);
+          possesses: async (hash) =>
+            carried.has(hash) || vouched.has(hash) ||
+            (!refused.has(hash) &&
+              await this.#mayReference(hash, possession, resolver) ===
+                "vouched"),
+          signal: signal,
+        });
+        const checked = await commitStage("content_check", () =>
+          authorizeCommit(
+            partition,
+            ops,
+            resolver,
+            this.#writeAuthority(),
+            judging,
+          ));
+        return checked.ok ? judging : refusalResponse(checked);
+      };
+      await commitStage(
+        "content_catch_up",
+        () =>
+          inBatch && this.#freshFor([partition])
+            ? Promise.resolve()
+            : this.#catchUp(),
+      );
+      let judged = await judge();
+      // A batch judges against what it has applied: a verdict the locked
+      // section would not take afresh is judged again once caught up.
+      if (
+        inBatch && this.#readModelBehind() &&
+        !this.#judgedFresh(partition, ops, judged)
+      ) {
+        await commitStage("content_catch_up", () =>
+          this.#catchUp());
+        judged = await judge();
+      }
+      if (judged instanceof Response) {
+        return judged;
+      }
+      content = judged;
     }
     // Authorised again in the commit's forwarded section, once the
     // content is in: key ownership cannot change between the check and the
@@ -1796,6 +1845,11 @@ class DatastoreApi {
     if ("ok" in landed) return refusalResponse(landed);
     const { result } = landed;
     this.#deps.ledger.release(this.#storageNamespace, referenced);
+    // A batch catches up once at its end; a reload is not deferred, so the
+    // batch's later commits are judged under it.
+    if (inBatch && !reloadsAfterCommit(partition)) {
+      return { partition, result, caughtUp: false };
+    }
     // Outside the lock: the next forwarded commit catches up before it
     // authorises anyway, so holding the lock for this one gains nothing.
     const warning = await withSpan(
@@ -1804,6 +1858,41 @@ class DatastoreApi {
       () => this.#afterCommit(partition),
     );
     return { partition, result, ...(warning === undefined ? {} : { warning }) };
+  }
+
+  /** a failure is a warning on each commit it covers */
+  async #catchUpAfterBatch(): Promise<string | undefined> {
+    try {
+      await this.#catchUp();
+      return undefined;
+    } catch (error) {
+      logger
+        .warn`Commits forwarded in one batch landed, but catching serve up failed: ${error}`;
+      return "catch_up_failed";
+    }
+  }
+
+  #readModelBehind(): boolean {
+    return this.#v3.readModel.cursor() < this.#v3.commitStore.lastCursor();
+  }
+
+  /** whether the locked section would take `judged` as judged, uncaught-up */
+  #judgedFresh(
+    partition: PartitionKey,
+    ops: readonly Op[],
+    judged: Response | ForwardedContentAuthority,
+  ): boolean {
+    if (judged instanceof Response) return false;
+    if (judged.usedPredicate()) return false;
+    if (forwardedCommitClass(partition, ops) !== "shared") return false;
+    if (
+      forwardedLockKeys(this.#v3.namespace, partition, ops, judged).some(
+        isRunIdLockKey,
+      )
+    ) {
+      return false;
+    }
+    return this.#freshFor([partition, ...judged.partitionsRead()]);
   }
 
   /**
@@ -4519,6 +4608,17 @@ interface LandedCommit {
   readonly partition: PartitionKey;
   readonly result: ForwardedCommitResult;
   readonly warning?: string;
+  /** false when its batch's catch-up is still to run */
+  readonly caughtUp?: false;
+}
+
+/** a commit whose landing reloads a directory or snapshot later commits are judged under */
+function reloadsAfterCommit(partition: PartitionKey): boolean {
+  const identity = partition.identity;
+  return identity.kind === "model" &&
+    (isIntegrationModelType(identity.type) ||
+      isDelegationModelType(identity.type) ||
+      isPolicyModelType(identity.type));
 }
 
 interface BatchHeader {

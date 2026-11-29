@@ -27,6 +27,7 @@ import { CommitRejectedError } from "../../domain/datastore_v3/partition.ts";
 import {
   blobPut,
   dataKey,
+  MODEL_TYPE,
   modelCommit,
   modelIntent,
   modelPartition,
@@ -34,6 +35,10 @@ import {
   sha256Of,
   versionOp,
 } from "../../domain/datastore_v3/v3_test_helpers.ts";
+import { createIntent, modelRef } from "../../domain/datastore_v3/intent.ts";
+import { putOp } from "../../domain/datastore_v3/op.ts";
+import { partitionOf } from "../../domain/datastore_v3/partition_key.ts";
+import { RecordKey } from "../../domain/datastore_v3/record_key.ts";
 import {
   contextHook,
   runPartition,
@@ -1471,5 +1476,103 @@ Deno.test("createServeCommitSink: a cache read that fails while chunks are put a
     await assertRejects(() => sink.append(commit), Error, "cache read failed");
     assertEquals(started, 4, "four uploads were in flight");
     assertEquals(settled, started, "no upload outlived the send");
+  });
+});
+
+async function commitToModel(
+  id: string,
+  seq: number,
+  name = "a",
+): Promise<Commit> {
+  const op = await putOp({
+    intent: createIntent({
+      kind: "data.save",
+      name,
+      version: seq,
+      model: modelRef(MODEL_TYPE, id),
+    }),
+    key: RecordKey.create(
+      `data/${MODEL_TYPE.normalized}/${id}/${name}/${seq}/raw`,
+    ),
+    inline: btoa(`${id}@${seq}`),
+  });
+  return Commit.create({
+    seq,
+    partition: partitionOf({ kind: "model", type: MODEL_TYPE, id }),
+    namespace: "",
+    txnId: crypto.randomUUID(),
+    writer: { host: "host-a", pid: 4242, instance: "cli-1" },
+    at: "2026-10-11T00:00:00.000Z",
+    ops: [op],
+  });
+}
+
+function countConcurrentAppends(store: SqliteCommitStore): { most: number } {
+  const seen = { most: 0 };
+  let inFlight = 0;
+  const append = store.append.bind(store);
+  store.append = async (commit) => {
+    inFlight++;
+    seen.most = Math.max(seen.most, inFlight);
+    try {
+      return await append(commit);
+    } finally {
+      inFlight--;
+    }
+  };
+  return seen;
+}
+
+Deno.test("createServeCommitSink: a batch's landed commits to distinct partitions are taken into the copy together", async () => {
+  await withCheckout(async ({ serve, store, sink }) => {
+    serve.takesBatches = true;
+    serve.stampsReplies = true;
+    const commits = await Promise.all(
+      Array.from({ length: 6 }, () => commitToModel(crypto.randomUUID(), 1)),
+    );
+    const appends = countConcurrentAppends(store);
+    const batch = await sink.beginBatch!(commits.length);
+    const results = await Promise.all(
+      commits.map((commit, slot) => batch!.append(slot, commit)),
+    );
+    assertEquals(serve.batches.length, 1);
+    assertEquals(
+      results.map((result) => result.kind),
+      commits.map(() => "appended"),
+    );
+    assert(appends.most > 1, `appends in flight at most ${appends.most}`);
+    for (const commit of commits) {
+      assertEquals((await store.head("", commit.partition)).seq, 1);
+    }
+  });
+});
+
+Deno.test("createServeCommitSink: two commits to one partition in a batch are taken into the copy in seq order", async () => {
+  await withCheckout(async ({ serve, store, sink }) => {
+    serve.takesBatches = true;
+    serve.stampsReplies = true;
+    const id = crypto.randomUUID();
+    const other = await commitToModel(crypto.randomUUID(), 1);
+    const first = await commitToModel(id, 1);
+    const second = await commitToModel(id, 2, "b");
+    const order: number[] = [];
+    const append = store.append.bind(store);
+    store.append = (commit) => {
+      if (commit.partition.equals(first.partition)) order.push(commit.seq);
+      return append(commit);
+    };
+    const batch = await sink.beginBatch!(3);
+    const results = await Promise.all([
+      batch!.append(0, first),
+      batch!.append(1, other),
+      batch!.append(2, second),
+    ]);
+    assertEquals(results.map((result) => result.kind), [
+      "appended",
+      "appended",
+      "appended",
+    ]);
+    assertEquals(order, [1, 2]);
+    assertEquals((await store.head("", first.partition)).seq, 2);
   });
 });
