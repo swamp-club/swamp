@@ -37,6 +37,7 @@ import { getLogger } from "@logtape/logtape";
 import {
   ContentRefError,
   logicalSizeOf,
+  readRef,
 } from "../../domain/data/log_content_ref.ts";
 import {
   type ContentEncoding,
@@ -101,6 +102,8 @@ export interface DataGetData {
   };
   createdAt: string;
   size?: number;
+  /** a referenced log's resolved size; size stays the stored pointer's */
+  logicalSize?: number;
   checksum?: string;
   contentPath: string;
   content?: string;
@@ -714,6 +717,7 @@ async function* workflowScopedGet(
     ownerDefinition: item.data.ownerDefinition,
     createdAt: item.data.createdAt.toISOString(),
     size: item.data.size,
+    ...referencedLogSize(item.data),
     checksum: item.data.checksum,
     contentPath: deps.toRelativePath(repoDir, item.contentPath),
   };
@@ -858,6 +862,7 @@ async function* modelScopedGet(
     ownerDefinition: data.ownerDefinition,
     createdAt: data.createdAt.toISOString(),
     size: data.size,
+    ...referencedLogSize(data),
     checksum: data.checksum,
     contentPath: deps.toRelativePath(repoDir, absoluteContentPath),
   };
@@ -908,6 +913,18 @@ async function* modelScopedGet(
   output.warnings = [deprecationWarning(replacement, version === undefined)];
 
   yield { kind: "completed", data: output };
+}
+
+function referencedLogSize(
+  data: Pick<DataItem, "tags">,
+): { logicalSize?: number } {
+  try {
+    const ref = readRef(data.tags);
+    return ref === undefined ? {} : { logicalSize: ref.logicalSize };
+  } catch (error) {
+    if (error instanceof ContentRefError) return {};
+    throw error;
+  }
 }
 
 function replacementFor(
