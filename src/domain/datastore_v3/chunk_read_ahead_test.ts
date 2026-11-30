@@ -203,3 +203,34 @@ Deno.test("ChunkReadAhead: any fill keeps its bounds and every taken chunk holds
     { numRuns: 100 },
   );
 });
+
+Deno.test("ChunkReadAhead.fill: a failed get stops the fill, so a refusing storage costs at most one get per worker", async () => {
+  let gets = 0;
+  const readAhead = new ChunkReadAhead(() => {
+    gets++;
+    return Promise.reject(new Error("storage unreachable"));
+  }, { concurrency: 4 });
+  const report = await readAhead.fill(
+    "ns",
+    partsOf(Array.from({ length: 100 }, () => 10)),
+    new AbortController().signal,
+  );
+  assert(gets <= 4, `gets ${gets}`);
+  assertEquals(report.failed, gets);
+  assertEquals(report.fetched, 0);
+});
+
+Deno.test("ChunkReadAhead.fill: a chunk the storage lacks is an answer, not a failure, and the fill goes on", async () => {
+  const readAhead = new ChunkReadAhead(
+    (_ns, sha256) =>
+      Promise.resolve(sha256 === sha(0) ? null : new Uint8Array(10)),
+    { concurrency: 1 },
+  );
+  const report = await readAhead.fill(
+    "ns",
+    partsOf(Array.from({ length: 5 }, () => 10)),
+    new AbortController().signal,
+  );
+  assertEquals(report.missing, 1);
+  assertEquals(report.fetched, 4);
+});

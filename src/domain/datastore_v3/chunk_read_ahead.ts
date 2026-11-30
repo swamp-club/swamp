@@ -107,9 +107,14 @@ export class ChunkReadAhead {
     };
     const generation = this.#generation;
     let next = 0;
+    // a failed get stops the fill, as a native prefetch stops, so a hung or
+    // refusing storage costs one round of gets, not one per chunk
+    let failed = false;
     const worker = async () => {
       while (next < queue.length) {
-        if (signal.aborted || generation !== this.#generation) return;
+        if (failed || signal.aborted || generation !== this.#generation) {
+          return;
+        }
         const part = queue[next];
         if (this.#heldBytes + this.#inFlightBytes + part.size > this.#budget) {
           return;
@@ -135,6 +140,7 @@ export class ChunkReadAhead {
           }
         } catch {
           report.failed++;
+          failed = true;
         } finally {
           this.#inFlightBytes -= part.size;
           this.#inFlight--;
