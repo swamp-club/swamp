@@ -6,8 +6,7 @@ last-verified: 2026-11-30 @ HEAD
 
 # MCP
 
-**Status:** Built for read-only tools with serve tokens. OAuth sign-in for MCP
-clients comes next and extends the 401 described below.
+**Status:** Built for read-only tools, with serve tokens or OAuth sign-in.
 
 A serve can answer MCP clients (Claude, ChatGPT, Gemini, Claude Code, Codex,
 the MCP Inspector) at `/mcp`, over Streamable HTTP. A member connects as
@@ -55,8 +54,16 @@ Each request, in order:
    or service principal gets 403.
 3. **401.** Every refusal of a credential is serve's usual 401 body plus
    `WWW-Authenticate: Bearer`, written in one place, `withMcpChallenge`
-   (`src/serve/mcp/mcp_auth.ts`). OAuth discovery adds `resource_metadata`
-   there.
+   (`src/serve/mcp/mcp_auth.ts`). Where OAuth sign-in is offered it adds
+   `resource_metadata` and `scope="mcp"`.
+
+## Signing in with OAuth
+
+In auth mode `oauth`, a hosted app adds the serve by its `/mcp` URL and its
+member signs in and consents on swamp-club as themselves; see
+[OAuth for MCP clients](../enablers/access-control.md#oauth-for-mcp-clients).
+Only a serve at its own origin offers it, the root workspace of a host
+included; another workspace keeps serve tokens.
 
 A token's client says how it was issued, not what presents it, so a CLI token
 used over MCP still reads `direct:cli`. MCP shows in audit as the `mcp` ingress
@@ -89,7 +96,8 @@ on to another workspace, because each workspace mints and checks its own tokens
 ## Code
 
 `src/serve/mcp/` holds the route (`mcp_route.ts`), the gate (`mcp_auth.ts`),
-the tool list (`tools.ts`) and the setting check (`mcp_setting.ts`). Only that
+the tool list (`tools.ts`), the setting check (`mcp_setting.ts`) and the OAuth
+authorization server (`oauth/`). Only that
 folder imports the SDK, and it reaches serve's requests only through
 `handleMessage` and `readHealthFor`
 (`integration/mcp_boundary_rules_test.ts`).

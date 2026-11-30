@@ -93,6 +93,7 @@ export async function authenticateDelegatedToken(
   presented: string,
   lookup: DelegationLookup | undefined,
   nowMs: number = Date.now(),
+  audience?: string,
 ): Promise<DelegatedAuthResult> {
   const parsed = parseDelegatedSecret(presented);
   if (parsed === null || parsed.kind !== "access") {
@@ -113,6 +114,11 @@ export async function authenticateDelegatedToken(
       id,
       standing: standing.kind,
     });
+    return { ok: false, error: "Authentication failed", reason: "revoked" };
+  }
+  // an MCP sign-in's token is good only at the resource it was issued for
+  if (record.oauth !== undefined && record.oauth.resource !== audience) {
+    logger.info("Delegated token for {id} refused (audience)", { id });
     return { ok: false, error: "Authentication failed", reason: "revoked" };
   }
   if (!await accessTokenMatches(record, presented, nowMs)) {

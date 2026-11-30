@@ -26,6 +26,7 @@ import {
 } from "../domain/workflows/schedule_catch_up.ts";
 import { atomicWriteTextFile } from "../infrastructure/persistence/atomic_write.ts";
 import { markErrorPaths, UserError } from "../domain/errors.ts";
+import { McpOAuthClientPolicy } from "../domain/access/mcp_oauth_client_policy.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import {
   resolveSecret,
@@ -186,6 +187,7 @@ export interface ServeConfigFile {
   "token-gc-grace-period"?: string;
   "enable-internal-api"?: boolean;
   mcp?: boolean;
+  "mcp-oauth"?: unknown;
   "remote-only"?: boolean;
   "reuse-port"?: boolean;
   dashboard?: boolean;
@@ -319,6 +321,7 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
   "token-gc-grace-period",
   "enable-internal-api",
   "mcp",
+  "mcp-oauth",
   "remote-only",
   "reuse-port",
   "dashboard",
@@ -886,6 +889,19 @@ function validateConfigValues(
       path,
       `Invalid mcp in ${path}: expected boolean, got ${typeof raw.mcp}`,
     );
+  }
+
+  if (raw["mcp-oauth"] !== undefined) {
+    try {
+      McpOAuthClientPolicy.parse(raw["mcp-oauth"]);
+    } catch (error) {
+      throw configError(
+        path,
+        `Invalid ${
+          error instanceof Error ? error.message : String(error)
+        } in ${path}`,
+      );
+    }
   }
 
   if (
@@ -1456,6 +1472,8 @@ export interface MergedServeOptions {
   tokenGcGracePeriod?: string;
   enableInternalApi: boolean;
   mcp: boolean;
+  /** serve.yaml only, already validated; McpOAuthClientPolicy.parse reads it */
+  mcpOAuth?: unknown;
   remoteOnly: boolean;
   reusePort: boolean;
   dashboard: boolean;
@@ -2080,6 +2098,9 @@ export function mergeServeOptions(
     tokenGcGracePeriod,
     enableInternalApi,
     mcp,
+    ...(config?.["mcp-oauth"] !== undefined
+      ? { mcpOAuth: config["mcp-oauth"] }
+      : {}),
     remoteOnly,
     reusePort,
     dashboard,

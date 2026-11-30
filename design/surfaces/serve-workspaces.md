@@ -208,7 +208,8 @@ answers 404.
 
 The router needs nothing for MCP: a serve that turns on `/mcp` is reached at
 `<host>/mcp` for the root and `<host>/w/<name>/mcp` for a workspace, and
-authenticates the call itself ([mcp](./mcp.md)).
+authenticates the call itself ([mcp](./mcp.md)). OAuth sign-in for MCP clients is offered by
+the root workspace only; a workspace under `/w/<name>` keeps serve tokens.
 
 HTTP goes to the child over `node:http`, not `fetch`: Deno's `fetch` sends a
 streamed body chunked and drops its `Content-Length`, which the v3 datastore's

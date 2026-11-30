@@ -3873,3 +3873,28 @@ Deno.test("loadServeConfig: non-boolean auth.steps-require-explicit-grant produc
     );
   });
 });
+
+Deno.test("loadServeConfig: mcp-oauth is validated and passed through raw", () => {
+  withTempDir((dir) => {
+    const block = { clients: [{ builtin: "claude" }] };
+    writeConfig(dir, { "mcp-oauth": block });
+    const merged = mergeServeOptions(
+      loadServeConfig(undefined, dir),
+      {},
+      new Set<string>(),
+      () => undefined,
+    );
+    assertEquals(merged.mcpOAuth, block);
+  });
+});
+
+Deno.test("loadServeConfig: an invalid mcp-oauth names the key", () => {
+  withTempDir((dir) => {
+    writeConfig(dir, { "mcp-oauth": { clients: [{ builtin: "nope" }] } });
+    assertThrows(
+      () => loadServeConfig(undefined, dir),
+      Error,
+      "Invalid mcp-oauth.clients[0]: builtin must be one of",
+    );
+  });
+});

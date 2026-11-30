@@ -185,6 +185,63 @@ export class DelegationStore {
     });
   }
 
+  /**
+   * deletes the record when it still matches under the lock; a node whose
+   * copy is behind already reads it as ended, and nothing writes it back
+   */
+  prune(
+    id: string,
+    applies: (current: DelegationRecord) => boolean,
+  ): Promise<boolean> {
+    const previous = this.#inProcess.get(id) ?? Promise.resolve();
+    const next = previous.catch(() => {}).then(async () => {
+      const deps = this.#deps;
+      const locks = await deps.lock(DELEGATION_MODEL_TYPE.normalized, id);
+      let current: DelegationRecord | null;
+      try {
+        if (locks.synced) deps.repoContext.catalogStore.invalidate();
+        current = await this.readOrNull(id);
+      } catch (error) {
+        await locks.release();
+        throw error;
+      }
+      if (current === null || !applies(current)) {
+        await locks.release();
+        return false;
+      }
+      try {
+        await this.#inRoot(locks, async () => {
+          await deps.repoContext.unifiedDataRepo.delete(
+            DELEGATION_MODEL_TYPE,
+            id,
+            DELEGATION_DATA_NAME,
+          );
+          const definition = await deps.repoContext.definitionRepo.findByName(
+            DELEGATION_MODEL_TYPE,
+            delegationDefinitionName(id),
+          );
+          if (definition) {
+            await deps.repoContext.definitionRepo.delete(
+              DELEGATION_MODEL_TYPE,
+              definition.id,
+              definition.name,
+            );
+          }
+        });
+        await deps.confirmReplicated?.();
+      } finally {
+        await deps.directory.reload();
+      }
+      return true;
+    });
+    this.#inProcess.set(id, next);
+    const cleanup = () => {
+      if (this.#inProcess.get(id) === next) this.#inProcess.delete(id);
+    };
+    next.then(cleanup, cleanup);
+    return next;
+  }
+
   transition<T>(
     id: string,
     change: (current: DelegationRecord | null) => Promise<TransitionResult<T>>,

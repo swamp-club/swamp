@@ -33,6 +33,15 @@ import {
   SERVE_REQUEST_PATH,
   SIGN_IN_CODE_REDEEM_PATH,
 } from "./protocol.ts";
+import {
+  AUTHORIZATION_SERVER_METADATA_PATH,
+  OAUTH_AUTHORIZE_PATH,
+  OAUTH_CONSENT_RETURN_PATH,
+  OAUTH_REGISTER_PATH,
+  OAUTH_REVOKE_PATH,
+  OAUTH_TOKEN_PATH,
+  PROTECTED_RESOURCE_METADATA_PATH,
+} from "./mcp/oauth/oauth_metadata.ts";
 
 // Routes `swamp serve` answers at a fixed path; serve_http_route_span_rules_test
 // fails when the handler in src/cli/commands/serve.ts answers one missing here.
@@ -56,6 +65,14 @@ const EXACT_ROUTES: ReadonlySet<string> = new Set([
   SERVE_REQUEST_PATH,
   SERVE_ACTION_PATH,
   MCP_PATH,
+  PROTECTED_RESOURCE_METADATA_PATH,
+  `${PROTECTED_RESOURCE_METADATA_PATH}${MCP_PATH}`,
+  AUTHORIZATION_SERVER_METADATA_PATH,
+  OAUTH_AUTHORIZE_PATH,
+  OAUTH_CONSENT_RETURN_PATH,
+  OAUTH_TOKEN_PATH,
+  OAUTH_REGISTER_PATH,
+  OAUTH_REVOKE_PATH,
   "/internal/runs",
   "/dashboard",
 ]);

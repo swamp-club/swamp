@@ -76,6 +76,8 @@ export interface ServeCheckConfigData {
    * swamp-club leaves out of OAuth logins; they do not fail the check
    */
   readonly personalCollectiveWarnings?: readonly PersonalCollective[];
+  /** advisory: MCP sign-in is on but the serve trusts no public host */
+  readonly mcpOAuthWarning?: string;
   /** advisory: route files a serve.yaml or --webhook route shadows */
   readonly webhookWarnings?: readonly WebhookRouteWarning[];
   /**
@@ -261,6 +263,11 @@ export function renderServeCheckConfig(
     lines.push("");
     lines.push(`${red(CROSS)} ${red("swamp serve would refuse to start:")}`);
     lines.push(`  ${esc(data.refusal)}`);
+  }
+
+  if (data.mcpOAuthWarning !== undefined) {
+    lines.push("");
+    lines.push(`${yellow("!")} ${esc(data.mcpOAuthWarning)}`);
   }
 
   const adminWarnings = data.adminWarnings ?? [];

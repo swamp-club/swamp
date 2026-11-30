@@ -54,6 +54,8 @@ export const IntegrationSchema = z.object({
   revokedAt: z.string().datetime().optional(),
   // absent means false
   requireEmailMatch: z.boolean().optional(),
+  // the MCP allowlist entry serve created this for; absent, an operator did
+  mcpOAuthEntry: z.string().regex(/^[a-z0-9][a-z0-9-]{0,47}$/).optional(),
 });
 
 export type Integration = z.infer<typeof IntegrationSchema>;

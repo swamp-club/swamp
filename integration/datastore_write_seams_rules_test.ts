@@ -516,6 +516,7 @@ const PINNED_REPO_CONSTRUCTIONS: readonly string[] = [
   "src/serve/deps.ts: createWorkflowRunDeps: YamlDefinitionRepository",
   "src/serve/deps.ts: createWorkflowRunDeps: YamlEvaluatedWorkflowRepository",
   "src/serve/delegation_store.ts: DelegationStore: YamlDefinitionRepository",
+  "src/serve/integration_store.ts: IntegrationStore: YamlDefinitionRepository",
   "src/serve/device_auth_handler.ts: mintServerTokenImpl: YamlDefinitionRepository",
   "src/serve/policy_release_publisher.ts: createPolicyReleaseWriter: YamlDefinitionRepository",
   "src/serve/handlers/access_handlers.ts: handleAccessReload: YamlDefinitionRepository",

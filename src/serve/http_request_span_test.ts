@@ -264,3 +264,18 @@ Deno.test("traceHttpRequests: creates no span for a WebSocket upgrade", async ()
     assertEquals(spans.length, 0);
   });
 });
+
+Deno.test("resolveHttpRoute: the MCP OAuth endpoints are fixed routes", () => {
+  for (
+    const path of [
+      "/.well-known/oauth-protected-resource",
+      "/.well-known/oauth-protected-resource/mcp",
+      "/.well-known/oauth-authorization-server",
+      "/oauth/authorize",
+      "/oauth/consent/return",
+      "/oauth/token",
+      "/oauth/register",
+      "/oauth/revoke",
+    ]
+  ) assertEquals(resolveHttpRoute(path), path);
+});

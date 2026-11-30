@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { MAX_RETIRED_REFRESH_HASHES } from "../models/access/delegation_model.ts";
 import type {
   DelegationRecord,
   ExternalIdentity,
@@ -253,12 +254,34 @@ export async function refreshDelegation(
   if (standing.kind !== "standing") {
     return { kind: "refused", reason: standing.kind };
   }
+  const next = await withNewAccess(record, record.tokens, nowMs);
+  return {
+    kind: "refreshed",
+    access: next.access,
+    accessExpiresAt: next.accessExpiresAt,
+    record: {
+      ...record,
+      tokens: { ...next.tokens, refreshHash: record.tokens.refreshHash },
+      updatedAt: iso(nowMs),
+    },
+  };
+}
+
+/** the two access tokens before the new one keep working until each expires */
+async function withNewAccess(
+  record: DelegationRecord,
+  current: NonNullable<DelegationRecord["tokens"]>,
+  nowMs: number,
+): Promise<{
+  access: IssuedSecret;
+  accessExpiresAt: string;
+  tokens: Omit<NonNullable<DelegationRecord["tokens"]>, "refreshHash">;
+}> {
   const access = await issueDelegatedSecret("access", record.id);
   const accessExpiresAt = cappedExpiry(
     record,
     iso(nowMs + DELEGATED_ACCESS_LIFE_MS),
   );
-  const current = record.tokens;
   const older = current.previousAccessHash !== undefined &&
       current.previousAccessExpiresAt !== undefined &&
       Date.parse(current.previousAccessExpiresAt) > nowMs
@@ -268,19 +291,207 @@ export async function refreshDelegation(
     }]
     : undefined;
   return {
-    kind: "refreshed",
     access,
     accessExpiresAt,
+    tokens: {
+      accessHash: access.hash,
+      accessExpiresAt,
+      previousAccessHash: current.accessHash,
+      previousAccessExpiresAt: current.accessExpiresAt,
+      ...(older !== undefined ? { olderAccess: older } : {}),
+      generation: current.generation + 1,
+    },
+  };
+}
+
+export const OAUTH_CODE_LIFE_MS = 60_000;
+
+/** a page reload asks again, and the newest code replaces the one before */
+export async function issueAuthorizationCode(
+  record: DelegationRecord,
+  nowMs: number,
+): Promise<{ record: DelegationRecord; code: string }> {
+  requirePhase(record, ["consented"], "issue an authorization code");
+  if (record.oauth === undefined) {
+    throw new DelegationTransitionError(
+      "wrong_phase",
+      `Delegation ${record.id} is not an MCP sign-in`,
+    );
+  }
+  const code = await issueDelegatedSecret("code", record.id);
+  return {
+    code: code.value,
     record: {
       ...record,
-      tokens: {
-        accessHash: access.hash,
-        accessExpiresAt,
-        previousAccessHash: current.accessHash,
-        previousAccessExpiresAt: current.accessExpiresAt,
-        ...(older !== undefined ? { olderAccess: older } : {}),
-        refreshHash: current.refreshHash,
-        generation: current.generation + 1,
+      oauth: {
+        ...record.oauth,
+        codeHash: code.hash,
+        codeExpiresAt: iso(nowMs + OAUTH_CODE_LIFE_MS),
+      },
+      updatedAt: iso(nowMs),
+    },
+  };
+}
+
+export const CODE_REFUSAL_REASONS = [
+  "invalid_code",
+  "expired_code",
+  "pkce_mismatch",
+  "redirect_mismatch",
+  "client_mismatch",
+  "resource_mismatch",
+] as const;
+
+export type CodeRefusalReason = typeof CODE_REFUSAL_REASONS[number];
+
+export interface CodeExchange {
+  readonly code: string;
+  readonly verifier: string;
+  readonly redirectUri: string;
+  readonly clientId: string;
+  readonly resource: string;
+}
+
+export type CodeExchangeOutcome =
+  | {
+    readonly kind: "issued";
+    readonly record: DelegationRecord;
+    readonly tokens: IssuedTokens;
+  }
+  | { readonly kind: "reused"; readonly record: DelegationRecord }
+  | { readonly kind: "refused"; readonly reason: CodeRefusalReason };
+
+const PKCE_VERIFIER = /^[A-Za-z0-9._~-]{43,128}$/;
+
+export async function pkceS256Challenge(verifier: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(verifier),
+  );
+  let binary = "";
+  for (const byte of new Uint8Array(digest)) {
+    binary += String.fromCharCode(byte);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(
+    /=+$/,
+    "",
+  );
+}
+
+/**
+ * once: a spent code presented again ends what it issued (RFC 6749 4.1.2), and
+ * a code is checked before anything else is compared
+ */
+export async function exchangeAuthorizationCode(
+  record: DelegationRecord,
+  exchange: CodeExchange,
+  nowMs: number,
+): Promise<CodeExchangeOutcome> {
+  const oauth = record.oauth;
+  if (
+    oauth === undefined ||
+    !await delegatedSecretMatches(exchange.code, oauth.codeHash)
+  ) {
+    return { kind: "refused", reason: "invalid_code" };
+  }
+  if (record.phase === "issued" || record.phase === "suspended") {
+    return {
+      kind: "reused",
+      record: endDelegation(record, "code_reused", nowMs),
+    };
+  }
+  if (record.phase !== "consented") {
+    return { kind: "refused", reason: "invalid_code" };
+  }
+  if (
+    oauth.codeExpiresAt === undefined ||
+    Date.parse(oauth.codeExpiresAt) <= nowMs
+  ) {
+    return { kind: "refused", reason: "expired_code" };
+  }
+  if (exchange.clientId !== oauth.clientId) {
+    return { kind: "refused", reason: "client_mismatch" };
+  }
+  if (exchange.redirectUri !== oauth.redirectUri) {
+    return { kind: "refused", reason: "redirect_mismatch" };
+  }
+  if (exchange.resource !== oauth.resource) {
+    return { kind: "refused", reason: "resource_mismatch" };
+  }
+  if (
+    !PKCE_VERIFIER.test(exchange.verifier) ||
+    await pkceS256Challenge(exchange.verifier) !== oauth.codeChallenge
+  ) {
+    return { kind: "refused", reason: "pkce_mismatch" };
+  }
+  const issued = await issueDelegationTokens(record, nowMs);
+  return { kind: "issued", record: issued.record, tokens: issued.tokens };
+}
+
+export type RotateOutcome =
+  | {
+    readonly kind: "rotated";
+    readonly record: DelegationRecord;
+    readonly tokens: IssuedTokens;
+  }
+  | { readonly kind: "reused"; readonly record: DelegationRecord }
+  | { readonly kind: "refused"; readonly reason: RefreshRefusalReason };
+
+/**
+ * a public client holds no secret, so its refresh token rotates (OAuth 2.1
+ * 4.3.1) and any earlier one, presented again, ends the delegation
+ */
+export async function rotateOAuthRefresh(
+  record: DelegationRecord,
+  presentedRefresh: string,
+  nowMs: number,
+  standing: DelegationStanding,
+): Promise<RotateOutcome> {
+  if (isFinalPhase(record.phase)) return { kind: "refused", reason: "ended" };
+  if (
+    (record.phase !== "issued" && record.phase !== "suspended") ||
+    record.tokens === undefined || record.oauth === undefined
+  ) {
+    return { kind: "refused", reason: "not_issued" };
+  }
+  const retired = record.oauth.retiredRefreshHashes ?? [];
+  let reused = false;
+  for (const hash of retired) {
+    if (await delegatedSecretMatches(presentedRefresh, hash)) reused = true;
+  }
+  if (reused) {
+    return {
+      kind: "reused",
+      record: endDelegation(record, "refresh_reused", nowMs),
+    };
+  }
+  if (
+    !await delegatedSecretMatches(presentedRefresh, record.tokens.refreshHash)
+  ) {
+    return { kind: "refused", reason: "mismatch" };
+  }
+  if (standing.kind !== "standing") {
+    return { kind: "refused", reason: standing.kind };
+  }
+  const next = await withNewAccess(record, record.tokens, nowMs);
+  const refresh = await issueDelegatedSecret("refresh", record.id);
+  return {
+    kind: "rotated",
+    tokens: {
+      access: next.access,
+      refresh,
+      accessExpiresAt: next.accessExpiresAt,
+    },
+    record: {
+      ...record,
+      tokens: { ...next.tokens, refreshHash: refresh.hash },
+      oauth: {
+        ...record.oauth,
+        // past the bound the oldest is forgotten, and presenting it is a mismatch
+        retiredRefreshHashes: [record.tokens.refreshHash, ...retired].slice(
+          0,
+          MAX_RETIRED_REFRESH_HASHES,
+        ),
       },
       updatedAt: iso(nowMs),
     },

@@ -24,6 +24,7 @@ import { SIGN_IN_CODE_PREFIX } from "./sign_in_code.ts";
 export const DELEGATED_ACCESS_PREFIX = "swda1";
 export const DELEGATED_REFRESH_PREFIX = "swdr1";
 export const DELEGATION_REDEEM_PREFIX = "swdx1";
+export const OAUTH_CODE_PREFIX = "swdc1";
 
 /**
  * names no server token may take: an older node splits a delegated token at its
@@ -33,16 +34,22 @@ export const RESERVED_TOKEN_NAMES: readonly string[] = [
   DELEGATED_ACCESS_PREFIX,
   DELEGATED_REFRESH_PREFIX,
   DELEGATION_REDEEM_PREFIX,
+  OAUTH_CODE_PREFIX,
   "swi1",
   SIGN_IN_CODE_PREFIX,
 ];
 
-export type DelegatedSecretKind = "access" | "refresh" | "redeem";
+export type DelegatedSecretKind =
+  | "access"
+  | "refresh"
+  | "redeem"
+  | "code";
 
 const PREFIX_OF: Record<DelegatedSecretKind, string> = {
   access: DELEGATED_ACCESS_PREFIX,
   refresh: DELEGATED_REFRESH_PREFIX,
   redeem: DELEGATION_REDEEM_PREFIX,
+  code: OAUTH_CODE_PREFIX,
 };
 
 const DELEGATION_ID_PATTERN =
@@ -86,7 +93,7 @@ export async function issueDelegatedSecret(
   return { value, hash: await delegatedSecretHash(value) };
 }
 
-/** null for anything that is not exactly one of the three shapes */
+/** null for anything that is not exactly one of the shapes */
 export function parseDelegatedSecret(
   presented: string,
 ): ParsedDelegatedSecret | null {

@@ -89,6 +89,8 @@ export interface TokenAuthAuditContext {
   readonly sourceIp?: string;
   readonly requestId?: string;
   readonly ingress?: string;
+  /** the resource an MCP sign-in's token is bound to; only /mcp passes one */
+  readonly audience?: string;
   readonly resolvedUserNames?: Readonly<Record<string, string>>;
   readonly onUsernamesResolved?: UsernamesResolved;
 }
@@ -422,6 +424,7 @@ export async function authenticateServerToken(
       presented,
       authDeps?.delegations ?? delegationLookupFor(repoContext),
       authDeps?.now?.() ?? Date.now(),
+      auditContext?.audience,
     );
     if (!delegated.ok) return delegated;
     if (admission !== null) {

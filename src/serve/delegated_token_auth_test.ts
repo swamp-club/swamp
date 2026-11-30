@@ -198,3 +198,40 @@ Deno.test("authenticateServerToken: a delegated token is refused once its person
   allowedUsers = ["sub-1"];
   assert((await authenticate()).ok);
 });
+
+Deno.test("authenticateDelegatedToken: an MCP sign-in's token passes only with the resource it was issued for", async () => {
+  const { record, tokens } = await issueDelegationTokens(consentedRecord(), T0);
+  const resource = "https://serve.example/mcp";
+  const oauth: DelegationRecord = {
+    ...record,
+    oauth: {
+      clientId: "claude.abc",
+      confidential: false,
+      redirectUri: "https://claude.ai/api/mcp/auth_callback",
+      codeChallenge: "a".repeat(43),
+      resource,
+      browserHash: `sha256:${"b".repeat(64)}`,
+    },
+  };
+  const at = (audience?: string) =>
+    authenticateDelegatedToken(
+      tokens.access.value,
+      lookupOf(oauth),
+      T0,
+      audience,
+    );
+  assert((await at(resource)).ok);
+  for (
+    const audience of [undefined, "https://other.example/mcp", `${resource}/`]
+  ) {
+    const result = await at(audience);
+    assertEquals(result.ok, false, String(audience));
+  }
+  const plain = await authenticateDelegatedToken(
+    tokens.access.value,
+    lookupOf(record),
+    T0,
+    resource,
+  );
+  assert(plain.ok, "a link's token still passes at /mcp");
+});

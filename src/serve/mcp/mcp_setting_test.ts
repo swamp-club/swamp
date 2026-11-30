@@ -18,7 +18,12 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
-import { MCP_REFUSED_WITHOUT_AUTH, mcpSettingRefusal } from "./mcp_setting.ts";
+import {
+  MCP_OAUTH_HOST_WARNING,
+  MCP_REFUSED_WITHOUT_AUTH,
+  mcpOAuthHostWarning,
+  mcpSettingRefusal,
+} from "./mcp_setting.ts";
 
 Deno.test("mcpSettingRefusal: mcp is refused under auth mode none", () => {
   assertEquals(mcpSettingRefusal(true, "none"), MCP_REFUSED_WITHOUT_AUTH);
@@ -28,4 +33,15 @@ Deno.test("mcpSettingRefusal: mcp stands under token and oauth, and off is never
   assertEquals(mcpSettingRefusal(true, "token"), null);
   assertEquals(mcpSettingRefusal(true, "oauth"), null);
   assertEquals(mcpSettingRefusal(false, "none"), null);
+});
+
+Deno.test("mcpOAuthHostWarning: warns only for mcp in oauth mode with no trusted host", () => {
+  const base = { mcp: true, authMode: "oauth" };
+  assertEquals(mcpOAuthHostWarning(base), MCP_OAUTH_HOST_WARNING);
+  assertEquals(
+    mcpOAuthHostWarning({ ...base, trustedHosts: "serve.example.com" }),
+    null,
+  );
+  assertEquals(mcpOAuthHostWarning({ ...base, mcp: false }), null);
+  assertEquals(mcpOAuthHostWarning({ ...base, authMode: "token" }), null);
 });
