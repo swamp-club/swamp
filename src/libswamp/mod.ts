@@ -227,6 +227,7 @@ export {
 } from "../domain/workflows/workflow_scheduler.ts";
 
 export {
+  filterWorkflowSearchItems,
   workflowSearch,
   type WorkflowSearchData,
   type WorkflowSearchDeps,

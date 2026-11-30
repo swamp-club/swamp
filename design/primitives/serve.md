@@ -574,7 +574,10 @@ per address, since one app sends many people's calls from one address.
 filter, so
 `total` counts only what the principal may read. `workflow.run.search` defaults
 to limit 500; `workflow.search` has none, because the CLI's interactive picker
-needs the full list. `workflow.run.search` also filters, before paging, by
+needs the full list. `workflow.search` filters by `query` before the
+authorization filter and paging (case-insensitive on name, id and description,
+`filterWorkflowSearchItems`), so `total` counts matches; the CLI's picker asks
+with no query and filters as the user types. `workflow.run.search` also filters, before paging, by
 `until` (exclusive), `workflows` (exact names) and `triggerSource`; `since` and
 `until` take a duration back from now or an ISO time. `statuses` and
 `triggerSources` take several values and keep runs matching any of them

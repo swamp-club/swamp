@@ -58,6 +58,23 @@ export interface WorkflowSearchInput {
   query?: string;
 }
 
+/**
+ * the one match every surface applies: case-insensitive on name, id and
+ * description; workflowSearch itself returns every workflow, since the
+ * interactive picker lets the user widen its query
+ */
+export function filterWorkflowSearchItems<
+  T extends { id: string; name: string; description?: string },
+>(items: readonly T[], query: string | undefined): T[] {
+  if (!query) return [...items];
+  const lowerQuery = query.toLowerCase();
+  return items.filter((w) =>
+    w.name.toLowerCase().includes(lowerQuery) ||
+    w.id.toLowerCase().includes(lowerQuery) ||
+    (w.description ?? "").toLowerCase().includes(lowerQuery)
+  );
+}
+
 export async function* workflowSearch(
   _ctx: LibSwampContext,
   deps: WorkflowSearchDeps,

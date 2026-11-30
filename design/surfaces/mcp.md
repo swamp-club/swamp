@@ -81,7 +81,8 @@ client; both go to serve's log.
 
 Every tool takes an optional `workspace`. Left out, it means this serve's own
 workspace. A hosted workspace's serve also accepts its own name. Any other name
-is a tool error naming `<host>/w/<name>/mcp`: a root does not yet carry a call
+is a tool error; under a serve host it names `<host>/w/<name>/mcp`, and a bare
+serve, which has no host, names no address. A root does not yet carry a call
 on to another workspace, because each workspace mints and checks its own tokens
 ([serve workspaces](./serve-workspaces.md#sign-in)).
 

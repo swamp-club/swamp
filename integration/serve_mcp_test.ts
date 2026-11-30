@@ -233,6 +233,44 @@ for (const era of ["modern", "legacy"] as const) {
   });
 }
 
+for (const era of ["modern", "legacy"] as const) {
+  Deno.test(`serve /mcp (${era}): workflow_search filters by its query before paging, and a query that matches nothing returns nothing`, async () => {
+    await withWorkflows(async (repo) => {
+      const route = routeFor(
+        repo,
+        createServeCtx(repo, [
+          grant({
+            actions: ["read"],
+            resource: { kind: "workflow", pattern: "*" },
+          }),
+        ]),
+      );
+      const none = await resultOf(
+        await route.handle(
+          call(era, "workflow_search", { query: "zzqx-nomatch" }),
+          "10.0.0.6",
+        ),
+      );
+      assertEquals(none.isError, undefined);
+      assertEquals(none.structuredContent, { results: [], total: 0 });
+
+      const one = await resultOf(
+        await route.handle(
+          call(era, "workflow_search", { query: "SEC", limit: 1 }),
+          "10.0.0.6",
+        ),
+      );
+      assertEquals(
+        (one.structuredContent?.results as { name: string }[]).map((w) =>
+          w.name
+        ),
+        ["secret"],
+      );
+      assertEquals(one.structuredContent?.total, 1);
+    });
+  });
+}
+
 const CEILING_WITHOUT_DEPLOY: IntegrationLookup = {
   standingOf: () => ({
     kind: "active",
