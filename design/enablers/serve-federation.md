@@ -501,10 +501,17 @@ worker records without starting a server or syncing.
 it, it opens the store serve uses locally. Local mode refuses unless `serve.yaml`
 is a version 2 hub, on a checkout that writes through
 serve, and on a v2 extension datastore, where serve may keep the control-plane
-store remotely. `token create` prints the join token once. A refusal carries the
-hub's code (`invalid_name`, `hub_name`, `invalid_duration`, `not_found`,
-`token_not_unused`) in both modes: the `federation.*` request schemas check only
-a name's and a duration's type and leave their values to the hub.
+store remotely. On a v3 datastore local mode writes as a direct writer: admin
+on `access:swamp/federation` binds only requests through serve, so an
+unclaimed datastore lets anyone holding its storage credentials create and
+revoke join tokens, and serve warns at start when a hub runs on one. A claimed
+datastore refuses those writes with `datastore_claimed` and points at
+`--server`; reads still work. A v2 filesystem hub has no claim: its local
+writers are the host's operators. `token create` prints the join token once. A
+refusal carries the hub's code (`invalid_name`, `hub_name`, `invalid_duration`,
+`not_found`, `token_not_unused`) in both modes: the `federation.*` request
+schemas check only a name's and a duration's type and leave their values to the
+hub.
 `src/cli/commands/serve_member*.ts`.
 
 `swamp serve member list` and `get` show ages in their largest unit, read

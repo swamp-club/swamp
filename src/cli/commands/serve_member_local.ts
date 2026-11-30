@@ -87,6 +87,9 @@ async function localHubName(options: LocalHubOptions): Promise<string> {
   return hubName(merged.federation!);
 }
 
+const memberWayOut = (ownerAddress: string) =>
+  `Run the command against the hub with --server ${ownerAddress}, as a principal with admin on access:swamp/federation. Reads still work.`;
+
 const NO_MEMBER_WRITES: MemberMethodRunner = () =>
   Promise.reject(new Error("This command writes no member record"));
 
@@ -117,7 +120,9 @@ export async function openLocalHubForTokens(
     outputMode: options.outputMode,
   });
   return new FederationHub({
-    store: await localServeControlPlane(options.repoDir),
+    store: await localServeControlPlane(options.repoDir, {
+      claimedWayOut: memberWayOut,
+    }),
     hubName: name,
     members: repoMemberRecords(repoContext),
     runMemberMethod: NO_MEMBER_WRITES,
@@ -159,7 +164,9 @@ export async function withLocalHubForMember<T>(
       ? datastoreConfig.namespace
       : undefined;
     const hub = new FederationHub({
-      store: await localServeControlPlane(repoDir),
+      store: await localServeControlPlane(repoDir, {
+        claimedWayOut: memberWayOut,
+      }),
       hubName: name,
       members: repoMemberRecords(repoContext),
       runMemberMethod: repoMemberMethodRunner({

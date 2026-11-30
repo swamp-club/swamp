@@ -81,6 +81,7 @@ import {
 import {
   peekDatastoreOwner,
   peekHighWaterCursor,
+  readDatastoreOwnerStrict,
 } from "./sqlite_commit_store.ts";
 import { prewarmForBacklog } from "./recovery_prewarm.ts";
 import { minOf } from "../../domain/array_extrema.ts";
@@ -251,6 +252,78 @@ export function v3ServeControlPlaneAt(
   location: V3DatastoreConfig,
 ): WritableDatastoreControlPlaneStore {
   return v3NamespacedStore(v3ControlPlaneAt(location.path), location.namespace);
+}
+
+/** a hint for messages only: read without the lease, and none when unreadable */
+export function peekV3DatastoreOwner(
+  repoDir: string,
+  config: V3DatastoreConfig,
+): DatastoreOwner | undefined {
+  return peekDatastoreOwner(v3CommitsDbPath(config.path, repoDir));
+}
+
+/**
+ * the claim a direct checkout's control-plane write would meet. Control-plane
+ * writes take no lease, so this read is the only check: it fails closed, and a
+ * claim that lands between it and the write is not seen
+ */
+export async function v3DirectWriteRefusal(
+  repoDir: string,
+  config: V3DatastoreConfig,
+  wayOut?: (ownerAddress: string) => string,
+): Promise<DatastoreClaimedError | undefined> {
+  const path = v3CommitsDbPath(config.path, repoDir);
+  let owner: DatastoreOwner | undefined;
+  try {
+    await ensureV3CopyCurrent(repoDir, config, "read");
+    owner = readDatastoreOwnerStrict(path);
+  } catch (error) {
+    throw markErrorPaths(
+      new UserError(
+        `Could not read whether this v3 datastore is claimed from ${path}: ${
+          errorMessage(error).replace(/\.+$/, "")
+        }. Nothing was changed; run the command again, and if it fails the same way, check that file.`,
+      ),
+      [path],
+    );
+  }
+  const refusal = claimRefusal(owner, ownerCheckOf(config, undefined));
+  if (refusal === undefined || wayOut === undefined) return refusal;
+  return new DatastoreClaimedError(
+    refusal.owner,
+    refusal.detail,
+    wayOut(refusal.owner.address),
+  );
+}
+
+/** a non-owner's writes meet the claim; reads never do */
+export function v3DirectControlPlaneAt(
+  repoDir: string,
+  config: V3DatastoreConfig,
+  wayOut?: (ownerAddress: string) => string,
+): WritableDatastoreControlPlaneStore {
+  const store = v3ServeControlPlaneAt(config);
+  // every write checks; a replicated copy is refreshed once per process, so there a later claim goes unseen
+  const allowed = async () => {
+    const refusal = await v3DirectWriteRefusal(repoDir, config, wayOut);
+    if (refusal !== undefined) throw refusal;
+  };
+  return {
+    get: (key, options) => store.get(key, options),
+    list: (prefix) => store.list(prefix),
+    put: async (key, data) => {
+      await allowed();
+      await store.put(key, data);
+    },
+    putIfAbsent: async (key, data) => {
+      await allowed();
+      return await store.putIfAbsent(key, data);
+    },
+    delete: async (key) => {
+      await allowed();
+      await store.delete(key);
+    },
+  };
 }
 
 /** this process runtime's handles, holds and serve registrations */

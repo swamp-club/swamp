@@ -35,6 +35,7 @@ import { serveRunningRefusal } from "../../libswamp/serve/hub_forget.ts";
 import {
   type DatastoreResolutionResult,
   localAppControlPlane,
+  localControlPlaneWriteRefusal,
   requireInitializedRepoReadOnly,
   requireInitializedRepoUnlocked,
   resolveDatastoreForRepo,
@@ -158,6 +159,13 @@ export async function openLocalHubLinkForForget(
     if (refusal !== undefined) {
       throw new UserError(refusal.message, refusal.code);
     }
+    // forget has no --server form, so the way out of a claim is to lift it
+    const claimed = await localControlPlaneWriteRefusal(
+      resolution,
+      () =>
+        "Forget cannot go through serve: with serve stopped, run 'swamp datastore release', then 'swamp serve hub forget', then claim the datastore again with 'swamp datastore claim --address <url>'.",
+    );
+    if (claimed !== undefined) throw claimed;
   }
   const { link, credentials } = await openLocalMember(options, resolution);
   return { links: link.links, credentials };
