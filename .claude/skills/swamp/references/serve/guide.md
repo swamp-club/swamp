@@ -651,19 +651,26 @@ it and needs a personal login.
 
 To keep the collective API token out of the process env, put it in a file and
 pass `swamp serve --club-api-key-file <path>` (also accepted by
-`serve check-config` and forwarded by `serve daemon enable`) or set
-`SWAMP_API_KEY_FILE=<path>`. Precedence is `--club-api-key-file`, then
-`SWAMP_API_KEY_FILE`, then `SWAMP_API_KEY`; setting both env vars is an error.
-Serve reads the key at startup for OAuth registration, username lookup and the
-club heartbeat, so restart it after rotating the key; other lookups re-read the
-file.
+`serve check-config`, forwarded by `serve daemon enable`, and given to a host by
+`serve host daemon enable`) or set `SWAMP_API_KEY_FILE=<path>`. Precedence is
+`--club-api-key-file`, then `SWAMP_API_KEY_FILE`, then `SWAMP_API_KEY`; setting
+both env vars is an error. Serve reads the key at startup for OAuth
+registration, username lookup and the club heartbeat, so restart it after
+rotating the key; other lookups re-read the file.
 
 Every swamp process, serve and worker included, needs a swamp-club credential to
-start. A daemon enabled with `serve daemon enable` or `worker daemon enable`
-reads the enabling user's `auth login` credential and cached proof through
-`SWAMP_CONFIG_DIR`. Container or CI deployments without that config dir set
-`SWAMP_API_KEY` and `SWAMP_SIGNIN_TOKEN` (the signin token lets the process
-start while swamp-club is unreachable).
+start. A daemon enabled with `serve daemon enable`, `serve host daemon enable`
+or `worker daemon enable` reads the enabling user's `auth login` credential and
+cached proof through `SWAMP_CONFIG_DIR`. Container or CI deployments without
+that config dir set `SWAMP_API_KEY` and `SWAMP_SIGNIN_TOKEN` (the signin token
+lets the process start while swamp-club is unreachable).
+
+`swamp serve host daemon enable|disable|status` runs `swamp serve host` as its
+own service beside a `swamp serve daemon`, from `host.yaml` in the config dir.
+Prefer `--user`: it keeps the shell's `PATH`, where a system-wide host runs as
+root, serves root's workspaces and finds tools outside the default `PATH` only
+through a systemd drop-in. Enable refuses a `host.yaml` the host could not start
+from. On macOS a drain past 60 s is cut short.
 
 `SWAMP_SERVER_TOKEN` requires `SWAMP_SERVER_URL` (or `SWAMP_SERVE_URL`) to scope
 which server the token applies to. Without a server URL, the token is silently

@@ -18,30 +18,45 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { dirname, join } from "@std/path";
-import type { ServiceConfig } from "../../domain/serve/service_config.ts";
+import type {
+  HostServiceConfig,
+  ServiceConfig,
+} from "../../domain/serve/service_config.ts";
 import type {
   ServiceRestartOutcome,
   ServiceScheduler,
   ServiceStatus,
 } from "../../domain/serve/service_scheduler.ts";
+import { UserError } from "../../domain/errors.ts";
 import type { LaunchdMode } from "../update/launchd_scheduler.ts";
 import { escapeXml } from "../update/launchd_scheduler.ts";
 import { atomicWriteTextFile } from "../persistence/atomic_write.ts";
 import { homeDirectory } from "../persistence/paths.ts";
 import { launchdKickstartArgs } from "./daemon_restart_commands.ts";
 
-const LABEL = "club.swamp.serve";
-
-function agentPlistPath(): string {
-  return join(homeDirectory(), "Library", "LaunchAgents", `${LABEL}.plist`);
+/** one installable service: its launchd label and how its config is rendered */
+export interface LaunchdServiceJob<C> {
+  readonly label: string;
+  /** bootout returns while a draining job is loaded, and bootstrap fails until it is gone */
+  readonly awaitsExit: boolean;
+  render(config: C, mode: LaunchdMode): string;
 }
 
-function daemonPlistPath(): string {
-  return join("/Library", "LaunchDaemons", `${LABEL}.plist`);
+export interface LaunchdExitWait {
+  readonly attempts: number;
+  readonly intervalMs: number;
 }
 
-function plistPathForMode(mode: LaunchdMode): string {
-  return mode === "agent" ? agentPlistPath() : daemonPlistPath();
+// launchd cuts a longer ExitTimeOut to this
+export const LAUNCHD_MAX_EXIT_TIMEOUT_SECONDS = 60;
+
+// outlasts the longest drain launchd allows
+const DEFAULT_EXIT_WAIT: LaunchdExitWait = { attempts: 180, intervalMs: 500 };
+
+function plistPath(mode: LaunchdMode, label: string): string {
+  return mode === "agent"
+    ? join(homeDirectory(), "Library", "LaunchAgents", `${label}.plist`)
+    : join("/Library", "LaunchDaemons", `${label}.plist`);
 }
 
 export function serveLogDir(mode: LaunchdMode = "agent"): string {
@@ -56,14 +71,7 @@ export function buildServePlist(
   mode: LaunchdMode = "agent",
 ): string {
   const escapedBinary = escapeXml(config.binaryPath);
-  const logDir = serveLogDir(mode);
-  const stdoutLog = escapeXml(join(logDir, "serve.stdout.log"));
-  const stderrLog = escapeXml(join(logDir, "serve.stderr.log"));
   const escapedRepoDir = escapeXml(config.repoDir);
-
-  const userNameEntry = mode === "daemon"
-    ? `\n  <key>UserName</key>\n  <string>root</string>`
-    : "";
 
   const args = [
     `    <string>${escapedBinary}</string>`,
@@ -90,9 +98,68 @@ export function buildServePlist(
     }
   }
 
+  return renderPlist({
+    label: SERVE_JOB.label,
+    args,
+    workingDirectory: config.repoDir,
+    exitTimeoutSeconds: 90,
+    logPrefix: "serve",
+    env: config.env,
+  }, mode);
+}
+
+export function buildHostPlist(
+  config: HostServiceConfig,
+  mode: LaunchdMode = "agent",
+): string {
+  return renderPlist({
+    label: HOST_JOB.label,
+    args: [
+      `    <string>${escapeXml(config.binaryPath)}</string>`,
+      `    <string>serve</string>`,
+      `    <string>host</string>`,
+    ],
+    workingDirectory: config.configDir,
+    exitTimeoutSeconds: config.stopTimeoutSeconds,
+    logPrefix: "serve-host",
+    env: config.env,
+  }, mode);
+}
+
+export const SERVE_JOB: LaunchdServiceJob<ServiceConfig> = {
+  label: "club.swamp.serve",
+  awaitsExit: false,
+  render: buildServePlist,
+};
+
+export const HOST_JOB: LaunchdServiceJob<HostServiceConfig> = {
+  label: "club.swamp.serve-host",
+  awaitsExit: true,
+  render: buildHostPlist,
+};
+
+interface PlistContent {
+  readonly label: string;
+  readonly args: readonly string[];
+  readonly workingDirectory: string;
+  readonly exitTimeoutSeconds: number;
+  /** names the stdout and stderr log files */
+  readonly logPrefix: string;
+  readonly env?: Readonly<Record<string, string>>;
+}
+
+function renderPlist(content: PlistContent, mode: LaunchdMode): string {
+  const logDir = serveLogDir(mode);
+  const stdoutLog = escapeXml(join(logDir, `${content.logPrefix}.stdout.log`));
+  const stderrLog = escapeXml(join(logDir, `${content.logPrefix}.stderr.log`));
+
+  const userNameEntry = mode === "daemon"
+    ? `\n  <key>UserName</key>\n  <string>root</string>`
+    : "";
+
   let envBlock = "";
-  if (config.env && Object.keys(config.env).length > 0) {
-    const entries = Object.entries(config.env)
+  if (content.env && Object.keys(content.env).length > 0) {
+    const entries = Object.entries(content.env)
       .map(
         ([k, v]) =>
           `    <key>${escapeXml(k)}</key>\n    <string>${
@@ -109,13 +176,13 @@ export function buildServePlist(
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>${LABEL}</string>
+  <string>${content.label}</string>
   <key>ProgramArguments</key>
   <array>
-${args.join("\n")}
+${content.args.join("\n")}
   </array>
   <key>WorkingDirectory</key>
-  <string>${escapedRepoDir}</string>
+  <string>${escapeXml(content.workingDirectory)}</string>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
@@ -123,7 +190,7 @@ ${args.join("\n")}
   <key>ThrottleInterval</key>
   <integer>10</integer>
   <key>ExitTimeOut</key>
-  <integer>90</integer>${userNameEntry}${envBlock}
+  <integer>${content.exitTimeoutSeconds}</integer>${userNameEntry}${envBlock}
   <key>StandardOutPath</key>
   <string>${stdoutLog}</string>
   <key>StandardErrorPath</key>
@@ -143,20 +210,24 @@ async function getUid(): Promise<string> {
   return new TextDecoder().decode(result.stdout).trim();
 }
 
-export class LaunchdServiceScheduler implements ServiceScheduler {
-  readonly mode: LaunchdMode;
+export class LaunchdServiceScheduler<C> implements ServiceScheduler<C> {
+  constructor(
+    readonly mode: LaunchdMode,
+    private readonly job: LaunchdServiceJob<C>,
+    private readonly exitWait: LaunchdExitWait = DEFAULT_EXIT_WAIT,
+  ) {}
 
-  constructor(mode: LaunchdMode = "agent") {
-    this.mode = mode;
+  private get plistPath(): string {
+    return plistPath(this.mode, this.job.label);
   }
 
-  async enable(config: ServiceConfig): Promise<void> {
+  async enable(config: C): Promise<void> {
     await this.disable();
 
-    const path = plistPathForMode(this.mode);
+    const path = this.plistPath;
     await Deno.mkdir(dirname(path), { recursive: true });
     await Deno.mkdir(serveLogDir(this.mode), { recursive: true });
-    await atomicWriteTextFile(path, buildServePlist(config, this.mode), {
+    await atomicWriteTextFile(path, this.job.render(config, this.mode), {
       mode: 0o600,
     });
 
@@ -175,26 +246,52 @@ export class LaunchdServiceScheduler implements ServiceScheduler {
   }
 
   async disable(): Promise<void> {
-    const path = plistPathForMode(this.mode);
+    const path = this.plistPath;
+    let installed = true;
     try {
       await Deno.stat(path);
     } catch {
-      return;
+      installed = false;
     }
+    // a job whose wait ran out earlier may still be draining with its plist gone
+    if (!installed && !this.job.awaitsExit) return;
 
     const domain = await this.launchctlDomain();
-    const cmd = new Deno.Command("launchctl", {
-      args: ["bootout", `${domain}/${LABEL}`],
-      stdout: "null",
-      stderr: "null",
-    });
-    await cmd.output();
+    if (installed) {
+      const cmd = new Deno.Command("launchctl", {
+        args: ["bootout", `${domain}/${this.job.label}`],
+        stdout: "null",
+        stderr: "null",
+      });
+      await cmd.output();
 
-    await Deno.remove(path).catch(() => {});
+      await Deno.remove(path).catch(() => {});
+    }
+    if (this.job.awaitsExit) await this.waitUntilUnloaded(domain);
+  }
+
+  private async waitUntilUnloaded(domain: string): Promise<void> {
+    const target = `${domain}/${this.job.label}`;
+    for (let attempt = 0; attempt < this.exitWait.attempts; attempt++) {
+      if (attempt > 0) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, this.exitWait.intervalMs)
+        );
+      }
+      const result = await new Deno.Command("launchctl", {
+        args: ["print", target],
+        stdout: "null",
+        stderr: "null",
+      }).output();
+      if (!result.success) return;
+    }
+    throw new UserError(
+      `The launchd job ${target} is still stopping. Wait until it is gone (launchctl print ${target} fails), then run the command again.`,
+    );
   }
 
   async status(): Promise<ServiceStatus> {
-    const path = plistPathForMode(this.mode);
+    const path = this.plistPath;
     try {
       await Deno.stat(path);
     } catch {
@@ -203,7 +300,7 @@ export class LaunchdServiceScheduler implements ServiceScheduler {
 
     const domain = await this.launchctlDomain();
     const cmd = new Deno.Command("launchctl", {
-      args: ["print", `${domain}/${LABEL}`],
+      args: ["print", `${domain}/${this.job.label}`],
       stdout: "piped",
       stderr: "null",
     });
@@ -233,14 +330,14 @@ export class LaunchdServiceScheduler implements ServiceScheduler {
 
     const domain = await this.launchctlDomain();
     const cmd = new Deno.Command("launchctl", {
-      args: launchdKickstartArgs(domain, LABEL),
+      args: launchdKickstartArgs(domain, this.job.label),
       stdout: "null",
       stderr: "null",
     });
     const result = await cmd.output();
     if (!result.success) {
       throw new Error(
-        `launchctl kickstart ${LABEL} failed with exit code ${result.code}`,
+        `launchctl kickstart ${this.job.label} failed with exit code ${result.code}`,
       );
     }
     return "restarted";

@@ -564,6 +564,38 @@ reload (stdin is not a terminal) the host sends SIGHUP to every ready child,
 skipping any still starting, which may not handle it yet; at a terminal it is a
 hangup and drains like SIGTERM.
 
+#### Running it as a service
+
+`swamp serve host daemon enable|disable|status` installs the host as
+`swamp-serve-host` (systemd) or `club.swamp.serve-host` (launchd), beside any
+`swamp-serve`. Both services share the schedulers in
+`src/infrastructure/daemon/*_service_scheduler.ts`; each has its own unit and
+rendering. Enable refuses what a start would, through the checks a start runs
+(`checkHostConfig`, `planRootWorkspace`, `requireRootPlacement`), before it
+touches an installed service, and creates a missing `host.yaml` as a first run
+does. It never creates the root workspace. It refuses a root in auth mode
+`none` that the host would refuse, and warns about one it would serve. After it
+stops its own service it tries the host state lock, so a host run by hand is
+reported rather than leaving a service that exits on every start.
+
+- **Stopping.** Under systemd the unit has `KillMode=mixed` and a 180 s stop
+  timeout: the children's 120 s grace and 60 s for the host. launchd grants at
+  most 60 s whatever `ExitTimeOut` says (macOS 26), so there the plist says 60,
+  enable says a longer drain is cut short, and a child the host left draining
+  ends by its closed stdin. `bootout` returns while a draining job is loaded and
+  `bootstrap` then fails, so disable and enable wait for the job to go. This is
+  the host's plist only.
+- **Environment.** The service gets `SWAMP_HOME` and `SWAMP_CONFIG_DIR`, as
+  serve's does, and `SWAMP_API_KEY_FILE` from `--club-api-key-file`, since the
+  host takes no flags and its children inherit its environment. A `--user`
+  service also gets the enabling shell's `PATH`, absolute entries only. A
+  system-wide one runs as root and keeps the manager's default `PATH`: its
+  children find tools elsewhere only through a systemd drop-in, and launchd has
+  no equivalent.
+- **Whose workspaces.** The registry, config dir and data dir are per user. A
+  system-wide host serves root's, says so, and is refused when either dir
+  belongs to another user, where it would leave files that user cannot change.
+
 With `--json`, stdout is one JSON object per line: `listening`, `workspaces`
 and `stopped` by `status`, and every log record, the children's stderr
 included, as `status: "log"` with its level, category and message

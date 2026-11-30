@@ -1,0 +1,371 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
+import { DELIMITER, isAbsolute, join, resolve } from "@std/path";
+import type { HostServiceConfig } from "../../domain/serve/service_config.ts";
+import { UserError } from "../../domain/errors.ts";
+import { initializeLogging } from "../../infrastructure/logging/logger.ts";
+import { acquireHostStateLock } from "../../infrastructure/persistence/host_state_lock.ts";
+import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
+import { DEFAULT_HOST_YAML } from "../../serve/host/default_host_yaml.ts";
+import { ROOT_WORKSPACE_NAME } from "../../serve/host/root_workspace.ts";
+import { DEFAULT_STOP_GRACE_MS } from "../../serve/host/supervisor.ts";
+import {
+  enableHostDaemon,
+  type EnableHostDaemonInput,
+  hostStopTimeoutSeconds,
+  nearestOwner,
+  servicePath,
+} from "./serve_host_daemon.ts";
+
+await initializeLogging({});
+
+class FakeScheduler {
+  readonly events: string[] = [];
+  enabled: HostServiceConfig | null = null;
+  onDisable: () => void = () => {};
+
+  enable(config: HostServiceConfig): Promise<void> {
+    this.events.push("enable");
+    this.enabled = config;
+    return Promise.resolve();
+  }
+
+  disable(): Promise<void> {
+    this.events.push("disable");
+    this.onDisable();
+    return Promise.resolve();
+  }
+}
+
+interface Fixture {
+  readonly dir: string;
+  readonly home: string;
+  readonly configDir: string;
+  readonly hostYaml: string;
+  readonly scheduler: FakeScheduler;
+  enable(
+    overrides?: Partial<EnableHostDaemonInput>,
+  ): ReturnType<typeof enableHostDaemon>;
+  /** a swamp repo under the fixture, its serve.yaml holding auth.mode when given */
+  repo(name: string, authMode?: string): Promise<string>;
+  writeHostYaml(text: string): Promise<void>;
+}
+
+async function withFixture(fn: (f: Fixture) => Promise<void>): Promise<void> {
+  const dir = await Deno.realPath(await Deno.makeTempDir());
+  const home = join(dir, "data");
+  const configDir = join(dir, "config");
+  const hostYaml = join(configDir, "host.yaml");
+  const scheduler = new FakeScheduler();
+  try {
+    await withMockedEnv(
+      { SWAMP_HOME: home, SWAMP_CONFIG_DIR: configDir },
+      () =>
+        fn({
+          dir,
+          home,
+          configDir,
+          hostYaml,
+          scheduler,
+          enable: (overrides) =>
+            enableHostDaemon({
+              mode: "agent",
+              os: "linux",
+              binaryPath: "/usr/local/bin/swamp",
+              shellPath: undefined,
+              clubApiKeyFile: undefined,
+              scheduler,
+              ...overrides,
+            }),
+          async repo(name, authMode) {
+            const repo = join(dir, name);
+            await Deno.mkdir(join(repo, ".swamp"), { recursive: true });
+            await Deno.writeTextFile(
+              join(repo, ".swamp.yaml"),
+              "repoId: repo-1\n",
+            );
+            if (authMode !== undefined) {
+              await Deno.writeTextFile(
+                join(repo, ".swamp", "serve.yaml"),
+                `auth:\n  mode: ${authMode}\n`,
+              );
+            }
+            return repo;
+          },
+          async writeHostYaml(text) {
+            await Deno.mkdir(configDir, { recursive: true });
+            await Deno.writeTextFile(hostYaml, text);
+          },
+        }),
+    );
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+}
+
+async function refused(f: Fixture, promise: Promise<unknown>): Promise<string> {
+  const error = await assertRejects(() => promise, UserError);
+  assertEquals(f.scheduler.enabled, null, "no service is installed");
+  return error.message;
+}
+
+const yamlPath = (path: string) => JSON.stringify(path);
+
+Deno.test("hostStopTimeoutSeconds: outlasts the children's grace under systemd, and is what launchd grants on macOS", () => {
+  assert(hostStopTimeoutSeconds("linux") > DEFAULT_STOP_GRACE_MS / 1000);
+  assertEquals(hostStopTimeoutSeconds("linux"), 180);
+  assertEquals(hostStopTimeoutSeconds("darwin"), 60);
+});
+
+Deno.test("servicePath: keeps only absolute entries", () => {
+  const bin = resolve("bin-a");
+  const other = resolve("bin-b");
+  assertEquals(
+    servicePath([bin, "relative/bin", "", ".", other].join(DELIMITER)),
+    [bin, other].join(DELIMITER),
+  );
+  assertEquals(servicePath(undefined), null);
+  assertEquals(servicePath(["", "rel"].join(DELIMITER)), null);
+});
+
+Deno.test("enableHostDaemon: creates a missing host.yaml and says so, and leaves an existing one alone", async () => {
+  await withFixture(async (f) => {
+    const first = await f.enable();
+    assertEquals(first.configCreated, true);
+    assertEquals(first.configFile, f.hostYaml);
+    assertEquals(await Deno.readTextFile(f.hostYaml), DEFAULT_HOST_YAML);
+
+    const text = "address: http://127.0.0.1:8081\n";
+    await f.writeHostYaml(text);
+    assertEquals((await f.enable()).configCreated, false);
+    assertEquals(await Deno.readTextFile(f.hostYaml), text);
+  });
+});
+
+Deno.test("enableHostDaemon: a user service gets the swamp dirs and the shell's PATH, and nothing else", async () => {
+  await withFixture(async (f) => {
+    const bin = resolve("bin");
+    const enabled = await f.enable({ shellPath: bin });
+    assertEquals(f.scheduler.enabled, {
+      binaryPath: "/usr/local/bin/swamp",
+      configDir: resolve(f.configDir),
+      env: {
+        SWAMP_HOME: resolve(f.home),
+        SWAMP_CONFIG_DIR: resolve(f.configDir),
+        PATH: bin,
+      },
+      stopTimeoutSeconds: 180,
+    });
+    assertEquals(enabled.path, bin);
+    assertEquals(enabled.user, null);
+  });
+});
+
+Deno.test("enableHostDaemon: a system-wide service keeps the system's PATH and names the user it serves", async () => {
+  await withFixture(async (f) => {
+    const enabled = await f.enable({
+      mode: "daemon",
+      shellPath: resolve("bin"),
+      ownerOf: () => Promise.resolve(0),
+    });
+    assertEquals(Object.keys(f.scheduler.enabled!.env).sort(), [
+      "SWAMP_CONFIG_DIR",
+      "SWAMP_HOME",
+    ]);
+    assertEquals(enabled.path, null);
+    assertEquals(enabled.user, "root");
+    assertEquals(enabled.serviceMode, "system");
+    assertEquals(enabled.dataDir, resolve(f.home));
+  });
+});
+
+Deno.test("enableHostDaemon: a system-wide service refuses another user's dirs before creating anything there", async () => {
+  for (const foreign of ["data", "config"]) {
+    await withFixture(async (f) => {
+      const message = await refused(
+        f,
+        f.enable({
+          mode: "daemon",
+          ownerOf: (path) =>
+            Promise.resolve(path === join(f.dir, foreign) ? 1000 : 0),
+        }),
+      );
+      assertStringIncludes(message, "belongs to uid 1000");
+      assertStringIncludes(message, "--user");
+      assertEquals(f.scheduler.events, []);
+      await assertRejects(() => Deno.stat(f.hostYaml), Deno.errors.NotFound);
+    });
+  }
+});
+
+Deno.test("enableHostDaemon: a user service never asks who owns the dirs", async () => {
+  await withFixture(async (f) => {
+    await f.enable({ ownerOf: () => Promise.reject(new Error("asked")) });
+    assertEquals(f.scheduler.events, ["disable", "enable"]);
+  });
+});
+
+Deno.test({
+  name:
+    "nearestOwner: a folder not there yet has the owner of its nearest parent",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    const dir = await Deno.makeTempDir();
+    try {
+      const owner = (await Deno.stat(dir)).uid;
+      assertEquals(await nearestOwner(join(dir, "a", "b")), owner);
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+    }
+  },
+});
+
+Deno.test("enableHostDaemon: the API key file reaches the service by absolute path", async () => {
+  await withFixture(async (f) => {
+    await f.enable({ clubApiKeyFile: "secrets/key" });
+    const path = f.scheduler.enabled!.env.SWAMP_API_KEY_FILE;
+    assert(isAbsolute(path));
+    assertEquals(path, resolve("secrets/key"));
+  });
+});
+
+Deno.test("enableHostDaemon: refuses a host.yaml a start refuses, leaving the installed service alone", async () => {
+  const cases: [string, string][] = [
+    ["not: [valid", "not valid YAML"],
+    ["listen:\n  port: 8080\n", "address"],
+    [
+      "address: https://a.example\nlisten:\n  cert-file: no.pem\n  key-file: no.key\n",
+      "Cannot read listen.cert-file",
+    ],
+    ["address: http://127.0.0.1:8080\nroot: ./missing\n", "not a swamp repo"],
+    [
+      "address: http://127.0.0.1:8080\noauth-client:\n  id: c\n  secret-file: ./none\n",
+      "oauth-client.secret-file",
+    ],
+  ];
+  for (const [text, expected] of cases) {
+    await withFixture(async (f) => {
+      await f.writeHostYaml(text);
+      assertStringIncludes(await refused(f, f.enable()), expected);
+      assertEquals(f.scheduler.events, []);
+    });
+  }
+});
+
+Deno.test("enableHostDaemon: refuses a root workspace folder a start would not adopt", async () => {
+  await withFixture(async (f) => {
+    const folder = join(f.home, "workspaces", ROOT_WORKSPACE_NAME);
+    await Deno.mkdir(folder, { recursive: true });
+    assertStringIncludes(
+      await refused(f, f.enable()),
+      "a folder this host did not make",
+    );
+    assertEquals(f.scheduler.events, []);
+  });
+});
+
+Deno.test("enableHostDaemon: warns about a root in auth mode none on loopback, without creating the root workspace", async () => {
+  await withFixture(async (f) => {
+    const { warnings } = await f.enable();
+    assertEquals(warnings.length, 1);
+    assertStringIncludes(warnings[0], "auth mode none");
+    const folder = join(f.home, "workspaces", ROOT_WORKSPACE_NAME);
+    assertStringIncludes(warnings[0], join(folder, ".swamp", "serve.yaml"));
+    await assertRejects(() => Deno.stat(folder), Deno.errors.NotFound);
+  });
+});
+
+Deno.test("enableHostDaemon: a root that signs callers in draws no warning", async () => {
+  for (const authMode of ["token", "oauth"]) {
+    await withFixture(async (f) => {
+      const root = await f.repo("root", authMode);
+      await f.writeHostYaml(
+        `address: http://127.0.0.1:8080\nroot: ${yamlPath(root)}\n`,
+      );
+      assertEquals((await f.enable()).warnings, []);
+    });
+  }
+});
+
+Deno.test("enableHostDaemon: refuses a root in auth mode none behind a proxy, and admits one that signs callers in", async () => {
+  await withFixture(async (f) => {
+    const open = await f.repo("open");
+    const behindProxy = (root: string) =>
+      `address: https://a.example\ntrust-proxy: true\nroot: ${
+        yamlPath(root)
+      }\n`;
+    await f.writeHostYaml(behindProxy(open));
+    assertStringIncludes(await refused(f, f.enable()), "trust-proxy");
+    assertEquals(f.scheduler.events, []);
+
+    await f.writeHostYaml(behindProxy(await f.repo("closed", "token")));
+    await f.enable();
+    assertEquals(f.scheduler.events, ["disable", "enable"]);
+  });
+});
+
+Deno.test("enableHostDaemon: refuses while a host run by hand holds the state lock", async () => {
+  await withFixture(async (f) => {
+    const lock = await acquireHostStateLock(join(f.home, "host"));
+    try {
+      assertStringIncludes(
+        await refused(f, f.enable()),
+        "Another swamp serve host is running",
+      );
+      assertEquals(f.scheduler.events, ["disable"]);
+    } finally {
+      lock.release();
+    }
+  });
+});
+
+Deno.test("enableHostDaemon: the installed host's own lock does not count once it is stopped", async () => {
+  await withFixture(async (f) => {
+    const lock = await acquireHostStateLock(join(f.home, "host"));
+    f.scheduler.onDisable = () => lock.release();
+    await f.enable();
+    assertEquals(f.scheduler.events, ["disable", "enable"]);
+  });
+});
+
+Deno.test("enableHostDaemon: leaves the state lock free for the service it starts", async () => {
+  await withFixture(async (f) => {
+    await f.enable();
+    (await acquireHostStateLock(join(f.home, "host"))).release();
+  });
+});
+
+Deno.test("enableHostDaemon: on macOS says how long launchd lets a drain run", async () => {
+  await withFixture(async (f) => {
+    const { warnings } = await f.enable({ os: "darwin" });
+    assertStringIncludes(warnings.at(-1)!, "launchd kills the host 60 s");
+    assertEquals(f.scheduler.enabled!.stopTimeoutSeconds, 60);
+  });
+});

@@ -22,9 +22,11 @@ import { assertFalse } from "@std/assert/false";
 import { stripAnsiCode } from "@std/fmt/colors";
 import type { ServiceStatus } from "../../domain/serve/service_scheduler.ts";
 import {
+  type HostDaemonEnabledData,
   renderDaemonDisabled,
   renderDaemonEnabled,
   renderDaemonStatus,
+  renderHostDaemonEnabled,
 } from "./serve_daemon_output.ts";
 
 function captureLogs(run: () => void): string {
@@ -168,4 +170,77 @@ Deno.test("renderDaemonStatus: log mode shows stopped when enabled but not runni
   const output = captureLogs(() => renderDaemonStatus(status, "log", "user"));
   const stripped = stripAnsiCode(output);
   assertStringIncludes(stripped, "stopped");
+});
+
+const hostEnabled: HostDaemonEnabledData = {
+  serviceMode: "system",
+  user: "root",
+  configFile: "/root/.config/swamp/host.yaml",
+  configCreated: true,
+  configDir: "/root/.config/swamp",
+  dataDir: "/root/.swamp",
+  path: null,
+  warnings: ["the root is in auth mode none"],
+};
+
+Deno.test("renderHostDaemonEnabled: json mode carries every field", () => {
+  const output = captureLogs(() =>
+    renderHostDaemonEnabled(hostEnabled, "json")
+  );
+  assertEquals(JSON.parse(output), { enabled: true, ...hostEnabled });
+});
+
+Deno.test("renderHostDaemonEnabled: log mode names whose workspaces a system-wide host serves", () => {
+  const output = stripAnsiCode(
+    captureLogs(() => renderHostDaemonEnabled(hostEnabled, "log")),
+  );
+  assertStringIncludes(output, "Host daemon enabled as system service");
+  assertStringIncludes(output, "root's workspaces");
+  assertStringIncludes(
+    output,
+    "/root/.config/swamp/host.yaml (created with the defaults)",
+  );
+  assertStringIncludes(output, "/root/.swamp");
+  assertStringIncludes(output, "the service manager's default");
+  assertStringIncludes(output, "⚠ the root is in auth mode none");
+});
+
+Deno.test("renderHostDaemonEnabled: log mode user service prints the PATH it pinned and names no user", () => {
+  const output = stripAnsiCode(
+    captureLogs(() =>
+      renderHostDaemonEnabled({
+        ...hostEnabled,
+        serviceMode: "user",
+        user: null,
+        configCreated: false,
+        path: "/home/u/.local/bin:/usr/bin",
+        warnings: [],
+      }, "log")
+    ),
+  );
+  assertStringIncludes(output, "/home/u/.local/bin:/usr/bin");
+  assertFalse(output.includes("'s workspaces"));
+  assertFalse(output.includes("created with the defaults"));
+  assertFalse(output.includes("⚠"));
+});
+
+Deno.test("renderDaemonStatus: log mode suggests the command it was given", () => {
+  const output = stripAnsiCode(
+    captureLogs(() =>
+      renderDaemonStatus(
+        { enabled: false, running: false },
+        "log",
+        "user",
+        "swamp serve host daemon enable",
+      )
+    ),
+  );
+  assertStringIncludes(output, "Run swamp serve host daemon enable");
+});
+
+Deno.test("renderDaemonDisabled: log mode names the host daemon", () => {
+  const output = stripAnsiCode(
+    captureLogs(() => renderDaemonDisabled("log", "user", "Host daemon")),
+  );
+  assertStringIncludes(output, "Host daemon disabled");
 });

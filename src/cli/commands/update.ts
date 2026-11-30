@@ -48,7 +48,10 @@ import {
   restartDaemonsAfterUpdate,
 } from "../../infrastructure/update/daemon_restart.ts";
 import { createWorkerDaemonScheduler } from "../../infrastructure/daemon/worker_daemon_scheduler_factory.ts";
-import { createServiceScheduler } from "../../infrastructure/daemon/service_scheduler_factory.ts";
+import {
+  createHostServiceScheduler,
+  createServiceScheduler,
+} from "../../infrastructure/daemon/service_scheduler_factory.ts";
 import {
   createScheduler,
   isRunningAsRoot,
@@ -353,14 +356,19 @@ export function daemonRestartTargets(
     serve: (
       mode: LaunchdMode,
     ) => Promise<{ restart(): Promise<DaemonRestartOutcome> }>;
+    host: (
+      mode: LaunchdMode,
+    ) => Promise<{ restart(): Promise<DaemonRestartOutcome> }>;
   } = {
     worker: (mode) => createWorkerDaemonScheduler({ mode }),
     serve: (mode) => createServiceScheduler({ mode }),
+    host: (mode) => createHostServiceScheduler({ mode }),
   },
 ): DaemonRestartTarget[] {
   return [
     { name: "worker", scheduler: () => orNotInstalled(factories.worker(mode)) },
     { name: "serve", scheduler: () => orNotInstalled(factories.serve(mode)) },
+    { name: "host", scheduler: () => orNotInstalled(factories.host(mode)) },
   ];
 }
 

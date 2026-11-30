@@ -556,8 +556,9 @@ function declaresClubApiKeyFile(
   if (commandInfo.command !== "serve") return false;
   const sub = commandInfo.subcommand;
   if (sub === undefined || sub === "check-config") return true;
-  if (sub !== "daemon") return false;
-  return args[args.indexOf("daemon") + 1] === "enable";
+  const after = args.slice(args.indexOf(sub) + 1);
+  if (sub === "daemon") return after[0] === "enable";
+  return sub === "host" && after[0] === "daemon" && after[1] === "enable";
 }
 
 export function resolveExtensionsDir(

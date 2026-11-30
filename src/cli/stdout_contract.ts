@@ -45,6 +45,8 @@ export const JSON_LOG_LINE_COMMANDS: readonly (readonly string[])[] = [
 export interface InvokedCommand {
   command: string;
   subcommand?: string;
+  /** the words after the subcommand */
+  args?: readonly string[];
 }
 
 /**
@@ -58,6 +60,8 @@ export function isValueOnlyStdoutCommand(info: InvokedCommand): boolean {
 }
 
 export function isJsonLogLineCommand(info: InvokedCommand): boolean {
+  // a listed command takes no words, so one more names a subcommand such as serve host daemon
+  if ((info.args?.length ?? 0) > 0) return false;
   return JSON_LOG_LINE_COMMANDS.some(([command, subcommand]) =>
     command === info.command && subcommand === info.subcommand
   );

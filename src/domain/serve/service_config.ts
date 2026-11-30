@@ -27,3 +27,13 @@ export interface ServiceConfig {
   readonly extraArgs?: readonly string[];
   readonly env?: Readonly<Record<string, string>>;
 }
+
+/** swamp serve host takes no flags: host.yaml in the config dir holds its settings */
+export interface HostServiceConfig {
+  readonly binaryPath: string;
+  /** the service's working directory */
+  readonly configDir: string;
+  readonly env: Readonly<Record<string, string>>;
+  /** how long the service manager waits for the host's drain before it kills it */
+  readonly stopTimeoutSeconds: number;
+}

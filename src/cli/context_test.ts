@@ -673,6 +673,16 @@ Deno.test("getClubApiKeyFileFromArgs: gates on the command path extractCommandIn
         "--club-api-key-file",
         key,
       ],
+      ["serve", "host", "daemon", "enable", "--club-api-key-file", key],
+      [
+        "--json",
+        "serve",
+        "host",
+        "daemon",
+        "enable",
+        "--user",
+        `--club-api-key-file=${key}`,
+      ],
       [
         "auth",
         "oauth-client",
@@ -690,6 +700,9 @@ Deno.test("getClubApiKeyFileFromArgs: gates on the command path extractCommandIn
     const args of [
       ["serve", "daemon", "status", "--club-api-key-file", key],
       ["serve", "daemon", "disable", "--club-api-key-file", key],
+      ["serve", "host", "--club-api-key-file", key],
+      ["serve", "host", "daemon", "status", "--club-api-key-file", key],
+      ["serve", "host", "daemon", "disable", "--club-api-key-file", key],
       ["issue", "search", "x", "--club-api-key-file", key],
       ["auth", "whoami", "--club-api-key-file", key],
       ["auth", "oauth-client", "--club-api-key-file", key],

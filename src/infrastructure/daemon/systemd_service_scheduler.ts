@@ -18,7 +18,10 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { join } from "@std/path";
-import type { ServiceConfig } from "../../domain/serve/service_config.ts";
+import type {
+  HostServiceConfig,
+  ServiceConfig,
+} from "../../domain/serve/service_config.ts";
 import type {
   ServiceRestartOutcome,
   ServiceScheduler,
@@ -32,10 +35,59 @@ import {
 } from "../update/systemd_scheduler.ts";
 import { atomicWriteTextFile } from "../persistence/atomic_write.ts";
 
-const UNIT_NAME = "swamp-serve";
+/** one installable service: its unit name and how its config is rendered */
+export interface SystemdServiceUnit<C> {
+  readonly name: string;
+  render(config: C, mode: LaunchdMode): string;
+}
 
-function servicePath(mode: LaunchdMode = "agent"): string {
-  return join(systemdUnitDir(mode), `${UNIT_NAME}.service`);
+interface UnitContent {
+  readonly description: string;
+  readonly args: readonly string[];
+  readonly workingDirectory: string;
+  readonly stopTimeoutSeconds?: number;
+  readonly env?: Readonly<Record<string, string>>;
+}
+
+function renderUnit(content: UnitContent, mode: LaunchdMode): string {
+  const envLines = Object.entries(content.env ?? {}).map(([k, v]) =>
+    `Environment="${escapeSystemdPath(k)}=${escapeSystemdPath(v)}"`
+  );
+  const envBlock = envLines.length > 0 ? "\n" + envLines.join("\n") : "";
+  const stopTimeout = content.stopTimeoutSeconds === undefined
+    ? ""
+    : `TimeoutStopSec=${content.stopTimeoutSeconds}\n`;
+
+  return `[Unit]
+Description=${content.description}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${content.args.join(" ")}
+ExecReload=/bin/kill -HUP $MAINPID
+KillMode=mixed
+${stopTimeout}WorkingDirectory=${escapeSystemdPath(content.workingDirectory)}
+Restart=always
+RestartSec=10${envBlock}
+
+[Install]
+WantedBy=${mode === "daemon" ? "multi-user.target" : "default.target"}
+`;
+}
+
+export function buildHostService(
+  config: HostServiceConfig,
+  mode: LaunchdMode = "agent",
+): string {
+  return renderUnit({
+    description: "Swamp serve host daemon",
+    args: [`"${escapeSystemdPath(config.binaryPath)}"`, "serve", "host"],
+    workingDirectory: config.configDir,
+    stopTimeoutSeconds: config.stopTimeoutSeconds,
+    env: config.env,
+  }, mode);
 }
 
 export function buildServeService(
@@ -68,34 +120,23 @@ export function buildServeService(
     }
   }
 
-  const envLines: string[] = [];
-  if (config.env) {
-    for (const [k, v] of Object.entries(config.env)) {
-      envLines.push(
-        `Environment="${escapeSystemdPath(k)}=${escapeSystemdPath(v)}"`,
-      );
-    }
-  }
-  const envBlock = envLines.length > 0 ? "\n" + envLines.join("\n") : "";
-
-  return `[Unit]
-Description=Swamp serve daemon
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=${args.join(" ")}
-ExecReload=/bin/kill -HUP $MAINPID
-KillMode=mixed
-WorkingDirectory=${escapedRepoDir}
-Restart=always
-RestartSec=10${envBlock}
-
-[Install]
-WantedBy=${mode === "daemon" ? "multi-user.target" : "default.target"}
-`;
+  return renderUnit({
+    description: "Swamp serve daemon",
+    args,
+    workingDirectory: config.repoDir,
+    env: config.env,
+  }, mode);
 }
+
+export const SERVE_UNIT: SystemdServiceUnit<ServiceConfig> = {
+  name: "swamp-serve",
+  render: buildServeService,
+};
+
+export const HOST_UNIT: SystemdServiceUnit<HostServiceConfig> = {
+  name: "swamp-serve-host",
+  render: buildHostService,
+};
 
 async function systemctl(
   mode: LaunchdMode,
@@ -114,14 +155,21 @@ async function systemctl(
   };
 }
 
-export class SystemdServiceScheduler implements ServiceScheduler {
-  readonly mode: LaunchdMode;
+export class SystemdServiceScheduler<C> implements ServiceScheduler<C> {
+  constructor(
+    readonly mode: LaunchdMode,
+    private readonly unit: SystemdServiceUnit<C>,
+  ) {}
 
-  constructor(mode: LaunchdMode = "agent") {
-    this.mode = mode;
+  private get serviceUnit(): string {
+    return `${this.unit.name}.service`;
   }
 
-  async enable(config: ServiceConfig): Promise<void> {
+  private get unitPath(): string {
+    return join(systemdUnitDir(this.mode), this.serviceUnit);
+  }
+
+  async enable(config: C): Promise<void> {
     await this.disable();
 
     try {
@@ -129,8 +177,8 @@ export class SystemdServiceScheduler implements ServiceScheduler {
       await Deno.mkdir(dir, { recursive: true });
 
       await atomicWriteTextFile(
-        servicePath(this.mode),
-        buildServeService(config, this.mode),
+        this.unitPath,
+        this.unit.render(config, this.mode),
         { mode: 0o600 },
       );
     } catch (err: unknown) {
@@ -155,25 +203,25 @@ export class SystemdServiceScheduler implements ServiceScheduler {
       this.mode,
       "enable",
       "--now",
-      `${UNIT_NAME}.service`,
+      this.serviceUnit,
     );
     if (!result.success) {
       throw new Error(
-        `Failed to enable systemd service ${UNIT_NAME}.service`,
+        `Failed to enable systemd service ${this.serviceUnit}`,
       );
     }
   }
 
   async disable(): Promise<void> {
-    await systemctl(this.mode, "disable", "--now", `${UNIT_NAME}.service`);
+    await systemctl(this.mode, "disable", "--now", this.serviceUnit);
     await systemctl(this.mode, "daemon-reload");
 
-    await Deno.remove(servicePath(this.mode)).catch(() => {});
+    await Deno.remove(this.unitPath).catch(() => {});
   }
 
   async status(): Promise<ServiceStatus> {
     try {
-      await Deno.stat(servicePath(this.mode));
+      await Deno.stat(this.unitPath);
     } catch {
       return { enabled: false, running: false };
     }
@@ -181,7 +229,7 @@ export class SystemdServiceScheduler implements ServiceScheduler {
     const isActive = await systemctl(
       this.mode,
       "is-active",
-      `${UNIT_NAME}.service`,
+      this.serviceUnit,
     );
     const running = isActive.stdout === "active";
 
@@ -190,7 +238,7 @@ export class SystemdServiceScheduler implements ServiceScheduler {
       this.mode,
       "show",
       "--property=MainPID",
-      `${UNIT_NAME}.service`,
+      this.serviceUnit,
     );
     const pidMatch = showPid.stdout.match(/MainPID=(\d+)/);
     if (pidMatch) {
@@ -201,8 +249,8 @@ export class SystemdServiceScheduler implements ServiceScheduler {
     }
 
     const logHint = this.mode === "agent"
-      ? `journalctl --user -u ${UNIT_NAME}`
-      : `journalctl -u ${UNIT_NAME}`;
+      ? `journalctl --user -u ${this.unit.name}`
+      : `journalctl -u ${this.unit.name}`;
 
     return {
       enabled: true,
@@ -214,14 +262,14 @@ export class SystemdServiceScheduler implements ServiceScheduler {
 
   async restart(): Promise<ServiceRestartOutcome> {
     try {
-      await Deno.stat(servicePath(this.mode));
+      await Deno.stat(this.unitPath);
     } catch {
       return "not_installed";
     }
     const isActive = await systemctl(
       this.mode,
       "is-active",
-      `${UNIT_NAME}.service`,
+      this.serviceUnit,
     );
     if (isActive.stdout !== "active") return "not_running";
 
@@ -230,10 +278,10 @@ export class SystemdServiceScheduler implements ServiceScheduler {
       this.mode,
       "--no-block",
       "try-restart",
-      `${UNIT_NAME}.service`,
+      this.serviceUnit,
     );
     if (!result.success) {
-      throw new Error(`systemctl try-restart ${UNIT_NAME}.service failed`);
+      throw new Error(`systemctl try-restart ${this.serviceUnit} failed`);
     }
     return "restarted";
   }

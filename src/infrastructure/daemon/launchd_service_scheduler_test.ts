@@ -17,10 +17,25 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertStringIncludes } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { assertFalse } from "@std/assert/false";
-import { buildServePlist } from "./launchd_service_scheduler.ts";
-import type { ServiceConfig } from "../../domain/serve/service_config.ts";
+import { dirname, join } from "@std/path";
+import { withMockedCommand } from "@swamp-club/swamp-testing";
+import { UserError } from "../../domain/errors.ts";
+import type {
+  HostServiceConfig,
+  ServiceConfig,
+} from "../../domain/serve/service_config.ts";
+import { withMockedEnv } from "../persistence/path_test_helpers.ts";
+import { homeDirectory } from "../persistence/paths.ts";
+import {
+  buildHostPlist,
+  buildServePlist,
+  HOST_JOB,
+  LaunchdServiceScheduler,
+  SERVE_JOB,
+  serveLogDir,
+} from "./launchd_service_scheduler.ts";
 
 const baseConfig: ServiceConfig = {
   binaryPath: "/usr/local/bin/swamp",
@@ -156,4 +171,166 @@ Deno.test("buildServePlist: omits extraArgs when not provided", () => {
 Deno.test("buildServePlist: does not include StartInterval", () => {
   const plist = buildServePlist(baseConfig);
   assertFalse(plist.includes("StartInterval"));
+});
+
+function wholePlist(parts: {
+  label: string;
+  args: string[];
+  workingDirectory: string;
+  exitTimeout: number;
+  env: string;
+  logPrefix: string;
+}): string {
+  const log = (stream: string) =>
+    join(serveLogDir("daemon"), `${parts.logPrefix}.${stream}.log`);
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${parts.label}</string>
+  <key>ProgramArguments</key>
+  <array>
+${parts.args.map((arg) => `    <string>${arg}</string>`).join("\n")}
+  </array>
+  <key>WorkingDirectory</key>
+  <string>${parts.workingDirectory}</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>ExitTimeOut</key>
+  <integer>${parts.exitTimeout}</integer>
+  <key>UserName</key>
+  <string>root</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>SWAMP_HOME</key>
+    <string>${parts.env}</string>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>${log("stdout")}</string>
+  <key>StandardErrorPath</key>
+  <string>${log("stderr")}</string>
+</dict>
+</plist>
+`;
+}
+
+Deno.test("buildServePlist: renders the whole plist an installed serve already has", () => {
+  assertEquals(
+    buildServePlist({ ...baseConfig, env: { SWAMP_HOME: "/srv" } }, "daemon"),
+    wholePlist({
+      label: "club.swamp.serve",
+      args: [
+        "/usr/local/bin/swamp",
+        "serve",
+        "--repo-dir",
+        "/home/user/myrepo",
+        "--port",
+        "9090",
+        "--host",
+        "127.0.0.1",
+      ],
+      workingDirectory: "/home/user/myrepo",
+      exitTimeout: 90,
+      env: "/srv",
+      logPrefix: "serve",
+    }),
+  );
+});
+
+const hostConfig: HostServiceConfig = {
+  binaryPath: "/usr/local/bin/swamp",
+  configDir: "/Users/user/.config/swamp",
+  env: { SWAMP_HOME: "/Users/a&b" },
+  stopTimeoutSeconds: 60,
+};
+
+Deno.test("buildHostPlist: runs serve host with no flags, under its own label and logs", () => {
+  assertEquals(
+    buildHostPlist(hostConfig, "daemon"),
+    wholePlist({
+      label: "club.swamp.serve-host",
+      args: ["/usr/local/bin/swamp", "serve", "host"],
+      workingDirectory: "/Users/user/.config/swamp",
+      exitTimeout: 60,
+      env: "/Users/a&amp;b",
+      logPrefix: "serve-host",
+    }),
+  );
+});
+
+async function withLaunchd(
+  printsLoaded: number,
+  fn: () => Promise<void>,
+): Promise<string[]> {
+  const home = await Deno.makeTempDir();
+  let prints = 0;
+  try {
+    const { calls } = await withMockedEnv(
+      { HOME: home },
+      () =>
+        withMockedCommand((command, args) => {
+          if (command === "id") return { stdout: "501\n", code: 0 };
+          if (args[0] === "print") {
+            return { stdout: "", code: prints++ < printsLoaded ? 0 : 113 };
+          }
+          return { stdout: "", code: 0 };
+        }, fn),
+    );
+    return calls.filter((call) => call.command === "launchctl").map((call) =>
+      call.args[0]
+    );
+  } finally {
+    await Deno.remove(home, { recursive: true });
+  }
+}
+
+const WAIT = { attempts: 5, intervalMs: 1 };
+
+Deno.test("LaunchdServiceScheduler: the host is loaded again only once its draining job is gone", async () => {
+  const verbs = await withLaunchd(0, async () => {
+    await new LaunchdServiceScheduler("agent", HOST_JOB, WAIT).enable(
+      hostConfig,
+    );
+  });
+  assertEquals(verbs, ["print", "bootstrap"]);
+
+  const again = await withLaunchd(2, async () => {
+    const scheduler = new LaunchdServiceScheduler("agent", HOST_JOB, WAIT);
+    const path = join(
+      homeDirectory(),
+      "Library",
+      "LaunchAgents",
+      "club.swamp.serve-host.plist",
+    );
+    await Deno.mkdir(dirname(path), { recursive: true });
+    await Deno.writeTextFile(path, "");
+    await scheduler.enable(hostConfig);
+  });
+  assertEquals(again, ["bootout", "print", "print", "print", "bootstrap"]);
+});
+
+Deno.test("LaunchdServiceScheduler: a host still draining when the wait runs out is reported, not loaded over", async () => {
+  const verbs = await withLaunchd(100, async () => {
+    const error = await assertRejects(
+      () =>
+        new LaunchdServiceScheduler("agent", HOST_JOB, WAIT).enable(hostConfig),
+      UserError,
+    );
+    assertStringIncludes(error.message, "gui/501/club.swamp.serve-host");
+  });
+  assertEquals(verbs, Array(WAIT.attempts).fill("print"));
+});
+
+Deno.test("LaunchdServiceScheduler: plain serve does not wait for its job to go", async () => {
+  const verbs = await withLaunchd(100, async () => {
+    await new LaunchdServiceScheduler("agent", SERVE_JOB, WAIT).enable(
+      baseConfig,
+    );
+  });
+  assertEquals(verbs, ["bootstrap"]);
 });

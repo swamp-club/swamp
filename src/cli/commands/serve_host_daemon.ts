@@ -1,0 +1,332 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { Command } from "@cliffy/command";
+import { DELIMITER, dirname, isAbsolute, join, resolve } from "@std/path";
+import { createContext, type GlobalOptions } from "../context.ts";
+import { groupCommandAction } from "../group_action.ts";
+import { markErrorPaths, UserError } from "../../domain/errors.ts";
+import type { HostServiceConfig } from "../../domain/serve/service_config.ts";
+import type { ServiceScheduler } from "../../domain/serve/service_scheduler.ts";
+import { LAUNCHD_MAX_EXIT_TIMEOUT_SECONDS } from "../../infrastructure/daemon/launchd_service_scheduler.ts";
+import {
+  createHostServiceScheduler,
+  resolveServiceMode,
+} from "../../infrastructure/daemon/service_scheduler_factory.ts";
+import {
+  API_KEY_FILE_ENV,
+  CLUB_API_KEY_FILE_FLAG,
+} from "../../infrastructure/persistence/api_key_source.ts";
+import { acquireHostStateLock } from "../../infrastructure/persistence/host_state_lock.ts";
+import type { LaunchdMode } from "../../infrastructure/update/launchd_scheduler.ts";
+import {
+  type HostDaemonEnabledData,
+  renderDaemonDisabled,
+  renderDaemonStatus,
+  renderHostDaemonEnabled,
+  toServiceMode,
+} from "../../presentation/output/serve_daemon_output.ts";
+import { HostConfig } from "../../serve/host/host_config.ts";
+import { locateHostYaml } from "../../serve/host/host_layout.ts";
+import {
+  planRootWorkspace,
+  ROOT_WORKSPACE_NAME,
+  rootWorkspaceLocation,
+  SERVE_CONFIG_PATH,
+} from "../../serve/host/root_workspace.ts";
+import {
+  checkHostConfig,
+  requireRootPlacement,
+  rootNoAuthRefusal,
+} from "../../serve/host/serve_host.ts";
+import { DEFAULT_STOP_GRACE_MS } from "../../serve/host/supervisor.ts";
+import {
+  hostConfiguredParent,
+  hostWorkspaceStore,
+} from "../../serve/host/workspace_registration.ts";
+import { loadServeConfig } from "../../serve/serve_config.ts";
+import { CLUB_API_KEY_FILE_DESCRIPTION } from "./serve_options.ts";
+import { buildServeDaemonEnv } from "./serve_startup_settings.ts";
+
+// deno-lint-ignore no-explicit-any
+type AnyOptions = any;
+
+const DAEMON_COMMAND = "swamp serve host daemon";
+const DAEMON_LABEL = "Host daemon";
+
+// the children's grace, then the host's own shutdown
+const SYSTEMD_STOP_TIMEOUT_SECONDS = DEFAULT_STOP_GRACE_MS / 1000 + 60;
+
+export function hostStopTimeoutSeconds(os: typeof Deno.build.os): number {
+  return os === "darwin"
+    ? LAUNCHD_MAX_EXIT_TIMEOUT_SECONDS
+    : SYSTEMD_STOP_TIMEOUT_SECONDS;
+}
+
+/** the absolute entries of the enabling shell's PATH, or null when it has none */
+export function servicePath(shellPath: string | undefined): string | null {
+  const entries = (shellPath ?? "").split(DELIMITER).filter((entry) =>
+    isAbsolute(entry)
+  );
+  return entries.length === 0 ? null : entries.join(DELIMITER);
+}
+
+/** the uid owning the path, or its nearest folder that exists; null where files have none */
+export type OwnerLookup = (path: string) => Promise<number | null>;
+
+export const nearestOwner: OwnerLookup = async (path) => {
+  let current = resolve(path);
+  while (true) {
+    try {
+      return (await Deno.stat(current)).uid;
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
+    const parent = dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+};
+
+// a root service would leave root-owned files in another user's registry
+async function requireServiceOwnsDirs(
+  dirs: readonly string[],
+  ownerOf: OwnerLookup,
+): Promise<void> {
+  for (const dir of dirs) {
+    const owner = await ownerOf(dir);
+    if (owner === null || owner === 0) continue;
+    throw markErrorPaths(
+      new UserError(
+        `A system-wide host runs as root, but ${dir} belongs to uid ${owner}, so the host would leave files there that user cannot change.\n\n` +
+          `  Option 1: Use --user to install as that user's own service (on Linux, loginctl enable-linger starts it at boot)\n` +
+          `  Option 2: Run with sudo -H to serve root's own workspaces`,
+      ),
+      [dir],
+    );
+  }
+}
+
+export interface EnableHostDaemonInput {
+  readonly mode: LaunchdMode;
+  readonly os: typeof Deno.build.os;
+  readonly binaryPath: string;
+  readonly shellPath: string | undefined;
+  readonly clubApiKeyFile: string | undefined;
+  readonly scheduler: Pick<
+    ServiceScheduler<HostServiceConfig>,
+    "enable" | "disable"
+  >;
+  readonly ownerOf?: OwnerLookup;
+}
+
+/** every check but the state lock runs before the installed service is touched */
+export async function enableHostDaemon(
+  input: EnableHostDaemonInput,
+): Promise<HostDaemonEnabledData> {
+  const env = buildServeDaemonEnv();
+  const dataDir = env.SWAMP_HOME;
+  const configDir = env.SWAMP_CONFIG_DIR;
+  const system = input.mode === "daemon";
+  // before host.yaml may be created in one of them
+  if (system) {
+    await requireServiceOwnsDirs(
+      [dataDir, configDir],
+      input.ownerOf ?? nearestOwner,
+    );
+  }
+
+  const { layout, text, created } = await locateHostYaml({
+    configDir,
+    dataDir,
+  });
+  const config = HostConfig.parse(text, layout);
+  await checkHostConfig(config);
+  const root = await hostRoot(config, dataDir, configDir);
+
+  const warnings: string[] = [];
+  const authMode = loadServeConfig(undefined, root.folder)?.auth?.mode ??
+    "none";
+  if (authMode === "none") {
+    const refusal = rootNoAuthRefusal(
+      config,
+      root.workspace ? { ...root, name: ROOT_WORKSPACE_NAME } : null,
+    );
+    if (refusal !== null) {
+      throw markErrorPaths(
+        new UserError(`The host would refuse its root: ${refusal}.`),
+        [root.folder],
+      );
+    }
+    warnings.push(
+      `The host's root ${root.folder} is in auth mode none, so while the service runs anyone on this machine can create, resume and delete workspaces through it and run code as the service's user. ${
+        join(root.folder, SERVE_CONFIG_PATH)
+      } sets auth.mode.`,
+    );
+  }
+  if (input.os === "darwin") {
+    warnings.push(
+      `launchd kills the host ${LAUNCHD_MAX_EXIT_TIMEOUT_SECONDS} s after asking it to stop, so a workspace whose runs take longer to drain is cut short.`,
+    );
+  }
+
+  const path = system ? null : servicePath(input.shellPath);
+  const serviceEnv: Record<string, string> = { ...env };
+  if (path !== null) serviceEnv.PATH = path;
+  if (input.clubApiKeyFile !== undefined) {
+    serviceEnv[API_KEY_FILE_ENV] = resolve(input.clubApiKeyFile);
+  }
+
+  await input.scheduler.disable();
+  // a host run by hand would make the service exit on every start
+  (await acquireHostStateLock(config.stateDir)).release();
+  await input.scheduler.enable({
+    binaryPath: input.binaryPath,
+    configDir,
+    env: serviceEnv,
+    stopTimeoutSeconds: hostStopTimeoutSeconds(input.os),
+  });
+
+  return {
+    serviceMode: toServiceMode(input.mode),
+    user: system ? "root" : null,
+    configFile: layout.configFile,
+    configCreated: created,
+    configDir,
+    dataDir,
+    path,
+    warnings,
+  };
+}
+
+/** the folder the host would serve as its root; a missing root workspace is not created */
+async function hostRoot(
+  config: HostConfig,
+  dataDir: string,
+  configDir: string,
+): Promise<{ folder: string; workspace: boolean }> {
+  if (config.root !== null) return { folder: config.root, workspace: false };
+  const plan = await planRootWorkspace({
+    stateDir: config.stateDir,
+    store: hostWorkspaceStore({ dataDir, configDir }),
+    location: rootWorkspaceLocation({
+      dataDir,
+      configuredParent: hostConfiguredParent(configDir),
+    }),
+  });
+  const folder = plan.kind === "registered" ? plan.folder : plan.location;
+  requireRootPlacement(config, { name: ROOT_WORKSPACE_NAME, folder });
+  return { folder, workspace: true };
+}
+
+const hostDaemonEnableCommand = new Command()
+  .name("enable")
+  .description(
+    "Enable swamp serve host as a system daemon (launchd/systemd), beside any swamp serve daemon. " +
+      "It is started from host.yaml in the config dir, which is created with the defaults when there is none; a host that could not start from it is refused. " +
+      "A --user service keeps this shell's PATH; a system-wide one keeps the system's and serves root's own workspaces.",
+  )
+  .option(
+    "--user",
+    "Install as a per-user service (systemd --user / launchd agent)",
+  )
+  .option(
+    `${CLUB_API_KEY_FILE_FLAG} <path:string>`,
+    `${CLUB_API_KEY_FILE_DESCRIPTION}. The service gets its path as ${API_KEY_FILE_ENV}`,
+  )
+  .example("Enable the host for this user", `${DAEMON_COMMAND} enable --user`)
+  .action(async function (options: AnyOptions) {
+    const ctx = createContext(options as GlobalOptions, [
+      "serve",
+      "host",
+      "daemon",
+      "enable",
+    ]);
+    const mode = await resolveServiceMode({
+      user: options.user as boolean | undefined,
+    });
+    const scheduler = await createHostServiceScheduler({ mode });
+    const enabled = await enableHostDaemon({
+      mode,
+      os: Deno.build.os,
+      binaryPath: Deno.execPath(),
+      shellPath: Deno.env.get("PATH"),
+      clubApiKeyFile: options.clubApiKeyFile as string | undefined,
+      scheduler,
+    });
+    renderHostDaemonEnabled(enabled, ctx.outputMode);
+  });
+
+const hostDaemonDisableCommand = new Command()
+  .name("disable")
+  .description("Disable and remove the swamp serve host daemon")
+  .option(
+    "--user",
+    "Target the per-user service (systemd --user / launchd agent)",
+  )
+  .example("Disable the host daemon", `${DAEMON_COMMAND} disable`)
+  .action(async function (options: AnyOptions) {
+    const ctx = createContext(options as GlobalOptions, [
+      "serve",
+      "host",
+      "daemon",
+      "disable",
+    ]);
+    const mode = await resolveServiceMode({
+      user: options.user as boolean | undefined,
+    });
+    const scheduler = await createHostServiceScheduler({ mode });
+    await scheduler.disable();
+    renderDaemonDisabled(ctx.outputMode, toServiceMode(mode), DAEMON_LABEL);
+  });
+
+const hostDaemonStatusCommand = new Command()
+  .name("status")
+  .description("Show the status of the swamp serve host daemon")
+  .option(
+    "--user",
+    "Target the per-user service (systemd --user / launchd agent)",
+  )
+  .example("Check the host daemon's status", `${DAEMON_COMMAND} status`)
+  .action(async function (options: AnyOptions) {
+    const ctx = createContext(options as GlobalOptions, [
+      "serve",
+      "host",
+      "daemon",
+      "status",
+    ]);
+    const mode = await resolveServiceMode({
+      user: options.user as boolean | undefined,
+    });
+    const scheduler = await createHostServiceScheduler({ mode });
+    renderDaemonStatus(
+      await scheduler.status(),
+      ctx.outputMode,
+      toServiceMode(mode),
+      `${DAEMON_COMMAND} enable`,
+    );
+  });
+
+export const hostDaemonCommand = new Command()
+  .name("daemon")
+  .description("Manage swamp serve host as a system daemon (EXPERIMENTAL)")
+  .action(groupCommandAction)
+  .command("enable", hostDaemonEnableCommand)
+  .command("disable", hostDaemonDisableCommand)
+  .command("status", hostDaemonStatusCommand);

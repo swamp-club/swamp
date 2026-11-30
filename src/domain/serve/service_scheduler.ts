@@ -31,8 +31,8 @@ export type ServiceRestartOutcome =
   | "not_running"
   | "not_installed";
 
-export interface ServiceScheduler {
-  enable(config: ServiceConfig): Promise<void>;
+export interface ServiceScheduler<C = ServiceConfig> {
+  enable(config: C): Promise<void>;
   disable(): Promise<void>;
   status(): Promise<ServiceStatus>;
   /** Restarts only a running daemon; a stopped one stays stopped. */

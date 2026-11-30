@@ -47,34 +47,82 @@ export function renderDaemonEnabled(
       ),
     );
   } else {
-    const label = serviceModeLabel(serviceMode);
-    if (serviceMode === "system") {
-      writeOutput(
-        `${
-          green("✓")
-        } Daemon enabled as ${label} — starts automatically at boot`,
-      );
-    } else {
-      writeOutput(
-        `${
-          green("✓")
-        } Daemon enabled as ${label} — runs while you are logged in`,
-      );
-      writeOutput(
-        dim(
-          "  To start at boot: loginctl enable-linger $USER (Linux) or re-run with sudo (macOS)",
-        ),
-      );
-    }
-    for (const warning of warnings) {
-      writeOutput(`${yellow("⚠")} ${warning}`);
-    }
+    writeEnabledLines("Daemon", serviceMode);
+    writeWarnings(warnings);
   }
+}
+
+function writeEnabledLines(name: string, serviceMode: ServiceMode): void {
+  const label = serviceModeLabel(serviceMode);
+  if (serviceMode === "system") {
+    writeOutput(
+      `${
+        green("✓")
+      } ${name} enabled as ${label} — starts automatically at boot`,
+    );
+  } else {
+    writeOutput(
+      `${
+        green("✓")
+      } ${name} enabled as ${label} — runs while you are logged in`,
+    );
+    writeOutput(
+      dim(
+        "  To start at boot: loginctl enable-linger $USER (Linux) or re-run with sudo (macOS)",
+      ),
+    );
+  }
+}
+
+function writeWarnings(warnings: readonly string[]): void {
+  for (const warning of warnings) {
+    writeOutput(`${yellow("⚠")} ${warning}`);
+  }
+}
+
+export interface HostDaemonEnabledData {
+  readonly serviceMode: ServiceMode;
+  /** the user a system-wide host runs as; null for a per-user service */
+  readonly user: string | null;
+  readonly configFile: string;
+  readonly configCreated: boolean;
+  readonly configDir: string;
+  readonly dataDir: string;
+  /** the PATH the service was given; null when it keeps the service manager's */
+  readonly path: string | null;
+  readonly warnings: readonly string[];
+}
+
+export function renderHostDaemonEnabled(
+  data: HostDaemonEnabledData,
+  mode: OutputMode,
+): void {
+  if (mode === "json") {
+    // deno-lint-ignore no-console
+    console.log(JSON.stringify({ enabled: true, ...data }, null, 2));
+    return;
+  }
+  writeEnabledLines("Host daemon", data.serviceMode);
+  writeOutput(
+    `${dim("Config:")}     ${data.configFile}${
+      data.configCreated ? " (created with the defaults)" : ""
+    }`,
+  );
+  if (data.user !== null) {
+    writeOutput(`${dim("Serves:")}     ${data.user}'s workspaces`);
+  }
+  writeOutput(`${dim("Config dir:")} ${data.configDir}`);
+  writeOutput(`${dim("Data dir:")}   ${data.dataDir}`);
+  writeOutput(
+    `${dim("PATH:")}       ${data.path ?? "the service manager's default"}`,
+  );
+  writeWarnings(data.warnings);
 }
 
 export function renderDaemonDisabled(
   mode: OutputMode,
   serviceMode: ServiceMode,
+  name = "Daemon",
 ): void {
   if (mode === "json") {
     // deno-lint-ignore no-console
@@ -88,7 +136,7 @@ export function renderDaemonDisabled(
   } else {
     const label = serviceModeLabel(serviceMode);
     writeOutput(
-      `${green("✓")} Daemon disabled — ${label} definition removed`,
+      `${green("✓")} ${name} disabled — ${label} definition removed`,
     );
   }
 }
@@ -97,6 +145,7 @@ export function renderDaemonStatus(
   status: ServiceStatus,
   mode: OutputMode,
   serviceMode: ServiceMode,
+  enableCommand = "swamp serve daemon enable",
 ): void {
   if (mode === "json") {
     // deno-lint-ignore no-console
@@ -111,9 +160,7 @@ export function renderDaemonStatus(
       `${dim(`Status (${label}):`)} ${dim("not configured")}`,
     );
     writeOutput(
-      `${dim("Run")} ${bold("swamp serve daemon enable")} ${
-        dim("to set up the daemon")
-      }`,
+      `${dim("Run")} ${bold(enableCommand)} ${dim("to set up the daemon")}`,
     );
     return;
   }

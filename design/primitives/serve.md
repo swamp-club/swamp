@@ -2556,6 +2556,9 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   files, certificate contents, webhook secrets, datastore-dependent limits)
   still run only when the daemon starts. Linux without `systemctl` is refused with a
   pointer to file a feature request. Worker daemons have parallel schedulers.
+  A serve host has its own unit beside serve's, installed by `swamp serve host
+  daemon`: see
+  [serve workspaces §Running it as a service](../surfaces/serve-workspaces.md#running-it-as-a-service).
 
   **User vs system scope:** system services (`multi-user.target`) start at
   boot. User services (`default.target`, launchd agents) run only while the

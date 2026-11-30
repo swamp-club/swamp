@@ -94,13 +94,24 @@ const RecordSchema = z.object({
   repoId: z.string().min(1).nullable(),
 }).strict();
 
-/**
- * the caller holds the host state lock; a folder the host did not make, or one
- * no longer holding the repo it made, is refused and never adopted or removed
- */
-export async function resolveRootWorkspace(
-  deps: RootWorkspaceDeps,
-): Promise<RootWorkspace> {
+/** what a start would do for its root workspace */
+export type RootWorkspacePlan =
+  | {
+    readonly kind: "registered";
+    readonly folder: string;
+    /** its record is pending; a start finishes it with this repoId */
+    readonly pendingRepoId: string | null;
+  }
+  | {
+    readonly kind: "create";
+    readonly location: string;
+    readonly leftFolder: string | null;
+  };
+
+/** refuses what a start refuses, and changes nothing */
+export async function planRootWorkspace(
+  deps: Omit<RootWorkspaceDeps, "creator">,
+): Promise<RootWorkspacePlan> {
   const realPath = deps.realPath ?? realPathOrSelf;
   const repoIdentity = deps.repoIdentity ?? folderRepoIdentity;
   const recordFile = join(deps.stateDir, ROOT_WORKSPACE_RECORD_FILE);
@@ -147,15 +158,10 @@ export async function resolveRootWorkspace(
         [entry.path],
       );
     }
-    // a create that registered before its record was finished
-    if (pendingAdopted) {
-      await writeRecord(recordFile, { folder, repoId: identity.repoId });
-    }
     return {
-      name: ROOT_WORKSPACE_NAME,
+      kind: "registered",
       folder,
-      created: false,
-      leftFolder: null,
+      pendingRepoId: pendingAdopted ? identity.repoId : null,
     };
   }
 
@@ -175,7 +181,35 @@ export async function resolveRootWorkspace(
       await entryExists(record.folder)
     ? record.folder
     : null;
+  return { kind: "create", location, leftFolder };
+}
 
+/**
+ * the caller holds the host state lock; a folder the host did not make, or one
+ * no longer holding the repo it made, is refused and never adopted or removed
+ */
+export async function resolveRootWorkspace(
+  deps: RootWorkspaceDeps,
+): Promise<RootWorkspace> {
+  const realPath = deps.realPath ?? realPathOrSelf;
+  const repoIdentity = deps.repoIdentity ?? folderRepoIdentity;
+  const recordFile = join(deps.stateDir, ROOT_WORKSPACE_RECORD_FILE);
+  const plan = await planRootWorkspace(deps);
+  if (plan.kind === "registered") {
+    const { folder, pendingRepoId } = plan;
+    // a create that registered before its record was finished
+    if (pendingRepoId !== null) {
+      await writeRecord(recordFile, { folder, repoId: pendingRepoId });
+    }
+    return {
+      name: ROOT_WORKSPACE_NAME,
+      folder,
+      created: false,
+      leftFolder: null,
+    };
+  }
+
+  const { location, leftFolder } = plan;
   await writeRecord(recordFile, { folder: location, repoId: null });
   let made: string;
   try {
