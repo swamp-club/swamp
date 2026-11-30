@@ -98,7 +98,7 @@ export function platformRefusal(
   return null;
 }
 
-/** The platform each capability arrived in; a new capability must name its own. */
+/** The platform each capability arrived in. */
 export const CAPABILITY_PLATFORM: Readonly<
   Record<AppReadCapability, PlatformRequirement>
 > = {
@@ -119,7 +119,6 @@ function covers(
     : declared.minor >= needed.minor;
 }
 
-/** Why `app.yaml` claims an older platform than a capability it names, or null. */
 export function declaredPlatformProblem(app: {
   readonly platform: PlatformRequirement;
   readonly capabilities: readonly string[];

@@ -369,7 +369,6 @@ async function runVite(
   throw new UserError(missingBunMessage(mise));
 }
 
-/** What `app.yaml` says about the platform it needs and the capabilities it asks for. */
 export interface AppPlatformDeclaration {
   readonly platform: PlatformRequirement;
   readonly capabilities: readonly string[];
