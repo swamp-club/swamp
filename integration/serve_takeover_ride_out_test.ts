@@ -44,7 +44,7 @@ import { removeTempDir } from "../src/infrastructure/datastore_v3/serve_upstream
 import { ServeUpstreamState } from "../src/infrastructure/datastore_v3/serve_upstream_state.ts";
 import { SqliteCommitOutbox } from "../src/infrastructure/datastore_v3/sqlite_commit_outbox.ts";
 import { SqliteCommitStore } from "../src/infrastructure/datastore_v3/sqlite_commit_store.ts";
-import { withServer, writer } from "./serve_datastore_api_harness.ts";
+import { modelKey, withServer, writer } from "./serve_datastore_api_harness.ts";
 
 const NO_SYNC = {
   syncFile: () => Promise.resolve(),
@@ -154,6 +154,68 @@ Deno.test({
         await outbox.close();
         await store.close();
         await removeTempDir(dir);
+      }
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "serve takeover: a member's lock request granted while the follower lost the leader is cancelled, asked for again, and serve holds only the lease the member got",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withServer(writer(), async (server) => {
+      const origin = new URL(server.url).origin;
+      let lockPosts = 0;
+      const methods: string[] = [];
+      const client = new ServeDatastoreClient({
+        baseUrl: origin,
+        token: "alice-token",
+        fetch: async (input, init) => {
+          const url = new URL(input instanceof Request ? input.url : input);
+          const method = init?.method ?? "GET";
+          if (url.pathname.includes("/locks")) methods.push(method);
+          const reply = await fetch(input, init);
+          if (method === "POST" && url.pathname.endsWith("/locks")) {
+            lockPosts++;
+            if (lockPosts === 1) {
+              assertEquals(reply.status, 201);
+              await reply.body?.cancel();
+              return notLeader(true);
+            }
+          }
+          return reply;
+        },
+        delay: () => Promise.resolve(),
+      });
+      try {
+        const lockKey = modelKey(server);
+        const reply = await client.acquireLock(
+          lockKey,
+          30_000,
+          0,
+          new AbortController().signal,
+        );
+        assertEquals(reply.acquired, true);
+        assertEquals(methods, ["POST", "DELETE", "POST"]);
+        const held = server.locks.list().filter((lease) =>
+          lease.lockKey === lockKey
+        );
+        assertEquals(held.length, 1);
+        if (!reply.acquired) throw new Error("not acquired");
+        assertEquals(
+          server.locks.lease("user:caller", reply.lease.leaseId)?.view.leaseId,
+          reply.lease.leaseId,
+        );
+        await client.releaseLock(
+          reply.lease.leaseId,
+          new AbortController().signal,
+        );
+        assertEquals(server.locks.size, 0);
+      } finally {
+        clearServeUnreachableLatches();
+        client.close();
       }
     });
   },
