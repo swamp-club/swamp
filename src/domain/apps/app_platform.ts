@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { z } from "zod";
+import type { AppReadCapability } from "@swamp-club/app-sdk/capabilities";
 
 /** Where serve answers for the app platform: `/app-platform/<major>/<file>`. */
 export const APP_PLATFORM_PATH = "/app-platform";
@@ -93,6 +94,46 @@ export function platformRefusal(
     return `It needs app platform ${
       formatRequirement(requirement)
     }, and this swamp has ${match.major}.${match.minor}. Upgrade swamp.`;
+  }
+  return null;
+}
+
+/** The platform each capability arrived in; a new capability must name its own. */
+export const CAPABILITY_PLATFORM: Readonly<
+  Record<AppReadCapability, PlatformRequirement>
+> = {
+  "runs:read": { major: 1, minor: 0 },
+  "data:read": { major: 1, minor: 0 },
+  "catalog:read": { major: 1, minor: 0 },
+  "health:read": { major: 1, minor: 0 },
+  "workers:read": { major: 1, minor: 0 },
+  "federation:read": { major: 1, minor: 6 },
+};
+
+function covers(
+  declared: PlatformRequirement,
+  needed: PlatformRequirement,
+): boolean {
+  return declared.major !== needed.major
+    ? declared.major > needed.major
+    : declared.minor >= needed.minor;
+}
+
+/** Why `app.yaml` claims an older platform than a capability it names, or null. */
+export function declaredPlatformProblem(app: {
+  readonly platform: PlatformRequirement;
+  readonly capabilities: readonly string[];
+}): string | null {
+  for (const capability of app.capabilities) {
+    const needed = Object.hasOwn(CAPABILITY_PLATFORM, capability)
+      ? CAPABILITY_PLATFORM[capability as AppReadCapability]
+      : undefined;
+    if (needed !== undefined && !covers(app.platform, needed)) {
+      const version = formatRequirement(needed);
+      return `It asks for ${capability}, added in app platform ${version}, but app.yaml declares platform ${
+        formatRequirement(app.platform)
+      }. Set platform: "${version}" in app.yaml.`;
+    }
   }
   return null;
 }

@@ -40,6 +40,7 @@ import {
 } from "../../domain/apps/app_launch.ts";
 import type { LibSwampContext } from "../context.ts";
 import {
+  declaredPlatformProblem,
   formatRequirement,
   type HeldPlatform,
   platformRefusal,
@@ -83,6 +84,8 @@ export interface AppSummary {
   readonly platform: string;
   /** Why this swamp cannot run it, when its platform is not one it serves. */
   readonly platformProblem?: string;
+  /** Set when `app.yaml` claims an older platform than a capability it names. */
+  readonly declaredPlatformProblem?: string;
 }
 
 export interface AppListData {
@@ -105,6 +108,10 @@ async function summarize(
   const platformProblem = held === undefined
     ? null
     : platformRefusal(requirement, held);
+  const declared = declaredPlatformProblem({
+    platform: requirement,
+    capabilities: app.descriptor.capabilities,
+  });
   return {
     name: app.descriptor.name,
     title: app.descriptor.title,
@@ -123,6 +130,7 @@ async function summarize(
       : {}),
     platform: formatRequirement(requirement),
     ...(platformProblem !== null ? { platformProblem } : {}),
+    ...(declared !== null ? { declaredPlatformProblem: declared } : {}),
   };
 }
 
@@ -179,7 +187,7 @@ export type AppApproveEvent =
 
 export async function* appApprove(
   _ctx: LibSwampContext,
-  deps: Pick<AppDeps, "catalog" | "approvals" | "now">,
+  deps: Pick<AppDeps, "catalog" | "approvals" | "now" | "platforms">,
   input: AppApproveInput,
 ): AsyncIterable<AppApproveEvent> {
   yield* withGeneratorSpan(
@@ -200,6 +208,21 @@ export async function* appApprove(
           ),
         };
         return;
+      }
+      if (deps.platforms !== undefined) {
+        const refusal = platformRefusal(
+          platformRequirement(app.descriptor.platform),
+          await deps.platforms(),
+        );
+        if (refusal !== null) {
+          yield {
+            kind: "error",
+            error: validationFailed(
+              `${input.name} cannot be enabled here. ${refusal}`,
+            ),
+          };
+          return;
+        }
       }
       const approvedAt = deps.now().toISOString();
       await deps.approvals.save({

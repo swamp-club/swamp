@@ -59,7 +59,11 @@ import {
   renderAppRevoke,
 } from "../../presentation/renderers/app.ts";
 import { bunCommands, missingBunMessage, usesMise } from "./app_toolchain.ts";
-import { platformRequirement } from "../../domain/apps/app_platform.ts";
+import {
+  declaredPlatformProblem,
+  type PlatformRequirement,
+  platformRequirement,
+} from "../../domain/apps/app_platform.ts";
 import type { InstalledApp } from "../../domain/apps/app_catalog.ts";
 import { writeAppPlatform } from "../../libswamp/apps/platform_files.ts";
 import type {
@@ -306,6 +310,7 @@ async function appFolder(dir: string | undefined): Promise<{
   platformMajor: number;
   /** Whether `app.yaml` names a platform rather than taking the default. */
   declaresPlatform: boolean;
+  declared: AppPlatformDeclaration;
 }> {
   const folder = resolve(dir ?? ".");
   const path = join(folder, APP_DESCRIPTOR_FILE);
@@ -321,11 +326,13 @@ async function appFolder(dir: string | undefined): Promise<{
     );
   }
   const descriptor = parseAppDescriptor(text, path);
+  const platform = platformRequirement(descriptor.platform);
   return {
     folder,
     name: descriptor.name,
-    platformMajor: platformRequirement(descriptor.platform).major,
+    platformMajor: platform.major,
     declaresPlatform: /^platform\s*:/m.test(text),
+    declared: { platform, capabilities: descriptor.capabilities },
   };
 }
 
@@ -362,21 +369,32 @@ async function runVite(
   throw new UserError(missingBunMessage(mise));
 }
 
+/** What `app.yaml` says about the platform it needs and the capabilities it asks for. */
+export interface AppPlatformDeclaration {
+  readonly platform: PlatformRequirement;
+  readonly capabilities: readonly string[];
+}
+
 /** Plain sentences without `{`, so the logger prints them as they are. */
 export function appBuildWarnings(
   major: number,
   heldMinor: number | undefined,
   declaresPlatform: boolean,
+  declared: AppPlatformDeclaration,
 ): string[] {
+  const shortfall = declaredPlatformProblem(declared);
+  const tooOld = shortfall === null ? [] : [shortfall];
   if (heldMinor === undefined) {
     return [
       `This swamp carries no build of app platform ${major}, so the app's kit types and dev build are missing. A source checkout builds it with: deno run build-app-platform`,
+      ...tooOld,
     ];
   }
-  if (declaresPlatform) return [];
+  if (declaresPlatform) return tooOld;
   const held = `${major}.${heldMinor}`;
   return [
     `app.yaml names no platform, so any swamp with platform ${major} will open the app, even one older than the ${held} this swamp holds. Add platform: "${held}" to app.yaml.`,
+    ...tooOld,
   ];
 }
 
@@ -386,14 +404,14 @@ const appBuildCommand = new Command()
   .arguments("[path:string]")
   .action(async function (options: AnyOptions, dir?: string) {
     const cliCtx = createContext(options as GlobalOptions, ["app", "build"]);
-    const { folder, name, platformMajor, declaresPlatform } = await appFolder(
-      dir,
-    );
+    const { folder, name, platformMajor, declaresPlatform, declared } =
+      await appFolder(dir);
     const platform = await writeAppPlatform(folder, platformMajor);
     const warnings = appBuildWarnings(
       platformMajor,
       platform.minor,
       declaresPlatform,
+      declared,
     );
     for (const warning of warnings) cliCtx.logger.warn(warning);
     const child = await runVite(folder, ["build"]);
@@ -452,15 +470,15 @@ const appDevCommand = new Command()
       repoDir: resolveRepoDir(options.repoDir),
       outputMode: cliCtx.outputMode,
     });
-    const { folder, name, platformMajor, declaresPlatform } = await appFolder(
-      dir,
-    );
+    const { folder, name, platformMajor, declaresPlatform, declared } =
+      await appFolder(dir);
     const platform = await writeAppPlatform(folder, platformMajor);
     for (
       const warning of appBuildWarnings(
         platformMajor,
         platform.minor,
         declaresPlatform,
+        declared,
       )
     ) {
       cliCtx.logger.warn(warning);

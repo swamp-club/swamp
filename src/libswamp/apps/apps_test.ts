@@ -28,6 +28,8 @@ import {
   type AppDeps,
   appLaunch,
   type AppLaunchData,
+  appList,
+  type AppListData,
   appRevoke,
 } from "./apps.ts";
 
@@ -176,4 +178,109 @@ Deno.test("appApprove: reports the key it approved", async () => {
     },
   );
   assertEquals(key, capabilityKey(descriptor, "local"));
+});
+
+async function approveWith(
+  appDeps: AppDeps,
+): Promise<{ failure: string | null; saved: number }> {
+  let saved = 0;
+  const failure = await failureOf(
+    appApprove(
+      createLibSwampContext(),
+      {
+        ...appDeps,
+        approvals: {
+          ...appDeps.approvals,
+          save: () => {
+            saved++;
+            return Promise.resolve();
+          },
+        },
+      },
+      { name: descriptor.name, approvedBy: "user:a" },
+    ),
+  );
+  return { failure, saved };
+}
+
+const future = { ...descriptor, platform: "1.99" };
+
+Deno.test("appApprove: refuses an app whose platform this swamp does not hold, and saves nothing", async () => {
+  const { failure, saved } = await approveWith({
+    ...deps({ descriptor: future }, false),
+    platforms: () => Promise.resolve([{ major: 1, minor: 6 }]),
+  });
+  assertEquals(
+    failure,
+    "@acme/cost cannot be enabled here. It needs app platform 1.99, and this swamp has 1.6. Upgrade swamp.",
+  );
+  assertEquals(saved, 0);
+});
+
+Deno.test("appApprove: approves an app whose platform this swamp holds", async () => {
+  const { failure, saved } = await approveWith({
+    ...deps({ descriptor: { ...descriptor, platform: "1.6" } }, false),
+    platforms: () => Promise.resolve([{ major: 1, minor: 6 }]),
+  });
+  assertEquals(failure, null);
+  assertEquals(saved, 1);
+});
+
+Deno.test("appApprove: without the held platforms the platform is not checked", async () => {
+  const { failure, saved } = await approveWith(
+    deps({ descriptor: future }, false),
+  );
+  assertEquals(failure, null);
+  assertEquals(saved, 1);
+});
+
+async function listed(appDeps: AppDeps): Promise<AppListData> {
+  let data: AppListData | undefined;
+  await consumeStream(appList(createLibSwampContext(), appDeps), {
+    completed: (e) => {
+      data = e.data;
+    },
+    error: (e) => {
+      throw new Error(e.error.message);
+    },
+  });
+  assert(data !== undefined);
+  return data;
+}
+
+Deno.test("appList: notes an app.yaml that claims an older platform than a capability needs, without refusing it", async () => {
+  const misdeclared = {
+    ...descriptor,
+    platform: 1,
+    capabilities: ["federation:read"],
+  };
+  for (
+    const platforms of [
+      undefined,
+      () => Promise.resolve([{ major: 1, minor: 6 }]),
+    ]
+  ) {
+    const [app] = (await listed({
+      ...deps({ descriptor: misdeclared }, false),
+      ...(platforms !== undefined ? { platforms } : {}),
+    })).apps;
+    assertEquals(
+      app.declaredPlatformProblem,
+      'It asks for federation:read, added in app platform 1.6, but app.yaml declares platform 1. Set platform: "1.6" in app.yaml.',
+    );
+    assertEquals(app.platformProblem, undefined);
+  }
+});
+
+Deno.test("appList: an app.yaml that covers its capabilities has no note", async () => {
+  const [app] = (await listed(
+    deps({
+      descriptor: {
+        ...descriptor,
+        platform: "1.6",
+        capabilities: ["federation:read"],
+      },
+    }, false),
+  )).apps;
+  assertEquals("declaredPlatformProblem" in app, false);
 });

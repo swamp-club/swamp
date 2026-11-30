@@ -47,21 +47,39 @@ Deno.test("appCommand: approve and revoke can act on a server", () => {
   }
 });
 
+const READS_RUNS = {
+  platform: { major: 1, minor: 0 },
+  capabilities: ["runs:read"],
+};
+const MISDECLARED = {
+  platform: { major: 1, minor: 0 },
+  capabilities: ["federation:read"],
+};
+const TOO_OLD =
+  'It asks for federation:read, added in app platform 1.6, but app.yaml declares platform 1. Set platform: "1.6" in app.yaml.';
+
 Deno.test("appBuildWarnings: an app.yaml without a platform is told the minor this swamp holds", () => {
-  const [warning, ...rest] = appBuildWarnings(1, 4, false);
+  const [warning, ...rest] = appBuildWarnings(1, 4, false, READS_RUNS);
   assertEquals(rest, []);
   assertStringIncludes(warning, 'Add platform: "1.4" to app.yaml.');
   assertEquals(warning.includes("{"), false);
 });
 
 Deno.test("appBuildWarnings: a declared platform builds without a warning", () => {
-  assertEquals(appBuildWarnings(1, 4, true), []);
+  assertEquals(appBuildWarnings(1, 4, true, READS_RUNS), []);
 });
 
 Deno.test("appBuildWarnings: a swamp without the platform's build says so", () => {
-  const warnings = appBuildWarnings(1, undefined, false);
+  const warnings = appBuildWarnings(1, undefined, false, READS_RUNS);
   assertEquals(warnings.length, 1);
   assertStringIncludes(warnings[0], "no build of app platform 1");
+});
+
+Deno.test("appBuildWarnings: a platform older than a capability needs is warned on every branch", () => {
+  assertEquals(appBuildWarnings(1, 6, true, MISDECLARED), [TOO_OLD]);
+  assertEquals(appBuildWarnings(1, 6, false, MISDECLARED)[1], TOO_OLD);
+  assertEquals(appBuildWarnings(1, undefined, true, MISDECLARED)[1], TOO_OLD);
+  assertEquals(TOO_OLD.includes("{"), false);
 });
 
 Deno.test("appCommand: approve takes --force as an alias for --yes", () => {

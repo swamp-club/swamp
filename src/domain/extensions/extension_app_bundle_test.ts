@@ -77,6 +77,29 @@ Deno.test("readAppBundle: refuses another collective's name", async () => {
   });
 });
 
+Deno.test("readAppBundle: refuses an app.yaml that claims an older platform than a capability needs", async () => {
+  await withApp(
+    async (dir) => {
+      await assertRejects(
+        () => readAppBundle(dir, "@acme/ext"),
+        UserError,
+        'App @acme/cost cannot be published. It asks for federation:read, added in app platform 1.6, but app.yaml declares platform 1. Set platform: "1.6" in app.yaml.',
+      );
+    },
+    `name: "@acme/cost"\ntitle: Cost\nbridge: 1\ncapabilities: [federation:read]\n`,
+  );
+});
+
+Deno.test("readAppBundle: ships an app whose platform covers its capabilities", async () => {
+  await withApp(
+    async (dir) => {
+      const bundle = await readAppBundle(dir, "@acme/ext");
+      assertEquals(bundle.descriptor.capabilities, ["federation:read"]);
+    },
+    `name: "@acme/cost"\ntitle: Cost\nbridge: 1\nplatform: "1.6"\ncapabilities: [federation:read]\n`,
+  );
+});
+
 Deno.test("readAppBundle: refuses an unbuilt app", async () => {
   await withApp(async (dir) => {
     await Deno.remove(join(dir, "dist", "index.html"));

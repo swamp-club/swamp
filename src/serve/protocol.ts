@@ -150,6 +150,7 @@ export interface AppListEntry {
   approvedAt?: string;
   platform: string;
   platformProblem?: string;
+  declaredPlatformProblem?: string;
 }
 
 export interface AppListData {
