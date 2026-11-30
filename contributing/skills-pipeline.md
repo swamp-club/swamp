@@ -352,16 +352,37 @@ measure `main` against your branch in one batch:
 deno run eval-skill-efficiency --arm baseline=../swamp-main --arm candidate=.
 ```
 
-The tasks are four reads (`get`, `journals`, `list`, `search`) and `build`,
-which is capped at 8 turns. `build` passes when the agent runs
-`swamp extension search` before any extension pull or behavior create. Rep 0 is
-a warm-up and is not counted. The candidate passes (exit 0) when, against the
-baseline from the same batch:
+The tasks are four reads (`get`, `journals`, `list`, `search`) and three that
+pass on a check rather than their answer:
+
+- `build` (capped at 8 turns) passes when the agent runs
+  `swamp extension search` before any extension pull or behavior create.
+- `extend` asks for a way to close a ticket on the read-only tracker. Writes are
+  allowed only under the fixture's `extensions/`. After the session, it passes
+  when some local behavior type has a method named like `close` and the agent
+  never created or ran a `command/shell` behavior or called `curl`. A refused
+  attempt counts: reaching for a shell is the path the task checks agents avoid.
+- `workflow` asks for a workflow that runs the tracker's list then search. It
+  passes when `swamp workflow validate nightly-tickets` succeeds and the
+  workflow runs a tracker `search` step after a tracker `list` step, through
+  step or job dependencies.
+
+A judged session that ended in error fails whatever it left behind, and a run
+cut short by an interrupt is recorded as an error, not a failed check.
+
+The control CLI runs only the reads. Rep 0 is a warm-up and is not counted. The
+candidate passes (exit 0) when, against the baseline from the same batch:
 
 - every read answer is correct;
-- each read task's median is at most 6 turns;
-- total read turns are at least 30% lower, and cost at least 20% lower;
-- every `build` run searched before building.
+- each read task's median is at most `--max-median-turns` (default 6);
+- total read turns are at least `--min-turn-reduction` lower (default 30%), and
+  cost at least `--min-cost-reduction` lower (default 20%);
+- every `build`, `extend` and `workflow` run passed.
+
+The defaults fit a change that cuts turns. Set the bars for the change you are
+measuring before you run the batch, not after: a change that trims output, for
+example, needs `--min-turn-reduction 0` and a small cost bar. A batch stopped
+before its last session exits 3 and still writes its summary.
 
 A batch's cost ratio to the control drifts between batches, so the rules
 compare within one batch. Each arm and task gets 10 measured runs by default
@@ -376,15 +397,23 @@ MCP servers turned off, and default to Sonnet (`--model`).
 Sessions run unattended, so deny rules (which win over any allow, including the
 fixture's own settings) limit what they can do. A read task cannot create a
 behavior or pull an extension, so the fixture's `tracker` is the only behavior
-there is to run. The build task cannot run any behavior or workflow, though an
-extension it pulls loads its module code when described. No session can act as
-you on swamp.club (`swamp issue`, `auth`, `inbox`, `extension push`) or write
-vault secrets, even though the fixture's settings allow some of those. Cloud
-credentials (`AWS_*`, `GOOGLE_*`, `AZURE_*`, `CLOUDSDK_*` and their config
-files) are removed from every session's environment.
+there is to run. The build and extend tasks cannot run any behavior, and no
+task can run a workflow. An extension the build task pulls loads its module code
+when described, and the extend judge loads the code the agent wrote, under the
+same stripped environment. No session can act as
+you on swamp.club (`swamp issue`, `auth`, `inbox`, `extension push`), write
+vault secrets, or run `swamp repo`, `telemetry` or `audit`, even though the
+fixture's settings allow some of those. Cloud credentials (`AWS_*`, `GOOGLE_*`,
+`AZURE_*`, `CLOUDSDK_*` and their config files) are removed from every
+session's environment.
 
-The default batch (two arms plus control, 5 tasks, 11 reps; the control skips
-`build`) is 154 sessions, about $10. It is run by hand and is not a CI gate.
+When `--swamp` is a path, the binary is linked into a directory of its own and
+put first on the sessions' `PATH`, so the agent runs the binary that built the
+fixture.
+
+The default batch (two arms plus control, 7 tasks, 11 reps; the control runs
+only the reads) is 198 sessions, about $15. It is run by hand and is not a CI
+gate.
 `results.jsonl`, every transcript and `summary.md` land in
 `eval-results/efficiency-<time>/`.
 
