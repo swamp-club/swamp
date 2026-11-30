@@ -192,6 +192,7 @@ export class HubLinkStore {
 export interface FederationMemberLink {
   readonly links: HubLinkStore;
   readonly configuredHubUrl: string;
+  readonly joinTokenFileSet: boolean;
 }
 
 function parseClaim(

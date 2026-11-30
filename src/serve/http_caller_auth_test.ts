@@ -581,3 +581,62 @@ Deno.test("authenticateHttpCaller: a request that presents no credential does no
   }
   assertEquals(checkIpBurst(ip).allowed, true);
 });
+
+Deno.test("authenticateHttpCaller: while this node cannot check a credential, a dashboard session is answered not_ready and kept", async () => {
+  resetRateLimitState();
+  const store = sessionStore();
+  const session = store.add();
+  const auth = sessionAuth(store, {
+    ok: false,
+    error: "Authentication failed",
+    reason: "no-definition",
+  });
+  for (let attempt = 0; attempt < 7; attempt++) {
+    const response = await authenticateHttpCaller(
+      cookieRequest(session.id, DASHBOARD_ORIGIN),
+      "203.0.113.9",
+      {
+        authMode: "token",
+        authenticate: rejectBearer,
+        dashboardSession: auth,
+        authorizes: () => false,
+      },
+    );
+    assertInstanceOf(response, Response);
+    assertEquals(response.status, 503);
+    assertEquals((await response.json()).code, "not_ready");
+  }
+  assertEquals(auth.asked, []);
+  assertEquals(store.sessions.has(session.id), true);
+});
+
+Deno.test("authenticateHttpCaller: not_ready refusals charge neither the IP burst nor the token's failed attempts", async () => {
+  resetRateLimitState();
+  const ip = "203.0.113.10";
+  let authorizing = false;
+  const deps = {
+    authMode: "token",
+    authenticate: () =>
+      Promise.resolve<ServerTokenAuthResult>({
+        ok: false,
+        error: "Authentication failed",
+        reason: "secret-mismatch",
+      }),
+    authorizes: () => authorizing,
+  };
+  const req = () =>
+    new Request("https://serve.test/api/v1/request", {
+      method: "POST",
+      headers: { authorization: "Bearer member.wrong" },
+    });
+  // one past the IP burst of 50
+  for (let attempt = 0; attempt < 51; attempt++) {
+    const refused = await authenticateHttpCaller(req(), ip, deps);
+    assertInstanceOf(refused, Response);
+    assertEquals(refused.status, 503);
+  }
+  authorizing = true;
+  const checked = await authenticateHttpCaller(req(), ip, deps);
+  assertInstanceOf(checked, Response);
+  assertEquals(checked.status, 401);
+});

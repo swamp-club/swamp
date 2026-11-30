@@ -52,11 +52,42 @@ function colorState(state: HubLinkState): string {
   }
 }
 
+const SET_TOKEN_HINT =
+  "Not joined: set federation.join-token-file in serve.yaml to a token minted on the hub, then restart serve.";
+
+const REFUSED_JOIN_HINTS: Record<string, string> = {
+  name_taken:
+    "The hub refused the join: a live member already has this name. Remove it on the hub, or set a join-token-file minted for another name, then restart serve.",
+  join_refused:
+    "The hub refused the join token (used, expired, revoked or unknown). Mint a new one, set it as the join-token-file, then restart serve.",
+};
+
+// the newest serve decides: an older instance's refusal is stale once a later serve started
+function newestResult(instances: readonly HubLinkInstance[]): string | null {
+  let newest: HubLinkInstance | undefined;
+  for (const instance of instances) {
+    if (newest === undefined || instance.startedAt > newest.startedAt) {
+      newest = instance;
+    }
+  }
+  return newest?.result ?? null;
+}
+
+function unjoinedHint(link: HubLinkView): string {
+  if (link.joinTokenFileSet === false) return SET_TOKEN_HINT;
+  const result = newestResult(link.instances);
+  if (result !== null && Object.hasOwn(REFUSED_JOIN_HINTS, result)) {
+    return REFUSED_JOIN_HINTS[result];
+  }
+  // undefined: a serve from before joinTokenFileSet, which cannot say
+  if (link.joinTokenFileSet === undefined) return SET_TOKEN_HINT;
+  return "Not joined yet: serve.yaml names a join-token-file. Start (or restart) serve to join, as federation is read only at startup; a running serve's log says why it has not joined.";
+}
+
 const STATE_HINTS: Record<HubLinkState, string | undefined> = {
   joined: undefined,
   joining: "A join is in flight; check again shortly.",
-  unjoined:
-    "Not joined: set federation.join-token-file in serve.yaml to a token minted on the hub, then restart serve.",
+  unjoined: undefined,
   refused:
     "The hub removed this serve or revoked its credential; set a new join-token-file and restart serve to join again.",
   mismatched:
@@ -118,7 +149,9 @@ export function renderHubLink(
   lines.push(key("Instances"));
   if (link.instances.length === 0) lines.push(dim("  none"));
   for (const instance of link.instances) lines.push(instanceLine(instance));
-  const hint = STATE_HINTS[link.state];
+  const hint = link.state === "unjoined"
+    ? unjoinedHint(link)
+    : STATE_HINTS[link.state];
   if (hint !== undefined) lines.push("", dim(hint));
   writeOutput(lines.join("\n"));
 }

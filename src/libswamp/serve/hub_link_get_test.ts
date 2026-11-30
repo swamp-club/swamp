@@ -59,6 +59,7 @@ Deno.test("hubLinkGet: reports the link, the configured hub and every instance",
         listInstances: () => Promise.resolve(instances),
       },
       configuredHubUrl: "https://hub.example.com",
+      joinTokenFileSet: true,
     })
   ) events.push(event);
   const completed = events.find((e) => e.kind === "completed");
@@ -72,6 +73,7 @@ Deno.test("hubLinkGet: reports the link, the configured hub and every instance",
     memberId: MEMBER_ID,
     joinedAt: "2026-11-26T12:00:00.000Z",
     instances,
+    joinTokenFileSet: true,
   });
 });
 
@@ -84,6 +86,7 @@ Deno.test("hubLinkGet: a store failure is an error event, never a rejection", as
         listInstances: () => Promise.resolve([]),
       },
       configuredHubUrl: "https://hub.example.com",
+      joinTokenFileSet: false,
     })
   ) events.push(event);
   const error = events.find((e) => e.kind === "error");
@@ -102,10 +105,32 @@ Deno.test("hubLinkGet: a joining link's joinId is never reported", async () => {
         listInstances: () => Promise.resolve([]),
       },
       configuredHubUrl: "https://hub.example.com",
+      joinTokenFileSet: true,
     })
   ) events.push(event);
   const completed = events.find((e) => e.kind === "completed");
   assert(completed?.kind === "completed");
   assertEquals(completed.data.state, "joining");
   assert(!JSON.stringify(events).includes(joinId));
+});
+
+Deno.test("hubLinkGet: reports whether serve.yaml names a join-token-file, never its path", async () => {
+  for (const joinTokenFileSet of [true, false]) {
+    const events = [];
+    for await (
+      const event of hubLinkGet(createLibSwampContext(), {
+        links: {
+          readLink: () => Promise.resolve(HubLink.unjoined()),
+          listInstances: () => Promise.resolve([]),
+        },
+        configuredHubUrl: "https://hub.example.com",
+        joinTokenFileSet,
+      })
+    ) events.push(event);
+    const completed = events.find((e) => e.kind === "completed");
+    assert(completed?.kind === "completed");
+    assertEquals(completed.data.state, "unjoined");
+    assertEquals(completed.data.joinTokenFileSet, joinTokenFileSet);
+    assert(!JSON.stringify(events).includes("join-token"));
+  }
 });

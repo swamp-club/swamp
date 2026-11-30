@@ -36,6 +36,7 @@ export interface HubLinkReader {
 export interface HubLinkGetDeps {
   readonly links: HubLinkReader;
   readonly configuredHubUrl: string;
+  readonly joinTokenFileSet: boolean;
 }
 
 export type HubLinkGetEvent = FederationAdminEvent<HubLinkView>;
@@ -58,6 +59,7 @@ export function hubLinkGet(
         memberId: link.memberId,
         joinedAt: link.joinedAt,
         instances: await deps.links.listInstances(),
+        joinTokenFileSet: deps.joinTokenFileSet,
       };
     },
   );

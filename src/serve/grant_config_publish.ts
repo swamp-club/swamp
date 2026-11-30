@@ -18,6 +18,8 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
+import { withSpan } from "../infrastructure/tracing/mod.ts";
+import type { PolicyRebuildHold } from "../domain/access/policy_snapshot_loader.ts";
 
 const logger = getSwampLogger(["serve", "grant-config-publish"]);
 
@@ -54,29 +56,34 @@ export class GrantConfigPublish {
     this.#timer = options.timer ?? realTimer;
   }
 
-  async publish(): Promise<void> {
-    if (this.#confirmReplicated === undefined) return;
-    const timeoutMs = this.#timeoutMs();
-    const confirmed = this.#confirmReplicated();
-    let cancel: (() => void) | undefined;
-    try {
-      const outcome = await Promise.race([
-        confirmed.then(() => "confirmed" as const),
-        new Promise<"timeout">((done) => {
-          cancel = this.#timer.set(() => done("timeout"), timeoutMs);
-        }),
-      ]);
-      if (outcome === "timeout") {
+  publish(): Promise<void> {
+    const confirmReplicated = this.#confirmReplicated;
+    if (confirmReplicated === undefined) return Promise.resolve();
+    return withSpan("swamp.serve.grant_config.publish", {}, async (span) => {
+      const timeoutMs = this.#timeoutMs();
+      const confirmed = confirmReplicated();
+      let cancel: (() => void) | undefined;
+      try {
+        const outcome = await Promise.race([
+          confirmed.then(() => "confirmed" as const),
+          new Promise<"timeout">((done) => {
+            cancel = this.#timer.set(() => done("timeout"), timeoutMs);
+          }),
+        ]);
+        span.setAttributes({ "swamp.serve.grant_config.outcome": outcome });
+        if (outcome === "timeout") {
+          logger
+            .warn`The grant config was not confirmed replicated within ${timeoutMs}ms; it ships with the next sync`;
+          confirmed.catch(() => {});
+        }
+      } catch (error) {
+        span.setAttributes({ "swamp.serve.grant_config.outcome": "failed" });
         logger
-          .warn`The grant config was not confirmed replicated within ${timeoutMs}ms; it ships with the next sync`;
-        confirmed.catch(() => {});
+          .warn`Replicating the grant config failed; it ships with the next sync: ${error}`;
+      } finally {
+        cancel?.();
       }
-    } catch (error) {
-      logger
-        .warn`Replicating the grant config failed; it ships with the next sync: ${error}`;
-    } finally {
-      cancel?.();
-    }
+    });
   }
 
   /** held until it settles, so settled() can wait for it at shutdown */
@@ -99,7 +106,8 @@ export class GrantConfigPublish {
 
 export interface GrantConfigAtLeadSteps {
   readonly commit: () => Promise<void>;
-  readonly reconcile: () => Promise<void>;
+  /** writes without loading the policy, which the lead loads after these steps */
+  readonly reconcile: () => Promise<{ readonly status: string } | void>;
   readonly publish: GrantConfigPublish;
 }
 
@@ -110,7 +118,47 @@ export interface GrantConfigAtLeadSteps {
 export async function applyGrantConfigAtLead(
   steps: GrantConfigAtLeadSteps,
 ): Promise<void> {
-  await steps.commit();
-  await steps.reconcile();
+  await withSpan("swamp.serve.lead.grant_config.admins", {}, steps.commit);
+  await withSpan(
+    "swamp.serve.lead.grant_config.reconcile",
+    {},
+    async (span) => {
+      const outcome = await steps.reconcile();
+      if (outcome !== undefined) {
+        span.setAttributes({
+          "swamp.serve.lead.grant_config.reconcile_status": outcome.status,
+        });
+      }
+    },
+  );
   steps.publish.publishInBackground();
+}
+
+export interface LeadPolicyDeps {
+  readonly applyGrantConfig: () => Promise<void>;
+  readonly loader: { holdRebuilds(): PolicyRebuildHold };
+  /** runs one lead step, which logs a failure rather than throw it */
+  readonly step: (what: string, run: () => Promise<void>) => Promise<void>;
+}
+
+/**
+ * the lead's one policy build runs after its grant config's writes commit, so
+ * no release offers them before they land; a grant config that failed or was
+ * deferred still ends in it, since a takeover releases what a follower held
+ */
+export async function applyGrantConfigThenBuildPolicy(
+  deps: LeadPolicyDeps,
+): Promise<void> {
+  const rebuilds = deps.loader.holdRebuilds();
+  try {
+    await deps.step("applying the grant config", deps.applyGrantConfig);
+    await deps.step(
+      "building the policy from the latest grants",
+      async () => {
+        await rebuilds.load();
+      },
+    );
+  } finally {
+    rebuilds.cancel();
+  }
 }

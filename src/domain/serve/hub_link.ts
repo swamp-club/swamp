@@ -362,4 +362,6 @@ export interface HubLinkView {
   readonly memberId: string | null;
   readonly joinedAt: string | null;
   readonly instances: HubLinkInstance[];
+  /** serve.yaml names a join-token-file; absent from a serve that predates it */
+  readonly joinTokenFileSet?: boolean;
 }

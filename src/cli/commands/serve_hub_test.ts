@@ -172,11 +172,25 @@ Deno.test("serve hub: local mode reports the link and instances, and no credenti
     assertEquals(link.state, "joined");
     assertEquals(link.hubUrl, HUB);
     assertEquals(link.configuredHubUrl, HUB);
+    assertEquals(link.joinTokenFileSet, false);
     assertEquals(link.memberName, "edge");
     assertEquals(link.instances.length, 1);
     assert(!output.includes("swfm1."));
     assert(!output.includes(member.credential.toWire().split(".")[2]));
   });
+});
+
+Deno.test("serve hub: local mode reports that serve.yaml names a join-token-file, and not its path", async () => {
+  await withRepo(
+    `${MEMBER_YAML}  join-token-file: join-token.txt\n`,
+    async (dir) => {
+      const logs = await run(["--repo-dir", dir]);
+      const { link } = JSON.parse(logs.at(-1)!);
+      assertEquals(link.state, "unjoined");
+      assertEquals(link.joinTokenFileSet, true);
+      assert(!logs.join("\n").includes("join-token.txt"));
+    },
+  );
 });
 
 Deno.test("serve hub forget: a non-member's refusal does not point at --server, which forget lacks", async () => {
