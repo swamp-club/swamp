@@ -96,6 +96,8 @@ Usage:
   swamp-eval report <dir> [flags]          summarize the artifacts under dir
   swamp-eval cases [flags]                 print the materialized cases (no model calls)
   swamp-eval list-models                   print the model registry
+  swamp-eval efficiency --arm <name=checkout> [flags]
+                                           measure agent turns and cost per task (real claude -p sessions)
 
 Run "swamp-eval <command> -h" for a command's flags.
 `
@@ -114,6 +116,8 @@ func Main(ctx context.Context, args []string, env Env) int {
 		return casesCommand(args[1:], env)
 	case "list-models":
 		return listModelsCommand(args[1:], env)
+	case "efficiency":
+		return efficiencyCommand(ctx, args[1:], env)
 	case "-h", "-help", "--help", "help":
 		fmt.Fprint(env.Stdout, usage)
 		return ExitOK

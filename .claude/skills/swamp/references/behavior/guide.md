@@ -6,9 +6,15 @@ Work with swamp behaviors (formerly called models) through the CLI. Every
 
 ## Output Modes
 
-- **Execution** (`behavior run`): Use default log output. Results are persisted
-  in the datastore — use `report get --json` for structured detail (narrative,
-  schema, pointers) or `data query --json` for specific resources.
+- **Execution** (`behavior run`): Use `--json` when you need the result. Each
+  entry in `dataArtifacts` carries the JSON content it wrote in `attributes`, so
+  a read usually finishes in one command. An entry with no `attributes` (file or
+  log output) or with `attributesOmitted: true` (the run passed its size budget)
+  is read with
+  `swamp data query 'behavior("<name>") && name == "<data>"' --select content`.
+  Use log output to watch a long run; its results are persisted, so
+  `report get --json` gives structured detail (narrative, schema, pointers)
+  afterwards.
 - **Retrieval** (`behavior get`, `data query`, `report get`, `output search`):
   Use `--json` when you need structured data for action.
 - **Mutation** (`behavior create`, `behavior delete`): Use `--json` to capture
@@ -42,8 +48,8 @@ shared definitions referenced across multiple workflows.
   `swamp behavior create <type> <name> --json` first, then edit the scaffold at
   the returned `path`, preserving the assigned `id`.
 - **Never modify the `id` field** in an existing definition file.
-- **Verify CLI syntax**: Always run `swamp help behavior` to confirm exact flags
-  before executing — the output is structured JSON.
+- **Verify CLI syntax**: Always run `swamp help behavior create` to confirm
+  exact flags before creating — the output is structured JSON.
 
 ## Per-Input Disposable Instances
 
