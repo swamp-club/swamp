@@ -337,7 +337,7 @@ Deno.test("daemonRestartTargets: asks for the worker, serve and serve host sched
         return Promise.resolve({ restart: () => Promise.resolve("restarted") });
       },
     });
-    assertEquals(targets.map((t) => t.name), ["worker", "serve", "host"]);
+    assertEquals(targets.map((t) => t.name), ["worker", "serve", "serve host"]);
     assertEquals(await (await targets[0].scheduler()).restart(), "restarted");
     assertEquals(await (await targets[1].scheduler()).restart(), "not_running");
     assertEquals(await (await targets[2].scheduler()).restart(), "restarted");

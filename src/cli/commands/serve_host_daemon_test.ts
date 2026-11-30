@@ -249,10 +249,11 @@ Deno.test({
 
 Deno.test("enableHostDaemon: the API key file reaches the service by absolute path", async () => {
   await withFixture(async (f) => {
-    await f.enable({ clubApiKeyFile: "secrets/key" });
+    const enabled = await f.enable({ clubApiKeyFile: "secrets/key" });
     const path = f.scheduler.enabled!.env.SWAMP_API_KEY_FILE;
     assert(isAbsolute(path));
     assertEquals(path, resolve("secrets/key"));
+    assertEquals(enabled.apiKeyFile, path);
   });
 });
 
@@ -339,7 +340,11 @@ Deno.test("enableHostDaemon: refuses while a host run by hand holds the state lo
         await refused(f, f.enable()),
         "Another swamp serve host is running",
       );
-      assertEquals(f.scheduler.events, ["disable"]);
+      assertStringIncludes(
+        await refused(f, f.enable()),
+        "No host service is installed now",
+      );
+      assertEquals(f.scheduler.events, ["disable", "disable"]);
     } finally {
       lock.release();
     }

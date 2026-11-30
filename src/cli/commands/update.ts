@@ -368,7 +368,10 @@ export function daemonRestartTargets(
   return [
     { name: "worker", scheduler: () => orNotInstalled(factories.worker(mode)) },
     { name: "serve", scheduler: () => orNotInstalled(factories.serve(mode)) },
-    { name: "host", scheduler: () => orNotInstalled(factories.host(mode)) },
+    {
+      name: "serve host",
+      scheduler: () => orNotInstalled(factories.host(mode)),
+    },
   ];
 }
 

@@ -34,7 +34,6 @@ import { atomicWriteTextFile } from "../persistence/atomic_write.ts";
 import { homeDirectory } from "../persistence/paths.ts";
 import { launchdKickstartArgs } from "./daemon_restart_commands.ts";
 
-/** one installable service: its launchd label and how its config is rendered */
 export interface LaunchdServiceJob<C> {
   readonly label: string;
   /** bootout returns while a draining job is loaded, and bootstrap fails until it is gone */
@@ -143,7 +142,6 @@ interface PlistContent {
   readonly args: readonly string[];
   readonly workingDirectory: string;
   readonly exitTimeoutSeconds: number;
-  /** names the stdout and stderr log files */
   readonly logPrefix: string;
   readonly env?: Readonly<Record<string, string>>;
 }
@@ -253,20 +251,18 @@ export class LaunchdServiceScheduler<C> implements ServiceScheduler<C> {
     } catch {
       installed = false;
     }
-    // a job whose wait ran out earlier may still be draining with its plist gone
+    // a job can outlive its plist, and would then never be asked to stop
     if (!installed && !this.job.awaitsExit) return;
 
     const domain = await this.launchctlDomain();
-    if (installed) {
-      const cmd = new Deno.Command("launchctl", {
-        args: ["bootout", `${domain}/${this.job.label}`],
-        stdout: "null",
-        stderr: "null",
-      });
-      await cmd.output();
+    const cmd = new Deno.Command("launchctl", {
+      args: ["bootout", `${domain}/${this.job.label}`],
+      stdout: "null",
+      stderr: "null",
+    });
+    await cmd.output();
 
-      await Deno.remove(path).catch(() => {});
-    }
+    await Deno.remove(path).catch(() => {});
     if (this.job.awaitsExit) await this.waitUntilUnloaded(domain);
   }
 
@@ -286,7 +282,7 @@ export class LaunchdServiceScheduler<C> implements ServiceScheduler<C> {
       if (!result.success) return;
     }
     throw new UserError(
-      `The launchd job ${target} is still stopping. Wait until it is gone (launchctl print ${target} fails), then run the command again.`,
+      `The launchd job ${target} is still loaded. Wait until launchctl print ${target} fails, or stop it with launchctl bootout ${target} (with sudo for a system-wide one), then run the command again.`,
     );
   }
 

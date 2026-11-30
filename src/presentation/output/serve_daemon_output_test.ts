@@ -180,6 +180,7 @@ const hostEnabled: HostDaemonEnabledData = {
   configDir: "/root/.config/swamp",
   dataDir: "/root/.swamp",
   path: null,
+  apiKeyFile: "/run/secrets/key",
   warnings: ["the root is in auth mode none"],
 };
 
@@ -202,6 +203,7 @@ Deno.test("renderHostDaemonEnabled: log mode names whose workspaces a system-wid
   );
   assertStringIncludes(output, "/root/.swamp");
   assertStringIncludes(output, "the service manager's default");
+  assertStringIncludes(output, "API key:    /run/secrets/key");
   assertStringIncludes(output, "⚠ the root is in auth mode none");
 });
 
@@ -214,12 +216,16 @@ Deno.test("renderHostDaemonEnabled: log mode user service prints the PATH it pin
         user: null,
         configCreated: false,
         path: "/home/u/.local/bin:/usr/bin",
+        apiKeyFile: null,
         warnings: [],
       }, "log")
     ),
   );
   assertStringIncludes(output, "/home/u/.local/bin:/usr/bin");
   assertFalse(output.includes("'s workspaces"));
+  assertFalse(output.includes("API key:"));
+  assertStringIncludes(output, "loginctl enable-linger");
+  assertFalse(output.includes("sudo"));
   assertFalse(output.includes("created with the defaults"));
   assertFalse(output.includes("⚠"));
 });

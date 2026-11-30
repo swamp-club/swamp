@@ -34,6 +34,5 @@ export interface HostServiceConfig {
   /** the service's working directory */
   readonly configDir: string;
   readonly env: Readonly<Record<string, string>>;
-  /** how long the service manager waits for the host's drain before it kills it */
   readonly stopTimeoutSeconds: number;
 }

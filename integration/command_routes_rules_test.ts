@@ -413,6 +413,8 @@ Deno.test("command routes: a serve subcommand path never reaches serve.ts static
   const entries = [
     "src/cli/commands/serve_group.ts",
     ...SERVE_ROUTES.map((route) => route.module),
+    "src/cli/commands/serve_host.ts",
+    ...SERVE_HOST_ROUTES.map((route) => route.module),
   ];
   const reaching: string[] = [];
   for (const entry of entries) {

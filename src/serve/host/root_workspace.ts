@@ -99,7 +99,7 @@ export type RootWorkspacePlan =
   | {
     readonly kind: "registered";
     readonly folder: string;
-    /** its record is pending; a start finishes it with this repoId */
+    /** null unless the record is pending; a start finishes it with this repoId */
     readonly pendingRepoId: string | null;
   }
   | {

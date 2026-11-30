@@ -47,12 +47,22 @@ export function renderDaemonEnabled(
       ),
     );
   } else {
-    writeEnabledLines("Daemon", serviceMode);
+    writeEnabledLines("Daemon", serviceMode, BOOT_HINT);
     writeWarnings(warnings);
   }
 }
 
-function writeEnabledLines(name: string, serviceMode: ServiceMode): void {
+const BOOT_HINT =
+  "loginctl enable-linger $USER (Linux) or re-run with sudo (macOS)";
+
+// a system-wide host serves root's workspaces, so sudo is no way to start this user's at boot
+const HOST_BOOT_HINT = "loginctl enable-linger $USER (Linux)";
+
+function writeEnabledLines(
+  name: string,
+  serviceMode: ServiceMode,
+  bootHint: string,
+): void {
   const label = serviceModeLabel(serviceMode);
   if (serviceMode === "system") {
     writeOutput(
@@ -66,11 +76,7 @@ function writeEnabledLines(name: string, serviceMode: ServiceMode): void {
         green("✓")
       } ${name} enabled as ${label} — runs while you are logged in`,
     );
-    writeOutput(
-      dim(
-        "  To start at boot: loginctl enable-linger $USER (Linux) or re-run with sudo (macOS)",
-      ),
-    );
+    writeOutput(dim(`  To start at boot: ${bootHint}`));
   }
 }
 
@@ -90,6 +96,7 @@ export interface HostDaemonEnabledData {
   readonly dataDir: string;
   /** the PATH the service was given; null when it keeps the service manager's */
   readonly path: string | null;
+  readonly apiKeyFile: string | null;
   readonly warnings: readonly string[];
 }
 
@@ -102,7 +109,7 @@ export function renderHostDaemonEnabled(
     console.log(JSON.stringify({ enabled: true, ...data }, null, 2));
     return;
   }
-  writeEnabledLines("Host daemon", data.serviceMode);
+  writeEnabledLines("Host daemon", data.serviceMode, HOST_BOOT_HINT);
   writeOutput(
     `${dim("Config:")}     ${data.configFile}${
       data.configCreated ? " (created with the defaults)" : ""
@@ -116,6 +123,9 @@ export function renderHostDaemonEnabled(
   writeOutput(
     `${dim("PATH:")}       ${data.path ?? "the service manager's default"}`,
   );
+  if (data.apiKeyFile !== null) {
+    writeOutput(`${dim("API key:")}    ${data.apiKeyFile}`);
+  }
   writeWarnings(data.warnings);
 }
 

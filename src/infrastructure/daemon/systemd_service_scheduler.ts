@@ -35,7 +35,6 @@ import {
 } from "../update/systemd_scheduler.ts";
 import { atomicWriteTextFile } from "../persistence/atomic_write.ts";
 
-/** one installable service: its unit name and how its config is rendered */
 export interface SystemdServiceUnit<C> {
   readonly name: string;
   render(config: C, mode: LaunchdMode): string;

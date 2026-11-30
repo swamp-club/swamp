@@ -262,7 +262,7 @@ const configSetCommand = new Command()
         } else {
           ctx.logger.info(
             enabling
-              ? "Running worker and serve daemons will restart after each background update"
+              ? "Running worker, serve and serve host daemons will restart after each background update"
               : "Daemons will not be restarted after a background update",
           );
         }

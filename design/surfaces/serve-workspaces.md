@@ -583,8 +583,8 @@ reported rather than leaving a service that exits on every start.
   most 60 s whatever `ExitTimeOut` says (macOS 26), so there the plist says 60,
   enable says a longer drain is cut short, and a child the host left draining
   ends by its closed stdin. `bootout` returns while a draining job is loaded and
-  `bootstrap` then fails, so disable and enable wait for the job to go. This is
-  the host's plist only.
+  `bootstrap` then fails, so disable and enable wait for the job to go, and boot
+  out a job whose plist is gone. This is the host's plist only.
 - **Environment.** The service gets `SWAMP_HOME` and `SWAMP_CONFIG_DIR`, as
   serve's does, and `SWAMP_API_KEY_FILE` from `--club-api-key-file`, since the
   host takes no flags and its children inherit its environment. A `--user`

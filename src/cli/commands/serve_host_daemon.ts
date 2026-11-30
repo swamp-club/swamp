@@ -79,7 +79,6 @@ export function hostStopTimeoutSeconds(os: typeof Deno.build.os): number {
     : SYSTEMD_STOP_TIMEOUT_SECONDS;
 }
 
-/** the absolute entries of the enabling shell's PATH, or null when it has none */
 export function servicePath(shellPath: string | undefined): string | null {
   const entries = (shellPath ?? "").split(DELIMITER).filter((entry) =>
     isAbsolute(entry)
@@ -136,6 +135,24 @@ export interface EnableHostDaemonInput {
   readonly ownerOf?: OwnerLookup;
 }
 
+// a host run by hand would make the service exit on every start
+async function requireNoOtherHost(stateDir: string): Promise<void> {
+  try {
+    (await acquireHostStateLock(stateDir)).release();
+  } catch (error) {
+    if (!(error instanceof UserError) || error.code !== "host_state_locked") {
+      throw error;
+    }
+    throw markErrorPaths(
+      new UserError(
+        `${error.message} No host service is installed now; run enable again once that host is stopped.`,
+        error.code,
+      ),
+      [stateDir],
+    );
+  }
+}
+
 /** every check but the state lock runs before the installed service is touched */
 export async function enableHostDaemon(
   input: EnableHostDaemonInput,
@@ -175,9 +192,13 @@ export async function enableHostDaemon(
       );
     }
     warnings.push(
-      `The host's root ${root.folder} is in auth mode none, so while the service runs anyone on this machine can create, resume and delete workspaces through it and run code as the service's user. ${
+      `The host's root ${root.folder} is in auth mode none, so while the service runs anyone on this machine can create, resume and delete workspaces through it and run code as the service's user. Set auth.mode (token or oauth) in ${
         join(root.folder, SERVE_CONFIG_PATH)
-      } sets auth.mode.`,
+      }${
+        root.exists
+          ? ""
+          : " once the host's first start has made that workspace"
+      }.`,
     );
   }
   if (input.os === "darwin") {
@@ -189,13 +210,13 @@ export async function enableHostDaemon(
   const path = system ? null : servicePath(input.shellPath);
   const serviceEnv: Record<string, string> = { ...env };
   if (path !== null) serviceEnv.PATH = path;
-  if (input.clubApiKeyFile !== undefined) {
-    serviceEnv[API_KEY_FILE_ENV] = resolve(input.clubApiKeyFile);
-  }
+  const apiKeyFile = input.clubApiKeyFile === undefined
+    ? null
+    : resolve(input.clubApiKeyFile);
+  if (apiKeyFile !== null) serviceEnv[API_KEY_FILE_ENV] = apiKeyFile;
 
   await input.scheduler.disable();
-  // a host run by hand would make the service exit on every start
-  (await acquireHostStateLock(config.stateDir)).release();
+  await requireNoOtherHost(config.stateDir);
   await input.scheduler.enable({
     binaryPath: input.binaryPath,
     configDir,
@@ -211,6 +232,7 @@ export async function enableHostDaemon(
     configDir,
     dataDir,
     path,
+    apiKeyFile,
     warnings,
   };
 }
@@ -220,8 +242,10 @@ async function hostRoot(
   config: HostConfig,
   dataDir: string,
   configDir: string,
-): Promise<{ folder: string; workspace: boolean }> {
-  if (config.root !== null) return { folder: config.root, workspace: false };
+): Promise<{ folder: string; workspace: boolean; exists: boolean }> {
+  if (config.root !== null) {
+    return { folder: config.root, workspace: false, exists: true };
+  }
   const plan = await planRootWorkspace({
     stateDir: config.stateDir,
     store: hostWorkspaceStore({ dataDir, configDir }),
@@ -232,7 +256,7 @@ async function hostRoot(
   });
   const folder = plan.kind === "registered" ? plan.folder : plan.location;
   requireRootPlacement(config, { name: ROOT_WORKSPACE_NAME, folder });
-  return { folder, workspace: true };
+  return { folder, workspace: true, exists: plan.kind === "registered" };
 }
 
 const hostDaemonEnableCommand = new Command()
@@ -240,7 +264,7 @@ const hostDaemonEnableCommand = new Command()
   .description(
     "Enable swamp serve host as a system daemon (launchd/systemd), beside any swamp serve daemon. " +
       "It is started from host.yaml in the config dir, which is created with the defaults when there is none; a host that could not start from it is refused. " +
-      "A --user service keeps this shell's PATH; a system-wide one keeps the system's and serves root's own workspaces.",
+      "A --user service keeps this shell's PATH; a system-wide one keeps the system's and serves root's own workspaces. Nothing else in this shell's environment is carried to the service.",
   )
   .option(
     "--user",
@@ -280,7 +304,7 @@ const hostDaemonDisableCommand = new Command()
     "--user",
     "Target the per-user service (systemd --user / launchd agent)",
   )
-  .example("Disable the host daemon", `${DAEMON_COMMAND} disable`)
+  .example("Disable the host daemon", `${DAEMON_COMMAND} disable --user`)
   .action(async function (options: AnyOptions) {
     const ctx = createContext(options as GlobalOptions, [
       "serve",
@@ -303,7 +327,7 @@ const hostDaemonStatusCommand = new Command()
     "--user",
     "Target the per-user service (systemd --user / launchd agent)",
   )
-  .example("Check the host daemon's status", `${DAEMON_COMMAND} status`)
+  .example("Check the host daemon's status", `${DAEMON_COMMAND} status --user`)
   .action(async function (options: AnyOptions) {
     const ctx = createContext(options as GlobalOptions, [
       "serve",

@@ -297,7 +297,7 @@ Deno.test("LaunchdServiceScheduler: the host is loaded again only once its drain
       hostConfig,
     );
   });
-  assertEquals(verbs, ["print", "bootstrap"]);
+  assertEquals(verbs, ["bootout", "print", "bootstrap"]);
 
   const again = await withLaunchd(2, async () => {
     const scheduler = new LaunchdServiceScheduler("agent", HOST_JOB, WAIT);
@@ -323,7 +323,14 @@ Deno.test("LaunchdServiceScheduler: a host still draining when the wait runs out
     );
     assertStringIncludes(error.message, "gui/501/club.swamp.serve-host");
   });
-  assertEquals(verbs, Array(WAIT.attempts).fill("print"));
+  assertEquals(verbs, ["bootout", ...Array(WAIT.attempts).fill("print")]);
+});
+
+Deno.test("LaunchdServiceScheduler: a loaded host whose plist is gone is still stopped", async () => {
+  const verbs = await withLaunchd(1, async () => {
+    await new LaunchdServiceScheduler("agent", HOST_JOB, WAIT).disable();
+  });
+  assertEquals(verbs, ["bootout", "print", "print"]);
 });
 
 Deno.test("LaunchdServiceScheduler: plain serve does not wait for its job to go", async () => {
