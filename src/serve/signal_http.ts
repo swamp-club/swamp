@@ -61,7 +61,10 @@ import {
   type SignalDeliveryAddress,
   type SignalDeliveryResult,
 } from "./signal_delivery.ts";
-import type { ServerTokenAuthResult } from "./token_auth.ts";
+import {
+  type ServerTokenAuthResult,
+  tokenRefusedResponse,
+} from "./token_auth.ts";
 import { readBodyWithLimit } from "./webhook.ts";
 import { followerHttpForward } from "./follower_requests.ts";
 
@@ -189,7 +192,7 @@ export async function handleSignalHttpRequest(
     if (guarded.limited) return tooManyRequests(guarded.retryAfterSeconds);
     const auth = guarded.result;
     if (!auth.ok) {
-      return new Response(`Unauthorized: ${auth.reason}`, { status: 401 });
+      return tokenRefusedResponse();
     }
     tokenBinding = {
       name: auth.tokenName,

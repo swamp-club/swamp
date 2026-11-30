@@ -30,12 +30,14 @@ import {
   SERVER_TOKEN_MODEL_TYPE,
   type ServerToken,
   ServerTokenSchema,
+  serverTokenSecretKey,
   ServerTokenSecretMismatchError,
   validateServerToken,
   verifyServerTokenSecret,
 } from "../domain/models/access/server_token_model.ts";
 import { processRuntimeSlot } from "../infrastructure/runtime/process_runtime.ts";
 import { VaultService } from "../domain/vaults/vault_service.ts";
+import { TOKEN_SECRETS_VAULT_NAME } from "../domain/vaults/control_plane_vault_provider.ts";
 import type { AuditEmitter } from "../domain/serve_audit/audit_emitter.ts";
 import type {
   ActorIdentity,
@@ -54,6 +56,30 @@ import {
 } from "./known_usernames.ts";
 
 const logger = getSwampLogger(["serve", "token-auth"]);
+
+// one body whatever the reason, so a refusal never tells a caller whether a
+// token name exists; the reason goes to serve's log
+export const TOKEN_REFUSED_MESSAGE = "Unauthorized: invalid token";
+
+export function tokenRefusedResponse(): Response {
+  return new Response(TOKEN_REFUSED_MESSAGE, { status: 401 });
+}
+
+export function tokenRefusedFailure(): Response {
+  return Response.json(
+    { code: "unauthorized", message: TOKEN_REFUSED_MESSAGE },
+    { status: 401 },
+  );
+}
+
+// a known name reads its vault secret before a wrong one is refused, so an
+// unknown name reads one too: a random key, so never a real secret or an audit
+async function readDecoySecret(deps: ServerTokenAuthDeps): Promise<void> {
+  await deps.readSecret(
+    TOKEN_SECRETS_VAULT_NAME,
+    serverTokenSecretKey(crypto.randomUUID()),
+  ).catch(() => {});
+}
 
 const TOKEN_DATA_NAME = "token-main";
 
@@ -391,6 +417,10 @@ export async function authenticateServerToken(
   authDeps?: ServerTokenAuthDeps,
 ): Promise<ServerTokenAuthResult> {
   if (presented.length > MAX_TOKEN_LENGTH) {
+    logger.warn(
+      "Token authentication refused (invalid-format): {length} characters, over the {max} limit",
+      { length: presented.length, max: MAX_TOKEN_LENGTH },
+    );
     return {
       ok: false,
       error: "Token exceeds maximum length",
@@ -426,6 +456,10 @@ export async function authenticateServerToken(
 
   const split = splitServerToken(presented);
   if (split === null) {
+    logger.warn(
+      "Token authentication refused (invalid-format): {length} characters, not <name>.<secret>",
+      { length: presented.length },
+    );
     return {
       ok: false,
       error: "Invalid token format: expected <name>.<secret>",
@@ -443,7 +477,16 @@ export async function authenticateServerToken(
     let token = await withSpan(
       "swamp.serve.token_auth.read_token",
       {},
-      () => deps.readToken(split.name),
+      async () => {
+        try {
+          return await deps.readToken(split.name);
+        } catch (error) {
+          if (error instanceof ServerTokenNotFoundError) {
+            await readDecoySecret(deps);
+          }
+          throw error;
+        }
+      },
     );
     const nowMs = deps.now?.() ?? Date.now();
     validateServerToken(token, split.name, presented, nowMs);

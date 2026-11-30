@@ -36,6 +36,7 @@ import {
   extractDashboardSessionId,
   type ServerTokenAuthResult,
   shouldInvalidateDashboardSession,
+  tokenRefusedFailure,
 } from "./token_auth.ts";
 
 /** The principal an unauthenticated server (`--auth-mode none`) stamps. */
@@ -133,7 +134,7 @@ export async function authenticateHttpCaller(
   if (!auth.ok) {
     const ipBurst = checkIpBurst(sourceIp);
     if (!ipBurst.allowed) return tooManyRequests(ipBurst.retryAfterSeconds);
-    return httpFailure(401, "unauthorized", `Unauthorized: ${auth.reason}`);
+    return tokenRefusedFailure();
   }
   return authenticatedCaller(auth, sourceIp, deps);
 }
@@ -184,7 +185,7 @@ async function authenticateSessionCaller(
     }
     const ipBurst = checkIpBurst(sourceIp);
     if (!ipBurst.allowed) return tooManyRequests(ipBurst.retryAfterSeconds);
-    return httpFailure(401, "unauthorized", `Unauthorized: ${auth.reason}`);
+    return tokenRefusedFailure();
   }
   return authenticatedCaller(auth, sourceIp, deps);
 }

@@ -28,6 +28,7 @@ import {
   authenticateServerToken,
   type ServerTokenAuthResult,
   shouldInvalidateDashboardSession,
+  tokenRefusedResponse,
 } from "./token_auth.ts";
 import type { DashboardSession } from "./dashboard_session_store.ts";
 import { parsePrincipal } from "../domain/access/principal.ts";
@@ -181,10 +182,7 @@ export async function authenticateToken(
   if (!authResult.ok) {
     return {
       ok: false,
-      response: new Response(
-        `Unauthorized: ${authResult.reason}`,
-        { status: 401 },
-      ),
+      response: tokenRefusedResponse(),
     };
   }
 
@@ -239,9 +237,7 @@ export async function authenticateDashboardSessionToken(
     return {
       ok: false,
       invalidateSession: shouldInvalidateDashboardSession(authResult.reason),
-      response: new Response(`Unauthorized: ${authResult.reason}`, {
-        status: 401,
-      }),
+      response: tokenRefusedResponse(),
     };
   }
   const { tokenName, tokenCreatedAt, ...principal } = authResult;
