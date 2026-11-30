@@ -215,6 +215,10 @@ function pageTarget(commit: Commit, change: KeyChange): TargetItem {
   };
 }
 
+function missingChunkKey(storageNamespace: string, sha256: string): string {
+  return `${storageNamespace}\0${sha256}`;
+}
+
 /** the page's key changes in the order its commits materialise them */
 function pageTargets(
   page: readonly CommitChange[],
@@ -803,6 +807,11 @@ export class SqliteReadModel implements ReadModel {
   #poolFailure: { readonly error: unknown } | undefined;
   /** the page's chunk prefetch, which a write that reads a chunk waits for */
   #prefetched: Promise<unknown> | undefined;
+  /**
+   * chunks a read found missing during this run, never kept past it, so a
+   * chunk stored later is read again by the next run
+   */
+  #missingChunks: Set<string> | undefined;
   /** the targets of a page's or a base load's next files, resolved ahead */
   #targets: OrderedLookahead<TargetItem, ResolvedTarget> | undefined;
   /** pages the tail net plan read, applied before the store is read again */
@@ -954,9 +963,15 @@ export class SqliteReadModel implements ReadModel {
     return withSpan(name, {}, async (span) => {
       const stats = new CatchUpStats();
       this.#stats = stats;
+      const outer = this.#missingChunks;
+      this.#missingChunks ??= new Set();
       try {
         return await fn(span);
       } finally {
+        if (outer === undefined) {
+          this.#missingChunks = undefined;
+          this.#chunkStore.discardReadAhead();
+        }
         this.#stats = undefined;
         span.setAttributes(stats.attributes());
         if (this.#outsideReset) {
@@ -3590,6 +3605,9 @@ export class SqliteReadModel implements ReadModel {
           for (let i = 0; i < rows.length; i += HYDRATE_GROUP) {
             if (i > 0 && this.#clock().getTime() >= until) break;
             const group = rows.slice(i, i + HYDRATE_GROUP);
+            // what an earlier group read ahead and never took would hold the
+            // read-ahead's budget from this one
+            this.#chunkStore.discardReadAhead();
             if (group.length > 1) await this.#prefetchOwed(group, signal);
             for (const row of group) {
               signal.throwIfAborted();
@@ -3658,6 +3676,7 @@ export class SqliteReadModel implements ReadModel {
           await batch.barrier();
           await this.#releaseFetched(signal);
         } finally {
+          this.#chunkStore.discardReadAhead();
           batch.discard();
         }
         // unsynced like a catch-up's files, so the reboot check covers them
@@ -4097,6 +4116,9 @@ export class SqliteReadModel implements ReadModel {
       ) {
         continue;
       }
+      if (await this.#prefetchSkips(namespace, record_key, content.blob)) {
+        continue;
+      }
       const refs = byNamespace.get(namespace) ?? [];
       refs.push(content.blob);
       byNamespace.set(namespace, refs);
@@ -4158,6 +4180,11 @@ export class SqliteReadModel implements ReadModel {
           continue;
         }
         if (this.#owesLazily(commit.partition.toString(), key)) continue;
+        if (
+          await this.#prefetchSkips(commit.namespace, key, put.content.blob)
+        ) {
+          continue;
+        }
         const refs = byNamespace.get(commit.namespace) ?? [];
         refs.push(put.content.blob);
         byNamespace.set(commit.namespace, refs);
@@ -4369,6 +4396,48 @@ export class SqliteReadModel implements ReadModel {
     this.#onPoolDrain?.();
     await Promise.all(overlapping.map((write) => write.done));
     if (this.#poolFailure !== undefined) throw this.#poolFailure.error;
+  }
+
+  /** a chunk this run already found missing is not read again */
+  #throwIfKnownMissing(namespace: string, blob: BlobRef): void {
+    const missing = this.#missingChunks;
+    if (missing === undefined || missing.size === 0) return;
+    const ns = storageNamespaceOf(namespaceOf(namespace));
+    for (const sha256 of blob.chunkHashes()) {
+      if (missing.has(missingChunkKey(ns, sha256))) {
+        this.#stats?.bump("missing_known");
+        throw new ChunkMissingError(ns, sha256);
+      }
+    }
+  }
+
+  /**
+   * whether a prefetch should leave blob out: one of its chunks is known
+   * missing, or a replay on a storage that cannot prefetch itself meets a
+   * file already at the key's path, which the guard will likely keep
+   */
+  async #prefetchSkips(
+    namespace: string,
+    key: string,
+    blob: BlobRef,
+  ): Promise<boolean> {
+    const missing = this.#missingChunks;
+    if (missing !== undefined && missing.size > 0) {
+      const ns = storageNamespaceOf(namespaceOf(namespace));
+      if (
+        blob.chunkHashes().some((sha256) =>
+          missing.has(missingChunkKey(ns, sha256))
+        )
+      ) return true;
+    }
+    if (!this.#replaying || this.#chunkStore.nativePrefetch) return false;
+    // the plain key path: a wrong guess costs a get, never a wrong file
+    try {
+      await Deno.lstat(join(this.#cacheRoot(namespace), ...key.split("/")));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async #awaitPrefetched(): Promise<void> {
@@ -4750,6 +4819,7 @@ export class SqliteReadModel implements ReadModel {
     let chunk: string | undefined;
     let reason: "missing" | "damaged" = "missing";
     if (error instanceof ChunkMissingError) {
+      this.#missingChunks?.add(missingChunkKey(error.namespace, error.sha256));
       chunk = error.sha256;
     } else if (error.sha256 !== undefined) {
       // The read named the chunk of the wrong size or hash: no part needs
@@ -5671,7 +5741,10 @@ export class SqliteReadModel implements ReadModel {
     const stats = this.#stats;
     const started = performance.now();
     try {
-      if (!("inline" in content)) await this.#awaitPrefetched();
+      if (!("inline" in content)) {
+        await this.#awaitPrefetched();
+        this.#throwIfKnownMissing(namespace, content.blob);
+      }
       const pool = this.#pool;
       const stream = "inline" in content
         ? undefined
@@ -6352,6 +6425,8 @@ export class SqliteReadModel implements ReadModel {
    * try; never fails the catch-up
    */
   async #retryUnreadable(signal: AbortSignal): Promise<void> {
+    // a retry reads again, so a chunk stored since this run met it is found
+    this.#missingChunks?.clear();
     const attempts: StoredUnreadableRecord[] = [];
     try {
       await this.#retryUnreadableRecords(signal, attempts);
