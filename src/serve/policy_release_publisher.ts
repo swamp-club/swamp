@@ -32,11 +32,17 @@ import { YamlDefinitionRepository } from "../infrastructure/persistence/yaml_def
 import type { RepositoryContext } from "../infrastructure/persistence/repository_factory.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import { runInRootUnitOfWork } from "../infrastructure/persistence/repo_unit_of_work.ts";
+import {
+  setActiveSpanAttributes,
+  withRootSpan,
+} from "../infrastructure/tracing/mod.ts";
 
 const logger = getSwampLogger(["serve", "policy-release"]);
 
 const FIRST_RETRY_MS = 250;
 const MAX_RETRY_MS = 10_000;
+
+export const POLICY_RELEASE_WRITE_SPAN = "swamp.serve.policy_release.write";
 
 export interface PolicyReleasePublisherDeps {
   /** the writer lease's fence while this process holds it, else undefined */
@@ -116,7 +122,12 @@ export class PolicyReleasePublisher {
       // only the current leader's release
       if (key === this.#written) return;
       try {
-        await this.#deps.write(release);
+        // its own trace: this loop outlives whatever offered the release
+        await withRootSpan(
+          POLICY_RELEASE_WRITE_SPAN,
+          {},
+          () => this.#deps.write(release),
+        );
         this.#written = key;
         return;
       } catch (error) {
@@ -163,10 +174,17 @@ export function createPolicyReleaseWriter(
 ): (release: PolicyRelease) => Promise<void> {
   return async (release) => {
     const { repoContext, repoDir } = deps;
+    const lockStarted = performance.now();
     const lock = await deps.lock(
       POLICY_RELEASE_MODEL_TYPE.normalized,
       POLICY_RELEASE_ID,
     );
+    const commitStarted = performance.now();
+    setActiveSpanAttributes({
+      "swamp.serve.policy_release.lock_wait_ms": Math.round(
+        commitStarted - lockStarted,
+      ),
+    });
     let pushError: { error: unknown } | undefined;
     try {
       if (lock.synced) repoContext.catalogStore.invalidate();
@@ -230,7 +248,18 @@ export function createPolicyReleaseWriter(
     } finally {
       await lock.release();
     }
+    const confirmStarted = performance.now();
+    setActiveSpanAttributes({
+      "swamp.serve.policy_release.commit_ms": Math.round(
+        confirmStarted - commitStarted,
+      ),
+    });
     if (pushError !== undefined) throw pushError.error;
     await deps.confirmReplicated?.();
+    setActiveSpanAttributes({
+      "swamp.serve.policy_release.confirm_ms": Math.round(
+        performance.now() - confirmStarted,
+      ),
+    });
   };
 }

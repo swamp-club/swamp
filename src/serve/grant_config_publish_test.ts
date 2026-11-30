@@ -20,8 +20,27 @@
 import { assert, assertEquals } from "@std/assert";
 import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { initializeLogging } from "../infrastructure/logging/logger.ts";
+import { join } from "@std/path";
+import {
+  findSpan,
+  isChildOf,
+  withCapturedSpans,
+} from "../infrastructure/tracing/span_test_helpers.ts";
+import { withSpan } from "../infrastructure/tracing/mod.ts";
+import type { UnifiedDataRepository } from "../domain/data/repositories.ts";
+import { EventBus } from "../domain/events/event_bus.ts";
+import { createModelUpdated } from "../domain/events/types.ts";
+import {
+  type Grant,
+  GRANT_MODEL_TYPE,
+} from "../domain/models/access/grant_model.ts";
+import type { ModelType } from "../domain/models/model_type.ts";
+import type { FileGrantStore } from "../domain/access/grant_file_reconciler.ts";
+import { GrantsDirectoryPoller } from "../domain/access/grants_directory_poller.ts";
+import { PolicySnapshotLoader } from "../domain/access/policy_snapshot_loader.ts";
 import {
   applyGrantConfigAtLead,
+  applyGrantConfigThenBuildPolicy,
   GrantConfigPublish,
   type GrantConfigPublishTimer,
 } from "./grant_config_publish.ts";
@@ -234,4 +253,210 @@ Deno.test("GrantConfigPublish.publish: without replication there is nothing to w
   const publish = new GrantConfigPublish({ timeoutMs: () => TIMEOUT_MS });
   await publish.publish();
   await publish.settled();
+});
+
+Deno.test("applyGrantConfigAtLead: times the admins and the reconcile with its outcome, and the publish with its own", async () => {
+  await withCapturedSpans(async (spans) => {
+    const publish = new GrantConfigPublish({
+      confirmReplicated: () => Promise.resolve(),
+      timeoutMs: () => TIMEOUT_MS,
+      timer: new FakeTimer(),
+    });
+    await withSpan("swamp.serve.lead.step", {}, () =>
+      applyGrantConfigAtLead({
+        commit: async () => {},
+        reconcile: () => Promise.resolve({ status: "reconciled" }),
+        publish,
+      }));
+    await publish.settled();
+    const step = findSpan(spans, "swamp.serve.lead.step");
+    const admins = findSpan(spans, "swamp.serve.lead.grant_config.admins");
+    const reconcile = findSpan(
+      spans,
+      "swamp.serve.lead.grant_config.reconcile",
+    );
+    assert(isChildOf(admins, step));
+    assert(isChildOf(reconcile, step));
+    assertEquals(
+      reconcile.attributes["swamp.serve.lead.grant_config.reconcile_status"],
+      "reconciled",
+    );
+    assertEquals(
+      findSpan(spans, "swamp.serve.grant_config.publish")
+        .attributes["swamp.serve.grant_config.outcome"],
+      "confirmed",
+    );
+  });
+});
+
+Deno.test("GrantConfigPublish.publish: a confirm past the timeout is recorded as one", async () => {
+  await withCapturedSpans(async (spans) => {
+    const timer = new FakeTimer();
+    const publish = new GrantConfigPublish({
+      confirmReplicated: never,
+      timeoutMs: () => TIMEOUT_MS,
+      timer,
+    });
+    const pending = publish.publish();
+    await flushMicrotasks();
+    timer.fireAll();
+    await pending;
+    assertEquals(
+      findSpan(spans, "swamp.serve.grant_config.publish")
+        .attributes["swamp.serve.grant_config.outcome"],
+      "timeout",
+    );
+  });
+});
+
+const LEAD_GRANT_YAML =
+  `grants:\n  - subject: "user:adam"\n    effect: allow\n    actions: [run]\n    resource: "workflow:*"`;
+
+// past the policy loader's 500 ms rebuild debounce, as its own tests wait
+function pastRebuildDebounce(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 700));
+}
+
+interface LeadFixture {
+  readonly events: string[];
+  /** policy builds since the boot load, counted by their grant listings */
+  builds(): number;
+  lead(): Promise<void>;
+}
+
+/**
+ * a real loader and grants poller, with a file store that announces each write
+ * on the bus as serve's grant write tracking does
+ */
+async function withLeadFixture(
+  options: {
+    readonly commitReconcile?: (
+      reconcile: () => Promise<void>,
+      events: string[],
+    ) => Promise<void | "deferred">;
+    readonly admins?: () => Promise<void>;
+  },
+  fn: (fixture: LeadFixture) => Promise<void>,
+): Promise<void> {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-lead-policy-test-" });
+  const events: string[] = [];
+  let grantListings = 0;
+  const dataRepo = {
+    findAllForType(type: ModelType) {
+      if (type.normalized === GRANT_MODEL_TYPE.normalized) grantListings++;
+      return Promise.resolve([]);
+    },
+    getContent() {
+      return Promise.resolve(null);
+    },
+  } as unknown as UnifiedDataRepository;
+  const bus = new EventBus();
+  const loader = new PolicySnapshotLoader(dataRepo, bus, "auto");
+  try {
+    const grantsDir = join(dir, "grants");
+    await Deno.mkdir(grantsDir);
+    await Deno.writeTextFile(join(grantsDir, "team.yaml"), LEAD_GRANT_YAML);
+    await loader.load();
+    const atBoot = grantListings;
+    loader.onBuilt(() => events.push("offer"));
+    const store: FileGrantStore = {
+      queryFileGrants: () =>
+        Promise.resolve(
+          new Map<
+            string,
+            { grant: Grant; modelId: string; instanceName: string }
+          >(),
+        ),
+      ensureDefinition: () => Promise.resolve(crypto.randomUUID()),
+      writeGrant: async (modelId, instanceName) => {
+        events.push("write");
+        await bus.publish(
+          createModelUpdated("swamp/grant", modelId, instanceName),
+        );
+      },
+    };
+    const poller = new GrantsDirectoryPoller({
+      grantsDir,
+      fileGrantStore: store,
+      policySnapshotLoader: loader,
+      commitReconcile: options.commitReconcile === undefined
+        ? async (reconcile) => {
+          await reconcile();
+          // a commit slower than the rebuild debounce, as under load
+          await pastRebuildDebounce();
+          events.push("committed");
+        }
+        : (reconcile) => options.commitReconcile!(reconcile, events),
+    });
+    const publish = new GrantConfigPublish({ timeoutMs: () => TIMEOUT_MS });
+    await fn({
+      events,
+      builds: () => grantListings - atBoot,
+      lead: () =>
+        applyGrantConfigThenBuildPolicy({
+          applyGrantConfig: () =>
+            applyGrantConfigAtLead({
+              commit: options.admins ?? (() => Promise.resolve()),
+              reconcile: () => poller.reconcileNow({ lead: true }),
+              publish,
+            }),
+          loader,
+          step: async (_what, run) => {
+            try {
+              await run();
+            } catch {
+              // a lead step's failure is logged, never thrown
+            }
+          },
+        }),
+    });
+  } finally {
+    await loader.dispose();
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+}
+
+Deno.test("applyGrantConfigThenBuildPolicy: a lead builds the policy once, and offers no release before its grant writes commit", async () => {
+  await withLeadFixture({}, async (fixture) => {
+    await fixture.lead();
+    assertEquals(fixture.builds(), 1);
+    assertEquals(fixture.events, ["write", "committed", "offer"]);
+    await pastRebuildDebounce();
+    assertEquals(fixture.builds(), 1, "the grant write's event was covered");
+    assertEquals(fixture.events, ["write", "committed", "offer"]);
+  });
+});
+
+Deno.test("applyGrantConfigThenBuildPolicy: a reconcile that fails still ends in the lead's one build", async () => {
+  await withLeadFixture({
+    commitReconcile: () => Promise.reject(new Error("the store is busy")),
+  }, async (fixture) => {
+    await fixture.lead();
+    assertEquals(fixture.builds(), 1);
+    assertEquals(fixture.events, ["offer"]);
+  });
+});
+
+Deno.test("applyGrantConfigThenBuildPolicy: a reconcile deferred for want of the lease still ends in the lead's one build", async () => {
+  await withLeadFixture({
+    commitReconcile: () => Promise.resolve("deferred"),
+  }, async (fixture) => {
+    await fixture.lead();
+    assertEquals(fixture.builds(), 1);
+    assertEquals(fixture.events, ["offer"]);
+  });
+});
+
+Deno.test("applyGrantConfigThenBuildPolicy: a grant config that throws still ends in the lead's one build", async () => {
+  await withLeadFixture({
+    admins: () => Promise.reject(new Error("admins unreadable")),
+  }, async (fixture) => {
+    await fixture.lead();
+    assertEquals(fixture.builds(), 1);
+    assertEquals(fixture.events, ["offer"]);
+  });
 });

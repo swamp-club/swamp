@@ -24,6 +24,7 @@ import { waitFor } from "@swamp-club/swamp-testing";
 import {
   assertPollCycleRoots,
   findSpan,
+  isChildOf,
   withCapturedSpans,
 } from "../../infrastructure/tracing/span_test_helpers.ts";
 import { withSpan } from "../../infrastructure/tracing/mod.ts";
@@ -1478,6 +1479,101 @@ Deno.test("GrantsDirectoryPoller.reconcileNow: reports a source it held back, a 
     assertEquals(await poller.reconcileNow(), {
       status: "reconciled",
       held: [],
+    });
+  });
+});
+
+Deno.test("GrantsDirectoryPoller.reconcileNow: at lead writes through commitReconcile without loading the policy, in the caller's trace", async () => {
+  await withTempDir(async (dir) => {
+    const grantsDir = join(dir, "grants");
+    await ensureDir(grantsDir);
+    await Deno.writeTextFile(join(grantsDir, "team.yaml"), VALID_GRANT_YAML);
+    const store = createMockFileGrantStore();
+    const mock = createMockLoader();
+    let units = 0;
+    const poller = new GrantsDirectoryPoller({
+      grantsDir,
+      fileGrantStore: store,
+      policySnapshotLoader: mock.loader,
+      commitReconcile: async (reconcile) => {
+        units++;
+        await reconcile();
+      },
+    });
+    await withCapturedSpans(async (spans) => {
+      const outcome = await withSpan(
+        "swamp.serve.lead.grant_config.reconcile",
+        {},
+        () => poller.reconcileNow({ lead: true }),
+      );
+      assertEquals(outcome.status, "reconciled");
+      assertEquals(units, 1);
+      assertEquals(store.writeCalls, 1);
+      assertEquals(mock.loadCalls, 0, "the lead loads the policy itself");
+      const caller = findSpan(spans, "swamp.serve.lead.grant_config.reconcile");
+      for (
+        const name of [
+          "swamp.access.grants_reconcile.hash",
+          "swamp.access.grants_reconcile.read_sources",
+          "swamp.access.grants_reconcile.resolve_usernames",
+          "swamp.access.grants_reconcile.write",
+        ]
+      ) {
+        assert(isChildOf(findSpan(spans, name), caller), name);
+      }
+      assertEquals(
+        spans.filter((s) =>
+          s.name === "swamp.serve.poll" ||
+          s.name === "swamp.access.grants_reconcile.policy_load"
+        ).length,
+        0,
+      );
+      const write = findSpan(spans, "swamp.access.grants_reconcile.write");
+      assertEquals(
+        write.attributes["swamp.access.grants_reconcile.created"],
+        1,
+      );
+      assertEquals(
+        findSpan(spans, "swamp.access.grants_reconcile.read_sources")
+          .attributes["swamp.access.grants_reconcile.sources"],
+        1,
+      );
+    });
+  });
+});
+
+Deno.test("GrantsDirectoryPoller.reconcileNow: a reload still loads the policy inside the reconcile's unit, in its own poll cycle", async () => {
+  await withTempDir(async (dir) => {
+    const grantsDir = join(dir, "grants");
+    await ensureDir(grantsDir);
+    await Deno.writeTextFile(join(grantsDir, "team.yaml"), VALID_GRANT_YAML);
+    const order: string[] = [];
+    const loader = {
+      load() {
+        order.push("load");
+        return Promise.resolve(
+          undefined as unknown as ReturnType<PolicySnapshotLoader["load"]>,
+        );
+      },
+    } as unknown as PolicySnapshotLoader;
+    const poller = new GrantsDirectoryPoller({
+      grantsDir,
+      fileGrantStore: createMockFileGrantStore(),
+      policySnapshotLoader: loader,
+      commitReconcile: async (reconcile) => {
+        order.push("unit");
+        await reconcile();
+        order.push("committed");
+      },
+    });
+    await withCapturedSpans(async (spans) => {
+      assertEquals((await poller.reconcileNow()).status, "reconciled");
+      assertEquals(order, ["unit", "load", "committed"]);
+      const cycle = findSpan(spans, "swamp.serve.poll");
+      const write = findSpan(spans, "swamp.access.grants_reconcile.write");
+      const load = findSpan(spans, "swamp.access.grants_reconcile.policy_load");
+      assert(isChildOf(write, cycle));
+      assert(isChildOf(load, cycle));
     });
   });
 });
