@@ -2676,6 +2676,13 @@ class DatastoreApi {
     if (this.#deps.locks.adoptionPendingFor(target)) {
       return adoptionPendingResponse();
     }
+    // a command lease the leader before this one granted may still be held
+    const graceMs = this.#deps.locks.takeoverGraceRemainingMs();
+    if (graceMs > 0) {
+      return withHeaders(adoptionPendingResponse(), [
+        ["Retry-After", String(Math.ceil(graceMs / 1000))],
+      ]);
+    }
     const outcome = await this.#deps.locks.acquire({
       principal: this.#caller.principal,
       target,
@@ -2703,6 +2710,8 @@ class DatastoreApi {
           "too_many_leases",
           "This caller holds too many locks: release some before taking another",
         );
+      case "not-leading":
+        return adoptionPendingResponse();
       case "not-kept":
         return withHeaders(
           failure(

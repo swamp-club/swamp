@@ -367,7 +367,10 @@ import {
 import { matchDatastoreRoute } from "../../serve/datastore_routes.ts";
 import { asTryLock, DatastoreLockLeases } from "../../serve/datastore_locks.ts";
 import { setOwnLockGate } from "../../infrastructure/datastore_v3/own_lock_gate.ts";
-import { ControlPlaneLeaseStore } from "../../infrastructure/datastore_v3/control_plane_lease_store.ts";
+import {
+  ControlPlaneCommandLeaseTtlStore,
+  ControlPlaneLeaseStore,
+} from "../../infrastructure/datastore_v3/control_plane_lease_store.ts";
 import { ControlPlaneQuarantineStore } from "../../infrastructure/datastore_v3/control_plane_quarantine_store.ts";
 import { UploadLedger } from "../../infrastructure/datastore_v3/upload_ledger.ts";
 import {
@@ -2736,6 +2739,12 @@ export const serveCommand = new Command()
               v3ServeControlPlaneAt(v3Location),
             ),
             leaderFence: () => v3WriterFence(v3Location.path),
+          },
+          takeoverGrace: {
+            store: new ControlPlaneCommandLeaseTtlStore(
+              v3ServeControlPlaneAt(v3Location),
+            ),
+            leads: () => v3WriterLeaseConfirmed(v3Location.path),
           },
         }
         : {}),
