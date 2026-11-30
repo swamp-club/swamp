@@ -66,6 +66,12 @@ A member that misses check-ins turns `stale` after about three intervals and
 `offline` after 10 minutes. Listing and getting members needs `read` on
 `access:swamp/federation`; join tokens and removal need `admin` on it.
 
+Those grants bind only requests through serve. On a v3 datastore, a checkout
+holding the storage credentials can run the token commands locally without any
+grant, and serve warns at start about it. Claim the datastore
+(`swamp datastore claim --address <url>`, serve stopped) so local token and
+member writes are refused with `datastore_claimed` and must use `--server`.
+
 ## The serve-hub app
 
 `@swamp/serve-hub` is the hub's dashboard: a fleet map, a member table and each

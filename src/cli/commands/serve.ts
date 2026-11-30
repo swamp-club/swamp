@@ -828,6 +828,7 @@ import {
   holdV3Writer,
   keepV3WriterMarkers,
   onV3CommitOutcome,
+  peekV3DatastoreOwner,
   refreshV3FollowerCopy,
   startV3ReplicationUpkeep,
   v3CommitFeedSource,
@@ -1927,6 +1928,15 @@ export function teamModeManagedConfigWarning(
   return "Team mode needs managedConfig on this v3 datastore. Without it, behavior definitions stay in each checkout, and serve refuses a workflow run a member drives when its behaviors exist only in their checkout; runs serve starts itself (--server, triggers, schedules) are unaffected, so a serve no member writes through can ignore this. To keep definitions in the datastore, run `swamp datastore config migrate`";
 }
 
+export function unclaimedHubWarning(
+  engine: DatastoreEngine,
+  federationHub: boolean,
+  claimed: boolean,
+): string | undefined {
+  if (engine !== "v3" || !federationHub || claimed) return undefined;
+  return "This federation hub's v3 datastore is not claimed: a checkout holding its storage credentials can create and revoke join tokens directly, without admin on access:swamp/federation. To send those writes through serve, stop it and run `swamp datastore claim --address <this serve's address>`";
+}
+
 export const serveCommand = new Command()
   .name("serve")
   .description(SERVE_DESCRIPTION)
@@ -2803,6 +2813,13 @@ export const serveCommand = new Command()
     if (managedConfigWarning !== undefined) {
       logger.warn(managedConfigWarning);
     }
+    const hubClaimWarning = unclaimedHubWarning(
+      datastoreEngine,
+      federationHubEnabled(merged.federation),
+      v3Location !== undefined &&
+        peekV3DatastoreOwner(resolvedRepoDir, v3Location) !== undefined,
+    );
+    if (hubClaimWarning !== undefined) logger.warn(hubClaimWarning);
     const extensionLockfilePath = managedLockfilePath;
 
     const dispatchRegistry = new DispatchRegistry();

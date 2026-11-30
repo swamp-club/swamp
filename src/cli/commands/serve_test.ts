@@ -59,6 +59,7 @@ import {
   ROOT_CONTROL_PLANE_IMPORT_PREFIXES,
   shouldWarnGroupRefreshIgnored,
   teamModeManagedConfigWarning,
+  unclaimedHubWarning,
   validateDashboardSessionOrigin,
   validateNoAuthApiRequest,
   validateWebSocketOrigin,
@@ -2652,4 +2653,13 @@ Deno.test("forwardedPrefixOf: takes the first of several values and ignores an e
     forwardedPrefixOf(new Request("http://serve/"), true),
     undefined,
   );
+});
+
+Deno.test("unclaimedHubWarning: only a hub on an unclaimed v3 datastore warns, and the warning names the claim", () => {
+  const warning = unclaimedHubWarning("v3", true, false);
+  assertStringIncludes(warning ?? "", "access:swamp/federation");
+  assertStringIncludes(warning ?? "", "swamp datastore claim");
+  assertEquals(unclaimedHubWarning("v3", true, true), undefined);
+  assertEquals(unclaimedHubWarning("v3", false, false), undefined);
+  assertEquals(unclaimedHubWarning("v2", true, false), undefined);
 });
