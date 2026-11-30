@@ -28,6 +28,7 @@ import {
   auditStatus,
   classifyAuditError,
 } from "./audit_state.ts";
+import { randomId } from "../../../client/random_id.ts";
 
 export interface AuditEvent {
   id: string;
@@ -134,7 +135,7 @@ export function useAuditStream(): AuditStream {
         if (wsRef.current.readyState === WebSocket.OPEN) {
           wsRef.current.send(JSON.stringify({
             type: "audit.unsubscribe",
-            id: crypto.randomUUID(),
+            id: randomId(),
           }));
           wsRef.current.close();
         } else {
@@ -165,7 +166,7 @@ export function useAuditStream(): AuditStream {
       }
       ws.send(JSON.stringify({
         type: "audit.subscribe",
-        id: crypto.randomUUID(),
+        id: randomId(),
       }));
     };
 
@@ -239,7 +240,7 @@ export function useAuditStream(): AuditStream {
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({
           type: "audit.unsubscribe",
-          id: crypto.randomUUID(),
+          id: randomId(),
         }));
         ws.close();
       }

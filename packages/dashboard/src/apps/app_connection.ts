@@ -38,6 +38,7 @@ import {
   type WireFrame,
 } from "../client/stream.ts";
 import { endsRequest } from "../../../client/stream.ts";
+import { randomId } from "../../../client/random_id.ts";
 
 export interface AppSocket extends SocketLike {
   send(data: string): void;
@@ -171,7 +172,7 @@ export class AppConnection {
   }
 
   #newId(): string {
-    return this.#deps.newId?.() ?? crypto.randomUUID();
+    return this.#deps.newId?.() ?? randomId();
   }
 
   #overSocket(
