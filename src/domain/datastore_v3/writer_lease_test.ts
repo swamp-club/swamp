@@ -482,41 +482,73 @@ Deno.test("WriterLease.acquire: the records it reads, and the records its prune 
   const records = await readWriterLeaseRecords(reads);
   assertEquals(reads.requests.slice(1).sort(), [
     "get writer/fence-000000000002",
-    "get writer/heartbeat-000000000002",
     "get writer/released-000000000002",
   ]);
-  assertEquals(reads.maxInFlight, 3);
-  assertEquals(records.renewedAt, NOW - 2_000);
+  assertEquals(reads.maxInFlight, 2);
   assertEquals(records.released, true);
   assertEquals(records.releasedClean, true);
+  assertEquals(judgeWriterLease(records, judgement()), {
+    kind: "expired",
+    reason: "released",
+  });
 });
 
-Deno.test("readWriterLeaseRecords: a heartbeat written after the listing is not read, and the holder is judged held by its acquiredAt (swamp-club#5213)", async () => {
+Deno.test("readWriterLeaseRecords: a fence not released has its heartbeat read, listed or not, alongside its record (swamp-club#5213)", async () => {
   const store = new RecordingLeaseStore();
   seedUnrenewed(store);
-  const raced = heartbeatAfterFirstList(store);
   const records = await readWriterLeaseRecords(store);
-  assertEquals(raced(), true);
   assertEquals(store.requests, [
     "list writer/",
     "get writer/fence-000000000004",
+    "get writer/heartbeat-000000000004",
   ]);
+  assertEquals(store.maxInFlight, 2);
   assertEquals(records.renewedAt, undefined);
-  assertEquals(judgeWriterLease(records, judgement()), {
-    kind: "held",
-    holderUnknown: false,
-  });
-  const taker = new RecordingLeaseStore();
-  seedUnrenewed(taker);
-  heartbeatAfterFirstList(taker);
-  await assertRejects(
-    () => leaseOn(taker).acquire({ maxWaitMs: 0 }),
-    WriterLeaseBusyError,
+});
+
+/** a leader that took fence 4 long ago and has renewed ever since */
+function seedRenewingLeader(
+  store: RecordingLeaseStore,
+  readable: boolean,
+): void {
+  store.seed(
+    fenceKey(4),
+    readable
+      ? record({
+        fence: 4,
+        nonce: "nonce-4",
+        acquiredAt: new Date(NOW - 600_000).toISOString(),
+      })
+      : "half-written",
   );
-  assertEquals(
-    taker.requests.filter((request) => request.startsWith("putIfAbsent")),
-    [],
-  );
+}
+
+Deno.test("readWriterLeaseRecords: a renewing leader whose heartbeat lands between the listing and the reads is judged held, its record readable or not (swamp-club#5213)", async () => {
+  for (const readable of [true, false]) {
+    const store = new RecordingLeaseStore();
+    seedRenewingLeader(store, readable);
+    const raced = heartbeatAfterFirstList(store);
+    const records = await readWriterLeaseRecords(store);
+    assertEquals(raced(), true);
+    assertEquals(records.renewedAt, NOW, `readable: ${readable}`);
+    assertEquals(
+      judgeWriterLease(records, judgement()),
+      { kind: "held", holderUnknown: !readable },
+      `readable: ${readable}`,
+    );
+    const taker = new RecordingLeaseStore();
+    seedRenewingLeader(taker, readable);
+    heartbeatAfterFirstList(taker);
+    await assertRejects(
+      () => leaseOn(taker).acquire({ maxWaitMs: 0 }),
+      WriterLeaseBusyError,
+    );
+    assertEquals(
+      taker.requests.filter((request) => request.startsWith("putIfAbsent")),
+      [],
+      `readable: ${readable}`,
+    );
+  }
 });
 
 Deno.test("WriterLease.acquire: work it waits for that fails aborts the lease read, takes no fence and is the error thrown (swamp-club#5213)", async () => {

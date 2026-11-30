@@ -628,8 +628,9 @@ export class WriterLeaseHold {
 const checkedListings = new WeakMap<WriterLeaseHold, readonly string[]>();
 
 /**
- * reads only the records the listing shows: a heartbeat written after it goes
- * unseen, and the holder is then judged by its fence record's acquiredAt
+ * a released fence is expired whatever its heartbeat says, so only then is the
+ * heartbeat left unread; a possibly live one's is read even when unlisted, so a
+ * renewal that lands after the listing is still seen
  */
 export async function readWriterLeaseRecords(
   store: Pick<WriterLeaseStore, "get" | "list">,
@@ -637,7 +638,6 @@ export async function readWriterLeaseRecords(
 ): Promise<WriterLeaseRecords> {
   let fence: number | undefined;
   const released = new Set<number>();
-  const heartbeats = new Set<number>();
   for (const key of await store.list(WRITER_LEASE_PREFIX)) {
     const parsed = parseWriterLeaseKey(key);
     if (parsed === undefined) continue;
@@ -647,17 +647,16 @@ export async function readWriterLeaseRecords(
       fence = parsed.fence;
     }
     if (parsed.kind === "released") released.add(parsed.fence);
-    if (parsed.kind === "heartbeat") heartbeats.add(parsed.fence);
   }
   if (fence === undefined) return { released: false };
   const top = fence;
   const read = (key: string) => (signal: AbortSignal) =>
     store.get(key, { signal });
-  const unlisted = () => Promise.resolve(null);
+  const unread = () => Promise.resolve(null);
   const [recordData, releasedData, heartbeatData] = await settleConcurrently([
     read(fenceKey(top)),
-    released.has(top) ? read(releasedKey(top)) : unlisted,
-    heartbeats.has(top) ? read(heartbeatKey(top)) : unlisted,
+    released.has(top) ? read(releasedKey(top)) : unread,
+    released.has(top) ? unread : read(heartbeatKey(top)),
   ], options.signal);
   const record = parseFenceRecord(recordData, top);
   const releasedClean = released.has(top) && parseReleasedClean(releasedData);
