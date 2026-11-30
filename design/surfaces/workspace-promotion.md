@@ -6,7 +6,8 @@ last-verified: 2026-11-30 @ 09071f0a8
 
 # Workspace promotion
 
-**Status:** Designed, not built. It builds on
+**Status:** Partly built. The digests and the diff are built in
+`src/domain/promotion/`, and the rest is designed. It builds on
 [serve workspaces](./serve-workspaces.md), whose host, `workspace.*` requests
 and sign-in exchange are built. [Execution plan](#execution-plan) lists the
 work.
@@ -169,13 +170,15 @@ A workflow step may name a behavior or another workflow by its id. An id means
 nothing on the other machine, so before digesting or sending, the client
 replaces a literal id of a local item with that item's name. It refuses the
 workflow when an id does not resolve to one item. An id computed by an
-expression is sent as written, and the diff warns.
+expression is sent as written, and the diff warns. An id in a workflow read from
+the server is resolved against the server's items in the same way.
 
 ## The diff
 
 The client compares three digests per item: the workspace's (L), the one last
 sent (S) and the server's (R). A missing digest is written as –. The first row
-that applies decides.
+that applies decides. Two missing digests are equal, so an item removed on both
+sides reads as in sync, and setting S to L removes it from the record.
 
 | Case                  | State          | What happens                         |
 | --------------------- | -------------- | ------------------------------------ |
