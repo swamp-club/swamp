@@ -24,11 +24,22 @@ import {
   type CompactionRetention,
   DEFAULT_COMPACTION_POLICY,
 } from "../../domain/datastore_v3/compaction_policy.ts";
+import type { CompactionPacing } from "../../domain/datastore_v3/commit_store.ts";
+import { Commit } from "../../domain/datastore_v3/commit.ts";
+import { dataVersionOp } from "../../domain/datastore_v3/op.ts";
+import { partitionOf } from "../../domain/datastore_v3/partition_key.ts";
+import { RecordKey } from "../../domain/datastore_v3/record_key.ts";
+import { ModelType } from "../../domain/models/model_type.ts";
 import { initializeV3Datastore, type V3Datastore } from "./v3_datastore.ts";
+import type {
+  SqliteCommitStore,
+  SqliteCompactHistoryOptions,
+} from "./sqlite_commit_store.ts";
 import {
   closeV3Datastores,
   SERVE_BACKLOG_CHECK_INTERVAL_MS,
   SERVE_BACKLOG_COMPACTION_BUDGET_MS,
+  SERVE_BACKLOG_COMPACTION_PACING,
   SERVE_BASE_READ_QUIET_MS,
   SERVE_BASE_READ_SKIP_CAP_MS,
   SERVE_COMPACTION_TIMEOUT_MS,
@@ -69,6 +80,7 @@ function backlogHandle(datastorePath = `/fake-${crypto.randomUUID()}`) {
     syncs: 0,
   };
   const signals: AbortSignal[] = [];
+  const pacings: (CompactionPacing | undefined)[] = [];
   let hold: Promise<void> | undefined;
   let releaseHold = () => {};
   let syncGate: Promise<void> | undefined;
@@ -96,9 +108,10 @@ function backlogHandle(datastorePath = `/fake-${crypto.randomUUID()}`) {
         });
       },
     },
-    compactIfDue: async (signal: AbortSignal) => {
+    compactIfDue: async (signal: AbortSignal, pacing?: CompactionPacing) => {
       state.compactions++;
       signals.push(signal);
+      pacings.push(pacing);
       if (hold !== undefined) await untilOrAborted(hold, signal);
       const commits = state.head - state.point - RETAIN;
       if (commits < DEFAULT_COMPACTION_POLICY.minCommits) return undefined;
@@ -120,6 +133,7 @@ function backlogHandle(datastorePath = `/fake-${crypto.randomUUID()}`) {
     handle,
     state,
     signals,
+    pacings,
     tail: () => state.head - state.point,
     holdCompactions: () => {
       hold = new Promise<void>((resolve) => releaseHold = resolve);
@@ -532,4 +546,191 @@ Deno.test("V3MaintenanceTimer.compactNow: busy behind a backlog compaction says 
       await Deno.remove(dir, { recursive: true });
     }
   }
+});
+
+Deno.test("V3MaintenanceTimer: the backlog check paces its fold, and the hourly pass keeps the store's own batch and slice", async () => {
+  assertEquals(SERVE_BACKLOG_COMPACTION_PACING, {
+    batchSize: 50,
+    sliceMs: 10,
+    pauseMs: 20,
+  });
+  const fake = backlogHandle();
+  const scheduled = fakeScheduler();
+  const clock = { now: 0 };
+  const timer = leadingTimer(fake, scheduled, clock);
+  fake.state.head = THRESHOLD;
+  timer.start();
+  try {
+    await runPass(scheduled);
+    fake.state.head += THRESHOLD;
+    clock.now = HOUR;
+    await runPass(scheduled);
+  } finally {
+    await timer.stop();
+  }
+  assertEquals(fake.state.sweeps, 1, "the second pass was the full one");
+  assertEquals(fake.pacings, [SERVE_BACKLOG_COMPACTION_PACING, undefined]);
+});
+
+const PACED_TYPE = ModelType.create("@swamp/aws-ec2");
+
+function seededCommit(namespace: string, id: string, seq: number): Commit {
+  return Commit.create({
+    seq,
+    partition: partitionOf({ kind: "model", type: PACED_TYPE, id }),
+    namespace,
+    txnId: crypto.randomUUID(),
+    writer: { host: "host-a", pid: 4242, instance: "cli-1" },
+    at: "2020-01-01T00:00:00.000Z",
+    ops: [
+      dataVersionOp({
+        key: RecordKey.create(
+          `data/${PACED_TYPE.normalized}/${id}/seeded/${seq}/metadata.yaml`,
+        ),
+        metadata: {
+          name: "seeded",
+          id: crypto.randomUUID(),
+          version: seq,
+          contentType: "application/json",
+          lifetime: "infinite",
+          garbageCollection: 10,
+          tags: { type: "resource" },
+          ownerDefinition: { ownerType: "manual", ownerRef: "test" },
+          createdAt: "2020-01-01T00:00:00.000Z",
+        },
+      }),
+    ],
+  });
+}
+
+async function withRealHandle(
+  fn: (handle: V3Datastore) => Promise<void>,
+): Promise<void> {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-v3-backlog-pacing-" });
+  try {
+    const datastorePath = join(dir, "datastore");
+    await initializeV3Datastore(datastorePath, "test");
+    await fn(v3DatastoreFor(join(dir, "repo"), {
+      type: "filesystem",
+      path: datastorePath,
+    }));
+  } finally {
+    await closeV3Datastores().catch(() => {});
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+}
+
+async function seedCommits(
+  handle: V3Datastore,
+  id: string,
+  from: number,
+  count: number,
+): Promise<void> {
+  const appends: Promise<unknown>[] = [];
+  for (let seq = from; seq < from + count; seq++) {
+    appends.push(
+      handle.commitStore.append(seededCommit(handle.namespace, id, seq)),
+    );
+  }
+  await Promise.all(appends);
+}
+
+/**
+ * commits a run had folded when an append issued inside its first batch, or
+ * on a timer just after that batch, landed
+ */
+async function foldedBeforeAppend(
+  pacing: CompactionPacing | undefined,
+  issue: "inside" | "after",
+): Promise<number> {
+  let folded = 0;
+  let landed: number | undefined;
+  await withRealHandle(async (handle) => {
+    const id = crypto.randomUUID();
+    await seedCommits(handle, id, 1, 600);
+    const store = handle.commitStore;
+    const lateId = crypto.randomUUID();
+    let landing: Promise<void> | undefined;
+    const append = () => {
+      landing ??= store.append(seededCommit(handle.namespace, lateId, 1))
+        .then(() => {
+          landed = folded;
+        });
+    };
+    const options: SqliteCompactHistoryOptions = {
+      ...pacing,
+      onBatch: (totals) => {
+        if (issue === "after" && totals.batches === 1) setTimeout(append, 0);
+        folded = totals.compacted;
+      },
+      beforeCommit: () => {
+        if (issue === "inside") append();
+      },
+    };
+    const report = await (store as SqliteCommitStore).compactHistory(
+      600,
+      options,
+    );
+    await waitFor(() => landing !== undefined, "the append to be issued");
+    await landing;
+    assertEquals(report.compacted, 600);
+  });
+  assert(landed !== undefined);
+  return landed;
+}
+
+Deno.test("SqliteCommitStore.compactHistory: under the backlog pacing an append waits one 50-commit batch; unpaced, one 250-commit batch", async () => {
+  assertEquals(
+    await foldedBeforeAppend(SERVE_BACKLOG_COMPACTION_PACING, "inside"),
+    SERVE_BACKLOG_COMPACTION_PACING.batchSize,
+  );
+  assertEquals(await foldedBeforeAppend(undefined, "inside"), 250);
+});
+
+Deno.test("SqliteCommitStore.compactHistory: the backlog pacing's pause lets an append its caller had pending go before the next batch", async () => {
+  assertEquals(
+    await foldedBeforeAppend(SERVE_BACKLOG_COMPACTION_PACING, "after"),
+    SERVE_BACKLOG_COMPACTION_PACING.batchSize,
+  );
+  assert(
+    await foldedBeforeAppend(
+      { ...SERVE_BACKLOG_COMPACTION_PACING, pauseMs: 0 },
+      "after",
+    ) > SERVE_BACKLOG_COMPACTION_PACING.batchSize!,
+    "without the pause the next batch goes first",
+  );
+});
+
+Deno.test("V3Datastore.compactIfDue: hands the pacing to the store and folds the same commits; without one the store keeps its defaults", async () => {
+  await withRealHandle(async (handle) => {
+    const store = handle.commitStore as SqliteCommitStore;
+    const seen: CompactionPacing[] = [];
+    const compactHistory = store.compactHistory.bind(store);
+    store.compactHistory = (through, options = {}) => {
+      seen.push({
+        batchSize: options.batchSize,
+        sliceMs: options.sliceMs,
+        pauseMs: options.pauseMs,
+      });
+      return compactHistory(through, options);
+    };
+    const id = crypto.randomUUID();
+    await seedCommits(handle, id, 1, THRESHOLD);
+    const paced = await handle.compactIfDue(
+      new AbortController().signal,
+      SERVE_BACKLOG_COMPACTION_PACING,
+    );
+    assertEquals(paced?.compacted, SLACK);
+    await seedCommits(handle, id, THRESHOLD + 1, SLACK);
+    const unpaced = await handle.compactIfDue(new AbortController().signal);
+    assertEquals(unpaced?.compacted, SLACK);
+    assertEquals(seen, [
+      SERVE_BACKLOG_COMPACTION_PACING,
+      { batchSize: undefined, sliceMs: undefined, pauseMs: undefined },
+    ]);
+  });
 });

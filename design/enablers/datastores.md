@@ -5325,9 +5325,19 @@ production compacted until the opt-in wired it into the writer
        when the candidate holds at least K = 0.4 × `retainCommits` (1,000)
        commits, so the tail stays within 2,500 + 1,000 + one interval's
        writes. It compacts through the same `compactIfDue`, with a 15 s
-       budget, so the loop folds at most about a fifth of serve's time and
-       an append waits at most one batch. Safety is unchanged: the same
-       policy, retained window, fence and leader-only fold.
+       budget, so the loop folds at most about a fifth of serve's time.
+       Safety is unchanged: the same policy, retained window, fence and
+       leader-only fold.
+     - A backlog run is paced (`SERVE_BACKLOG_COMPACTION_PACING`): batches
+       of 50 commits instead of 250, fold transactions of about 10 ms
+       instead of 50, and a 20 ms pause between batches. An append waits
+       at most one small batch, and appends whose callers were pending go
+       before the next batch. Pacing changes only how the fold shares the
+       store, never which commits it folds. The hourly pass, the retention
+       pass and `swamp datastore compact --history` keep the store's
+       defaults. On a 400-partition bench the paced fold ran at 264
+       commits/s against 305 unpaced, and an append's p99 wait fell from
+       712 ms to 80 ms.
      - The check runs only while the process holds the writer lock and its
        copy is current. At boot the first one follows the boot sync. A
        promoted node waits one interval, while members re-point and load

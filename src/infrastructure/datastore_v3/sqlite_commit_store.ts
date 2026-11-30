@@ -3429,8 +3429,15 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
       prunedTxns: 0,
       partitions: new Set<string>(),
     };
+    const pauseMs = options.pauseMs ?? 0;
+    if (!Number.isSafeInteger(pauseMs) || pauseMs < 0) {
+      throw new Error(`pauseMs must be a non-negative integer: ${pauseMs}`);
+    }
     for (;;) {
       this.#assertOpen();
+      if (pauseMs > 0 && totals.batches > 0) {
+        await new Promise((resolve) => setTimeout(resolve, pauseMs));
+      }
       const folded = await this.#enqueue(() =>
         this.#compactBatch(through, batchSize, retention, options, totals)
       );
@@ -3473,7 +3480,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
         "WHERE cursor > ? AND cursor <= ? ORDER BY cursor LIMIT ?",
     );
     // in pages, a turn between them: each row carries a whole commit body
-    const reading = new TimeSlice(undefined, FOLD_SLICE_MS);
+    const reading = new TimeSlice(undefined, options.sliceMs ?? FOLD_SLICE_MS);
     const rows: CommitRow[] = [];
     let after = point;
     while (rows.length < batchSize) {
@@ -5030,8 +5037,6 @@ interface CompactionTestHooks {
    * Tests use it to fail or stop a batch there.
    */
   readonly beforeCommit?: () => void;
-  /** how long one of a batch's transactions folds before the loop turns */
-  readonly sliceMs?: number;
 }
 
 /** {@link CompactHistoryOptions} with the SQLite store's test hooks. */

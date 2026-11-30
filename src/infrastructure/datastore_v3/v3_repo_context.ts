@@ -61,7 +61,10 @@ import {
   type HistoryCompactionOutcome,
   retentionOf,
 } from "../../domain/datastore_v3/compaction_policy.ts";
-import type { CompactionProgress } from "../../domain/datastore_v3/commit_store.ts";
+import type {
+  CompactionPacing,
+  CompactionProgress,
+} from "../../domain/datastore_v3/commit_store.ts";
 import type { ChunkCollectionReport } from "../../domain/datastore_v3/chunk_collector.ts";
 import {
   acquireV3WriterLock,
@@ -4154,6 +4157,16 @@ export const SERVE_BACKLOG_CHECK_INTERVAL_MS = 60_000;
 /** a fifth of serve's time at most, so appends seldom queue behind a batch */
 export const SERVE_BACKLOG_COMPACTION_BUDGET_MS = 15_000;
 
+/**
+ * an append waits at most one small batch, and the loop turns every slice and
+ * between batches; still well above the commit rate the tail must keep up with
+ */
+export const SERVE_BACKLOG_COMPACTION_PACING: CompactionPacing = {
+  batchSize: 50,
+  sliceMs: 10,
+  pauseMs: 20,
+};
+
 /** a member's base pages follow each other well inside this */
 export const SERVE_BASE_READ_QUIET_MS = 30_000;
 
@@ -4181,10 +4194,11 @@ export async function compactQuietly(
   handle: V3Datastore,
   budgetMs: number,
   stop?: AbortSignal,
+  pacing?: CompactionPacing,
 ): Promise<void> {
   const budget = AbortSignal.timeout(budgetMs);
   try {
-    const report = await handle.compactIfDue(withStop(budget, stop));
+    const report = await handle.compactIfDue(withStop(budget, stop), pacing);
     if (report !== undefined) {
       logger
         .debug`Compacted ${report.compacted} commits of the v3 datastore at ${handle.datastorePath}`;
@@ -4555,7 +4569,12 @@ export class V3MaintenanceTimer {
     this.#skippingSince = undefined;
     this.#backlogCompacting = true;
     try {
-      await compactQuietly(this.handle, this.#backlogBudgetMs, stop);
+      await compactQuietly(
+        this.handle,
+        this.#backlogBudgetMs,
+        stop,
+        SERVE_BACKLOG_COMPACTION_PACING,
+      );
     } finally {
       this.#backlogCompacting = false;
     }
