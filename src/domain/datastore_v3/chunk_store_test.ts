@@ -820,23 +820,125 @@ Deno.test("ChunkStore.prefetch: one chunk is left to its read", async () => {
   assertEquals(storage.asked, []);
 });
 
-Deno.test("ChunkStore.prefetch: a storage that does not keep what it fetches is not read ahead", async () => {
+Deno.test("ChunkStore.prefetch: a storage without a prefetch of its own is read ahead, and the reads take what it got", async () => {
   const storage = new MemoryStorage();
+  const store = new ChunkStore(storage);
+  const signal = new AbortController().signal;
+  const a = await store.write(SOLO_NAMESPACE, bytesOf(10), signal);
+  const b = await store.write(SOLO_NAMESPACE, bytesOf(20), signal);
   const reads: string[] = [];
   const get = storage.get.bind(storage);
-  storage.get = (namespace, sha256, signal) => {
+  storage.get = (namespace, sha256, getSignal) => {
     reads.push(sha256);
-    return get(namespace, sha256, signal);
+    return get(namespace, sha256, getSignal);
   };
-  await new ChunkStore(storage).prefetch(
-    SOLO_NAMESPACE,
-    [
-      BlobRef.create({ sha256: HASH("a"), size: 1 }),
-      BlobRef.create({ sha256: HASH("b"), size: 1 }),
-    ],
-    new AbortController().signal,
+  assert(!store.nativePrefetch);
+  const report = await store.prefetch(SOLO_NAMESPACE, [a, b], signal);
+  assertEquals(report?.fetched, 2);
+  assertEquals(reads.length, 2);
+  assertEquals(
+    await readAll(store.read(SOLO_NAMESPACE, a, signal)),
+    bytesOf(10),
   );
-  assertEquals(reads, []);
+  assertEquals(
+    await readAll(store.read(SOLO_NAMESPACE, b, signal)),
+    bytesOf(20),
+  );
+  assertEquals(reads.length, 2);
+  await readAll(store.read(SOLO_NAMESPACE, a, signal));
+  assertEquals(reads.length, 3);
+});
+
+Deno.test("ChunkStore.prefetch: a chunk read ahead as missing reads as ChunkMissingError without a second get", async () => {
+  const storage = new MemoryStorage();
+  const store = new ChunkStore(storage);
+  const signal = new AbortController().signal;
+  const kept = await store.write(SOLO_NAMESPACE, bytesOf(10), signal);
+  const lost = BlobRef.create({ sha256: HASH("c"), size: 4 });
+  let gets = 0;
+  const get = storage.get.bind(storage);
+  storage.get = (namespace, sha256, getSignal) => {
+    gets++;
+    return get(namespace, sha256, getSignal);
+  };
+  const report = await store.prefetch(SOLO_NAMESPACE, [kept, lost], signal);
+  assertEquals(report?.missing, 1);
+  assertEquals(gets, 2);
+  await assertRejects(
+    () => readAll(store.read(SOLO_NAMESPACE, lost, signal)),
+    ChunkMissingError,
+  );
+  assertEquals(gets, 2);
+});
+
+Deno.test("ChunkStore.prefetch: bytes read ahead are checked as a read checks them", async () => {
+  const storage = new MemoryStorage();
+  const store = new ChunkStore(storage);
+  const signal = new AbortController().signal;
+  const good = await store.write(SOLO_NAMESPACE, bytesOf(10), signal);
+  const other = await store.write(SOLO_NAMESPACE, bytesOf(11), signal);
+  // the storage answers the first chunk's hash with other bytes of its size
+  const get = storage.get.bind(storage);
+  storage.get = async (namespace, sha256, getSignal) =>
+    sha256 === good.sha256
+      ? new Uint8Array(10).fill(9)
+      : await get(namespace, sha256, getSignal);
+  await store.prefetch(SOLO_NAMESPACE, [good, other], signal);
+  await assertRejects(
+    () => readAll(store.read(SOLO_NAMESPACE, good, signal)),
+    ChunkIntegrityError,
+  );
+});
+
+Deno.test("ChunkStore.releaseFetched and discardReadAhead drop chunks read ahead but never read", async () => {
+  for (const drop of ["release", "discard"] as const) {
+    const storage = new MemoryStorage();
+    const store = new ChunkStore(storage);
+    const signal = new AbortController().signal;
+    const a = await store.write(SOLO_NAMESPACE, bytesOf(10), signal);
+    const b = await store.write(SOLO_NAMESPACE, bytesOf(20), signal);
+    let gets = 0;
+    const get = storage.get.bind(storage);
+    storage.get = (namespace, sha256, getSignal) => {
+      gets++;
+      return get(namespace, sha256, getSignal);
+    };
+    await store.prefetch(SOLO_NAMESPACE, [a, b], signal);
+    if (drop === "release") await store.releaseFetched(signal);
+    else store.discardReadAhead();
+    await readAll(store.read(SOLO_NAMESPACE, a, signal));
+    assertEquals(gets, 3, drop);
+  }
+});
+
+Deno.test("ChunkStore.prefetch: a storage with a prefetch of its own is never read ahead in memory", async () => {
+  const storage = new MemoryStorage();
+  const asked: string[][] = [];
+  const prefetching = Object.assign(storage, {
+    prefetch: (_ns: string, hashes: readonly string[]) => {
+      asked.push([...hashes]);
+      return Promise.resolve({
+        requested: hashes.length,
+        fetched: 0,
+        retries: 0,
+        failed: 0,
+      });
+    },
+  });
+  const store = new ChunkStore(prefetching);
+  const signal = new AbortController().signal;
+  const a = await store.write(SOLO_NAMESPACE, bytesOf(10), signal);
+  const b = await store.write(SOLO_NAMESPACE, bytesOf(20), signal);
+  let gets = 0;
+  const get = storage.get.bind(storage);
+  storage.get = (namespace, sha256, getSignal) => {
+    gets++;
+    return get(namespace, sha256, getSignal);
+  };
+  assert(store.nativePrefetch);
+  await store.prefetch(SOLO_NAMESPACE, [a, b], signal);
+  assertEquals(asked.length, 1);
+  assertEquals(gets, 0);
 });
 
 const httpError = (status: number, message = `HTTP ${status}`) =>

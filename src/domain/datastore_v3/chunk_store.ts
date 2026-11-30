@@ -40,6 +40,7 @@ import {
 } from "../datastore/datastore_storage.ts";
 import { isEmptyNamespace, type Namespace } from "../data/namespace.ts";
 import { type BlobPart, BlobRef } from "./blob_ref.ts";
+import { ChunkReadAhead } from "./chunk_read_ahead.ts";
 
 export const CHUNK_BYTES = 16 * 1024 * 1024;
 
@@ -252,6 +253,7 @@ export interface ChunkReadRetryPolicy {
 
 export interface ChunkStoreOptions {
   readonly readRetry?: ChunkReadRetryPolicy;
+  readonly readAhead?: { concurrency?: number; budgetBytes?: number };
 }
 
 export class ChunkStore {
@@ -262,6 +264,7 @@ export class ChunkStore {
   readonly #directorySync: ChunkDirectorySync | undefined;
   readonly #staging: ChunkStaging | undefined;
   readonly #readRetry: ChunkReadRetryPolicy | undefined;
+  readonly #readAhead: ChunkReadAhead | undefined;
 
   constructor(storage: DatastoreStorage, options: ChunkStoreOptions = {}) {
     if (storage.contract !== STORAGE_CONTRACT) {
@@ -302,6 +305,23 @@ export class ChunkStore {
       );
     }
     this.#readRetry = readRetry;
+    // without a prefetch of its own a storage would be read one chunk at a
+    // time; another reader of this store may take a held chunk first, which
+    // only costs the prefetching reader a get on demand
+    this.#readAhead = typeof (storage as Partial<PrefetchingStorage>)
+        .prefetch === "function"
+      ? undefined
+      : new ChunkReadAhead(
+        (ns, sha256, signal) =>
+          readRetry === undefined
+            ? storage.get(ns, sha256, signal)
+            : getRetrying(storage, ns, sha256, signal, readRetry),
+        options.readAhead,
+      );
+  }
+
+  get nativePrefetch(): boolean {
+    return this.#readAhead === undefined;
   }
 
   beginBatch(namespace: Namespace): ChunkBatch {
@@ -480,7 +500,13 @@ export class ChunkStore {
     );
   }
 
+  /** drops held read-ahead chunks only, leaving a storage's own cache */
+  discardReadAhead(): void {
+    this.#readAhead?.release();
+  }
+
   async releaseFetched(signal: AbortSignal): Promise<void> {
+    this.#readAhead?.release();
     const storage = this.#storage as Partial<ReleasingStorage>;
     await storage.releaseFetched?.(signal);
   }
@@ -495,7 +521,18 @@ export class ChunkStore {
     signal: AbortSignal,
   ): Promise<PrefetchReport | undefined> {
     const storage = this.#storage as Partial<PrefetchingStorage>;
-    if (storage.prefetch === undefined) return undefined;
+    if (storage.prefetch === undefined) {
+      if (this.#readAhead === undefined) return undefined;
+      const parts = refs.flatMap((ref) =>
+        ref.parts ?? [{ sha256: ref.sha256, size: ref.size }]
+      );
+      if (parts.length < 2) return undefined;
+      return await this.#readAhead.fill(
+        storageNamespaceOf(namespace),
+        parts,
+        signal,
+      );
+    }
     const hashes = [
       ...new Set(
         refs.flatMap((ref) =>
@@ -525,12 +562,16 @@ export class ChunkStore {
     const whole = ref.parts === undefined ? undefined : createHash("sha256");
     const storage = this.#storage;
     const readRetry = this.#readRetry;
+    const readAhead = this.#readAhead;
     let next = 0;
     return new ReadableStream<Uint8Array>({
       async pull(controller) {
         signal.throwIfAborted();
         const part = parts[next++];
-        const bytes = readRetry === undefined
+        const held = readAhead?.take(ns, part.sha256);
+        const bytes = held !== undefined
+          ? held
+          : readRetry === undefined
           ? await storage.get(ns, part.sha256, signal)
           : await getRetrying(storage, ns, part.sha256, signal, readRetry);
         if (bytes === null) throw new ChunkMissingError(ns, part.sha256);

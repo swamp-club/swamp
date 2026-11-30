@@ -4244,6 +4244,27 @@ entry expires. Commits land only once their chunks are present, so an absent
 answer concerns a chunk that is truly missing, as the bodies of an injected
 seed were (4,490 single 404s and 287 s on a returning member).
 
+**Reading ahead on a storage without a prefetch (swamp-club#5221).** A
+storage that cannot prefetch into a cache of its own (the bucket storages of
+the GCS and S3 extensions) would be read one chunk at a time, a round trip
+per body. `ChunkStore.prefetch` reads ahead for it instead (`ChunkReadAhead`):
+at most `READ_AHEAD_CONCURRENCY` (16) gets at once into memory, and none once
+held and in-flight bytes would pass `READ_AHEAD_BYTES` (64 MiB), so the rest
+are read on demand. A read takes a held chunk and checks its size and SHA-256
+as it checks a chunk it gets; a get the storage answers with nothing is held
+as missing and reads as `ChunkMissingError`. `releaseFetched` after each
+page's barrier drops what is held, and so does the end of each read-model
+run. On a replay the difference from a native prefetch matters: a native
+prefetch takes every put, while the read-ahead takes only puts whose key's
+path holds no file, so a rebuild over an intact checkout reads no chunk.
+
+**Missing chunks, once per run (swamp-club#5221).** A chunk a read found
+missing is remembered for the rest of the read-model run (a catch-up or a
+recovery) and forgotten when it ends. A later put naming it fails with the
+same `ChunkMissingError` without a read, so it is recorded unreadable exactly
+as before, and the prefetch leaves it out. The next run, or the unreadable
+retry, reads it again, so a chunk stored meanwhile is found.
+
 **Netted base load (swamp-club#3916).** A net catch-up that meets a compacted
 base before applying anything plans the base and the tail after it together.
 After staging the base, it seeds a `NetReplayPlanner` with each staged file's
