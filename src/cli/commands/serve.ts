@@ -8769,6 +8769,13 @@ export const serveCommand = new Command()
               { status: 503 },
             );
           }
+          // a team node's only: no other node takes over a single node's lease
+          const unready = serveFollowerFeed !== undefined
+            ? serveLeadership?.unreadyStatus()
+            : undefined;
+          if (unready !== undefined) {
+            return Response.json({ ...unready, instanceId }, { status: 503 });
+          }
           return Response.json({
             status: "ready",
             mode: deploymentMode.mode,

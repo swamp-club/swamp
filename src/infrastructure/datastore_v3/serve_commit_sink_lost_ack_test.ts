@@ -109,6 +109,8 @@ async function runUnit(scenario: Scenario): Promise<Outcome> {
     chunkCache: cache,
     outbox,
     signal: () => lifetime.signal,
+    // these pin how a send that may have run ends once its ride-out is spent
+    takeoverRideOut: { budgetMs: 0 },
   });
   try {
     serve.takesBatches = true;

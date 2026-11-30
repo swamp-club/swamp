@@ -48,7 +48,11 @@ import {
 import { createCommitLogUnitOfWork } from "./commit_log_unit_of_work.ts";
 import type { OutboxCommitSink } from "./outbox_commit_sink.ts";
 import { ServeCatchUp } from "./serve_catch_up.ts";
-import { clearServeUnreachableLatches } from "./serve_datastore_client.ts";
+import {
+  clearServeUnreachableLatches,
+  latchServeUnreachable,
+  serveUnreachableLatched,
+} from "./serve_datastore_client.ts";
 import {
   CARRIED_SEND_ATTEMPTS,
   CommitOutcomeUnknownError,
@@ -58,6 +62,8 @@ import {
   MAY_LAND_RESENDS,
   PUT_AHEAD_CONCURRENCY,
   SERVE_SEQ_GAP_ATTEMPTS,
+  type ServeCommitSink,
+  type ServeCommitSinkOptions,
 } from "./serve_commit_sink.ts";
 import type { StreamedBody } from "./serve_chunk_upload.ts";
 import {
@@ -118,6 +124,8 @@ async function withCheckout(
   fn: (c: Checkout) => Promise<void>,
   leaseOf?: (partition: PartitionKey) => HeldServeLease | undefined,
   dropUnconfirmedLease?: (partition: PartitionKey, leaseId: string) => void,
+  // most tests pin how a send ends once its ride-out is spent
+  takeoverRideOut: ServeCommitSinkOptions["takeoverRideOut"] = { budgetMs: 0 },
 ) {
   const dir = await Deno.makeTempDir({ prefix: "swamp-serve-sink-" });
   const store = SqliteCommitStore.open(join(dir, "commits.db"), {
@@ -148,6 +156,7 @@ async function withCheckout(
     signal: () => lifetime.signal,
     ...(leaseOf === undefined ? {} : { leaseOf }),
     ...(dropUnconfirmedLease === undefined ? {} : { dropUnconfirmedLease }),
+    takeoverRideOut,
   });
   try {
     await fn({ store, state, outbox, serve, catchUp, cache, sink });
@@ -1739,4 +1748,294 @@ Deno.test("createServeCommitSink: two commits to one partition in a batch are ta
     assertEquals(order, [1, 2]);
     assertEquals((await store.head("", first.partition)).seq, 2);
   });
+});
+
+/** a ride-out on a fake clock: each wait is recorded and advances it */
+function rideOutClock(budgetMs = 60_000) {
+  let at = 0;
+  const waits: number[] = [];
+  return {
+    waits,
+    rideOut: {
+      budgetMs,
+      now: () => at,
+      delay: (ms: number, signal: AbortSignal) => {
+        signal.throwIfAborted();
+        waits.push(ms);
+        at += ms;
+        return Promise.resolve();
+      },
+    },
+  };
+}
+
+async function withRideOut(
+  fn: (c: Checkout) => Promise<void>,
+  rideOut: ServeCommitSinkOptions["takeoverRideOut"],
+) {
+  // a latch another test left would end a ride-out before it starts
+  clearServeUnreachableLatches();
+  try {
+    await withCheckout(fn, undefined, undefined, rideOut);
+  } finally {
+    clearServeUnreachableLatches();
+  }
+}
+
+Deno.test("createServeCommitSink: a commit refused as not the leader during a takeover is sent again under its txnId with backoff, and lands once", async () => {
+  const clock = rideOutClock();
+  await withRideOut(async ({ serve, sink }) => {
+    const commit = modelCommit(1, [await savePut("a", 1)]);
+    serve.postFaults.push(
+      { kind: "not-leader", inFlight: false },
+      { kind: "not-leader", inFlight: false },
+    );
+    assertEquals(await sink.append(commit), { kind: "appended", seq: 1 });
+    assertEquals(serve.posted.length, 3);
+    assertEquals(
+      new Set(serve.posted.map((post) => post.envelope.txnId)).size,
+      1,
+    );
+    assertEquals(clock.waits, [1_000, 2_000]);
+    assertEquals(serve.head(MODEL), 1);
+  }, clock.rideOut);
+});
+
+Deno.test("createServeCommitSink: a commit a follower forwarded before losing its leader is sent again and answered as the commit already landed, never appended twice", async () => {
+  const clock = rideOutClock();
+  await withRideOut(async ({ serve, sink }) => {
+    const commit = modelCommit(1, [await savePut("a", 1)]);
+    serve.postFaults.push({ kind: "not-leader", inFlight: true });
+    assertEquals(await sink.append(commit), { kind: "duplicate", seq: 1 });
+    assertEquals(serve.head(MODEL), 1);
+    assertEquals(serveUnreachableLatched(serve.baseUrl), false);
+    // a later commit of the command still goes: nothing stopped its sends
+    const next = modelCommit(2, [await savePut("b", 1)]);
+    assertEquals(await sink.append(next), { kind: "appended", seq: 2 });
+  }, clock.rideOut);
+});
+
+Deno.test("createServeCommitSink: a commit whose reply serve never gave is not ridden out: the command ends at once, as a stalled serve's does", async () => {
+  const clock = rideOutClock();
+  await withRideOut(async ({ serve, sink }) => {
+    const commit = modelCommit(1, [await savePut("a", 1)]);
+    serve.postFaults.push({ kind: "maybe" });
+    const error = await assertRejects(
+      () => sink.append(commit),
+      ServeUnreachableError,
+    );
+    assertEquals(error.sent, "maybe");
+    assertEquals(serve.posted.length, 1);
+    assertEquals(clock.waits, []);
+  }, clock.rideOut);
+});
+
+Deno.test("createServeCommitSink: a ride-out that outlasts its budget fails as the send would have failed, and a send that may have run before it stays may-have-run", async () => {
+  const spent = rideOutClock(5_000);
+  await withRideOut(async ({ serve, sink }) => {
+    const commit = modelCommit(1, [await savePut("a", 1)]);
+    for (let i = 0; i < 20; i++) {
+      serve.postFaults.push({ kind: "not-leader", inFlight: false });
+    }
+    const error = await assertRejects(
+      () => sink.append(commit),
+      ServeNotLeaderError,
+    );
+    assertEquals(error.inFlight, false);
+    assertEquals(
+      error.message,
+      new ServeNotLeaderError(undefined, false, false).message,
+    );
+    assertEquals(spent.waits, [1_000, 2_000, 2_000]);
+    assertEquals(serve.head(MODEL), 0);
+  }, spent.rideOut);
+
+  resetCommandLandedForTesting();
+  const ranFirst = rideOutClock(5_000);
+  await withRideOut(async ({ serve, sink }) => {
+    const commit = modelCommit(1, [await savePut("a", 1)]);
+    serve.postFaults.push({ kind: "not-leader", inFlight: true });
+    for (let i = 0; i < 20; i++) {
+      serve.postFaults.push({ kind: "not-leader", inFlight: false });
+    }
+    // the first send landed before its refusal; every re-send is refused
+    await assertRejects(() => sink.append(commit));
+    assert(commandMayHaveLanded(), "the command may have landed");
+    assertEquals(await sink.outbox!.landedSeq!("", MODEL, commit.txnId), 1);
+  }, ranFirst.rideOut);
+});
+
+Deno.test("createServeCommitSink: a commit serve never received is not ridden out: it fails at once for the offline and outbox path", async () => {
+  const clock = rideOutClock();
+  await withRideOut(async ({ serve, sink }) => {
+    const commit = modelCommit(1, [await savePut("a", 1)]);
+    serve.postFaults.push({ kind: "never" });
+    const error = await assertRejects(
+      () => sink.append(commit),
+      ServeUnreachableError,
+    );
+    assertEquals(error.sent, "never");
+    assertEquals(serve.posted.length, 1);
+    assertEquals(clock.waits, []);
+  }, clock.rideOut);
+});
+
+Deno.test("createServeCommitSink: a cancelled wait ends the ride-out with the send's own failure", async () => {
+  await withRideOut(async ({ serve, sink }) => {
+    const commit = modelCommit(1, [await savePut("a", 1)]);
+    serve.postFaults.push({ kind: "not-leader", inFlight: false });
+    const error = await assertRejects(
+      () => sink.append(commit),
+      ServeNotLeaderError,
+    );
+    assertEquals(error.inFlight, false);
+    assertEquals(serve.posted.length, 1);
+  }, {
+    budgetMs: 60_000,
+    now: () => 0,
+    delay: () => Promise.reject(new DOMException("cancelled", "AbortError")),
+  });
+});
+
+Deno.test("createServeCommitSink: a ride-out whose re-send finds another writer took its seq refuses it as a seq gap, as any stale send is", async () => {
+  const clock = rideOutClock();
+  await withRideOut(async ({ serve, sink }) => {
+    const commit = modelCommit(1, [await savePut("a", 1)]);
+    serve.postFaults.push({ kind: "not-leader", inFlight: false });
+    let posts = 0;
+    serve.beforePost = async () => {
+      if (++posts === 2) await otherWriter(serve);
+    };
+    const error = await assertRejects(
+      () => sink.append(commit),
+      CommitRejectedError,
+    );
+    assertEquals(error.reason, "seq-gap");
+    assertEquals(serve.head(MODEL), 1, "only the other writer's commit");
+  }, clock.rideOut);
+});
+
+Deno.test("createServeCommitSink: a batch refused during a takeover sends its commits alone, each riding it out, each landing once", async () => {
+  const clock = rideOutClock();
+  await withRideOut(async ({ serve, cache, sink }) => {
+    serve.takesBatches = true;
+    serve.postFaults.push({ kind: "not-leader", inFlight: true });
+    const uow = createCommitLogUnitOfWork(
+      contextHook(),
+      unitOptions(sink, cache),
+    );
+    await uow.stageOp(blobChange("a"));
+    await uow.stageOp({ partition: runPartition(), op: await runPut("r") });
+    await uow.commit();
+    assertEquals(serve.head(MODEL), 1);
+    assertEquals(serve.head(runPartition()), 1);
+    assertEquals(serve.batches.length, 1);
+  }, clock.rideOut);
+});
+
+Deno.test("createServeCommitSink: an outbox entry recovery re-sends through the upstream rides out a takeover and lands once", async () => {
+  const clock = rideOutClock();
+  await withRideOut(async ({ serve, sink }) => {
+    const commit = modelCommit(1, [await savePut("a", 1)]);
+    // the dead command's send landed; recovery's re-sends meet the takeover
+    serve.postFaults.push(
+      { kind: "not-leader", inFlight: true },
+      { kind: "not-leader", inFlight: false },
+      { kind: "not-leader", inFlight: false },
+    );
+    const upstream = (sink as ServeCommitSink).upstream;
+    await assertRejects(() => upstream.appendUnderLease!(commit, undefined));
+  }, { budgetMs: 0 });
+  await withRideOut(async ({ serve, sink }) => {
+    const commit = modelCommit(1, [await savePut("a", 1)]);
+    serve.postFaults.push(
+      { kind: "not-leader", inFlight: true },
+      { kind: "not-leader", inFlight: false },
+      { kind: "not-leader", inFlight: false },
+    );
+    const upstream = (sink as ServeCommitSink).upstream;
+    assertEquals(await upstream.appendUnderLease!(commit, undefined), {
+      kind: "duplicate",
+      seq: 1,
+    });
+    assertEquals(serve.head(MODEL), 1);
+    assertEquals(clock.waits, [1_000, 2_000, 4_000]);
+  }, clock.rideOut);
+});
+
+Deno.test("createServeCommitSink: a ride-out does not start once another send of the command found serve unreachable", async () => {
+  const clock = rideOutClock();
+  await withRideOut(async ({ serve, sink }) => {
+    latchServeUnreachable(serve.baseUrl, new Error("found unreachable"));
+    const commit = modelCommit(1, [await savePut("a", 1)]);
+    serve.postFaults.push({ kind: "not-leader", inFlight: false });
+    await assertRejects(() => sink.append(commit));
+    assertEquals(clock.waits, []);
+  }, clock.rideOut);
+});
+
+Deno.test("createServeCommitSink: a batch serve refused whole during a takeover sends its commits alone, each landing once", async () => {
+  const clock = rideOutClock();
+  await withRideOut(async ({ serve, cache, sink }) => {
+    serve.takesBatches = true;
+    const postCommits = serve.postCommits.bind(serve);
+    let batches = 0;
+    serve.postCommits = (commits, release, signal) =>
+      ++batches === 1
+        ? Promise.reject(new ServeNotLeaderError(undefined, false, false))
+        : postCommits(commits, release, signal);
+    const uow = createCommitLogUnitOfWork(
+      contextHook(),
+      unitOptions(sink, cache),
+    );
+    await uow.stageOp(blobChange("a"));
+    await uow.stageOp({ partition: runPartition(), op: await runPut("r") });
+    await uow.commit();
+    assertEquals(serve.head(MODEL), 1);
+    assertEquals(serve.head(runPartition()), 1);
+    assertEquals(batches, 1, "the batch was not sent again as a batch");
+  }, clock.rideOut);
+});
+
+Deno.test("createServeCommitSink: a chunk check refused during a takeover is asked again, and its commit lands once", async () => {
+  const clock = rideOutClock();
+  await withRideOut(async ({ serve, cache, sink }) => {
+    const { commit } = await chunkedCommit(cache, 2);
+    const has = serve.hasChunks.bind(serve);
+    let asked = 0;
+    serve.hasChunks = (hashes, signal) =>
+      ++asked === 1
+        ? Promise.reject(new ServeNotLeaderError(undefined, true, false))
+        : has(hashes, signal);
+    assertEquals(await sink.append(commit), { kind: "appended", seq: 1 });
+    assertEquals(asked, 2);
+    assertEquals(serve.head(MODEL), 1);
+    assertEquals(clock.waits, [1_000]);
+  }, clock.rideOut);
+});
+
+Deno.test("createServeCommitSink: a batch commit refused before serve took it during a takeover goes alone with the ones after it, and the unit lands", async () => {
+  const clock = rideOutClock();
+  await withRideOut(async ({ serve, cache, sink }) => {
+    serve.takesBatches = true;
+    serve.postFaults.push({ kind: "not-leader", inFlight: false });
+    const uow = createCommitLogUnitOfWork(
+      contextHook(),
+      unitOptions(sink, cache),
+    );
+    await uow.stageOp(blobChange("a"));
+    await uow.stageOp({ partition: runPartition(), op: await runPut("r") });
+    await uow.commit();
+    assertEquals(serve.head(MODEL), 1);
+    assertEquals(serve.head(runPartition()), 1);
+    assertEquals(serve.batches.length, 1);
+    const modelSends = serve.posted.filter((post) =>
+      post.partition === MODEL.toString()
+    );
+    assertEquals(modelSends.length, 2, "refused in the batch, then alone");
+    assertEquals(
+      new Set(modelSends.map((post) => post.envelope.txnId)).size,
+      1,
+    );
+  }, clock.rideOut);
 });
