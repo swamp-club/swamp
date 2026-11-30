@@ -21,6 +21,7 @@ import {
   assert,
   assertEquals,
   assertNotEquals,
+  assertStringIncludes,
   assertThrows,
 } from "@std/assert";
 import { isAbsolute, join, resolve } from "@std/path";
@@ -29,7 +30,10 @@ import {
   collectServeExtraArgs,
   validateServeDaemonArgs,
 } from "./serve.ts";
-import { daemonOAuthEnvWarnings } from "./serve_startup_settings.ts";
+import {
+  daemonOAuthEnvWarnings,
+  daemonStopTimeoutWarnings,
+} from "./serve_startup_settings.ts";
 import { UserError } from "../../domain/errors.ts";
 import type { ServeAuthConfig } from "../../domain/access/serve_auth_config.ts";
 import {
@@ -678,4 +682,22 @@ Deno.test("daemonOAuthEnvWarnings: the shell's client id warns only when serve.y
     }).length,
     1,
   );
+});
+
+Deno.test("daemonStopTimeoutWarnings: warns on macOS for a drain launchd would cut short", () => {
+  const [warning, ...rest] = daemonStopTimeoutWarnings(35_001, "darwin");
+  assertEquals(rest, []);
+  assertStringIncludes(warning, "35.001 s");
+  assertStringIncludes(warning, "launchd kills a stopping daemon after 60 s");
+  assertStringIncludes(warning, "35 s or less");
+});
+
+Deno.test("daemonStopTimeoutWarnings: no warning for a drain that fits, including 0", () => {
+  for (const drainMs of [0, 30_000, 35_000]) {
+    assertEquals(daemonStopTimeoutWarnings(drainMs, "darwin"), []);
+  }
+});
+
+Deno.test("daemonStopTimeoutWarnings: never warns where launchd is not the service manager", () => {
+  assertEquals(daemonStopTimeoutWarnings(600_000, "linux"), []);
 });
