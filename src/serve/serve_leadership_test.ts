@@ -41,8 +41,12 @@ import {
   type FollowerCopyFeed,
   type LeadershipLease,
   ServeLeadership,
+  SILENCE_RENEWAL_RECHECK_MS,
+  SILENCE_RESTORE_WINDOW_MS,
   withLeadStepSpan,
 } from "./serve_leadership.ts";
+import { FOLLOWER_FEED_SILENCE_MS, FollowerFeed } from "./follower_feed.ts";
+import type { LeaderLink } from "./leader_link.ts";
 
 await initializeLogging({});
 
@@ -1902,5 +1906,669 @@ Deno.test("ServeLeadership: a false silence, while the leader keeps renewing, re
   } finally {
     clearInterval(renewing);
     await leadership.stop();
+  }
+});
+
+/** the real lease's lapse after a renewal: its TTL plus the clock skew allowed */
+const LEASE_HORIZON_MS = 25_000;
+
+/**
+ * a feed on the leadership's clock: silent past its bound after its follow or
+ * last frame, only on the leader and fence it follows; a stop follows nothing
+ */
+class ClockFeed implements FollowerCopyFeed {
+  leader: ServeLeader | undefined;
+  since: number | undefined;
+  silences: number[] = [];
+  bound = FOLLOWER_FEED_SILENCE_MS;
+  follows: (number | undefined)[] = [];
+  stops = 0;
+  stopGate: Promise<void> | undefined;
+  onFollow: ((count: number) => void) | undefined;
+  constructor(readonly clock: () => number) {}
+  #on(leader: ServeLeader | undefined): boolean {
+    return this.leader !== undefined && leader !== undefined &&
+      leader.instanceId === this.leader.instanceId &&
+      leader.fence === this.leader.fence;
+  }
+  #quiet(): boolean {
+    const at = this.silentAt();
+    return at !== undefined && this.clock() > at;
+  }
+  silentAt = (): number | undefined =>
+    this.leader === undefined || this.since === undefined
+      ? undefined
+      : this.since + this.bound;
+  current = (leader: ServeLeader | undefined): boolean =>
+    this.#on(leader) && !this.#quiet();
+  silent = (leader: ServeLeader | undefined): boolean =>
+    this.#on(leader) && this.#quiet();
+  staleReason = (leader: ServeLeader | undefined) =>
+    this.current(leader) ? undefined : "stale in the test";
+  follow = (leader: ServeLeader | undefined) => {
+    this.follows.push(leader?.fence);
+    this.leader = leader;
+    this.since = this.clock();
+    this.bound = this.silences.shift() ?? FOLLOWER_FEED_SILENCE_MS;
+    this.onFollow?.(this.follows.length);
+  };
+  frame(): void {
+    this.since = this.clock();
+  }
+  stop = (): Promise<void> => {
+    this.stops++;
+    this.leader = undefined;
+    return this.stopGate ?? Promise.resolve();
+  };
+}
+
+function nameLeader(
+  store: ControlPlaneStore,
+  fence: number,
+  instanceId = "other",
+  address?: string,
+): Promise<void> {
+  return store.put(
+    SERVE_LEADER_KEY,
+    serializeServeLeader({
+      instanceId,
+      fence,
+      since: new Date().toISOString(),
+      ...(address !== undefined ? { address } : {}),
+    }),
+  );
+}
+
+/**
+ * a follower on a clock the test moves; it starts with no leader named, so no
+ * tick is timed off a silence until the test names one
+ */
+async function silenceSetup(
+  options: {
+    tickMs?: number;
+    feed?: (clock: () => number) => FollowerCopyFeed;
+    refreshCopy?: () => Promise<void>;
+  } = {},
+) {
+  let t = Date.now();
+  const now = () => t;
+  const lease = new FakeLease();
+  lease.current = 2;
+  const clockFeed = new ClockFeed(now);
+  const feed = options.feed?.(now) ?? clockFeed;
+  const backing = memoryStore();
+  let failReads = false;
+  const store: ControlPlaneStore = {
+    ...backing,
+    get: (key) =>
+      failReads
+        ? Promise.reject(new Error("the record is unreadable"))
+        : backing.get(key),
+  };
+  let refreshes = 0;
+  const events: string[] = [];
+  const leadership = new ServeLeadership({
+    instanceId: "me",
+    lease,
+    store,
+    feed,
+    refreshCopy: async () => {
+      refreshes++;
+      events.push("refresh");
+      await options.refreshCopy?.();
+    },
+    onLead: () => {
+      events.push("lead");
+      return Promise.resolve();
+    },
+    onLostLead: () => Promise.resolve(),
+    tickMs: options.tickMs ?? 3_600_000,
+    now,
+  });
+  await leadership.start("follower");
+  return {
+    lease,
+    feed: clockFeed,
+    store,
+    leadership,
+    now,
+    advance: (ms: number) => {
+      t += ms;
+    },
+    renew: (horizon = LEASE_HORIZON_MS) => {
+      lease.expiry = t + horizon;
+    },
+    failReads: (fail: boolean) => {
+      failReads = fail;
+    },
+    restores: () => refreshes,
+    /** feed stops no restore followed */
+    holds: () => clockFeed.stops - refreshes,
+  };
+}
+
+type SilenceSetup = Awaited<ReturnType<typeof silenceSetup>>;
+
+async function restoredOnFirstSilence(
+  s: SilenceSetup,
+  horizon = LEASE_HORIZON_MS,
+): Promise<void> {
+  await nameLeader(s.store, 2);
+  s.renew(horizon);
+  await s.leadership.tick();
+  assertEquals(s.restores(), 1, "the leader named is followed after a restore");
+  s.advance(FOLLOWER_FEED_SILENCE_MS + 1);
+  s.renew(horizon);
+  await s.leadership.tick();
+  assertEquals(s.restores(), 2, "the first silence restores");
+}
+
+async function silenceSeen(
+  s: SilenceSetup,
+  horizon = LEASE_HORIZON_MS,
+): Promise<void> {
+  // a frame after the follow, so it moves when the feed falls silent
+  s.advance(1);
+  s.feed.frame();
+  s.advance(FOLLOWER_FEED_SILENCE_MS + 1);
+  s.renew(horizon);
+  await s.leadership.tick();
+}
+
+const SILENCE_CYCLE_MS = FOLLOWER_FEED_SILENCE_MS + 2 +
+  SILENCE_RENEWAL_RECHECK_MS;
+
+async function renewalRechecked(
+  s: SilenceSetup,
+  renewed: boolean,
+  horizon = LEASE_HORIZON_MS,
+): Promise<void> {
+  s.advance(SILENCE_RENEWAL_RECHECK_MS);
+  if (renewed) s.renew(horizon);
+  await s.leadership.tick();
+}
+
+Deno.test("ServeLeadership: the renewal re-check comes one renewal of serve's writer lease plus a second after the silence, and the window is five minutes (swamp-club#5200)", () => {
+  assertEquals(SILENCE_RENEWAL_RECHECK_MS, 6_000);
+  assertEquals(SILENCE_RESTORE_WINDOW_MS, 300_000);
+});
+
+Deno.test("ServeLeadership: the first silence of a followed leader restores at once (swamp-club#5200)", async () => {
+  const s = await silenceSetup();
+  try {
+    await restoredOnFirstSilence(s);
+    assertEquals(s.holds(), 0);
+    assertEquals(s.feed.follows, [undefined, 2, 2]);
+  } finally {
+    await s.leadership.stop();
+  }
+});
+
+Deno.test("ServeLeadership: repeated false silences while the holder renews restore once in the window; each is held after a renewal and the feed followed again (swamp-club#5200)", async () => {
+  const s = await silenceSetup();
+  try {
+    await restoredOnFirstSilence(s);
+    const restoredAt = s.now();
+    let held = 0;
+    while (
+      s.now() + SILENCE_CYCLE_MS - restoredAt < SILENCE_RESTORE_WINDOW_MS
+    ) {
+      const follows = s.feed.follows.length;
+      await silenceSeen(s);
+      assertEquals(s.restores(), 2, "nothing restores before the re-check");
+      assertEquals(s.feed.follows.length, follows, "nor is it followed again");
+      await renewalRechecked(s, true);
+      held++;
+      assertEquals(s.restores(), 2);
+      assertEquals(s.holds(), held);
+      assertEquals(s.feed.follows.length, follows + 1);
+    }
+    assert(held >= 10, `${held} silences held`);
+  } finally {
+    await s.leadership.stop();
+  }
+});
+
+Deno.test("ServeLeadership: false silences that go on past the window restore once more after it, and not again inside the next (swamp-club#5200)", async () => {
+  const s = await silenceSetup();
+  try {
+    await restoredOnFirstSilence(s);
+    const firstAt = s.now();
+    const restoredAfter: number[] = [];
+    // the last cycle ends inside the window the second restore opens
+    while (
+      s.now() + SILENCE_CYCLE_MS - firstAt < 2 * SILENCE_RESTORE_WINDOW_MS
+    ) {
+      const before = s.restores();
+      await silenceSeen(s);
+      if (s.restores() === before) await renewalRechecked(s, true);
+      if (s.restores() > before) restoredAfter.push(s.now() - firstAt);
+    }
+    assertEquals(restoredAfter.length, 1, "one restore past the first window");
+    assert(restoredAfter[0] >= SILENCE_RESTORE_WINDOW_MS);
+    assertEquals(s.restores(), 3);
+  } finally {
+    await s.leadership.stop();
+  }
+});
+
+Deno.test("ServeLeadership: a holder that does not renew after a silence inside the window is restored at the re-check (swamp-club#5200)", async () => {
+  const s = await silenceSetup();
+  try {
+    await restoredOnFirstSilence(s);
+    await silenceSeen(s);
+    assertEquals(s.restores(), 2, "the silence waits for the re-check");
+    await renewalRechecked(s, false);
+    assertEquals(s.restores(), 3);
+    assertEquals(s.holds(), 0);
+  } finally {
+    await s.leadership.stop();
+  }
+});
+
+Deno.test("ServeLeadership: a silence after the holder's lease lapsed restores at once inside the window, and the lease is taken (swamp-club#5200)", async () => {
+  const s = await silenceSetup();
+  try {
+    await restoredOnFirstSilence(s);
+    s.feed.frame();
+    s.advance(LEASE_HORIZON_MS + 200);
+    await s.leadership.tick();
+    assertEquals(s.restores(), 3, "no re-check after a lapse");
+    assertEquals(s.holds(), 0);
+    s.lease.free = 3;
+    s.advance(1_000);
+    await s.leadership.tick();
+    assertEquals(s.leadership.role, "leader");
+  } finally {
+    await s.leadership.stop();
+  }
+});
+
+Deno.test("ServeLeadership: a silence after the holder released its lease is never held (swamp-club#5200)", async () => {
+  const s = await silenceSetup();
+  try {
+    await restoredOnFirstSilence(s);
+    s.feed.frame();
+    s.advance(FOLLOWER_FEED_SILENCE_MS + 1);
+    s.lease.expiry = 0;
+    await s.leadership.tick();
+    assertEquals(s.restores(), 3);
+    assertEquals(s.holds(), 0);
+  } finally {
+    await s.leadership.stop();
+  }
+});
+
+Deno.test("ServeLeadership: a silence while a new leader is awaited is never held (swamp-club#5200)", async () => {
+  const tickMs = 2 * FOLLOWER_FEED_SILENCE_MS;
+  const s = await silenceSetup({ tickMs });
+  try {
+    await restoredOnFirstSilence(s);
+    s.leadership.leaderGoing("frame");
+    s.feed.frame();
+    s.advance(tickMs + 1);
+    s.renew();
+    await s.leadership.tick();
+    // the awaited lease is also tried on its own each second
+    await waitFor(() => s.restores() === 3, "the silence to restore");
+    assertEquals(s.holds(), 0);
+  } finally {
+    await s.leadership.stop();
+  }
+});
+
+Deno.test("ServeLeadership: a silence whose holder's lapse cannot be read, as the read throws or does not answer, is never held (swamp-club#5200)", async () => {
+  for (const unreadable of ["throws", "hangs"] as const) {
+    // the tick gives up on a read that does not answer at its end
+    const s = await silenceSetup({ tickMs: 300 });
+    const hung: (() => void)[] = [];
+    try {
+      await restoredOnFirstSilence(s);
+      s.lease.expiresAt = () =>
+        unreadable === "throws"
+          ? Promise.reject(new Error("the lease is unreadable"))
+          : new Promise<number | undefined>((resolve) => {
+            hung.push(() => resolve(undefined));
+          });
+      s.feed.frame();
+      s.advance(FOLLOWER_FEED_SILENCE_MS + 1);
+      await s.leadership.tick();
+      await waitFor(
+        () => s.restores() === 3,
+        `a lapse read that ${unreadable}`,
+      );
+      assertEquals(s.holds(), 0);
+    } finally {
+      s.lease.expiresAt = () => Promise.resolve(undefined);
+      for (const resolve of hung) resolve();
+      await s.leadership.stop();
+    }
+  }
+});
+
+Deno.test("ServeLeadership: a silence inside the window restores when the leader record could not be read this tick, or the lease is at a higher fence (swamp-club#5200)", async () => {
+  for (const unreadRecord of [true, false]) {
+    const s = await silenceSetup();
+    try {
+      await restoredOnFirstSilence(s);
+      s.lease.current = 3;
+      s.failReads(unreadRecord);
+      await silenceSeen(s);
+      assertEquals(s.restores(), 3);
+      assertEquals(s.holds(), 0);
+    } finally {
+      await s.leadership.stop();
+    }
+  }
+});
+
+Deno.test("ServeLeadership: a held silence whose feed stop does not finish follows nothing again, and the next tick restores (swamp-club#5200)", async () => {
+  // a near lapse keeps the wait for the stop short
+  const horizon = 500;
+  const s = await silenceSetup();
+  const gate = Promise.withResolvers<void>();
+  try {
+    await restoredOnFirstSilence(s, horizon);
+    await silenceSeen(s, horizon);
+    const follows = s.feed.follows.length;
+    s.feed.stopGate = gate.promise;
+    await renewalRechecked(s, true, horizon);
+    assertEquals(s.feed.follows.length, follows, "nothing followed again");
+    assertEquals(s.restores(), 2);
+    assertEquals(s.holds(), 1);
+    s.feed.stopGate = undefined;
+    gate.resolve();
+    s.advance(100);
+    s.renew(horizon);
+    await s.leadership.tick();
+    assertEquals(s.restores(), 3);
+    assertEquals(s.feed.follows.length, follows + 1);
+  } finally {
+    gate.resolve();
+    await s.leadership.stop();
+  }
+});
+
+Deno.test("ServeLeadership: a restore the leader changed under holds nothing, so the new leader's first silence restores (swamp-club#5200)", async () => {
+  const change = {
+    armed: false,
+    store: undefined as ControlPlaneStore | undefined,
+  };
+  const s = await silenceSetup({
+    refreshCopy: async () => {
+      if (!change.armed || change.store === undefined) return;
+      change.armed = false;
+      await nameLeader(change.store, 3, "successor");
+      s.lease.current = 3;
+    },
+  });
+  change.store = s.store;
+  try {
+    await nameLeader(s.store, 2);
+    s.renew();
+    await s.leadership.tick();
+    s.advance(FOLLOWER_FEED_SILENCE_MS + 1);
+    s.renew();
+    change.armed = true;
+    await s.leadership.tick();
+    assertEquals(s.restores(), 2);
+    assertEquals(s.feed.follows.at(-1), 3);
+    await silenceSeen(s);
+    assertEquals(s.restores(), 3);
+    assertEquals(s.holds(), 0);
+  } finally {
+    await s.leadership.stop();
+  }
+});
+
+Deno.test("ServeLeadership: a re-followed feed silent again with no frame since restores, so a first page slower than the silence bound is not followed again for ever (swamp-club#5200)", async () => {
+  const sockets: { open(): void }[] = [];
+  const s = await silenceSetup({
+    feed: (clock) =>
+      new FollowerFeed({
+        link: {
+          openSocket: () => {
+            const socket = {
+              readyState: WebSocket.CONNECTING as number,
+              onopen: null as (() => void) | null,
+              onclose: null as (() => void) | null,
+              onmessage: null,
+              onerror: null,
+              send: () => {},
+              open() {
+                this.readyState = WebSocket.OPEN;
+                this.onopen?.();
+              },
+              close() {
+                this.readyState = WebSocket.CLOSED;
+                this.onclose?.();
+              },
+            };
+            sockets.push(socket);
+            return { socket };
+          },
+        } as unknown as LeaderLink,
+        peerToken: () => Promise.resolve("swamp-peer.k"),
+        copyCursor: () => 0,
+        apply: () => Promise.resolve(),
+        onFresh: () => {},
+        now: clock,
+      }),
+  });
+  const opened = async (count: number) => {
+    await waitFor(() => sockets.length === count, `socket ${count}`);
+    sockets[count - 1].open();
+  };
+  try {
+    await nameLeader(s.store, 2, "other", "http://10.0.0.2:9090");
+    s.renew();
+    await s.leadership.tick();
+    assertEquals(s.restores(), 1);
+    await opened(1);
+    s.advance(FOLLOWER_FEED_SILENCE_MS + 1);
+    s.renew();
+    await s.leadership.tick();
+    assertEquals(s.restores(), 2, "the first silence restores");
+    await opened(2);
+    // no first page within the bound, then or after
+    s.advance(FOLLOWER_FEED_SILENCE_MS + 1);
+    s.renew();
+    await s.leadership.tick();
+    assertEquals(s.restores(), 2, "waits for the renewal re-check");
+    s.advance(SILENCE_RENEWAL_RECHECK_MS);
+    s.renew();
+    await s.leadership.tick();
+    assertEquals(s.restores(), 2, "held: the feed is followed again");
+    await opened(3);
+    s.advance(FOLLOWER_FEED_SILENCE_MS + 1);
+    s.renew();
+    await s.leadership.tick();
+    assertEquals(s.restores(), 3, "silent again with no frame: restored");
+  } finally {
+    await s.leadership.stop();
+  }
+});
+
+/** a follower on the real clock, its feed silent after each of feed.silences */
+async function realClockSetup() {
+  const lease = new FakeLease();
+  lease.current = 2;
+  const feed = new ClockFeed(Date.now);
+  const events: string[] = [];
+  const leadership = new ServeLeadership({
+    instanceId: "me",
+    lease,
+    store: await storeNamingOther(2),
+    feed,
+    refreshCopy: () => {
+      events.push("refresh");
+      return Promise.resolve();
+    },
+    onLead: () => {
+      events.push("lead");
+      return Promise.resolve();
+    },
+    onLostLead: () => Promise.resolve(),
+    tickMs: 3_600_000,
+    renewalRecheckMs: 200,
+  });
+  return {
+    lease,
+    feed,
+    events,
+    leadership,
+    restores: () => events.filter((event) => event === "refresh").length,
+  };
+}
+
+Deno.test("ServeLeadership: a leader that dies just after a renewal inside the window is restored at the re-check, before its lease is taken a margin past its lapse (swamp-club#5200)", async () => {
+  const r = await realClockSetup();
+  r.feed.silences = [50, 50];
+  const renewing = setInterval(() => {
+    // it dies just before its feed is seen silent the second time
+    const silentAt = r.feed.silentAt();
+    if (
+      r.feed.follows.length >= 2 && silentAt !== undefined &&
+      Date.now() >= silentAt - 20
+    ) {
+      clearInterval(renewing);
+      r.lease.freeFrom = { at: r.lease.expiry ?? 0, fence: 3 };
+      return;
+    }
+    r.lease.expiry = Date.now() + 1_500;
+  }, 5);
+  r.lease.expiry = Date.now() + 1_500;
+  await r.leadership.start("follower");
+  try {
+    await waitFor(() => r.leadership.role === "leader", "the lease taken", {
+      timeoutMs: 10_000,
+    });
+    assertEquals(r.events, ["refresh", "refresh", "lead"]);
+    assertEquals(r.feed.stops - r.restores(), 1, "only the takeover's stop");
+  } finally {
+    clearInterval(renewing);
+    await r.leadership.stop();
+  }
+});
+
+Deno.test("ServeLeadership: after a held silence the lease is still tried a margin past the holder's lapse, not at the next silence (swamp-club#5200)", async () => {
+  const r = await realClockSetup();
+  r.feed.silences = [50, 50, 3_600_000];
+  const held = { takes: undefined as number | undefined };
+  const renewing = setInterval(() => {
+    r.lease.expiry = Date.now() + 60_000;
+  }, 5);
+  r.lease.expiry = Date.now() + 60_000;
+  r.feed.onFollow = (count) => {
+    if (count !== 3) return;
+    clearInterval(renewing);
+    r.lease.expiry = Date.now() + 300;
+    held.takes = r.lease.takes;
+  };
+  await r.leadership.start("follower");
+  try {
+    await waitFor(() => held.takes !== undefined, "a silence held", {
+      timeoutMs: 10_000,
+    });
+    await waitFor(
+      () => r.lease.takes > (held.takes ?? Infinity),
+      "the lease tried past the lapse",
+      { timeoutMs: 5_000 },
+    );
+    assertEquals(r.restores(), 1);
+    assertEquals(r.feed.stops - r.restores(), 1, "one hold");
+  } finally {
+    clearInterval(renewing);
+    await r.leadership.stop();
+  }
+});
+
+Deno.test("ServeLeadership: a feed that recovers before the renewal re-check drops the check, so the follower does not tick without delay past it (swamp-club#5200)", async () => {
+  const r = await realClockSetup();
+  r.feed.silences = [50, 50];
+  const renewing = setInterval(() => {
+    r.lease.expiry = Date.now() + 60_000;
+  }, 5);
+  r.lease.expiry = Date.now() + 60_000;
+  const fenceRead = r.lease.currentFence;
+  let checked = false;
+  r.lease.currentFence = () => {
+    checked = true;
+    return fenceRead();
+  };
+  await r.leadership.start("follower");
+  try {
+    await waitFor(() => checked, "a silence waiting for its re-check", {
+      timeoutMs: 10_000,
+    });
+    const take = r.lease.take;
+    const takenAt: number[] = [];
+    r.lease.take = () => {
+      takenAt.push(Date.now());
+      return take();
+    };
+    r.feed.frame();
+    r.feed.bound = 3_600_000;
+    // the holder stops renewing: the next tick due is the lease past its lapse
+    clearInterval(renewing);
+    const lapse = Date.now() + 600;
+    r.lease.expiry = lapse;
+    await waitFor(
+      () => takenAt.some((at) => at >= lapse),
+      "the lease tried past the lapse",
+      { timeoutMs: 5_000 },
+    );
+    const beforeLapse = takenAt.filter((at) => at < lapse).length;
+    assert(
+      beforeLapse >= 1 && beforeLapse <= 2,
+      `${beforeLapse} lease takes between the frame and the lapse`,
+    );
+    assertEquals(r.restores(), 1, "only the first silence restores");
+  } finally {
+    clearInterval(renewing);
+    await r.leadership.stop();
+  }
+});
+
+Deno.test("ServeLeadership: an overdue renewal re-check whose lease take fails is retried at the tick's pace, not without delay (swamp-club#5200)", async () => {
+  const r = await realClockSetup();
+  r.feed.silences = [50, 50];
+  const renewing = setInterval(() => {
+    r.lease.expiry = Date.now() + 60_000;
+  }, 5);
+  r.lease.expiry = Date.now() + 60_000;
+  const fenceRead = r.lease.currentFence;
+  let checked = false;
+  r.lease.currentFence = () => {
+    checked = true;
+    return fenceRead();
+  };
+  await r.leadership.start("follower");
+  try {
+    await waitFor(() => checked, "a silence waiting for its re-check", {
+      timeoutMs: 10_000,
+    });
+    const takenAt: number[] = [];
+    r.lease.take = () => {
+      takenAt.push(Date.now());
+      return Promise.reject(new Error("the datastore is unreachable"));
+    };
+    // the holder stops renewing: the next tick due is the lease past its lapse
+    clearInterval(renewing);
+    const lapse = Date.now() + 600;
+    r.lease.expiry = lapse;
+    await waitFor(
+      () => takenAt.some((at) => at >= lapse),
+      "the lease tried past the lapse",
+      { timeoutMs: 5_000 },
+    );
+    const beforeLapse = takenAt.filter((at) => at < lapse).length;
+    assert(
+      beforeLapse >= 1 && beforeLapse <= 2,
+      `${beforeLapse} failed lease takes before the lapse`,
+    );
+  } finally {
+    clearInterval(renewing);
+    await r.leadership.stop();
   }
 });

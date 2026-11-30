@@ -330,6 +330,7 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   "src/serve/handlers/shared.ts -> src/domain/datastore_v3/serve_leader.ts",
   "src/serve/boot_reconciliation.ts -> src/domain/datastore_v3/serve_leader.ts",
   "src/serve/serve_leadership.ts -> src/domain/datastore_v3/serve_leader.ts",
+  "src/serve/serve_leadership.ts -> src/domain/datastore_v3/writer_lease.ts",
   "src/serve/webhook.ts -> src/domain/datastore_v3/serve_leader.ts",
   "src/serve/worker_gateway.ts -> src/domain/datastore_v3/serve_leader.ts",
   "src/serve/datastore_api.ts -> src/domain/datastore_v3/blob_ref.ts",

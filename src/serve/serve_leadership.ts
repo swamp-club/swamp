@@ -32,6 +32,7 @@ import {
   SERVE_LEADER_KEY,
   type ServeLeader,
 } from "../domain/datastore_v3/serve_leader.ts";
+import { SERVE_WRITER_LEASE_TTL_MS } from "../domain/datastore_v3/writer_lease.ts";
 
 const logger = getSwampLogger(["serve", "leadership"]);
 
@@ -66,6 +67,16 @@ export const FOLLOW_HUNG_AFTER_MS = 2 * REFRESH_PAST_LAPSE_MS;
  * follower within it.
  */
 export const DEFAULT_FOLLOWER_STALE_AFTER_MS = 3 * DEFAULT_LEADERSHIP_TICK_MS;
+
+/**
+ * a later silence of the same leader this soon after a silence restore is
+ * held while its holder renews: one restore per window, not one per silence
+ */
+export const SILENCE_RESTORE_WINDOW_MS = 300_000;
+
+/** one renewal of serve's writer lease, at a third of its TTL, plus slack */
+export const SILENCE_RENEWAL_RECHECK_MS =
+  Math.floor(SERVE_WRITER_LEASE_TTL_MS / 3) + 1_000;
 
 export type ServeRole = "leader" | "follower";
 
@@ -116,6 +127,8 @@ export interface FollowerCopyFeed {
   stop(): Promise<void>;
   /** when the feed counts as silent; a tick then restores before any lapse */
   silentAt?(): number | undefined;
+  /** past silentAt on this leader and fence, not failed; absent, never held */
+  silent?(leader: ServeLeader | undefined): boolean;
 }
 
 export interface ServeLeadershipDeps {
@@ -162,6 +175,8 @@ export interface ServeLeadershipDeps {
   onLostLead(): Promise<void>;
   readonly tickMs?: number;
   readonly refreshPastLapseMs?: number;
+  readonly silenceRestoreWindowMs?: number;
+  readonly renewalRecheckMs?: number;
   readonly staleAfterMs?: number;
   readonly now?: () => number;
 }
@@ -170,6 +185,8 @@ export class ServeLeadership {
   readonly #deps: ServeLeadershipDeps;
   readonly #tickMs: number;
   readonly #refreshPastLapseMs: number;
+  readonly #silenceRestoreWindowMs: number;
+  readonly #renewalRecheckMs: number;
   readonly #staleAfterMs: number;
   readonly #now: () => number;
   #role: ServeRole = "follower";
@@ -201,11 +218,35 @@ export class ServeLeadership {
   #awaitingUntil: number | undefined;
   #awaitingPast: number | undefined;
   #awaitingAfter: "frame" | "closed" | undefined;
+  #silenceRestore:
+    | {
+      readonly fence: number;
+      readonly endedAt: number;
+      readonly lapse: number;
+    }
+    | undefined;
+  /** a silence waiting to see the holder renew before it is held */
+  #renewalCheck:
+    | {
+      readonly fence: number;
+      readonly silentAt: number | undefined;
+      readonly lapse: number;
+      readonly at: number;
+    }
+    | undefined;
+  /** the feed followed again on a held silence, as it stood then */
+  #heldSilence:
+    | { readonly fence: number; readonly silentAt: number | undefined }
+    | undefined;
 
   constructor(deps: ServeLeadershipDeps) {
     this.#deps = deps;
     this.#tickMs = deps.tickMs ?? DEFAULT_LEADERSHIP_TICK_MS;
     this.#refreshPastLapseMs = deps.refreshPastLapseMs ?? REFRESH_PAST_LAPSE_MS;
+    this.#silenceRestoreWindowMs = deps.silenceRestoreWindowMs ??
+      SILENCE_RESTORE_WINDOW_MS;
+    this.#renewalRecheckMs = deps.renewalRecheckMs ??
+      SILENCE_RENEWAL_RECHECK_MS;
     this.#staleAfterMs = deps.staleAfterMs ?? DEFAULT_FOLLOWER_STALE_AFTER_MS;
     this.#now = deps.now ?? Date.now;
   }
@@ -471,12 +512,19 @@ export class ServeLeadership {
     this.#endAwaiting();
     const leaseDelay = await this.#leaseDelay();
     // the restore a silent feed needs overlaps the wait for the lapse; only
-    // take() decides the lease, so a false silence costs a restore
+    // take() decides the lease, so false silences cost one restore per window
+    // while the holder renews
     const silentAt = this.#deps.feed?.silentAt?.();
     const now = this.#now();
-    if (silentAt === undefined || silentAt < now) return leaseDelay;
+    const recheck = this.#deps.feed?.silent?.(this.#leader) === true
+      ? this.#renewalCheck
+      : undefined;
+    const delay = recheck !== undefined && recheck.at > now
+      ? Math.min(leaseDelay, recheck.at - now)
+      : leaseDelay;
+    if (silentAt === undefined || silentAt < now) return delay;
     // current() still holds at silentAt itself
-    return Math.min(leaseDelay, silentAt - now + 1);
+    return Math.min(delay, silentAt - now + 1);
   }
 
   async #leaseDelay(): Promise<number> {
@@ -560,22 +608,24 @@ export class ServeLeadership {
       return false;
     }
     const feed = this.#deps.feed;
+    let silentFence: number | undefined;
     if (feed !== undefined) {
       // the feed keeps the copy current while following the leader the record
       // names. A new leader, or a stopped feed, restores from the lineage first
       // so no commit an old leader never published stays in the copy.
-      if (
-        !(await this.#within(
-          this.#recordDeadline(deadline),
-          "reading the leader record",
-          this.#readLeader(),
-        )).done
-      ) return false;
+      const read = await this.#within(
+        this.#recordDeadline(deadline),
+        "reading the leader record",
+        this.#readLeader(),
+      );
+      if (!read.done) return false;
       // a wait begun with no leader known takes the first one named as the old
       if (this.awaitingNewLeader && this.#awaitingPast === undefined) {
         this.#awaitingPast = this.#leader?.fence;
       }
       if (feed.current(this.#leader)) {
+        // a frame since the silence decides its re-check; a later one starts anew
+        this.#renewalCheck = undefined;
         // a dropped feed back on the same leader was a blip, not a handover
         if (
           this.#awaitingAfter === "closed" &&
@@ -588,6 +638,22 @@ export class ServeLeadership {
         this.awaitingNewLeader && this.#refreshedAt !== undefined &&
         this.#now() - this.#refreshedAt < this.#tickMs
       ) return false;
+      silentFence = feed.silent?.(this.#leader) === true
+        ? this.#leader?.fence
+        : undefined;
+      if (silentFence !== undefined && !this.awaitingNewLeader) {
+        const verdict = await this.#silenceVerdict(
+          feed,
+          silentFence,
+          read.value,
+          lapse,
+          deadline,
+        );
+        if (verdict === "wait") return false;
+        if (verdict === "hold") return await this.#holdSilence(feed, deadline);
+      }
+      this.#renewalCheck = undefined;
+      this.#heldSilence = undefined;
       logger
         .info`Restoring this node's copy instead of following the leader's commit feed: ${
         feed.staleReason(this.#leader) ?? "it is not current"
@@ -617,6 +683,17 @@ export class ServeLeadership {
     if (this.#stopped || this.#role !== "follower") return false;
     feed?.follow(this.#leader);
     const lapsed = await this.#holderLapse();
+    // a leader changed under the restore, or a lapse unread, holds no later silence
+    if (
+      silentFence !== undefined && this.#leader?.fence === silentFence &&
+      lapsed !== undefined && lapsed > 0
+    ) {
+      this.#silenceRestore = {
+        fence: silentFence,
+        endedAt: this.#now(),
+        lapse: lapsed,
+      };
+    }
     // a lease that has lapsed or was released reads 0: it has passed
     return lapsed !== undefined &&
       (lapsed === 0 ||
@@ -624,7 +701,81 @@ export class ServeLeadership {
           this.#now() >= lapsed + LEASE_EXPIRY_MARGIN_MS));
   }
 
+  // held only when the holder renewed across a re-check; a lease without currentFence never holds
+  async #silenceVerdict(
+    feed: FollowerCopyFeed,
+    fence: number,
+    recordRead: boolean,
+    lapse: number | undefined,
+    deadline: number,
+  ): Promise<"restore" | "wait" | "hold"> {
+    const silentAt = feed.silentAt?.();
+    const held = this.#heldSilence;
+    // a feed followed again that has had no frame since is not held twice
+    if (held?.fence === fence && held.silentAt === silentAt) return "restore";
+    const now = this.#now();
+    const last = this.#silenceRestore;
+    if (
+      !recordRead || last === undefined || last.fence !== fence ||
+      lapse === undefined || lapse <= now || lapse <= last.lapse
+    ) return "restore";
+    // a clock stepped back is no time inside the window
+    const since = now - last.endedAt;
+    if (since < 0 || since >= this.#silenceRestoreWindowMs) return "restore";
+    const current = await this.#within(
+      this.#recordDeadline(deadline),
+      "reading the writer lease's fence",
+      Promise.resolve().then(() => this.#deps.lease.currentFence?.()).catch(
+        () => undefined,
+      ),
+    );
+    if (!current.done || current.value !== fence) return "restore";
+    const check = this.#renewalCheck;
+    if (
+      check === undefined || check.fence !== fence ||
+      check.silentAt !== silentAt
+    ) {
+      this.#renewalCheck = {
+        fence,
+        silentAt,
+        lapse,
+        at: now + this.#renewalRecheckMs,
+      };
+      return "wait";
+    }
+    if (now < check.at) return "wait";
+    this.#renewalCheck = undefined;
+    return lapse > check.lapse ? "hold" : "restore";
+  }
+
+  /** a stop that does not finish follows nothing: the next tick restores */
+  async #holdSilence(
+    feed: FollowerCopyFeed,
+    deadline: number,
+  ): Promise<false> {
+    logger
+      .info`The leader's commit feed went silent while its writer lease renews; this node follows the feed again instead of restoring its copy`;
+    const stopping = feed.stop();
+    if (
+      !(await this.#within(deadline, "stopping the commit feed", stopping))
+        .done
+    ) {
+      this.#leave(stopping);
+      return false;
+    }
+    if (this.#stopped || this.#role !== "follower") return false;
+    feed.follow(this.#leader);
+    const fence = this.#leader?.fence;
+    this.#heldSilence = fence === undefined
+      ? undefined
+      : { fence, silentAt: feed.silentAt?.() };
+    return false;
+  }
+
   async #takeOver(): Promise<void> {
+    this.#silenceRestore = undefined;
+    this.#renewalCheck = undefined;
+    this.#heldSilence = undefined;
     this.#deps.abortForwards?.();
     // the old leader's commits must not apply after this node leads; one
     // that cannot stop them gives the lease up rather than hold it unled
@@ -852,7 +1003,8 @@ export class ServeLeadership {
     };
   }
 
-  async #readLeader(): Promise<void> {
+  /** false when the record could not be read; the leader named stays as it was */
+  async #readLeader(): Promise<boolean> {
     try {
       const data = await this.#deps.store.get(SERVE_LEADER_KEY);
       let leader = data === null ? undefined : parseServeLeader(data);
@@ -880,8 +1032,10 @@ export class ServeLeadership {
       this.#leader = leader?.instanceId === this.#deps.instanceId
         ? undefined
         : leader;
+      return true;
     } catch (error) {
       logger.debug`Reading the serve leader record failed: ${error}`;
+      return false;
     }
   }
 }
