@@ -19,11 +19,6 @@
 
 import { assert } from "@std/assert";
 import { join } from "@std/path";
-import {
-  modelCommit,
-  savePut,
-  versionOp,
-} from "../src/domain/datastore_v3/v3_test_helpers.ts";
 import { ServeCatchUp } from "../src/infrastructure/datastore_v3/serve_catch_up.ts";
 import {
   FOLLOW_COMPACTION_BUDGET_MS,
@@ -37,7 +32,11 @@ import {
 import { removeTempDir } from "../src/infrastructure/datastore_v3/serve_upstream_test_helpers.ts";
 import { ServeUpstreamState } from "../src/infrastructure/datastore_v3/serve_upstream_state.ts";
 import { SqliteCommitStore } from "../src/infrastructure/datastore_v3/sqlite_commit_store.ts";
-import { withServer, writer } from "./serve_datastore_api_harness.ts";
+import {
+  seedHistory,
+  withServer,
+  writer,
+} from "./serve_datastore_api_harness.ts";
 
 /** what a load balancer in front of serve adds to the base index's answer */
 const BASE_INDEX_DELAY_MS = 1_500;
@@ -50,12 +49,7 @@ Deno.test({
   fn: async () => {
     await withServer(writer(), async (server) => {
       const serveStore = server.v3.commitStore;
-      const commits = FOLLOW_COMPACTION_THRESHOLD + 100;
-      for (let seq = 1; seq <= commits; seq++) {
-        await serveStore.append(
-          modelCommit(seq, [await savePut("out", seq), versionOp("out", seq)]),
-        );
-      }
+      await seedHistory(server, FOLLOW_COMPACTION_THRESHOLD + 100);
       const origin = new URL(server.url).origin;
       const client = new ServeDatastoreClient({
         baseUrl: origin,
