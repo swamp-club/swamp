@@ -45,8 +45,10 @@ sent, since an edit cannot change a type.
 These do not travel:
 
 - **Data, runs and outputs.** The hosted workspace starts with none.
-- **Secret values.** The server's vaults are filled by the people who hold the
-  secrets.
+- **Secret values in vaults.** The server's vaults are filled by the people who
+  hold the secrets.
+- **A behavior holding a literal for a sensitive argument**, global or of a
+  method. See [Sensitive arguments](#sensitive-arguments).
 - **Schedule state.** Pauses and missed fires stay where they are. See
   [Schedules](#schedules).
 - **Access records.** Grants, groups, tokens, integrations, delegations, workers
@@ -58,10 +60,12 @@ These do not travel:
 - **Definitions swamp made itself**, under `.swamp/auto-definitions/`.
 
 The first release takes a workspace whose extensions all come from the registry.
-The client refuses a workspace with local extension code, or a pulled extension
-whose files differ from the lockfile's checksum of them, and names them
-(`src/libswamp/extensions/local_edits.ts`). [Later](#later) says what local code
-needs.
+The client refuses a workspace with local extension code, and a pulled extension
+that is not shown to match the lockfile's checksum of its files, and names them
+(`src/libswamp/extensions/local_edits.ts`). An extension with no checksum to
+compare, from an older lockfile entry or after a failed check, is refused too,
+since the server pulls a fresh copy and a local edit would be lost.
+[Later](#later) says what local code needs.
 
 ### Vaults
 
@@ -75,6 +79,33 @@ the other items are still sent.
 After a send the client reads the key names of each vault on both sides, the
 server's with `vault.list-keys`, and reports the names the server lacks. An
 existing vault is never edited.
+
+### Sensitive arguments
+
+The save guard refuses a literal for a sensitive global argument only. A literal
+for a sensitive method argument is stored in the definition, and `model.get`
+masks it as it reads (`src/libswamp/models/get.ts`). A global can hold one too,
+in a definition written before the guard or while its type was not loaded.
+
+- **Sending.** The client checks every behavior with the rule the save guard
+  uses (`findLiteralSensitiveValues` in
+  `src/domain/models/sensitive_field_extractor.ts`), over its global and its
+  method arguments. It refuses to send one that holds a literal, or whose type
+  is not loaded so the check cannot run, and names the argument. Its other items
+  are still sent.
+- **Reading.** The serve applies the same check to the stored behavior before it
+  adds `definition` to its reply, described in [Digests](#digests). It leaves
+  the field out when the check finds a literal or the type is not loaded. The
+  client reports the item as one it cannot compare and does not send it, with or
+  without `--send`.
+
+A hash of the definition is not sent instead. A caller with `read` could guess a
+short secret from it. After a pull loads a type, running the promote again reads
+the item.
+
+A literal in a workflow's step inputs is part of the workflow's text. Neither
+check looks at it, `workflow.get` shows it to a caller with `read` today, and it
+travels.
 
 ## Digests
 
@@ -94,7 +125,11 @@ workflow it needs the stored definition whole, and `model.get` and
 `workflow.get` leave fields out today, among them a behavior's `inputs` and
 `checks` and a workflow's `concurrency` and `vaults`
 (`src/libswamp/models/get.ts`, `src/libswamp/workflows/get.ts`). Both replies
-gain a `definition` field that holds it. That is the only change to the serve.
+gain a `definition` field that holds it. `model.get` leaves it out for a
+behavior [the check](#sensitive-arguments) refuses. `workflow.get` always adds
+it. The fields it adds to a workflow, such as `concurrency` and `vaults`, name
+no value the reply masks, since the reply masks nothing. These are the only
+changes to the serve.
 
 Neither existing hash fits. `Definition.computeHash` covers `id` and leaves out
 `type` and `description`, and the workflow fingerprint covers only the name,
@@ -131,8 +166,9 @@ that applies decides.
 | Anything else         | Conflict       | Reported, sent only with `--send`    |
 
 The client asks the server only for the items in L or S, so it never reads the
-server's own. An item the caller may not read is reported and not sent, since
-the client cannot tell what it would overwrite.
+server's own. An item the caller may not read, or that the server returns
+without its definition, is reported and not sent, since the client cannot tell
+what it would overwrite.
 
 `--send <item>` sends the workspace's version of a conflict or of an item
 removed there, and S becomes L. Without it the item is reported at every promote
@@ -158,7 +194,9 @@ nothing here depends on one.
 A new behavior or workflow is created by name and then edited, since a create
 takes no definition. Between the two the client reads the item the create made
 and records its digest as last sent. A promote that stops there finds the item
-unchanged on the server next time and sends the edit.
+unchanged on the server next time and sends the edit. One that stops after the
+create and before its digest is recorded finds an item it has no record of. That
+is a conflict, and `--send` finishes it.
 
 Without `--yes` the client shows the diff and asks. Time may pass before the
 answer, so it then reads the server's items again and stops if the diff is no
@@ -166,8 +204,8 @@ longer the one it showed.
 
 A refused or failed request stops the promote, and the message names the item
 and the serve's reason. Items already sent stay sent. Running the promote again
-finishes it: an item already written equals the workspace's, so the diff says in
-sync.
+finishes it, apart from the conflict above: an item already written equals the
+workspace's, so the diff says in sync.
 
 ### Schedules
 
@@ -179,8 +217,14 @@ that adds one. The user resumes it with `swamp workflow schedule resume` when
 the server is ready.
 
 The pause cannot come first, since `workflow.schedule.pause` refuses a workflow
-with no schedule (`src/libswamp/workflows/schedule.ts`). When the pause is
-refused or fails, the promote stops and says the schedule is running.
+with no schedule (`src/libswamp/workflows/schedule.ts`). So the client writes a
+pending pause for the workflow to the record before the edit, and removes it
+once the pause succeeds. When the pause is refused or fails, the promote stops
+and says the schedule is running. The next promote settles each pending pause
+before anything else, even when the diff says in sync. It reads
+`workflow.schedule.list`, pauses the workflow if it has a schedule that is not
+paused, and drops the pending pause in every other case. This covers a client
+that dies or loses its connection between the edit and the pause.
 
 A schedule that changes from one expression to another is not paused. The client
 does not read the server's `serve.yaml`, so a workflow that only a trigger
@@ -218,7 +262,8 @@ A record is keyed by workspace name and server address. It holds:
 
 - the local repoId, since a name can be removed and used for another repo;
 - the name on the server;
-- the digest last sent, per item.
+- the digest last sent, per item;
+- the pending pauses, described in [Schedules](#schedules).
 
 One workspace may be promoted to several servers, each with its own record.
 
@@ -262,8 +307,10 @@ client says so and asks for a `--name`.
 
 ## Authorization
 
-No new action, no new resource kind and no new check. Each request is authorized
-as it is today.
+No new action and no new resource kind. Each request is authorized as it is
+today. The one new check is on the content of a `model.get` reply, not on who
+may call it: [Sensitive arguments](#sensitive-arguments) leaves `definition`
+out.
 
 | Part                      | Request                                                          | Where     | Grant                                                                                                                       |
 | ------------------------- | ---------------------------------------------------------------- | --------- | --------------------------------------------------------------------------------------------------------------------------- |
@@ -277,6 +324,7 @@ as it is today.
 | Extension pulled          | `extension.pull`                                                 | Workspace | `admin` on the behavior kind                                                                                                |
 | Types loaded after a pull | `serve.reload`                                                   | Workspace | `admin` on `access:*`                                                                                                       |
 | Schedule paused           | `workflow.schedule.pause`                                        | Workspace | `write` on the workflow                                                                                                     |
+| Pending pause settled     | `workflow.schedule.list`                                         | Workspace | `read` on the workflow                                                                                                      |
 
 A new item is created with no tags and then edited, so its tags are authorized
 as `tag`, and every step and expression of a new workflow is one the caller
@@ -348,10 +396,14 @@ Tests, as the ddd skill maps them:
   version and a concurrent writer.
 - An integration test of promote against a serve on a temp repo: a new and a
   changed item of each kind, a stop between a create and its edit that the next
-  run finishes, a refused edit, the pause after an edit that adds a schedule,
-  and the reload after a pull.
+  run finishes, a stop between a create and its recorded digest that is a
+  conflict, a stop between an edit and its pause that the next run pauses, a
+  refused edit, the pause after an edit that adds a schedule, a behavior with a
+  literal in a sensitive method argument on either side, and the reload after a
+  pull.
 - The reply schemas and access suites of `model.get` and `workflow.get`, for the
-  `definition` field.
+  `definition` field, including that a sensitive literal, global or of a method,
+  in a record, an array and a scalar, is never in a reply.
 - Journeys that spawn the binary belong in `swamp-uat`.
 
 ## Execution plan
@@ -365,12 +417,14 @@ Each item is one lab issue and one PR. Each leaves `main` working.
    integration test passes and the record survives an older swamp rewriting
    `workspaces.json`. After 1.
 3. **The `definition` field** in the replies of `model.get` and `workflow.get`.
-   Done when a caller with `read` gets back what an edit saved, and one without
-   gets nothing more than today.
+   Done when a caller with `read` gets back what an edit saved, no reply holds a
+   literal sensitive value or a definition whose type is not loaded, and a
+   caller without `read` gets nothing more than today.
 4. **`swamp workspace promote`, update and dry run**, for a workspace that
    exists, with conflicts sent by `--send`. Done when a second promote sends
-   only what changed and a promote stopped part way finishes when run again.
-   After 2 and 3.
+   only what changed and a promote stopped part way finishes when run again,
+   with `--send` only for a create stopped before its digest is recorded. After
+   2 and 3.
 5. **The first promote.** Create, resume, wait and continue. Done when a promote
    stopped at each step finishes when run again, and a caller without `admin`
    stops after create with the command to run. After 4.
@@ -412,6 +466,7 @@ Each item is one lab issue and one PR. Each leaves `main` working.
 - An edit made on the server between the client's last read and its write is
   overwritten, as the first of two edits is today.
 - A fire that falls due between an edit that adds a schedule and its pause is
-  not stopped.
+  not stopped. When a promote stops there, the schedule runs until the next one.
+- A literal secret in a workflow's step inputs is not found, and travels.
 - A caller who may pull extensions and may not reload the serve leaves them
   pulled and not loaded until an admin reloads.
