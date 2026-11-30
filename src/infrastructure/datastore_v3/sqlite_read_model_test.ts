@@ -6548,3 +6548,72 @@ Deno.test("SqliteReadModel.recover: a full rebuild's sweep cut off again and aga
     }
   });
 });
+
+Deno.test("SqliteReadModel.recover: a base load's done marks are in the state before the load ends, so a command killed without cleanup keeps the files it wrote (swamp-club#5234)", async () => {
+  await withEnv(async (env) => {
+    const { since, clock } = await interruptedCheckout(env);
+    await Deno.remove(join(v3CacheRoot(env.repoDir, ""), "data"), {
+      recursive: true,
+    });
+    const stateDir = readModelStateDir(env.repoDir);
+    const killed = await Deno.makeTempDir({ prefix: "swamp-killed-state-" });
+    try {
+      const stop = new AbortController();
+      let writes = 0;
+      const readModel = env.open({
+        clock,
+        pageSize: 5,
+        bootIdentity: () => Promise.resolve("boot-1"),
+        rebuildSteps: { doneFlushMs: 0 },
+        writeBatch: () => {
+          const batch = new DurableWriteBatch({ sync: false });
+          const write = batch.write.bind(batch);
+          batch.write = (...args) => {
+            if (++writes === 5) {
+              // what a killed process leaves: the state as it stands now
+              for (
+                const name of [
+                  READ_MODEL_STATE_FILE,
+                  `${READ_MODEL_STATE_FILE}-wal`,
+                ]
+              ) {
+                Deno.copyFileSync(join(stateDir, name), join(killed, name));
+              }
+              stop.abort(new Error("killed"));
+            }
+            return write(...args);
+          };
+          return batch;
+        },
+      });
+      try {
+        await assertRejects(() =>
+          readModel.recover("", {
+            since,
+            admits: () => true,
+            signal: stop.signal,
+            entry: "interrupted_writer",
+          })
+        );
+      } finally {
+        await readModel.close();
+      }
+      assert(writes >= 5, `the rebuild wrote ${writes} files`);
+      const db = new DatabaseSync(join(killed, READ_MODEL_STATE_FILE));
+      try {
+        const done =
+          (db.prepare("SELECT COUNT(*) AS n FROM load_done").get() as {
+            n: number;
+          }).n;
+        assert(
+          done >= 4,
+          `${done} of the 4 files written before the kill marked`,
+        );
+      } finally {
+        db.close();
+      }
+    } finally {
+      await Deno.remove(killed, { recursive: true });
+    }
+  });
+});
