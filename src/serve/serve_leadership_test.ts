@@ -2518,7 +2518,7 @@ Deno.test("ServeLeadership: a feed that recovers before the renewal re-check dro
       r.lease.takes - atRecheck <= 2,
       `${r.lease.takes - atRecheck} lease takes after the re-check`,
     );
-    assertEquals(r.restores(), 2);
+    assertEquals(r.restores(), 1, "only the first silence restores");
   } finally {
     clearInterval(renewing);
     await r.leadership.stop();
