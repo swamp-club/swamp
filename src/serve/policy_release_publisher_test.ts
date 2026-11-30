@@ -18,6 +18,9 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
+import { configure, type LogRecord, reset } from "@logtape/logtape";
+import { initializeLogging } from "../infrastructure/logging/logger.ts";
+import { V3ReplicationError } from "../domain/datastore_v3/litestream_replication.ts";
 import { PolicyRelease } from "../domain/access/policy_release.ts";
 import type { Grant } from "../domain/models/access/grant_model.ts";
 import { PolicyReleasePublisher } from "./policy_release_publisher.ts";
@@ -137,4 +140,58 @@ Deno.test("PolicyReleasePublisher: a retry stops when the lease is lost", async 
   await h.publisher.settled();
   assertEquals(h.written, []);
   await h.publisher.stop();
+});
+
+async function capturingReleaseWarnings(
+  fn: () => Promise<void>,
+): Promise<string[]> {
+  const records: LogRecord[] = [];
+  await configure({
+    sinks: { capture: (record: LogRecord) => records.push(record) },
+    loggers: [
+      {
+        category: ["serve", "policy-release"],
+        lowestLevel: "warning",
+        sinks: ["capture"],
+      },
+      { category: ["logtape", "meta"], lowestLevel: "error", sinks: [] },
+    ],
+    reset: true,
+  });
+  try {
+    await fn();
+  } finally {
+    await reset();
+    await initializeLogging({});
+  }
+  return records.map((record) =>
+    record.message.map((part) => String(part)).join("")
+  );
+}
+
+Deno.test("PolicyReleasePublisher: an unconfirmed release warns in serve's words, not a command's, and is published again", async () => {
+  let writes = 0;
+  const publisher = new PolicyReleasePublisher({
+    fence: () => 1,
+    write: () => {
+      writes++;
+      return writes === 1
+        ? Promise.reject(
+          new V3ReplicationError("the sync did not finish within 10s"),
+        )
+        : Promise.resolve();
+    },
+    retryDelayMs: () => 1,
+  });
+  const warnings = await capturingReleaseWarnings(async () => {
+    publisher.offer(release("g1"));
+    await publisher.settled();
+    await publisher.stop();
+  });
+  assertEquals(writes, 2);
+  assertEquals(warnings, [
+    "The policy release is committed locally and replicates with the next " +
+    "sync; its confirm did not finish, so it is published again: the sync " +
+    "did not finish within 10s",
+  ]);
 });

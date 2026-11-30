@@ -131,6 +131,17 @@ Deno.test("V3ReplicationError: says another checkout's write first loses the com
   );
 });
 
+Deno.test("V3ReplicationError: a command's message is unchanged by serve's own wording", () => {
+  assertEquals(
+    new V3ReplicationError("the sync did not finish within 10s").message,
+    "This command's changes are saved locally, but swamp could not confirm " +
+      "that they reached the datastore's replica: the sync did not finish " +
+      "within 10s. They are kept in commits.db and replicate when the next " +
+      "write command runs in this checkout; if another checkout writes to " +
+      "the datastore first, they are lost.",
+  );
+});
+
 const OURS: PresenceObservation = {
   kind: "found",
   otherOwner: false,
