@@ -23,6 +23,7 @@ import {
   memberWorkers,
   type ServeFederationMemberDeps,
 } from "./serve_federation_member.ts";
+import { MemoryControlPlaneStore } from "../../serve/federation/federation_hub_test_helpers.ts";
 
 const LIVE = [
   { swampVersion: "1.0.0", labelKeys: ["region", "gpu"] },
@@ -52,4 +53,21 @@ Deno.test("buildServeFederationMember: an error while building is logged and lea
     instanceId: "not-a-uuid",
   } as unknown as ServeFederationMemberDeps;
   assertEquals(buildServeFederationMember(deps), undefined);
+});
+
+Deno.test("buildServeFederationMember: reports whether serve.yaml names a join-token-file", () => {
+  for (const tokenFile of [undefined, "/repo/join-token.txt"]) {
+    const deps = {
+      merged: {
+        federation: {
+          hub: "https://hub.example.com",
+          ...(tokenFile !== undefined ? { "join-token-file": tokenFile } : {}),
+        },
+      },
+      instanceId: crypto.randomUUID(),
+      store: new MemoryControlPlaneStore(),
+    } as unknown as ServeFederationMemberDeps;
+    const member = buildServeFederationMember(deps);
+    assertEquals(member?.joinTokenFileSet, tokenFile !== undefined);
+  }
 });

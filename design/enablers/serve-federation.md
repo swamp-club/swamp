@@ -509,7 +509,9 @@ against the hub's `now`.
 
 `swamp serve hub` shows the hub, the member, the link state and each instance's
 last check-in, or its last attempt, result and next retry while it is refused,
-mismatched, joining or backing off. It sends
+mismatched, joining or backing off. An unjoined link's hint follows whether
+serve.yaml names a `join-token-file` and the newest instance's result: set the
+file, start serve, or resolve a `name_taken` or `join_refused` refusal. It sends
 `federation.link.get` with `--server`; locally it reads the control-plane store
 serve uses, a v2 extension datastore's remote one included. `swamp serve hub
 forget --yes` deletes the credential, then the link records. It is local only,

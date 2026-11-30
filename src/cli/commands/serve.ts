@@ -5769,6 +5769,7 @@ export const serveCommand = new Command()
       connectionCtx.federationMember = {
         links: federationMember.links,
         configuredHubUrl: federationMember.hubUrl,
+        joinTokenFileSet: federationMember.joinTokenFileSet,
       };
     }
 

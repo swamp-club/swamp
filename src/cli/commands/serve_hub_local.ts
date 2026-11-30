@@ -49,10 +49,10 @@ export interface LocalMemberOptions {
   readonly forget?: boolean;
 }
 
-function localMemberHubUrl(
+function localMemberConfig(
   options: LocalMemberOptions,
   resolution: DatastoreResolutionResult,
-): string {
+): { readonly configuredHubUrl: string; readonly joinTokenFileSet: boolean } {
   const merged = mergeServeOptions(
     loadServeConfig(options.config, options.repoDir),
     {},
@@ -72,7 +72,10 @@ function localMemberHubUrl(
         : "This checkout writes through serve, which holds the hub link. Pass --server to ask it.",
     );
   }
-  return merged.federation!.hub!;
+  return {
+    configuredHubUrl: merged.federation!.hub!,
+    joinTokenFileSet: merged.federation!["join-token-file"] !== undefined,
+  };
 }
 
 /**
@@ -86,7 +89,7 @@ async function openLocalMember(
   readonly link: FederationMemberLink;
   readonly credentials: MemberCredentialVault;
 }> {
-  const configuredHubUrl = localMemberHubUrl(options, resolution);
+  const config = localMemberConfig(options, resolution);
   const { repoDir, repoContext, datastoreConfig, syncService } =
     await requireInitializedRepoUnlocked({
       repoDir: options.repoDir,
@@ -103,7 +106,7 @@ async function openLocalMember(
     },
   );
   return {
-    link: { links: new HubLinkStore(store), configuredHubUrl },
+    link: { links: new HubLinkStore(store), ...config },
     credentials: new MemberCredentialVault(provider),
   };
 }
@@ -130,14 +133,14 @@ async function openHubLinkReading(
   if (readsThroughSync(resolution)) {
     return (await openLocalMember(options, resolution)).link;
   }
-  const configuredHubUrl = localMemberHubUrl(options, resolution);
+  const config = localMemberConfig(options, resolution);
   const { repoDir } = await requireInitializedRepoReadOnly({
     repoDir: options.repoDir,
     outputMode: options.outputMode,
   });
   return {
     links: new HubLinkStore(await localAppControlPlane(repoDir)),
-    configuredHubUrl,
+    ...config,
   };
 }
 

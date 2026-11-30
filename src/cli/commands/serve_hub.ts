@@ -86,6 +86,7 @@ export const serveHubCommand = withRemoteOptions(
       hubLinkGet(createLibSwampContext({ logger: cliCtx.logger }), {
         links: member.links,
         configuredHubUrl: member.configuredHubUrl,
+        joinTokenFileSet: member.joinTokenFileSet,
       }),
       withDefaults<HubLinkGetEvent>({
         completed: (event) => {
