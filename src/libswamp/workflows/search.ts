@@ -58,11 +58,7 @@ export interface WorkflowSearchInput {
   query?: string;
 }
 
-/**
- * the one match every surface applies: case-insensitive on name, id and
- * description; workflowSearch itself returns every workflow, since the
- * interactive picker lets the user widen its query
- */
+// workflowSearch returns every workflow, since the interactive picker widens its query
 export function filterWorkflowSearchItems<
   T extends { id: string; name: string; description?: string },
 >(items: readonly T[], query: string | undefined): T[] {

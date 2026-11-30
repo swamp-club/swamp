@@ -133,7 +133,6 @@ export function cachedHealthResourceResolver(
   };
 }
 
-/** the one health read every surface answers with, narrowed to the reader */
 export async function readHealthFor(
   reader: ReadAuthorizer,
   deps: {

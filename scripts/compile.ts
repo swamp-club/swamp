@@ -152,20 +152,13 @@ export function npmExternals(sources: readonly ImportSource[]): string[] {
   return [...names].sort();
 }
 
-/**
- * npm packages bundled into swamp's own code rather than embedded whole: each
- * is pure ESM that bundles cleanly, and its npm folder carries far more than
- * the code it runs (source maps, a CommonJS copy, type declarations)
- */
+// pure ESM that bundles cleanly, and whose npm folder dwarfs the code it runs
 export const INLINED_NPM_PACKAGES: readonly string[] = [
   "@modelcontextprotocol/server",
   "@modelcontextprotocol/core",
 ];
 
-/**
- * a listed package, or a file its own source maps place inside its scope's
- * cache folder, as the SDK's maps do for the ajv it bundles
- */
+// a listed package's own source maps can place files under its scope's folder
 export function isInlinedNpmPackage(name: string): boolean {
   return INLINED_NPM_PACKAGES.some((listed) =>
     name === listed ||

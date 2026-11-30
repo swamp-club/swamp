@@ -58,7 +58,6 @@ function tokenFor(principalId: string): ServerTokenAuthResult {
   };
 }
 
-/** answers each serve request with the frames a handler would send */
 function stubDispatch(
   answer: (type: string, payload: unknown) => Record<string, unknown>,
   seen: { type: string; principal: Principal | null }[] = [],
@@ -145,7 +144,6 @@ function legacy(
   });
 }
 
-/** a JSON body, or the message in an SSE stream's data line */
 async function rpcOf(response: Response): Promise<Record<string, unknown>> {
   const text = await response.text();
   const data = text.split("\n").find((line) => line.startsWith("data: "));

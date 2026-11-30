@@ -26,11 +26,7 @@ export interface McpOriginPolicy {
   readonly trustedHosts?: readonly string[];
 }
 
-/**
- * The WebSocket's rule: a browser origin must be loopback, the TLS host or a
- * trusted host, and Host is checked off loopback. A page that passes still
- * needs the bearer token, since /mcp takes no cookie.
- */
+/** a page that passes still needs the bearer token, since /mcp takes no cookie */
 export function mcpOriginRefusal(
   req: Request,
   policy: McpOriginPolicy,
@@ -56,7 +52,6 @@ export function mcpOriginRefusal(
   };
 }
 
-/** every credential refusal /mcp answers passes through here */
 export function withMcpChallenge(response: Response): Response {
   if (response.status !== 401) return response;
   const headers = new Headers(response.headers);

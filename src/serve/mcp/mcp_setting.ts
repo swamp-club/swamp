@@ -20,7 +20,6 @@
 export const MCP_REFUSED_WITHOUT_AUTH =
   "MCP is refused with --auth-mode none, which checks no token; set --auth-mode token or oauth, or turn mcp off";
 
-/** null when the setting may stand, else why it is refused */
 export function mcpSettingRefusal(
   mcp: boolean,
   authMode: string,
