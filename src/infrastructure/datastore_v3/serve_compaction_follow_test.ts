@@ -246,9 +246,7 @@ function follower(fixture: Fixture) {
     ...(fixture.baseIndexDeadlineMs === undefined
       ? {}
       : { baseIndexDeadlineMs: fixture.baseIndexDeadlineMs }),
-    ...(fixture.rebuilding === undefined
-      ? {}
-      : { readModelRebuilding: fixture.rebuilding }),
+    readModelRebuilding: fixture.rebuilding ?? (() => false),
   };
   return {
     follower: new ServeCompactionFollower(options),

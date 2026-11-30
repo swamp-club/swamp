@@ -6244,3 +6244,55 @@ Deno.test("SqliteReadModel.recover: property: a targeted recovery of killed writ
     { numRuns: 10 },
   );
 });
+
+Deno.test("SqliteReadModel.rebuildInProgress: a full rebuild stopped part way reports itself until a recovery finishes it (swamp-club#5234)", async () => {
+  await withEnv(async (env) => {
+    const { since, clock } = await interruptedCheckout(env);
+    const stop = new AbortController();
+    let pages = 0;
+    const stopping = new Proxy(env.store, {
+      get(target, property) {
+        if (property === "changesSince") {
+          return (cursor: number, limit: number) => {
+            if (++pages === 3) stop.abort();
+            return target.changesSince(cursor, limit);
+          };
+        }
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    let readModel = env.open({ clock, pageSize: 5 });
+    try {
+      assertEquals(readModel.rebuildInProgress(), false);
+    } finally {
+      await readModel.close();
+    }
+    readModel = env.open({ commitStore: stopping, clock, pageSize: 5 });
+    try {
+      await assertRejects(() =>
+        readModel.recover("", {
+          since,
+          admits: () => true,
+          signal: stop.signal,
+          entry: "interrupted_writer",
+        })
+      );
+    } finally {
+      await readModel.close();
+    }
+    readModel = env.open({ clock, pageSize: 5 });
+    try {
+      assertEquals(readModel.rebuildInProgress(), true);
+      await readModel.recover("", {
+        since,
+        admits: () => true,
+        signal: signal(),
+        entry: "interrupted_writer",
+      });
+      assertEquals(readModel.rebuildInProgress(), false);
+    } finally {
+      await readModel.close();
+    }
+  });
+});

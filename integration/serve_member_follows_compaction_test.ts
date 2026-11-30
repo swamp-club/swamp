@@ -89,6 +89,7 @@ Deno.test({
           copyDir: dir,
           namespace: "",
           tryLockCopy: () => Promise.resolve(() => Promise.resolve()),
+          readModelRebuilding: () => false,
         });
         // each command's teardown follows once; a large base stages across several
         let after = before;

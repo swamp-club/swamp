@@ -94,7 +94,7 @@ export interface ServeCompactionFollowerOptions {
   readonly now?: () => number;
   readonly baseIndexDeadlineMs?: number;
   /** a rebuild replaces the read model the installs are judged against */
-  readonly readModelRebuilding?: () => boolean;
+  readonly readModelRebuilding: () => boolean;
 }
 
 export interface FollowCompactionReport {
@@ -147,7 +147,7 @@ export class ServeCompactionFollower {
     this.#now = options.now ?? (() => Date.now());
     this.#baseIndexDeadlineMs = options.baseIndexDeadlineMs ??
       BASE_INDEX_DEADLINE_MS;
-    this.#readModelRebuilding = options.readModelRebuilding ?? (() => false);
+    this.#readModelRebuilding = options.readModelRebuilding;
   }
 
   follow(
