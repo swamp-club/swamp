@@ -6032,7 +6032,7 @@ class BatchServe extends MemoryStorage {
   }
 }
 
-Deno.test("SqliteReadModel.catchUp: a chunk the page's batch read reported missing is never read again singly, and a later catch-up reads it once it is there (swamp-club#5219)", async () => {
+Deno.test("SqliteReadModel.catchUp: a chunk the page's batch read reported missing is never read again singly, and a later page reads it once it is there (swamp-club#5219)", async () => {
   await withEnv(async (env) => {
     const serve = new BatchServe();
     const author = new ChunkStore(serve);
@@ -6068,11 +6068,14 @@ Deno.test("SqliteReadModel.catchUp: a chunk the page's batch read reported missi
       assert(await readOrAbsent(env.contentPath("", "b", 1)) !== undefined);
 
       for (const [key, bytes] of held) serve.chunks.set(key, bytes);
-      await env.append(2, "", [await savePut("c", 1), versionOp("c", 1)]);
+      await env.append(2, "", [
+        await blobPut("d", 1, gone),
+        versionOp("d", 1),
+      ]);
       await readModel.catchUp(signal());
       assert(
-        await readOrAbsent(env.contentPath("", "a", 1)) !== undefined,
-        "the chunk that appeared is read",
+        await readOrAbsent(env.contentPath("", "d", 1)) !== undefined,
+        "a later page reads the chunk that appeared",
       );
     } finally {
       await readModel.close();
