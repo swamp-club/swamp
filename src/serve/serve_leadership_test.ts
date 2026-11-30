@@ -2533,3 +2533,46 @@ Deno.test("ServeLeadership: a feed that recovers before the renewal re-check dro
     await r.leadership.stop();
   }
 });
+
+Deno.test("ServeLeadership: an overdue renewal re-check whose lease take fails is retried at the tick's pace, not without delay (swamp-club#5200)", async () => {
+  const r = await realClockSetup();
+  r.feed.silences = [50, 50];
+  const renewing = setInterval(() => {
+    r.lease.expiry = Date.now() + 60_000;
+  }, 5);
+  r.lease.expiry = Date.now() + 60_000;
+  const fenceRead = r.lease.currentFence;
+  let checked = false;
+  r.lease.currentFence = () => {
+    checked = true;
+    return fenceRead();
+  };
+  await r.leadership.start("follower");
+  try {
+    await waitFor(() => checked, "a silence waiting for its re-check", {
+      timeoutMs: 10_000,
+    });
+    const takenAt: number[] = [];
+    r.lease.take = () => {
+      takenAt.push(Date.now());
+      return Promise.reject(new Error("the datastore is unreachable"));
+    };
+    // the holder stops renewing: the next tick due is the lease past its lapse
+    clearInterval(renewing);
+    const lapse = Date.now() + 600;
+    r.lease.expiry = lapse;
+    await waitFor(
+      () => takenAt.some((at) => at >= lapse),
+      "the lease tried past the lapse",
+      { timeoutMs: 5_000 },
+    );
+    const beforeLapse = takenAt.filter((at) => at < lapse).length;
+    assert(
+      beforeLapse >= 1 && beforeLapse <= 2,
+      `${beforeLapse} failed lease takes before the lapse`,
+    );
+  } finally {
+    clearInterval(renewing);
+    await r.leadership.stop();
+  }
+});

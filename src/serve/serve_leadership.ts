@@ -519,9 +519,9 @@ export class ServeLeadership {
     const recheck = this.#deps.feed?.silent?.(this.#leader) === true
       ? this.#renewalCheck
       : undefined;
-    const delay = recheck === undefined
-      ? leaseDelay
-      : Math.min(leaseDelay, Math.max(0, recheck.at - now));
+    const delay = recheck !== undefined && recheck.at > now
+      ? Math.min(leaseDelay, recheck.at - now)
+      : leaseDelay;
     if (silentAt === undefined || silentAt < now) return delay;
     // current() still holds at silentAt itself
     return Math.min(delay, silentAt - now + 1);
