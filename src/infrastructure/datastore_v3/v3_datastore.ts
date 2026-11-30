@@ -87,7 +87,6 @@ import {
 } from "../../domain/datastore_v3/commit_outbox.ts";
 import type {
   CommitStore,
-  CompactionPacing,
   CompactionProgress,
   CompactionReport,
 } from "../../domain/datastore_v3/commit_store.ts";
@@ -857,10 +856,7 @@ export interface V3Datastore {
    * run only while this process holds the writer lock: compaction is the single
    * writer's
    */
-  compactIfDue(
-    signal: AbortSignal,
-    pacing?: CompactionPacing,
-  ): Promise<CompactionReport | undefined>;
+  compactIfDue(signal: AbortSignal): Promise<CompactionReport | undefined>;
   /**
    * compactIfDue for an operator who asked: says how far off a run that is not
    * due is. Run only while this process holds the writer lock
@@ -1741,9 +1737,8 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     signal: AbortSignal,
     now: Date,
     before?: Date,
-    pacing?: CompactionPacing,
   ): Promise<CompactionReport | undefined> => {
-    const run = await compactRun(signal, now, before, undefined, pacing);
+    const run = await compactRun(signal, now, before);
     return run.due ? run.report : undefined;
   };
 
@@ -1752,12 +1747,11 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     now: Date,
     before?: Date,
     onBatch?: (totals: CompactionProgress) => void,
-    pacing?: CompactionPacing,
   ): Promise<HistoryCompactionRun> => {
     const section = options.commitSection?.();
     return section === undefined
-      ? compactHeld(signal, now, before, onBatch, pacing)
-      : section(() => compactHeld(signal, now, before, onBatch, pacing));
+      ? compactHeld(signal, now, before, onBatch)
+      : section(() => compactHeld(signal, now, before, onBatch));
   };
 
   const compactHeld = async (
@@ -1765,7 +1759,6 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     now: Date,
     before?: Date,
     onBatch?: (totals: CompactionProgress) => void,
-    pacing?: CompactionPacing,
   ): Promise<HistoryCompactionRun> => {
     const policy = DEFAULT_COMPACTION_POLICY;
     const candidate = await commitStore.compactionStatus(
@@ -1776,7 +1769,6 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     const fence = options.writerFence?.();
     return await withSpan("swamp.datastore.v3.compact", {}, async (span) => {
       const report = await commitStore.compactHistory(through, {
-        ...pacing,
         signal,
         clock,
         ...(fence !== undefined ? { fence } : {}),
@@ -2291,8 +2283,8 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           : {}),
       });
     },
-    compactIfDue(signal, pacing) {
-      return compact(signal, clock(), undefined, pacing);
+    compactIfDue(signal) {
+      return compact(signal, clock());
     },
     compactHistoryNow(signal, onBatch) {
       return compactRun(signal, clock(), undefined, onBatch);

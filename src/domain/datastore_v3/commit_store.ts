@@ -302,20 +302,7 @@ export interface CompactHistoryOptions {
    * stopped between batches can still say what it folded
    */
   readonly onBatch?: (totals: CompactionProgress) => void;
-  /** how long one of a batch's transactions folds before the loop turns */
-  readonly sliceMs?: number;
-  /** waited between batches, so appends their callers had pending go first */
-  readonly pauseMs?: number;
 }
-
-/**
- * how a run shares the store with appends; which commits it folds is the
- * policy's alone
- */
-export type CompactionPacing = Pick<
-  CompactHistoryOptions,
-  "batchSize" | "sliceMs" | "pauseMs"
->;
 
 /** What a compaction has folded so far; each batch it counts has committed. */
 export interface CompactionProgress {
