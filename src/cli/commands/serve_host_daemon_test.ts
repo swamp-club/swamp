@@ -32,9 +32,12 @@ import {
   resolve,
 } from "@std/path";
 import type { HostServiceConfig } from "../../domain/serve/service_config.ts";
-import { UserError } from "../../domain/errors.ts";
+import { errorPaths, markErrorPaths, UserError } from "../../domain/errors.ts";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
-import { acquireHostStateLock } from "../../infrastructure/persistence/host_state_lock.ts";
+import {
+  acquireHostStateLock,
+  HOST_STATE_LOCK_FILE,
+} from "../../infrastructure/persistence/host_state_lock.ts";
 import {
   assertPathEquals,
   withMockedEnv,
@@ -529,6 +532,57 @@ Deno.test("enableHostDaemon: refuses while a host run by hand holds the state lo
       lock.release();
     }
   });
+});
+
+Deno.test("enableHostDaemon: a state folder that cannot be locked is refused before the installed service is touched", async () => {
+  await withFixture(async (f) => {
+    const stateDir = join(f.home, "host");
+    await Deno.mkdir(join(stateDir, HOST_STATE_LOCK_FILE), { recursive: true });
+    await assertRejects(() => f.enable());
+    assertEquals(f.scheduler.events, []);
+  });
+});
+
+Deno.test("enableHostDaemon: a state folder that can no longer be locked once the service is stopped says what is left", async () => {
+  await withFixture(async (f) => {
+    const lockFile = join(f.home, "host", HOST_STATE_LOCK_FILE);
+    f.scheduler.onDisable = () => {
+      Deno.removeSync(lockFile);
+      Deno.mkdirSync(lockFile);
+    };
+    const message = await refused(f, f.enable());
+    assertStringIncludes(message, "No host service is installed now");
+    assertEquals(f.scheduler.events, ["disable"]);
+  });
+});
+
+Deno.test("enableHostDaemon: a service that cannot be installed says the earlier one is stopped", async () => {
+  for (
+    const [mode, status] of [
+      ["agent", "daemon status --user"],
+      ["daemon", "daemon status."],
+    ] as const
+  ) {
+    await withFixture(async (f) => {
+      const cause = markErrorPaths(new UserError("disk full", "full"), [
+        f.hostYaml,
+      ]);
+      f.scheduler.enable = () => Promise.reject(cause);
+      const error = await assertRejects(
+        () => f.enable({ mode, lstat: rootsOwn() }),
+        UserError,
+      );
+      assertStringIncludes(error.message, "disk full");
+      assertStringIncludes(
+        error.message,
+        "Any earlier host service was stopped",
+      );
+      assertStringIncludes(error.message, status);
+      assertEquals(error.code, "full");
+      assertEquals(error.cause, cause);
+      assertEquals(errorPaths(error), [f.hostYaml]);
+    });
+  }
 });
 
 Deno.test("enableHostDaemon: the installed host's own lock does not count once it is stopped", async () => {

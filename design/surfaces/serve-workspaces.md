@@ -576,7 +576,9 @@ touches an installed service, and creates a missing `host.yaml` as a first run
 does. It never creates the root workspace. It refuses a root in auth mode
 `none` that the host would refuse, and warns about one it would serve. After it
 stops its own service it tries the host state lock, so a host run by hand is
-reported rather than leaving a service that exits on every start.
+reported rather than leaving a service that exits on every start. A folder that
+cannot be locked at all is refused before the service is touched, and a failure
+after that says the earlier service is gone.
 
 - **Stopping.** Under systemd the unit has `KillMode=mixed` and a 180 s stop
   timeout: the children's 120 s grace and 60 s for the host. launchd grants at
@@ -605,11 +607,12 @@ reported rather than leaving a service that exits on every start.
   like, `.swamp-sources.yaml`), and the key, secret and TLS files. The check is
   enable's: a workspace root imports later is listed and can be resumed without
   it.
-- **Reporting.** Disable, enable and status fail when systemd cannot be reached
-  (no user bus, as under cron or `sudo -u`). Disable and enable also fail when it
-  refuses to stop or disable the unit, or when the unit or plist cannot be
-  removed; the definition stays until the
-  service has stopped. A launchd job with no pid is loaded, not running. A
+- **Reporting.** Disable and enable fail when systemd cannot be reached (no user
+  bus, as under cron or `sudo -u`); status does too for an installed unit, and
+  says not configured for one that is not. Disable and enable also fail when
+  systemd refuses to stop or disable the unit, or when the unit or plist cannot
+  be removed; the definition stays until the service has stopped. A launchd job
+  with no pid is loaded, not running. A
   service still held after its definition is gone has `leftover: true` in
   status. Plain serve's daemon shares all of this.
 

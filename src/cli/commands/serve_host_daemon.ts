@@ -22,7 +22,12 @@ import { DELIMITER, isAbsolute, join, resolve } from "@std/path";
 import { createContext, type GlobalOptions } from "../context.ts";
 import { groupCommandAction } from "../group_action.ts";
 import { escapeControlCharacters } from "../../domain/control_characters.ts";
-import { markErrorPaths, UserError } from "../../domain/errors.ts";
+import {
+  errorPaths,
+  markErrorPaths,
+  UserError,
+  userErrorCode,
+} from "../../domain/errors.ts";
 import type { HostServiceConfig } from "../../domain/serve/service_config.ts";
 import type { ServiceScheduler } from "../../domain/serve/service_scheduler.ts";
 import { LAUNCHD_MAX_EXIT_TIMEOUT_SECONDS } from "../../infrastructure/daemon/launchd_job.ts";
@@ -168,19 +173,33 @@ export interface EnableHostDaemonInput {
 
 // a host run by hand would make the service exit on every start
 async function requireNoOtherHost(stateDir: string): Promise<void> {
+  (await acquireHostStateLock(stateDir)).release();
+}
+
+// the lock an installed host holds is no refusal yet
+async function requireLockableStateDir(stateDir: string): Promise<void> {
   try {
-    (await acquireHostStateLock(stateDir)).release();
+    await requireNoOtherHost(stateDir);
   } catch (error) {
-    if (!(error instanceof UserError) || error.code !== "host_state_locked") {
-      throw error;
-    }
-    throw markErrorPaths(
-      new UserError(
-        `${error.message} No host service is installed now; run enable again once that host is stopped.`,
-        error.code,
-      ),
-      [stateDir],
+    if (userErrorCode(error) !== "host_state_locked") throw error;
+  }
+}
+
+/** the earlier service is gone once this runs, so a failure says what is left */
+async function sayingWhatIsLeft(
+  left: string,
+  step: () => Promise<void>,
+): Promise<void> {
+  try {
+    await step();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const failure = new UserError(
+      `${message}\n\n${left}`,
+      userErrorCode(error),
     );
+    failure.cause = error;
+    throw markErrorPaths(failure, errorPaths(error));
   }
 }
 
@@ -269,14 +288,24 @@ export async function enableHostDaemon(
   if (path !== null) serviceEnv.PATH = path;
   if (apiKeyFile !== null) serviceEnv[API_KEY_FILE_ENV] = apiKeyFile;
 
+  await requireLockableStateDir(config.stateDir);
   await input.scheduler.disable();
-  await requireNoOtherHost(config.stateDir);
-  await input.scheduler.enable({
-    binaryPath: input.binaryPath,
-    configDir,
-    env: serviceEnv,
-    stopTimeoutSeconds: hostStopTimeoutSeconds(input.os),
-  });
+  await sayingWhatIsLeft(
+    "No host service is installed now: any earlier one was stopped and removed. Fix this and run enable again.",
+    () => requireNoOtherHost(config.stateDir),
+  );
+  await sayingWhatIsLeft(
+    `Any earlier host service was stopped, and the new one may be missing or not running: see ${DAEMON_COMMAND} status${
+      system ? "" : " --user"
+    }. Fix this and run enable again.`,
+    () =>
+      input.scheduler.enable({
+        binaryPath: input.binaryPath,
+        configDir,
+        env: serviceEnv,
+        stopTimeoutSeconds: hostStopTimeoutSeconds(input.os),
+      }),
+  );
 
   return {
     serviceMode: toServiceMode(input.mode),

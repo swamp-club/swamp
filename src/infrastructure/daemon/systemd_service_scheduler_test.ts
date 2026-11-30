@@ -372,12 +372,12 @@ Deno.test("SystemdServiceScheduler: a systemd that cannot be reached is an error
           const call of [
             () => scheduler.disable(),
             () => scheduler.enable(hostConfig),
-            () => scheduler.status(),
           ]
         ) {
           const error = await assertRejects(call, UserError);
           assertStringIncludes(error.message, "Failed to connect to bus");
           assertStringIncludes(error.message, "XDG_RUNTIME_DIR");
+          assertStringIncludes(error.message, "was not changed");
         }
         assertEquals(
           await Deno.stat(unitFile).then(() => true, () => false),
@@ -386,8 +386,52 @@ Deno.test("SystemdServiceScheduler: a systemd that cannot be reached is an error
       },
       installed,
     );
-    assertEquals(verbs, ["show", "show", "show"]);
+    assertEquals(verbs, ["show", "show"]);
   }
+});
+
+Deno.test("SystemdServiceScheduler: without systemd, status is not configured with no unit, and an error with one", async () => {
+  for (const unit of [SERVE_UNIT, HOST_UNIT]) {
+    for (
+      const reply of [
+        { stdout: "", stderr: "Failed to connect to bus", code: 1 },
+        { stdout: "", code: 0 },
+      ]
+    ) {
+      await withHostUnit(() => reply, async () => {
+        const scheduler = new SystemdServiceScheduler<never>("agent", unit);
+        assertEquals(await scheduler.status(), {
+          enabled: false,
+          running: false,
+        });
+        await Deno.writeTextFile(
+          join(systemdUnitDir("agent"), `${unit.name}.service`),
+          "[Unit]\n",
+        );
+        const error = await assertRejects(() => scheduler.status(), UserError);
+        assertStringIncludes(error.message, "is running is not known");
+      }, false);
+    }
+  }
+});
+
+Deno.test("SystemdServiceScheduler: a start systemd refuses is told with its reason", async () => {
+  await withHostUnit(
+    (args) =>
+      args.includes("show")
+        ? shown(false)
+        : args.includes("enable")
+        ? { stdout: "", stderr: "Start request repeated too quickly", code: 1 }
+        : { stdout: "", code: 0 },
+    async (scheduler) => {
+      const error = await assertRejects(
+        () => scheduler.enable(hostConfig),
+        UserError,
+      );
+      assertStringIncludes(error.message, "repeated too quickly");
+    },
+    false,
+  );
 });
 
 Deno.test("SystemdServiceScheduler: a unit file that cannot be removed is an error", async () => {

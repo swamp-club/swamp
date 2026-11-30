@@ -215,8 +215,10 @@ export class SystemdServiceScheduler<C> implements ServiceScheduler<C> {
       this.serviceUnit,
     );
     if (!result.success) {
-      throw new Error(
-        `Failed to enable systemd service ${this.serviceUnit}`,
+      throw new UserError(
+        `Failed to enable systemd service ${this.serviceUnit}${
+          result.stderr === "" ? "." : `: ${result.stderr}`
+        }`,
       );
     }
   }
@@ -224,11 +226,12 @@ export class SystemdServiceScheduler<C> implements ServiceScheduler<C> {
   async disable(): Promise<void> {
     const installed = await this.installed();
     // asked before anything changes: a manager that cannot be reached cannot stop the unit
-    let state = await this.unitState();
+    const unchanged = `${this.serviceUnit} was not changed`;
+    let state = await this.unitState(unchanged);
     if (!installed && state.unitFile !== "") {
       // systemd keeps the state of a file removed by hand until it reloads
       await systemctl(this.mode, "daemon-reload");
-      state = await this.unitState();
+      state = await this.unitState(unchanged);
     }
     if (!STOPPED_STATES.includes(state.active)) {
       await this.change("stop");
@@ -261,7 +264,10 @@ export class SystemdServiceScheduler<C> implements ServiceScheduler<C> {
     }
   }
 
-  private async unitState(): Promise<UnitState> {
+  /** state is null where systemd cannot be reached */
+  private async queryUnit(): Promise<
+    { readonly state: UnitState | null; readonly stderr: string }
+  > {
     const shown = await systemctl(
       this.mode,
       "show",
@@ -272,34 +278,47 @@ export class SystemdServiceScheduler<C> implements ServiceScheduler<C> {
       shown.stdout.match(new RegExp(`^${name}=(.*)$`, "m"))?.[1].trim() ?? "";
     const active = property("ActiveState");
     if (!shown.success || active === "") {
-      throw new UserError(
-        `${
-          this.mode === "agent"
-            ? "This user's systemd manager"
-            : "The systemd manager"
-        } cannot be reached, so the state of ${this.serviceUnit} is not known and nothing was changed${
-          shown.stderr === "" ? "." : `: ${shown.stderr}`
-        }${
-          this.mode === "agent"
-            ? "\n\nRun the command from a login session of this user, or set XDG_RUNTIME_DIR=/run/user/<uid> for it (cron and sudo -u set none)."
-            : ""
-        }`,
-      );
+      return { state: null, stderr: shown.stderr };
     }
     const pid = Number(property("MainPID"));
     return {
-      active,
-      unitFile: property("UnitFileState"),
-      pid: pid > 0 ? pid : undefined,
+      state: {
+        active,
+        unitFile: property("UnitFileState"),
+        pid: pid > 0 ? pid : undefined,
+      },
+      stderr: shown.stderr,
     };
+  }
+
+  private async unitState(outcome: string): Promise<UnitState> {
+    const { state, stderr } = await this.queryUnit();
+    if (state === null) throw this.unreachable(outcome, stderr);
+    return state;
+  }
+
+  private unreachable(outcome: string, stderr: string): UserError {
+    return new UserError(
+      `${
+        this.mode === "agent"
+          ? "This user's systemd manager"
+          : "The systemd manager"
+      } cannot be reached, so ${outcome}${stderr === "" ? "." : `: ${stderr}`}${
+        this.mode === "agent"
+          ? "\n\nRun the command from a login session of this user, or set XDG_RUNTIME_DIR=/run/user/<uid> for it (cron and sudo -u set none)."
+          : ""
+      }`,
+    );
   }
 
   private async change(verb: "stop" | "disable"): Promise<void> {
     const result = await systemctl(this.mode, verb, this.serviceUnit);
     if (result.success) return;
     throw new UserError(
-      `systemctl ${verb} ${this.serviceUnit} failed, so the service is still installed${
-        verb === "stop" ? " and may still be running" : ""
+      `systemctl ${verb} ${this.serviceUnit} failed, so the service is ${
+        verb === "stop"
+          ? "still installed and may still be running"
+          : "stopped but still installed"
       }${result.stderr === "" ? "." : `: ${result.stderr}`}${
         this.mode === "daemon"
           ? "\n\n  Option 1: Run with sudo for the system-wide service\n  Option 2: Use --user for the per-user service"
@@ -310,7 +329,16 @@ export class SystemdServiceScheduler<C> implements ServiceScheduler<C> {
 
   async status(): Promise<ServiceStatus> {
     const enabled = await this.installed();
-    const { active, pid } = await this.unitState();
+    const { state, stderr } = await this.queryUnit();
+    if (state === null) {
+      // only an installed unit's state is in question
+      if (!enabled) return { enabled: false, running: false };
+      throw this.unreachable(
+        `whether ${this.serviceUnit} is running is not known`,
+        stderr,
+      );
+    }
+    const { active, pid } = state;
     // a draining unit is deactivating and keeps its pid
     const running = active === "active" || pid !== undefined;
     if (!enabled && !running) return { enabled: false, running: false };
