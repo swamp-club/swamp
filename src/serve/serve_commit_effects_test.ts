@@ -961,10 +961,12 @@ Deno.test("ServeCommitEffects: a held follower whose retried reload fails retrie
 
 Deno.test("ServeCommitEffects: consecutive failed reloads of a held follower back off, doubling to a cap (swamp-club#5223)", async () => {
   const retries = fakeRetries();
+  let fail = false;
   const { calls, effects, settle } = await suspectFollower({
-    failPolicy: () => calls.policy > 1,
+    failPolicy: () => fail,
     scheduleRetry: retries.schedule,
   });
+  fail = true;
   try {
     settle(false);
     for (let failure = 1; failure <= 7; failure++) {
@@ -1029,10 +1031,12 @@ Deno.test("ServeCommitEffects: a successful pass resets the backoff, and one tha
 
 Deno.test("ServeCommitEffects.stop: cancels a retry pending after a failed reload, and a retry that fires late reloads nothing (swamp-club#5223)", async () => {
   const retries = fakeRetries();
+  let fail = false;
   const { calls, effects, settle } = await suspectFollower({
-    failPolicy: () => calls.policy > 1,
+    failPolicy: () => fail,
     scheduleRetry: retries.schedule,
   });
+  fail = true;
   settle(false);
   retries.fire();
   await effects.settled();
