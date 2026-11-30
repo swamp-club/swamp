@@ -138,6 +138,22 @@ export function cachedHealthResourceResolver(
  * who started each run and without worker or component detail; unresolvable
  * entries are hidden
  */
+/** the one health read every surface answers with, narrowed to the reader */
+export async function readHealthFor(
+  reader: ReadAuthorizer,
+  deps: {
+    collect(signal: AbortSignal): Promise<HealthSnapshot>;
+    resources: HealthResourceResolver;
+    signal: AbortSignal;
+  },
+): Promise<HealthSnapshot> {
+  return await healthSnapshotFor(
+    await deps.collect(deps.signal),
+    reader,
+    deps.resources,
+  );
+}
+
 export async function healthSnapshotFor(
   snapshot: HealthSnapshot,
   reader: ReadAuthorizer,

@@ -160,8 +160,9 @@ Two things new engineers tend to learn the hard way:
 
 ## What swamp deliberately does not do
 
-It runs no MCP server, never calls an LLM API, and knows nothing about CI
-platforms. Agents drive swamp; swamp does not host one. Subsystems that are
+It never calls an LLM API and knows nothing about CI platforms. Agents drive
+swamp; swamp does not host one. Serve can answer MCP clients at `/mcp` when
+turned on, as one more way in to the same requests ([mcp](surfaces/mcp.md)). Subsystems that are
 real code but neither a primitive nor an enabler (telemetry, tracing,
 self-update, issues, quests) get one line each in
 [operations.md](./operations.md).

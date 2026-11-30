@@ -82,6 +82,9 @@ export const SERVE_ACTION_PATH = "/api/v1/action";
 
 export const SIGN_IN_CODE_REDEEM_PATH = "/auth/sign-in-code/redeem";
 
+/** MCP over Streamable HTTP; bearer only, and answered only when turned on */
+export const MCP_PATH = "/mcp";
+
 // a workspace reads only this 404 as a refusal, so a proxy's 404 is not taken for one
 export const SIGN_IN_CODE_REFUSED = "sign_in_code_refused";
 

@@ -347,6 +347,9 @@ export function collectServeExtraArgs(options: AnyOptions): string[] {
   if (options.enableInternalApi) {
     args.push("--enable-internal-api");
   }
+  if (options.mcp) {
+    args.push("--mcp");
+  }
   if (options.dashboard) {
     args.push("--dashboard");
   }

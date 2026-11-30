@@ -375,7 +375,7 @@ The `access.token.revoke` WebSocket handler audits token revocation under the
 `admin` category.
 
 Successful `auth.token.used` events hold the token name, principal, source IP
-and ingress metadata, never the secret. They are best-effort and cannot
+and ingress metadata (`mcp` for a request to `/mcp`), never the secret. They are best-effort and cannot
 interrupt authentication. Like other events, they record the token's principal
 as its kind in `principalKind` and its bare id in `principalId` (a worker token
 `worker:build-1` is `principalKind: "worker"`, `principalId: "build-1"`), with

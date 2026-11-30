@@ -29,6 +29,7 @@ export interface ServeListeningLine {
   readonly detachRuns: boolean;
   readonly mode: DeploymentMode;
   readonly authMode: AuthMode;
+  readonly mcp: boolean;
 }
 
 export interface ListenedServe {
