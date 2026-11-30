@@ -1128,6 +1128,69 @@ Deno.test("RepoService.init generates CLAUDE.md with extension search guidance",
   });
 });
 
+Deno.test("RepoService.init: instructions run an existing behavior directly and search only when building", async () => {
+  await withTempDir(async (tempDir) => {
+    const service = testService("0.1.0", tempDir);
+    const repoPath = RepoPath.create(tempDir);
+
+    await service.init(repoPath, { tools: ["claude", "codex"] });
+
+    for (const file of ["CLAUDE.md", "AGENTS.md"]) {
+      const content = await Deno.readTextFile(join(tempDir, file));
+      const rule1 = content.slice(
+        content.indexOf("1. **Search before you build.**"),
+        content.indexOf("2. **Extend, don't be clever.**"),
+      );
+      assertStringIncludes(
+        rule1,
+        "To use a behavior the repo already has, run it",
+        file,
+      );
+      assertStringIncludes(
+        rule1,
+        "When building new automation",
+        file,
+      );
+      assert(
+        rule1.indexOf("run it") < rule1.indexOf("swamp extension search"),
+        file,
+      );
+      assert(!content.includes("Use `swamp help` for CLI discovery"), file);
+      assertStringIncludes(
+        content,
+        "use `swamp help` for a flag you have not seen or when a command is rejected",
+        file,
+      );
+    }
+  });
+});
+
+Deno.test("RepoService.upgrade: refreshes an existing managed section to the current rules", async () => {
+  await withTempDir(async (tempDir) => {
+    const repoPath = RepoPath.create(tempDir);
+    await testService("0.1.0", tempDir).init(repoPath);
+    const claudeMdPath = join(tempDir, "CLAUDE.md");
+    const current = await Deno.readTextFile(claudeMdPath);
+    await Deno.writeTextFile(
+      claudeMdPath,
+      current.replace(
+        "To use a behavior the repo already has, run it",
+        "Use `swamp help` for CLI discovery",
+      ),
+    );
+
+    const result = await testService("0.2.0", tempDir).upgrade(repoPath);
+
+    assertEquals(result.instructionsUpdated, true);
+    const upgraded = await Deno.readTextFile(claudeMdPath);
+    assertStringIncludes(
+      upgraded,
+      "To use a behavior the repo already has, run it",
+    );
+    assert(!upgraded.includes("Use `swamp help` for CLI discovery"));
+  });
+});
+
 Deno.test("RepoService.init generates CLAUDE.md disambiguating workflow to swamp workflow", async () => {
   await withTempDir(async (tempDir) => {
     const service = testService("0.1.0", tempDir);

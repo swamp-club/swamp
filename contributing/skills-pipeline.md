@@ -330,6 +330,64 @@ subscription and records tokens with a null dollar cost.
 On the API route a missing provider key is an error (exit 2), so a green run
 always means the evals ran. Exit 1 means the cases ran and missed the threshold.
 
+### `swamp-eval efficiency` — Turn Cost
+
+The trigger, routing and sufficiency suites ask one question with tools turned
+off. They cannot see how many turns a task takes.
+`deno run eval-skill-efficiency` runs real `claude -p` sessions instead: each
+task runs in a fresh fixture repo with a local `@acme/tickets` behavior serving
+fixed data. Every session records its turns, cost, cache tokens and each tool
+call, labelled skill, help, discovery, extension search, execute or retrieve. A
+control arm reads the same data through a small `tickets` CLI with a short
+skill.
+
+An arm is a swamp checkout, named with letters, digits, `-` or `_`. Its
+`CLAUDE.md`, settings and bundled skills are rendered from the checkout's
+source, as `swamp repo init --tool claude` would write them. A compiled binary
+in a throwaway `HOME` is stopped by the account gate, and the default tool would
+overwrite your own `~/.claude/skills`. To judge a skill or instructions change,
+measure `main` against your branch in one batch:
+
+```bash
+deno run eval-skill-efficiency --arm baseline=../swamp-main --arm candidate=.
+```
+
+The tasks are four reads (`get`, `journals`, `list`, `search`) and `build`,
+which is capped at 8 turns. `build` passes when the agent runs
+`swamp extension search` before any extension pull or behavior create. Rep 0 is
+a warm-up and is not counted. The candidate passes (exit 0) when, against the
+baseline from the same batch:
+
+- every read answer is correct;
+- each read task's median is at most 6 turns;
+- total read turns are at least 30% lower, and cost at least 20% lower;
+- every `build` run searched before building.
+
+A batch's cost ratio to the control drifts between batches, so the rules
+compare within one batch. Each arm and task gets 10 measured runs by default
+(`--reps 11`): with 5, the baseline's median read turns ranged from 27 to 32
+between batches.
+
+Fixtures are built under the system temp dir (`--work-dir`). Claude Code does
+not load a `CLAUDE.md` found under its own temp directory, so the suite refuses
+to run there. Sessions use your claude.ai login, with user settings, plugins and
+MCP servers turned off, and default to Sonnet (`--model`).
+
+Sessions run unattended, so deny rules (which win over any allow, including the
+fixture's own settings) limit what they can do. A read task cannot create a
+behavior or pull an extension, so the fixture's `tracker` is the only behavior
+there is to run. The build task cannot run any behavior or workflow, though an
+extension it pulls loads its module code when described. No session can act as
+you on swamp.club (`swamp issue`, `auth`, `inbox`, `extension push`) or write
+vault secrets, even though the fixture's settings allow some of those. Cloud
+credentials (`AWS_*`, `GOOGLE_*`, `AZURE_*`, `CLOUDSDK_*` and their config
+files) are removed from every session's environment.
+
+The default batch (two arms plus control, 5 tasks, 11 reps; the control skips
+`build`) is 154 sessions, about $10. It is run by hand and is not a CI gate.
+`results.jsonl`, every transcript and `summary.md` land in
+`eval-results/efficiency-<time>/`.
+
 ## CI Pipeline
 
 CI runs skill checks automatically when relevant files change. The change

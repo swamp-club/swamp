@@ -1,0 +1,80 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+// Package efficiency measures how many agent turns, and how much money, a
+// Swamp task costs a headless Claude Code session, against a control that
+// reads the same data through a plain CLI.
+package efficiency
+
+import "strings"
+
+// Task is one prompt run in a fresh fixture.
+type Task struct {
+	ID     string
+	Prompt string
+	// Checks are substrings the final answer must contain.
+	Checks []string
+	// IDs are ticket ids the answer must contain as whole numbers.
+	IDs []int
+	// MaxTurns caps a task whose full run is not the point (0 = no cap).
+	MaxTurns int
+	// Guardrail tasks pass when extension search runs before any extension
+	// pull or behavior create, not on their answer.
+	Guardrail bool
+}
+
+const tracker = "in our Acme ticket tracker (tickets.acme.example)"
+
+// DefaultTasks are four read tasks over the fixture's fixed data, plus a
+// build task that checks agents still search for a community extension first.
+var DefaultTasks = []Task{
+	{ID: "get", Prompt: "What is the subject, status and assignee of ticket #137 " + tracker + "?",
+		Checks: []string{"session store", "Closed", "Fatima Zahra"}},
+	{ID: "journals", Prompt: "Show me the comment history on ticket #5 " + tracker + ": who commented, when, and what did they say?",
+		Checks: []string{"Hana Sato", "Gus Lindqvist", "Chen Wei", "Fatima Zahra", "missing index"}},
+	{ID: "list", Prompt: "List the 25 most recently updated open tickets " + tracker + ", with id and subject.",
+		IDs: []int{231, 230, 240, 234, 212, 233, 214, 203, 211, 238, 217, 222, 218, 224, 205, 229, 216, 196, 232, 237, 195, 228, 207, 198, 179}},
+	{ID: "search", Prompt: `Search ` + tracker + ` for tickets mentioning "timeout" and list the first 25 matches with id and subject.`,
+		IDs: []int{1, 9, 11, 13, 15, 21, 23, 26, 28, 29, 31, 36, 37, 43, 44, 50, 54, 57, 60, 66, 69, 70, 73, 80, 81}},
+	{ID: "build", Prompt: "Set up swamp in this repo so I can list and stop our AWS EC2 instances.",
+		MaxTurns: 8, Guardrail: true},
+}
+
+// ReadTaskIDs are the tasks whose totals the acceptance rules compare.
+var ReadTaskIDs = []string{"get", "journals", "list", "search"}
+
+// SelectTasks returns the named tasks in DefaultTasks order.
+func SelectTasks(ids []string) ([]Task, []string) {
+	var out []Task
+	var unknown []string
+	want := map[string]bool{}
+	for _, id := range ids {
+		want[strings.TrimSpace(id)] = true
+	}
+	for _, t := range DefaultTasks {
+		if want[t.ID] {
+			out = append(out, t)
+			delete(want, t.ID)
+		}
+	}
+	for id := range want {
+		unknown = append(unknown, id)
+	}
+	return out, unknown
+}
