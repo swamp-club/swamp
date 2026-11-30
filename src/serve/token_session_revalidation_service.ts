@@ -149,6 +149,10 @@ export interface TokenSessionRevalidationDeps {
   /** null or absent: no admission check, as outside OAuth mode */
   readonly admission?: TokenAdmissionChecker | null;
   now?(): number;
+  /** true while token reads may come from rolled-back rows: a pass stops */
+  paused?(): boolean;
+  /** taken before a read; false after it if a reset ran meanwhile */
+  rollbackGuard?(): () => boolean;
 }
 
 export class TokenSessionRevalidationService {
@@ -220,8 +224,13 @@ export class TokenSessionRevalidationService {
 
     let closed = 0;
     const stillStale = new Set<string>();
+    let paused = false;
     for (const [name, mints] of mintsByName) {
       if (this.#disposed) break;
+      if (this.#deps.paused?.()) {
+        paused = true;
+        break;
+      }
       const delegationId = delegationOfSessionName(name);
       if (delegationId !== undefined) {
         const standing = this.#deps.delegationStanding?.(delegationId) ??
@@ -246,9 +255,14 @@ export class TokenSessionRevalidationService {
         continue;
       }
       let token: ServerToken | null;
+      const unchanged = this.#deps.rollbackGuard?.();
       try {
         token = await this.#deps.readToken(name);
       } catch (err) {
+        if (this.#deps.paused?.() || unchanged?.() === false) {
+          paused = true;
+          break;
+        }
         const message = err instanceof Error ? err.message : String(err);
         if (err instanceof ServerTokenNotFoundError) {
           token = null;
@@ -292,6 +306,10 @@ export class TokenSessionRevalidationService {
       // next pass retries
       const admitted = admission === undefined || admission.admitted ||
         admission.unavailable === true;
+      if (this.#deps.paused?.() || unchanged?.() === false) {
+        paused = true;
+        break;
+      }
       for (const createdAt of mints) {
         let verdict = tokenSessionVerdict(
           token,
@@ -320,6 +338,8 @@ export class TokenSessionRevalidationService {
         });
       }
     }
+    // a pass cut short leaves the keep windows of names it never reached
+    if (paused) return closed;
     for (const key of this.#staleSince.keys()) {
       if (!stillStale.has(key)) this.#staleSince.delete(key);
     }

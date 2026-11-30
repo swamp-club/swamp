@@ -740,3 +740,155 @@ Deno.test("ServeCommitEffects: a release refused before the follower knew its le
     await effects.stop();
   }
 });
+
+function standingSetup() {
+  const store = fakeSource();
+  const calls = { policy: 0, integrations: 0, delegations: 0, config: 0 };
+  let settling = false;
+  let moving: "resets" | "handle" | undefined;
+  let resets = 0;
+  let handle: object = {};
+  let led = false;
+  const effects = new ServeCommitEffects({
+    source: store.source,
+    reloadPolicy: () => {
+      calls.policy++;
+      return Promise.resolve();
+    },
+    reloadIntegrations: () => {
+      calls.integrations++;
+      return Promise.resolve();
+    },
+    reloadDelegations: () => {
+      calls.delegations++;
+      return Promise.resolve();
+    },
+    checkConfig: () => calls.config++,
+    isFollower: () => true,
+    // moving: every read sees a reset or a reopened handle since the last
+    standing: () => {
+      if (led) return undefined;
+      if (moving === "resets") resets++;
+      if (moving === "handle") handle = {};
+      return { settling, handle, resets };
+    },
+  });
+  effects.start();
+  return {
+    store,
+    calls,
+    effects,
+    settle(value: boolean) {
+      settling = value;
+    },
+    move(kind: "resets" | "handle" | undefined) {
+      moving = kind;
+    },
+    lead() {
+      led = true;
+    },
+  };
+}
+
+const grantPartition = () =>
+  partitionOf({ kind: "model", type: ModelType.create("swamp/grant"), id: ID });
+
+Deno.test("ServeCommitEffects: a pass that read a settling read model leaves the policy suspect and unknown, and the next pass reloads every effect though no commit landed", async () => {
+  const { store, calls, effects, settle } = standingSetup();
+  try {
+    settle(true);
+    store.land(grantPartition());
+    effects.poke();
+    await waitFor(() => calls.policy === 1, "the grant pass ran");
+    await effects.settled();
+    assertEquals(effects.policySuspect(), true);
+    assertEquals(effects.policyKnown(), false);
+
+    settle(false);
+    const before = { ...calls };
+    effects.poke();
+    await waitFor(
+      () => !effects.policySuspect(),
+      "a clean pass clears the suspicion",
+    );
+    await effects.settled();
+    assertEquals(calls.policy > before.policy, true, "the policy reloaded");
+    assertEquals(calls.integrations > before.integrations, true);
+    assertEquals(calls.delegations > before.delegations, true);
+    assertEquals(calls.config > before.config, true);
+    assertEquals(effects.policyKnown(), true);
+  } finally {
+    await effects.stop();
+  }
+});
+
+Deno.test("ServeCommitEffects: a reset that begins and ends within one pass, or a reopened handle, makes the pass suspect", async () => {
+  for (const kind of ["resets", "handle"] as const) {
+    const { store, calls, effects, move } = standingSetup();
+    try {
+      move(kind);
+      store.land(grantPartition());
+      effects.poke();
+      await waitFor(() => calls.policy === 1, "the grant pass ran");
+      await effects.settled();
+      assertEquals(effects.policySuspect(), true, kind);
+    } finally {
+      await effects.stop();
+    }
+  }
+});
+
+Deno.test("ServeCommitEffects: a read model that stays settled never forces a reload", async () => {
+  const { store, calls, effects } = standingSetup();
+  try {
+    store.land(
+      partitionOf({
+        kind: "model",
+        type: ModelType.create("swamp/integration"),
+        id: ID,
+      }),
+    );
+    effects.poke();
+    await waitFor(() => calls.integrations === 1, "the directory reloaded");
+    await effects.settled();
+    assertEquals(calls.policy, 0);
+    assertEquals(effects.policySuspect(), false);
+  } finally {
+    await effects.stop();
+  }
+});
+
+Deno.test("ServeCommitEffects: a node that stops being a follower is no longer suspect, and its next commit reloads only that commit's effect", async () => {
+  const { store, calls, effects, settle, lead } = standingSetup();
+  try {
+    settle(true);
+    store.land(grantPartition());
+    effects.poke();
+    await waitFor(() => calls.policy === 1, "the grant pass ran");
+    await effects.settled();
+    assertEquals(effects.policySuspect(), true);
+
+    lead();
+    effects.poke();
+    await waitFor(() => !effects.policySuspect(), "the suspicion clears");
+    await effects.settled();
+    const before = { ...calls };
+    store.land(
+      partitionOf({
+        kind: "model",
+        type: ModelType.create("swamp/integration"),
+        id: ID,
+      }),
+    );
+    effects.poke();
+    await waitFor(
+      () => calls.integrations > before.integrations,
+      "the integration commit applied",
+    );
+    await effects.settled();
+    assertEquals(calls.delegations, before.delegations);
+    assertEquals(calls.config, before.config);
+  } finally {
+    await effects.stop();
+  }
+});

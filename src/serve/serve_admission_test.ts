@@ -22,9 +22,12 @@ import { TEAM_PEER_HEADER } from "./peer_auth.ts";
 import {
   DRAINING_RETRY_AFTER_SECONDS,
   NOT_READY_RETRY_AFTER_SECONDS,
+  readinessRefusal,
   refusedUnauthorizable,
+  replayAwareGate,
   ServeAdmission,
 } from "./serve_admission.ts";
+import type { FollowerGate } from "./follower_requests.ts";
 
 Deno.test("ServeAdmission: refuses with not_ready until startup completes", () => {
   const admission = new ServeAdmission();
@@ -206,4 +209,66 @@ Deno.test("refusedUnauthorizable: answers a valid, an invalid, a malformed and n
     ),
   );
   for (const answer of answers) assertEquals(answer, answers[0]);
+});
+
+Deno.test("ServeAdmission: a node rebuilding its copy authorizes nothing, whatever its phase, until it has settled", () => {
+  let rebuilding = true;
+  const admission = new ServeAdmission({ rebuilding: () => rebuilding });
+  admission.open();
+  assertEquals(admission.authorizes(), false);
+  assertEquals(admission.rebuilding(), true);
+  assertEquals(admission.notReadyCause(), "rebuilding");
+  rebuilding = false;
+  assertEquals(admission.authorizes(), true);
+  assertEquals(admission.notReadyCause(), "starting");
+});
+
+Deno.test("notReadyResponse: a rebuilding node keeps code not_ready and says it is rebuilding, not starting", async () => {
+  const starting = await refusalOf(
+    refusedUnauthorizable(request("/api/v1/action", { method: "POST" }), {
+      forwardsToLeader: false,
+    }),
+  );
+  const rebuilding = await refusalOf(
+    refusedUnauthorizable(request("/api/v1/action", { method: "POST" }), {
+      forwardsToLeader: false,
+      cause: "rebuilding",
+    }),
+  );
+  assertEquals(JSON.parse(starting!.body).code, "not_ready");
+  assertEquals(JSON.parse(rebuilding!.body).code, "not_ready");
+  assertEquals(rebuilding!.status, 503);
+  assertEquals(
+    JSON.parse(rebuilding!.body).message.includes("rebuilding"),
+    true,
+  );
+  assertEquals(
+    JSON.parse(starting!.body).message.includes("starting"),
+    true,
+  );
+});
+
+Deno.test("readinessRefusal: /ready names a rebuild only while the node rebuilds", () => {
+  let rebuilding = true;
+  const admission = { rebuilding: () => rebuilding };
+  assertEquals(readinessRefusal(admission), "read_model_replaying");
+  rebuilding = false;
+  assertEquals(readinessRefusal(admission), undefined);
+});
+
+Deno.test("replayAwareGate: reads are stale while the node rebuilds, and the gate is otherwise unchanged", () => {
+  let rebuilding = true;
+  let stale = false;
+  const gate: FollowerGate = {
+    role: "follower",
+    leader: () => undefined,
+    isStale: () => stale,
+  };
+  const wrapped = replayAwareGate(gate, { rebuilding: () => rebuilding });
+  assertEquals(wrapped.role, "follower");
+  assertEquals(wrapped.isStale(), true);
+  rebuilding = false;
+  assertEquals(wrapped.isStale(), false);
+  stale = true;
+  assertEquals(wrapped.isStale(), true);
 });

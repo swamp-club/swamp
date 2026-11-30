@@ -588,9 +588,12 @@ import { runBoundedSync } from "../../infrastructure/persistence/datastore_sync_
 import { modelRegistry } from "../../domain/models/model.ts";
 import { ActiveRunRegistry } from "../../serve/active_run_registry.ts";
 import {
+  readinessRefusal,
   refusedUnauthorizable,
+  replayAwareGate,
   ServeAdmission,
 } from "../../serve/serve_admission.ts";
+import { FollowerHold } from "../../serve/follower_hold.ts";
 import { checkReusePortListen } from "../../infrastructure/runtime/reuse_port_check.ts";
 import {
   type PendingOwnerAlive,
@@ -833,6 +836,7 @@ import {
   v3DatastoreConfigOf,
   v3DatastoreFor,
   V3MaintenanceTimer,
+  v3ReadModelStanding,
   v3ReplicatesAt,
   v3ServeControlPlaneAt,
 } from "../../infrastructure/datastore_v3/v3_repo_context.ts";
@@ -4502,7 +4506,31 @@ export const serveCommand = new Command()
     );
     const cancelRegistry = new RunCancelRegistry(cancelIntents);
     const detachRuns = merged.detachRuns;
-    const admission = new ServeAdmission();
+    const followerStanding = () =>
+      v3Location === undefined || serveLeadership?.role === "leader"
+        ? undefined
+        : v3ReadModelStanding(resolvedRepoDir, v3Location);
+    // a read that spans a reset may have seen rolled-back rows
+    const rollbackGuard = () => {
+      const before = followerStanding();
+      return () => {
+        const after = followerStanding();
+        return before === undefined || after === undefined ||
+          (before.handle === after.handle && before.resets === after.resets);
+      };
+    };
+    const followerHold = new FollowerHold({
+      role: () => serveLeadership?.role,
+      followsAtBoot: v3Follows,
+      settlingCause: () =>
+        v3Location === undefined
+          ? undefined
+          : v3ReadModelStanding(resolvedRepoDir, v3Location).cause,
+      policySuspect: () => serveCommitEffects?.policySuspect() ?? false,
+    });
+    const admission = new ServeAdmission({
+      rebuilding: () => followerHold.holding(),
+    });
     // a follower's copy cannot check a credential until its first catch-up
     if (v3Follows) admission.holdAuthorization();
     const activeRunRegistry = new ActiveRunRegistry({
@@ -6269,6 +6297,8 @@ export const serveCommand = new Command()
         delegationStanding: (id) => delegationDirectory.standingOf(id).kind,
         delegationPerson: (id) => delegationDirectory.recordOf(id)?.person,
         admission: tokenAdmission,
+        paused: () => admission.rebuilding(),
+        rollbackGuard,
         terminateSessions: (name, options) =>
           terminateTokenSessions(name, {
             ...options,
@@ -6415,6 +6445,8 @@ export const serveCommand = new Command()
       deliverRotation: async (name, token) => {
         await workerGateway.deliverCurrentMint(name, token);
       },
+      paused: () => admission.rebuilding(),
+      rollbackGuard,
     });
     workerTokenRevalidationService.start();
     const unsubscribeTokenWriteNudges = subscribeTokenWriteNudges(
@@ -7550,6 +7582,7 @@ export const serveCommand = new Command()
         if (authConfig.mode !== "none" && !admission.authorizes()) {
           const notReady = refusedUnauthorizable(req, {
             forwardsToLeader: forwardsToLeaderUnchecked(req),
+            cause: admission.notReadyCause(),
           });
           if (notReady !== undefined) return notReady;
         }
@@ -8719,6 +8752,13 @@ export const serveCommand = new Command()
               { status: 503 },
             );
           }
+          const rebuilding = readinessRefusal(admission);
+          if (rebuilding !== undefined) {
+            return Response.json(
+              { status: rebuilding, instanceId },
+              { status: 503 },
+            );
+          }
           if (serveLeadership?.leadLost() === true) {
             return Response.json(
               { status: "lead_lost", instanceId },
@@ -9699,6 +9739,10 @@ export const serveCommand = new Command()
         reloadDelegations: () => delegationDirectory.reload(),
         checkConfig: () => configPoller?.pollNow(),
         isFollower: () => connectionCtx.followerGate?.role === "follower",
+        standing: () =>
+          connectionCtx.followerGate?.role === "follower"
+            ? v3ReadModelStanding(resolvedRepoDir, location)
+            : undefined,
         releases: {
           leaderFence: () => connectionCtx.followerGate?.leader()?.fence,
           narrowRelease: () => policySnapshotLoader.narrowRelease(),
@@ -9876,7 +9920,10 @@ export const serveCommand = new Command()
       connectionCtx.commitHealth = commitHealth.port;
       stopCommitHealth = () => commitHealth.stop();
       markRefreshed = () => leadership.markRefreshed();
-      connectionCtx.followerGate = followerPolicy.gate(leadership);
+      connectionCtx.followerGate = replayAwareGate(
+        followerPolicy.gate(leadership),
+        admission,
+      );
       enableV3ServeTeamMode(
         location.path,
         () => leadership.leader(),

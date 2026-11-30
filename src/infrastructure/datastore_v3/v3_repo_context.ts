@@ -89,6 +89,7 @@ import {
   type DroppedCommitsRepair,
   type DroppedPartition,
   READ_MODEL_STATE_FILE,
+  type ReadModelSettlingCause,
 } from "./sqlite_read_model.ts";
 import { countPendingOutboxEntries } from "./sqlite_commit_outbox.ts";
 import {
@@ -603,6 +604,40 @@ export async function refreshV3FollowerCopy(
   }
   signal?.throwIfAborted();
   await repoState().opened.get(key)?.catchUp();
+}
+
+export interface V3ReadModelStanding {
+  readonly settling: boolean;
+  readonly cause: ReadModelSettlingCause | "copy-not-current" | undefined;
+  /** a reopened handle restarts its count, so the pair is compared */
+  readonly handle: object | undefined;
+  readonly resets: number;
+}
+
+// never opens a handle: a checkout with none open is settling only while its
+// copy is not current
+export function v3ReadModelStanding(
+  repoDir: string,
+  config: V3DatastoreConfig,
+): V3ReadModelStanding {
+  const key = handleKey(repoDir, config);
+  const handle = repoState().opened.get(key);
+  if (handle === undefined) {
+    const current = repoState().currentCopies.has(key);
+    return {
+      settling: !current,
+      cause: current ? undefined : "copy-not-current",
+      handle: undefined,
+      resets: 0,
+    };
+  }
+  const cause = handle.readModel.settlingCause();
+  return {
+    settling: cause !== undefined,
+    cause,
+    handle,
+    resets: handle.readModel.resetCount(),
+  };
 }
 
 /** a following boot or refresh skipped a restore it needed; a restore clears it */

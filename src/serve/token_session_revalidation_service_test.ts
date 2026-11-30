@@ -642,3 +642,109 @@ Deno.test("runOnce: a transient read failure does not restart the keep window", 
   await service.runOnce();
   assertEquals(h.closes.map((c) => c.options.cause), ["rotated"]);
 });
+
+Deno.test("runOnce: a pause that opens mid-pass closes nothing more, though a token then reads as missing", async () => {
+  let paused = false;
+  let rebuilds = 1;
+  const h = harness(
+    [
+      { name: "first", createdAt: MINT_1 },
+      { name: "minted-later", createdAt: MINT_1 },
+    ],
+    (name) => {
+      if (name === "first") {
+        // the node starts rebuilding its copy while the first pass reads
+        if (rebuilds-- > 0) paused = true;
+        return Promise.resolve(token({ name: "first" }));
+      }
+      return Promise.reject(new ServerTokenNotFoundError(name));
+    },
+  );
+  const service = new TokenSessionRevalidationService({
+    ...h.deps,
+    paused: () => paused,
+  });
+
+  assertEquals(await service.runOnce(), 0);
+  assertEquals(h.closes, []);
+  assertEquals(h.reads, ["first"]);
+
+  paused = false;
+  assertEquals(await service.runOnce(), 1);
+  assertEquals(h.closes.map((close) => close.name), ["minted-later"]);
+  assertEquals(h.reads, ["first", "first", "minted-later"]);
+});
+
+Deno.test("runOnce: a pass that starts paused reads no token", async () => {
+  const h = harness(
+    [{ name: "tok", createdAt: MINT_1 }],
+    () => Promise.resolve(token({ state: "revoked" })),
+  );
+  const service = new TokenSessionRevalidationService({
+    ...h.deps,
+    paused: () => true,
+  });
+  assertEquals(await service.runOnce(), 0);
+  assertEquals(h.reads, []);
+});
+
+Deno.test("runOnce: a pause that opens while a token is read closes nothing for that token", async () => {
+  let paused = false;
+  const h = harness(
+    [{ name: "tok", createdAt: MINT_1 }],
+    () => {
+      // read from rows the node is about to roll back
+      paused = true;
+      return Promise.resolve(token({ state: "revoked" }));
+    },
+  );
+  const service = new TokenSessionRevalidationService({
+    ...h.deps,
+    paused: () => paused,
+  });
+  assertEquals(await service.runOnce(), 0);
+  assertEquals(h.closes, []);
+});
+
+Deno.test("runOnce: a read that spanned a reset closes nothing, though the reset ended before the read did", async () => {
+  let resets = 0;
+  const h = harness(
+    [{ name: "minted-later", createdAt: MINT_1 }],
+    (name) => {
+      // a short replay starts and finishes while this read runs
+      resets++;
+      return Promise.reject(new ServerTokenNotFoundError(name));
+    },
+  );
+  const service = new TokenSessionRevalidationService({
+    ...h.deps,
+    paused: () => false,
+    rollbackGuard: () => {
+      const before = resets;
+      return () => resets === before;
+    },
+  });
+  assertEquals(await service.runOnce(), 0);
+  assertEquals(h.closes, []);
+});
+
+Deno.test("runOnce: an unreadable record read across a reset closes nothing", async () => {
+  let resets = 0;
+  const h = harness(
+    [{ name: "tok", createdAt: MINT_1 }],
+    () => {
+      resets++;
+      return Promise.reject(new SyntaxError("Unexpected end of JSON input"));
+    },
+  );
+  const service = new TokenSessionRevalidationService({
+    ...h.deps,
+    paused: () => false,
+    rollbackGuard: () => {
+      const before = resets;
+      return () => resets === before;
+    },
+  });
+  assertEquals(await service.runOnce(), 0);
+  assertEquals(h.closes, []);
+});

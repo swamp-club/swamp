@@ -61,6 +61,10 @@ export interface WorkerTokenRevalidationDeps {
     options: { mint: string },
   ): Promise<string[]>;
   deliverRotation?(name: string, token: EnrollmentToken): Promise<void>;
+  /** true while token reads may come from rolled-back rows: a pass stops */
+  paused?(): boolean;
+  /** taken before a read; false after it if a reset ran meanwhile */
+  rollbackGuard?(): () => boolean;
 }
 
 export class WorkerTokenRevalidationService {
@@ -157,7 +161,7 @@ export class WorkerTokenRevalidationService {
   }
 
   async #revalidate(): Promise<string[]> {
-    if (this.#disposed) return [];
+    if (this.#disposed || this.#deps.paused?.()) return [];
     const mintsByName = this.#boundMintsByName();
 
     if (mintsByName.size === 0) {
@@ -166,6 +170,7 @@ export class WorkerTokenRevalidationService {
     }
 
     let tokens: ReadonlyMap<string, EnrollmentToken>;
+    const unchanged = this.#deps.rollbackGuard?.();
     try {
       tokens = await this.#deps.readTokens();
     } catch (err) {
@@ -177,6 +182,8 @@ export class WorkerTokenRevalidationService {
       );
       return [];
     }
+    // a rolled-back read would deliver an older rotation or cut a worker off
+    if (this.#deps.paused?.() || unchanged?.() === false) return [];
 
     for (const name of this.#missingPasses.keys()) {
       if (!mintsByName.has(name)) this.#missingPasses.delete(name);
@@ -194,7 +201,7 @@ export class WorkerTokenRevalidationService {
 
     const removed: string[] = [];
     for (const [name, mints] of mintsByName) {
-      if (this.#disposed) break;
+      if (this.#disposed || this.#deps.paused?.()) break;
       const token = tokens.get(name) ?? null;
       if (token === null) {
         const missing = (this.#missingPasses.get(name) ?? 0) + 1;

@@ -27,7 +27,7 @@ import {
   type RateCheck,
 } from "./rate_limiter.ts";
 import { resolveDashboardSessionForOrigin } from "./dashboard_session_handler.ts";
-import { notReadyResponse } from "./serve_admission.ts";
+import { type NotReadyCause, notReadyResponse } from "./serve_admission.ts";
 import type {
   DashboardSession,
   DashboardSessionStore,
@@ -60,6 +60,7 @@ export interface HttpCallerAuthDeps {
   readonly dashboardSession?: HttpCallerSessionAuth;
   /** false while this node cannot check a credential yet; absent, it can */
   readonly authorizes?: () => boolean;
+  readonly notReadyCause?: () => NotReadyCause;
 }
 
 export interface HttpCallerSessionAuth {
@@ -103,7 +104,9 @@ export async function authenticateHttpCaller(
     };
   }
   // before any credential is read, so the answer is the same for every token
-  if (deps.authorizes?.() === false) return notReadyResponse();
+  if (deps.authorizes?.() === false) {
+    return notReadyResponse(deps.notReadyCause?.());
+  }
   const token = bearerToken(req);
   if (token === null) {
     const sessionAuth = deps.dashboardSession;

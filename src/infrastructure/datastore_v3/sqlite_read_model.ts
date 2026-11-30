@@ -359,6 +359,12 @@ export function unprojectedReason(
   return undefined;
 }
 
+export type ReadModelSettlingCause =
+  | "replay-pending"
+  | "repair-pending"
+  | "incomplete"
+  | "closed";
+
 export interface SqliteReadModelOptions {
   readonly commitStore: CommitStore;
   readonly chunkStore: ChunkStore;
@@ -774,6 +780,7 @@ export class SqliteReadModel implements ReadModel {
    * size and guards overwrites on storage that cannot read sizes
    */
   #replaying = false;
+  #resets = 0;
   #atRiskRefused = false;
   #pageInFlight: Promise<void> | undefined;
   /** what opening the current exclusive section cost, for recovery's span */
@@ -894,6 +901,26 @@ export class SqliteReadModel implements ReadModel {
   /** false until a catch-up has reached the end of the feed */
   isComplete(): boolean {
     return this.#state.isComplete();
+  }
+
+  // rows may show an older point in history until a catch-up completes after a
+  // reset, replay mark or partition rollback; read per request, so it takes no
+  // lock section, and a closed state counts as settling
+  settlingCause(): ReadModelSettlingCause | undefined {
+    try {
+      if (this.#state.catalogGeneration() === REPLAY_PENDING) {
+        return "replay-pending";
+      }
+      if (this.#state.partitionRepairPending()) return "repair-pending";
+      return this.#state.isComplete() ? undefined : "incomplete";
+    } catch {
+      return "closed";
+    }
+  }
+
+  /** moves at every reset and partition rollback this instance makes */
+  resetCount(): number {
+    return this.#resets;
   }
 
   catchUp(signal: AbortSignal): Promise<CatchUpResult> {
@@ -1495,6 +1522,7 @@ export class SqliteReadModel implements ReadModel {
       await this.#chunkStore.prefetch(namespaceOf(namespace), blobs, signal);
     }
     signal.throwIfAborted();
+    this.#resets++;
     this.#state.rollBackPartition({
       namespace,
       partition: owner,
@@ -3819,6 +3847,7 @@ export class SqliteReadModel implements ReadModel {
    * keys too when written in another boot or the current one cannot be named
    */
   #reset(generation: number): void {
+    this.#resets++;
     this.#resetInSection = true;
     const listed = this.#state.unsyncedBoot();
     this.#state.reset(

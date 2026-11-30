@@ -498,6 +498,7 @@ export async function handleDatastoreRequest(
         now: deps.now,
         principalRate: deps.dataPlaneRate ?? checkPrincipalDataPlaneRate,
         authorizes: () => deps.ctx.admission?.authorizes() !== false,
+        notReadyCause: () => deps.ctx.admission?.notReadyCause() ?? "starting",
       });
     },
   );

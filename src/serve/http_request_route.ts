@@ -112,6 +112,7 @@ export async function handleHttpRequest(
     now: deps.now,
     dashboardSession: deps.dashboardSession,
     authorizes: () => deps.ctx.admission?.authorizes() !== false,
+    notReadyCause: () => deps.ctx.admission?.notReadyCause() ?? "starting",
     // a read the socket answered had no per-principal rate; the slot cap below
     // bounds the replies a caller holds in memory instead
     limitPrincipalRate: false,

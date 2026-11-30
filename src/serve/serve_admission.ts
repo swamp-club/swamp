@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { FollowerGate } from "./follower_requests.ts";
 import { TEAM_PEER_HEADER } from "./peer_auth.ts";
 
 export type AdmissionPhase = "starting" | "open" | "draining";
@@ -42,10 +43,25 @@ const DRAINING: AdmissionRefusal = {
   retryAfterSeconds: DRAINING_RETRY_AFTER_SECONDS,
 };
 
+const REBUILDING_MESSAGE =
+  "Serve is rebuilding its copy of the datastore; try again shortly";
+
+export type NotReadyCause = "starting" | "rebuilding";
+
+export interface ServeAdmissionOptions {
+  /** true while this node's state may be rolled back, so it answers nothing */
+  readonly rebuilding?: () => boolean;
+}
+
 export class ServeAdmission {
   #phase: AdmissionPhase = "starting";
   #authorizationHeld = false;
   #opened = false;
+  readonly #rebuilding: () => boolean;
+
+  constructor(options: ServeAdmissionOptions = {}) {
+    this.#rebuilding = options.rebuilding ?? (() => false);
+  }
 
   get phase(): AdmissionPhase {
     return this.#phase;
@@ -66,7 +82,15 @@ export class ServeAdmission {
 
   // a node that began draining before it opened never caught up, so stays held
   authorizes(): boolean {
-    return !this.#authorizationHeld || this.#opened;
+    return (!this.#authorizationHeld || this.#opened) && !this.#rebuilding();
+  }
+
+  rebuilding(): boolean {
+    return this.#rebuilding();
+  }
+
+  notReadyCause(): NotReadyCause {
+    return this.#rebuilding() ? "rebuilding" : "starting";
   }
 
   beginDraining(): void {
@@ -82,6 +106,7 @@ export class ServeAdmission {
 export interface UnauthorizableRequestOptions {
   /** the node passes this request to its leader without checking it here */
   readonly forwardsToLeader: boolean;
+  readonly cause?: NotReadyCause;
 }
 
 /**
@@ -94,13 +119,16 @@ export function refusedUnauthorizable(
   options: UnauthorizableRequestOptions,
 ): Response | undefined {
   if (!needsCredentialCheck(req, options)) return undefined;
-  return notReadyResponse();
+  return notReadyResponse(options.cause);
 }
 
 /** the not_ready reply to a credential this node cannot check yet */
-export function notReadyResponse(): Response {
+export function notReadyResponse(cause: NotReadyCause = "starting"): Response {
   return Response.json(
-    { code: NOT_READY.code, message: NOT_READY.message },
+    {
+      code: NOT_READY.code,
+      message: cause === "rebuilding" ? REBUILDING_MESSAGE : NOT_READY.message,
+    },
     {
       status: 503,
       headers: { "retry-after": String(NOT_READY.retryAfterSeconds) },
@@ -129,4 +157,27 @@ function needsCredentialCheck(
   const path = url.pathname;
   if (path.startsWith("/api/")) return true;
   return path.startsWith("/auth/") && path !== "/auth/info";
+}
+
+export function readinessRefusal(
+  admission: Pick<ServeAdmission, "rebuilding">,
+): "read_model_replaying" | undefined {
+  return admission.rebuilding() ? "read_model_replaying" : undefined;
+}
+
+/** a follower gate whose reads are stale while the node rebuilds its copy */
+export function replayAwareGate(
+  gate: FollowerGate,
+  admission: Pick<ServeAdmission, "rebuilding">,
+): FollowerGate {
+  return {
+    get role() {
+      return gate.role;
+    },
+    leader: () => gate.leader(),
+    ...(gate.leadUnconfirmed !== undefined
+      ? { leadUnconfirmed: () => gate.leadUnconfirmed!() }
+      : {}),
+    isStale: () => gate.isStale() || admission.rebuilding(),
+  };
 }
