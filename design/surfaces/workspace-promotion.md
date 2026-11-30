@@ -47,8 +47,9 @@ These do not travel:
 - **Data, runs and outputs.** The hosted workspace starts with none.
 - **Secret values in vaults.** The server's vaults are filled by the people who
   hold the secrets.
-- **A behavior holding anything but a pure reference for a sensitive argument**,
-  global or of a method. See [Sensitive arguments](#sensitive-arguments).
+- **A behavior holding anything but a vault reference for a sensitive
+  argument**, global or of a method, or a default for one. See
+  [Sensitive arguments](#sensitive-arguments).
 - **Schedule state.** Pauses and missed fires stay where they are. See
   [Schedules](#schedules).
 - **Access records.** Grants, groups, tokens, integrations, delegations, workers
@@ -88,23 +89,31 @@ masks it as it reads (`src/libswamp/models/get.ts`). A global can hold one too,
 in a definition written before the guard or while its type was not loaded.
 
 The rule for promotion is stricter than the guard's. A value of a sensitive
-argument, global or of a method, passes only as a **pure reference**: the whole
+argument, global or of a method, passes only as a **vault reference**: the whole
 string is one expression, and that expression is one `vault.get` call with
-constant arguments, or one path such as `inputs.token`. Anything else present is
-refused: a literal, an expression that mixes a literal with a reference, one
-that reads nothing, one that does not parse, or a string with text around an
-expression. The guard's `isRuntimeExpressionOnly` accepts some of these
+constant arguments. Anything else present is refused: a literal, a path such as
+`inputs.token` or `self.globalArguments.x`, whose value the definition can hold
+itself, an expression that mixes a literal with a reference, one that reads
+nothing, one that does not parse, or a string with text around an expression.
+The guard's `isRuntimeExpressionOnly` accepts some of these
 (`src/domain/models/sensitive_field_extractor.ts`), so the rule is a new domain
 function and not that one. It also refuses a behavior whose type is not loaded,
 and one with arguments for a method its type does not define, since there is no
 schema to check them against.
+
+An input's default is applied before the arguments are resolved
+(`src/libswamp/models/run.ts`), and an input can supply the argument it shares a
+name with. So an input named for a sensitive argument, or for an argument that
+holds a sensitive field, may declare only `type`, `description`, `properties`,
+`items`, `required` and `additionalProperties`, at every depth. A `default`, an
+`enum` or any other keyword there is refused.
 
 - **Sending.** The client does not send a behavior the rule refuses, and names
   the argument. Its other items are still sent.
 - **Reading.** The serve applies the rule to the stored behavior before it adds
   `definition` to its reply, described in [Digests](#digests), and leaves the
   field out when the rule refuses. It adds it only for a caller who may also
-  `write` the behavior, since a pure reference names a vault and key that
+  `write` the behavior, since a vault reference names a vault and key that
   `model.get` masks for a reader, and only a writer can promote over the item.
   The client reports an item without it as one it cannot compare and does not
   send it, with or without `--send`.
@@ -129,7 +138,11 @@ fields each machine keeps for itself:
 | Vault     | Type and name                                 |
 | Extension | Name and version                              |
 
-The client computes every digest, the server's too. It reads a vault's type from
+Data here means the item parsed through its domain schema, with a behavior's
+`type` normalized as a save stores it, `undefined` keys dropped, schema defaults
+filled in and keys sorted. A definition that omits `type`, or a default, then
+has the digest of the one that spells it out. The client computes every digest,
+the server's too, from the same rule. It reads a vault's type from
 `vault.list-keys` and the extensions from `extension.list`. For a behavior or a
 workflow it needs the stored definition whole, and `model.get` and
 `workflow.get` leave fields out today, among them a behavior's `inputs` and
@@ -246,17 +259,20 @@ the server is ready.
 
 The pause cannot come first, since `workflow.schedule.pause` refuses a workflow
 with no schedule (`src/libswamp/workflows/schedule.ts`). So the client writes a
-pending pause for the workflow to the record before the edit, and removes it
-once the pause succeeds. When the pause is refused or fails, the promote stops
-and says the schedule is running. The next promote settles each pending pause
-before anything else, even when the diff says in sync. It reads `workflow.get`
-first. When that is refused or fails, the pending pause is kept and reported,
-since a listing hides a workflow the caller may not read. Otherwise it reads
-`workflow.schedule.list`, pauses the workflow if it has a schedule that is not
-paused, and drops the pending pause if it has none or is paused. A workflow that
-was deleted on the server also fails that read, so its pending pause stays too.
-`--drop-pause <workflow>` drops one by hand. This covers a client that dies or
-loses its connection between the edit and the pause.
+pending pause, with the server's id of the workflow, to the record before the
+edit, and removes it once the pause succeeds. When the pause is refused or
+fails, the promote stops and says the schedule is running. The next promote
+settles each pending pause before anything else, even when the diff says in
+sync. It reads `workflow.get` first. When that is refused or fails, the pending
+pause is kept and reported, since a listing hides a workflow the caller may not
+read. Otherwise it compares the server's id of the workflow with the one in the
+pending pause and drops the pause when they differ, since the workflow was
+deleted and made again. Then it reads `workflow.schedule.list`, pauses the
+workflow if it has a schedule that is not paused, and drops the pending pause if
+it has none or is paused. A workflow that was deleted on the server also fails
+that read, so its pending pause stays too. `--drop-pause <workflow>` drops one
+by hand. This covers a client that dies or loses its connection between the edit
+and the pause.
 
 A schedule that changes from one expression to another is not paused. The client
 does not read the server's `serve.yaml`, so a workflow that only a trigger
@@ -344,19 +360,19 @@ today. The one new check is on the content of a `model.get` reply, not on who
 may call it: [Sensitive arguments](#sensitive-arguments) leaves `definition`
 out, for a caller without `write` too.
 
-| Part                      | Request                                                                                                            | Where     | Grant                                                                                                                       |
-| ------------------------- | ------------------------------------------------------------------------------------------------------------------ | --------- | --------------------------------------------------------------------------------------------------------------------------- |
-| Create the workspace      | `workspace.create`                                                                                                 | Root      | `write` on `workspace:<name>`                                                                                               |
-| Start it                  | `workspace.resume`                                                                                                 | Root      | `admin` on `workspace:<name>`                                                                                               |
-| Look at it                | `workspace.get`                                                                                                    | Root      | `read` on `workspace:<name>`                                                                                                |
-| Read the server's items   | `model.get`, `workflow.get`, `vault.list-keys`, `extension.list`, and the `model`, `workflow` and `vault` searches | Workspace | `read` on the item, and `write` as well for a behavior's `definition`; `read` on the behavior kind for the extensions       |
-| New or changed behavior   | `model.create`, `model.edit`                                                                                       | Workspace | `write` on the behavior, and `tag` where its tags change. A type in `restricted-model-types` needs `admin` on `access:*`    |
-| New or changed workflow   | `workflow.create`, `workflow.edit`                                                                                 | Workspace | `write` on the workflow, `tag` where its tags change, and what `authorizeWorkflowEdit` checks for every step and expression |
-| Vault created             | `vault.create`                                                                                                     | Workspace | `write` on the vault                                                                                                        |
-| Extension pulled          | `extension.pull`                                                                                                   | Workspace | `admin` on the behavior kind                                                                                                |
-| Types loaded after a pull | `serve.reload`                                                                                                     | Workspace | `admin` on `access:*`                                                                                                       |
-| Schedule paused           | `workflow.schedule.pause`                                                                                          | Workspace | `write` on the workflow                                                                                                     |
-| Pending pause settled     | `workflow.schedule.list`                                                                                           | Workspace | `read` on the workflow                                                                                                      |
+| Part                      | Request                                                                                                            | Where     | Grant                                                                                                                                                                                                    |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------ | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Create the workspace      | `workspace.create`                                                                                                 | Root      | `write` on `workspace:<name>`                                                                                                                                                                            |
+| Start it                  | `workspace.resume`                                                                                                 | Root      | `admin` on `workspace:<name>`                                                                                                                                                                            |
+| Look at it                | `workspace.get`                                                                                                    | Root      | `read` on `workspace:<name>`                                                                                                                                                                             |
+| Read the server's items   | `model.get`, `workflow.get`, `vault.list-keys`, `extension.list`, and the `model`, `workflow` and `vault` searches | Workspace | `read` on the item, and `write` as well for a behavior's `definition`; `read` on the behavior kind for the extensions                                                                                    |
+| New or changed behavior   | `model.create`, `model.edit`                                                                                       | Workspace | `write` on the behavior, `tag` where its tags change, and what `authorizeExpressionReferences` checks for every expression the edit adds. A type in `restricted-model-types` needs `admin` on `access:*` |
+| New or changed workflow   | `workflow.create`, `workflow.edit`                                                                                 | Workspace | `write` on the workflow, `tag` where its tags change, and what `authorizeWorkflowEdit` checks for every step and expression                                                                              |
+| Vault created             | `vault.create`                                                                                                     | Workspace | `write` on the vault                                                                                                                                                                                     |
+| Extension pulled          | `extension.pull`                                                                                                   | Workspace | `admin` on the behavior kind                                                                                                                                                                             |
+| Types loaded after a pull | `serve.reload`                                                                                                     | Workspace | `admin` on `access:*`                                                                                                                                                                                    |
+| Schedule paused           | `workflow.schedule.pause`                                                                                          | Workspace | `write` on the workflow                                                                                                                                                                                  |
+| Pending pause settled     | `workflow.schedule.list`                                                                                           | Workspace | `read` on the workflow                                                                                                                                                                                   |
 
 A new item is created with no tags and then edited, so its tags are authorized
 as `tag`, and every step and expression of a new workflow is one the caller
@@ -372,9 +388,10 @@ on a workspace's own serve is accepted and never checked, so the right to update
 is decided on the definitions themselves.
 
 A caller with `write` but no `admin` can promote definitions and not extensions.
-`extension.pull` asks `admin` because pulled code runs as the serve's user. For
-the same reason, sending local extension code will need `admin` when it is
-built.
+The expressions and workflow steps are checked too, so one without the vault
+grants may be refused a `vault.get`. `extension.pull` asks `admin` because
+pulled code runs as the serve's user. For the same reason, sending local
+extension code will need `admin` when it is built.
 
 ## Decisions
 
@@ -414,6 +431,7 @@ command shows the diff and asks before it writes, and `--yes` answers.
 | `PromotionItem`             | Value object        | Kind, name and content                                                                           |
 | `ItemDigest`                | Value object        | Equal by value; made from an item's data without the fields above                                |
 | `PromotionDiff`             | Domain service      | Three digest sets to one state per item; pure                                                    |
+| Vault-reference rule        | Domain service      | A behavior and its type's schemas to the refused argument and input paths; pure                  |
 | `PromotionRecord`           | Aggregate root      | A workspace and a server address; last-sent digests; using a record from another repo is refused |
 | `PromotionRecordRepository` | Repository          | Over `promotions.json`                                                                           |
 | Promote                     | Application service | Builds the items, draws the diff, sends the requests, writes the record                          |
@@ -435,10 +453,12 @@ Tests, as the ddd skill maps them:
   sensitive method argument on either side, a listing that fails, an item a
   listing names whose read fails, `--send` on each refused kind, a local
   `typeVersion` replacing the server's, and the reload after a pull.
-- A property test of the pure-reference rule: no accepted value holds a constant
-  outside a `vault.get` argument. Cases: a mixed literal and reference, an
-  expression that does not parse, text around an expression, and a method the
-  type does not define.
+- A property test of the vault-reference rule: no accepted behavior holds a
+  constant in a sensitive argument outside a `vault.get` argument, or in an
+  input named for one. Cases: a mixed literal and reference, an expression that
+  does not parse, text around an expression, a path to an input with a default,
+  an input default or enum, nested too, named for a sensitive argument,
+  `self.globalArguments`, and a method the type does not define.
 - The reply schemas and access suites of `model.get` and `workflow.get`, for the
   `definition` field, including that a refused value, global or of a method, in
   a record, an array and a scalar, is never in a `definition`, and that a caller
@@ -508,6 +528,9 @@ Each item is one lab issue and one PR. Each leaves `main` working.
 - A fire that falls due between an edit that adds a schedule and its pause is
   not stopped. When a promote stops there, the schedule runs until the next one.
 - A literal secret in a workflow's step inputs is not found, and travels.
+- `model.search` skips a server definition that does not parse, so one looks
+  missing. A create's name check may not see it either, and a second definition
+  of the name can be made.
 - A client that dies after its pause succeeds and before it removes the pending
   pause leaves it in the record. If the user resumes the schedule before the
   next promote, that promote pauses it again.
