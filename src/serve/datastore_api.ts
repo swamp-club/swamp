@@ -3444,6 +3444,11 @@ class DatastoreApi {
             batch,
           );
           await batch.commit(signal);
+          this.#forgetAbsent(
+            (blob.parts ?? [{ sha256: blob.sha256 }]).map((part) =>
+              part.sha256
+            ),
+          );
           return blob;
         } finally {
           await batch.discard();
@@ -4242,6 +4247,7 @@ class DatastoreApi {
       if (last) await reader.assertEnd(signal);
       if (staged.size === 0) return new Set();
       await batch.commit(signal);
+      this.#forgetAbsent(staged.keys());
       // Recorded once durable: a batch discarded on a later failure leaves
       // nothing counting toward the quota.
       for (const [sha256, reservation] of staged) {
@@ -4291,6 +4297,14 @@ class DatastoreApi {
     return null;
   }
 
+  /** after a commit of stored chunks: a read racing the puts may have noted one absent */
+  #forgetAbsent(hashes: Iterable<string>): void {
+    const absent = absentChunks();
+    for (const sha256 of hashes) {
+      absent.delete(absentChunkKey(this.#storageNamespace, sha256));
+    }
+  }
+
   async #store(
     chunks: readonly { sha256: string; bytes: Uint8Array }[],
     signal: AbortSignal,
@@ -4325,11 +4339,7 @@ class DatastoreApi {
       }
       signal.throwIfAborted();
       await batch.commit(signal);
-      // after the commit: a read racing the puts may have noted one absent
-      const absent = absentChunks();
-      for (const chunk of chunks) {
-        absent.delete(absentChunkKey(this.#storageNamespace, chunk.sha256));
-      }
+      this.#forgetAbsent(chunks.map((chunk) => chunk.sha256));
     } finally {
       await batch.discard();
     }

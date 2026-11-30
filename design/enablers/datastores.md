@@ -4238,8 +4238,8 @@ retry reads it once it is there. A hash leaves the set as soon as it is fetched
 or stored here. On serve, a chunk storage lacked is answered missing for 15 s
 (`ABSENT_CHUNK_TTL_MS`) without another storage read, on `GET chunks` and
 `POST chunks/batch` alike. The vouch runs first, so a refused chunk never
-reaches the cache, and a chunk this node stores (`#store`, after its batch
-commits) is readable at once; one another node stores is readable once the
+reaches the cache, and a chunk this node stores (carried by a commit, uploaded
+or in an accepted change, once its batch commits) is readable at once; one another node stores is readable once the
 entry expires. Commits land only once their chunks are present, so an absent
 answer concerns a chunk that is truly missing, as the bodies of an injected
 seed were (4,490 single 404s and 287 s on a returning member).
