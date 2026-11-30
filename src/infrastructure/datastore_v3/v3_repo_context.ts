@@ -4420,10 +4420,8 @@ export interface V3MaintenanceStart {
 }
 
 /**
- * one loop: every pass checks the backlog, and a pass an interval after the
- * last full one runs the full pass instead, so no check can starve it. A CLI
- * swamp datastore gc cannot run meanwhile because serve holds the lock; runs
- * never overlap, and stop aborts the one in flight and waits for it
+ * a CLI swamp datastore gc cannot run meanwhile because serve holds the lock;
+ * runs never overlap, and stop aborts the one in flight and waits for it
  */
 export class V3MaintenanceTimer {
   #started = false;
