@@ -108,7 +108,7 @@ function requireRootOnly(
   if (shared === null) return;
   throw markErrorPaths(
     new UserError(
-      `A system-wide host runs as root, but ${what} is not root's alone: ${shared.path} ${shared.reason}. The host would run that user's code as root, or leave files there that user cannot change.${fix}\n\n` +
+      `A system-wide host runs as root, but ${what} is not root's alone: ${shared.path} ${shared.reason}. The host would run as root whatever another user can change there, or leave files there that user cannot change.${fix}\n\n` +
         `  Option 1: Use --user to install a per-user service instead (on Linux, loginctl enable-linger starts it at boot)\n` +
         `  Option 2: Run with sudo -H, and keep the binary, every folder the host uses, and the folders above them, owned and writable by root alone`,
     ),

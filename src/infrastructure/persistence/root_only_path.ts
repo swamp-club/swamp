@@ -43,6 +43,18 @@ const GROUP_WRITE = 0o020;
 const OTHER_WRITE = 0o002;
 // what the kernel allows on one path
 const MAX_LINKS = 40;
+// Deno refuses /dev itself to any process without --allow-all; only root changes these
+const DEVICES: ReadonlySet<string> = new Set([
+  "null",
+  "zero",
+  "full",
+  "random",
+  "urandom",
+  "tty",
+  "stdin",
+  "stdout",
+  "stderr",
+]);
 
 type Place = "ancestor" | "end";
 
@@ -59,15 +71,20 @@ function sharedReason(stat: PathStat, place: Place): string | null {
   return null;
 }
 
+class Uncheckable extends Error {
+  constructor(readonly path: string) {
+    super(`${path} cannot be checked`);
+  }
+}
+
 type Walked =
   | { readonly shared: SharedPath }
   /** null for a path not there yet */
   | { readonly shared: null; readonly real: string | null };
 
 /**
- * finds what lets a user other than root change a path or replace it: the path,
- * every folder above it and every link on the way; for a path not there yet,
- * what is above it. ACLs beyond the mode bits are not read
+ * finds what lets a user other than root change a path: the path, the folders
+ * above it, the links on the way. ACLs are not read; what cannot be read is shared
  */
 export class RootOnlyPaths {
   readonly #walkedDirs = new Set<string>();
@@ -75,11 +92,18 @@ export class RootOnlyPaths {
   constructor(private readonly lstat: Lstat = Deno.lstat) {}
 
   async findShared(path: string): Promise<SharedPath | null> {
-    return (await this.#walk(path)).shared;
+    return await sharedIfUncheckable(
+      path,
+      async () => (await this.#walk(path)).shared,
+    );
   }
 
   /** findShared, and everything inside; a link out of the folder is followed to its target only */
   async findSharedInside(folder: string): Promise<SharedPath | null> {
+    return await sharedIfUncheckable(folder, () => this.#walkInside(folder));
+  }
+
+  async #walkInside(folder: string): Promise<SharedPath | null> {
     const top = await this.#walk(folder);
     if (top.shared !== null || top.real === null) return top.shared;
     // from the real folder, as a link inside is relative to it
@@ -114,6 +138,9 @@ export class RootOnlyPaths {
       }
       const above = await this.#judgeAt(at, "ancestor");
       if (above !== null) return { shared: above };
+      if (at === parse(full).root && isDevice([name, ...names])) {
+        return { shared: null, real: null };
+      }
       const next = join(at, name);
       const stat = await this.#stat(next);
       if (stat === null) {
@@ -150,7 +177,7 @@ export class RootOnlyPaths {
       return await this.lstat(path);
     } catch (error) {
       if (isAbsent(error)) return null;
-      throw error;
+      throw uncheckable(path, error);
     }
   }
 
@@ -160,7 +187,7 @@ export class RootOnlyPaths {
       return await Deno.readLink(link);
     } catch (error) {
       if (isAbsent(error)) return null;
-      throw error;
+      throw uncheckable(link, error);
     }
   }
 
@@ -169,7 +196,7 @@ export class RootOnlyPaths {
     try {
       for await (const entry of Deno.readDir(dir)) names.push(entry.name);
     } catch (error) {
-      if (!isAbsent(error)) throw error;
+      if (!isAbsent(error)) throw uncheckable(dir, error);
     }
     return names;
   }
@@ -184,6 +211,36 @@ function componentsOf(path: string): string[] {
   return path.split(SEPARATOR_PATTERN).filter((name) =>
     name !== "" && name !== "."
   );
+}
+
+function isDevice(names: readonly string[]): boolean {
+  return names.length === 2 && names[0] === "dev" && DEVICES.has(names[1]);
+}
+
+// NotCapable is Deno's own refusal of /dev, /proc and /sys; root meets PermissionDenied on a FUSE mount
+function uncheckable(path: string, error: unknown): unknown {
+  return error instanceof Deno.errors.NotCapable ||
+      error instanceof Deno.errors.PermissionDenied
+    ? new Uncheckable(path)
+    : error;
+}
+
+async function sharedIfUncheckable(
+  path: string,
+  find: () => Promise<SharedPath | null>,
+): Promise<SharedPath | null> {
+  try {
+    return await find();
+  } catch (error) {
+    if (!(error instanceof Uncheckable)) throw error;
+    const full = resolve(path);
+    return {
+      path: full,
+      reason: error.path === full
+        ? "cannot be checked by swamp"
+        : `leads to ${error.path}, which swamp cannot check`,
+    };
+  }
 }
 
 function isAbsent(error: unknown): boolean {

@@ -599,7 +599,9 @@ reported rather than leaving a service that exits on every start.
   each file in them, each folder above them, and each link's target
   (`RootOnlyPaths`). `workspaces.dir` and the folders above it are checked too.
   Mode bits are read, ACLs are not, and nothing inside the target of a link out
-  of the folder is. The check is enable's: a workspace root imports later is
+  of the folder is. A link to a standard device (`/dev/null`) is accepted; one
+  into the rest of `/dev`, or `/proc` or `/sys`, is refused, as Deno lets no
+  binary without `--allow-all` look there. The check is enable's: a workspace root imports later is
   listed and can be resumed without it.
 - **Reporting.** Disable and enable fail when systemd cannot be reached (no user
   bus, as under cron or `sudo -u`), when it refuses to stop or disable the unit,

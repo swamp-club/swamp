@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
 import { dirname, join } from "@std/path";
 import { type Lstat, type PathStat, RootOnlyPaths } from "./root_only_path.ts";
 
@@ -178,6 +178,67 @@ Deno.test("RootOnlyPaths: a path below a file is judged by what is there", async
     assertEquals(
       (await along(join(file, "x"), { [file]: { uid: 1000 } }))?.path,
       file,
+    );
+  });
+});
+
+linkTest("a link to a standard device is not shared", async (_dir, repo) => {
+  for (const device of ["null", "stdout"]) {
+    await Deno.symlink(`/dev/${device}`, join(repo, device), { type: "file" });
+  }
+  const up = repo.split("/").map(() => "..").join("/");
+  await Deno.symlink(`${up}/dev/null`, join(repo, "relative"), {
+    type: "file",
+  });
+  assertEquals(await inside(repo, {}), null);
+});
+
+linkTest(
+  "a link to a place that cannot be checked is refused by its own name",
+  async (_dir, repo) => {
+    const errors = [
+      new Deno.errors.NotCapable('Requires all access to "/dev"'),
+      new Deno.errors.PermissionDenied("Permission denied"),
+    ];
+    const link = join(repo, "link");
+    for (
+      const [target, refused] of [
+        ["/dev/shm/theirs", "/dev"],
+        ["/dev/null/../shm", "/dev"],
+        ["/proc/1/cwd", "/proc"],
+        ["/sys/kernel", "/sys"],
+      ]
+    ) {
+      await Deno.symlink(target, link, { type: "file" });
+      for (const error of errors) {
+        const lstat: Lstat = (path) =>
+          path === refused || path.startsWith(`${refused}/`)
+            ? Promise.reject(error)
+            : rootsOwn()(path);
+        assertEquals(await new RootOnlyPaths(lstat).findSharedInside(repo), {
+          path: link,
+          reason: `leads to ${refused}, which swamp cannot check`,
+        });
+      }
+      await Deno.remove(link);
+    }
+  },
+);
+
+Deno.test("RootOnlyPaths: a folder that cannot be checked is refused, and any other error is not hidden", async () => {
+  await withTree(async (_dir, repo) => {
+    const failing = (error: Error) =>
+      new RootOnlyPaths((path) =>
+        path === repo ? Promise.reject(error) : rootsOwn()(path)
+      );
+    assertEquals(
+      await failing(new Deno.errors.NotCapable("no")).findSharedInside(repo),
+      { path: repo, reason: "cannot be checked by swamp" },
+    );
+    await assertRejects(
+      () => failing(new Error("disk")).findShared(repo),
+      Error,
+      "disk",
     );
   });
 });
