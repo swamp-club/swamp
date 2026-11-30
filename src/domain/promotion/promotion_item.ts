@@ -58,7 +58,7 @@ export function promotionItemKey(
   return `${kind}:${name}`;
 }
 
-// a save stores JSON, so a Date or NaN from YAML compares as what is stored
+// a save keeps only what survives JSON, so a Date or NaN compares as what is stored
 function asStored(value: unknown): Record<string, unknown> {
   return JSON.parse(JSON.stringify(value) ?? "null");
 }
@@ -99,8 +99,8 @@ export class PromotionItem {
     );
     const name = stored.name as string;
     if (
-      typeof stored.type === "string" &&
-      ModelType.create(stored.type).normalized !== normalized
+      stored.type &&
+      ModelType.create(stored.type as string).normalized !== normalized
     ) {
       throw new UserError(
         `Behavior "${name}" declares type "${stored.type}" but was read as "${normalized}".`,

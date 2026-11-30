@@ -72,6 +72,16 @@ Deno.test("PromotionItem.behavior: refuses a declared type other than the one it
   );
 });
 
+Deno.test("PromotionItem.behavior: takes an empty declared type as absent", () => {
+  const { content } = PromotionItem.behavior("command/shell", {
+    id: ID,
+    name: "edge",
+    version: 1,
+    type: "",
+  });
+  assertEquals(content.type, "command/shell");
+});
+
 Deno.test("PromotionItem.behavior: keeps id and typeVersion in its content", () => {
   const { content } = PromotionItem.behavior("command/shell", {
     id: ID,
