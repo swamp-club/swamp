@@ -38,7 +38,6 @@ import {
 } from "./token_auth.ts";
 import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { initializeLogging } from "../infrastructure/logging/logger.ts";
-import { TOKEN_SECRETS_VAULT_NAME } from "../domain/vaults/control_plane_vault_provider.ts";
 import type { RepositoryContext } from "../infrastructure/persistence/repository_factory.ts";
 import {
   type ServerToken,
@@ -1303,37 +1302,19 @@ Deno.test("authenticateServerToken: a refresh that finds nothing better, or fail
   }
 });
 
-Deno.test("authenticateServerToken: an unknown name reads the vault once, as a wrong secret does, and never under a key from the presented name", async () => {
-  const unknownReads: { vault: string; key: string }[] = [];
+Deno.test("authenticateServerToken: an unknown name is refused without any vault call", async () => {
+  let vaultCalls = 0;
   const unknown = await authenticateWithDeps(
     "probed-name.some-secret",
     makeAuthDeps({
       readToken: (name) => Promise.reject(new ServerTokenNotFoundError(name)),
-      readSecret: (vault, key) => {
-        unknownReads.push({ vault, key });
-        return Promise.reject(new Error(`no secret ${key}`));
+      readSecret: () => {
+        vaultCalls++;
+        return Promise.resolve("secret-value");
       },
     }),
   );
   assertEquals(unknown.ok, false);
   if (!unknown.ok) assertEquals(unknown.reason, "no-definition");
-  assertEquals(unknownReads.length, 1);
-  assertEquals(unknownReads[0].vault, TOKEN_SECRETS_VAULT_NAME);
-  assertEquals(unknownReads[0].key.includes("probed-name"), false);
-
-  // no fingerprint, so no match cache: the vault is read as on a cold start
-  let wrongReads = 0;
-  const wrong = await authenticateWithDeps(
-    "test-token.wrong-secret",
-    makeAuthDeps({
-      readToken: () =>
-        Promise.resolve(activeToken({ secretFingerprint: undefined })),
-      readSecret: () => {
-        wrongReads++;
-        return Promise.resolve("secret-value");
-      },
-    }),
-  );
-  assertEquals(wrong.ok, false);
-  assertEquals(wrongReads, 1);
+  assertEquals(vaultCalls, 0);
 });

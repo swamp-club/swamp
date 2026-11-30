@@ -202,7 +202,7 @@ Deno.test("server token refusal: an unknown name and a known name with a wrong s
         "no presented token text is logged",
       );
     }
-    // the decoy read of a key no token has makes no noise in the vault layer
+    // a refusal makes no noise in the vault layer
     const vaultNoise = records.filter((record) =>
       record.category.some((part) => part.includes("vault")) &&
       (record.level === "warning" || record.level === "error" ||
@@ -210,6 +210,7 @@ Deno.test("server token refusal: an unknown name and a known name with a wrong s
     );
     assertEquals(vaultNoise.map(rendered), []);
   } finally {
-    await Deno.remove(repoDir, { recursive: true }).catch(() => {});
+    const cleanup = Deno.remove(repoDir, { recursive: true });
+    await (Deno.build.os === "windows" ? cleanup.catch(() => {}) : cleanup);
   }
 });

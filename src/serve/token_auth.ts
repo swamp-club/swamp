@@ -30,14 +30,12 @@ import {
   SERVER_TOKEN_MODEL_TYPE,
   type ServerToken,
   ServerTokenSchema,
-  serverTokenSecretKey,
   ServerTokenSecretMismatchError,
   validateServerToken,
   verifyServerTokenSecret,
 } from "../domain/models/access/server_token_model.ts";
 import { processRuntimeSlot } from "../infrastructure/runtime/process_runtime.ts";
 import { VaultService } from "../domain/vaults/vault_service.ts";
-import { TOKEN_SECRETS_VAULT_NAME } from "../domain/vaults/control_plane_vault_provider.ts";
 import type { AuditEmitter } from "../domain/serve_audit/audit_emitter.ts";
 import type {
   ActorIdentity,
@@ -70,15 +68,6 @@ export function tokenRefusedFailure(): Response {
     { code: "unauthorized", message: TOKEN_REFUSED_MESSAGE },
     { status: 401 },
   );
-}
-
-// a known name reads its vault secret before a wrong one is refused, so an
-// unknown name reads one too: a random key, so never a real secret or an audit
-async function readDecoySecret(deps: ServerTokenAuthDeps): Promise<void> {
-  await deps.readSecret(
-    TOKEN_SECRETS_VAULT_NAME,
-    serverTokenSecretKey(crypto.randomUUID()),
-  ).catch(() => {});
 }
 
 const TOKEN_DATA_NAME = "token-main";
@@ -477,16 +466,7 @@ export async function authenticateServerToken(
     let token = await withSpan(
       "swamp.serve.token_auth.read_token",
       {},
-      async () => {
-        try {
-          return await deps.readToken(split.name);
-        } catch (error) {
-          if (error instanceof ServerTokenNotFoundError) {
-            await readDecoySecret(deps);
-          }
-          throw error;
-        }
-      },
+      () => deps.readToken(split.name),
     );
     const nowMs = deps.now?.() ?? Date.now();
     validateServerToken(token, split.name, presented, nowMs);
