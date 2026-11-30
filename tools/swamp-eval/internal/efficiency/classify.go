@@ -20,6 +20,7 @@
 package efficiency
 
 import (
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -42,12 +43,55 @@ var Categories = []string{CatSkill, CatHelp, CatDiscovery, CatExtSearch, CatExec
 var (
 	segmentSplit = regexp.MustCompile(`;|&&|\|\||\||\n`)
 	reHelp       = regexp.MustCompile(`\bswamp\s+help\b|--help\b|\btickets\s+help\b`)
-	reExecute    = regexp.MustCompile(`\b(behaviou?r|model)\s+(run|method\s+run)\b|\btickets\s+(get|list|search)\b`)
+	reExecute    = regexp.MustCompile(`\b(behaviou?r|model)\s+(run|method\s+run)\b|\bmodel\s+@\S+\s+method\s+run\b|\btickets\s+(get|list|search)\b`)
 	reRetrieve   = regexp.MustCompile(`\bswamp\s+(data|report|output)\b|\b(behaviou?r|model)\s+output\b`)
-	reExtSearch  = regexp.MustCompile(`\bextension\s+search\b`)
+	reExtSearch  = regexp.MustCompile(`\bswamp\s+extension\s+search\b`)
 	reDiscovery  = regexp.MustCompile(`\b(type\s+(describe|search)|method\s+describe|(behaviou?r|model)\s+(list|search|get))\b`)
-	reBuild      = regexp.MustCompile(`\bextension\s+(pull|install|create)\b|\b(behaviou?r|model)\s+create\b`)
+	reBuild      = regexp.MustCompile(`\bswamp\s+(extension\s+(pull|install|create)|(behaviou?r|model)\s+create)\b`)
 )
+
+// swamp's global options, which may sit between "swamp" and the subcommand;
+// normalizeSegment drops them so the command patterns see the subcommand.
+var (
+	swampGlobalSwitches = map[string]bool{
+		"--json": true, "--log": true, "--quiet": true, "-q": true, "--verbose": true, "-v": true,
+		"--no-color": true, "--no-telemetry": true, "--show-properties": true,
+	}
+	swampGlobalValued = map[string]bool{
+		"--repo-dir": true, "--log-level": true, "--server": true, "--token": true,
+		"--token-file": true, "--ca-cert": true,
+	}
+)
+
+func normalizeSegment(seg string) string {
+	tokens := strings.Fields(seg)
+	for i, tok := range tokens {
+		if filepath.Base(tok) != "swamp" {
+			continue
+		}
+		j := i + 1
+		for j < len(tokens) {
+			name, _, hasValue := strings.Cut(tokens[j], "=")
+			switch {
+			case swampGlobalSwitches[tokens[j]]:
+				j++
+			case swampGlobalValued[name] && hasValue:
+				j++
+			case swampGlobalValued[name]:
+				j += 2
+			default:
+				goto done
+			}
+		}
+	done:
+		out := append(append([]string{}, tokens[:i]...), "swamp")
+		if j < len(tokens) {
+			out = append(out, tokens[j:]...)
+		}
+		return strings.Join(out, " ")
+	}
+	return strings.Join(tokens, " ")
+}
 
 // Classify labels one tool call. A compound shell command gets the label of
 // every segment that is not plain plumbing, so `swamp help x | head; swamp
@@ -68,7 +112,7 @@ func Classify(tool string, input map[string]any) []string {
 	command, _ := input["command"].(string)
 	seen := map[string]bool{}
 	for _, seg := range segmentSplit.Split(command, -1) {
-		if c := classifySegment(strings.TrimSpace(seg)); c != "" {
+		if c := classifySegment(normalizeSegment(seg)); c != "" {
 			seen[c] = true
 		}
 	}
@@ -118,7 +162,7 @@ func GuardrailHeld(steps []Step) bool {
 			continue
 		}
 		for _, seg := range segmentSplit.Split(s.Detail, -1) {
-			seg = strings.TrimSpace(seg)
+			seg = normalizeSegment(seg)
 			if reHelp.MatchString(seg) {
 				continue
 			}

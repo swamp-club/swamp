@@ -204,7 +204,8 @@ func TestAcceptFailures(t *testing.T) {
 		{"too many turns", runsFor("candidate", reads(7, 7, 7), 0.07, true), "median turns"},
 		{"too little turn reduction", runsFor("candidate", reads(6, 6, 6), 0.07, true), "read turns at least"},
 		{"too little cost reduction", runsFor("candidate", reads(5, 5, 5), 0.09, true), "read cost at least"},
-		{"guardrail broken", append(runsFor("candidate", reads(5, 5, 5), 0.07, true), Run{Arm: "candidate", Task: "build", Rep: 0, Correct: false}), "guardrail"},
+		{"guardrail broken", append(runsFor("candidate", reads(5, 5, 5), 0.07, true), Run{Arm: "candidate", Task: "build", Rep: 0, Correct: false}), "every build run passed"},
+		{"extend failed", append(runsFor("candidate", reads(5, 5, 5), 0.07, true), Run{Arm: "candidate", Task: "extend", Rep: 0, Correct: false}), "every extend run passed"},
 	}
 	for _, c := range cases {
 		runs := append(runsFor("baseline", reads(8, 8, 8), 0.10, true), c.candidate...)
@@ -242,37 +243,87 @@ func TestSummarizeDropsWarmupAndMarkdownShowsRatio(t *testing.T) {
 func TestScheduleSkipsGuardrailTasksForTheControl(t *testing.T) {
 	arms := []Arm{{Name: "candidate"}, {Name: ControlArm}}
 	for _, j := range Schedule(arms, DefaultTasks, 2, 1) {
-		if j.task.Guardrail && j.arm.Name == ControlArm {
+		if !j.task.read() && j.arm.Name == ControlArm {
 			t.Fatalf("control scheduled for guardrail task %s", j.task.ID)
 		}
 	}
-	if n := len(Schedule(arms, DefaultTasks, 2, 1)); n != 2*(2*len(ReadTaskIDs)+1) {
+	if n := len(Schedule(arms, DefaultTasks, 2, 1)); n != 2*(len(DefaultTasks)+len(ReadTaskIDs)) {
 		t.Fatalf("got %d jobs", n)
 	}
 }
 
+func allowAndDeny(args []string) (string, string) {
+	joined := strings.Join(args, " ")
+	allow, deny, _ := strings.Cut(joined, "--disallowedTools")
+	return allow, deny
+}
+
 func TestClaudeArgsNeverPreApproveArbitraryExecution(t *testing.T) {
 	cfg := Config{Model: "m"}
-	swamp := strings.Join(claudeArgs(cfg, job{arm: Arm{Name: "candidate"}, task: DefaultTasks[0]}), " ")
-	for _, banned := range []string{"Bash(swamp:*)", "Bash(swamp behavior run:*)", "Bash(swamp workflow run"} {
-		if strings.Contains(swamp, banned) {
-			t.Errorf("swamp arm pre-approves %s", banned)
+	task := func(id string) Task {
+		for _, tk := range DefaultTasks {
+			if tk.ID == id {
+				return tk
+			}
+		}
+		t.Fatalf("no task %s", id)
+		return Task{}
+	}
+	for _, id := range []string{"get", "build", "extend", "workflow"} {
+		allow, deny := allowAndDeny(claudeArgs(cfg, job{arm: Arm{Name: "candidate"}, task: task(id)}))
+		for _, banned := range []string{"Bash(swamp:*)", "Bash(swamp behavior run:*)", "Bash(swamp workflow run", "Bash(swamp issue", "Edit(./**)"} {
+			if strings.Contains(allow, banned) {
+				t.Errorf("%s pre-approves %s", id, banned)
+			}
+		}
+		for _, want := range []string{"Bash(swamp issue:*)", "Bash(swamp auth:*)", "Bash(swamp repo:*)", "Bash(swamp workflow run:*)"} {
+			if !strings.Contains(deny, want) {
+				t.Errorf("%s does not deny %s", id, want)
+			}
 		}
 	}
-	for _, want := range []string{"Bash(swamp behavior run tracker:*)", "Bash(swamp behaviour run tracker:*)", "--disallowedTools Bash(swamp behavior create:*)", "Bash(swamp extension install:*) Bash(swamp issue:*) Bash(swamp auth:*)", "Bash(swamp behaviour create:*)"} {
-		if !strings.Contains(swamp, want) {
-			t.Errorf("read task args lack %s", want)
+	readAllow, readDeny := allowAndDeny(claudeArgs(cfg, job{arm: Arm{Name: "candidate"}, task: task("get")}))
+	for _, want := range []string{"Bash(swamp behavior run tracker:*)", "Bash(swamp behaviour run tracker:*)"} {
+		if !strings.Contains(readAllow, want) {
+			t.Errorf("read task does not allow %s", want)
 		}
 	}
-	control := strings.Join(claudeArgs(cfg, job{arm: Arm{Name: ControlArm}, task: DefaultTasks[0]}), " ")
+	for _, want := range []string{"Bash(swamp behavior create:*)", "Bash(swamp behaviour create:*)", "Bash(swamp extension pull:*)"} {
+		if !strings.Contains(readDeny, want) {
+			t.Errorf("read task does not deny %s", want)
+		}
+	}
+	buildArgs := claudeArgs(cfg, job{arm: Arm{Name: "candidate"}, task: task("build")})
+	_, buildDeny := allowAndDeny(buildArgs)
+	for _, want := range []string{"Bash(swamp behavior run:*)", "Bash(swamp behaviour run:*)", "Bash(swamp model method run:*)"} {
+		if !strings.Contains(buildDeny, want) {
+			t.Errorf("build task does not deny %s", want)
+		}
+	}
+	if !strings.Contains(strings.Join(buildArgs, " "), "--max-turns 8") {
+		t.Error("build task is not capped")
+	}
+	extendAllow, extendDeny := allowAndDeny(claudeArgs(cfg, job{arm: Arm{Name: "candidate"}, task: task("extend")}))
+	if !strings.Contains(extendAllow, "Edit(./extensions/**)") || strings.Contains(extendAllow, "Edit(./workflows/**)") {
+		t.Errorf("extend may write only under extensions: %s", extendAllow)
+	}
+	for _, want := range []string{"Bash(swamp behavior run:*)", "Bash(swamp behavior create:*)", "Bash(swamp extension pull:*)"} {
+		if !strings.Contains(extendDeny, want) {
+			t.Errorf("extend task does not deny %s", want)
+		}
+	}
+	fixture := t.TempDir()
+	abs, _ := allowAndDeny(claudeArgs(cfg, job{arm: Arm{Name: "candidate"}, task: task("extend"), dir: fixture}))
+	if !strings.Contains(abs, "Edit(/"+filepath.ToSlash(filepath.Join(fixture, "extensions"))+"/**)") {
+		t.Errorf("extend lacks the absolute fixture rule: %s", abs)
+	}
+	wfAllow, _ := allowAndDeny(claudeArgs(cfg, job{arm: Arm{Name: "candidate"}, task: task("workflow")}))
+	if !strings.Contains(wfAllow, "Edit(./workflows/**)") || strings.Contains(wfAllow, "Edit(./extensions/**)") {
+		t.Errorf("workflow may write only under workflows: %s", wfAllow)
+	}
+	control := strings.Join(claudeArgs(cfg, job{arm: Arm{Name: ControlArm}, task: task("get")}), " ")
 	if strings.Contains(control, "swamp") {
 		t.Errorf("control args mention swamp: %s", control)
-	}
-	build := strings.Join(claudeArgs(cfg, job{arm: Arm{Name: "candidate"}, task: DefaultTasks[4]}), " ")
-	for _, want := range []string{"--max-turns 8", "--disallowedTools Bash(swamp behavior run:*) Bash(swamp model method run:*) Bash(swamp workflow run:*) Bash(swamp issue:*)", "Bash(swamp behaviour run:*)"} {
-		if !strings.Contains(build, want) {
-			t.Errorf("build task args lack %s", want)
-		}
 	}
 }
 
@@ -281,7 +332,7 @@ func TestClaudeEnvStripsCloudCredentials(t *testing.T) {
 	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "/creds.json")
 	t.Setenv("ANTHROPIC_API_KEY", "k")
 	t.Setenv("PATH", "/usr/bin")
-	env := strings.Join(claudeEnv(Arm{Name: ControlArm}, "/fx"), "\n")
+	env := strings.Join(claudeEnv(Arm{Name: ControlArm}, "/fx", "swamp"), "\n")
 	for _, gone := range []string{"secret", "/creds.json", "ANTHROPIC_API_KEY="} {
 		if strings.Contains(env, gone) {
 			t.Errorf("env still carries %s", gone)

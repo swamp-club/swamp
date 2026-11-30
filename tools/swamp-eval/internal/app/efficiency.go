@@ -73,7 +73,7 @@ func efficiencyCommand(ctx context.Context, args []string, env Env) int {
 	var arms armFlags
 	fs.Var(&arms, "arm", "name=<swamp checkout> whose skill and instructions file to measure (repeatable)")
 	control := fs.Bool("control", true, "add the tickets CLI control arm")
-	tasksFlag := fs.String("tasks", "get,journals,list,search,build", "comma list of tasks")
+	tasksFlag := fs.String("tasks", "get,journals,list,search,build,extend,workflow", "comma list of tasks")
 	// With 5 measured runs a task's baseline median moved by 2-3 turns between
 	// batches; 10 holds it steady.
 	reps := fs.Int("reps", 11, "reps per arm and task; rep 0 is a warm-up and is not counted")
@@ -89,6 +89,9 @@ func efficiencyCommand(ctx context.Context, args []string, env Env) int {
 	timeout := fs.Duration("run-timeout", 15*time.Minute, "limit for one session")
 	seed := fs.Int64("seed", 4890, "schedule shuffle seed")
 	summary := fs.String("github-summary", "", "append the Markdown summary to this file")
+	minTurns := fs.Float64("min-turn-reduction", efficiency.DefaultRules.MinTurnReduction, "acceptance: fraction by which the candidate's read turns must undercut the baseline's (0 = no higher)")
+	minCost := fs.Float64("min-cost-reduction", efficiency.DefaultRules.MinCostReduction, "acceptance: fraction by which the candidate's read cost must undercut the baseline's")
+	maxMedian := fs.Float64("max-median-turns", efficiency.DefaultRules.MaxMedianTurns, "acceptance: highest median turns allowed on any read task")
 	positional, err := parseFlags(fs, args)
 	if err != nil {
 		if isHelp(err) {
@@ -153,7 +156,9 @@ func efficiencyCommand(ctx context.Context, args []string, env Env) int {
 	cells := efficiency.Summarize(runs, 1)
 	var acc *efficiency.Acceptance
 	if *baseline != "" && *candidate != "" {
-		a := efficiency.Accept(cells, *baseline, *candidate, efficiency.DefaultRules)
+		a := efficiency.Accept(cells, *baseline, *candidate, efficiency.Rules{
+			MaxMedianTurns: *maxMedian, MinTurnReduction: *minTurns, MinCostReduction: *minCost,
+		})
 		acc = &a
 	}
 	md := efficiency.Markdown(cells, acc)
@@ -166,8 +171,9 @@ func efficiencyCommand(ctx context.Context, args []string, env Env) int {
 			return errorf(env, "write summary: %v", err)
 		}
 	}
+	// Execute only returns an error with runs in hand when it was cancelled
 	if err != nil {
-		return ExitUsage
+		return ExitInterrupted
 	}
 	if acc != nil && !acc.Pass {
 		return ExitThreshold

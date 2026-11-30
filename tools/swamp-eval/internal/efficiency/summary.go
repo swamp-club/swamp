@@ -148,10 +148,12 @@ func ReadTotals(cells []Cell) map[string]Totals {
 	return out
 }
 
-func isGuardrail(task string) bool {
+// isJudged reports whether a task passes on a check other than its answer
+// (the guardrail, extend, workflow).
+func isJudged(task string) bool {
 	for _, t := range DefaultTasks {
 		if t.ID == task {
-			return t.Guardrail
+			return !t.read()
 		}
 	}
 	return false
@@ -203,38 +205,18 @@ func Accept(cells []Cell, baseline, candidate string, rules Rules) Acceptance {
 		}
 		if isRead(c.Task) {
 			reads = append(reads, c)
-		} else if isGuardrail(c.Task) {
+		} else if isJudged(c.Task) {
 			guards = append(guards, c)
 		}
 	}
-	if len(reads) == 0 {
-		add("read tasks measured", false, "the candidate has no measured read runs")
-		return acc
-	}
-	var wrong, slow []string
-	for _, c := range reads {
-		if c.Correct < c.N {
-			wrong = append(wrong, fmt.Sprintf("%s %d/%d", c.Task, c.Correct, c.N))
-		}
-		if c.MedianTurns > rules.MaxMedianTurns {
-			slow = append(slow, fmt.Sprintf("%s %.1f", c.Task, c.MedianTurns))
-		}
-	}
-	add("every read answer correct", len(wrong) == 0, orAll(wrong))
-	add(fmt.Sprintf("median turns per read task <= %.0f", rules.MaxMedianTurns), len(slow) == 0, orAll(slow))
-	totals := ReadTotals(cells)
-	b, c := totals[baseline], totals[candidate]
-	if b.Tasks != c.Tasks || b.Tasks == 0 {
-		add("baseline measured on the same read tasks", false, fmt.Sprintf("baseline %d tasks, candidate %d", b.Tasks, c.Tasks))
-	} else {
-		tr, cr := 1-c.Turns/b.Turns, 1-c.Cost/b.Cost
-		add(fmt.Sprintf("read turns at least %.0f%% below baseline", rules.MinTurnReduction*100), tr >= rules.MinTurnReduction,
-			fmt.Sprintf("%.1f vs %.1f (%.0f%% fewer)", c.Turns, b.Turns, tr*100))
-		add(fmt.Sprintf("read cost at least %.0f%% below baseline", rules.MinCostReduction*100), cr >= rules.MinCostReduction,
-			fmt.Sprintf("%.4f vs %.4f (%.0f%% lower)", c.Cost, b.Cost, cr*100))
+	if len(reads) > 0 {
+		acceptReads(add, cells, reads, baseline, candidate, rules)
 	}
 	for _, g := range guards {
-		add("every guardrail run searched before building", g.Correct == g.N, fmt.Sprintf("%d/%d", g.Correct, g.N))
+		add(fmt.Sprintf("every %s run passed", g.Task), g.Correct == g.N, fmt.Sprintf("%d/%d", g.Correct, g.N))
+	}
+	if len(reads) == 0 && len(guards) == 0 {
+		add("tasks measured", false, "the candidate has no measured runs")
 	}
 	return acc
 }
@@ -298,4 +280,29 @@ func Markdown(cells []Cell, acc *Acceptance) string {
 		}
 	}
 	return b.String()
+}
+
+func acceptReads(add func(string, bool, string), cells, reads []Cell, baseline, candidate string, rules Rules) {
+	var wrong, slow []string
+	for _, c := range reads {
+		if c.Correct < c.N {
+			wrong = append(wrong, fmt.Sprintf("%s %d/%d", c.Task, c.Correct, c.N))
+		}
+		if c.MedianTurns > rules.MaxMedianTurns {
+			slow = append(slow, fmt.Sprintf("%s %.1f", c.Task, c.MedianTurns))
+		}
+	}
+	add("every read answer correct", len(wrong) == 0, orAll(wrong))
+	add(fmt.Sprintf("median turns per read task <= %.0f", rules.MaxMedianTurns), len(slow) == 0, orAll(slow))
+	totals := ReadTotals(cells)
+	b, c := totals[baseline], totals[candidate]
+	if b.Tasks != c.Tasks || b.Tasks == 0 {
+		add("baseline measured on the same read tasks", false, fmt.Sprintf("baseline %d tasks, candidate %d", b.Tasks, c.Tasks))
+	} else {
+		tr, cr := 1-c.Turns/b.Turns, 1-c.Cost/b.Cost
+		add(fmt.Sprintf("read turns at least %.0f%% below baseline", rules.MinTurnReduction*100), tr >= rules.MinTurnReduction,
+			fmt.Sprintf("%.1f vs %.1f (%.0f%% fewer)", c.Turns, b.Turns, tr*100))
+		add(fmt.Sprintf("read cost at least %.0f%% below baseline", rules.MinCostReduction*100), cr >= rules.MinCostReduction,
+			fmt.Sprintf("%.4f vs %.4f (%.0f%% lower)", c.Cost, b.Cost, cr*100))
+	}
 }

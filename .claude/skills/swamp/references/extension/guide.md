@@ -17,6 +17,43 @@ via the [extension-publish guide](../extension-publish/guide.md).
 For webhook extensions, read
 [references/webhook/api.md](references/webhook/api.md).
 
+## Add a Method to a Behavior Type You Already Have
+
+For a type you did not write (built in, or pulled from the registry), add the
+method with `export const extension` in a new file under
+`extensions/behaviors/`. For a behavior your repo wrote, you can also add the
+method to its own source.
+
+```typescript
+// extensions/behaviors/orders_cancel.ts
+import { z } from "npm:zod@4";
+
+export const extension = {
+  type: "@myorg/orders", // the existing type
+  methods: [{ // an array of method maps
+    cancel: {
+      description: "Cancel an order",
+      arguments: z.object({ orderId: z.string() }),
+      execute: async (args, context) => {
+        const handle = await context.writeResource("order", args.orderId, {
+          orderId: args.orderId,
+          state: "cancelled",
+        });
+        return { dataHandles: [handle] };
+      },
+    },
+  }],
+};
+```
+
+- `writeResource` needs a resource spec the type already declares, or one this
+  extension adds under `resources` (same shape as a behavior's `resources`).
+- A method name the base type already has is ignored: the base always wins.
+- Check it loaded: `swamp behavior type describe <type> --compact --json` lists
+  the new method.
+- More examples (several methods, custom resources):
+  [references/model/examples.md](references/model/examples.md#extending-existing-behavior-types).
+
 ## Behavior and model spellings
 
 Write new behavior extensions with the behavior spelling:

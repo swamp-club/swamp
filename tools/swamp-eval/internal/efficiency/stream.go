@@ -127,6 +127,8 @@ func detail(input map[string]any) string {
 	return ""
 }
 
+var digitRun = regexp.MustCompile(`[0-9]+`)
+
 var dateTime = regexp.MustCompile(`\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2})?(\.\d+)?Z?)?|\b\d{1,2}:\d{2}(:\d{2})?\b`)
 
 // Correct reports whether the answer contains every check and every id.
@@ -143,9 +145,12 @@ func Correct(t Task, o Outcome) bool {
 		}
 	}
 	// Dates and times hold small numbers that would pass for ticket ids.
-	answer := dateTime.ReplaceAllString(o.Answer, " ")
+	numbers := map[string]bool{}
+	for _, n := range digitRun.FindAllString(dateTime.ReplaceAllString(o.Answer, " "), -1) {
+		numbers[n] = true
+	}
 	for _, id := range t.IDs {
-		if !regexp.MustCompile(fmt.Sprintf(`(^|[^0-9])%d([^0-9]|$)`, id)).MatchString(answer) {
+		if !numbers[fmt.Sprint(id)] {
 			return false
 		}
 	}

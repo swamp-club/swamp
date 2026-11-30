@@ -28,9 +28,21 @@ await Deno.mkdir(out, { recursive: true });
 // Inside out, so the skills move with a rename on the same filesystem.
 const home = await Deno.makeTempDir({ dir: out, prefix: "home-" });
 try {
+  // The checkout is only known at run time, so these are the slices used.
+  type RepoServiceModule = {
+    RepoService: new (
+      version: string,
+      dirs: { homeDir: string; configDir: string },
+    ) => { init(path: unknown, options: { tools: string[] }): Promise<unknown> };
+  };
+  type RepoPathModule = { RepoPath: { create(path: string): unknown } };
   const load = (p: string) => import(toFileUrl(join(checkout, p)).href);
-  const { RepoService } = await load("src/domain/repo/repo_service.ts");
-  const { RepoPath } = await load("src/domain/repo/repo_path.ts");
+  const { RepoService } = await load(
+    "src/domain/repo/repo_service.ts",
+  ) as RepoServiceModule;
+  const { RepoPath } = await load(
+    "src/domain/repo/repo_path.ts",
+  ) as RepoPathModule;
   const repo = join(out, "repo");
   await Deno.mkdir(repo, { recursive: true });
   const service = new RepoService("0.0.0", {
