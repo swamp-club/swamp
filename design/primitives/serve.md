@@ -2560,6 +2560,17 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   daemon`: see
   [serve workspaces §Running it as a service](../surfaces/serve-workspaces.md#running-it-as-a-service).
 
+  **Stopping under launchd:** launchd allows at most 60 s between SIGTERM and
+  SIGKILL whatever `ExitTimeOut` asks for (and kills at once on 0), so both
+  plists say 60. Serve's stages after the drain take up to 25 s of it, so on
+  macOS enable warns about a `--shutdown-drain-timeout` over 35 s, from the flag
+  or `serve.yaml`; one raised later by a reload is not warned about. `bootout`
+  returns while the old job is still stopping and `bootstrap` fails until it has
+  gone, so enable boots a loaded job out (with or without a plist on disk) and
+  waits up to 70 s for it to leave launchd (`stopLoadedJob` in
+  `src/infrastructure/daemon/launchd_job.ts`) before it writes the plist. A wait
+  that runs out fails enable and keeps the old plist. `disable` does not wait.
+
   **User vs system scope:** system services (`multi-user.target`) start at
   boot. User services (`default.target`, launchd agents) run only while the
   user is logged in. To start a user service at boot, enable systemd lingering

@@ -32,25 +32,20 @@ import type { LaunchdMode } from "../update/launchd_scheduler.ts";
 import { escapeXml } from "../update/launchd_scheduler.ts";
 import { atomicWriteTextFile } from "../persistence/atomic_write.ts";
 import { homeDirectory } from "../persistence/paths.ts";
+import {
+  bootstrapJob,
+  LAUNCHD_MAX_EXIT_TIMEOUT_SECONDS,
+  stopLoadedJob,
+  type StopLoadedJobOptions,
+} from "./launchd_job.ts";
 import { launchdKickstartArgs } from "./daemon_restart_commands.ts";
 
 export interface LaunchdServiceJob<C> {
   readonly label: string;
-  /** bootout returns while a draining job is loaded, and bootstrap fails until it is gone */
+  /** whether disable waits for a draining job to go, and stops one whose plist is gone */
   readonly awaitsExit: boolean;
   render(config: C, mode: LaunchdMode): string;
 }
-
-export interface LaunchdExitWait {
-  readonly attempts: number;
-  readonly intervalMs: number;
-}
-
-// launchd cuts a longer ExitTimeOut to this
-export const LAUNCHD_MAX_EXIT_TIMEOUT_SECONDS = 60;
-
-// outlasts the longest drain launchd allows
-const DEFAULT_EXIT_WAIT: LaunchdExitWait = { attempts: 180, intervalMs: 500 };
 
 function plistPath(mode: LaunchdMode, label: string): string {
   return mode === "agent"
@@ -101,7 +96,7 @@ export function buildServePlist(
     label: SERVE_JOB.label,
     args,
     workingDirectory: config.repoDir,
-    exitTimeoutSeconds: 90,
+    exitTimeoutSeconds: LAUNCHD_MAX_EXIT_TIMEOUT_SECONDS,
     logPrefix: "serve",
     env: config.env,
   }, mode);
@@ -217,7 +212,7 @@ export class LaunchdServiceScheduler<C> implements ServiceScheduler<C> {
   constructor(
     readonly mode: LaunchdMode,
     private readonly job: LaunchdServiceJob<C>,
-    private readonly exitWait: LaunchdExitWait = DEFAULT_EXIT_WAIT,
+    private readonly stopOptions: StopLoadedJobOptions = {},
   ) {}
 
   private get plistPath(): string {
@@ -225,7 +220,8 @@ export class LaunchdServiceScheduler<C> implements ServiceScheduler<C> {
   }
 
   async enable(config: C): Promise<void> {
-    await this.disable();
+    const domain = await this.launchctlDomain();
+    await stopLoadedJob(`${domain}/${this.job.label}`, this.stopOptions);
 
     const path = this.plistPath;
     await Deno.mkdir(dirname(path), { recursive: true });
@@ -234,18 +230,7 @@ export class LaunchdServiceScheduler<C> implements ServiceScheduler<C> {
       mode: 0o600,
     });
 
-    const domain = await this.launchctlDomain();
-    const cmd = new Deno.Command("launchctl", {
-      args: ["bootstrap", domain, path],
-      stdout: "null",
-      stderr: "null",
-    });
-    const result = await cmd.output();
-    if (!result.success) {
-      throw new Error(
-        `launchctl bootstrap failed with exit code ${result.code}`,
-      );
-    }
+    await bootstrapJob(domain, path);
   }
 
   async disable(): Promise<void> {
@@ -256,16 +241,18 @@ export class LaunchdServiceScheduler<C> implements ServiceScheduler<C> {
     } catch {
       installed = false;
     }
-    // a job can outlive its plist, and would then never be asked to stop
     if (!installed && !this.job.awaitsExit) return;
 
-    const domain = await this.launchctlDomain();
-    const cmd = new Deno.Command("launchctl", {
-      args: ["bootout", `${domain}/${this.job.label}`],
-      stdout: "null",
-      stderr: "null",
-    });
-    await cmd.output();
+    const target = `${await this.launchctlDomain()}/${this.job.label}`;
+    if (this.job.awaitsExit) {
+      await stopLoadedJob(target, this.stopOptions);
+    } else {
+      await new Deno.Command("launchctl", {
+        args: ["bootout", target],
+        stdout: "null",
+        stderr: "null",
+      }).output();
+    }
 
     try {
       await Deno.remove(path);
@@ -285,27 +272,6 @@ export class LaunchdServiceScheduler<C> implements ServiceScheduler<C> {
         );
       }
     }
-    if (this.job.awaitsExit) await this.waitUntilUnloaded(domain);
-  }
-
-  private async waitUntilUnloaded(domain: string): Promise<void> {
-    const target = `${domain}/${this.job.label}`;
-    for (let attempt = 0; attempt < this.exitWait.attempts; attempt++) {
-      if (attempt > 0) {
-        await new Promise((resolve) =>
-          setTimeout(resolve, this.exitWait.intervalMs)
-        );
-      }
-      const result = await new Deno.Command("launchctl", {
-        args: ["print", target],
-        stdout: "null",
-        stderr: "null",
-      }).output();
-      if (!result.success) return;
-    }
-    throw new UserError(
-      `The launchd job ${target} is still loaded. Wait until launchctl print ${target} fails, or stop it with launchctl bootout ${target} (with sudo for a system-wide one), then run the command again.`,
-    );
   }
 
   async status(): Promise<ServiceStatus> {

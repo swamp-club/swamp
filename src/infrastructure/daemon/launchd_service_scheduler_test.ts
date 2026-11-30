@@ -55,11 +55,11 @@ Deno.test("buildServePlist: includes RunAtLoad", () => {
   assertStringIncludes(plist, "<key>RunAtLoad</key>");
 });
 
-Deno.test("buildServePlist: gives a stopping serve the same 90 s as systemd's default stop timeout", () => {
+Deno.test("buildServePlist: gives a stopping serve the 60 s launchd allows at most", () => {
   const plist = buildServePlist(baseConfig);
   assertStringIncludes(
     plist,
-    "<key>ExitTimeOut</key>\n  <integer>90</integer>",
+    "<key>ExitTimeOut</key>\n  <integer>60</integer>",
   );
 });
 
@@ -219,7 +219,7 @@ ${parts.args.map((arg) => `    <string>${arg}</string>`).join("\n")}
 `;
 }
 
-Deno.test("buildServePlist: renders the whole plist an installed serve already has", () => {
+Deno.test("buildServePlist: renders the whole plist", () => {
   assertEquals(
     buildServePlist({ ...baseConfig, env: { SWAMP_HOME: "/srv" } }, "daemon"),
     wholePlist({
@@ -235,7 +235,7 @@ Deno.test("buildServePlist: renders the whole plist an installed serve already h
         "127.0.0.1",
       ],
       workingDirectory: "/home/user/myrepo",
-      exitTimeout: 90,
+      exitTimeout: 60,
       env: "/srv",
       logPrefix: "serve",
     }),
@@ -290,18 +290,18 @@ async function withLaunchd(
   }
 }
 
-const WAIT = { attempts: 5, intervalMs: 1 };
+const FAST = { pollIntervalMs: 0 };
 
 Deno.test("LaunchdServiceScheduler: the host is loaded again only once its draining job is gone", async () => {
   const verbs = await withLaunchd(0, async () => {
-    await new LaunchdServiceScheduler("agent", HOST_JOB, WAIT).enable(
+    await new LaunchdServiceScheduler("agent", HOST_JOB, FAST).enable(
       hostConfig,
     );
   });
-  assertEquals(verbs, ["bootout", "print", "bootstrap"]);
+  assertEquals(verbs, ["print", "bootstrap"]);
 
   const again = await withLaunchd(2, async () => {
-    const scheduler = new LaunchdServiceScheduler("agent", HOST_JOB, WAIT);
+    const scheduler = new LaunchdServiceScheduler("agent", HOST_JOB, FAST);
     const path = join(
       homeDirectory(),
       "Library",
@@ -312,35 +312,49 @@ Deno.test("LaunchdServiceScheduler: the host is loaded again only once its drain
     await Deno.writeTextFile(path, "");
     await scheduler.enable(hostConfig);
   });
-  assertEquals(again, ["bootout", "print", "print", "print", "bootstrap"]);
+  assertEquals(again, ["print", "bootout", "print", "print", "bootstrap"]);
 });
 
-Deno.test("LaunchdServiceScheduler: a host still draining when the wait runs out is reported, not loaded over", async () => {
-  const verbs = await withLaunchd(100, async () => {
-    const error = await assertRejects(
-      () =>
-        new LaunchdServiceScheduler("agent", HOST_JOB, WAIT).enable(hostConfig),
-      UserError,
-    );
-    assertStringIncludes(error.message, "gui/501/club.swamp.serve-host");
+Deno.test("LaunchdServiceScheduler: a host still draining when the wait runs out is reported, and stays installed", async () => {
+  const verbs = await withLaunchd(Infinity, async () => {
+    const path = await installHostPlist();
+    const scheduler = new LaunchdServiceScheduler("agent", HOST_JOB, FAST);
+    for (
+      const call of [
+        () => scheduler.enable(hostConfig),
+        () => scheduler.disable(),
+      ]
+    ) {
+      const error = await assertRejects(call, UserError);
+      assertStringIncludes(error.message, "gui/501/club.swamp.serve-host");
+      assertEquals(await Deno.readTextFile(path), "");
+    }
   });
-  assertEquals(verbs, ["bootout", ...Array(WAIT.attempts).fill("print")]);
+  assertEquals(new Set(verbs), new Set(["print", "bootout"]));
 });
 
 Deno.test("LaunchdServiceScheduler: a loaded host whose plist is gone is still stopped", async () => {
   const verbs = await withLaunchd(1, async () => {
-    await new LaunchdServiceScheduler("agent", HOST_JOB, WAIT).disable();
+    await new LaunchdServiceScheduler("agent", HOST_JOB, FAST).disable();
   });
-  assertEquals(verbs, ["bootout", "print", "print"]);
+  assertEquals(verbs, ["print", "bootout", "print"]);
 });
 
-Deno.test("LaunchdServiceScheduler: plain serve does not wait for its job to go", async () => {
-  const verbs = await withLaunchd(100, async () => {
-    await new LaunchdServiceScheduler("agent", SERVE_JOB, WAIT).enable(
-      baseConfig,
+Deno.test("LaunchdServiceScheduler: plain serve's disable does not wait for its job to go", async () => {
+  const verbs = await withLaunchd(Infinity, async () => {
+    const path = join(
+      homeDirectory(),
+      "Library",
+      "LaunchAgents",
+      "club.swamp.serve.plist",
     );
+    await Deno.mkdir(dirname(path), { recursive: true });
+    await Deno.writeTextFile(path, "");
+    const scheduler = new LaunchdServiceScheduler("agent", SERVE_JOB, FAST);
+    await scheduler.disable();
+    await scheduler.disable();
   });
-  assertEquals(verbs, ["bootstrap"]);
+  assertEquals(verbs, ["bootout"]);
 });
 
 async function installHostPlist(): Promise<string> {
@@ -360,7 +374,7 @@ Deno.test("LaunchdServiceScheduler: a loaded job between crashes is not running,
     100,
     async () => {
       await installHostPlist();
-      const status = await new LaunchdServiceScheduler("agent", HOST_JOB, WAIT)
+      const status = await new LaunchdServiceScheduler("agent", HOST_JOB, FAST)
         .status();
       assertEquals(status, {
         enabled: true,
@@ -379,7 +393,7 @@ Deno.test("LaunchdServiceScheduler: a job with a pid is running", async () => {
     100,
     async () => {
       await installHostPlist();
-      const status = await new LaunchdServiceScheduler("agent", HOST_JOB, WAIT)
+      const status = await new LaunchdServiceScheduler("agent", HOST_JOB, FAST)
         .status();
       assertEquals([status.running, status.pid], [true, 42]);
       assertEquals("lastExitCode" in status, false);
@@ -390,7 +404,7 @@ Deno.test("LaunchdServiceScheduler: a job with a pid is running", async () => {
 
 Deno.test("LaunchdServiceScheduler: a draining job whose plist is gone is reported", async () => {
   await withLaunchd(1, async () => {
-    const scheduler = new LaunchdServiceScheduler("agent", HOST_JOB, WAIT);
+    const scheduler = new LaunchdServiceScheduler("agent", HOST_JOB, FAST);
     const status = await scheduler.status();
     assertEquals(
       [status.enabled, status.running, status.pid, status.leftover],
@@ -400,16 +414,89 @@ Deno.test("LaunchdServiceScheduler: a draining job whose plist is gone is report
   }, "x = {\n\tstate = SIGTERMed\n\tpid = 42\n}\n");
 });
 
-Deno.test("LaunchdServiceScheduler: a plist that cannot be removed is an error, reported before any wait", async () => {
-  const verbs = await withLaunchd(100, async () => {
+Deno.test("LaunchdServiceScheduler: a plist that cannot be removed is an error", async () => {
+  await withLaunchd(0, async () => {
     const path = await installHostPlist();
     await Deno.remove(path);
     await Deno.mkdir(join(path, "in-the-way"), { recursive: true });
     const error = await assertRejects(
-      () => new LaunchdServiceScheduler("agent", HOST_JOB, WAIT).disable(),
+      () => new LaunchdServiceScheduler("agent", HOST_JOB, FAST).disable(),
       UserError,
     );
     assertStringIncludes(error.message, "could not be removed");
   });
-  assertEquals(verbs, ["bootout"]);
+});
+
+async function withHome(
+  fn: (plistPath: string) => Promise<void>,
+): Promise<void> {
+  const home = await Deno.makeTempDir();
+  try {
+    await withMockedEnv(
+      { HOME: home, USERPROFILE: home },
+      () => fn(join(home, "Library", "LaunchAgents", "club.swamp.serve.plist")),
+    );
+  } finally {
+    await Deno.remove(home, { recursive: true });
+  }
+}
+
+function launchctlWith(prints: number, bootstrapCode = 0) {
+  let asked = 0;
+  return (command: string, args: string[]) => {
+    if (command === "id") return { stdout: "501\n", code: 0 };
+    if (args[0] === "print") {
+      return { stdout: "", code: asked++ < prints ? 0 : 113 };
+    }
+    if (args[0] === "bootstrap") {
+      return { stdout: "", stderr: "Input/output error", code: bootstrapCode };
+    }
+    return { stdout: "", code: 0 };
+  };
+}
+
+const enableNow = () =>
+  new LaunchdServiceScheduler("agent", SERVE_JOB, FAST).enable(
+    baseConfig,
+  );
+
+Deno.test("LaunchdServiceScheduler.enable: waits for a draining job with no plist to go before bootstrapping", async () => {
+  await withHome(async (plistPath) => {
+    const { calls } = await withMockedCommand(launchctlWith(3), enableNow);
+    const launchctl = calls.filter((c) => c.command === "launchctl");
+    assertEquals(launchctl.map((c) => c.args), [
+      ["print", "gui/501/club.swamp.serve"],
+      ["bootout", "gui/501/club.swamp.serve"],
+      ["print", "gui/501/club.swamp.serve"],
+      ["print", "gui/501/club.swamp.serve"],
+      ["print", "gui/501/club.swamp.serve"],
+      ["bootstrap", "gui/501", plistPath],
+    ]);
+    assertStringIncludes(
+      await Deno.readTextFile(plistPath),
+      "club.swamp.serve",
+    );
+  });
+});
+
+Deno.test("LaunchdServiceScheduler.enable: keeps the old plist and starts nothing when the job never leaves", async () => {
+  await withHome(async (plistPath) => {
+    await Deno.mkdir(dirname(plistPath), { recursive: true });
+    await Deno.writeTextFile(plistPath, "old");
+    const { calls } = await withMockedCommand(
+      launchctlWith(Infinity),
+      () => assertRejects(enableNow, UserError, "did not stop"),
+    );
+    assertEquals(calls.some((c) => c.args[0] === "bootstrap"), false);
+    assertEquals(await Deno.readTextFile(plistPath), "old");
+  });
+});
+
+Deno.test("LaunchdServiceScheduler.enable: a refused bootstrap is a user error with launchctl's reason", async () => {
+  await withHome(async () => {
+    await withMockedCommand(
+      launchctlWith(0, 5),
+      () => assertRejects(enableNow, UserError, "Input/output error"),
+    );
+  });
 });

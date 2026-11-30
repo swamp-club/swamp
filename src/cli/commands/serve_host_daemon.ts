@@ -25,7 +25,7 @@ import { escapeControlCharacters } from "../../domain/control_characters.ts";
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
 import type { HostServiceConfig } from "../../domain/serve/service_config.ts";
 import type { ServiceScheduler } from "../../domain/serve/service_scheduler.ts";
-import { LAUNCHD_MAX_EXIT_TIMEOUT_SECONDS } from "../../infrastructure/daemon/launchd_service_scheduler.ts";
+import { LAUNCHD_MAX_EXIT_TIMEOUT_SECONDS } from "../../infrastructure/daemon/launchd_job.ts";
 import {
   createHostServiceScheduler,
   resolveServiceMode,
