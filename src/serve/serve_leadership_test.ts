@@ -2486,3 +2486,41 @@ Deno.test("ServeLeadership: after a held silence the lease is still tried a marg
     await r.leadership.stop();
   }
 });
+
+Deno.test("ServeLeadership: a feed that recovers before the renewal re-check drops the check, so the follower does not tick without delay past it (swamp-club#5200)", async () => {
+  const r = await realClockSetup();
+  r.feed.silences = [50, 50];
+  const renewing = setInterval(() => {
+    r.lease.expiry = Date.now() + 60_000;
+  }, 5);
+  r.lease.expiry = Date.now() + 60_000;
+  const fenceRead = r.lease.currentFence;
+  let checked = false;
+  r.lease.currentFence = () => {
+    checked = true;
+    return fenceRead();
+  };
+  await r.leadership.start("follower");
+  try {
+    await waitFor(() => checked, "a silence waiting for its re-check", {
+      timeoutMs: 10_000,
+    });
+    const takes = r.lease.takes;
+    r.feed.frame();
+    r.feed.bound = 3_600_000;
+    await waitFor(() => r.lease.takes > takes, "the re-check tick", {
+      timeoutMs: 5_000,
+    });
+    const atRecheck = r.lease.takes;
+    // an absence of ticks is only seen over time
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    assert(
+      r.lease.takes - atRecheck <= 2,
+      `${r.lease.takes - atRecheck} lease takes after the re-check`,
+    );
+    assertEquals(r.restores(), 2);
+  } finally {
+    clearInterval(renewing);
+    await r.leadership.stop();
+  }
+});

@@ -516,7 +516,9 @@ export class ServeLeadership {
     // while the holder renews
     const silentAt = this.#deps.feed?.silentAt?.();
     const now = this.#now();
-    const recheck = this.#renewalCheck;
+    const recheck = this.#deps.feed?.silent?.(this.#leader) === true
+      ? this.#renewalCheck
+      : undefined;
     const delay = recheck === undefined
       ? leaseDelay
       : Math.min(leaseDelay, Math.max(0, recheck.at - now));
@@ -622,6 +624,8 @@ export class ServeLeadership {
         this.#awaitingPast = this.#leader?.fence;
       }
       if (feed.current(this.#leader)) {
+        // a frame since the silence decides its re-check; a later one starts anew
+        this.#renewalCheck = undefined;
         // a dropped feed back on the same leader was a blip, not a handover
         if (
           this.#awaitingAfter === "closed" &&
@@ -700,7 +704,8 @@ export class ServeLeadership {
   /**
    * held only when the leader record was read this tick, the lease, the
    * followed leader and the last silence restore share its fence, and the
-   * holder renewed across a re-check after the silence was seen
+   * holder renewed across a re-check after the silence was seen; a lease
+   * without currentFence never holds
    */
   async #silenceVerdict(
     feed: FollowerCopyFeed,
@@ -773,6 +778,9 @@ export class ServeLeadership {
   }
 
   async #takeOver(): Promise<void> {
+    this.#silenceRestore = undefined;
+    this.#renewalCheck = undefined;
+    this.#heldSilence = undefined;
     this.#deps.abortForwards?.();
     // the old leader's commits must not apply after this node leads; one
     // that cannot stop them gives the lease up rather than hold it unled
