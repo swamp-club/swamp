@@ -52,7 +52,8 @@ interface Term {
 
 interface Request {
   readonly term: number;
-  readonly atMs: number;
+  /** from its term's lead; past the term's lease it reaches a deposed leader */
+  readonly afterLeadMs: number;
   readonly key: number;
   readonly ttlMs: number;
   readonly renew: boolean;
@@ -71,10 +72,10 @@ const scenarioArb = fc.array(termArb, { minLength: 2, maxLength: 4 }).chain((
 ) =>
   fc.record({
     terms: fc.constant(terms),
-    requests: fc.array(
+    requests: fc.array<Request>(
       fc.record({
         term: fc.integer({ min: 0, max: terms.length - 1 }),
-        atMs: fc.integer({ min: 0, max: 400_000 }),
+        afterLeadMs: fc.integer({ min: 0, max: 70_000 }),
         key: fc.integer({ min: 0, max: TARGETS.length - 1 }),
         ttlMs: fc.integer({ min: MIN_TTL_MS, max: MAX_TTL_MS }),
         renew: fc.boolean(),
@@ -83,7 +84,7 @@ const scenarioArb = fc.array(termArb, { minLength: 2, maxLength: 4 }).chain((
           fc.integer({ min: 0, max: 30_000 }),
         ),
       }),
-      { maxLength: 30 },
+      { minLength: 4, maxLength: 30 },
     ),
   })
 );
@@ -215,7 +216,10 @@ Deno.test("takeover grace: no leader grants a key while a lease an earlier leade
       );
       const events = [
         ...terms.map((_, i) => ({ at: leadAt[i], lead: i })),
-        ...requests.map((request) => ({ at: request.atMs, request })),
+        ...requests.map((request) => ({
+          at: leadAt[request.term] + request.afterLeadMs,
+          request,
+        })),
       ].sort((a, b) =>
         a.at - b.at || ("lead" in a ? 0 : 1) - ("lead" in b ? 0 : 1)
       );
