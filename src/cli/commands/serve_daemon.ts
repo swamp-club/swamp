@@ -354,6 +354,11 @@ const daemonEnableCommand = new Command()
       "(env: SWAMP_ENABLE_INTERNAL_API)",
   )
   .option(
+    "--mcp",
+    "Answer MCP clients at /mcp with read-only tools, authenticated by serve tokens. " +
+      "Refused with --auth-mode none (env: SWAMP_MCP)",
+  )
+  .option(
     "--dashboard",
     "Enable the web dashboard at /dashboard (env: SWAMP_DASHBOARD). " +
       "On a standalone serve it shows only this repo, without workspace switching. " +

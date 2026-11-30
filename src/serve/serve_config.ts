@@ -185,6 +185,7 @@ export interface ServeConfigFile {
   "token-gc-interval"?: string;
   "token-gc-grace-period"?: string;
   "enable-internal-api"?: boolean;
+  mcp?: boolean;
   "remote-only"?: boolean;
   "reuse-port"?: boolean;
   dashboard?: boolean;
@@ -317,6 +318,7 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
   "token-gc-interval",
   "token-gc-grace-period",
   "enable-internal-api",
+  "mcp",
   "remote-only",
   "reuse-port",
   "dashboard",
@@ -876,6 +878,13 @@ function validateConfigValues(
       `Invalid reuse-port in ${path}: expected boolean, got ${typeof raw[
         "reuse-port"
       ]}`,
+    );
+  }
+
+  if (raw.mcp !== undefined && typeof raw.mcp !== "boolean") {
+    throw configError(
+      path,
+      `Invalid mcp in ${path}: expected boolean, got ${typeof raw.mcp}`,
     );
   }
 
@@ -1446,6 +1455,7 @@ export interface MergedServeOptions {
   tokenGcInterval?: string;
   tokenGcGracePeriod?: string;
   enableInternalApi: boolean;
+  mcp: boolean;
   remoteOnly: boolean;
   reusePort: boolean;
   dashboard: boolean;
@@ -1921,6 +1931,13 @@ export function mergeServeOptions(
     false,
   );
 
+  const mcp = resolveBoolean(
+    "mcp",
+    cliOptions.mcp as boolean,
+    config?.mcp,
+    false,
+  );
+
   const remoteOnly = resolveBoolean(
     "remote-only",
     cliOptions.remoteOnly as boolean,
@@ -2062,6 +2079,7 @@ export function mergeServeOptions(
     tokenGcInterval,
     tokenGcGracePeriod,
     enableInternalApi,
+    mcp,
     remoteOnly,
     reusePort,
     dashboard,

@@ -206,6 +206,10 @@ proxy reports, with a workspace's `/w/<name>` appended to the proxy's prefix. A
 workspace that is not running answers 503 with its state. An unknown name
 answers 404.
 
+The router needs nothing for MCP: a serve that turns on `/mcp` is reached at
+`<host>/mcp` for the root and `<host>/w/<name>/mcp` for a workspace, and
+authenticates the call itself ([mcp](./mcp.md)).
+
 HTTP goes to the child over `node:http`, not `fetch`: Deno's `fetch` sends a
 streamed body chunked and drops its `Content-Length`, which the v3 datastore's
 chunk upload requires. `node:http` keeps `Content-Length` and `Host` and does

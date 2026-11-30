@@ -1304,6 +1304,10 @@ Deno.test("collectServeExtraArgs: omits --tag-requires-explicit-grant when not s
   assertEquals(args.includes("--tag-requires-explicit-grant"), false);
 });
 
+Deno.test("collectServeExtraArgs: forwards --mcp", () => {
+  assertEquals(collectServeExtraArgs({ mcp: true }), ["--mcp"]);
+});
+
 Deno.test("collectServeExtraArgs: forwards --enable-internal-api", () => {
   const args = collectServeExtraArgs({ enableInternalApi: true });
   assertEquals(args, ["--enable-internal-api"]);
