@@ -60,7 +60,8 @@ export function AppRow(
           <span className={`app-state app-state-${app.state}`}>
             {STATE_LABELS[app.state]}
           </span>
-          {canManage && !app.dev && needsApproval && (
+          {canManage && !app.dev && needsApproval &&
+            app.platformProblem === undefined && (
             <button
               type="button"
               className="btn-sm app-enable"
@@ -90,6 +91,9 @@ export function AppRow(
         <p className="app-warning" role="status">
           This app cannot open on this server. {app.platformProblem}
         </p>
+      )}
+      {app.declaredPlatformProblem !== undefined && (
+        <p className="app-note">{app.declaredPlatformProblem}</p>
       )}
       {needsApproval && (
         <p className="app-warning">

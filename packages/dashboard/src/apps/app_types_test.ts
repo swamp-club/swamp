@@ -47,8 +47,9 @@ Deno.test("launchableApps: only enabled, built apps this swamp can serve open", 
       entry({ name: "@a/changed", state: "changed" }),
       entry({ name: "@a/unbuilt", built: false }),
       entry({ name: "@a/old", platformProblem: "Upgrade swamp." }),
+      entry({ name: "@a/misdeclared", declaredPlatformProblem: "Set it." }),
     ]).map((app) => app.name),
-    ["@a/on"],
+    ["@a/on", "@a/misdeclared"],
   );
 });
 
