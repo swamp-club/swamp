@@ -593,8 +593,9 @@ reported rather than leaving a service that exits on every start.
   children find tools elsewhere only through a systemd drop-in, and launchd has
   no equivalent.
 - **Whose workspaces.** The registry, config dir and data dir are per user. A
-  system-wide host serves root's, says so, and is refused when either dir
-  belongs to another user, where it would leave files that user cannot change.
+  system-wide host serves root's, says so, and is refused when either dir, its
+  root repo or `workspaces.dir` belongs to another user, whose code it would run
+  as root or where it would leave files that user cannot change.
 
 With `--json`, stdout is one JSON object per line: `listening`, `workspaces`
 and `stopped` by `status`, and every log record, the children's stderr

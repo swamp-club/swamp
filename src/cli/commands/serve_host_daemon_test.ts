@@ -29,6 +29,10 @@ import { UserError } from "../../domain/errors.ts";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 import { acquireHostStateLock } from "../../infrastructure/persistence/host_state_lock.ts";
 import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
+import {
+  PREFERENCES_FILE_NAME,
+  WorkspacePreferencesFileRepository,
+} from "../../infrastructure/persistence/workspace_preferences_file_repository.ts";
 import { DEFAULT_HOST_YAML } from "../../serve/host/default_host_yaml.ts";
 import { ROOT_WORKSPACE_NAME } from "../../serve/host/root_workspace.ts";
 import { DEFAULT_STOP_GRACE_MS } from "../../serve/host/supervisor.ts";
@@ -151,6 +155,10 @@ Deno.test("servicePath: keeps only absolute entries", () => {
     servicePath([bin, "relative/bin", "", ".", other].join(DELIMITER)),
     [bin, other].join(DELIMITER),
   );
+  assertEquals(
+    servicePath([bin, `${other}\nExecStart=x`].join(DELIMITER)),
+    bin,
+  );
   assertEquals(servicePath(undefined), null);
   assertEquals(servicePath(["", "rel"].join(DELIMITER)), null);
 });
@@ -223,6 +231,46 @@ Deno.test("enableHostDaemon: a system-wide service refuses another user's dirs b
       await assertRejects(() => Deno.stat(f.hostYaml), Deno.errors.NotFound);
     });
   }
+});
+
+Deno.test("enableHostDaemon: a system-wide service refuses a root repo or workspace folder another user owns", async () => {
+  for (const named of ["root", "workspaces.dir"]) {
+    await withFixture(async (f) => {
+      const foreign = named === "root"
+        ? await f.repo("theirs", "token")
+        : join(f.dir, "theirs");
+      await f.writeHostYaml(
+        `address: http://127.0.0.1:8080\nroot: ${
+          yamlPath(named === "root" ? foreign : await f.repo("own", "token"))
+        }\n`,
+      );
+      if (named === "workspaces.dir") {
+        await Deno.mkdir(foreign);
+        await new WorkspacePreferencesFileRepository(
+          join(f.configDir, PREFERENCES_FILE_NAME),
+        ).write({ dir: foreign });
+      }
+      const message = await refused(
+        f,
+        f.enable({
+          mode: "daemon",
+          ownerOf: (path) => Promise.resolve(path === foreign ? 1000 : 0),
+        }),
+      );
+      assertStringIncludes(message, foreign);
+      assertEquals(f.scheduler.events, []);
+    });
+  }
+});
+
+Deno.test("enableHostDaemon: the auth mode none warning of a system-wide service names root", async () => {
+  await withFixture(async (f) => {
+    const { warnings } = await f.enable({
+      mode: "daemon",
+      ownerOf: () => Promise.resolve(0),
+    });
+    assertStringIncludes(warnings[0], "run code as root");
+  });
 });
 
 Deno.test("enableHostDaemon: a user service never asks who owns the dirs", async () => {

@@ -21,6 +21,7 @@ import { Command } from "@cliffy/command";
 import { DELIMITER, dirname, isAbsolute, join, resolve } from "@std/path";
 import { createContext, type GlobalOptions } from "../context.ts";
 import { groupCommandAction } from "../group_action.ts";
+import { escapeControlCharacters } from "../../domain/control_characters.ts";
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
 import type { HostServiceConfig } from "../../domain/serve/service_config.ts";
 import type { ServiceScheduler } from "../../domain/serve/service_scheduler.ts";
@@ -79,9 +80,14 @@ export function hostStopTimeoutSeconds(os: typeof Deno.build.os): number {
     : SYSTEMD_STOP_TIMEOUT_SECONDS;
 }
 
+// a newline would end the unit's Environment= line
+function hasControlCharacter(text: string): boolean {
+  return escapeControlCharacters(text) !== text;
+}
+
 export function servicePath(shellPath: string | undefined): string | null {
   const entries = (shellPath ?? "").split(DELIMITER).filter((entry) =>
-    isAbsolute(entry)
+    isAbsolute(entry) && !hasControlCharacter(entry)
   );
   return entries.length === 0 ? null : entries.join(DELIMITER);
 }
@@ -113,9 +119,9 @@ async function requireServiceOwnsDirs(
     if (owner === null || owner === 0) continue;
     throw markErrorPaths(
       new UserError(
-        `A system-wide host runs as root, but ${dir} belongs to uid ${owner}, so the host would leave files there that user cannot change.\n\n` +
+        `A system-wide host runs as root, but ${dir} belongs to uid ${owner}, so the host would run that user's code as root, or leave files there that user cannot change.\n\n` +
           `  Option 1: Use --user to install as that user's own service (on Linux, loginctl enable-linger starts it at boot)\n` +
-          `  Option 2: Run with sudo -H to serve root's own workspaces`,
+          `  Option 2: Run with sudo -H, and keep every folder in host.yaml and workspaces.dir root's own`,
       ),
       [dir],
     );
@@ -161,12 +167,10 @@ export async function enableHostDaemon(
   const dataDir = env.SWAMP_HOME;
   const configDir = env.SWAMP_CONFIG_DIR;
   const system = input.mode === "daemon";
+  const ownerOf = input.ownerOf ?? nearestOwner;
   // before host.yaml may be created in one of them
   if (system) {
-    await requireServiceOwnsDirs(
-      [dataDir, configDir],
-      input.ownerOf ?? nearestOwner,
-    );
+    await requireServiceOwnsDirs([dataDir, configDir], ownerOf);
   }
 
   const { layout, text, created } = await locateHostYaml({
@@ -176,6 +180,13 @@ export async function enableHostDaemon(
   const config = HostConfig.parse(text, layout);
   await checkHostConfig(config);
   const root = await hostRoot(config, dataDir, configDir);
+  if (system) {
+    const parent = await hostConfiguredParent(configDir)();
+    await requireServiceOwnsDirs(
+      parent === undefined ? [root.folder] : [root.folder, parent],
+      ownerOf,
+    );
+  }
 
   const warnings: string[] = [];
   const authMode = loadServeConfig(undefined, root.folder)?.auth?.mode ??
@@ -192,7 +203,9 @@ export async function enableHostDaemon(
       );
     }
     warnings.push(
-      `The host's root ${root.folder} is in auth mode none, so while the service runs anyone on this machine can create, resume and delete workspaces through it and run code as the service's user. Set auth.mode (token or oauth) in ${
+      `The host's root ${root.folder} is in auth mode none, so while the service runs anyone on this machine can create, resume and delete workspaces through it and run code as ${
+        system ? "root" : "this user"
+      }. Set auth.mode (token or oauth) in ${
         join(root.folder, SERVE_CONFIG_PATH)
       }${
         root.exists
