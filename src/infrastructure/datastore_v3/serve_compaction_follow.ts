@@ -36,7 +36,7 @@ const logger = getSwampLogger(["datastore", "v3", "follow"]);
 /** the most a command's exit waits on following serve's compaction */
 export const FOLLOW_COMPACTION_BUDGET_MS = 1_000;
 
-/** serve folds hourly: an index that showed nothing to do is not asked again sooner */
+/** an index that showed nothing to do is not asked again sooner, however often serve folds */
 export const IDLE_RECHECK_MS = 10 * 60 * 1000;
 
 /** a copy holding fewer foldable commits than serve keeps has nothing worth doing */
