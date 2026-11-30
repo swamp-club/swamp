@@ -67,6 +67,7 @@ export interface ServeFederationMember {
   readonly service: MemberCheckInService;
   readonly links: HubLinkStore;
   readonly hubUrl: string;
+  readonly joinTokenFileSet: boolean;
 }
 
 /**
@@ -105,7 +106,12 @@ export function buildServeFederationMember(
         }, facts),
       ...(deps.schedule !== undefined ? { schedule: deps.schedule } : {}),
     });
-    return { service, links, hubUrl };
+    return {
+      service,
+      links,
+      hubUrl,
+      joinTokenFileSet: federation!["join-token-file"] !== undefined,
+    };
   } catch (error) {
     logger.error(
       "Federation member not started; serve runs without it: {error}",

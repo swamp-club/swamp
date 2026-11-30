@@ -270,6 +270,7 @@ export async function handleFederationLinkGet(
       const event of hubLinkGet(handlerLibSwampContext(ctx), {
         links: member.links,
         configuredHubUrl: member.configuredHubUrl,
+        joinTokenFileSet: member.joinTokenFileSet,
       })
     ) {
       if (event.kind === "error") {

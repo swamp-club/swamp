@@ -98,7 +98,11 @@ async function memberLink(): Promise<
         joinedAt: "2026-11-26T12:00:00.000Z",
       }).joined(),
   );
-  return { links, configuredHubUrl: "https://hub.example.com" };
+  return {
+    links,
+    configuredHubUrl: "https://hub.example.com",
+    joinTokenFileSet: true,
+  };
 }
 
 function frame(ws: { sent: string[] }): Record<string, unknown> {
@@ -188,6 +192,7 @@ Deno.test("handleFederationLinkGet: read on swamp/federation returns the link an
   const link = (reply.payload as { link: Record<string, unknown> }).link;
   assertEquals(link.state, "joined");
   assertEquals(link.hubName, "central");
+  assertEquals(link.joinTokenFileSet, true);
   assertEquals(ws.sent[0].includes("swfm1."), false);
 });
 
