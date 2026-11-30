@@ -1880,6 +1880,21 @@ export class ReadModelState {
     ).get(namespace) as { count: number }).count;
   }
 
+  /** present keys equal to or under each prefix, each a primary-key range */
+  presentKeyCountUnder(namespace: string, prefixes: readonly string[]): number {
+    this.#requireOpen();
+    const count = this.#db.prepare(
+      "SELECT COUNT(*) AS count FROM materialised_keys WHERE namespace = ? AND present = 1 AND (record_key = ? OR (record_key > ? AND record_key < ?))",
+    );
+    let total = 0;
+    for (const prefix of new Set(prefixes)) {
+      total += (count.get(namespace, prefix, `${prefix}/`, `${prefix}0`) as {
+        count: number;
+      }).count;
+    }
+    return total;
+  }
+
   presentKeys(namespace: string): Set<string> {
     this.#requireOpen();
     return new Set(
