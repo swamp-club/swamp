@@ -8830,6 +8830,27 @@ which behaves as above.
     leave out the leases not adopted yet. A commit is judged again under
     the forwarded-commit lock, where its lease is decided, and so is an
     accepted quarantined change.
+  - **Takeover grace** (swamp-club#5237). A command lease is never kept, so
+    a leader deposed while partitioned could still have a holder working
+    under one. Each leader records the longest command-lease TTL it grants
+    at `command-lease-ttls/<leader fence>` in the control plane, writing it
+    before the grant and checking its writer lease is still confirmed after,
+    so a record that lands too late for the next leader belongs to a grant
+    that never happened. A new leader reads the records at or below its
+    fence before it adopts, and until its lead time plus the longest TTL
+    among them (or a predecessor's own grace, carried in its record as
+    `graceUntil`, plus `WRITER_LEASE_CLOCK_SKEW_MS`) it answers `POST locks`
+    with `503 serve_not_leader` and a `Retry-After`, and serve's own runs
+    wait at the own-lock gate. Commits, renewals, releases and the lease
+    listing are not held. A term that granted no command lease records 0,
+    so a leader after it, or the first leader of a datastore, waits for
+    nothing. A serve that led without a record (`leases/<fence>/complete`
+    with no TTL record: the first takeover after an upgrade) or records
+    that cannot be read cost the longest TTL, 120 s. With swamp's own
+    30 s command leases the grace is 30 s, inside a member's 60 s lock
+    ride-out. The bound needs no network assumption: a deposed leader
+    grants only while its writer lease is confirmed, which ends before the
+    take.
 - **Forced release** (swamp-club#4195). Without `--behavior`, `swamp
   datastore lock release --force` on a serve-mode checkout releases nothing
   (`released: false`, `no lock held`): serve's writer lease is serve's, and a
