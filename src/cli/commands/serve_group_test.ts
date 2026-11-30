@@ -64,7 +64,7 @@ Deno.test("createServeCommand: the flags a host passes its children stay hidden"
   }
 });
 
-Deno.test("createServeHostCommand: a path to a subcommand builds a listed group", async () => {
+Deno.test("createServeCommand: a path to a host subcommand builds a listed group", async () => {
   const serve = await createServeCommand(["host", "daemon"]);
   assertEquals(
     serve.getCommands(false).map((command: { getName(): string }) =>

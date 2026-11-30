@@ -22,8 +22,9 @@ swamp serve host          # add --json for one JSON event per line
 ```
 
 The host takes no flags of its own. It reads `host.yaml` from the swamp config
-dir (`~/.config/swamp` by default; `SWAMP_CONFIG_DIR`, else `SWAMP_HOME`, moves
-it). The first run creates it, listening on `127.0.0.1:8080` with `address` set
+dir: `SWAMP_CONFIG_DIR`, else `$SWAMP_HOME/config`, else
+`$XDG_CONFIG_HOME/swamp`, else `~/.config/swamp`. The host logs the file it
+read. The first run creates it, listening on `127.0.0.1:8080` with `address` set
 to match and every other key as a comment. An existing file is never replaced,
 and unknown keys are refused. Restart the host after editing it.
 
@@ -74,7 +75,7 @@ address, never a workspace's) or set `SWAMP_SERVE_URL`; sign in with
 swamp serve workspace create edge-dns --server https://host.example  # starts stopped
 swamp serve workspace resume edge-dns --server https://host.example  # starts its serve
 swamp serve workspace list --server https://host.example
-swamp serve workspace get edge-dns --server https://host.example     # state and why it is not ready
+swamp serve workspace get edge-dns --server https://host.example     # state, restarts and a short reason
 swamp serve workspace suspend edge-dns --server https://host.example # stops it, keeps everything
 swamp serve workspace rm edge-dns --server https://host.example      # deletes its folder and data
 ```
@@ -123,8 +124,10 @@ any registered workspace. On macOS a drain past 60 s is cut short. Under cron or
   are not passed on. Each workspace's serve settings come from its own repo.
 - A workspace is never renamed: its tokens and checkouts are keyed by its
   address.
-- A repo another `swamp serve` already runs stays in `backoff` with the reason
-  in `get`. Stop the other serve, or suspend the workspace.
+- A repo another `swamp serve` already runs stays in `backoff`. Stop the other
+  serve, or suspend the workspace.
+- `get` describes a state without its cause. The cause is in the host's log and
+  in `<name>.status.yaml` in the state folder.
 - SIGHUP to a host that is not on a terminal reloads every ready serve. It does
   not reread `host.yaml`.
 - swamp-club does not accept workspace entries in a consented ceiling yet, so no
