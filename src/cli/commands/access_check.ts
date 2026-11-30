@@ -58,6 +58,7 @@ import {
   TOKEN_FILE_DESCRIPTION,
 } from "../../cli/remote_run.ts";
 import type { AccessCheckResponse } from "../../serve/protocol.ts";
+import { AccessCheckReplySchema } from "../../serve/reply_schemas.ts";
 import type { AccessCheckResult } from "../../presentation/renderers/access_check.ts";
 
 // deno-lint-ignore no-explicit-any
@@ -217,6 +218,7 @@ export const accessCheckCommand = new Command()
             ...(options.method ? { method: options.method as string } : {}),
           },
         },
+        AccessCheckReplySchema,
       );
 
       const result = response as unknown as AccessCheckResult;

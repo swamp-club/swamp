@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { DoctorWorkflowsReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import {
@@ -72,6 +73,7 @@ export const doctorWorkflowsCommand = withRemoteOptions(
         type: "doctor.workflows",
         payload: {},
       },
+      DoctorWorkflowsReplySchema,
     );
     const renderer = createWorkflowDoctorRenderer(cliCtx.outputMode);
     await consumeStream(

@@ -56,6 +56,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { ModelEvaluateResponse } from "../../serve/protocol.ts";
+import { ModelEvaluateReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -107,6 +108,7 @@ export function createModelEvaluateCommand(syntax: CommandSyntax) {
             type: "model.evaluate",
             payload: { modelIdOrName },
           },
+          ModelEvaluateReplySchema,
         );
         const renderer = createModelEvaluateRenderer(
           cliCtx.outputMode,

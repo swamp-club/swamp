@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { MemberGetReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import {
   createContext,
@@ -72,6 +73,7 @@ export const serveMemberGetCommand = withRemoteOptions(
     const response = await requestServerResponse<FederationMemberGetResponse>(
       { server, token },
       { type: "federation.member.get", payload: { name } },
+      MemberGetReplySchema,
     );
     renderMemberGet(response, cliCtx.outputMode);
     return;

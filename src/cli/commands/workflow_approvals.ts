@@ -45,6 +45,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { WorkflowApprovalsResponse } from "../../serve/protocol.ts";
+import { WorkflowApprovalsReplySchema } from "../../serve/reply_schemas.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
 import { escapeControlCharacters } from "../../domain/control_characters.ts";
 import { quoteShellWord } from "../../domain/shell_word.ts";
@@ -343,6 +344,7 @@ export const workflowApprovalsCommand = withRemoteOptions(
         type: "workflow.approvals",
         payload: {},
       },
+      WorkflowApprovalsReplySchema,
     );
     // An older serve sends no expired list.
     const data = response.data as {

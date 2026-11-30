@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { redactServerUrl } from "../../domain/auth/server_url.ts";
 import { Command } from "@cliffy/command";
 import {
   createContext,
@@ -49,12 +50,14 @@ import {
 import { parseDuration } from "../../libswamp/data/search.ts";
 import { renderWorkerTokenCreate } from "../../presentation/output/worker_output.ts";
 import {
+  MalformedServerReplyError,
   requestServerResponse,
   resolveServerTokenFromOptions,
   resolveServeUrl,
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { WorkerTokenCreateResponse } from "../../serve/protocol.ts";
+import { WorkerTokenCreateReplySchema } from "../../serve/reply_schemas.ts";
 import { TOKEN_SECRETS_VAULT_NAME } from "../../domain/vaults/control_plane_vault_provider.ts";
 import { initializeControlPlaneVaultForCli } from "../control_plane_vault.ts";
 
@@ -163,21 +166,35 @@ export const workerTokenCreateCommand = withRemoteOptions(
       server,
       options,
     );
-    const response = await requestServerResponse<WorkerTokenCreateResponse>(
-      { server, token },
-      {
-        type: "worker.token.create",
-        payload: {
-          name,
-          durationMs,
-          vaultName: options.vault as string | undefined,
-          maxEnrollments,
-          ...(Object.keys(labels).length > 0 ? { labels } : {}),
+    let response: WorkerTokenCreateResponse;
+    try {
+      response = await requestServerResponse<WorkerTokenCreateResponse>(
+        { server, token },
+        {
+          type: "worker.token.create",
+          payload: {
+            name,
+            durationMs,
+            vaultName: options.vault as string | undefined,
+            maxEnrollments,
+            ...(Object.keys(labels).length > 0 ? { labels } : {}),
+          },
         },
-      },
-    );
+        WorkerTokenCreateReplySchema,
+      );
+    } catch (error) {
+      if (error instanceof MalformedServerReplyError) {
+        throw new UserError(
+          `${error.message}\nThe token may have been created. Read it with: swamp worker token reveal ${name} --server ${
+            redactServerUrl(server) ?? "<url>"
+          }`,
+          error.code,
+        );
+      }
+      throw error;
+    }
     const created = response.data as unknown as WorkerTokenCreateData;
-    // rendered first: the plaintext is shown once, even when the check refuses
+    // rendered before the label check, which must never hide a plaintext shown once
     renderWorkerTokenCreate(created, cliCtx.outputMode);
     assertServeBoundLabels(name, server, labels, created.labels);
     return;

@@ -17,6 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  DataQueryPartReplySchema,
+  DataQueryReplySchema,
+} from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
@@ -42,6 +46,7 @@ import { UserError } from "../../domain/errors.ts";
 import { createLatestRunResolver } from "../../domain/workflows/workflow_lookup.ts";
 import { createModelReferenceResolver } from "../../domain/models/model_lookup.ts";
 import {
+  MalformedServerReplyError,
   type RequestResponseOptions,
   requestServerParts,
   resolveServerTokenFromOptions,
@@ -91,11 +96,24 @@ export async function requestRemoteQuery(
   const inParts: DataQueryInPartsPayload = { ...payload, inParts: true };
   const { payload: reply, parts } = await requestServerParts<
     DataQueryResponse
-  >(target, { type: "data.query", payload: inParts });
+  >(
+    target,
+    { type: "data.query", payload: inParts },
+    { reply: DataQueryReplySchema, part: DataQueryPartReplySchema },
+  );
   const data = reply.data as unknown as DataQueryData;
-  return reply.partItems === undefined
-    ? data
-    : assembleQueryReply(data, parts, reply.partItems);
+  if (reply.partItems === undefined) return data;
+  const assembled = assembleQueryReply(data, parts, reply.partItems);
+  // a part cannot say whether it holds records or projections, so they are checked once placed
+  const parsed = DataQueryReplySchema.safeParse({ data: assembled });
+  if (!parsed.success) {
+    throw new MalformedServerReplyError(
+      target.server,
+      "data.query",
+      parsed.error.issues[0],
+    );
+  }
+  return assembled;
 }
 
 /**

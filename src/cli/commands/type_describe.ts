@@ -42,6 +42,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { ModelTypeDescribeResponse } from "../../serve/protocol.ts";
+import { TypeDescribeReplySchema } from "../../serve/reply_schemas.ts";
 
 export {
   buildDataOutputSpecs,
@@ -100,6 +101,7 @@ export function createTypeDescribeCommand(syntax: CommandSyntax) {
         const response = await requestServerResponse<ModelTypeDescribeResponse>(
           { server, token },
           { type: "model.type.describe", payload: { typeArg } },
+          TypeDescribeReplySchema,
         );
         const compact = options.compact as boolean | undefined;
         const renderer = createTypeDescribeRenderer(

@@ -71,17 +71,11 @@ const SERVE_SECTION_TIMEOUT_MS = 5_000;
  * serve not answering, or refusing the caller, leaves the section out with the
  * reason; the checkout's own status never fails because of it.
  */
-async function serveSectionOf(
-  serverUrl: string,
-  options: AnyOptions,
+export async function serveSectionOf(
+  request: () => Promise<DatastoreStatusResponse>,
 ): Promise<DatastoreServeSection> {
   try {
-    const token = await resolveServerTokenFromOptions(serverUrl, options);
-    const response = await requestServerResponse<DatastoreStatusResponse>(
-      { server: serverUrl, token, timeoutMs: SERVE_SECTION_TIMEOUT_MS },
-      { type: "datastore.status", payload: {} },
-      DatastoreServeSectionReplySchema,
-    );
+    const response = await request();
     const data = response.data as unknown as DatastoreStatusData;
     return {
       kind: "shown",
@@ -262,7 +256,16 @@ export const datastoreStatusCommand = withRemoteOptions(
             fence: lease.fence,
             expiresAt: lease.expiresAt,
           })),
-        serveSection: () => serveSectionOf(serveUpstream.serverUrl, options),
+        serveSection: () =>
+          serveSectionOf(async () => {
+            const server = serveUpstream.serverUrl;
+            const token = await resolveServerTokenFromOptions(server, options);
+            return await requestServerResponse<DatastoreStatusResponse>(
+              { server, token, timeoutMs: SERVE_SECTION_TIMEOUT_MS },
+              { type: "datastore.status", payload: {} },
+              DatastoreServeSectionReplySchema,
+            );
+          }),
       }
       : {}),
   });

@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { DatastoreClaimReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
@@ -91,6 +92,7 @@ export const datastoreClaimCommand = withRemoteOptions(
       "swamp datastore claim",
       { server, token },
       { type: "datastore.claim", payload: { address } },
+      DatastoreClaimReplySchema,
     );
     await consumeStream(
       (async function* () {

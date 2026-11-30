@@ -19,6 +19,7 @@
 
 import { z } from "zod";
 import {
+  assert,
   assertEquals,
   assertInstanceOf,
   assertRejects,
@@ -26,6 +27,12 @@ import {
   assertThrows,
 } from "@std/assert";
 import { errorPaths, UserError } from "../domain/errors.ts";
+import {
+  FOLLOWER_FORWARDED_REQUESTS,
+  FOLLOWER_READ_REQUESTS,
+  HOST_FOLDER_REQUESTS,
+} from "../serve/follower_requests.ts";
+import { CONFIRMED_WRITE_REQUESTS } from "../serve/write_confirmation.ts";
 import {
   buildErrorJson,
   exitCodeForError,
@@ -46,6 +53,7 @@ import {
   MalformedServerReplyError,
   probeHandshakeStatus,
   probeServeRestarting,
+  READ_REQUEST_TYPES,
   readTokenFile,
   remoteGateRefusalUserError,
   requestNewerServerResponse,
@@ -5536,6 +5544,41 @@ Deno.test("requestServerParts: parts before the reply are returned in order besi
   assertEquals(reply.parts, [{ items: [1, 2] }, { items: [3] }]);
 });
 
+Deno.test("requestServerParts: a part a schema refuses names its index, and the reply is checked too", async () => {
+  const send = (parts: unknown[][], partItems: unknown) =>
+    requestServerParts<{ partItems: number }>(
+      {
+        server: "ws://serve.test:9090",
+        remoteIndicator: false,
+        createSocket: socketNeverUsed(),
+        fetch: fetchAnswering((request) =>
+          ndjson(
+            ...parts.map((items) => partFrame(request.id, items)),
+            { type: "data.query", id: request.id, payload: { partItems } },
+          )
+        ),
+      },
+      { type: "data.query", payload: { predicate: "true", inParts: true } },
+      {
+        reply: z.object({ partItems: z.number() }),
+        part: z.object({ items: z.array(z.number()) }),
+      },
+    );
+  assertEquals((await send([[1], [2]], 2)).parts, [{ items: [1] }, {
+    items: [2],
+  }]);
+  const badPart = await assertRejects(
+    () => send([[1], ["two"]], 2),
+    MalformedServerReplyError,
+  );
+  assertStringIncludes(badPart.message, "at part.1.items.0");
+  const badReply = await assertRejects(
+    () => send([[1]], "one"),
+    MalformedServerReplyError,
+  );
+  assertStringIncludes(badReply.message, "at partItems");
+});
+
 Deno.test("requestServerParts: a serve that replies whole gives the reply and no parts", async () => {
   const reply = await requestServerParts<{ data: { total: number } }>(
     {
@@ -5733,7 +5776,8 @@ Deno.test({
       assertEquals(error.code, "malformed_server_reply");
       assertStringIncludes(error.message, "access.group.list");
       assertStringIncludes(error.message, "at groups");
-      assertStringIncludes(error.message, "may have taken effect");
+      // a list changes nothing, so the warning would mislead
+      assertEquals(error.message.includes("may have taken effect"), false);
 
       payload = { groups: "none" };
       const unchecked = await requestServerResponse(
@@ -5756,4 +5800,120 @@ Deno.test({
       await server.shutdown();
     }
   },
+});
+
+Deno.test("MalformedServerReplyError: a request that changes something may have taken effect, a read says nothing of it", () => {
+  const issue = {
+    code: "custom" as const,
+    message: "expected string",
+    path: ["data", "name"],
+    input: 1,
+  };
+  const write = new MalformedServerReplyError(
+    "http://serve.test",
+    "vault.put",
+    issue,
+  );
+  assertStringIncludes(write.message, "may have taken effect");
+  const read = new MalformedServerReplyError(
+    "http://serve.test",
+    "vault.get",
+    issue,
+  );
+  assertEquals(read.message.includes("may have taken effect"), false);
+  const unknown = new MalformedServerReplyError(
+    "http://serve.test",
+    "some.new.request",
+    issue,
+  );
+  assertStringIncludes(unknown.message, "may have taken effect");
+});
+
+Deno.test("MalformedServerReplyError: a long record key from the serve is cut in the path", () => {
+  const key = "k".repeat(5000);
+  const error = new MalformedServerReplyError(
+    "http://serve.test",
+    "vault.get",
+    {
+      code: "custom",
+      message: "expected string",
+      path: ["data", key, "value"],
+      input: 1,
+    },
+  );
+  assertEquals(error.message.includes(key), false);
+  assertStringIncludes(error.message, `at data.${"k".repeat(61)}....value`);
+});
+
+Deno.test("MalformedServerReplyError: a refused reply's error never carries the value it refused", () => {
+  const secret = "swamp_tok_" + crypto.randomUUID();
+  const schema = z.object({
+    data: z.object({ token: z.string(), id: z.string() }),
+  });
+  for (
+    const reply of [
+      { data: { token: secret, id: 7 } },
+      { data: { token: [secret], id: "i" } },
+      { data: { token: { secret }, id: "i" } },
+    ]
+  ) {
+    const parsed = schema.safeParse(reply);
+    assert(!parsed.success);
+    const error = new MalformedServerReplyError(
+      "http://serve.test",
+      "access.token.mint",
+      parsed.error.issues[0],
+    );
+    assertEquals(error.message.includes(secret), false, error.message);
+  }
+});
+
+// serve forwards these to the leader only so they read its freshest copy
+const FORWARDED_FOR_FRESHNESS: ReadonlySet<string> = new Set([
+  "access.token.reveal",
+  "worker.token.reveal",
+  "access.integration.list",
+  "access.delegation.list",
+]);
+
+Deno.test("READ_REQUEST_TYPES: no request serve treats as a write is called a read", () => {
+  for (const type of READ_REQUEST_TYPES) {
+    if (FORWARDED_FOR_FRESHNESS.has(type)) continue;
+    assertEquals(FOLLOWER_FORWARDED_REQUESTS.has(type), false, type);
+    assertEquals(CONFIRMED_WRITE_REQUESTS.has(type), false, type);
+  }
+});
+
+Deno.test("READ_REQUEST_TYPES: every request serve answers as a read is called one", () => {
+  // launching an app starts a session, though any instance answers it
+  const notReads = new Set(["app.launch"]);
+  for (const type of FOLLOWER_READ_REQUESTS) {
+    if (HOST_FOLDER_REQUESTS.has(type) || notReads.has(type)) continue;
+    assert(READ_REQUEST_TYPES.has(type), type);
+  }
+  for (const type of FORWARDED_FOR_FRESHNESS) {
+    assert(READ_REQUEST_TYPES.has(type), type);
+  }
+});
+
+Deno.test("MalformedServerReplyError: a server.version reply it cannot read does not send the user to swamp version --server", () => {
+  const issue = {
+    code: "custom" as const,
+    message: "expected string",
+    path: ["version"],
+    input: 1,
+  };
+  const version = new MalformedServerReplyError(
+    "http://serve.test",
+    "server.version",
+    issue,
+  );
+  assertEquals(version.message.includes("swamp version --server"), false);
+  assertStringIncludes(version.message, "run on the serve host");
+  const other = new MalformedServerReplyError(
+    "http://serve.test",
+    "vault.get",
+    issue,
+  );
+  assertStringIncludes(other.message, "swamp version --server");
 });

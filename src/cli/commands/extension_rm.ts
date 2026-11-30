@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { ExtensionRmReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { relative } from "@std/path";
 import {
@@ -98,6 +99,7 @@ export const extensionRemoveCommand = withRemoteOptions(
         type: "extension.rm",
         payload: { extensionName: ref.name },
       },
+      ExtensionRmReplySchema,
     );
     const renderer = createExtensionRmRenderer(ctx.outputMode);
     await consumeStream(

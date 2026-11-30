@@ -41,6 +41,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { ReportGetResponse } from "../../serve/protocol.ts";
+import { ReportGetReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -129,6 +130,7 @@ export const reportGetCommand = withRemoteOptions(
           variant: options.variant as string | undefined,
         },
       },
+      ReportGetReplySchema,
     );
     const renderer = createReportGetRenderer(ctx.outputMode, widthOptions);
     renderer.handlers().completed({

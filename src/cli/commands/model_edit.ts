@@ -69,6 +69,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { ModelEditResponse } from "../../serve/protocol.ts";
+import { ModelEditReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -143,6 +144,7 @@ export function createModelEditCommand(syntax: CommandSyntax) {
               allowRename: options.allowRename === true,
             },
           },
+          ModelEditReplySchema,
         );
         const renderer = createModelEditRenderer(cliCtx.outputMode);
         renderer.handlers().completed({

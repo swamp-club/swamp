@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { ServeReloadReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import {
   createContext,
@@ -101,6 +102,7 @@ export const reloadCommand = new Command()
       const response = await requestServerResponse<ServeReloadResponse>(
         { server, ...(token ? { token } : {}) },
         { type: "serve.reload" },
+        ServeReloadReplySchema,
       );
 
       if (!response.success) {

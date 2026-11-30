@@ -41,6 +41,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { AccessTokenListResponse } from "../../serve/protocol.ts";
+import { AccessTokenListReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -72,6 +73,7 @@ export const accessTokenListCommand = withRemoteOptions(
     const response = await requestServerResponse<AccessTokenListResponse>(
       { server, token },
       { type: "access.token.list", payload: {} },
+      AccessTokenListReplySchema,
     );
     renderServerTokenList(
       response.data as unknown as ServerTokenListData,

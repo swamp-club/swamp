@@ -49,6 +49,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { ModelMethodHistoryGetResponse } from "../../serve/protocol.ts";
+import { ModelOutputGetReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -76,6 +77,7 @@ export async function modelMethodHistoryGetAction(
         type: "model.method.history.get",
         payload: { outputIdOrModelName },
       },
+      ModelOutputGetReplySchema,
     );
     renderModelOutputGet(
       response.data as unknown as ModelOutputGetData,

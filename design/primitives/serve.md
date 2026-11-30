@@ -261,11 +261,15 @@ Everything below shares the one listener, dispatched in table order
 | HTTP GET | `/apps/<launch-id>/*` | the launch id; no credential is read | An enabled app's build, sandboxed by its response headers. See [apps](../surfaces/apps.md) |
 | HTTP GET | `/dashboard`, `/dashboard/*` | none for assets (the SPA logs in itself) | Static files from `packages/dashboard/dist`, SPA fallback to `index.html`; without the dist, 404 "Dashboard assets not available in this build" |
 
-The CLI checks a reply against a schema from `src/serve/reply_schemas.ts` where
-its command passes one. A schema requires only what the command or its renderer
-reads, so an older serve's reply still passes, and the reply itself is used, not
-a parsed copy. A mismatch is `malformed_server_reply`: the request may have
-taken effect, and it is neither retried nor reported as an unreachable serve.
+The CLI checks every reply against a schema from `src/serve/reply_schemas.ts`;
+a reply sent in parts has its summary and each part checked.
+`integration/server_reply_schema_rules_test.ts` fails on a request that passes
+none. A schema requires only what the command or its renderer reads, so an older
+serve's reply still passes, and the reply itself is used, not a parsed copy. A
+mismatch is `malformed_server_reply`. It is neither retried nor reported as an
+unreachable serve, and it says the request may have taken effect unless the
+request type is in `READ_REQUEST_TYPES` (`src/cli/remote_run.ts`), which a test
+keeps apart from serve's write requests.
 
 `/auth/dashboard/session` does not spend the IP burst, so traffic on other
 routes from the same address (a NAT, a proxy without `--trust-proxy`, a page on

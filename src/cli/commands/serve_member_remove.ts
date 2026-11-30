@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { MemberRemoveReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import {
   createContext,
@@ -72,6 +73,7 @@ export const serveMemberRemoveCommand = withRemoteOptions(
     const response = await requestServerResponse<FederationMemberResponse>(
       { server, token },
       { type: "federation.member.remove", payload: { name } },
+      MemberRemoveReplySchema,
     );
     renderMemberRemove(response, cliCtx.outputMode);
     return;

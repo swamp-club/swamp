@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { MemberTokenCreateReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import {
   createContext,
@@ -95,6 +96,7 @@ export const serveMemberTokenCreateCommand = withRemoteOptions(
     >(
       { server, token },
       { type: "federation.token.create", payload: { name, durationMs } },
+      MemberTokenCreateReplySchema,
     );
     renderMemberTokenCreate(response, cliCtx.outputMode);
     return;

@@ -50,6 +50,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { ModelGetResponse } from "../../serve/protocol.ts";
+import { ModelGetReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -102,6 +103,7 @@ export function createModelGetCommand(syntax: CommandSyntax) {
             type: "model.get",
             payload: { modelIdOrName },
           },
+          ModelGetReplySchema,
         );
         renderModelGet(
           response.data as unknown as ModelGetData,

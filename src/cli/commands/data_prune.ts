@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { DataPruneReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import {
@@ -94,6 +95,7 @@ export const dataPruneCommand = withRemoteOptions(
         type: "data.prune",
         payload: { dryRun: !!options.dryRun },
       },
+      DataPruneReplySchema,
     );
     const renderer = createDataPruneRenderer(cliCtx.outputMode);
     renderer.handlers().completed({

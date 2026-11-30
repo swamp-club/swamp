@@ -26,6 +26,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { AuditReportResponse } from "../../serve/protocol.ts";
+import { AuditReportReplySchema } from "../../serve/reply_schemas.ts";
 import { renderAuditReport } from "../../presentation/output/audit_report_output.ts";
 import { UserError } from "../../domain/errors.ts";
 import { COMPLIANCE_REPORTS } from "../../domain/serve_audit/audit_compliance_reports.ts";
@@ -120,6 +121,7 @@ export const auditReportCommand = withRemoteOptions(
         to: options.until,
       },
     },
+    AuditReportReplySchema,
   );
 
   renderAuditReport(response, ctx.outputMode);

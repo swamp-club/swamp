@@ -56,6 +56,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { AccessTokenMintResponse } from "../../serve/protocol.ts";
+import { AccessTokenMintReplySchema } from "../../serve/reply_schemas.ts";
 import { TOKEN_SECRETS_VAULT_NAME } from "../../domain/vaults/control_plane_vault_provider.ts";
 import { initializeControlPlaneVaultForCli } from "../control_plane_vault.ts";
 import {
@@ -151,6 +152,7 @@ export const accessTokenMintCommand = withRemoteOptions(
           durationMs,
         },
       },
+      AccessTokenMintReplySchema,
     );
     renderServerTokenCreate(
       response.data as unknown as ServerTokenCreateData,

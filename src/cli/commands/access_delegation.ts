@@ -51,6 +51,10 @@ import type {
   AccessDelegationEndResponse,
   AccessDelegationListResponse,
 } from "../../serve/protocol.ts";
+import {
+  DelegationEndReplySchema,
+  DelegationListReplySchema,
+} from "../../serve/reply_schemas.ts";
 import { runCommandInRootUnit } from "../command_root_unit.ts";
 import {
   createContext,
@@ -122,6 +126,7 @@ async function listDelegations(
       "delegations",
       { server, token },
       { type: "access.delegation.list", payload: filter },
+      DelegationListReplySchema,
     );
     return response.data as unknown as DelegationListData;
   }
@@ -295,6 +300,7 @@ const accessDelegationEndCommand = withRemoteOptions(
       "ending delegations",
       { server, token },
       { type: "access.delegation.end", payload: { id } },
+      DelegationEndReplySchema,
     );
     renderDelegationEnded(
       response.data as unknown as DelegationEndData,

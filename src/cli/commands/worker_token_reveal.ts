@@ -46,6 +46,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { WorkerTokenRevealResponse } from "../../serve/protocol.ts";
+import { WorkerTokenRevealReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -101,6 +102,7 @@ rotation printed when its output was lost, rather than rotating again.`,
       "revealing a worker token",
       { server, token },
       { type: "worker.token.reveal", payload: { name } },
+      WorkerTokenRevealReplySchema,
     );
     renderWorkerTokenReveal(
       response.data as unknown as WorkerTokenRevealData,

@@ -62,6 +62,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { ModelSearchResponse } from "../../serve/protocol.ts";
+import { ModelSearchReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -123,6 +124,7 @@ export async function modelSearchAction(
         type: "model.search",
         payload: { query, includeInternal },
       },
+      ModelSearchReplySchema,
     );
     // a remote search prints a plain list and never starts the picker.
     const renderer = createModelSearchRenderer(

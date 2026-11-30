@@ -46,6 +46,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { ModelMethodHistoryLogsResponse } from "../../serve/protocol.ts";
+import { ModelMethodHistoryLogsReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -103,6 +104,7 @@ export function createModelMethodHistoryLogsCommand(syntax: CommandSyntax) {
             tail: options.tail as number | undefined,
           },
         },
+        ModelMethodHistoryLogsReplySchema,
       );
       const renderer = createModelMethodHistoryLogsRenderer(cliCtx.outputMode);
       await consumeStream(

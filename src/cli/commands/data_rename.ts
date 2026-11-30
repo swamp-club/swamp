@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { DataRenameReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import {
@@ -117,6 +118,7 @@ export const dataRenameCommand = withRemoteOptions(
             newName: newName!,
           },
         },
+        DataRenameReplySchema,
       );
       const renderer = createDataRenameRenderer(cliCtx.outputMode);
       await consumeStream(

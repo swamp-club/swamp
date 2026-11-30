@@ -71,6 +71,10 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { WorkerPruneResponse } from "../../serve/protocol.ts";
+import {
+  WorkerPrunePreviewReplySchema,
+  WorkerPruneReplySchema,
+} from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -134,6 +138,7 @@ export const workerPruneCommand = withRemoteOptions(
         type: "worker.prune",
         payload: { gracePeriodMs, dryRun },
       },
+      dryRun ? WorkerPrunePreviewReplySchema : WorkerPruneReplySchema,
     );
     const data = response.data as Record<string, unknown>;
     if (dryRun && Array.isArray(data.prunable)) {

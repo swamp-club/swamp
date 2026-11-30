@@ -73,6 +73,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { ModelDeleteResponse } from "../../serve/protocol.ts";
+import { ModelDeleteReplySchema } from "../../serve/reply_schemas.ts";
 import { promptConfirmation } from "../prompt_helpers.ts";
 
 // deno-lint-ignore no-explicit-any
@@ -132,6 +133,7 @@ export function createModelDeleteCommand(syntax: CommandSyntax) {
             type: "model.delete",
             payload: { modelIdOrName, force },
           },
+          ModelDeleteReplySchema,
         );
         const renderer = createModelDeleteRenderer(
           cliCtx.outputMode,
