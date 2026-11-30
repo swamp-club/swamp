@@ -471,6 +471,7 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   "src/serve/datastore_locks.ts -> src/domain/datastore_v3/commit_store.ts",
   "src/serve/datastore_locks.ts -> src/domain/datastore_v3/partition_key.ts",
   "src/serve/datastore_locks.ts -> src/domain/datastore_v3/persisted_lease.ts",
+  "src/serve/datastore_locks.ts -> src/domain/datastore_v3/takeover_grace.ts",
   "src/serve/datastore_locks.ts -> src/domain/datastore_v3/writer_lease.ts",
   "src/cli/commands/datastore_lock.ts -> src/infrastructure/datastore_v3/serve_upstream_registry.ts",
   "src/cli/commands/datastore_status.ts -> src/infrastructure/datastore_v3/serve_upstream_registry.ts",
