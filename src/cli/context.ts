@@ -32,6 +32,7 @@ import { SWAMP_MARKER_FILE } from "../infrastructure/persistence/paths.ts";
 import { CLUB_API_KEY_FILE_FLAG } from "../infrastructure/persistence/api_key_source.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import type { OutputMode } from "../presentation/output/output.ts";
+import { consumesNextArg } from "./boolean_flags.ts";
 
 export type Verbosity = "quiet" | "normal" | "verbose";
 
@@ -551,14 +552,24 @@ function declaresClubApiKeyFile(
 ): boolean {
   if (commandInfo.command === "auth") {
     return commandInfo.subcommand === "oauth-client" &&
-      args[args.indexOf("oauth-client") + 1] === "register";
+      commandWords(args)[2] === "register";
   }
   if (commandInfo.command !== "serve") return false;
   const sub = commandInfo.subcommand;
   if (sub === undefined || sub === "check-config") return true;
-  const after = args.slice(args.indexOf(sub) + 1);
+  const after = commandWords(args).slice(2);
   if (sub === "daemon") return after[0] === "enable";
   return sub === "host" && after[0] === "daemon" && after[1] === "enable";
+}
+
+/** the words of the command line, without its options and their values */
+function commandWords(args: string[]): string[] {
+  const words: string[] = [];
+  for (let i = 0; i < args.length && args[i] !== "--"; i++) {
+    if (!args[i].startsWith("-")) words.push(args[i]);
+    else if (consumesNextArg(args[i], args[i + 1])) i++;
+  }
+  return words;
 }
 
 export function resolveExtensionsDir(

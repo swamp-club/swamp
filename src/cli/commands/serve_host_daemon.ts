@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { Command } from "@cliffy/command";
-import { DELIMITER, dirname, isAbsolute, join, resolve } from "@std/path";
+import { DELIMITER, isAbsolute, join, resolve } from "@std/path";
 import { createContext, type GlobalOptions } from "../context.ts";
 import { groupCommandAction } from "../group_action.ts";
 import { escapeControlCharacters } from "../../domain/control_characters.ts";
@@ -33,9 +33,16 @@ import {
 import {
   API_KEY_FILE_ENV,
   CLUB_API_KEY_FILE_FLAG,
+  readCredentialFile,
 } from "../../infrastructure/persistence/api_key_source.ts";
 import { acquireHostStateLock } from "../../infrastructure/persistence/host_state_lock.ts";
+import {
+  type Lstat,
+  RootOnlyPaths,
+  type SharedPath,
+} from "../../infrastructure/persistence/root_only_path.ts";
 import type { LaunchdMode } from "../../infrastructure/update/launchd_scheduler.ts";
+import { readHostedRegistry } from "../../libswamp/workspace/hosted_roster.ts";
 import {
   type HostDaemonEnabledData,
   renderDaemonDisabled,
@@ -92,38 +99,57 @@ export function servicePath(shellPath: string | undefined): string | null {
   return entries.length === 0 ? null : entries.join(DELIMITER);
 }
 
-/** the uid owning the path, or its nearest folder that exists; null where files have none */
-export type OwnerLookup = (path: string) => Promise<number | null>;
+// what another user can change or replace, a root service would run as root
+function requireRootOnly(
+  what: string,
+  shared: SharedPath | null,
+  fix = "",
+): void {
+  if (shared === null) return;
+  throw markErrorPaths(
+    new UserError(
+      `A system-wide host runs as root, but ${what} is not root's alone: ${shared.path} ${shared.reason}. The host would run that user's code as root, or leave files there that user cannot change.${fix}\n\n` +
+        `  Option 1: Use --user to install as that user's own service (on Linux, loginctl enable-linger starts it at boot)\n` +
+        `  Option 2: Run with sudo -H, and keep every folder the host uses, and the folders above it, owned and writable by root alone`,
+    ),
+    [shared.path],
+  );
+}
 
-export const nearestOwner: OwnerLookup = async (path) => {
-  let current = resolve(path);
-  while (true) {
-    try {
-      return (await Deno.stat(current)).uid;
-    } catch (error) {
-      if (!(error instanceof Deno.errors.NotFound)) throw error;
-    }
-    const parent = dirname(current);
-    if (parent === current) return null;
-    current = parent;
-  }
-};
-
-// a root service would leave root-owned files in another user's registry
-async function requireServiceOwnsDirs(
-  dirs: readonly string[],
-  ownerOf: OwnerLookup,
+/** the folders whose code the host would run, and where it makes more */
+async function requireRootOnlyWorkspaces(
+  rootFolder: string,
+  config: HostConfig,
+  dirs: { readonly dataDir: string; readonly configDir: string },
+  paths: RootOnlyPaths,
 ): Promise<void> {
-  for (const dir of dirs) {
-    const owner = await ownerOf(dir);
-    if (owner === null || owner === 0) continue;
-    throw markErrorPaths(
-      new UserError(
-        `A system-wide host runs as root, but ${dir} belongs to uid ${owner}, so the host would run that user's code as root, or leave files there that user cannot change.\n\n` +
-          `  Option 1: Use --user to install as that user's own service (on Linux, loginctl enable-linger starts it at boot)\n` +
-          `  Option 2: Run with sudo -H, and keep every folder in host.yaml and workspaces.dir root's own`,
-      ),
-      [dir],
+  requireRootOnly(
+    `the state dir ${config.stateDir}`,
+    await paths.findSharedInside(config.stateDir),
+  );
+  const parent = await hostConfiguredParent(dirs.configDir)();
+  if (parent !== undefined) {
+    requireRootOnly(
+      `workspaces.dir ${parent}`,
+      await paths.findShared(parent),
+    );
+  }
+  requireRootOnly(
+    `the host's root ${rootFolder}`,
+    await paths.findSharedInside(rootFolder),
+  );
+
+  const read = await readHostedRegistry(hostWorkspaceStore(dirs));
+  if (read.kind === "unreadable") {
+    throw new UserError(
+      `The workspace registry cannot be read, so a system-wide host, which runs as root, cannot tell whose workspaces it would serve: ${read.reason}`,
+    );
+  }
+  for (const entry of read.registry?.list() ?? []) {
+    requireRootOnly(
+      `the registered workspace ${entry.name} at ${entry.path}`,
+      await paths.findSharedInside(entry.path),
+      ` To keep it out of this host, run swamp workspace remove ${entry.name}.`,
     );
   }
 }
@@ -138,7 +164,7 @@ export interface EnableHostDaemonInput {
     ServiceScheduler<HostServiceConfig>,
     "enable" | "disable"
   >;
-  readonly ownerOf?: OwnerLookup;
+  readonly lstat?: Lstat;
 }
 
 // a host run by hand would make the service exit on every start
@@ -167,10 +193,24 @@ export async function enableHostDaemon(
   const dataDir = env.SWAMP_HOME;
   const configDir = env.SWAMP_CONFIG_DIR;
   const system = input.mode === "daemon";
-  const ownerOf = input.ownerOf ?? nearestOwner;
+  const apiKeyFile = input.clubApiKeyFile === undefined
+    ? null
+    : resolve(input.clubApiKeyFile);
+  // the flag is read here too: the command line's own pre-read may not see it
+  if (apiKeyFile !== null) {
+    readCredentialFile(apiKeyFile, CLUB_API_KEY_FILE_FLAG);
+  }
+  const rootOnly = system ? new RootOnlyPaths(input.lstat) : null;
   // before host.yaml may be created in one of them
-  if (system) {
-    await requireServiceOwnsDirs([dataDir, configDir], ownerOf);
+  if (rootOnly !== null) {
+    requireRootOnly(
+      `the data dir ${dataDir}`,
+      await rootOnly.findSharedInside(dataDir),
+    );
+    requireRootOnly(
+      `the config dir ${configDir}`,
+      await rootOnly.findSharedInside(configDir),
+    );
   }
 
   const { layout, text, created } = await locateHostYaml({
@@ -180,11 +220,12 @@ export async function enableHostDaemon(
   const config = HostConfig.parse(text, layout);
   await checkHostConfig(config);
   const root = await hostRoot(config, dataDir, configDir);
-  if (system) {
-    const parent = await hostConfiguredParent(configDir)();
-    await requireServiceOwnsDirs(
-      parent === undefined ? [root.folder] : [root.folder, parent],
-      ownerOf,
+  if (rootOnly !== null) {
+    await requireRootOnlyWorkspaces(
+      root.folder,
+      config,
+      { dataDir, configDir },
+      rootOnly,
     );
   }
 
@@ -223,9 +264,6 @@ export async function enableHostDaemon(
   const path = system ? null : servicePath(input.shellPath);
   const serviceEnv: Record<string, string> = { ...env };
   if (path !== null) serviceEnv.PATH = path;
-  const apiKeyFile = input.clubApiKeyFile === undefined
-    ? null
-    : resolve(input.clubApiKeyFile);
   if (apiKeyFile !== null) serviceEnv[API_KEY_FILE_ENV] = apiKeyFile;
 
   await input.scheduler.disable();

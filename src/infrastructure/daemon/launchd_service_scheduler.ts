@@ -27,7 +27,7 @@ import type {
   ServiceScheduler,
   ServiceStatus,
 } from "../../domain/serve/service_scheduler.ts";
-import { UserError } from "../../domain/errors.ts";
+import { markErrorPaths, UserError } from "../../domain/errors.ts";
 import type { LaunchdMode } from "../update/launchd_scheduler.ts";
 import { escapeXml } from "../update/launchd_scheduler.ts";
 import { atomicWriteTextFile } from "../persistence/atomic_write.ts";
@@ -198,6 +198,11 @@ ${content.args.join("\n")}
 `;
 }
 
+function jobNumber(printed: string, key: string): number | undefined {
+  const match = printed.match(new RegExp(`^\\t${key} = (-?\\d+)`, "m"));
+  return match === null ? undefined : parseInt(match[1], 10);
+}
+
 async function getUid(): Promise<string> {
   const cmd = new Deno.Command("id", {
     args: ["-u"],
@@ -262,7 +267,24 @@ export class LaunchdServiceScheduler<C> implements ServiceScheduler<C> {
     });
     await cmd.output();
 
-    await Deno.remove(path).catch(() => {});
+    try {
+      await Deno.remove(path);
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) {
+        throw markErrorPaths(
+          new UserError(
+            `The launchd job ${this.job.label} is still installed: ${path} could not be removed: ${
+              error instanceof Error ? error.message : String(error)
+            }${
+              this.mode === "daemon"
+                ? "\n\n  Option 1: Run with sudo for the system-wide service\n  Option 2: Use --user for the per-user service"
+                : ""
+            }`,
+          ),
+          [path],
+        );
+      }
+    }
     if (this.job.awaitsExit) await this.waitUntilUnloaded(domain);
   }
 
@@ -287,11 +309,11 @@ export class LaunchdServiceScheduler<C> implements ServiceScheduler<C> {
   }
 
   async status(): Promise<ServiceStatus> {
-    const path = this.plistPath;
+    let enabled = true;
     try {
-      await Deno.stat(path);
+      await Deno.stat(this.plistPath);
     } catch {
-      return { enabled: false, running: false };
+      enabled = false;
     }
 
     const domain = await this.launchctlDomain();
@@ -303,18 +325,18 @@ export class LaunchdServiceScheduler<C> implements ServiceScheduler<C> {
     const result = await cmd.output();
     const output = new TextDecoder().decode(result.stdout);
 
-    const running = result.success;
-    let pid: number | undefined;
-    const pidMatch = output.match(/pid\s*=\s*(\d+)/);
-    if (pidMatch) {
-      pid = parseInt(pidMatch[1], 10);
-    }
+    if (!enabled && !result.success) return { enabled, running: false };
 
+    // a loaded job has no pid between a crash and its next start; nested blocks indent deeper
+    const pid = jobNumber(output, "pid");
+    const lastExitCode = jobNumber(output, "last exit code");
     return {
-      enabled: true,
-      running,
+      enabled,
+      running: pid !== undefined,
       pid,
       logPath: serveLogDir(this.mode),
+      ...(lastExitCode === undefined ? {} : { lastExitCode }),
+      ...(enabled ? {} : { leftover: true }),
     };
   }
 

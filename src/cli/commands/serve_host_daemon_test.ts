@@ -23,16 +23,31 @@ import {
   assertRejects,
   assertStringIncludes,
 } from "@std/assert";
-import { DELIMITER, isAbsolute, join, resolve } from "@std/path";
+import {
+  DELIMITER,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+} from "@std/path";
 import type { HostServiceConfig } from "../../domain/serve/service_config.ts";
 import { UserError } from "../../domain/errors.ts";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 import { acquireHostStateLock } from "../../infrastructure/persistence/host_state_lock.ts";
-import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
+import {
+  assertPathEquals,
+  withMockedEnv,
+} from "../../infrastructure/persistence/path_test_helpers.ts";
+import type {
+  Lstat,
+  PathStat,
+} from "../../infrastructure/persistence/root_only_path.ts";
 import {
   PREFERENCES_FILE_NAME,
   WorkspacePreferencesFileRepository,
 } from "../../infrastructure/persistence/workspace_preferences_file_repository.ts";
+import { WorkspaceRegistryFileRepository } from "../../infrastructure/persistence/workspace_registry_file_repository.ts";
 import { DEFAULT_HOST_YAML } from "../../serve/host/default_host_yaml.ts";
 import { ROOT_WORKSPACE_NAME } from "../../serve/host/root_workspace.ts";
 import { DEFAULT_STOP_GRACE_MS } from "../../serve/host/supervisor.ts";
@@ -40,7 +55,6 @@ import {
   enableHostDaemon,
   type EnableHostDaemonInput,
   hostStopTimeoutSeconds,
-  nearestOwner,
   servicePath,
 } from "./serve_host_daemon.ts";
 
@@ -62,6 +76,23 @@ class FakeScheduler {
     this.onDisable();
     return Promise.resolve();
   }
+}
+
+/** the real files, as if root alone owned them, with the named exceptions */
+function rootsOwn(
+  except: Record<string, Partial<PathStat>> = {},
+): Lstat {
+  return async (path) => {
+    const { isDirectory, isSymlink } = await Deno.lstat(path);
+    return {
+      isDirectory,
+      isSymlink,
+      uid: 0,
+      gid: 0,
+      mode: isDirectory ? 0o755 : 0o644,
+      ...except[path],
+    };
+  };
 }
 
 interface Fixture {
@@ -201,7 +232,7 @@ Deno.test("enableHostDaemon: a system-wide service keeps the system's PATH and n
     const enabled = await f.enable({
       mode: "daemon",
       shellPath: resolve("bin"),
-      ownerOf: () => Promise.resolve(0),
+      lstat: rootsOwn(),
     });
     assertEquals(Object.keys(f.scheduler.enabled!.env).sort(), [
       "SWAMP_CONFIG_DIR",
@@ -217,12 +248,12 @@ Deno.test("enableHostDaemon: a system-wide service keeps the system's PATH and n
 Deno.test("enableHostDaemon: a system-wide service refuses another user's dirs before creating anything there", async () => {
   for (const foreign of ["data", "config"]) {
     await withFixture(async (f) => {
+      await Deno.mkdir(join(f.dir, foreign));
       const message = await refused(
         f,
         f.enable({
           mode: "daemon",
-          ownerOf: (path) =>
-            Promise.resolve(path === join(f.dir, foreign) ? 1000 : 0),
+          lstat: rootsOwn({ [join(f.dir, foreign)]: { uid: 1000 } }),
         }),
       );
       assertStringIncludes(message, "belongs to uid 1000");
@@ -254,7 +285,7 @@ Deno.test("enableHostDaemon: a system-wide service refuses a root repo or worksp
         f,
         f.enable({
           mode: "daemon",
-          ownerOf: (path) => Promise.resolve(path === foreign ? 1000 : 0),
+          lstat: rootsOwn({ [foreign]: { uid: 1000 } }),
         }),
       );
       assertStringIncludes(message, foreign);
@@ -267,7 +298,7 @@ Deno.test("enableHostDaemon: the auth mode none warning of a system-wide service
   await withFixture(async (f) => {
     const { warnings } = await f.enable({
       mode: "daemon",
-      ownerOf: () => Promise.resolve(0),
+      lstat: rootsOwn(),
     });
     assertStringIncludes(warnings[0], "run code as root");
   });
@@ -275,32 +306,114 @@ Deno.test("enableHostDaemon: the auth mode none warning of a system-wide service
 
 Deno.test("enableHostDaemon: a user service never asks who owns the dirs", async () => {
   await withFixture(async (f) => {
-    await f.enable({ ownerOf: () => Promise.reject(new Error("asked")) });
+    await f.enable({ lstat: () => Promise.reject(new Error("asked")) });
     assertEquals(f.scheduler.events, ["disable", "enable"]);
   });
 });
 
-Deno.test({
-  name:
-    "nearestOwner: a folder not there yet has the owner of its nearest parent",
-  ignore: Deno.build.os === "windows",
-  fn: async () => {
-    const dir = await Deno.makeTempDir();
-    try {
-      const owner = (await Deno.stat(dir)).uid;
-      assertEquals(await nearestOwner(join(dir, "a", "b")), owner);
-    } finally {
-      await Deno.remove(dir, { recursive: true });
+async function register(
+  f: Fixture,
+  name: string,
+  path: string,
+): Promise<void> {
+  await Deno.mkdir(f.configDir, { recursive: true });
+  await new WorkspaceRegistryFileRepository(f.configDir).update((registry) =>
+    registry.register({
+      name,
+      path,
+      origin: "imported",
+      createdAt: "2026-01-01T00:00:00.000Z",
+    })
+  );
+}
+
+Deno.test("enableHostDaemon: a system-wide service refuses a registered workspace another user can change", async () => {
+  const cases: [string, (repo: string) => Record<string, Partial<PathStat>>][] =
+    [
+      ["belongs to uid 1000", (repo) => ({ [repo]: { uid: 1000 } })],
+      ["belongs to uid 1000", (repo) => ({ [dirname(repo)]: { uid: 1000 } })],
+      [
+        "belongs to uid 1000",
+        (repo) => ({ [join(repo, ".swamp", "serve.yaml")]: { uid: 1000 } }),
+      ],
+      ["writable by every user", (repo) => ({ [repo]: { mode: 0o777 } })],
+      [
+        "writable by group 50",
+        (repo) => ({ [repo]: { mode: 0o775, gid: 50 } }),
+      ],
+    ];
+  for (const [reason, except] of cases) {
+    await withFixture(async (f) => {
+      const repo = await f.repo(join("theirs", "repo"), "token");
+      await register(f, "theirs", repo);
+      const message = await refused(
+        f,
+        f.enable({ mode: "daemon", lstat: rootsOwn(except(repo)) }),
+      );
+      assertStringIncludes(message, "registered workspace theirs");
+      assertStringIncludes(message, reason);
+      assertStringIncludes(message, "swamp workspace remove theirs");
+      assertEquals(
+        f.scheduler.events,
+        [],
+        "the installed service is untouched",
+      );
+
+      await f.enable({ mode: "daemon", lstat: rootsOwn() });
+      assertEquals(f.scheduler.events, ["disable", "enable"]);
+    });
+  }
+});
+
+Deno.test("enableHostDaemon: a system-wide service refuses a registry it cannot read, and a user service leaves it to the host", async () => {
+  await withFixture(async (f) => {
+    const own = await f.repo("own", "token");
+    await f.writeHostYaml(
+      `address: http://127.0.0.1:8080\nroot: ${yamlPath(own)}\n`,
+    );
+    await register(f, "own", own);
+    for await (const entry of Deno.readDir(f.configDir)) {
+      if (entry.name !== "host.yaml") {
+        await Deno.writeTextFile(join(f.configDir, entry.name), "{ not json");
+      }
     }
-  },
+    const message = await refused(
+      f,
+      f.enable({ mode: "daemon", lstat: rootsOwn() }),
+    );
+    assertStringIncludes(message, "registry cannot be read");
+    await f.enable();
+    assertEquals(f.scheduler.events, ["disable", "enable"]);
+  });
+});
+
+Deno.test("enableHostDaemon: refuses a missing or empty API key file before the installed service is touched", async () => {
+  await withFixture(async (f) => {
+    const missing = join(f.dir, "missing");
+    assertStringIncludes(
+      await refused(f, f.enable({ clubApiKeyFile: missing })),
+      "file not found",
+    );
+    const empty = join(f.dir, "empty");
+    await Deno.writeTextFile(empty, "\n");
+    assertStringIncludes(
+      await refused(f, f.enable({ clubApiKeyFile: empty })),
+      "is empty",
+    );
+    assertEquals(f.scheduler.events, []);
+  });
 });
 
 Deno.test("enableHostDaemon: the API key file reaches the service by absolute path", async () => {
   await withFixture(async (f) => {
-    const enabled = await f.enable({ clubApiKeyFile: "secrets/key" });
+    const key = join(f.dir, "key");
+    await Deno.writeTextFile(key, "k\n");
+    const enabled = await f.enable({
+      clubApiKeyFile: relative(Deno.cwd(), key),
+    });
     const path = f.scheduler.enabled!.env.SWAMP_API_KEY_FILE;
     assert(isAbsolute(path));
-    assertEquals(path, resolve("secrets/key"));
+    assertPathEquals(path, key);
     assertEquals(enabled.apiKeyFile, path);
   });
 });

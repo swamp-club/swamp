@@ -172,6 +172,35 @@ Deno.test("renderDaemonStatus: log mode shows stopped when enabled but not runni
   assertStringIncludes(stripped, "stopped");
 });
 
+Deno.test("renderDaemonStatus: a service held without its definition is not reported as only not configured", () => {
+  const leftover = { enabled: false, leftover: true };
+  const draining = stripAnsiCode(
+    captureLogs(() =>
+      renderDaemonStatus({ ...leftover, running: true, pid: 7 }, "log", "user")
+    ),
+  );
+  assertStringIncludes(draining, "still running as PID 7");
+  assertStringIncludes(
+    stripAnsiCode(
+      captureLogs(() =>
+        renderDaemonStatus({ ...leftover, running: false }, "log", "user")
+      ),
+    ),
+    "the service manager still holds it",
+  );
+});
+
+Deno.test("renderDaemonStatus: a stopped service tells how its last run ended", () => {
+  const output = captureLogs(() =>
+    renderDaemonStatus(
+      { enabled: true, running: false, lastExitCode: 1 },
+      "log",
+      "user",
+    )
+  );
+  assertStringIncludes(stripAnsiCode(output), "Last exit: 1");
+});
+
 const hostEnabled: HostDaemonEnabledData = {
   serviceMode: "system",
   user: "root",

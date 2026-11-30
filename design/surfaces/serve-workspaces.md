@@ -593,9 +593,20 @@ reported rather than leaving a service that exits on every start.
   children find tools elsewhere only through a systemd drop-in, and launchd has
   no equivalent.
 - **Whose workspaces.** The registry, config dir and data dir are per user. A
-  system-wide host serves root's, says so, and is refused when either dir, its
-  root repo or `workspaces.dir` belongs to another user, whose code it would run
-  as root or where it would leave files that user cannot change.
+  system-wide host serves root's and says so. It would run as root whatever
+  another user can change, so enable refuses it unless root alone can change the
+  data dir, config dir, state dir, root repo and every registered workspace:
+  each file in them, each folder above them, and each link's target
+  (`RootOnlyPaths`). `workspaces.dir` and the folders above it are checked too.
+  Mode bits are read, ACLs are not, and nothing inside the target of a link out
+  of the folder is. The check is enable's: a workspace root imports later is
+  listed and can be resumed without it.
+- **Reporting.** Disable and enable fail when systemd cannot be reached (no user
+  bus, as under cron or `sudo -u`), when it refuses to stop or disable the unit,
+  or when the unit or plist cannot be removed; the definition stays until the
+  service has stopped. A launchd job with no pid is loaded, not running. A
+  service still held after its definition is gone has `leftover: true` in
+  status. Plain serve's daemon shares all of this.
 
 With `--json`, stdout is one JSON object per line: `listening`, `workspaces`
 and `stopped` by `status`, and every log record, the children's stderr

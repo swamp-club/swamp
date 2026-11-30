@@ -165,6 +165,19 @@ export function renderDaemonStatus(
 
   const label = serviceModeLabel(serviceMode);
 
+  if (status.leftover) {
+    writeOutput(
+      `${dim(`Status (${label}):`)} ${yellow("not configured")}, but ${
+        status.running
+          ? `still running${
+            status.pid === undefined ? "" : ` as PID ${status.pid}`
+          }`
+          : "the service manager still holds it"
+      }`,
+    );
+    return;
+  }
+
   if (!status.enabled) {
     writeOutput(
       `${dim(`Status (${label}):`)} ${dim("not configured")}`,
@@ -186,6 +199,9 @@ export function renderDaemonStatus(
   }
   if (status.pid !== undefined) {
     writeOutput(`${dim("PID:")}     ${String(status.pid)}`);
+  }
+  if (!status.running && status.lastExitCode !== undefined) {
+    writeOutput(`${dim("Last exit:")} ${String(status.lastExitCode)}`);
   }
   if (status.logPath) {
     writeOutput(`${dim("Logs:")}    ${status.logPath}`);

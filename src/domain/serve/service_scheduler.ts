@@ -24,6 +24,10 @@ export interface ServiceStatus {
   readonly running: boolean;
   readonly pid?: number;
   readonly logPath?: string;
+  /** of the last run, where the service manager tells it */
+  readonly lastExitCode?: number;
+  /** the definition is gone, but the service manager still holds the service */
+  readonly leftover?: boolean;
 }
 
 export type ServiceRestartOutcome =

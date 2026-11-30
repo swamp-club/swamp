@@ -140,19 +140,29 @@ export const HOST_UNIT: SystemdServiceUnit<HostServiceConfig> = {
 async function systemctl(
   mode: LaunchdMode,
   ...args: string[]
-): Promise<{ success: boolean; stdout: string }> {
+): Promise<{ success: boolean; stdout: string; stderr: string }> {
   const modeArgs = mode === "agent" ? ["--user"] : [];
   const cmd = new Deno.Command("systemctl", {
     args: [...modeArgs, ...args],
     stdout: "piped",
-    stderr: "null",
+    stderr: "piped",
   });
   const result = await cmd.output();
   return {
     success: result.success,
     stdout: new TextDecoder().decode(result.stdout).trim(),
+    stderr: new TextDecoder().decode(result.stderr).trim(),
   };
 }
+
+interface UnitState {
+  readonly active: string;
+  /** empty when systemd finds no unit file */
+  readonly unitFile: string;
+  readonly pid: number | undefined;
+}
+
+const STOPPED_STATES: readonly string[] = ["inactive", "failed"];
 
 export class SystemdServiceScheduler<C> implements ServiceScheduler<C> {
   constructor(
@@ -212,50 +222,104 @@ export class SystemdServiceScheduler<C> implements ServiceScheduler<C> {
   }
 
   async disable(): Promise<void> {
-    await systemctl(this.mode, "disable", "--now", this.serviceUnit);
+    const installed = await this.installed();
+    // asked before anything changes: a manager that cannot be reached cannot stop the unit
+    const state = await this.unitState();
+    if (!STOPPED_STATES.includes(state.active)) {
+      await this.change("stop");
+    }
+    if (installed || state.unitFile !== "") await this.change("disable");
+    try {
+      await Deno.remove(this.unitPath);
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) {
+        throw markErrorPaths(
+          new UserError(
+            `${this.serviceUnit} is stopped, but ${this.unitPath} could not be removed: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          ),
+          [this.unitPath],
+        );
+      }
+    }
     await systemctl(this.mode, "daemon-reload");
+  }
 
-    await Deno.remove(this.unitPath).catch(() => {});
+  private async installed(): Promise<boolean> {
+    try {
+      await Deno.stat(this.unitPath);
+      return true;
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) return false;
+      throw error;
+    }
+  }
+
+  private async unitState(): Promise<UnitState> {
+    const shown = await systemctl(
+      this.mode,
+      "show",
+      "--property=ActiveState,MainPID,UnitFileState",
+      this.serviceUnit,
+    );
+    const property = (name: string) =>
+      shown.stdout.match(new RegExp(`^${name}=(.*)$`, "m"))?.[1].trim() ?? "";
+    const active = property("ActiveState");
+    if (!shown.success || active === "") {
+      throw new UserError(
+        `${
+          this.mode === "agent"
+            ? "This user's systemd manager"
+            : "The systemd manager"
+        } cannot be reached, so the state of ${this.serviceUnit} is not known and nothing was changed${
+          shown.stderr === "" ? "." : `: ${shown.stderr}`
+        }${
+          this.mode === "agent"
+            ? "\n\nRun the command from a login session of this user, or set XDG_RUNTIME_DIR=/run/user/<uid> for it (cron and sudo -u set none)."
+            : ""
+        }`,
+      );
+    }
+    const pid = Number(property("MainPID"));
+    return {
+      active,
+      unitFile: property("UnitFileState"),
+      pid: pid > 0 ? pid : undefined,
+    };
+  }
+
+  private async change(verb: "stop" | "disable"): Promise<void> {
+    const result = await systemctl(this.mode, verb, this.serviceUnit);
+    if (result.success) return;
+    throw new UserError(
+      `systemctl ${verb} ${this.serviceUnit} failed, so the service is still installed${
+        verb === "stop" ? " and may still be running" : ""
+      }${result.stderr === "" ? "." : `: ${result.stderr}`}${
+        this.mode === "daemon"
+          ? "\n\n  Option 1: Run with sudo for the system-wide service\n  Option 2: Use --user for the per-user service"
+          : ""
+      }`,
+    );
   }
 
   async status(): Promise<ServiceStatus> {
-    try {
-      await Deno.stat(this.unitPath);
-    } catch {
-      return { enabled: false, running: false };
-    }
-
-    const isActive = await systemctl(
-      this.mode,
-      "is-active",
-      this.serviceUnit,
-    );
-    const running = isActive.stdout === "active";
-
-    let pid: number | undefined;
-    const showPid = await systemctl(
-      this.mode,
-      "show",
-      "--property=MainPID",
-      this.serviceUnit,
-    );
-    const pidMatch = showPid.stdout.match(/MainPID=(\d+)/);
-    if (pidMatch) {
-      const parsed = parseInt(pidMatch[1], 10);
-      if (parsed > 0) {
-        pid = parsed;
-      }
-    }
+    const enabled = await this.installed();
+    const { active, pid } = await this.unitState();
+    // a draining unit is deactivating and keeps its pid
+    const running = active === "active" || pid !== undefined;
+    if (!enabled && !running) return { enabled: false, running: false };
 
     const logHint = this.mode === "agent"
       ? `journalctl --user -u ${this.unit.name}`
       : `journalctl -u ${this.unit.name}`;
 
     return {
-      enabled: true,
+      enabled,
       running,
       pid,
       logPath: logHint,
+      ...(enabled ? {} : { leftover: true }),
     };
   }
 

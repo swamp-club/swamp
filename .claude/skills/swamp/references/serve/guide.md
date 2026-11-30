@@ -670,7 +670,9 @@ own service beside a `swamp serve daemon`, from `host.yaml` in the config dir.
 Prefer `--user`: it keeps the shell's `PATH`, where a system-wide host runs as
 root, serves root's workspaces and finds tools outside the default `PATH` only
 through a systemd drop-in. Enable refuses a `host.yaml` the host could not start
-from. On macOS a drain past 60 s is cut short.
+from, and a system-wide host when a user other than root can change its dirs or
+any registered workspace. On macOS a drain past 60 s is cut short. Under cron or
+`sudo -u`, a `--user` service needs `XDG_RUNTIME_DIR=/run/user/<uid>`.
 
 `SWAMP_SERVER_TOKEN` requires `SWAMP_SERVER_URL` (or `SWAMP_SERVE_URL`) to scope
 which server the token applies to. Without a server URL, the token is silently

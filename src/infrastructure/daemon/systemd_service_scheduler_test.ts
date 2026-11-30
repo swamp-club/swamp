@@ -17,9 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertStringIncludes } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { assertFalse } from "@std/assert/false";
+import { dirname, join } from "@std/path";
 import { withMockedCommand } from "@swamp-club/swamp-testing";
+import { UserError } from "../../domain/errors.ts";
+import { systemdUnitDir } from "../update/systemd_scheduler.ts";
 import { withMockedEnv } from "../persistence/path_test_helpers.ts";
 import {
   buildHostService,
@@ -248,6 +251,15 @@ Deno.test("SystemdServiceScheduler: serve and the host are separate units", () =
   assertEquals(HOST_UNIT.name, "swamp-serve-host");
 });
 
+function shown(running: boolean) {
+  return {
+    stdout: running
+      ? "ActiveState=active\nMainPID=42\nUnitFileState=enabled\n"
+      : "ActiveState=inactive\nMainPID=0\nUnitFileState=\n",
+    code: 0,
+  };
+}
+
 Deno.test("SystemdServiceScheduler: the host enables, reports and disables only its own unit", async () => {
   const home = await Deno.makeTempDir();
   try {
@@ -255,11 +267,14 @@ Deno.test("SystemdServiceScheduler: the host enables, reports and disables only 
       { HOME: home, XDG_CONFIG_HOME: undefined },
       async () => {
         const scheduler = new SystemdServiceScheduler("agent", HOST_UNIT);
+        let running = false;
         const { calls } = await withMockedCommand((_command, args) => {
           if (args.includes("is-active")) {
-            return { stdout: "active\n", code: 0 };
+            return { stdout: running ? "active\n" : "inactive\n", code: 0 };
           }
-          if (args.includes("show")) return { stdout: "MainPID=42\n", code: 0 };
+          if (args.includes("show")) return shown(running);
+          if (args.includes("enable")) running = true;
+          if (args.includes("stop")) running = false;
           return { stdout: "", code: 0 };
         }, async () => {
           await scheduler.enable(hostConfig);
@@ -284,4 +299,137 @@ Deno.test("SystemdServiceScheduler: the host enables, reports and disables only 
   } finally {
     await Deno.remove(home, { recursive: true });
   }
+});
+
+type Reply = { stdout: string; stderr?: string; code: number };
+
+/** the host's unit file installed, unless told otherwise, under a temp home */
+async function withHostUnit(
+  reply: (args: readonly string[]) => Reply,
+  fn: (
+    scheduler: SystemdServiceScheduler<HostServiceConfig>,
+    unitFile: string,
+  ) => Promise<void>,
+  installed = true,
+): Promise<string[]> {
+  const home = await Deno.makeTempDir();
+  try {
+    return await withMockedEnv(
+      { HOME: home, XDG_CONFIG_HOME: undefined },
+      async () => {
+        const unitFile = join(
+          systemdUnitDir("agent"),
+          "swamp-serve-host.service",
+        );
+        await Deno.mkdir(dirname(unitFile), { recursive: true });
+        if (installed) await Deno.writeTextFile(unitFile, "[Unit]\n");
+        const { calls } = await withMockedCommand(
+          (_command, args) => reply(args),
+          () => fn(new SystemdServiceScheduler("agent", HOST_UNIT), unitFile),
+        );
+        return calls.map((call) =>
+          call.args.find((arg) => !arg.startsWith("--")) ?? ""
+        );
+      },
+    );
+  } finally {
+    await Deno.remove(home, { recursive: true });
+  }
+}
+
+Deno.test("SystemdServiceScheduler: a stop or disable systemd refuses is an error, and the unit stays", async () => {
+  for (const refused of ["stop", "disable"]) {
+    await withHostUnit(
+      (args) =>
+        args.includes("show")
+          ? shown(true)
+          : args.includes(refused)
+          ? { stdout: "", stderr: "Access denied", code: 4 }
+          : { stdout: "", code: 0 },
+      async (scheduler, unitFile) => {
+        for (
+          const call of [
+            () => scheduler.disable(),
+            () => scheduler.enable(hostConfig),
+          ]
+        ) {
+          const error = await assertRejects(call, UserError);
+          assertStringIncludes(error.message, `systemctl ${refused}`);
+          assertStringIncludes(error.message, "Access denied");
+          assertEquals(await Deno.readTextFile(unitFile), "[Unit]\n");
+        }
+      },
+    );
+  }
+});
+
+Deno.test("SystemdServiceScheduler: a systemd that cannot be reached is an error, and changes nothing", async () => {
+  for (const installed of [true, false]) {
+    const verbs = await withHostUnit(
+      () => ({ stdout: "", stderr: "Failed to connect to bus", code: 1 }),
+      async (scheduler, unitFile) => {
+        for (
+          const call of [
+            () => scheduler.disable(),
+            () => scheduler.enable(hostConfig),
+            () => scheduler.status(),
+          ]
+        ) {
+          const error = await assertRejects(call, UserError);
+          assertStringIncludes(error.message, "Failed to connect to bus");
+          assertStringIncludes(error.message, "XDG_RUNTIME_DIR");
+        }
+        assertEquals(
+          await Deno.stat(unitFile).then(() => true, () => false),
+          installed,
+        );
+      },
+      installed,
+    );
+    assertEquals(verbs, ["show", "show", "show"]);
+  }
+});
+
+Deno.test("SystemdServiceScheduler: a unit file that cannot be removed is an error", async () => {
+  await withHostUnit(
+    (args) => args.includes("show") ? shown(false) : { stdout: "", code: 0 },
+    async (scheduler, unitFile) => {
+      await Deno.remove(unitFile);
+      await Deno.mkdir(join(unitFile, "in-the-way"), { recursive: true });
+      const error = await assertRejects(() => scheduler.disable(), UserError);
+      assertStringIncludes(error.message, "could not be removed");
+    },
+  );
+});
+
+Deno.test("SystemdServiceScheduler: a running host whose unit file is gone is reported, and disable stops it", async () => {
+  let running = true;
+  const verbs = await withHostUnit(
+    (args) => {
+      if (args.includes("show")) {
+        return {
+          stdout: running
+            ? "ActiveState=active\nMainPID=42\nUnitFileState=\n"
+            : "ActiveState=inactive\nMainPID=0\nUnitFileState=\n",
+          code: 0,
+        };
+      }
+      if (args.includes("stop")) running = false;
+      return { stdout: "", code: 0 };
+    },
+    async (scheduler) => {
+      const status = await scheduler.status();
+      assertEquals(status.enabled, false);
+      assertEquals(status.running, true);
+      assertEquals(status.pid, 42);
+      assertEquals(status.leftover, true);
+      await scheduler.disable();
+      assertEquals(await scheduler.status(), {
+        enabled: false,
+        running: false,
+      });
+    },
+    false,
+  );
+  assertEquals(verbs, ["show", "show", "stop", "daemon-reload", "show"]);
 });

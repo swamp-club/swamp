@@ -266,6 +266,7 @@ Deno.test("buildHostPlist: runs serve host with no flags, under its own label an
 async function withLaunchd(
   printsLoaded: number,
   fn: () => Promise<void>,
+  printed = "",
 ): Promise<string[]> {
   const home = await Deno.makeTempDir();
   let prints = 0;
@@ -276,7 +277,7 @@ async function withLaunchd(
         withMockedCommand((command, args) => {
           if (command === "id") return { stdout: "501\n", code: 0 };
           if (args[0] === "print") {
-            return { stdout: "", code: prints++ < printsLoaded ? 0 : 113 };
+            return { stdout: printed, code: prints++ < printsLoaded ? 0 : 113 };
           }
           return { stdout: "", code: 0 };
         }, fn),
@@ -340,4 +341,75 @@ Deno.test("LaunchdServiceScheduler: plain serve does not wait for its job to go"
     );
   });
   assertEquals(verbs, ["bootstrap"]);
+});
+
+async function installHostPlist(): Promise<string> {
+  const path = join(
+    homeDirectory(),
+    "Library",
+    "LaunchAgents",
+    "club.swamp.serve-host.plist",
+  );
+  await Deno.mkdir(dirname(path), { recursive: true });
+  await Deno.writeTextFile(path, "");
+  return path;
+}
+
+Deno.test("LaunchdServiceScheduler: a loaded job between crashes is not running, and tells its last exit", async () => {
+  await withLaunchd(
+    100,
+    async () => {
+      await installHostPlist();
+      const status = await new LaunchdServiceScheduler("agent", HOST_JOB, WAIT)
+        .status();
+      assertEquals(status, {
+        enabled: true,
+        running: false,
+        pid: undefined,
+        logPath: serveLogDir("agent"),
+        lastExitCode: 1,
+      });
+    },
+    "x = {\n\tstate = spawn scheduled\n\tlast exit code = 1\n\tblock = {\n\t\tpid = 9\n\t}\n}\n",
+  );
+});
+
+Deno.test("LaunchdServiceScheduler: a job with a pid is running", async () => {
+  await withLaunchd(
+    100,
+    async () => {
+      await installHostPlist();
+      const status = await new LaunchdServiceScheduler("agent", HOST_JOB, WAIT)
+        .status();
+      assertEquals([status.running, status.pid], [true, 42]);
+      assertEquals("lastExitCode" in status, false);
+    },
+    "x = {\n\tstate = running\n\tpid = 42\n\tlast exit code = (never exited)\n}\n",
+  );
+});
+
+Deno.test("LaunchdServiceScheduler: a draining job whose plist is gone is reported", async () => {
+  await withLaunchd(1, async () => {
+    const scheduler = new LaunchdServiceScheduler("agent", HOST_JOB, WAIT);
+    const status = await scheduler.status();
+    assertEquals(
+      [status.enabled, status.running, status.pid, status.leftover],
+      [false, true, 42, true],
+    );
+    assertEquals(await scheduler.status(), { enabled: false, running: false });
+  }, "x = {\n\tstate = SIGTERMed\n\tpid = 42\n}\n");
+});
+
+Deno.test("LaunchdServiceScheduler: a plist that cannot be removed is an error, reported before any wait", async () => {
+  const verbs = await withLaunchd(100, async () => {
+    const path = await installHostPlist();
+    await Deno.remove(path);
+    await Deno.mkdir(join(path, "in-the-way"), { recursive: true });
+    const error = await assertRejects(
+      () => new LaunchdServiceScheduler("agent", HOST_JOB, WAIT).disable(),
+      UserError,
+    );
+    assertStringIncludes(error.message, "could not be removed");
+  });
+  assertEquals(verbs, ["bootout"]);
 });
