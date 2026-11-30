@@ -2126,9 +2126,8 @@ Deno.test("hydrateV3BehaviorPartition and hydrateV3RunPartitions: a lock stops w
   try {
     await waitFor(
       () => signals.length === 2 && signals.every((s) => s.aborted),
-      {
-        timeout: 10_000,
-      },
+      "both locks' budgets to end",
+      { timeoutMs: 10_000 },
     );
   } finally {
     release();
