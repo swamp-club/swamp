@@ -163,7 +163,7 @@ export async function openLocalHubLinkForForget(
     const claimed = await localControlPlaneWriteRefusal(
       resolution,
       () =>
-        "Forget runs only locally: with serve stopped, run 'swamp datastore release', then 'swamp serve hub forget', then claim the datastore again with 'swamp datastore claim'.",
+        "Forget runs only locally: with serve stopped, run 'swamp datastore release', then 'swamp serve hub forget', then claim the datastore again with 'swamp datastore claim --address <url>'.",
     );
     if (claimed !== undefined) throw claimed;
   }

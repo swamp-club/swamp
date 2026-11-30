@@ -624,8 +624,8 @@ export function peekDatastoreOwner(path: string): DatastoreOwner | undefined {
 
 /**
  * The owner the `commits.db` at `path` names, for a check no lease decides:
- * undefined only for an absent file or one from before owners; any other
- * failure throws, so a write it guards is refused rather than let through.
+ * undefined when none is named (an absent file, a store from before owners,
+ * an unclaimed one); a read failure throws, so the guarded write is refused.
  */
 export function readDatastoreOwnerStrict(
   path: string,

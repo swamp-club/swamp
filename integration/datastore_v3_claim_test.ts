@@ -559,9 +559,16 @@ Deno.test("datastore claim: a direct checkout's control-plane writes (join token
       openLocalHubForTokens({ repoDir: repos.repoB, outputMode: "json" });
     await (await hubOf()).createToken("edge-1");
     await (await hubOf()).createToken("edge-2");
+    // a long-lived process keeps one store across a claim
+    const early = await localAppControlPlane(repos.repoB);
+    await early.put("early", new TextEncoder().encode("x"));
     await closeV3Datastores();
 
     await claim(repos.repoA, OWNER);
+    await assertRejects(
+      () => early.put("early", new TextEncoder().encode("y")),
+      DatastoreClaimedError,
+    );
 
     const created = await assertRejects(
       async () => await (await hubOf()).createToken("intruder"),
@@ -617,6 +624,38 @@ Deno.test("datastore claim: a direct checkout's control-plane writes (join token
     assertEquals(
       (await (await hubOf()).listTokens()).map((t) => t.memberName),
       ["edge-1", "edge-2", "edge-3"],
+    );
+  });
+});
+
+Deno.test("datastore claim: when commits.db cannot be read, a direct checkout's control plane still opens and reads, and its writes are refused", async () => {
+  await withV3RowRepos({}, async (repos, datastorePath) => {
+    await closeV3Datastores();
+    const before = await localServeControlPlane(repos.repoB);
+    await before.put("probe", new TextEncoder().encode("x"));
+    await Deno.writeTextFile(
+      commitsDb(datastorePath),
+      "not a sqlite database, long enough to be read as one",
+    );
+
+    const store = await localServeControlPlane(repos.repoB);
+    assertEquals(
+      new TextDecoder().decode((await store.get("probe"))!),
+      "x",
+    );
+    await assertRejects(
+      () => store.put("probe", new TextEncoder().encode("y")),
+      Error,
+      "Could not read whether this v3 datastore is claimed",
+    );
+    await assertRejects(
+      () => store.delete("probe"),
+      Error,
+      "Nothing was changed",
+    );
+    assertEquals(
+      new TextDecoder().decode((await store.get("probe"))!),
+      "x",
     );
   });
 });

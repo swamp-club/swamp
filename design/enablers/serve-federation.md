@@ -507,8 +507,8 @@ unclaimed datastore lets anyone holding its storage credentials create and
 revoke join tokens, and serve warns at start when a hub runs on one. A claimed
 datastore refuses those writes with `datastore_claimed` and points at
 `--server`; reads still work. A v2 filesystem hub has no claim: its local
-writers are the host's operators. `token create` prints the join token once. A refusal carries the
-hub's code (`invalid_name`, `hub_name`, `invalid_duration`, `not_found`,
+writers are the host's operators. `token create` prints the join token once. A
+refusal carries the hub's code (`invalid_name`, `hub_name`, `invalid_duration`, `not_found`,
 `token_not_unused`) in both modes: the `federation.*` request schemas check only
 a name's and a duration's type and leave their values to the hub.
 `src/cli/commands/serve_member*.ts`.

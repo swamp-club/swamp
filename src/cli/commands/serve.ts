@@ -1934,7 +1934,7 @@ export function unclaimedHubWarning(
   claimed: boolean,
 ): string | undefined {
   if (engine !== "v3" || !federationHub || claimed) return undefined;
-  return "This federation hub's v3 datastore is not claimed: a checkout holding its storage credentials can create and revoke join tokens directly, without admin on access:swamp/federation. To send those writes through serve, stop it and run `swamp datastore claim --address <this serve's address>`";
+  return "This federation hub's v3 datastore is not claimed: a checkout holding its storage credentials can create and revoke join tokens directly, without admin on access:swamp/federation. To send those writes through serve, stop it and run `swamp datastore claim --address <this serve's address>`; a claim sends every checkout's direct writes through serve, not only these";
 }
 
 export const serveCommand = new Command()

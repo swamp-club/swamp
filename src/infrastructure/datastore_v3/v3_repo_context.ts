@@ -282,7 +282,7 @@ export async function v3DirectWriteRefusal(
       new UserError(
         `Could not read whether this v3 datastore is claimed from ${path}: ${
           errorMessage(error).replace(/\.+$/, "")
-        }. Nothing was changed; run the command again.`,
+        }. Nothing was changed; run the command again, and if it fails the same way, check that file.`,
       ),
       [path],
     );
@@ -298,7 +298,7 @@ export async function v3DirectWriteRefusal(
 
 /**
  * the shared control plane for a checkout that writes the datastore directly:
- * reads pass, and the first write is refused when the datastore is claimed
+ * reads pass, and a write is refused while the datastore is claimed
  */
 export function v3DirectControlPlaneAt(
   repoDir: string,
@@ -306,13 +306,11 @@ export function v3DirectControlPlaneAt(
   wayOut?: (ownerAddress: string) => string,
 ): WritableDatastoreControlPlaneStore {
   const store = v3ServeControlPlaneAt(config);
-  let checked: Promise<void> | undefined;
-  const allowed = () =>
-    checked ??= v3DirectWriteRefusal(repoDir, config, wayOut).then(
-      (refusal) => {
-        if (refusal !== undefined) throw refusal;
-      },
-    );
+  // every write checks: a long-lived process such as the dashboard must see a later claim
+  const allowed = async () => {
+    const refusal = await v3DirectWriteRefusal(repoDir, config, wayOut);
+    if (refusal !== undefined) throw refusal;
+  };
   return {
     get: (key, options) => store.get(key, options),
     list: (prefix) => store.list(prefix),

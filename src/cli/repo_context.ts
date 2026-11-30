@@ -2342,16 +2342,16 @@ export function runRecordCurrencyOver(
   };
 }
 
-/**
- * a checkout writing through serve has no direct reach to the datastore's
- * control plane, nor does a directory that is no repository; both keep the
- * checkout's .swamp/_control
- */
 export interface LocalControlPlaneOptions {
   /** what a write refused by a v3 datastore's claim tells the user to do instead */
   readonly claimedWayOut?: (ownerAddress: string) => string;
 }
 
+/**
+ * a checkout writing through serve has no direct reach to the datastore's
+ * control plane, nor does a directory that is no repository; both keep the
+ * checkout's .swamp/_control
+ */
 export async function localServeControlPlane(
   repoDir: string,
   options: LocalControlPlaneOptions = {},
@@ -2362,13 +2362,10 @@ export async function localServeControlPlane(
   const resolution = await resolveDatastoreForRepo(repoDir);
   if (resolution.engine === "v3" && resolution.serveUpstream === undefined) {
     const location = await v3LocationOf(resolution);
-    // import what the checkout's serve kept before team mode moves in, as
-    // serve's boot does: a token command run before serve restarts must not
-    // make a new token key that strands the checkout's tokens. The owner
-    // serve's boot already imported a claimed datastore's.
-    if (
-      await v3DirectWriteRefusal(resolution.repoDir, location) === undefined
-    ) {
+    // import what the checkout's serve kept, as serve's boot does: a token
+    // command before serve restarts must not mint a key that strands them. A
+    // claimed or unreadable claim skips it; the store's own write check decides
+    if (await claimAllowsImport(resolution.repoDir, location)) {
       await importCheckoutControlPlane(
         new FileSystemControlPlaneStore(swampPath(resolution.repoDir)),
         v3ServeControlPlaneAt(location),
@@ -2383,7 +2380,19 @@ export async function localServeControlPlane(
   return new FileSystemControlPlaneStore(swampPath(resolution.repoDir));
 }
 
-/** the claim refusal a direct v3 checkout's control-plane write would meet, before anything is opened to write */
+// a read-only command must still open the store, so a claim that cannot be read skips the import
+async function claimAllowsImport(
+  repoDir: string,
+  location: V3DatastoreConfig,
+): Promise<boolean> {
+  try {
+    return await v3DirectWriteRefusal(repoDir, location) === undefined;
+  } catch {
+    return false;
+  }
+}
+
+/** checked before anything is opened to write */
 export async function localControlPlaneWriteRefusal(
   resolution: DatastoreResolutionResult,
   wayOut: (ownerAddress: string) => string,

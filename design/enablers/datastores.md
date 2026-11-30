@@ -10423,11 +10423,11 @@ set `serverAddress` or `SWAMP_SERVE_URL` and run `swamp auth server-login`.
 - Reads stay allowed: read-only opens take no writer hold.
 - A direct checkout's control-plane writes (join tokens, hub links, app
   approvals, schedule pauses, token secrets) take no lease, so
-  `v3DirectControlPlaneAt` checks the claim before the first write instead.
-  It reads `commits.db` read-only and fails closed: an absent file or one from
-  before owners is unclaimed, and any other read failure refuses the write.
-  Being outside the lease, it does not see a claim that lands between the
-  check and the write.
+  `v3DirectControlPlaneAt` checks the claim before each write instead. It
+  reads `commits.db` read-only and fails closed: an absent file or one from
+  before owners is unclaimed, and any other read failure refuses the write
+  while reads go on. Being outside the lease, it does not see a claim that
+  lands between the check and the write.
 - Serve-mode checkouts are unaffected: they never write storage, and serve
   writes as the owner.
 - A checkout's commits still in its outbox when the claim lands stay there:
