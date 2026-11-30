@@ -57,8 +57,8 @@ export const serveHostCommand = new Command()
   .name("host")
   .description(
     "Run one serve per workspace behind a single address (serve workspaces are a preview feature).\n\n" +
-      "Configured by host.yaml in the config dir; the first run creates one listening on 127.0.0.1:8080. " +
-      "Every workspace in the user's workspace registry answers at <address>/w/<name>; its serve runs once swamp serve workspace resume starts it. " +
+      "Configured by host.yaml in the config dir (~/.config/swamp by default); the first run creates one listening on 127.0.0.1:8080. " +
+      "Every workspace in the user's workspace registry, except the root, answers at <address>/w/<name>; its serve runs once swamp serve workspace resume starts it. " +
       "The root answers at the address itself and takes the swamp serve workspace commands; with none named in host.yaml, the host makes one.\n\n" +
       "The root's auth comes from its own .swamp/serve.yaml. While it is in auth mode none, serve's default, anyone on this machine can create, resume and delete workspaces through it and run code as the host's user; set auth.mode there to change that. " +
       "Every workspace sees the host's whole environment, cloud credentials included, so host only workspaces whose teams trust each other and the host's operator.\n\n" +

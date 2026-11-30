@@ -22,10 +22,10 @@ swamp serve host          # add --json for one JSON event per line
 ```
 
 The host takes no flags of its own. It reads `host.yaml` from the swamp config
-dir (`~/.config/swamp`, or `SWAMP_CONFIG_DIR`). The first run creates it,
-listening on `127.0.0.1:8080`, with every other key as a comment. An existing
-file is never replaced, and unknown keys are refused. Restart the host after
-editing it.
+dir (`~/.config/swamp` by default; `SWAMP_CONFIG_DIR`, else `SWAMP_HOME`, moves
+it). The first run creates it, listening on `127.0.0.1:8080` with `address` set
+to match and every other key as a comment. An existing file is never replaced,
+and unknown keys are refused. Restart the host after editing it.
 
 ```yaml
 listen:
@@ -59,10 +59,10 @@ auth:
     - user:alice
 ```
 
-Restart the host to apply it. Off loopback or behind a proxy the host refuses a
-root or workspace in mode `none`, unless `host.yaml` sets
-`allow-unauthenticated-behind-proxy: true` for a proxy that authenticates every
-caller.
+Restart the host to apply it. Off loopback the host always refuses a root or
+workspace in mode `none`. Behind a proxy it refuses one too, unless `host.yaml`
+sets `allow-unauthenticated-behind-proxy: true` for a proxy that authenticates
+every caller.
 
 ## Manage workspaces
 
