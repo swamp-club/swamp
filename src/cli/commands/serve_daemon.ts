@@ -49,6 +49,7 @@ import {
   buildServeDaemonEnv,
   collectServeExtraArgs,
   daemonOAuthEnvWarnings,
+  daemonStopTimeoutWarnings,
   validateServeDaemonArgs,
 } from "./serve_startup_settings.ts";
 
@@ -381,12 +382,19 @@ const daemonEnableCommand = new Command()
   .action(async function (options: AnyOptions) {
     const repoDir = resolveRepoDir(options.repoDir as string | undefined);
     const env = buildServeDaemonEnv();
-    const { authConfig } = validateServeDaemonArgs(options, repoDir, env);
-    const warnings = daemonOAuthEnvWarnings(
-      (name) => Deno.env.get(name),
+    const { authConfig, shutdownDrainTimeoutMs } = validateServeDaemonArgs(
       options,
-      authConfig,
+      repoDir,
+      env,
     );
+    const warnings = [
+      ...daemonOAuthEnvWarnings(
+        (name) => Deno.env.get(name),
+        options,
+        authConfig,
+      ),
+      ...daemonStopTimeoutWarnings(shutdownDrainTimeoutMs, Deno.build.os),
+    ];
     if (authConfig.mode === "oauth" || authConfig.mode === "token") {
       requireAuthenticated("swamp serve is a team feature", "serve:*");
       requireScope("serve:*");

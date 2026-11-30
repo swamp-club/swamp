@@ -17,9 +17,16 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertStringIncludes } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import { dirname, join } from "@std/path";
+import { withMockedCommand } from "@swamp-club/swamp-testing";
+import { UserError } from "../../domain/errors.ts";
+import { withMockedEnv } from "../persistence/path_test_helpers.ts";
 import { assertFalse } from "@std/assert/false";
-import { buildServePlist } from "./launchd_service_scheduler.ts";
+import {
+  buildServePlist,
+  LaunchdServiceScheduler,
+} from "./launchd_service_scheduler.ts";
 import type { ServiceConfig } from "../../domain/serve/service_config.ts";
 
 const baseConfig: ServiceConfig = {
@@ -40,11 +47,11 @@ Deno.test("buildServePlist: includes RunAtLoad", () => {
   assertStringIncludes(plist, "<key>RunAtLoad</key>");
 });
 
-Deno.test("buildServePlist: gives a stopping serve the same 90 s as systemd's default stop timeout", () => {
+Deno.test("buildServePlist: gives a stopping serve the 60 s launchd allows at most", () => {
   const plist = buildServePlist(baseConfig);
   assertStringIncludes(
     plist,
-    "<key>ExitTimeOut</key>\n  <integer>90</integer>",
+    "<key>ExitTimeOut</key>\n  <integer>60</integer>",
   );
 });
 
@@ -156,4 +163,78 @@ Deno.test("buildServePlist: omits extraArgs when not provided", () => {
 Deno.test("buildServePlist: does not include StartInterval", () => {
   const plist = buildServePlist(baseConfig);
   assertFalse(plist.includes("StartInterval"));
+});
+
+async function withHome(
+  fn: (plistPath: string) => Promise<void>,
+): Promise<void> {
+  const home = await Deno.makeTempDir();
+  try {
+    await withMockedEnv(
+      { HOME: home, USERPROFILE: home },
+      () => fn(join(home, "Library", "LaunchAgents", "club.swamp.serve.plist")),
+    );
+  } finally {
+    await Deno.remove(home, { recursive: true });
+  }
+}
+
+function launchctlWith(prints: number, bootstrapCode = 0) {
+  let asked = 0;
+  return (command: string, args: string[]) => {
+    if (command === "id") return { stdout: "501\n", code: 0 };
+    if (args[0] === "print") {
+      return { stdout: "", code: asked++ < prints ? 0 : 113 };
+    }
+    if (args[0] === "bootstrap") {
+      return { stdout: "", stderr: "Input/output error", code: bootstrapCode };
+    }
+    return { stdout: "", code: 0 };
+  };
+}
+
+const enableNow = () =>
+  new LaunchdServiceScheduler("agent", { pollIntervalMs: 0 }).enable(
+    baseConfig,
+  );
+
+Deno.test("LaunchdServiceScheduler.enable: waits for a draining job with no plist to go before bootstrapping", async () => {
+  await withHome(async (plistPath) => {
+    const { calls } = await withMockedCommand(launchctlWith(3), enableNow);
+    const launchctl = calls.filter((c) => c.command === "launchctl");
+    assertEquals(launchctl.map((c) => c.args), [
+      ["print", "gui/501/club.swamp.serve"],
+      ["bootout", "gui/501/club.swamp.serve"],
+      ["print", "gui/501/club.swamp.serve"],
+      ["print", "gui/501/club.swamp.serve"],
+      ["print", "gui/501/club.swamp.serve"],
+      ["bootstrap", "gui/501", plistPath],
+    ]);
+    assertStringIncludes(
+      await Deno.readTextFile(plistPath),
+      "club.swamp.serve",
+    );
+  });
+});
+
+Deno.test("LaunchdServiceScheduler.enable: keeps the old plist and starts nothing when the job never leaves", async () => {
+  await withHome(async (plistPath) => {
+    await Deno.mkdir(dirname(plistPath), { recursive: true });
+    await Deno.writeTextFile(plistPath, "old");
+    const { calls } = await withMockedCommand(
+      launchctlWith(Infinity),
+      () => assertRejects(enableNow, UserError, "did not stop"),
+    );
+    assertEquals(calls.some((c) => c.args[0] === "bootstrap"), false);
+    assertEquals(await Deno.readTextFile(plistPath), "old");
+  });
+});
+
+Deno.test("LaunchdServiceScheduler.enable: a refused bootstrap is a user error with launchctl's reason", async () => {
+  await withHome(async () => {
+    await withMockedCommand(
+      launchctlWith(0, 5),
+      () => assertRejects(enableNow, UserError, "Input/output error"),
+    );
+  });
 });

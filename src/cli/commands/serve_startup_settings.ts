@@ -54,6 +54,8 @@ import {
   getSwampConfigDir,
   getSwampDataDir,
 } from "../../infrastructure/persistence/paths.ts";
+import { SHUTDOWN_AFTER_DRAIN_MAX_MS } from "../../serve/shutdown_deadline.ts";
+import { LAUNCHD_MAX_EXIT_TIMEOUT_SECONDS } from "../../infrastructure/daemon/launchd_job.ts";
 import { DEFAULT_CONTINUATION_SWEEP_INTERVAL_MS } from "../../serve/continuation_sweep_service.ts";
 import { normalizeAdvertiseAddress } from "../../domain/datastore_v3/serve_leader.ts";
 
@@ -449,6 +451,25 @@ export function daemonOAuthEnvWarnings(
     );
   }
   return warnings;
+}
+
+/** A stop launchd cuts short loses the runs still draining. */
+export function daemonStopTimeoutWarnings(
+  shutdownDrainTimeoutMs: number,
+  os: typeof Deno.build.os,
+): string[] {
+  if (os !== "darwin") return [];
+  const limitMs = LAUNCHD_MAX_EXIT_TIMEOUT_SECONDS * 1000;
+  const longestDrainMs = limitMs - SHUTDOWN_AFTER_DRAIN_MAX_MS;
+  if (shutdownDrainTimeoutMs <= longestDrainMs) return [];
+  return [
+    `The shutdown drain timeout is ${
+      shutdownDrainTimeoutMs / 1000
+    } s, but launchd kills a stopping daemon after ${LAUNCHD_MAX_EXIT_TIMEOUT_SECONDS} s, ` +
+    `so runs still draining may be cut off. Set --shutdown-drain-timeout, or its key in serve.yaml, to ${
+      longestDrainMs / 1000
+    } s or less.`,
+  ];
 }
 
 const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS = 30_000;
