@@ -46,6 +46,7 @@ import type { WritableDatastoreControlPlaneStore } from "../../domain/datastore/
 import { resolveCustomProvider } from "../persistence/datastore_global_lock.ts";
 import {
   type CatchUpOptions,
+  compactedBaseServedAt,
   datastoreKeyFilter,
   openV3Datastore,
   type V3CommitOutcome,
@@ -55,8 +56,10 @@ import {
 } from "./v3_datastore.ts";
 import {
   compactionBound,
+  type CompactionPolicy,
   DEFAULT_COMPACTION_POLICY,
   type HistoryCompactionOutcome,
+  retentionOf,
 } from "../../domain/datastore_v3/compaction_policy.ts";
 import type { CompactionProgress } from "../../domain/datastore_v3/commit_store.ts";
 import type { ChunkCollectionReport } from "../../domain/datastore_v3/chunk_collector.ts";
@@ -4106,9 +4109,11 @@ export async function compactV3HistoryNow(
 }
 
 export class V3MaintenanceBusyError extends UserError {
-  constructor(waitMs: number) {
+  constructor(waitMs: number, backlog = false) {
     super(
-      `Serve's datastore maintenance was still running after ${waitMs} ms, ` +
+      (backlog
+        ? `Serve's backlog compaction of its datastore history was still running after ${waitMs} ms, `
+        : `Serve's datastore maintenance was still running after ${waitMs} ms, `) +
         "so nothing was compacted. Try again shortly.",
       "maintenance_busy",
     );
@@ -4143,6 +4148,29 @@ export interface V3HistoryCompactionPort {
 export const CLOSING_COMPACTION_BUDGET_MS = 2_000;
 
 export const SERVE_COMPACTION_TIMEOUT_MS = 60_000;
+
+export const SERVE_BACKLOG_CHECK_INTERVAL_MS = 60_000;
+
+/** a fifth of serve's time at most, so appends seldom queue behind a batch */
+export const SERVE_BACKLOG_COMPACTION_BUDGET_MS = 15_000;
+
+/** a member's base pages follow each other well inside this */
+export const SERVE_BASE_READ_QUIET_MS = 30_000;
+
+/** so steady base reads cannot hold compaction off for good */
+export const SERVE_BASE_READ_SKIP_CAP_MS = 10 * 60 * 1000;
+
+/**
+ * a backlog past the retained window by this share of it is compacted; the
+ * share keeps point moves, which restart members' base loads, minutes apart
+ */
+const SERVE_BACKLOG_SLACK_SHARE = 0.4;
+
+export function serveBacklogSlackCommits(
+  policy: CompactionPolicy = DEFAULT_COMPACTION_POLICY,
+): number {
+  return Math.round(policy.retainCommits * SERVE_BACKLOG_SLACK_SHARE);
+}
 
 /**
  * logs rather than throws a failure: the command's work is already committed
@@ -4348,50 +4376,191 @@ export async function syncUnsyncedQuietly(handle: V3Datastore): Promise<void> {
   }
 }
 
+/** the serve leader's backlog check runs only while this holds */
+export function v3WritesCurrentCopy(handle: V3Datastore): boolean {
+  for (const [key, opened] of repoState().opened) {
+    if (opened === handle) return writesCurrentCopy(key, handle);
+  }
+  return false;
+}
+
+export interface V3MaintenanceScheduler {
+  /** arms `run` once; what it returns is handed back to clear */
+  set(run: () => void, delayMs: number): unknown;
+  clear(armed: unknown): void;
+}
+
+const UNREF_SCHEDULER: V3MaintenanceScheduler = {
+  set(run, delayMs) {
+    const id = setTimeout(run, delayMs);
+    Deno.unrefTimer(id);
+    return id;
+  },
+  clear: (armed) => clearTimeout(armed as ReturnType<typeof setTimeout>),
+};
+
+/** not user-configurable: tests inject these */
+export interface V3MaintenanceOptions {
+  readonly checkIntervalMs?: number;
+  readonly backlogBudgetMs?: number;
+  readonly baseReadQuietMs?: number;
+  readonly baseReadSkipCapMs?: number;
+  readonly scheduler?: V3MaintenanceScheduler;
+  readonly now?: () => number;
+  readonly writesCurrentCopy?: () => boolean;
+  readonly baseServedAt?: () => number | undefined;
+}
+
+export interface V3MaintenanceStart {
+  /**
+   * a promoted node's first backlog check waits an interval, while members
+   * re-point and load bases; at boot it follows the boot sync
+   */
+  readonly promoted?: boolean;
+}
+
 /**
- * a CLI swamp datastore gc cannot run meanwhile because serve holds the lock;
- * runs never overlap, and stop aborts the one in flight and waits for it
+ * one loop: every pass checks the backlog, and a pass an interval after the
+ * last full one runs the full pass instead, so no check can starve it. A CLI
+ * swamp datastore gc cannot run meanwhile because serve holds the lock; runs
+ * never overlap, and stop aborts the one in flight and waits for it
  */
 export class V3MaintenanceTimer {
-  #timer: ReturnType<typeof setInterval> | undefined;
+  #started = false;
+  #timer: unknown;
+  /** a loop pass from its wait for other work until it arms the next */
+  #pass: Promise<void> | undefined;
   #running: Promise<void> | undefined;
+  #backlogCompacting = false;
   #stopping = new AbortController();
+  #lastFullAt = 0;
+  #skippingSince: number | undefined;
+  readonly #checkIntervalMs: number;
+  readonly #backlogBudgetMs: number;
+  readonly #baseReadQuietMs: number;
+  readonly #baseReadSkipCapMs: number;
+  readonly #scheduler: V3MaintenanceScheduler;
+  readonly #now: () => number;
+  readonly #writesCurrentCopy: () => boolean;
+  readonly #baseServedAt: () => number | undefined;
 
   constructor(
     private readonly handle: V3Datastore,
     private readonly intervalMs: number = SERVE_MAINTENANCE_INTERVAL_MS,
-  ) {}
+    options: V3MaintenanceOptions = {},
+  ) {
+    this.#checkIntervalMs = options.checkIntervalMs ??
+      SERVE_BACKLOG_CHECK_INTERVAL_MS;
+    this.#backlogBudgetMs = options.backlogBudgetMs ??
+      SERVE_BACKLOG_COMPACTION_BUDGET_MS;
+    this.#baseReadQuietMs = options.baseReadQuietMs ??
+      SERVE_BASE_READ_QUIET_MS;
+    this.#baseReadSkipCapMs = options.baseReadSkipCapMs ??
+      SERVE_BASE_READ_SKIP_CAP_MS;
+    this.#scheduler = options.scheduler ?? UNREF_SCHEDULER;
+    this.#now = options.now ?? Date.now;
+    this.#writesCurrentCopy = options.writesCurrentCopy ??
+      (() => v3WritesCurrentCopy(handle));
+    this.#baseServedAt = options.baseServedAt ??
+      (() => compactedBaseServedAt(handle.datastorePath));
+  }
 
-  start(): void {
-    if (this.#timer !== undefined) return;
-    this.#timer = setInterval(() => this.tick(), this.intervalMs);
-    Deno.unrefTimer(this.#timer);
+  start(options: V3MaintenanceStart = {}): void {
+    if (this.#started) return;
+    this.#started = true;
+    // a stop still settling leaves its aborted signal behind
+    if (this.#stopping.signal.aborted) this.#stopping = new AbortController();
+    const stop = this.#stopping.signal;
+    this.#lastFullAt = this.#now();
+    this.#skippingSince = undefined;
     // Files an earlier serve left unsynced are made durable at once, not an
     // interval later.
     this.#running ??= syncUnsyncedQuietly(this.handle).finally(() => {
       this.#running = undefined;
     });
+    this.#arm(options.promoted === true ? this.#checkIntervalMs : 0, stop);
   }
 
+  /** a full pass now, unless other work runs */
   tick(): void {
     if (this.#running !== undefined) return;
     const stop = this.#stopping.signal;
-    this.#running = (async () => {
-      await compactQuietly(this.handle, SERVE_COMPACTION_TIMEOUT_MS, stop);
-      if (stop.aborted) return;
-      await collectChunksQuietly(
-        this.handle,
-        SERVE_CHUNK_GC_TIMEOUT_MS,
-        // only storage that quarantines a damaged chunk is verified: the
-        // filesystem's own _blobs/
-        isChunkQuarantine(this.handle.storage) ? SERVE_CHUNK_VERIFY_BYTES : 0,
-        stop,
-      );
-      if (stop.aborted) return;
-      await syncUnsyncedQuietly(this.handle);
-    })().finally(() => {
+    this.#lastFullAt = this.#now();
+    this.#running = this.#fullPass(stop).finally(() => {
       this.#running = undefined;
     });
+  }
+
+  // re-armed only by the generation that armed it, and never after its stop
+  #arm(delayMs: number, stop: AbortSignal): void {
+    if (!this.#started || stop.aborted || this.#timer !== undefined) return;
+    this.#timer = this.#scheduler.set(() => {
+      this.#timer = undefined;
+      const pass: Promise<void> = this.#loopPass(stop).then(() => {
+        if (this.#pass === pass) this.#pass = undefined;
+        this.#arm(this.#checkIntervalMs, stop);
+      });
+      this.#pass = pass;
+    }, delayMs);
+  }
+
+  async #loopPass(stop: AbortSignal): Promise<void> {
+    try {
+      await this.runExclusive(async () => {
+        if (this.#now() - this.#lastFullAt >= this.intervalMs) {
+          this.#lastFullAt = this.#now();
+          await this.#fullPass(stop);
+        } else {
+          await this.#checkBacklog(stop);
+        }
+      }, stop);
+    } catch (error) {
+      logger
+        .warn`Maintaining the v3 datastore at ${this.handle.datastorePath} failed; the next pass retries: ${error}`;
+    }
+  }
+
+  async #fullPass(stop: AbortSignal): Promise<void> {
+    await compactQuietly(this.handle, SERVE_COMPACTION_TIMEOUT_MS, stop);
+    if (stop.aborted) return;
+    await collectChunksQuietly(
+      this.handle,
+      SERVE_CHUNK_GC_TIMEOUT_MS,
+      // only storage that quarantines a damaged chunk is verified: the
+      // filesystem's own _blobs/
+      isChunkQuarantine(this.handle.storage) ? SERVE_CHUNK_VERIFY_BYTES : 0,
+      stop,
+    );
+    if (stop.aborted) return;
+    await syncUnsyncedQuietly(this.handle);
+  }
+
+  async #checkBacklog(stop: AbortSignal): Promise<void> {
+    if (!this.#writesCurrentCopy()) return;
+    const candidate = await this.handle.commitStore.compactionStatus(
+      retentionOf(DEFAULT_COMPACTION_POLICY, new Date()),
+    );
+    if (candidate.commits < serveBacklogSlackCommits()) {
+      this.#skippingSince = undefined;
+      return;
+    }
+    const now = this.#now();
+    const served = this.#baseServedAt();
+    if (served !== undefined && now - served < this.#baseReadQuietMs) {
+      this.#skippingSince ??= now;
+      if (now - this.#skippingSince < this.#baseReadSkipCapMs) {
+        logger
+          .debug`Holding off compacting ${candidate.commits} commits of the v3 datastore at ${this.handle.datastorePath} while a member reads its compacted base`;
+        return;
+      }
+    }
+    this.#skippingSince = undefined;
+    this.#backlogCompacting = true;
+    try {
+      await compactQuietly(this.handle, this.#backlogBudgetMs, stop);
+    } finally {
+      this.#backlogCompacting = false;
+    }
   }
 
   /**
@@ -4426,9 +4595,7 @@ export class V3MaintenanceTimer {
     signal: AbortSignal,
     waitMs: number = SERVE_HISTORY_COMPACT_WAIT_MS,
   ): Promise<HistoryCompactionOutcome> {
-    if (
-      this.#timer === undefined || !holdsV3WriterLock(this.handle.datastorePath)
-    ) {
+    if (!this.#started || !holdsV3WriterLock(this.handle.datastorePath)) {
       throw new V3MaintenanceNotLeadingError();
     }
     const stop = this.#stopping.signal;
@@ -4443,15 +4610,17 @@ export class V3MaintenanceTimer {
     );
     if (ran) return outcome!;
     stopOrCancel.throwIfAborted();
-    throw new V3MaintenanceBusyError(waitMs);
+    throw new V3MaintenanceBusyError(waitMs, this.#backlogCompacting);
   }
 
   async stop(): Promise<void> {
-    if (this.#timer !== undefined) clearInterval(this.#timer);
+    this.#started = false;
+    if (this.#timer !== undefined) this.#scheduler.clear(this.#timer);
     this.#timer = undefined;
     const stopping = this.#stopping;
     stopping.abort();
     try {
+      await this.#pass;
       await this.#running;
     } finally {
       // a node that leads again starts a timer whose ticks are not aborted

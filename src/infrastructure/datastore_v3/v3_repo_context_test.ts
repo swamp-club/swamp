@@ -422,9 +422,11 @@ Deno.test("compactRetentionQuietly: a stop signal aborts the compaction, logs at
 
 Deno.test("V3MaintenanceTimer: start is idempotent and its timer compacts", async () => {
   const fake = fakeHandle();
-  const timer = new V3MaintenanceTimer(fake.handle, 1);
+  let clock = 0;
+  const timer = new V3MaintenanceTimer(fake.handle, 1, { now: () => clock });
   timer.start();
   timer.start();
+  clock = 1;
   await waitFor(() => fake.calls() === 1, "the timer's first compaction");
   fake.finish();
   await timer.stop();

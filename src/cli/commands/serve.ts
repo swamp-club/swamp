@@ -9854,7 +9854,7 @@ export const serveCommand = new Command()
           if (stopped()) return;
           // armed detached so the leader's timers never join the takeover's trace
           runDetached(() => {
-            v3Maintenance?.start();
+            v3Maintenance?.start({ promoted: true });
             v3Replication ??= startV3ReplicationUpkeep(
               resolvedRepoDir,
               location,

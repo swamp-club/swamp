@@ -78,6 +78,13 @@ export interface Serve {
   readonly serveRepo: string;
   log(): Promise<readonly ServeLogEntry[]>;
   compact(options?: { claim?: boolean }): Promise<number>;
+  /** appends this many commits to serve's log, past its writers */
+  seed(count: number): Promise<void>;
+  /**
+   * runs the next pass of serve's maintenance loop with its clock `skewMs`
+   * ahead, and answers the compaction point after it
+   */
+  backlogCheck(skewMs?: number): Promise<number>;
   setGrants(grants: readonly GrantSpec[]): Promise<void>;
   restrict(types: readonly string[]): Promise<void>;
   /** renewals serve answered for a lease it no longer holds */
@@ -200,6 +207,8 @@ async function startServe(options: ServeOptions): Promise<Serve> {
   let stopped = false;
   let logReply: readonly ServeLogEntry[] | undefined;
   let compactedPoint: number | undefined;
+  let seeded = false;
+  let checkedPoint: number | undefined;
   let granted = false;
   let restricted = false;
   let forceReleased: { principal?: string } | undefined;
@@ -219,6 +228,8 @@ async function startServe(options: ServeOptions): Promise<Serve> {
     else if (message.kind === "wrote") wroteReply = message;
     else if (message.kind === "ran-workflow") ranReply = message;
     else if (message.kind === "compacted") compactedPoint = message.point;
+    else if (message.kind === "seeded") seeded = true;
+    else if (message.kind === "backlog-checked") checkedPoint = message.point;
     else if (message.kind === "granted") granted = true;
     else if (message.kind === "restricted") restricted = true;
     else if (message.kind === "force-released") forceReleased = message;
@@ -296,6 +307,31 @@ async function startServe(options: ServeOptions): Promise<Serve> {
         throw new Error(`serve failed: ${failed}`);
       }
       return compactedPoint;
+    },
+    async seed(count) {
+      seeded = false;
+      worker.postMessage({ kind: "seed", count } satisfies ServeWorkerRequest);
+      await waitFor(
+        () => seeded || failed !== undefined,
+        "serve's seeded commits",
+        { timeoutMs: 120_000 },
+      );
+      if (!seeded) throw new Error(`serve failed: ${failed}`);
+    },
+    async backlogCheck(skewMs = 0) {
+      checkedPoint = undefined;
+      worker.postMessage(
+        { kind: "backlog-check", skewMs } satisfies ServeWorkerRequest,
+      );
+      await waitFor(
+        () => checkedPoint !== undefined || failed !== undefined,
+        "serve's backlog check",
+        { timeoutMs: 60_000 },
+      );
+      if (checkedPoint === undefined) {
+        throw new Error(`serve failed: ${failed}`);
+      }
+      return checkedPoint;
     },
     async setGrants(grants) {
       granted = false;

@@ -197,7 +197,10 @@ import {
   SERVE_DATASTORE_PRINCIPAL_HEADER,
   STEP_STARTS_FEATURE,
 } from "../infrastructure/datastore_v3/serve_datastore_client.ts";
-import type { V3Datastore } from "../infrastructure/datastore_v3/v3_datastore.ts";
+import {
+  noteCompactedBaseServed,
+  type V3Datastore,
+} from "../infrastructure/datastore_v3/v3_datastore.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import {
   type AccessCaller,
@@ -2268,6 +2271,9 @@ class DatastoreApi {
     if (limit === undefined) {
       return failure(400, "invalid_request", "limit must be an integer");
     }
+    // a member's load restarts when the point moves between its pages, so the
+    // maintenance timer's backlog check holds off while a base is being read
+    noteCompactedBaseServed(this.#v3.datastorePath);
     const store = this.#v3.commitStore;
     const entries: Record<string, unknown>[] = [];
     const announced = new Set<string>();
@@ -2312,6 +2318,7 @@ class DatastoreApi {
       next = page.next;
       if (next === undefined) break;
     }
+    noteCompactedBaseServed(this.#v3.datastorePath);
     return Response.json({
       point: point ?? 0,
       entries,

@@ -935,13 +935,29 @@ const datastoreProcessState = processRuntimeSlot<{
    * checkout's copy as it was
    */
   staleReadWarned: boolean;
+  /** when serve last answered a page of its compacted base, by datastore */
+  readonly baseServedAt: Map<string, number>;
   faultsForTesting: V3DatastoreFaults | undefined;
 }>(() => ({
   checkoutUnits: new Map(),
   sweepBatches: new Map(),
   staleReadWarned: false,
+  baseServedAt: new Map(),
   faultsForTesting: undefined,
 }));
+
+export function noteCompactedBaseServed(
+  datastorePath: string,
+  at: number = Date.now(),
+): void {
+  datastoreProcessState().baseServedAt.set(resolve(datastorePath), at);
+}
+
+export function compactedBaseServedAt(
+  datastorePath: string,
+): number | undefined {
+  return datastoreProcessState().baseServedAt.get(resolve(datastorePath));
+}
 
 const MAX_FORWARDED_REMEMBERED = 4096;
 

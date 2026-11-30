@@ -30,7 +30,12 @@ import {
 } from "../src/infrastructure/datastore_v3/serve_catch_up.ts";
 import { ServeUpstreamDivergedError } from "../src/infrastructure/datastore_v3/serve_upstream_errors.ts";
 import { swampPath } from "../src/infrastructure/persistence/paths.ts";
-import { drainAllV3Owed } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
+import {
+  drainAllV3Owed,
+  SERVE_BASE_READ_QUIET_MS,
+  serveBacklogSlackCommits,
+} from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
+import { DEFAULT_COMPACTION_POLICY } from "../src/domain/datastore_v3/compaction_policy.ts";
 import { datastoreRecords } from "./usecase_v3_fixtures.ts";
 import type { GrantSpec } from "./serve_upstream_server.ts";
 import {
@@ -434,6 +439,78 @@ Deno.test({
       );
       await saveVersions(scratch, b, env, type, web, "vpc", VPC_ID, 3, 3);
       assertEquals(bucket.touched(), []);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "compacted base: a member's base load completes in one attempt while serve's backlog checks run, which hold off until the reads go quiet",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve();
+      const bucket = scratch.bucket();
+      const a = await scratch.client("a", { bucket });
+      const type = serve.modelType;
+      const web = serve.models.web;
+      await saveVersions(
+        scratch,
+        a,
+        serveEnv(serve, "alice-token"),
+        type,
+        web,
+        "vpc",
+        VPC_ID,
+        1,
+        3,
+      );
+      const point = await serve.compact();
+      await serve.seed(
+        DEFAULT_COMPACTION_POLICY.retainCommits + serveBacklogSlackCommits(),
+      );
+
+      let pages = 0;
+      let loads = 0;
+      let pointDuringLoad: number | undefined;
+      const proxy = startProxy(serve.origin, async (request) => {
+        const url = new URL(request.url);
+        if (!url.pathname.endsWith("/base")) return undefined;
+        if (!url.searchParams.has("after")) loads++;
+        // between the load's pages, as serve's loop would run on its own
+        if (++pages === 2) pointDuringLoad = await serve.backlogCheck();
+        url.searchParams.set("limit", "1");
+        const response = await fetch(
+          `${serve.origin}${url.pathname}${url.search}`,
+          { headers: request.headers },
+        );
+        return new Response(await response.arrayBuffer(), {
+          status: response.status,
+          headers: response.headers,
+        });
+      });
+      try {
+        const b = await scratch.client("b", { bucket });
+        assertEquals(
+          await readCommand(
+            scratch,
+            b,
+            serveEnv(proxy, "alice-token"),
+            (repos) => latestOf(repos, type, web, "vpc"),
+          ),
+          { version: 3, content: "3" },
+        );
+        assert(pages > 2, "the base was paged");
+        assertEquals(pointDuringLoad, point, "the check held off");
+        assertEquals(loads, 1, "the load never restarted");
+      } finally {
+        await proxy.close();
+      }
+      assert(
+        await serve.backlogCheck(SERVE_BASE_READ_QUIET_MS + 1_000) > point,
+        "once the reads go quiet the backlog is compacted",
+      );
     });
   },
 });

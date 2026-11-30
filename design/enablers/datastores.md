@@ -5310,8 +5310,38 @@ production compacted until the opt-in wired it into the writer
      first commit written at or after `since` is kept, so a writer's slow
      clock never makes a newer commit compactable.
    - `compactHistory(through)` runs on the single writer (solo, or the serve
-     leader): a writing CLI command at teardown, and serve hourly
-     (swamp-club#3279).
+     leader): a writing CLI command at teardown, and serve's maintenance
+     loop (swamp-club#3279, swamp-club#5222).
+   - **Serve's maintenance loop** (`V3MaintenanceTimer`) is one
+     self-rescheduling timer. Each pass is armed 60 s after the last one
+     ends, so passes never overlap and a slow one pushes the next back.
+     - A pass an hour after the last full pass is the full pass: compaction
+       with a 60 s budget, chunk GC and verify, then the read model's
+       unsynced files. It runs inside `runExclusive`, so it waits out a
+       retention pass or a `compactNow` rather than being skipped. No
+       backlog check or base read can delay it past its turn.
+     - Every other pass is a backlog check. It reads
+       `compactionStatus` with the policy's `retainCommits` and compacts
+       when the candidate holds at least K = 0.4 × `retainCommits` (1,000)
+       commits, so the tail stays within 2,500 + 1,000 + one interval's
+       writes. It compacts through the same `compactIfDue`, with a 15 s
+       budget, so the loop folds at most about a fifth of serve's time and
+       an append waits at most one batch. Safety is unchanged: the same
+       policy, retained window, fence and leader-only fold.
+     - The check runs only while the process holds the writer lock and its
+       copy is current. At boot the first one follows the boot sync. A
+       promoted node waits one interval, while members re-point and load
+       bases.
+     - A member's base load restarts when the point moves between its
+       pages. Serve notes when it answered a base page, and the check holds
+       off while one was served in the last 30 s. The hold lasts at most
+       10 minutes, so steady base reads cannot stop compaction. The hourly
+       full pass does not hold off.
+     - These intervals and budgets are constants, not settings. Tests
+       inject them, with the timer and the clock.
+     - `stop` aborts the pass in flight and waits for it. A stopped loop
+       arms nothing. A pass re-arms only for the generation that armed it,
+       so a stop followed by a start runs one chain.
    - An operator can also run one now with `swamp datastore compact
      --history` (swamp-club#5130). It uses the same policy and has no
      `--force`: dropping the 2,500-commit floor would send lagging members to
@@ -5330,8 +5360,9 @@ production compacted until the opt-in wired it into the writer
        the leader. The leader runs it through
        `V3MaintenanceTimer.compactNow`, which refuses (`not_leader`) unless
        the timer is started and holds the writer lease. It runs inside
-       `runExclusive`, so never beside a tick or a retention pass. It waits
-       up to 15 s for them, then answers `maintenance_busy`. It takes neither
+       `runExclusive`, so never beside a maintenance pass or a retention
+       pass. It waits up to 15 s for them, then answers `maintenance_busy`,
+       naming a backlog compaction when that is what still runs. It takes neither
        the gc mutex nor the sync gate, because a retention pass holds the
        mutex while it waits for exclusivity. Stopping the timer aborts a run
        in flight. Members install the newer base afterwards, as after an
@@ -5458,8 +5489,10 @@ history (52,548 commits).
 **What the code does today.**
 
 - **Serve's leader compacts by two rules.**
-  - The hourly maintenance tick folds by count: it keeps the newest 2,500
-    commits and runs when at least 500 are foldable (`DEFAULT_COMPACTION_POLICY`).
+  - The maintenance loop folds by count: it keeps the newest 2,500 commits.
+    The hourly full pass runs when at least 500 are foldable
+    (`DEFAULT_COMPACTION_POLICY`), and the backlog check every minute when
+    1,000 are ("When it runs" above).
   - After every hourly retention pass, `compactRetentionQuietly` folds
     everything older than 24 h with no count floor (`compactionBound` with a
     cutoff).
@@ -5641,7 +5674,7 @@ or below that seq. **There's no local fold and no local partition rebuild.**
   member copy sits above the 2,500-commit trigger most of the time. A copy
   records when it last asked serve's index and whether it found nothing to do;
   after a run with nothing to do it does not ask again for 10 minutes (serve
-  folds hourly), unless a staging is under way. Partitions that only wait for a
+  folds a backlog of 1,000 past the window), unless a staging is under way. Partitions that only wait for a
   full base load (contested, or too big to swap) do not count as work. Serve
   answers the index from one read per compaction point.
 - **"Too big to swap"** is judged against the fixed 1 s budget, never against

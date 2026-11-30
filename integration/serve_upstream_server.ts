@@ -23,6 +23,12 @@
 
 import "../src/domain/models/models.ts";
 import { z } from "zod";
+import { waitFor } from "@swamp-club/swamp-testing";
+import { Commit } from "../src/domain/datastore_v3/commit.ts";
+import { dataVersionOp } from "../src/domain/datastore_v3/op.ts";
+import { partitionOf } from "../src/domain/datastore_v3/partition_key.ts";
+import { RecordKey } from "../src/domain/datastore_v3/record_key.ts";
+import { V3MaintenanceTimer } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
 import { acquireModelLocks } from "../src/cli/repo_context.ts";
 import { runCommandInRootUnit } from "../src/cli/command_root_unit.ts";
 import { Data } from "../src/domain/data/data.ts";
@@ -31,7 +37,7 @@ import { DatastoreOwner } from "../src/domain/datastore_v3/datastore_owner.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { runInRootUnitOfWork } from "../src/infrastructure/persistence/repo_unit_of_work.ts";
 import type { Grant } from "../src/domain/models/access/grant_model.ts";
-import { withServer } from "./serve_datastore_api_harness.ts";
+import { dataMetadata, withServer } from "./serve_datastore_api_harness.ts";
 import type { ConnectionContext } from "../src/serve/handlers/shared.ts";
 import { grant } from "./serve_request_harness.ts";
 import { PolicySnapshot } from "../src/domain/access/policy_snapshot.ts";
@@ -97,6 +103,13 @@ export type ServeWorkerRequest =
     readonly initiatedBy: string;
     readonly barrier?: WorkflowReportBarrier;
   }
+  /** appends commits to serve's log directly, past its own writers */
+  | { readonly kind: "seed"; readonly count: number }
+  /**
+   * runs the next pass of serve's maintenance loop, started on the first
+   * request, with its clock `skewMs` ahead
+   */
+  | { readonly kind: "backlog-check"; readonly skewMs: number }
   | { readonly kind: "stop" };
 
 export interface ServeLogEntry {
@@ -140,6 +153,8 @@ export type ServeWorkerMessage =
     readonly statuses: readonly string[];
     readonly errors: readonly string[];
   }
+  | { readonly kind: "seeded" }
+  | { readonly kind: "backlog-checked"; readonly point: number }
   | { readonly kind: "stopped" }
   | { readonly kind: "failed"; readonly error: string };
 
@@ -209,6 +224,17 @@ export function startUpstreamServeHost(
       request: Extract<ServeWorkerRequest, { kind: "write" }>,
     ) => Promise<void>)
     | undefined;
+  let seed:
+    | ((
+      request: Extract<ServeWorkerRequest, { kind: "seed" }>,
+    ) => Promise<void>)
+    | undefined;
+  let backlogCheck:
+    | ((
+      request: Extract<ServeWorkerRequest, { kind: "backlog-check" }>,
+    ) => Promise<void>)
+    | undefined;
+  let maintenance: V3MaintenanceTimer | undefined;
 
   // the same spec is the same grant record in every snapshot, as a reload keeps record ids
   function grantId(spec: GrantSpec): string {
@@ -364,6 +390,65 @@ export function startUpstreamServeHost(
             {
               kind: "compacted",
               point: report.point,
+            } satisfies ServeWorkerMessage,
+          );
+        };
+        seed = async ({ count }) => {
+          const id = crypto.randomUUID();
+          const type = server.modelType;
+          const partition = partitionOf({ kind: "model", type, id });
+          const fence = server.v3.commitStore.writerFence();
+          const appends: Promise<unknown>[] = [];
+          for (let seq = 1; seq <= count; seq++) {
+            appends.push(server.v3.commitStore.append(Commit.create({
+              seq,
+              partition,
+              namespace: server.v3.namespace,
+              txnId: crypto.randomUUID(),
+              writer: { host: "host-a", pid: 4242, instance: "cli-1" },
+              at: "2020-01-01T00:00:00.000Z",
+              ...(fence === undefined ? {} : { fence }),
+              ops: [
+                dataVersionOp({
+                  key: RecordKey.create(
+                    `data/${type.normalized}/${id}/seeded/${seq}/metadata.yaml`,
+                  ),
+                  metadata: dataMetadata("seeded", seq),
+                }),
+              ],
+            })));
+          }
+          await Promise.all(appends);
+          await server.v3.catchUp();
+          post({ kind: "seeded" } satisfies ServeWorkerMessage);
+        };
+        // serve's own loop, on a timer the requests fire and a clock they skew
+        const armed: Array<() => void> = [];
+        let skewMs = 0;
+        backlogCheck = async (request) => {
+          skewMs = request.skewMs;
+          if (maintenance === undefined) {
+            maintenance = new V3MaintenanceTimer(server.v3, 60 * 60 * 1000, {
+              scheduler: {
+                set: (run) => armed.push(run),
+                clear: () => {
+                  armed.length = 0;
+                },
+              },
+              now: () => Date.now() + skewMs,
+            });
+            maintenance.start();
+          }
+          const run = armed.shift();
+          if (run === undefined) throw new Error("no maintenance pass armed");
+          run();
+          await waitFor(() => armed.length > 0, "the next pass to be armed", {
+            intervalMs: 1,
+          });
+          post(
+            {
+              kind: "backlog-checked",
+              point: await server.v3.commitStore.compactionPoint(),
             } satisfies ServeWorkerMessage,
           );
         };
@@ -589,8 +674,17 @@ export function startUpstreamServeHost(
     } else if (request.kind === "log") {
       (log ?? (() => Promise.reject(new Error("serve is not started"))))()
         .catch(fail);
+    } else if (request.kind === "seed") {
+      (seed ?? (() => Promise.reject(new Error("serve is not started"))))(
+        request,
+      ).catch(fail);
+    } else if (request.kind === "backlog-check") {
+      (backlogCheck ??
+        (() => Promise.reject(new Error("serve is not started"))))(
+          request,
+        ).catch(fail);
     } else {
-      stop?.();
+      (maintenance?.stop() ?? Promise.resolve()).then(() => stop?.(), fail);
     }
   };
 }
