@@ -77,7 +77,10 @@ Deno.test({
           namespace: "",
         });
         await catchUp.catchUp(lifetime.signal);
-        await serveStore.compactHistory(Number.MAX_SAFE_INTEGER);
+        const fence = serveStore.writerFence();
+        await serveStore.compactHistory(Number.MAX_SAFE_INTEGER, {
+          ...(fence !== undefined ? { fence } : {}),
+        });
         const before = await copy.compactionPoint();
 
         const follower = new ServeCompactionFollower({
