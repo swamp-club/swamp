@@ -18,6 +18,8 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assert, assertEquals } from "@std/assert";
+import type { AuditEvent } from "../src/domain/serve_audit/audit_event.ts";
+import type { ConnectionContext } from "../src/serve/handlers/shared.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { FileSystemControlPlaneStore } from "../src/infrastructure/persistence/fs_control_plane_store.ts";
 import { swampPath } from "../src/infrastructure/persistence/paths.ts";
@@ -215,7 +217,11 @@ Deno.test({
   fn: async () => {
     await withServeRepo(async (repo) => {
       const hub = hubOver(repo);
-      const ctx = createServeCtx(repo, [ADMIN], { federationHub: hub });
+      const audit: AuditEvent[] = [];
+      const ctx = {
+        ...createServeCtx(repo, [ADMIN], { federationHub: hub }),
+        auditEmitter: { emit: (event: AuditEvent) => audit.push(event) },
+      } as unknown as ConnectionContext;
       const codeOf = async (type: string, payload: Record<string, unknown>) =>
         (errorFrame(
           await sendRequest(ctx, { type, id: crypto.randomUUID(), payload }),
@@ -253,6 +259,12 @@ Deno.test({
         );
       }
       assertEquals(await hub.listTokens(), []);
+
+      const audited = new Set(
+        audit.filter((event) => event.resourceKind === "federation")
+          .map((event) => event.resourceName),
+      );
+      assertEquals([...audited].sort(), ["<invalid>", "edge-1"]);
     });
   },
 });

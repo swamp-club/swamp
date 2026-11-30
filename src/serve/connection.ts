@@ -82,6 +82,7 @@ import { ScheduleCatchUpSchema } from "../domain/workflows/schedule_catch_up.ts"
 import { normalizeWaitId } from "../domain/workflows/signal_wait_records.ts";
 import { withSyncGate } from "./sync_gate.ts";
 import { AuditQueryService } from "../domain/serve_audit/audit_query_service.ts";
+import { MemberName } from "../domain/serve/member_name.ts";
 import {
   generateHmacKeyBytes,
   importHmacKey,
@@ -1747,6 +1748,11 @@ const ServerVersionRequestSchema = z.object({
 const FederationNamePayloadSchema = z.object({
   name: z.string(),
 });
+
+// a name the hub will refuse is audited as a marker no member name can take, never verbatim
+function federationAuditName(name: string): string {
+  return MemberName.problem(name) === undefined ? name : "<invalid>";
+}
 
 const FederationMemberListRequestSchema = z.object({
   type: z.literal("federation.member.list"),
@@ -4995,7 +5001,11 @@ export function handleMessage(
           request.payload,
           principal,
         ),
-        auditOpts("admin", "federation", request.payload.name),
+        auditOpts(
+          "admin",
+          "federation",
+          federationAuditName(request.payload.name),
+        ),
       );
       break;
     case "federation.member.remove":
@@ -5010,7 +5020,11 @@ export function handleMessage(
               principal,
             ))
         ),
-        auditOpts("admin", "federation", request.payload.name),
+        auditOpts(
+          "admin",
+          "federation",
+          federationAuditName(request.payload.name),
+        ),
       );
       break;
     case "federation.token.create":
@@ -5022,7 +5036,11 @@ export function handleMessage(
           request.payload,
           principal,
         ),
-        auditOpts("admin", "federation", request.payload.name),
+        auditOpts(
+          "admin",
+          "federation",
+          federationAuditName(request.payload.name),
+        ),
       );
       break;
     case "federation.token.list":
@@ -5040,7 +5058,11 @@ export function handleMessage(
           request.payload,
           principal,
         ),
-        auditOpts("admin", "federation", request.payload.name),
+        auditOpts(
+          "admin",
+          "federation",
+          federationAuditName(request.payload.name),
+        ),
       );
       break;
     default: {
