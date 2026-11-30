@@ -292,7 +292,8 @@ also apply to every upgrade that presents a token or a dashboard cookie
 50 upgrades per IP per minute, and 5 failed auth attempts per minute per token name (per IP if the
 token is malformed; checked before authenticating, counted only when it fails,
 cleared on success), with at most 200 attempts per token name authenticating at
-once. A connection allows at most
+once. A follower's `not_ready` refusal while it holds authorization is not an
+attempt and counts toward neither limit. A connection allows at most
 `MAX_ACTIVE_REQUESTS` in-flight requests and rejects an already-active id with
 `duplicate_id` (`src/serve/connection.ts`).
 
@@ -1827,6 +1828,20 @@ the action route and to a verified webhook delivery (`ServeAdmission`,
 `src/serve/serve_admission.ts`). Approve, reject and signal are taken. A team
 follower passes requests on to its leader as before. With `--reuse-port` the
 listener opens only after step 6.
+
+A team follower's copy cannot check a credential until its first catch-up, so
+it holds authorization until admission opens, and through a drain that begins
+earlier. While held, every WebSocket upgrade, write, and request that carries
+a credential (an `Authorization` header, a bearer subprotocol, a `token`
+parameter, the team peer header) or targets `/api/` or `/auth/` other than
+`/auth/info` is answered 503 `not_ready` with `Retry-After: 2`. The answer is
+decided from the request's shape before any credential is read, so it is the
+same for a valid and an invalid token, and it never counts toward the
+failed-attempt or IP-burst limits (`refusedUnauthorizable`). The worker data
+plane, webhook deliveries to a configured endpoint and federation requests
+still pass on to the leader, which checks them. Clients retry `not_ready` for
+about 30 s; a first catch-up has no time bound, and `/ready` stays 503 until it
+ends.
 
 **Steady state.** Every 60 s (plus up to 500 ms jitter),
 `reconcileRemoteInterruptedRuns` lists heartbeats and claims each stale peer. A

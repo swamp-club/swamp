@@ -177,6 +177,7 @@ import {
 import { WebhookRejectionCoalescer } from "../../serve/webhook_audit_coalescer.ts";
 import {
   FEDERATION_HUB_ROUTES,
+  isFederationHubPath,
   routeFederationRequest,
 } from "../../serve/federation/hub_routes.ts";
 import { buildServeFederationHub } from "./serve_federation_hub.ts";
@@ -586,7 +587,10 @@ import {
 import { runBoundedSync } from "../../infrastructure/persistence/datastore_sync_coordinator.ts";
 import { modelRegistry } from "../../domain/models/model.ts";
 import { ActiveRunRegistry } from "../../serve/active_run_registry.ts";
-import { ServeAdmission } from "../../serve/serve_admission.ts";
+import {
+  refusedUnauthorizable,
+  ServeAdmission,
+} from "../../serve/serve_admission.ts";
 import { checkReusePortListen } from "../../infrastructure/runtime/reuse_port_check.ts";
 import {
   type PendingOwnerAlive,
@@ -4500,6 +4504,8 @@ export const serveCommand = new Command()
     const cancelRegistry = new RunCancelRegistry(cancelIntents);
     const detachRuns = merged.detachRuns;
     const admission = new ServeAdmission();
+    // a follower's copy cannot check a credential until its first catch-up
+    if (v3Follows) admission.holdAuthorization();
     const activeRunRegistry = new ActiveRunRegistry({
       maxConcurrent: maxConcurrentRuns,
       maxPerPrincipal: maxRunsPerPrincipal,
@@ -7519,6 +7525,16 @@ export const serveCommand = new Command()
         }
       },
     };
+    // the requests a follower passes on to its leader with no check of its own
+    const forwardsToLeaderUnchecked = (req: Request): boolean => {
+      if (leaderLink === undefined || !isFollowing()) return false;
+      if (leaderLink.address() !== undefined && isDataPlaneRequest(req)) {
+        return true;
+      }
+      if (webhookService.matchesEndpoint(req)) return true;
+      return Boolean(federationHub) &&
+        isFederationHubPath(new URL(req.url).pathname);
+    };
     const serveHandler: Deno.ServeHandler<Deno.NetAddr> = unscopedHttpHandler(
       traceHttpRequests(async (req, info) => {
         // a request a team follower forwarded carries the team's peer token,
@@ -7530,6 +7546,13 @@ export const serveCommand = new Command()
           (header) => teamPeerKey?.verifyCached(header) === true,
         );
         const clientAddress = () => resolvedClientAddress;
+
+        if (authConfig.mode !== "none" && !admission.authorizes()) {
+          const notReady = refusedUnauthorizable(req, {
+            forwardsToLeader: forwardsToLeaderUnchecked(req),
+          });
+          if (notReady !== undefined) return notReady;
+        }
 
         const upgrade = req.headers.get("upgrade") ?? "";
         // Once the client address is taken, the team's peer token goes no
