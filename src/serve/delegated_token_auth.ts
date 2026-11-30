@@ -116,6 +116,7 @@ export async function authenticateDelegatedToken(
     return { ok: false, error: "Authentication failed", reason: "revoked" };
   }
   if (!await accessTokenMatches(record, presented, nowMs)) {
+    logger.info("Delegated token for {id} refused (secret-mismatch)", { id });
     return {
       ok: false,
       error: "Authentication failed",
