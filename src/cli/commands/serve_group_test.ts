@@ -85,10 +85,11 @@ Deno.test("serve host and serve workspace: the listed line says they are a previ
   }
 });
 
-Deno.test("serve host: the help states the open root, the shared environment and no compatibility", async () => {
+Deno.test("serve host: the help states the open root, the shared environment, the replaced OAuth client and no compatibility", async () => {
   const help = (await createServeHostCommand()).getDescription();
   assertStringIncludes(help, "in auth mode none, serve's default, anyone");
   assertStringIncludes(help, "run code as the host's user");
   assertStringIncludes(help, "sees the host's whole environment");
+  assertStringIncludes(help, "replaces a root's own client");
   assertStringIncludes(help, "no compatibility promised");
 });

@@ -61,7 +61,8 @@ export const serveHostCommand = new Command()
       "Every workspace in the user's workspace registry, except the root, answers at <address>/w/<name>; its serve runs once swamp serve workspace resume starts it. " +
       "The root answers at the address itself and takes the swamp serve workspace commands; with none named in host.yaml, the host makes one.\n\n" +
       "The root's auth comes from its own .swamp/serve.yaml. While it is in auth mode none, serve's default, anyone on this machine can create, resume and delete workspaces through it and run code as the host's user; set auth.mode there to change that. " +
-      "Every workspace sees the host's whole environment, cloud credentials included, so host only workspaces whose teams trust each other and the host's operator.\n\n" +
+      "Every workspace sees the host's whole environment, cloud credentials included, so host only workspaces whose teams trust each other and the host's operator. " +
+      "An oauth-client in host.yaml replaces a root's own client, so links the root made under its own client are no longer found.\n\n" +
       "As a preview, host.yaml, the state folder and these commands may change in any release, with no compatibility promised. " +
       "More about serve: https://swamp-club.com/manual/reference/swamp-serve",
   )
