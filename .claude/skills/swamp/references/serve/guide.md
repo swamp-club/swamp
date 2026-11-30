@@ -5,7 +5,8 @@ grant-based access control.
 
 For a team writing one v3 datastore through serve (team mode), see
 [team-mode.md](team-mode.md). To join serves to a hub that sees them all (serve
-federation), see [federation.md](federation.md).
+federation), see [federation.md](federation.md). To run several workspaces
+behind one address (`swamp serve host`), see [host.md](host.md).
 
 ## serve.yaml Version 2
 
@@ -665,15 +666,6 @@ cached proof through `SWAMP_CONFIG_DIR`. Container or CI deployments without
 that config dir set `SWAMP_API_KEY` and `SWAMP_SIGNIN_TOKEN` (the signin token
 lets the process start while swamp-club is unreachable).
 
-`swamp serve host daemon enable|disable|status` runs `swamp serve host` as its
-own service beside a `swamp serve daemon`, from `host.yaml` in the config dir.
-Prefer `--user`: it keeps the shell's `PATH`, where a system-wide host runs as
-root, serves root's workspaces and finds tools outside the default `PATH` only
-through a systemd drop-in. Enable refuses a `host.yaml` the host could not start
-from, and a system-wide host when a user other than root can change its dirs or
-any registered workspace. On macOS a drain past 60 s is cut short. Under cron or
-`sudo -u`, a `--user` service needs `XDG_RUNTIME_DIR=/run/user/<uid>`.
-
 `SWAMP_SERVER_TOKEN` requires `SWAMP_SERVER_URL` (or `SWAMP_SERVE_URL`) to scope
 which server the token applies to. Without a server URL, the token is silently
 ignored and the client falls back to stored credentials in
@@ -941,3 +933,4 @@ runs signalled by a local command. Things to know:
 | Limit which vaults a bot can read  | `allow read vault:<name>`      |
 | An existing serve.yaml to edit     | `check-config --upgrade`       |
 | See several serves from one place  | [federation.md](federation.md) |
+| Several workspaces at one address  | [host.md](host.md)             |

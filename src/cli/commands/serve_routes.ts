@@ -50,7 +50,7 @@ export const SERVE_ROUTES: readonly CommandRoute[] = [
   {
     name: "host",
     aliases: [],
-    hidden: true,
+    hidden: false,
     module: "src/cli/commands/serve_host_group.ts",
     needsFullTree: false,
     load: async (rest) =>
@@ -69,7 +69,7 @@ export const SERVE_ROUTES: readonly CommandRoute[] = [
   {
     name: "workspace",
     aliases: [],
-    hidden: true,
+    hidden: false,
     module: "src/cli/commands/serve_workspace.ts",
     needsFullTree: false,
     load: async (rest) =>

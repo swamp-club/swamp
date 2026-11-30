@@ -30,7 +30,7 @@ export async function createServeHostCommand(
   rest: readonly string[] = [],
 ): Promise<AnyCommand> {
   const group: AnyCommand = selectSubcommandWithRest(SERVE_HOST_ROUTES, rest)
-    ? new Command().name("host").hidden()
+    ? new Command().name("host")
     : (await import("./serve_host.ts")).serveHostCommand;
   const loaded = await loadGroupRoutes("serve host", SERVE_HOST_ROUTES, rest);
   // a later build of the tree re-registers on the shared serveHostCommand
