@@ -193,6 +193,7 @@ ${content.args.join("\n")}
 `;
 }
 
+// nested blocks repeat keys, indented deeper
 function jobNumber(printed: string, key: string): number | undefined {
   const match = printed.match(new RegExp(`^\\t${key} = (-?\\d+)`, "m"));
   return match === null ? undefined : parseInt(match[1], 10);
@@ -293,7 +294,7 @@ export class LaunchdServiceScheduler<C> implements ServiceScheduler<C> {
 
     if (!enabled && !result.success) return { enabled, running: false };
 
-    // a loaded job has no pid between a crash and its next start; nested blocks indent deeper
+    // a loaded job has no pid between a crash and its next start
     const pid = jobNumber(output, "pid");
     const lastExitCode = jobNumber(output, "last exit code");
     return {

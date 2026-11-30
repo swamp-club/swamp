@@ -224,7 +224,12 @@ export class SystemdServiceScheduler<C> implements ServiceScheduler<C> {
   async disable(): Promise<void> {
     const installed = await this.installed();
     // asked before anything changes: a manager that cannot be reached cannot stop the unit
-    const state = await this.unitState();
+    let state = await this.unitState();
+    if (!installed && state.unitFile !== "") {
+      // systemd keeps the state of a file removed by hand until it reloads
+      await systemctl(this.mode, "daemon-reload");
+      state = await this.unitState();
+    }
     if (!STOPPED_STATES.includes(state.active)) {
       await this.change("stop");
     }

@@ -365,6 +365,25 @@ Deno.test("enableHostDaemon: a system-wide service refuses a registered workspac
   }
 });
 
+Deno.test("enableHostDaemon: a system-wide service refuses a binary another user can replace", async () => {
+  await withFixture(async (f) => {
+    const bin = join(f.dir, "bin");
+    await Deno.mkdir(bin);
+    const binaryPath = join(bin, "swamp");
+    await Deno.writeTextFile(binaryPath, "");
+    const message = await refused(
+      f,
+      f.enable({
+        mode: "daemon",
+        binaryPath,
+        lstat: rootsOwn({ [bin]: { uid: 1000 } }),
+      }),
+    );
+    assertStringIncludes(message, `the swamp binary ${binaryPath}`);
+    assertEquals(f.scheduler.events, []);
+  });
+});
+
 Deno.test("enableHostDaemon: a system-wide service refuses a registry it cannot read, and a user service leaves it to the host", async () => {
   await withFixture(async (f) => {
     const own = await f.repo("own", "token");

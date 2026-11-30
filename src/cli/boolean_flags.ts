@@ -58,11 +58,7 @@ export function isBooleanFlag(option: string): boolean {
   return BOOLEAN_FLAGS.has(option);
 }
 
-/**
- * an option written `--log-level=debug` carries its value, so the next argument
- * is the command; swallowing it would misparse `--log-level=debug invite link`
- * and corrupt stdout routing
- */
+/** an option written --flag=value carries its own value */
 export function consumesNextArg(
   arg: string,
   next: string | undefined,

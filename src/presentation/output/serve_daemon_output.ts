@@ -201,7 +201,7 @@ export function renderDaemonStatus(
     writeOutput(`${dim("PID:")}     ${String(status.pid)}`);
   }
   if (!status.running && status.lastExitCode !== undefined) {
-    writeOutput(`${dim("Last exit:")} ${String(status.lastExitCode)}`);
+    writeOutput(`${dim("Exit:")}    ${String(status.lastExitCode)}`);
   }
   if (status.logPath) {
     writeOutput(`${dim("Logs:")}    ${status.logPath}`);

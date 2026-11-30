@@ -595,7 +595,7 @@ reported rather than leaving a service that exits on every start.
 - **Whose workspaces.** The registry, config dir and data dir are per user. A
   system-wide host serves root's and says so. It would run as root whatever
   another user can change, so enable refuses it unless root alone can change the
-  data dir, config dir, state dir, root repo and every registered workspace:
+  swamp binary, data dir, config dir, state dir, root repo and every registered workspace:
   each file in them, each folder above them, and each link's target
   (`RootOnlyPaths`). `workspaces.dir` and the folders above it are checked too.
   Mode bits are read, ACLs are not, and nothing inside the target of a link out

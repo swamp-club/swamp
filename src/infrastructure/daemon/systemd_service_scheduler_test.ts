@@ -433,3 +433,45 @@ Deno.test("SystemdServiceScheduler: a running host whose unit file is gone is re
   );
   assertEquals(verbs, ["show", "show", "stop", "daemon-reload", "show"]);
 });
+
+Deno.test("SystemdServiceScheduler: a unit file removed by hand is not disabled on systemd's stale word", async () => {
+  let reloaded = false;
+  const verbs = await withHostUnit(
+    (args) => {
+      if (args.includes("daemon-reload")) reloaded = true;
+      if (!args.includes("show")) return { stdout: "", code: 0 };
+      return {
+        stdout: `ActiveState=active\nMainPID=42\nUnitFileState=${
+          reloaded ? "" : "enabled"
+        }\n`,
+        code: 0,
+      };
+    },
+    (scheduler) => scheduler.disable(),
+    false,
+  );
+  assertEquals(verbs, [
+    "show",
+    "daemon-reload",
+    "show",
+    "stop",
+    "daemon-reload",
+  ]);
+});
+
+Deno.test("SystemdServiceScheduler: a refused system-wide change points at sudo and --user", async () => {
+  await withMockedCommand(
+    (_command, args) =>
+      args.includes("show")
+        ? shown(true)
+        : { stdout: "", stderr: "Access denied", code: 4 },
+    async () => {
+      const error = await assertRejects(
+        () => new SystemdServiceScheduler("daemon", HOST_UNIT).disable(),
+        UserError,
+      );
+      assertStringIncludes(error.message, "Run with sudo");
+      assertStringIncludes(error.message, "--user");
+    },
+  );
+});

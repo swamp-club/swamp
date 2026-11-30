@@ -109,14 +109,13 @@ function requireRootOnly(
   throw markErrorPaths(
     new UserError(
       `A system-wide host runs as root, but ${what} is not root's alone: ${shared.path} ${shared.reason}. The host would run that user's code as root, or leave files there that user cannot change.${fix}\n\n` +
-        `  Option 1: Use --user to install as that user's own service (on Linux, loginctl enable-linger starts it at boot)\n` +
-        `  Option 2: Run with sudo -H, and keep every folder the host uses, and the folders above it, owned and writable by root alone`,
+        `  Option 1: Use --user to install a per-user service instead (on Linux, loginctl enable-linger starts it at boot)\n` +
+        `  Option 2: Run with sudo -H, and keep the binary, every folder the host uses, and the folders above them, owned and writable by root alone`,
     ),
     [shared.path],
   );
 }
 
-/** the folders whose code the host would run, and where it makes more */
 async function requireRootOnlyWorkspaces(
   rootFolder: string,
   config: HostConfig,
@@ -203,6 +202,10 @@ export async function enableHostDaemon(
   const rootOnly = system ? new RootOnlyPaths(input.lstat) : null;
   // before host.yaml may be created in one of them
   if (rootOnly !== null) {
+    requireRootOnly(
+      `the swamp binary ${input.binaryPath}`,
+      await rootOnly.findShared(input.binaryPath),
+    );
     requireRootOnly(
       `the data dir ${dataDir}`,
       await rootOnly.findSharedInside(dataDir),
@@ -315,7 +318,7 @@ const hostDaemonEnableCommand = new Command()
   .description(
     "Enable swamp serve host as a system daemon (launchd/systemd), beside any swamp serve daemon. " +
       "It is started from host.yaml in the config dir, which is created with the defaults when there is none; a host that could not start from it is refused. " +
-      "A --user service keeps this shell's PATH; a system-wide one keeps the system's and serves root's own workspaces. Nothing else in this shell's environment is carried to the service.",
+      "A --user service keeps this shell's PATH; a system-wide one keeps the system's and serves root's own workspaces. Besides SWAMP_HOME and SWAMP_CONFIG_DIR, nothing else in this shell's environment is carried to the service.",
   )
   .option(
     "--user",
@@ -394,7 +397,9 @@ const hostDaemonStatusCommand = new Command()
       await scheduler.status(),
       ctx.outputMode,
       toServiceMode(mode),
-      `${DAEMON_COMMAND} enable`,
+      mode === "agent"
+        ? `${DAEMON_COMMAND} enable --user`
+        : `${DAEMON_COMMAND} enable`,
     );
   });
 

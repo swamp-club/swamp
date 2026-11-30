@@ -198,7 +198,7 @@ Deno.test("renderDaemonStatus: a stopped service tells how its last run ended", 
       "user",
     )
   );
-  assertStringIncludes(stripAnsiCode(output), "Last exit: 1");
+  assertStringIncludes(stripAnsiCode(output), "Exit:    1");
 });
 
 const hostEnabled: HostDaemonEnabledData = {

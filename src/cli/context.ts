@@ -552,18 +552,17 @@ function declaresClubApiKeyFile(
 ): boolean {
   if (commandInfo.command === "auth") {
     return commandInfo.subcommand === "oauth-client" &&
-      commandWords(args)[2] === "register";
+      positionalWords(args)[2] === "register";
   }
   if (commandInfo.command !== "serve") return false;
   const sub = commandInfo.subcommand;
   if (sub === undefined || sub === "check-config") return true;
-  const after = commandWords(args).slice(2);
+  const after = positionalWords(args).slice(2);
   if (sub === "daemon") return after[0] === "enable";
   return sub === "host" && after[0] === "daemon" && after[1] === "enable";
 }
 
-/** the words of the command line, without its options and their values */
-function commandWords(args: string[]): string[] {
+function positionalWords(args: string[]): string[] {
   const words: string[] = [];
   for (let i = 0; i < args.length && args[i] !== "--"; i++) {
     if (!args[i].startsWith("-")) words.push(args[i]);

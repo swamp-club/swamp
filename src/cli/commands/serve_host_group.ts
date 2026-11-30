@@ -25,7 +25,7 @@ import {
 } from "../command_routes.ts";
 import { SERVE_HOST_ROUTES } from "./serve_routes.ts";
 
-/** a named subcommand does not import serve_host.ts */
+/** a named subcommand does not import ./serve_host.ts */
 export async function createServeHostCommand(
   rest: readonly string[] = [],
 ): Promise<AnyCommand> {

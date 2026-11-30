@@ -102,30 +102,82 @@ Deno.test("RootOnlyPaths: a sticky folder may hold root's path, but not be it", 
   });
 });
 
-Deno.test("RootOnlyPaths: follows a link to what its target allows, and a loop of links ends", async () => {
-  await withTree(async (dir, repo) => {
-    const link = join(dir, "link");
-    await Deno.symlink(repo, link, { type: "dir" });
-    assertEquals(
-      (await inside(link, { [repo]: { uid: 1000 } }))?.path,
-      repo,
-    );
-    assertEquals(
-      (await inside(link, { [link]: { uid: 1000 } }))?.path,
-      link,
-    );
-    assertEquals(await inside(link, {}), null);
+function linkTest(
+  name: string,
+  fn: (dir: string, repo: string) => Promise<void>,
+): void {
+  Deno.test({
+    name: `RootOnlyPaths: ${name}`,
+    ignore: Deno.build.os === "windows",
+    fn: () => withTree(fn),
+  });
+}
 
-    const theirs = join(dir, "theirs.ts");
-    await Deno.writeTextFile(theirs, "");
-    await Deno.symlink(theirs, join(repo, "linked.ts"), { type: "file" });
-    assertEquals(
-      (await inside(repo, { [theirs]: { uid: 1000 } }))?.path,
-      theirs,
-    );
+linkTest("follows a link to what its target allows", async (dir, repo) => {
+  const link = join(dir, "link");
+  await Deno.symlink(repo, link, { type: "dir" });
+  assertEquals((await inside(link, { [repo]: { uid: 1000 } }))?.path, repo);
+  assertEquals((await inside(link, { [link]: { uid: 1000 } }))?.path, link);
+  assertEquals(await inside(link, {}), null);
 
-    await Deno.symlink(join(repo, "b"), join(repo, "a"), { type: "file" });
-    await Deno.symlink(join(repo, "a"), join(repo, "b"), { type: "file" });
-    assertEquals(await inside(repo, {}), null);
+  const theirs = join(dir, "theirs.ts");
+  await Deno.writeTextFile(theirs, "");
+  await Deno.symlink(theirs, join(repo, "linked.ts"), { type: "file" });
+  assertEquals((await inside(repo, { [theirs]: { uid: 1000 } }))?.path, theirs);
+});
+
+linkTest(
+  "a relative link inside a linked folder is followed from the real folder",
+  async (dir, repo) => {
+    const shared = join(dir, "home", "shared");
+    const elsewhere = join(dir, "shared");
+    for (const folder of [shared, elsewhere]) await Deno.mkdir(folder);
+    const moved = join(dir, "moved");
+    await Deno.symlink(repo, moved, { type: "dir" });
+    await Deno.symlink("../shared", join(repo, "ext"), { type: "dir" });
+    assertEquals(
+      (await inside(moved, { [shared]: { uid: 1000 } }))?.path,
+      shared,
+    );
+    assertEquals(await inside(moved, { [elsewhere]: { uid: 1000 } }), null);
+  },
+);
+
+linkTest("a target's .. climbs from the real folder", async (dir, repo) => {
+  const shared = join(dir, "home", "shared");
+  await Deno.mkdir(shared);
+  await Deno.symlink(repo, join(dir, "hop"), { type: "dir" });
+  await Deno.symlink("hop/../shared", join(dir, "link"), { type: "dir" });
+  assertEquals(
+    (await along(join(dir, "link"), { [shared]: { uid: 1000 } }))?.path,
+    shared,
+  );
+});
+
+linkTest(
+  "a path missing under a linked sticky folder is refused, as under the folder",
+  async (dir, repo) => {
+    const tmp = join(dir, "tmp");
+    await Deno.symlink(repo, tmp, { type: "dir" });
+    const sticky = { [repo]: { mode: 0o1777 } };
+    assertEquals((await along(join(tmp, "missing"), sticky))?.path, repo);
+    assertEquals(await along(join(tmp, "extensions"), sticky), null);
+  },
+);
+
+linkTest("a loop of links is refused", async (_dir, repo) => {
+  await Deno.symlink(join(repo, "b"), join(repo, "a"), { type: "file" });
+  await Deno.symlink(join(repo, "a"), join(repo, "b"), { type: "file" });
+  assertEquals((await inside(repo, {}))?.reason, "is in a loop of links");
+});
+
+Deno.test("RootOnlyPaths: a path below a file is judged by what is there", async () => {
+  await withTree(async (_dir, repo) => {
+    const file = join(repo, "extensions", "models", "a.ts");
+    assertEquals(await along(join(file, "x", "y"), {}), null);
+    assertEquals(
+      (await along(join(file, "x"), { [file]: { uid: 1000 } }))?.path,
+      file,
+    );
   });
 });

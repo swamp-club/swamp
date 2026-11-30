@@ -24,7 +24,7 @@ export interface ServiceStatus {
   readonly running: boolean;
   readonly pid?: number;
   readonly logPath?: string;
-  /** of the last run, where the service manager tells it */
+  /** of the last run, under launchd only */
   readonly lastExitCode?: number;
   /** the definition is gone, but the service manager still holds the service */
   readonly leftover?: boolean;
