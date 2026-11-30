@@ -2429,17 +2429,14 @@ Deno.test("ensureV3CopyCurrent: a restore that dropped only a tail repairs the p
   });
 });
 
-/**
- * a replicating filesystem datastore whose restore is faked: once `claim()`
- * runs, the next refresh lands an owner in the checkout's copy, as restoring
- * a claimed lineage would
- */
+// after claim(), the faked restore lands an owner in the copy, as restoring a claimed lineage would
 async function withReplicatingCopy(
   fn: (ctx: {
     readonly repoDir: string;
     readonly config: { type: "filesystem"; path: string };
     readonly refreshes: () => number;
     readonly claim: () => void;
+    readonly refuseRefresh: (error: Error) => void;
   }) => Promise<void>,
 ): Promise<void> {
   await withTempDir(async (dir) => {
@@ -2449,12 +2446,14 @@ async function withReplicatingCopy(
     const repoDir = join(dir, "repo");
     let refreshes = 0;
     let claimed = false;
+    let refusal: Error | undefined;
     using _refresh = setV3CopyRefreshForTesting(async (_copy, options) => {
       refreshes++;
       // the claim check's refresh never reads a copy it could not bring current
       if (options.mode === "read" && options.mustBeCurrent !== true) {
         return {};
       }
+      if (refusal !== undefined) throw refusal;
       if (claimed) {
         const copy = v3CommitsDbPath(datastorePath, repoDir);
         await SqliteCommitStore.open(copy).close();
@@ -2484,6 +2483,9 @@ async function withReplicatingCopy(
             refreshes: () => refreshes,
             claim: () => {
               claimed = true;
+            },
+            refuseRefresh: (error) => {
+              refusal = error;
             },
           });
         } finally {
@@ -2571,5 +2573,22 @@ Deno.test("v3DirectControlPlaneAt: a process whose writer lease was lost asks th
     } finally {
       await release().catch(() => {});
     }
+  });
+});
+
+Deno.test("v3DirectControlPlaneAt: a refresh that refuses reaches the caller as it is, its code and message not wrapped again", async () => {
+  await withReplicatingCopy(async ({ repoDir, config, refuseRefresh }) => {
+    const refused = new UserError(
+      "the copy must be restored. Nothing was changed; run the command again.",
+      "v3_restore_failed",
+    );
+    refuseRefresh(refused);
+    const error = await assertRejects(() =>
+      v3DirectControlPlaneAt(repoDir, config).put(
+        "x",
+        new TextEncoder().encode("x"),
+      )
+    );
+    assertEquals(error, refused);
   });
 });

@@ -384,7 +384,7 @@ export interface V3CopyRefreshOptions {
   readonly signal?: AbortSignal;
   /** the copy follows another writer's lineage: see decideLocalCopy */
   readonly following?: boolean;
-  /** a read that cannot bring the copy up to date fails instead of reading it as last restored */
+  /** a read that cannot be brought up to date fails instead of reading the last restore */
   readonly mustBeCurrent?: boolean;
 }
 

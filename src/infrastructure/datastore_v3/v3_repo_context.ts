@@ -273,13 +273,22 @@ export async function v3DirectWriteRefusal(
   wayOut?: (ownerAddress: string) => string,
 ): Promise<DatastoreClaimedError | undefined> {
   const path = v3CommitsDbPath(config.path, repoDir);
-  let owner: DatastoreOwner | undefined;
   try {
-    // no claim lands while this process holds a current lease, as claims are
-    // written under it; otherwise ask the lineage again, failing if it cannot answer
+    // claims are written under the lease, so none lands while this process holds a current one
     await ensureV3CopyCurrent(repoDir, config, "read", {
       recheck: !holdsCurrentV3WriterLease(config.path),
     });
+  } catch (error) {
+    // a refusal already says nothing changed and carries its own code
+    if (error instanceof UserError) throw error;
+    throw new UserError(
+      `Could not bring this checkout's copy of the v3 datastore at ${config.path} up to date to read whether it is claimed: ${
+        errorMessage(error).replace(/\.+$/, "")
+      }. Nothing was changed; run the command again.`,
+    );
+  }
+  let owner: DatastoreOwner | undefined;
+  try {
     owner = readDatastoreOwnerStrict(path);
   } catch (error) {
     throw markErrorPaths(
@@ -1068,10 +1077,7 @@ export async function ensureV3CopyCurrent(
 }
 
 interface EnsureV3CopyOptions {
-  /**
-   * asks the published lineage again though the copy was made current, never
-   * marking it as restoring meanwhile, and fails if it cannot be brought current
-   */
+  /** reads the lineage though the copy is in currentCopies, leaving it there; fails if it cannot be made current */
   readonly recheck?: boolean;
   readonly stillCurrent?: () => boolean;
   /** see decideLocalCopy: only a serve follower's boot and refresh */
