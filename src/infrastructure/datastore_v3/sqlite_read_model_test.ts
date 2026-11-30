@@ -6154,38 +6154,115 @@ async function readModelView(env: Env): Promise<string[]> {
   return view.sort();
 }
 
-Deno.test("SqliteReadModel.recover: property: a targeted recovery of killed writers' leftovers, killed and run again at any batch, ends exactly as a full rebuild does (swamp-club#5234)", async () => {
+/** the models killed writers wrote into, each its own partition */
+const KILLED_WRITER_MODELS = [
+  "6b1e7c52-0f3a-4c8d-9e21-3a4b5c6d7e01",
+  "6b1e7c52-0f3a-4c8d-9e21-3a4b5c6d7e02",
+  "6b1e7c52-0f3a-4c8d-9e21-3a4b5c6d7e03",
+];
+
+function rawPathOf(env: Env, modelId: string, name: string): string {
+  return join(
+    v3CacheRoot(env.repoDir, ""),
+    "data",
+    ...MODEL_TYPE.normalized.split("/"),
+    modelId,
+    name,
+    "1",
+    "raw",
+  );
+}
+
+function writeUncommittedRowOf(
+  env: Env,
+  modelId: string,
+  name: string,
+): void {
+  const writer = new CatalogStore(
+    join(readModelStateDir(env.repoDir), CATALOG_V3_FILE),
+  );
+  try {
+    writer.upsertNewVersion(
+      catalogRow(
+        "",
+        MODEL_TYPE.normalized,
+        modelId,
+        DataMetadataSchema.parse(metadata(name, 2)),
+      ),
+    );
+  } finally {
+    writer.close();
+  }
+}
+
+Deno.test("SqliteReadModel.recover: property: a targeted recovery of killed writers' leftovers across partitions, killed between partitions and run again, ends exactly as a full rebuild does (swamp-club#5234)", async () => {
   await fc.assert(
     fc.asyncProperty(
       fc.record({
         // the touched names own under a quarter of the files: S2b's targeted case
-        deepNames: fc.integer({ min: 5, max: 8 }),
-        deepVersions: fc.integer({ min: 120, max: 160 }),
-        shallow: fc.integer({ min: 130, max: 180 }),
-        uncommitted: fc.integer({ min: 101, max: 115 }),
-        torn: fc.array(fc.integer({ min: 0, max: 129 }), { maxLength: 6 }),
-        removed: fc.array(fc.integer({ min: 0, max: 129 }), { maxLength: 6 }),
-        killAt: fc.integer({ min: 0, max: 3 }),
+        deepVersions: fc.integer({ min: 900, max: 1_200 }),
+        perModel: fc.integer({ min: 45, max: 60 }),
+        uncommittedPerModel: fc.integer({ min: 36, max: 44 }),
+        torn: fc.array(
+          fc.tuple(
+            fc.integer({ min: 0, max: 2 }),
+            fc.integer({ min: 0, max: 44 }),
+          ),
+          { maxLength: 6 },
+        ),
+        removed: fc.array(
+          fc.tuple(
+            fc.integer({ min: 0, max: 2 }),
+            fc.integer({ min: 0, max: 44 }),
+          ),
+          { maxLength: 6 },
+        ),
+        killAt: fc.integer({ min: 0, max: KILLED_WRITER_MODELS.length - 1 }),
       }),
       async (scenario) => {
         await withEnv(async (env) => {
-          await deepAndShallowCheckout(env, {
-            names: scenario.deepNames,
-            versions: scenario.deepVersions,
-          }, scenario.shallow);
-          const since = Date.now() + 60_000;
-          for (let i = 0; i < scenario.uncommitted; i++) {
-            await writeUncommittedRow(env, `s${i}`, 2);
+          await deepAndShallowCheckout(
+            env,
+            { names: 1, versions: scenario.deepVersions },
+            0,
+          );
+          for (const [m, modelId] of KILLED_WRITER_MODELS.entries()) {
+            const ops: Op[] = [];
+            for (let i = 0; i < scenario.perModel; i++) {
+              ops.push(...await opsOfModel(modelId, `m${m}s${i}`, 1));
+            }
+            await env.store.append(
+              modelCommit(1, ops, {
+                partition: partitionOf({
+                  kind: "model",
+                  type: MODEL_TYPE,
+                  id: modelId,
+                }),
+                txnId: `seed-${m}`,
+              }),
+            );
           }
-          for (const i of new Set(scenario.torn)) {
-            const path = env.contentPath("", `s${i}`, 1);
+          let readModel = env.open({ clock: () => new Date(1_000) });
+          try {
+            await readModel.catchUp(signal());
+          } finally {
+            await readModel.close();
+          }
+          const since = Date.now() + 60_000;
+          for (const [m, modelId] of KILLED_WRITER_MODELS.entries()) {
+            for (let i = 0; i < scenario.uncommittedPerModel; i++) {
+              writeUncommittedRowOf(env, modelId, `m${m}s${i}`);
+            }
+          }
+          for (const [m, i] of scenario.torn) {
+            const path = rawPathOf(env, KILLED_WRITER_MODELS[m], `m${m}s${i}`);
             await Deno.writeTextFile(path, "torn");
             await touchAfter(path, since);
           }
-          for (const i of new Set(scenario.removed)) {
-            await Deno.remove(env.contentPath("", `s${i}`, 1)).catch(
-              () => {},
-            );
+          for (const [m, i] of scenario.removed) {
+            await Deno.remove(
+              rawPathOf(env, KILLED_WRITER_MODELS[m], `m${m}s${i}`),
+            ).catch(() => {});
           }
           recordWholeCheckout(env);
           if (scenario.killAt > 0) {
@@ -6194,6 +6271,7 @@ Deno.test("SqliteReadModel.recover: property: a targeted recovery of killed writ
               join(readModelStateDir(env.repoDir), CATALOG_V3_FILE),
             );
             let batches = 0;
+            // stopped once killAt partitions' names are re-projected
             const killing = proxied(inner, {
               commitBatch: () => {
                 inner.commitBatch();
@@ -6209,15 +6287,17 @@ Deno.test("SqliteReadModel.recover: property: a targeted recovery of killed writ
             });
             const killed = env.open({ catalog: killing });
             try {
-              await killed.recover("", {
-                ...targetedOptions(since),
-                signal: stop.signal,
-              }).catch(() => {});
+              await assertRejects(() =>
+                killed.recover("", {
+                  ...targetedOptions(since),
+                  signal: stop.signal,
+                })
+              );
             } finally {
               await killed.close();
             }
           }
-          const readModel = env.open();
+          readModel = env.open();
           try {
             const finished = await recoverWithSpan(
               readModel,
