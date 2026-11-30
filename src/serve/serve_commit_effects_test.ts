@@ -741,7 +741,12 @@ Deno.test("ServeCommitEffects: a release refused before the follower knew its le
   }
 });
 
-function standingSetup() {
+function standingSetup(
+  options: {
+    failPolicy?: () => boolean;
+    scheduleRetry?: ServeCommitEffectsDeps["scheduleRetry"];
+  } = {},
+) {
   const store = fakeSource();
   const calls = { policy: 0, integrations: 0, delegations: 0, config: 0 };
   let settling = false;
@@ -753,7 +758,9 @@ function standingSetup() {
     source: store.source,
     reloadPolicy: () => {
       calls.policy++;
-      return Promise.resolve();
+      return options.failPolicy?.()
+        ? Promise.reject(new Error("unreadable"))
+        : Promise.resolve();
     },
     reloadIntegrations: () => {
       calls.integrations++;
@@ -772,6 +779,7 @@ function standingSetup() {
       if (moving === "handle") handle = {};
       return { settling, handle, resets };
     },
+    scheduleRetry: options.scheduleRetry,
   });
   effects.start();
   return {
@@ -891,4 +899,150 @@ Deno.test("ServeCommitEffects: a node that stops being a follower is no longer s
   } finally {
     await effects.stop();
   }
+});
+
+function fakeRetries() {
+  const armed: { ms: number; fire: () => void; done: boolean }[] = [];
+  return {
+    armed,
+    delays: () => armed.map((entry) => entry.ms),
+    schedule(fire: () => void, ms: number) {
+      const entry = { ms, fire, done: false };
+      armed.push(entry);
+      return () => {
+        entry.done = true;
+      };
+    },
+    fire() {
+      const pending = armed.filter((entry) => !entry.done);
+      assertEquals(pending.length, 1, "one retry pending");
+      pending[0].done = true;
+      pending[0].fire();
+    },
+  };
+}
+
+async function suspectFollower(
+  options: Parameters<typeof standingSetup>[0],
+) {
+  const setup = standingSetup(options);
+  setup.settle(true);
+  setup.store.land(grantPartition());
+  setup.effects.poke();
+  await waitFor(() => setup.calls.policy === 1, "the grant pass ran");
+  await setup.effects.settled();
+  assertEquals(setup.effects.policySuspect(), true);
+  return setup;
+}
+
+Deno.test("ServeCommitEffects: a held follower whose retried reload fails retries it again with no new commit, and is released once it succeeds (swamp-club#5223)", async () => {
+  let failures = 0;
+  const { calls, effects, settle } = await suspectFollower({
+    failPolicy: () => failures-- > 0,
+  });
+  try {
+    settle(false);
+    failures = 1;
+    await waitFor(
+      () => !effects.policySuspect(),
+      "the follower is released after the failed retry",
+    );
+    await effects.settled();
+    assertEquals(
+      calls.policy,
+      3,
+      "the grant pass, the failed retry, the retry after it",
+    );
+    assertEquals(effects.policyKnown(), true);
+  } finally {
+    await effects.stop();
+  }
+});
+
+Deno.test("ServeCommitEffects: consecutive failed reloads of a held follower back off, doubling to a cap (swamp-club#5223)", async () => {
+  const retries = fakeRetries();
+  const { calls, effects, settle } = await suspectFollower({
+    failPolicy: () => calls.policy > 1,
+    scheduleRetry: retries.schedule,
+  });
+  try {
+    settle(false);
+    for (let failure = 1; failure <= 7; failure++) {
+      retries.fire();
+      await effects.settled();
+      assertEquals(calls.policy, 1 + failure, "one reload per retry");
+      assertEquals(effects.policySuspect(), true);
+    }
+    assertEquals(retries.delays(), [
+      1_000,
+      1_000,
+      2_000,
+      4_000,
+      8_000,
+      16_000,
+      30_000,
+      30_000,
+    ]);
+  } finally {
+    await effects.stop();
+  }
+});
+
+Deno.test("ServeCommitEffects: a successful pass resets the backoff, and one that read while still settling keeps the follower held (swamp-club#5223)", async () => {
+  const retries = fakeRetries();
+  let fail = false;
+  const { calls, effects, settle } = await suspectFollower({
+    failPolicy: () => fail,
+    scheduleRetry: retries.schedule,
+  });
+  try {
+    fail = true;
+    for (let failure = 0; failure < 3; failure++) {
+      retries.fire();
+      await effects.settled();
+    }
+    assertEquals(retries.delays(), [1_000, 1_000, 2_000, 4_000]);
+
+    fail = false;
+    retries.fire();
+    await effects.settled();
+    assertEquals(effects.policySuspect(), true, "still settling");
+    assertEquals(retries.delays().at(-1), 1_000, "the backoff was reset");
+
+    fail = true;
+    retries.fire();
+    await effects.settled();
+    assertEquals(retries.delays().at(-1), 1_000, "the first failure again");
+
+    fail = false;
+    settle(false);
+    const reloads = calls.policy;
+    retries.fire();
+    await effects.settled();
+    assertEquals(calls.policy, reloads + 1);
+    assertEquals(effects.policySuspect(), false);
+    assertEquals(retries.armed.every((entry) => entry.done), true);
+  } finally {
+    await effects.stop();
+  }
+});
+
+Deno.test("ServeCommitEffects.stop: cancels a retry pending after a failed reload, and a retry that fires late reloads nothing (swamp-club#5223)", async () => {
+  const retries = fakeRetries();
+  const { calls, effects, settle } = await suspectFollower({
+    failPolicy: () => calls.policy > 1,
+    scheduleRetry: retries.schedule,
+  });
+  settle(false);
+  retries.fire();
+  await effects.settled();
+  assertEquals(calls.policy, 2);
+  const pending = retries.armed.at(-1)!;
+  assertEquals(pending.done, false);
+
+  await effects.stop();
+  assertEquals(pending.done, true, "stop cancelled the retry");
+  pending.fire();
+  await effects.settled();
+  assertEquals(calls.policy, 2);
 });

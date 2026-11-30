@@ -54,6 +54,8 @@ export interface ServeCommitEffectsDeps {
   readonly releases?: PolicyReleaseFollowing;
   /** absent, or undefined, the read model is taken as settled */
   standing?(): ReadModelStanding | undefined;
+  /** absent, an unref'd timer; returns what cancels it */
+  scheduleRetry?(fire: () => void, ms: number): () => void;
 }
 
 export interface ReadModelStanding {
@@ -63,6 +65,7 @@ export interface ReadModelStanding {
 }
 
 export const SETTLING_RETRY_MS = 1_000;
+export const SETTLING_RETRY_MAX_MS = 30_000;
 
 export interface PolicyReleaseFollowing {
   leaderFence(): number | undefined;
@@ -100,7 +103,8 @@ export class ServeCommitEffects {
   #off: (() => void) | undefined;
   #stopped = false;
   #suspect = false;
-  #retry: ReturnType<typeof setTimeout> | undefined;
+  #retry: (() => void) | undefined;
+  #retryFailures = 0;
 
   constructor(deps: ServeCommitEffectsDeps) {
     this.#deps = deps;
@@ -124,7 +128,7 @@ export class ServeCommitEffects {
 
   async stop(): Promise<void> {
     this.#stopped = true;
-    if (this.#retry !== undefined) clearTimeout(this.#retry);
+    this.#retry?.();
     this.#retry = undefined;
     this.#off?.();
     this.#off = undefined;
@@ -241,8 +245,14 @@ export class ServeCommitEffects {
       if (effects.has("access") || effects.has("policyRelease")) {
         this.#policyKnown = false;
       }
+      // a held follower waits for no commit to try again
+      if (this.#suspect) {
+        this.#retryFailures++;
+        this.#armRetry();
+      }
       throw error;
     }
+    this.#retryFailures = 0;
     effects.clear();
     this.#advance(cursor);
     this.#judgeStanding(before, this.#deps.standing?.());
@@ -267,13 +277,27 @@ export class ServeCommitEffects {
     }
     this.#suspect = true;
     if (this.#deps.isFollower()) this.#policyKnown = false;
+    this.#armRetry();
+  }
+
+  // only schedules a pass: #judgeStanding alone clears #suspect
+  #armRetry(): void {
     if (this.#retry !== undefined || this.#stopped) return;
-    const retry = setTimeout(() => {
+    const ms = Math.min(
+      SETTLING_RETRY_MS * 2 ** Math.max(0, this.#retryFailures - 1),
+      SETTLING_RETRY_MAX_MS,
+    );
+    const fire = () => {
       this.#retry = undefined;
       if (!this.#stopped) this.#schedule();
-    }, SETTLING_RETRY_MS);
-    Deno.unrefTimer(retry);
-    this.#retry = retry;
+    };
+    if (this.#deps.scheduleRetry !== undefined) {
+      this.#retry = this.#deps.scheduleRetry(fire, ms);
+      return;
+    }
+    const timer = setTimeout(fire, ms);
+    Deno.unrefTimer(timer);
+    this.#retry = () => clearTimeout(timer);
   }
 
   async #apply(effects: ReadonlySet<CommitEffect>): Promise<void> {
