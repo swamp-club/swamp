@@ -47,8 +47,8 @@ These do not travel:
 - **Data, runs and outputs.** The hosted workspace starts with none.
 - **Secret values in vaults.** The server's vaults are filled by the people who
   hold the secrets.
-- **A behavior holding a literal for a sensitive argument**, global or of a
-  method. See [Sensitive arguments](#sensitive-arguments).
+- **A behavior holding anything but a pure reference for a sensitive argument**,
+  global or of a method. See [Sensitive arguments](#sensitive-arguments).
 - **Schedule state.** Pauses and missed fires stay where they are. See
   [Schedules](#schedules).
 - **Access records.** Grants, groups, tokens, integrations, delegations, workers
@@ -87,21 +87,31 @@ for a sensitive method argument is stored in the definition, and `model.get`
 masks it as it reads (`src/libswamp/models/get.ts`). A global can hold one too,
 in a definition written before the guard or while its type was not loaded.
 
-- **Sending.** The client checks every behavior with the rule the save guard
-  uses (`findLiteralSensitiveValues` in
-  `src/domain/models/sensitive_field_extractor.ts`), over its global and its
-  method arguments. It refuses to send one that holds a literal, or whose type
-  is not loaded so the check cannot run, and names the argument. Its other items
-  are still sent.
-- **Reading.** The serve applies the same check to the stored behavior before it
-  adds `definition` to its reply, described in [Digests](#digests). It leaves
-  the field out when the check finds a literal or the type is not loaded. The
-  client reports the item as one it cannot compare and does not send it, with or
-  without `--send`.
+The rule for promotion is stricter than the guard's. A value of a sensitive
+argument, global or of a method, passes only as a **pure reference**: the whole
+string is one expression, and that expression is one `vault.get` call with
+constant arguments, or one path such as `inputs.token`. Anything else present is
+refused: a literal, an expression that mixes a literal with a reference, one
+that reads nothing, one that does not parse, or a string with text around an
+expression. The guard's `isRuntimeExpressionOnly` accepts some of these
+(`src/domain/models/sensitive_field_extractor.ts`), so the rule is a new domain
+function and not that one. It also refuses a behavior whose type is not loaded,
+and one with arguments for a method its type does not define, since there is no
+schema to check them against.
 
-A hash of the definition is not sent instead. A caller with `read` could guess a
-short secret from it. After a pull loads a type, running the promote again reads
-the item.
+- **Sending.** The client does not send a behavior the rule refuses, and names
+  the argument. Its other items are still sent.
+- **Reading.** The serve applies the rule to the stored behavior before it adds
+  `definition` to its reply, described in [Digests](#digests), and leaves the
+  field out when the rule refuses. It adds it only for a caller who may also
+  `write` the behavior, since a pure reference names a vault and key that
+  `model.get` masks for a reader, and only a writer can promote over the item.
+  The client reports an item without it as one it cannot compare and does not
+  send it, with or without `--send`.
+
+A hash of the definition is not sent instead. A caller could guess a short
+secret from it. After a pull loads a type, running the promote again reads the
+item.
 
 A literal in a workflow's step inputs is part of the workflow's text. Neither
 check looks at it, `workflow.get` shows it to a caller with `read` today, and it
@@ -165,31 +175,49 @@ that applies decides.
 | R equals S            | Changed        | Sent                                 |
 | Anything else         | Conflict       | Reported, sent only with `--send`    |
 
-The client asks the server only for the items in L or S, so it never reads the
-server's own. An item the caller may not read, or that the server returns
-without its definition, is reported and not sent, since the client cannot tell
-what it would overwrite.
+**Whether an item exists** is decided by a listing and never by a failed read,
+since `model.get` and `vault.list-keys` answer an unknown item and a failed one
+with the same code. The listings are `model.search`, `workflow.search`,
+`vault.search` and `extension.list`. An item is missing (R is –) only when its
+listing succeeds without it. A listing that fails stops the promote. An item a
+listing names whose read fails is reported as one the client cannot compare, and
+is not sent. A listing leaves out what the caller may not read, so an item the
+caller cannot see looks missing. Sending it starts with a create, which refuses
+a name that is taken, so the item is never overwritten. The promote stops there
+and says so.
+
+The client compares only the items in L or S, so it ignores the server's own. An
+item the server returns without its definition is reported and not sent, since
+the client cannot tell what it would overwrite.
 
 `--send <item>` sends the workspace's version of a conflict or of an item
 removed there, and S becomes L. Without it the item is reported at every promote
-until the two sides agree. The local item is never rewritten, since pulling
-definitions back is not in this design.
+until the two sides agree. `--send` is refused for an existing vault, for a
+behavior whose type differs on the server, and for an extension whose server
+version is newer, and the diff says so for each. An extension is sent only when
+its version here is newer than the server's, or the server lacks it. A person
+who means to downgrade pulls the version on the server. The local item is never
+rewritten, since pulling definitions back is not in this design.
 
 ## Sending
 
 The client sends in this order, since each kind may need the one before:
 
-| Item      | New                                                      | Changed         |
-| --------- | -------------------------------------------------------- | --------------- |
-| Extension | `extension.pull` of `name@version`                       | The same        |
-| Vault     | `vault.create` with its type and name                    | Never           |
-| Behavior  | `model.create` with its type and name, then `model.edit` | `model.edit`    |
-| Workflow  | `workflow.create` with its name, then `workflow.edit`    | `workflow.edit` |
+| Item      | New                                                      | Changed              |
+| --------- | -------------------------------------------------------- | -------------------- |
+| Extension | `extension.pull` of `name@version`                       | The same, newer only |
+| Vault     | `vault.create` with its type and name                    | Never                |
+| Behavior  | `model.create` with its type and name, then `model.edit` | `model.edit`         |
+| Workflow  | `workflow.create` with its name, then `workflow.edit`    | `workflow.edit`      |
 
 An edit carries the whole definition. It keeps the id the server gave the item,
 whatever the content says (`src/libswamp/models/edit.ts`,
 `src/libswamp/workflows/edit.ts`). So ids differ between the two machines, and
-nothing here depends on one.
+nothing here depends on one. A behavior's `typeVersion` is sent with it and
+replaces the server's, and one that records none leaves the server with none.
+The arguments and the version they were written for then stay together, so the
+upgrade chain starts in the right place. A difference in `typeVersion` alone is
+not a change, since the digest leaves it out, and is not sent.
 
 A new behavior or workflow is created by name and then edited, since a create
 takes no definition. Between the two the client reads the item the create made
@@ -221,10 +249,14 @@ with no schedule (`src/libswamp/workflows/schedule.ts`). So the client writes a
 pending pause for the workflow to the record before the edit, and removes it
 once the pause succeeds. When the pause is refused or fails, the promote stops
 and says the schedule is running. The next promote settles each pending pause
-before anything else, even when the diff says in sync. It reads
+before anything else, even when the diff says in sync. It reads `workflow.get`
+first. When that is refused or fails, the pending pause is kept and reported,
+since a listing hides a workflow the caller may not read. Otherwise it reads
 `workflow.schedule.list`, pauses the workflow if it has a schedule that is not
-paused, and drops the pending pause in every other case. This covers a client
-that dies or loses its connection between the edit and the pause.
+paused, and drops the pending pause if it has none or is paused. A workflow that
+was deleted on the server also fails that read, so its pending pause stays too.
+`--drop-pause <workflow>` drops one by hand. This covers a client that dies or
+loses its connection between the edit and the pause.
 
 A schedule that changes from one expression to another is not paused. The client
 does not read the server's `serve.yaml`, so a workflow that only a trigger
@@ -310,21 +342,21 @@ client says so and asks for a `--name`.
 No new action and no new resource kind. Each request is authorized as it is
 today. The one new check is on the content of a `model.get` reply, not on who
 may call it: [Sensitive arguments](#sensitive-arguments) leaves `definition`
-out.
+out, for a caller without `write` too.
 
-| Part                      | Request                                                          | Where     | Grant                                                                                                                       |
-| ------------------------- | ---------------------------------------------------------------- | --------- | --------------------------------------------------------------------------------------------------------------------------- |
-| Create the workspace      | `workspace.create`                                               | Root      | `write` on `workspace:<name>`                                                                                               |
-| Start it                  | `workspace.resume`                                               | Root      | `admin` on `workspace:<name>`                                                                                               |
-| Look at it                | `workspace.get`                                                  | Root      | `read` on `workspace:<name>`                                                                                                |
-| Read the server's items   | `model.get`, `workflow.get`, `vault.list-keys`, `extension.list` | Workspace | `read` on the item, or on the behavior kind for the extensions                                                              |
-| New or changed behavior   | `model.create`, `model.edit`                                     | Workspace | `write` on the behavior, and `tag` where its tags change. A type in `restricted-model-types` needs `admin` on `access:*`    |
-| New or changed workflow   | `workflow.create`, `workflow.edit`                               | Workspace | `write` on the workflow, `tag` where its tags change, and what `authorizeWorkflowEdit` checks for every step and expression |
-| Vault created             | `vault.create`                                                   | Workspace | `write` on the vault                                                                                                        |
-| Extension pulled          | `extension.pull`                                                 | Workspace | `admin` on the behavior kind                                                                                                |
-| Types loaded after a pull | `serve.reload`                                                   | Workspace | `admin` on `access:*`                                                                                                       |
-| Schedule paused           | `workflow.schedule.pause`                                        | Workspace | `write` on the workflow                                                                                                     |
-| Pending pause settled     | `workflow.schedule.list`                                         | Workspace | `read` on the workflow                                                                                                      |
+| Part                      | Request                                                                                                            | Where     | Grant                                                                                                                       |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------ | --------- | --------------------------------------------------------------------------------------------------------------------------- |
+| Create the workspace      | `workspace.create`                                                                                                 | Root      | `write` on `workspace:<name>`                                                                                               |
+| Start it                  | `workspace.resume`                                                                                                 | Root      | `admin` on `workspace:<name>`                                                                                               |
+| Look at it                | `workspace.get`                                                                                                    | Root      | `read` on `workspace:<name>`                                                                                                |
+| Read the server's items   | `model.get`, `workflow.get`, `vault.list-keys`, `extension.list`, and the `model`, `workflow` and `vault` searches | Workspace | `read` on the item, and `write` as well for a behavior's `definition`; `read` on the behavior kind for the extensions       |
+| New or changed behavior   | `model.create`, `model.edit`                                                                                       | Workspace | `write` on the behavior, and `tag` where its tags change. A type in `restricted-model-types` needs `admin` on `access:*`    |
+| New or changed workflow   | `workflow.create`, `workflow.edit`                                                                                 | Workspace | `write` on the workflow, `tag` where its tags change, and what `authorizeWorkflowEdit` checks for every step and expression |
+| Vault created             | `vault.create`                                                                                                     | Workspace | `write` on the vault                                                                                                        |
+| Extension pulled          | `extension.pull`                                                                                                   | Workspace | `admin` on the behavior kind                                                                                                |
+| Types loaded after a pull | `serve.reload`                                                                                                     | Workspace | `admin` on `access:*`                                                                                                       |
+| Schedule paused           | `workflow.schedule.pause`                                                                                          | Workspace | `write` on the workflow                                                                                                     |
+| Pending pause settled     | `workflow.schedule.list`                                                                                           | Workspace | `read` on the workflow                                                                                                      |
 
 A new item is created with no tags and then edited, so its tags are authorized
 as `tag`, and every step and expression of a new workflow is one the caller
@@ -368,9 +400,9 @@ not promise it.
 ## The command
 
 `swamp workspace promote <workspace> --server <host address>` with `--name`,
-`--existing`, `--dry-run` and `--send <item>`, log and json output. `--dry-run`
-shows the diff and sends nothing. Without it the command shows the diff and asks
-before it writes, and `--yes` answers.
+`--existing`, `--dry-run`, `--send <item>` and `--drop-pause <workflow>`, log
+and json output. `--dry-run` shows the diff and sends nothing. Without it the
+command shows the diff and asks before it writes, and `--yes` answers.
 
 `swamp workspace promote` with a workspace already in the record updates it.
 "Update on server" on the start page is the same command.
@@ -398,12 +430,19 @@ Tests, as the ddd skill maps them:
   changed item of each kind, a stop between a create and its edit that the next
   run finishes, a stop between a create and its recorded digest that is a
   conflict, a stop between an edit and its pause that the next run pauses, a
-  refused edit, the pause after an edit that adds a schedule, a behavior with a
-  literal in a sensitive method argument on either side, and the reload after a
-  pull.
+  refused edit, the pause after an edit that adds a schedule, a pending pause
+  for a workflow the caller may not read, a behavior with a literal in a
+  sensitive method argument on either side, a listing that fails, an item a
+  listing names whose read fails, `--send` on each refused kind, a local
+  `typeVersion` replacing the server's, and the reload after a pull.
+- A property test of the pure-reference rule: no accepted value holds a constant
+  outside a `vault.get` argument. Cases: a mixed literal and reference, an
+  expression that does not parse, text around an expression, and a method the
+  type does not define.
 - The reply schemas and access suites of `model.get` and `workflow.get`, for the
-  `definition` field, including that a sensitive literal, global or of a method,
-  in a record, an array and a scalar, is never in a reply.
+  `definition` field, including that a refused value, global or of a method, in
+  a record, an array and a scalar, is never in a `definition`, and that a caller
+  without `write` gets none.
 - Journeys that spawn the binary belong in `swamp-uat`.
 
 ## Execution plan
@@ -417,9 +456,10 @@ Each item is one lab issue and one PR. Each leaves `main` working.
    integration test passes and the record survives an older swamp rewriting
    `workspaces.json`. After 1.
 3. **The `definition` field** in the replies of `model.get` and `workflow.get`.
-   Done when a caller with `read` gets back what an edit saved, no reply holds a
-   literal sensitive value or a definition whose type is not loaded, and a
-   caller without `read` gets nothing more than today.
+   Done when a caller with `read` and `write` gets back what an edit saved, no
+   reply's `definition` holds a value the rule refuses, is given without
+   `write`, or is of a type that is not loaded, and a caller without `read` gets
+   nothing more than today.
 4. **`swamp workspace promote`, update and dry run**, for a workspace that
    exists, with conflicts sent by `--send`. Done when a second promote sends
    only what changed and a promote stopped part way finishes when run again,
@@ -468,5 +508,11 @@ Each item is one lab issue and one PR. Each leaves `main` working.
 - A fire that falls due between an edit that adds a schedule and its pause is
   not stopped. When a promote stops there, the schedule runs until the next one.
 - A literal secret in a workflow's step inputs is not found, and travels.
+- A client that dies after its pause succeeds and before it removes the pending
+  pause leaves it in the record. If the user resumes the schedule before the
+  next promote, that promote pauses it again.
+- A workflow the caller may no longer read keeps its pending pause, and its
+  schedule keeps running until someone who may read it pauses it. A workflow
+  deleted on the server keeps one too, until `--drop-pause`.
 - A caller who may pull extensions and may not reload the serve leaves them
   pulled and not loaded until an admin reloads.
