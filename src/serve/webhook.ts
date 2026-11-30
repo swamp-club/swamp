@@ -890,18 +890,18 @@ export class WebhookService {
     };
   }
 
+  /** a delivery to one of this service's endpoints */
+  matchesEndpoint(req: Request): boolean {
+    if (req.method !== "POST") return false;
+    const path = new URL(req.url).pathname;
+    return this.endpoints.some((endpoint) => endpoint.route === path);
+  }
+
   async handleRequest(
     req: Request,
     sourceIp?: string,
   ): Promise<Response | null> {
-    if (
-      req.method !== "POST" ||
-      !this.endpoints.some((endpoint) =>
-        endpoint.route === new URL(req.url).pathname
-      )
-    ) {
-      return null;
-    }
+    if (!this.matchesEndpoint(req)) return null;
     const receiptId = crypto.randomUUID();
     return await observeExecutionWork("webhook.receipt", {
       "swamp.webhook.receipt_id": receiptId,

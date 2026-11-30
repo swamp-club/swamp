@@ -237,6 +237,7 @@ async function answerActionRequest(
     authenticate: deps.authenticate,
     now: deps.now,
     limitPrincipalRate: true,
+    authorizes: () => ctx.admission?.authorizes() !== false,
   });
   if (caller instanceof Response) return caller;
   if (caller.token !== undefined) seen.principal = caller.principal;
