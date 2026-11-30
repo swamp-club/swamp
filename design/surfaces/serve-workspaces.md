@@ -17,8 +17,8 @@ wanted file says `active` and names its folder, and its root takes the
 sign-in codes. A dashboard session cookie per path (step 16), the sign-in
 under a workspace segment (step 17) and the switcher listing the host's
 workspaces (step 18) are built.
-It describes how one address hosts several serves, which promoting a local
-workspace to a server assumes.
+It describes how one address hosts several serves, which
+[promoting a local workspace](./workspace-promotion.md) to a server assumes.
 
 ## Outcome
 
@@ -1327,8 +1327,8 @@ After 7 an operator who sets each workspace up has a multi-workspace host.
 Issues 16 and 17 need only the first two groups, so the dashboard can proceed
 beside the lifecycle. Issues 19 to 23, 26 and 27 run in order, after issue 10,
 issue 24 needs only issue 8, and issue 25 needs issue 22.
-Promoting a local workspace builds on issues 13 and 15 and is designed
-separately.
+Promoting a local workspace builds on issues 13 and 15. See
+[workspace promotion](./workspace-promotion.md).
 
 ## Limits
 
