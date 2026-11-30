@@ -28,7 +28,10 @@ import {
   type SignalDeliveryResult,
 } from "./signal_delivery.ts";
 import type { AccessCaller, ConnectionContext } from "./handlers/shared.ts";
-import { ActiveRunRegistry } from "./active_run_registry.ts";
+import { waitFor } from "@swamp-club/swamp-testing";
+import { type ActiveRun, ActiveRunRegistry } from "./active_run_registry.ts";
+import { continueSettledRun } from "./resume_launcher.ts";
+import { RunEventBuffer } from "./run_event_buffer.ts";
 import type { MergedServeOptions } from "./serve_config.ts";
 import type { Grant } from "../domain/models/access/grant_model.ts";
 import { type Action, ActionSchema } from "../domain/access/action.ts";
@@ -1195,4 +1198,195 @@ Deno.test("auditTakenSignals: a wait that takes a pending signal is audited by r
   for (const event of events) {
     assertEquals(JSON.stringify(event).includes("ship"), false);
   }
+});
+
+/** registers the run as one still winding down, until `leave` is called */
+function holdRegistered(registry: ActiveRunRegistry, runId: string) {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  let waiters = 0;
+  const controller = new AbortController();
+  const completion = {
+    then: (...args: Parameters<Promise<void>["then"]>) => {
+      waiters++;
+      return promise.then(...args);
+    },
+  } as Promise<void>;
+  registry.register({
+    runId,
+    kind: "workflow-run",
+    resourceName: "held",
+    buffer: new RunEventBuffer(10),
+    controller,
+    startedAt: new Date(),
+    completion,
+    principalId: null,
+  });
+  return {
+    waiters: () => waiters,
+    cancel: () => controller.abort(),
+    leave: () => {
+      registry.deregister(runId);
+      resolve();
+    },
+  };
+}
+
+function countLaunches(registry: ActiveRunRegistry) {
+  const launched: ActiveRun[] = [];
+  const register = registry.register.bind(registry);
+  registry.register = (run) => {
+    if (run.kind === "workflow-resume") launched.push(run);
+    register(run);
+  };
+  return launched;
+}
+
+async function drainTasks(): Promise<void> {
+  for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 0));
+}
+
+Deno.test("continueAfterSignal: a run still registered is continued once it leaves, charged to the signaller, without holding the reply (swamp-club#5230)", async () => {
+  const f = await fixture();
+  const { ctx, registry } = launching(f.ctxWith([grantOf(["signal"])]));
+  const held = holdRegistered(registry, f.run.id);
+  const launched = countLaunches(registry);
+
+  await continueAfterSignal(ctx, await deliver(ctx, f.waitId), SUBJECT);
+  assertEquals(launched.length, 0);
+
+  held.leave();
+  await waitFor(() => launched.length === 1, "the deferred launch");
+  assertEquals(launched[0].principalId, "user:caller");
+  await launched[0].completion;
+});
+
+Deno.test("continueAfterSignal: repeated signals for a registered run share one wait, charged to the latest signaller", async () => {
+  const f = await fixture();
+  const { ctx, registry } = launching(f.ctxWith([grantOf(["signal"])]));
+  const held = holdRegistered(registry, f.run.id);
+  const launched = countLaunches(registry);
+
+  const result = await deliver(ctx, f.waitId);
+  for (const id of ["first", "second", "last"]) {
+    await continueAfterSignal(ctx, result, {
+      principal: { kind: "user", id },
+    });
+  }
+  assertEquals(held.waiters(), 1);
+
+  held.leave();
+  await waitFor(() => launched.length === 1, "the deferred launch");
+  assertEquals(launched[0].principalId, "user:last");
+  await launched[0].completion;
+  await drainTasks();
+  assertEquals(launched.length, 1);
+});
+
+Deno.test("continueAfterSignal: a run registered again when it leaves is waited for again", async () => {
+  const f = await fixture();
+  const { ctx, registry } = launching(f.ctxWith([grantOf(["signal"])]));
+  const first = holdRegistered(registry, f.run.id);
+  await continueAfterSignal(ctx, await deliver(ctx, f.waitId), SUBJECT);
+
+  first.leave();
+  const second = holdRegistered(registry, f.run.id);
+  const launched = countLaunches(registry);
+  await waitFor(() => second.waiters() === 1, "the second wait");
+  assertEquals(launched.length, 0);
+
+  second.leave();
+  await waitFor(() => launched.length === 1, "the deferred launch");
+  await launched[0].completion;
+});
+
+Deno.test("continueAfterSignal: a run that leaves while serve drains is not launched", async () => {
+  const f = await fixture();
+  const { ctx, registry } = launching(f.ctxWith([grantOf(["signal"])]));
+  const held = holdRegistered(registry, f.run.id);
+  const launched = countLaunches(registry);
+  await continueAfterSignal(ctx, await deliver(ctx, f.waitId), SUBJECT);
+
+  registry.beginDraining();
+  held.leave();
+  await drainTasks();
+  assertEquals(launched.length, 0);
+});
+
+Deno.test("continueAfterSignal: a run that does not read suspended when it leaves is not launched", async () => {
+  const f = await fixture();
+  const { ctx, registry } = launching(f.ctxWith([grantOf(["signal"])]));
+  const held = holdRegistered(registry, f.run.id);
+  const launched = countLaunches(registry);
+  await continueAfterSignal(ctx, await deliver(ctx, f.waitId), SUBJECT);
+
+  const repo = ctx.repoContext.workflowRunRepo;
+  const findById = repo.findById.bind(repo);
+  let reads = 0;
+  repo.findById = async (...args) => {
+    const run = await findById(...args);
+    reads++;
+    return run;
+  };
+  f.run.complete();
+  f.runs.set(f.run.id, f.run);
+  held.leave();
+  await waitFor(() => reads === 1, "the run is read once it leaves");
+  await drainTasks();
+  assertEquals(launched.length, 0);
+});
+
+Deno.test("continueAfterSignal: a failed read after the run leaves is contained, and a later signal still continues it", async () => {
+  const f = await fixture();
+  const { ctx, registry } = launching(f.ctxWith([grantOf(["signal"])]));
+  const launched = countLaunches(registry);
+  const repo = ctx.repoContext.workflowRunRepo;
+  const findById = repo.findById;
+  const result = await deliver(ctx, f.waitId);
+  const held = holdRegistered(registry, f.run.id);
+  await continueAfterSignal(ctx, result, SUBJECT);
+
+  let reads = 0;
+  repo.findById = () => {
+    reads++;
+    return Promise.reject(new Error("disk gone"));
+  };
+  held.leave();
+  await waitFor(() => reads === 1, "the failed read");
+  await drainTasks();
+  assertEquals(launched.length, 0);
+
+  repo.findById = findById;
+  const again = holdRegistered(registry, f.run.id);
+  await continueAfterSignal(ctx, result, SUBJECT);
+  again.leave();
+  await waitFor(() => launched.length === 1, "the deferred launch");
+  await launched[0].completion;
+});
+
+Deno.test("continueSettledRun: the sweep passes a registered run over and waits for nothing", async () => {
+  const f = await fixture();
+  const { ctx, registry } = launching(f.ctxWith([grantOf(["signal"])]));
+  await deliver(ctx, f.waitId);
+  const held = holdRegistered(registry, f.run.id);
+  const started = await continueSettledRun(
+    ctx,
+    { workflowId: f.workflow.id, runId: f.run.id },
+    { kind: "sweep", principalId: null, takeover: false },
+  );
+  assertEquals(started, false);
+  assertEquals(held.waiters(), 0);
+  held.leave();
+});
+
+Deno.test("continueAfterSignal: a run cancelled before it leaves is not launched", async () => {
+  const f = await fixture();
+  const { ctx, registry } = launching(f.ctxWith([grantOf(["signal"])]));
+  const held = holdRegistered(registry, f.run.id);
+  const launched = countLaunches(registry);
+  await continueAfterSignal(ctx, await deliver(ctx, f.waitId), SUBJECT);
+
+  held.cancel();
+  held.leave();
+  await drainTasks();
+  assertEquals(launched.length, 0);
 });
