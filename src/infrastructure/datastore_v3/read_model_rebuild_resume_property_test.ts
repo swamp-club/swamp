@@ -32,6 +32,7 @@ import {
   savePut,
   versionOp,
 } from "../../domain/datastore_v3/v3_test_helpers.ts";
+import { DurableWriteBatch } from "./atomic_stream_write.ts";
 import { readModelStateDir } from "./record_path_guard.ts";
 import { SqliteCommitStore } from "./sqlite_commit_store.ts";
 import { CATALOG_V3_FILE, SqliteReadModel } from "./sqlite_read_model.ts";
@@ -298,6 +299,16 @@ async function rebuildBoth(scenario: Scenario): Promise<{
         readDir: (path) => {
           count();
           return Deno.readDir(path);
+        },
+        // every file a rebuild writes is a point a kill can land on
+        writeBatch: () => {
+          const batch = new DurableWriteBatch({ sync: false });
+          const write = batch.write.bind(batch);
+          batch.write = (...args) => {
+            count();
+            return write(...args);
+          };
+          return batch;
         },
       });
       try {
