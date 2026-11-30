@@ -6605,6 +6605,27 @@ leave every checkout with the same records.
   It records that a rebuild is in progress once it has cleared and reset,
   so a rebuild a signal stopped resumes from its cursor on the next command
   instead of clearing again; the marker stays until a recovery finishes.
+  Every step of a full rebuild keeps its place durably, so a rebuild longer
+  than a command's time limit finishes across successive capped commands
+  rather than starting again each time (swamp-club#5234):
+  - the compacted base's staging keeps its base point and page cursor in
+    the same transaction as each staged batch, and is redone only when the
+    base point has changed;
+  - base removals and writes are marked done for the base point and this
+    boot (an earlier boot's unsynced work is redone);
+  - the catalog keeps how many names it has applied, each group committed
+    before its place, and a reset of the state drops that place with the
+    catalog it cleared;
+  - the sweep walks in name order, removes as it goes and keeps the last
+    directory it finished once its removals are durable; whether a file is
+    unowned turns on its own spellings alone, so the order changes nothing.
+
+  The places live in state tables added by one migration (schema 13), so an
+  older swamp refuses a migrated state with its usual "upgrade swamp", as for
+  every state migration. The rebuild records why it began (the targeted
+  recovery's fallback and its message), warns once with that reason, and
+  keeps it across the commands that resume it. While it runs it logs each
+  phase as it starts and how far it has got at most every 10 s.
   It says on stderr, in log mode and silenced by `-q`, that it is
   recovering work an interrupted command left in this checkout, so the
   seconds it takes on a populated checkout never look like a hang
