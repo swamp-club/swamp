@@ -956,6 +956,8 @@ export function resetStaleReadWarningForTesting(): void {
 export interface V3DatastoreFaults {
   readonly wrapStorage?: (storage: DatastoreStorage) => DatastoreStorage;
   readonly wrapSink?: (sink: OutboxCommitSink) => OutboxCommitSink;
+  /** what the read model reads its commits through, so a test can pause a catch-up between pages */
+  readonly wrapReadModelCommits?: (commits: CommitStore) => CommitStore;
 }
 
 export function setV3DatastoreFaultsForTesting(
@@ -1108,7 +1110,8 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     {},
     () =>
       SqliteReadModel.open({
-        commitStore,
+        commitStore: datastoreProcessState().faultsForTesting
+          ?.wrapReadModelCommits?.(commitStore) ?? commitStore,
         chunkStore,
         cacheRoot: (ns) => v3CacheRoot(repoDir, ns),
         stateDir,

@@ -52,7 +52,18 @@ export interface ServeCommitEffectsDeps {
   isFollower(): boolean;
   /** without these a follower rebuilds on every grant or group commit */
   readonly releases?: PolicyReleaseFollowing;
+  /** absent, or undefined, the read model is taken as settled */
+  standing?(): ReadModelStanding | undefined;
 }
+
+export interface ReadModelStanding {
+  readonly settling: boolean;
+  readonly handle: object | undefined;
+  readonly resets: number;
+}
+
+/** how soon a pass that saw a settling read model runs again */
+export const SETTLING_RETRY_MS = 1_000;
 
 export interface PolicyReleaseFollowing {
   leaderFence(): number | undefined;
@@ -89,6 +100,8 @@ export class ServeCommitEffects {
   #replacedUnread = false;
   #off: (() => void) | undefined;
   #stopped = false;
+  #suspect = false;
+  #retry: ReturnType<typeof setTimeout> | undefined;
 
   constructor(deps: ServeCommitEffectsDeps) {
     this.#deps = deps;
@@ -112,6 +125,8 @@ export class ServeCommitEffects {
 
   async stop(): Promise<void> {
     this.#stopped = true;
+    if (this.#retry !== undefined) clearTimeout(this.#retry);
+    this.#retry = undefined;
     this.#off?.();
     this.#off = undefined;
     await this.#running;
@@ -142,6 +157,11 @@ export class ServeCommitEffects {
     return this.#policyKnown;
   }
 
+  /** what is loaded may come from rows a reset had rolled back */
+  policySuspect(): boolean {
+    return this.#suspect;
+  }
+
   onApplied(listener: () => void): () => void {
     this.#appliedListeners.add(listener);
     return () => this.#appliedListeners.delete(listener);
@@ -169,9 +189,10 @@ export class ServeCommitEffects {
   }
 
   async #pass(): Promise<void> {
+    const before = this.#deps.standing?.();
     const store = this.#deps.source.datastore.commitStore;
     const effects = this.#pending;
-    if (this.#replaced) {
+    if (this.#replaced || this.#suspect) {
       this.#replaced = false;
       for (const effect of EVERY_EFFECT) effects.add(effect);
     }
@@ -225,6 +246,31 @@ export class ServeCommitEffects {
     }
     effects.clear();
     this.#advance(cursor);
+    this.#judgeStanding(before, this.#deps.standing?.());
+  }
+
+  // a pass that read while the read model settled may have loaded rolled-back
+  // rows: everything is reloaded once it has settled
+  #judgeStanding(
+    before: ReadModelStanding | undefined,
+    after: ReadModelStanding | undefined,
+  ): void {
+    if (before === undefined || after === undefined) return;
+    const saw = before.settling || after.settling ||
+      before.handle !== after.handle || before.resets !== after.resets;
+    if (!saw) {
+      this.#suspect = false;
+      return;
+    }
+    this.#suspect = true;
+    if (this.#deps.isFollower()) this.#policyKnown = false;
+    if (this.#retry !== undefined || this.#stopped) return;
+    const retry = setTimeout(() => {
+      this.#retry = undefined;
+      if (!this.#stopped) this.#schedule();
+    }, SETTLING_RETRY_MS);
+    Deno.unrefTimer(retry);
+    this.#retry = retry;
   }
 
   async #apply(effects: ReadonlySet<CommitEffect>): Promise<void> {

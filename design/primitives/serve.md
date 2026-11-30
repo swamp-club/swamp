@@ -1843,6 +1843,20 @@ still pass on to the leader, which checks them. Clients retry `not_ready` for
 about 30 s; a first catch-up has no time bound, and `/ready` stays 503 until it
 ends.
 
+An admitted follower is held the same way while its read model settles: after a
+restore that moved it, a replay re-applies every commit in order, so until a
+catch-up completes, its rows show an older point in history, revocations
+undone. The hold follows the read model's stored state, not one call (state not
+complete, a replay or partition repair pending: `settlingCause`), so a replay
+resumed after a failure, the lease take's follow path and a takeover's rebuild
+before the role flips are all held. While held the node answers 503 `not_ready`
+("rebuilding its copy"), `/ready` answers 503 `read_model_replaying`, reads are
+refused as stale, token-session and worker-token revalidation stop mid-pass,
+and its commit effects reload everything once it has settled; until that reload
+succeeds it stays held. A single node and a leader are never held. Requests
+already admitted when a replay begins, and sockets already open, are not cut
+off.
+
 **Steady state.** Every 60 s (plus up to 500 ms jitter),
 `reconcileRemoteInterruptedRuns` lists heartbeats and claims each stale peer. A
 stopped heartbeat is stale at once. It marks that peer's `running` tracker rows

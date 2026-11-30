@@ -83,3 +83,46 @@ Deno.test("serve admission rules: a follower holds authorization before serve fi
   assert(open > 0, "admission.open() was not found");
   assert(ready > open, "isReady = true does not follow admission.open()");
 });
+
+Deno.test("serve admission rules: a team follower is held while its read model settles, and every reader of its state honours the hold", async () => {
+  const source = await Deno.readTextFile(SERVE);
+  assertMatch(
+    source,
+    /const admission = new ServeAdmission\(\{\s*rebuilding: \(\) => followerHold\.holding\(\),\s*\}\);/,
+  );
+  const hold = between(
+    source,
+    "const followerHold = new FollowerHold({",
+    "const admission = new ServeAdmission(",
+  );
+  assertMatch(hold, /role: \(\) => serveLeadership\?\.role,/);
+  assertMatch(hold, /followsAtBoot: v3Follows,/);
+  assertMatch(
+    hold,
+    /v3ReadModelStanding\(resolvedRepoDir, v3Location\)\.cause/,
+  );
+  assertMatch(hold, /serveCommitEffects\?\.policySuspect\(\)/);
+
+  const ready = between(
+    source,
+    'new URL(req.url).pathname === "/ready"',
+    'status: "ready",',
+  );
+  assert(
+    ready.includes("readinessRefusal(admission)"),
+    "/ready answers 503 while the follower rebuilds",
+  );
+  assertMatch(
+    source,
+    /connectionCtx\.followerGate = replayAwareGate\(\s*followerPolicy\.gate\(leadership\),\s*admission,\s*\);/,
+  );
+  assertMatch(
+    source,
+    /standing: \(\) =>\s*connectionCtx\.followerGate\?\.role === "follower"\s*\? v3ReadModelStanding\(resolvedRepoDir, location\)/,
+  );
+  const pauses = source.match(/paused: \(\) => admission\.rebuilding\(\),/g);
+  assert(
+    pauses !== null && pauses.length === 2,
+    "token-session and worker-token revalidation pause while rebuilding",
+  );
+});
