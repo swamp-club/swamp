@@ -79,7 +79,7 @@ class Uncheckable extends Error {
 
 type Walked =
   | { readonly shared: SharedPath }
-  /** null for a path not there yet */
+  /** null for a path not there yet, or a standard device */
   | { readonly shared: null; readonly real: string | null };
 
 /**

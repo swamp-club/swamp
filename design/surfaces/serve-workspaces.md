@@ -595,17 +595,20 @@ reported rather than leaving a service that exits on every start.
 - **Whose workspaces.** The registry, config dir and data dir are per user. A
   system-wide host serves root's and says so. It would run as root whatever
   another user can change, so enable refuses it unless root alone can change the
-  swamp binary, data dir, config dir, state dir, root repo and every registered workspace:
-  each file in them, each folder above them, and each link's target
+  swamp binary, data dir, config dir, state dir, root repo and every registered
+  workspace: each file in them, each folder above them, and each link's target
   (`RootOnlyPaths`). `workspaces.dir` and the folders above it are checked too.
-  Mode bits are read, ACLs are not, and nothing inside the target of a link out
-  of the folder is. A link to a standard device (`/dev/null`) is accepted; one
-  into the rest of `/dev`, or `/proc` or `/sys`, is refused, as Deno lets no
-  binary without `--allow-all` look there. The check is enable's: a workspace root imports later is
-  listed and can be resumed without it.
-- **Reporting.** Disable and enable fail when systemd cannot be reached (no user
-  bus, as under cron or `sudo -u`), when it refuses to stop or disable the unit,
-  or when the unit or plist cannot be removed; the definition stays until the
+  A link to a standard device (`/dev/null`) is accepted; one into the rest of
+  `/dev`, or `/proc` or `/sys`, is refused, as Deno lets no binary without
+  `--allow-all` look there. Not checked: ACLs, what is inside the target of a
+  link out of the folder, folders a repo's config names (`modelsDir` and the
+  like, `.swamp-sources.yaml`), and the key, secret and TLS files. The check is
+  enable's: a workspace root imports later is listed and can be resumed without
+  it.
+- **Reporting.** Disable, enable and status fail when systemd cannot be reached
+  (no user bus, as under cron or `sudo -u`). Disable and enable also fail when it
+  refuses to stop or disable the unit, or when the unit or plist cannot be
+  removed; the definition stays until the
   service has stopped. A launchd job with no pid is loaded, not running. A
   service still held after its definition is gone has `leftover: true` in
   status. Plain serve's daemon shares all of this.
