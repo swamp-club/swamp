@@ -6102,7 +6102,7 @@ async function deepAndShallowCheckout(
   for (let i = 0; i < shallow; i++) {
     ops.push(await savePut(`s${i}`, 1), versionOp(`s${i}`, 1));
   }
-  await env.append(seq, "", ops);
+  if (ops.length > 0) await env.append(seq, "", ops);
   const readModel = env.open({ clock: () => new Date(1_000) });
   try {
     await readModel.catchUp(signal());
