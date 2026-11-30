@@ -281,10 +281,13 @@ export async function v3DirectWriteRefusal(
   } catch (error) {
     // a refusal already says nothing changed and carries its own code
     if (error instanceof UserError) throw error;
-    throw new UserError(
-      `Could not bring this checkout's copy of the v3 datastore at ${config.path} up to date to read whether it is claimed: ${
-        errorMessage(error).replace(/\.+$/, "")
-      }. Nothing was changed; run the command again.`,
+    throw markErrorPaths(
+      new UserError(
+        `Could not bring this checkout's copy of the v3 datastore at ${config.path} up to date to read whether it is claimed: ${
+          errorMessage(error).replace(/\.+$/, "")
+        }. Nothing was changed; run the command again.`,
+      ),
+      [config.path],
     );
   }
   let owner: DatastoreOwner | undefined;
