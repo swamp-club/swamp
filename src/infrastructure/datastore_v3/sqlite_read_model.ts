@@ -894,6 +894,11 @@ export class SqliteReadModel implements ReadModel {
     }
   }
 
+  /** an unfinished full rebuild, which a later recovery resumes */
+  rebuildInProgress(): boolean {
+    return this.#state.rebuildInProgress() !== undefined;
+  }
+
   cursor(): number {
     return this.#state.cursor();
   }
@@ -1908,17 +1913,13 @@ export class SqliteReadModel implements ReadModel {
         (ns === namespace && deadDirs.some((dir) => scopeCovers(dir, key))),
     );
     const dirty = tracking.dirtyNames();
-    this.#judgeNameShare(
-      new Set([
-        ...dirty.map(nameIdentity),
-        ...(options.droppedDirs ?? []).flatMap((dir) => {
-          const name = dataNameOfKey(dir);
-          return name === undefined
-            ? []
-            : [nameIdentity({ namespace, ...name })];
-        }),
-      ]).size,
-    );
+    this.#judgeNameShare([
+      ...dirty,
+      ...(options.droppedDirs ?? []).flatMap((dir) => {
+        const name = dataNameOfKey(dir);
+        return name === undefined ? [] : [{ namespace, ...name }];
+      }),
+    ]);
     const touchedRows = allRows.filter((row) =>
       row.namespace === namespace &&
       (options.instance === undefined || row.instance === options.instance)
@@ -2022,7 +2023,7 @@ export class SqliteReadModel implements ReadModel {
           }
         }
         boundedWalk = bounded?.walk;
-        this.#judgeNameShare(scope.nameCount);
+        this.#judgeNameShare(scope.names());
         scanSpan.setAttributes({
           "swamp.datastore.v3.readmodel.recover.files_listed": scan.listed.size,
           ...listedPerSubdir(scan.listed),
@@ -2314,14 +2315,32 @@ export class SqliteReadModel implements ReadModel {
     return { walk, missing };
   }
 
-  /** judged before the walk on the names already known, and again after it */
-  #judgeNameShare(touched: number): void {
+  /**
+   * judged before the walk on the names already known, and again after it; a
+   * full replay costs every file, so many names owning few of them stay targeted
+   */
+  #judgeNameShare(names: readonly CatalogNameKey[]): void {
+    const unique = new Map(names.map((name) => [nameIdentity(name), name]));
+    const touched = unique.size;
     if (touched <= TARGETED_NAMES_FLOOR) return;
     const liveNames = this.#state.liveNameCount();
-    if (touched > this.#targetedShare * Math.max(liveNames, 1)) {
+    if (touched <= this.#targetedShare * Math.max(liveNames, 1)) return;
+    const prefixes = new Map<string, string[]>();
+    for (const name of unique.values()) {
+      const list = prefixes.get(name.namespace) ?? [];
+      list.push(dataNamePrefix(name));
+      prefixes.set(name.namespace, list);
+    }
+    let owned = 0;
+    let present = 0;
+    for (const [namespace, list] of prefixes) {
+      owned += this.#state.presentKeyCountUnder(namespace, list);
+      present += this.#state.presentKeyCount(namespace);
+    }
+    if (owned > this.#targetedShare * Math.max(present, 1)) {
       throw new TargetedRecoveryFallback(
         "scope_too_large",
-        `${touched} data names touched against ${liveNames} the read model holds`,
+        `${touched} data names touched against ${liveNames} the read model holds, owning ${owned} of its ${present} files`,
       );
     }
   }

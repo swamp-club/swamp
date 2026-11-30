@@ -70,6 +70,27 @@ interface Fixture {
   differenceError?: () => Error;
   /** a page of this size cannot arrive within the budget */
   pageAborts?: (limit: number) => boolean;
+  /** milliseconds the fake clock advances while the base index arrives */
+  indexMs?: number;
+  /** real milliseconds the base index takes, abandoned when its signal aborts */
+  indexDelayMs?: number;
+  indexError?: () => Error;
+  baseIndexDeadlineMs?: number;
+  rebuilding?: () => boolean;
+}
+
+function delayed(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function entry(
@@ -107,11 +128,19 @@ function follower(fixture: Fixture) {
   const limits: (number | undefined)[] = [];
   let followState: { checkedAt: number; idle: boolean } | undefined;
   const pagesAsked: number[] = [];
+  let indexAsked = 0;
   const options: ServeCompactionFollowerOptions = {
     client: {
       takesBaseDifference: fixture.feature ?? (() => true),
-      baseIndex: () =>
-        Promise.resolve({ point: 10, partitions: fixture.partitions }),
+      baseIndex: async (signal) => {
+        indexAsked++;
+        if (fixture.indexError !== undefined) throw fixture.indexError();
+        if (fixture.indexDelayMs !== undefined) {
+          await delayed(fixture.indexDelayMs, signal);
+        }
+        now += fixture.indexMs ?? 0;
+        return { point: 10, partitions: fixture.partitions };
+      },
       basePartition: (partition, since, _ns, _signal, limit) => {
         asked.push({ partition, ...(since === undefined ? {} : { since }) });
         limits.push(limit);
@@ -214,9 +243,16 @@ function follower(fixture: Fixture) {
         }),
     clock: () => now,
     now: () => wallNow,
+    ...(fixture.baseIndexDeadlineMs === undefined
+      ? {}
+      : { baseIndexDeadlineMs: fixture.baseIndexDeadlineMs }),
+    ...(fixture.rebuilding === undefined
+      ? {}
+      : { readModelRebuilding: fixture.rebuilding }),
   };
   return {
     follower: new ServeCompactionFollower(options),
+    indexAsked: () => indexAsked,
     installs,
     asked,
     released: () => released,
@@ -615,4 +651,66 @@ Deno.test("ServeCompactionFollower.follow: a difference too many bytes for one b
   });
   await run.follower.follow(1_000, () => 0);
   assertEquals(run.swapped, ["hot"]);
+});
+
+Deno.test("ServeCompactionFollower.follow: an index that takes the whole install budget to arrive still leaves the budget for installs", async () => {
+  const run = follower({
+    partitions: [entry("small", 4)],
+    indexMs: 5_000,
+  });
+  const report = await run.follower.follow(1_000, () => 0);
+  assertEquals(report.installed, 1);
+  assertEquals(run.installs.length, 1);
+});
+
+Deno.test("ServeCompactionFollower.follow: an index slower than the install budget is waited for up to its own deadline", async () => {
+  const run = follower({
+    partitions: [entry("small", 4)],
+    indexDelayMs: 150,
+    baseIndexDeadlineMs: 2_000,
+  });
+  const report = await run.follower.follow(20, () => 0);
+  assertEquals(report.outcome, "followed");
+  assertEquals(report.installed, 1);
+});
+
+Deno.test("ServeCompactionFollower.follow: an index past its deadline, or failing, is recorded as checked, so the next ten minutes do not ask again", async () => {
+  for (
+    const fixture of [
+      { indexDelayMs: 2_000, baseIndexDeadlineMs: 30 },
+      { indexError: () => new Error("connection reset") },
+    ]
+  ) {
+    const run = follower({ partitions: [entry("small", 4)], ...fixture });
+    assertEquals(
+      (await run.follower.follow(1_000, () => 0)).outcome,
+      "index-unavailable",
+    );
+    assertEquals(run.released(), 1, "the copy's lock is released");
+    assertEquals(
+      (await run.follower.follow(1_000, () => 0)).outcome,
+      "recently-idle",
+    );
+    assertEquals(run.indexAsked(), 1);
+    run.advanceWall(IDLE_RECHECK_MS);
+    await run.follower.follow(1_000, () => 0).catch(() => undefined);
+    assertEquals(run.indexAsked(), 2, "asked again after ten minutes");
+  }
+});
+
+Deno.test("ServeCompactionFollower.follow: installs nothing, and asks serve nothing, while the read model is rebuilding", async () => {
+  let rebuilding = true;
+  const run = follower({
+    partitions: [entry("small", 4)],
+    rebuilding: () => rebuilding,
+  });
+  assertEquals(
+    (await run.follower.follow(1_000, () => 0)).outcome,
+    "rebuilding",
+  );
+  assertEquals(run.indexAsked(), 0);
+  assertEquals(run.installs.length, 0);
+  assertEquals(run.released(), 0, "the copy's lock was never taken");
+  rebuilding = false;
+  assertEquals((await run.follower.follow(1_000, () => 0)).installed, 1);
 });

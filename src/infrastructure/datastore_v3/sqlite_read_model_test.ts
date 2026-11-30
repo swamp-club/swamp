@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import fc from "fast-check";
 import {
   assert,
   assertEquals,
@@ -6081,4 +6082,165 @@ Deno.test("SqliteReadModel.catchUp: a chunk the page's batch read reported missi
       await readModel.close();
     }
   });
+});
+
+/** a deep history on a few names, then many shallow ones, caught up */
+async function deepAndShallowCheckout(
+  env: Env,
+  deep: { readonly names: number; readonly versions: number },
+  shallow: number,
+): Promise<void> {
+  let seq = 1;
+  for (let d = 0; d < deep.names; d++) {
+    const ops: Op[] = [];
+    for (let v = 1; v <= deep.versions; v++) {
+      ops.push(await savePut(`deep${d}`, v), versionOp(`deep${d}`, v));
+    }
+    await env.append(seq++, "", ops);
+  }
+  const ops: Op[] = [];
+  for (let i = 0; i < shallow; i++) {
+    ops.push(await savePut(`s${i}`, 1), versionOp(`s${i}`, 1));
+  }
+  await env.append(seq, "", ops);
+  const readModel = env.open({ clock: () => new Date(1_000) });
+  try {
+    await readModel.catchUp(signal());
+  } finally {
+    await readModel.close();
+  }
+}
+
+Deno.test("SqliteReadModel.recover: names left by several killed writers stay targeted while they own few of the files a deep history holds, and their uncommitted versions are removed (swamp-club#5234)", async () => {
+  await withEnv(async (env) => {
+    await deepAndShallowCheckout(env, { names: 10, versions: 100 }, 200);
+    const committed = env.catalogRows().length;
+    const since = Date.now() + 60_000;
+    // four killed writers, forty distinct names each
+    for (let i = 0; i < 160; i++) await writeUncommittedRow(env, `s${i}`, 2);
+    const readModel = env.open();
+    try {
+      const result = await recoverWithSpan(readModel, targetedOptions(since));
+      assertEquals(result.attributes["path"], "targeted");
+      assertEquals(result.attributes["fallback"], undefined);
+    } finally {
+      await readModel.close();
+    }
+    assertEquals(env.catalogRows().length, committed);
+  });
+});
+
+/** what a reader sees: every data file with its content, and the catalog */
+async function readModelView(env: Env): Promise<string[]> {
+  const view: string[] = [];
+  const root = join(v3CacheRoot(env.repoDir, ""), "data");
+  const walk = async (dir: string, rel: string) => {
+    let entries: Deno.DirEntry[] = [];
+    try {
+      entries = await Array.fromAsync(Deno.readDir(dir));
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) return;
+      throw error;
+    }
+    for (const entry of entries) {
+      const path = join(dir, entry.name);
+      const key = `${rel}/${entry.name}`;
+      if (entry.isDirectory) await walk(path, key);
+      else view.push(`${key}=${await Deno.readTextFile(path)}`);
+    }
+  };
+  await walk(root, "data");
+  for (const row of env.catalogRows()) view.push(`catalog:${row.join("|")}`);
+  return view.sort();
+}
+
+Deno.test("SqliteReadModel.recover: property: a targeted recovery of killed writers' leftovers, killed and run again at any batch, ends exactly as a full rebuild does (swamp-club#5234)", async () => {
+  await fc.assert(
+    fc.asyncProperty(
+      fc.record({
+        // the touched names own under a quarter of the files: S2b's targeted case
+        deepNames: fc.integer({ min: 5, max: 8 }),
+        deepVersions: fc.integer({ min: 120, max: 160 }),
+        shallow: fc.integer({ min: 130, max: 180 }),
+        uncommitted: fc.integer({ min: 101, max: 115 }),
+        torn: fc.array(fc.integer({ min: 0, max: 129 }), { maxLength: 6 }),
+        removed: fc.array(fc.integer({ min: 0, max: 129 }), { maxLength: 6 }),
+        killAt: fc.integer({ min: 0, max: 3 }),
+      }),
+      async (scenario) => {
+        await withEnv(async (env) => {
+          await deepAndShallowCheckout(env, {
+            names: scenario.deepNames,
+            versions: scenario.deepVersions,
+          }, scenario.shallow);
+          const since = Date.now() + 60_000;
+          for (let i = 0; i < scenario.uncommitted; i++) {
+            await writeUncommittedRow(env, `s${i}`, 2);
+          }
+          for (const i of new Set(scenario.torn)) {
+            const path = env.contentPath("", `s${i}`, 1);
+            await Deno.writeTextFile(path, "torn");
+            await touchAfter(path, since);
+          }
+          for (const i of new Set(scenario.removed)) {
+            await Deno.remove(env.contentPath("", `s${i}`, 1)).catch(
+              () => {},
+            );
+          }
+          recordWholeCheckout(env);
+          if (scenario.killAt > 0) {
+            const stop = new AbortController();
+            const inner = V3Catalog.open(
+              join(readModelStateDir(env.repoDir), CATALOG_V3_FILE),
+            );
+            let batches = 0;
+            const killing = proxied(inner, {
+              commitBatch: () => {
+                inner.commitBatch();
+                if (++batches === scenario.killAt) stop.abort();
+              },
+              commitBatchInSlices: async (
+                between: () => Promise<void>,
+                sliceMs: number,
+              ) => {
+                await inner.commitBatchInSlices(between, sliceMs);
+                if (++batches === scenario.killAt) stop.abort();
+              },
+            });
+            const killed = env.open({ catalog: killing });
+            try {
+              await killed.recover("", {
+                ...targetedOptions(since),
+                signal: stop.signal,
+              }).catch(() => {});
+            } finally {
+              await killed.close();
+            }
+          }
+          const readModel = env.open();
+          try {
+            const finished = await recoverWithSpan(
+              readModel,
+              targetedOptions(since),
+            );
+            assertEquals(finished.attributes["path"], "targeted");
+          } finally {
+            await readModel.close();
+          }
+          const targeted = await readModelView(env);
+          const full = env.open();
+          try {
+            await full.recover("", {
+              ...targetedOptions(since),
+              targeted: false,
+            });
+          } finally {
+            await full.close();
+          }
+          assertEquals(targeted, await readModelView(env));
+        });
+      },
+    ),
+    { numRuns: 10 },
+  );
 });
