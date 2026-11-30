@@ -2449,8 +2449,12 @@ async function withReplicatingCopy(
     const repoDir = join(dir, "repo");
     let refreshes = 0;
     let claimed = false;
-    using _refresh = setV3CopyRefreshForTesting(async () => {
+    using _refresh = setV3CopyRefreshForTesting(async (_copy, options) => {
       refreshes++;
+      // the claim check's refresh never reads a copy it could not bring current
+      if (options.mode === "read" && options.mustBeCurrent !== true) {
+        return {};
+      }
       if (claimed) {
         const copy = v3CommitsDbPath(datastorePath, repoDir);
         await SqliteCommitStore.open(copy).close();
@@ -2539,6 +2543,33 @@ Deno.test("v3DirectControlPlaneAt: a process holding the writer lock does not as
       assertEquals(refreshes(), before);
     } finally {
       await release();
+    }
+  });
+});
+
+Deno.test("v3DirectControlPlaneAt: a process whose writer lease was lost asks the lineage again, so a claim made by the new holder is seen", async () => {
+  await withReplicatingCopy(async ({ repoDir, config, claim }) => {
+    await ensureV3CopyCurrent(repoDir, config, "read");
+    const release = await acquireV3WriterLock(config.path);
+    try {
+      const handle = v3WriterLockHandle(config.path);
+      assert(await handle.forceRelease((await handle.inspect())!.nonce!));
+      await assertRejects(
+        () => checkV3WriterLease(config.path),
+        WriterFencedError,
+      );
+      assert(holdsV3WriterLock(config.path), "the lost hold is still held");
+      claim();
+      await assertRejects(
+        () =>
+          v3DirectControlPlaneAt(repoDir, config).put(
+            "after-loss",
+            new TextEncoder().encode("x"),
+          ),
+        DatastoreClaimedError,
+      );
+    } finally {
+      await release().catch(() => {});
     }
   });
 });

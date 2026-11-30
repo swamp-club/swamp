@@ -275,10 +275,10 @@ export async function v3DirectWriteRefusal(
   const path = v3CommitsDbPath(config.path, repoDir);
   let owner: DatastoreOwner | undefined;
   try {
-    // a lease holder decides the claim under its lease; anyone else asks the lineage
-    // again, so a long-lived process sees a claim made after its copy was current
+    // no claim lands while this process holds a current lease, as claims are
+    // written under it; otherwise ask the lineage again, failing if it cannot answer
     await ensureV3CopyCurrent(repoDir, config, "read", {
-      recheck: !holdsV3WriterLock(config.path),
+      recheck: !holdsCurrentV3WriterLease(config.path),
     });
     owner = readDatastoreOwnerStrict(path);
   } catch (error) {
@@ -1068,7 +1068,10 @@ export async function ensureV3CopyCurrent(
 }
 
 interface EnsureV3CopyOptions {
-  /** asks the published lineage again though the copy was made current, never marking it as restoring meanwhile */
+  /**
+   * asks the published lineage again though the copy was made current, never
+   * marking it as restoring meanwhile, and fails if it cannot be brought current
+   */
   readonly recheck?: boolean;
   readonly stillCurrent?: () => boolean;
   /** see decideLocalCopy: only a serve follower's boot and refresh */
@@ -1099,6 +1102,7 @@ async function ensureV3CopyCurrentNow(
         lockWaitMs: resolveLockTimeoutMs(),
         ...(options.signal !== undefined ? { signal: options.signal } : {}),
         ...(options.following === true ? { following: true } : {}),
+        ...(options.recheck === true ? { mustBeCurrent: true } : {}),
       },
     );
   } catch (error) {

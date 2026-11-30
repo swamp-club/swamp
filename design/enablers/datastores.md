@@ -10430,8 +10430,11 @@ set `serverAddress` or `SWAMP_SERVE_URL` and run `swamp auth server-login`.
   lands between the check and the write. On a replicated datastore each check
   asks the published lineage again (`ensureV3CopyCurrent`'s `recheck`) and
   restores the copy when it is behind, so a long-lived process such as the
-  dashboard sees a claim made after it started; a process holding the writer
-  lease skips this, since its own claim check runs under the lease.
+  dashboard sees a claim made after it started. A refresh that cannot finish
+  (another process restoring the copy, a failed restore) refuses the write
+  rather than reading the copy as last restored. A process holding a current
+  writer lease skips this: claims are written under the lease, so none can
+  land while it holds it.
 - Serve-mode checkouts are unaffected: they never write storage, and serve
   writes as the owner.
 - A checkout's commits still in its outbox when the claim lands stay there:

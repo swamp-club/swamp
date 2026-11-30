@@ -1344,3 +1344,45 @@ Deno.test({
     }
   },
 });
+
+Deno.test({
+  name:
+    "makeV3CopyCurrent: a read that must be current fails where another read of a behind copy would read it as last restored",
+  ignore: !UNIX,
+  async fn() {
+    await withCopy(async (env) => {
+      await publish(env, 3, { confirmed: true });
+      const paths = await pathsOf(env);
+      await SqliteCommitStore.open(env.copy.commitsDb).close();
+      await writeCopyState(paths, {
+        replicaRoot: env.root,
+        lineageFence: 3,
+        txid: "0000000000000000",
+      });
+      const held = await Deno.open(paths.restoreLock, {
+        read: true,
+        write: true,
+        create: true,
+      });
+      try {
+        await held.lock(true);
+        assertEquals(
+          await makeV3CopyCurrent(env.copy, { mode: "read", lockWaitMs: 0 }),
+          {},
+        );
+        await assertRejects(
+          () =>
+            makeV3CopyCurrent(env.copy, {
+              mode: "read",
+              lockWaitMs: 0,
+              mustBeCurrent: true,
+            }),
+          Error,
+          "must be restored",
+        );
+      } finally {
+        held.close();
+      }
+    });
+  },
+});
