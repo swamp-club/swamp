@@ -31,6 +31,8 @@ const base = {
   leaderFence: 5,
   maxTtlMs: 120_000,
   skewMs: 0,
+  address: "https://serve-b:9090",
+  takeover: true,
 };
 
 Deno.test("takeoverGraceEndsAt: no earlier serve lead means no grace", () => {
@@ -116,6 +118,7 @@ Deno.test("parseCommandLeaseTtl: round-trips, and refuses what is not a record",
     leaderFence: 3,
     ttlMs: 30_000,
     graceUntil: "2026-11-30T00:00:00.000Z",
+    address: "https://serve-a:9090",
   };
   assertEquals(parseCommandLeaseTtl(serializeCommandLeaseTtl(record)), record);
   assertEquals(
@@ -133,6 +136,7 @@ Deno.test("parseCommandLeaseTtl: round-trips, and refuses what is not a record",
       encode({ leaderFence: 1, ttlMs: -1 }),
       encode({ leaderFence: 1, ttlMs: 1.5 }),
       encode({ leaderFence: 1, ttlMs: 1, graceUntil: "soon" }),
+      encode({ leaderFence: 1, ttlMs: 1, address: "" }),
       new TextEncoder().encode("{"),
     ]
   ) {
@@ -145,4 +149,56 @@ Deno.test("leaderFenceOfTtlKey: reads only the canonical key of a fence", () => 
   assertEquals(leaderFenceOfTtlKey("command-lease-ttls/012"), undefined);
   assertEquals(leaderFenceOfTtlKey("command-lease-ttls/1/x"), undefined);
   assertEquals(leaderFenceOfTtlKey("leases/1/complete"), undefined);
+});
+
+Deno.test("takeoverGraceEndsAt: a term this node led counts for nothing, though a grace it carried does", () => {
+  const graceUntil = new Date(base.leadAt + 20_000).toISOString();
+  assertEquals(
+    takeoverGraceEndsAt({
+      ...base,
+      terms: {
+        records: [{ leaderFence: 4, ttlMs: 30_000, address: base.address }],
+        unrecorded: [],
+      },
+    }),
+    base.leadAt,
+  );
+  assertEquals(
+    takeoverGraceEndsAt({
+      ...base,
+      terms: {
+        records: [
+          { leaderFence: 4, ttlMs: 30_000, address: base.address, graceUntil },
+        ],
+        unrecorded: [],
+      },
+    }),
+    base.leadAt + 20_000,
+  );
+});
+
+Deno.test("takeoverGraceEndsAt: a node starting as leader waits for no term without a record", () => {
+  assertEquals(
+    takeoverGraceEndsAt({
+      ...base,
+      takeover: false,
+      terms: { records: [], unrecorded: [3] },
+    }),
+    base.leadAt,
+  );
+  assertEquals(
+    takeoverGraceEndsAt({ ...base, takeover: false, terms: undefined }),
+    base.leadAt,
+  );
+  assertEquals(
+    takeoverGraceEndsAt({
+      ...base,
+      takeover: false,
+      terms: {
+        records: [{ leaderFence: 4, ttlMs: 30_000, address: "https://a:9090" }],
+        unrecorded: [],
+      },
+    }),
+    base.leadAt + 30_000,
+  );
 });

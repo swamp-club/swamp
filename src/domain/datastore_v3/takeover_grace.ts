@@ -17,15 +17,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-/**
- * A command lease lives only in its leader's memory, so a new leader grants no
- * lock until any lease an earlier leader granted has ended. An earlier leader
- * grants only while its writer lease is confirmed, which ends before the take
- * (clock skew within the writer lease's allowance), so every such lease ends
- * by the new leader's lead time plus the longest TTL its term recorded; a term
- * records a TTL before granting it, and checks it still leads after.
- */
-
 export const COMMAND_LEASE_TTLS_PREFIX = "command-lease-ttls/";
 
 export interface CommandLeaseTtlRecord {
@@ -34,6 +25,8 @@ export interface CommandLeaseTtlRecord {
   readonly ttlMs: number;
   /** when the grace its leader applied ended, by that leader's clock */
   readonly graceUntil?: string;
+  /** the serve node that led the term, as its peers reach it */
+  readonly address?: string;
 }
 
 export interface EarlierTerms {
@@ -65,8 +58,9 @@ export function leaderFenceOfTtlKey(key: string): number | undefined {
 }
 
 /**
- * Unreadable terms count as granting the longest TTL, and an unreadable
- * listing likewise, so a missing record never shortens the grace.
+ * an earlier leader grants only while its writer lease is confirmed, which
+ * ends before the lead; only another node's terms count, and a missing record
+ * only at a takeover, as a node starting alone follows no peer
  */
 export function takeoverGraceEndsAt(options: {
   readonly leadAt: number;
@@ -74,21 +68,26 @@ export function takeoverGraceEndsAt(options: {
   readonly terms: EarlierTerms | undefined;
   readonly maxTtlMs: number;
   readonly skewMs: number;
+  readonly address: string;
+  readonly takeover: boolean;
 }): number {
-  const { leadAt, leaderFence, terms, maxTtlMs, skewMs } = options;
-  if (terms === undefined) return leadAt + maxTtlMs;
+  const { leadAt, leaderFence, terms, maxTtlMs, skewMs, address, takeover } =
+    options;
+  if (terms === undefined) return takeover ? leadAt + maxTtlMs : leadAt;
   let longest = 0;
   let until = leadAt;
   for (const record of terms.records) {
     if (record.leaderFence > leaderFence) continue;
-    longest = Math.max(longest, Math.min(record.ttlMs, maxTtlMs));
+    if (record.address !== address) {
+      longest = Math.max(longest, Math.min(record.ttlMs, maxTtlMs));
+    }
     if (record.graceUntil !== undefined) {
       const graceUntil = Date.parse(record.graceUntil);
       if (Number.isNaN(graceUntil)) longest = maxTtlMs;
       else until = Math.max(until, graceUntil + skewMs);
     }
   }
-  if (terms.unrecorded.some((fence) => fence <= leaderFence)) {
+  if (takeover && terms.unrecorded.some((fence) => fence <= leaderFence)) {
     longest = maxTtlMs;
   }
   return Math.max(leadAt + longest, until);
@@ -103,6 +102,7 @@ export function serializeCommandLeaseTtl(
     ...(record.graceUntil !== undefined
       ? { graceUntil: record.graceUntil }
       : {}),
+    ...(record.address !== undefined ? { address: record.address } : {}),
   }));
 }
 
@@ -119,14 +119,20 @@ export function parseCommandLeaseTtl(
   if (typeof json !== "object" || json === null || Array.isArray(json)) {
     return undefined;
   }
-  const { leaderFence, ttlMs, graceUntil } = json as Record<string, unknown>;
+  const { leaderFence, ttlMs, graceUntil, address } = json as Record<
+    string,
+    unknown
+  >;
   if (
     typeof leaderFence !== "number" || !Number.isSafeInteger(leaderFence) ||
     leaderFence < 1 || typeof ttlMs !== "number" ||
     !Number.isSafeInteger(ttlMs) || ttlMs < 0 ||
     (graceUntil !== undefined &&
       (typeof graceUntil !== "string" || graceUntil.length > 64 ||
-        Number.isNaN(Date.parse(graceUntil))))
+        Number.isNaN(Date.parse(graceUntil)))) ||
+    (address !== undefined &&
+      (typeof address !== "string" || address.length === 0 ||
+        address.length > 512))
   ) {
     return undefined;
   }
@@ -134,5 +140,6 @@ export function parseCommandLeaseTtl(
     leaderFence,
     ttlMs,
     ...(graceUntil !== undefined ? { graceUntil: graceUntil as string } : {}),
+    ...(address !== undefined ? { address: address as string } : {}),
   };
 }

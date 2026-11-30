@@ -2728,6 +2728,15 @@ export const serveCommand = new Command()
         : v3Follows;
     if (!v3Follows) v3Maintenance?.start();
     const datastoreApiLedger = new UploadLedger();
+    // the advertised address when given; otherwise the listener's, left out
+    // when a wildcard or loopback bind names nothing another host can reach,
+    // with an IPv6 literal bracketed for the URL
+    const leaderAddress = advertiseAddress ??
+      (isUnreachableBindHost(host)
+        ? undefined
+        : `${tlsEnabled ? "https" : "http"}://${
+          host.includes(":") && !host.startsWith("[") ? `[${host}]` : host
+        }:${port}`);
     // serve's own model and workflow-run locks for the CLI's serve upstream, so
     // client work and serve runs exclude each other; on v3 the leases live in
     // the control plane under the writer fence so a new leader adopts them
@@ -2740,12 +2749,18 @@ export const serveCommand = new Command()
             ),
             leaderFence: () => v3WriterFence(v3Location.path),
           },
-          takeoverGrace: {
-            store: new ControlPlaneCommandLeaseTtlStore(
-              v3ServeControlPlaneAt(v3Location),
-            ),
-            leads: () => v3WriterLeaseConfirmed(v3Location.path),
-          },
+          // a node no peer can reach serves alone, as before
+          ...(leaderAddress !== undefined
+            ? {
+              takeoverGrace: {
+                store: new ControlPlaneCommandLeaseTtlStore(
+                  v3ServeControlPlaneAt(v3Location),
+                ),
+                leads: () => v3WriterLeaseConfirmed(v3Location.path),
+                address: leaderAddress,
+              },
+            }
+            : {}),
         }
         : {}),
       createLock: async (target) =>
@@ -2768,8 +2783,12 @@ export const serveCommand = new Command()
     }
     // takes over the explicit leases the previous leader kept; a lease whose
     // partition recorded a later fence was superseded and is not adopted
-    const adoptKeptLeases = async (location: V3DatastoreConfig) => {
+    const adoptKeptLeases = async (
+      location: V3DatastoreConfig,
+      takeover: boolean,
+    ) => {
       await datastoreApiLocks.adopt({
+        takeover,
         leaseFenceOf: async (target) =>
           (await leaseBaseOf(
             v3DatastoreFor(resolvedRepoDir, location),
@@ -3416,7 +3435,7 @@ export const serveCommand = new Command()
       );
       // a node that leads from boot adopts the explicit leases kept before it
       // before it listens; a follower adopts them when it takes the lead
-      if (!v3Follows) await adoptKeptLeases(v3Location);
+      if (!v3Follows) await adoptKeptLeases(v3Location, false);
     } else if (hasRemoteControlPlane && syncService?.controlPlaneStore) {
       controlPlaneStore = syncService.controlPlaneStore();
       logger.info("Control-plane store: remote datastore");
@@ -4559,15 +4578,6 @@ export const serveCommand = new Command()
       );
     }
 
-    // the advertised address when given; otherwise the listener's, left out
-    // when a wildcard or loopback bind names nothing another host can reach,
-    // with an IPv6 literal bracketed for the URL
-    const leaderAddress = advertiseAddress ??
-      (isUnreachableBindHost(host)
-        ? undefined
-        : `${tlsEnabled ? "https" : "http"}://${
-          host.includes(":") && !host.startsWith("[") ? `[${host}]` : host
-        }:${port}`);
     // a node that took the lease at boot records itself as leader before
     // listening: a stalled former leader judges peers by the record and would
     // otherwise count this node gone
@@ -9868,7 +9878,7 @@ export const serveCommand = new Command()
             );
           });
           // Before any lease request or commit is taken as leader.
-          await adoptKeptLeases(location);
+          await adoptKeptLeases(location, true);
           leaderWorkStarted = true;
           for (const start of leaderStarts.splice(0)) runDetached(start);
           await leaderStep(

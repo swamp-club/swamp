@@ -270,10 +270,11 @@ export interface LeasePersistence {
   readonly skewMs?: number;
 }
 
-/** only a serve whose leader may be taken over by another */
+/** only a serve node peers can reach, so one a team can take over from */
 export interface TakeoverGraceOptions {
   readonly store: CommandLeaseTtlStore;
   readonly leads: () => boolean;
+  readonly address: string;
 }
 
 export interface DatastoreLockLeasesOptions {
@@ -583,9 +584,12 @@ export class DatastoreLockLeases {
       this.#issued.set(key, fence);
       floor = base.names;
     }
-    // a leader taken over while the caller waited, or while its TTL was
-    // recorded, may grant nothing: its successor's grace never counted it
-    if (request.holdMs === undefined && this.#grace?.leads() === false) {
+    // a leader taken over while the caller waited or its TTL was recorded,
+    // or leading again in a new grace, may grant nothing
+    if (
+      request.holdMs === undefined && this.#grace !== undefined &&
+      (!this.#grace.leads() || this.takeoverGraceRemainingMs() > 0)
+    ) {
       await this.#releaseTaken(key, lock);
       return { kind: "not-leading" };
     }
@@ -691,13 +695,16 @@ export class DatastoreLockLeases {
   ): Promise<LeaseView | undefined> {
     let lease = this.#leases.get(leaseId);
     if (lease === undefined || lease.principal !== principal) return undefined;
-    if (holdMs === undefined && lease.holdMs === undefined) {
+    if (
+      this.#grace !== undefined && holdMs === undefined &&
+      lease.holdMs === undefined
+    ) {
       const recorded = await this.#recordCommandTtl(ttlMs);
       // A TTL that could not be recorded renews for the one already granted.
       if (recorded === "failed") ttlMs = lease.ttlMs;
-      if (recorded === "written" && this.#grace?.leads() === false) {
-        return undefined;
-      }
+      // deposed while the TTL was recorded: renewing would outlast the grace
+      // its successor read
+      if (!this.#grace.leads()) return undefined;
       lease = this.#leases.get(leaseId);
       if (lease === undefined) return undefined;
     }
@@ -826,6 +833,8 @@ export class DatastoreLockLeases {
    */
   async adopt(options: {
     readonly leaseFenceOf?: (target: LockTarget) => Promise<number | undefined>;
+    /** it took the lead from following another node */
+    readonly takeover?: boolean;
   } = {}): Promise<void> {
     const persistence = this.#persistence;
     const leaderFence = persistence?.leaderFence();
@@ -838,7 +847,12 @@ export class DatastoreLockLeases {
     this.#adopting = true;
     this.#pendingAdoption = "all";
     if (this.#grace !== undefined) {
-      await this.#startGrace(this.#grace, leaderFence, persistence);
+      await this.#startGrace(
+        this.#grace,
+        leaderFence,
+        persistence,
+        options.takeover === true,
+      );
     }
     const attempt = () =>
       this.#tryAdopt(persistence, leaderFence, options.leaseFenceOf);
@@ -853,6 +867,7 @@ export class DatastoreLockLeases {
     grace: TakeoverGraceOptions,
     leaderFence: number,
     persistence: LeasePersistence,
+    takeover: boolean,
   ): Promise<void> {
     const leadAt = this.#now();
     let terms: EarlierTerms | undefined;
@@ -868,25 +883,38 @@ export class DatastoreLockLeases {
       terms,
       maxTtlMs: this.#maxTtlMs,
       skewMs: persistence.skewMs ?? WRITER_LEASE_CLOCK_SKEW_MS,
+      address: grace.address,
+      takeover,
     });
     this.#graceEndsAt = endsAt;
-    const term = endsAt > leadAt
-      ? { leaderFence, graceUntil: new Date(endsAt).toISOString() }
-      : { leaderFence };
+    const term = {
+      leaderFence,
+      address: grace.address,
+      ...(endsAt > leadAt
+        ? { graceUntil: new Date(endsAt).toISOString() }
+        : {}),
+    };
     this.#term = term;
     this.#recordedTtlMs = undefined;
-    try {
+    // queued with the term's TTL writes, so none lands before it
+    const marker = this.#ttlWrites.then(async () => {
       // carries the grace, so the records before it may go
       await grace.store.record({ ...term, ttlMs: 0 });
-      this.#recordedTtlMs = 0;
+      this.#recordedTtlMs = Math.max(0, this.#recordedTtlMs ?? 0);
       await grace.store.removeBelow(leaderFence);
+    });
+    this.#ttlWrites = marker.catch(() => {});
+    try {
+      await marker;
     } catch (error) {
       logger.warn`Recording this leader's command lease TTL failed: ${error}`;
     }
-    logger
-      .info`Lock requests wait ${
-      endsAt - leadAt
-    }ms after this leader took over, until any command lease a leader before it granted has ended`;
+    if (endsAt > leadAt) {
+      logger
+        .info`Lock requests wait ${
+        endsAt - leadAt
+      }ms after this leader took over, until any command lease a leader before it granted has ended`;
+    }
   }
 
   /** a TTL is recorded before any command lease is granted it */

@@ -216,6 +216,7 @@ Deno.test("takeover grace: no leader grants a key while a lease an earlier leade
             takeoverGrace: {
               store: shared,
               leads: () => clock.now < leaseEnd[i],
+              address: `https://serve-${i}:9090`,
             },
           }),
         })
@@ -238,7 +239,7 @@ Deno.test("takeover grace: no leader grants a key while a lease an earlier leade
           clock.writeMs = 0;
           if ("lead" in event) {
             clock.now = event.at;
-            await nodes[event.lead].adopt();
+            await nodes[event.lead].adopt({ takeover: event.lead > 0 });
             continue;
           }
           const { request } = event;

@@ -94,7 +94,7 @@ Deno.test({
     await withServer(
       writer(),
       async (server) => {
-        await server.locks.adopt();
+        await server.locks.adopt({ takeover: true });
         const grace = server.locks.takeoverGraceRemainingMs();
         assert(grace > 0 && grace <= EARLIER_TTL_MS, `grace ${grace}ms`);
 
@@ -219,6 +219,7 @@ Deno.test({
             takeoverGrace: {
               store: new ControlPlaneCommandLeaseTtlStore(shared),
               leads: () => true,
+              address: "https://serve-b:9090",
             },
           }),
       },
