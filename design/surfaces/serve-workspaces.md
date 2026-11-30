@@ -140,9 +140,8 @@ reverse proxy. The dashboard is the exception; see [Dashboard](#dashboard).
 
 ## The host
 
-`swamp serve host` is a hidden command for now: it runs, but serve's help and
-`swamp help serve` do not list it. It reads `<config dir>/host.yaml` and keeps
-a **state folder** at `<data dir>/host/` of small files, one wanted file, one
+`swamp serve host` is listed as a preview feature. It reads
+`<config dir>/host.yaml` and keeps a **state folder** at `<data dir>/host/` of small files, one wanted file, one
 status file and one lock per workspace, and no repo
 (`src/serve/host/host_layout.ts`). Its workspaces are the registry's entries,
 and a workspace a request creates goes in the workspace location, beside the
@@ -306,7 +305,8 @@ default auth, which is `none` today. Until an auth mode is set in that
 workspace's `serve.yaml`, anyone on the machine can create, resume and delete
 workspaces through the root, and a workspace it creates copies that mode, so
 anyone on the machine can run code as the host's user. Both of the host's
-lines about the root workspace say so, as `swamp serve host --help` does.
+lines about the root workspace say so, as `swamp serve host --help` does. The
+listed command keeps that default, as plain serve has it on loopback.
 
 `--exit-on-stdin-close` is a new hidden flag: serve starts its drain when stdin
 reaches end of file, as the dashboard child already does. The host keeps each
@@ -626,9 +626,11 @@ a child's exit, is in that log.
 
 ## Compatibility
 
-The command is hidden, so removing the host folder layout (step 26) keeps no
-compatibility for it: a host folder is no longer read. The command's addresses
-and its clients stay compatible:
+Serve workspaces are a preview feature and may change in any release.
+
+The command was hidden when the host folder layout was removed (step 26), which
+kept no compatibility for it: a host folder is no longer read. The command's
+addresses and its clients stayed compatible:
 
 - The same addresses, and the same `host.yaml` keys.
 - The registry file gains no field and no schema version, so an older swamp
@@ -863,9 +865,8 @@ are gone, an operator on the host suspends it, edits the admins in its
 
 CLI: `swamp serve workspace create|list|get|suspend|resume|rm`, each with log
 and json output, each a request to the root at the host's address
-(`src/cli/serve_workspace_request.ts`). The group is hidden while
-`swamp serve host` is. `create` makes a workspace without starting it, and
-`resume` starts it. `rm` sends `workspace.delete` and asks first in log mode
+(`src/cli/serve_workspace_request.ts`). `create` makes a workspace without
+starting it, and `resume` starts it. `rm` sends `workspace.delete` and asks first in log mode
 unless given `--yes`. The client checks a name with `parseWorkspaceName` before
 sending it, since serve refuses a malformed name as `invalid_request`, which the
 client reads as a serve that predates workspace requests. The root's own
@@ -1337,6 +1338,8 @@ separately.
   everything in the host's environment, cloud credentials included. This
   design separates failures, not hostile code. A child trusts the forwarding headers of anything that reaches
   its loopback port, not only the router.
+- **One environment.** Workspaces on a host cannot have environment variables of
+  their own (swamp-club#4843).
 - **One host.** A workspace's folder is on one machine, and its serve listens
   on that machine's loopback.
 - **One worker pool per workspace.** A workspace's workers connect to its
