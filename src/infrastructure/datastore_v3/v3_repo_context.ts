@@ -201,7 +201,6 @@ import {
   hydrateOwedPartitions,
   type LazyHydration,
   lazyHydrationOf,
-  OWED_HYDRATE_TIMEOUT_MS,
   type OwedDrainReport,
   v3OwedFileHook,
 } from "./lazy_hydration.ts";
@@ -829,30 +828,39 @@ function lazyCheckoutsAt(datastorePath: string): LazyCheckoutEntry[] {
   );
 }
 
-/** the behavior's owed files are written before work under its lock reads them */
+/**
+ * how long a lock writes its partition's owed files before the work starts;
+ * the rest are written as the work reads them
+ */
+export const LOCK_HYDRATE_BUDGET_MS = 2_000;
+
+/** the behavior's owed files are written, within the budget, before work under its lock reads them */
 export async function hydrateV3BehaviorPartition(
   datastorePath: string,
   modelType: string,
   modelId: string,
+  budgetMs: number = LOCK_HYDRATE_BUDGET_MS,
 ): Promise<void> {
   if (!isUuid(modelId)) return;
   const entries = lazyCheckoutsAt(datastorePath);
   if (entries.length === 0) return;
   const partition = PartitionKey.forModel(modelType, modelId).toString();
   for (const entry of entries) {
-    await hydrateBestEffort(entry.lazy, entry.namespace, [partition]);
+    await hydrateBestEffort(entry.lazy, entry.namespace, [partition], budgetMs);
   }
 }
 
 export async function hydrateV3RunPartitions(
   datastorePath: string,
   runId: string,
+  budgetMs: number = LOCK_HYDRATE_BUDGET_MS,
 ): Promise<void> {
   for (const entry of lazyCheckoutsAt(datastorePath)) {
     await hydrateBestEffort(
       entry.lazy,
       entry.namespace,
       entry.runPartitionsOf(runId),
+      budgetMs,
     );
   }
 }
@@ -865,13 +873,14 @@ async function hydrateBestEffort(
   lazy: LazyHydration,
   namespace: string,
   partitions: readonly string[],
+  budgetMs: number,
 ): Promise<void> {
   try {
     await hydrateOwedPartitions(
       lazy,
       namespace,
       partitions,
-      AbortSignal.timeout(OWED_HYDRATE_TIMEOUT_MS),
+      AbortSignal.timeout(budgetMs),
     );
   } catch (error) {
     logger

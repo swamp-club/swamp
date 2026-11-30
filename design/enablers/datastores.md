@@ -4229,6 +4229,21 @@ serve holds them, and a later read fetches again. A chunk the checkout stored
 itself, through `put` or a chunk stage, is never released, so an unsent
 offline commit keeps its chunks.
 
+**Missing chunks are not asked for twice (swamp-club#5219).** The hashes a
+batch read reports missing are kept until the page's `releaseFetched` (or 60 s,
+`MISSING_CHUNK_MEMORY_MS`, if the page fails first), and a read of one in that
+time answers missing without a single `GET chunks/{sha256}`: the write records
+the file unreadable, as a single 404 would, and the next catch-up's unreadable
+retry reads it once it is there. A hash leaves the set as soon as it is fetched
+or stored here. On serve, a chunk storage lacked is answered missing for 15 s
+(`ABSENT_CHUNK_TTL_MS`) without another storage read, on `GET chunks` and
+`POST chunks/batch` alike. The vouch runs first, so a refused chunk never
+reaches the cache, and a chunk this node stores (`#store`, after its batch
+commits) is readable at once; one another node stores is readable once the
+entry expires. Commits land only once their chunks are present, so an absent
+answer concerns a chunk that is truly missing, as the bodies of an injected
+seed were (4,490 single 404s and 287 s on a returning member).
+
 **Netted base load (swamp-club#3916).** A net catch-up that meets a compacted
 base before applying anything plans the base and the tail after it together.
 After staging the base, it seeds a `NetReplayPlanner` with each staged file's
@@ -9649,7 +9664,11 @@ never reads as absent.
 - Locks: a behavior lock and a run claim hydrate their partition's owed files
   before the work under them runs (`hydrateV3BehaviorPartition`,
   `hydrateV3RunPartitions`), from the serve lock's `onAcquired` after its
-  catch-up and from `catchUpV3AfterBehaviorLock` and `catchUpV3AfterRunLock`.
+  catch-up and from `catchUpV3AfterBehaviorLock` and `catchUpV3AfterRunLock`,
+  for at most `LOCK_HYDRATE_BUDGET_MS` (2 s, swamp-club#5219). A partition
+  owing more than that writes stays owed past the budget, and the work's reads
+  hydrate the files they touch, so a lock on a large partition no longer waits
+  for every owed file (a returning member's lock took 60 s for about 36k).
 - A command's end hydrates nothing: on a writing member each catch-up owes
   other members' files, and writing them all at every teardown costs more CPU
   per write than writing them as they applied. An owed file waits for a read, a

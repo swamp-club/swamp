@@ -450,6 +450,17 @@ const chunkSlots = processRuntimeSlot(() => ({
 
 const commitsInFlight = processRuntimeSlot(() => new Map<string, number>());
 
+/** how long a chunk storage lacked is answered as missing without reading again */
+export const ABSENT_CHUNK_TTL_MS = 15_000;
+const ABSENT_CHUNK_LIMIT = 65_536;
+
+/** expiry by storage namespace and hash, oldest first */
+const absentChunks = processRuntimeSlot(() => new Map<string, number>());
+
+function absentChunkKey(storageNamespace: string, sha256: string): string {
+  return `${storageNamespace}\0${sha256}`;
+}
+
 export function commitsInFlightForTesting(principal: string): number {
   return commitsInFlight().get(principal) ?? 0;
 }
@@ -1003,9 +1014,7 @@ class DatastoreApi {
         const group = readable.slice(i, i + take);
         i += group.length;
         const read = await Promise.all(
-          group.map((sha256) =>
-            this.#v3.storage.get(this.#storageNamespace, sha256, req.signal)
-          ),
+          group.map((sha256) => this.#readChunk(sha256, req.signal)),
         );
         for (const [k, bytes] of read.entries()) {
           const sha256 = group[k];
@@ -1177,11 +1186,7 @@ class DatastoreApi {
       if (vouch === "refused") {
         return failure(404, "not_found", "No such chunk");
       }
-      const bytes = await this.#v3.storage.get(
-        this.#storageNamespace,
-        sha256,
-        req.signal,
-      );
+      const bytes = await this.#readChunk(sha256, req.signal);
       if (bytes === null) return failure(404, "not_found", "No such chunk");
       if (await sha256Hex(bytes) !== sha256) {
         logger.error`Stored chunk ${sha256} does not hold its own bytes`;
@@ -4256,6 +4261,36 @@ class DatastoreApi {
     }
   }
 
+  /**
+   * storage's bytes for a chunk the caller was vouched for; one storage just
+   * lacked answers null until its entry expires, so a repeat ask costs no read
+   */
+  async #readChunk(
+    sha256: string,
+    signal: AbortSignal,
+  ): Promise<Uint8Array | null> {
+    const absent = absentChunks();
+    const key = absentChunkKey(this.#storageNamespace, sha256);
+    const expiresAt = absent.get(key);
+    if (expiresAt !== undefined) {
+      if (this.#now() < expiresAt) return null;
+      absent.delete(key);
+    }
+    const bytes = await this.#v3.storage.get(
+      this.#storageNamespace,
+      sha256,
+      signal,
+    );
+    if (bytes !== null) return bytes;
+    absent.delete(key);
+    absent.set(key, this.#now() + ABSENT_CHUNK_TTL_MS);
+    for (const oldest of absent.keys()) {
+      if (absent.size <= ABSENT_CHUNK_LIMIT) break;
+      absent.delete(oldest);
+    }
+    return null;
+  }
+
   async #store(
     chunks: readonly { sha256: string; bytes: Uint8Array }[],
     signal: AbortSignal,
@@ -4290,6 +4325,11 @@ class DatastoreApi {
       }
       signal.throwIfAborted();
       await batch.commit(signal);
+      // after the commit: a read racing the puts may have noted one absent
+      const absent = absentChunks();
+      for (const chunk of chunks) {
+        absent.delete(absentChunkKey(this.#storageNamespace, chunk.sha256));
+      }
     } finally {
       await batch.discard();
     }

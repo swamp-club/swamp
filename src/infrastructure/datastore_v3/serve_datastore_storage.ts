@@ -194,6 +194,11 @@ export const PREFETCH_ATTEMPTS = 3;
 /** chunks, or batch reads, failing in a row before the prefetch gives up on serve */
 export const PREFETCH_STOP_AFTER = 3;
 const PREFETCH_RETRY_MS = 200;
+/**
+ * how long a batch's report that a chunk is missing answers its reads, so a
+ * page that fails before releaseFetched never hides a chunk for long
+ */
+export const MISSING_CHUNK_MEMORY_MS = 60_000;
 
 export class CachedServeStorage extends FileSystemStorage
   implements PrefetchingStorage {
@@ -201,6 +206,9 @@ export class CachedServeStorage extends FileSystemStorage
   readonly #offline: () => boolean;
   /** chunks read from serve and not since stored here, by namespace */
   readonly #fetched = new Map<string, Set<string>>();
+  /** chunks a batch read reported missing, by namespace, with when it said so */
+  readonly #missing = new Map<string, Map<string, number>>();
+  readonly #now: () => number;
 
   constructor(
     cacheRoot: string,
@@ -211,11 +219,33 @@ export class CachedServeStorage extends FileSystemStorage
        * storing content never waits on serve
        */
       readonly offline?: () => boolean;
+      readonly now?: () => number;
     } = {},
   ) {
     super(cacheRoot, options);
     this.#remote = remote;
     this.#offline = options.offline ?? (() => false);
+    this.#now = options.now ?? Date.now;
+  }
+
+  #noteMissing(namespace: string, sha256: string): void {
+    let missing = this.#missing.get(namespace);
+    if (missing === undefined) {
+      this.#missing.set(namespace, missing = new Map());
+    }
+    missing.set(sha256, this.#now());
+  }
+
+  #forgetMissing(namespace: string, sha256: string): void {
+    this.#missing.get(namespace)?.delete(sha256);
+  }
+
+  #knownMissing(namespace: string, sha256: string): boolean {
+    const at = this.#missing.get(namespace)?.get(sha256);
+    if (at === undefined) return false;
+    if (this.#now() - at < MISSING_CHUNK_MEMORY_MS) return true;
+    this.#forgetMissing(namespace, sha256);
+    return false;
   }
 
   override async has(
@@ -393,6 +423,8 @@ export class CachedServeStorage extends FileSystemStorage
         // a shared vouch budget may run out: each of these gets its own read
         for (const hash of result.undecided) singly.push(hash);
         report.missing = (report.missing ?? 0) + result.missing.length;
+        // read singly, each would only be told the same until the page ends
+        for (const hash of result.missing) this.#noteMissing(namespace, hash);
       }
     };
     await Promise.all(
@@ -420,6 +452,7 @@ export class CachedServeStorage extends FileSystemStorage
     signal: AbortSignal,
   ): Promise<void> {
     await super.put(namespace, sha256, bytes, signal);
+    this.#forgetMissing(namespace, sha256);
     let fetched = this.#fetched.get(namespace);
     if (fetched === undefined) {
       this.#fetched.set(namespace, fetched = new Set());
@@ -434,6 +467,7 @@ export class CachedServeStorage extends FileSystemStorage
   ): Promise<Uint8Array | null> {
     const local = await super.get(namespace, sha256, signal);
     if (local !== null || this.#offline()) return local;
+    if (this.#knownMissing(namespace, sha256)) return null;
     const bytes = await this.#remote.get(namespace, sha256, signal);
     // The client checked the bytes' hash; keep them for the next read.
     if (bytes !== null) {
@@ -449,6 +483,7 @@ export class CachedServeStorage extends FileSystemStorage
     signal: AbortSignal,
   ): Promise<void> {
     this.#fetched.get(namespace)?.delete(sha256);
+    this.#forgetMissing(namespace, sha256);
     await super.put(namespace, sha256, bytes, signal);
   }
 
@@ -469,6 +504,7 @@ export class CachedServeStorage extends FileSystemStorage
       ...stage,
       put: (sha256, bytes, signal) => {
         this.#fetched.get(namespace)?.delete(sha256);
+        this.#forgetMissing(namespace, sha256);
         return stage.put(sha256, bytes, signal);
       },
     };
@@ -476,10 +512,11 @@ export class CachedServeStorage extends FileSystemStorage
 
   /**
    * removes the chunks read from serve once the files made from them are
-   * durable: serve keeps them, so a later read fetches again. A chunk this
-   * checkout stored itself (its own commits, sent or not) is never removed
+   * durable, and forgets which ones a batch reported missing, so a later read
+   * asks serve again; a chunk this checkout stored itself is never removed
    */
   async releaseFetched(signal: AbortSignal): Promise<void> {
+    this.#missing.clear();
     for (const [namespace, hashes] of this.#fetched) {
       for (const sha256 of [...hashes]) {
         signal.throwIfAborted();
