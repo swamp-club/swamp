@@ -202,7 +202,6 @@ Deno.test("server token refusal: an unknown name and a known name with a wrong s
         "no presented token text is logged",
       );
     }
-    // a refusal makes no noise in the vault layer
     const vaultNoise = records.filter((record) =>
       record.category.some((part) => part.includes("vault")) &&
       (record.level === "warning" || record.level === "error" ||
