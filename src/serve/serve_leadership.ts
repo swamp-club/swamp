@@ -701,12 +701,7 @@ export class ServeLeadership {
           this.#now() >= lapsed + LEASE_EXPIRY_MARGIN_MS));
   }
 
-  /**
-   * held only when the leader record was read this tick, the lease, the
-   * followed leader and the last silence restore share its fence, and the
-   * holder renewed across a re-check after the silence was seen; a lease
-   * without currentFence never holds
-   */
+  // held only when the holder renewed across a re-check; a lease without currentFence never holds
   async #silenceVerdict(
     feed: FollowerCopyFeed,
     fence: number,

@@ -2049,7 +2049,6 @@ async function silenceSetup(
 
 type SilenceSetup = Awaited<ReturnType<typeof silenceSetup>>;
 
-/** names the leader at fence 2, follows it, then restores on its first silence */
 async function restoredOnFirstSilence(
   s: SilenceSetup,
   horizon = LEASE_HORIZON_MS,
@@ -2064,7 +2063,6 @@ async function restoredOnFirstSilence(
   assertEquals(s.restores(), 2, "the first silence restores");
 }
 
-/** a false silence: a frame, then none for the bound while the holder renews */
 async function silenceSeen(
   s: SilenceSetup,
   horizon = LEASE_HORIZON_MS,
@@ -2077,11 +2075,9 @@ async function silenceSeen(
   await s.leadership.tick();
 }
 
-/** a false silence seen, then its re-check */
 const SILENCE_CYCLE_MS = FOLLOWER_FEED_SILENCE_MS + 2 +
   SILENCE_RENEWAL_RECHECK_MS;
 
-/** the re-check one renewal later, with the holder renewed or not */
 async function renewalRechecked(
   s: SilenceSetup,
   renewed: boolean,
