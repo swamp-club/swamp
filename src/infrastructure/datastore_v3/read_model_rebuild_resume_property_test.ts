@@ -154,6 +154,11 @@ function snapshotSync(from: string, to: string): void {
     // the WAL index is rebuilt from the log by the next open
     else if (entry.isFile && !entry.name.endsWith("-shm")) {
       Deno.copyFileSync(source, target);
+      // the sweep judges a file by its mtime, which a kill leaves alone
+      const { atime, mtime } = Deno.statSync(source);
+      if (atime !== null && mtime !== null) {
+        Deno.utimeSync(target, atime, mtime);
+      }
     }
   }
 }
