@@ -2840,7 +2840,7 @@ Deno.test({
       async (server) => {
         // random, so a repeat of this test never meets another run's entry
         const bytes = crypto.getRandomValues(new Uint8Array(64));
-        const sha = await sharedChunk(server, 0, bytes);
+        const sha = await sharedChunk(server, 1, bytes);
         const storage = server.v3.storage;
         await storage.delete("_default", sha, AbortSignal.timeout(10_000));
         let reads = 0;
