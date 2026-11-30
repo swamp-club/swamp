@@ -12,6 +12,12 @@
     "note": "Quick Reference table has method run and validate commands"
   },
   {
+    "query": "Run the get method on my existing redmine behavior for ticket 42 and show me the result",
+    "guide": "behavior",
+    "answerable_from_guide": true,
+    "note": "Output Modes: run with --json; the result is in dataArtifacts[].attributes"
+  },
+  {
     "query": "What is the output shape of swamp model create?",
     "guide": "behavior",
     "answerable_from_guide": false,

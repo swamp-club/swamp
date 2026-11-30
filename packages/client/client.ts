@@ -49,6 +49,7 @@ import {
 } from "./stream.ts";
 import { AsyncIterableQueue } from "./queue.ts";
 import { retryAfterDelayMs } from "./http_transport.ts";
+import { randomId } from "./random_id.ts";
 
 /** Handlers a {@link SwampTransport} calls for one connection. */
 export interface SwampTransportHandlers {
@@ -484,7 +485,7 @@ export class SwampClient {
     payload?: Record<string, unknown>,
   ): Promise<T> {
     await this.connect();
-    const id = crypto.randomUUID();
+    const id = randomId();
     const msg: Record<string, unknown> = { type, id };
     if (payload !== undefined) {
       msg.payload = payload;
@@ -512,7 +513,7 @@ export class SwampClient {
       const outcome = await new Promise<
         { value: T } | { refused: SwampClientError }
       >((resolve, reject) => {
-        this.start(build(crypto.randomUUID()), {
+        this.start(build(randomId()), {
           kind,
           resolve: (value: T) => resolve({ value }),
           reject,
@@ -534,7 +535,7 @@ export class SwampClient {
     const deadline = this.now() + this.retryBudgetMs;
     for (let attempt = 0;; attempt++) {
       await this.connectBy(deadline);
-      const id = crypto.randomUUID();
+      const id = randomId();
       const queue = new AsyncIterableQueue<E>();
       let refusal: SwampClientError | undefined;
       let ended = false;

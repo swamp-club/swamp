@@ -61,6 +61,7 @@ import {
   settleRequest,
   type WireFrame,
 } from "./stream.ts";
+import { randomId } from "../../../client/random_id.ts";
 
 interface SwampContextValue {
   connected: boolean;
@@ -128,7 +129,7 @@ export function SwampProvider({ children }: { children: ReactNode }) {
   >(null);
   const socketRef = useRef<WebSocket | null>(null);
   const sessionGenerationRef = useRef(0);
-  const sessionSourceIdRef = useRef(crypto.randomUUID());
+  const sessionSourceIdRef = useRef(randomId());
   const httpReadsRef = useRef(new HttpReads());
   const pendingRef = useRef<
     Map<
@@ -351,7 +352,7 @@ export function SwampProvider({ children }: { children: ReactNode }) {
           reject(new Error("Not connected"));
           return;
         }
-        const id = crypto.randomUUID();
+        const id = randomId();
         pendingRef.current.set(id, { resolve, reject, detached });
         const msg: Record<string, unknown> = { type, id };
         if (payload !== undefined) {
@@ -378,7 +379,7 @@ export function SwampProvider({ children }: { children: ReactNode }) {
               withLocalToken(),
               {
                 type,
-                id: crypto.randomUUID(),
+                id: randomId(),
                 ...(payload !== undefined && { payload }),
               },
               signal,

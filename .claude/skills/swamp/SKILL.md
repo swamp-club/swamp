@@ -18,6 +18,20 @@ metadata:
 
 # Swamp
 
+## Using a Behavior That Already Exists
+
+To read or act through a behavior the repo already has, two commands are enough:
+
+```bash
+swamp behavior list <keyword> --json   # matching behaviors: type, methods, arguments
+swamp behavior run <name> <method> --input k=v --json
+```
+
+The result is in `dataArtifacts[].attributes` of the run's JSON (for example
+`| jq '.dataArtifacts[].attributes'`). No `swamp help`, `type search` or
+`extension search` is needed for this, and no `data query` unless an entry has
+no `attributes` or has `attributesOmitted: true`.
+
 ## Core Concepts
 
 - **Behaviors** (formerly models) — typed resource definitions exposing methods
@@ -49,7 +63,7 @@ Route to the right guide based on what the user needs.
 | Extensions — create behaviors/vaults/datastores/reports/webhooks, smoke test, quality score | [references/extension/guide.md](references/extension/guide.md)                 |
 | Publishing — push extensions to registry, deprecate                                         | [references/extension-publish/guide.md](references/extension-publish/guide.md) |
 | Swamp apps — React apps, charts, capabilities, approval                                     | [references/app/guide.md](references/app/guide.md)                             |
-| Issues — file bugs, features, security reports                                              | [references/issue/guide.md](references/issue/guide.md)                         |
+| Swamp's own issues (swamp.club Lab) — file bugs, features, security reports about swamp     | [references/issue/guide.md](references/issue/guide.md)                         |
 | Run tracking — active runs, stale detection, diagnostics                                    | [references/behavior/guide.md](references/behavior/guide.md)                   |
 | Architecture — which primitive to use, design trade-offs                                    | [references/architecture/guide.md](references/architecture/guide.md)           |
 | Sharing — promote solo repo to team, datastore + vault setup                                | [references/share/guide.md](references/share/guide.md)                         |
@@ -64,7 +78,8 @@ Route to the right guide based on what the user needs.
 ```bash
 # Behaviors
 swamp behavior create <type> <name>            # create a behavior definition
-swamp behavior run @<type> <method> <name>     # run a method on a behavior
+swamp behavior run <name> <method> --json      # run a method; result in dataArtifacts
+swamp behavior run @<type> <method> <name>     # run a method by type, no definition
 swamp behavior get <name> --json               # inspect current behavior state
 swamp behavior type search [query]             # find available behavior types
 swamp behavior list                            # list all behaviors in the repo
@@ -111,10 +126,12 @@ swamp inbox read [id]                          # print one message, mark it read
    Before destructive methods (delete, stop, destroy):
    `swamp behavior get <name> --json` to confirm the target exists and is in the
    expected state. Proceed only when validation passes.
-4. **Verify args** — run `swamp help <subcommand>` (e.g.
-   `swamp help behavior run`) to confirm exact flags and arguments before
-   executing. The output is structured JSON — the canonical CLI schema. Do not
-   guess flags from memory.
+4. **Verify args** — a behavior's methods and their arguments come from
+   `swamp behavior list <keyword> --json`, or
+   `swamp behavior type describe <type> --compact --json` for a type with no
+   behavior yet; the flags in this skill are current. Run
+   `swamp help <subcommand>` (structured JSON, the canonical CLI schema) for a
+   flag this skill does not show, or when a command is rejected.
 5. **Execute** — run the command.
 6. **On failure** — load
    [references/troubleshooting/guide.md](references/troubleshooting/guide.md)

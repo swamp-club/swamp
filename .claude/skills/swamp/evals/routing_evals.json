@@ -140,6 +140,10 @@
     "expected_guide": "issue"
   },
   {
+    "query": "What is the status of ticket #42 in our Redmine tracker? The repo has a redmine behavior for it",
+    "expected_guide": "behavior"
+  },
+  {
     "query": "Run swamp behavior run my-server deploy with env=prod",
     "expected_guide": "behavior"
   },

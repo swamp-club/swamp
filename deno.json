@@ -35,6 +35,7 @@
     "review-skills": "deno run --allow-read --allow-run --allow-env=GITHUB_STEP_SUMMARY,TESSL_TOKEN --allow-write scripts/review_skills.ts",
     "build-eval-tool": "sh tools/swamp-eval/build.sh",
     "eval-skill-triggers": "sh tools/swamp-eval/build.sh && ./.bin/swamp-eval run",
+    "eval-skill-efficiency": "sh tools/swamp-eval/build.sh && ./.bin/swamp-eval efficiency",
     "build-dashboard": "npm --prefix packages/dashboard run build",
     "app-platform-surface": "deno run --allow-read --allow-write=packages/app-platform scripts/app_platform_surface.ts",
     "build-app-platform": "npm --prefix packages/app-platform/1 ci && npm --prefix packages/app-platform/1 run build && deno run --allow-read --allow-write=packages/app-platform/dist scripts/pack_app_platform.ts 1",
