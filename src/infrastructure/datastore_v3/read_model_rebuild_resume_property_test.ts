@@ -144,6 +144,20 @@ function counted<T extends object>(target: T, count: () => void): T {
   });
 }
 
+/** what a killed process leaves: the tree as it stood, no cleanup after */
+function snapshotSync(from: string, to: string): void {
+  Deno.mkdirSync(to, { recursive: true });
+  for (const entry of Deno.readDirSync(from)) {
+    const source = join(from, entry.name);
+    const target = join(to, entry.name);
+    if (entry.isDirectory) snapshotSync(source, target);
+    // the WAL index is rebuilt from the log by the next open
+    else if (entry.isFile && !entry.name.endsWith("-shm")) {
+      Deno.copyFileSync(source, target);
+    }
+  }
+}
+
 interface Scenario {
   readonly head: readonly (readonly Change[])[];
   readonly tail: readonly (readonly Change[])[];
@@ -152,7 +166,12 @@ interface Scenario {
 }
 
 const BOOT = "boot-1";
-const STEPS = { stageEntries: 4, catalogNames: 2, sweepCheckpointMs: 0 };
+const STEPS = {
+  stageEntries: 4,
+  catalogNames: 2,
+  sweepCheckpointMs: 0,
+  doneFlushMs: 0,
+};
 const MAX_ATTEMPTS = 120;
 
 /**
@@ -255,8 +274,11 @@ async function rebuildBoth(scenario: Scenario): Promise<{
       attempts++;
       const stop = new AbortController();
       let ops = 0;
+      const killed = join(dir, `killed-${attempts}`);
       const count = () => {
-        if (++ops === killAt) stop.abort(new Error("killed by the cap"));
+        if (++ops !== killAt) return;
+        snapshotSync(resumed.repoDir, killed);
+        stop.abort(new Error("killed by the cap"));
       };
       const readModel = resumed.open({
         commitStore: counted(store, count),
@@ -281,6 +303,10 @@ async function rebuildBoth(scenario: Scenario): Promise<{
       } finally {
         await readModel.close();
       }
+      if (stop.signal.aborted) {
+        await Deno.remove(resumed.repoDir, { recursive: true });
+        await Deno.rename(killed, resumed.repoDir);
+      }
     }
     return {
       attempts,
@@ -304,7 +330,7 @@ const commits = (min: number, max: number) =>
     maxLength: max,
   });
 
-Deno.test("SqliteReadModel.recover: a full rebuild killed again and again at a short cap finishes across the commands, and leaves what one uninterrupted rebuild leaves (swamp-club#5234)", async () => {
+Deno.test("SqliteReadModel.recover: a full rebuild killed again and again at a short cap, with no cleanup run, finishes across the commands and leaves what one uninterrupted rebuild leaves (swamp-club#5234)", async () => {
   await fc.assert(
     fc.asyncProperty(
       fc.record({

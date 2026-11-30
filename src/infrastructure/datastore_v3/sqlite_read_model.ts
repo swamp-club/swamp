@@ -256,6 +256,8 @@ const BASE_CATALOG_NAMES = 1_000;
 const BASE_STAGE_ENTRIES = 5_000;
 /** how long a resumable sweep's removals run before its place is kept */
 const SWEEP_CHECKPOINT_MS = 2_000;
+/** a killed command runs no cleanup, so done marks also flush on a timer */
+const DONE_FLUSH_MS = 1_000;
 
 /** a walk in name order that skips what an earlier walk finished */
 interface OrderedWalk {
@@ -430,6 +432,7 @@ export interface SqliteReadModelOptions {
     readonly stageEntries?: number;
     readonly catalogNames?: number;
     readonly sweepCheckpointMs?: number;
+    readonly doneFlushMs?: number;
   };
   readonly os?: typeof Deno.build.os;
   /**
@@ -751,6 +754,7 @@ export class SqliteReadModel implements ReadModel {
   readonly #stageEntries: number;
   readonly #catalogNames: number;
   readonly #sweepCheckpointMs: number;
+  readonly #doneFlushMs: number;
   readonly #catalog: ReadModelCatalog;
   readonly #state: ReadModelState;
   readonly #writeBatch: () => DurableWriteBatch;
@@ -873,6 +877,7 @@ export class SqliteReadModel implements ReadModel {
       BASE_CATALOG_NAMES;
     this.#sweepCheckpointMs = options.rebuildSteps?.sweepCheckpointMs ??
       SWEEP_CHECKPOINT_MS;
+    this.#doneFlushMs = options.rebuildSteps?.doneFlushMs ?? DONE_FLUSH_MS;
     const checkout = options.checkout;
     this.#checkout = checkout;
     // one filter for every catalog action, from commits and the compacted base
@@ -5594,27 +5599,35 @@ export class SqliteReadModel implements ReadModel {
     const removed: LoadKey[] = [];
     const owed: OwedFile[] = [];
     let landedCount = 0;
+    let flushed = performance.now();
     // a file joins the done list only once its own write has landed, pooled or
     // not, so the list never names one not yet in place
     const recordDone = (force: boolean) => {
-      if (force || owed.length >= LOAD_DONE_FLUSH) {
+      // what a done mark skips must be kept first: an owed file is never
+      // marked done without its debt
+      const due = force ||
+        (resume !== undefined &&
+          (performance.now() - flushed >= this.#doneFlushMs ||
+            done.length >= LOAD_DONE_FLUSH));
+      if (due || owed.length >= LOAD_DONE_FLUSH) {
         this.#state.oweFiles(owed);
         owed.length = 0;
       }
       const written = this.#writtenBuffer;
       if (
-        written !== undefined && (force || written.length >= LOAD_DONE_FLUSH)
+        written !== undefined && (due || written.length >= LOAD_DONE_FLUSH)
       ) {
         this.#state.recordWrittenFiles(written.splice(0));
       }
       if (resume === undefined) return;
-      if (force || removed.length >= LOAD_DONE_FLUSH) {
+      if (due || removed.length >= LOAD_DONE_FLUSH) {
         this.#state.markLoadRemoved(removed, resume);
         removed.length = 0;
       }
-      if (!force && done.length < LOAD_DONE_FLUSH) return;
+      if (!due) return;
       this.#state.markLoadDone(done, resume);
       done.length = 0;
+      flushed = performance.now();
     };
     this.#pool = batch.syncs || this.#recovering || this.#pooledWrites < 2
       ? undefined
