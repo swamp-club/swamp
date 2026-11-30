@@ -258,6 +258,8 @@ const BASE_STAGE_ENTRIES = 5_000;
 const SWEEP_CHECKPOINT_MS = 2_000;
 /** a killed command runs no cleanup, so done marks also flush on a timer */
 const DONE_FLUSH_MS = 1_000;
+/** base files fetched together before they are written */
+const BASE_WRITE_WINDOW = 1_000;
 
 /** a walk in name order that skips what an earlier walk finished */
 interface OrderedWalk {
@@ -433,6 +435,7 @@ export interface SqliteReadModelOptions {
     readonly catalogNames?: number;
     readonly sweepCheckpointMs?: number;
     readonly doneFlushMs?: number;
+    readonly writeWindow?: number;
   };
   readonly os?: typeof Deno.build.os;
   /**
@@ -755,6 +758,7 @@ export class SqliteReadModel implements ReadModel {
   readonly #catalogNames: number;
   readonly #sweepCheckpointMs: number;
   readonly #doneFlushMs: number;
+  readonly #writeWindow: number;
   readonly #catalog: ReadModelCatalog;
   readonly #state: ReadModelState;
   readonly #writeBatch: () => DurableWriteBatch;
@@ -878,6 +882,7 @@ export class SqliteReadModel implements ReadModel {
     this.#sweepCheckpointMs = options.rebuildSteps?.sweepCheckpointMs ??
       SWEEP_CHECKPOINT_MS;
     this.#doneFlushMs = options.rebuildSteps?.doneFlushMs ?? DONE_FLUSH_MS;
+    this.#writeWindow = options.rebuildSteps?.writeWindow ?? BASE_WRITE_WINDOW;
     const checkout = options.checkout;
     this.#checkout = checkout;
     // one filter for every catalog action, from commits and the compacted base
@@ -5720,36 +5725,41 @@ export class SqliteReadModel implements ReadModel {
       }
       gone({ namespace, record_key }, index);
     }
-    await this.#prefetchBaseChunks(writes, signal);
     const baseItem = (namespace: string, record_key: string): TargetItem => ({
       namespace,
       key: record_key,
       isPut: true,
       source: "the compacted base",
     });
-    this.#targets = this.#lookahead(
-      () =>
-        writes.map(({ namespace, record_key }) => ({
-          key: `${namespace}\0${record_key}`,
-          item: baseItem(namespace, record_key),
-        })),
-      signal,
-    );
-    try {
-      await this.#loadWrites(
-        writes,
-        batch,
+    // a window is fetched, then written, so a command cut off still keeps
+    // what it wrote rather than spending its time fetching for every file
+    for (let start = 0; start < writes.length; start += this.#writeWindow) {
+      const window = writes.slice(start, start + this.#writeWindow);
+      await this.#prefetchBaseChunks(window, signal);
+      this.#targets = this.#lookahead(
+        () =>
+          window.map(({ namespace, record_key }) => ({
+            key: `${namespace}\0${record_key}`,
+            item: baseItem(namespace, record_key),
+          })),
         signal,
-        unreadable,
-        skipped,
-        landed,
-        owe,
-        baseItem,
       );
-    } finally {
-      const targets = this.#targets;
-      this.#targets = undefined;
-      await targets?.settle();
+      try {
+        await this.#loadWrites(
+          window,
+          batch,
+          signal,
+          unreadable,
+          skipped,
+          landed,
+          owe,
+          baseItem,
+        );
+      } finally {
+        const targets = this.#targets;
+        this.#targets = undefined;
+        await targets?.settle();
+      }
     }
     return { unreadable, skipped };
   }

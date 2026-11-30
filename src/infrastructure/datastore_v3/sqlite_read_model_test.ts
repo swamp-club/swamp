@@ -6623,3 +6623,62 @@ Deno.test("SqliteReadModel.recover: a base load's done marks are in the state be
     }
   });
 });
+
+Deno.test("SqliteReadModel.catchUp: a base load fetches and writes its files a window at a time, so a command cut off keeps what it wrote (swamp-club#5234)", async () => {
+  await withEnv(async (env) => {
+    const events: string[] = [];
+    const storage = new PrefetchRecorder();
+    const prefetch = storage.prefetch.bind(storage);
+    storage.prefetch = (namespace, hashes, signal) => {
+      events.push(`fetch ${hashes.length}`);
+      return prefetch(namespace, hashes, signal);
+    };
+    const chunks = new ChunkStore(storage);
+    let seq = 0;
+    for (let i = 0; i < 6; i++) {
+      const blob = await chunks.write(
+        SOLO_NAMESPACE,
+        new Uint8Array(20_000).fill(i + 1),
+        signal(),
+      );
+      await env.append(++seq, "", [
+        await blobPut(`w${i}`, 1, blob),
+        versionOp(`w${i}`, 1),
+      ]);
+    }
+    await env.store.compactHistory(Number.MAX_SAFE_INTEGER);
+    const readModel = env.open({
+      chunkStore: chunks,
+      bootIdentity: () => Promise.resolve("boot-1"),
+      rebuildSteps: { writeWindow: 4 },
+      writeBatch: () => {
+        const batch = new DurableWriteBatch({ sync: false });
+        const write = batch.write.bind(batch);
+        batch.write = (...args) => {
+          events.push("write");
+          return write(...args);
+        };
+        return batch;
+      },
+    });
+    try {
+      await readModel.catchUp(signal());
+    } finally {
+      await readModel.close();
+    }
+    const fetches = events.flatMap((event, index) =>
+      event.startsWith("fetch") ? [index] : []
+    );
+    assert(fetches.length >= 2, events.join(", "));
+    assert(
+      events.slice(fetches[0], fetches[1]).includes("write"),
+      `a window is written before the next is fetched: ${events.join(", ")}`,
+    );
+    for (const index of fetches) {
+      assert(Number(events[index].split(" ")[1]) <= 4 * 2, events[index]);
+    }
+    for (let i = 0; i < 6; i++) {
+      assert(await readOrAbsent(env.contentPath("", `w${i}`, 1)) !== undefined);
+    }
+  });
+});
