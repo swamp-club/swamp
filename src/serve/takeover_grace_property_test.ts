@@ -62,8 +62,14 @@ interface Request {
 }
 
 const termArb: fc.Arbitrary<Term> = fc.record({
-  gapMs: fc.integer({ min: 0, max: 40_000 }),
-  lengthMs: fc.integer({ min: 0, max: 60_000 }),
+  gapMs: fc.oneof(
+    fc.integer({ min: 0, max: 2_000 }),
+    fc.integer({ min: 0, max: 40_000 }),
+  ),
+  lengthMs: fc.oneof(
+    fc.integer({ min: 0, max: 5_000 }),
+    fc.integer({ min: 0, max: 60_000 }),
+  ),
   unrecording: fc.boolean().chain((b) => b ? fc.boolean() : fc.constant(false)),
 });
 
@@ -292,6 +298,6 @@ Deno.test("takeover grace: no leader grants a key while a lease an earlier leade
         }
       }
     }),
-    { numRuns: 300 },
+    { numRuns: 1_000 },
   );
 });
