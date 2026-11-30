@@ -81,10 +81,19 @@ export const serveMemberTokenCreateCommand = withRemoteOptions(
     "token",
     "create",
   ]);
-  const durationMs = parseDuration(options.duration as string);
+  let durationMs: number;
+  try {
+    durationMs = parseDuration(options.duration as string);
+  } catch (error) {
+    if (error instanceof UserError) {
+      throw new UserError(error.message, "invalid_duration");
+    }
+    throw error;
+  }
   if (durationMs <= 0 || durationMs > MAX_JOIN_TOKEN_DURATION_MS) {
     throw new UserError(
       `Invalid --duration value "${options.duration}": must be positive and at most 30d`,
+      "invalid_duration",
     );
   }
 
@@ -116,7 +125,7 @@ export const serveMemberTokenCreateCommand = withRemoteOptions(
         renderMemberTokenCreate(event.data, cliCtx.outputMode);
       },
       error: (event) => {
-        throw new UserError(event.error.message);
+        throw new UserError(event.error.message, event.error.code);
       },
     }),
   );

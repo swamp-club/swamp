@@ -96,7 +96,7 @@ export const serveMemberRemoveCommand = withRemoteOptions(
             renderMemberRemove(event.data, cliCtx.outputMode);
           },
           error: (event) => {
-            throw new UserError(event.error.message);
+            throw new UserError(event.error.message, event.error.code);
           },
         }),
       );

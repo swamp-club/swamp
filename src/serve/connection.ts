@@ -1743,8 +1743,9 @@ const ServerVersionRequestSchema = z.object({
   payload: z.object({ leader: z.boolean().optional() }).optional(),
 });
 
+// the hub judges a member name and a duration, so its refusal keeps its code
 const FederationNamePayloadSchema = z.object({
-  name: z.string().min(1).max(64),
+  name: z.string(),
 });
 
 const FederationMemberListRequestSchema = z.object({
@@ -1769,8 +1770,8 @@ const FederationTokenCreateRequestSchema = z.object({
   type: z.literal("federation.token.create"),
   id: z.string().min(1).max(256),
   payload: z.object({
-    name: z.string().min(1).max(64),
-    durationMs: z.number().int().positive().optional(),
+    name: z.string(),
+    durationMs: z.number().optional(),
   }),
 });
 

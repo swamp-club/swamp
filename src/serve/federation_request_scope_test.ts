@@ -86,15 +86,13 @@ Deno.test("validateServerRequest: a hub accepts each federation type and still r
   );
 });
 
-Deno.test("validateServerRequest: a hub bounds the federation payloads", () => {
+Deno.test("validateServerRequest: a hub refuses a federation payload of the wrong shape", () => {
   const scope = { federationHub: true };
   for (
     const payload of [
       {},
-      { name: "" },
-      { name: "x".repeat(65) },
-      { name: "edge-1", durationMs: 1.5 },
-      { name: "edge-1", durationMs: -1 },
+      { name: 7 },
+      { name: "edge-1", durationMs: "1h" },
     ]
   ) {
     assertEquals(
@@ -105,6 +103,49 @@ Deno.test("validateServerRequest: a hub bounds the federation payloads", () => {
       "string",
       JSON.stringify(payload),
     );
+  }
+  for (const type of ["federation.member.get", "federation.token.revoke"]) {
+    assertEquals(
+      typeof validateServerRequest({ type, id: "r", payload: {} }, scope),
+      "string",
+      type,
+    );
+  }
+});
+
+Deno.test("validateServerRequest: a hub leaves a name's and a duration's value for the hub to judge", () => {
+  const scope = { federationHub: true };
+  for (
+    const payload of [
+      { name: "" },
+      { name: "x".repeat(65) },
+      { name: "bad name" },
+      { name: "edge-1", durationMs: 1.5 },
+      { name: "edge-1", durationMs: 0 },
+      { name: "edge-1", durationMs: -1 },
+    ]
+  ) {
+    const validated = validateServerRequest(
+      { type: "federation.token.create", id: "r", payload },
+      scope,
+    );
+    assert(
+      typeof validated !== "string",
+      `${JSON.stringify(payload)}: ${validated}`,
+    );
+  }
+  for (
+    const type of [
+      "federation.member.get",
+      "federation.member.remove",
+      "federation.token.revoke",
+    ]
+  ) {
+    const validated = validateServerRequest(
+      { type, id: "r", payload: { name: "x".repeat(65) } },
+      scope,
+    );
+    assert(typeof validated !== "string", `${type}: ${validated}`);
   }
 });
 

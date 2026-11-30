@@ -501,7 +501,10 @@ worker records without starting a server or syncing.
 it, it opens the store serve uses locally. Local mode refuses unless `serve.yaml`
 is a version 2 hub, on a checkout that writes through
 serve, and on a v2 extension datastore, where serve may keep the control-plane
-store remotely. `token create` prints the join token once.
+store remotely. `token create` prints the join token once. A refusal carries the
+hub's code (`invalid_name`, `hub_name`, `invalid_duration`, `not_found`,
+`token_not_unused`) in both modes: the `federation.*` request schemas check only
+a name's and a duration's type and leave their values to the hub.
 `src/cli/commands/serve_member*.ts`.
 
 `swamp serve member list` and `get` show ages in their largest unit, read

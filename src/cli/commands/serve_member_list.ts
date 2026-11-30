@@ -92,7 +92,7 @@ export const serveMemberListCommand = withRemoteOptions(
         renderMemberList(event.data, cliCtx.outputMode);
       },
       error: (event) => {
-        throw new UserError(event.error.message);
+        throw new UserError(event.error.message, event.error.code);
       },
     }),
   );
