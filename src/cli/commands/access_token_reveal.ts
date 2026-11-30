@@ -46,6 +46,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { AccessTokenRevealResponse } from "../../serve/protocol.ts";
+import { AccessTokenRevealReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -104,6 +105,7 @@ export const accessTokenRevealCommand = withRemoteOptions(
       "revealing a token",
       { server, token },
       { type: "access.token.reveal", payload: { name } },
+      AccessTokenRevealReplySchema,
     );
     renderServerTokenReveal(
       response.data as unknown as ServerTokenRevealData,

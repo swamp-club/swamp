@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { MemberTokenRevokeReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import {
   createContext,
@@ -78,6 +79,7 @@ export const serveMemberTokenRevokeCommand = withRemoteOptions(
     >(
       { server, token },
       { type: "federation.token.revoke", payload: { name } },
+      MemberTokenRevokeReplySchema,
     );
     renderMemberTokenRevoke(response, cliCtx.outputMode);
     return;

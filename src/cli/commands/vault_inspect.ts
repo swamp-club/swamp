@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { VaultInspectReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
@@ -94,6 +95,7 @@ and refresh-hook fields are omitted when not supported.`,
         type: "vault.inspect",
         payload: { vaultName, key },
       },
+      VaultInspectReplySchema,
     );
     const renderer = createVaultInspectRenderer(cliCtx.outputMode);
     await consumeStream(

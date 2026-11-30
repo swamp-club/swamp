@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { RunGcReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import {
@@ -104,6 +105,7 @@ export const runGcCommand = withRemoteOptions(
           outputRetentionDays: retentionDays,
         },
       },
+      RunGcReplySchema,
     );
     const renderer = createRunGcRenderer(cliCtx.outputMode);
     renderer.handlers().completed({

@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { ServerVersionReplySchema } from "../../serve/reply_schemas.ts";
 import { ServeLeaseLapsedError } from "../../infrastructure/datastore_v3/serve_lock.ts";
 import { Command } from "@cliffy/command";
 import {
@@ -172,6 +173,7 @@ export async function resumeRunOverServer(
           signal: abort.signal,
         },
         { type: "server.version", payload: { leader: true } },
+        ServerVersionReplySchema,
       );
       if (
         !version.capabilities?.includes(SERVE_CAPABILITY_RESUME_FROM_JOB)

@@ -67,6 +67,11 @@ import type {
   AppListResponse,
   AppRevokeResponse,
 } from "../../serve/protocol.ts";
+import {
+  AppApproveReplySchema,
+  AppListReplySchema,
+  AppRevokeReplySchema,
+} from "../../serve/reply_schemas.ts";
 import { resolveCliInitiatedBy } from "../auth_context.ts";
 import { promptConfirmation } from "../prompt_helpers.ts";
 import {
@@ -119,6 +124,7 @@ async function listApps(
     const response = await requestServerResponse<AppListResponse>(
       { server, token },
       { type: "app.list" },
+      AppListReplySchema,
     );
     return response.data;
   }
@@ -194,6 +200,7 @@ const appApproveCommand = withRemoteOptions(
           ...(capabilityKey !== undefined ? { capabilityKey } : {}),
         },
       },
+      AppApproveReplySchema,
     );
     renderAppApprove(cliCtx.outputMode, response.data);
     return;
@@ -233,6 +240,7 @@ const appRevokeCommand = withRemoteOptions(
     const response = await requestServerResponse<AppRevokeResponse>(
       { server, token },
       { type: "app.revoke", payload: { name } },
+      AppRevokeReplySchema,
     );
     renderAppRevoke(cliCtx.outputMode, response.data);
     return;

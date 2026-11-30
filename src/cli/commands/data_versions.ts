@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { DataVersionsReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import {
   createContext,
@@ -100,6 +101,7 @@ export const dataVersionsCommand = withRemoteOptions(
           type: "data.versions",
           payload: { modelIdOrName, dataName },
         },
+        DataVersionsReplySchema,
       );
       const renderer = createDataVersionsRenderer(cliCtx.outputMode);
       await consumeStream(

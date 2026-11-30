@@ -60,6 +60,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { WorkflowEditResponse } from "../../serve/protocol.ts";
+import { WorkflowEditReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -117,6 +118,7 @@ export const workflowEditCommand = withRemoteOptions(
             allowRename: options.allowRename === true,
           },
         },
+        WorkflowEditReplySchema,
       );
       const renderer = createWorkflowEditRenderer(cliCtx.outputMode);
       renderer.handlers().completed({

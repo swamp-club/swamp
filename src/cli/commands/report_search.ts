@@ -50,6 +50,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { ReportSearchResponse } from "../../serve/protocol.ts";
+import { ReportSearchReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -184,6 +185,7 @@ export async function reportSearchAction(
           labels: options.label as string[] | undefined,
         },
       },
+      ReportSearchReplySchema,
     );
     // a remote search prints a plain list and never starts the picker.
     const renderer = createReportSearchRenderer(

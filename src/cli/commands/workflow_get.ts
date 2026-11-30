@@ -40,6 +40,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { WorkflowGetResponse } from "../../serve/protocol.ts";
+import { WorkflowGetReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -75,6 +76,7 @@ export const workflowGetCommand = withRemoteOptions(
         type: "workflow.get",
         payload: { workflowIdOrName },
       },
+      WorkflowGetReplySchema,
     );
     const graph = Boolean(options.graph);
     const renderer = createWorkflowGetRenderer(cliCtx.outputMode, { graph });

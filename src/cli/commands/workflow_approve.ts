@@ -49,6 +49,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { WorkflowApproveResponse } from "../../serve/protocol.ts";
+import { WorkflowApproveReplySchema } from "../../serve/reply_schemas.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
 import {
   parentResumeCommand,
@@ -241,6 +242,7 @@ export const workflowApproveCommand = withRemoteOptions(
             suspendedAt: options.suspendedAt as string | undefined,
           },
         },
+        WorkflowApproveReplySchema,
       ).catch((error: unknown) => {
         throw remoteGateRefusalUserError(error, "workflow_approve_failed");
       });

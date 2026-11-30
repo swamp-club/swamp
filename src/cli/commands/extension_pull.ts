@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { ExtensionPullReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import type { Logger } from "@logtape/logtape";
 import { relative } from "@std/path";
@@ -281,6 +282,7 @@ export const extensionPullCommand = withRemoteOptions(
           channel,
         },
       },
+      ExtensionPullReplySchema,
     );
     const renderer = createExtensionPullRenderer(ctx.outputMode);
     await consumeStream(

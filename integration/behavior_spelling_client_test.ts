@@ -76,6 +76,8 @@ function recordingServer(payload: Record<string, unknown>): {
 const ANSWER = {
   principal: "user:adam",
   subject: "user:adam",
+  action: "run",
+  resource: "workflow:@acme/deploy",
   decisions: [],
   grants: [],
   events: [],

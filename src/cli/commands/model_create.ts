@@ -52,6 +52,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { ModelCreateResponse } from "../../serve/protocol.ts";
+import { ModelCreateReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -115,6 +116,7 @@ export function createModelCreateCommand(syntax: CommandSyntax) {
             type: "model.create",
             payload: { typeArg, name, globalArguments },
           },
+          ModelCreateReplySchema,
         );
         const renderer = createModelCreateRenderer(cliCtx.outputMode);
         await consumeStream(

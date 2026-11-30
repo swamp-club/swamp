@@ -17,6 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  ModelOutputDataPartReplySchema,
+  ModelOutputDataReplySchema,
+} from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import {
   type CommandSyntax,
@@ -60,7 +64,14 @@ export async function requestRemoteOutputData(
   const inParts: ModelOutputDataInPartsPayload = { ...payload, inParts: true };
   const { payload: reply, parts } = await requestServerParts<
     ModelOutputDataResponse
-  >(target, { type: "model.output.data", payload: inParts });
+  >(
+    target,
+    { type: "model.output.data", payload: inParts },
+    {
+      reply: ModelOutputDataReplySchema,
+      part: ModelOutputDataPartReplySchema,
+    },
+  );
   const data = reply.data as unknown as ModelOutputDataData;
   if (reply.dataParts === undefined) return data;
   const text = assembleDataGetContent(parts, reply.dataParts, reply.dataLength);

@@ -45,6 +45,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { WorkflowSearchResponse } from "../../serve/protocol.ts";
+import { WorkflowSearchReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -83,6 +84,7 @@ export async function workflowSearchAction(
         type: "workflow.search",
         payload: { query },
       },
+      WorkflowSearchReplySchema,
     );
     // a remote search prints a plain list and never starts the picker
     const renderer = createWorkflowSearchRenderer(

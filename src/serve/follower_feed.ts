@@ -167,6 +167,19 @@ export class FollowerFeed implements FollowerCopyFeed {
     return since === undefined ? undefined : since + FOLLOWER_FEED_SILENCE_MS;
   }
 
+  /**
+   * no frame within the bound from the leader and fence it follows, and not
+   * failed: a feed still connecting is not silent until the bound passes
+   */
+  silent(leader: ServeLeader | undefined): boolean {
+    const followed = this.#leader;
+    const silentAt = this.silentAt();
+    return !this.#failed && followed?.address !== undefined &&
+      leader !== undefined && leader.instanceId === followed.instanceId &&
+      leader.fence === followed.fence && silentAt !== undefined &&
+      this.#now() > silentAt;
+  }
+
   /** why it is not current, for the log of the restore that replaces it */
   staleReason(leader: ServeLeader | undefined): string | undefined {
     if (this.current(leader)) return undefined;

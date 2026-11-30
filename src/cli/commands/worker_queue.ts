@@ -41,6 +41,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { WorkerQueueListResponse } from "../../serve/protocol.ts";
+import { WorkerQueueListReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -74,6 +75,7 @@ export const workerQueueCommand = withRemoteOptions(
         type: "worker.queue.list",
         payload: {},
       },
+      WorkerQueueListReplySchema,
     );
     renderWorkerQueue(
       response.data as unknown as WorkerQueueListData,
