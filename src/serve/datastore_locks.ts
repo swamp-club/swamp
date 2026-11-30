@@ -365,7 +365,7 @@ export class DatastoreLockLeases {
   #graceEndsAt = 0;
   /** this term's record, once written; a grant above its TTL writes first */
   #term:
-    | { readonly leaderFence: number; readonly graceUntil: string }
+    | { readonly leaderFence: number; readonly graceUntil?: string }
     | undefined;
   #recordedTtlMs: number | undefined;
   #ttlWrites: Promise<unknown> = Promise.resolve();
@@ -550,6 +550,13 @@ export class DatastoreLockLeases {
     } finally {
       if (queued) this.#leaveQueue(key, waiter, !taken);
     }
+    if (
+      request.holdMs === undefined && this.#grace !== undefined &&
+      await this.#recordCommandTtl(ttlMs) === "failed"
+    ) {
+      await this.#releaseTaken(key, lock);
+      return { kind: "not-leading" };
+    }
     // Taken for a caller that hung up or cancelled, or during shutdown:
     // nobody will renew or release it, so it goes now.
     if (signal.aborted || cancelled() || this.#disposed) {
@@ -575,13 +582,6 @@ export class DatastoreLockLeases {
       fence = Math.max(base.leaseFence ?? 0, this.#issued.get(key) ?? 0) + 1;
       this.#issued.set(key, fence);
       floor = base.names;
-    }
-    if (
-      request.holdMs === undefined &&
-      await this.#recordCommandTtl(ttlMs) === "failed"
-    ) {
-      await this.#releaseTaken(key, lock);
-      return { kind: "not-leading" };
     }
     // a leader taken over while the caller waited, or while its TTL was
     // recorded, may grant nothing: its successor's grace never counted it
@@ -870,7 +870,9 @@ export class DatastoreLockLeases {
       skewMs: persistence.skewMs ?? WRITER_LEASE_CLOCK_SKEW_MS,
     });
     this.#graceEndsAt = endsAt;
-    const term = { leaderFence, graceUntil: new Date(endsAt).toISOString() };
+    const term = endsAt > leadAt
+      ? { leaderFence, graceUntil: new Date(endsAt).toISOString() }
+      : { leaderFence };
     this.#term = term;
     this.#recordedTtlMs = undefined;
     try {
