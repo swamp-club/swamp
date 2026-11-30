@@ -84,20 +84,31 @@ Deno.test("authenticateHttpCaller: a request without a bearer token is refused w
   assertEquals((await response.json()).code, "unauthorized");
 });
 
-Deno.test("authenticateHttpCaller: a token the server rejects is refused with 401 naming the reason", async () => {
-  const response = await authenticateHttpCaller(
-    request(`Bearer ${crypto.randomUUID()}`),
-    uniqueIp(),
-    {
-      authMode: "token",
-      authenticate: () =>
-        Promise.resolve({ ok: false, error: "gone", reason: "revoked" }),
-    },
-  );
-
-  assertInstanceOf(response, Response);
-  assertEquals(response.status, 401);
-  assertEquals((await response.json()).message, "Unauthorized: revoked");
+Deno.test("authenticateHttpCaller: every token refusal is the same 401, whatever the reason", async () => {
+  const replies: { status: number; body: string }[] = [];
+  for (
+    const reason of [
+      "no-definition",
+      "secret-mismatch",
+      "revoked",
+      "expired",
+      "invalid-format",
+    ] as const
+  ) {
+    const response = await authenticateHttpCaller(
+      request(`Bearer ${crypto.randomUUID()}`),
+      uniqueIp(),
+      {
+        authMode: "token",
+        authenticate: () =>
+          Promise.resolve({ ok: false, error: "refused", reason }),
+      },
+    );
+    assertInstanceOf(response, Response);
+    replies.push({ status: response.status, body: await response.text() });
+  }
+  for (const reply of replies) assertEquals(reply, replies[0]);
+  assertEquals(replies[0].status, 401);
 });
 
 Deno.test("authenticateHttpCaller: a valid token gives its principal, memberships and token identity", async () => {

@@ -297,7 +297,21 @@ also apply to every upgrade that presents a token or a dashboard cookie
 token is malformed; checked before authenticating, counted only when it fails,
 cleared on success), with at most 200 attempts per token name authenticating at
 once. A follower's `not_ready` refusal while it holds authorization is not an
-attempt and counts toward neither limit. A connection allows at most
+attempt and counts toward neither limit.
+
+A refused token gets one reply whatever the reason, `Unauthorized: invalid
+token` (`TOKEN_REFUSED_MESSAGE`), on the upgrade and every HTTP route, so a
+caller cannot tell an unknown token name from a known one with a wrong secret,
+an expired or a revoked one. The reason goes to serve's log only (never the
+presented token text), and refusals are not audited beyond `not_admitted`, so
+probing cannot flood the audit log. Timing is not equalised: an unknown name
+is refused after the definition lookup (a miss scans every server-token
+definition), while a known name with a wrong secret also reads its record and,
+unless it matched within the last 60 s, its vault secret; a revoked or expired
+record is refused before the vault read. Matching the vault read with a decoy
+would let an unauthenticated caller drive vault calls, a cost and rate-limit
+risk on a cloud vault, so it is not done. The per-name limit does not cap
+probing across names; the 50-per-minute IP burst does. A connection allows at most
 `MAX_ACTIVE_REQUESTS` in-flight requests and rejects an already-active id with
 `duplicate_id` (`src/serve/connection.ts`).
 

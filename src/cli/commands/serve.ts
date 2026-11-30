@@ -340,6 +340,7 @@ import {
   setServerTokenRecordRefresh,
   setTokenRefusalNodeState,
   shouldInvalidateDashboardSession,
+  tokenRefusedResponse,
 } from "../../serve/token_auth.ts";
 import {
   addUnknownUsernames,
@@ -7806,10 +7807,7 @@ export const serveCommand = new Command()
                   error: result.error,
                 },
               );
-              return new Response(
-                `Unauthorized: ${result.reason}`,
-                { status: 401 },
-              );
+              return tokenRefusedResponse();
             }
             const principal = parsePrincipal(result.principalId);
             const upgradeOpts = transport === "subprotocol"
@@ -8153,10 +8151,7 @@ export const serveCommand = new Command()
               }
               const authResult = cancelGuarded.result;
               if (!authResult.ok) {
-                return new Response(
-                  `Unauthorized: ${authResult.reason}`,
-                  { status: 401 },
-                );
+                return tokenRefusedResponse();
               }
 
               const cancelPrincipal = parsePrincipal(authResult.principalId);
@@ -8551,9 +8546,7 @@ export const serveCommand = new Command()
               if (!result.ok) {
                 return {
                   ok: false,
-                  response: new Response(`Unauthorized: ${result.reason}`, {
-                    status: 401,
-                  }),
+                  response: tokenRefusedResponse(),
                 };
               }
               if (
@@ -8621,9 +8614,7 @@ export const serveCommand = new Command()
                   invalidateSession: shouldInvalidateDashboardSession(
                     result.reason,
                   ),
-                  response: new Response(`Unauthorized: ${result.reason}`, {
-                    status: 401,
-                  }),
+                  response: tokenRefusedResponse(),
                 };
               }
               const rate = checkPrincipalRate(result.principalId);

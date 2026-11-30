@@ -289,6 +289,8 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   // swamp-club#3489: serve answers a write whose commits a sync did not
   // confirm, or whose lease was fenced, with the CLI's error codes.
   "src/serve/handlers/shared.ts -> src/domain/datastore_v3/litestream_replication.ts",
+  // serve's own background confirm warns in its own words, not a command's
+  "src/serve/unconfirmed_replication.ts -> src/domain/datastore_v3/litestream_replication.ts",
   "src/serve/handlers/shared.ts -> src/domain/datastore_v3/writer_lease.ts",
   // swamp-club#3690: the first v3 open of a checkout refuses one whose
   // .swamp holds records, and `doctor datastores --repair` moves them aside.

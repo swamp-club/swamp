@@ -119,6 +119,8 @@ export async function withServer(
     vouchLimits?: { partitions: number; commits: number };
     /** the data plane's per-principal bucket, in place of serve's */
     dataPlaneRate?: RateCheck;
+    /** serve's clock, in place of Date.now */
+    now?: () => number;
   } = {},
 ): Promise<void> {
   resetRateLimitState();
@@ -197,6 +199,7 @@ export async function withServer(
         vouchBudget: options.vouchBudget,
         vouchLimits: options.vouchLimits,
         dataPlaneRate: options.dataPlaneRate,
+        ...(options.now === undefined ? {} : { now: options.now }),
         authenticate: (token) => {
           const principalId = TOKENS[token];
           return Promise.resolve(

@@ -1301,3 +1301,20 @@ Deno.test("authenticateServerToken: a refresh that finds nothing better, or fail
     }
   }
 });
+
+Deno.test("authenticateServerToken: an unknown name is refused without any vault call", async () => {
+  let vaultCalls = 0;
+  const unknown = await authenticateWithDeps(
+    "probed-name.some-secret",
+    makeAuthDeps({
+      readToken: (name) => Promise.reject(new ServerTokenNotFoundError(name)),
+      readSecret: () => {
+        vaultCalls++;
+        return Promise.resolve("secret-value");
+      },
+    }),
+  );
+  assertEquals(unknown.ok, false);
+  if (!unknown.ok) assertEquals(unknown.reason, "no-definition");
+  assertEquals(vaultCalls, 0);
+});

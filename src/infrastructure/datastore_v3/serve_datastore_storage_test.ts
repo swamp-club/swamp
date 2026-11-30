@@ -29,6 +29,7 @@ import { sha256Of } from "../../domain/datastore_v3/v3_test_helpers.ts";
 import { SOLO_NAMESPACE } from "../../domain/data/namespace.ts";
 import {
   CachedServeStorage,
+  MISSING_CHUNK_MEMORY_MS,
   SERVE_STORAGE_UNSUPPORTED_CODE,
   ServeChunkStorage,
   ServeStorageUnsupportedError,
@@ -341,6 +342,7 @@ async function withGatedCache(
   remote: DatastoreStorage,
   fn: (cache: CachedServeStorage) => Promise<void>,
   offline = false,
+  now?: () => number,
 ) {
   const dir = await Deno.makeTempDir({ prefix: "swamp-serve-storage-" });
   try {
@@ -348,6 +350,7 @@ async function withGatedCache(
       new CachedServeStorage(join(dir, "datastore"), remote, {
         ...NO_SYNC,
         offline: () => offline,
+        ...(now === undefined ? {} : { now }),
       }),
     );
   } finally {
@@ -545,12 +548,14 @@ function batchRemote(
       const out = new Map<string, Uint8Array>();
       const undecided: string[] = [];
       const deferred: string[] = [];
+      const missing: string[] = [];
       for (const hash of hashes) {
         if (options.undecided?.has(hash)) undecided.push(hash);
+        else if (!chunks.has(hash)) missing.push(hash);
         else if (out.size >= cap) deferred.push(hash);
         else out.set(hash, chunks.get(hash)!);
       }
-      return Promise.resolve({ chunks: out, missing: [], undecided, deferred });
+      return Promise.resolve({ chunks: out, missing, undecided, deferred });
     },
     get(_namespace: string, sha256: string): Promise<Uint8Array | null> {
       seen.singles++;
@@ -807,4 +812,53 @@ Deno.test("CachedServeStorage.releaseFetched: a plain put after a fetch survives
     await cache.releaseFetched(live());
     assertEquals(await cached(cache, c.sha256), true);
   });
+});
+
+Deno.test("CachedServeStorage.get: a chunk a batch reported missing is not asked for again until the page releases (swamp-club#5219)", async () => {
+  const present = await chunk("present");
+  const absent = await chunk("absent");
+  const { remote, seen } = batchRemote(
+    new Map([[present.sha256, present.bytes]]),
+  );
+  await withGatedCache(remote, async (cache) => {
+    const report = await cache.prefetch(
+      "_default",
+      [present.sha256, absent.sha256],
+      live(),
+    );
+    assertEquals(report.missing, 1);
+    assertEquals(await cache.get("_default", absent.sha256, live()), null);
+    assertEquals(await cache.get("_default", absent.sha256, live()), null);
+    assertEquals(seen.singles, 0, "no single read of a reported-missing chunk");
+
+    await cache.releaseFetched(live());
+    assertEquals(await cache.get("_default", absent.sha256, live()), null);
+    assertEquals(seen.singles, 1, "the next page asks serve again");
+  });
+});
+
+Deno.test("CachedServeStorage.get: a missing report older than its memory is asked again, and a chunk that has since appeared is read (swamp-club#5219)", async () => {
+  const late = await chunk("late");
+  const held = new Map<string, Uint8Array>();
+  const { remote, seen } = batchRemote(held);
+  let now = 1_000_000;
+  await withGatedCache(
+    remote,
+    async (cache) => {
+      await cache.prefetch("_default", [late.sha256], live());
+      held.set(late.sha256, late.bytes);
+      now += MISSING_CHUNK_MEMORY_MS - 1;
+      assertEquals(await cache.get("_default", late.sha256, live()), null);
+      assertEquals(seen.singles, 0);
+
+      now += 1;
+      assertEquals(
+        await cache.get("_default", late.sha256, live()),
+        late.bytes,
+      );
+      assertEquals(seen.singles, 1);
+    },
+    false,
+    () => now,
+  );
 });

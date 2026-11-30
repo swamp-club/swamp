@@ -55,6 +55,21 @@ import {
 
 const logger = getSwampLogger(["serve", "token-auth"]);
 
+// one body whatever the reason, so a refusal never tells a caller whether a
+// token name exists; the reason goes to serve's log
+export const TOKEN_REFUSED_MESSAGE = "Unauthorized: invalid token";
+
+export function tokenRefusedResponse(): Response {
+  return new Response(TOKEN_REFUSED_MESSAGE, { status: 401 });
+}
+
+export function tokenRefusedFailure(): Response {
+  return Response.json(
+    { code: "unauthorized", message: TOKEN_REFUSED_MESSAGE },
+    { status: 401 },
+  );
+}
+
 const TOKEN_DATA_NAME = "token-main";
 
 export interface ServerTokenAuthDeps {
@@ -391,6 +406,10 @@ export async function authenticateServerToken(
   authDeps?: ServerTokenAuthDeps,
 ): Promise<ServerTokenAuthResult> {
   if (presented.length > MAX_TOKEN_LENGTH) {
+    logger.warn(
+      "Token authentication refused (invalid-format): {length} characters, over the {max} limit",
+      { length: presented.length, max: MAX_TOKEN_LENGTH },
+    );
     return {
       ok: false,
       error: "Token exceeds maximum length",
@@ -426,6 +445,10 @@ export async function authenticateServerToken(
 
   const split = splitServerToken(presented);
   if (split === null) {
+    logger.warn(
+      "Token authentication refused (invalid-format): {length} characters, not <name>.<secret>",
+      { length: presented.length },
+    );
     return {
       ok: false,
       error: "Invalid token format: expected <name>.<secret>",

@@ -197,14 +197,13 @@ import {
 import type { RepositoryFactoryConfig } from "../persistence/repository_factory.ts";
 import { getSwampLogger } from "../logging/logger.ts";
 import { commandStopSignal } from "../process/shutdown_handlers.ts";
-import { withSpan } from "../tracing/tracer.ts";
+import { getTracer, withSpan } from "../tracing/tracer.ts";
 import { unreadableContentLookup } from "./unreadable_content_lookup.ts";
 import {
   drainAllOwed,
   hydrateOwedPartitions,
   type LazyHydration,
   lazyHydrationOf,
-  OWED_HYDRATE_TIMEOUT_MS,
   type OwedDrainReport,
   v3OwedFileHook,
 } from "./lazy_hydration.ts";
@@ -365,6 +364,8 @@ interface RepoContextState {
   >;
   /** the collections still running; each logs its own failure */
   readonly lineageCollections: Set<Promise<void>>;
+  /** when this process last took each datastore's writer lease, for its first image */
+  readonly leaseTakenAt: Map<string, number>;
   readonly groupCommits: Map<string, ReplicationGroupCommit>;
   /**
    * not reset when serve's lineage restarts: a restarted lineage's first head is
@@ -413,6 +414,7 @@ const repoState = processRuntimeSlot<RepoContextState>(() => ({
   publishing: new Map(),
   headPacers: new Map(),
   lineageCollections: new Set(),
+  leaseTakenAt: new Map(),
   groupCommits: new Map(),
   publishedMarks: new Map(),
   publishListeners: new Map(),
@@ -832,30 +834,39 @@ function lazyCheckoutsAt(datastorePath: string): LazyCheckoutEntry[] {
   );
 }
 
-/** the behavior's owed files are written before work under its lock reads them */
+/**
+ * how long a lock writes its partition's owed files before the work starts;
+ * the rest are written as the work reads them
+ */
+export const LOCK_HYDRATE_BUDGET_MS = 2_000;
+
+/** the behavior's owed files are written, within the budget, before work under its lock reads them */
 export async function hydrateV3BehaviorPartition(
   datastorePath: string,
   modelType: string,
   modelId: string,
+  budgetMs: number = LOCK_HYDRATE_BUDGET_MS,
 ): Promise<void> {
   if (!isUuid(modelId)) return;
   const entries = lazyCheckoutsAt(datastorePath);
   if (entries.length === 0) return;
   const partition = PartitionKey.forModel(modelType, modelId).toString();
   for (const entry of entries) {
-    await hydrateBestEffort(entry.lazy, entry.namespace, [partition]);
+    await hydrateBestEffort(entry.lazy, entry.namespace, [partition], budgetMs);
   }
 }
 
 export async function hydrateV3RunPartitions(
   datastorePath: string,
   runId: string,
+  budgetMs: number = LOCK_HYDRATE_BUDGET_MS,
 ): Promise<void> {
   for (const entry of lazyCheckoutsAt(datastorePath)) {
     await hydrateBestEffort(
       entry.lazy,
       entry.namespace,
       entry.runPartitionsOf(runId),
+      budgetMs,
     );
   }
 }
@@ -868,13 +879,14 @@ async function hydrateBestEffort(
   lazy: LazyHydration,
   namespace: string,
   partitions: readonly string[],
+  budgetMs: number,
 ): Promise<void> {
   try {
     await hydrateOwedPartitions(
       lazy,
       namespace,
       partitions,
-      AbortSignal.timeout(OWED_HYDRATE_TIMEOUT_MS),
+      AbortSignal.timeout(budgetMs),
     );
   } catch (error) {
     logger
@@ -1800,6 +1812,7 @@ async function takeV3WriterHold(
     }
     throw error;
   }
+  repoState().leaseTakenAt.set(resolve(config.path), Date.now());
   if (v3ReplicatesAt(config.path)) {
     try {
       // the lease first, then the restore: every commit the previous writer
@@ -3466,6 +3479,7 @@ async function syncAndPublishNow(
   // the lease check passed: the heads below this writer's are never read again
   await pruneV3Heads(copy, use.lineageFence, writerFence);
   if (first) {
+    await reportFirstImage(datastore, copy.commitsDb, use.lineageFence);
     // a bucket datastore's old lineage paths go through its provider's replica
     // paths
     const replicaPaths = v3BucketBindingAt(datastore)?.replicaPaths;
@@ -3484,6 +3498,37 @@ async function syncAndPublishNow(
   }
   return mark.cursor;
 }
+
+/**
+ * a new lineage's first confirm carries the whole copy, the size of commits.db
+ * on disk; its span runs from the lease's take
+ */
+async function reportFirstImage(
+  datastore: string,
+  commitsDb: string,
+  lineageFence: number,
+): Promise<void> {
+  const bytes = await Deno.stat(commitsDb).then((info) => info.size, () => 0);
+  const now = Date.now();
+  const takenAt = repoState().leaseTakenAt.get(datastore);
+  const sinceTakeMs = takenAt === undefined ? undefined : now - takenAt;
+  getTracer().startSpan(V3_FIRST_IMAGE_SPAN, {
+    startTime: takenAt ?? now,
+    attributes: {
+      "swamp.datastore.v3.lineage_fence": lineageFence,
+      "swamp.datastore.v3.first_image_bytes": bytes,
+      ...(sinceTakeMs !== undefined
+        ? { "swamp.datastore.v3.since_take_ms": sinceTakeMs }
+        : {}),
+    },
+  }).end(now);
+  logger
+    .info`The first image of replication lineage ${lineageFence} of the v3 datastore at ${datastore} is confirmed: ${bytes} bytes, ${
+    sinceTakeMs ?? "unknown"
+  } ms after the writer lease was taken`;
+}
+
+export const V3_FIRST_IMAGE_SPAN = "swamp.datastore.v3.lineage.first_image";
 
 export function trackV3LineageCollectionForTesting(
   collection: Promise<void>,
@@ -3879,6 +3924,7 @@ export function startV3ReplicationUpkeep(
     if (resolve(path) !== key) return;
     retakes++;
     announced = Math.max(announced, fence);
+    repoState().leaseTakenAt.set(key, Date.now());
     repoState().currentCopies.delete(copyKey);
     replace();
   });

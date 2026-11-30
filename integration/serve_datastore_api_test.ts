@@ -25,6 +25,7 @@ import {
   PrincipalRateLimiter,
 } from "../src/serve/rate_limiter.ts";
 import {
+  ABSENT_CHUNK_TTL_MS,
   commitIngestsForTesting,
   commitsInFlightForTesting,
   CONFIRM_BOUND_MS,
@@ -2824,5 +2825,59 @@ Deno.test({
       );
       assertEquals(tooMany.status, 400);
     });
+  },
+});
+
+Deno.test({
+  name:
+    "datastore API: a chunk storage lacks is answered missing without another read until its entry expires, and one a commit carries again is read at once (swamp-club#5219)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    let now = 1_000_000;
+    await withServer(
+      bobReads("web"),
+      async (server) => {
+        // random, so a repeat of this test never meets another run's entry
+        const bytes = crypto.getRandomValues(new Uint8Array(64));
+        const sha = await sharedChunk(server, 1, bytes);
+        const storage = server.v3.storage;
+        await storage.delete("_default", sha, AbortSignal.timeout(10_000));
+        let reads = 0;
+        const get = storage.get.bind(storage);
+        storage.get = (namespace, hash, signal) => {
+          if (hash === sha) reads++;
+          return get(namespace, hash, signal);
+        };
+
+        assertEquals((await chunkRead(server, sha)).status, 404);
+        assertEquals(reads, 1);
+        assertEquals((await chunkRead(server, sha)).status, 404);
+        const batch = await decodeChunkBatch(
+          (await chunkBatch(server, [sha])).bytes,
+        );
+        assertEquals(batch.missing, [sha]);
+        assertEquals(reads, 1, "a repeat miss within the TTL reads nothing");
+
+        now += ABSENT_CHUNK_TTL_MS;
+        assertEquals((await chunkRead(server, sha)).status, 404);
+        assertEquals(reads, 2, "past the TTL storage is read again");
+
+        const landed = await post(
+          partitionPath(server),
+          "alice-token",
+          commitBody({
+            expectedSeq: 1,
+            txnId: crypto.randomUUID(),
+            ops: await blobSaveOps(server, "out", 2, bytes),
+            chunks: [{ sha256: sha, size: bytes.length }],
+          }, [bytes]),
+        );
+        assertEquals(landed.status, 200, JSON.stringify(landed.json));
+        assertEquals((await chunkRead(server, sha)).status, 200);
+      },
+      undefined,
+      { now: () => now },
+    );
   },
 });

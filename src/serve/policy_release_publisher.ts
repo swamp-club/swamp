@@ -33,6 +33,10 @@ import type { RepositoryContext } from "../infrastructure/persistence/repository
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import { runInRootUnitOfWork } from "../infrastructure/persistence/repo_unit_of_work.ts";
 import {
+  isUnconfirmedReplication,
+  unconfirmedReplicationDetail,
+} from "./unconfirmed_replication.ts";
+import {
   setActiveSpanAttributes,
   withRootSpan,
 } from "../infrastructure/tracing/mod.ts";
@@ -131,8 +135,15 @@ export class PolicyReleasePublisher {
         this.#written = key;
         return;
       } catch (error) {
-        logger
-          .warn`Publishing the policy to followers failed, retrying: ${error}`;
+        if (isUnconfirmedReplication(error)) {
+          logger
+            .warn`The policy release is committed locally and replicates with the next sync; its confirm did not finish, so it is published again: ${
+            unconfirmedReplicationDetail(error)
+          }`;
+        } else {
+          logger
+            .warn`Publishing the policy to followers failed, retrying: ${error}`;
+        }
       }
       // a newer offer replaces this one
       if (this.#latest !== undefined) return;
