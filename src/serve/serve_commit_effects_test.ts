@@ -748,6 +748,7 @@ function standingSetup() {
   let moving: "resets" | "handle" | undefined;
   let resets = 0;
   let handle: object = {};
+  let led = false;
   const effects = new ServeCommitEffects({
     source: store.source,
     reloadPolicy: () => {
@@ -766,6 +767,7 @@ function standingSetup() {
     isFollower: () => true,
     // moving: every read sees a reset or a reopened handle since the last
     standing: () => {
+      if (led) return undefined;
       if (moving === "resets") resets++;
       if (moving === "handle") handle = {};
       return { settling, handle, resets };
@@ -781,6 +783,9 @@ function standingSetup() {
     },
     move(kind: "resets" | "handle" | undefined) {
       moving = kind;
+    },
+    lead() {
+      led = true;
     },
   };
 }
@@ -848,6 +853,41 @@ Deno.test("ServeCommitEffects: a read model that stays settled never forces a re
     await effects.settled();
     assertEquals(calls.policy, 0);
     assertEquals(effects.policySuspect(), false);
+  } finally {
+    await effects.stop();
+  }
+});
+
+Deno.test("ServeCommitEffects: a node that stops being a follower is no longer suspect, and its next commit reloads only that commit's effect", async () => {
+  const { store, calls, effects, settle, lead } = standingSetup();
+  try {
+    settle(true);
+    store.land(grantPartition());
+    effects.poke();
+    await waitFor(() => calls.policy === 1, "the grant pass ran");
+    await effects.settled();
+    assertEquals(effects.policySuspect(), true);
+
+    lead();
+    effects.poke();
+    await waitFor(() => !effects.policySuspect(), "the suspicion clears");
+    await effects.settled();
+    const before = { ...calls };
+    store.land(
+      partitionOf({
+        kind: "model",
+        type: ModelType.create("swamp/integration"),
+        id: ID,
+      }),
+    );
+    effects.poke();
+    await waitFor(
+      () => calls.integrations > before.integrations,
+      "the integration commit applied",
+    );
+    await effects.settled();
+    assertEquals(calls.delegations, before.delegations);
+    assertEquals(calls.config, before.config);
   } finally {
     await effects.stop();
   }

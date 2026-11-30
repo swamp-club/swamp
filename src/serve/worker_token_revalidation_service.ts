@@ -63,6 +63,8 @@ export interface WorkerTokenRevalidationDeps {
   deliverRotation?(name: string, token: EnrollmentToken): Promise<void>;
   /** true while token reads may come from rolled-back rows: a pass stops */
   paused?(): boolean;
+  /** taken before a read; false after it if a reset ran meanwhile */
+  rollbackGuard?(): () => boolean;
 }
 
 export class WorkerTokenRevalidationService {
@@ -168,6 +170,7 @@ export class WorkerTokenRevalidationService {
     }
 
     let tokens: ReadonlyMap<string, EnrollmentToken>;
+    const unchanged = this.#deps.rollbackGuard?.();
     try {
       tokens = await this.#deps.readTokens();
     } catch (err) {
@@ -180,7 +183,7 @@ export class WorkerTokenRevalidationService {
       return [];
     }
     // a rolled-back read would deliver an older rotation or cut a worker off
-    if (this.#deps.paused?.()) return [];
+    if (this.#deps.paused?.() || unchanged?.() === false) return [];
 
     for (const name of this.#missingPasses.keys()) {
       if (!mintsByName.has(name)) this.#missingPasses.delete(name);

@@ -120,9 +120,15 @@ Deno.test("serve admission rules: a team follower is held while its read model s
     source,
     /standing: \(\) =>\s*connectionCtx\.followerGate\?\.role === "follower"\s*\? v3ReadModelStanding\(resolvedRepoDir, location\)/,
   );
-  const pauses = source.match(/paused: \(\) => admission\.rebuilding\(\),/g);
+  const pauses = source.match(
+    /paused: \(\) => admission\.rebuilding\(\),\s*rollbackGuard,/g,
+  );
   assert(
     pauses !== null && pauses.length === 2,
-    "token-session and worker-token revalidation pause while rebuilding",
+    "token-session and worker-token revalidation pause while rebuilding and drop a read that spanned a reset",
+  );
+  assertMatch(
+    source,
+    /before\.handle === after\.handle && before\.resets === after\.resets/,
   );
 });

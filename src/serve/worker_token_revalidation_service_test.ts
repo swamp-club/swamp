@@ -71,6 +71,7 @@ function createService(options: {
   readTokens: WorkerTokenRevalidationDeps["readTokens"];
   deliverRotation?: WorkerTokenRevalidationDeps["deliverRotation"];
   paused?: WorkerTokenRevalidationDeps["paused"];
+  rollbackGuard?: WorkerTokenRevalidationDeps["rollbackGuard"];
 }): { service: WorkerTokenRevalidationService; calls: RevokeCall[] } {
   const calls: RevokeCall[] = [];
   const service = new WorkerTokenRevalidationService({
@@ -85,6 +86,7 @@ function createService(options: {
       ? { deliverRotation: options.deliverRotation }
       : {}),
     ...(options.paused ? { paused: options.paused } : {}),
+    ...(options.rollbackGuard ? { rollbackGuard: options.rollbackGuard } : {}),
   });
   return { service, calls };
 }
@@ -546,4 +548,22 @@ Deno.test("WorkerTokenRevalidationService: a pause that opens while the tokens a
   });
   assertEquals((await after.runOnce()).length, 1);
   assertEquals(afterCalls.length, 1);
+});
+
+Deno.test("WorkerTokenRevalidationService: records read across a reset cut off no worker", async () => {
+  let resets = 0;
+  const { service, calls } = createService({
+    bound: [{ tokenName: "ci-runner-3", tokenCreatedAt: MINT }],
+    readTokens: () => {
+      // a short replay starts and finishes while the records are read
+      resets++;
+      return Promise.resolve(tokens(tokenRecord({ state: "revoked" })));
+    },
+    rollbackGuard: () => {
+      const before = resets;
+      return () => resets === before;
+    },
+  });
+  assertEquals(await service.runOnce(), []);
+  assertEquals(calls, []);
 });

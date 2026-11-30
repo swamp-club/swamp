@@ -74,7 +74,6 @@ import { withV3RowRepos } from "./usecase_v3_fixtures.ts";
 
 await initializeLogging({});
 
-/** the read model's commit pages, which a test can hold or fail once */
 function steerableCommits() {
   let pauseWhen: (() => boolean) | undefined;
   let failNext = false;
@@ -144,7 +143,13 @@ async function withFollower(
   options: { compact?: boolean } = {},
 ): Promise<void> {
   resetRateLimitState();
-  const scratch = await Deno.makeTempDir({ prefix: "swamp-5216-" });
+  // Litestream's control socket path must stay short, so not under TMPDIR
+  const scratch = await Deno.realPath(
+    await Deno.makeTempDir({
+      ...(Deno.build.os === "windows" ? {} : { dir: "/tmp" }),
+      prefix: "swamp-5216-",
+    }),
+  );
   const commits = steerableCommits();
   setV3DatastoreFaultsForTesting({ wrapReadModelCommits: commits.wrap });
   setV3ReplicationForTesting({ privateRoot: join(scratch, "priv") });
@@ -392,7 +397,6 @@ test("between two replay pages a follower answers not_ready, never its rolled-ba
     // what the node would answer: the state as of the replay's cursor
     assertEquals(await f.check(f.revoked), "ok");
     assertEquals(await f.probe(), "before");
-    // what it answers
     assertEquals(await f.caller(f.revoked), 503);
     assertEquals(await f.caller(f.kept), 503);
     assertEquals(readinessRefusal(f.admission), "read_model_replaying");

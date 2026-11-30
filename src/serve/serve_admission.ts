@@ -159,7 +159,6 @@ function needsCredentialCheck(
   return path.startsWith("/auth/") && path !== "/auth/info";
 }
 
-/** the /ready status of a node that is open but rebuilding its copy */
 export function readinessRefusal(
   admission: Pick<ServeAdmission, "rebuilding">,
 ): "read_model_replaying" | undefined {

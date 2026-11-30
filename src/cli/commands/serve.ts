@@ -4507,6 +4507,19 @@ export const serveCommand = new Command()
     );
     const cancelRegistry = new RunCancelRegistry(cancelIntents);
     const detachRuns = merged.detachRuns;
+    const followerStanding = () =>
+      v3Location === undefined || serveLeadership?.role === "leader"
+        ? undefined
+        : v3ReadModelStanding(resolvedRepoDir, v3Location);
+    // a read that spans a reset may have seen rolled-back rows
+    const rollbackGuard = () => {
+      const before = followerStanding();
+      return () => {
+        const after = followerStanding();
+        return before === undefined || after === undefined ||
+          (before.handle === after.handle && before.resets === after.resets);
+      };
+    };
     const followerHold = new FollowerHold({
       role: () => serveLeadership?.role,
       followsAtBoot: v3Follows,
@@ -6285,6 +6298,7 @@ export const serveCommand = new Command()
         delegationPerson: (id) => delegationDirectory.recordOf(id)?.person,
         admission: tokenAdmission,
         paused: () => admission.rebuilding(),
+        rollbackGuard,
         terminateSessions: (name, options) =>
           terminateTokenSessions(name, {
             ...options,
@@ -6432,6 +6446,7 @@ export const serveCommand = new Command()
         await workerGateway.deliverCurrentMint(name, token);
       },
       paused: () => admission.rebuilding(),
+      rollbackGuard,
     });
     workerTokenRevalidationService.start();
     const unsubscribeTokenWriteNudges = subscribeTokenWriteNudges(

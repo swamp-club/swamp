@@ -705,3 +705,46 @@ Deno.test("runOnce: a pause that opens while a token is read closes nothing for 
   assertEquals(await service.runOnce(), 0);
   assertEquals(h.closes, []);
 });
+
+Deno.test("runOnce: a read that spanned a reset closes nothing, though the reset ended before the read did", async () => {
+  let resets = 0;
+  const h = harness(
+    [{ name: "minted-later", createdAt: MINT_1 }],
+    (name) => {
+      // a short replay starts and finishes while this read runs
+      resets++;
+      return Promise.reject(new ServerTokenNotFoundError(name));
+    },
+  );
+  const service = new TokenSessionRevalidationService({
+    ...h.deps,
+    paused: () => false,
+    rollbackGuard: () => {
+      const before = resets;
+      return () => resets === before;
+    },
+  });
+  assertEquals(await service.runOnce(), 0);
+  assertEquals(h.closes, []);
+});
+
+Deno.test("runOnce: an unreadable record read across a reset closes nothing", async () => {
+  let resets = 0;
+  const h = harness(
+    [{ name: "tok", createdAt: MINT_1 }],
+    () => {
+      resets++;
+      return Promise.reject(new SyntaxError("Unexpected end of JSON input"));
+    },
+  );
+  const service = new TokenSessionRevalidationService({
+    ...h.deps,
+    paused: () => false,
+    rollbackGuard: () => {
+      const before = resets;
+      return () => resets === before;
+    },
+  });
+  assertEquals(await service.runOnce(), 0);
+  assertEquals(h.closes, []);
+});

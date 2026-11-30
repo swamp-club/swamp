@@ -62,7 +62,6 @@ export interface ReadModelStanding {
   readonly resets: number;
 }
 
-/** how soon a pass that saw a settling read model runs again */
 export const SETTLING_RETRY_MS = 1_000;
 
 export interface PolicyReleaseFollowing {
@@ -255,7 +254,11 @@ export class ServeCommitEffects {
     before: ReadModelStanding | undefined,
     after: ReadModelStanding | undefined,
   ): void {
-    if (before === undefined || after === undefined) return;
+    // no standing: not a follower, whose state never rolls back under it
+    if (before === undefined || after === undefined) {
+      this.#suspect = false;
+      return;
+    }
     const saw = before.settling || after.settling ||
       before.handle !== after.handle || before.resets !== after.resets;
     if (!saw) {

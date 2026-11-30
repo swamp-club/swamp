@@ -151,6 +151,8 @@ export interface TokenSessionRevalidationDeps {
   now?(): number;
   /** true while token reads may come from rolled-back rows: a pass stops */
   paused?(): boolean;
+  /** taken before a read; false after it if a reset ran meanwhile */
+  rollbackGuard?(): () => boolean;
 }
 
 export class TokenSessionRevalidationService {
@@ -253,10 +255,11 @@ export class TokenSessionRevalidationService {
         continue;
       }
       let token: ServerToken | null;
+      const unchanged = this.#deps.rollbackGuard?.();
       try {
         token = await this.#deps.readToken(name);
       } catch (err) {
-        if (this.#deps.paused?.()) {
+        if (this.#deps.paused?.() || unchanged?.() === false) {
           paused = true;
           break;
         }
@@ -303,7 +306,7 @@ export class TokenSessionRevalidationService {
       // next pass retries
       const admitted = admission === undefined || admission.admitted ||
         admission.unavailable === true;
-      if (this.#deps.paused?.()) {
+      if (this.#deps.paused?.() || unchanged?.() === false) {
         paused = true;
         break;
       }

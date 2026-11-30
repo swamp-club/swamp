@@ -606,7 +606,6 @@ export async function refreshV3FollowerCopy(
   await repoState().opened.get(key)?.catchUp();
 }
 
-/** where this checkout's read model stands, for serve's per-request admission */
 export interface V3ReadModelStanding {
   readonly settling: boolean;
   readonly cause: ReadModelSettlingCause | "copy-not-current" | undefined;
