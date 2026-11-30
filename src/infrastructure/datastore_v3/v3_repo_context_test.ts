@@ -61,6 +61,7 @@ import {
   holdV3Writer,
   hydrateV3BehaviorPartition,
   hydrateV3RunPartitions,
+  LOCK_HYDRATE_BUDGET_MS,
   refreshV3FollowerCopy,
   registerV3LazyCheckoutForTesting,
   SERVE_CHUNK_VERIFY_BYTES,
@@ -2095,6 +2096,51 @@ Deno.test("hydrateV3BehaviorPartition and hydrateV3RunPartitions: an offline or 
     crypto.randomUUID(),
   );
   await hydrateV3RunPartitions(locked.path, "run-1");
+});
+
+Deno.test("hydrateV3BehaviorPartition and hydrateV3RunPartitions: a lock stops writing owed files once its budget ends, leaving the rest to their reads (swamp-club#5219)", async () => {
+  const locked = lazyCheckout(0, ["run-partition"]);
+  using _locked = locked.registration;
+  const signals: AbortSignal[] = [];
+  let release = () => {};
+  const released = new Promise<void>((resolve) => release = resolve);
+  // a partition far larger than any budget: done only when told to stop
+  locked.lazy.hydrateOwedPartition = (_namespace, _partition, signal) => {
+    signals.push(signal);
+    return new Promise<number>((resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), {
+        once: true,
+      });
+      released.then(() => resolve(0));
+    });
+  };
+  const locks = [
+    hydrateV3BehaviorPartition(
+      locked.path,
+      "test/model",
+      crypto.randomUUID(),
+      20,
+    ),
+    hydrateV3RunPartitions(locked.path, "run-1", 20),
+  ];
+  try {
+    await waitFor(
+      () => signals.length === 2 && signals.every((s) => s.aborted),
+      "both locks' budgets to end",
+      { timeoutMs: 10_000 },
+    );
+  } finally {
+    release();
+  }
+  await Promise.all(locks);
+  for (const signal of signals) {
+    assertEquals((signal.reason as DOMException).name, "TimeoutError");
+  }
+  assertEquals(
+    LOCK_HYDRATE_BUDGET_MS <= 5_000,
+    true,
+    "a short budget by default",
+  );
 });
 
 Deno.test("hydrateV3BehaviorPartition: a lock named for a behavior, not its id, hydrates nothing", async () => {

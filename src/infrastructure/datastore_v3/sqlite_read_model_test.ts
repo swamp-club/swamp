@@ -65,6 +65,7 @@ import { CatalogStore } from "../persistence/catalog_store.ts";
 import { FileSystemUnifiedDataRepository } from "../persistence/unified_data_repository.ts";
 import { Data } from "../../domain/data/data.ts";
 import { readModelStateDir } from "./record_path_guard.ts";
+import { CachedServeStorage } from "./serve_datastore_storage.ts";
 import { catalogNamesOfCommit } from "../../domain/datastore_v3/name_history_replay.ts";
 import { ReadModelState } from "./read_model_state.ts";
 import { DurableWriteBatch } from "./atomic_stream_write.ts";
@@ -6011,3 +6012,73 @@ for (
     },
   );
 }
+
+/** serve with a batch read: absent hashes come back missing, single reads counted */
+class BatchServe extends MemoryStorage {
+  readonly singles = new Map<string, number>();
+  getMany(namespace: string, hashes: readonly string[]) {
+    const chunks = new Map<string, Uint8Array>();
+    const missing: string[] = [];
+    for (const hash of hashes) {
+      const bytes = this.chunks.get(`${namespace}/${hash}`);
+      if (bytes === undefined) missing.push(hash);
+      else chunks.set(hash, bytes);
+    }
+    return Promise.resolve({ chunks, missing, undecided: [], deferred: [] });
+  }
+  override get(namespace: string, sha256: string, signal: AbortSignal) {
+    this.singles.set(sha256, (this.singles.get(sha256) ?? 0) + 1);
+    return super.get(namespace, sha256, signal);
+  }
+}
+
+Deno.test("SqliteReadModel.catchUp: a chunk the page's batch read reported missing is never read again singly, and a later page reads it once it is there (swamp-club#5219)", async () => {
+  await withEnv(async (env) => {
+    const serve = new BatchServe();
+    const author = new ChunkStore(serve);
+    const gone = await author.write(
+      SOLO_NAMESPACE,
+      new Uint8Array(20_000).fill(7),
+      signal(),
+    );
+    const kept = await author.write(
+      SOLO_NAMESPACE,
+      new Uint8Array(20_000).fill(8),
+      signal(),
+    );
+    const goneKeys = [...serve.chunks.keys()].filter((key) =>
+      hashesOf(gone).some((hash) => key.endsWith(`/${hash}`))
+    );
+    const held = new Map(goneKeys.map((key) => [key, serve.chunks.get(key)!]));
+    for (const key of goneKeys) serve.chunks.delete(key);
+    await env.append(1, "", [
+      await blobPut("a", 1, gone),
+      versionOp("a", 1),
+      await blobPut("b", 1, kept),
+      versionOp("b", 1),
+    ]);
+    const cache = new CachedServeStorage(join(env.repoDir, "cache"), serve);
+    const readModel = env.open({ chunkStore: new ChunkStore(cache) });
+    try {
+      await readModel.catchUp(signal());
+      for (const hash of hashesOf(gone)) {
+        assertEquals(serve.singles.get(hash) ?? 0, 0, "no single read");
+      }
+      assertEquals(await readOrAbsent(env.contentPath("", "a", 1)), undefined);
+      assert(await readOrAbsent(env.contentPath("", "b", 1)) !== undefined);
+
+      for (const [key, bytes] of held) serve.chunks.set(key, bytes);
+      await env.append(2, "", [
+        await blobPut("d", 1, gone),
+        versionOp("d", 1),
+      ]);
+      await readModel.catchUp(signal());
+      assert(
+        await readOrAbsent(env.contentPath("", "d", 1)) !== undefined,
+        "a later page reads the chunk that appeared",
+      );
+    } finally {
+      await readModel.close();
+    }
+  });
+});
