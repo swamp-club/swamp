@@ -56,6 +56,7 @@ import {
   setV3BucketLockRoot,
 } from "../persistence/datastore_lock_target.ts";
 import { swampPath } from "../persistence/paths.ts";
+import { processRuntimeSlot } from "../runtime/process_runtime.ts";
 import { datastoreWriterLeaseStore } from "./datastore_writer_lease_store.ts";
 import { serveUpstreamAt } from "./serve_upstream_registry.ts";
 import { LITESTREAM_PIN } from "./litestream/litestream_pin.ts";
@@ -139,8 +140,31 @@ export function v3ReplicatesAt(datastorePath: string): boolean {
 export function v3ControlPlaneAt(
   datastorePath: string,
 ): WritableDatastoreControlPlaneStore {
-  return v3BucketBindingAt(datastorePath)?.controlPlane ??
+  const store = v3BucketBindingAt(datastorePath)?.controlPlane ??
     new FileSystemControlPlaneStore(resolve(datastorePath));
+  const wrap = controlPlaneWrap().wrap;
+  return wrap === undefined ? store : wrap(store);
+}
+
+type ControlPlaneWrap = (
+  store: WritableDatastoreControlPlaneStore,
+) => WritableDatastoreControlPlaneStore;
+
+const controlPlaneWrap = processRuntimeSlot(
+  (): { wrap?: ControlPlaneWrap } => ({}),
+);
+
+/** every store v3ControlPlaneAt hands out passes through `wrap` until disposed */
+export function wrapV3ControlPlaneForTesting(
+  wrap: ControlPlaneWrap,
+): Disposable {
+  const slot = controlPlaneWrap();
+  slot.wrap = wrap;
+  return {
+    [Symbol.dispose]: () => {
+      slot.wrap = undefined;
+    },
+  };
 }
 
 export function v3BucketNamespacedStore(

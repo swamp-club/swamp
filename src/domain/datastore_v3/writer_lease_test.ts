@@ -17,20 +17,29 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
+import {
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+  assertThrows,
+} from "@std/assert";
 import {
   fenceKey,
   type FenceRecord,
   heartbeatKey,
   judgeWriterLease,
   parseWriterLeaseKey,
+  readWriterLeaseRecords,
   releasedKey,
   SERVE_WRITER_LEASE_TTL_MS,
   UNKNOWN_HOLDER_LEASE_TTL_MS,
   WRITER_FENCED_CODE,
   WRITER_LEASE_CLOCK_SKEW_MS,
   WriterFencedError,
+  WriterLease,
+  WriterLeaseBusyError,
   type WriterLeaseJudgement,
+  type WriterLeaseStore,
 } from "./writer_lease.ts";
 
 const NOW = Date.parse("2026-10-13T12:00:00.000Z");
@@ -305,4 +314,270 @@ Deno.test("WriterFencedError: a retaken lease on a copy not yet current says thi
   assertStringIncludes(error.message, "at fence 9");
   assertStringIncludes(error.message, "still being brought up to date");
   assertEquals(error.message.includes("Another swamp process"), false);
+});
+
+interface LeaseStoreHooks {
+  afterList?: () => void;
+  get?: (key: string, signal: AbortSignal | undefined) => Promise<void>;
+}
+
+/** an in-memory lease store recording each request as "op key" */
+class RecordingLeaseStore implements WriterLeaseStore {
+  readonly records = new Map<string, Uint8Array>();
+  readonly requests: string[] = [];
+  #inFlight = 0;
+  maxInFlight = 0;
+  constructor(readonly hooks: LeaseStoreHooks = {}) {}
+
+  async #track<T>(request: string, work: () => Promise<T>): Promise<T> {
+    this.requests.push(request);
+    this.#inFlight++;
+    this.maxInFlight = Math.max(this.maxInFlight, this.#inFlight);
+    try {
+      // every request yields, so requests made together overlap
+      await Promise.resolve();
+      return await work();
+    } finally {
+      this.#inFlight--;
+    }
+  }
+
+  seed(key: string, value: unknown): void {
+    this.records.set(key, new TextEncoder().encode(JSON.stringify(value)));
+  }
+
+  get(
+    key: string,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<Uint8Array | null> {
+    return this.#track(`get ${key}`, async () => {
+      await this.hooks.get?.(key, options?.signal);
+      return this.records.get(key) ?? null;
+    });
+  }
+
+  put(key: string, data: Uint8Array): Promise<void> {
+    return this.#track(`put ${key}`, () => {
+      this.records.set(key, data);
+      return Promise.resolve();
+    });
+  }
+
+  putIfAbsent(key: string, data: Uint8Array): Promise<boolean> {
+    return this.#track(`putIfAbsent ${key}`, () => {
+      if (this.records.has(key)) return Promise.resolve(false);
+      this.records.set(key, data);
+      return Promise.resolve(true);
+    });
+  }
+
+  delete(key: string): Promise<void> {
+    return this.#track(`delete ${key}`, () => {
+      this.records.delete(key);
+      return Promise.resolve();
+    });
+  }
+
+  list(prefix: string): Promise<string[]> {
+    return this.#track(`list ${prefix}`, () => {
+      const keys = [...this.records.keys()].filter((key) =>
+        key.startsWith(prefix)
+      ).sort();
+      this.hooks.afterList?.();
+      return Promise.resolve(keys);
+    });
+  }
+}
+
+function leaseOn(store: WriterLeaseStore): WriterLease {
+  return new WriterLease({
+    store,
+    holder: { holder: "test@host-b", hostname: "host-b", pid: 200 },
+    ttlMs: TTL,
+    now: () => NOW,
+    delay: () => Promise.resolve(),
+    judgeHolder: () => "unknown",
+    nonce: () => crypto.randomUUID(),
+  });
+}
+
+function seedReleased(store: RecordingLeaseStore, fence: number): void {
+  store.seed(fenceKey(fence), record({ fence, nonce: `nonce-${fence}` }));
+  store.seed(releasedKey(fence), {
+    fence,
+    releasedAt: new Date(NOW - 1_000).toISOString(),
+    by: "holder",
+    clean: true,
+  });
+}
+
+/** a holder that took fence 4 a second ago and has not yet renewed */
+function seedUnrenewed(store: RecordingLeaseStore): void {
+  store.seed(
+    fenceKey(4),
+    record({
+      fence: 4,
+      nonce: "nonce-4",
+      acquiredAt: new Date(NOW - 1_000).toISOString(),
+    }),
+  );
+}
+
+/** the holder's first heartbeat lands just after the first listing */
+function heartbeatAfterFirstList(store: RecordingLeaseStore): () => boolean {
+  let raced = false;
+  store.hooks.afterList = () => {
+    if (raced) return;
+    raced = true;
+    store.seed(heartbeatKey(4), {
+      fence: 4,
+      nonce: "nonce-4",
+      renewedAt: new Date(NOW).toISOString(),
+    });
+  };
+  return () => raced;
+}
+
+Deno.test("WriterLease.acquire: a take after a released fence reads only the records listed, and prunes from its lease check's listing (swamp-club#5213)", async () => {
+  const store = new RecordingLeaseStore();
+  seedReleased(store, 1);
+  seedReleased(store, 2);
+  const hold = await leaseOn(store).acquire({ maxWaitMs: 0 });
+  assertEquals(hold.fence, 3);
+  assertEquals(hold.predecessorClean, true);
+  assertEquals(store.requests, [
+    "list writer/",
+    "get writer/fence-000000000002",
+    "get writer/released-000000000002",
+    "putIfAbsent writer/fence-000000000003",
+    "list writer/",
+    "put writer/heartbeat-000000000003",
+    "delete writer/fence-000000000001",
+    "delete writer/released-000000000001",
+  ]);
+  assertEquals(
+    [...store.records.keys()].sort(),
+    [
+      "writer/fence-000000000002",
+      "writer/fence-000000000003",
+      "writer/heartbeat-000000000003",
+      "writer/released-000000000002",
+    ],
+  );
+});
+
+Deno.test("WriterLease.acquire: the records it reads, and the records its prune deletes, are each requested at once (swamp-club#5213)", async () => {
+  const store = new RecordingLeaseStore();
+  seedReleased(store, 1);
+  seedReleased(store, 2);
+  await leaseOn(store).acquire({ maxWaitMs: 0 });
+  assertEquals(store.maxInFlight, 2);
+  const reads = new RecordingLeaseStore();
+  seedReleased(reads, 2);
+  reads.seed(heartbeatKey(2), {
+    fence: 2,
+    nonce: "nonce-2",
+    renewedAt: new Date(NOW - 2_000).toISOString(),
+  });
+  const records = await readWriterLeaseRecords(reads);
+  assertEquals(reads.requests.slice(1).sort(), [
+    "get writer/fence-000000000002",
+    "get writer/heartbeat-000000000002",
+    "get writer/released-000000000002",
+  ]);
+  assertEquals(reads.maxInFlight, 3);
+  assertEquals(records.renewedAt, NOW - 2_000);
+  assertEquals(records.released, true);
+  assertEquals(records.releasedClean, true);
+});
+
+Deno.test("readWriterLeaseRecords: a heartbeat written after the listing is not read, and the holder is judged held by its acquiredAt (swamp-club#5213)", async () => {
+  const store = new RecordingLeaseStore();
+  seedUnrenewed(store);
+  const raced = heartbeatAfterFirstList(store);
+  const records = await readWriterLeaseRecords(store);
+  assertEquals(raced(), true);
+  assertEquals(store.requests, [
+    "list writer/",
+    "get writer/fence-000000000004",
+  ]);
+  assertEquals(records.renewedAt, undefined);
+  assertEquals(judgeWriterLease(records, judgement()), {
+    kind: "held",
+    holderUnknown: false,
+  });
+  const taker = new RecordingLeaseStore();
+  seedUnrenewed(taker);
+  heartbeatAfterFirstList(taker);
+  await assertRejects(
+    () => leaseOn(taker).acquire({ maxWaitMs: 0 }),
+    WriterLeaseBusyError,
+  );
+  assertEquals(
+    taker.requests.filter((request) => request.startsWith("putIfAbsent")),
+    [],
+  );
+});
+
+Deno.test("WriterLease.acquire: work it waits for that fails aborts the lease read, takes no fence and is the error thrown (swamp-club#5213)", async () => {
+  const marker = new Error("the datastore's format marker is missing");
+  let failMarker: () => void = () => {};
+  const before = new Promise<void>((_, reject) => {
+    failMarker = () => reject(marker);
+  });
+  let aborted = 0;
+  const store = new RecordingLeaseStore({
+    get: (_key, signal) =>
+      new Promise<void>((_, reject) => {
+        if (signal?.aborted) {
+          aborted++;
+          reject(signal.reason);
+          return;
+        }
+        signal?.addEventListener("abort", () => {
+          aborted++;
+          reject(signal.reason);
+        }, { once: true });
+        failMarker();
+      }),
+  });
+  seedReleased(store, 1);
+  const error = await assertRejects(() =>
+    leaseOn(store).acquire({ maxWaitMs: 0, before })
+  );
+  assertEquals(error, marker);
+  assertEquals(aborted, 2);
+  assertEquals(
+    store.requests.filter((request) => !request.startsWith("get ")),
+    ["list writer/"],
+  );
+});
+
+Deno.test("WriterLease.acquire: takes no fence until the work it waits for is done, though the lease is read alongside it (swamp-club#5213)", async () => {
+  let ready = false;
+  let markReady: () => void = () => {};
+  const before = new Promise<void>((done) => {
+    markReady = () => {
+      ready = true;
+      done();
+    };
+  });
+  const seen: boolean[] = [];
+  const store = new RecordingLeaseStore({
+    get: () => {
+      seen.push(ready);
+      return Promise.resolve();
+    },
+  });
+  seedReleased(store, 1);
+  const taking = leaseOn(store).acquire({ maxWaitMs: 0, before });
+  const takes = () =>
+    store.requests.filter((request) => request.startsWith("putIfAbsent"));
+  for (let i = 0; i < 50; i++) await Promise.resolve();
+  assertEquals(seen, [false, false]);
+  assertEquals(takes(), []);
+  markReady();
+  const hold = await taking;
+  assertEquals(hold.fence, 2);
+  assertEquals(takes(), ["putIfAbsent writer/fence-000000000002"]);
 });

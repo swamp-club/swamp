@@ -26,6 +26,7 @@
 import type { ControlPlaneStore } from "../datastore/control_plane_store.ts";
 import { FENCE_DIGITS, MAX_FENCE } from "../datastore/replica_path_store.ts";
 import { UserError } from "../errors.ts";
+import { settleConcurrently } from "./concurrent_reads.ts";
 import {
   parseProcessIdentity,
   type ProcessIdentity,
@@ -343,6 +344,11 @@ export interface AcquireWriterLeaseOptions {
    * even when the lease's records were lost.
    */
   readonly floor?: number;
+  /**
+   * work that must succeed before any fence is taken, run alongside the first
+   * read of the lease; its failure is thrown in preference to the read's
+   */
+  readonly before?: Promise<void>;
 }
 
 export class WriterLease {
@@ -356,8 +362,15 @@ export class WriterLease {
     const o = this.#options;
     const started = o.now();
     let retry = o.retryMs ?? 250;
+    let before = options.before;
     for (;;) {
-      let records = await this.#read();
+      let records: WriterLeaseRecords;
+      if (before !== undefined) {
+        records = await this.#readAlongside(before);
+        before = undefined;
+      } else {
+        records = await this.#read();
+      }
       if (this.#judge(records).kind !== "held") {
         const next = Math.max(records.fence ?? 0, options.floor ?? 0) + 1;
         const hold = await this.#take(next, records.releasedClean === true);
@@ -456,31 +469,45 @@ export class WriterLease {
       await hold.release();
       return undefined;
     }
-    await this.#prune(fence);
+    await this.#prune(fence, checkedListings.get(hold) ?? []);
     return hold;
   }
 
   /**
-   * Deletes the records of fences older than the one before `fence`. The
-   * previous fence's records stay, so a writer that read the lease before
-   * this takeover cannot create the fence this one replaced.
+   * Deletes the records of fences older than the one before `fence`, as the
+   * take's own lease check listed them. The previous fence's records stay, so
+   * a writer that read the lease before this takeover cannot create the fence
+   * this one replaced.
    */
-  async #prune(fence: number): Promise<void> {
+  async #prune(fence: number, listed: readonly string[]): Promise<void> {
     const store = this.#options.store;
-    for (const key of await store.list(WRITER_LEASE_PREFIX)) {
+    const stale = listed.filter((key) => {
       const parsed = parseWriterLeaseKey(key);
-      if (parsed !== undefined && parsed.fence < fence - 1) {
-        try {
-          await store.delete(key);
-        } catch {
-          // Left for the next takeover.
-        }
-      }
-    }
+      return parsed !== undefined && parsed.fence < fence - 1;
+    });
+    // a failed delete is left for the next takeover
+    await Promise.allSettled(stale.map((key) => store.delete(key)));
   }
 
-  async #read(): Promise<WriterLeaseRecords> {
-    return await readWriterLeaseRecords(this.#options.store);
+  async #read(signal?: AbortSignal): Promise<WriterLeaseRecords> {
+    return await readWriterLeaseRecords(
+      this.#options.store,
+      signal !== undefined ? { signal } : {},
+    );
+  }
+
+  async #readAlongside(before: Promise<void>): Promise<WriterLeaseRecords> {
+    const group = new AbortController();
+    const [read, ready] = await Promise.allSettled([
+      this.#read(group.signal),
+      before.catch((error) => {
+        group.abort(error);
+        throw error;
+      }),
+    ]);
+    if (ready.status === "rejected") throw ready.reason;
+    if (read.status === "rejected") throw read.reason;
+    return read.value;
   }
 
   #judge(records: WriterLeaseRecords): WriterLeaseVerdict {
@@ -576,7 +603,9 @@ export class WriterLeaseHold {
   async #check(): Promise<WriterFencedError | undefined> {
     let highest = this.fence;
     let released = false;
-    for (const key of await this.#options.store.list(WRITER_LEASE_PREFIX)) {
+    const listed = await this.#options.store.list(WRITER_LEASE_PREFIX);
+    checkedListings.set(this, listed);
+    for (const key of listed) {
       const parsed = parseWriterLeaseKey(key);
       if (parsed === undefined) continue;
       if (parsed.kind === "fence" && parsed.fence > highest) {
@@ -595,11 +624,20 @@ export class WriterLeaseHold {
   }
 }
 
+/** the listing a hold's last lease check read, which its take's prune reuses */
+const checkedListings = new WeakMap<WriterLeaseHold, readonly string[]>();
+
+/**
+ * reads only the records the listing shows: a heartbeat written after it goes
+ * unseen, and the holder is then judged by its fence record's acquiredAt
+ */
 export async function readWriterLeaseRecords(
   store: Pick<WriterLeaseStore, "get" | "list">,
+  options: { readonly signal?: AbortSignal } = {},
 ): Promise<WriterLeaseRecords> {
   let fence: number | undefined;
   const released = new Set<number>();
+  const heartbeats = new Set<number>();
   for (const key of await store.list(WRITER_LEASE_PREFIX)) {
     const parsed = parseWriterLeaseKey(key);
     if (parsed === undefined) continue;
@@ -609,21 +647,26 @@ export async function readWriterLeaseRecords(
       fence = parsed.fence;
     }
     if (parsed.kind === "released") released.add(parsed.fence);
+    if (parsed.kind === "heartbeat") heartbeats.add(parsed.fence);
   }
   if (fence === undefined) return { released: false };
-  const record = parseFenceRecord(await store.get(fenceKey(fence)), fence);
-  const releasedClean = released.has(fence) &&
-    parseReleasedClean(await store.get(releasedKey(fence)));
-  const heartbeat = parseHeartbeat(
-    await store.get(heartbeatKey(fence)),
-    fence,
-    record?.nonce,
-  );
+  const top = fence;
+  const read = (key: string) => (signal: AbortSignal) =>
+    store.get(key, { signal });
+  const unlisted = () => Promise.resolve(null);
+  const [recordData, releasedData, heartbeatData] = await settleConcurrently([
+    read(fenceKey(top)),
+    released.has(top) ? read(releasedKey(top)) : unlisted,
+    heartbeats.has(top) ? read(heartbeatKey(top)) : unlisted,
+  ], options.signal);
+  const record = parseFenceRecord(recordData, top);
+  const releasedClean = released.has(top) && parseReleasedClean(releasedData);
+  const heartbeat = parseHeartbeat(heartbeatData, top, record?.nonce);
   return {
-    fence,
+    fence: top,
     ...(record !== undefined ? { record } : {}),
     ...(heartbeat !== undefined ? { renewedAt: heartbeat } : {}),
-    released: released.has(fence),
+    released: released.has(top),
     ...(releasedClean ? { releasedClean } : {}),
   };
 }
