@@ -547,6 +547,8 @@ export type LockAcquireReply =
     readonly lease: LockLease;
     /** absent from an older serve, or when serve could not read it */
     readonly catchUp?: DeliveredCatchUp;
+    /** how long ago, by this client's clock, the granted request was sent */
+    readonly sentElapsedMs?: number;
   }
   | {
     readonly acquired: false;
@@ -565,6 +567,8 @@ interface RequestSpec {
   readonly serverWaitMs?: number;
   /** a read refused as not the leader or behind is thrown at once */
   readonly noRefusalRetry?: boolean;
+  /** when a refused request stops riding refusals out, by the client's clock */
+  readonly refusalUntil?: number;
   /** this request's own response base, in place of the client's */
   readonly responseBaseMs?: number;
   /** the body carries chunk bytes: from BULK_MIN_BODY_BYTES, the bulk client */
@@ -600,6 +604,13 @@ function isReadSpec(spec: RequestSpec): boolean {
  */
 function ridesRefusals(spec: RequestSpec): boolean {
   return isReadSpec(spec) || isLockAcquire(spec);
+}
+
+type CancelOutcome = "confirmed" | "refused" | "unconfirmed";
+
+function lostInFlight(error: unknown): boolean {
+  return (error instanceof ServeUnreachableError && error.sent === "maybe") ||
+    (error instanceof ServeNotLeaderError && error.inFlight);
 }
 
 function isLockAcquire(spec: RequestSpec): boolean {
@@ -1257,50 +1268,118 @@ export class ServeDatastoreClient {
       readonly catchUp?: CatchUpRequest;
     } = {},
   ): Promise<LockAcquireReply> {
-    // an older serve ignores a field it does not know; a command's lock
-    // client has often read no reply yet, so it cannot wait to be told
-    const budget = {
-      ...(options.budgetMs !== undefined
-        ? { budgetMs: Math.max(0, Math.floor(options.budgetMs)) }
-        : {}),
-      ...(options.catchUp !== undefined ? { catchUp: options.catchUp } : {}),
-      requestId: crypto.randomUUID(),
-    };
-    try {
-      return await this.#acquireLockAs(lockKey, ttlMs, waitMs, signal, {
-        ...options,
-        budget,
-      });
-    } catch (error) {
-      if (
-        (error instanceof ServeUnreachableError && error.sent === "maybe") ||
-        (error instanceof ServeNotLeaderError && error.inFlight)
-      ) {
-        await this.#cancelLockRequest(budget.requestId);
+    const started = this.#now();
+    let first: unknown;
+    let rideOutUntil: number | undefined;
+    let wait = FIRST_REFUSAL_RETRY_MS;
+    while (true) {
+      // an older serve ignores a field it does not know; a command's lock
+      // client has often read no reply yet, so it cannot wait to be told
+      const budget = {
+        ...(options.budgetMs !== undefined
+          ? {
+            budgetMs: Math.max(
+              0,
+              Math.floor(
+                options.budgetMs -
+                  (first === undefined ? 0 : this.#now() - started),
+              ),
+            ),
+          }
+          : {}),
+        ...(options.catchUp !== undefined ? { catchUp: options.catchUp } : {}),
+        requestId: crypto.randomUUID(),
+      };
+      try {
+        return await this.#acquireLockAs(lockKey, ttlMs, waitMs, signal, {
+          ...options,
+          budget,
+          ...(rideOutUntil === undefined ? {} : { refusalUntil: rideOutUntil }),
+        });
+      } catch (error) {
+        first ??= error;
+        if (!lostInFlight(error)) throw first;
+        rideOutUntil ??= this.#now() + this.#lockRefusalBudgetMs;
+        // a request carrying holdMs may be kept and adopted without its id, so
+        // only a command lease is asked for again
+        const reacquires = options.holdMs === undefined;
+        const cancelled = await this.#cancelLockRequest(
+          budget.requestId,
+          reacquires ? { until: rideOutUntil, signal } : undefined,
+        );
+        if (!reacquires || cancelled !== "confirmed") throw first;
+        const left = rideOutUntil - this.#now();
+        if (left <= 0) throw first;
+        try {
+          await this.#delay(Math.min(wait, left), signal);
+        } catch {
+          throw first;
+        }
+        wait = Math.min(wait * 2, MAX_REFUSAL_RETRY_MS);
       }
-      throw error;
     }
   }
 
   /**
-   * best effort: a request serve may still be holding, or may have granted,
-   * is cancelled so its lease never blocks the lock; serve forgets nothing it
-   * never saw, and an older serve answers 404
+   * confirmed only by serve's own reply: the leader released any lease it
+   * granted for the request and refuses the id from then on; an older serve
+   * answers 404, and a cancel a node refused rides out within `until`
    */
-  async #cancelLockRequest(requestId: string): Promise<void> {
-    try {
-      await this.#exchange(
-        {
-          method: "DELETE",
-          path: `locks/requests/${encodeURIComponent(requestId)}`,
-        },
-        AbortSignal.timeout(LOCK_REQUEST_CANCEL_DEADLINE_MS),
-        async (response) => {
-          await response.body?.cancel();
-        },
-      );
-    } catch {
-      // the lease, if any, ends with its TTL
+  async #cancelLockRequest(
+    requestId: string,
+    rideOut?: { readonly until: number; readonly signal: AbortSignal },
+  ): Promise<"confirmed" | "unconfirmed"> {
+    let wait = FIRST_REFUSAL_RETRY_MS;
+    while (true) {
+      let outcome: CancelOutcome;
+      try {
+        outcome = await this.#exchange<CancelOutcome>(
+          {
+            method: "DELETE",
+            path: `locks/requests/${encodeURIComponent(requestId)}`,
+          },
+          this.#timeoutSignal(LOCK_REQUEST_CANCEL_DEADLINE_MS),
+          async (response) => {
+            if (response.ok) {
+              const body = await readBoundedJson(
+                response,
+                "locks/requests/{requestId}",
+                SERVE_ERROR_BODY_MAX_BYTES,
+              ).catch(() => undefined) as
+                | Record<string, unknown>
+                | null
+                | undefined;
+              return body?.cancelled === true ? "confirmed" : "unconfirmed";
+            }
+            if (response.status !== 503) {
+              await response.body?.cancel();
+              return "unconfirmed";
+            }
+            // the cancel is idempotent at serve, so even one a follower may
+            // have relayed is sent again
+            const refusal = await this.#refusal(
+              response,
+              "locks/requests/{requestId}",
+            );
+            return refusal instanceof ServeNotLeaderError
+              ? "refused"
+              : "unconfirmed";
+          },
+        );
+      } catch {
+        // the lease, if any, ends with its TTL
+        return "unconfirmed";
+      }
+      if (outcome !== "refused") return outcome;
+      if (rideOut === undefined) return "unconfirmed";
+      const left = rideOut.until - this.#now();
+      if (left <= 0) return "unconfirmed";
+      try {
+        await this.#delay(Math.min(wait, left), rideOut.signal);
+      } catch {
+        return "unconfirmed";
+      }
+      wait = Math.min(wait * 2, MAX_REFUSAL_RETRY_MS);
     }
   }
 
@@ -1313,6 +1392,7 @@ export class ServeDatastoreClient {
       readonly holdMs?: number;
       readonly catchUp?: CatchUpRequest;
       readonly budget: Readonly<Record<string, unknown>>;
+      readonly refusalUntil?: number;
     },
   ): Promise<LockAcquireReply> {
     const budget = options.budget;
@@ -1322,6 +1402,9 @@ export class ServeDatastoreClient {
         path: "locks",
         headers: { "content-type": "application/json" },
         serverWaitMs: waitMs,
+        ...(options.refusalUntil === undefined
+          ? {}
+          : { refusalUntil: options.refusalUntil }),
         // an older serve ignores `fenced` and grants an unfenced lease; an
         // explicit lease is held for `holdMs` between renewals
         body: JSON.stringify(
@@ -1337,7 +1420,7 @@ export class ServeDatastoreClient {
         ),
       },
       signal,
-      async (response) => {
+      async (response, sentAt) => {
         if (response.status === 409) {
           const body = await readBoundedJson(
             response,
@@ -1371,6 +1454,7 @@ export class ServeDatastoreClient {
         return {
           acquired: true,
           lease: leaseOf(body),
+          sentElapsedMs: this.#now() - sentAt,
           ...(catchUp === undefined ? {} : { catchUp }),
         };
       },
@@ -1759,7 +1843,7 @@ export class ServeDatastoreClient {
   #exchange<T>(
     spec: RequestSpec,
     signal: AbortSignal,
-    read: (response: Response) => Promise<T>,
+    read: (response: Response, sentAt: number) => Promise<T>,
   ): Promise<T> {
     return withSpan(
       "swamp.datastore.v3.serve.request",
@@ -1775,7 +1859,7 @@ export class ServeDatastoreClient {
     span: Span,
     spec: RequestSpec,
     signal: AbortSignal,
-    read: (response: Response) => Promise<T>,
+    read: (response: Response, sentAt: number) => Promise<T>,
   ): Promise<T> {
     const headers = this.#headers(spec);
     let resentOnFreshConnection = false;
@@ -1846,6 +1930,7 @@ export class ServeDatastoreClient {
           : undefined;
         let response: Response;
         const sentAt = Date.now();
+        const sentMonotonic = this.#now();
         try {
           response = spec.streamedBody !== undefined
             ? await streamedRequest(url, {
@@ -2004,6 +2089,7 @@ export class ServeDatastoreClient {
           const left = Math.min(
             this.#refusalBudgetLeft(budget),
             budget - (this.#now() - refusedAt),
+            (spec.refusalUntil ?? Infinity) - this.#now(),
           );
           if (spec.noRefusalRetry === true || left <= 0) throw refusal;
           const hinted = retryAfterMs(response.headers.get("retry-after"));
@@ -2028,7 +2114,7 @@ export class ServeDatastoreClient {
           continue;
         }
         try {
-          return await read(response);
+          return await read(response, sentMonotonic);
         } catch (error) {
           // The request reached serve: a failure reading its reply may have
           // come after serve acted on it.
