@@ -26,6 +26,7 @@ import {
 } from "./host_workspace_list.ts";
 import { closeAction } from "./reconnect.ts";
 import { settleRequest, type WireFrame } from "./stream.ts";
+import { randomId } from "../../../client/random_id.ts";
 
 /** What the host switcher shows: nothing read yet, a sign-in link, or the last list (null when it could not be read). */
 export type RootListView =
@@ -166,7 +167,7 @@ export interface RootReaderDeps {
  * is never sent a request it would refuse.
  */
 export function startRootWorkspaceReader(deps: RootReaderDeps): Reader {
-  const newId = deps.newId ?? (() => crypto.randomUUID());
+  const newId = deps.newId ?? (() => randomId());
   let stopped = false;
   let access: "checking" | "sign-in" | "read" = "checking";
   let checking = false;

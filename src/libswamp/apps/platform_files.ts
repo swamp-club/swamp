@@ -56,6 +56,7 @@ export const SDK_FILES: Readonly<Record<string, readonly string[]>> = {
     "http_transport.ts",
     "protocol.ts",
     "queue.ts",
+    "random_id.ts",
     "stream.ts",
   ],
 };
