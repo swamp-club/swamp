@@ -6551,10 +6551,16 @@ Deno.test("SqliteReadModel.recover: a full rebuild's sweep cut off again and aga
 
 Deno.test("SqliteReadModel.recover: a base load's done marks are in the state before the load ends, so a command killed without cleanup keeps the files it wrote (swamp-club#5234)", async () => {
   await withEnv(async (env) => {
-    const { since, clock } = await interruptedCheckout(env);
-    await Deno.remove(join(v3CacheRoot(env.repoDir, ""), "data"), {
-      recursive: true,
-    });
+    // every record in the compacted base, so the kill lands in its load
+    for (let i = 1; i <= RECOVERY_COMMITS; i++) {
+      await env.append(i, "", [
+        await savePut(`r${i}`, 1),
+        versionOp(`r${i}`, 1),
+      ]);
+    }
+    await env.store.compactHistory(Number.MAX_SAFE_INTEGER);
+    const since = Date.now() + 60_000;
+    const clock = () => new Date(since + 60_000);
     const stateDir = readModelStateDir(env.repoDir);
     const killed = await Deno.makeTempDir({ prefix: "swamp-killed-state-" });
     try {
