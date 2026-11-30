@@ -42,6 +42,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { WorkflowCreateResponse } from "../../serve/protocol.ts";
+import { WorkflowCreateReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -71,6 +72,7 @@ export const workflowCreateCommand = withRemoteOptions(
     const response = await requestServerResponse<WorkflowCreateResponse>(
       { server, token },
       { type: "workflow.create", payload: { name } },
+      WorkflowCreateReplySchema,
     );
     const renderer = createWorkflowCreateRenderer(cliCtx.outputMode);
     renderer.handlers().completed({

@@ -60,6 +60,7 @@ import type {
   WorkflowSignalResponse,
   WorkflowSignalResponseData,
 } from "../../serve/protocol.ts";
+import { WorkflowSignalReplySchema } from "../../serve/reply_schemas.ts";
 import { SERVER_WAITS_COMMAND } from "../../serve/protocol.ts";
 import {
   IDEMPOTENCY_KEY_FORM,
@@ -519,6 +520,7 @@ export const workflowSignalCommand = withRemoteOptions(
           "waitId" in named ? "signals" : "signalling by workflow and key",
           { server, token },
           { type: "workflow.signal", payload: named },
+          WorkflowSignalReplySchema,
         );
       } catch (error) {
         throw remoteSignalUserError(error, commandTargetOf(options));

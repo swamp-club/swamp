@@ -54,6 +54,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { WorkflowRejectResponse } from "../../serve/protocol.ts";
+import { WorkflowRejectReplySchema } from "../../serve/reply_schemas.ts";
 import { RunTrackerStore } from "../../infrastructure/persistence/run_tracker_store.ts";
 import {
   SWAMP_SUBDIRS,
@@ -130,6 +131,7 @@ export const workflowRejectCommand = withRemoteOptions(
             suspendedAt: options.suspendedAt as string | undefined,
           },
         },
+        WorkflowRejectReplySchema,
       ).catch((error: unknown) => {
         throw remoteGateRefusalUserError(error, "workflow_reject_failed");
       });
@@ -143,17 +145,9 @@ export const workflowRejectCommand = withRemoteOptions(
         {
           resolving: () => {},
           completed: (e) => {
-            if (cliCtx.outputMode === "json") {
-              console.log(JSON.stringify(e.data));
-            } else {
-              cliCtx.logger
-                .info`Rejected step ${e.data.stepName} in workflow ${e.data.workflowName}`;
-              cliCtx.logger.info("Workflow run marked as failed.");
-              logFanOutHeld(cliCtx, e.data);
-              logNestedRunFollowUps(cliCtx, e.data, {
-                server: options.server as string | undefined,
-              });
-            }
+            renderRejectResult(cliCtx, e.data, {
+              server: options.server as string | undefined,
+            });
           },
           error: (e) => {
             throw userErrorFromSwampError(e.error);
@@ -214,15 +208,7 @@ export const workflowRejectCommand = withRemoteOptions(
             {
               resolving: () => {},
               completed: (e) => {
-                if (cliCtx.outputMode === "json") {
-                  console.log(JSON.stringify(e.data));
-                } else {
-                  cliCtx.logger
-                    .info`Rejected step ${e.data.stepName} in workflow ${e.data.workflowName}`;
-                  cliCtx.logger.info("Workflow run marked as failed.");
-                  logFanOutHeld(cliCtx, e.data);
-                  logNestedRunFollowUps(cliCtx, e.data);
-                }
+                renderRejectResult(cliCtx, e.data);
               },
               error: (e) => {
                 throw userErrorFromSwampError(e.error);
@@ -254,4 +240,20 @@ function logFanOutHeld(cliCtx: CommandContext, data: WorkflowRejectData): void {
     .info`Fan-out job ${held.jobName}: ${held.held.length} lane(s) held, never started (reason ${held.reason}): ${
     held.held.join(", ")
   }`;
+}
+
+export function renderRejectResult(
+  cliCtx: CommandContext,
+  data: WorkflowRejectData,
+  remote?: ThroughServe,
+): void {
+  if (cliCtx.outputMode === "json") {
+    console.log(JSON.stringify(data));
+    return;
+  }
+  cliCtx.logger
+    .info`Rejected step ${data.stepName} in workflow ${data.workflowName}`;
+  cliCtx.logger.info("Workflow run marked as failed.");
+  logFanOutHeld(cliCtx, data);
+  logNestedRunFollowUps(cliCtx, data, remote);
 }

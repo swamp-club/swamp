@@ -58,6 +58,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { ModelMethodHistorySearchResponse } from "../../serve/protocol.ts";
+import { ModelOutputSearchReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -89,6 +90,7 @@ export async function modelMethodHistorySearchAction(
         type: "model.method.history.search",
         payload: { query },
       },
+      ModelOutputSearchReplySchema,
     );
     // a remote search prints a plain list and never starts the picker.
     const renderer = createModelOutputSearchRenderer(

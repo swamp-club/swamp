@@ -41,6 +41,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { WorkerTokenListResponse } from "../../serve/protocol.ts";
+import { WorkerTokenListReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -75,6 +76,7 @@ export const workerTokenListCommand = withRemoteOptions(
         type: "worker.token.list",
         payload: {},
       },
+      WorkerTokenListReplySchema,
     );
     renderWorkerTokenList(
       response.data as unknown as WorkerTokenListData,

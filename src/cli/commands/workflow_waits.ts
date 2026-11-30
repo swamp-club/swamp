@@ -52,6 +52,7 @@ import type {
   WorkflowWaitsPayload,
   WorkflowWaitsResponse,
 } from "../../serve/protocol.ts";
+import { WorkflowWaitsReplySchema } from "../../serve/reply_schemas.ts";
 import type { RepositoryContext } from "../../infrastructure/persistence/repository_factory.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
 import { escapeControlCharacters } from "../../domain/control_characters.ts";
@@ -298,6 +299,7 @@ export const workflowWaitsCommand = withRemoteOptions(
             "listing signal waits",
             { server, token },
             request,
+            WorkflowWaitsReplySchema,
           ),
         { includePending },
       );

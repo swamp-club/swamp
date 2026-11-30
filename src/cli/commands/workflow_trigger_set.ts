@@ -17,6 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  ServerVersionReplySchema,
+  WorkflowTriggerSetReplySchema,
+} from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { join } from "@std/path";
 import {
@@ -184,10 +188,11 @@ export const workflowTriggerSetCommand = withRemoteOptions(
     if (catchUp) {
       const version = await requestServerResponse<
         { version: string; capabilities?: string[] }
-      >({ server, token }, {
-        type: "server.version",
-        payload: { leader: true },
-      });
+      >(
+        { server, token },
+        { type: "server.version", payload: { leader: true } },
+        ServerVersionReplySchema,
+      );
       if (
         !version.capabilities?.includes(SERVE_CAPABILITY_SCHEDULE_CATCH_UP)
       ) {
@@ -207,6 +212,7 @@ export const workflowTriggerSetCommand = withRemoteOptions(
           ...(catchUp ? { catchUp } : {}),
         },
       },
+      WorkflowTriggerSetReplySchema,
     );
     renderWorkflowTriggerSet(cliCtx.outputMode, {
       workflowName: response.data.workflowName,

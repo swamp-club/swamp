@@ -39,6 +39,7 @@ import type {
   EffectiveTrigger,
   WorkflowTriggerGetResponse,
 } from "../../serve/protocol.ts";
+import { WorkflowTriggerGetReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -77,6 +78,7 @@ export const workflowTriggerGetCommand = withRemoteOptions(
         type: "workflow.trigger.get",
         payload: { workflowName },
       },
+      WorkflowTriggerGetReplySchema,
     );
     renderWorkflowTriggerGet(
       cliCtx.outputMode,

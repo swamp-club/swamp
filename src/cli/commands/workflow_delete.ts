@@ -50,6 +50,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { WorkflowDeleteResponse } from "../../serve/protocol.ts";
+import { WorkflowDeleteReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -88,6 +89,7 @@ export const workflowDeleteCommand = withRemoteOptions(
           type: "workflow.delete",
           payload: { workflowIdOrName },
         },
+        WorkflowDeleteReplySchema,
       );
       const renderer = createWorkflowDeleteRenderer(cliCtx.outputMode);
       renderer.handlers().completed({

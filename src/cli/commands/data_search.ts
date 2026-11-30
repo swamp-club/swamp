@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { DataSearchReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
@@ -206,6 +207,7 @@ export const dataSearchCommand = withRemoteOptions(
           limit: (options.limit as number) ?? 50,
         },
       },
+      DataSearchReplySchema,
     );
     // a remote search prints a plain list and never starts the picker.
     const renderer = createDataSearchRenderer(effectiveMode, undefined, {

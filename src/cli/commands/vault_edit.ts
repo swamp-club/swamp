@@ -17,6 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  VaultEditReplySchema,
+  VaultEditSaveReplySchema,
+} from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { startConfigEdit } from "../../infrastructure/persistence/repo_unit_of_work.ts";
 import { consumeStream } from "../../libswamp/stream.ts";
@@ -128,6 +132,7 @@ value for them other than the server's defaults, and stores those defaults.`,
           content,
         },
       },
+      VaultEditReplySchema,
     );
     const renderer = createVaultEditRenderer(cliCtx.outputMode);
     renderer.handlers().completed({
@@ -211,6 +216,7 @@ value for them other than the server's defaults, and stores those defaults.`,
               ),
             },
           },
+          VaultEditSaveReplySchema,
         );
       } catch (error) {
         throw serveSaveError(error, target?.name ?? editNameOrId, data.name);

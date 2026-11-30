@@ -52,6 +52,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { ModelTypeSearchResponse } from "../../serve/protocol.ts";
+import { TypeSearchReplySchema } from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -99,6 +100,7 @@ export async function typeSearchAction(
     const response = await requestServerResponse<ModelTypeSearchResponse>(
       { server, token },
       { type: "model.type.search", payload: { query } },
+      TypeSearchReplySchema,
     );
     const renderer = createTypeSearchRenderer(effectiveMode, undefined, {
       interactive: false,

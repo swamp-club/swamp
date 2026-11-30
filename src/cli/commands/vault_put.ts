@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { VaultPutReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
@@ -301,6 +302,7 @@ With --server, pipe the value on stdin to keep it out of the process argument li
           labels: parseLabels(options.label as string[] | undefined),
         },
       },
+      VaultPutReplySchema,
     );
     const renderer = createVaultPutRenderer(cliCtx.outputMode);
     const handlers = renderer.handlers();

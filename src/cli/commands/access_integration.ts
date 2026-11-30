@@ -57,6 +57,7 @@ import {
   renderIntegrationRevoked,
 } from "../../presentation/output/access_integration_output.ts";
 import type { AccessIntegrationListResponse } from "../../serve/protocol.ts";
+import { IntegrationListReplySchema } from "../../serve/reply_schemas.ts";
 import {
   type CommandRootUnitOptions,
   runCommandInRootUnit,
@@ -405,6 +406,7 @@ async function listIntegrations(
       "integrations",
       { server, token },
       { type: "access.integration.list", payload: {} },
+      IntegrationListReplySchema,
     );
     return response.data as unknown as IntegrationListData;
   }

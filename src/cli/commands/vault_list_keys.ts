@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { VaultListKeysReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import {
   createContext,
@@ -80,6 +81,7 @@ The vault name is required. Omitting it fails with the available vaults.`,
         type: "vault.list-keys",
         payload: { vaultName },
       },
+      VaultListKeysReplySchema,
     );
     const renderer = createVaultListKeysRenderer(cliCtx.outputMode);
     await consumeStream(

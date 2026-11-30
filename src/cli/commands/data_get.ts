@@ -17,6 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  DataGetPartReplySchema,
+  DataGetReplySchema,
+} from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import {
@@ -62,6 +66,7 @@ export async function requestRemoteDataGet(
   const { payload: reply, parts } = await requestServerParts<DataGetResponse>(
     target,
     { type: "data.get", payload: inParts },
+    { reply: DataGetReplySchema, part: DataGetPartReplySchema },
   );
   const data = reply.data as unknown as DataGetData;
   if (reply.contentParts === undefined) return data;

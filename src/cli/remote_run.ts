@@ -17,6 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  ServerVersionReplySchema,
+  WorkspaceSignInReplySchema,
+} from "../serve/reply_schemas.ts";
 import type { z } from "zod";
 import { processRuntimeSlot } from "../infrastructure/runtime/process_runtime.ts";
 import type { Command } from "@cliffy/command";
@@ -270,16 +274,129 @@ function deepestIssue(
     : { message: furthest.message, path: [...issue.path, ...furthest.path] };
 }
 
-/** the request may have landed, so this never says it failed */
+/**
+ * requests that change nothing on serve; a type missing here is warned about as
+ * one that may have taken effect, so a forgotten read errs toward caution
+ */
+export const READ_REQUEST_TYPES: ReadonlySet<string> = new Set([
+  "access.can-i",
+  "access.check",
+  "access.delegation.list",
+  "access.grant.list",
+  "access.group.list",
+  "access.group.list-idp",
+  "access.integration.list",
+  "access.token.list",
+  "access.token.reveal",
+  "app.list",
+  "audit.alerts",
+  "audit.export",
+  "audit.query",
+  "audit.report",
+  "audit.subscribe",
+  "audit.timeline",
+  "audit.unsubscribe",
+  "audit.verify",
+  "cluster.instances",
+  "commits.head",
+  "commits.subscribe",
+  "data.get",
+  "data.list",
+  "data.query",
+  "data.search",
+  "data.subscribe",
+  "data.versions",
+  "datastore.namespace.list",
+  "datastore.status",
+  "extension.info",
+  "extension.list",
+  "extension.outdated",
+  "extension.search",
+  "federation.link.get",
+  "federation.member.get",
+  "federation.member.list",
+  "federation.token.list",
+  "model.get",
+  "model.method.describe",
+  "model.method.history.get",
+  "model.method.history.logs",
+  "model.method.history.search",
+  "model.output.data",
+  "model.output.get",
+  "model.output.logs",
+  "model.output.search",
+  "model.search",
+  "model.type.describe",
+  "model.type.search",
+  "model.usage.summary",
+  "model.validate",
+  "report.describe",
+  "report.get",
+  "report.search",
+  "report.type.search",
+  "run.history",
+  "serve.config",
+  "server.version",
+  "summarise",
+  "vault.audit-trail",
+  "vault.describe",
+  "vault.get",
+  "vault.inspect",
+  "vault.list-keys",
+  "vault.read-secret",
+  "vault.search",
+  "vault.type.search",
+  "worker.lease.list",
+  "worker.list",
+  "worker.queue.list",
+  "worker.token.list",
+  "worker.token.reveal",
+  "workflow.approvals",
+  "workflow.get",
+  "workflow.history.get",
+  "workflow.history.logs",
+  "workflow.history.search",
+  "workflow.run.search",
+  "workflow.run.summary",
+  "workflow.schedule.list",
+  "workflow.schema",
+  "workflow.search",
+  "workflow.trigger.get",
+  "workflow.validate",
+  "workflow.waits",
+  "workspace.get",
+  "workspace.list",
+]);
+
+const PATH_SEGMENT_LIMIT = 64;
+
+// a record key in the path is the serve's text, so a long one is cut
+function shownPathSegment(segment: PropertyKey): string {
+  const text = String(segment);
+  return text.length > PATH_SEGMENT_LIMIT
+    ? `${text.slice(0, PATH_SEGMENT_LIMIT - 3)}...`
+    : text;
+}
+
+/** a request that changes something may have landed, so this never says it failed */
 export class MalformedServerReplyError extends UserError {
   constructor(server: string, requestType: string, issue: z.core.$ZodIssue) {
     const { message, path } = deepestIssue(issue);
-    const at = path.length > 0 ? ` at ${path.join(".")}` : "";
+    const at = path.length > 0
+      ? ` at ${path.map(shownPathSegment).join(".")}`
+      : "";
+    const landed = READ_REQUEST_TYPES.has(requestType)
+      ? ""
+      : "The request may have taken effect. ";
+    // swamp version --server sends server.version itself, so it cannot be its hint
+    const hint = requestType === "server.version"
+      ? "The server and client versions may differ: compare swamp version here with swamp version run on the serve host."
+      : "The server and client versions may differ: compare them with 'swamp version --server <url>'.";
     super(
       `The server at ${
         redactServerUrl(server) ?? "the given URL"
       } answered ${requestType}, but this client cannot read the reply (${message}${at}). ` +
-        `The request may have taken effect. The server and client versions may differ: compare them with 'swamp version --server <url>'.`,
+        `${landed}${hint}`,
       MALFORMED_SERVER_REPLY_CODE,
     );
     this.name = "UserError";
@@ -332,7 +449,11 @@ export async function requireGateAttemptCheck(
 ): Promise<void> {
   const version = await requestServerResponse<
     { version: string; capabilities?: string[] }
-  >(target, { type: "server.version", payload: { leader: true } });
+  >(
+    target,
+    { type: "server.version", payload: { leader: true } },
+    ServerVersionReplySchema,
+  );
   if (!version.capabilities?.includes(SERVE_CAPABILITY_GATE_ATTEMPT)) {
     throw new UserError(
       `The server (swamp ${version.version}) can't check which attempt of this gate a decision answers, so it could decide a later one. Upgrade swamp serve, or drop --suspended-at to decide whichever attempt now waits.`,
@@ -726,6 +847,7 @@ async function requestWorkspaceSignInCode(
       timeoutMs: SIGN_IN_TIMEOUT_MS,
     },
     { type: "workspace.sign-in", payload: { name } },
+    WorkspaceSignInReplySchema,
   );
 }
 
@@ -1006,18 +1128,9 @@ export async function requestServerResponse<T>(
   request: { type: string; id?: string; payload?: unknown },
   schema?: z.ZodType,
 ): Promise<T> {
-  const { payload } = await requestServerParts<T>(options, request);
-  if (schema !== undefined) {
-    const parsed = schema.safeParse(payload);
-    if (!parsed.success) {
-      throw new MalformedServerReplyError(
-        options.server,
-        request.type,
-        parsed.error.issues[0],
-      );
-    }
-  }
-  // the reply itself, not zod's copy, which drops and reorders keys
+  const { payload } = await requestServerParts<T>(options, request, {
+    reply: schema,
+  });
   return payload;
 }
 
@@ -1027,11 +1140,42 @@ export interface ServerReplyInParts<T> {
   parts: unknown[];
 }
 
+export interface ServerReplySchemas {
+  reply?: z.ZodType;
+  part?: z.ZodType;
+}
+
 /**
  * requestServerResponse for a request that asked for its reply in parts; parts
  * belong to one attempt, so a retried request never keeps a failed attempt's
  */
 export async function requestServerParts<T>(
+  options: RequestResponseOptions,
+  request: { type: string; id?: string; payload?: unknown },
+  schemas: ServerReplySchemas = {},
+): Promise<ServerReplyInParts<T>> {
+  const received = await receiveServerParts<T>(options, request);
+  const refuse = (issue: z.core.$ZodIssue): never => {
+    throw new MalformedServerReplyError(options.server, request.type, issue);
+  };
+  if (schemas.reply !== undefined) {
+    const parsed = schemas.reply.safeParse(received.payload);
+    if (!parsed.success) refuse(parsed.error.issues[0]);
+  }
+  if (schemas.part !== undefined) {
+    for (const [index, part] of received.parts.entries()) {
+      const parsed = schemas.part.safeParse(part);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        refuse({ ...issue, path: ["part", index, ...issue.path] });
+      }
+    }
+  }
+  // the reply itself, not zod's copy, which drops and reorders keys
+  return received;
+}
+
+async function receiveServerParts<T>(
   options: RequestResponseOptions,
   request: { type: string; id?: string; payload?: unknown },
 ): Promise<ServerReplyInParts<T>> {

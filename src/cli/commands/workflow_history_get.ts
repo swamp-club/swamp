@@ -125,6 +125,7 @@ export async function workflowHistoryGetAction(
           timeoutMs: SERVE_RECEIPTS_TIMEOUT_MS,
         },
         { type: "workflow.history.get", payload: { workflowIdOrName: runId } },
+        WorkflowHistoryGetReplySchema,
       );
       return receiptsOfRunView(response.data, runId);
     },

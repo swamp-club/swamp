@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { DatastoreHistoryCompactReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
@@ -155,6 +156,7 @@ async function runHistoryCompaction(
       "swamp datastore compact --history",
       { server, token, timeoutMs: HISTORY_COMPACT_REQUEST_TIMEOUT_MS },
       { type: "datastore.history.compact", payload: {} },
+      DatastoreHistoryCompactReplySchema,
     );
     await consumeStream(
       (async function* () {

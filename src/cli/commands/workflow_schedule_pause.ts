@@ -38,6 +38,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { WorkflowSchedulePauseResponse } from "../../serve/protocol.ts";
+import { WorkflowSchedulePauseReplySchema } from "../../serve/reply_schemas.ts";
 import { localWorkflowScheduleDeps } from "./workflow_schedule_deps.ts";
 
 // deno-lint-ignore no-explicit-any
@@ -94,6 +95,7 @@ export const workflowSchedulePauseCommand = withRemoteOptions(
           ...(until !== undefined ? { until } : {}),
         },
       },
+      WorkflowSchedulePauseReplySchema,
     );
     renderWorkflowSchedulePause(cliCtx.outputMode, response.data);
     return;
