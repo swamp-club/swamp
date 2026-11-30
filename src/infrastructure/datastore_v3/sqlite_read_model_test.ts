@@ -6082,3 +6082,175 @@ Deno.test("SqliteReadModel.catchUp: a chunk the page's batch read reported missi
     }
   });
 });
+
+async function readModelInfo(fn: () => Promise<void>): Promise<string[]> {
+  const records: LogRecord[] = [];
+  await configure({
+    sinks: { capture: (record: LogRecord) => records.push(record) },
+    loggers: [
+      {
+        category: ["swamp", "datastore", "read-model"],
+        lowestLevel: "info",
+        sinks: ["capture"],
+      },
+      { category: ["logtape", "meta"], lowestLevel: "error", sinks: [] },
+    ],
+    reset: true,
+  });
+  try {
+    await fn();
+  } finally {
+    await reset();
+  }
+  return records.map((record) =>
+    `${record.level}: ${record.message.map(String).join("")}`
+  );
+}
+
+Deno.test("SqliteReadModel.recover: a full rebuild records why it began and warns once, a stopped one keeps the reason, and its resumption says so and reports its phases (swamp-club#5234)", async () => {
+  await withEnv(async (env) => {
+    const { since, clock } = await interruptedCheckout(env);
+    const stop = new AbortController();
+    let pages = 0;
+    const stopping = new Proxy(env.store, {
+      get(target, property) {
+        if (property === "changesSince") {
+          return (cursor: number, limit: number) => {
+            if (++pages === 3) stop.abort();
+            return target.changesSince(cursor, limit);
+          };
+        }
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const stopped = await readModelInfo(async () => {
+      const readModel = env.open({ commitStore: stopping, clock, pageSize: 5 });
+      try {
+        await assertRejects(() =>
+          readModel.recover("", {
+            since,
+            admits: () => true,
+            signal: stop.signal,
+            entry: "interrupted_writer",
+          })
+        );
+      } finally {
+        await readModel.close();
+      }
+    });
+    const warned = stopped.filter((line) =>
+      line.startsWith("warning: Rebuilding the local read model because")
+    );
+    assertEquals(warned.length, 1, stopped.join("\n"));
+    assertStringIncludes(warned[0], "not_requested");
+
+    const state = ReadModelState.open(
+      join(readModelStateDir(env.repoDir), READ_MODEL_STATE_FILE),
+    );
+    try {
+      assertEquals(state.rebuildInProgress()?.reason, {
+        reason: "not_requested",
+      });
+    } finally {
+      state.close();
+    }
+
+    const resumed = await readModelInfo(async () => {
+      const readModel = env.open({ clock, pageSize: 5 });
+      try {
+        await readModel.recover("", {
+          since,
+          admits: () => true,
+          signal: signal(),
+          entry: "interrupted_writer",
+        });
+      } finally {
+        await readModel.close();
+      }
+    });
+    assert(
+      resumed.some((line) =>
+        line.startsWith("info: Resuming the local read model rebuild") &&
+        line.includes("not_requested")
+      ),
+      resumed.join("\n"),
+    );
+    assert(
+      !resumed.some((line) => line.startsWith("warning: Rebuilding")),
+      "a resumption does not warn again",
+    );
+    assert(
+      resumed.some((line) =>
+        line.includes("Rebuilding the local read model: sweeping files")
+      ),
+      resumed.join("\n"),
+    );
+  });
+});
+
+Deno.test("SqliteReadModel.recover: a full rebuild's sweep cut off again and again resumes after the last directory it finished, composed and decomposed names alike, and removes every file no commit owns (swamp-club#5234)", async () => {
+  await withEnv(async (env) => {
+    const { since, clock } = await interruptedCheckout(env);
+    const stale = ["nfd-é", "nfc-é", "plain-a", "plain-z"].map((
+      name,
+    ) => env.contentPath("", name, 9));
+    for (const path of stale) {
+      await writeLocal(path, "torn");
+      await touchAfter(path, since);
+    }
+    let attempts = 0;
+    let done = false;
+    const lines: string[] = [];
+    while (!done && attempts < 60) {
+      attempts++;
+      const stop = new AbortController();
+      let listed = 0;
+      // the sweep's walk lists directories; any other walk counts as well
+      const readDir = (path: string) => {
+        if (++listed === 9) stop.abort(new Error("cut off"));
+        return Deno.readDir(path);
+      };
+      lines.push(
+        ...await readModelInfo(async () => {
+          const readModel = env.open({
+            clock,
+            pageSize: 5,
+            readDir,
+            rebuildSteps: { sweepCheckpointMs: 0 },
+          });
+          try {
+            await readModel.recover("", {
+              since,
+              admits: () => true,
+              signal: stop.signal,
+              entry: "interrupted_writer",
+            });
+            done = true;
+          } catch (error) {
+            if (!stop.signal.aborted) throw error;
+          } finally {
+            await readModel.close();
+          }
+        }),
+      );
+    }
+    assert(done, `still sweeping after ${attempts} commands`);
+    assert(attempts > 1, "the cap cut the sweep off");
+    assert(
+      lines.some((line) =>
+        line.startsWith("info: Resuming the read model rebuild's sweep after")
+      ),
+      lines.join("\n"),
+    );
+    for (const path of stale) {
+      assertEquals(await readOrAbsent(path), undefined, path);
+    }
+    for (const i of [1, 20, RECOVERY_COMMITS]) {
+      assertEquals(
+        await readOrAbsent(env.contentPath("", `r${i}`, 1)),
+        `r${i}@1`,
+      );
+    }
+  });
+});
