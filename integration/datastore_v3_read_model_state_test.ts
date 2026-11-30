@@ -704,7 +704,7 @@ Deno.test("ReadModelState: a schema-9 state migrates through the version gate (1
         (after.prepare("PRAGMA user_version").get() as {
           user_version: number;
         }).user_version,
-        12,
+        READ_MODEL_STATE_SCHEMA_VERSION,
       );
       assertEquals(
         after.prepare(
@@ -754,7 +754,7 @@ Deno.test("ReadModelState: a schema-11 state migrates to the owed files (12), ke
         (after.prepare("PRAGMA user_version").get() as {
           user_version: number;
         }).user_version,
-        12,
+        READ_MODEL_STATE_SCHEMA_VERSION,
       );
     } finally {
       after.close();
