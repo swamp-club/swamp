@@ -474,10 +474,8 @@ export class WriterLease {
   }
 
   /**
-   * Deletes the records of fences older than the one before `fence`, as the
-   * take's own lease check listed them. The previous fence's records stay, so
-   * a writer that read the lease before this takeover cannot create the fence
-   * this one replaced.
+   * the previous fence's records stay, so a writer that read the lease before
+   * this takeover cannot create the fence it replaced
    */
   async #prune(fence: number, listed: readonly string[]): Promise<void> {
     const store = this.#options.store;

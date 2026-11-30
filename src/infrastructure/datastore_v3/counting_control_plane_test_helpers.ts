@@ -32,9 +32,7 @@ export interface ControlPlaneRequest {
 export interface CountingControlPlane {
   readonly store: WritableDatastoreControlPlaneStore;
   readonly requests: ControlPlaneRequest[];
-  /** the most requests that were ever in flight at once */
   readonly maxInFlight: () => number;
-  /** requests since `from`, as "op key" lines */
   since(from: number): string[];
 }
 
