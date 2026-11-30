@@ -666,10 +666,10 @@ Deno.test("ServeCompactionFollower.follow: an index that takes the whole install
 Deno.test("ServeCompactionFollower.follow: an index slower than the install budget is waited for up to its own deadline", async () => {
   const run = follower({
     partitions: [entry("small", 4)],
-    indexDelayMs: 150,
+    indexDelayMs: 400,
     baseIndexDeadlineMs: 2_000,
   });
-  const report = await run.follower.follow(20, () => 0);
+  const report = await run.follower.follow(200, () => 0);
   assertEquals(report.outcome, "followed");
   assertEquals(report.installed, 1);
 });
