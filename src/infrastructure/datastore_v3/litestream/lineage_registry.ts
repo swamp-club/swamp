@@ -36,6 +36,7 @@ import {
   serializeLineageRecord,
 } from "../../../domain/datastore_v3/published_lineage.ts";
 import { padFence } from "../../../domain/datastore_v3/writer_lease.ts";
+import { settleConcurrently } from "../../../domain/datastore_v3/concurrent_reads.ts";
 import type { ReplicaRoot } from "../../../domain/datastore_v3/replica_root.ts";
 import { withSpan } from "../../tracing/tracer.ts";
 
@@ -66,8 +67,38 @@ interface Listed {
   heads: number[];
 }
 
+/**
+ * the records a read depends on, as one listing showed them: equal listings
+ * read the same lineages, since a start or confirmation is never rewritten
+ */
+export interface LineageListing {
+  readonly keys: string;
+  readonly confirmed: ReadonlySet<number>;
+}
+
+export interface LineageRegistryHooks {
+  /** called as each write by this registry begins and again once it settles */
+  readonly onWrite?: () => void;
+}
+
 export class LineageRegistry {
-  constructor(private readonly store: WritableDatastoreControlPlaneStore) {}
+  constructor(
+    private readonly store: WritableDatastoreControlPlaneStore,
+    private readonly hooks: LineageRegistryHooks = {},
+  ) {}
+
+  async #write<T>(work: () => Promise<T>): Promise<T> {
+    this.hooks.onWrite?.();
+    try {
+      return await work();
+    } finally {
+      this.hooks.onWrite?.();
+    }
+  }
+
+  async listing(): Promise<LineageListing> {
+    return listingOf(await this.#list());
+  }
 
   async #list(counts?: { listed: number }): Promise<Map<number, Listed>> {
     const listed = new Map<number, Listed>();
@@ -95,10 +126,21 @@ export class LineageRegistry {
     return listed;
   }
 
-  read(
+  async read(
     replicaRoot: ReplicaRoot,
     options: { readonly signal?: AbortSignal } = {},
   ): Promise<PublishedLineage[]> {
+    return (await this.readWithListing(replicaRoot, options)).lineages;
+  }
+
+  /**
+   * the listing is undefined when the read had to list a lineage's heads again,
+   * so it no longer names what was read
+   */
+  readWithListing(
+    replicaRoot: ReplicaRoot,
+    options: { readonly signal?: AbortSignal } = {},
+  ): Promise<LineageRead> {
     return withSpan("swamp.datastore.v3.lineage.read", {}, async (span) => {
       const counts = { listed: 0, gets: 0 };
       try {
@@ -116,13 +158,32 @@ export class LineageRegistry {
     replicaRoot: ReplicaRoot,
     options: { readonly signal?: AbortSignal },
     counts: { listed: number; gets: number },
-  ): Promise<PublishedLineage[]> {
-    const get = (key: string) => {
-      counts.gets++;
-      return this.#get(key, options.signal);
-    };
+  ): Promise<LineageRead> {
     const listed = await this.#list(counts);
     const fences = [...listed.keys()].sort((a, b) => b - a);
+    const prefetched = await this.#prefetch(
+      listed,
+      fences,
+      options.signal,
+      counts,
+    );
+    const fetch = async (key: string): Promise<Uint8Array | null> => {
+      const data = prefetched.get(key);
+      if (data !== undefined) {
+        prefetched.delete(key);
+        return data;
+      }
+      counts.gets++;
+      return await this.store.get(
+        key,
+        options.signal ? { signal: options.signal } : undefined,
+      );
+    };
+    const get = async (key: string) => {
+      const data = await fetch(key);
+      return data === null ? undefined : decodeJson(data);
+    };
+    let relisted = false;
     const found = new Map<number, {
       started?: LineageStarted;
       confirmed?: LineageConfirmed;
@@ -174,11 +235,7 @@ export class LineageRegistry {
         let missingAbove = false;
         let head: LineageHead | undefined;
         for (const writer of heads) {
-          const data = await this.store.get(
-            headKeyOf(fence, writer),
-            options.signal ? { signal: options.signal } : undefined,
-          );
-          counts.gets++;
+          const data = await fetch(headKeyOf(fence, writer));
           if (data === null) {
             missingAbove = true;
             continue;
@@ -193,12 +250,56 @@ export class LineageRegistry {
           if (head !== undefined) entry.head = head;
           break;
         }
+        relisted = true;
+        prefetched.clear();
         heads = await this.#headsOf(fence);
       }
       if (entry.head === undefined) continue;
       break;
     }
-    return fences.map((fence) => ({ fence, ...(found.get(fence) ?? {}) }));
+    const lineages = fences.map((fence) => ({
+      fence,
+      ...(found.get(fence) ?? {}),
+    }));
+    return relisted ? { lineages } : { lineages, listing: listingOf(listed) };
+  }
+
+  /**
+   * what a read of the usual registry needs, fetched at once: the newest start,
+   * and the start, confirmation and highest head of the newest complete
+   * lineage; past them the read fetches one record at a time
+   */
+  async #prefetch(
+    listed: ReadonlyMap<number, Listed>,
+    fences: readonly number[],
+    signal: AbortSignal | undefined,
+    counts: { gets: number },
+  ): Promise<Map<string, Uint8Array | null>> {
+    const keys = new Set<string>();
+    const newestStarted = fences.find((fence) => listed.get(fence)!.started);
+    if (newestStarted !== undefined) {
+      keys.add(keyOf(newestStarted, "started"));
+    }
+    const newestComplete = fences.find((fence) => {
+      const has = listed.get(fence)!;
+      return has.started && has.confirmed && has.heads.length > 0;
+    });
+    if (newestComplete !== undefined) {
+      keys.add(keyOf(newestComplete, "started"));
+      keys.add(keyOf(newestComplete, "confirmed"));
+      keys.add(
+        headKeyOf(newestComplete, listed.get(newestComplete)!.heads[0]),
+      );
+    }
+    const ordered = [...keys];
+    counts.gets += ordered.length;
+    const data = await settleConcurrently(
+      ordered.map((key) => (group: AbortSignal) =>
+        this.store.get(key, { signal: group })
+      ),
+      signal,
+    );
+    return new Map(ordered.map((key, i) => [key, data[i]]));
   }
 
   /**
@@ -228,17 +329,21 @@ export class LineageRegistry {
     return record?.fence === fence ? record : "unreadable";
   }
 
-  async start(record: LineageStarted): Promise<boolean> {
-    return await this.store.putIfAbsent(
-      keyOf(record.fence, "started"),
-      encode(serializeLineageRecord(record)),
+  start(record: LineageStarted): Promise<boolean> {
+    return this.#write(() =>
+      this.store.putIfAbsent(
+        keyOf(record.fence, "started"),
+        encode(serializeLineageRecord(record)),
+      )
     );
   }
 
-  async confirm(record: LineageConfirmed): Promise<boolean> {
-    return await this.store.putIfAbsent(
-      keyOf(record.fence, "confirmed"),
-      encode(serializeLineageRecord(record)),
+  confirm(record: LineageConfirmed): Promise<boolean> {
+    return this.#write(() =>
+      this.store.putIfAbsent(
+        keyOf(record.fence, "confirmed"),
+        encode(serializeLineageRecord(record)),
+      )
     );
   }
 
@@ -246,10 +351,12 @@ export class LineageRegistry {
    * Publishes a lineage's head under its writer's fence: each writer only
    * ever overwrites its own, one sync at a time.
    */
-  async publishHead(record: LineageHead): Promise<void> {
-    await this.store.put(
-      headKeyOf(record.fence, record.writerFence),
-      encode(serializeLineageRecord(record)),
+  publishHead(record: LineageHead): Promise<void> {
+    return this.#write(() =>
+      this.store.put(
+        headKeyOf(record.fence, record.writerFence),
+        encode(serializeLineageRecord(record)),
+      )
     );
   }
 
@@ -258,7 +365,9 @@ export class LineageRegistry {
    * chain then shows
    */
   async keep(fence: number): Promise<void> {
-    await this.store.putIfAbsent(keyOf(fence, "kept"), encode("{}"));
+    await this.#write(() =>
+      this.store.putIfAbsent(keyOf(fence, "kept"), encode("{}"))
+    );
   }
 
   async completeFences(): Promise<Set<number>> {
@@ -298,15 +407,17 @@ export class LineageRegistry {
    * Removes a collected lineage's records, its start last, so a lineage is
    * never left confirmed without a start.
    */
-  async remove(fence: number): Promise<void> {
-    for (const writer of (await this.#list()).get(fence)?.heads ?? []) {
-      await this.store.delete(headKeyOf(fence, writer));
-    }
-    // a kept lineage is removed only by hand, or by an older swamp; its record
-    // goes with it
-    for (const name of ["kept", "confirmed", "started"] as const) {
-      await this.store.delete(keyOf(fence, name));
-    }
+  remove(fence: number): Promise<void> {
+    return this.#write(async () => {
+      for (const writer of (await this.#list()).get(fence)?.heads ?? []) {
+        await this.store.delete(headKeyOf(fence, writer));
+      }
+      // a kept lineage is removed only by hand, or by an older swamp; its
+      // record goes with it
+      for (const name of ["kept", "confirmed", "started"] as const) {
+        await this.store.delete(keyOf(fence, name));
+      }
+    });
   }
 
   async #headsOf(fence: number): Promise<number[]> {
@@ -325,10 +436,18 @@ export class LineageRegistry {
    * writerFence's own is there; the newest lower head stays, since an older
    * swamp may have listed heads just before it published
    */
-  async pruneHeads(
+  pruneHeads(
     fence: number,
     writerFence: number,
     options: { readonly limit?: number; readonly deadlineMs?: number } = {},
+  ): Promise<number> {
+    return this.#write(() => this.#pruneHeads(fence, writerFence, options));
+  }
+
+  async #pruneHeads(
+    fence: number,
+    writerFence: number,
+    options: { readonly limit?: number; readonly deadlineMs?: number },
   ): Promise<number> {
     const until = Date.now() + (options.deadlineMs ?? PRUNE_DEADLINE_MS);
     const heads = await withinDeadline(this.#headsOf(fence), until);
@@ -348,16 +467,25 @@ export class LineageRegistry {
     }
     return removed;
   }
+}
 
-  async #get(key: string, signal?: AbortSignal): Promise<unknown> {
-    const data = await this.store.get(key, signal ? { signal } : undefined);
-    if (data === null) return undefined;
-    try {
-      return JSON.parse(new TextDecoder().decode(data));
-    } catch {
-      return undefined;
+export interface LineageRead {
+  readonly lineages: PublishedLineage[];
+  readonly listing?: LineageListing;
+}
+
+function listingOf(listed: ReadonlyMap<number, Listed>): LineageListing {
+  const keys: string[] = [];
+  const confirmed = new Set<number>();
+  for (const [fence, entry] of listed) {
+    if (entry.started) keys.push(keyOf(fence, "started"));
+    if (entry.confirmed) {
+      keys.push(keyOf(fence, "confirmed"));
+      confirmed.add(fence);
     }
+    for (const writer of entry.heads) keys.push(headKeyOf(fence, writer));
   }
+  return { keys: keys.sort().join("\n"), confirmed };
 }
 
 const MAX_RELISTS = 3;

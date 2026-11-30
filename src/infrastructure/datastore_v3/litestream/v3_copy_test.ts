@@ -45,6 +45,7 @@ import {
   readCopyState,
   readLineage,
   replicationPathsFor,
+  writeCopyState,
   writeLineage,
   writeReplicaVerification,
 } from "./replication_files.ts";
@@ -54,9 +55,26 @@ import {
   modelCommit,
 } from "../../../domain/datastore_v3/v3_test_helpers.ts";
 import { SqliteCommitStore } from "../sqlite_commit_store.ts";
-import { v3ControlPlaneAt } from "../v3_datastore_binding.ts";
+import {
+  v3ControlPlaneAt,
+  wrapV3ControlPlaneForTesting,
+} from "../v3_datastore_binding.ts";
+import {
+  acquireV3WriterLock,
+  advanceV3WriterLease,
+  checkV3WriterLease,
+  v3WriterFence,
+} from "../v3_writer_lock.ts";
+import { FileSystemControlPlaneStore } from "../../persistence/fs_control_plane_store.ts";
+import { fenceKey } from "../../../domain/datastore_v3/writer_lease.ts";
+import {
+  type ControlPlaneRequest,
+  countingControlPlane,
+} from "../counting_control_plane_test_helpers.ts";
+import { LineageRegistry } from "./lineage_registry.ts";
 import {
   assertV3ChunksCollectable,
+  clearV3LineageSnapshots,
   collectV3Lineages,
   lineageRegistryFor,
   makeV3CopyCurrent,
@@ -1134,5 +1152,195 @@ Deno.test({
         held.close();
       }
     });
+  },
+});
+
+const FULL_READ_OF_3 = [
+  "list lineage/",
+  "get lineage/000000000003/started.json",
+  "get lineage/000000000003/confirmed.json",
+  "get lineage/000000000003/head-000000000003.json",
+];
+
+interface Held {
+  /** the lineage requests this process's control-plane stores made since `from` */
+  since(from: number): string[];
+  readonly requests: ControlPlaneRequest[];
+}
+
+/**
+ * a copy current on confirmed lineage 3, whose writer lease this process holds
+ * at fence 4; every request its control-plane stores answer is recorded
+ */
+async function withHeldCopy(
+  fn: (env: Env, held: Held) => Promise<void>,
+): Promise<void> {
+  await withCopy(async (env) => {
+    await publish(env, 3, { confirmed: true });
+    const paths = await pathsOf(env);
+    await Deno.writeFile(env.copy.commitsDb, new Uint8Array());
+    await writeCopyState(paths, {
+      replicaRoot: env.root,
+      lineageFence: 3,
+      txid: "0000000000000001",
+    });
+    await writeLineage(paths, {
+      replicaRoot: env.root,
+      lineageFence: 3,
+      lastFence: 3,
+      previousLineages: [],
+    });
+    const requests: ControlPlaneRequest[] = [];
+    using _wrapped = wrapV3ControlPlaneForTesting((store) =>
+      countingControlPlane(store, requests).store
+    );
+    const release = await acquireV3WriterLock(env.copy.datastorePath, {
+      maxWaitMs: 0,
+      fenceStore: {
+        writerFence: () => 3,
+        raiseWriterFence: () => Promise.resolve(),
+      },
+    });
+    try {
+      assertEquals(v3WriterFence(env.copy.datastorePath), 4);
+      await fn(env, {
+        requests,
+        // the lease's own renewals are left out
+        since: (from) =>
+          requests.slice(from)
+            .filter((request) => request.key.startsWith("lineage/"))
+            .map((request) => `${request.op} ${request.key}`),
+      });
+    } finally {
+      clearV3LineageSnapshots();
+      await release();
+    }
+  });
+}
+
+function refresh(env: Env) {
+  return makeV3CopyCurrent(env.copy, {
+    mode: "write",
+    writerFence: v3WriterFence(env.copy.datastorePath)!,
+    lockWaitMs: 0,
+  });
+}
+
+/** a registry write by another process, which this one does not see made */
+function otherProcess(env: Env): LineageRegistry {
+  return new LineageRegistry(
+    new FileSystemControlPlaneStore(env.copy.datastorePath),
+  );
+}
+
+Deno.test({
+  name:
+    "a writer's hold reads the lineage registry once: the lineage step checks it with one listing and the head publish skips the confirmation the registry already holds (swamp-club#5213)",
+  ignore: !UNIX,
+  async fn() {
+    await withHeldCopy(async (env, held) => {
+      const from = held.requests.length;
+      assertEquals(await refresh(env), {});
+      await prepareV3WriterLineage(env.copy, 4, { restored: false });
+      const lineage = await lineageOf(env);
+      assertEquals([lineage?.lineageFence, lineage?.lastFence], [3, 4]);
+      const first = await publishV3Head(env.copy, {
+        lineageFence: 3,
+        writerFence: 4,
+        txid: "0000000000000002",
+        mark: { cursor: 1 },
+      });
+      assertEquals(first, false);
+      assertEquals(held.since(from), [
+        ...FULL_READ_OF_3,
+        "list lineage/",
+        "put lineage/000000000003/head-000000000004.json",
+      ]);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "the hold's lineage snapshot: a start another process made between the refresh and the lineage step is seen (swamp-club#5213)",
+  ignore: !UNIX,
+  async fn() {
+    await withHeldCopy(async (env, held) => {
+      await refresh(env);
+      await otherProcess(env).start({
+        fence: 9,
+        holder: "other",
+        replicaRoot: env.root,
+        startedAt: AT,
+      });
+      const from = held.requests.length;
+      await assertRejects(
+        () => prepareV3WriterLineage(env.copy, 4, { restored: false }),
+        V3ReplicationError,
+        "started by a newer writer",
+      );
+      assertEquals(held.since(from).slice(0, 2), [
+        "list lineage/",
+        "list lineage/",
+      ]);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "the hold's lineage snapshot: a registry write by this process, a restore, a new or lost fence, and the close each drop it (swamp-club#5213)",
+  ignore: !UNIX,
+  async fn() {
+    const cases: [string, (env: Env) => Promise<number>][] = [
+      ["a registry write", async (env) => {
+        await lineageRegistryFor(env.copy.datastorePath).keep(3);
+        return 4;
+      }],
+      ["a restore", async (env) => {
+        const paths = await pathsOf(env);
+        await writeCopyState(paths, {
+          replicaRoot: env.root,
+          lineageFence: 3,
+          txid: "0000000000000000",
+        });
+        const lock = await Deno.open(paths.restoreLock, {
+          read: true,
+          write: true,
+          create: true,
+        });
+        try {
+          await lock.lock(true);
+          await assertRejects(() => refresh(env), Error, "must be restored");
+        } finally {
+          lock.close();
+        }
+        return 4;
+      }],
+      ["a new fence", async (env) => {
+        assertEquals(await advanceV3WriterLease(env.copy.datastorePath), 5);
+        return 5;
+      }],
+      ["a lost fence", async (env) => {
+        await new FileSystemControlPlaneStore(env.copy.datastorePath)
+          .putIfAbsent(fenceKey(5), new TextEncoder().encode("{}"));
+        await assertRejects(() => checkV3WriterLease(env.copy.datastorePath));
+        return 4;
+      }],
+      ["the close", () => {
+        clearV3LineageSnapshots();
+        return Promise.resolve(4);
+      }],
+    ];
+    for (const [name, drop] of cases) {
+      await withHeldCopy(async (env, held) => {
+        await refresh(env);
+        const fence = await drop(env);
+        const from = held.requests.length;
+        await prepareV3WriterLineage(env.copy, fence, { restored: false })
+          .catch(() => {});
+        assertEquals(held.since(from).slice(0, 4), FULL_READ_OF_3, name);
+      });
+    }
   },
 });

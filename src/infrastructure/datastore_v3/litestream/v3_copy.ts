@@ -80,7 +80,8 @@ import {
 import { catalogNamesOfRawCommit } from "../../../domain/datastore_v3/name_history_replay.ts";
 import { SqliteCommitOutbox } from "../sqlite_commit_outbox.ts";
 import { v3OutboxPath, v3SharedCommitsDbPath } from "../v3_datastore.ts";
-import { LineageRegistry } from "./lineage_registry.ts";
+import { type LineageListing, LineageRegistry } from "./lineage_registry.ts";
+import { holdsCurrentV3WriterLease, v3WriterFence } from "../v3_writer_lock.ts";
 import {
   installByLink,
   restoreV3Copy,
@@ -155,7 +156,134 @@ export interface V3Copy {
 }
 
 export function lineageRegistryFor(datastorePath: string): LineageRegistry {
-  return new LineageRegistry(v3ControlPlaneAt(datastorePath));
+  return new LineageRegistry(v3ControlPlaneAt(datastorePath), {
+    onWrite: () => dropLineageSnapshots(datastorePath),
+  });
+}
+
+/**
+ * the registry as this process read it under the fence it holds, so the
+ * hold's later steps need not read it again; a start or confirmation is never
+ * rewritten, so an unchanged listing reads the same lineages
+ */
+interface LineageSnapshot {
+  readonly root: string;
+  readonly fence: number;
+  readonly lineages: readonly PublishedLineage[];
+  readonly listing: LineageListing;
+}
+
+interface DatastoreSnapshots {
+  // moved by every registry write, so a read that overlapped one is not kept
+  generation: number;
+  readonly byRoot: Map<string, LineageSnapshot>;
+}
+
+const lineageSnapshots = processRuntimeSlot(() =>
+  new Map<string, DatastoreSnapshots>()
+);
+
+function snapshotsOf(datastorePath: string): DatastoreSnapshots {
+  const key = resolve(datastorePath);
+  let entry = lineageSnapshots().get(key);
+  if (entry === undefined) {
+    entry = { generation: 0, byRoot: new Map() };
+    lineageSnapshots().set(key, entry);
+  }
+  return entry;
+}
+
+function dropLineageSnapshots(datastorePath: string): void {
+  const entry = snapshotsOf(datastorePath);
+  entry.generation++;
+  entry.byRoot.clear();
+}
+
+export function clearV3LineageSnapshots(): void {
+  for (const entry of lineageSnapshots().values()) {
+    entry.generation++;
+    entry.byRoot.clear();
+  }
+}
+
+/** the fence this process holds now, while no higher fence has fenced it */
+function currentlyHeldFence(datastorePath: string): number | undefined {
+  return holdsCurrentV3WriterLease(datastorePath)
+    ? v3WriterFence(datastorePath)
+    : undefined;
+}
+
+/**
+ * reads the registry, keeping what it read when it was read under the fence
+ * this process holds and no registry write by this process overlapped it
+ */
+async function readLineages(
+  registry: LineageRegistry,
+  datastorePath: string,
+  root: ReplicaRoot,
+): Promise<PublishedLineage[]> {
+  const entry = snapshotsOf(datastorePath);
+  const generation = entry.generation;
+  const fence = currentlyHeldFence(datastorePath);
+  const read = await registry.readWithListing(root);
+  if (
+    fence !== undefined && read.listing !== undefined &&
+    entry.generation === generation &&
+    currentlyHeldFence(datastorePath) === fence
+  ) {
+    entry.byRoot.set(root.value, {
+      root: root.value,
+      fence,
+      lineages: read.lineages,
+      listing: read.listing,
+    });
+  }
+  return read.lineages;
+}
+
+/** the snapshot read under `fence`, while this process still holds it */
+function snapshotAt(
+  datastorePath: string,
+  root: ReplicaRoot,
+  fence: number,
+): LineageSnapshot | undefined {
+  const entry = snapshotsOf(datastorePath);
+  const snapshot = entry.byRoot.get(root.value);
+  if (snapshot === undefined) return undefined;
+  if (snapshot.fence !== fence || currentlyHeldFence(datastorePath) !== fence) {
+    entry.byRoot.delete(root.value);
+    return undefined;
+  }
+  return snapshot;
+}
+
+/**
+ * the hold's snapshot when one listing shows the registry unchanged since it
+ * was read, else a full read
+ */
+async function lineagesUnderHold(
+  registry: LineageRegistry,
+  copy: V3Copy,
+  root: ReplicaRoot,
+  fence: number,
+): Promise<PublishedLineage[]> {
+  const snapshot = snapshotAt(copy.datastorePath, root, fence);
+  if (snapshot !== undefined) {
+    const generation = snapshotsOf(copy.datastorePath).generation;
+    const listing = await withSpan(
+      "swamp.datastore.v3.lineage.check",
+      {},
+      () => registry.listing(),
+    );
+    if (
+      listing.keys === snapshot.listing.keys &&
+      snapshotsOf(copy.datastorePath).generation === generation &&
+      snapshotAt(copy.datastorePath, root, fence) === snapshot
+    ) {
+      return [...snapshot.lineages];
+    }
+  }
+  return await readLineages(registry, copy.datastorePath, root);
 }
 
 /** The paths beside the copy, created and trusted only when this user's. */
@@ -307,7 +435,7 @@ async function makeV3CopyCurrentNow(
   const paths = await copyPaths(copy);
   const registry = lineageRegistryFor(copy.datastorePath);
   // The cheap check, without any lock: a current copy stops here.
-  const published = await registry.read(root);
+  const published = await readLineages(registry, copy.datastorePath, root);
   refuseForeignLineage(copy, published, root);
   const following = options.following === true;
   const first = decideLocalCopy(
@@ -316,6 +444,8 @@ async function makeV3CopyCurrentNow(
     root,
     { following },
   );
+  // a copy restored or seeded from here on is no longer what was read
+  if (first.kind !== "current") dropLineageSnapshots(copy.datastorePath);
   if (first.kind === "none") {
     // A bucket datastore has no shared commits.db to seed from.
     return options.mode === "write" &&
@@ -1189,7 +1319,7 @@ export async function prepareV3WriterLineage(
       }
       let lineages: PublishedLineage[] | undefined;
       if (!options.restored) {
-        lineages = await registry.read(root);
+        lineages = await lineagesUnderHold(registry, copy, root, fence);
         if (
           mayContinueLineage(previous, lineages, root) &&
           !await restartsBrokenLineage(paths, previous!)
@@ -1212,7 +1342,7 @@ export async function prepareV3WriterLineage(
       }
       // never below a lineage a newer lease started, which readers would
       // follow, nor beside one another replica root started
-      lineages ??= await registry.read(root);
+      lineages ??= await lineagesUnderHold(registry, copy, root, fence);
       refuseForeignLineage(copy, lineages, root);
       const newest = newestStartedFence(lineages, root);
       if (newest !== undefined && newest > fence) {
@@ -1270,7 +1400,7 @@ export async function recordV3LeaseFence(
   }
 }
 
-const confirmedLineages = new Set<string>();
+const confirmedLineages = processRuntimeSlot(() => new Set<string>());
 
 /**
  * publishes the head, then the first confirmation, then records the copy holds
@@ -1293,6 +1423,12 @@ export async function publishV3Head(
   const registry = lineageRegistryFor(copy.datastorePath);
   try {
     const paths = await copyPaths(copy);
+    // read before the head is published, which drops it
+    const listedConfirmed = snapshotAt(
+      copy.datastorePath,
+      root,
+      head.writerFence,
+    )?.listing.confirmed.has(head.lineageFence) === true;
     // The head first: a confirmed lineage always has one.
     await registry.publishHead({
       fence: head.lineageFence,
@@ -1308,13 +1444,15 @@ export async function publishV3Head(
       root.value,
       head.lineageFence,
     ].join("\0");
-    const first = confirmedLineages.has(confirmedKey) ? false : await registry
+    // a confirmation the hold's snapshot lists would be refused, as below
+    if (listedConfirmed) confirmedLineages().add(confirmedKey);
+    const first = confirmedLineages().has(confirmedKey) ? false : await registry
       .confirm({
         fence: head.lineageFence,
         txid: head.txid,
         confirmedAt: at,
       });
-    confirmedLineages.add(confirmedKey);
+    confirmedLineages().add(confirmedKey);
     // Never backwards (copyStateAdvances): a fenced process in this
     // checkout that publishes late, on its lineage or an older one, must not
     // make the copy look behind what it holds.

@@ -63,6 +63,11 @@ import {
 } from "../src/domain/datastore/datastore_format.ts";
 import { datastoreTypeRegistry } from "../src/domain/datastore/datastore_type_registry.ts";
 import type { DatastoreProvider } from "../src/domain/datastore/datastore_provider.ts";
+import type { WritableDatastoreControlPlaneStore } from "../src/domain/datastore/control_plane_store.ts";
+import {
+  type ControlPlaneRequest,
+  countingControlPlane,
+} from "../src/infrastructure/datastore_v3/counting_control_plane_test_helpers.ts";
 import type { V3ReplicaTarget } from "../src/domain/datastore/replica_target.ts";
 import { V3_BUCKET_MIN_EXTENSION_VERSION } from "../src/domain/datastore/v3_hosting.ts";
 import {
@@ -93,6 +98,7 @@ import { createMigrateIndexDeps } from "../src/libswamp/datastores/migrate_index
 import { collect } from "../src/libswamp/testing.ts";
 import { registerTestDatastoreType } from "../src/infrastructure/testing/test_datastore_type.ts";
 import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
+import { ProcessRuntime } from "../src/infrastructure/runtime/process_runtime.ts";
 import { RepoMarkerRepository } from "../src/infrastructure/persistence/repo_marker_repository.ts";
 import { swampPath } from "../src/infrastructure/persistence/paths.ts";
 import { datastoreWriterLeaseStore } from "../src/infrastructure/datastore_v3/datastore_writer_lease_store.ts";
@@ -166,6 +172,10 @@ function createBucket(
     readonly namespaces?: () => string[];
     readonly replicaTarget?: V3ReplicaTarget;
     readonly mutationRateLimit?: InMemoryMutationRateLimit;
+    /** every datastore-wide control-plane store the provider hands out */
+    readonly wrapControlPlane?: (
+      store: WritableDatastoreControlPlaneStore,
+    ) => WritableDatastoreControlPlaneStore;
   } = {},
 ): Bucket & { dispose(): void } {
   const remote = createInMemoryRemote({
@@ -178,10 +188,23 @@ function createBucket(
       ? { mutationRateLimit: options.mutationRateLimit }
       : {}),
   });
-  const type = registerTestDatastoreType(remote, {
-    datastoreWideLease: true,
-    listNamespaces: () => Promise.resolve(options.namespaces?.() ?? []),
-  });
+  const wrap = options.wrapControlPlane;
+  const type = registerTestDatastoreType(
+    wrap === undefined ? remote : {
+      connect: (...args) => remote.connect(...args),
+      datastoreControlPlaneStore: () =>
+        wrap(remote.datastoreControlPlaneStore!()),
+      storage: () => remote.storage!(),
+      replicaTarget: () => remote.replicaTarget!(),
+      ...(remote.replicaPaths
+        ? { replicaPaths: () => remote.replicaPaths!() }
+        : {}),
+    },
+    {
+      datastoreWideLease: true,
+      listNamespaces: () => Promise.resolve(options.namespaces?.() ?? []),
+    },
+  );
   return {
     remote,
     typeName: type.typeName,
@@ -890,24 +913,39 @@ Deno.test({
   },
 });
 
+/** runs `body` as a swamp command of its own process would */
+type AsCommand = <T>(body: () => Promise<T>) => Promise<T>;
+
 async function withSidecar(
   root: string,
-  fn: () => Promise<void>,
+  fn: (asCommand: AsCommand) => Promise<void>,
   options: { readonly providerReplica?: boolean } = {},
 ): Promise<void> {
   const started = new Set<number>();
-  setV3ReplicationForTesting({
-    processes: {
-      ...hostLitestreamProcesses,
-      launch: (launch) => {
-        const pid = hostLitestreamProcesses.launch(launch);
-        started.add(pid);
-        return pid;
+  const replicate = () =>
+    setV3ReplicationForTesting({
+      processes: {
+        ...hostLitestreamProcesses,
+        launch: (launch) => {
+          const pid = hostLitestreamProcesses.launch(launch);
+          started.add(pid);
+          return pid;
+        },
       },
-    },
-    privateRoot: join(root, "priv"),
-    timings: TEST_TIMINGS,
-  }, { syncDeadlineMs: 10_000 });
+      privateRoot: join(root, "priv"),
+      timings: TEST_TIMINGS,
+    }, { syncDeadlineMs: 10_000 });
+  replicate();
+  const asCommand: AsCommand = (body) =>
+    new ProcessRuntime(`command-${crypto.randomUUID()}`).run(async () => {
+      replicate();
+      try {
+        return await body();
+      } finally {
+        await closeV3Datastores().catch(() => {});
+        setV3ReplicationForTesting(undefined);
+      }
+    });
   try {
     await withMockedEnv(
       {
@@ -915,7 +953,7 @@ async function withSidecar(
           ? undefined
           : JSON.stringify({ type: "file", path: join(root, "replica") }),
       },
-      fn,
+      () => fn(asCommand),
     );
   } finally {
     await closeV3Datastores().catch(() => {});
@@ -1006,6 +1044,74 @@ async function recordsIn(repoDir: string, subdir: string): Promise<string[]> {
   }
   return names.sort();
 }
+
+/** a command's control-plane requests, as "op key" lines in the order made */
+function requestsOf(
+  requests: readonly ControlPlaneRequest[],
+  from: number,
+): string[] {
+  return requests.slice(from).map((request) => `${request.op} ${request.key}`);
+}
+
+Deno.test({
+  name:
+    "v3 bucket: a writing command's hold and a reading command each make a pinned set of control-plane requests (swamp-club#5213)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    const requests: ControlPlaneRequest[] = [];
+    await withRoot(async (root, bucket) => {
+      const first = join(root, "first");
+      await initRepo(first);
+      assertEquals(errorOf(await setupBucket(first, bucket)), undefined);
+      await withSidecar(root, async (asCommand) => {
+        await asCommand(() => writeIn(first, 1));
+        await asCommand(() => writeIn(first, 1));
+        const writeFrom = requests.length;
+        await asCommand(() => writeIn(first, 1));
+        const write = requestsOf(requests, writeFrom);
+        const readFrom = requests.length;
+        assertEquals(await asCommand(() => restoredCommits(first)), 3);
+        const read = requestsOf(requests, readFrom);
+        assertEquals(write, [
+          // the marker is read alongside the lease
+          "get datastore-format",
+          "list writer/",
+          "get writer/fence-000000000002",
+          "get writer/released-000000000002",
+          "putIfAbsent writer/fence-000000000003",
+          "list writer/",
+          "put writer/heartbeat-000000000003",
+          // the prune deletes what the lease check listed
+          "delete writer/fence-000000000001",
+          "delete writer/released-000000000001",
+          // the copy refresh reads the registry under the lease
+          "list lineage/",
+          "get lineage/000000000001/started.json",
+          "get lineage/000000000001/confirmed.json",
+          "get lineage/000000000001/head-000000000002.json",
+          // the lineage step only lists it
+          "list lineage/",
+          "get datastore-format",
+          // the confirmation the registry holds is not asked for again
+          "put lineage/000000000001/head-000000000003.json",
+          "list writer/",
+          "putIfAbsent writer/released-000000000003",
+          "delete writer/heartbeat-000000000003",
+        ]);
+        assertEquals(read, [
+          "get datastore-format",
+          "list lineage/",
+          "get lineage/000000000001/started.json",
+          "get lineage/000000000001/confirmed.json",
+          "get lineage/000000000001/head-000000000003.json",
+          "get datastore-format",
+        ]);
+      });
+    }, {
+      wrapControlPlane: (store) => countingControlPlane(store, requests).store,
+    });
+  },
+});
 
 async function restoredCommits(repoDir: string): Promise<number> {
   await requireInitializedRepoReadOnly({ repoDir, outputMode: "json" });

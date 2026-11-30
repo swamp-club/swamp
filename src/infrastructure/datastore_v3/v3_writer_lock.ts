@@ -649,17 +649,20 @@ async function takeLease(
     readonly poll?: V3LeasePoll;
   },
 ): Promise<WriterLeaseHold> {
-  // a bucket datastore is known to be v3 before its lease is written: every
-  // lease taker comes through here
-  await v3BucketBindingAt(datastorePath)?.confirmMarker();
   await refuseLiveV3LegacyWriter(datastorePath);
   let hold: WriterLeaseHold;
   try {
     const floor = options.fenceStore?.writerFence();
     const { ttlMs, role, poll } = options;
+    // a bucket datastore is known to be v3 before its lease is written: every
+    // lease taker comes through here, and acquire awaits it before any take
+    const marker = v3BucketBindingAt(datastorePath)?.confirmMarker();
+    // acquire rethrows its failure; this only covers the lease's construction
+    marker?.catch(() => {});
     hold = await (await writerLease(datastorePath, ttlMs, role, poll)).acquire({
       maxWaitMs: options.maxWaitMs,
       ...(floor !== undefined ? { floor } : {}),
+      ...(marker !== undefined ? { before: marker } : {}),
     });
   } catch (error) {
     if (error instanceof WriterLeaseBusyError) {

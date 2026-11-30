@@ -109,6 +109,7 @@ import {
 } from "./litestream/v3_replication.ts";
 import {
   assertV3ChunksCollectable,
+  clearV3LineageSnapshots,
   collectV3Lineages,
   makeV3CopyCurrent,
   migrateV3CopySchema,
@@ -3153,6 +3154,7 @@ export async function closeV3Datastores(
   });
   repoState().currentCopies.clear();
   repoState().restoredCopies.clear();
+  clearV3LineageSnapshots();
   // judged while the outbox is still open; each section goes with the
   // command's other releases
   for (const section of teardownSections) {

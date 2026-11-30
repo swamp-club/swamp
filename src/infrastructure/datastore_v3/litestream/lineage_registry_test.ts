@@ -27,6 +27,10 @@ import {
 } from "../../../domain/datastore_v3/published_lineage.ts";
 import { FileSystemControlPlaneStore } from "../../persistence/fs_control_plane_store.ts";
 import { LineageRegistry, PruneDeadlineError } from "./lineage_registry.ts";
+import {
+  type CountingControlPlane,
+  countingControlPlane,
+} from "../counting_control_plane_test_helpers.ts";
 
 const ROOT = "file:/replica";
 const AT = "2026-10-14T00:00:00.000Z";
@@ -369,6 +373,145 @@ Deno.test("LineageRegistry.pruneHeads: a store that stops answering ends the pru
       PruneDeadlineError,
     );
     hung.resolve();
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+});
+
+async function withCounted(
+  fn: (
+    registry: LineageRegistry,
+    counted: CountingControlPlane,
+    setup: LineageRegistry,
+  ) => Promise<void>,
+  wrap: (
+    store: WritableDatastoreControlPlaneStore,
+  ) => WritableDatastoreControlPlaneStore = (store) => store,
+): Promise<void> {
+  const dir = await Deno.makeTempDir();
+  try {
+    const fs = new FileSystemControlPlaneStore(dir);
+    const counted = countingControlPlane(wrap(fs));
+    await fn(
+      new LineageRegistry(counted.store),
+      counted,
+      new LineageRegistry(fs),
+    );
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+}
+
+async function publishComplete(
+  registry: LineageRegistry,
+  fence: number,
+  writerFence: number,
+): Promise<void> {
+  await registry.start(started(fence));
+  await registry.confirm({ fence, txid: "1", confirmedAt: AT });
+  await registry.publishHead(headBy(fence, writerFence, "a"));
+}
+
+Deno.test("LineageRegistry.read: fetches the newest start and the newest complete lineage's start, confirmation and head at once (swamp-club#5213)", async () => {
+  await withCounted(async (registry, counted, setup) => {
+    await publishComplete(setup, 5, 6);
+    await setup.start(started(8));
+    const lineages = await registry.read(ReplicaRoot.of(ROOT));
+    assertEquals(currentLineage(lineages, ReplicaRoot.of(ROOT))?.fence, 5);
+    assertEquals(counted.since(0), [
+      "list lineage/",
+      "get lineage/000000000008/started.json",
+      "get lineage/000000000005/started.json",
+      "get lineage/000000000005/confirmed.json",
+      "get lineage/000000000005/head-000000000006.json",
+    ]);
+    assertEquals(counted.maxInFlight(), 4);
+  });
+});
+
+Deno.test("LineageRegistry.read: the first fetch that fails aborts the others, and is thrown once they have settled (swamp-club#5213)", async () => {
+  const failure = new Error("storage unreachable");
+  const settled: string[] = [];
+  await withCounted(
+    async (registry, _counted, setup) => {
+      await publishComplete(setup, 5, 6);
+      const error = await assertRejects(() =>
+        registry.read(ReplicaRoot.of(ROOT))
+      );
+      assertEquals(error, failure);
+      assertEquals(settled.sort(), [
+        "lineage/000000000005/head-000000000006.json",
+        "lineage/000000000005/started.json",
+      ]);
+    },
+    (store) => ({
+      list: (prefix) => store.list(prefix),
+      put: (key, data) => store.put(key, data),
+      putIfAbsent: (key, data) => store.putIfAbsent(key, data),
+      delete: (key) => store.delete(key),
+      get: (key, options) => {
+        if (key.endsWith("confirmed.json")) {
+          return Promise.resolve().then(() => Promise.reject(failure));
+        }
+        return new Promise((_, reject) => {
+          const abort = () => {
+            settled.push(key);
+            reject(options?.signal?.reason);
+          };
+          if (options?.signal?.aborted) abort();
+          else {
+            options?.signal?.addEventListener("abort", abort, { once: true });
+          }
+        });
+      },
+    }),
+  );
+});
+
+Deno.test("LineageRegistry.listing: names the records a read depends on, and changes when one is added or removed (swamp-club#5213)", async () => {
+  await withCounted(async (registry, counted, setup) => {
+    await publishComplete(setup, 5, 6);
+    const read = await registry.readWithListing(ReplicaRoot.of(ROOT));
+    const from = counted.requests.length;
+    const listing = await registry.listing();
+    assertEquals(counted.since(from), ["list lineage/"]);
+    assertEquals(listing.keys, read.listing?.keys);
+    assertEquals([...listing.confirmed], [5]);
+    // a kept record changes nothing a read returns
+    await setup.keep(5);
+    assertEquals((await registry.listing()).keys, listing.keys);
+    await setup.start(started(8));
+    const started8 = await registry.listing();
+    assertEquals(started8.keys === listing.keys, false);
+    await setup.publishHead(headBy(5, 9, "b"));
+    assertEquals((await registry.listing()).keys === started8.keys, false);
+  });
+});
+
+Deno.test("LineageRegistry: every write tells its hook as it begins and once it settles, a failed one too (swamp-club#5213)", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const fs = new FileSystemControlPlaneStore(dir);
+    let writes = 0;
+    const registry = new LineageRegistry(fs, { onWrite: () => writes++ });
+    await registry.start(started(3));
+    await registry.confirm({ fence: 3, txid: "1", confirmedAt: AT });
+    await registry.publishHead(headBy(3, 4, "a"));
+    await registry.keep(3);
+    await registry.pruneHeads(3, 4);
+    await registry.remove(3);
+    assertEquals(writes, 12);
+    const failing = new LineageRegistry({
+      get: (key) => fs.get(key),
+      list: (prefix) => fs.list(prefix),
+      delete: (key) => fs.delete(key),
+      put: () => Promise.reject(new Error("refused")),
+      putIfAbsent: (key, data) => fs.putIfAbsent(key, data),
+    }, { onWrite: () => writes++ });
+    await assertRejects(() => failing.publishHead(headBy(3, 5, "b")));
+    assertEquals(writes, 14);
+    assertEquals(await registry.read(ReplicaRoot.of(ROOT)), []);
+    assertEquals(writes, 14);
   } finally {
     await Deno.remove(dir, { recursive: true }).catch(() => {});
   }
