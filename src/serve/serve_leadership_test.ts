@@ -27,7 +27,10 @@ import {
   SERVE_LEADER_KEY,
   type ServeLeader,
 } from "../domain/datastore_v3/serve_leader.ts";
-import { WRITER_LEASE_CLOCK_SKEW_MS } from "../domain/datastore_v3/writer_lease.ts";
+import {
+  SERVE_WRITER_LEASE_TTL_MS,
+  WRITER_LEASE_CLOCK_SKEW_MS,
+} from "../domain/datastore_v3/writer_lease.ts";
 import { initializeLogging } from "../infrastructure/logging/logger.ts";
 import { v3WriterLeaseExpiresAt } from "../infrastructure/datastore_v3/v3_writer_lock.ts";
 import { plantV3WriterLease } from "../infrastructure/datastore_v3/v3_writer_lock_test_helpers.ts";
@@ -45,6 +48,7 @@ import {
   SILENCE_RESTORE_WINDOW_MS,
   withLeadStepSpan,
 } from "./serve_leadership.ts";
+import { COMMIT_FEED_HEARTBEAT_MS } from "./handlers/commit_feed_handlers.ts";
 import { FOLLOWER_FEED_SILENCE_MS, FollowerFeed } from "./follower_feed.ts";
 import type { LeaderLink } from "./leader_link.ts";
 
@@ -2570,5 +2574,358 @@ Deno.test("ServeLeadership: an overdue renewal re-check whose lease take fails i
   } finally {
     clearInterval(renewing);
     await r.leadership.stop();
+  }
+});
+
+/** how far past the holder's lapse a follower first tries the lease */
+const TAKE_MARGIN_MS = 1_000;
+
+class QuietFeed extends FakeFeed {
+  silence: string | undefined;
+  silenceReason = () => this.silence;
+}
+
+Deno.test("ServeLeadership.unreadyStatus: a leader whose lease the store has not confirmed, as a thawed ex-leader, answers lead_unconfirmed until a renewal confirms it (swamp-club#5231)", async () => {
+  const feed = new QuietFeed();
+  const { lease, leadership } = setup({ feed });
+  lease.hold = { fence: 4, lost: false };
+  let confirmed = true;
+  (lease as LeadershipLease & { confirmed?: () => boolean }).confirmed = () =>
+    confirmed;
+  await leadership.start("writer");
+  try {
+    assertEquals(leadership.unreadyStatus(), undefined);
+    confirmed = false;
+    assertEquals(leadership.unreadyStatus(), { status: "lead_unconfirmed" });
+    // a leader's own stopped feed is never its silence
+    feed.silence = "no frame in the test";
+    assertEquals(leadership.unreadyStatus(), { status: "lead_unconfirmed" });
+    confirmed = true;
+    assertEquals(leadership.unreadyStatus(), undefined);
+  } finally {
+    await leadership.stop();
+  }
+});
+
+async function quietFollower() {
+  let t = 1_000_000;
+  const feed = new QuietFeed();
+  const lease = new FakeLease();
+  const store = memoryStore();
+  let refresh: (signal: AbortSignal) => Promise<void> = () => Promise.resolve();
+  const leadership = new ServeLeadership({
+    instanceId: "me",
+    address: "http://10.0.0.1:9090",
+    lease,
+    store,
+    feed,
+    refreshCopy: (signal) => refresh(signal),
+    onLead: () => Promise.resolve(),
+    onLostLead: () => Promise.resolve(),
+    tickMs: 3_600_000,
+    now: () => t,
+  });
+  await nameLeader(store, 2, "other", "http://10.0.0.2:9090");
+  lease.expiry = t + LEASE_HORIZON_MS;
+  await leadership.start("follower");
+  return {
+    lease,
+    leadership,
+    feed,
+    lapse: lease.expiry,
+    at: (ms: number) => {
+      t = ms;
+    },
+    restoreWith: (work: (signal: AbortSignal) => Promise<void>) => {
+      refresh = work;
+    },
+  };
+}
+
+Deno.test("ServeLeadership.unreadyStatus: a follower whose feed is silent answers feed_silent only once the holder's lease, as its tick read it, is past the lapse and margin; a healthy follower answers nothing (swamp-club#5231)", async () => {
+  const s = await quietFollower();
+  try {
+    assertEquals(s.leadership.unreadyStatus(), undefined, "healthy");
+    s.feed.silence = "no frame in the test";
+    assertEquals(s.leadership.unreadyStatus(), undefined, "no lapse read yet");
+    await s.leadership.tick();
+    assertEquals(s.leadership.unreadyStatus(), undefined, "the lease is live");
+    s.at(s.lapse + TAKE_MARGIN_MS - 1);
+    assertEquals(s.leadership.unreadyStatus(), undefined, "inside the margin");
+    s.at(s.lapse + TAKE_MARGIN_MS);
+    assertEquals(s.leadership.unreadyStatus(), {
+      status: "feed_silent",
+      reason: "no frame in the test, and its writer lease is past its lapse",
+    });
+    s.feed.silence = undefined;
+    assertEquals(s.leadership.unreadyStatus(), undefined, "a frame arrived");
+    s.feed.silence = "no frame in the test";
+    // the holder renewed: the next tick reads a lapse still ahead
+    s.lease.expiry = s.lapse + 2 * LEASE_HORIZON_MS;
+    await s.leadership.tick();
+    assertEquals(s.leadership.unreadyStatus(), undefined, "renewed");
+  } finally {
+    await s.leadership.stop();
+  }
+});
+
+Deno.test("ServeLeadership.unreadyStatus: a silent follower past the lapse that is taking the lease, restoring before its take, or holding it is not feed_silent (swamp-club#5231)", async () => {
+  const s = await quietFollower();
+  const restore = hangingRefresh();
+  const taking = Promise.withResolvers<"writer" | "follower">();
+  try {
+    s.feed.silence = "no frame in the test";
+    await s.leadership.tick();
+    s.at(s.lapse + TAKE_MARGIN_MS);
+    assertEquals(s.leadership.unreadyStatus()?.status, "feed_silent");
+
+    const takesBefore = s.lease.takes;
+    s.lease.take = () => {
+      s.lease.takes++;
+      return taking.promise;
+    };
+    const ticked = s.leadership.tick();
+    await waitFor(() => s.lease.takes > takesBefore, "the take under way");
+    assertEquals(s.leadership.unreadyStatus(), undefined, "taking");
+    taking.resolve("follower");
+    await ticked;
+    assertEquals(s.leadership.unreadyStatus()?.status, "feed_silent");
+
+    s.lease.take = () => Promise.resolve("follower");
+    s.restoreWith(restore.refreshCopy);
+    const restored = s.leadership.tick();
+    await waitFor(() => restore.state.calls === 1, "the restore under way");
+    assertEquals(s.leadership.unreadyStatus(), undefined, "restoring");
+    restore.end();
+    await restored;
+    assertEquals(s.leadership.unreadyStatus()?.status, "feed_silent");
+
+    s.lease.hold = { fence: 3, lost: false };
+    assertEquals(s.leadership.role, "follower");
+    assertEquals(s.leadership.unreadyStatus(), undefined, "holding");
+  } finally {
+    taking.resolve("follower");
+    restore.end();
+    await s.leadership.stop();
+  }
+});
+
+class TeamSocket {
+  constructor(readonly leaderId: string | undefined) {}
+  readyState: number = WebSocket.CONNECTING;
+  onopen: (() => void) | null = null;
+  onmessage: ((event: { data: unknown }) => void) | null = null;
+  onclose: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  send() {}
+  close() {
+    this.readyState = WebSocket.CLOSED;
+    this.onclose?.();
+  }
+  heartbeat() {
+    if (this.readyState === WebSocket.CONNECTING) {
+      this.readyState = WebSocket.OPEN;
+      this.onopen?.();
+    }
+    if (this.readyState !== WebSocket.OPEN) return;
+    this.onmessage?.({
+      data: JSON.stringify({
+        type: "commits.subscribe",
+        id: "follower-feed",
+        payload: { changes: [], cursor: 0, head: 0, done: false },
+      }),
+    });
+  }
+}
+
+Deno.test("ServeLeadership: when a team's leader freezes, some node answers /ready through the lapse, take and role flip, except while the take itself runs; a follower answers feed_silent only past the lapse (swamp-club#5231)", async () => {
+  let t = 1_000_000;
+  const clock = () => t;
+  const LAPSE_AFTER_MS = SERVE_WRITER_LEASE_TTL_MS + WRITER_LEASE_CLOCK_SKEW_MS;
+  const TAKE_MS = 3_000;
+  const STEP_MS = 250;
+  const store = memoryStore();
+  const shared = { holder: "a", fence: 1, lapse: t + LAPSE_AFTER_MS };
+  await nameLeader(store, 1, "a", "http://a.internal:9090");
+  const promoting = Promise.withResolvers<void>();
+  const took = Promise.withResolvers<void>();
+  let takenAt: number | undefined;
+
+  const node = (id: string) => {
+    const sockets: TeamSocket[] = [];
+    let fresh = 0;
+    const built: { leadership?: ServeLeadership } = {};
+    const feed = new FollowerFeed({
+      link: {
+        openSocket: () => {
+          // the feed follows the leader its leadership just read
+          const socket = new TeamSocket(
+            built.leadership?.leader()?.instanceId,
+          );
+          sockets.push(socket);
+          return { socket };
+        },
+      } as unknown as LeaderLink,
+      peerToken: () => Promise.resolve("swamp-peer.k"),
+      copyCursor: () => 0,
+      apply: () => Promise.resolve(),
+      onFresh: () => fresh++,
+      now: clock,
+    });
+    const lease: LeadershipLease = {
+      holdsCurrent: () => shared.holder === id,
+      fence: () => shared.holder === id ? shared.fence : undefined,
+      expiresAt: () => Promise.resolve(shared.lapse),
+      // the store judges a lapse strictly
+      take: () => {
+        if (t <= shared.lapse) return Promise.resolve("follower");
+        shared.holder = id;
+        shared.fence++;
+        shared.lapse = t + LAPSE_AFTER_MS;
+        takenAt = t;
+        took.resolve();
+        return Promise.resolve("writer");
+      },
+    };
+    const leadership = new ServeLeadership({
+      instanceId: id,
+      address: `http://${id}.internal:9090`,
+      lease,
+      store,
+      feed,
+      refreshCopy: () => Promise.resolve(),
+      onLead: () => promoting.promise,
+      onLostLead: () => Promise.resolve(),
+      tickMs: 3_600_000,
+      now: clock,
+    });
+    built.leadership = leadership;
+    return {
+      id,
+      leadership,
+      sockets,
+      fresh: () => fresh,
+      lastTick: t,
+      ticking: undefined as Promise<void> | undefined,
+    };
+  };
+  const followers = [node("b"), node("c")];
+  // c ticks 5 s before b
+  followers[1].lastTick = t - 5_000;
+  for (const f of followers) await f.leadership.start("follower");
+
+  const frozenAt = t + 30_000;
+  const end = frozenAt + 90_000;
+  let lastRenewal = t;
+  let lastBeat = t;
+  let flippedAt: number | undefined;
+  let allDownSince: number | undefined;
+  let longestAllDown = 0;
+  let firstSilentAt: number | undefined;
+  let frozenLapse: number | undefined;
+
+  const sample = () => {
+    const up = followers.filter((f) => {
+      const unready = f.leadership.unreadyStatus();
+      if (unready?.status === "feed_silent") firstSilentAt ??= t;
+      return unready === undefined;
+    }).length + (t < frozenAt ? 1 : 0);
+    if (up > 0) {
+      if (allDownSince !== undefined) {
+        longestAllDown = Math.max(longestAllDown, t - allDownSince);
+      }
+      allDownSince = undefined;
+    } else {
+      allDownSince ??= t;
+    }
+  };
+
+  try {
+    while (t < end) {
+      t += STEP_MS;
+      const leader = followers.find((f) => f.leadership.role === "leader");
+      if (t < frozenAt || leader !== undefined) {
+        // the live leader renews at a third of its TTL and heartbeats every 5 s
+        if (t - lastRenewal >= SERVE_WRITER_LEASE_TTL_MS / 3) {
+          shared.lapse = t + LAPSE_AFTER_MS;
+          lastRenewal = t;
+        }
+        if (t - lastBeat >= COMMIT_FEED_HEARTBEAT_MS) {
+          lastBeat = t;
+          const from = leader?.id ?? "a";
+          for (const f of followers) {
+            const socket = f.sockets.at(-1);
+            if (f === leader || socket?.leaderId !== from) continue;
+            const before = f.fresh();
+            socket.heartbeat();
+            if (socket.readyState !== WebSocket.OPEN) continue;
+            await waitFor(() => f.fresh() > before, `${f.id}'s heartbeat`);
+          }
+        }
+      } else {
+        frozenLapse ??= shared.lapse;
+      }
+      sample();
+      for (const f of followers) {
+        if (f.ticking !== undefined) continue;
+        // as #nextDelay: every tick, or just past the lapse when sooner
+        const lapseTry = shared.lapse + TAKE_MARGIN_MS;
+        const due = f.lastTick < lapseTry
+          ? Math.min(f.lastTick + 10_000, lapseTry)
+          : f.lastTick + 10_000;
+        if (t < due) continue;
+        f.lastTick = t;
+        const ticking = f.leadership.tick();
+        f.ticking = ticking;
+        await Promise.race([ticking, took.promise]);
+        if (shared.holder !== f.id) {
+          await ticking;
+          f.ticking = undefined;
+        }
+      }
+      sample();
+      const taker = followers.find((f) => f.id === shared.holder);
+      if (
+        taker !== undefined && takenAt !== undefined &&
+        t >= takenAt + TAKE_MS && flippedAt === undefined
+      ) {
+        promoting.resolve();
+        await taker.ticking;
+        taker.ticking = undefined;
+        flippedAt = t;
+        assertEquals(taker.leadership.role, "leader");
+        sample();
+      }
+    }
+    if (allDownSince !== undefined) {
+      longestAllDown = Math.max(longestAllDown, t - allDownSince);
+    }
+    assert(takenAt !== undefined && flippedAt !== undefined, "a follower led");
+    assert(frozenLapse !== undefined);
+    assert(
+      takenAt > frozenLapse,
+      `the take at ${takenAt} waited for the lapse at ${frozenLapse}`,
+    );
+    assert(
+      longestAllDown <= flippedAt - takenAt,
+      `every node answered 503 for ${longestAllDown} ms, past the take's ${
+        flippedAt - takenAt
+      } ms`,
+    );
+    assert(firstSilentAt !== undefined, "no follower answered feed_silent");
+    assert(
+      firstSilentAt >= frozenLapse + TAKE_MARGIN_MS,
+      `feed_silent at ${firstSilentAt}, before the lapse at ${frozenLapse}`,
+    );
+    for (const f of followers) {
+      assertEquals(
+        f.leadership.unreadyStatus(),
+        undefined,
+        `${f.id} at the end`,
+      );
+    }
+  } finally {
+    promoting.resolve();
+    for (const f of followers) await f.leadership.stop();
   }
 });

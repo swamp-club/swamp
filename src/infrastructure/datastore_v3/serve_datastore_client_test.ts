@@ -2697,7 +2697,7 @@ Deno.test("ServeDatastoreClient.acquireLock: a request refused past the budget t
     const clock = refusalClock();
     const { client, requests } = clientWith(() => notLeader(), {
       ...clock,
-      readRefusalBudgetMs: 1_000,
+      lockRefusalBudgetMs: 1_000,
     });
     const error = await assertRejects(
       () => client.acquireLock(LOCK_KEY, 30_000, 0, signal()),
@@ -2807,4 +2807,83 @@ Deno.test("ServeDatastoreClient.getChunks: a serve without the route is refused 
 Deno.test("routeTemplate and answersWithoutConfirm: a batch chunk read is named as itself and answered as a read (swamp-club#5103)", () => {
   assertEquals(routeTemplate("chunks/batch"), "chunks/batch");
   assertEquals(answersWithoutConfirm("POST", "chunks/batch"), true);
+});
+
+Deno.test("ServeDatastoreClient.acquireLock: a lock request rides refusals past the read budget, through a takeover's length", async () => {
+  await withRefusalState(async () => {
+    const clock = refusalClock();
+    const { client, requests } = clientWith(
+      (_req, call) =>
+        call <= 6 ? notLeader() : Response.json(LEASE, { status: 201 }),
+      { ...clock, readRefusalBudgetMs: 1_000, lockRefusalBudgetMs: 60_000 },
+    );
+    assertEquals(await client.acquireLock(LOCK_KEY, 30_000, 0, signal()), {
+      acquired: true,
+      lease: LEASE,
+    });
+    assertEquals(requests.length, 7);
+    assert(clock.waits.reduce((sum, ms) => sum + ms, 0) > 1_000);
+  });
+});
+
+Deno.test("ServeDatastoreClient: a read still stops riding refusals at the read budget when locks ride longer", async () => {
+  await withRefusalState(async () => {
+    const clock = refusalClock();
+    const { client } = clientWith(() => notLeader(), {
+      ...clock,
+      readRefusalBudgetMs: 1_000,
+      lockRefusalBudgetMs: 60_000,
+    });
+    await assertRejects(
+      () => client.getChunk(sha(CHUNK), signal()),
+      ServeNotLeaderError,
+    );
+    assertEquals(clock.waits.reduce((sum, ms) => sum + ms, 0), 1_000);
+  });
+});
+
+Deno.test("ServeDatastoreClient.acquireLock: a lock request serve never answers is not sent again, so no second lease is made", async () => {
+  const { client, requests } = clientWith(neverAnswered, {
+    responseBaseMs: 20,
+    promptResponseBaseMs: 20,
+    timeoutSignal: neverTimesOut,
+  });
+  try {
+    await assertRejects(
+      () => client.acquireLock(LOCK_KEY, 30_000, 0, signal()),
+      ServeUnreachableError,
+    );
+    assertEquals(
+      requests.filter((req) => req.method === "POST").length,
+      1,
+    );
+  } finally {
+    client.close();
+  }
+});
+
+Deno.test("ServeDatastoreClient.releaseLock: a release serve does not start answering is left at the prompt deadline; other requests keep theirs", async () => {
+  const { client } = clientWith(neverAnswered, {
+    responseBaseMs: 400,
+    promptResponseBaseMs: 100,
+    timeoutSignal: neverTimesOut,
+  });
+  const deadlineOf = (error: ServeUnreachableError) =>
+    Math.floor(
+      Number(String(error.cause).match(/within (\d+) ms/)?.[1]) / 100,
+    ) * 100;
+  try {
+    const release = await assertRejects(
+      () => client.releaseLock(crypto.randomUUID(), signal()),
+      ServeUnreachableError,
+    );
+    assertEquals(deadlineOf(release), 100);
+    const acquire = await assertRejects(
+      () => client.acquireLock(LOCK_KEY, 30_000, 0, signal()),
+      ServeUnreachableError,
+    );
+    assertEquals(deadlineOf(acquire), 400);
+  } finally {
+    client.close();
+  }
 });

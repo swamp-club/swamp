@@ -628,3 +628,76 @@ Deno.test("FollowerFeed: a copy that cannot name its cursor opens no socket and 
   assertEquals(feed.current(followed), false);
   await feed.stop();
 });
+
+Deno.test("FollowerFeed.silenceReason: a leader heartbeating every 5 s for ten minutes is never silent; 12 s with no frame is, and the next frame clears it (swamp-club#5231)", async () => {
+  let now = 1_000_000;
+  const t = setup(() => now);
+  assertEquals(t.feed.silenceReason(), undefined, "it follows no leader");
+  t.feed.follow(leader("a", 1));
+  await waitFor(() => t.sockets.length === 1, "the socket");
+  t.sockets[0].open();
+  for (let beat = 1; beat <= 120; beat++) {
+    now += COMMIT_FEED_HEARTBEAT_MS;
+    assertEquals(t.feed.silenceReason(), undefined, `before heartbeat ${beat}`);
+    t.sockets[0].deliver(frame([]));
+    await waitFor(() => t.fresh() === beat, `heartbeat ${beat}`);
+  }
+  now += FOLLOWER_FEED_SILENCE_MS;
+  assertEquals(t.feed.silenceReason(), undefined, "at the bound itself");
+  now += 1;
+  assertEquals(
+    t.feed.silenceReason(),
+    `no frame from the leader for ${
+      FOLLOWER_FEED_SILENCE_MS + 1
+    } ms, past the ${FOLLOWER_FEED_SILENCE_MS} ms allowed`,
+  );
+  t.sockets[0].deliver(frame([]));
+  await waitFor(() => t.fresh() === 121, "a frame after the silence");
+  assertEquals(t.feed.silenceReason(), undefined);
+  await t.feed.stop();
+});
+
+Deno.test("FollowerFeed.silenceReason: following the same leader again after a stop keeps the silence, so restores against a frozen leader never reset it; a new leader gets the whole bound (swamp-club#5231)", async () => {
+  let now = 1_000_000;
+  const t = setup(() => now);
+  t.feed.follow(leader("a", 1));
+  await waitFor(() => t.sockets.length === 1, "the socket");
+  t.sockets[0].open();
+  t.sockets[0].deliver(frame([]));
+  await waitFor(() => t.fresh() === 1, "a heartbeat");
+  now += FOLLOWER_FEED_SILENCE_MS + 1;
+  assertEquals(typeof t.feed.silenceReason(), "string");
+  await t.feed.stop();
+  assertEquals(typeof t.feed.silenceReason(), "string", "a restore under way");
+  t.feed.follow(leader("a", 1));
+  assertEquals(typeof t.feed.silenceReason(), "string", "the same leader");
+  const { address: _address, ...unproven } = leader("a", 2);
+  t.feed.follow(unproven);
+  assertEquals(typeof t.feed.silenceReason(), "string", "a record unproven");
+  t.feed.follow(leader("a", 2));
+  assertEquals(t.feed.silenceReason(), undefined, "a higher fence");
+  now += FOLLOWER_FEED_SILENCE_MS + 1;
+  assertEquals(typeof t.feed.silenceReason(), "string");
+  t.feed.follow(leader("b", 2));
+  assertEquals(t.feed.silenceReason(), undefined, "another leader");
+  await t.feed.stop();
+});
+
+Deno.test("FollowerFeed.silenceReason: a frame counts when it arrives, so a leader whose page applies slowly is not silent (swamp-club#5231)", async () => {
+  let now = 1_000_000;
+  const t = setup(() => now);
+  t.feed.follow(leader("a", 1));
+  await waitFor(() => t.sockets.length === 1, "the socket");
+  t.sockets[0].open();
+  t.hold();
+  t.sockets[0].deliver(frame([1]));
+  await waitFor(() => t.applied.length === 1, "the apply running");
+  now += FOLLOWER_FEED_SILENCE_MS;
+  t.sockets[0].deliver(frame([]));
+  now += FOLLOWER_FEED_SILENCE_MS;
+  assertEquals(t.feed.silenceReason(), undefined, "heard while applying");
+  assertEquals(t.fresh(), 0);
+  t.release();
+  await waitFor(() => t.fresh() === 2, "both frames applied");
+  await t.feed.stop();
+});

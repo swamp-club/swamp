@@ -9825,7 +9825,16 @@ nothing was taken, so a retry is safe), in one place per surface:
   refused token is logged with its reason and the node's uptime, readiness,
   role and catch-up state (the cursor applied, and the leader head named at the
   last check, which can trail it), and a token name locked out after five
-  failures in a row is logged when the lock starts.
+  failures in a row is logged when the lock starts. After that, a team
+  follower answers `/ready` 503 `feed_silent` when its leader's commit feed
+  has sent no frame for 12 s (`FollowerFeed.silenceReason`, counted from each
+  frame's arrival and not reset by following the same leader again after a
+  restore) and the holder's lease, as its last tick read it, is past its lapse
+  plus 1 s, unless it is taking or holding the lease; a team leader whose lease
+  the store has not confirmed within its TTL answers 503 `lead_unconfirmed`
+  (`ServeLeadership.unreadyStatus`). Some node therefore answers `/ready`
+  while a frozen leader is replaced, as "Load balancer health checks on a team"
+  in `design/primitives/serve.md` describes (swamp-club#5231).
 - Webhooks: a verified delivery gets a 503 with `Retry-After`, naming no
   leader. Cron fires are left to the leader (the fire dedup answers
   "claimed by another instance"), as they are by a leader whose lease was

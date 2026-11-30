@@ -257,7 +257,7 @@ Everything below shares the one listener, dispatched in table order
 | HTTP POST | `/auth/sign-in-code/redeem` | none: the code is the credential | A host's root only: a workspace redeems a sign-in code for who it was issued to (`src/serve/sign_in_code_redeem_handler.ts`; see [serve workspaces](../surfaces/serve-workspaces.md#sign-in)) |
 | HTTP POST | `/auth/exchange` | none (IP burst limit; refused codes counted per address) | A host's workspace given `--root-address`, in mode `token` or `oauth`: trades a root's sign-in code for a server token of its own (`src/serve/auth_exchange_handler.ts`); any other serve answers 404 `exchange_not_offered` |
 | HTTP GET | `/auth/info` | none | `{ mode, verificationBaseUri?, exchange? }` so clients pick a login flow; `exchange: true` when `/auth/exchange` is offered |
-| HTTP GET | `/ready`, `/` and `/health` | none | `/ready` is 503 until startup completes (a team follower's included: its copy and commit effects caught up with the leader, with no timeout, see `design/enablers/datastores.md`) and again (`shutting_down`) once shutdown begins; a follower also answers 503 `follower_broken`, with a `reason`, after three local failures in a row to apply the leader's commits (a full disk, a read-model apply error) or once its copy's WAL passes 1 GiB, a team leader answers 503 `lead_lost` from the moment it finds its writer lease gone until it stops (a lost lease starts the leadership check at once, not on the next tick), a leader that cannot commit answers 503 `cannot_commit`, ahead of `shutting_down`, with a `reason` naming only the class of storage failure (full, I/O error, read-only) while it steps down, while failures the leader or the network cause, dropped sockets, staleness and restores never count, since the load balancer drops a node whose `/ready` fails; `/` and `/health` answer 200 `{ status: "ok", version: "1" }`, or `{ status: "draining", version: "1" }` once shutdown begins (still 200, so a liveness probe never ends a drain), in every auth mode and name no schedule, webhook or setting: the dashboard and `/api/v1/health` show those to a caller who may read them (swamp-club#3842) |
+| HTTP GET | `/ready`, `/` and `/health` | none | `/ready` is 503 until startup completes (a team follower's included: its copy and commit effects caught up with the leader, with no timeout, see `design/enablers/datastores.md`) and again (`shutting_down`) once shutdown begins; a follower also answers 503 `follower_broken`, with a `reason`, after three local failures in a row to apply the leader's commits (a full disk, a read-model apply error) or once its copy's WAL passes 1 GiB, a team leader answers 503 `lead_lost` from the moment it finds its writer lease gone until it stops (a lost lease starts the leadership check at once, not on the next tick), a leader that cannot commit answers 503 `cannot_commit`, ahead of `shutting_down`, with a `reason` naming only the class of storage failure (full, I/O error, read-only) while it steps down, while failures the leader or the network cause, dropped sockets, staleness and restores never count toward `follower_broken`, since the load balancer drops a node whose `/ready` fails; on a team, a leader whose writer lease the store has not confirmed within its TTL (as after the process was stopped and resumed) answers 503 `lead_unconfirmed` until a renewal confirms it, and a follower that has had no frame from its leader's commit feed for 12 s answers 503 `feed_silent`, with a `reason`, but only once the leader's lease, as its last leadership check read it, is past its lapse plus 1 s, and never while it is taking or holding the lease itself; a frame, a renewal it reads, or leading ends it (see "Load balancer health checks on a team"); `/` and `/health` answer 200 `{ status: "ok", version: "1" }`, or `{ status: "draining", version: "1" }` once shutdown begins (still 200, so a liveness probe never ends a drain), in every auth mode and name no schedule, webhook or setting: the dashboard and `/api/v1/health` show those to a caller who may read them (swamp-club#3842) |
 | HTTP GET | `/apps/<launch-id>/*` | the launch id; no credential is read | An enabled app's build, sandboxed by its response headers. See [apps](../surfaces/apps.md) |
 | HTTP GET | `/dashboard`, `/dashboard/*` | none for assets (the SPA logs in itself) | Static files from `packages/dashboard/dist`, SPA fallback to `index.html`; without the dist, 404 "Dashboard assets not available in this build" |
 
@@ -2314,6 +2314,27 @@ behaviour gets only part of it: a leader on an older release refuses
 webhook deliveries while it drains instead of queuing them, and its
 refusals carry no code a newer follower holds on, so senders see 503s
 during that roll as before; later rolls get the full handover.
+
+**Load balancer health checks on a team.** `/ready` keeps some node in
+rotation while the lead changes hands, so a load balancer that fails closed
+when every target is unhealthy (HAProxy, nginx, Kubernetes readiness) and one
+that fails open (a passthrough network load balancer) behave the same. When
+the leader freezes (SIGSTOP, a hung VM), it stops answering and leaves
+rotation after the check's interval times its failure threshold. Its
+followers stay 200 until its lease lapses, at most 25 s after its last
+renewal (the 15 s TTL plus the 10 s skew allowance): writes they forward to
+it fail in that window, and clients retry them. From the lapse plus 1 s, the
+point at which a follower tries the lease, a follower with no frame for 12 s
+answers `feed_silent`, while the follower taking the lease stays 200 through
+the take and its promotion and then leads. The others turn 200 again once
+their next leadership check (within 10 s) follows the new leader. A leader
+that resumes after a stall of at least its TTL answers `lead_unconfirmed`
+from its first check after resuming, until a renewal confirms the lease or it
+finds the lease lost (`lead_lost`) and restarts as a follower; a shorter
+stall cannot have lost the lease. Poll `/ready` every 2 s with a timeout of
+at most 2 s, unhealthy after 2 failures and healthy after 1 or 2 successes:
+a frozen leader leaves rotation in about 4 s, and a resumed ex-leader is
+never readmitted.
 
 `swamp … --server` retries a refused connection, a 502, 503 or 504 at the
 upgrade, and a `draining` or `not_ready` refusal for up to 30 s before it has
