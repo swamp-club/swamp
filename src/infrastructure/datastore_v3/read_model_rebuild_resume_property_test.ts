@@ -304,6 +304,8 @@ async function rebuildBoth(scenario: Scenario): Promise<{
         await readModel.close();
       }
       if (stop.signal.aborted) {
+        // killed is killed, even after the last step returned
+        done = false;
         await Deno.remove(resumed.repoDir, { recursive: true });
         await Deno.rename(killed, resumed.repoDir);
       }
