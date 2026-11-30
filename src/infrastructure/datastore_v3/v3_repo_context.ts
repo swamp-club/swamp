@@ -272,10 +272,10 @@ export async function v3DirectWriteRefusal(
   config: V3DatastoreConfig,
   wayOut?: (ownerAddress: string) => string,
 ): Promise<DatastoreClaimedError | undefined> {
-  await ensureV3CopyCurrent(repoDir, config, "read");
   const path = v3CommitsDbPath(config.path, repoDir);
   let owner: DatastoreOwner | undefined;
   try {
+    await ensureV3CopyCurrent(repoDir, config, "read");
     owner = readDatastoreOwnerStrict(path);
   } catch (error) {
     throw markErrorPaths(
@@ -296,17 +296,14 @@ export async function v3DirectWriteRefusal(
   );
 }
 
-/**
- * the shared control plane for a checkout that writes the datastore directly:
- * reads pass, and a write is refused while the datastore is claimed
- */
+/** a non-owner's writes meet the claim; reads never do */
 export function v3DirectControlPlaneAt(
   repoDir: string,
   config: V3DatastoreConfig,
   wayOut?: (ownerAddress: string) => string,
 ): WritableDatastoreControlPlaneStore {
   const store = v3ServeControlPlaneAt(config);
-  // every write checks: a long-lived process such as the dashboard must see a later claim
+  // every write checks; a replicated copy is refreshed once per process, so there a later claim goes unseen
   const allowed = async () => {
     const refusal = await v3DirectWriteRefusal(repoDir, config, wayOut);
     if (refusal !== undefined) throw refusal;
