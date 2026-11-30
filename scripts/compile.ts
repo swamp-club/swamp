@@ -152,11 +152,34 @@ export function npmExternals(sources: readonly ImportSource[]): string[] {
   return [...names].sort();
 }
 
+/**
+ * npm packages bundled into swamp's own code rather than embedded whole: each
+ * is pure ESM that bundles cleanly, and its npm folder carries far more than
+ * the code it runs (source maps, a CommonJS copy, type declarations)
+ */
+export const INLINED_NPM_PACKAGES: readonly string[] = [
+  "@modelcontextprotocol/server",
+  "@modelcontextprotocol/core",
+];
+
+/**
+ * a listed package, or a file its own source maps place inside its scope's
+ * cache folder, as the SDK's maps do for the ajv it bundles
+ */
+export function isInlinedNpmPackage(name: string): boolean {
+  return INLINED_NPM_PACKAGES.some((listed) =>
+    name === listed ||
+    (listed.startsWith("@") && name === `${listed.split("/")[0]}/node_modules`)
+  );
+}
+
 // an empty list would inline every npm package into the bundle
 export function requireNpmExternals(
   { configs, paths }: { configs: readonly ImportSource[]; paths: string[] },
 ): string[] {
-  const externals = npmExternals(configs);
+  const externals = npmExternals(configs).filter((name) =>
+    !isInlinedNpmPackage(name)
+  );
   if (externals.length === 0) {
     throw new Error(
       `No npm imports found in ${paths.join(", ")}; refusing to bundle ` +
@@ -724,7 +747,7 @@ async function bundle(
   const inlined = inlinedNpmPackages(sources, {
     bundleDir: realBundleDir,
     npmCache: realNpmCache,
-  });
+  }).filter((name) => !isInlinedNpmPackage(name));
   if (inlined.length > 0) {
     throw new Error(
       `The bundle inlined npm packages that should stay external: ` +

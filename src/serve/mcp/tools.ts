@@ -21,19 +21,16 @@ import { z } from "zod";
 import type { HttpCaller } from "../http_caller_auth.ts";
 import { isServerFailureCode } from "../handlers/shared.ts";
 
-/** a serve request's answer: its reply payload, or its error frame */
 export type ServeReply =
   | { readonly ok: true; readonly payload: unknown }
   | { readonly ok: false; readonly code: string; readonly message: string };
 
 export interface McpToolDeps {
-  /** runs one request through serve's own request path as the caller */
   dispatch(
     caller: HttpCaller,
     type: McpRequestType,
     payload: Record<string, unknown>,
   ): Promise<ServeReply>;
-  /** the health snapshot narrowed to what the caller may read */
   health(caller: HttpCaller): Promise<unknown>;
   /** this serve's name when a host runs it as a workspace */
   readonly workspace?: string;

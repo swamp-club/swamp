@@ -56,7 +56,7 @@ export function mcpOriginRefusal(
   };
 }
 
-/** every 401 /mcp answers passes through here; OAuth discovery extends it */
+/** every credential refusal /mcp answers passes through here */
 export function withMcpChallenge(response: Response): Response {
   if (response.status !== 401) return response;
   const headers = new Headers(response.headers);

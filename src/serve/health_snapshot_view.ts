@@ -133,11 +133,6 @@ export function cachedHealthResourceResolver(
   };
 }
 
-/**
- * non-admins see only entries for workflows and models they may read, without
- * who started each run and without worker or component detail; unresolvable
- * entries are hidden
- */
 /** the one health read every surface answers with, narrowed to the reader */
 export async function readHealthFor(
   reader: ReadAuthorizer,
@@ -154,6 +149,11 @@ export async function readHealthFor(
   );
 }
 
+/**
+ * non-admins see only entries for workflows and models they may read, without
+ * who started each run and without worker or component detail; unresolvable
+ * entries are hidden
+ */
 export async function healthSnapshotFor(
   snapshot: HealthSnapshot,
   reader: ReadAuthorizer,
