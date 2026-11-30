@@ -275,7 +275,11 @@ export async function v3DirectWriteRefusal(
   const path = v3CommitsDbPath(config.path, repoDir);
   let owner: DatastoreOwner | undefined;
   try {
-    await ensureV3CopyCurrent(repoDir, config, "read");
+    // a lease holder decides the claim under its lease; anyone else asks the lineage
+    // again, so a long-lived process sees a claim made after its copy was current
+    await ensureV3CopyCurrent(repoDir, config, "read", {
+      recheck: !holdsV3WriterLock(config.path),
+    });
     owner = readDatastoreOwnerStrict(path);
   } catch (error) {
     throw markErrorPaths(
@@ -303,7 +307,7 @@ export function v3DirectControlPlaneAt(
   wayOut?: (ownerAddress: string) => string,
 ): WritableDatastoreControlPlaneStore {
   const store = v3ServeControlPlaneAt(config);
-  // every write checks; a replicated copy is refreshed once per process, so there a later claim goes unseen
+  // every write checks, so a long-lived process such as the dashboard sees a later claim
   const allowed = async () => {
     const refusal = await v3DirectWriteRefusal(repoDir, config, wayOut);
     if (refusal !== undefined) throw refusal;
@@ -1051,7 +1055,10 @@ export async function ensureV3CopyCurrent(
     repoState().currentCopies.add(key);
     return {};
   }
-  if (mode === "read" && repoState().currentCopies.has(key)) return {};
+  if (
+    mode === "read" && options.recheck !== true &&
+    repoState().currentCopies.has(key)
+  ) return {};
   // named, since a first clone spends most of its time here
   return await withSpan(
     "swamp.datastore.v3.copy.ensure",
@@ -1061,6 +1068,8 @@ export async function ensureV3CopyCurrent(
 }
 
 interface EnsureV3CopyOptions {
+  /** asks the published lineage again though the copy was made current, never marking it as restoring meanwhile */
+  readonly recheck?: boolean;
   readonly stillCurrent?: () => boolean;
   /** see decideLocalCopy: only a serve follower's boot and refresh */
   readonly following?: boolean;

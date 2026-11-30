@@ -10427,9 +10427,11 @@ set `serverAddress` or `SWAMP_SERVE_URL` and run `swamp auth server-login`.
   reads `commits.db` read-only and fails closed: an absent file or one from
   before owners is unclaimed, and any other read failure refuses the write
   while reads go on. Being outside the lease, it does not see a claim that
-  lands between the check and the write. On a replicated datastore it reads
-  the checkout's copy, refreshed once per process, so a long-lived process
-  such as the dashboard does not see a claim made after its first refresh.
+  lands between the check and the write. On a replicated datastore each check
+  asks the published lineage again (`ensureV3CopyCurrent`'s `recheck`) and
+  restores the copy when it is behind, so a long-lived process such as the
+  dashboard sees a claim made after it started; a process holding the writer
+  lease skips this, since its own claim check runs under the lease.
 - Serve-mode checkouts are unaffected: they never write storage, and serve
   writes as the owner.
 - A checkout's commits still in its outbox when the claim lands stay there:
