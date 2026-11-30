@@ -2505,18 +2505,27 @@ Deno.test("ServeLeadership: a feed that recovers before the renewal re-check dro
     await waitFor(() => checked, "a silence waiting for its re-check", {
       timeoutMs: 10_000,
     });
-    const takes = r.lease.takes;
+    const take = r.lease.take;
+    const takenAt: number[] = [];
+    r.lease.take = () => {
+      takenAt.push(Date.now());
+      return take();
+    };
     r.feed.frame();
     r.feed.bound = 3_600_000;
-    await waitFor(() => r.lease.takes > takes, "the re-check tick", {
-      timeoutMs: 5_000,
-    });
-    const atRecheck = r.lease.takes;
-    // an absence of ticks is only seen over time
-    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    // the holder stops renewing: the next tick due is the lease past its lapse
+    clearInterval(renewing);
+    const lapse = Date.now() + 600;
+    r.lease.expiry = lapse;
+    await waitFor(
+      () => takenAt.some((at) => at >= lapse),
+      "the lease tried past the lapse",
+      { timeoutMs: 5_000 },
+    );
+    const beforeLapse = takenAt.filter((at) => at < lapse).length;
     assert(
-      r.lease.takes - atRecheck <= 2,
-      `${r.lease.takes - atRecheck} lease takes after the re-check`,
+      beforeLapse >= 1 && beforeLapse <= 2,
+      `${beforeLapse} lease takes between the frame and the lapse`,
     );
     assertEquals(r.restores(), 1, "only the first silence restores");
   } finally {
