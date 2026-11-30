@@ -57,3 +57,14 @@ export const BOOLEAN_FLAGS: ReadonlySet<string> = new Set([
 export function isBooleanFlag(option: string): boolean {
   return BOOLEAN_FLAGS.has(option);
 }
+
+/** an option written --flag=value carries its own value */
+export function consumesNextArg(
+  arg: string,
+  next: string | undefined,
+): boolean {
+  return next !== undefined &&
+    !next.startsWith("-") &&
+    !isBooleanFlag(arg) &&
+    !arg.includes("=");
+}

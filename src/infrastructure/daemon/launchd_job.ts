@@ -66,9 +66,7 @@ export async function stopLoadedJob(
     throw new UserError(
       `Not permitted to stop the running daemon (${target})` +
         (bootout.stderr ? `: ${bootout.stderr}` : "") +
-        (target.startsWith("system/")
-          ? "\nRun the enable command with sudo."
-          : ""),
+        (target.startsWith("system/") ? "\nRun the command with sudo." : ""),
     );
   }
   const pollIntervalMs = options.pollIntervalMs ?? STOP_POLL_INTERVAL_MS;
@@ -83,9 +81,9 @@ export async function stopLoadedJob(
     await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
   }
   throw new UserError(
-    `The running daemon (${target}) did not stop within ${STOP_WAIT_SECONDS} s, so the new one was not started.` +
+    `The running daemon (${target}) did not stop within ${STOP_WAIT_SECONDS} s, so its definition was left as it was.` +
       (bootout.stderr ? `\nlaunchctl bootout: ${bootout.stderr}` : "") +
-      "\nRun the enable command again once it has stopped.",
+      "\nRun the command again once it has stopped.",
   );
 }
 

@@ -51,9 +51,10 @@ export const SERVE_ROUTES: readonly CommandRoute[] = [
     name: "host",
     aliases: [],
     hidden: true,
-    module: "src/cli/commands/serve_host.ts",
+    module: "src/cli/commands/serve_host_group.ts",
     needsFullTree: false,
-    load: async () => (await import("./serve_host.ts")).serveHostCommand,
+    load: async (rest) =>
+      (await import("./serve_host_group.ts")).createServeHostCommand(rest),
   },
   {
     name: "provision-workspace",
@@ -98,6 +99,18 @@ export const SERVE_ROUTES: readonly CommandRoute[] = [
     module: "src/cli/commands/serve_hub.ts",
     needsFullTree: false,
     load: async () => (await import("./serve_hub.ts")).serveHubCommand,
+  },
+];
+
+export const SERVE_HOST_ROUTES: readonly CommandRoute[] = [
+  {
+    name: "daemon",
+    aliases: [],
+    hidden: false,
+    module: "src/cli/commands/serve_host_daemon.ts",
+    needsFullTree: false,
+    load: async () =>
+      (await import("./serve_host_daemon.ts")).hostDaemonCommand,
   },
 ];
 

@@ -18,12 +18,16 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { dirname, join } from "@std/path";
-import type { ServiceConfig } from "../../domain/serve/service_config.ts";
+import type {
+  HostServiceConfig,
+  ServiceConfig,
+} from "../../domain/serve/service_config.ts";
 import type {
   ServiceRestartOutcome,
   ServiceScheduler,
   ServiceStatus,
 } from "../../domain/serve/service_scheduler.ts";
+import { markErrorPaths, UserError } from "../../domain/errors.ts";
 import type { LaunchdMode } from "../update/launchd_scheduler.ts";
 import { escapeXml } from "../update/launchd_scheduler.ts";
 import { atomicWriteTextFile } from "../persistence/atomic_write.ts";
@@ -36,18 +40,17 @@ import {
 } from "./launchd_job.ts";
 import { launchdKickstartArgs } from "./daemon_restart_commands.ts";
 
-const LABEL = "club.swamp.serve";
-
-function agentPlistPath(): string {
-  return join(homeDirectory(), "Library", "LaunchAgents", `${LABEL}.plist`);
+export interface LaunchdServiceJob<C> {
+  readonly label: string;
+  /** whether disable waits for a draining job to go, and stops one whose plist is gone */
+  readonly awaitsExit: boolean;
+  render(config: C, mode: LaunchdMode): string;
 }
 
-function daemonPlistPath(): string {
-  return join("/Library", "LaunchDaemons", `${LABEL}.plist`);
-}
-
-function plistPathForMode(mode: LaunchdMode): string {
-  return mode === "agent" ? agentPlistPath() : daemonPlistPath();
+function plistPath(mode: LaunchdMode, label: string): string {
+  return mode === "agent"
+    ? join(homeDirectory(), "Library", "LaunchAgents", `${label}.plist`)
+    : join("/Library", "LaunchDaemons", `${label}.plist`);
 }
 
 export function serveLogDir(mode: LaunchdMode = "agent"): string {
@@ -62,14 +65,7 @@ export function buildServePlist(
   mode: LaunchdMode = "agent",
 ): string {
   const escapedBinary = escapeXml(config.binaryPath);
-  const logDir = serveLogDir(mode);
-  const stdoutLog = escapeXml(join(logDir, "serve.stdout.log"));
-  const stderrLog = escapeXml(join(logDir, "serve.stderr.log"));
   const escapedRepoDir = escapeXml(config.repoDir);
-
-  const userNameEntry = mode === "daemon"
-    ? `\n  <key>UserName</key>\n  <string>root</string>`
-    : "";
 
   const args = [
     `    <string>${escapedBinary}</string>`,
@@ -96,9 +92,67 @@ export function buildServePlist(
     }
   }
 
+  return renderPlist({
+    label: SERVE_JOB.label,
+    args,
+    workingDirectory: config.repoDir,
+    exitTimeoutSeconds: LAUNCHD_MAX_EXIT_TIMEOUT_SECONDS,
+    logPrefix: "serve",
+    env: config.env,
+  }, mode);
+}
+
+export function buildHostPlist(
+  config: HostServiceConfig,
+  mode: LaunchdMode = "agent",
+): string {
+  return renderPlist({
+    label: HOST_JOB.label,
+    args: [
+      `    <string>${escapeXml(config.binaryPath)}</string>`,
+      `    <string>serve</string>`,
+      `    <string>host</string>`,
+    ],
+    workingDirectory: config.configDir,
+    exitTimeoutSeconds: config.stopTimeoutSeconds,
+    logPrefix: "serve-host",
+    env: config.env,
+  }, mode);
+}
+
+export const SERVE_JOB: LaunchdServiceJob<ServiceConfig> = {
+  label: "club.swamp.serve",
+  awaitsExit: false,
+  render: buildServePlist,
+};
+
+export const HOST_JOB: LaunchdServiceJob<HostServiceConfig> = {
+  label: "club.swamp.serve-host",
+  awaitsExit: true,
+  render: buildHostPlist,
+};
+
+interface PlistContent {
+  readonly label: string;
+  readonly args: readonly string[];
+  readonly workingDirectory: string;
+  readonly exitTimeoutSeconds: number;
+  readonly logPrefix: string;
+  readonly env?: Readonly<Record<string, string>>;
+}
+
+function renderPlist(content: PlistContent, mode: LaunchdMode): string {
+  const logDir = serveLogDir(mode);
+  const stdoutLog = escapeXml(join(logDir, `${content.logPrefix}.stdout.log`));
+  const stderrLog = escapeXml(join(logDir, `${content.logPrefix}.stderr.log`));
+
+  const userNameEntry = mode === "daemon"
+    ? `\n  <key>UserName</key>\n  <string>root</string>`
+    : "";
+
   let envBlock = "";
-  if (config.env && Object.keys(config.env).length > 0) {
-    const entries = Object.entries(config.env)
+  if (content.env && Object.keys(content.env).length > 0) {
+    const entries = Object.entries(content.env)
       .map(
         ([k, v]) =>
           `    <key>${escapeXml(k)}</key>\n    <string>${
@@ -115,13 +169,13 @@ export function buildServePlist(
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>${LABEL}</string>
+  <string>${content.label}</string>
   <key>ProgramArguments</key>
   <array>
-${args.join("\n")}
+${content.args.join("\n")}
   </array>
   <key>WorkingDirectory</key>
-  <string>${escapedRepoDir}</string>
+  <string>${escapeXml(content.workingDirectory)}</string>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
@@ -129,7 +183,7 @@ ${args.join("\n")}
   <key>ThrottleInterval</key>
   <integer>10</integer>
   <key>ExitTimeOut</key>
-  <integer>${LAUNCHD_MAX_EXIT_TIMEOUT_SECONDS}</integer>${userNameEntry}${envBlock}
+  <integer>${content.exitTimeoutSeconds}</integer>${userNameEntry}${envBlock}
   <key>StandardOutPath</key>
   <string>${stdoutLog}</string>
   <key>StandardErrorPath</key>
@@ -137,6 +191,12 @@ ${args.join("\n")}
 </dict>
 </plist>
 `;
+}
+
+// nested blocks repeat keys, indented deeper
+function jobNumber(printed: string, key: string): number | undefined {
+  const match = printed.match(new RegExp(`^\\t${key} = (-?\\d+)`, "m"));
+  return match === null ? undefined : parseInt(match[1], 10);
 }
 
 async function getUid(): Promise<string> {
@@ -149,24 +209,25 @@ async function getUid(): Promise<string> {
   return new TextDecoder().decode(result.stdout).trim();
 }
 
-export class LaunchdServiceScheduler implements ServiceScheduler {
-  readonly mode: LaunchdMode;
-
+export class LaunchdServiceScheduler<C> implements ServiceScheduler<C> {
   constructor(
-    mode: LaunchdMode = "agent",
+    readonly mode: LaunchdMode,
+    private readonly job: LaunchdServiceJob<C>,
     private readonly stopOptions: StopLoadedJobOptions = {},
-  ) {
-    this.mode = mode;
+  ) {}
+
+  private get plistPath(): string {
+    return plistPath(this.mode, this.job.label);
   }
 
-  async enable(config: ServiceConfig): Promise<void> {
+  async enable(config: C): Promise<void> {
     const domain = await this.launchctlDomain();
-    await stopLoadedJob(`${domain}/${LABEL}`, this.stopOptions);
+    await stopLoadedJob(`${domain}/${this.job.label}`, this.stopOptions);
 
-    const path = plistPathForMode(this.mode);
+    const path = this.plistPath;
     await Deno.mkdir(dirname(path), { recursive: true });
     await Deno.mkdir(serveLogDir(this.mode), { recursive: true });
-    await atomicWriteTextFile(path, buildServePlist(config, this.mode), {
+    await atomicWriteTextFile(path, this.job.render(config, this.mode), {
       mode: 0o600,
     });
 
@@ -174,53 +235,75 @@ export class LaunchdServiceScheduler implements ServiceScheduler {
   }
 
   async disable(): Promise<void> {
-    const path = plistPathForMode(this.mode);
+    const path = this.plistPath;
+    let installed = true;
     try {
       await Deno.stat(path);
     } catch {
-      return;
+      installed = false;
+    }
+    if (!installed && !this.job.awaitsExit) return;
+
+    const target = `${await this.launchctlDomain()}/${this.job.label}`;
+    if (this.job.awaitsExit) {
+      await stopLoadedJob(target, this.stopOptions);
+    } else {
+      await new Deno.Command("launchctl", {
+        args: ["bootout", target],
+        stdout: "null",
+        stderr: "null",
+      }).output();
     }
 
-    const domain = await this.launchctlDomain();
-    const cmd = new Deno.Command("launchctl", {
-      args: ["bootout", `${domain}/${LABEL}`],
-      stdout: "null",
-      stderr: "null",
-    });
-    await cmd.output();
-
-    await Deno.remove(path).catch(() => {});
+    try {
+      await Deno.remove(path);
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) {
+        throw markErrorPaths(
+          new UserError(
+            `The launchd job ${this.job.label} is still installed: ${path} could not be removed: ${
+              error instanceof Error ? error.message : String(error)
+            }${
+              this.mode === "daemon"
+                ? "\n\n  Option 1: Run with sudo for the system-wide service\n  Option 2: Use --user for the per-user service"
+                : ""
+            }`,
+          ),
+          [path],
+        );
+      }
+    }
   }
 
   async status(): Promise<ServiceStatus> {
-    const path = plistPathForMode(this.mode);
+    let enabled = true;
     try {
-      await Deno.stat(path);
+      await Deno.stat(this.plistPath);
     } catch {
-      return { enabled: false, running: false };
+      enabled = false;
     }
 
     const domain = await this.launchctlDomain();
     const cmd = new Deno.Command("launchctl", {
-      args: ["print", `${domain}/${LABEL}`],
+      args: ["print", `${domain}/${this.job.label}`],
       stdout: "piped",
       stderr: "null",
     });
     const result = await cmd.output();
     const output = new TextDecoder().decode(result.stdout);
 
-    const running = result.success;
-    let pid: number | undefined;
-    const pidMatch = output.match(/pid\s*=\s*(\d+)/);
-    if (pidMatch) {
-      pid = parseInt(pidMatch[1], 10);
-    }
+    if (!enabled && !result.success) return { enabled, running: false };
 
+    // a loaded job has no pid between a crash and its next start
+    const pid = jobNumber(output, "pid");
+    const lastExitCode = jobNumber(output, "last exit code");
     return {
-      enabled: true,
-      running,
+      enabled,
+      running: pid !== undefined,
       pid,
       logPath: serveLogDir(this.mode),
+      ...(lastExitCode === undefined ? {} : { lastExitCode }),
+      ...(enabled ? {} : { leftover: true }),
     };
   }
 
@@ -232,14 +315,14 @@ export class LaunchdServiceScheduler implements ServiceScheduler {
 
     const domain = await this.launchctlDomain();
     const cmd = new Deno.Command("launchctl", {
-      args: launchdKickstartArgs(domain, LABEL),
+      args: launchdKickstartArgs(domain, this.job.label),
       stdout: "null",
       stderr: "null",
     });
     const result = await cmd.output();
     if (!result.success) {
       throw new Error(
-        `launchctl kickstart ${LABEL} failed with exit code ${result.code}`,
+        `launchctl kickstart ${this.job.label} failed with exit code ${result.code}`,
       );
     }
     return "restarted";

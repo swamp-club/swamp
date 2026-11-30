@@ -2556,6 +2556,9 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   files, certificate contents, webhook secrets, datastore-dependent limits)
   still run only when the daemon starts. Linux without `systemctl` is refused with a
   pointer to file a feature request. Worker daemons have parallel schedulers.
+  A serve host has its own unit beside serve's, installed by `swamp serve host
+  daemon`: see
+  [serve workspaces §Running it as a service](../surfaces/serve-workspaces.md#running-it-as-a-service).
 
   **Stopping under launchd:** launchd allows at most 60 s between SIGTERM and
   SIGKILL whatever `ExitTimeOut` asks for (and kills at once on 0), so both
