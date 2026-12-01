@@ -559,3 +559,36 @@ Deno.test("ReadModelState: a state from before rebuild checkpoints migrates in p
     }
   });
 });
+
+Deno.test("ReadModelState.reset: an unreadable file's done mark goes with its record, so a rebuild reads it again; other done marks stay (swamp-club#5234)", async () => {
+  await withStatePath((path) => {
+    const state = ReadModelState.open(path);
+    const resume = { point: 1, boot: "boot-1" };
+    try {
+      state.beginLoad();
+      state.stageBase(baseEntries(2));
+      state.markLoadDone([
+        { namespace: "", record_key: "data/name-0/1/raw" },
+        { namespace: "", record_key: "data/name-1/1/raw" },
+      ], resume);
+      state.noteUnreadableAttempts([{
+        namespace: "",
+        recordKey: "data/name-1/1/raw",
+        partition: modelPartition().toString(),
+        seq: 0,
+        position: 1,
+        chunk: "c".repeat(64),
+        reason: "missing",
+        lastAttempt: new Date(0),
+      }]);
+      assertEquals(state.loadDoneCount(resume), 2);
+      state.reset(1);
+      assertEquals(state.loadDoneCount(resume), 1);
+      assertEquals(state.loadWrites(resume), [
+        { namespace: "", record_key: "data/name-1/1/raw" },
+      ]);
+    } finally {
+      state.close();
+    }
+  });
+});
