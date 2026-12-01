@@ -17,9 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertThrows } from "@std/assert";
+import { UserError } from "../domain/errors.ts";
+import { withMockedEnv } from "../infrastructure/persistence/path_test_helpers.ts";
 import { buildCommandTree } from "./mod.ts";
 import {
+  assertNotRedirected,
   promotedWorkspaceArgument,
   resolveStartupRepo,
   type StartupRepoDeps,
@@ -97,7 +100,7 @@ Deno.test("promotedWorkspaceArgument: no name is told apart from another command
   }
 });
 
-function deps(extensionsDir?: string): StartupRepoDeps & { asked: string[] } {
+function deps(): StartupRepoDeps & { asked: string[] } {
   const asked: string[] = [];
   return {
     asked,
@@ -107,7 +110,6 @@ function deps(extensionsDir?: string): StartupRepoDeps & { asked: string[] } {
         ? Promise.resolve("/work/edge")
         : Promise.reject(new Error("no such workspace"));
     },
-    ...(extensionsDir === undefined ? {} : { extensionsDir }),
   };
 }
 
@@ -120,20 +122,6 @@ Deno.test("resolveStartupRepo: a promote starts in the folder the registry names
       deps(),
     ),
     { kind: "workspace", name: "edge", repoDir: "/work/edge" },
-  );
-  assertEquals(
-    await resolveStartupRepo(
-      tree,
-      ["workspace", "promote", "edge"],
-      "/cwd",
-      deps("/ext"),
-    ),
-    {
-      kind: "workspace",
-      name: "edge",
-      repoDir: "/work/edge",
-      extensionsDir: "/ext",
-    },
   );
 });
 
@@ -181,5 +169,46 @@ Deno.test("resolveStartupRepo: without a command tree, as for a hook or help, it
       deps(),
     ),
     { kind: "current", repoDir: "/cwd" },
+  );
+});
+
+Deno.test("resolveStartupRepo: a variable that would redirect the workspace opens nothing, and an empty one does not count", async () => {
+  const args = ["workspace", "promote", "edge"];
+  for (
+    const name of [
+      "SWAMP_DATASTORE",
+      "SWAMP_DATASTORES_DIR",
+      "SWAMP_MODELS_DIR",
+      "SWAMP_BEHAVIORS_DIR",
+      "SWAMP_VAULTS_DIR",
+      "SWAMP_REPORTS_DIR",
+      "SWAMP_WEBHOOKS_DIR",
+      "SWAMP_WORKFLOWS_DIR",
+      "SWAMP_EXTENSIONS_DIR",
+    ]
+  ) {
+    const asked = deps();
+    await withMockedEnv({ [name]: "/elsewhere" }, async () => {
+      assertEquals(await resolveStartupRepo(tree, args, "/cwd", asked), {
+        kind: "none",
+      });
+      assertEquals(asked.asked, []);
+      const error = assertThrows(() => assertNotRedirected(), UserError, name);
+      assertEquals(error.code, "redirected_by_environment");
+      assertEquals(error.message.includes("/elsewhere"), false);
+    });
+    await withMockedEnv({ [name]: "" }, () => assertNotRedirected());
+  }
+});
+
+Deno.test("resolveStartupRepo: the same variables leave every other command as before", async () => {
+  await withMockedEnv(
+    { SWAMP_DATASTORE: "filesystem:/elsewhere" },
+    async () => {
+      assertEquals(
+        await resolveStartupRepo(tree, ["model", "get", "x"], "/cwd", deps()),
+        { kind: "current", repoDir: "/cwd" },
+      );
+    },
   );
 });

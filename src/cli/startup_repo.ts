@@ -17,11 +17,46 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { UserError } from "../domain/errors.ts";
+import {
+  BEHAVIORS_DIR_ENV_VAR,
+  MODELS_DIR_ENV_VAR,
+} from "../domain/terminology/behavior_aliases.ts";
 import { processRuntimeSlot } from "../infrastructure/runtime/process_runtime.ts";
 import type { AnyCommand } from "./cli_schema.ts";
 import { optionConsumesNext } from "./telemetry_invocation.ts";
 
-const PROMOTE_PATH = "workspace promote";
+export const PROMOTE_COMMAND_PATH: readonly string[] = ["workspace", "promote"];
+
+/** each would read another place as the named workspace */
+const REDIRECTING_VARIABLES: readonly string[] = [
+  "SWAMP_DATASTORE",
+  "SWAMP_DATASTORES_DIR",
+  MODELS_DIR_ENV_VAR,
+  BEHAVIORS_DIR_ENV_VAR,
+  "SWAMP_VAULTS_DIR",
+  "SWAMP_REPORTS_DIR",
+  "SWAMP_WEBHOOKS_DIR",
+  "SWAMP_WORKFLOWS_DIR",
+  "SWAMP_EXTENSIONS_DIR",
+];
+
+function redirectingVariables(): string[] {
+  return REDIRECTING_VARIABLES.filter((name) => Deno.env.get(name));
+}
+
+export function assertNotRedirected(): void {
+  const set = redirectingVariables();
+  if (set.length === 0) return;
+  throw new UserError(
+    `A workspace is promoted from its own folder, and the environment sets ${
+      set.join(", ")
+    }, which would read another place as the workspace. Unset ${
+      set.length === 1 ? "it" : "them"
+    } and run this again.`,
+    "redirected_by_environment",
+  );
+}
 
 /** the repo whose marker, sources and extensions this process starts with */
 export type StartupRepo =
@@ -30,7 +65,6 @@ export type StartupRepo =
     readonly kind: "workspace";
     readonly repoDir: string;
     readonly name: string;
-    readonly extensionsDir?: string;
   }
   /** a promote that names no usable workspace: no repo's extensions are loaded */
   | { readonly kind: "none" };
@@ -80,13 +114,14 @@ export function promotedWorkspaceArgument(
     }
     name ??= arg;
   }
-  return path.join(" ") === PROMOTE_PATH ? { name } : undefined;
+  return path.join(" ") === PROMOTE_COMMAND_PATH.join(" ")
+    ? { name }
+    : undefined;
 }
 
 export interface StartupRepoDeps {
   /** throws when the registry names no repo for the workspace */
   readonly workspaceFolder: (name: string) => Promise<string>;
-  readonly extensionsDir?: string;
 }
 
 /** never throws and never falls back to another repo: the command reports why */
@@ -98,15 +133,14 @@ export async function resolveStartupRepo(
 ): Promise<StartupRepo> {
   const promoted = root && promotedWorkspaceArgument(root, args);
   if (promoted === undefined) return { kind: "current", repoDir };
-  if (promoted.name === undefined) return { kind: "none" };
+  if (promoted.name === undefined || redirectingVariables().length > 0) {
+    return { kind: "none" };
+  }
   try {
     return {
       kind: "workspace",
       name: promoted.name,
       repoDir: await deps.workspaceFolder(promoted.name),
-      ...(deps.extensionsDir === undefined
-        ? {}
-        : { extensionsDir: deps.extensionsDir }),
     };
   } catch {
     return { kind: "none" };

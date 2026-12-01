@@ -348,7 +348,7 @@ Deno.test("createPromotionServer: close closes the session", async () => {
 
 const HOSTED = {
   name: "edge",
-  address: "https://h/edge",
+  address: "https://h/w/edge",
   wanted: "running",
   state: "fai\x07led",
   restarts: 2,
@@ -359,7 +359,7 @@ Deno.test("createPromotionHost: asks for the workspace and prints no control cha
   const { session, sent } = fakeSession({ data: HOSTED });
   assertEquals(await createPromotionHost(session).getWorkspace("edge"), {
     name: "edge",
-    address: "https://h/edge",
+    address: "https://h/w/edge",
     wanted: "running",
     state: "fai led",
     reason: "crashed",
@@ -377,4 +377,33 @@ Deno.test("createPromotionHost: refuses a malformed name before sending and an a
     UserError,
   );
   assertEquals(error.code, WRONG_WORKSPACE_CODE);
+});
+
+Deno.test("createPromotionHost: takes a workspace only at the path the address given puts it, whatever the host's name", async () => {
+  const ask = (server: string, address: string) => {
+    const { session } = fakeSession({ data: { ...HOSTED, address } });
+    return createPromotionHost({ ...session, server } as PromotionSession)
+      .getWorkspace("edge");
+  };
+  for (
+    const [server, address] of [
+      ["http://127.0.0.1:8080", "https://public.example/w/edge"],
+      ["http://127.0.0.1:8080", "https://public.example/w/edge/"],
+      ["https://h/swamp", "https://h/swamp/w/edge"],
+    ]
+  ) assertEquals((await ask(server, address)).address, address);
+  for (
+    const [server, address] of [
+      ["https://h/foo", "https://h/w/edge"],
+      ["https://h/W/edge", "https://h/w/edge"],
+      ["https://h//w//edge", "https://h/w/edge"],
+      ["https://h/%77/edge", "https://h/w/edge"],
+      ["https://h", "https://h/swamp/w/edge"],
+      ["https://h", "not an address"],
+      ["https://h", ""],
+    ]
+  ) {
+    const error = await assertRejects(() => ask(server, address), UserError);
+    assertEquals(error.code, WRONG_WORKSPACE_CODE);
+  }
 });

@@ -451,7 +451,11 @@ was sent to it. A repo whose marker has no repoId has no usable record.
 
 `--server` is the host's address, and a workspace's is refused. It is normalized
 once, and that one form keys the record, finds the tokens and gives the
-workspace's address as `<host>/w/<name>`, never one a serve answers.
+workspace's address as `<host>/w/<name>`, never one a serve answers. The path of
+the address `workspace.get` answers must be the path of that one. A root answers
+requests on any path, and a path under it that names no workspace reaches the
+root's own serve, so a stray path would compare with the root workspace. Only
+the path is compared, since a host may be reached by another name.
 
 The local workspace is collected, and refused, before any request. Then
 `workspace.get` comes first: a workspace in no usable record is `already_exists`
@@ -563,6 +567,14 @@ Startup finds the name with the command's own option definitions. A workspace it
 cannot use loads nothing, and never the current repo's types. The command then
 checks that it started in the folder the registry names. Nothing is installed:
 no auto-resolver is set.
+
+The workspace's items come from its own marker alone. A command in a v3 checkout
+takes a serve that `SWAMP_SERVE_URL` or `SWAMP_SERVER_URL` names as its
+datastore's upstream. This one does not, since the variables also pair a host
+with its token and would give the items of that serve's repo. The variables that
+set a repo's datastore or its extension and workflow dirs refuse the command
+before anything is opened, since they were set for another repo, and opening a
+datastore rewrites the workspace's materialized config.
 
 A dry run exits 0 when it completes, whatever it found, and 1 when it stops. It
 changes no item and no record. Signing in can save a workspace token, and

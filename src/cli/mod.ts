@@ -318,11 +318,12 @@ import {
   setLockProgressQuiet,
   setServeOfflineOutputMode,
 } from "./repo_context.ts";
+import { ownExtensionDirs } from "./extension_code_dirs.ts";
 import {
-  assertOutsideDataDir,
-  ownExtensionDirs,
-} from "./extension_code_dirs.ts";
-import { resolveStartupRepo, setStartupRepo } from "./startup_repo.ts";
+  PROMOTE_COMMAND_PATH,
+  resolveStartupRepo,
+  setStartupRepo,
+} from "./startup_repo.ts";
 import { resolveWorkflowsDir } from "./resolve_workflows_dir.ts";
 export { resolveWorkflowsDir };
 import { resolveVaultsDir } from "./resolve_vaults_dir.ts";
@@ -2261,7 +2262,16 @@ async function runInvocation(
   }
 
   if (extensionsDir !== undefined) {
-    assertOutsideDataDir(extensionsDir, repoDir);
+    const swampDataDir = join(repoDir, ".swamp");
+    if (
+      extensionsDir === swampDataDir ||
+      extensionsDir.startsWith(swampDataDir + "/") ||
+      extensionsDir.startsWith(swampDataDir + "\\")
+    ) {
+      throw new UserError(
+        "--extensions-dir must not point inside the .swamp data directory",
+      );
+    }
     try {
       const stat = await Deno.stat(extensionsDir);
       if (!stat.isDirectory) {
@@ -2429,9 +2439,12 @@ async function runInvocation(
     gateTiming === "exempt" ? undefined : commandTree,
     args,
     repoDir,
-    { workspaceFolder: startupWorkspaceFolder, extensionsDir },
+    { workspaceFolder: startupWorkspaceFolder },
   );
   setStartupRepo(startupRepo);
+  if (startupRepo.kind === "workspace") {
+    setServeUpstreamCommandPath(PROMOTE_COMMAND_PATH);
+  }
   // undefined for a promote that names no usable workspace
   const startupRepoDir = startupRepo.kind === "none"
     ? undefined
@@ -2500,7 +2513,9 @@ async function runInvocation(
             resolvedSources,
             deferredWarnings,
             quiet: isQuietFromArgs(args),
-            extensionsDir,
+            extensionsDir: startupRepo.kind === "current"
+              ? extensionsDir
+              : undefined,
             thinClient: startupRepo.kind === "current" &&
               isThinClientCommand(
                 commandInfo,

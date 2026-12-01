@@ -89,7 +89,13 @@ interface Promote {
   run(
     options?:
       & Partial<PromoteHostOptions>
-      & { existing?: boolean; requestedName?: string; record?: Recorded },
+      & {
+        existing?: boolean;
+        requestedName?: string;
+        record?: Recorded;
+        /** added to the host's address */
+        path?: string;
+      },
   ): Promise<Outcome & { host: PromoteHost }>;
 }
 
@@ -223,6 +229,7 @@ async function withPromote(fn: (p: Promote) => Promise<void>): Promise<void> {
               existing = true,
               requestedName,
               record,
+              path = "",
               ...hostOptions
             } = {}) => {
               const host = startPromoteHost({
@@ -238,7 +245,7 @@ async function withPromote(fn: (p: Promote) => Promise<void>): Promise<void> {
               const before = [await contents(dir), await contents(config)];
               const outcome = await promote(
                 dir,
-                host.address,
+                `${host.address}${path}`,
                 existing,
                 requestedName,
               );
@@ -575,6 +582,18 @@ Deno.test("workspace promote --dry-run: a token in the env that --server binds t
       assert(data);
       assertEquals(host.upgrades, ["/", "/w/edge"]);
       assertEquals(host.credentials, ["Bearer ops.hunter2", ""]);
+    }
+  });
+});
+
+Deno.test("workspace promote --dry-run: a path that is not the host's stops before anything is compared with the root", async () => {
+  await withPromote(async (p) => {
+    await p.behavior("here", "dns", zone("a"));
+    for (const path of ["/foo", "/W/edge", "//w//edge"]) {
+      const { error, host } = await p.run({ path });
+      assertEquals(error?.code, "wrong_workspace", path);
+      assertEquals(host.upgrades.length, 1);
+      assertEquals(host.requests, ["workspace.get"]);
     }
   });
 });

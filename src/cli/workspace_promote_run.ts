@@ -35,10 +35,7 @@ import {
 import { workspacePromote } from "../libswamp/workspace/promote.ts";
 import { createWorkspacePromoteHandlers } from "../presentation/renderers/workspace_promote.ts";
 import type { CommandContext } from "./context.ts";
-import {
-  assertOutsideDataDir,
-  extensionCodeDirs,
-} from "./extension_code_dirs.ts";
+import { extensionCodeDirs } from "./extension_code_dirs.ts";
 import {
   createPromotionHost,
   createPromotionServer,
@@ -50,7 +47,11 @@ import {
   requireInitializedRepoReadOnly,
   resolveManagedConfigPaths,
 } from "./repo_context.ts";
-import { getStartupRepo, type StartupRepo } from "./startup_repo.ts";
+import {
+  assertNotRedirected,
+  getStartupRepo,
+  type StartupRepo,
+} from "./startup_repo.ts";
 import { workspaceFolder } from "./workspace_folder.ts";
 
 import "../domain/models/models.ts";
@@ -116,6 +117,7 @@ export async function runWorkspacePromote(
   options: WorkspacePromoteOptions,
 ): Promise<void> {
   const { workspace, requestedName, existing } = options;
+  assertNotRedirected();
   const serverAddress = promotionHostAddress(options.server);
   const folder = await workspaceFolder(workspace);
   const startup = requireStartedIn(getStartupRepo(), workspace, folder);
@@ -153,15 +155,12 @@ export async function runWorkspacePromote(
 }
 
 async function openWorkspace(
-  { repoDir: startDir, extensionsDir }: StartupRepo & { kind: "workspace" },
+  { repoDir: startDir }: StartupRepo & { kind: "workspace" },
   ctx: ReturnType<typeof createLibSwampContext>,
 ): Promise<{
   repoId: string | undefined;
   collectionDeps: PromotionCollectionDeps;
 }> {
-  if (extensionsDir !== undefined) {
-    assertOutsideDataDir(extensionsDir, startDir);
-  }
   const { repoDir, marker, repoContext } = await requireInitializedRepoReadOnly(
     { repoDir: startDir, outputMode: "json" },
   );
@@ -180,11 +179,7 @@ async function openWorkspace(
       repoDir,
       lockfilePath,
       ...(localLockfilePath === undefined ? {} : { localLockfilePath }),
-      codeDirs: extensionCodeDirs({
-        repoDir,
-        marker,
-        ...(extensionsDir === undefined ? {} : { extensionsDir }),
-      }),
+      codeDirs: extensionCodeDirs({ repoDir, marker }),
       types: typesOfRegistries(modelRegistry, vaultTypeRegistry),
       definitions: repoContext.definitionRepo,
       vaults: repoContext.vaultConfigRepo,

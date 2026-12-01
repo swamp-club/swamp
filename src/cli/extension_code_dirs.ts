@@ -17,8 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { isAbsolute, join, resolve } from "@std/path";
-import { UserError } from "../domain/errors.ts";
+import { isAbsolute, resolve } from "@std/path";
 import type { ExtensionKind } from "../domain/repo/swamp_sources.ts";
 import type { RepoMarkerData } from "../infrastructure/persistence/repo_marker_repository.ts";
 import { rebaseOntoRepoDir } from "./context.ts";
@@ -86,20 +85,4 @@ export function extensionCodeDirs(
       ? workflowsDir
       : resolve(options.repoDir, workflowsDir),
   };
-}
-
-export function assertOutsideDataDir(
-  extensionsDir: string,
-  repoDir: string,
-): void {
-  const swampDataDir = join(repoDir, ".swamp");
-  if (
-    extensionsDir === swampDataDir ||
-    extensionsDir.startsWith(swampDataDir + "/") ||
-    extensionsDir.startsWith(swampDataDir + "\\")
-  ) {
-    throw new UserError(
-      "--extensions-dir must not point inside the .swamp data directory",
-    );
-  }
 }
