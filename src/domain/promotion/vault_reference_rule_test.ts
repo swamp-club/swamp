@@ -271,6 +271,72 @@ Deno.test("refusedSensitivePaths: a global that fills a method's sensitive argum
   );
 });
 
+Deno.test("refusedSensitivePaths: a global schema that reshapes its arguments can fill a method's sensitive one under another name", () => {
+  const object = z.object({ bearer: z.string(), region: z.string() });
+  const rename = z.object({ token: z.string() });
+  for (
+    const globals of [
+      object.transform(({ bearer }) => ({ token: bearer })),
+      z.preprocess((value) => value, rename),
+      object.transform(({ bearer }) => ({ token: bearer })).pipe(rename),
+    ]
+  ) {
+    const type = typeOf(SCALAR, globals);
+    assertEquals(
+      refusedSensitivePaths(
+        behavior({ globalArguments: { bearer: "hunter2" } }),
+        type,
+      ),
+      ["globalArguments.bearer"],
+    );
+    assertEquals(
+      refusedSensitivePaths(
+        behavior({ globalArguments: { bearer: REFERENCE } }),
+        type,
+      ),
+      [],
+    );
+    assertEquals(
+      refusedSensitivePaths(
+        behavior({ inputs: { properties: { bearer: { default: "x" } } } }),
+        type,
+      ),
+      ["inputs.bearer.default"],
+    );
+    assertEquals(
+      refusedSensitivePaths(
+        behavior({ globalArguments: { bearer: "x" } }),
+        typeOf(z.object({ name: z.string() }), globals),
+      ),
+      [],
+    );
+  }
+});
+
+Deno.test("refusedSensitivePaths: a transform on one global is judged by its own name alone", () => {
+  const globals = z.object({
+    auth: z.string().transform((token) => ({ token })),
+    region: z.string().transform((value) => value.toLowerCase()),
+  });
+  const method = z.object({
+    auth: z.union([z.string(), z.object({ token: sensitive() })]),
+  });
+  assertEquals(
+    refusedSensitivePaths(
+      behavior({ globalArguments: { auth: "hunter2", region: "US" } }),
+      typeOf(method, globals),
+    ),
+    ["globalArguments.auth"],
+  );
+  assertEquals(
+    refusedSensitivePaths(
+      behavior({ globalArguments: { auth: REFERENCE, region: "US" } }),
+      typeOf(method, globals),
+    ),
+    [],
+  );
+});
+
 Deno.test("refusedSensitivePaths: a key inside a global one schema marks whole is not named by another schema", () => {
   const entries = z.object({ map: z.record(z.string(), sensitive()) });
   const whole = z.object({

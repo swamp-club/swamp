@@ -282,7 +282,7 @@ export function findSensitiveArgumentValues(
   });
 }
 
-/** whether an argument of this name is sensitive or holds a sensitive field */
+/** whether an argument of this name may be, or hold, a sensitive field */
 export function isSensitiveArgument(
   schema: z.ZodTypeAny,
   name: string,

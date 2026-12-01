@@ -110,9 +110,11 @@ against every member, since it can resolve to any of them.
 
 A run fills a method argument from the global of its name
 (`src/domain/models/method_execution_service.ts`), so globals are checked
-against every method's schema too, except a record's, which takes none. Where a
-pipe at the root of a schema may carry any argument into a sensitive field,
-every argument counts, and a nested one is judged as one value.
+against every method's schema too, except a record's, which takes none. It
+parses the globals first, so a global schema that reshapes its arguments counts
+as a pipe into each method's. Where a pipe at the root of a schema may carry any
+argument into a sensitive field, every argument counts, and a nested one is
+judged as one value.
 
 An input's default is applied before the arguments are resolved
 (`src/libswamp/models/run.ts`), and an input can supply the argument it shares a

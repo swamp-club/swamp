@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { z } from "zod";
 import { UserError } from "../errors.ts";
 import type { DefinitionData } from "../definitions/definition.ts";
 import { matchSingleExpression } from "../expressions/expression_scanner.ts";
@@ -33,7 +34,11 @@ import {
   appendKey,
   type ValueWithMetadata,
 } from "../models/zod_field_metadata.ts";
-import { isRecordSchema } from "../models/zod_type_coercion.ts";
+import {
+  getObjectShape,
+  isRecordSchema,
+  schemaTransformsValues,
+} from "../models/zod_type_coercion.ts";
 import type { PromotionItem } from "./promotion_item.ts";
 
 export type BehaviorSchemas = Pick<
@@ -81,7 +86,10 @@ export function refusedSensitivePaths(
   const behavior = item.content as unknown as DefinitionData;
   const methodSchemas = Object.values(type.methods).map((m) => m.arguments);
   const globalSchemas = type.globalArguments ? [type.globalArguments] : [];
-  const schemas = [...globalSchemas, ...methodSchemas];
+  const fillSchemas = methodSchemas
+    .filter((schema) => !isRecordSchema(schema))
+    .map((schema) => fillSchema(type.globalArguments, schema));
+  const schemas = [...globalSchemas, ...methodSchemas, ...fillSchemas];
   const refused = new Set<string>();
   const refuse = (paths: readonly string[]) => {
     for (const path of paths) refused.add(path);
@@ -89,12 +97,12 @@ export function refusedSensitivePaths(
 
   // a run fills a method argument from the global of its name, except for records
   refuse(refusedArguments(
-    [
-      ...globalSchemas,
-      ...methodSchemas.filter((schema) => !isRecordSchema(schema)),
-    ],
+    [...globalSchemas, ...fillSchemas],
     behavior.globalArguments,
     "globalArguments",
+    (name) =>
+      transformsGlobal(type.globalArguments, name) &&
+      fillSchemas.some((schema) => isSensitiveArgument(schema, name)),
   ));
 
   for (const [name, { arguments: args }] of Object.entries(behavior.methods)) {
@@ -119,19 +127,46 @@ export function refusedSensitivePaths(
   return [...refused];
 }
 
+// globals are parsed before they fill, so a root that reshapes is a pipe
+function fillSchema(
+  globals: ArgumentsSchema | undefined,
+  method: ArgumentsSchema,
+): ArgumentsSchema {
+  return globals !== undefined && getObjectShape(globals) === undefined &&
+      schemaTransformsValues(globals)
+    ? z.pipe(globals, method)
+    : method;
+}
+
+function transformsGlobal(
+  globals: ArgumentsSchema | undefined,
+  name: string,
+): boolean {
+  if (globals === undefined) return false;
+  const shape = getObjectShape(globals) ?? {};
+  return schemaTransformsValues(
+    Object.hasOwn(shape, name) ? shape[name] : globals,
+  );
+}
+
 function refusedArguments(
   schemas: readonly ArgumentsSchema[],
   args: Record<string, unknown>,
   base: string,
+  judgedWhole: (name: string) => boolean = () => false,
 ): string[] {
-  const refused = schemas
+  const whole = Object.entries(args)
+    .filter(([name]) => judgedWhole(name))
+    .map(([name, value]) => ({ keys: [name], value }));
+  const found = schemas
     .flatMap((schema) => findSensitiveArgumentValues(schema, args))
     // arguments a root pipe may carry anywhere are judged one by one
     .flatMap<Pick<ValueWithMetadata, "keys" | "value">>((found) =>
       found.rawInput && found.keys.length === 0
         ? Object.entries(args).map(([key, value]) => ({ keys: [key], value }))
         : [found]
-    )
+    );
+  const refused = [...whole, ...found]
     .filter(({ value }) => !holdsOnlyVaultReferences(value));
   const places = new Set(refused.map(({ keys }) => JSON.stringify(keys)));
   return refused
