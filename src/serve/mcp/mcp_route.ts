@@ -266,15 +266,15 @@ async function forwardWriteToLeader(
   );
   if (forwarding === undefined) return replay;
   const response = await forwarding;
-  if (response.ok && ctx.feedBarrier) {
-    // a failed or slow barrier costs a stale local read, not the write's reply
-    // a JSON-RPC 200 may carry a refusal, so no write waits on it unbounded
-    await withDeadline(
-      ctx.feedBarrier().catch(() => {}),
-      FORWARDED_BARRIER_MS,
-    );
-  }
-  return response;
+  if (!response.ok || !ctx.feedBarrier) return response;
+  // an SSE reply starts before the tool runs, so the barrier waits for its end
+  const body = await response.arrayBuffer();
+  // a JSON-RPC 200 may carry a refusal, so no write waits on it unbounded
+  await withDeadline(ctx.feedBarrier().catch(() => {}), FORWARDED_BARRIER_MS);
+  return new Response(body, {
+    status: response.status,
+    headers: response.headers,
+  });
 }
 
 function writeToolCalled(bytes: Uint8Array): string | undefined {

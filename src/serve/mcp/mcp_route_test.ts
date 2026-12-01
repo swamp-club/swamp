@@ -754,3 +754,41 @@ Deno.test("mcp route: on a follower with no leader link, a write is not forwarde
   assertEquals(response.status, 401);
   assertEquals((await response.text()).includes("leader.acme.internal"), false);
 });
+
+Deno.test("mcp route: a forwarded write's reply is read to its end before the feed barrier, so an SSE reply cannot pass it early", async () => {
+  const order: string[] = [];
+  const ctx = runningCtx({
+    followerGate: {
+      role: "follower",
+      leader: () => undefined,
+      isStale: () => false,
+    },
+    leaderLink: {
+      forward: () =>
+        Promise.resolve(
+          new Response(
+            new ReadableStream({
+              // pulled only when read, so the order shows who read it first
+              pull(controller) {
+                order.push("body");
+                controller.enqueue(new TextEncoder().encode("data: {}\n\n"));
+                controller.close();
+              },
+            }, { highWaterMark: 0 }),
+            { status: 200, headers: { "content-type": "text/event-stream" } },
+          ),
+        ),
+    },
+    feedBarrier: () => {
+      order.push("barrier");
+      return Promise.resolve();
+    },
+  });
+  const response = await routeOf({ ctx }).handle(
+    call("workflow_run", { workflow: "deploy" }),
+    uniqueIp(),
+  );
+  assertEquals(await response.text(), "data: {}\n\n");
+  assertEquals(response.headers.get("content-type"), "text/event-stream");
+  assertEquals(order, ["body", "barrier"]);
+});
