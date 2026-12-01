@@ -6796,3 +6796,126 @@ Deno.test("SqliteReadModel.catchUp: a lazy base load killed without cleanup resu
     }
   });
 });
+
+Deno.test("SqliteReadModel.catchUp: a base load killed without cleanup keeps each unreadable file's record and resumes past it, asking for no missing chunk again (swamp-club#5234)", async () => {
+  await withEnv(async (env) => {
+    const storage = new MemoryStorage();
+    const chunks = new ChunkStore(storage);
+    const names = 20;
+    const missing = new Set<string>();
+    for (let i = 0; i < names; i++) {
+      const name = `u${String(i).padStart(2, "0")}`;
+      const blob = await chunks.write(
+        SOLO_NAMESPACE,
+        new Uint8Array(20_000).fill(i + 1),
+        signal(),
+      );
+      // every other file's body is gone from storage, so it cannot be read
+      if (i % 2 === 1) {
+        for (const hash of hashesOf(blob)) {
+          missing.add(hash);
+          for (const key of [...storage.chunks.keys()]) {
+            if (key.endsWith(`/${hash}`)) storage.chunks.delete(key);
+          }
+        }
+      }
+      await env.append(i + 1, "", [
+        await blobPut(name, 1, blob),
+        versionOp(name, 1),
+      ]);
+    }
+    await env.store.compactHistory(Number.MAX_SAFE_INTEGER);
+    const asked: string[] = [];
+    const get = storage.get.bind(storage);
+    storage.get = (namespace, sha256, signal) => {
+      if (missing.has(sha256)) asked.push(sha256);
+      return get(namespace, sha256, signal);
+    };
+    const stateDir = readModelStateDir(env.repoDir);
+    const killed = await Deno.makeTempDir({ prefix: "swamp-killed-unread-" });
+    const files = [READ_MODEL_STATE_FILE, `${READ_MODEL_STATE_FILE}-wal`];
+    const options = {
+      chunkStore: chunks,
+      pooledWrites: 1,
+      bootIdentity: () => Promise.resolve("boot-1"),
+      rebuildSteps: { doneFlushMs: 0 },
+    };
+    try {
+      const stop = new AbortController();
+      let writes = 0;
+      const first = env.open({
+        ...options,
+        writeBatch: () => {
+          const batch = new DurableWriteBatch({ sync: false });
+          const write = batch.write.bind(batch);
+          batch.write = (...args) => {
+            if (++writes === 6) {
+              // what a killed process leaves: the state as it stands now
+              for (const name of files) {
+                Deno.copyFileSync(join(stateDir, name), join(killed, name));
+              }
+              stop.abort(new Error("killed"));
+            }
+            return write(...args);
+          };
+          return batch;
+        },
+      });
+      try {
+        // a stopped catch-up may end quietly; the kill is what counts
+        await first.catchUp(stop.signal).catch(() => {});
+      } finally {
+        await first.close();
+      }
+      assert(stop.signal.aborted, `the load wrote only ${writes} files`);
+      await Deno.remove(join(stateDir, `${READ_MODEL_STATE_FILE}-shm`))
+        .catch(() => {});
+      for (const name of files) {
+        Deno.copyFileSync(join(killed, name), join(stateDir, name));
+      }
+      const before = stateDb(env);
+      let kept: string[];
+      try {
+        kept =
+          (before.prepare("SELECT chunk FROM unreadable_records").all() as {
+            chunk: string | null;
+          }[]).flatMap((row) => row.chunk === null ? [] : [row.chunk]);
+      } finally {
+        before.close();
+      }
+      assert(kept.length > 0, "the killed load kept unreadable records");
+
+      asked.length = 0;
+      const resumed = env.open(options);
+      try {
+        await resumed.catchUp(signal());
+        assert(resumed.isComplete());
+      } finally {
+        await resumed.close();
+      }
+      assertEquals(
+        asked.filter((hash) => kept.includes(hash)),
+        [],
+        "the resumed load asked again for a body it knew was missing",
+      );
+      const after = stateDb(env);
+      try {
+        assertEquals(
+          (after.prepare("SELECT COUNT(*) AS n FROM unreadable_records")
+            .get() as {
+              n: number;
+            }).n,
+          names / 2,
+        );
+      } finally {
+        after.close();
+      }
+      for (let i = 0; i < names; i += 2) {
+        const name = `u${String(i).padStart(2, "0")}`;
+        assert(await readOrAbsent(env.contentPath("", name, 1)) !== undefined);
+      }
+    } finally {
+      await Deno.remove(killed, { recursive: true });
+    }
+  });
+});

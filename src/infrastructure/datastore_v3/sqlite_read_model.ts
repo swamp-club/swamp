@@ -5603,6 +5603,7 @@ export class SqliteReadModel implements ReadModel {
     const done: LoadKey[] = [];
     const removed: LoadKey[] = [];
     const owed: OwedFile[] = [];
+    const kept: StoredUnreadableRecord[] = [];
     let landedCount = 0;
     let flushed = performance.now();
     // a file joins the done list only once its own write has landed, pooled or
@@ -5617,6 +5618,9 @@ export class SqliteReadModel implements ReadModel {
       if (due || owed.length >= LOAD_DONE_FLUSH) {
         this.#state.oweFiles(owed);
         owed.length = 0;
+      }
+      if (due || kept.length >= LOAD_DONE_FLUSH) {
+        this.#state.noteUnreadableAttempts(kept.splice(0));
       }
       const written = this.#writtenBuffer;
       if (
@@ -5673,6 +5677,15 @@ export class SqliteReadModel implements ReadModel {
             (index + 1) / removals.length,
           );
         },
+        (record) => {
+          // settled once its unreadable record is kept, which recordDone saves first
+          kept.push(record);
+          done.push({
+            namespace: record.namespace,
+            record_key: record.recordKey,
+          });
+          recordDone(false);
+        },
       );
       await this.#drainPool();
     } catch (error) {
@@ -5705,6 +5718,7 @@ export class SqliteReadModel implements ReadModel {
     landed: (key: LoadKey) => void,
     owe: (file: OwedFile) => void,
     gone: (key: LoadKey, index: number) => void,
+    unreadableKept: (record: StoredUnreadableRecord) => void,
   ): Promise<{ unreadable: StoredUnreadableRecord[]; skipped: Set<string> }> {
     for (let index = 0; index < removals.length; index++) {
       const { namespace, record_key } = removals[index];
@@ -5756,6 +5770,7 @@ export class SqliteReadModel implements ReadModel {
           landed,
           owe,
           baseItem,
+          unreadableKept,
         );
       } finally {
         const targets = this.#targets;
@@ -5775,6 +5790,7 @@ export class SqliteReadModel implements ReadModel {
     landed: (key: LoadKey) => void,
     owe: (file: OwedFile) => void,
     baseItem: (namespace: string, record_key: string) => TargetItem,
+    unreadableKept: (record: StoredUnreadableRecord) => void,
   ): Promise<void> {
     for (const { namespace, record_key } of writes) {
       signal.throwIfAborted();
@@ -5861,16 +5877,15 @@ export class SqliteReadModel implements ReadModel {
         ) {
           throw error;
         }
-        unreadable.push(
-          await this.#unreadable(
-            namespace,
-            record_key,
-            withAccess({ ...source, position: owner.mark }, content.access),
-            content.blob,
-            error,
-            signal,
-          ),
+        const record = await this.#unreadable(
+          namespace,
+          record_key,
+          withAccess({ ...source, position: owner.mark }, content.access),
+          content.blob,
+          error,
+          signal,
         );
+        unreadable.push(record);
         await this.#removeRecord(
           namespace,
           record_key,
@@ -5879,6 +5894,7 @@ export class SqliteReadModel implements ReadModel {
           signal,
           source,
         );
+        unreadableKept(record);
       }
     }
   }

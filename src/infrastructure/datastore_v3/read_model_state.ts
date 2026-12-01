@@ -1306,6 +1306,11 @@ export class ReadModelState {
             "SELECT namespace, record_key FROM unsynced_keys;",
         );
       }
+      // an unreadable file is done only while its record stands
+      this.#db.exec(
+        "DELETE FROM load_done WHERE EXISTS (SELECT 1 FROM unreadable_records AS u " +
+          "WHERE u.namespace = load_done.namespace AND u.record_key = load_done.record_key);",
+      );
       this.#db.exec(
         "DELETE FROM partition_progress; DELETE FROM live_records; DELETE FROM data_versions; DELETE FROM materialised_keys; DELETE FROM meta; DELETE FROM unsynced_keys; DELETE FROM unsynced_boot; DELETE FROM unreadable_records; DELETE FROM written_files;",
       );
