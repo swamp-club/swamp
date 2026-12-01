@@ -273,9 +273,25 @@ export async function v3DirectWriteRefusal(
   wayOut?: (ownerAddress: string) => string,
 ): Promise<DatastoreClaimedError | undefined> {
   const path = v3CommitsDbPath(config.path, repoDir);
+  try {
+    // claims are written under the lease, so none lands while this process holds a current one
+    await ensureV3CopyCurrent(repoDir, config, "read", {
+      recheck: !holdsCurrentV3WriterLease(config.path),
+    });
+  } catch (error) {
+    // a refusal already says nothing changed and carries its own code
+    if (error instanceof UserError) throw error;
+    throw markErrorPaths(
+      new UserError(
+        `Could not bring this checkout's copy of the v3 datastore at ${config.path} up to date to read whether it is claimed: ${
+          errorMessage(error).replace(/\.+$/, "")
+        }. Nothing was changed; run the command again.`,
+      ),
+      [config.path],
+    );
+  }
   let owner: DatastoreOwner | undefined;
   try {
-    await ensureV3CopyCurrent(repoDir, config, "read");
     owner = readDatastoreOwnerStrict(path);
   } catch (error) {
     throw markErrorPaths(
@@ -303,7 +319,7 @@ export function v3DirectControlPlaneAt(
   wayOut?: (ownerAddress: string) => string,
 ): WritableDatastoreControlPlaneStore {
   const store = v3ServeControlPlaneAt(config);
-  // every write checks; a replicated copy is refreshed once per process, so there a later claim goes unseen
+  // every write checks, so a long-lived process such as the dashboard sees a later claim
   const allowed = async () => {
     const refusal = await v3DirectWriteRefusal(repoDir, config, wayOut);
     if (refusal !== undefined) throw refusal;
@@ -1051,7 +1067,10 @@ export async function ensureV3CopyCurrent(
     repoState().currentCopies.add(key);
     return {};
   }
-  if (mode === "read" && repoState().currentCopies.has(key)) return {};
+  if (
+    mode === "read" && options.recheck !== true &&
+    repoState().currentCopies.has(key)
+  ) return {};
   // named, since a first clone spends most of its time here
   return await withSpan(
     "swamp.datastore.v3.copy.ensure",
@@ -1061,6 +1080,8 @@ export async function ensureV3CopyCurrent(
 }
 
 interface EnsureV3CopyOptions {
+  /** reads the lineage though the copy is in currentCopies, leaving it there; fails if it cannot be made current */
+  readonly recheck?: boolean;
   readonly stillCurrent?: () => boolean;
   /** see decideLocalCopy: only a serve follower's boot and refresh */
   readonly following?: boolean;
@@ -1090,6 +1111,7 @@ async function ensureV3CopyCurrentNow(
         lockWaitMs: resolveLockTimeoutMs(),
         ...(options.signal !== undefined ? { signal: options.signal } : {}),
         ...(options.following === true ? { following: true } : {}),
+        ...(options.recheck === true ? { mustBeCurrent: true } : {}),
       },
     );
   } catch (error) {

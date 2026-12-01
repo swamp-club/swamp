@@ -41,8 +41,11 @@ import { swampPath } from "../persistence/paths.ts";
 import {
   initializeV3Datastore,
   openV3Datastore,
+  v3CommitsDbPath,
   type V3Datastore,
 } from "./v3_datastore.ts";
+import { SqliteCommitStore } from "./sqlite_commit_store.ts";
+import { DatastoreClaimedError } from "../../domain/datastore_v3/datastore_owner.ts";
 import {
   AutoDefinitionChanges,
   recordKeyOf,
@@ -71,6 +74,7 @@ import {
   V3_RESERVED_NAMESPACE_CODE,
   v3CommandCommits,
   v3DatastoreFor,
+  v3DirectControlPlaneAt,
   V3MaintenanceTimer,
   v3RepositoryFactoryConfig,
   v3RetentionHistory,
@@ -2422,5 +2426,169 @@ Deno.test("ensureV3CopyCurrent: a restore that dropped only a tail repairs the p
     } finally {
       setV3ReplicationForTesting(undefined);
     }
+  });
+});
+
+// after claim(), the faked restore lands an owner in the copy, as restoring a claimed lineage would
+async function withReplicatingCopy(
+  fn: (ctx: {
+    readonly repoDir: string;
+    readonly config: { type: "filesystem"; path: string };
+    readonly refreshes: () => number;
+    readonly claim: () => void;
+    readonly refuseRefresh: (error: Error) => void;
+  }) => Promise<void>,
+): Promise<void> {
+  await withTempDir(async (dir) => {
+    const datastorePath = join(dir, "datastore");
+    await initializeV3Datastore(datastorePath, "test");
+    const config = { type: "filesystem" as const, path: datastorePath };
+    const repoDir = join(dir, "repo");
+    let refreshes = 0;
+    let claimed = false;
+    let refusal: Error | undefined;
+    using _refresh = setV3CopyRefreshForTesting(async (_copy, options) => {
+      refreshes++;
+      // the claim check's refresh never reads a copy it could not bring current
+      if (options.mode === "read" && options.mustBeCurrent !== true) {
+        return {};
+      }
+      if (refusal !== undefined) throw refusal;
+      if (claimed) {
+        const copy = v3CommitsDbPath(datastorePath, repoDir);
+        await SqliteCommitStore.open(copy).close();
+        const db = new DatabaseSync(copy);
+        try {
+          db.exec(
+            "INSERT OR REPLACE INTO datastore_owner (id, address, claimed_at, claimed_at_cursor) VALUES (1, 'https://swamp.example.com', '2026-11-30T00:00:00.000Z', 0)",
+          );
+        } finally {
+          db.close();
+        }
+      }
+      return {};
+    });
+    setV3ReplicationForTesting({ privateRoot: join(dir, "priv") });
+    try {
+      await withMockedEnv({
+        [V3_REPLICA_ENV]: JSON.stringify({
+          type: "file",
+          path: join(dir, "replica"),
+        }),
+      }, async () => {
+        try {
+          await fn({
+            repoDir,
+            config,
+            refreshes: () => refreshes,
+            claim: () => {
+              claimed = true;
+            },
+            refuseRefresh: (error) => {
+              refusal = error;
+            },
+          });
+        } finally {
+          await closeV3Datastores().catch(() => {});
+        }
+      });
+    } finally {
+      setV3ReplicationForTesting(undefined);
+    }
+  });
+}
+
+Deno.test("v3DirectControlPlaneAt: on a replicating datastore a store kept across a claim asks the lineage again and refuses every later write", async () => {
+  await withReplicatingCopy(async ({ repoDir, config, claim }) => {
+    const store = v3DirectControlPlaneAt(repoDir, config);
+    const bytes = new TextEncoder().encode("x");
+    await store.put("kept", bytes);
+
+    claim();
+    await assertRejects(() => store.put("late", bytes), DatastoreClaimedError);
+    await assertRejects(
+      () => store.putIfAbsent("late", bytes),
+      DatastoreClaimedError,
+    );
+    await assertRejects(() => store.delete("kept"), DatastoreClaimedError);
+    assertEquals(await store.get("late"), null);
+    assert(await store.get("kept") !== null, "the refused delete removed it");
+  });
+});
+
+Deno.test("v3DirectControlPlaneAt: a copy made current before a claim landed is asked again before its first write", async () => {
+  await withReplicatingCopy(async ({ repoDir, config, claim }) => {
+    // as a command's open makes its copy current before it writes
+    await ensureV3CopyCurrent(repoDir, config, "read");
+    claim();
+    await assertRejects(
+      () =>
+        v3DirectControlPlaneAt(repoDir, config).put(
+          "first",
+          new TextEncoder().encode("x"),
+        ),
+      DatastoreClaimedError,
+    );
+  });
+});
+
+Deno.test("v3DirectControlPlaneAt: a process holding the writer lock does not ask the lineage again for a control-plane write", async () => {
+  await withReplicatingCopy(async ({ repoDir, config, refreshes }) => {
+    await ensureV3CopyCurrent(repoDir, config, "read");
+    const before = refreshes();
+    const release = await acquireV3WriterLock(config.path);
+    try {
+      await v3DirectControlPlaneAt(repoDir, config).put(
+        "held",
+        new TextEncoder().encode("x"),
+      );
+      assertEquals(refreshes(), before);
+    } finally {
+      await release();
+    }
+  });
+});
+
+Deno.test("v3DirectControlPlaneAt: a process whose writer lease was lost asks the lineage again, so a claim made by the new holder is seen", async () => {
+  await withReplicatingCopy(async ({ repoDir, config, claim }) => {
+    await ensureV3CopyCurrent(repoDir, config, "read");
+    const release = await acquireV3WriterLock(config.path);
+    try {
+      const handle = v3WriterLockHandle(config.path);
+      assert(await handle.forceRelease((await handle.inspect())!.nonce!));
+      await assertRejects(
+        () => checkV3WriterLease(config.path),
+        WriterFencedError,
+      );
+      assert(holdsV3WriterLock(config.path), "the lost hold is still held");
+      claim();
+      await assertRejects(
+        () =>
+          v3DirectControlPlaneAt(repoDir, config).put(
+            "after-loss",
+            new TextEncoder().encode("x"),
+          ),
+        DatastoreClaimedError,
+      );
+    } finally {
+      await release().catch(() => {});
+    }
+  });
+});
+
+Deno.test("v3DirectControlPlaneAt: a refresh that refuses reaches the caller as it is, its code and message not wrapped again", async () => {
+  await withReplicatingCopy(async ({ repoDir, config, refuseRefresh }) => {
+    const refused = new UserError(
+      "the copy must be restored. Nothing was changed; run the command again.",
+      "v3_restore_failed",
+    );
+    refuseRefresh(refused);
+    const error = await assertRejects(() =>
+      v3DirectControlPlaneAt(repoDir, config).put(
+        "x",
+        new TextEncoder().encode("x"),
+      )
+    );
+    assertEquals(error, refused);
   });
 });
