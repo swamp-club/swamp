@@ -26,6 +26,7 @@ import type {
   PrunableToolSettings,
   RepoInitEvent,
   RepoUpgradeEvent,
+  RepoWorkspaceRegistration,
 } from "../../libswamp/repo/init.ts";
 import type { Renderer } from "../renderer.ts";
 import type { OutputMode } from "../output/output.ts";
@@ -189,6 +190,17 @@ function leftoverSettingsLines(
     });
 }
 
+function workspaceLine(workspace: RepoWorkspaceRegistration): string {
+  if (!workspace.registered) {
+    return `${
+      yellow("⚠")
+    } Couldn't add this repo to your workspaces: ${workspace.reason}`;
+  }
+  return workspace.alreadyRegistered
+    ? `Listed in your workspaces as ${bold(workspace.name)}`
+    : `Added to your workspaces as ${bold(workspace.name)}`;
+}
+
 class LogRepoInitRenderer implements Renderer<RepoInitEvent> {
   handlers(): EventHandlers<RepoInitEvent> {
     return {
@@ -244,6 +256,7 @@ class LogRepoInitRenderer implements Renderer<RepoInitEvent> {
               }`,
           );
         }
+        if (data.workspace) writeOutput(workspaceLine(data.workspace));
 
         for (const removed of data.removedTools) {
           for (
@@ -434,6 +447,7 @@ class LogRepoUpgradeRenderer implements Renderer<RepoUpgradeEvent> {
             (data.settingsUpdated ? "updated" : "unchanged"),
         );
         writeOutput("  .gitignore: " + data.gitignoreAction);
+        if (data.workspace) writeOutput(`  ${workspaceLine(data.workspace)}`);
 
         if (data.changedFiles.length > 0) {
           writeOutput("  Changed files:");

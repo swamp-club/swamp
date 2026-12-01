@@ -25,6 +25,7 @@ import { createLibSwampContext } from "../../libswamp/context.ts";
 import {
   createRepoInitDeps,
   createRepoUpgradeDeps,
+  createRepoWorkspaceRegistrar,
   repoInit,
   repoUpgrade,
 } from "../../libswamp/repo/init.ts";
@@ -102,7 +103,10 @@ export async function repoInitAction(
   const tools = resolveToolFlag(options.tool);
 
   const ctx = createLibSwampContext({ logger: cliCtx.logger });
-  const deps = createRepoInitDeps(VERSION);
+  const deps = {
+    ...createRepoInitDeps(VERSION),
+    registerWorkspace: createRepoWorkspaceRegistrar(VERSION),
+  };
   const renderer = createRepoInitRenderer(cliCtx.outputMode);
   await consumeStream(
     repoInit(ctx, deps, {
@@ -183,7 +187,10 @@ export const repoUpgradeCommand = new Command()
     const tools = resolveToolFlag(options.tool);
 
     const ctx = createLibSwampContext({ logger: cliCtx.logger });
-    const deps = createRepoUpgradeDeps(VERSION);
+    const deps = {
+      ...createRepoUpgradeDeps(VERSION),
+      registerWorkspace: createRepoWorkspaceRegistrar(VERSION),
+    };
 
     // build the install deps so the upgrade runs the install pass afterward,
     // which completes any legacy-layout migration.

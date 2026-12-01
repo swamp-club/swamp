@@ -1867,8 +1867,10 @@ export {
 export {
   createRepoInitDeps,
   createRepoUpgradeDeps,
+  createRepoWorkspaceRegistrar,
   type FindPrunableSettings,
   type PrunableToolSettings,
+  type RegisterRepoWorkspace,
   repoInit,
   type RepoInitData,
   type RepoInitDeps,
@@ -1879,6 +1881,7 @@ export {
   type RepoUpgradeDeps,
   type RepoUpgradeEvent,
   type RepoUpgradeInput,
+  type RepoWorkspaceRegistration,
 } from "./repo/init.ts";
 
 export {

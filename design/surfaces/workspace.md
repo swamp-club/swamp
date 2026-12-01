@@ -20,6 +20,16 @@ There are two kinds:
   `swamp workspace import` or the import form on the `swamp start` page.
   Nothing is moved or copied.
 
+`swamp repo init` and `swamp repo upgrade` also register the repo where it is,
+as `workspace import` does, after the init or upgrade succeeds. A folder
+already listed, under any name or spelling, is reported as listed and gets no
+second entry. Registering never fails the command: a list that can't be read
+or written is reported in the result's `workspace` field and left unchanged.
+Only the CLI wires this (`createRepoWorkspaceRegistrar`); `repoInit` and
+`repoUpgrade` called without it register nothing, so tests and SDK callers
+never write the user's list. An upgrade adds back a repo that
+`workspace remove` took off the list.
+
 A serve host takes the workspaces it serves from the registry
 ([The host](./serve-workspaces.md#the-host) in serve workspaces says how).
 Its root creates each workspace a `workspace.create` request makes where
