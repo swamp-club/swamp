@@ -581,12 +581,13 @@ ending and audit are the delegation rules above.
   entry.
 - **One integration per app.** An entry's sign-ins are held to integration
   `mcp-<entry>`, which serve creates on first use with the entry's `ceiling`, or
-  `mcp-oauth.default-ceiling` (every workflow action on `workflow:*`), marked as
-  its own. An operator's integration under that ID is never taken over.
-  Revoking the integration stops the app; removing the entry refuses its
-  refreshes (`client_not_allowed`). Each sign-in asks for the entry's ceiling as
-  the allowlist has it now, so narrowing it applies at once; one wider than the
-  integration's is refused until the operator widens the integration.
+  `mcp-oauth.default-ceiling` (every workflow action on `workflow:*`, which
+  covers every MCP tool, read and write), marked as its own. An operator's
+  integration under that ID is never taken over. Revoking the integration stops
+  the app; removing the entry refuses its refreshes (`client_not_allowed`). Each
+  sign-in asks for the entry's ceiling as the allowlist has it now, so narrowing
+  it applies at once; one wider than the integration's is refused until the
+  operator widens the integration.
 - **One delegation per sign-in.** The external identity is platform `mcp`, the
   integration, and a random user, so two devices or two members never replace
   each other's sign-in.

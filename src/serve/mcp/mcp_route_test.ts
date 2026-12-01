@@ -76,6 +76,20 @@ function stubDispatch(
   };
 }
 
+function runningCtx(extra: Record<string, unknown> = {}): ConnectionContext {
+  return {
+    ...ctxOf("token"),
+    activeRunRegistry: {},
+    ...extra,
+  } as unknown as ConnectionContext;
+}
+
+function call(name: string, args: Record<string, unknown>): Request {
+  return modern("tools/call", { name, arguments: args }, name);
+}
+
+const RUN_ID = "0b6a0f4e-7f53-4c4b-9a43-0c7a4f6d2b11";
+
 function routeOf(overrides: Partial<McpRouteDeps> = {}) {
   return createMcpRoute({
     ctx: ctxOf("token"),
@@ -255,23 +269,50 @@ Deno.test("mcp route: 2026-07-28 server/discover lists the version and fixed too
   assertEquals(result.capabilities.tools.listChanged, false);
 });
 
-Deno.test("mcp route: both versions list the three tools, sorted and read-only", async () => {
+const READ_TOOLS = [
+  "health",
+  "workflow_approval_list",
+  "workflow_get",
+  "workflow_run_get",
+  "workflow_run_list",
+  "workflow_run_logs",
+  "workflow_search",
+  "workflow_wait_list",
+];
+
+const WRITE_TOOLS = [
+  "workflow_approve",
+  "workflow_cancel",
+  "workflow_reject",
+  "workflow_resume",
+  "workflow_run",
+  "workflow_signal",
+];
+
+Deno.test("mcp route: both versions list every tool, sorted, reads marked read-only and writes destructive", async () => {
   for (const req of [modern("tools/list"), legacy("tools/list")]) {
     const response = await routeOf().handle(req, uniqueIp());
     assertEquals(response.status, 200);
     const { tools } = (await rpcOf(response)).result as {
-      tools: {
-        name: string;
-        annotations: { readOnlyHint: boolean; openWorldHint: boolean };
-      }[];
+      tools: { name: string; annotations: Record<string, unknown> }[];
     };
-    assertEquals(tools.map((t) => t.name), [
-      "health",
-      "workflow_get",
-      "workflow_search",
-    ]);
+    assertEquals(
+      tools.map((t) => t.name),
+      [...READ_TOOLS, ...WRITE_TOOLS].sort(),
+    );
     for (const t of tools) {
-      assertEquals(t.annotations, { readOnlyHint: true, openWorldHint: false });
+      assertEquals(
+        t.annotations,
+        READ_TOOLS.includes(t.name)
+          ? { readOnlyHint: true, idempotentHint: true, openWorldHint: false }
+          : {
+            readOnlyHint: false,
+            destructiveHint: true,
+            idempotentHint: false,
+            openWorldHint: false,
+          },
+        t.name,
+      );
     }
   }
 });
@@ -421,4 +462,349 @@ Deno.test("mcp route: a body over 1 MiB is refused with 413", async () => {
   );
   assertEquals(response.status, 413);
   await response.body?.cancel();
+});
+
+Deno.test("mcp route: workflow_run answers the run id once the run starts, while the run carries on", async () => {
+  const runEnds = Promise.withResolvers<void>();
+  let frame: { type: string; payload: Record<string, unknown> } | undefined;
+  const route = routeOf({
+    ctx: runningCtx(),
+    dispatch: async (socket, _ctx, _active, event) => {
+      const sent = JSON.parse(String(event.data));
+      frame = sent;
+      socket.send(JSON.stringify({
+        type: "event",
+        id: sent.id,
+        event: { kind: "started", runId: RUN_ID, workflowName: "deploy" },
+      }));
+      await runEnds.promise;
+    },
+  });
+  try {
+    const result = await resultOf(
+      await route.handle(
+        call("workflow_run", { workflow: "deploy", inputs: { n: 1 } }),
+        uniqueIp(),
+      ),
+    );
+    assertEquals(result.isError, undefined);
+    const answered = result.structuredContent as Record<string, unknown>;
+    assertEquals(answered.runId, RUN_ID);
+    assertEquals(answered.workflowName, "deploy");
+    assertEquals(answered.replayed, false);
+    assertEquals(answered.idempotencyKey, frame?.payload.idempotencyKey);
+    assertEquals(frame?.type, "workflow.run");
+    assertEquals(frame?.payload.inputs, { n: 1 });
+  } finally {
+    runEnds.resolve();
+  }
+});
+
+Deno.test("mcp route: workflow_run is refused when serve cannot keep a run going", async () => {
+  const seen: { type: string; principal: Principal | null }[] = [];
+  const result = await resultOf(
+    await routeOf({ dispatch: stubDispatch(() => ({}), seen) }).handle(
+      call("workflow_run", { workflow: "deploy" }),
+      uniqueIp(),
+    ),
+  );
+  assertEquals(result.isError, true);
+  assertStringIncludes(result.content[0].text, "runs_unavailable");
+  assertEquals(seen, []);
+});
+
+Deno.test("mcp route: past the deadline a write says it may have taken effect and names the key to retry with", async () => {
+  const release = Promise.withResolvers<void>();
+  const route = routeOf({
+    ctx: runningCtx(),
+    deadlineMs: 5,
+    dispatch: () => release.promise,
+  });
+  try {
+    const result = await resultOf(
+      await route.handle(
+        call("workflow_run", { workflow: "deploy", idempotencyKey: "k-1" }),
+        uniqueIp(),
+      ),
+    );
+    assertEquals(result.isError, true);
+    assertStringIncludes(result.content[0].text, "still_working");
+    assertStringIncludes(result.content[0].text, "idempotencyKey k-1");
+  } finally {
+    release.resolve();
+  }
+});
+
+Deno.test("mcp route: past the deadline a read is abandoned and asks for a retry", async () => {
+  const release = Promise.withResolvers<void>();
+  const route = routeOf({ deadlineMs: 5, dispatch: () => release.promise });
+  try {
+    const result = await resultOf(
+      await route.handle(
+        call("workflow_run_get", { runId: RUN_ID }),
+        uniqueIp(),
+      ),
+    );
+    assertEquals(result.isError, true);
+    assertStringIncludes(result.content[0].text, "still_working");
+  } finally {
+    release.resolve();
+  }
+});
+
+Deno.test("mcp route: action requests carry the fields serve sets itself, as the action route builds them", async () => {
+  const frames: Record<string, Record<string, unknown>> = {};
+  const route = routeOf({
+    ctx: runningCtx(),
+    dispatch: (socket, _ctx, _active, event) => {
+      const sent = JSON.parse(String(event.data));
+      frames[sent.type] = sent.payload ?? {};
+      socket.send(
+        JSON.stringify({
+          type: "error",
+          id: sent.id,
+          error: { code: "not_found", message: "x" },
+        }),
+      );
+      return Promise.resolve();
+    },
+  });
+  const gate = {
+    runId: RUN_ID,
+    workflow: "deploy",
+    step: "gate",
+    suspendedAt: "2026-11-01T00:00:00.000Z",
+  };
+  await resultOf(
+    await route.handle(call("workflow_approve", gate), uniqueIp()),
+  );
+  await resultOf(
+    await route.handle(
+      call("workflow_resume", { runId: RUN_ID, workflow: "deploy" }),
+      uniqueIp(),
+    ),
+  );
+  await resultOf(
+    await route.handle(call("workflow_run_get", { runId: RUN_ID }), uniqueIp()),
+  );
+  assertEquals(frames["workflow.approve"].strictGate, true);
+  assertEquals(frames["workflow.approve"].stepName, "gate");
+  assertEquals(frames["workflow.resume"].suspendedOnly, true);
+  assertEquals(frames["workflow.history.get"], {
+    workflowIdOrName: RUN_ID,
+    exactRun: true,
+  });
+});
+
+Deno.test("mcp route: a missing and a refused run read the same", async () => {
+  const texts: string[] = [];
+  for (const code of ["not_found", "unauthorized"]) {
+    const route = routeOf({
+      dispatch: stubDispatch(() => ({
+        type: "error",
+        error: { code, message: `Run ${RUN_ID} of secret-deploy` },
+      })),
+    });
+    const result = await resultOf(
+      await route.handle(
+        call("workflow_run_get", { runId: RUN_ID }),
+        uniqueIp(),
+      ),
+    );
+    assertEquals(result.isError, true);
+    texts.push(result.content[0].text);
+  }
+  assertEquals(texts[0], texts[1]);
+  assertEquals(texts[0].includes("secret-deploy"), false);
+});
+
+function followerCtx(
+  forwarded: Request[],
+  barrier: { waited: number },
+): ConnectionContext {
+  return runningCtx({
+    followerGate: {
+      role: "follower",
+      leader: () => undefined,
+      isStale: () => false,
+    },
+    leaderLink: {
+      forward: (req: Request) => {
+        forwarded.push(req);
+        return Promise.resolve(Response.json({ forwarded: true }));
+      },
+    },
+    feedBarrier: () => {
+      barrier.waited++;
+      return Promise.resolve();
+    },
+  });
+}
+
+Deno.test("mcp route: on a follower a write tool call goes to the leader with the issuer, and waits for the feed", async () => {
+  const forwarded: Request[] = [];
+  const barrier = { waited: 0 };
+  const seen: { type: string; principal: Principal | null }[] = [];
+  const response = await routeOf({
+    ctx: followerCtx(forwarded, barrier),
+    oauthBase: () => ({
+      issuer: "https://serve.acme.internal",
+      resource: "https://serve.acme.internal/mcp",
+    }),
+    dispatch: stubDispatch(() => ({}), seen),
+  }).handle(call("workflow_run", { workflow: "deploy" }), uniqueIp());
+  assertEquals(await response.json(), { forwarded: true });
+  assertEquals(forwarded.length, 1);
+  assertEquals(
+    forwarded[0].headers.get("x-swamp-oauth-issuer"),
+    "https://serve.acme.internal",
+  );
+  assertEquals(
+    (await forwarded[0].json()).params.name,
+    "workflow_run",
+  );
+  assertEquals(barrier.waited, 1);
+  assertEquals(seen, []);
+});
+
+Deno.test("mcp route: on a follower a read tool call is answered here", async () => {
+  const forwarded: Request[] = [];
+  const barrier = { waited: 0 };
+  const result = await resultOf(
+    await routeOf({ ctx: followerCtx(forwarded, barrier) }).handle(
+      call("workflow_search", { query: "dep" }),
+      uniqueIp(),
+    ),
+  );
+  assertEquals(result.isError, undefined);
+  assertEquals(forwarded, []);
+});
+
+Deno.test("mcp route: the forwarded issuer sets the audience only on a team peer's forward", async () => {
+  const audiences: (string | undefined)[] = [];
+  const route = routeOf({
+    authenticate: (_token, _ip, audience) => {
+      audiences.push(audience);
+      return Promise.resolve(tokenFor("user:alice"));
+    },
+    oauthBase: () => ({
+      issuer: "http://127.0.0.1:8080",
+      resource: "http://127.0.0.1:8080/mcp",
+    }),
+  });
+  const withIssuer = () => {
+    const req = call("health", {});
+    req.headers.set("x-swamp-oauth-issuer", "https://serve.acme.internal");
+    return req;
+  };
+  await (await route.handle(withIssuer(), uniqueIp(), { fromTeamPeer: true }))
+    .body?.cancel();
+  await (await route.handle(withIssuer(), uniqueIp())).body?.cancel();
+  assertEquals(audiences, [
+    "https://serve.acme.internal/mcp",
+    "http://127.0.0.1:8080/mcp",
+  ]);
+});
+
+Deno.test("mcp route: on a follower with no sign-in base, a caller's own issuer header never reaches the leader", async () => {
+  const forwarded: Request[] = [];
+  const barrier = { waited: 0 };
+  const req = call("workflow_run", { workflow: "deploy" });
+  req.headers.set("x-swamp-oauth-issuer", "https://serve-b.acme.internal");
+  const response = await routeOf({
+    ctx: followerCtx(forwarded, barrier),
+    oauthBase: () => null,
+  }).handle(req, uniqueIp());
+  await response.body?.cancel();
+  assertEquals(forwarded.length, 1);
+  assertEquals(forwarded[0].headers.get("x-swamp-oauth-issuer"), null);
+});
+
+Deno.test("mcp route: a forwarded write leaves the browser's Origin behind, which this node already checked", async () => {
+  const forwarded: Request[] = [];
+  const req = call("workflow_run", { workflow: "deploy" });
+  req.headers.set("origin", "http://127.0.0.1:8080");
+  const response = await routeOf({
+    ctx: followerCtx(forwarded, { waited: 0 }),
+  }).handle(req, uniqueIp());
+  await response.body?.cancel();
+  assertEquals(forwarded.length, 1);
+  assertEquals(forwarded[0].headers.get("origin"), null);
+});
+
+Deno.test("mcp route: on a follower with no leader link, a write is not forwarded and an unauthenticated caller learns nothing of the leader", async () => {
+  const response = await routeOf({
+    ctx: runningCtx({
+      followerGate: {
+        role: "follower",
+        leader: () => ({
+          instanceId: "leader-1",
+          address: "https://leader.acme.internal",
+        }),
+        isStale: () => false,
+      },
+    }),
+    authenticate: () =>
+      Promise.resolve({
+        ok: false,
+        error: "Unauthorized: invalid token",
+        reason: "secret-mismatch",
+      } as ServerTokenAuthResult),
+  }).handle(call("workflow_run", { workflow: "deploy" }), uniqueIp());
+  assertEquals(response.status, 401);
+  assertEquals((await response.text()).includes("leader.acme.internal"), false);
+});
+
+Deno.test("mcp route: a forwarded write's reply is read to its end before the feed barrier, so an SSE reply cannot pass it early", async () => {
+  const order: string[] = [];
+  const ctx = runningCtx({
+    followerGate: {
+      role: "follower",
+      leader: () => undefined,
+      isStale: () => false,
+    },
+    leaderLink: {
+      forward: () =>
+        Promise.resolve(
+          new Response(
+            new ReadableStream({
+              // pulled only when read, so the order shows who read it first
+              pull(controller) {
+                order.push("body");
+                controller.enqueue(new TextEncoder().encode("data: {}\n\n"));
+                controller.close();
+              },
+            }, { highWaterMark: 0 }),
+            { status: 200, headers: { "content-type": "text/event-stream" } },
+          ),
+        ),
+    },
+    feedBarrier: () => {
+      order.push("barrier");
+      return Promise.resolve();
+    },
+  });
+  const response = await routeOf({ ctx }).handle(
+    call("workflow_run", { workflow: "deploy" }),
+    uniqueIp(),
+  );
+  assertEquals(await response.text(), "data: {}\n\n");
+  assertEquals(response.headers.get("content-type"), "text/event-stream");
+  assertEquals(order, ["body", "barrier"]);
+});
+
+Deno.test("mcp route: on a follower an unauthenticated write is refused here and never reaches the leader", async () => {
+  const forwarded: Request[] = [];
+  const response = await routeOf({
+    ctx: followerCtx(forwarded, { waited: 0 }),
+    authenticate: () =>
+      Promise.resolve({
+        ok: false,
+        error: "Unauthorized: invalid token",
+        reason: "secret-mismatch",
+      } as ServerTokenAuthResult),
+  }).handle(call("workflow_run", { workflow: "deploy" }), uniqueIp());
+  await response.body?.cancel();
+  assertEquals(response.status, 401);
+  assertEquals(forwarded, []);
 });

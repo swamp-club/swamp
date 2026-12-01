@@ -1,17 +1,18 @@
 ---
 audience: operator, maintainer
 enables: [serve]
-last-verified: 2026-11-30 @ HEAD
+last-verified: 2026-12-01 @ HEAD
 ---
 
 # MCP
 
-**Status:** Built for read-only tools, with serve tokens or OAuth sign-in.
+**Status:** Built for workflow tools that read, run, follow and steer runs, with
+serve tokens or OAuth sign-in.
 
-A serve can answer MCP clients (Claude, ChatGPT, Gemini, Claude Code, Codex,
-the MCP Inspector) at `/mcp`, over Streamable HTTP. A member connects as
-themselves, with a serve token they already have, and sees only what their
-grants let them read.
+A serve can answer MCP clients (Claude, ChatGPT, Gemini, Claude Code, Codex, the
+MCP Inspector) at `/mcp`, over Streamable HTTP. A member connects as themselves,
+with a serve token or an OAuth sign-in, and reads and acts only as their grants
+and the client's ceiling allow.
 
 ## Turning it on
 
@@ -77,14 +78,50 @@ token's client.
 | `health` | `/api/v1/health`'s read (`readHealthFor`) | The health snapshot narrowed to what the token may read |
 | `workflow_search` | `workflow.search` | Readable workflows matching `query`, 50 by default, 200 at most |
 | `workflow_get` | `workflow.get` | One readable workflow's definition |
+| `workflow_run` | `workflow.run` | The run id, once the run has started |
+| `workflow_run_get` | `workflow.history.get` (`exactRun`) | One run's status, jobs and steps |
+| `workflow_run_logs` | `workflow.history.logs` | The log's last lines: 200 by default, 1000 and 64 KiB at most |
+| `workflow_run_list` | `workflow.run.search` | Readable runs, 20 by default, 100 at most |
+| `workflow_approval_list` | `workflow.approvals` | Gates waiting for a decision, optionally for one run |
+| `workflow_approve`, `workflow_reject` | `workflow.approve`, `workflow.reject` | The decision, and whether the run resumed |
+| `workflow_resume` | `workflow.resume` (`suspendedOnly`) | The run id, once the run has resumed |
+| `workflow_cancel` | `workflow.cancel` | Whether the run was cancelled or its cancel requested |
+| `workflow_wait_list` | `workflow.waits` | Open signal waits, optionally for one run |
+| `workflow_signal` | `workflow.signal` | The delivered or held signal |
 
-Every tool is marked `readOnlyHint: true` and `openWorldHint: false`. The
-workflow tools run their request in process through the same path as
-`/api/v1/request` (`createCallerReplySocket` and `handleMessage`), so grants,
-ceilings, audit and follower handling are the handlers' own. A refusal is a
-tool error with serve's code and message. A server failure's message is
-replaced with a generic one, and an exception in a tool never reaches the
-client; both go to serve's log.
+Read tools carry `readOnlyHint` and `idempotentHint`; the six write tools carry
+`destructiveHint` and are not idempotent, so a client asks the member first. All
+carry `openWorldHint: false`. Nothing beyond the grants and the client's
+confirmation guards a write: serve has no rule against a member deciding a gate
+of their own run.
+
+Every request runs in process through the same path as `/api/v1/request`
+(`createCallerReplySocket` and `handleMessage`), so grants, ceilings, client
+conditions, audit and the run's initiator and client are the handlers' own. The
+seven types the action route takes (`HTTP_ACTION_TYPES`) are built by its parser
+(`parseActionRequest`), so fields serve sets itself match it and fields a caller
+must never set cannot come from a tool, and they settle as it settles them
+(`actionReplyForFrame`): run and resume answer once the run starts and the run
+carries on, and a refusal is the action route's fixed text. Inputs and signal
+payloads are held to its 128 KiB body limit. Every call settles within its 30 s
+deadline: a read past it is abandoned, a write carries on and answers
+`still_working`, and `workflow_run` names the idempotency key that reads the
+same run back. No tool waits for a run to change state.
+
+A tool naming a run or wait by id answers one text for a missing one and one the
+caller may not see, so another member's run cannot be told from none; run and
+wait ids must be full UUIDs. A tool naming only a workflow keeps the action
+route's `forbidden` and `not_found`. Any other refusal is a tool error with
+serve's code; a server failure's message is replaced with a generic one, and an
+exception in a tool never reaches the client; both go to serve's log.
+
+On a follower, a `tools/call` of a write tool, once the caller is authenticated
+here, is forwarded whole to the leader's `/mcp`. It carries the issuer this node
+bound the token to (`x-swamp-oauth-issuer`, honoured only on a team peer's
+forward; a caller's own is dropped) and no `Origin`, which this node already
+checked. The follower reads the leader's reply to its end, then waits up to 2 s
+for the leader's commits to reach it, so a status read here sees the run. With
+no leader link the write is refused here. Reads are answered locally.
 
 Every tool takes an optional `workspace`. Left out, it means this serve's own
 workspace. A hosted workspace's serve also accepts its own name. Any other name
