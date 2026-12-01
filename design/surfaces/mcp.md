@@ -115,11 +115,13 @@ route's `forbidden` and `not_found`. Any other refusal is a tool error with
 serve's code; a server failure's message is replaced with a generic one, and an
 exception in a tool never reaches the client; both go to serve's log.
 
-On a follower, a `tools/call` of a write tool is forwarded whole to the
-leader's `/mcp` with the issuer the caller's token was bound to
-(`x-swamp-oauth-issuer`, honoured only on a team peer's forward), then waits for
-the leader's commits to reach this node, so a status read here sees the run.
-Reads are answered locally.
+On a follower, a `tools/call` of a write tool, once the caller is authenticated
+here, is forwarded whole to the leader's `/mcp`. It carries the issuer this node
+bound the token to (`x-swamp-oauth-issuer`, honoured only on a team peer's
+forward; a caller's own is dropped) and no `Origin`, which this node already
+checked. The follower reads the leader's reply to its end, then waits up to 2 s
+for the leader's commits to reach it, so a status read here sees the run. With
+no leader link the write is refused here. Reads are answered locally.
 
 Every tool takes an optional `workspace`. Left out, it means this serve's own
 workspace. A hosted workspace's serve also accepts its own name. Any other name

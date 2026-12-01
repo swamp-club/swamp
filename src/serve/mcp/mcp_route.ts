@@ -192,9 +192,6 @@ export function createMcpRoute(deps: McpRouteDeps): McpRoute {
       const base =
         (context.fromTeamPeer === true ? forwardedServeBase(req) : null) ??
           deps.oauthBase?.(req) ?? null;
-      const forwarded = await forwardWriteToLeader(deps, req, base, sourceIp);
-      if (forwarded instanceof Response) return forwarded;
-      req = forwarded;
       const caller = await authenticateHttpCaller(req, sourceIp, {
         authMode: deps.ctx.authConfig.mode,
         authenticate: (token, ip) =>
@@ -212,6 +209,10 @@ export function createMcpRoute(deps: McpRouteDeps): McpRoute {
       }
       const notPerson = mcpCallerRefusal(caller);
       if (notPerson !== null) return notPerson;
+      // only a caller this node authenticated reaches the leader through it
+      const forwarded = await forwardWriteToLeader(deps, req, base, sourceIp);
+      if (forwarded instanceof Response) return forwarded;
+      req = forwarded;
 
       const authInfo: AuthInfo = {
         token: "",
@@ -231,8 +232,7 @@ async function forwardWriteToLeader(
   sourceIp: string,
 ): Promise<Request | Response> {
   const { ctx } = deps;
-  // with no leader to reach, the local path refuses after authentication, so
-  // an unauthenticated caller is never told where the leader is
+  // with no leader to reach, the local path refuses the write
   if (
     ctx.followerGate?.role !== "follower" || ctx.leaderLink === undefined ||
     req.method !== "POST"

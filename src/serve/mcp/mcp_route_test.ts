@@ -792,3 +792,19 @@ Deno.test("mcp route: a forwarded write's reply is read to its end before the fe
   assertEquals(response.headers.get("content-type"), "text/event-stream");
   assertEquals(order, ["body", "barrier"]);
 });
+
+Deno.test("mcp route: on a follower an unauthenticated write is refused here and never reaches the leader", async () => {
+  const forwarded: Request[] = [];
+  const response = await routeOf({
+    ctx: followerCtx(forwarded, { waited: 0 }),
+    authenticate: () =>
+      Promise.resolve({
+        ok: false,
+        error: "Unauthorized: invalid token",
+        reason: "secret-mismatch",
+      } as ServerTokenAuthResult),
+  }).handle(call("workflow_run", { workflow: "deploy" }), uniqueIp());
+  await response.body?.cancel();
+  assertEquals(response.status, 401);
+  assertEquals(forwarded, []);
+});
