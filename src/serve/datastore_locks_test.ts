@@ -2089,8 +2089,9 @@ Deno.test("takeover grace: a TTL write queued in a node's earlier term never lan
     release();
     await lead;
     ttls.put = put;
-    assertEquals((await first).kind, "acquired");
+    assertEquals((await first).kind, "not-leading");
     assertEquals((await second).kind, "not-leading");
+    assertEquals(locks.held.size, 0);
     assertEquals(recordedTtl(ttls, 3)?.ttlMs, 0);
     // the new term records a TTL before granting it, as if nothing was recorded
     assertEquals(

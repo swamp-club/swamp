@@ -942,7 +942,8 @@ export class DatastoreLockLeases {
           .warn`Recording a command lease TTL of ${longest}ms failed: ${error}`;
         return "failed" as const;
       }
-      if (this.#term !== term) return "written" as const;
+      // led again meanwhile: the new term never recorded this TTL
+      if (this.#term !== term) return "failed" as const;
       this.#recordedTtlMs = Math.max(longest, this.#recordedTtlMs ?? 0);
       return "written" as const;
     });
