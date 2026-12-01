@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { getLogger } from "@logtape/logtape";
+import { CHILD_HOSTNAME, childHttpClient } from "./child_client.ts";
 import { createHttpForwarder } from "./forward_http.ts";
 import { hostReply } from "./host_reply.ts";
 import {
@@ -83,12 +84,25 @@ export function createWorkspaceRouter(
     pathAndQuery: string,
     forwarding: ForwardingOptions,
   ): Promise<Response> => {
+    let opened: Deno.HttpClient;
+    try {
+      opened = childHttpClient(port);
+    } catch (error) {
+      logger.info`A WebSocket client for port ${port} was refused: ${error}`;
+      return hostReply(502, { error: "The workspace could not be reached." });
+    }
+    // an open socket outlives the client it was opened with
+    using client = opened;
     let upstream: WebSocket;
     try {
-      upstream = new WebSocket(`ws://127.0.0.1:${port}${pathAndQuery}`, {
-        protocols: offeredSubprotocols(req),
-        headers: forwardWebSocketHeaders(req, forwarding),
-      });
+      upstream = new WebSocket(
+        `ws://${CHILD_HOSTNAME}:${port}${pathAndQuery}`,
+        {
+          protocols: offeredSubprotocols(req),
+          headers: forwardWebSocketHeaders(req, forwarding),
+          client,
+        },
+      );
     } catch (error) {
       logger.info`Refused to forward a WebSocket: ${error}`;
       return hostReply(400, { error: "The request could not be forwarded." });

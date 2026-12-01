@@ -21,6 +21,7 @@ import { serveIdKey } from "../../domain/serve/managed_serve.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import { type ListenedServe, parseListeningLine } from "../listening_line.ts";
 import { swampInvocation } from "../swamp_invocation.ts";
+import { CHILD_HOSTNAME, childHttpClient } from "./child_client.ts";
 import {
   type ServeChild,
   serveChildArgs,
@@ -102,10 +103,12 @@ export async function pollReady(
   signal: AbortSignal,
   intervalMs: number = READY_POLL_INTERVAL_MS,
 ): Promise<boolean> {
-  const url = `http://127.0.0.1:${port}/ready`;
+  const url = `http://${CHILD_HOSTNAME}:${port}/ready`;
+  using client = childHttpClient(port);
   while (!signal.aborted) {
     try {
       const response = await fetch(url, {
+        client,
         signal: AbortSignal.any([
           signal,
           AbortSignal.timeout(READY_ATTEMPT_TIMEOUT_MS),
