@@ -23,7 +23,7 @@
  */
 export const NDJSON_CHUNK_BYTES = 1024 * 1024;
 
-const NEWLINE = 10;
+export const NEWLINE = 10;
 
 /** ends on a line boundary, so no line is split between two decodes */
 export function chunkEnd(

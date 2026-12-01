@@ -21,7 +21,7 @@ import { join, resolve } from "@std/path";
 import { atomicWriteTextFile } from "./atomic_write.ts";
 import { markErrorPaths } from "../../domain/errors.ts";
 import { getSwampLogger } from "../logging/logger.ts";
-import { chunkEnd, NDJSON_CHUNK_BYTES } from "./ndjson_chunks.ts";
+import { chunkEnd, NDJSON_CHUNK_BYTES, NEWLINE } from "./ndjson_chunks.ts";
 import { SWAMP_SUBDIRS, swampPath } from "./paths.ts";
 import { inTimeSlices } from "./scan_permits.ts";
 
@@ -42,8 +42,6 @@ const HEADER_MAX_BYTES = 4096;
 
 /** below this an index is not worth compacting, whatever it last compacted to */
 export const INDEX_COMPACTION_FLOOR_BYTES = 256 * 1024;
-
-const NEWLINE = 10;
 
 const RUN_FILE_PREFIX = "workflow-run-";
 const RUN_FILE_SUFFIX = ".yaml";

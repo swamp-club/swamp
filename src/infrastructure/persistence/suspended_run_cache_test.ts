@@ -21,6 +21,7 @@ import { assertEquals, assertRejects } from "@std/assert";
 import type { RunIndexStamp } from "./run_index_cache.ts";
 import {
   type LoadedSuspendedRuns,
+  MAX_RECORD_CHECKS,
   MAX_REMOVED_RUN_CHECKS,
   SUSPENDED_RUNS_REVALIDATE_MS,
   SuspendedRunCache,
@@ -90,6 +91,7 @@ function harness(
     lines: [] as RunIndexLine[],
     duringTail: undefined as (() => Promise<void>) | undefined,
     loadError: undefined as Error | undefined,
+    statError: undefined as Error | undefined,
   };
   let version = 1;
   const cache = new SuspendedRunCache({
@@ -122,6 +124,7 @@ function harness(
     },
     statRecord: (_workflowId, runId) => {
       world.stats.push(runId);
+      if (world.statError) return Promise.reject(world.statError);
       return Promise.resolve(records.get(runId) ?? null);
     },
     correctLine: (_workflowId, runId) => {
@@ -394,6 +397,81 @@ Deno.test("SuspendedRunCache: a line found older than its record is corrected an
   h.seed(put(A, "suspended"));
   assertEquals(await h.ids(), [A]);
   assertEquals([h.world.checks, h.world.loads], [[A], 2]);
+});
+
+Deno.test("SuspendedRunCache: every stale line is corrected in one pass, and one that cannot be is not tried again", async () => {
+  const h = harness();
+  h.seed(put(A, "running"), put(B, "interrupted"), put(C, "pending"));
+  for (const id of [A, B, C]) h.records.set(id, { mtimeMs: OLD, size: 1 });
+  await h.ids();
+  await h.ids();
+  h.world.corrects = true;
+  h.seed(put(A, "suspended"), put(B, "suspended"), put(C, "suspended"));
+  assertEquals(await h.ids(), [A, B, C]);
+  assertEquals([h.world.checks, h.world.loads], [[A, B, C], 2]);
+
+  const failing = harness();
+  failing.seed(put(A, "running"));
+  failing.records.set(A, { mtimeMs: OLD, size: 1 });
+  for (let i = 0; i < 6; i++) await failing.ids();
+  assertEquals([failing.world.checks, failing.world.loads], [[A], 1]);
+});
+
+Deno.test("SuspendedRunCache: a pass reads a bounded number of records, and the rest on the passes after", async () => {
+  const h = harness();
+  const ids = Array.from(
+    { length: MAX_RECORD_CHECKS + 5 },
+    () => crypto.randomUUID() as string,
+  );
+  for (const id of ids) {
+    h.seed(put(id, "interrupted"));
+    h.records.set(id, { mtimeMs: OLD, size: 1 });
+  }
+  await h.ids();
+  await h.ids();
+  await h.ids();
+  assertEquals(h.world.checks.length, MAX_RECORD_CHECKS);
+  await h.ids();
+  assertEquals([...h.world.checks].sort(), [...ids].sort());
+  const tails = h.world.tails;
+  await h.ids();
+  assertEquals(h.world.tails, tails);
+});
+
+Deno.test("SuspendedRunCache: a whole read keeps what was checked, unless the run's line changed status", async () => {
+  const h = harness();
+  h.seed(put(A, "running"), put(B, "running"));
+  h.records.set(A, { mtimeMs: OLD, size: 1 });
+  h.records.set(B, { mtimeMs: OLD, size: 1 });
+  for (let i = 0; i < 3; i++) await h.ids();
+  assertEquals(h.world.checks, [A, B]);
+
+  h.seed(put(B, "interrupted"));
+  h.move();
+  h.world.tailLost = true;
+  await h.ids();
+  h.world.tailLost = false;
+  for (let i = 0; i < 3; i++) await h.ids();
+  assertEquals([h.world.checks, h.world.loads], [[A, B, B], 2]);
+});
+
+Deno.test("SuspendedRunCache: a stat that fails does not fail the listing, and a removed run it is of reads the index whole", async () => {
+  const h = harness();
+  h.seed(put(A, "suspended"), put(B, "running"));
+  await h.ids();
+  h.world.statError = new Error("stale handle");
+  h.append(put(C, "suspended"));
+  assertEquals(await h.ids(), [A, C]);
+  assertEquals(h.world.loads, 1);
+  h.append({ id: C, removed: true });
+  assertEquals(await h.ids(), [A]);
+  assertEquals(h.world.loads, 2);
+
+  h.world.statError = undefined;
+  h.records.set(B, { mtimeMs: OLD, size: 1 });
+  await h.ids();
+  await h.ids();
+  assertEquals(h.world.checks, [B]);
 });
 
 Deno.test("SuspendedRunCache: a read overtaken by another reads the index whole", async () => {

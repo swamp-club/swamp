@@ -4347,7 +4347,7 @@ any other read does:
   leaves it; an id that is not a UUID, before a path is built from it; or more
   than 64 runs were removed;
 - records are kept outside the index's directory, their directory moved, and it
-  holds another number of records than the index lists. Beside the index, every
+  holds another number of records than the index lists. Beside the index, a
   writer of a record also appends its line, so the directory is not counted;
 - something changed since the last whole read, and it is 10 minutes old
   (`SUSPENDED_RUNS_REVALIDATE_MS`);
@@ -4361,7 +4361,8 @@ A line can also be older than its record, after a crash between the two or a
 save overtaken by another process's. When something changed, the cache stats the
 record of each run listed as `pending`, `running` or `interrupted`, reads one
 that has held still for a pass, outside the two-second window, and once per
-change, and corrects its line if the status differs. A stale line of an ended
+change, and corrects its line if the status differs. At most 64 records are read
+in a pass (`MAX_RECORD_CHECKS`), and what they showed is kept across a whole read. A stale line of an ended
 run is left to a read of that run or to `swamp run doctor`. Only an index
 returned as read is followed, never one repaired or rebuilt, and the cache holds
 at most 250,000 runs, as the snapshots do.

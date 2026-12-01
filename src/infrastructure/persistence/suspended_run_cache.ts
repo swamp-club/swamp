@@ -42,6 +42,9 @@ export const SUSPENDED_RUNS_REVALIDATE_MS = 10 * 60 * 1000;
 /** more removed runs than this cost less to check in one whole read */
 export const MAX_REMOVED_RUN_CHECKS = 64;
 
+/** record reads in one pass; the rest wait for the next */
+export const MAX_RECORD_CHECKS = 64;
+
 const SUSPENDED = "suspended";
 
 export interface LoadedSuspendedRuns {
@@ -69,11 +72,12 @@ export interface SuspendedRunSource {
     workflowId: string,
     runId: string,
   ): Promise<RecordFingerprint | undefined | null>;
-  /** corrects the run's line if its record says another status */
+  /** true only when it appended a line that says what the record says */
   correctLine(
     workflowId: string,
     runId: string,
     lineStatus: string,
+    signal?: AbortSignal,
   ): Promise<boolean>;
 }
 
@@ -105,7 +109,7 @@ export class SuspendedRunCache {
   readonly #source: SuspendedRunSource;
   readonly #now: () => number;
   readonly #maxRuns: number;
-  /** In least-recently-used order: the first entry goes first. */
+  /** in least-recently-used order */
   readonly #followed = new Map<string, FollowedIndex>();
   #runs = 0;
 
@@ -182,7 +186,13 @@ export class SuspendedRunCache {
     );
     for (const [id, line] of changes) trackUnfinished(unfinished, id, line);
     const checks = await this.#checkUnfinished(workflowId, unfinished, signal);
-    if (checks === "corrected") return undefined;
+    if (checks === "corrected") {
+      // the reload keeps what these checks found
+      if (this.#followed.get(workflowId) === from) {
+        this.#followed.set(workflowId, { ...from, unfinished });
+      }
+      return undefined;
+    }
 
     // what follows is synchronous: another read may have moved on meanwhile
     if (this.#followed.get(workflowId) !== from) return undefined;
@@ -234,9 +244,21 @@ export class SuspendedRunCache {
       signal?.throwIfAborted();
       // the index is not trusted, so no path is built from any other id
       if (!isUuid(id)) return true;
-      if (await this.#source.statRecord(workflowId, id) !== null) return true;
+      if (await this.#statOf(workflowId, id) !== null) return true;
     }
     return false;
+  }
+
+  /** undefined too when the stat fails, so one record never fails a listing */
+  async #statOf(
+    workflowId: string,
+    runId: string,
+  ): Promise<RecordFingerprint | undefined | null> {
+    try {
+      return await this.#source.statRecord(workflowId, runId);
+    } catch {
+      return undefined;
+    }
   }
 
   /**
@@ -249,11 +271,17 @@ export class SuspendedRunCache {
     signal: AbortSignal | undefined,
   ): Promise<"done" | "pending" | "corrected"> {
     let pending = false;
+    let corrected = false;
+    let reads = 0;
     for (const [id, run] of unfinished) {
       signal?.throwIfAborted();
       if (!isUuid(id)) continue;
-      const stat = await this.#source.statRecord(workflowId, id);
-      if (!stat) continue;
+      const stat = await this.#statOf(workflowId, id);
+      if (stat === null) continue;
+      if (stat === undefined) {
+        pending = true;
+        continue;
+      }
       if (run.checked && fingerprintMatches(run.checked, stat)) continue;
       if (fingerprintMatches(run.entry.record, stat)) {
         run.checked = stat;
@@ -262,15 +290,19 @@ export class SuspendedRunCache {
       const still = run.seen !== undefined &&
         fingerprintMatches(run.seen, stat) && !isRacyStat(stat, this.#now());
       run.seen = stat;
-      if (!still) {
+      if (!still || reads === MAX_RECORD_CHECKS) {
         pending = true;
         continue;
       }
-      if (
-        await this.#source.correctLine(workflowId, id, run.entry.status)
-      ) return "corrected";
-      run.checked = stat;
+      reads++;
+      const { status } = run.entry;
+      if (await this.#source.correctLine(workflowId, id, status, signal)) {
+        corrected = true;
+      } else {
+        run.checked = stat;
+      }
     }
+    if (corrected) return "corrected";
     return pending ? "pending" : "done";
   }
 
@@ -279,6 +311,7 @@ export class SuspendedRunCache {
     stamp: RunIndexStamp | undefined,
     signal: AbortSignal | undefined,
   ): Promise<WorkflowRunIndex | null> {
+    const before = this.#followed.get(workflowId)?.unfinished;
     this.delete(workflowId);
     const validatedAt = this.#now();
     const loaded = await this.#source.load(workflowId, signal);
@@ -290,7 +323,9 @@ export class SuspendedRunCache {
     for (const [id, entry] of Object.entries(loaded.entries)) {
       ids.add(id);
       if (entry.status === SUSPENDED) suspended.set(id, entry);
-      else if (isUnfinished(entry)) unfinished.set(id, { entry });
+      else if (isUnfinished(entry)) {
+        unfinished.set(id, nextCheck(entry, before?.get(id)));
+      }
     }
     if (stamp && loaded.position && ids.size <= this.#maxRuns) {
       const racy = isRacyStamp(stamp, this.#now());
@@ -333,6 +368,15 @@ function trackUnfinished(
     unfinished.delete(id);
     return;
   }
-  // checked against the line it replaces, so it does not vouch for this one
-  unfinished.set(id, { entry: line.entry, seen: unfinished.get(id)?.seen });
+  unfinished.set(id, nextCheck(line.entry, unfinished.get(id)));
+}
+
+/** a record checked against a line of one status vouches for no other status */
+function nextCheck(
+  entry: WorkflowRunIndexEntry,
+  before: UnfinishedRun | undefined,
+): UnfinishedRun {
+  return before?.entry.status === entry.status
+    ? { ...before, entry }
+    : { entry, seen: before?.seen };
 }

@@ -43,9 +43,13 @@ const run = fc.nat({ max: 5 });
 const op: fc.Arbitrary<Op> = fc.oneof(
   fc.record({ kind: fc.constant("create" as const), suspended: fc.boolean() }),
   fc.record({
-    kind: fc.constantFrom("suspend" as const, "resume" as const, "complete"),
+    kind: fc.constantFrom(
+      "suspend" as const,
+      "resume" as const,
+      "complete" as const,
+    ),
     run,
-  }) as fc.Arbitrary<Op>,
+  }),
   fc.record({ kind: fc.constantFrom("pull" as const, "lose" as const), run }),
   fc.record({
     kind: fc.constantFrom(

@@ -313,11 +313,12 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
           workflowId as WorkflowId,
           runId as WorkflowRunId,
         )),
-      correctLine: (workflowId, runId, lineStatus) =>
+      correctLine: (workflowId, runId, lineStatus, signal) =>
         this.correctIndexLine(
           workflowId as WorkflowId,
           runId as WorkflowRunId,
           lineStatus,
+          signal,
         ),
     }, { now: runIndexClock });
   }
@@ -2041,6 +2042,7 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
     workflowId: WorkflowId,
     runId: WorkflowRunId,
     lineStatus: string,
+    signal: AbortSignal | undefined,
   ): Promise<boolean> {
     let run: WorkflowRun | null;
     try {
@@ -2051,8 +2053,8 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
       return false;
     }
     if (!run || run.status === lineStatus) return false;
-    await this.repairIndexEntry(workflowId, run);
-    return true;
+    signal?.throwIfAborted();
+    return await this.repairIndexEntry(workflowId, run);
   }
 
   private async listByStatus(
@@ -2609,12 +2611,12 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
   private async repairIndexEntry(
     workflowId: WorkflowId,
     run: WorkflowRun,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const indexDir = this.getLocalIndexDir(workflowId);
     try {
       const seen = await readRunIndex(indexDir);
-      if (!seen || !indexEntryDiffers(seen, run)) return;
-      await withIndexQueue(indexDir, async () => {
+      if (!seen || !indexEntryDiffers(seen, run)) return false;
+      return await withIndexQueue(indexDir, async () => {
         // save() writes the record before it queues its entry, so this read
         // is at least as new as every entry already written.
         const path = this.getPath(workflowId, run.id);
@@ -2623,7 +2625,9 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
         const current = await this.findById(workflowId, run.id);
         const after = await statRecord(path);
         const result = await readRunIndex(indexDir);
-        if (!current || !result || !indexEntryDiffers(result, current)) return;
+        if (!current || !result || !indexEntryDiffers(result, current)) {
+          return false;
+        }
         const summary = parseWorkflowRunSummary(current.toPersistedData());
         await this.appendIndexLines(this.getRunsDir(workflowId), indexDir, [{
           id: current.id,
@@ -2632,9 +2636,11 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
             sameFingerprint(before, after, statAt),
           ),
         }], false);
+        return true;
       });
     } catch (error) {
       logger.warn`Failed to repair run index entry for ${run.id}: ${error}`;
+      return false;
     }
   }
 }
