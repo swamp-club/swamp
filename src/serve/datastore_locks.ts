@@ -928,7 +928,7 @@ export class DatastoreLockLeases {
     const term = this.#term;
     const write = this.#ttlWrites.then(async () => {
       if (
-        term === undefined || this.#term !== term ||
+        term === undefined ||
         this.#persistence?.leaderFence() !== term.leaderFence
       ) {
         return "failed" as const;
