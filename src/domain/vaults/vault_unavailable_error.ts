@@ -26,7 +26,6 @@ export type VaultUnavailableCode =
   | typeof VAULT_TYPE_UNAVAILABLE_CODE
   | typeof VAULT_LOAD_FAILED_CODE;
 
-/** the factory has no provider for a vault's type */
 export class UnsupportedVaultTypeError extends Error {
   constructor(message: string) {
     super(message);
@@ -65,7 +64,7 @@ export class VaultUnavailableError extends UserError {
       `Vault '${vaultName}' exists, but its type '${vaultType}' is not available. ` +
         `Pull the extension that provides it (swamp extension pull <extension>), ` +
         `run 'swamp doctor extensions' if it is already installed, or correct ` +
-        `the type in the vault's config.`,
+        `a mistyped type in the vault's YAML file.`,
       cause,
     );
   }
@@ -80,7 +79,7 @@ export class VaultUnavailableError extends UserError {
       vaultType,
       VAULT_LOAD_FAILED_CODE,
       `Vault '${vaultName}' exists, but its type '${vaultType}' could not load it. ` +
-        `The reason is logged as a warning. Check the vault's config with ` +
+        `The process that loaded the vault logs the reason as a warning. Check the vault's config with ` +
         `'swamp vault get ${vaultName}' and repair it with ` +
         `'swamp vault edit ${vaultName}'.`,
       cause,
@@ -94,7 +93,6 @@ export class VaultUnavailableError extends UserError {
   }
 }
 
-/** by class: a load failure's reason is provider text that may say "not found" */
 export function isVaultUnavailableError(
   error: unknown,
 ): error is VaultUnavailableError {
