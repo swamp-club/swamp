@@ -223,6 +223,12 @@ no WebSocket client could read anyway. The child is asked once, so a refused
 credential is never sent twice. A redirect, whose `Location` is lost, and a
 child that never answered both reach the caller as 502.
 
+Every request the host makes to a child, forwarded, relayed or a readiness poll,
+goes straight to the child's port and ignores the host's proxy variables
+(`src/serve/host/child_client.ts`): the port is the host's own loopback, which
+no proxy belongs between. The children inherit those variables, so their own
+outbound requests use a proxy as under plain serve.
+
 The worker data plane is HTTP/2 only under TLS and HTTP/1.1 over plain TCP,
 with the same handlers. The hop from the router to a child is plain loopback
 TCP, so the child side needs nothing new.
@@ -238,7 +244,8 @@ wait). Observed states are `stopped`, `starting`, `ready`, `backoff` and
 `failed`.
 
 - `starting` becomes `ready` when `GET /ready` on the child's port returns 200.
-  Serve listens before it is ready, so a listening port is not enough.
+  Serve listens before it is ready, so a listening port is not enough. The poll
+  ignores the host's proxy variables, as every request to a child does.
 - Exit 75 from a ready child means a restart is safe, as after a lost writer
   lease. The child is started again after a short backoff and the exit never
   counts as a crash. Serve also exits 75 for a temporary refusal at startup,

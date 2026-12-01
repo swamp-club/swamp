@@ -750,6 +750,30 @@ Deno.test("workspace router: a running workspace with nothing on its port answer
   }
 });
 
+Deno.test("workspace router: a WebSocket whose client cannot be made answers 502 and asks the child nothing", async () => {
+  await withFixture(async ({ child, router }) => {
+    const create = Deno.createHttpClient;
+    Deno.createHttpClient = (() => {
+      throw new Error("unreadable certificate store");
+    }) as typeof Deno.createHttpClient;
+    try {
+      const reply = await nodeRequest(router.port, "/w/edge-dns/ws-auth", {
+        headers: {
+          connection: "Upgrade",
+          upgrade: "websocket",
+          "sec-websocket-version": "13",
+          "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+        },
+      });
+      assertEquals(reply.status, 502);
+      assert(!reply.body.includes("certificate"), reply.body);
+      assertEquals(child.handshakes.value, 0);
+    } finally {
+      Deno.createHttpClient = create;
+    }
+  });
+});
+
 Deno.test("workspace router: a caller dropping a stream releases the child's stream", async () => {
   await withFixture(async ({ router, child }) => {
     const caller = new AbortController();
