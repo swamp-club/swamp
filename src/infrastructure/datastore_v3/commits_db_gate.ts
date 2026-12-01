@@ -19,6 +19,7 @@
 
 import { DatabaseSync } from "node:sqlite";
 import { basename, dirname, join } from "@std/path";
+import { unlockAndClose } from "../persistence/unlock_and_close.ts";
 
 /** the gate file beside a commits.db: `.<name>.open` */
 export function commitsDbGatePath(path: string): string {
@@ -84,8 +85,7 @@ export class CommitsDbGate {
   release(): void {
     if (this.#released) return;
     this.#released = true;
-    // closing the descriptor drops its flock
-    this.#file.close();
+    unlockAndClose(this.#file);
   }
 }
 
