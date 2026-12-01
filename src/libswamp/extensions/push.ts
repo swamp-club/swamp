@@ -35,8 +35,10 @@ import {
 } from "@std/path";
 import { stringify as stringifyYaml } from "@std/yaml";
 import {
+  byteSource,
   createTarGz,
   extractTarGz,
+  listTarGzEntries,
 } from "../../infrastructure/archive/tar_archive.ts";
 import {
   EXTENSION_BUNDLE_KINDS,
@@ -99,7 +101,11 @@ import {
 import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
 import { notAuthenticated, validationFailed } from "../errors.ts";
-import { archiveEntryRefusal } from "../../domain/extensions/archive_root_sources.ts";
+import { ArchivePathAliases } from "../../domain/extensions/archive_path_aliases.ts";
+import {
+  type ArchiveEntryRefusal,
+  archiveEntryRefusal,
+} from "../../domain/extensions/archive_root_sources.ts";
 import { firstSymlinkUnder } from "./first_symlink_under.ts";
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 import { validateExtensionSkills } from "../../domain/extensions/extension_skill_validator.ts";
@@ -2452,6 +2458,32 @@ function assertPullInstallsSourcePlan(input: ExtensionPushPrepareInput): void {
   }
 }
 
+function aliasRefused(
+  refusal: ArchiveEntryRefusal,
+  sourcePath?: string,
+): SwampError {
+  return validationFailed(
+    `Extension pull would refuse this archive: ${refusal.path} ` +
+      `${refusal.reason}. ${
+        sourcePath === undefined ? "" : `It is packed from ${sourcePath}. `
+      }${refusal.remedy ?? "Rename it."}`,
+    {
+      archivePath: refusal.path,
+      ...(refusal.otherPath ? { otherPath: refusal.otherPath } : {}),
+      ...(sourcePath ? { files: [sourcePath] } : {}),
+    },
+  );
+}
+
+/** the last word is the packed archive's, so a file no claim covered is judged too */
+async function assertPullAcceptsPaths(archiveBytes: Uint8Array): Promise<void> {
+  const aliases = new ArchivePathAliases();
+  for (const path of await listTarGzEntries(byteSource(archiveBytes))) {
+    const refusal = aliases.refusal(path);
+    if (refusal) throw aliasRefused(refusal);
+  }
+}
+
 /**
  * the archive can hold only one file per models/ path, so a models-dir and a
  * behaviors-dir file that map to the same path are refused.
@@ -3318,6 +3350,21 @@ async function createArchive(
   ctx: LibSwampContext,
 ): Promise<Uint8Array> {
   const tmpDir = await Deno.makeTempDir({ prefix: "swamp_ext_" });
+  const aliases = new ArchivePathAliases();
+  // claimed before the copy, since staging on a case-insensitive disk would merge the pair
+  const claim = (destPath: string, sourcePath?: string) => {
+    const extDir = join(tmpDir, "extension");
+    // neither a file staged outside extension/ nor a ._ sidecar is packed
+    if (
+      !isWithin(extDir, destPath) ||
+      relative(extDir, destPath).split(SEPARATOR).some((s) =>
+        s.startsWith("._")
+      )
+    ) return;
+    const path = relative(tmpDir, destPath).replaceAll(SEPARATOR, "/");
+    const refusal = aliases.refusal(path);
+    if (refusal) throw aliasRefused(refusal, sourcePath);
+  };
 
   try {
     const extDir = join(tmpDir, "extension");
@@ -3424,6 +3471,7 @@ async function createArchive(
         );
       }
       const destPath = join(extDir, ...parts);
+      claim(destPath, entry.sourcePath);
       await Deno.mkdir(dirname(destPath), { recursive: true });
       let text: string | undefined;
       let rewrites = entry.rewrites;
@@ -3476,23 +3524,27 @@ async function createArchive(
       const archivePath = `models/${relPath.replaceAll("\\", "/")}`;
       if (planned.has(`${incFile}\0${archivePath}`)) continue;
       const destPath = join(extDir, "models", relPath);
+      claim(destPath, incFile);
       await Deno.mkdir(dirname(destPath), { recursive: true });
       await Deno.copyFile(incFile, destPath);
     }
 
     for (const [entryName, js] of bundles) {
       const destPath = join(extDir, "bundles", `${entryName}.js`);
+      claim(destPath);
       await Deno.mkdir(dirname(destPath), { recursive: true });
       await Deno.writeTextFile(destPath, js);
     }
 
     for (const wf of input.workflowFiles) {
       const destPath = join(extDir, "workflows", wf.archiveName);
+      claim(destPath, wf.sourcePath);
       await Deno.copyFile(wf.sourcePath, destPath);
     }
 
     for (const [entryName, js] of vaultBundles) {
       const destPath = join(extDir, "vault-bundles", `${entryName}.js`);
+      claim(destPath);
       await Deno.mkdir(dirname(destPath), { recursive: true });
       await Deno.writeTextFile(destPath, js);
     }
@@ -3503,18 +3555,21 @@ async function createArchive(
         "datastore-bundles",
         `${entryName}.js`,
       );
+      claim(destPath);
       await Deno.mkdir(dirname(destPath), { recursive: true });
       await Deno.writeTextFile(destPath, js);
     }
 
     for (const [entryName, js] of reportBundles) {
       const destPath = join(extDir, "report-bundles", `${entryName}.js`);
+      claim(destPath);
       await Deno.mkdir(dirname(destPath), { recursive: true });
       await Deno.writeTextFile(destPath, js);
     }
 
     for (const [entryName, js] of webhookBundles) {
       const destPath = join(extDir, "webhook-bundles", `${entryName}.js`);
+      claim(destPath);
       await Deno.mkdir(dirname(destPath), { recursive: true });
       await Deno.writeTextFile(destPath, js);
     }
@@ -3568,6 +3623,7 @@ async function createArchive(
             await Deno.mkdir(destPath, { recursive: true });
             await copySkillDir(srcPath, destPath);
           } else if (entry.isFile) {
+            claim(destPath, srcPath);
             await Deno.copyFile(srcPath, destPath);
           }
         }
@@ -3589,6 +3645,7 @@ async function createArchive(
           bundle.folder,
           bundle.archivePaths[index],
         );
+        claim(destPath, file);
         await Deno.mkdir(dirname(destPath), { recursive: true });
         await Deno.copyFile(file, destPath);
       }
@@ -3609,6 +3666,7 @@ async function createArchive(
       const absPath = input.additionalFilePaths[i];
       const relPath = input.manifest.additionalFiles[i];
       const destPath = join(extDir, "files", relPath);
+      claim(destPath, absPath);
       await Deno.mkdir(dirname(destPath), { recursive: true });
       await Deno.copyFile(absPath, destPath);
     }
@@ -3625,6 +3683,7 @@ async function createArchive(
       const absPath = input.binaryFilePaths[i];
       const relPath = input.manifest.binaries[i];
       const destPath = join(extDir, "files", relPath);
+      claim(destPath, absPath);
       await Deno.mkdir(dirname(destPath), { recursive: true });
       await Deno.copyFile(absPath, destPath);
       if (Deno.build.os !== "windows") {
@@ -3660,6 +3719,8 @@ async function createArchive(
         "Archive creation failed: output is not a valid gzip file.",
       );
     }
+
+    await assertPullAcceptsPaths(archiveBytes);
 
     ctx.logger.debug`Archive created: ${archiveBytes.length} bytes`;
 

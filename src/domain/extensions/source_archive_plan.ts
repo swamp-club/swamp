@@ -92,7 +92,7 @@ const UP_SEGMENT = "_up";
  * them as a kind's sources or bundles, they are reserved for shared modules, or
  * (drivers, driver-bundles) pull ignores them
  */
-const RESERVED_ROOT_NAMES: ReadonlySet<string> = new Set([
+export const RESERVED_ROOT_NAMES: ReadonlySet<string> = new Set([
   "manifest.yaml",
   QUALITY_SIDECAR_FILENAME,
   DEPENDENCY_AUDIT_RECORD_FILENAME,

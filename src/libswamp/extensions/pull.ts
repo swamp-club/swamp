@@ -74,6 +74,7 @@ import {
 import { computeChecksum } from "../../domain/models/checksum.ts";
 import {
   ArchiveSizeLimitError,
+  byteSource,
   extractTarGz,
   listTarGzEntries,
 } from "../../infrastructure/archive/tar_archive.ts";
@@ -94,6 +95,7 @@ import {
 } from "../../domain/extensions/extension_replacement.ts";
 import { ReleaseChannel } from "../../domain/extensions/release_channel.ts";
 import { readDirSorted } from "../../infrastructure/persistence/sorted_dir_entries.ts";
+import { ArchivePathAliases } from "../../domain/extensions/archive_path_aliases.ts";
 import {
   type ArchiveEntry,
   type ArchiveEntryRefusal,
@@ -582,13 +584,14 @@ function archiveRefusalError(
   refusal: ArchiveEntryRefusal,
 ): UserError {
   const path = escapeControlCharacters(refusal.path);
+  const other = refusal.otherPath;
   return markErrorPaths(
     new UserError(
       `Extension archive ${name}@${version} cannot be installed: ` +
         `${path} ${refusal.reason}. Ask the extension author to ` +
         `publish a corrected version.`,
     ),
-    [path],
+    other === undefined ? [path] : [path, other],
   );
 }
 
@@ -1385,13 +1388,13 @@ async function extractArchive(args: {
     );
   };
   try {
-    const archivePath = join(tmpDir, "extension.tar.gz");
-    await Deno.writeFile(archivePath, archiveBytes);
-
+    // read from memory, never from a file the archive's own entries could overwrite
     let archiveEntries: string[];
     try {
-      const listFile = await Deno.open(archivePath, { read: true });
-      archiveEntries = await listTarGzEntries(listFile.readable, readOptions);
+      archiveEntries = await listTarGzEntries(
+        byteSource(archiveBytes),
+        readOptions,
+      );
     } catch (error: unknown) {
       throw archiveReadError("list archive contents", error);
     }
@@ -1405,22 +1408,23 @@ async function extractArchive(args: {
       }
     }
 
-    // Every entry's header, checked before the entry is written: a link
-    // or a refused shared source stops extraction, so nothing of it lands
-    // in the temp dir.
+    // Every entry's header, checked before the entry is written: a link, a
+    // refused shared source or an aliased path stops extraction, so nothing of
+    // it lands in the temp dir.
     const extractedEntries: ArchiveEntry[] = [];
+    const aliases = new ArchivePathAliases();
     let refused: UserError | undefined;
     try {
-      const extractFile = await Deno.open(archivePath, { read: true });
       await extractTarGz(
-        extractFile.readable,
+        byteSource(archiveBytes),
         tmpDir,
         (entry) => {
           const archiveEntry: ArchiveEntry = {
             path: entry.archivePath,
             kind: entry.kind,
           };
-          const refusal = archiveEntryRefusal(archiveEntry);
+          const refusal = archiveEntryRefusal(archiveEntry) ??
+            aliases.refusal(entry.archivePath);
           if (refusal) {
             refused = archiveRefusalError(ref.name, version, refusal);
             throw refused;

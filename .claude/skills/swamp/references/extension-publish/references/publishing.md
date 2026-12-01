@@ -151,6 +151,15 @@ different value. A collective token needs `extensions:push` and can only make an
 extension public; `--set private` needs a signed-in collective owner and
 private-extension entitlement.
 
+### Paths push and pull refuse
+
+Push, pull and the registry refuse an archive holding two paths that some file
+system reads as one, such as `Foo.ts` and `foo.ts`, or a path it may read as a
+reserved name (`Models/`, `manifest.yaml.`, `MANIFE~1.YAM`). The rule is the
+same on every platform. A backslash in a path, any name in the Windows short
+form (`notes~1.txt`) and a name of only dots and spaces are refused on their
+own. Rename the file or directory the message names.
+
 ### additionalFiles — directory structure and runtime access
 
 `additionalFiles` preserves directory structure through push/pull. An entry

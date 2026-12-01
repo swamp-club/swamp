@@ -86,6 +86,23 @@ function byteLimitStream(
   });
 }
 
+const BYTE_SOURCE_SLICE = 64 * 1024;
+
+/** In slices, since one whole chunk would be inflated before its size is checked. */
+export function byteSource(bytes: Uint8Array): ReadableStream<Uint8Array> {
+  let offset = 0;
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (offset >= bytes.byteLength) {
+        controller.close();
+        return;
+      }
+      controller.enqueue(bytes.subarray(offset, offset + BYTE_SOURCE_SLICE));
+      offset += BYTE_SOURCE_SLICE;
+    },
+  });
+}
+
 function untarGz(
   source: ReadableStream<Uint8Array>,
   options: TarGzReadOptions,

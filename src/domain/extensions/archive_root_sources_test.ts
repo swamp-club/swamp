@@ -204,7 +204,33 @@ Deno.test("planArchiveRootSources: a backslash path is never installed", () => {
 
 Deno.test("archiveEntryRefusal: a case variant of a reserved name is refused", () => {
   const refusal = archiveEntryRefusal(file("extension/Models/x.ts"));
-  assertStringIncludes(refusal!.reason, "reserved archive directory models");
+  assertStringIncludes(refusal!.reason, "reserved archive name models");
+  for (const name of ["model\u017f", "models.", "models:x"]) {
+    assertStringIncludes(
+      archiveEntryRefusal(file(`extension/${name}/x.ts`))!.reason,
+      "reserved archive name models",
+      name,
+    );
+  }
+});
+
+Deno.test("archiveEntryRefusal: another spelling of a config or hidden name under a shared source is refused", () => {
+  for (
+    const [name, reason] of [
+      ["deno.json.", "is deno.json."],
+      ["deno.json::$DATA", "is deno.json::$DATA"],
+      ["deno.j\u017fon", "is deno.j\\u{17f}on"],
+      ["Package.json ", "is Package.json "],
+      ["node_module\u017f/x.ts", "is node_module\\u{17f}"],
+      ["\u200d.env", "is hidden"],
+    ]
+  ) {
+    assertStringIncludes(
+      archiveEntryRefusal(file(`extension/lib/${name}`))?.reason ??
+        `accepted ${name}`,
+      reason,
+    );
+  }
 });
 
 Deno.test("archiveEntryRefusal: reserved directories keep pull's earlier rules", () => {

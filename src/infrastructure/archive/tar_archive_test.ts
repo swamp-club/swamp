@@ -24,6 +24,7 @@ import { join } from "@std/path";
 import { UntarStream } from "@std/tar/untar-stream";
 import {
   ArchiveSizeLimitError,
+  byteSource,
   createTarGz,
   extractTarGz,
   listTarGzEntries,
@@ -748,3 +749,18 @@ handleTest(
     return file;
   },
 );
+
+Deno.test("byteSource: gives back the bytes in slices of at most 64 KiB", async () => {
+  for (const size of [0, 1, 65536, 65537, 200_000]) {
+    const bytes = crypto.getRandomValues(new Uint8Array(Math.min(size, 65536)));
+    const whole = new Uint8Array(size);
+    for (let i = 0; i < size; i++) whole[i] = bytes[i % bytes.length];
+    const slices: Uint8Array[] = [];
+    for await (const slice of byteSource(whole)) slices.push(slice);
+    assert(slices.every((s) => s.byteLength > 0 && s.byteLength <= 65536));
+    assertEquals(
+      new Uint8Array(await new Blob(slices as BlobPart[]).arrayBuffer()),
+      whole,
+    );
+  }
+});

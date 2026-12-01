@@ -3249,6 +3249,99 @@ async function withCollectFixture(
   }
 }
 
+Deno.test("extensionPushPrepare: a path pull would refuse is refused before the upload", async () => {
+  await withCollectFixture({ "NOTES~1.md": "# hi\n" }, async (_dir, input) => {
+    const error = await assertRejects(() =>
+      extensionPushPrepare(ctx, makePrepareDeps(), input)
+    );
+    assertStringIncludes(
+      (error as Error).message,
+      "Extension pull would refuse this archive: extension/files/NOTES~1.md",
+    );
+    assertStringIncludes((error as Error).message, "It is packed from ");
+    assertStringIncludes((error as Error).message, "Rename it.");
+  });
+});
+
+Deno.test("extensionPushPrepare: an include staged outside the packed folder is not judged", async () => {
+  await withCollectFixture({ "NOTES~1.md": "# hi\n" }, async (dir, input) => {
+    await Deno.mkdir(join(dir, "models", "sub"));
+    const result = await extensionPushPrepare(ctx, makePrepareDeps(), {
+      ...input,
+      manifest: { ...input.manifest, additionalFiles: [] },
+      additionalFilePaths: [],
+      modelsDir: join(dir, "models", "sub"),
+      includeFilePaths: [join(dir, "NOTES~1.md")],
+    });
+    const entries = await archiveEntries(result.archiveBytes);
+    assertEquals(entries.some((e) => e.includes("NOTES~1.md")), false);
+  });
+});
+
+Deno.test("extensionPushPrepare: an empty skill folder pull would refuse is caught in the packed archive", async () => {
+  await withCollectFixture({}, async (dir, input) => {
+    const skill = join(dir, "skill");
+    await Deno.mkdir(join(skill, "EMPTY~1"), { recursive: true });
+    await Deno.writeTextFile(join(skill, "SKILL.md"), "# skill\n");
+    const error = await assertRejects(() =>
+      extensionPushPrepare(ctx, makePrepareDeps(), {
+        ...input,
+        skillDirs: [{ name: "skill", absolutePath: skill }],
+      })
+    );
+    assertStringIncludes(
+      (error as Error).message,
+      "extension/skills/skill/EMPTY~1 has the form of a Windows short name",
+    );
+  });
+});
+
+Deno.test("extensionPushPrepare: a ._ sidecar, which is never packed, is not judged", async () => {
+  await withCollectFixture({}, async (dir, input) => {
+    const skill = join(dir, "skill");
+    await Deno.mkdir(skill);
+    await Deno.writeTextFile(join(skill, "SKILL.md"), "# skill\n");
+    await Deno.mkdir(join(skill, "._side"));
+    await Deno.writeTextFile(join(skill, "._side", "N~1.txt"), "x");
+    const result = await extensionPushPrepare(ctx, makePrepareDeps(), {
+      ...input,
+      skillDirs: [{ name: "skill", absolutePath: skill }],
+    });
+    const entries = await archiveEntries(result.archiveBytes);
+    assertEquals(entries.some((e) => e.includes("N~1")), false);
+  });
+});
+
+Deno.test("extensionPushPrepare: two sources staging would merge on a case-insensitive disk are refused", async () => {
+  await withCollectFixture({}, async (dir, input) => {
+    const at = (rel: string) => join(dir, rel);
+    await Deno.mkdir(at("a"));
+    await Deno.mkdir(at("b"));
+    await Deno.writeTextFile(at("a/notes.md"), "one");
+    await Deno.writeTextFile(at("b/NOTES.md"), "two");
+    const error = await assertRejects(() =>
+      extensionPushPrepare(ctx, makePrepareDeps(), {
+        ...input,
+        manifest: {
+          ...input.manifest,
+          additionalFiles: ["docs/notes.md", "Docs/NOTES.md"],
+        },
+        additionalFilePaths: [at("a/notes.md"), at("b/NOTES.md")],
+      })
+    );
+    assertStringIncludes(
+      (error as Error).message,
+      "extension/files/Docs is the same path as extension/files/docs on some file systems",
+    );
+    assertStringIncludes((error as Error).message, "Rename one of them.");
+    assertEquals((error as unknown as { details: unknown }).details, {
+      archivePath: "extension/files/Docs",
+      otherPath: "extension/files/docs",
+      files: [at("b/NOTES.md")],
+    });
+  });
+});
+
 Deno.test("extensionPushPrepare: collect mode records every failed local gate and still builds the archive", async () => {
   await withCollectFixture({ "README.md": "# hi\n" }, async (_dir, input) => {
     const deps = makePrepareDeps({

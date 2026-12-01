@@ -3860,6 +3860,114 @@ for (
   );
 }
 
+for (
+  const [what, paths, reason] of [
+    ["a path in another case", [
+      "extension/files/notes.txt",
+      "extension/files/NOTES.txt",
+    ], "is the same path as extension/files/notes.txt"],
+    [
+      "a directory in another case",
+      ["extension/files/a/x.txt", "extension/files/A/y.txt"],
+      "is the same path as extension/files/a",
+    ],
+    [
+      "a directory entry alone in another case",
+      ["extension/files/a/x.txt", "extension/files/A/"],
+      "is the same path as extension/files/a",
+    ],
+    [
+      "the root in another case",
+      ["EXTENSION/files/x.txt"],
+      "is the same path as extension on some",
+    ],
+    [
+      "a manifest spelled with a long s",
+      ["extension/manife\u017ft.yaml"],
+      "is another spelling of the reserved archive name manifest.yaml",
+    ],
+    [
+      "a backslash path beside its slash twin",
+      ["extension/files/a.txt", "extension\\files\\a.txt"],
+      "contains a backslash",
+    ],
+    ["a short name with a tilde in its long name", [
+      "extension/files/MY~COO~1/x.txt",
+    ], "has the form of a Windows short name"],
+    ["a short name", [
+      "extension/files/NOTES~1.TXT",
+    ], "has the form of a Windows short name"],
+  ] as const
+) {
+  Deno.test(
+    `installExtension: ${what} refuses the archive before anything is installed`,
+    async () => {
+      await withSkillRepo(async (repoDir, lockfile) => {
+        const name = uniqueExtName();
+        const archive = await rawSkillArchive(
+          name,
+          paths.map((path) =>
+            path.endsWith("/")
+              ? { path, typeflag: "5" }
+              : { path, typeflag: "0", body: "x" }
+          ),
+        );
+        const error = await assertRejects(
+          () => installArchive(repoDir, lockfile, { [name]: archive }, name),
+          UserError,
+        );
+        assertStringIncludes(error.message, reason);
+        assertStringIncludes(error.message, "cannot be installed");
+        assertEquals(await exists(extRootOf(repoDir, name)), false);
+        assertEquals(lockfile.getEntry(name), null);
+      });
+    },
+  );
+}
+
+Deno.test("installExtension: an aliased path marks both paths it prints", async () => {
+  await withSkillRepo(async (repoDir, lockfile) => {
+    const name = uniqueExtName();
+    const archive = await rawSkillArchive(name, [
+      { path: "extension/files/a", typeflag: "0", body: "x" },
+      { path: "extension/files/A", typeflag: "0", body: "x" },
+    ]);
+    const error = await assertRejects(
+      () => installArchive(repoDir, lockfile, { [name]: archive }, name),
+      UserError,
+    );
+    assertEquals(errorPaths(error), ["extension/files/A", "extension/files/a"]);
+  });
+});
+
+Deno.test("installExtension: an entry named as the archive cannot change what is installed", async () => {
+  await withSkillRepo(async (repoDir, lockfile) => {
+    const name = uniqueExtName();
+    // compresses poorly, so the archive outlasts read-ahead and a reader of a replaced file would break
+    const random = crypto.getRandomValues(new Uint8Array(65536));
+    const pad = Array.from(
+      { length: 12 },
+      (_, i) => ({
+        path: `extension/files/pad${i}.txt`,
+        typeflag: "0",
+        body: [...random].map((b) => ((b + i * 7) % 256).toString(36)).join(""),
+      }),
+    );
+    const skill = await rawSkillArchive(name, [
+      { path: "extension.tar.gz", typeflag: "0", body: "replaced" },
+      ...pad,
+      { path: "extension/files/last.txt", typeflag: "0", body: "the tail" },
+    ]);
+    await installArchive(repoDir, lockfile, { [name]: skill }, name);
+    assertEquals(
+      await Deno.readTextFile(
+        join(extRootOf(repoDir, name), "files", "last.txt"),
+      ),
+      "the tail",
+    );
+  });
+});
+
 async function rawSkillArchive(
   name: string,
   extra: RawTarEntry[],

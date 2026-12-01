@@ -18,6 +18,10 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import {
+  foldArchiveSegment,
+  visibleArchivePath,
+} from "./archive_segment_fold.ts";
+import {
   isReservedArchiveRootName,
   SHARED_ARCHIVE_DIR,
 } from "./source_archive_plan.ts";
@@ -58,9 +62,13 @@ export interface ArchiveEntry {
 export interface ArchiveEntryRefusal {
   path: string;
   reason: string;
+  /** a second path `reason` quotes: an earlier spelling or a reserved name */
+  otherPath?: string;
+  /** what the author does about it, when renaming `path` is not it */
+  remedy?: string;
 }
 
-const ARCHIVE_ROOT = "extension";
+export const ARCHIVE_ROOT = "extension";
 
 /**
  * these change how Deno or npm resolve neighbouring modules, so one among
@@ -98,13 +106,10 @@ function extensionSegments(path: string): string[] | undefined {
   return segments.slice(1);
 }
 
-/**
- * Whether `name` differs from a reserved root name only by case. On a
- * case-insensitive file system it would install into that kind's directory.
- */
-function aliasesReservedName(name: string): boolean {
-  const lower = name.toLowerCase();
-  return lower !== name && isReservedArchiveRootName(lower);
+/** The reserved root name a file system may read `name` as, if it is not that name. */
+function reservedNameAliased(name: string): string | undefined {
+  const fold = foldArchiveSegment(name);
+  return fold !== name && isReservedArchiveRootName(fold) ? fold : undefined;
 }
 
 /**
@@ -128,27 +133,33 @@ export function archiveEntryRefusal(
       reason: "contains a backslash; archive paths use forward slashes",
     };
   }
-  if (aliasesReservedName(segments[0])) {
+  const aliased = reservedNameAliased(segments[0]);
+  if (aliased !== undefined) {
     return {
       path: entry.path,
-      reason: `differs only by case from the reserved archive directory ${
-        segments[0].toLowerCase()
-      }`,
+      reason: `is another spelling of the reserved archive name ${aliased}`,
     };
   }
-  if (segments.some((s) => s.startsWith("."))) {
+  if (
+    segments.some((s) =>
+      s.startsWith(".") || foldArchiveSegment(s).startsWith(".")
+    )
+  ) {
     return {
       path: entry.path,
       reason: "is hidden; shared sources may not contain hidden files",
     };
   }
   const config = segments.find((s) =>
-    RESOLUTION_CONFIG_NAMES.has(s.toLowerCase())
+    RESOLUTION_CONFIG_NAMES.has(foldArchiveSegment(s))
   );
   if (config !== undefined) {
     return {
       path: entry.path,
-      reason: `is ${config}, which would change how the installed ` +
+      reason:
+        `is ${
+          visibleArchivePath(config)
+        }, which would change how the installed ` +
         `extension's modules resolve`,
     };
   }

@@ -1024,6 +1024,17 @@ pull makes the same last check push makes on its staged tree: a symlink anywhere
 under the extracted archive refuses it. Archive paths in pull's errors print
 control characters as visible escapes.
 
+A check of an archive path holds only if the file system opens that spelling and
+no other, so pull also refuses a path that some supported file system may read
+as another one: another path in the archive, `extension/`, or a reserved root
+name. `ArchivePathAliases` (`src/domain/extensions/archive_path_aliases.ts`)
+compares every path segment by a fold of case, Unicode form, trailing dots and
+spaces, and stream names, refuses a Windows short name or a backslash, and gives
+the same answer on every system. Push claims each path before it is staged,
+since a case-insensitive disk would merge the pair, and checks the packed
+archive again; the registry refuses the same paths. Pull reads the archive from
+memory, so no entry can overwrite the archive being read.
+
 ### Behaviors
 
 Source TypeScript files keep their paths relative to the active base: the
@@ -2443,10 +2454,11 @@ Push checks it in `extensionPushPrepare`, so `extension push`, `--dry-run` and
 consumers could not download. Push does not check the decompressed limit.
 
 The decompressed limit is a byte-counting stream placed right after gunzip in
-`listTarGzEntries` and `extractTarGz`. The listing pass and the extract pass
-each count separately, and going over the limit aborts either pass with
-`ArchiveSizeLimitError`. This stops a small archive that expands to gigabytes
-(a gzip bomb) from filling the temp dir.
+`listTarGzEntries` and `extractTarGz`. The bytes are fed through `byteSource` in
+slices, since one whole chunk would inflate before it is counted. The listing
+pass and the extract pass each count separately, and going over the limit aborts
+either pass with `ArchiveSizeLimitError`. This stops a small archive that
+expands to gigabytes (a gzip bomb) from filling the temp dir.
 
 Both values match the registry scoring analyzer's ceilings. The registry
 enforces no size limit at publish time, so any archive the registry can score
