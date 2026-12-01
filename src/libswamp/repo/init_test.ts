@@ -29,6 +29,8 @@ import { collect } from "../testing.ts";
 import { createLibSwampContext } from "../context.ts";
 import {
   createRepoInitDeps,
+  createRepoUpgradeDeps,
+  createRepoWorkspaceRegistrar,
   repoInit,
   type RepoInitDeps,
   type RepoInitEvent,
@@ -41,6 +43,10 @@ import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_mark
 import { YamlVaultConfigRepository } from "../../infrastructure/persistence/yaml_vault_config_repository.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
 import { ManagedLockfileUnpublishedError } from "../extensions/managed_lockfile_transaction.ts";
+import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
+import { WorkspaceRegistryFileRepository } from "../../infrastructure/persistence/workspace_registry_file_repository.ts";
+import { createWorkspaceDeps } from "../workspace/deps.ts";
+import { importWorkspace } from "../workspace/workspace_store.ts";
 
 function makeInitDeps(
   overrides: Partial<RepoInitDeps> = {},
@@ -780,4 +786,341 @@ Deno.test("repoInit: a failure looking for prunable settings leaves the init suc
   const completed = events[1] as Extract<RepoInitEvent, { kind: "completed" }>;
   assertEquals(completed.kind, "completed");
   assertEquals(completed.data.prunableSettings, []);
+});
+
+function completedData(events: { kind: string }[]): unknown {
+  const completed = events.find((e) => e.kind === "completed") as
+    | { data: unknown }
+    | undefined;
+  assert(completed, `no completed event in ${JSON.stringify(events)}`);
+  return completed.data;
+}
+
+Deno.test("repoInit: registers the initialised repo's path as a workspace", async () => {
+  const registered: string[] = [];
+  const deps = makeInitDeps({
+    registerWorkspace: (path) => {
+      registered.push(path);
+      return Promise.resolve({ name: "repo", alreadyRegistered: false });
+    },
+  });
+  const events = await collect<RepoInitEvent>(
+    repoInit(createLibSwampContext(), deps, {
+      path: ".",
+      force: false,
+      version: "1.0.0",
+    }),
+  );
+  const data = completedData(events) as { workspace?: unknown };
+  assertEquals(registered, ["/repo"]);
+  assertEquals(data.workspace, {
+    registered: true,
+    name: "repo",
+    alreadyRegistered: false,
+  });
+});
+
+Deno.test("repoInit: a failed registration leaves the init successful", async () => {
+  const deps = makeInitDeps({
+    registerWorkspace: () => Promise.reject(new Error("list unreadable")),
+  });
+  const events = await collect<RepoInitEvent>(
+    repoInit(createLibSwampContext(), deps, {
+      path: "/repo",
+      force: false,
+      version: "1.0.0",
+    }),
+  );
+  const data = completedData(events) as { workspace?: unknown };
+  assertEquals(data.workspace, {
+    registered: false,
+    reason: "list unreadable",
+  });
+});
+
+Deno.test("repoInit: reports no workspace when no registrar is wired", async () => {
+  const events = await collect<RepoInitEvent>(
+    repoInit(createLibSwampContext(), makeInitDeps(), {
+      path: "/repo",
+      force: false,
+      version: "1.0.0",
+    }),
+  );
+  assertEquals("workspace" in (completedData(events) as object), false);
+});
+
+Deno.test("repoInit: a failed init registers nothing", async () => {
+  let calls = 0;
+  const deps = makeInitDeps({
+    init: () => Promise.reject(new Error("boom")),
+    registerWorkspace: () => {
+      calls++;
+      return Promise.resolve({ name: "repo", alreadyRegistered: false });
+    },
+  });
+  const events = await collect<RepoInitEvent>(
+    repoInit(createLibSwampContext(), deps, {
+      path: "/repo",
+      force: false,
+      version: "1.0.0",
+    }),
+  );
+  assertEquals(events.at(-1)?.kind, "error");
+  assertEquals(calls, 0);
+});
+
+Deno.test("repoUpgrade: registers the upgraded repo's path as a workspace", async () => {
+  const registered: string[] = [];
+  const deps = makeUpgradeDeps({
+    registerWorkspace: (path) => {
+      registered.push(path);
+      return Promise.resolve({ name: "repo", alreadyRegistered: true });
+    },
+  });
+  const events = await collect<RepoUpgradeEvent>(
+    repoUpgrade(createLibSwampContext(), deps, {
+      path: ".",
+      version: "1.0.0",
+    }),
+  );
+  const data = completedData(events) as { workspace?: unknown };
+  assertEquals(registered, ["/repo"]);
+  assertEquals(data.workspace, {
+    registered: true,
+    name: "repo",
+    alreadyRegistered: true,
+  });
+});
+
+Deno.test("repoUpgrade: a failed registration leaves the upgrade successful", async () => {
+  const deps = makeUpgradeDeps({
+    registerWorkspace: () => Promise.reject(new Error("list unreadable")),
+  });
+  const events = await collect<RepoUpgradeEvent>(
+    repoUpgrade(createLibSwampContext(), deps, {
+      path: "/repo",
+      version: "1.0.0",
+    }),
+  );
+  const data = completedData(events) as { workspace?: unknown };
+  assertEquals(data.workspace, {
+    registered: false,
+    reason: "list unreadable",
+  });
+});
+
+Deno.test("repoUpgrade: a failed upgrade registers nothing", async () => {
+  let calls = 0;
+  const deps = makeUpgradeDeps({
+    upgrade: () => Promise.reject(new Error("boom")),
+    registerWorkspace: () => {
+      calls++;
+      return Promise.resolve({ name: "repo", alreadyRegistered: false });
+    },
+  });
+  const events = await collect<RepoUpgradeEvent>(
+    repoUpgrade(createLibSwampContext(), deps, {
+      path: "/repo",
+      version: "1.0.0",
+    }),
+  );
+  assertEquals(events.at(-1)?.kind, "error");
+  assertEquals(calls, 0);
+});
+
+async function withRegistrarDirs(
+  fn: (dirs: { root: string; configDir: string }) => Promise<void>,
+): Promise<void> {
+  // The real path, as import registers folders by their real path.
+  const root = await Deno.realPath(
+    await Deno.makeTempDir({ prefix: "swamp_repo_workspace_" }),
+  );
+  const configDir = join(root, "config");
+  try {
+    await withMockedEnv(
+      { SWAMP_CONFIG_DIR: configDir, SWAMP_HOME: join(root, "data") },
+      () => fn({ root, configDir }),
+    );
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(root, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(root, { recursive: true });
+    }
+  }
+}
+
+async function initWithRegistrar(path: string, force = false) {
+  return completedData(
+    await collect<RepoInitEvent>(
+      repoInit(
+        createLibSwampContext(),
+        {
+          ...createRepoInitDeps("1.0.0"),
+          registerWorkspace: createRepoWorkspaceRegistrar("1.0.0"),
+        },
+        { path, force, tools: [], version: "1.0.0", vault: false },
+      ),
+    ),
+  ) as { workspace?: unknown };
+}
+
+async function upgradeWithRegistrar(path: string) {
+  return completedData(
+    await collect<RepoUpgradeEvent>(
+      repoUpgrade(
+        createLibSwampContext(),
+        {
+          ...createRepoUpgradeDeps("1.0.0"),
+          registerWorkspace: createRepoWorkspaceRegistrar("1.0.0"),
+        },
+        { path, version: "1.0.0" },
+      ),
+    ),
+  ) as { workspace?: unknown };
+}
+
+async function listedWorkspaces(configDir: string) {
+  const registry = await new WorkspaceRegistryFileRepository(configDir).load();
+  return (registry?.list() ?? []).map(({ name, path, origin }) => ({
+    name,
+    path,
+    origin,
+  }));
+}
+
+Deno.test("createRepoWorkspaceRegistrar: init then upgrade leaves one imported entry", async () => {
+  await withRegistrarDirs(async ({ root, configDir }) => {
+    const repoDir = join(root, "infra");
+    assertEquals((await initWithRegistrar(repoDir)).workspace, {
+      registered: true,
+      name: "infra",
+      alreadyRegistered: false,
+    });
+    assertEquals((await upgradeWithRegistrar(repoDir)).workspace, {
+      registered: true,
+      name: "infra",
+      alreadyRegistered: true,
+    });
+    assertEquals((await initWithRegistrar(repoDir, true)).workspace, {
+      registered: true,
+      name: "infra",
+      alreadyRegistered: true,
+    });
+    assertEquals(await listedWorkspaces(configDir), [
+      { name: "infra", path: repoDir, origin: "imported" },
+    ]);
+  });
+});
+
+Deno.test("createRepoWorkspaceRegistrar: a folder listed under another name is not added again", async () => {
+  await withRegistrarDirs(async ({ root, configDir }) => {
+    const repoDir = join(root, "infra");
+    await initWithRegistrar(repoDir);
+    // re-list it under a chosen name, as `workspace import --name` would
+    const deps = createWorkspaceDeps({ version: "1.0.0" });
+    await deps.registry.update((r) => r.remove("infra"));
+    await importWorkspace(deps, { path: repoDir, name: "prod" });
+    assertEquals((await upgradeWithRegistrar(repoDir)).workspace, {
+      registered: true,
+      name: "prod",
+      alreadyRegistered: true,
+    });
+    assertEquals(await listedWorkspaces(configDir), [
+      { name: "prod", path: repoDir, origin: "imported" },
+    ]);
+  });
+});
+
+Deno.test({
+  name:
+    "createRepoWorkspaceRegistrar: a linked spelling of a listed folder is not added again",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withRegistrarDirs(async ({ root, configDir }) => {
+      const repoDir = join(root, "infra");
+      await initWithRegistrar(repoDir);
+      const link = join(root, "infra-link");
+      await Deno.symlink(repoDir, link, { type: "dir" });
+      assertEquals((await upgradeWithRegistrar(link)).workspace, {
+        registered: true,
+        name: "infra",
+        alreadyRegistered: true,
+      });
+      assertEquals(await listedWorkspaces(configDir), [
+        { name: "infra", path: repoDir, origin: "imported" },
+      ]);
+    });
+  },
+});
+
+Deno.test("createRepoWorkspaceRegistrar: another repo with the same folder name gets its own entry", async () => {
+  await withRegistrarDirs(async ({ root, configDir }) => {
+    const first = join(root, "a", "infra");
+    const second = join(root, "b", "infra");
+    await initWithRegistrar(first);
+    assertEquals((await initWithRegistrar(second)).workspace, {
+      registered: true,
+      name: "infra-2",
+      alreadyRegistered: false,
+    });
+    assertEquals(await listedWorkspaces(configDir), [
+      { name: "infra", path: first, origin: "imported" },
+      { name: "infra-2", path: second, origin: "imported" },
+    ]);
+  });
+});
+
+Deno.test("createRepoWorkspaceRegistrar: an unreadable list is reported and left unchanged", async () => {
+  await withRegistrarDirs(async ({ root, configDir }) => {
+    await Deno.mkdir(configDir, { recursive: true });
+    const listFile = join(configDir, "workspaces.json");
+    await Deno.writeTextFile(listFile, "{not json");
+    const data = await initWithRegistrar(join(root, "infra"));
+    const workspace = data.workspace as { registered: boolean; reason: string };
+    assertEquals(workspace.registered, false);
+    assert(workspace.reason.length > 0);
+    assertEquals(await Deno.readTextFile(listFile), "{not json");
+  });
+});
+
+Deno.test("createRepoWorkspaceRegistrar: no home folder leaves the init successful and unregistered", async () => {
+  const root = await Deno.makeTempDir({ prefix: "swamp_repo_workspace_" });
+  try {
+    const data = await withMockedEnv(
+      {
+        HOME: undefined,
+        USERPROFILE: undefined,
+        SWAMP_HOME: undefined,
+        SWAMP_CONFIG_DIR: undefined,
+        XDG_CONFIG_HOME: undefined,
+      },
+      async () =>
+        completedData(
+          await collect<RepoInitEvent>(
+            repoInit(
+              createLibSwampContext(),
+              {
+                ...createRepoInitDeps("1.0.0"),
+                registerWorkspace: createRepoWorkspaceRegistrar("1.0.0"),
+              },
+              {
+                path: join(root, "infra"),
+                force: false,
+                tools: [],
+                version: "1.0.0",
+                vault: false,
+              },
+            ),
+          ),
+        ),
+    ) as { workspace?: { registered: boolean } };
+    assertEquals(data.workspace?.registered, false);
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(root, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(root, { recursive: true });
+    }
+  }
 });

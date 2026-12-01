@@ -840,3 +840,92 @@ Deno.test(
     );
   },
 );
+
+Deno.test(
+  "LogRepoInitRenderer: reports the repo added to, or already in, the workspace list",
+  () => {
+    const added = captureInitOutput([{
+      kind: "completed",
+      data: {
+        ...makeInitData([]),
+        workspace: {
+          registered: true,
+          name: "infra",
+          alreadyRegistered: false,
+        },
+      },
+    }], "log");
+    assertStringIncludes(added, "Added to your workspaces as infra");
+    const listed = captureInitOutput([{
+      kind: "completed",
+      data: {
+        ...makeInitData([]),
+        workspace: { registered: true, name: "infra", alreadyRegistered: true },
+      },
+    }], "log");
+    assertStringIncludes(listed, "Listed in your workspaces as infra");
+    assertEquals(listed.includes("Added to your workspaces"), false);
+  },
+);
+
+Deno.test(
+  "LogRepoUpgradeRenderer: warns when the repo couldn't be added to the workspace list",
+  () => {
+    const event = makeDroppedClaudeUpgrade([]);
+    if (event.kind !== "completed") throw new Error("unreachable");
+    const output = captureUpgradeLog({
+      ...event,
+      data: {
+        ...event.data,
+        workspace: { registered: false, reason: "list unreadable" },
+      },
+    });
+    assertStringIncludes(
+      output,
+      "Couldn't add this repo to your workspaces: list unreadable",
+    );
+    assertStringIncludes(
+      output,
+      'To add it later: swamp workspace import "/tmp/x"',
+    );
+  },
+);
+
+Deno.test(
+  "LogRepoInitRenderer: prints no workspace line when none was attempted",
+  () => {
+    const output = captureInitOutput([{
+      kind: "completed",
+      data: makeInitData([]),
+    }], "log");
+    assertEquals(output.includes("workspaces"), false);
+  },
+);
+
+Deno.test(
+  "LogRepoUpgradeRenderer: shows the workspace as a field beside the other upgrade fields",
+  () => {
+    const event = makeDroppedClaudeUpgrade([]);
+    if (event.kind !== "completed") throw new Error("unreachable");
+    const listed = captureUpgradeLog({
+      ...event,
+      data: {
+        ...event.data,
+        workspace: { registered: true, name: "infra", alreadyRegistered: true },
+      },
+    });
+    assertStringIncludes(listed, "  Workspace: listed as infra");
+    const added = captureUpgradeLog({
+      ...event,
+      data: {
+        ...event.data,
+        workspace: {
+          registered: true,
+          name: "infra",
+          alreadyRegistered: false,
+        },
+      },
+    });
+    assertStringIncludes(added, "  Workspace: added as infra");
+  },
+);

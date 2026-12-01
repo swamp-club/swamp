@@ -40,6 +40,8 @@ import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_mark
 import { atomicWriteTextFile } from "../../infrastructure/persistence/atomic_write.ts";
 
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
+import { createWorkspaceDeps } from "../workspace/deps.ts";
+import { importWorkspace } from "../workspace/workspace_store.ts";
 
 export interface PrunableToolSettings {
   tool: string;
@@ -103,7 +105,49 @@ export interface RepoInitData {
    * to set one up.
    */
   vault: { name: string; type: string; created: boolean } | null;
+  /** absent when the caller does not register workspaces */
+  workspace?: RepoWorkspaceRegistration;
   tool: string | null;
+}
+
+/**
+ * the repo's entry in the workspace list; registering never fails the command,
+ * so a list that can't be read or written is reported as not registered
+ */
+export type RepoWorkspaceRegistration =
+  | { registered: true; name: string; alreadyRegistered: boolean }
+  | { registered: false; reason: string };
+
+export type RegisterRepoWorkspace = (
+  path: string,
+) => Promise<{ name: string; alreadyRegistered: boolean }>;
+
+/** adds the repo to the workspace list where it is, as `swamp workspace import` does */
+export function createRepoWorkspaceRegistrar(
+  version: string,
+): RegisterRepoWorkspace {
+  // deps are built per call: a missing HOME throws there, inside the caller's catch
+  return async (path) => {
+    const { name, alreadyRegistered } = await importWorkspace(
+      createWorkspaceDeps({ version }),
+      { path },
+    );
+    return { name, alreadyRegistered };
+  };
+}
+
+async function registerRepoWorkspace(
+  ctx: LibSwampContext,
+  register: RegisterRepoWorkspace,
+  path: string,
+): Promise<RepoWorkspaceRegistration> {
+  try {
+    return { registered: true, ...await register(path) };
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    ctx.logger.debug`Could not add ${path} to the workspace list: ${reason}`;
+    return { registered: false, reason };
+  }
 }
 
 export type RepoInitEvent =
@@ -141,6 +185,8 @@ export interface RepoInitDeps {
     },
   ) => Promise<RepoInitResult>;
   findPrunableSettings?: FindPrunableSettings;
+  /** only the CLI wires this, so tests and SDK callers never write the user's list */
+  registerWorkspace?: RegisterRepoWorkspace;
 }
 
 export function createRepoInitDeps(version: string): RepoInitDeps {
@@ -214,6 +260,15 @@ export async function* repoInit(
           result.path,
         ),
         vault: result.vault,
+        ...(deps.registerWorkspace
+          ? {
+            workspace: await registerRepoWorkspace(
+              ctx,
+              deps.registerWorkspace,
+              result.path,
+            ),
+          }
+          : {}),
         tool: legacyToolField(result.tools),
       };
 
@@ -285,6 +340,8 @@ export interface RepoUpgradeData {
    */
   installSkipped: boolean;
   installSkippedReason?: string;
+  /** absent when the caller does not register workspaces */
+  workspace?: RepoWorkspaceRegistration;
   tool: string | null;
 }
 
@@ -337,6 +394,8 @@ export interface RepoUpgradeDeps {
     },
   ) => Promise<RepoUpgradeResult>;
   findPrunableSettings?: FindPrunableSettings;
+  /** only the CLI wires this, so tests and SDK callers never write the user's list */
+  registerWorkspace?: RegisterRepoWorkspace;
 }
 
 export function createRepoUpgradeDeps(version: string): RepoUpgradeDeps {
@@ -385,6 +444,10 @@ export async function* repoUpgrade(
       }
 
       ctx.logger.debug`Repository upgraded: ${result.path}`;
+
+      const workspace = deps.registerWorkspace
+        ? await registerRepoWorkspace(ctx, deps.registerWorkspace, result.path)
+        : undefined;
 
       // the install pass re-pulls legacy-layout lockfile entries and sweeps
       // their legacy files; idempotent. A UserError from it is raised after the
@@ -444,6 +507,7 @@ export async function* repoUpgrade(
         ...(input.extensionInstallSkippedReason !== undefined
           ? { installSkippedReason: input.extensionInstallSkippedReason }
           : {}),
+        ...(workspace ? { workspace } : {}),
         tool: legacyToolField(result.tools),
       };
 

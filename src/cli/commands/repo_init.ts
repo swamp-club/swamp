@@ -25,6 +25,7 @@ import { createLibSwampContext } from "../../libswamp/context.ts";
 import {
   createRepoInitDeps,
   createRepoUpgradeDeps,
+  createRepoWorkspaceRegistrar,
   repoInit,
   repoUpgrade,
 } from "../../libswamp/repo/init.ts";
@@ -102,7 +103,10 @@ export async function repoInitAction(
   const tools = resolveToolFlag(options.tool);
 
   const ctx = createLibSwampContext({ logger: cliCtx.logger });
-  const deps = createRepoInitDeps(VERSION);
+  const deps = {
+    ...createRepoInitDeps(VERSION),
+    registerWorkspace: createRepoWorkspaceRegistrar(VERSION),
+  };
   const renderer = createRepoInitRenderer(cliCtx.outputMode);
   await consumeStream(
     repoInit(ctx, deps, {
@@ -128,7 +132,9 @@ const TOOL_FLAG_DESCRIPTION =
   "Custom tools defined via `swamp agent setup` are also accepted.";
 
 export const repoInitCommand = new Command()
-  .description("Initialize a new swamp repository")
+  .description(
+    "Initialize a new swamp repository and add it to your workspaces",
+  )
   .example("Initialize in current directory", "swamp repo init")
   .example("Initialize in a specific path", "swamp repo init ./my-project")
   .example(
@@ -157,7 +163,9 @@ export const repoInitCommand = new Command()
   .action(repoInitAction);
 
 export const repoUpgradeCommand = new Command()
-  .description("Upgrade an existing swamp repository")
+  .description(
+    "Upgrade an existing swamp repository and add it to your workspaces, again if it was removed",
+  )
   .example(
     "Upgrade preserving the enrolled tools",
     "swamp repo upgrade",
@@ -183,7 +191,10 @@ export const repoUpgradeCommand = new Command()
     const tools = resolveToolFlag(options.tool);
 
     const ctx = createLibSwampContext({ logger: cliCtx.logger });
-    const deps = createRepoUpgradeDeps(VERSION);
+    const deps = {
+      ...createRepoUpgradeDeps(VERSION),
+      registerWorkspace: createRepoWorkspaceRegistrar(VERSION),
+    };
 
     // build the install deps so the upgrade runs the install pass afterward,
     // which completes any legacy-layout migration.

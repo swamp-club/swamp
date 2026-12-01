@@ -75,7 +75,8 @@ export const ROOT_ROUTES: readonly RootRoute[] = [
   },
   {
     name: "init",
-    shortDescription: "Initialize a new swamp repository",
+    shortDescription:
+      "Initialize a new swamp repository and add it to your workspaces",
     arguments: "[path:string]",
     aliases: [],
     hidden: false,
