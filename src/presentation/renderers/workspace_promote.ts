@@ -60,7 +60,7 @@ const REASONS: Readonly<Record<NotSentReason, string>> = {
 
 const INCOMPARABLE: Readonly<Record<IncomparableItem["reason"], string>> = {
   no_definition:
-    "the server did not give its definition: it needs write on the item, only vault references in sensitive arguments, and a serve that has this",
+    "the server did not give its definition: you may lack write on it, it may hold a sensitive value that is not a vault reference or be of a type not loaded there, or the server may run an older swamp",
   unparseable: "the server's does not parse",
   not_the_item_asked_for: "the server answered with another item",
   unresolved_step_id:

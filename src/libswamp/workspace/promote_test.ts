@@ -423,6 +423,7 @@ Deno.test("workspacePromote: each refusal of workspace.get is explained, and one
   for (
     const [code, expected, text] of [
       ["not_found", "not_found", "swamp serve workspace create edge"],
+      ["not_found", "not_found", "run this again with --existing"],
       ["unauthorized", "unauthorized", "cannot tell whether it exists"],
       ["not_a_host_root", "not_a_host_root", "host's own address"],
       ["invalid_request", "unsupported_by_server", "predates them"],

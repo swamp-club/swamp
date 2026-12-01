@@ -307,7 +307,7 @@ async function lookAtWorkspace(
     switch (error.code) {
       case "not_found":
         throw explained(
-          `The server at ${serverAddress} has no workspace "${name}". Create it with: swamp serve workspace create ${name}${commandTarget}`,
+          `The server at ${serverAddress} has no workspace "${name}". Create it with: swamp serve workspace create ${name}${commandTarget}, have an admin start it with: swamp serve workspace resume ${name}${commandTarget}, and run this again with --existing.`,
         );
       case "unauthorized":
         throw explained(

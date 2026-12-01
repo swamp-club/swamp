@@ -318,7 +318,10 @@ import {
   setLockProgressQuiet,
   setServeOfflineOutputMode,
 } from "./repo_context.ts";
-import { ownExtensionDirs } from "./extension_code_dirs.ts";
+import {
+  assertOutsideDataDir,
+  ownExtensionDirs,
+} from "./extension_code_dirs.ts";
 import { resolveStartupRepo, setStartupRepo } from "./startup_repo.ts";
 import { resolveWorkflowsDir } from "./resolve_workflows_dir.ts";
 export { resolveWorkflowsDir };
@@ -2222,19 +2225,6 @@ async function startupWorkspaceFolder(name: string): Promise<string> {
   return await workspaceFolder(name);
 }
 
-function assertOutsideDataDir(extensionsDir: string, repoDir: string): void {
-  const swampDataDir = join(repoDir, ".swamp");
-  if (
-    extensionsDir === swampDataDir ||
-    extensionsDir.startsWith(swampDataDir + "/") ||
-    extensionsDir.startsWith(swampDataDir + "\\")
-  ) {
-    throw new UserError(
-      "--extensions-dir must not point inside the .swamp data directory",
-    );
-  }
-}
-
 async function runInvocation(
   args: string[],
   commandInfo: CommandInvocationData,
@@ -2446,9 +2436,6 @@ async function runInvocation(
   const startupRepoDir = startupRepo.kind === "none"
     ? undefined
     : startupRepo.repoDir;
-  if (extensionsDir !== undefined && startupRepo.kind === "workspace") {
-    assertOutsideDataDir(extensionsDir, startupRepo.repoDir);
-  }
 
   // hook commands skip this: a null marker gives the default info log level and
   // no serverAddress fallback

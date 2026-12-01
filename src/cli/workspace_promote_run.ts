@@ -17,10 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import {
-  normalizeServerUrl,
-  redactServerUrl,
-} from "../domain/auth/server_url.ts";
+import { normalizeServerUrl } from "../domain/auth/server_url.ts";
 import { UserError } from "../domain/errors.ts";
 import { modelRegistry } from "../domain/models/model.ts";
 import { vaultTypeRegistry } from "../domain/vaults/vault_type_registry.ts";
@@ -38,7 +35,10 @@ import {
 import { workspacePromote } from "../libswamp/workspace/promote.ts";
 import { createWorkspacePromoteHandlers } from "../presentation/renderers/workspace_promote.ts";
 import type { CommandContext } from "./context.ts";
-import { extensionCodeDirs } from "./extension_code_dirs.ts";
+import {
+  assertOutsideDataDir,
+  extensionCodeDirs,
+} from "./extension_code_dirs.ts";
 import {
   createPromotionHost,
   createPromotionServer,
@@ -141,9 +141,7 @@ export async function runWorkspacePromote(
         workspace,
         repoId,
         serverAddress,
-        commandTarget: formatCommandTarget({
-          server: redactServerUrl(serverAddress) ?? serverAddress,
-        }),
+        commandTarget: formatCommandTarget({ server: serverAddress }),
         ...(requestedName === undefined ? {} : { requestedName }),
         existing,
       }),
@@ -161,6 +159,9 @@ async function openWorkspace(
   repoId: string | undefined;
   collectionDeps: PromotionCollectionDeps;
 }> {
+  if (extensionsDir !== undefined) {
+    assertOutsideDataDir(extensionsDir, startDir);
+  }
   const { repoDir, marker, repoContext } = await requireInitializedRepoReadOnly(
     { repoDir: startDir, outputMode: "json" },
   );

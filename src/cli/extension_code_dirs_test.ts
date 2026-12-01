@@ -17,14 +17,19 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
-import { resolve } from "@std/path";
+import { assertEquals, assertThrows } from "@std/assert";
+import { join, resolve } from "@std/path";
+import { UserError } from "../domain/errors.ts";
 import type { RepoMarkerData } from "../infrastructure/persistence/repo_marker_repository.ts";
 import {
   assertPathEquals,
   withMockedEnv,
 } from "../infrastructure/persistence/path_test_helpers.ts";
-import { extensionCodeDirs, ownExtensionDirs } from "./extension_code_dirs.ts";
+import {
+  assertOutsideDataDir,
+  extensionCodeDirs,
+  ownExtensionDirs,
+} from "./extension_code_dirs.ts";
 
 const ENV = {
   SWAMP_MODELS_DIR: undefined,
@@ -85,4 +90,14 @@ Deno.test("extensionCodeDirs: every own dir, and extension workflows under the r
     });
     return Promise.resolve();
   });
+});
+
+Deno.test("assertOutsideDataDir: refuses the data dir and what is in it, and nothing else", () => {
+  const repo = resolve("/repo");
+  for (const dir of [join(repo, ".swamp"), join(repo, ".swamp", "x")]) {
+    assertThrows(() => assertOutsideDataDir(dir, repo), UserError, ".swamp");
+  }
+  for (const dir of [repo, join(repo, ".swampy"), resolve("/other/.swamp")]) {
+    assertOutsideDataDir(dir, repo);
+  }
 });

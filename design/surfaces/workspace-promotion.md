@@ -204,8 +204,9 @@ spells it out. The client computes every digest, the server's too, from the same
 rule. It reads a vault's type from `vault.search` and the extensions from
 `extension.list`. `vault.list-keys` gives the type too, and lists keys, so it
 fails while a vault has no credentials. For a behavior or a workflow it needs
-the stored definition whole, and `model.get` and `workflow.get` leave fields out today, among them a
-behavior's `inputs` and `checks` and a workflow's `concurrency` and `vaults`
+the stored definition whole, and `model.get` and `workflow.get` leave fields out
+today, among them a behavior's `inputs` and `checks` and a workflow's
+`concurrency` and `vaults`
 (`src/libswamp/models/get.ts`, `src/libswamp/workflows/get.ts`). Both replies
 gain a `definition` field that holds it, when the request asks. `model.get`
 leaves it out for a behavior [the check](#sensitive-arguments) refuses. Asked,
