@@ -26,3 +26,17 @@ export function mcpSettingRefusal(
 ): string | null {
   return mcp && authMode === "none" ? MCP_REFUSED_WITHOUT_AUTH : null;
 }
+
+export const MCP_OAUTH_HOST_WARNING =
+  "MCP clients can sign in only at a host listed in --trusted-hosts (or a loopback name when serve listens on loopback), since serve names itself after the request's Host; add the public hostname to --trusted-hosts, with --trust-proxy behind a proxy or tunnel";
+
+/** OAuth sign-in for MCP is offered only at a trusted host */
+export function mcpOAuthHostWarning(options: {
+  readonly mcp: boolean;
+  readonly authMode: string;
+  readonly trustedHosts?: string;
+}): string | null {
+  if (!options.mcp || options.authMode !== "oauth") return null;
+  if ((options.trustedHosts ?? "").trim() !== "") return null;
+  return MCP_OAUTH_HOST_WARNING;
+}

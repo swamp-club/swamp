@@ -407,7 +407,8 @@ the newest two. Links and redeem need every live node to advertise
 `delegation-links-3`, and refresh `delegation-links-2`; if one does not, they answer
 `team_not_ready` and nothing changes.
 
-The refresh token does not rotate. Every refresh already needs the integration's
+A link's refresh token does not rotate; an MCP client's sign-in follows its own
+rule (see [OAuth for MCP clients](#oauth-for-mcp-clients)). Every refresh already needs the integration's
 credential, so rotation adds little against a stolen refresh token, while rotation
 with reuse detection ends a link whenever two copies of an app refresh at once or a
 reply is lost, and forces every app to lock around refresh. Serve gives up
@@ -546,6 +547,98 @@ Implementation: `src/domain/access/delegation.ts`,
 Guards: `integration/delegation_link_flow_test.ts`,
 `integration/delegation_sync_test.ts` and
 `integration/delegation_secret_leak_rules_test.ts`.
+
+## OAuth for MCP clients
+
+Hosted MCP clients (Claude, ChatGPT, Gemini) sign in only by OAuth, so a serve
+in auth mode `oauth` with `mcp` on is the authorization server for its own
+`/mcp`. A sign-in is a delegation started from serve's authorize endpoint
+instead of an app's credential, so ceilings, consent on swamp-club, admission,
+ending and audit are the delegation rules above.
+
+- **Endpoints.** `/.well-known/oauth-protected-resource` (also under `/mcp`),
+  `/.well-known/oauth-authorization-server`, `/oauth/register`,
+  `/oauth/authorize`, `/oauth/consent/return`, `/oauth/token` and
+  `/oauth/revoke`, answered only with `mcp` on in `oauth` mode. The issuer is
+  the serve's origin, taken from the request's Host (and `X-Forwarded-Host` and
+  `-Proto` with `--trust-proxy`), and offered only when that host is in
+  `--trusted-hosts`, or is a loopback name on a serve listening on loopback:
+  the issuer becomes swamp-club's return address, so a caller's Host must never
+  choose it. The resource is `<issuer>/mcp`. Under a
+  forwarded path prefix (a host's workspace other than the root) nothing is
+  offered and `/mcp`'s 401 stays a bare `Bearer`. `serve check-config` warns when
+  no trusted host is set.
+- **Clients.** Only an app on the allowlist, `mcp-oauth.clients` in
+  `serve.yaml`, may sign in. Built in: `claude`, `claude-code`, `codex`,
+  `chatgpt`, `gemini` and `local` (loopback redirects); a `clients` list replaces
+  them, and `- builtin: <name>` keeps one. An entry matches a client ID
+  metadata document URL (`client-ids`, fetched only when listed: 5 s, 64 KiB, no
+  redirects, cached up to 24 h), the redirects a dynamic registration asks for
+  (`redirect-uris`; `*` is one path segment, a final `**` any number, a loopback
+  `http` redirect any port), or a pre-registered `client-id`, confidential when
+  it has a `client-secret-hash`; its client ID is its only way in, so it takes
+  no dynamic registrations. Registration stores nothing: the client ID names its
+  entry.
+- **One integration per app.** An entry's sign-ins are held to integration
+  `mcp-<entry>`, which serve creates on first use with the entry's `ceiling`, or
+  `mcp-oauth.default-ceiling` (every workflow action on `workflow:*`), marked as
+  its own. An operator's integration under that ID is never taken over.
+  Revoking the integration stops the app; removing the entry refuses its
+  refreshes (`client_not_allowed`). Each sign-in asks for the entry's ceiling as
+  the allowlist has it now, so narrowing it applies at once; one wider than the
+  integration's is refused until the operator widens the integration.
+- **One delegation per sign-in.** The external identity is platform `mcp`, the
+  integration, and a random user, so two devices or two members never replace
+  each other's sign-in.
+- **Authorize.** PKCE `S256` is required. A client or redirect that is not
+  allowed gets a page, never a redirect. A malformed request after that
+  redirects back with the error and `iss`; a refusal the member should read (a
+  rate limit, an unready team, a revoked app, swamp-club refusing the link) is a
+  page whose Back returns the error. Serve starts the link with a `returnTo` of
+  `<issuer>/oauth/consent/return`, sets a per-sign-in HttpOnly `SameSite=Lax`
+  cookie (`__Host-` over https) whose hash it keeps, and answers a page naming
+  the app, its redirect host and the ceiling (warning when the redirect is
+  local) with a link to swamp-club's consent in the same tab. It needs
+  swamp-club's `return-to` link feature and refuses MCP sign-in plainly without
+  it. At most 10 sign-ins start per address a minute, and 200 wait per app,
+  apart from credential links; a waiting one ends when its consent expires.
+- **The return.** swamp-club sends the approver's browser back with
+  `link_request`, `outcome` and a one-time `return_token`. The code leaves serve
+  only here, by redirect to the app, and only to a browser that both carries
+  that sign-in's cookie (it started the sign-in) and brings a token swamp-club
+  redeems, server to server, for the person it then reports (it approved).
+  A return to a sign-in whose code already went out (Back, a reload, history)
+  changes nothing. Without the cookie, the sign-in is refused and ended only
+  when the visit brings a fresh token swamp-club confirms (an approval landed in
+  another device or browser), and the page says to start again in the same
+  browser; a request id alone ends nothing. A bad token from the starting
+  browser ends it. A denial returns `access_denied`, and ends the sign-in only
+  from the browser that started it. An MCP sign-in is never recorded from the
+  consent poll alone: it stays waiting until its approver returns. A used token
+  is accepted only as serve's own earlier redemption.
+- **Tokens.** The code exchange checks the client, redirect, resource and
+  verifier, once: a spent code ends the delegation. Tokens are the delegation's
+  `swda1`/`swdr1` (an hour; the delegation's life). A public client's refresh
+  token rotates and any earlier one, presented again, ends the delegation; a
+  confidential client's does not. `/oauth/revoke` ends it. A sign-in's access
+  token carries its resource, and only `/mcp` passes one to authentication, so
+  every other transport refuses it.
+- **Team and pruning.** Authorize and token need every live node to advertise
+  `delegation-oauth-1`. The leader deletes an ended sign-in 24 hours after it
+  ended when nobody consented, else 30 days, once swamp-club has heard of the
+  end; credential links are never deleted.
+- **Audit.** `delegation.oauth_*` events (including `oauth_approved_elsewhere`
+  and `oauth_return_refused`) name the member, `integration:mcp-<entry>`
+  and the OAuth `client_id`; every `/mcp` call is audited as the member with that
+  client. An app refused before a sign-in exists is logged and audited as
+  `mcp_oauth.register_refused` or `mcp_oauth.authorize_refused` with its
+  `client_id` and `redirect_uri`, so an operator can tell what to allow, at most
+  10 per address a minute, counted apart from sign-ins.
+
+Implementation: `src/domain/access/mcp_oauth_client_policy.ts`,
+`src/serve/mcp/oauth/`, `src/serve/delegation_link_starter.ts`,
+`src/serve/integration_store.ts`. Guards: `integration/mcp_oauth_flow_test.ts`,
+`integration/mcp_oauth_audience_rules_test.ts`.
 
 ## Admission
 

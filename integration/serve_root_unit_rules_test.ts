@@ -256,6 +256,9 @@ const PINNED_SERVE_ROOT_ENTRY_POINTS: readonly string[] = [
   // the link service, routes and operator end call it from a request handler or
   // a timer, never from inside a run's root
   "src/serve/delegation_store.ts: DelegationStore",
+  // MCP sign-in creates an app's integration from the authorize handler,
+  // never from inside a run's root
+  "src/serve/integration_store.ts: IntegrationStore",
   // the release publisher's own loop, started at boot, never inside a run's root
   "src/serve/policy_release_publisher.ts: createPolicyReleaseWriter",
   // hand marks re-staged just before their push via stageWritesThenPush; each

@@ -27,6 +27,8 @@ import {
 export const DELEGATION_LINKS_CAPABILITY = "delegation-links-2";
 // an older node can't redeem a relink folded into an existing delegation
 export const DELEGATION_RELINK_CAPABILITY = "delegation-links-3";
+// an older node drops an MCP sign-in's resource binding and refresh rotation
+export const DELEGATION_OAUTH_CAPABILITY = "delegation-oauth-1";
 
 export type DelegationCapability =
   | { readonly ok: true }

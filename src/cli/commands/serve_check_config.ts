@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { mcpOAuthHostWarning } from "../../serve/mcp/mcp_setting.ts";
 import { Command } from "@cliffy/command";
 import {
   createContext,
@@ -601,6 +602,11 @@ export const checkConfigCommand = new Command()
         ),
     );
     const notFound = check.entries.filter((e) => e.status === "not-found");
+    const mcpOAuthWarning = mcpOAuthHostWarning({
+      mcp: merged.mcp,
+      authMode: authConfig.mode,
+      trustedHosts: merged.trustedHosts,
+    });
     const clientSecretRefusal = checkOAuthClientSecret(
       options.oauthClientSecretFile as string | undefined,
       authConfig.oauthClientId,
@@ -620,6 +626,7 @@ export const checkConfigCommand = new Command()
       ...(personalCollectives.length > 0
         ? { personalCollectiveWarnings: personalCollectives }
         : {}),
+      ...(mcpOAuthWarning !== null ? { mcpOAuthWarning } : {}),
       ...(check.refusal !== undefined
         ? { refusal: check.refusal }
         : clientSecretRefusal !== undefined

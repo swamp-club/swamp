@@ -34,6 +34,10 @@ import { createCallerReplySocket } from "../http_request_route.ts";
 import type { ServerTokenAuthResult } from "../token_auth.ts";
 import { MCP_PATH } from "../protocol.ts";
 import {
+  resourceMetadataChallenge,
+  type ServeBase,
+} from "./oauth/oauth_metadata.ts";
+import {
   mcpCallerRefusal,
   type McpOriginPolicy,
   mcpOriginRefusal,
@@ -65,7 +69,10 @@ export interface McpRouteDeps {
   readonly authenticate: (
     token: string,
     sourceIp: string,
+    audience?: string,
   ) => Promise<ServerTokenAuthResult>;
+  /** this request's OAuth issuer and resource, or null when sign-in is not offered */
+  readonly oauthBase?: (req: Request) => ServeBase | null;
   /** read per request, since a reload can change the trusted hosts */
   readonly origin: () => McpOriginPolicy;
   readonly readHealth: (principal: McpReadPrincipal) => Promise<unknown>;
@@ -155,15 +162,22 @@ export function createMcpRoute(deps: McpRouteDeps): McpRoute {
         });
         return forbidden.response;
       }
+      const base = deps.oauthBase?.(req) ?? null;
       const caller = await authenticateHttpCaller(req, sourceIp, {
         authMode: deps.ctx.authConfig.mode,
-        authenticate: deps.authenticate,
+        authenticate: (token, ip) =>
+          deps.authenticate(token, ip, base?.resource),
         now: deps.now,
         authorizes: () => deps.ctx.admission?.authorizes() !== false,
         notReadyCause: () => deps.ctx.admission?.notReadyCause() ?? "starting",
         limitPrincipalRate: true,
       });
-      if (caller instanceof Response) return withMcpChallenge(caller);
+      if (caller instanceof Response) {
+        return withMcpChallenge(
+          caller,
+          base === null ? undefined : resourceMetadataChallenge(base),
+        );
+      }
       const notPerson = mcpCallerRefusal(caller);
       if (notPerson !== null) return notPerson;
 

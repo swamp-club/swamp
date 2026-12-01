@@ -22,7 +22,6 @@ import { z } from "zod";
 import { Ceiling } from "../domain/access/ceiling.ts";
 import {
   accessTokenHeld,
-  canonicalExternalKey,
   DELEGATED_ACCESS_LIFE_MS,
   delegationStanding,
   isFinalPhase,
@@ -32,12 +31,10 @@ import {
   refreshDelegation,
   type RefreshOutcome,
   type RefreshRefusalReason,
-  startDelegation,
 } from "../domain/access/delegation.ts";
 import type { DelegationDirectory } from "../domain/access/delegation_directory.ts";
 import {
   delegatedSecretMatches,
-  issueDelegatedSecret,
   parseDelegatedSecret,
 } from "../domain/access/delegated_token.ts";
 import type { IntegrationDirectory } from "../domain/access/integration_directory.ts";
@@ -71,8 +68,9 @@ import {
   failedAttemptKey,
   limitFailedAttempts,
 } from "./rate_limiter.ts";
-import { type ServeLinkClient, ServeLinkError } from "./serve_link_client.ts";
+import type { ServeLinkClient } from "./serve_link_client.ts";
 import { hasJsonContentType } from "./signal_http.ts";
+import { startDelegationLink } from "./delegation_link_starter.ts";
 import { readBodyWithLimit } from "./webhook.ts";
 
 const logger = getSwampLogger(["serve", "delegation-routes"]);
@@ -103,7 +101,14 @@ export interface DelegationAuditRecord
     | DelegationAuditEvent["action"]
     | "link_started"
     | "tokens_issued"
-    | "refreshed";
+    | "refreshed"
+    | "oauth_code_issued"
+    | "oauth_tokens_issued"
+    | "oauth_refreshed"
+    | "oauth_reused"
+    | "oauth_revoked"
+    | "oauth_approved_elsewhere"
+    | "oauth_return_refused";
 }
 
 export interface DelegationRouteDeps {
@@ -323,55 +328,7 @@ export async function handleDelegationRequest(
   }
 }
 
-export const COLLECTIVE_CLIENT_MESSAGE =
-  "This serve's swamp-club client isn't owned by a collective, so it can't link people. Set serve up with a collective API key, as in Deploy with Headless OAuth.";
-
-function clubFailure(error: ServeLinkError): Response {
-  if (error.kind === "unauthorized" && error.code === "client_not_collective") {
-    logger.warn(
-      "Link start refused: swamp-club says this serve's OAuth client isn't owned by a collective; linking people needs a serve set up with a collective API key",
-    );
-    return httpFailure(
-      409,
-      "links_require_collective_client",
-      COLLECTIVE_CLIENT_MESSAGE,
-    );
-  }
-  switch (error.kind) {
-    case "not_enabled":
-      return httpFailure(
-        409,
-        "links_not_enabled",
-        "swamp-club does not offer links to this serve's collective",
-      );
-    case "requires_plan":
-      return httpFailure(409, "links_require_plan", error.message);
-    case "no_instance":
-      return httpFailure(
-        409,
-        "no_instance",
-        "swamp-club has no registered instance for this serve",
-      );
-    case "refused":
-      return httpFailure(
-        400,
-        "club_refused",
-        `swamp-club refused the link (${error.code ?? "invalid"})`,
-      );
-    case "rate_limited":
-      return httpFailure(
-        503,
-        "club_busy",
-        "swamp-club is rate limiting this serve; retry shortly",
-      );
-    default:
-      return httpFailure(
-        502,
-        "club_unavailable",
-        "swamp-club could not be reached or refused this serve",
-      );
-  }
-}
+export { COLLECTIVE_CLIENT_MESSAGE } from "./delegation_link_starter.ts";
 
 async function start(
   body: unknown,
@@ -420,118 +377,27 @@ async function start(
       error instanceof Error ? error.message : String(error),
     );
   }
-  const live = deps.integrations.standingOf(integration.id);
-  if (live.kind !== "active" || !ceiling.isWithin(live.ceiling)) {
-    return httpFailure(
-      400,
-      "ceiling_too_wide",
-      "The requested ceiling must be within the integration's ceiling",
-    );
-  }
-  const team = await deps.capability(DELEGATION_RELINK_CAPABILITY).catch(() =>
-    null
-  );
-  if (team === null) {
-    return httpFailure(
-      503,
-      "team_unknown",
-      "This serve could not read which nodes are live; retry shortly",
-    );
-  }
-  if (!team.ok) {
-    return httpFailure(
-      409,
-      "team_not_ready",
-      `Every serve node must be upgraded before links are made; not yet: ${
-        team.instances.join(", ")
-      }`,
-    );
-  }
-  const all = deps.directory.all();
-  const pending = all.filter((r) =>
-    r.integrationId === integration.id &&
-    (r.phase === "awaiting_consent" || r.phase === "reporting")
-  );
-  if (pending.length >= MAX_PENDING_LINKS_PER_INTEGRATION) {
-    return httpFailure(
-      429,
-      "too_many_pending",
-      "Too many links are waiting for consent for this integration",
-    );
-  }
-  const client = deps.client();
-  if (client === undefined) {
-    return httpFailure(
-      503,
-      "links_unavailable",
-      "This serve links people only in oauth mode with its swamp-club client",
-    );
-  }
-  const name = deps.integrations.credentialOf(integration.id)?.name ??
-    integration.id;
-  const ceilingDigest = await ceiling.digest();
-  let started;
-  try {
-    await client.capabilities();
-    started = await client.start({
-      integration: { id: integration.id, name },
-      external: {
-        platform: external.data.platform,
-        team_id: external.data.teamId,
-        user_id: external.data.userId,
-        display: external.data.display,
-        workspace: external.data.workspace,
-        ...(external.data.email !== undefined
-          ? { email: external.data.email }
-          : {}),
-      },
-      requireEmailMatch: integration.requireEmailMatch,
-      ceiling: ceiling.toDocument(),
-      ceilingDigest,
-    });
-  } catch (error) {
-    if (error instanceof ServeLinkError) return clubFailure(error);
-    throw error;
-  }
-  const now = deps.now?.() ?? Date.now();
-  const id = crypto.randomUUID();
-  const redeem = await issueDelegatedSecret("redeem", id);
-  const record = startDelegation({
-    id,
-    integrationId: integration.id,
+  const started = await startDelegationLink({
+    integration,
     external: external.data,
     ceiling,
-    ceilingDigest,
-    redeemHash: redeem.hash,
-    requestId: started.requestId,
-    digest: started.digest,
-    consentExpiresAt: new Date(now + started.expiresIn * 1000).toISOString(),
-    pollIntervalSeconds: Math.max(
-      1,
-      Math.min(3600, Math.round(started.interval)),
-    ),
-  }, now);
-  await deps.store.create(record);
-  // a second start for the same person replaces the first, whose consent URL
-  // may be lost; if swamp-club approves the old one anyway, nothing issues
-  const key = canonicalExternalKey(integration.id, record.external);
-  for (const old of pending) {
-    if (canonicalExternalKey(old.integrationId, old.external) !== key) continue;
-    await endLocally(deps.store, old.id, "replaced", now, deps.audit);
+    sourceIp,
+    pendingCap: MAX_PENDING_LINKS_PER_INTEGRATION,
+  }, deps);
+  if (!started.ok) {
+    return httpFailure(
+      started.failure.status,
+      started.failure.code,
+      started.failure.message,
+    );
   }
-  deps.audit?.({
-    action: "link_started",
-    record,
-    outcome: "started",
-    detail: `from=${sourceIp}`,
-  });
   return json(
     {
-      pendingId: id,
-      redeemSecret: redeem.value,
+      pendingId: started.record.id,
+      redeemSecret: started.redeemSecret,
       consentUrl: started.consentUrl,
       expiresIn: started.expiresIn,
-      interval: record.club.pollIntervalSeconds,
+      interval: started.record.club.pollIntervalSeconds,
     } satisfies LinkStartedBody,
     201,
   );

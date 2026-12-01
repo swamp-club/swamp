@@ -52,10 +52,13 @@ export function mcpOriginRefusal(
   };
 }
 
-export function withMcpChallenge(response: Response): Response {
+export function withMcpChallenge(
+  response: Response,
+  challenge = "Bearer",
+): Response {
   if (response.status !== 401) return response;
   const headers = new Headers(response.headers);
-  headers.set("www-authenticate", "Bearer");
+  headers.set("www-authenticate", challenge);
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,

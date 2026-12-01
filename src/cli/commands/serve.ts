@@ -575,6 +575,9 @@ import { ServeShutdownRun } from "../../serve/serve_shutdown_run.ts";
 import { stdinShutdownTrigger } from "../../serve/stdin_close_trigger.ts";
 import { formatListeningLine } from "../../serve/listening_line.ts";
 import { createMcpRoute } from "../../serve/mcp/mcp_route.ts";
+import { createMcpOAuthRoute } from "../../serve/mcp/oauth/oauth_route.ts";
+import { McpOAuthClientPolicy } from "../../domain/access/mcp_oauth_client_policy.ts";
+import { IntegrationStore } from "../../serve/integration_store.ts";
 import { mcpSettingRefusal } from "../../serve/mcp/mcp_setting.ts";
 import { splitWorkspaceAddress } from "../../domain/workspace/workspace_address.ts";
 import { ServeRunWriteFence } from "../../serve/run_write_fence.ts";
@@ -902,6 +905,7 @@ import {
   isPeerToken,
   markPeerSocket,
   requestClientAddress,
+  TEAM_PEER_HEADER,
   TeamPeerKey,
   withoutTeamPeerHeader,
 } from "../../serve/peer_auth.ts";
@@ -6367,16 +6371,17 @@ export const serveCommand = new Command()
 
     // links need swamp-club's consent page, so only an oauth-mode serve with
     // its own client credentials offers them
+    const recordLock = createRecordLock(
+      resolvedRepoDir,
+      repoContext,
+      datastoreConfig,
+      syncService,
+      syncGate,
+    );
     const delegationStore = new DelegationStore({
       repoDir: resolvedRepoDir,
       repoContext,
-      lock: createRecordLock(
-        resolvedRepoDir,
-        repoContext,
-        datastoreConfig,
-        syncService,
-        syncGate,
-      ),
+      lock: recordLock,
       confirmReplicated,
       directory: delegationDirectory,
     });
@@ -6802,6 +6807,7 @@ export const serveCommand = new Command()
 
     let enableInternalApi = merged.enableInternalApi;
     let mcpEnabled = merged.mcp;
+    let mcpOAuthPolicy = McpOAuthClientPolicy.parse(merged.mcpOAuth);
     const serverStartedAt = Date.now();
     setTokenRefusalNodeState(() => ({
       uptimeSeconds: Math.round((Date.now() - serverStartedAt) / 1000),
@@ -7210,6 +7216,10 @@ export const serveCommand = new Command()
           if (refusal !== null) logger.warn("{warning}", { warning: refusal });
           mcpEnabled = refusal === null && merged.mcp;
         },
+        mcpOAuth: ({ merged }) => {
+          // serve.yaml was validated on load, so this parse does not refuse
+          mcpOAuthPolicy = McpOAuthClientPolicy.parse(merged.mcpOAuth);
+        },
         autoResume: appliedByOverlay,
         wsIdleTimeout: ({ startup }) => {
           if (startup.wsIdleTimeoutSeconds === undefined) {
@@ -7554,10 +7564,34 @@ export const serveCommand = new Command()
         ownerAddress !== undefined
       ? splitWorkspaceAddress(ownerAddress)
       : null;
+    const mcpOAuthRoute = createMcpOAuthRoute({
+      enabled: () => mcpEnabled && authConfig.mode === "oauth",
+      policy: () => mcpOAuthPolicy,
+      baseUrl: () => ({
+        trustProxy,
+        tlsEnabled,
+        bindHost: host,
+        trustedHosts: trustedHosts ?? [],
+      }),
+      links: delegationRouteDeps,
+      advance: (id) => delegationLinkService.advance(id),
+      integrationStore: new IntegrationStore({
+        repoDir: resolvedRepoDir,
+        repoContext,
+        lock: recordLock,
+        confirmReplicated,
+        directory: integrationDirectory,
+      }),
+      audit: {
+        emitter: connectionCtx.auditEmitter,
+        instanceId: connectionCtx.instanceId,
+      },
+    });
     const mcpRoute = createMcpRoute({
       ctx: connectionCtx,
       enabled: () => mcpEnabled,
-      authenticate: (token, sourceIp) =>
+      oauthBase: (req) => mcpOAuthRoute.base(req),
+      authenticate: (token, sourceIp, audience) =>
         authenticateServerToken(
           token,
           resolvedRepoDir,
@@ -7568,6 +7602,7 @@ export const serveCommand = new Command()
             instanceId: connectionCtx.instanceId,
             sourceIp,
             ingress: "mcp",
+            ...(audience !== undefined ? { audience } : {}),
             resolvedUserNames: connectionCtx.resolvedUserNames,
             onUsernamesResolved: rememberTokenUsernames,
           },
@@ -7688,6 +7723,9 @@ export const serveCommand = new Command()
           (header) => teamPeerKey?.verifyCached(header) === true,
         );
         const clientAddress = () => resolvedClientAddress;
+        const fromTeamPeer = teamPeerKey?.verifyCached(
+          req.headers.get(TEAM_PEER_HEADER) ?? "",
+        ) === true;
 
         if (authConfig.mode !== "none" && !admission.authorizes()) {
           const notReady = refusedUnauthorizable(req, {
@@ -8102,6 +8140,13 @@ export const serveCommand = new Command()
             delegationRouteDeps,
           );
         }
+
+        const oauthResponse = await mcpOAuthRoute.handle(
+          req,
+          clientAddress(),
+          { fromTeamPeer },
+        );
+        if (oauthResponse !== null) return oauthResponse;
 
         if (apiUrl.pathname === MCP_PATH) {
           return await mcpRoute.handle(req, clientAddress());

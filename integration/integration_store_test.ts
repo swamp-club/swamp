@@ -1,0 +1,86 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import "../src/domain/models/models.ts";
+import { assert, assertEquals } from "@std/assert";
+import { IntegrationDirectory } from "../src/domain/access/integration_directory.ts";
+import type { Integration } from "../src/domain/models/access/integration_model.ts";
+import { createRecordLock } from "../src/serve/deps.ts";
+import { IntegrationStore } from "../src/serve/integration_store.ts";
+import { withServeRepo } from "./serve_request_harness.ts";
+
+function integration(overrides: Partial<Integration> = {}): Integration {
+  return {
+    id: "mcp-local",
+    name: "A local MCP client",
+    credentialHash: `sha256:${"a".repeat(64)}`,
+    ceiling: {
+      version: 1,
+      ceiling: [{ actions: ["read"], resource: "workflow:*" }],
+    },
+    ceilingDigest: "sha256:digest",
+    state: "active",
+    createdAt: new Date().toISOString(),
+    mcpOAuthEntry: "local",
+    ...overrides,
+  };
+}
+
+Deno.test("IntegrationStore: creates one record the directory reads, and returns an existing one untouched", async () => {
+  await withServeRepo(async (repo) => {
+    const directory = new IntegrationDirectory(
+      repo.repoContext.unifiedDataRepo,
+      { eventBus: repo.repoContext.eventBus },
+    );
+    await directory.reload();
+    try {
+      const store = new IntegrationStore({
+        repoDir: repo.repoDir,
+        repoContext: repo.repoContext,
+        lock: createRecordLock(
+          repo.repoDir,
+          repo.repoContext,
+          repo.datastoreConfig,
+          undefined,
+          undefined,
+        ),
+        directory,
+      });
+      assertEquals(await store.read("mcp-local"), null);
+      const [a, b] = await Promise.all([
+        store.createIfAbsent(integration()),
+        store.createIfAbsent(integration({ name: "second writer" })),
+      ]);
+      assertEquals(a.kind, "created");
+      assertEquals(
+        b.kind,
+        "created",
+        "one in-process create serves both callers",
+      );
+      const again = await store.createIfAbsent(integration({ name: "later" }));
+      assertEquals(again.kind, "existing");
+      assertEquals(again.integration.name, "A local MCP client");
+      assertEquals((await store.read("mcp-local"))?.mcpOAuthEntry, "local");
+      const standing = directory.standingOf("mcp-local");
+      assert(standing.kind === "active", standing.kind);
+    } finally {
+      await directory.dispose();
+    }
+  });
+});

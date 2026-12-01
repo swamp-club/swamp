@@ -19,6 +19,7 @@
 
 import { assert, assertEquals } from "@std/assert";
 import {
+  endDelegation,
   foldConsent,
   holdDelegation,
   issueDelegationTokens,
@@ -39,8 +40,11 @@ import type { TransitionResult } from "./delegation_store.ts";
 import {
   CLIENT_REFUSAL_END_MS,
   DelegationSyncService,
+  ENDED_OAUTH_RETENTION_MS,
   FEED_INTERVAL_MS,
   PEOPLE_INTERVAL_MS,
+  PRUNE_INTERVAL_MS,
+  UNCONSENTED_OAUTH_RETENTION_MS,
 } from "./delegation_sync_service.ts";
 import {
   type LinkChanges,
@@ -72,6 +76,21 @@ class MemoryStore {
 
   readSync(): Promise<DelegationSyncRecord | null> {
     return Promise.resolve(this.sync);
+  }
+
+  pruned: string[] = [];
+
+  prune(
+    id: string,
+    applies: (current: DelegationRecord) => boolean,
+  ): Promise<boolean> {
+    const current = this.records.get(id);
+    if (current === undefined || !applies(current)) {
+      return Promise.resolve(false);
+    }
+    this.records.delete(id);
+    this.pruned.push(id);
+    return Promise.resolve(true);
   }
 
   syncTransition<T>(
@@ -556,4 +575,51 @@ Deno.test("DelegationSyncService: an ended answer for a link a relink already re
   await swapped.tick();
   assertEquals(store.records.get(target.id)?.phase, "issued");
   assertEquals(store.records.get(target.id)?.club.linkId, "l2");
+});
+
+Deno.test("DelegationSyncService: prunes ended MCP sign-ins after their retention and keeps everything else", async () => {
+  const { store, service, clock } = rig();
+  const oauth = {
+    clientId: "claude.abc",
+    confidential: false,
+    redirectUri: "https://claude.ai/api/mcp/auth_callback",
+    codeChallenge: "a".repeat(43),
+    resource: "https://serve.example/mcp",
+    browserHash: `sha256:${"b".repeat(64)}`,
+  };
+  const abandoned = endDelegation(
+    { ...startedRecord({ userId: "a" }), oauth },
+    "abandoned",
+    T0,
+  );
+  const endedPending = endDelegation(
+    { ...(await linked("l1", "b")), oauth },
+    "revoked",
+    T0,
+  );
+  const signedIn = {
+    ...endedPending,
+    club: { ...endedPending.club, endState: "done" as const },
+  };
+  const pendingEnd = { ...endedPending, id: crypto.randomUUID() };
+  const link = endDelegation(await linked("l2", "c"), "operator", T0);
+  const live = { ...(await linked("l3", "d")), oauth };
+  for (const r of [abandoned, signedIn, pendingEnd, link, live]) {
+    store.records.set(r.id, r);
+  }
+  assertEquals(pendingEnd.club.endState, "pending");
+
+  clock.now = T0 + UNCONSENTED_OAUTH_RETENTION_MS;
+  await service.tick();
+  assertEquals(store.pruned, [abandoned.id]);
+
+  clock.now = T0 + ENDED_OAUTH_RETENTION_MS + PRUNE_INTERVAL_MS;
+  await service.tick();
+  assertEquals(store.pruned, [abandoned.id, signedIn.id]);
+  assert(
+    store.records.has(pendingEnd.id),
+    "an end swamp-club hasn't heard of is kept",
+  );
+  assert(store.records.has(link.id), "a credential link is never pruned");
+  assert(store.records.has(live.id), "a standing sign-in is never pruned");
 });

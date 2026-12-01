@@ -59,7 +59,7 @@ Deno.test("mcp boundary rules: MCP tools reach serve through its request path, n
   assertEquals(edges, []);
 });
 
-Deno.test("mcp boundary rules: serve.ts uses the MCP module only through its route and setting", async () => {
+Deno.test("mcp boundary rules: the CLI uses the MCP module only through its routes and setting", async () => {
   const edges = await collectImportEdges(
     join(SRC_DIR, "cli"),
     (filePath, importPath) => {
@@ -70,5 +70,7 @@ Deno.test("mcp boundary rules: serve.ts uses the MCP module only through its rou
   assertEquals(edges, [
     "src/cli/commands/serve.ts -> src/serve/mcp/mcp_route.ts",
     "src/cli/commands/serve.ts -> src/serve/mcp/mcp_setting.ts",
+    "src/cli/commands/serve.ts -> src/serve/mcp/oauth/oauth_route.ts",
+    "src/cli/commands/serve_check_config.ts -> src/serve/mcp/mcp_setting.ts",
   ]);
 });

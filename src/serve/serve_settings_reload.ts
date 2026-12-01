@@ -212,6 +212,7 @@ export const SETTING_CATALOGUE = {
   dashboard: applied("dashboard", "dashboard"),
   enableInternalApi: applied("enable-internal-api", "enable-internal-api"),
   mcp: applied("mcp", "mcp"),
+  mcpOAuth: applied("mcp-oauth"),
   autoResume: applied("auto-resume", "auto-resume"),
   wsIdleTimeout: applied("ws-idle-timeout", "ws-idle-timeout"),
   maxSignalWaitTimeout: applied(
