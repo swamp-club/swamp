@@ -68,6 +68,11 @@ export class VaultConfigParseError extends UserError {
   }
 }
 
+export interface ReadableVaultConfigs {
+  configs: VaultConfig[];
+  unreadable: VaultConfigParseError[];
+}
+
 export class YamlVaultConfigRepository {
   private readonly eventBus: EventBus | null;
   private readonly baseDir: string;
@@ -210,6 +215,37 @@ export class YamlVaultConfigRepository {
     return configs;
   }
 
+  /** for callers that can work from a partial list; findAll is all or nothing */
+  async findAllReadable(): Promise<ReadableVaultConfigs> {
+    const found: ReadableVaultConfigs = { configs: [], unreadable: [] };
+    let paths: string[];
+    try {
+      paths = await this.yamlFilesSorted(this.getVaultDir());
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) return found;
+      throw error;
+    }
+    for (const path of paths) {
+      try {
+        const content = await Deno.readTextFile(path);
+        const data = this.parseVaultConfig(content, path);
+        found.configs.push(VaultConfig.fromData(data));
+      } catch (error) {
+        if (error instanceof Deno.errors.NotFound) {
+          if (await this.entryExists(path)) {
+            found.unreadable.push(
+              this.parseError(path, "it links to a missing file"),
+            );
+          }
+          continue;
+        }
+        if (!(error instanceof VaultConfigParseError)) throw error;
+        found.unreadable.push(error);
+      }
+    }
+    return found;
+  }
+
   async save(config: VaultConfig): Promise<void> {
     const dir = this.getTypeDir(config.type);
     await assertSafePath(dir, this.baseDir);
@@ -318,6 +354,17 @@ export class YamlVaultConfigRepository {
   async existsByName(name: string): Promise<boolean> {
     const config = await this.findByName(name);
     return config !== null;
+  }
+
+  /** true for a link whose target is missing, which exists() follows */
+  private async entryExists(path: string): Promise<boolean> {
+    try {
+      await Deno.lstat(path);
+      return true;
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) return false;
+      throw error;
+    }
   }
 
   private async exists(path: string): Promise<boolean> {

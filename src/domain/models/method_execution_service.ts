@@ -57,7 +57,10 @@ import {
   modelRequiresVault,
   outputSpecTags,
 } from "./data_writer.ts";
-import { sensitiveOutputTargets } from "./sensitive_output_vault.ts";
+import {
+  reliesOnVaultFallback,
+  sensitiveOutputTargets,
+} from "./sensitive_output_vault.ts";
 import {
   currentVaultAccess,
   VaultAccessDeniedError,
@@ -1970,7 +1973,17 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
         // vault everywhere, and data_writer refuses to store data in it.
         const hasVault = context.vaultService &&
           context.vaultService.getUserVaultNames().length > 0;
-        if (!hasVault) {
+        const implicitRefusal = context.vaultService?.implicitVaultRefusal();
+        if (
+          implicitRefusal &&
+          reliesOnVaultFallback(
+            modelDef.resources,
+            context.dataOutputOverrides,
+          )
+        ) {
+          throw implicitRefusal;
+        }
+        if (!hasVault && !implicitRefusal) {
           throw wordedUserError(
             wordedText((w) =>
               `${w.Noun} "${currentDefinition.name}" has sensitive resource output ` +
@@ -1983,12 +1996,14 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
         // every vault its sensitive outputs may land in is decided here; a
         // key-dependent grant outcome is left to the put, which knows the key
         const access = currentVaultAccess();
-        if (access && context.vaultService) {
-          const targets = sensitiveOutputTargets(
+        const targets = context.vaultService
+          ? sensitiveOutputTargets(
             modelDef.resources,
             context.dataOutputOverrides,
             context.vaultService,
-          );
+          )
+          : [];
+        if (access) {
           for (const { vaultName, vaultKey } of targets) {
             for (const action of ["write", "read"] as const) {
               try {
@@ -2012,6 +2027,10 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
               }
             }
           }
+        }
+        // after the access decision, so a refused run learns nothing of a vault
+        for (const { vaultName } of targets) {
+          context.vaultService?.requireLoadedIfConfigsUnread(vaultName);
         }
       }
 

@@ -4794,8 +4794,7 @@ export const serveCommand = new Command()
         tokenSecretsVaultName: TOKEN_SECRETS_VAULT_NAME,
         vaultService: migrationVaultService,
         dataQueryService: repoContext.dataQueryService,
-        userVaultName: migrationVaultService.getDefaultVaultName() ??
-          migrationVaultService.getUserVaultNames()[0],
+        userVaultName: migrationVaultService.implicitUserVaultName(),
         ...migrationLockDeps,
       });
 

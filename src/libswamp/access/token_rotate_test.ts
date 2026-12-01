@@ -19,6 +19,7 @@
 
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import { collect } from "../testing.ts";
+import { VaultService } from "../../domain/vaults/vault_service.ts";
 import { createLibSwampContext } from "../context.ts";
 import type { ModelMethodRunEvent } from "../models/run.ts";
 import {
@@ -322,4 +323,38 @@ Deno.test("serverTokenRotate: runs rotate on the resolved definition", async () 
   );
 
   assertEquals(ranWith, [`${definitionId}/resolved-name`]);
+});
+
+Deno.test("serverTokenRotate: an unreadable vault file refuses a vault that did not load with its code and rotates nothing", async () => {
+  let rotated = 0;
+  const service = new VaultService();
+  service.registerVault({ name: "backup-vault", type: "mock", config: {} });
+  service.recordConfigFailure(new Error("bad file"));
+  const deps = makeDeps({
+    vaultRefusal: (requested) => service.unloadedVaultRefusal(requested),
+    runRotate: async function* (input) {
+      rotated++;
+      for (const event of rotateEvents(input.token.name)) {
+        yield await Promise.resolve(event);
+      }
+    },
+  });
+  const run = (vaultName?: string) =>
+    collect<ServerTokenRotateEvent>(
+      serverTokenRotate(createLibSwampContext(), deps, {
+        name: "tok",
+        vaultName,
+      }),
+    );
+
+  const events = await run("broken");
+  assertEquals(events.length, 1);
+  const error = events[0] as Extract<ServerTokenRotateEvent, { kind: "error" }>;
+  assertEquals(error.error.code, "vault_config_unreadable");
+  assertEquals(rotated, 0);
+
+  for (const loaded of ["backup-vault", undefined]) {
+    assertEquals((await run(loaded)).at(-1)?.kind, "completed");
+  }
+  assertEquals(rotated, 2);
 });

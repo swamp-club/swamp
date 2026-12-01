@@ -2315,3 +2315,57 @@ for (const [request, run] of Object.entries(UNAVAILABLE_REQUESTS)) {
     }
   });
 }
+
+for (const [request, run] of Object.entries(UNAVAILABLE_REQUESTS)) {
+  Deno.test(`${request}: a vault in a file that does not parse is an error naming no path, line or other vault`, async () => {
+    const socket = createMockSocket();
+    await withTempDir(async (dir) => {
+      await setupVault(dir);
+      await Deno.writeTextFile(
+        join(dir, "vaults", "local_encryption", "aa-bad.yaml"),
+        "name: broken\nconfig:\n  token: [canary-secret\n",
+      );
+      const repoContext = createRepositoryContext({
+        repoDir: dir,
+        enableIndexing: false,
+      });
+      try {
+        await run(socket, { ...createAnnotateCtx(dir), repoContext }, "broken");
+      } finally {
+        repoContext.catalogStore.close();
+      }
+      assertEquals(socket.sent.length, 1);
+      assertEquals(JSON.parse(socket.sent[0]).type, "error");
+      assert(!socket.sent[0].includes("aa-bad"));
+      assert(!socket.sent[0].includes("canary-secret"));
+      assert(!socket.sent[0].includes(TEST_VAULT_NAME));
+    });
+  });
+}
+
+Deno.test("vault.list-keys: a healthy vault answers beside a file that does not parse", async () => {
+  const socket = createMockSocket();
+  await withTempDir(async (dir) => {
+    await setupVault(dir);
+    await Deno.writeTextFile(
+      join(dir, "vaults", "local_encryption", "aa-bad.yaml"),
+      "name: [open\n",
+    );
+    const repoContext = createRepositoryContext({
+      repoDir: dir,
+      enableIndexing: false,
+    });
+    try {
+      await UNAVAILABLE_REQUESTS["vault.list-keys"](
+        socket,
+        { ...createAnnotateCtx(dir), repoContext },
+        TEST_VAULT_NAME,
+      );
+    } finally {
+      repoContext.catalogStore.close();
+    }
+  });
+  const response = JSON.parse(socket.sent[0]);
+  assertEquals(response.type, "vault.list-keys");
+  assertEquals(response.payload.data.secretKeys, ["test-key"]);
+});

@@ -718,3 +718,83 @@ Deno.test("YamlVaultConfigRepository: on v3, a repo-local vault config (as repo 
     assertEquals(batches, []);
   });
 });
+
+Deno.test("YamlVaultConfigRepository.findAllReadable: returns the vaults that parse and the errors of those that do not, in path order", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const repo = new YamlVaultConfigRepository(dir);
+    assertEquals(await repo.findAllReadable(), { configs: [], unreadable: [] });
+    for (const [id, name] of [["b-id", "bee"], ["d-id", "dee"]]) {
+      await repo.save(VaultConfig.create(id, name, "mock", {}));
+    }
+    const typeDir = join(dir, "vaults", "mock");
+    await Deno.writeTextFile(
+      join(typeDir, "a-id.yaml"),
+      'id: a-id\nname: a\ntype: mock\nconfig: 7\ncreatedAt: "x"\n',
+    );
+    await Deno.writeTextFile(join(typeDir, "c-id.yaml"), "name: [open\n");
+
+    const { configs, unreadable } = await repo.findAllReadable();
+    assertEquals(configs.map((c) => c.name), ["bee", "dee"]);
+    assertEquals(unreadable.map((e) => e.vaultId), ["a-id", "c-id"]);
+    assertEquals(unreadable.map((e) => e.vaultType), ["mock", "mock"]);
+    await assertRejects(() => repo.findAll(), VaultConfigParseError);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("YamlVaultConfigRepository.findAllReadable: a file removed after the walk is skipped, and other read errors are thrown", async () => {
+  const dir = await Deno.makeTempDir();
+  const original = Deno.readTextFile;
+  try {
+    const repo = new YamlVaultConfigRepository(dir);
+    for (const [id, name] of [["a-id", "gone"], ["b-id", "bee"]]) {
+      await repo.save(VaultConfig.create(id, name, "mock", {}));
+    }
+    const failWith = (
+      error: Error,
+      onRead: () => Promise<void> = () => Promise.resolve(),
+    ) => {
+      Deno.readTextFile = (path, options) =>
+        String(path).startsWith(dir) && String(path).endsWith("a-id.yaml")
+          ? onRead().then(() => Promise.reject(error))
+          : original(path, options);
+    };
+    failWith(
+      new Deno.errors.NotFound("removed"),
+      () => Deno.remove(join(dir, "vaults", "mock", "a-id.yaml")),
+    );
+    const { configs, unreadable } = await repo.findAllReadable();
+    assertEquals(configs.map((c) => c.name), ["bee"]);
+    assertEquals(unreadable, []);
+    Deno.readTextFile = original;
+    await repo.save(VaultConfig.create("a-id", "back", "mock", {}));
+    failWith(new Deno.errors.PermissionDenied("denied"));
+    await assertRejects(
+      () => repo.findAllReadable(),
+      Deno.errors.PermissionDenied,
+    );
+  } finally {
+    Deno.readTextFile = original;
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("YamlVaultConfigRepository.findAllReadable: a link to a missing file is unreadable, not skipped", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const repo = new YamlVaultConfigRepository(dir);
+    await repo.save(VaultConfig.create("b-id", "bee", "mock", {}));
+    await Deno.symlink(
+      join(dir, "missing.yaml"),
+      join(dir, "vaults", "mock", "a-id.yaml"),
+      { type: "file" },
+    );
+    const { configs, unreadable } = await repo.findAllReadable();
+    assertEquals(configs.map((c) => c.name), ["bee"]);
+    assertEquals(unreadable.map((e) => e.vaultId), ["a-id"]);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});

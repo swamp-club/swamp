@@ -1603,6 +1603,19 @@ editing the factory:
   expression resolved in the process keeps the code but not `reason`; worker RPC
   and dispatch secret loads keep neither. Such a vault is not offered as
   available, so it is never picked as a default
+- A vault file that does not parse. The vaults in the other files load as usual.
+  The warning names the file but never quotes it; a failure to read a file or
+  the directory loads no configured vault and is treated the same otherwise.
+  Until it is repaired, an operation on a vault that did not load fails with a
+  `VaultUnavailableError` of code `vault_config_unreadable`, since that file may
+  hold it. The path and parse error are in `reason` only. Nothing picks a vault
+  that was not named, unless the configured `defaultVault` is loaded: sensitive
+  outputs that rely on the fallback are refused before the method runs, a token
+  create that names none is refused whatever the default, and serve leaves OAuth
+  secrets unmigrated. In OAuth mode serve does not start if any of its OAuth
+  keys is absent from `_token-secrets` and the migration is not recorded,
+  because it would otherwise register a new client or resolve admins again.
+  Commands that list or look up vault files still report the file themselves
 
 ### Runtime Errors
 

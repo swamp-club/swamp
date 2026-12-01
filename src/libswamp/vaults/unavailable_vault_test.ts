@@ -123,3 +123,36 @@ for (const [name, run] of Object.entries(CASES)) {
     }
   });
 }
+
+Deno.test("vaultListKeys, vaultPut and vaultInspect: a healthy vault works beside a file that does not parse", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-vault-unreadable-" });
+  try {
+    const typeDir = join(dir, "vaults", "local_encryption");
+    await Deno.mkdir(typeDir, { recursive: true });
+    await Deno.writeTextFile(join(typeDir, "aa-bad.yaml"), "name: [open\n");
+    await Deno.writeTextFile(
+      join(typeDir, "good.yaml"),
+      stringifyYaml({
+        id: crypto.randomUUID(),
+        name: NAME,
+        type: "local_encryption",
+        config: { auto_generate: true, base_dir: dir },
+        createdAt: new Date().toISOString(),
+      }),
+    );
+    for (const name of ["vaultPut", "vaultInspect", "vaultListKeys"]) {
+      const events = await CASES[name](
+        createLibSwampContext(),
+        dir,
+        new EventBus(),
+      ) as { kind: string }[];
+      assertEquals(events.at(-1)?.kind, "completed", name);
+    }
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+});

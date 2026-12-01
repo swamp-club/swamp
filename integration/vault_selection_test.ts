@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertStringIncludes } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { ensureDir } from "@std/fs";
 import { join } from "@std/path";
 import { stringify as stringifyYaml } from "@std/yaml";
@@ -25,10 +30,16 @@ import { z } from "zod";
 import { ModelType } from "../src/domain/models/model_type.ts";
 import type { ResourceOutputSpec } from "../src/domain/models/model.ts";
 import { VaultService } from "../src/domain/vaults/vault_service.ts";
+import { isVaultUnavailableError } from "../src/domain/vaults/vault_unavailable_error.ts";
 import {
   createResourceWriter,
   processSensitiveResourceData,
 } from "../src/domain/models/data_writer.ts";
+import { createRepositoryContext } from "../src/infrastructure/persistence/repository_factory.ts";
+import { createLibSwampContext } from "../src/libswamp/context.ts";
+import { createServerTokenCreateDeps } from "../src/libswamp/access/token_create.ts";
+import { createServerTokenRotateDeps } from "../src/libswamp/access/token_rotate.ts";
+import { createWorkerTokenCreateDeps } from "../src/libswamp/worker/token_create.ts";
 import type { UnifiedDataRepository } from "../src/domain/data/repositories.ts";
 import { SOLO_NAMESPACE } from "../src/domain/data/namespace.ts";
 import { generateDataId } from "../src/domain/data/data_id.ts";
@@ -520,5 +531,93 @@ Deno.test("vault selection: fromRepository + processSensitiveResourceData end-to
     const vaultKey = `test-vault-selection-${modelId}-create-creds-main-secret`;
     const storedSecret = await vaultService.get("beta-vault", vaultKey);
     assertEquals(storedSecret, "serve-oauth-secret");
+  });
+});
+
+Deno.test("vault selection: while a vault file is unreadable a sensitive field is stored only in a named or default vault", async () => {
+  await withTwoVaultRepo(async (repoDir) => {
+    await Deno.writeTextFile(
+      join(repoDir, "vaults", "mock", "aaa-bad.yaml"),
+      "name: [open\n",
+    );
+    const store = async (defaultVaultName?: string, vaultName?: string) => {
+      const data: Record<string, unknown> = { secret: "s3cret", name: "test" };
+      await processSensitiveResourceData(
+        data,
+        { ...createSensitiveSpec(), vaultName },
+        await VaultService.fromRepository(repoDir, { defaultVaultName }),
+        ModelType.create("test/vault-selection"),
+        crypto.randomUUID(),
+        "create",
+        "creds",
+        "main",
+      );
+      return data.secret as string;
+    };
+
+    for (const defaultVaultName of [undefined, "unreadable"]) {
+      const error = await assertRejects(() => store(defaultVaultName));
+      assert(isVaultUnavailableError(error));
+      assertEquals(error.code, "vault_config_unreadable");
+    }
+    assertStringIncludes(await store("beta-vault"), "'beta-vault'");
+    assertStringIncludes(await store(undefined, "beta-vault"), "'beta-vault'");
+  });
+});
+
+Deno.test("vault selection: the token create and rotate deps refuse a vault, or a choice of one, put in doubt by an unreadable file", async () => {
+  await withTwoVaultRepo(async (repoDir) => {
+    const repoContext = createRepositoryContext({
+      repoDir,
+      enableIndexing: false,
+    });
+    try {
+      const ctx = createLibSwampContext();
+      const codes = async () => {
+        const server = await createServerTokenCreateDeps(
+          ctx,
+          repoDir,
+          repoContext,
+        );
+        const worker = await createWorkerTokenCreateDeps(
+          ctx,
+          repoDir,
+          repoContext,
+        );
+        const rotate = await createServerTokenRotateDeps(
+          ctx,
+          repoDir,
+          repoContext,
+        );
+        return [
+          server.vaultRefusal?.(undefined),
+          server.vaultRefusal?.("broken"),
+          server.vaultRefusal?.("alpha-vault"),
+          worker.vaultRefusal?.(undefined),
+          worker.vaultRefusal?.("broken"),
+          worker.vaultRefusal?.("alpha-vault"),
+          rotate.vaultRefusal?.("broken"),
+          rotate.vaultRefusal?.("alpha-vault"),
+        ].map((refusal) => refusal?.code);
+      };
+      assertEquals(await codes(), Array(8).fill(undefined));
+      await Deno.writeTextFile(
+        join(repoDir, "vaults", "mock", "aaa-bad.yaml"),
+        "name: [open\n",
+      );
+      const bad = "vault_config_unreadable";
+      assertEquals(await codes(), [
+        bad,
+        bad,
+        undefined,
+        bad,
+        bad,
+        undefined,
+        bad,
+        undefined,
+      ]);
+    } finally {
+      repoContext.catalogStore.close();
+    }
   });
 });

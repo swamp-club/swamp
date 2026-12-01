@@ -21,9 +21,13 @@ import { join, toFileUrl } from "@std/path";
 import { getLogger } from "@logtape/logtape";
 import { UserError } from "../domain/errors.ts";
 import { VaultService } from "../domain/vaults/vault_service.ts";
+import { isVaultUnavailableError } from "../domain/vaults/vault_unavailable_error.ts";
 import type { VaultConfiguration } from "../domain/vaults/vault_provider.ts";
 import type { ExtensionAutoResolver } from "../domain/extensions/extension_auto_resolver.ts";
-import { YamlVaultConfigRepository } from "../infrastructure/persistence/yaml_vault_config_repository.ts";
+import {
+  VaultConfigParseError,
+  YamlVaultConfigRepository,
+} from "../infrastructure/persistence/yaml_vault_config_repository.ts";
 import { withRuntimeBaseDir } from "../domain/vaults/local_encryption_key_source.ts";
 import { RENAMED_VAULT_TYPES } from "../domain/vaults/vault_types.ts";
 import { vaultTypeRegistry } from "../domain/vaults/vault_type_registry.ts";
@@ -125,8 +129,11 @@ async function createEarlyVaults(repoDir: string): Promise<EarlyVaults> {
 
   let vaultConfigs;
   try {
-    vaultConfigs = await vaultRepo.findAll();
-  } catch {
+    const { configs, unreadable } = await vaultRepo.findAllReadable();
+    vaultConfigs = configs;
+    for (const error of unreadable) vaultService.recordConfigFailure(error);
+  } catch (error) {
+    vaultService.recordConfigFailure(error);
     return { service: vaultService, skipped };
   }
 
@@ -286,7 +293,14 @@ export async function resolveDatastoreExpressions(
           "datastore-config",
         );
       } catch (error: unknown) {
-        const msg = error instanceof Error ? error.message : String(error);
+        let msg = error instanceof Error ? error.message : String(error);
+        // only the path: the parse error's text can quote the file's lines
+        if (
+          isVaultUnavailableError(error) &&
+          error.cause instanceof VaultConfigParseError
+        ) {
+          msg += `\nVault file that does not parse: ${error.cause.path}`;
+        }
         throw new UserError(
           `Failed to resolve vault expression in datastore config: ${msg}`,
         );

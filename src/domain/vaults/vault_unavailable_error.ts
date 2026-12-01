@@ -21,10 +21,16 @@ import { UserError } from "../errors.ts";
 
 export const VAULT_TYPE_UNAVAILABLE_CODE = "vault_type_unavailable";
 export const VAULT_LOAD_FAILED_CODE = "vault_load_failed";
+export const VAULT_CONFIG_UNREADABLE_CODE = "vault_config_unreadable";
 
 export type VaultUnavailableCode =
   | typeof VAULT_TYPE_UNAVAILABLE_CODE
-  | typeof VAULT_LOAD_FAILED_CODE;
+  | typeof VAULT_LOAD_FAILED_CODE
+  | typeof VAULT_CONFIG_UNREADABLE_CODE;
+
+const CONFIG_UNREADABLE_FIX =
+  `The process that loaded the vaults logs the cause as a warning; ` +
+  `repair the file with 'swamp vault edit <id> --type <type>'.`;
 
 export class UnsupportedVaultTypeError extends Error {
   constructor(message: string) {
@@ -33,16 +39,15 @@ export class UnsupportedVaultTypeError extends Error {
   }
 }
 
-/**
- * a vault that is configured but has no usable provider; its message reaches
- * serve clients and workers, so provider text stays in reason and cause
- */
+/** the message reaches serve clients: provider text and paths stay in cause */
 export class VaultUnavailableError extends UserError {
   declare readonly code: VaultUnavailableCode;
 
   private constructor(
-    readonly vaultName: string,
-    readonly vaultType: string,
+    /** undefined when no vault was named */
+    readonly vaultName: string | undefined,
+    /** undefined when the vault's own file was not read */
+    readonly vaultType: string | undefined,
     code: VaultUnavailableCode,
     message: string,
     cause: unknown,
@@ -82,6 +87,32 @@ export class VaultUnavailableError extends UserError {
         `The process that loaded the vault logs the reason as a warning. Check the vault's config with ` +
         `'swamp vault get ${vaultName}' and repair it with ` +
         `'swamp vault edit ${vaultName}'.`,
+      cause,
+    );
+  }
+
+  static configUnreadable(
+    vaultName: string,
+    cause: unknown,
+  ): VaultUnavailableError {
+    return new VaultUnavailableError(
+      vaultName,
+      undefined,
+      VAULT_CONFIG_UNREADABLE_CODE,
+      `Vault '${vaultName}' is not loaded, and it may be in a vault file ` +
+        `that could not be read. ${CONFIG_UNREADABLE_FIX}`,
+      cause,
+    );
+  }
+
+  static noImplicitChoice(cause: unknown): VaultUnavailableError {
+    return new VaultUnavailableError(
+      undefined,
+      undefined,
+      VAULT_CONFIG_UNREADABLE_CODE,
+      `No vault was named, and none is chosen while a vault file could not ` +
+        `be read. Name a vault, set defaultVault in .swamp.yaml to one that ` +
+        `loads, or repair the file. ${CONFIG_UNREADABLE_FIX}`,
       cause,
     );
   }
