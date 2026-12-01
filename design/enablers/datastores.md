@@ -9236,10 +9236,34 @@ request id, the lease granted for it or that it was cancelled, for
 `LOCK_REQUEST_MEMORY_MS` (2 min), at most `MAX_REMEMBERED_LOCK_REQUESTS`
 (10,000) of them and `MAX_REMEMBERED_LOCK_REQUESTS_PER_PRINCIPAL` (1,000) a
 principal, so one caller's requests push out only its own; they are keyed by
-principal, so no caller can cancel another's. The
-record lives on the node that saw it, so a cancel that reaches a new leader
-before the old one's grant was adopted does not find the adopted lease; that
-lease ends with its TTL as before. An older serve answers the cancel 404.
+principal, so no caller can cancel another's. The record lives on the node
+that saw it. An older serve answers the cancel 404.
+
+**A lock request lost in a takeover is asked for again once its cancel is
+confirmed** (swamp-club#5236). The same applies to a `serve_not_leader` reply
+with `inFlight`. The cancel is confirmed only by a 2xx reply naming
+`cancelled: true`, which only a leader whose lease is confirmed sends: it has
+released any lease granted for the id and refuses the id from then on. A
+cancel refused as not the leader, even in flight, is sent again, since
+cancelling is idempotent. A confirmed cancel is followed by a new `POST locks`
+under a new `requestId`, all within the 60 s takeover ride-out from the first
+loss and with the same backoff. An unconfirmed cancel (404, a timeout, a lost
+connection, the unreachable latch) fails as before, with the first error, and
+nothing is sent again. A request naming `holdMs` is never asked for again:
+its lease is kept, so a new leader could adopt it without its id. The
+local lease deadline runs from the send of the request serve granted, not
+from the first ask, since serve's TTL starts no earlier.
+
+A command grant made elsewhere stays unusable. A `POST locks` lease without
+`holdMs` is never kept, so no new leader adopts it. A leader checks its lease
+again before answering a grant or a renewal. A command grant made while its
+lead went unconfirmed (a process stopped past its lease, perhaps taken over) is
+released and answered as `serve_not_leader`, so no caller learns it. A grant
+naming `holdMs` is answered 201 as before: its record is kept, and a next
+leader may already have adopted it, so undoing it here would leave the key held
+by a lease no caller knows, for up to its hold; its holder renews it at the next
+leader. A renewal made while the lead went unconfirmed is answered as
+`serve_not_leader` too, and keeps the lease for a leader that regains its lead.
 
 **A node that stops answering fails a request in seconds** (swamp-club#4559).
 Behind a load balancer whose health check only opens a TCP connection, a

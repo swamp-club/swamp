@@ -405,9 +405,14 @@ export class ServeLock implements DistributedLock {
           this.#acquiredAt = this.#now();
           this.#lost = false;
           this.#lapsedWhileReleasing = undefined;
-          // Measured from when the request was sent: serve's TTL started
+          // Measured from when the granted request was sent, which a ride-out
+          // or a re-acquire may make later than this ask: serve's TTL started
           // no earlier.
-          this.#armDeadline(askedMonotonic);
+          this.#armDeadline(
+            reply.sentElapsedMs === undefined
+              ? askedMonotonic
+              : this.#monotonic() - reply.sentElapsedMs,
+          );
           this.#startHeartbeat();
           break;
         }
