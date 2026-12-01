@@ -162,6 +162,51 @@ Deno.test("verify-build: the test step is capped and skips type checking, and a 
   );
 });
 
+// each lists its folder as a workspace of the user; a checkout is throwaway
+const WORKSPACE_REGISTERING_COMMAND =
+  /\bswamp\s+(?:repo\s+(?:init|upgrade)|init|workspace\s+(?:create|import))\b/;
+
+Deno.test("verification workflows: no step runs a command that registers a workspace", async () => {
+  for (
+    const command of [
+      'swamp init "$DIR"',
+      'swamp repo init "$DIR"',
+      'swamp repo upgrade "$DIR"',
+      "swamp workspace create x",
+      'swamp workspace import "$DIR"',
+    ]
+  ) {
+    assertEquals(WORKSPACE_REGISTERING_COMMAND.test(command), true, command);
+  }
+
+  const found: string[] = [];
+  const violations: string[] = [];
+  const verificationDir = join(ROOT, "verification");
+  for await (const entry of Deno.readDir(verificationDir)) {
+    if (!entry.isFile || !entry.name.endsWith(".yaml")) continue;
+    const workflow = parseYaml(
+      await Deno.readTextFile(join(verificationDir, entry.name)),
+    ) as ReviewsWorkflow;
+    const scripts = (workflow.jobs ?? []).flatMap((job) => job.steps ?? [])
+      .map((step) => step.task?.inputs?.run)
+      .filter((run): run is string => typeof run === "string");
+    assertEquals(scripts.length > 0, true, `${entry.name} has no shell steps`);
+    found.push(entry.name);
+    for (const line of scripts.flatMap((script) => script.split("\n"))) {
+      if (line.trimStart().startsWith("#")) continue;
+      if (WORKSPACE_REGISTERING_COMMAND.test(line)) {
+        violations.push(`${entry.name}: ${line.trim()}`);
+      }
+    }
+  }
+  assertEquals(found.sort(), [
+    "workflow-verify-build.yaml",
+    "workflow-verify-reviews.yaml",
+    "workflow-verify-skills.yaml",
+  ]);
+  assertEquals(violations, []);
+});
+
 Deno.test("flaky test detection: every test command skips type checking", async () => {
   const source = await Deno.readTextFile(
     join(ROOT, ".github", "workflows", "flaky-tests.yml"),
