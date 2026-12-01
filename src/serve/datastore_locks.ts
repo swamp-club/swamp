@@ -924,15 +924,16 @@ export class DatastoreLockLeases {
     const grace = this.#grace;
     if (grace === undefined) return "recorded";
     if ((this.#recordedTtlMs ?? -1) >= ttlMs) return "recorded";
+    // the term asked under: a write queued before a new lead never lands in it
+    const term = this.#term;
     const write = this.#ttlWrites.then(async () => {
-      if ((this.#recordedTtlMs ?? -1) >= ttlMs) return "recorded" as const;
-      const term = this.#term;
       if (
-        term === undefined ||
+        term === undefined || this.#term !== term ||
         this.#persistence?.leaderFence() !== term.leaderFence
       ) {
         return "failed" as const;
       }
+      if ((this.#recordedTtlMs ?? -1) >= ttlMs) return "recorded" as const;
       const longest = Math.max(ttlMs, this.#recordedTtlMs ?? 0);
       try {
         await grace.store.record({ ...term, ttlMs: longest });
@@ -941,6 +942,7 @@ export class DatastoreLockLeases {
           .warn`Recording a command lease TTL of ${longest}ms failed: ${error}`;
         return "failed" as const;
       }
+      if (this.#term !== term) return "written" as const;
       this.#recordedTtlMs = Math.max(longest, this.#recordedTtlMs ?? 0);
       return "written" as const;
     });

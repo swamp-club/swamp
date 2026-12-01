@@ -2049,3 +2049,59 @@ Deno.test("takeover grace: a request already waiting when its leader leads again
     await subject.dispose();
   }
 });
+
+Deno.test("takeover grace: a TTL write queued in a node's earlier term never lands in its next one", async () => {
+  const shared = memoryControlPlane();
+  const ttls = memoryControlPlane();
+  const clock = { now: 1_000_000 };
+  let fence = 1;
+  const locks = fakeLocks();
+  const subject = leases(locks, {
+    now: () => clock.now,
+    persistence: {
+      store: new ControlPlaneLeaseStore(shared),
+      leaderFence: () => fence,
+    },
+    takeoverGrace: {
+      store: new ControlPlaneCommandLeaseTtlStore(ttls),
+      leads: () => true,
+      address: "https://serve-a:9090",
+    },
+  });
+  try {
+    await subject.adopt();
+    // hold the term's writes so two queue up behind one another
+    const put = ttls.put;
+    let release = () => {};
+    const held = new Promise<void>((resolve) => release = resolve);
+    ttls.put = async (key, data) => {
+      await held;
+      return await put(key, data);
+    };
+    const first = subject.acquire(request("user:alice", { ttlMs: 40_000 }));
+    const second = subject.acquire({
+      ...request("user:bob", { ttlMs: 50_000 }),
+      target: { kind: "model", modelType: "aws/ec2", modelId: RUN },
+    });
+    await waitFor(() => locks.held.size === 2, "both locks taken");
+    fence = 3;
+    const lead = subject.adopt({ takeover: true });
+    release();
+    await lead;
+    ttls.put = put;
+    assertEquals((await first).kind, "acquired");
+    assertEquals((await second).kind, "not-leading");
+    assertEquals(recordedTtl(ttls, 3)?.ttlMs, 0);
+    // the new term records a TTL before granting it, as if nothing was recorded
+    assertEquals(
+      (await subject.acquire({
+        ...request("user:carol", { ttlMs: 30_000 }),
+        target: { kind: "workflow-run", runId: ID },
+      })).kind,
+      "acquired",
+    );
+    assertEquals(recordedTtl(ttls, 3)?.ttlMs, 30_000);
+  } finally {
+    await subject.dispose();
+  }
+});
