@@ -37,7 +37,8 @@ import {
   type ExchangeMintInput,
   MAX_AUTH_BODY_BYTES,
 } from "./device_auth_handler.ts";
-import { ROOT_ADDRESS_FLAG } from "./host/serve_process.ts";
+import { RootListener, type RootRoute, rootRoute } from "./host/root_route.ts";
+import { ROOT_ADDRESS_FLAG, ROOT_LISTENER_FLAG } from "./host/serve_process.ts";
 import { workspaceNameUnder } from "./host/workspace_path.ts";
 import {
   displayPrincipal,
@@ -56,15 +57,28 @@ const MAX_CODE_LENGTH = 256;
 export interface ExchangeTarget {
   readonly rootAddress: string;
   readonly workspace: string;
+  readonly route: RootRoute;
 }
 
-/** undefined when the host passed no root address: such a serve offers no exchange */
+/**
+ * undefined when the host passed no root address, or no route to it whose
+ * reply can be trusted: such a serve offers no exchange
+ */
 export function exchangeTarget(
   rootAddress: string | undefined,
   address: string | undefined,
+  rootListener: string | undefined,
 ): ExchangeTarget | undefined {
-  if (rootAddress === undefined) return undefined;
-  const workspace = address === undefined
+  const listener = rootListener === undefined
+    ? null
+    : RootListener.parse(rootListener);
+  if (rootAddress === undefined) {
+    if (listener === null) return undefined;
+    throw new UserError(
+      `${ROOT_LISTENER_FLAG} is given by a host together with ${ROOT_ADDRESS_FLAG}.`,
+    );
+  }
+  const workspace = address === undefined || !URL.canParse(rootAddress)
     ? null
     : workspaceNameUnder(rootAddress, address);
   if (workspace === null) {
@@ -72,7 +86,10 @@ export function exchangeTarget(
       `${ROOT_ADDRESS_FLAG} is given by a host to a workspace whose --address is <root address>/w/<name>.`,
     );
   }
-  return { rootAddress, workspace };
+  const route = rootRoute(rootAddress, listener);
+  // not refused: a host from before an update passes no listener
+  if (route === null) return undefined;
+  return { rootAddress, workspace, route };
 }
 
 export function exchangeOffered(

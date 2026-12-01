@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assert, assertEquals } from "@std/assert";
+import { createRootTransport } from "./root_transport.ts";
 import {
   createSignInCodeRedeemClient,
   parseRedeemReply,
@@ -45,17 +46,21 @@ function rootAt(
 ): { client: SignInCodeRedeemClient; seen: Seen[] } {
   const seen: Seen[] = [];
   const client = createSignInCodeRedeemClient({
-    rootAddress: "https://host.example",
     workspace: "edge-dns",
-    fetch: (input, init) => {
-      seen.push({
-        url: String(input),
-        headers: new Headers(init?.headers),
-        body: JSON.parse(String(init?.body)),
-        redirect: init?.redirect,
-      });
-      return Promise.resolve(answer());
-    },
+    transport: createRootTransport({
+      rootAddress: "https://host.example",
+      route: { kind: "verified" },
+    }, {
+      fetch: (input, init) => {
+        seen.push({
+          url: String(input),
+          headers: new Headers(init?.headers),
+          body: JSON.parse(String(init?.body)),
+          redirect: init?.redirect,
+        });
+        return Promise.resolve(answer());
+      },
+    }),
   });
   return { client, seen };
 }
@@ -100,13 +105,17 @@ Deno.test("createSignInCodeRedeemClient: only a root's own refusal is a refusal;
 
 Deno.test("createSignInCodeRedeemClient: an unreachable root names its address", async () => {
   const client = createSignInCodeRedeemClient({
-    rootAddress: "http://root.invalid",
     workspace: "edge-dns",
-    fetch: () => Promise.reject(new TypeError("connection refused")),
+    transport: createRootTransport({
+      rootAddress: "https://root.invalid",
+      route: { kind: "verified" },
+    }, {
+      fetch: () => Promise.reject(new TypeError("connection refused")),
+    }),
   });
   const outcome = await client.redeem("swsc1.abc");
   assert(!outcome.ok && outcome.reason === "unavailable");
-  assert(outcome.detail.includes("http://root.invalid"));
+  assert(outcome.detail.includes("https://root.invalid"));
 });
 
 Deno.test("createSignInCodeRedeemClient: a reply past its size limit is refused", async () => {

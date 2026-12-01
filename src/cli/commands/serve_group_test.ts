@@ -24,6 +24,7 @@ import {
   HOST_WORKSPACES_DIR_FLAG,
   HOSTED_WORKSPACE_FLAG,
   ROOT_ADDRESS_FLAG,
+  ROOT_LISTENER_FLAG,
 } from "../../serve/host/serve_process.ts";
 import { buildCliSchema } from "../cli_schema.ts";
 import { createServeCommand } from "./serve_group.ts";
@@ -56,6 +57,7 @@ Deno.test("createServeCommand: the flags a host passes its children stay hidden"
       HOST_WORKSPACES_DIR_FLAG,
       HOST_ADDRESS_FLAG,
       ROOT_ADDRESS_FLAG,
+      ROOT_LISTENER_FLAG,
       HOSTED_WORKSPACE_FLAG,
     ]
   ) {

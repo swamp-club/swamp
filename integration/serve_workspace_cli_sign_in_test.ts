@@ -38,13 +38,20 @@ import {
   handleAuthExchange,
 } from "../src/serve/auth_exchange_handler.ts";
 import { createWorkspaceRouter } from "../src/serve/host/workspace_router.ts";
-import { SERVE_REQUEST_PATH } from "../src/serve/protocol.ts";
+import {
+  SERVE_REQUEST_PATH,
+  SIGN_IN_CODE_REDEEM_PATH,
+} from "../src/serve/protocol.ts";
 import { tooManyRequests } from "../src/serve/http_caller_auth.ts";
 import {
   failedAttemptKey,
   limitFailedAttempts,
   resetRateLimitState,
 } from "../src/serve/rate_limiter.ts";
+import {
+  createRootTransport,
+  type RootTransport,
+} from "../src/serve/root_transport.ts";
 import { createSignInCodeRedeemClient } from "../src/serve/sign_in_code_redeem_client.ts";
 import { handleSignInCodeRedeem } from "../src/serve/sign_in_code_redeem_handler.ts";
 
@@ -120,12 +127,23 @@ async function withHost(
   let ranAs: string | undefined;
   const codes = new SignInCodeStore();
   let base = "";
+  let transport: RootTransport | undefined;
+  const redeemer = () => {
+    const target = exchangeTarget(
+      base,
+      `${base}${WORKSPACE_PATH}`,
+      new URL(base).origin,
+    )!;
+    transport ??= createRootTransport(target);
+    return createSignInCodeRedeemClient({
+      workspace: target.workspace,
+      transport,
+    });
+  };
   const exchangeDeps = () => ({
     mode: "oauth" as const,
     admissionLists: () => ({ allowedCollectives: [], allowedUsers: [] }),
-    redeemer: createSignInCodeRedeemClient(
-      exchangeTarget(base, `${base}${WORKSPACE_PATH}`)!,
-    ),
+    redeemer: redeemer(),
     mint: (input: { principalId: string; notAfter: string }) => {
       const token = `ws-${crypto.randomUUID()}.secret`;
       minted.add(token);
@@ -196,8 +214,12 @@ async function withHost(
     return guarded.result.ok ? ROOT_PRINCIPALS[token] : undefined;
   };
 
-  const root = async (req: Request, path: string): Promise<Response> => {
-    const body = await record(req, `${prefix}${path}`);
+  const root = async (
+    req: Request,
+    path: string,
+    arrivedAt = `${prefix}${path}`,
+  ): Promise<Response> => {
+    const body = await record(req, arrivedAt);
     const redeemed = await handleSignInCodeRedeem(local(req, path, body), {
       codes,
       sourceIp: "127.0.0.1",
@@ -284,6 +306,8 @@ async function withHost(
   } else {
     servers.push(listen((req) => {
       const path = new URL(req.url).pathname;
+      // a workspace reaches the listener past the proxy that owns the prefix
+      if (path === SIGN_IN_CODE_REDEEM_PATH) return root(req, path, path);
       if (!path.startsWith(prefix)) {
         return new Response(null, { status: 404 });
       }
@@ -339,6 +363,7 @@ async function withHost(
         }),
     );
   } finally {
+    transport?.close();
     shutdown.abort();
     for (const server of servers) await server.shutdown();
     await Deno.remove(configDir, { recursive: true }).catch((e) => {
@@ -401,6 +426,11 @@ Deno.test("workspace sign-in from the CLI: a host behind a path signs in at that
     assertEquals(await command(host, host.workspaceAddress), { ok: true });
     assertEquals(host.codeRequests(), 1);
     assertRootTokenOnlyAtRoot(host);
+    assertEquals(
+      host.seen.map((request) => request.path)
+        .filter((path) => path.endsWith(SIGN_IN_CODE_REDEEM_PATH)),
+      [SIGN_IN_CODE_REDEEM_PATH],
+    );
   });
 });
 

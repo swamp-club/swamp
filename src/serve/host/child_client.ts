@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import http from "node:http";
+import { directHttpClient } from "./direct_client.ts";
 
 export const CHILD_HOSTNAME = "127.0.0.1";
 
@@ -26,15 +27,9 @@ type AgentOptions = http.AgentOptions & {
   readonly proxyEnv: Readonly<Record<string, string>>;
 };
 
-/**
- * for fetch and WebSocket; a child is never reached through a proxy. Only a
- * tcp transport makes Deno ignore the proxy variables: a client with no proxy
- * set still reads them
- */
+/** for fetch and WebSocket; a child is never reached through a proxy */
 export function childHttpClient(port: number): Deno.HttpClient {
-  return Deno.createHttpClient({
-    proxy: { transport: "tcp", hostname: CHILD_HOSTNAME, port },
-  });
+  return directHttpClient(CHILD_HOSTNAME, port);
 }
 
 /** for node:http, which reads the proxy variables under NODE_USE_ENV_PROXY */

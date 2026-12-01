@@ -19,6 +19,7 @@
 
 import { assert, assertEquals, assertThrows } from "@std/assert";
 import type { SignInGrant } from "../domain/access/sign_in_code.ts";
+import { findIneffectiveAdmins } from "../domain/access/serve_auth_config.ts";
 import { UserError } from "../domain/errors.ts";
 import { AuditEmitter } from "../domain/serve_audit/audit_emitter.ts";
 import type { AuditEvent } from "../domain/serve_audit/audit_event.ts";
@@ -26,6 +27,7 @@ import type { AuditSink } from "../domain/serve_audit/audit_sink.ts";
 import {
   type AuthExchangeDeps,
   authInfoBody,
+  exchangeOffered,
   exchangeTarget,
   handleAuthExchange,
 } from "./auth_exchange_handler.ts";
@@ -307,17 +309,26 @@ Deno.test("handleAuthExchange: a completed exchange is audited with the token's 
 
 Deno.test("exchangeTarget: a workspace's name is what its address adds to the root's", () => {
   assertEquals(
-    exchangeTarget(undefined, "https://host.example/w/edge-dns"),
+    exchangeTarget(undefined, "https://host.example/w/edge-dns", undefined),
     undefined,
   );
   assertEquals(
-    exchangeTarget("https://host.example", "https://host.example/w/edge-dns"),
-    { rootAddress: "https://host.example", workspace: "edge-dns" },
+    exchangeTarget(
+      "https://host.example",
+      "https://host.example/w/edge-dns",
+      undefined,
+    ),
+    {
+      rootAddress: "https://host.example",
+      workspace: "edge-dns",
+      route: { kind: "verified" },
+    },
   );
   assertEquals(
     exchangeTarget(
       "https://host.example/swamp",
       "https://host.example/swamp/w/edge-dns",
+      undefined,
     )?.workspace,
     "edge-dns",
   );
@@ -331,11 +342,55 @@ Deno.test("exchangeTarget: a workspace's name is what its address adds to the ro
     ]
   ) {
     assertThrows(
-      () => exchangeTarget("https://host.example", address),
+      () => exchangeTarget("https://host.example", address, undefined),
       UserError,
       "--root-address",
     );
   }
+  assertThrows(
+    () => exchangeTarget("host", "host/w/edge-dns", undefined),
+    UserError,
+    "--root-address",
+  );
+});
+
+Deno.test("exchangeTarget: a listener is the route whatever the address, and is refused alone or malformed", () => {
+  const address = "https://host.example/w/edge-dns";
+  const route = exchangeTarget(
+    "https://host.example",
+    address,
+    "http://127.0.0.1:8080",
+  )?.route;
+  assert(route?.kind === "listener");
+  assertEquals(route.listener.toString(), "http://127.0.0.1:8080");
+  assertThrows(
+    () => exchangeTarget(undefined, address, "http://127.0.0.1:8080"),
+    UserError,
+    "--root-address",
+  );
+  assertThrows(
+    () => exchangeTarget("https://host.example", address, "http://10.0.0.1:80"),
+    UserError,
+    "--root-listener",
+  );
+});
+
+Deno.test("exchangeTarget: a plain http root address with no listener offers no exchange, so an idp-group admin matches no one", () => {
+  const target = (listener: string | undefined) =>
+    exchangeTarget(
+      "http://host.example",
+      "http://host.example/w/edge-dns",
+      listener,
+    );
+  const ineffective = (listener: string | undefined) =>
+    findIneffectiveAdmins({
+      mode: "token",
+      admins: ["idp-group:platform-admins"],
+      offersSignInExchange: exchangeOffered(target(listener), "token"),
+    }).map((found) => found.entry);
+  assertEquals(target(undefined), undefined);
+  assertEquals(ineffective(undefined), ["idp-group:platform-admins"]);
+  assertEquals(ineffective("http://127.0.0.1:8080"), []);
 });
 
 Deno.test("authInfoBody: names a host root only when asked, leaving every other body unchanged", () => {

@@ -206,7 +206,18 @@ Deno.test("serveChildArgs: a spec with the root's address is given it, and one w
   assert(at > 0);
   assertEquals(args[at + 1], "https://serve.example");
   assertEquals(args.slice(-4)[0], "--oauth-client-id");
+  assertEquals(args.includes("--root-listener"), false);
   assertEquals(serveChildArgs(spec).includes("--root-address"), false);
+
+  const listening = serveChildArgs({
+    ...spec,
+    rootAddress: "https://serve.example",
+    rootListener: "http://127.0.0.1:8080",
+  });
+  assertEquals(
+    listening[listening.indexOf("--root-listener") + 1],
+    "http://127.0.0.1:8080",
+  );
 });
 
 Deno.test("serveChildArgs: an OAuth client adds its id and the path of its secret file", () => {

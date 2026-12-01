@@ -227,7 +227,8 @@ Every request the host makes to a child, forwarded, relayed or a readiness poll,
 goes straight to the child's port and ignores the host's proxy variables
 (`src/serve/host/child_client.ts`): the port is the host's own loopback, which
 no proxy belongs between. The children inherit those variables, so their own
-outbound requests use a proxy as under plain serve.
+outbound requests use a proxy as under plain serve, except the redeem request of
+a workspace given the host's listener (see [Sign-in](#sign-in)).
 
 The worker data plane is HTTP/2 only under TLS and HTTP/1.1 over plain TCP,
 with the same handlers. The hop from the router to a child is plain loopback
@@ -274,9 +275,10 @@ the state folder and the host's address, as the hidden
 `--host-workspaces-dir` and `--host-address`, which make it the serve that
 takes the [lifecycle requests](#lifecycle). A workspace is also given the
 root's address, as the hidden `--root-address`, which [Sign-in](#sign-in) uses;
-a host with no root gives none. The child inherits the host's environment, as
-plain serve inherits its operator's, so models and workers see
-what they would under plain serve. `SWAMP_REPO_DIR` and `SWAMP_DATASTORE` are dropped, since they would
+a host with no root gives none. When the host's listener is plain HTTP, the
+workspace is given that too, as the hidden `--root-listener`. The child inherits
+the host's environment, as plain serve inherits its operator's, so models and
+workers see what they would under plain serve. `SWAMP_REPO_DIR` and `SWAMP_DATASTORE` are dropped, since they would
 point every workspace at one repo or datastore, and `SWAMP_HOME` and
 `SWAMP_CONFIG_DIR` are pinned (`src/serve/host/child_env.ts`).
 No serve setting is passed: an environment variable outranks each
@@ -653,6 +655,10 @@ addresses and its clients stayed compatible:
   newer client against an older root. A field added to a reply is optional, and
   a new refusal reaches an older client with the root's own message.
 
+Restart the host after an update. A host from before `--root-listener` starts
+its workspaces without it, so one that it restarts from the newer swamp offers
+no sign-in exchange when the host's address is `http`.
+
 Every repo the host's user has registered is listed on the host, stopped. None
 starts until a root admin resumes it. Its workspaces also appear in
 `swamp workspace list` and on the `swamp start` page.
@@ -913,7 +919,8 @@ The CLI does this by itself. Given a server address `<address>/w/<name>` and no
 token for it from any source, it exchanges when the workspace's `/auth/info`
 offers the exchange and `servers.json` holds a token for `<address>`. The host's
 address is the one the user gave with `/w/<name>` removed, never one a serve
-answers. A serve that was given no root address offers no exchange.
+answers. A serve that was given no root address, or has no route to it that it
+can trust, offers no exchange.
 
 **What the CLI signs in with, and keeps** (`src/cli/workspace_sign_in.ts`).
 
@@ -991,11 +998,26 @@ never forwarded to a leader. A code is gone after its first redeem, refused or
 not, or after a minute; a restart of the root drops the codes outstanding. Each
 person holds at most 20 unused codes.
 
-**How a workspace reaches the root.** Through the host's router at the root's
-public address, the `--root-address` the host gave it. The workspace sends the
-code and its own name, never a token. Its own name is what its `--address` adds
-to the root's (`<root address>/w/<name>`). The host's loopback listener was the
-other way, but fails under TLS, whose certificate names the public host.
+**How a workspace reaches the root.** The workspace mints a token for whichever
+principal the reply names, so it redeems only over a route whose reply must be
+the root's (`rootRoute`, `src/serve/host/root_route.ts`):
+
+- A host whose listener is plain HTTP, which is always on loopback, gives its
+  workspaces that listener as `--root-listener`. The request goes straight to it
+  and ignores the proxy variables, whatever the root's address is: `http`, or
+  `https` with TLS ended in front of the host. It names the address's host and
+  leaves out the address's path, as whatever fronts the host would.
+- Otherwise the request goes to the root's public address, the `--root-address`
+  the host gave it, when that is `https`. The certificate vouches for the reply.
+  It may pass through a proxy. A TLS listener cannot be reached the first way:
+  its certificate names the public host.
+- With neither (a TLS listener and an `http` address) there is no route. The
+  workspace offers no exchange, and the host warns as it starts.
+
+The route is chosen once (`src/serve/root_transport.ts`); a request that fails
+is never tried over another. The workspace sends the code and its own name,
+never a token. Its own name is what its `--address` adds to the root's
+(`<root address>/w/<name>`).
 
 **What redeem answers.** The principal, the username, the login email, the
 collectives and groups, and the root token's expiry. Every refusal answers 404
@@ -1383,10 +1405,12 @@ Promoting a local workspace builds on issues 13 and 15. See
   for it exits 75 at startup. The host retries without end, since that exit
   never leads to `failed`, and the status file shows `backoff` with the reason.
   Stop the other serve, or suspend the workspace.
-- **A workspace reaches the root at its public address.** Redeeming a sign-in
-  code needs the host to reach its own public name. Split DNS, hairpin NAT or a
-  proxy the host cannot reach from inside breaks the exchange; the workspace
-  answers 502 and logs the address it could not reach.
+- **Behind a TLS listener, a workspace reaches the root at its public
+  address.** Redeeming a sign-in code then needs the host to reach its own
+  public name. Split DNS, hairpin NAT or a proxy that cannot reach that name
+  breaks the exchange, and the workspace answers 502; a proxy may need
+  `NO_PROXY` to name the host. A proxy that inspects TLS with a CA the system
+  trusts could forge the reply, and so a sign-in.
 - **In `token` mode a root admin reaches every workspace.** Anyone who can
   mint or reveal a root token can sign in to a `token`-mode workspace as any
   principal (see [Sign-in](#sign-in)). Use `oauth` mode for a host whose root

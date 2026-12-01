@@ -200,6 +200,7 @@ Deno.test("serveCommand has hidden host-child options that serve daemon enable d
       "host-workspaces-dir",
       "host-address",
       "root-address",
+      "root-listener",
       "hosted-workspace",
     ]
   ) {
