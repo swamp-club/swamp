@@ -277,8 +277,10 @@ export function findSensitiveArgumentValues(
   return findValuesWithMetadata(schema, args, isSensitive, {
     rawInputs: true,
     reportRoot: true,
+    // a run resolves an expression, and parses JSON text, to any shape
     fitsAny: (value) =>
-      typeof value === "string" && scanExpressions(value).length > 0,
+      typeof value === "string" &&
+      (scanExpressions(value).length > 0 || /^\s*[[{]/.test(value)),
   });
 }
 

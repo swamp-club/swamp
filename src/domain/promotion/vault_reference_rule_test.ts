@@ -175,6 +175,17 @@ Deno.test("refusedSensitivePaths: an expression in place of a union that has a s
   for (const auth of ["${{ inputs.x }}", "${{ {'token': 'hunter2'} }}"]) {
     assertEquals(refusedBothWays(schema, { auth }), [".auth"], auth);
   }
+  assertEquals(
+    refusedBothWays(schema, { auth: ' {"token":"hunter2"}' }),
+    [".auth"],
+  );
+  assertEquals(
+    refusedSensitivePaths(
+      behavior({ globalArguments: { auth: '{"token":"hunter2"}' } }),
+      typeOf(schema, z.object({ auth: z.object({ token: z.string() }) })),
+    ),
+    ["globalArguments.auth"],
+  );
   assertEquals(refusedBothWays(schema, { auth: "anonymous" }), []);
   assertEquals(
     refusedBothWays(schema, { auth: { token: "hunter2" } }),
@@ -311,6 +322,25 @@ Deno.test("refusedSensitivePaths: a global schema that reshapes its arguments ca
       [],
     );
   }
+});
+
+Deno.test("refusedSensitivePaths: a record of globals fills by name, and one that an overwrite renames is judged argument by argument", () => {
+  const record = z.record(z.string(), z.string());
+  const item = behavior({ globalArguments: { token: "x", region: "us" } });
+  assertEquals(
+    refusedSensitivePaths(item, typeOf(SCALAR, record)),
+    ["globalArguments.token"],
+  );
+  assertEquals(
+    refusedSensitivePaths(
+      behavior({ globalArguments: { bearer: "hunter2" } }),
+      typeOf(
+        SCALAR,
+        record.overwrite(({ bearer }) => ({ token: bearer })),
+      ),
+    ),
+    ["globalArguments.bearer"],
+  );
 });
 
 Deno.test("refusedSensitivePaths: a transform on one global is judged by its own name alone", () => {

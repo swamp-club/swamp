@@ -127,13 +127,12 @@ export function refusedSensitivePaths(
   return [...refused];
 }
 
-// globals are parsed before they fill, so a root that reshapes is a pipe
+// globals are parsed before they fill, so a root that may reshape is a pipe
 function fillSchema(
   globals: ArgumentsSchema | undefined,
   method: ArgumentsSchema,
 ): ArgumentsSchema {
-  return globals !== undefined && getObjectShape(globals) === undefined &&
-      schemaTransformsValues(globals)
+  return globals !== undefined && getObjectShape(globals) === undefined
     ? z.pipe(globals, method)
     : method;
 }

@@ -553,6 +553,8 @@ Each item is one lab issue and one PR. Each leaves `main` working.
 - A literal secret in a workflow's step inputs is not found, and travels.
 - An argument under a key the loaded type does not declare, such as a global an
   upgrade has yet to rename, is not checked, and travels.
+- A sensitive mark on the key of a record or a map is not read, and neither is
+  one a method's own `overwrite` moves a plain argument under. Both travel.
 - `model.search` skips a server definition that does not parse, so one looks
   missing. A create's name check may not see it either, and a second definition
   of the name can be made.
