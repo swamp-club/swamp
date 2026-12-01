@@ -153,6 +153,7 @@ interface Managed {
   readonly remote: InMemoryRemote;
   /** undefined is a provider with no such method */
   answer(fetchContent: DatastoreSyncService["fetchContent"]): void;
+  mark(datastore: Record<string, unknown>): Promise<void>;
 }
 
 const WORKFLOW_ID = "3f0c8a52-6a1e-4b1c-9d52-0d6f5a1b2c3d";
@@ -207,13 +208,17 @@ async function withManagedRemote(
   });
   try {
     await withEdge(async (f) => {
-      await f.marker({
-        type: type.typeName,
-        config: { bucket: "b" },
-        managedConfig: true,
-      });
+      const mark: Managed["mark"] = (datastore) =>
+        f.marker({
+          type: type.typeName,
+          config: { bucket: "b" },
+          managedConfig: true,
+          ...datastore,
+        });
+      await mark({});
       await fn({
         f,
+        mark,
         cache: join(f.edge, ".test-cache"),
         remote,
         answer: (fetchContent) => {
@@ -245,6 +250,11 @@ Deno.test("workspace promote: an edit that was not published is kept when the re
     const { data, error } = await f.promote();
     assert(data, String(error));
     assertEquals(data.items.map(({ key }) => key), ["workflow:nightly"]);
+    assertEquals(data.localCopy, {
+      status: "compared",
+      differing: [`workflows/workflow-${WORKFLOW_ID}.yaml`],
+      missing: [],
+    });
     assertEquals(await tree(cache), before);
     assertStringIncludes(
       before.get(WORKFLOW_PATH)!,
@@ -253,7 +263,7 @@ Deno.test("workspace promote: an edit that was not published is kept when the re
     assertEquals(
       remote.ops().slice(ops).filter(({ op }) => op !== "fetch"),
       [],
-      "the remote is only asked for one file",
+      "the remote is only asked for files",
     );
   });
 });
@@ -278,7 +288,65 @@ Deno.test("workspace promote: a provider that cannot be asked is compared as its
     answer(undefined);
     const { data, error } = await f.promote();
     assert(data, String(error));
+    assertEquals(data.localCopy.status, "unchecked");
     assertEquals(data.items.map(({ key }) => key), ["workflow:nightly"]);
+  });
+});
+
+Deno.test("workspace promote: a copy the same as its datastore has nothing to report, and a file it lacks is named, under a namespace too", async () => {
+  for (const namespace of [undefined, "team"]) {
+    await withManagedRemote(async ({ f, cache, remote, mark }) => {
+      await mark(namespace === undefined ? {} : { namespace });
+      const at = join(cache, namespace ?? "", WORKFLOW_PATH);
+      const relPath = namespace === undefined
+        ? WORKFLOW_PATH
+        : `${namespace}/${WORKFLOW_PATH}`;
+      const here = remote.connect(cache, { instance: "A" });
+      await write(at, workflow("published"));
+      const report = async () => {
+        const { data, error } = await f.promote();
+        assert(data, String(error));
+        return data.localCopy;
+      };
+      assertEquals(await report(), {
+        status: "compared",
+        differing: [],
+        missing: [`workflows/workflow-${WORKFLOW_ID}.yaml`],
+      });
+      const options = namespace === undefined ? {} : { namespace };
+      await here.markDirty({ relPath });
+      await here.pushChanged(options);
+      assertEquals(await report(), {
+        status: "compared",
+        differing: [],
+        missing: [],
+      });
+    });
+  }
+});
+
+Deno.test("workspace promote: a read of the datastore that fails after the first stops before the host is asked", async () => {
+  await withManagedRemote(async ({ f, cache, answer }) => {
+    await write(join(cache, WORKFLOW_PATH), workflow("here"));
+    answer((path) =>
+      path === WORKFLOW_PATH
+        ? Promise.reject(new Error("remote went away"))
+        : Promise.resolve(null)
+    );
+    assertStringIncludes(
+      refused(await f.promote(), "datastore_unreachable"),
+      "remote went away",
+    );
+  });
+});
+
+Deno.test("workspace promote: config kept out of the datastore has nothing to compare", async () => {
+  await withManagedRemote(async ({ f, mark }) => {
+    await mark({ directories: ["data"] });
+    await write(join(f.edge, ".swamp", WORKFLOW_PATH), workflow("here"));
+    const { data, error } = await f.promote();
+    assert(data, String(error));
+    assertEquals(data.localCopy.status, "not_applicable");
   });
 });
 

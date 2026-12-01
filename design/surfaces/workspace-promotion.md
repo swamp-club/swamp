@@ -431,6 +431,11 @@ A record is keyed by workspace name and server address. It holds:
 
 One workspace may be promoted to several servers, each with its own record.
 
+The repoId is the marker's with its expression resolved, as datastore resolution
+resolves it. An expression that gives anything but a UUID is refused, and a
+literal is used as written. Two repos whose markers hold one literal, as a copied
+marker does, are one repo here.
+
 A record whose local repoId is not the workspace's is not used. The user is
 told, and the next promote compares with no S. An item that differs on both
 sides is then a conflict, never overwritten.
@@ -585,7 +590,18 @@ one looks the same as an empty one. Otherwise every item would read as gone. The
 remote is asked for one file with `fetchContent`, which touches nothing. It is
 never pulled, since a pull replaces a local edit that was not published, and the
 provider's verifier is not used, since one may write a probe object. A provider
-without `fetchContent` is not asked, and the command says so. A file startup
+without `fetchContent` is not asked, and the command says so.
+
+Each local file the collection reads (behaviors, workflows, vaults and the
+lockfile) is then compared byte for byte with the datastore's, through
+`fetchContent`, a few at a time and under one deadline
+(`src/cli/local_copy_comparison.ts`). A file that differs or that the datastore
+lacks is named. One that is behind and one that was never published cannot be
+told apart, so neither a pull nor a push is called the safe way out. A read that
+fails stops the command. A v3 workspace's copy catches up on any read, and config
+kept outside the datastore has nothing to compare with.
+
+A file startup
 reads that cannot be read stops it too, with an error that quotes none of it.
 
 A dry run exits 0 when it completes, whatever it found, and 1 when it stops. It
@@ -670,16 +686,19 @@ Each item is one lab issue and one PR. Each leaves `main` working.
 8. **`swamp workspace promote --dry-run`** (swamp-club#5290), for a workspace
    that exists. Hidden, and it refuses without `--dry-run`. Done when it shows
    each state and sends no request that writes an item. After 2, 5, 6 and 7.
-9. **`swamp workspace promote`, sending** (swamp-club#5275), to a workspace that
-   exists, with conflicts sent by `--send`. Done when a second promote sends
-   only what changed and a promote stopped part way finishes when run again,
-   with `--send` only for a create stopped before its digest is recorded. After
-   8.
-10. **The first promote** (swamp-club#5276). Create, resume, wait and continue.
+9. **The local copy** (swamp-club#5309). The repoId is resolved, and the dry run
+   names each local file that differs from the datastore. Read only. Done when no
+   two repos share a record through an expression. After 8.
+10. **`swamp workspace promote`, sending** (swamp-club#5275), to a workspace that
+    exists, with conflicts sent by `--send`. Done when a second promote sends
+    only what changed and a promote stopped part way finishes when run again,
+    with `--send` only for a create stopped before its digest is recorded. After
+    9.
+11. **The first promote** (swamp-club#5276). Create, resume, wait and continue.
     Done when a promote stopped at each step finishes when run again, and a
-    caller without `admin` stops after create with the command to run. After 9.
-11. **Documentation** (swamp-club#5277). The manual page for `workspace promote`
-    and the pointers in `design/`. After 10.
+    caller without `admin` stops after create with the command to run. After 10.
+12. **Documentation** (swamp-club#5277). The manual page for `workspace promote`
+    and the pointers in `design/`. After 11.
 
 ## Later
 
@@ -722,7 +741,10 @@ Each item is one lab issue and one PR. Each leaves `main` working.
   removed here.
 - A workspace with managed config is read from its local copy, as other read
   commands do. It can be behind its datastore, and hold an edit that was never
-  published to it.
+  published to it. The command names such a file, but does not see one that only
+  the datastore has: its item reads as removed here, which is never sent.
+- The local copy is compared after the items are read from it, so an edit between
+  the two is not seen.
 - An extension whose folder holds another one's is refused as edited when the
   two are recorded in different lockfiles.
 - An argument under a key the loaded type does not declare, such as a global an

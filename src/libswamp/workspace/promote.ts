@@ -68,9 +68,20 @@ import {
   parseWorkspaceNameWithCode,
 } from "./workspace_store.ts";
 
+/** how the files a promote reads compare with the datastore's */
+export interface LocalCopyReport {
+  /** "unchecked" is a provider that cannot be asked for one file */
+  readonly status: "not_applicable" | "unchecked" | "compared";
+  /** paths within the config tier */
+  readonly differing: readonly string[];
+  /** paths within the config tier that the datastore lacks */
+  readonly missing: readonly string[];
+}
+
 export interface WorkspacePromoteDeps {
   readonly records: Pick<PromotionRecordRepository, "find">;
   readonly collect: () => Promise<PromotionCollectionResult>;
+  readonly compareLocalCopy: () => Promise<LocalCopyReport>;
   readonly host: PromotionHost;
   readonly openServer: (
     workspaceAddress: string,
@@ -128,6 +139,7 @@ export interface WorkspacePromoteData {
   readonly serverName: string;
   readonly address: string;
   readonly record: PromotionRecordRead["kind"];
+  readonly localCopy: LocalCopyReport;
   readonly items: readonly PromotedItem[];
   /** an extension would be pulled, so the server may have to reload */
   readonly reloadMayFollow: boolean;
@@ -203,6 +215,7 @@ async function planPromotion(
   const collected = await deps.collect();
   if (!collected.ok) throw workspaceRefused(workspace, collected.refusals);
   const { collection } = collected;
+  const localCopy = await deps.compareLocalCopy();
 
   const { serverName } = target;
   const hosted = await lookAtWorkspace(deps.host, serverName, input);
@@ -252,6 +265,7 @@ async function planPromotion(
     serverName,
     address,
     record: record.kind,
+    localCopy,
     items: plan.items.map((item) => described(item, collection, onServer)),
     reloadMayFollow: pulls.length > 0,
     replacedExtensions: pulls

@@ -24,6 +24,7 @@ import {
   RENAMED_DATASTORE_TYPES,
   resolveConfigTierPath,
   resolveDatastoreConfig,
+  resolveRepoId,
   resolveSetupConfigExpressions,
 } from "./resolve_datastore.ts";
 import {
@@ -838,6 +839,25 @@ Deno.test("resolveDatastoreConfig: resolves env expression in repoId", async () 
       custom.cachePath,
       join(getSwampDataDir(), "repos", "b24851d1-696e-4f07-8daf-1649cab9cd45"),
     );
+  });
+});
+
+Deno.test("resolveRepoId: resolves an expression, keeps a literal as written and leaves none as none", async () => {
+  await withMockedEnv({
+    SWAMP_TEST_REPO_ID: "b24851d1-696e-4f07-8daf-1649cab9cd45",
+    SWAMP_TEST_REPO_ID_BAD: "not-a-uuid",
+    SWAMP_TEST_REPO_ID_NONE: undefined,
+  }, async () => {
+    const of = (repoId: string | undefined) => resolveRepoId(repoId, "/tmp/t");
+    assertEquals(
+      await of("${{ env.SWAMP_TEST_REPO_ID }}"),
+      "b24851d1-696e-4f07-8daf-1649cab9cd45",
+    );
+    assertEquals(await of("edge"), "edge");
+    assertEquals(await of(undefined), undefined);
+    for (const name of ["SWAMP_TEST_REPO_ID_BAD", "SWAMP_TEST_REPO_ID_NONE"]) {
+      await assertRejects(() => of(`\${{ env.${name} }}`), UserError);
+    }
   });
 });
 

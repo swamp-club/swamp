@@ -504,7 +504,7 @@ async function fileExists(path: string): Promise<boolean> {
  * a first segment that merely starts with two dots (..hidden) is inside the
  * root; a cross-drive relative result on Windows is absolute
  */
-function escapesRoot(rel: string): boolean {
+export function escapesRoot(rel: string): boolean {
   return rel === ".." || rel.startsWith(`..${SEPARATOR}`) || isAbsolute(rel);
 }
 

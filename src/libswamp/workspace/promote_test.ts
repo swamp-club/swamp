@@ -32,6 +32,7 @@ import type {
   PromotionCollectionResult,
 } from "./collect_promotion_items.ts";
 import {
+  type LocalCopyReport,
   promotedWorkspaceFolder,
   workspacePromote,
   type WorkspacePromoteData,
@@ -76,6 +77,12 @@ function collection(
   };
 }
 
+const LOCAL_COPY: LocalCopyReport = {
+  status: "compared",
+  differing: ["workflows/workflow-a.yaml"],
+  missing: [],
+};
+
 const READY: PromotionHostedWorkspace = {
   name: "edge",
   address: "https://elsewhere.example/w/edge",
@@ -108,6 +115,10 @@ function harness(setup: Setup = {}) {
       return Promise.resolve(
         setup.collected ?? { ok: true, collection: collection([]) },
       );
+    },
+    compareLocalCopy: () => {
+      calls.push("compare");
+      return Promise.resolve(LOCAL_COPY);
     },
     host: {
       getWorkspace: (name) => {
@@ -211,10 +222,15 @@ function found(sent: readonly PromotionItem[] = []): PromotionRecordRead {
 
 Deno.test("workspacePromote: checks here before it asks the host, and closes the host before the workspace", async () => {
   const { deps, calls } = harness();
-  await collect(workspacePromote(ctx, deps, input()));
+  const events = await collect(workspacePromote(ctx, deps, input()));
+  assertEquals(
+    events[0].kind === "completed" && events[0].data.localCopy,
+    LOCAL_COPY,
+  );
   assertEquals(calls, [
     "record",
     "collect",
+    "compare",
     "get edge",
     "close host",
     "open https://serve.example/w/edge",
