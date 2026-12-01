@@ -579,16 +579,19 @@ set a repo's datastore or its extension and workflow dirs refuse the command
 before anything is opened, since they were set for another repo, and opening a
 datastore rewrites the workspace's materialized config.
 
-A workspace with managed config is read from its datastore, so one that cannot
-be reached stops the command. The config tier of a v2 remote is pulled first, and
-a v2 datastore with no config tier is refused, since an unmounted one looks the
-same as an empty one. Otherwise every item would read as gone. A file startup
+A workspace with managed config on a remote that cannot be reached stops the
+command, and so does a v2 datastore with no config tier here, since an unmounted
+one looks the same as an empty one. Otherwise every item would read as gone. The
+remote is asked for one file with `fetchContent`, which touches nothing. It is
+never pulled, since a pull replaces a local edit that was not published, and the
+provider's verifier is not used, since one may write a probe object. A provider
+without `fetchContent` is not asked, and the command says so. A file startup
 reads that cannot be read stops it too, with an error that quotes none of it.
 
 A dry run exits 0 when it completes, whatever it found, and 1 when it stops. It
-changes no item and no record. Signing in can save a workspace token, and
-reading the workspace can refresh its datastore's local copy and write caches
-under its `.swamp`.
+changes no item and no record, and pulls no v2 datastore. A v3 workspace's local
+copy catches up, as on any read. Signing in can save a workspace token, and loading types can write caches under the workspace's
+`.swamp`.
 
 `swamp workspace promote` with a workspace already in the record updates it.
 "Update on server" on the start page is the same command.
@@ -717,8 +720,9 @@ Each item is one lab issue and one PR. Each leaves `main` working.
 - A literal secret in a workflow's step inputs is not found, and travels.
 - A local definition or vault file that does not parse is skipped and reads as
   removed here.
-- A workspace with managed config on a v3 datastore is read from its local copy
-  as far as it can catch up, as other read commands are.
+- A workspace with managed config is read from its local copy, as other read
+  commands do. It can be behind its datastore, and hold an edit that was never
+  published to it.
 - An extension whose folder holds another one's is refused as edited when the
   two are recorded in different lockfiles.
 - An argument under a key the loaded type does not declare, such as a global an

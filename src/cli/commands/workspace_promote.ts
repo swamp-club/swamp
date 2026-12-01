@@ -31,8 +31,8 @@ export const workspacePromoteCommand = new Command()
   .description(
     "Show what promoting a workspace to a swamp serve host would send. Nothing is sent\n" +
       "It changes no item on either side. Signing in to the server's workspace can\n" +
-      "save a token for it, and reading the workspace can refresh its datastore's\n" +
-      "local copy and write caches under its .swamp folder",
+      "save a token for it, and loading types can write caches under the\n" +
+      "workspace's .swamp folder",
   )
   .arguments("<name:string>")
   .option(

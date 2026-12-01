@@ -19,10 +19,15 @@
 
 import { dirname } from "@std/path";
 import { normalizeServerUrl } from "../domain/auth/server_url.ts";
+import {
+  type DatastoreConfig,
+  isCustomDatastoreConfig,
+} from "../domain/datastore/datastore_config.ts";
 import { UserError } from "../domain/errors.ts";
 import { modelRegistry } from "../domain/models/model.ts";
 import { vaultTypeRegistry } from "../domain/vaults/vault_type_registry.ts";
 import { splitWorkspaceAddress } from "../domain/workspace/workspace_address.ts";
+import { resolveCustomProvider } from "../infrastructure/persistence/datastore_global_lock.ts";
 import { transitionalLocalLockfilePath } from "../infrastructure/persistence/installed_entries.ts";
 import { PromotionRecordFileRepository } from "../infrastructure/persistence/promotion_record_file_repository.ts";
 import { createLibSwampContext } from "../libswamp/context.ts";
@@ -42,6 +47,7 @@ import {
   createPromotionServer,
 } from "./promotion_server.ts";
 import { PromotionSession } from "./promotion_session.ts";
+import { requireReachableRemote } from "./remote_datastore_reach.ts";
 import { formatCommandTarget, resolveServerToken } from "./remote_run.ts";
 import {
   ensureManagedConfigBase,
@@ -156,6 +162,23 @@ export async function runWorkspacePromote(
   }
 }
 
+async function requireReachableDatastore(
+  repoDir: string,
+  config: DatastoreConfig,
+  ctx: ReturnType<typeof createLibSwampContext>,
+): Promise<void> {
+  if (!isCustomDatastoreConfig(config)) return;
+  const provider = await resolveCustomProvider(config);
+  const service = config.cachePath === undefined
+    ? undefined
+    : provider.createSyncService?.(repoDir, config.cachePath);
+  const reach = await requireReachableRemote(service, config.namespace);
+  if (reach === "cannot_be_asked") {
+    ctx.logger
+      .warn`The workspace's datastore cannot be asked whether it is reachable, so the workspace is compared as its local copy has it`;
+  }
+}
+
 /** a datastore that is gone reads as one with nothing in it, so every item would look removed */
 async function requireConfigTier(dir: string): Promise<void> {
   try {
@@ -164,7 +187,7 @@ async function requireConfigTier(dir: string): Promise<void> {
     if (!(error instanceof Deno.errors.NotFound)) throw error;
   }
   throw new UserError(
-    "The workspace keeps its definitions in its datastore, and the datastore has none there, so nothing was compared. Check that the datastore is reachable and mounted.",
+    "The workspace keeps its definitions in its datastore, and there are none here, so nothing was compared. Check that the datastore is reachable and mounted, and that this machine has a copy of it.",
     "config_tier_missing",
   );
 }
@@ -176,15 +199,16 @@ async function openWorkspace(
   repoId: string | undefined;
   collectionDeps: PromotionCollectionDeps;
 }> {
-  const { repoDir, marker, repoContext } = await requireInitializedRepoReadOnly(
-    // a managed config's local copy says nothing of a remote that is gone
-    { repoDir: startDir, outputMode: "json", pull: true },
-  );
+  const { repoDir, marker, repoContext, datastoreResolver } =
+    await requireInitializedRepoReadOnly(
+      { repoDir: startDir, outputMode: "json" },
+    );
   await ensureManagedConfigBase(repoDir, marker, undefined, {
     autoResolve: false,
   });
   const { lockfilePath, active } = resolveManagedConfigPaths(repoDir, marker);
   if (active && !markerSaysV3(marker)) {
+    await requireReachableDatastore(repoDir, datastoreResolver.config(), ctx);
     await requireConfigTier(dirname(lockfilePath));
   }
   const localLockfilePath = transitionalLocalLockfilePath(
