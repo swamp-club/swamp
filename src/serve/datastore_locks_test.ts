@@ -2196,3 +2196,94 @@ Deno.test("takeover grace: a node leading again records its live leases before i
     await subject.dispose();
   }
 });
+
+function retakableNode(fence: { value: number }, clock: { now: number }) {
+  const shared = memoryControlPlane();
+  const ttls = memoryControlPlane();
+  const locks = fakeLocks();
+  const subject = leases(locks, {
+    now: () => clock.now,
+    persistence: {
+      store: new ControlPlaneLeaseStore(shared),
+      leaderFence: () => fence.value,
+    },
+    takeoverGrace: {
+      store: new ControlPlaneCommandLeaseTtlStore(ttls),
+      leads: () => true,
+      address: "https://serve-a:9090",
+    },
+  });
+  return { ttls, locks, subject };
+}
+
+Deno.test("takeover grace: a renewal whose record lands under a fence that has since moved is refused and not extended", async () => {
+  const clock = { now: 1_000_000 };
+  const fence = { value: 1 };
+  const { ttls, subject } = retakableNode(fence, clock);
+  try {
+    await subject.adopt();
+    const taken = await subject.acquire(
+      request("user:alice", { ttlMs: 10_000 }),
+    );
+    assert(taken.kind === "acquired");
+    const leaseId = taken.lease.leaseId;
+    const before = subject.lease("user:alice", leaseId)?.view.expiresAt;
+    const put = ttls.put;
+    ttls.put = async (key, data) => {
+      await put(key, data);
+      // retaken in place while the write was in flight
+      fence.value = 2;
+    };
+    clock.now += 1_000;
+    assertEquals(
+      await subject.renew("user:alice", leaseId, 40_000),
+      "not-leading",
+    );
+    assertEquals(subject.lease("user:alice", leaseId)?.view.expiresAt, before);
+  } finally {
+    await subject.dispose();
+  }
+});
+
+Deno.test("takeover grace: a request already waiting is not granted while a new lead still reads the grace", async () => {
+  const clock = { now: 1_000_000 };
+  const fence = { value: 1 };
+  const { ttls, locks, subject } = retakableNode(fence, clock);
+  try {
+    await subject.adopt();
+    const holder = await subject.acquire(
+      request("user:alice", { ttlMs: 10_000 }),
+    );
+    assert(holder.kind === "acquired");
+    const waiting = subject.acquire({
+      ...request("user:bob", { ttlMs: 10_000 }),
+      waitMs: 5_000,
+    });
+    // another node's term, read slowly by the new lead
+    ttls.records.set(
+      commandLeaseTtlKeyOf(2),
+      serializeCommandLeaseTtl({
+        leaderFence: 2,
+        ttlMs: 30_000,
+        address: "https://serve-b:9090",
+      }),
+    );
+    const list = ttls.list;
+    let release = () => {};
+    const held = new Promise<void>((resolve) => release = resolve);
+    ttls.list = async (prefix) => {
+      await held;
+      return await list(prefix);
+    };
+    fence.value = 3;
+    const lead = subject.adopt({ takeover: true });
+    await subject.release("user:alice", holder.lease.leaseId);
+    assertEquals((await waiting).kind, "not-leading");
+    release();
+    await lead;
+    assert(subject.takeoverGraceRemainingMs() > 0);
+    assertEquals(locks.held.size, 0);
+  } finally {
+    await subject.dispose();
+  }
+});

@@ -899,7 +899,7 @@ export class DatastoreLockLeases {
       ? new Date(endsAt).toISOString()
       : undefined;
     // carries the grace and every live lease, so the records before it may go
-    if (await this.#recordCommandTtl(0, { force: true })) {
+    if (await this.#recordCommandTtl(0)) {
       try {
         await grace.store.removeBelow(leaderFence);
       } catch (error) {
@@ -936,18 +936,14 @@ export class DatastoreLockLeases {
   }
 
   /** a TTL is recorded under the current fence before it is granted */
-  async #recordCommandTtl(
-    ttlMs: number,
-    options: { readonly force?: boolean } = {},
-  ): Promise<boolean> {
+  async #recordCommandTtl(ttlMs: number): Promise<boolean> {
     const grace = this.#grace;
     if (grace === undefined) return true;
-    const force = options.force === true;
-    if (!force && this.#covers(ttlMs)) return true;
+    if (this.#covers(ttlMs)) return true;
     const write = this.#ttlWrites.then(async () => {
       const leaderFence = this.#persistence?.leaderFence();
       if (leaderFence === undefined) return false;
-      if (!force && this.#covers(ttlMs)) return true;
+      if (this.#covers(ttlMs)) return true;
       const written = this.#written;
       const longest = Math.max(
         ttlMs,
