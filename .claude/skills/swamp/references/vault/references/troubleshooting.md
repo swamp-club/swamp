@@ -30,6 +30,25 @@
    swamp access token reveal <name>
    ```
 
+### "Vault ... exists, but its type ... is not available"
+
+**Code**: `vault_type_unavailable`
+
+The vault's config is fine; nothing that provides its type is loaded. Do not
+recreate the vault.
+
+1. Pull the extension: `swamp extension pull <extension>`
+2. Already installed: `swamp doctor extensions --json` shows why it did not load
+3. Untrusted collective: `swamp extension trust add <collective>`
+
+### "Vault ... exists, but its type ... could not load it"
+
+**Code**: `vault_load_failed`
+
+The type is loaded but refused this vault's config. The error gives the reason;
+over `--server` only the server's log does. Repair it with
+`swamp vault edit <vault>`.
+
 ### "no vault is configured"
 
 **Symptom**:

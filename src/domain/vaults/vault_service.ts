@@ -46,6 +46,10 @@ import { withRuntimeBaseDir } from "./local_encryption_key_source.ts";
 import { YamlVaultConfigRepository } from "../../infrastructure/persistence/yaml_vault_config_repository.ts";
 import { createVaultProvider } from "./vault_provider_factory.ts";
 import {
+  UnsupportedVaultTypeError,
+  VaultUnavailableError,
+} from "./vault_unavailable_error.ts";
+import {
   createVaultAuditEntry,
   type VaultAuditAction,
 } from "./vault_audit_entry.ts";
@@ -109,6 +113,7 @@ export class VaultService {
 
   private readonly providers = new Map<string, VaultProvider>();
   private readonly vaultTypes = new Map<string, string>();
+  private readonly unavailable = new Map<string, VaultUnavailableError>();
   private readonly auditFlags = new Map<string, boolean>();
   private readonly refreshOptions?: VaultRefreshOptions;
   private auditRepository?: VaultAuditRepository;
@@ -157,8 +162,8 @@ export class VaultService {
       return vaultService;
     }
     for (const vaultConfig of vaultConfigs) {
+      let vaultType = vaultConfig.type;
       try {
-        let vaultType = vaultConfig.type;
         const renamedTo = RENAMED_VAULT_TYPES[vaultType.toLowerCase()];
         if (renamedTo) {
           getLogger("vaults")
@@ -180,10 +185,15 @@ export class VaultService {
           auditReads: vaultConfig.auditReads,
         });
       } catch (error) {
-        if (
-          error instanceof Error &&
-          error.message.includes("Unsupported vault type")
-        ) {
+        vaultService.unavailable.set(
+          vaultConfig.name,
+          VaultUnavailableError.fromLoadFailure(
+            vaultConfig.name,
+            vaultType,
+            error,
+          ),
+        );
+        if (error instanceof UnsupportedVaultTypeError) {
           getLogger("vaults").warn`${error.message}`;
         } else {
           getLogger("vaults")
@@ -307,9 +317,20 @@ export class VaultService {
     return this.vaultTypes.get(vaultName) ?? "unknown";
   }
 
+  /**
+   * throws for a configured vault that could not be loaded; runs no vault
+   * access check, so the caller must have authorized the vault already
+   */
+  requireLoaded(vaultName: string): void {
+    if (this.providers.has(vaultName)) return;
+    const unavailable = this.unavailable.get(vaultName);
+    if (unavailable) throw unavailable;
+  }
+
   private requireProvider(vaultName: string): VaultProvider {
     const provider = this.providers.get(vaultName);
     if (!provider) {
+      this.requireLoaded(vaultName);
       if (isReservedVaultName(vaultName)) {
         throw new Error(
           `Vault '${vaultName}' is not available. ${
@@ -373,6 +394,7 @@ export class VaultService {
   private requireDeleteProvider(vaultName: string) {
     const provider = this.providers.get(vaultName);
     if (!provider) {
+      this.requireLoaded(vaultName);
       const availableVaults = Array.from(this.providers.keys());
       if (availableVaults.length === 0) {
         throw new Error(
@@ -423,6 +445,7 @@ export class VaultService {
   private requireExistenceProvider(vaultName: string) {
     const provider = this.providers.get(vaultName);
     if (!provider) {
+      this.requireLoaded(vaultName);
       const availableVaults = Array.from(this.providers.keys());
       if (availableVaults.length === 0) {
         throw new Error(
@@ -508,6 +531,7 @@ export class VaultService {
   private requireAnnotationProvider(vaultName: string) {
     const provider = this.providers.get(vaultName);
     if (!provider) {
+      this.requireLoaded(vaultName);
       const availableVaults = Array.from(this.providers.keys());
       if (availableVaults.length === 0) {
         throw new Error(
@@ -561,6 +585,7 @@ export class VaultService {
   private requireRefreshHookProvider(vaultName: string) {
     const provider = this.providers.get(vaultName);
     if (!provider) {
+      this.requireLoaded(vaultName);
       const availableVaults = Array.from(this.providers.keys());
       if (availableVaults.length === 0) {
         throw new Error(

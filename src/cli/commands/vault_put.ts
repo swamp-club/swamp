@@ -42,6 +42,7 @@ import {
   requireInitializedRepoUnlocked,
 } from "../repo_context.ts";
 import { UserError } from "../../domain/errors.ts";
+import { vaultPreviewError } from "./vault_preview_error.ts";
 import {
   readSecretFromTty,
   readStdin,
@@ -355,10 +356,7 @@ With --server, pipe the value on stdin to keep it out of the process argument li
     try {
       preview = await vaultPutPreview(ctx, deps, vaultName, key);
     } catch (error) {
-      if ("code" in (error as Record<string, unknown>)) {
-        throw new UserError((error as { message: string }).message);
-      }
-      throw error;
+      throw vaultPreviewError(error);
     }
 
     // Phase 2: Resolve the secret value.

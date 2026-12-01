@@ -52,6 +52,10 @@ import {
   WebhookService,
   type WebhookServiceDeps,
 } from "./webhook.ts";
+import {
+  UnsupportedVaultTypeError,
+  VaultUnavailableError,
+} from "../domain/vaults/vault_unavailable_error.ts";
 import { SecretNotFoundError } from "../domain/vaults/secret_not_found_error.ts";
 import {
   hmacSha256Hex,
@@ -469,6 +473,28 @@ Deno.test("resolveSecret: an unconfigured vault is a refusal, not an outage", as
     UserError,
     "could not be resolved from vault 'missing'",
   );
+  assertEquals(error instanceof WebhookEnvironmentError, false);
+});
+
+Deno.test("resolveSecret: a vault that could not be loaded is a refusal that keeps its context and code", async () => {
+  const error = await assertRejects(
+    () =>
+      resolveSecret(
+        "@vault=broken:key",
+        failingVault(
+          VaultUnavailableError.fromLoadFailure(
+            "broken",
+            "@acme/kv",
+            new UnsupportedVaultTypeError("Unsupported vault type"),
+          ),
+          ["hooks"],
+        ),
+      ),
+    UserError,
+    "could not be resolved from vault 'broken', key 'key'",
+  );
+  assertEquals(error.code, "vault_type_unavailable");
+  assertStringIncludes(error.message, "'@acme/kv' is not available");
   assertEquals(error instanceof WebhookEnvironmentError, false);
 });
 

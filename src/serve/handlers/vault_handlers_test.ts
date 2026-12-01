@@ -2174,3 +2174,144 @@ Deno.test("handleVaultAuditTrail: an unnamed trail filters per vault for data-on
     );
   });
 });
+
+type UnavailableRun = (
+  socket: WebSocket,
+  ctx: ConnectionContext,
+  name: string,
+) => Promise<void>;
+
+const UNAVAILABLE_REQUESTS: Record<string, UnavailableRun> = {
+  "vault.list-keys": (s, c, n) =>
+    handleVaultListKeys(s, c, "r", new AbortController(), null, {
+      vaultName: n,
+    }),
+  "vault.put": (s, c, n) =>
+    handleVaultPut(
+      s,
+      c,
+      "r",
+      { vaultName: n, key: "K", value: "v", force: true },
+      new AbortController(),
+      null,
+    ),
+  "vault.inspect": (s, c, n) =>
+    handleVaultInspect(
+      s,
+      c,
+      "r",
+      { vaultName: n, key: "K" },
+      new AbortController(),
+      null,
+    ),
+  "vault.delete": (s, c, n) =>
+    handleVaultDelete(
+      s,
+      c,
+      "r",
+      { vaultName: n, key: "K", force: true },
+      new AbortController(),
+      null,
+    ),
+  "vault.annotate": (s, c, n) =>
+    handleVaultAnnotate(
+      s,
+      c,
+      "r",
+      { vaultName: n, key: "K", notes: "x" },
+      new AbortController(),
+      null,
+    ),
+  "vault.read-secret": (s, c, n) =>
+    handleVaultReadSecret(
+      s,
+      c,
+      "r",
+      { vaultName: n, secretKey: "K" },
+      new AbortController(),
+      null,
+    ),
+  "vault.migrate": (s, c, n) =>
+    handleVaultMigrate(
+      s,
+      c,
+      "r",
+      { vaultName: n, targetType: "local_encryption" },
+      new AbortController(),
+      null,
+    ),
+};
+
+async function runUnavailable(
+  run: UnavailableRun,
+  type: string,
+): Promise<string[]> {
+  const socket = createMockSocket();
+  await withTempDir(async (dir) => {
+    await setupVault(dir);
+    const typeDir = join(dir, "vaults", type);
+    await Deno.mkdir(typeDir, { recursive: true });
+    await Deno.writeTextFile(
+      join(typeDir, "broken.yaml"),
+      stringifyYaml({
+        id: crypto.randomUUID(),
+        name: "broken",
+        type,
+        config: {},
+        createdAt: new Date().toISOString(),
+      }),
+    );
+    const repoContext = createRepositoryContext({
+      repoDir: dir,
+      enableIndexing: false,
+    });
+    try {
+      await run(
+        socket,
+        { ...createAnnotateCtx(dir), repoContext },
+        "broken",
+      );
+    } finally {
+      repoContext.catalogStore.close();
+    }
+  });
+  return socket.sent;
+}
+
+for (const [request, run] of Object.entries(UNAVAILABLE_REQUESTS)) {
+  Deno.test(`${request}: a vault whose type is not loaded gets its own code and names no other vault`, async () => {
+    const type = `nosuchtype-${crypto.randomUUID()}`;
+    const sent = await runUnavailable(run, type);
+    assertEquals(sent.length, 1);
+    const response = JSON.parse(sent[0]);
+    assertEquals(response.type, "error");
+    assertEquals(response.error.code, "vault_type_unavailable");
+    assertStringIncludes(response.error.message, type);
+    assert(!sent[0].includes(TEST_VAULT_NAME));
+    assert(!/not found/i.test(sent[0]));
+  });
+
+  Deno.test(`${request}: a vault whose provider fails to load is an error without the provider's text`, async () => {
+    const type = `@test/refuses-${crypto.randomUUID()}`;
+    vaultTypeRegistry.register({
+      type,
+      name: "Refusing vault",
+      description: "Throws when its provider is created",
+      isBuiltIn: false,
+      createProvider: () => {
+        throw new Error("profile hunter2 was not found");
+      },
+    });
+    try {
+      const sent = await runUnavailable(run, type);
+      assertEquals(sent.length, 1);
+      const response = JSON.parse(sent[0]);
+      assertEquals(response.type, "error");
+      assertEquals(response.error.code, "vault_load_failed");
+      assert(!sent[0].includes("hunter2"));
+      assert(!sent[0].includes(TEST_VAULT_NAME));
+    } finally {
+      vaultTypeRegistry.invalidateType(type);
+    }
+  });
+}

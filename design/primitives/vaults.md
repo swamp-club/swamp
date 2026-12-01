@@ -1,6 +1,6 @@
 ---
 audience: maintainer, operator
-last-verified: 2026-10-22 @ uncommitted
+last-verified: 2026-12-01 @ uncommitted
 ---
 
 # swamp vaults
@@ -1593,6 +1593,13 @@ editing the factory:
 - Invalid vault names or missing configurations
 - Malformed provider-specific settings
 - Authentication credential issues
+- A vault that is configured but could not be loaded. Every operation on it
+  fails with a `VaultUnavailableError`, never as a missing vault. The code is
+  `vault_type_unavailable` when nothing provides its type, and
+  `vault_load_failed` when the type's provider could not be built from its
+  config. Serve sends the same code, without the provider's own text and without
+  the names of other vaults. Such a vault is not offered as available, so it is
+  never picked as a default
 
 ### Runtime Errors
 
