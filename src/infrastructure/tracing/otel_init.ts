@@ -53,17 +53,18 @@ export async function initTracing(
       SimpleSpanProcessor,
       ConsoleSpanExporter,
     },
-    { AsyncLocalStorageContextManager },
     { Resource, envDetectorSync },
-    { ATTR_SERVICE_NAME, ATTR_SERVICE_VERSION },
     contextApi,
   ] = await Promise.all([
     import("@opentelemetry/sdk-trace-base"),
-    import("@opentelemetry/context-async-hooks"),
     import("@opentelemetry/resources"),
-    import("@opentelemetry/semantic-conventions"),
-    import("@opentelemetry/api"),
+    import("./otel_commonjs.ts"),
   ]);
+  const {
+    AsyncLocalStorageContextManager,
+    ATTR_SERVICE_NAME,
+    ATTR_SERVICE_VERSION,
+  } = contextApi;
 
   // Deno.exit can beat BatchSpanProcessor's window, so default to
   // SimpleSpanProcessor; OTEL_BSP_USE=1 opts into batching for long-running
@@ -136,7 +137,7 @@ export async function shutdownTracing(
     await untilDeadline(providerRef.shutdown(), deadline);
     providerRef = undefined;
 
-    const contextApi = await import("@opentelemetry/api");
+    const contextApi = await import("./otel_commonjs.ts");
     contextApi.trace.disable();
     contextApi.context.disable();
     contextApi.propagation.disable();

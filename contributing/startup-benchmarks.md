@@ -63,10 +63,18 @@ registry) or a `node_modules` directory, which means a package was inlined
 anyway. The exception is `INLINED_NPM_PACKAGES` in `scripts/compile.ts`: a
 package listed there is bundled into swamp's own chunks, and only the code it
 uses ships, instead of its whole npm folder with source maps, a CommonJS copy
-and type declarations. List a package only when it is pure ESM, bundles
-without unresolved imports, and its folder is much larger than the code it
-runs; the MCP SDK saves about 6 MB this way. The `--no-bundle` fallback still
-embeds the whole folder. The bundle lands in `build/bundle/`, which a bundled build removes when
+and type declarations. List a package only when it bundles without unresolved
+imports and its folder is much larger than the code it runs; the MCP SDK,
+OpenTelemetry, `@babel/parser` and `beautiful-mermaid` save about 28 MB this
+way. A dependency of a listed package goes on the list only once its code
+reaches the bundle (the check above names it), so one that tree-shaking drops,
+such as `protobufjs`, stays off. CommonJS packages are fine imported
+statically, but `deno bundle` gives a CommonJS module that swamp loads with
+`import()` only a default export, so the build refuses such a chunk; import a
+lazily loaded CommonJS package through a local module that re-exports what
+swamp uses, as `src/infrastructure/tracing/otel_commonjs.ts` does. Deno
+resolves a package with an `exports` map to its CommonJS build even when it
+ships ESM. The `--no-bundle` fallback still embeds the whole folder. The bundle lands in `build/bundle/`, which a bundled build removes when
 it ends, pass or fail. Its linked source maps are embedded, so stack traces
 name source files.
 
