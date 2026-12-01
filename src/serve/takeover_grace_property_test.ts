@@ -57,7 +57,6 @@ interface Request {
   readonly key: number;
   readonly ttlMs: number;
   readonly renew: boolean;
-  /** how long its TTL record takes to land */
   readonly writeMs: number;
   /** its node's lease was retaken in place first: the fence moves, no adopt */
   readonly retake: boolean;

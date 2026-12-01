@@ -2775,7 +2775,7 @@ export const serveCommand = new Command()
             ),
             leaderFence: () => v3WriterFence(v3Location.path),
           },
-          // a node no peer can reach serves alone, as before
+          // a node no peer can reach serves alone
           ...(leaderAddress !== undefined
             ? {
               takeoverGrace: {

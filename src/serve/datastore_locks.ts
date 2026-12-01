@@ -367,10 +367,15 @@ export class DatastoreLockLeases {
   #graceUntil: string | undefined;
   /**
    * the last TTL record this process wrote; it covers a grant only under the
-   * writer fence current at the grant, which a retaken lease moves
+   * writer fence current at the grant, which a retaken lease moves, and only
+   * while it carries the grace of the current lead
    */
   #written:
-    | { readonly leaderFence: number; readonly ttlMs: number }
+    | {
+      readonly leaderFence: number;
+      readonly ttlMs: number;
+      readonly graceUntil: string | undefined;
+    }
     | undefined;
   #ttlWrites: Promise<void> = Promise.resolve();
   #disposed = false;
@@ -915,7 +920,6 @@ export class DatastoreLockLeases {
     }
   }
 
-  /** the longest TTL among this process's live command leases */
   #liveCommandTtlMs(): number {
     let longest = 0;
     for (const lease of this.#leases.values()) {
@@ -932,10 +936,10 @@ export class DatastoreLockLeases {
     const written = this.#written;
     return written !== undefined &&
       written.leaderFence === this.#persistence?.leaderFence() &&
+      written.graceUntil === this.#graceUntil &&
       written.ttlMs >= Math.max(ttlMs, this.#liveCommandTtlMs());
   }
 
-  /** a TTL is recorded under the current fence before it is granted */
   async #recordCommandTtl(ttlMs: number): Promise<boolean> {
     const grace = this.#grace;
     if (grace === undefined) return true;
@@ -945,21 +949,20 @@ export class DatastoreLockLeases {
       if (leaderFence === undefined) return false;
       if (this.#covers(ttlMs)) return true;
       const longest = Math.max(ttlMs, this.#liveCommandTtlMs());
+      const graceUntil = this.#graceUntil;
       try {
         await grace.store.record({
           leaderFence,
           ttlMs: longest,
           address: grace.address,
-          ...(this.#graceUntil !== undefined
-            ? { graceUntil: this.#graceUntil }
-            : {}),
+          ...(graceUntil !== undefined ? { graceUntil } : {}),
         });
       } catch (error) {
         logger
           .warn`Recording a command lease TTL of ${longest}ms failed: ${error}`;
         return false;
       }
-      this.#written = { leaderFence, ttlMs: longest };
+      this.#written = { leaderFence, ttlMs: longest, graceUntil };
       return true;
     });
     this.#ttlWrites = write.then(() => {}, () => {});

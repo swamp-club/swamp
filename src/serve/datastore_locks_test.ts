@@ -2287,3 +2287,51 @@ Deno.test("takeover grace: a request already waiting is not granted while a new 
     await subject.dispose();
   }
 });
+
+Deno.test("takeover grace: a renewal recorded while a new lead reads the grace never stands in for the lead's own record", async () => {
+  const clock = { now: 1_000_000 };
+  const fence = { value: 1 };
+  const { ttls, subject } = retakableNode(fence, clock);
+  try {
+    await subject.adopt();
+    const taken = await subject.acquire(
+      request("user:alice", { ttlMs: 30_000 }),
+    );
+    assert(taken.kind === "acquired");
+    ttls.records.set(
+      commandLeaseTtlKeyOf(2),
+      serializeCommandLeaseTtl({
+        leaderFence: 2,
+        ttlMs: 30_000,
+        address: "https://serve-b:9090",
+      }),
+    );
+    const list = ttls.list;
+    let release = () => {};
+    const held = new Promise<void>((resolve) => release = resolve);
+    ttls.list = async (prefix) => {
+      await held;
+      return await list(prefix);
+    };
+    fence.value = 3;
+    const lead = subject.adopt({ takeover: true });
+    const renewed = await subject.renew(
+      "user:alice",
+      taken.lease.leaseId,
+      30_000,
+    );
+    assert(typeof renewed === "object");
+    assertEquals(recordedTtl(ttls, 3)?.graceUntil, undefined);
+    release();
+    await lead;
+    const record = recordedTtl(ttls, 3);
+    assertEquals(record?.ttlMs, 30_000);
+    assertEquals(
+      record?.graceUntil,
+      new Date(clock.now + 30_000).toISOString(),
+    );
+    assertEquals(recordedTtl(ttls, 2), undefined);
+  } finally {
+    await subject.dispose();
+  }
+});
