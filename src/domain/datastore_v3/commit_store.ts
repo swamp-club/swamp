@@ -455,7 +455,7 @@ export interface CommitStore {
 
   /**
    * The history a compaction may fold under `retention`, the newest commits
-   * and recent ones kept (swamp-club#3258).
+   * and recent ones kept, but never more than its ceiling (swamp-club#3258).
    */
   compactionStatus(
     retention: CompactionRetention,

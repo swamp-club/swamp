@@ -5334,8 +5334,13 @@ production compacted until the opt-in wired it into the writer
      (swamp-club#3916). 2,500 sits just under where a base load costs what
      a replay does: on a filesystem v3 repo a base load took 10-14 s and
      replay about 4.5 ms a commit, so a checkout up to 2,500 behind
-     replays and is never slower than before. Ordinary compaction keeps commits by count only:
-     retries need no time window (**v3 commit outbox**, "Retry age").
+     replays and is never slower than before. Retries need no time window
+     (**v3 commit outbox**, "Retry age").
+   - Ordinary compaction also keeps every commit written in the last 2 h
+     (`retainRecentMs`), so a member away up to 2 h catches up without a
+     base load. It never keeps more than 10,000 (`retainCeilingCommits`),
+     which bounds the tail when writes outpace 2,500 per 2 h; the ceiling
+     outranks the time floor, never the 2,500 floor (swamp-club#5222).
    - `retainMs` (1 day) applies only to a retention pass
      (swamp-club#3473), which asks to fold everything before the pass and
      drops the count floor: it never folds a commit written in the last
@@ -5357,9 +5362,9 @@ production compacted until the opt-in wired it into the writer
        retention pass or a `compactNow` rather than being skipped. No
        backlog check or base read can delay it past its turn.
      - Every other pass is a backlog check. It reads
-       `compactionStatus` with the policy's `retainCommits` and compacts
-       when the candidate holds at least K = 0.4 × `retainCommits` (1,000)
-       commits, so the tail stays within 2,500 + 1,000 + one interval's
+       `compactionStatus` with the policy's retention and compacts when the
+       candidate holds at least K = 0.4 × `retainCommits` (1,000) commits,
+       so the tail stays within the kept set + 1,000 + one interval's
        writes. It compacts through the same `compactIfDue`, with a 15 s
        budget, so the loop folds at most about a fifth of serve's time and
        an append waits at most one batch. Safety is unchanged: the same
@@ -5525,7 +5530,8 @@ history (52,548 commits).
 **What the code does today.**
 
 - **Serve's leader compacts by two rules.**
-  - The maintenance loop folds by count: it keeps the newest 2,500 commits.
+  - The maintenance loop keeps the newest 2,500 commits or the last 2 h of
+    them, whichever is more, up to 10,000.
     The hourly full pass runs when at least 500 are foldable
     (`DEFAULT_COMPACTION_POLICY`), and the backlog check every minute when
     1,000 are ("When it runs" above).

@@ -24,6 +24,8 @@ import {
   type CompactionRetention,
   DEFAULT_COMPACTION_POLICY,
 } from "../../domain/datastore_v3/compaction_policy.ts";
+import { leaseOp } from "../../domain/datastore_v3/op.ts";
+import { modelCommit } from "../../domain/datastore_v3/v3_test_helpers.ts";
 import { initializeV3Datastore, type V3Datastore } from "./v3_datastore.ts";
 import {
   closeV3Datastores,
@@ -532,4 +534,78 @@ Deno.test("V3MaintenanceTimer.compactNow: busy behind a backlog compaction says 
       await Deno.remove(dir, { recursive: true });
     }
   }
+});
+
+/** a real datastore whose log holds `count` commits stamped `ageMs` ago */
+async function withAgedBacklog(
+  count: number,
+  ageMs: number,
+  fn: (handle: V3Datastore) => Promise<void>,
+): Promise<void> {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-v3-backlog-age-" });
+  try {
+    const datastorePath = join(dir, "datastore");
+    await initializeV3Datastore(datastorePath, "test");
+    const handle = v3DatastoreFor(join(dir, "repo"), {
+      type: "filesystem",
+      path: datastorePath,
+    });
+    const at = new Date(Date.now() - ageMs).toISOString();
+    const appends: Promise<unknown>[] = [];
+    for (let seq = 1; seq <= count; seq++) {
+      appends.push(handle.commitStore.append(
+        modelCommit(seq, [leaseOp({ holder: "serve", fence: 1 })], {
+          at,
+          namespace: handle.namespace,
+          txnId: crypto.randomUUID(),
+        }),
+      ));
+    }
+    await Promise.all(appends);
+    await fn(handle);
+  } finally {
+    await closeV3Datastores().catch(() => {});
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+}
+
+async function pointAfterBacklogCheck(handle: V3Datastore): Promise<number> {
+  const scheduled = fakeScheduler();
+  const timer = new V3MaintenanceTimer(handle, HOUR, {
+    scheduler: scheduled.scheduler,
+    writesCurrentCopy: () => true,
+    baseServedAt: () => undefined,
+  });
+  timer.start();
+  try {
+    await runPass(scheduled);
+  } finally {
+    await timer.stop();
+  }
+  return await handle.commitStore.compactionPoint();
+}
+
+Deno.test("V3MaintenanceTimer: a backlog written within the last 2 h is kept until it outgrows the ceiling or ages past 2 h (swamp-club#5222)", async () => {
+  const ceiling = DEFAULT_COMPACTION_POLICY.retainCeilingCommits!;
+  await withAgedBacklog(THRESHOLD, HOUR, async (handle) => {
+    assertEquals(await pointAfterBacklogCheck(handle), 0, "an hour old");
+  });
+  await withAgedBacklog(THRESHOLD, 3 * HOUR, async (handle) => {
+    assertEquals(
+      await pointAfterBacklogCheck(handle),
+      SLACK,
+      "three hours old: the newest 2,500 are kept",
+    );
+  });
+  await withAgedBacklog(ceiling + SLACK, HOUR, async (handle) => {
+    assertEquals(
+      await pointAfterBacklogCheck(handle),
+      SLACK,
+      "past the ceiling: its newest commits are kept",
+    );
+  });
 });

@@ -22,22 +22,26 @@ import type { CompactionReport } from "./commit_store.ts";
 export interface CompactionPolicy {
   readonly minCommits: number;
   readonly retainCommits: number;
-  /**
-   * with a retention cutoff, commits written within this many ms are never
-   * folded; ordinary compaction keeps commits by count only
-   */
+  /** with a retention cutoff, commits written within this many ms are never folded */
   readonly retainMs: number;
+  /** ordinary compaction also keeps every commit written this recently */
+  readonly retainRecentMs?: number;
+  /** and never keeps more than this many, whatever the time floor holds */
+  readonly retainCeilingCommits?: number;
 }
 
 /**
  * 2,500 sits just under where loading the base costs more than replaying;
  * compacted_txns outlives the outbox retry bound, so a retry of a folded commit
- * is still a duplicate
+ * is still a duplicate. Two hours spares a member away that long a base load;
+ * the ceiling bounds the tail when writes outpace it
  */
 export const DEFAULT_COMPACTION_POLICY: CompactionPolicy = {
   minCommits: 500,
   retainCommits: 2_500,
   retainMs: 24 * 60 * 60 * 1000,
+  retainRecentMs: 2 * 60 * 60 * 1000,
+  retainCeilingCommits: 10_000,
 };
 
 export interface CompactionCandidate {
@@ -49,11 +53,12 @@ export interface CompactionCandidate {
 export interface CompactionRetention {
   readonly commits: number;
   /**
-   * compared to the second; without a retention cutoff it is the time the
-   * policy is applied, so only a commit stamped by a clock running ahead is
-   * kept by it
+   * compared to the second; without a retention cutoff it is the policy's
+   * retainRecentMs before the time it is applied
    */
   readonly since: string;
+  /** at most this many are kept, though `since` would keep more */
+  readonly ceiling?: number;
 }
 
 /**
@@ -80,9 +85,19 @@ export function retentionOf(
   now: Date,
   before?: Date,
 ): CompactionRetention {
+  if (before !== undefined) {
+    return {
+      commits: 0,
+      since: compactionBound(policy, now, before).toISOString(),
+    };
+  }
   return {
-    commits: before === undefined ? policy.retainCommits : 0,
-    since: compactionBound(policy, now, before).toISOString(),
+    commits: policy.retainCommits,
+    since: new Date(now.getTime() - (policy.retainRecentMs ?? 0))
+      .toISOString(),
+    ...(policy.retainCeilingCommits !== undefined
+      ? { ceiling: policy.retainCeilingCommits }
+      : {}),
   };
 }
 

@@ -53,12 +53,31 @@ Deno.test("compactionTarget: compacts through the candidate once it folds the mi
   );
 });
 
-Deno.test("DEFAULT_COMPACTION_POLICY: folds 500 commits at a time, keeps the newest 2,500, and a retention pass keeps the last day (swamp-club#3916)", () => {
+Deno.test("DEFAULT_COMPACTION_POLICY: folds 500 commits at a time, keeps the newest 2,500 or the last 2 h up to 10,000, and a retention pass keeps the last day (swamp-club#3916, swamp-club#5222)", () => {
   assertEquals(DEFAULT_COMPACTION_POLICY, {
     minCommits: 500,
     retainCommits: 2_500,
     retainMs: 24 * 60 * 60 * 1000,
+    retainRecentMs: 2 * 60 * 60 * 1000,
+    retainCeilingCommits: 10_000,
   });
+});
+
+Deno.test("retentionOf: without a cutoff the default policy keeps the last 2 h of commits beside the newest 2,500, up to its ceiling; a cutoff has no ceiling (swamp-club#5222)", () => {
+  const now = new Date("2026-10-12T10:00:00.000Z");
+  assertEquals(retentionOf(DEFAULT_COMPACTION_POLICY, now), {
+    commits: 2_500,
+    since: "2026-10-12T08:00:00.000Z",
+    ceiling: 10_000,
+  });
+  assertEquals(
+    retentionOf(
+      DEFAULT_COMPACTION_POLICY,
+      now,
+      new Date("2026-10-10T00:00:00.000Z"),
+    ),
+    { commits: 0, since: "2026-10-10T00:00:00.000Z" },
+  );
 });
 
 Deno.test("compactionBound: without a cutoff it is now; a cutoff folds no commit newer than it, nor one inside the policy's period", () => {

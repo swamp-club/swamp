@@ -3376,6 +3376,17 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
         ),
       );
     }
+    const ceiling = retention.ceiling;
+    if (
+      ceiling !== undefined &&
+      (!Number.isSafeInteger(ceiling) || ceiling < retention.commits)
+    ) {
+      return Promise.reject(
+        new Error(
+          `retention.ceiling must be an integer of at least retention.commits (${retention.commits}): ${ceiling}`,
+        ),
+      );
+    }
     return Promise.resolve(this.#readTransaction(() => {
       const point = this.#point();
       // The newest `commits` are kept: the highest compactable cursor is the
@@ -3392,6 +3403,13 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
       let through = byCount;
       if (through !== undefined && firstRecent !== null) {
         through = Math.min(through, firstRecent - 1);
+      }
+      // the ceiling outranks the time floor, never the count floor below it
+      const capped = ceiling === undefined ? undefined : (this.#db.prepare(
+        "SELECT cursor FROM commits WHERE cursor > ? ORDER BY cursor DESC LIMIT 1 OFFSET ?",
+      ).get(point, ceiling) as { cursor: number } | undefined)?.cursor;
+      if (capped !== undefined && (through === undefined || through < capped)) {
+        through = capped;
       }
       if (through === undefined || through <= point) {
         return { point, through: undefined, commits: 0 };
