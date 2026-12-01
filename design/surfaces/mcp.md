@@ -6,13 +6,13 @@ last-verified: 2026-12-01 @ HEAD
 
 # MCP
 
-**Status:** Built for workflow tools that read, run, follow and steer runs,
-with serve tokens or OAuth sign-in.
+**Status:** Built for workflow tools that read, run, follow and steer runs, with
+serve tokens or OAuth sign-in.
 
-A serve can answer MCP clients (Claude, ChatGPT, Gemini, Claude Code, Codex,
-the MCP Inspector) at `/mcp`, over Streamable HTTP. A member connects as
-themselves, with a serve token or an OAuth sign-in, and reads and acts only as
-their grants and the client's ceiling allow.
+A serve can answer MCP clients (Claude, ChatGPT, Gemini, Claude Code, Codex, the
+MCP Inspector) at `/mcp`, over Streamable HTTP. A member connects as themselves,
+with a serve token or an OAuth sign-in, and reads and acts only as their grants
+and the client's ceiling allow.
 
 ## Turning it on
 
@@ -103,8 +103,8 @@ seven types the action route takes (`HTTP_ACTION_TYPES`) are built by its parser
 must never set cannot come from a tool, and they settle as it settles them
 (`actionReplyForFrame`): run and resume answer once the run starts and the run
 carries on, and a refusal is the action route's fixed text. Inputs and signal
-payloads are held to its 128 KiB body limit. Every call settles within its
-30 s deadline: a read past it is abandoned, a write carries on and answers
+payloads are held to its 128 KiB body limit. Every call settles within its 30 s
+deadline: a read past it is abandoned, a write carries on and answers
 `still_working`, and `workflow_run` names the idempotency key that reads the
 same run back. No tool waits for a run to change state.
 
