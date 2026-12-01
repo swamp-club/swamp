@@ -285,6 +285,7 @@ import {
   filterByResources,
   getConnectionClient,
   handlerLibSwampContext,
+  isAppRequestId,
   isAuthorized,
   LibSwampStreamError,
   lockTimeoutErrorForClient,
@@ -1169,6 +1170,8 @@ export async function handleWorkflowGet(
       workflowGet(libCtx, deps, workflow.idOrName, {
         byId: workflow.byId,
         expectedName: workflow.expectedName,
+        withDefinition: payload.withDefinition === true &&
+          !isAppRequestId(requestId),
       }),
       {
         resolving: () => {},

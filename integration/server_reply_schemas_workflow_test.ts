@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { captureRaw } from "../src/presentation/output/terminal_output_test_helpers.ts";
 import { createContext } from "../src/cli/context.ts";
@@ -25,6 +25,7 @@ import { renderApprovals } from "../src/cli/commands/workflow_approvals.ts";
 import {
   WorkflowApprovalsReplySchema,
   WorkflowApproveReplySchema,
+  WorkflowGetReplySchema,
   WorkflowSignalReplySchema,
   WorkflowWaitsReplySchema,
 } from "../src/serve/reply_schemas.ts";
@@ -130,4 +131,22 @@ Deno.test("reply schemas: waits from a serve that predates --pending are accepte
   assert(
     !WorkflowWaitsReplySchema.safeParse({ data: { pending: null } }).success,
   );
+});
+
+Deno.test("reply schemas: a workflow get reply may hold the stored definition, as an object only", () => {
+  for (
+    const [definition, accepted] of [
+      [{ name: "w" }, true],
+      [undefined, true],
+      [null, true],
+      ["w", false],
+    ] as const
+  ) {
+    assertEquals(
+      WorkflowGetReplySchema.safeParse({
+        data: { name: "w", jobs: [], definition },
+      }).success,
+      accepted,
+    );
+  }
 });

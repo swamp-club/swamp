@@ -273,14 +273,15 @@ export function findSensitiveValues(
 export function findSensitiveArgumentValues(
   schema: z.ZodTypeAny,
   args: Record<string, unknown>,
+  options: { anyMember?: boolean } = {},
 ): ValueWithMetadata[] {
   return findValuesWithMetadata(schema, args, isSensitive, {
     rawInputs: true,
     reportRoot: true,
     // a run resolves an expression, and parses JSON text, to any shape
     fitsAny: (value) =>
-      typeof value === "string" &&
-      (scanExpressions(value).length > 0 || /^\s*[[{]/.test(value)),
+      options.anyMember === true || (typeof value === "string" &&
+        (scanExpressions(value).length > 0 || /^\s*[[{]/.test(value))),
   });
 }
 

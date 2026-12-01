@@ -797,6 +797,7 @@ const ModelGetRequestSchema = z.object({
   id: z.string().min(1).max(256),
   payload: z.object({
     modelIdOrName: z.string(),
+    withDefinition: z.boolean().optional(),
   }),
 });
 
@@ -919,6 +920,7 @@ const WorkflowGetRequestSchema = z.object({
   id: z.string().min(1).max(256),
   payload: z.object({
     workflowIdOrName: z.string(),
+    withDefinition: z.boolean().optional(),
   }),
 });
 

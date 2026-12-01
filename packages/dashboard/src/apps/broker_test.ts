@@ -630,3 +630,23 @@ Deno.test("AppBroker: a method's inputs always stay data", async () => {
     runtimeTags: { [APP_RUN_TAG]: "@acme/cost" },
   });
 });
+
+Deno.test("AppBroker: an app never asks for a stored definition, by either path", async () => {
+  for (const type of ["model.get", "workflow.get"]) {
+    const payload = { modelIdOrName: "edge", withDefinition: true };
+    const socket = setup({ capabilities: ["catalog:read"], run: [] });
+    await socket.post({ type, id: "a", payload });
+    assertEquals(socket.sent[0].frame.payload, { modelIdOrName: "edge" });
+
+    const asked: unknown[] = [];
+    const http = setup({ capabilities: ["catalog:read"], run: [] }, {
+      isHttpRead: () => true,
+      request: (_type, payload) => {
+        asked.push(payload);
+        return Promise.resolve({});
+      },
+    });
+    await http.post({ type, id: "a", payload });
+    assertEquals(asked, [{ modelIdOrName: "edge" }]);
+  }
+});

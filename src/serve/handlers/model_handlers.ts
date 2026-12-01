@@ -199,6 +199,8 @@ import {
   getConnectionClient,
   handlerLibSwampContext,
   isAdminOnlyModelType,
+  isAllowed,
+  isAppRequestId,
   isAuthorized,
   LibSwampStreamError,
   lockTimeoutErrorForClient,
@@ -1793,6 +1795,19 @@ export async function handleModelGet(
       modelGet(libCtx, deps, model.idOrName, {
         byId: model.byId,
         expectedName: model.expectedName,
+        // decided on what was loaded, as a retag can follow the read check
+        mayReturnDefinition: (definition, type) =>
+          payload.withDefinition === true && mayReadDefinition(
+            socket,
+            requestId,
+            principal,
+            {
+              name: definition.name,
+              modelType: type.normalized,
+              tags: definition.tags,
+            },
+            ctx,
+          ),
       }),
       {
         resolving: () => {},
@@ -3393,6 +3408,26 @@ function modelEditAuthorization(
     };
   }
   return { action: "write", resource };
+}
+
+/** who may promote over a behavior, and so may see its vault references */
+function mayReadDefinition(
+  socket: WebSocket,
+  requestId: string,
+  principal: Principal | null,
+  target: ModelEditTarget,
+  ctx: ConnectionContext,
+): boolean {
+  if (isAppRequestId(requestId)) return false;
+  if (isControlPlaneModelType(target.modelType)) return false;
+  const edit = modelEditAuthorization(
+    target,
+    ctx.authConfig.restrictedModelTypes,
+  );
+  const resource = modelEditResource(target);
+  return isAllowed(socket, principal, "read", resource, ctx) &&
+    isAllowed(socket, principal, "write", resource, ctx) &&
+    isAllowed(socket, principal, edit.action, edit.resource, ctx);
 }
 
 function modelEditResource(target: ModelEditTarget): AccessResource {

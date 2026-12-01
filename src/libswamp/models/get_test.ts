@@ -17,12 +17,15 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { z } from "zod";
 import { collect } from "../testing.ts";
 import { createLibSwampContext } from "../context.ts";
 import { modelGet, type ModelGetDeps, type ModelGetEvent } from "./get.ts";
 import { userErrorFromSwampError } from "../errors.ts";
+import { Definition } from "../../domain/definitions/definition.ts";
+import { ModelType } from "../../domain/models/model_type.ts";
+import type { Logger } from "@logtape/logtape";
 import { messageFor } from "../../domain/behavior_wording.ts";
 
 function completedData(events: ModelGetEvent[]) {
@@ -520,4 +523,122 @@ Deno.test("modelGet: without byId uses the name-first lookup", async () => {
 
   assertEquals(completedData(events).id, "def-1");
   assertEquals(idLookups, 0);
+});
+
+const STORED_TYPE = ModelType.create("test/stored");
+const VAULT_REFERENCE = "${{ vault.get('prod', 'token') }}";
+
+async function storedReply(
+  data: Parameters<typeof Definition.create>[0],
+  options: {
+    allowed?: boolean;
+    modelDef?: object;
+  } = {},
+) {
+  const definition = Definition.create(data);
+  const asked: [Definition, ModelType][] = [];
+  const reply = completedData(
+    await collect<ModelGetEvent>(
+      modelGet(
+        createLibSwampContext(),
+        makeDeps({
+          lookupResult: { definition, type: STORED_TYPE },
+          modelDef: options.modelDef,
+        }),
+        definition.name,
+        options.allowed === undefined ? {} : {
+          mayReturnDefinition: (...args) => {
+            asked.push(args);
+            return options.allowed!;
+          },
+        },
+      ),
+    ),
+  );
+  return { definition, reply, asked };
+}
+
+const STORED_MODEL_DEF = {
+  version: "2026.01.01.1",
+  globalArguments: z.object({ token: z.string().meta({ sensitive: true }) }),
+  methods: {},
+};
+
+Deno.test("modelGet: returns the stored definition only when the predicate allows the definition it loaded", async () => {
+  const data = {
+    name: "stored",
+    globalArguments: { token: VAULT_REFERENCE },
+    inputs: { properties: { size: { type: "string" as const } } },
+    checks: { skip: ["slow"] },
+  };
+  const modelDef = STORED_MODEL_DEF;
+  const allowed = await storedReply(data, { allowed: true, modelDef });
+  assertEquals(allowed.asked, [[allowed.definition, STORED_TYPE]]);
+  assertEquals(
+    allowed.reply.definition,
+    JSON.parse(JSON.stringify({
+      ...allowed.definition.toData(),
+      type: STORED_TYPE.normalized,
+    })),
+  );
+  assertEquals(allowed.reply.globalArguments, { token: "***" });
+  for (const allowed of [false, undefined]) {
+    const { reply } = await storedReply(data, { allowed, modelDef });
+    assertEquals(reply.definition, undefined);
+  }
+});
+
+Deno.test("modelGet: leaves out a definition the rule refuses, of an unloaded type or that does not build, and still answers", async () => {
+  for (
+    const [data, modelDef] of [
+      [{ globalArguments: { token: "hunter2" } }, STORED_MODEL_DEF],
+      [{ methods: { gone: { arguments: { a: "b" } } } }, STORED_MODEL_DEF],
+      [{}, undefined],
+      [{ type: "test/another" }, STORED_MODEL_DEF],
+    ] as const
+  ) {
+    const { reply } = await storedReply({ name: "stored", ...data }, {
+      allowed: true,
+      modelDef,
+    });
+    assertEquals(reply.name, "stored");
+    assertEquals(reply.definition, undefined);
+  }
+});
+
+Deno.test("modelGet: a schema that throws while it is judged leaves the definition out and no value in the log", async () => {
+  const logged: unknown[] = [];
+  const logger = {
+    debug: (...args: unknown[]) => logged.push(args),
+  } as unknown as Logger;
+  let judging = false;
+  const methods = Object.defineProperty({}, "run", {
+    enumerable: true,
+    get: () => {
+      if (judging) throw new Error("hunter2");
+      return { arguments: z.object({}), description: "" };
+    },
+  });
+  const definition = Definition.create({
+    name: "stored",
+    globalArguments: { token: VAULT_REFERENCE },
+  });
+  const reply = completedData(
+    await collect<ModelGetEvent>(
+      modelGet(
+        createLibSwampContext({ logger }),
+        makeDeps({
+          lookupResult: { definition, type: STORED_TYPE },
+          modelDef: { ...STORED_MODEL_DEF, methods },
+        }),
+        "stored",
+        { mayReturnDefinition: () => judging = true },
+      ),
+    ),
+  );
+  assert(judging);
+  assertEquals(reply.definition, undefined);
+  assertEquals(logged.length, 1);
+  assert(JSON.stringify(logged).includes("stored"));
+  assert(!JSON.stringify(logged).includes("hunter2"));
 });

@@ -176,6 +176,10 @@ would make the host close the first port and StrictMode mounts twice.
 - Uses a socket of its own, opened when the app gets its port and closed with the
   broker, so serve's limits (100 requests, 8 `data.subscribe` streams) bound that
   app alone, and serve's `too_many_requests` reaches it unchanged.
+- Drops `withDefinition` from a `model.get` or `workflow.get`. An app acts as its
+  viewer, so one approved only to read would otherwise see the vault names and
+  keys a viewer who may write sees. Serve also gives a request sent as `app:<n>`
+  no definition, for a page older than this rule, so the prefix stays.
 - Sends `HTTP_REQUEST_TYPES` over the HTTP route.
 - Fails in-flight requests when the socket goes, since the bridge stays open.
 - Shares the dashboard's one health stream. A token gets 10.
