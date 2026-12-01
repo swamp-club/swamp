@@ -1903,6 +1903,7 @@ export const ModelGetReplySchema = dataOf(
     methods: z.array(modelMethod).nullish(),
     configuredMethods: z.record(z.string(), z.object({ arguments: anyRecord }))
       .nullish(),
+    definition: anyRecord.nullish(),
   })),
 );
 
@@ -2322,6 +2323,7 @@ export const WorkflowGetReplySchema = dataOf(
         task: z.object({ type: text }),
       })),
     })),
+    definition: anyRecord.nullish(),
   })),
 );
 

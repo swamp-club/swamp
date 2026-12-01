@@ -188,6 +188,8 @@ export interface DataRenamePayload {
 
 export interface ModelGetPayload {
   modelIdOrName: string;
+  /** asks for the stored definition, which a caller who may not edit never gets */
+  withDefinition?: boolean;
 }
 
 export interface ModelCreatePayload {
@@ -287,6 +289,8 @@ export interface ModelEvaluatePayload {
 
 export interface WorkflowGetPayload {
   workflowIdOrName: string;
+  /** asks for the stored definition too */
+  withDefinition?: boolean;
 }
 
 export interface WorkflowSearchPayload {
@@ -1734,6 +1738,11 @@ export interface ModelGetData {
   globalArgumentsSchema?: object;
   methods?: MethodDescribeData[];
   configuredMethods?: Record<string, { arguments: Record<string, unknown> }>;
+  /**
+   * With `withDefinition`, for a caller who may edit the behavior and only when
+   * it holds no literal sensitive value. Never given to an app.
+   */
+  definition?: Record<string, unknown>;
 }
 
 export interface ModelGetReply {
@@ -1842,6 +1851,8 @@ export interface WorkflowGetData {
     }[];
   }[];
   path: string;
+  /** With `withDefinition`. Absent from an older serve; never given to an app. */
+  definition?: Record<string, unknown>;
 }
 
 export interface WorkflowGetReply {

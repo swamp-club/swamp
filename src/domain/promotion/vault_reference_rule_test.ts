@@ -367,6 +367,255 @@ Deno.test("refusedSensitivePaths: a transform on one global is judged by its own
   );
 });
 
+const PLAIN = z.object({
+  plain: z.string().optional(),
+  token: z.string().optional(),
+});
+const MARKED = z.object({
+  plain: z.string().optional(),
+  token: sensitive().optional(),
+});
+const AUTH = z.object({ auth: z.object({ token: sensitive() }) });
+const UNION = z.object({ v: z.union([z.number(), sensitive()]) });
+const TAGGED = z.object({
+  c: z.discriminatedUnion("kind", [
+    z.object({ kind: z.literal("b"), val: sensitive() }),
+    z.object({ kind: z.literal("B"), val: z.string() }),
+  ]),
+});
+const moved = (v: unknown) => ({ token: (v as { plain?: string }).plain });
+const tagged = (kind: z.ZodTypeAny) =>
+  z.object({ c: z.object({ kind, val: z.string() }) });
+
+const RESHAPING: [
+  string,
+  z.ZodTypeAny,
+  z.ZodTypeAny,
+  Record<string, unknown>,
+][] = [
+  [
+    "an overwrite on an object in a field",
+    z.object({ auth: PLAIN.overwrite(moved) }),
+    AUTH,
+    { auth: { plain: "hunter2" } },
+  ],
+  [
+    "a catch in a field",
+    z.object({
+      auth: z.object({ token: z.string() }).catch((c) => ({
+        token: String(moved(c.input).token),
+      })),
+    }),
+    AUTH,
+    { auth: { plain: "hunter2" } },
+  ],
+  [
+    "a root overwrite",
+    PLAIN.overwrite(moved),
+    SCALAR,
+    { plain: "hunter2" },
+  ],
+  [
+    "a root overwrite under optional",
+    PLAIN.overwrite(moved).optional(),
+    SCALAR,
+    { plain: "hunter2" },
+  ],
+  [
+    "a root catch",
+    z.object({ token: z.string() }).catch((c) => ({
+      token: String(moved(c.input).token),
+    })),
+    SCALAR,
+    { plain: "hunter2" },
+  ],
+  [
+    "its own overwrite, in a field",
+    z.object({ auth: MARKED.overwrite(moved) }),
+    z.object({}),
+    { auth: { plain: "hunter2" } },
+  ],
+  [
+    "its own overwrite, at the root",
+    MARKED.overwrite(moved),
+    z.object({}),
+    { plain: "hunter2" },
+  ],
+  ...[z.any(), z.unknown(), z.custom<unknown>()].map((
+    open,
+  ): [string, z.ZodTypeAny, z.ZodTypeAny, Record<string, unknown>] => [
+    `an overwrite on ${open.def.type}`,
+    z.object({ auth: (open as z.ZodAny).overwrite(moved) }),
+    AUTH,
+    { auth: { plain: "hunter2" } },
+  ]),
+  [
+    "a record whose keys are lowercased",
+    z.object({ auth: z.record(z.string().toLowerCase(), z.string()) }),
+    AUTH,
+    { auth: { TOKEN: "hunter2" } },
+  ],
+  [
+    "a root record whose keys are lowercased",
+    z.record(z.string().toLowerCase(), z.string()),
+    SCALAR,
+    { TOKEN: "hunter2" },
+  ],
+  [
+    "a coerced scalar that then fits a sensitive union member",
+    z.object({ v: z.coerce.string() }),
+    UNION,
+    { v: 12345 },
+  ],
+  [
+    "a stringifying catch",
+    z.object({ v: z.string().catch((c) => String(c.input)) }),
+    UNION,
+    { v: 12345 },
+  ],
+  [
+    "an overwrite to a string",
+    z.object({ v: z.any().overwrite(String) }),
+    UNION,
+    { v: 12345 },
+  ],
+  [
+    "a lowercased discriminator",
+    tagged(z.string().toLowerCase()),
+    TAGGED,
+    { c: { kind: "B", val: "hunter2" } },
+  ],
+  [
+    "a transformed discriminator",
+    tagged(z.string().transform((kind) => kind.toLowerCase())),
+    TAGGED,
+    { c: { kind: "B", val: "hunter2" } },
+  ],
+  [
+    "a discriminator the global schema strips and the method defaults",
+    z.object({ c: z.object({ val: z.string() }) }),
+    z.object({
+      c: z.union([
+        z.object({ kind: z.literal("b").default("b"), val: sensitive() }),
+        z.object({ kind: z.literal("B"), val: z.string() }),
+      ]),
+    }),
+    { c: { kind: "B", val: "hunter2" } },
+  ],
+  [
+    "a discriminator with a catch",
+    tagged(z.literal("b").catch("b")),
+    TAGGED,
+    { c: { kind: "B", val: "hunter2" } },
+  ],
+];
+
+Deno.test("refusedSensitivePaths: a global schema whose own code moves or changes a value into a sensitive field is refused", () => {
+  for (const [label, globals, args, held] of RESHAPING) {
+    const [name] = Object.keys(held);
+    const type = typeOf(args, globals);
+    const refused = refusedSensitivePaths(
+      behavior({ globalArguments: held }),
+      type,
+    );
+    assertEquals(refused.length, 1, label);
+    assertEquals(refused[0].startsWith(`globalArguments.${name}`), true, label);
+    for (const keyword of ["default", "enum"]) {
+      assertEquals(
+        refusedSensitivePaths(
+          behavior({
+            inputs: { properties: { [name]: { [keyword]: [held[name]] } } },
+          }),
+          type,
+        ),
+        [`inputs.${name}.${keyword}`],
+        label,
+      );
+    }
+    assertEquals(
+      refusedSensitivePaths(
+        behavior({ globalArguments: { [name]: REFERENCE } }),
+        type,
+      ),
+      [],
+      label,
+    );
+  }
+});
+
+Deno.test("refusedSensitivePaths: a transformed argument beside the one it selects a root union member for is refused", () => {
+  const method = z.discriminatedUnion("kind", [
+    z.object({ kind: z.literal("b"), val: sensitive() }),
+    z.object({ kind: z.literal("B"), val: z.string() }),
+  ]);
+  for (
+    const kind of [
+      z.string().transform((kind) => kind.toLowerCase()),
+      z.string().toLowerCase(),
+    ]
+  ) {
+    assertEquals(
+      refusedSensitivePaths(
+        behavior({ globalArguments: { kind: "B", val: "hunter2" } }),
+        typeOf(method, z.object({ kind, val: z.string() })),
+      ),
+      ["globalArguments.val"],
+    );
+  }
+});
+
+Deno.test("refusedSensitivePaths: a global schema this Zod did not build counts as reshaping its arguments", () => {
+  const foreign = {
+    _def: { typeName: "ZodEffects", schema: PLAIN, type: "effects" },
+  } as unknown as z.ZodTypeAny;
+  const branded = {
+    _def: { typeName: "ZodBranded", type: PLAIN },
+  } as unknown as z.ZodTypeAny;
+  const unread = z.object({ plain: {} as z.ZodTypeAny, token: z.string() });
+  for (const globals of [foreign, branded, unread, {} as z.ZodTypeAny]) {
+    assertEquals(
+      refusedSensitivePaths(
+        behavior({ globalArguments: { plain: "hunter2" } }),
+        typeOf(SCALAR, globals),
+      ),
+      ["globalArguments.plain"],
+    );
+  }
+});
+
+Deno.test("refusedSensitivePaths: a scalar a global schema trims, catches or coerces passes beside a vault reference, and a global's own union member that marks nothing passes", () => {
+  const pass = (
+    globals: z.ZodTypeAny,
+    args: z.ZodTypeAny,
+    held: Record<string, unknown>,
+  ) =>
+    assertEquals(
+      refusedSensitivePaths(
+        behavior({ globalArguments: held }),
+        typeOf(args, globals),
+      ),
+      [],
+    );
+  pass(
+    z.object({
+      auth: z.object({
+        user: z.string().trim(),
+        port: z.coerce.number(),
+        mode: z.enum(["a", "b"]).catch("a"),
+        token: sensitive().trim(),
+      }),
+    }),
+    z.object({ auth: z.looseObject({ token: sensitive() }) }),
+    { auth: { user: "ada", port: "22", mode: "a", token: REFERENCE } },
+  );
+  pass(TAGGED, z.object({}), { c: { kind: "B", val: "ok" } });
+  pass(
+    z.object({ region: z.string(), auth: PLAIN.overwrite(moved) }),
+    AUTH,
+    { region: "us" },
+  );
+});
+
 Deno.test("refusedSensitivePaths: a key inside a global one schema marks whole is not named by another schema", () => {
   const entries = z.object({ map: z.record(z.string(), sensitive()) });
   const whole = z.object({

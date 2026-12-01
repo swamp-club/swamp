@@ -32,13 +32,12 @@ import {
 } from "../models/sensitive_field_extractor.ts";
 import {
   appendKey,
+  chainReshapes,
+  type ParseEffects,
+  parseEffects,
   type ValueWithMetadata,
 } from "../models/zod_field_metadata.ts";
-import {
-  getObjectShape,
-  isRecordSchema,
-  schemaTransformsValues,
-} from "../models/zod_type_coercion.ts";
+import { getObjectShape, isRecordSchema } from "../models/zod_type_coercion.ts";
 import type { PromotionItem } from "./promotion_item.ts";
 
 export type BehaviorSchemas = Pick<
@@ -84,25 +83,44 @@ export function refusedSensitivePaths(
   }
   if (type === undefined) return ["type"];
   const behavior = item.content as unknown as DefinitionData;
+  const globals = globalsParse(type.globalArguments);
   const methodSchemas = Object.values(type.methods).map((m) => m.arguments);
-  const globalSchemas = type.globalArguments ? [type.globalArguments] : [];
-  const fillSchemas = methodSchemas
-    .filter((schema) => !isRecordSchema(schema))
-    .map((schema) => fillSchema(type.globalArguments, schema));
+  const globalSchemas = globals.schemas;
+  const fillSchemas = globals.filledBy(
+    methodSchemas.filter((schema) => !isRecordSchema(schema)),
+  );
   const schemas = [...globalSchemas, ...methodSchemas, ...fillSchemas];
   const refused = new Set<string>();
   const refuse = (paths: readonly string[]) => {
     for (const path of paths) refused.add(path);
   };
 
+  const reached = (candidates: readonly ArgumentsSchema[], name: string) =>
+    candidates.some((schema) => isSensitiveArgument(schema, name));
   // a run fills a method argument from the global of its name, except for records
   refuse(refusedArguments(
-    [...globalSchemas, ...fillSchemas],
+    [
+      {
+        schemas: globalSchemas,
+        judgedWhole: (name) =>
+          globals.effectsOn(name).moves && reached(globalSchemas, name),
+        anyMember: (name) => {
+          const { changes, transforms } = globals.effectsOn(name);
+          return changes || transforms;
+        },
+      },
+      {
+        schemas: fillSchemas,
+        judgedWhole: (name) => {
+          const { moves, transforms } = globals.effectsOn(name);
+          return (moves || transforms) && reached(fillSchemas, name);
+        },
+        // the parse may drop or fill the tag a stored value names a member by
+        anyMember: () => true,
+      },
+    ],
     behavior.globalArguments,
     "globalArguments",
-    (name) =>
-      transformsGlobal(type.globalArguments, name) &&
-      fillSchemas.some((schema) => isSensitiveArgument(schema, name)),
   ));
 
   for (const [name, { arguments: args }] of Object.entries(behavior.methods)) {
@@ -113,7 +131,7 @@ export function refusedSensitivePaths(
       continue;
     }
     refuse(refusedArguments(
-      [type.methods[name].arguments],
+      [{ schemas: [type.methods[name].arguments] }],
       args,
       `${path}.arguments`,
     ));
@@ -127,38 +145,89 @@ export function refusedSensitivePaths(
   return [...refused];
 }
 
-// globals are parsed before they fill, so a root that may reshape is a pipe
-function fillSchema(
-  globals: ArgumentsSchema | undefined,
-  method: ArgumentsSchema,
-): ArgumentsSchema {
-  return globals !== undefined && getObjectShape(globals) === undefined
-    ? z.pipe(globals, method)
-    : method;
+const NO_EFFECTS: ParseEffects = {
+  transforms: false,
+  moves: false,
+  changes: false,
+  unreadable: false,
+};
+
+interface GlobalsParse {
+  /** the global schema, and again as it reads what its own code moved */
+  readonly schemas: readonly ArgumentsSchema[];
+  effectsOn(name: string): ParseEffects;
+  /** a method's schema as it reads globals that were parsed first */
+  filledBy(schemas: readonly ArgumentsSchema[]): ArgumentsSchema[];
 }
 
-function transformsGlobal(
-  globals: ArgumentsSchema | undefined,
-  name: string,
-): boolean {
-  if (globals === undefined) return false;
-  const shape = getObjectShape(globals) ?? {};
-  return schemaTransformsValues(
-    Object.hasOwn(shape, name) ? shape[name] : globals,
-  );
+function globalsParse(globals: ArgumentsSchema | undefined): GlobalsParse {
+  if (globals === undefined) {
+    return {
+      schemas: [],
+      effectsOn: () => NO_EFFECTS,
+      filledBy: (schemas) => [...schemas],
+    };
+  }
+  const shape = getObjectShape(globals);
+  const whole = parseEffects(globals);
+  const root = shape === undefined
+    ? whole
+    : { ...NO_EFFECTS, moves: chainReshapes(globals) || whole.unreadable };
+  const effects = new Map<string, ParseEffects>();
+  return {
+    schemas: root.moves ? [globals, afterReshaping(globals)] : [globals],
+    effectsOn: (name) => {
+      let known = effects.get(name);
+      if (known === undefined) {
+        known = shape !== undefined && Object.hasOwn(shape, name)
+          ? parseEffects(shape[name])
+          : whole;
+        effects.set(name, known);
+      }
+      return known;
+    },
+    filledBy: (schemas) =>
+      root.moves || root.transforms
+        ? schemas.map(afterReshaping)
+        : [...schemas],
+  };
+}
+
+// a preprocess is the form whose every input counts as reaching its output
+function afterReshaping(schema: ArgumentsSchema): ArgumentsSchema {
+  return z.preprocess((value) => value, schema);
+}
+
+interface ArgumentsRead {
+  readonly schemas: readonly ArgumentsSchema[];
+  readonly judgedWhole?: (name: string) => boolean;
+  readonly anyMember?: (name: string) => boolean;
 }
 
 function refusedArguments(
-  schemas: readonly ArgumentsSchema[],
+  reads: readonly ArgumentsRead[],
   args: Record<string, unknown>,
   base: string,
-  judgedWhole: (name: string) => boolean = () => false,
 ): string[] {
-  const whole = Object.entries(args)
-    .filter(([name]) => judgedWhole(name))
+  const entries = Object.entries(args);
+  const whole = entries
+    .filter(([name]) => reads.some((read) => read.judgedWhole?.(name)))
     .map(([name, value]) => ({ keys: [name], value }));
-  const found = schemas
-    .flatMap((schema) => findSensitiveArgumentValues(schema, args))
+  const found = reads
+    .flatMap(({ schemas, anyMember }) =>
+      [true, false].flatMap((any) => {
+        const part = entries.filter(([name]) =>
+          (anyMember?.(name) ?? false) === any
+        );
+        return part.length === 0
+          ? []
+          : schemas.flatMap((schema) =>
+            findSensitiveArgumentValues(schema, Object.fromEntries(part), {
+              anyMember: any,
+            })
+          );
+      })
+    )
     // arguments a root pipe may carry anywhere are judged one by one
     .flatMap<Pick<ValueWithMetadata, "keys" | "value">>((found) =>
       found.rawInput && found.keys.length === 0

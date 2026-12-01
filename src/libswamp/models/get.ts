@@ -32,6 +32,8 @@ import {
   findDefinitionByIdOrName,
 } from "../../domain/models/model_lookup.ts";
 import { redactSensitiveValues } from "../../domain/models/sensitive_field_extractor.ts";
+import { PromotionItem } from "../../domain/promotion/promotion_item.ts";
+import { refusedSensitivePaths } from "../../domain/promotion/vault_reference_rule.ts";
 import type { YamlDefinitionRepository } from "../../infrastructure/persistence/yaml_definition_repository.ts";
 import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
@@ -64,6 +66,16 @@ export interface ModelGetData {
     string,
     { arguments: Record<string, unknown> }
   >;
+  /**
+   * the stored definition whole, vault references unmasked; only for a caller
+   * mayReturnDefinition allows, and only when refusedSensitivePaths refuses nothing
+   */
+  definition?: Record<string, unknown>;
+}
+
+export interface ModelGetOptions extends LookupOptions {
+  /** asked about the definition this call loaded; absent, none is returned */
+  mayReturnDefinition?: (definition: Definition, type: ModelType) => boolean;
 }
 
 export type ModelGetEvent =
@@ -116,11 +128,31 @@ export async function createModelGetDeps(
   };
 }
 
+// the rule checks the very content returned, never a second read of the store
+function storedDefinition(
+  ctx: LibSwampContext,
+  definition: Definition,
+  type: ModelType,
+  modelDef: ModelDefinition | undefined,
+): Record<string, unknown> | undefined {
+  try {
+    const item = PromotionItem.behavior(type.normalized, definition.toData());
+    return refusedSensitivePaths(item, modelDef).length === 0
+      ? { ...item.content }
+      : undefined;
+  } catch {
+    // a schema's error can hold a value, so nothing of it is logged
+    ctx.logger
+      .debug`Left the stored definition out of the reply for ${definition.name}`;
+    return undefined;
+  }
+}
+
 export async function* modelGet(
-  _ctx: LibSwampContext,
+  ctx: LibSwampContext,
   deps: ModelGetDeps,
   modelIdOrName: string,
-  options: LookupOptions = {},
+  options: ModelGetOptions = {},
 ): AsyncIterable<ModelGetEvent> {
   yield* withGeneratorSpan(
     "swamp.model.get",
@@ -191,6 +223,11 @@ export async function* modelGet(
           ? configuredMethods
           : undefined,
       };
+
+      if (options.mayReturnDefinition?.(definition, modelType)) {
+        const stored = storedDefinition(ctx, definition, modelType, modelDef);
+        if (stored !== undefined) data.definition = stored;
+      }
 
       yield { kind: "completed", data };
     })(),

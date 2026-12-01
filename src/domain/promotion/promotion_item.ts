@@ -59,7 +59,7 @@ export function promotionItemKey(
 }
 
 // a save keeps only what survives JSON, so a Date or NaN compares as what is stored
-function asStored(value: unknown): Record<string, unknown> {
+export function asStored(value: unknown): Record<string, unknown> {
   return JSON.parse(JSON.stringify(value) ?? "null");
 }
 

@@ -7,10 +7,11 @@ last-verified: 2026-12-01 @ d9c7a30ff
 # Workspace promotion
 
 **Status:** Partly built. The digests, the diff, the vault-reference rule and the
-local record are built in `src/domain/promotion/`, and the rest is designed. It
-builds on [serve workspaces](./serve-workspaces.md), whose host, `workspace.*`
-requests and sign-in exchange are built. [Execution plan](#execution-plan) lists
-the work.
+local record are built in `src/domain/promotion/`, and the serve adds
+`definition` to a reply that asks for it. The rest is designed. It builds on
+[serve workspaces](./serve-workspaces.md), whose host, `workspace.*` requests
+and sign-in exchange are built. [Execution plan](#execution-plan) lists the
+work.
 
 ## Outcome
 
@@ -27,8 +28,8 @@ overwrites an item that changed on both sides only when told to. The server runs
 the definitions with its own datastore, vaults and schedules.
 
 Promotion is a client command. It sends the requests a person would send by hand
-with `--server`, in order. The serve gains no request. Two of its replies gain
-one field, which [Digests](#digests) describes.
+with `--server`, in order. The serve gains no request. Two of them gain
+one flag and their replies one field, which [Digests](#digests) describes.
 
 ## What travels
 
@@ -111,10 +112,21 @@ against every member, since it can resolve to any of them.
 A run fills a method argument from the global of its name
 (`src/domain/models/method_execution_service.ts`), so globals are checked
 against every method's schema too, except a record's, which takes none. It
-parses the globals first, so a global schema that reshapes its arguments counts
-as a pipe into each method's. Where a pipe at the root of a schema may carry any
-argument into a sensitive field, every argument counts, and a nested one is
-judged as one value.
+parses the globals first, so what that parse may do to a value counts:
+
+- A global schema that may reshape its arguments at the root, through a
+  transform, or an overwrite or catch on it or a wrapper, counts as a pipe into
+  each method's, and an overwrite or catch there into the global schema itself.
+  Where a pipe at the root may carry any argument into a sensitive field, every
+  argument counts.
+- A global whose own schema may carry a value under another key is judged as one
+  value when its name reaches a sensitive field. That is a transform, or an
+  overwrite or catch on anything but a scalar, or on a record's key.
+- The parse may drop, fill or change what a stored value names a union member by,
+  so no member of a method's union is ruled out for a global. None of the global
+  schema's own is, for a global that a trim, coercion, catch or transform may
+  change.
+- A global schema this Zod cannot read counts as reshaping every argument.
 
 An input's default is applied before the arguments are resolved
 (`src/libswamp/models/run.ts`), and an input can supply the argument it shares a
@@ -133,7 +145,11 @@ record or a catchall holds sensitive values, every input name counts.
   checked, never a second read of the store. It adds it only for a caller who
   may also `write` the behavior, since a vault reference names a vault and key
   that `model.get` masks for a reader, and only a writer can promote over the
-  item. The client reports an item without it as one it cannot compare and does
+  item. So a type in `restricted-model-types` also needs the `admin` on `access:*`
+  its edit needs, a control-plane record never has one, and a request of an app
+  never does: its id starts with `app:`, which every apps broker sends and an app
+  cannot choose. The decision is on the definition read, not on one read before
+  it. The client reports an item without it as one it cannot compare and does
   not send it, with or without `--send`.
 
 A hash of the definition is not sent instead. A caller could guess a short
@@ -166,11 +182,29 @@ workflow it needs the stored definition whole, and `model.get` and
 `workflow.get` leave fields out today, among them a behavior's `inputs` and
 `checks` and a workflow's `concurrency` and `vaults`
 (`src/libswamp/models/get.ts`, `src/libswamp/workflows/get.ts`). Both replies
-gain a `definition` field that holds it. `model.get` leaves it out for a
-behavior [the check](#sensitive-arguments) refuses. `workflow.get` always adds
-it. The fields it adds to a workflow, such as `concurrency` and `vaults`, name
-no value the reply masks, since the reply masks nothing. These are the only
-changes to the serve.
+gain a `definition` field that holds it, when the request asks. `model.get`
+leaves it out for a behavior [the check](#sensitive-arguments) refuses. Asked,
+`workflow.get` always adds it, except for an app. The fields it adds to a
+workflow, such as `concurrency` and `vaults`, name no value the reply masks,
+since the reply masks nothing. A reader who asks newly sees its vaults, data
+output vault names, guards, `forEach` expressions and placement. These are the
+only changes to the serve.
+
+A request asks for the field with `withDefinition` in its payload. One that does
+not gets the reply it got before, so nothing that passes a reply on changes. An
+older serve ignores the flag, and the client reports the item as one it cannot
+compare.
+
+| Place                                     | What it does with `definition`                                                   |
+| ----------------------------------------- | -------------------------------------------------------------------------------- |
+| CLI `get`, lock release, search preview   | Never ask for it, with or without `--server`                                     |
+| Dashboard views, open tabs of older ones  | Never ask for it. The behavior page reads a string of the same name              |
+| The local dashboard's read-only child     | Forwards what the page sends, which does not ask                                 |
+| Apps broker                               | Drops `withDefinition`, and the serve gives none to an app's request             |
+| MCP `workflow_get`                        | Never asks for it. MCP has no `model.get`                                        |
+| A v3 team's follower                      | The same handler, so the same decision                                           |
+| `/api/v1/request`                         | Takes neither request                                                            |
+| A delegated integration token             | Its ceiling covers no behavior, so `model.get` is refused. A `workflow.get` it may read, and asks with, has one |
 
 Neither existing hash fits. `Definition.computeHash` covers `id` and leaves out
 `type` and `description`, and the workflow fingerprint covers only the name,
@@ -562,6 +596,9 @@ Each item is one lab issue and one PR. Each leaves `main` working.
 - A literal secret in a workflow's step inputs is not found, and travels.
 - An argument under a key the loaded type does not declare, such as a global an
   upgrade has yet to rename, is not checked, and travels.
+- A schema whose own code does what its type does not say is not followed: a
+  custom check that replaces its value, or an overwrite that returns another type
+  than its scalar. An extension's schemas are code an admin pulled.
 - A sensitive mark on the key of a record or a map is not read, and neither is
   one a method's own `overwrite` moves a plain argument under. Both travel.
 - `model.search` skips a server definition that does not parse, so one looks

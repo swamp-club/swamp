@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertThrows } from "@std/assert";
+import { assert, assertEquals, assertThrows } from "@std/assert";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { captureRaw } from "../src/presentation/output/terminal_output_test_helpers.ts";
 import {
@@ -60,6 +60,23 @@ Deno.test("reply schemas: a model get reply with schemas and methods renders", (
     const reply = modelGetReply(type);
     assert(ModelGetReplySchema.safeParse(reply).success, String(type));
     captureRaw(() => renderModelGet(reply.data as ModelGetData, "log"));
+  }
+});
+
+Deno.test("reply schemas: a model get reply may hold the stored definition, as an object only", () => {
+  const { data } = modelGetReply("string");
+  for (
+    const [definition, accepted] of [
+      [{ name: "n" }, true],
+      [undefined, true],
+      [null, true],
+      ["n", false],
+    ] as const
+  ) {
+    assertEquals(
+      ModelGetReplySchema.safeParse({ data: { ...data, definition } }).success,
+      accepted,
+    );
   }
 });
 

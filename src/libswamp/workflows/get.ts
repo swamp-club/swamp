@@ -27,6 +27,7 @@ import {
   findWorkflowById,
   findWorkflowByIdOrName,
 } from "../../domain/workflows/workflow_lookup.ts";
+import { asStored } from "../../domain/promotion/promotion_item.ts";
 import { isUuid } from "../../domain/models/model_lookup.ts";
 import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
@@ -69,6 +70,12 @@ export interface WorkflowGetData {
     }[];
   }[];
   path: string;
+  /** stored, whole */
+  definition?: Record<string, unknown>;
+}
+
+export interface WorkflowGetOptions extends LookupOptions {
+  withDefinition?: boolean;
 }
 
 export type WorkflowGetEvent =
@@ -100,7 +107,7 @@ export async function* workflowGet(
   _ctx: LibSwampContext,
   deps: WorkflowGetDeps,
   workflowIdOrName: string,
-  options: LookupOptions = {},
+  options: WorkflowGetOptions = {},
 ): AsyncIterable<WorkflowGetEvent> {
   yield* withGeneratorSpan(
     "swamp.workflow.get",
@@ -149,6 +156,9 @@ export async function* workflowGet(
           })),
         })),
         path: deps.getWorkflowPath(workflow.id),
+        ...(options.withDefinition
+          ? { definition: asStored(workflow.toData()) }
+          : {}),
       };
 
       yield { kind: "completed", data };

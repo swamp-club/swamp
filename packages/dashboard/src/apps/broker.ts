@@ -218,7 +218,8 @@ export class AppBroker {
       return;
     }
     // never the app's own id: a cancel serve no longer matches to a request
-    // cancels the run with that id, so a travelling id must never be a run's
+    // cancels the run with that id, so a travelling id must never be a run's;
+    // serve also knows an app's request by this prefix
     const travelling = `app:${++this.#sequence}`;
     this.#inFlight.set(frame.id, travelling);
     const payload = this.#outboundPayload(frame);
@@ -259,8 +260,14 @@ export class AppBroker {
   /** Only what an app may choose about a run; checks and locks stay as set. */
   #outboundPayload(frame: BridgeFrame): unknown {
     if (frame.type === METHOD_REQUEST) return this.#methodPayload(frame);
+    // the dashboard reads one reply; a reply in parts is for swamp's own CLI
     if (frame.type === "data.query" || frame.type === "data.get") {
-      return withoutInParts(frame.payload);
+      return without("inParts", frame.payload);
+    }
+    // an app acts as its viewer, so a writer's definition would reach one
+    // approved only to read
+    if (frame.type === "model.get" || frame.type === "workflow.get") {
+      return without("withDefinition", frame.payload);
     }
     if (frame.type !== RUN_REQUEST) return frame.payload;
     const { workflowIdOrName, inputs, runtimeTags } = frame.payload as Record<
@@ -314,13 +321,10 @@ export class AppBroker {
   }
 }
 
-// the dashboard reads one reply; a reply in parts is for swamp's own CLI
-function withoutInParts(payload: unknown): unknown {
-  if (
-    payload === null || typeof payload !== "object" || !("inParts" in payload)
-  ) {
+function without(field: string, payload: unknown): unknown {
+  if (payload === null || typeof payload !== "object" || !(field in payload)) {
     return payload;
   }
-  const { inParts: _inParts, ...rest } = payload as Record<string, unknown>;
+  const { [field]: _dropped, ...rest } = payload as Record<string, unknown>;
   return rest;
 }

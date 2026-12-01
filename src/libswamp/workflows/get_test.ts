@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
+import { Workflow } from "../../domain/workflows/workflow.ts";
 import type { WorkflowId } from "../../domain/workflows/workflow_id.ts";
 import { collect } from "../testing.ts";
 import { createLibSwampContext } from "../context.ts";
@@ -170,4 +171,44 @@ Deno.test("workflowGet with byId fails rather than fall back when no id-only loo
     failed = true;
   }
   assertEquals(failed, true);
+});
+
+Deno.test("workflowGet: the stored definition is whole and only there when asked for", async () => {
+  const workflow = Workflow.fromData({
+    id: "550e8400-e29b-41d4-a716-446655440000",
+    name: "my-workflow",
+    inputs: undefined,
+    concurrency: 2,
+    vaults: ["prod"],
+    jobs: [{
+      name: "job1",
+      steps: [{
+        name: "step1",
+        guard: "inputs.go",
+        task: {
+          type: "model_method",
+          modelIdOrName: "550e8400-e29b-41d4-a716-446655440001",
+          methodName: "run",
+        },
+      }],
+    }],
+  });
+  const deps: WorkflowGetDeps = {
+    findWorkflow: () => Promise.resolve(workflow),
+    getWorkflowPath: () => "/workflows/my-workflow.yaml",
+  };
+  for (const withDefinition of [true, false, undefined]) {
+    const events = await collect<WorkflowGetEvent>(
+      workflowGet(createLibSwampContext(), deps, "my-workflow", {
+        withDefinition,
+      }),
+    );
+    const last = events[events.length - 1];
+    assertEquals(
+      last.kind === "completed" ? last.data.definition : null,
+      withDefinition
+        ? JSON.parse(JSON.stringify(workflow.toData()))
+        : undefined,
+    );
+  }
 });

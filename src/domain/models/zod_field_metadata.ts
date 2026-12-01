@@ -33,6 +33,7 @@ interface ZodDef {
   schema?: z.ZodTypeAny;
   shape?: Record<string, z.ZodTypeAny>;
   element?: z.ZodTypeAny;
+  keyType?: z.ZodTypeAny;
   valueType?: z.ZodTypeAny;
   options?: z.ZodTypeAny[];
   items?: z.ZodTypeAny[];
@@ -734,7 +735,75 @@ function reshapedOutputMatch(
     : undefined;
 }
 
-function chainReshapes(node: z.ZodTypeAny): boolean {
+export interface ParseEffects {
+  /** a transform, or a pipe, may build a value of any shape */
+  readonly transforms: boolean;
+  /** an overwrite, catch or coercion may carry a value under another key */
+  readonly moves: boolean;
+  /** a value kept in place may fit another union member afterwards */
+  readonly changes: boolean;
+  /** some of it was not built by this Zod, so nothing is known of it */
+  readonly unreadable: boolean;
+}
+
+/** reads the schema alone; what cannot be read counts as every effect */
+export function parseEffects(schema: z.ZodTypeAny): ParseEffects {
+  let transforms = false;
+  let moves = false;
+  let changes = false;
+  const seen = new Set<z.ZodTypeAny>();
+  const seenAsKey = new Set<z.ZodTypeAny>();
+  const pending: [z.ZodTypeAny, boolean][] = [[schema, false]];
+  while (pending.length > 0) {
+    const [current, asKey] = pending.pop()!;
+    const visited = asKey ? seenAsKey : seen;
+    if (visited.has(current)) continue;
+    visited.add(current);
+    const def = getSchemaDef(current);
+    // a Zod v3 node may hold a schema, or nothing, as its type
+    if (
+      !(current as { _zod?: unknown })._zod || typeof def?.type !== "string"
+    ) {
+      return { transforms: true, moves: true, changes: true, unreadable: true };
+    }
+    if (def.type === "pipe" || def.type === "transform") {
+      transforms = true;
+    } else if (reshapes(current) || def.coerce === true) {
+      changes = true;
+      const core = coreSchema(current);
+      // a scalar stays where it is, unless it is itself a key
+      if (
+        asKey || core === undefined ||
+        !SCALAR_TYPES.includes(getSchemaType(core))
+      ) moves = true;
+    }
+    if (def.keyType) pending.push([def.keyType, true]);
+    for (
+      const child of [
+        def.innerType,
+        def.schema,
+        def.type === "lazy" ? innerSchema(current) : undefined,
+        def.in,
+        def.out,
+        ...Object.values(def.shape ?? {}),
+        def.catchall,
+        def.valueType,
+        def.element,
+        ...(def.items ?? []),
+        def.rest,
+        ...(def.options ?? []),
+        def.left,
+        def.right,
+      ]
+    ) {
+      if (child) pending.push([child, asKey]);
+    }
+  }
+  return { transforms, moves, changes, unreadable: false };
+}
+
+/** follows wrappers, not fields or members */
+export function chainReshapes(node: z.ZodTypeAny): boolean {
   const seen = new Set<z.ZodTypeAny>();
   for (
     let current: z.ZodTypeAny | undefined = node;

@@ -583,6 +583,8 @@ export interface DataRenamePayload {
 
 export interface ModelGetPayload {
   modelIdOrName: string;
+  /** asks for the stored definition, which a caller who may not edit never gets */
+  withDefinition?: boolean;
 }
 
 export interface ModelCreatePayload {
@@ -664,6 +666,8 @@ export interface ModelEvaluatePayload {
 
 export interface WorkflowGetPayload {
   workflowIdOrName: string;
+  /** asks for the stored definition too */
+  withDefinition?: boolean;
 }
 
 export interface WorkflowHistoryGetPayload {

@@ -1407,6 +1407,14 @@ function decideDelegatedSubject(
   return decision?.effect === "allow";
 }
 
+/**
+ * every apps broker sends this id prefix, and an app cannot choose its id; an
+ * older page's broker passes on whatever payload an app sends
+ */
+export function isAppRequestId(requestId: string): boolean {
+  return requestId.startsWith("app:");
+}
+
 /** answers without replying, for a request that only shapes what it returns */
 export function isAllowed(
   socket: WebSocket,

@@ -28,6 +28,7 @@ import {
   findFieldsWhere,
   findValuesWithMetadata,
   keyReachesMetadata,
+  parseEffects,
   schemaHoldsMetadata,
 } from "./zod_field_metadata.ts";
 
@@ -1395,5 +1396,77 @@ Deno.test("findValuesWithMetadata: fitsAny keeps the union members a value would
     findValuesWithMetadata(schema, value, isMarked, { fitsAny: () => true })
       .map(({ keys, value }) => ({ keys, value })),
     [{ keys: ["auth"], value: "an expression" }],
+  );
+});
+
+Deno.test("parseEffects: reads what a parse may do to a value, at every depth", () => {
+  const none = {
+    transforms: false,
+    moves: false,
+    changes: false,
+    unreadable: false,
+  };
+  const changes = { ...none, changes: true };
+  const moves = { ...none, moves: true, changes: true };
+  const transforms = { ...none, transforms: true };
+  const within = (schema: z.ZodTypeAny): z.ZodTypeAny[] => [
+    schema,
+    schema.optional(),
+    z.object({ a: z.array(schema) }),
+    z.looseObject({}).catchall(schema),
+    z.record(z.string(), schema),
+    z.tuple([z.string()], schema),
+    z.union([z.null(), schema]),
+    z.lazy(() => schema),
+  ];
+  for (
+    const [expected, schema] of [
+      [none, z.string().min(1)],
+      [none, z.string().default("x")],
+      [changes, z.string().trim()],
+      [changes, z.coerce.number()],
+      [changes, z.enum(["a"]).catch("a")],
+      [moves, z.object({}).catch({})],
+      [moves, z.object({}).overwrite((v) => v)],
+      [moves, z.any().overwrite((v) => v)],
+      [moves, z.array(z.string()).overwrite((v) => v)],
+      [moves, z.record(z.string().toLowerCase(), z.string())],
+      [transforms, z.string().transform((v) => v)],
+      [transforms, z.string().pipe(z.string())],
+    ] as const
+  ) {
+    for (const schema_ of within(schema)) {
+      assertEquals(parseEffects(schema_), expected);
+    }
+  }
+});
+
+Deno.test("parseEffects: a schema that cannot be read counts as every effect, and a recursive one ends", () => {
+  for (
+    const foreign of [
+      {},
+      { _def: { typeName: "ZodEffects", schema: z.string() } },
+      { _def: { typeName: "ZodBranded", type: z.string() } },
+      { _def: { typeName: "ZodArray", type: z.string() } },
+    ]
+  ) {
+    for (
+      const schema of [
+        foreign as unknown as z.ZodTypeAny,
+        z.object({ a: foreign as unknown as z.ZodTypeAny }),
+      ]
+    ) {
+      assertEquals(
+        parseEffects(schema),
+        { transforms: true, moves: true, changes: true, unreadable: true },
+      );
+    }
+  }
+  const node: z.ZodTypeAny = z.object({
+    next: z.lazy((): z.ZodTypeAny => node.optional()),
+  });
+  assertEquals(
+    parseEffects(node),
+    { transforms: false, moves: false, changes: false, unreadable: false },
   );
 });

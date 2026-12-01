@@ -364,3 +364,116 @@ Deno.test("isSensitiveArgument property: names every argument the value walk rep
     { numRuns: 500 },
   );
 });
+
+type Wrap = (schema: z.ZodTypeAny) => z.ZodTypeAny;
+
+const asText = (value: unknown) =>
+  typeof value === "object" && value !== null
+    ? String(Object.values(value)[0])
+    : String(value);
+
+const arbFieldGlobal = fc.constantFrom<z.ZodTypeAny>(
+  z.string(),
+  z.string().trim().toLowerCase(),
+  z.coerce.string(),
+  z.any(),
+  z.any().overwrite((v) => ({ token: asText(v) })),
+  z.unknown().overwrite((v) => asText(v)),
+  z.string().catch((c) => asText(c.input)),
+  z.object({ plain: z.any(), token: z.any() }).partial().overwrite((v) => ({
+    token: v.plain ?? v.token,
+  })),
+  z.object({ token: z.string() }).catch((c) => ({ token: asText(c.input) })),
+  z.record(z.string().toLowerCase(), z.any()),
+  z.any().transform((v) => ({ token: asText(v) })),
+  z.preprocess((v) => asText(v), z.string()),
+  z.object({ kind: z.string().toLowerCase(), token: z.any() }),
+  z.object({
+    kind: z.string().transform((kind) => kind.toLowerCase()),
+    token: z.any(),
+  }),
+  z.object({ token: z.any() }),
+);
+
+const arbWrap = fc.constantFrom<Wrap>(
+  (schema) => schema,
+  (schema) => schema.optional(),
+  (schema) => schema.nullable(),
+  (schema) => schema.readonly(),
+  (schema) => z.union([z.boolean(), schema]),
+);
+
+const arbRootGlobal = fc.tuple(arbFieldGlobal, arbWrap).chain(
+  ([field, wrap]) =>
+    fc.constantFrom<z.ZodTypeAny>(
+      z.object({ v: wrap(field) }),
+      wrap(z.object({ v: field })),
+      z.looseObject({}).overwrite((all) => ({ v: Object.values(all)[0] })),
+      z.looseObject({ v: field }).transform((all) => ({ ...all })),
+      z.record(z.string().toLowerCase(), field),
+      z.object({ v: z.string() }).catch((c) => ({ v: asText(c.input) })),
+    ),
+);
+
+const arbMarked = fc.constantFrom<z.ZodTypeAny>(
+  z.object({ v: z.string().meta({ sensitive: true }) }),
+  z.object({ v: z.object({ token: z.string().meta({ sensitive: true }) }) }),
+  z.object({ v: z.union([z.number(), z.string().meta({ sensitive: true })]) }),
+  z.object({
+    v: z.discriminatedUnion("kind", [
+      z.object({
+        kind: z.literal("a"),
+        token: z.string().meta({ sensitive: true }),
+      }),
+      z.object({ kind: z.literal("A"), token: z.string() }),
+    ]),
+  }),
+  z.object({
+    v: z.union([
+      z.object({
+        kind: z.literal("a").default("a"),
+        token: z.string().meta({ sensitive: true }),
+      }),
+      z.object({ kind: z.literal("A"), token: z.string() }),
+    ]),
+  }),
+);
+
+const arbHeld = fc.constantFrom<unknown>(
+  CANARY,
+  { plain: CANARY },
+  { token: CANARY },
+  { TOKEN: CANARY },
+  { kind: "A", token: CANARY },
+  { kind: "a", token: CANARY },
+).chain((value) =>
+  fc.constantFrom("v", "V", "other").map((name) => ({ [name]: value }))
+);
+
+// only marked places of arbMarked: a plain member is the one tagged A
+function deliversCanary(parsed: unknown): boolean {
+  const v = (parsed as { v: unknown }).v;
+  if (v === CANARY) return true;
+  const { kind, token } = v as { kind?: string; token?: unknown };
+  return kind !== "A" && token === CANARY;
+}
+
+Deno.test("refusedSensitivePaths property: a literal that really reaches a method's sensitive argument through the parse of the globals is refused", () => {
+  let reached = 0;
+  fc.assert(
+    fc.property(arbRootGlobal, arbMarked, arbHeld, (globals, method, held) => {
+      const parsed = globals.safeParse(held);
+      const run = parsed.success ? method.safeParse(parsed.data) : parsed;
+      if (!run.success || !deliversCanary(run.data)) return;
+      reached++;
+      const refused = refusedSensitivePaths(
+        behavior({ globalArguments: held }),
+        typeOf(method, globals),
+      );
+      assert(refused.length > 0, JSON.stringify(held));
+      for (const path of refused) assert(!path.includes(CANARY), path);
+    }),
+    { numRuns: 4000 },
+  );
+  assert(reached > 100, `${reached}`);
+});
