@@ -549,7 +549,7 @@ function asRecord(value: unknown): Record<string, unknown> {
   return isRecord(value) ? value : { value };
 }
 
-// the action route's own body limit, so MCP takes no more than the CLI's path
+// held to what the CLI's HTTP action path accepts
 function oversizedArgument(
   value: unknown,
   name: string,
@@ -589,7 +589,6 @@ function logResult(runId: string, payload: unknown): Record<string, unknown> {
   return { runId, ...keptLines(lines) };
 }
 
-/** whole lines from the end, as many as fit the byte limit */
 export function keptLines(
   lines: readonly string[],
 ): { lines: string[]; truncated: boolean } {

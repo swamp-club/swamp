@@ -224,10 +224,6 @@ export function createMcpRoute(deps: McpRouteDeps): McpRoute {
   };
 }
 
-/**
- * a follower runs no write: a tools/call naming a write tool goes whole to the
- * leader's /mcp, carrying the issuer the caller's token was bound to
- */
 async function forwardWriteToLeader(
   deps: McpRouteDeps,
   req: Request,
@@ -416,7 +412,7 @@ async function dispatchServeRequest(
   // a write carries on past a disconnect, as on the action route
   const abandon = () => reply.close(1001, "client disconnected");
   if (!writes) call.signal.addEventListener("abort", abandon, { once: true });
-  // not awaited on purpose: its finally always settles the answer
+  // never awaited: its finally always settles the answer, and the deadline bounds the wait
   void (async () =>
     await (deps.dispatch ?? handleMessage)(
       socket,

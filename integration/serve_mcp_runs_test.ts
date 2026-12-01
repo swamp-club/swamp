@@ -395,7 +395,6 @@ test("each tool refuses a member whose grants lack its action, and leaves the ru
     const call = callIn("modern");
     const gated = await startGated(call, repo, ctx);
 
-    // reader may read but not run, approve or signal
     const runRefused = await call(
       "workflow_run",
       { workflow: gated.name },
@@ -429,7 +428,6 @@ test("each tool refuses a member whose grants lack its action, and leaves the ru
       "suspended",
     );
 
-    // nobody has no grant: reads hide the run or list nothing
     for (const name of ["workflow_run_get", "workflow_run_logs"]) {
       const hidden = await call(name, { runId: gated.runId }, "nobody");
       assertEquals(hidden.content[0].text, HIDDEN_RUN_TEXT, name);
@@ -499,7 +497,6 @@ const READ_ONLY_CEILING: IntegrationLookup = {
 test("an MCP client's ceiling that leaves out run, approve and signal blocks them though the member's grants allow them", async () => {
   await withServeRepo(async (repo) => {
     resetRateLimitState();
-    // the run to decide is started under the widest ceiling
     const open = createServeCtx(repo, [EVERY_ACTION], { detached: true });
     const gated = await startGated(
       callerOf(routeFor(open), "modern"),
