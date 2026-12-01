@@ -248,11 +248,25 @@ async function withFollower(
 
         let late: string | undefined;
         if (options.compact === true) {
-          const run = await v3DatastoreFor(repos.repoA, {
+          // the commands stamped their commits now, inside the policy's time
+          // floor, so the fold keeps the newest 2,500 by count alone
+          const store = v3DatastoreFor(repos.repoA, {
             type: "filesystem",
             path: datastorePath,
-          }).compactHistoryNow(new AbortController().signal);
-          assert(run.due, "the history is long enough to compact");
+          }).commitStore;
+          const { through } = await store.compactionStatus({
+            commits: 2_500,
+            since: "9999-12-31T00:00:00.000Z",
+          });
+          assert(
+            through !== undefined,
+            "the history is long enough to compact",
+          );
+          const fence = store.writerFence();
+          await store.compactHistory(
+            through,
+            fence === undefined ? {} : { fence },
+          );
           late = await mint(`late-${crypto.randomUUID().slice(0, 8)}`);
         }
 

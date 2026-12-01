@@ -631,7 +631,7 @@ Deno.test("openV3Datastore: a compaction stopped between batches keeps what it f
   });
 });
 
-Deno.test("openV3Datastore: compactIfDue folds commits written past the 2 h floor once 500 lie below the newest 2,500, and a retry of a folded commit is still a duplicate (swamp-club#3916)", async () => {
+Deno.test("openV3Datastore: compactIfDue folds commits older than the time floor once 500 lie below the newest 2,500, never commits written moments ago, and a retry of a folded commit is still a duplicate (swamp-club#3916, swamp-club#5222)", async () => {
   await withTempDir(async (dir) => {
     const datastorePath = join(dir, "datastore");
     await initializeV3Datastore(datastorePath, "test");
@@ -671,6 +671,18 @@ Deno.test("openV3Datastore: compactIfDue folds commits written past the 2 h floo
         kind: "appended",
         seq: 3001,
       });
+
+      // more than 2,500 written moments ago: the time floor keeps them all
+      for (let seq = 3002; seq <= 6001; seq++) {
+        await handle.commitStore.append(
+          modelCommit(seq, [await savePut("a", seq), versionOp("a", seq)], {
+            at: new Date(now - 60_000).toISOString(),
+          }),
+        );
+      }
+      const recent = await handle.compactIfDue(signal());
+      assertEquals(recent?.compacted, 2501, "only the older commits fold");
+      assertEquals((await handle.describe()).storedCommits, 3000);
     } finally {
       await handle.close();
     }
