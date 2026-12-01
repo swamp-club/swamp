@@ -271,6 +271,27 @@ Deno.test("refusedSensitivePaths: a global that fills a method's sensitive argum
   );
 });
 
+Deno.test("refusedSensitivePaths: a key inside a global one schema marks whole is not named by another schema", () => {
+  const entries = z.object({ map: z.record(z.string(), sensitive()) });
+  const whole = z.object({
+    map: z.record(z.string(), z.string()).meta({ sensitive: true }),
+  });
+  const root = z.object({ other: z.string() }).meta({ sensitive: true });
+  const item = behavior({ globalArguments: { map: { hunter2: "x" } } });
+  for (
+    const [method, globals, expected] of [
+      [whole, entries, "globalArguments.map"],
+      [entries, whole, "globalArguments.map"],
+      [root, entries, "globalArguments"],
+    ] as [z.ZodTypeAny, z.ZodTypeAny, string][]
+  ) {
+    assertEquals(
+      refusedSensitivePaths(item, typeOf(method, globals)),
+      [expected],
+    );
+  }
+});
+
 Deno.test("refusedSensitivePaths: a pipe at the root judges each argument on its own", () => {
   const object = z.object({ token: sensitive(), region: z.string() });
   for (

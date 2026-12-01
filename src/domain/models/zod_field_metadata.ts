@@ -782,8 +782,8 @@ export function findValuesWithMetadata(
 }
 
 /**
- * reads the schema alone: whether a value under this top-level key can be, or
- * hold, one findValuesWithMetadata reports with rawInputs and reportRoot
+ * reads an object or record schema alone: whether a value under this top-level
+ * key can hold one findValuesWithMetadata reports with rawInputs and reportRoot
  */
 export function keyReachesMetadata(
   schema: z.ZodTypeAny,

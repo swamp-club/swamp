@@ -1366,6 +1366,22 @@ Deno.test("keyReachesMetadata: a key named like a prototype member is absent, an
   assertEquals(keyReachesMetadata(node, "child", isMarked), false);
 });
 
+Deno.test("findValuesWithMetadata: with rawInputs, a set or map that holds a marked field is reported whole", () => {
+  const marked = z.string().meta({ marked: true });
+  const schema = z.object({
+    set: z.set(marked),
+    map: z.map(z.string(), marked),
+    plain: z.set(z.string()),
+  });
+  const value = { set: ["a"], map: { k: "a" }, plain: ["a"] };
+  assertEquals(
+    findValuesWithMetadata(schema, value, isMarked, { rawInputs: true })
+      .map(({ keys }) => keys),
+    [["set"], ["map"]],
+  );
+  assertEquals(findValuesWithMetadata(schema, value, isMarked), []);
+});
+
 Deno.test("findValuesWithMetadata: fitsAny keeps the union members a value would rule out", () => {
   const schema = z.object({
     auth: z.union([

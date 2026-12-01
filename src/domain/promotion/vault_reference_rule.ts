@@ -67,10 +67,7 @@ const INPUTS_KEYWORDS: ReadonlySet<string> = new Set([
   "additionalProperties",
 ]);
 
-/**
- * The paths of a behavior that could carry a sensitive value in cleartext, and
- * none when it holds only vault references there. Never a value.
- */
+/** the paths that could carry a sensitive value in cleartext; never a value */
 export function refusedSensitivePaths(
   item: PromotionItem,
   type: BehaviorSchemas | undefined,
@@ -91,16 +88,14 @@ export function refusedSensitivePaths(
   };
 
   // a run fills a method argument from the global of its name, except for records
-  for (
-    const schema of [
+  refuse(refusedArguments(
+    [
       ...globalSchemas,
       ...methodSchemas.filter((schema) => !isRecordSchema(schema)),
-    ]
-  ) {
-    refuse(
-      refusedArguments(schema, behavior.globalArguments, "globalArguments"),
-    );
-  }
+    ],
+    behavior.globalArguments,
+    "globalArguments",
+  ));
 
   for (const [name, { arguments: args }] of Object.entries(behavior.methods)) {
     if (args === undefined || Object.keys(args).length === 0) continue;
@@ -110,7 +105,7 @@ export function refusedSensitivePaths(
       continue;
     }
     refuse(refusedArguments(
-      type.methods[name].arguments,
+      [type.methods[name].arguments],
       args,
       `${path}.arguments`,
     ));
@@ -125,11 +120,12 @@ export function refusedSensitivePaths(
 }
 
 function refusedArguments(
-  schema: ArgumentsSchema,
+  schemas: readonly ArgumentsSchema[],
   args: Record<string, unknown>,
   base: string,
 ): string[] {
-  const refused = findSensitiveArgumentValues(schema, args)
+  const refused = schemas
+    .flatMap((schema) => findSensitiveArgumentValues(schema, args))
     // arguments a root pipe may carry anywhere are judged one by one
     .flatMap<Pick<ValueWithMetadata, "keys" | "value">>((found) =>
       found.rawInput && found.keys.length === 0
