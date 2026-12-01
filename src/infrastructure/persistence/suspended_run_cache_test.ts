@@ -84,6 +84,7 @@ function harness(
     counts: 0,
     stats: [] as string[],
     checks: [] as string[],
+    batches: 0,
     correction: "agrees" as LineCorrection,
     noPosition: false,
     noIndex: false,
@@ -130,9 +131,14 @@ function harness(
       if (world.statError) return Promise.reject(world.statError);
       return Promise.resolve(records.get(runId) ?? null);
     },
-    correctLine: (_workflowId, runId) => {
-      world.checks.push(runId);
-      return Promise.resolve(world.correction);
+    correctLines: (_workflowId, lineStatuses) => {
+      world.batches++;
+      world.checks.push(...lineStatuses.keys());
+      return Promise.resolve(
+        new Map(
+          [...lineStatuses.keys()].map((id) => [id, world.correction]),
+        ),
+      );
     },
   }, { now: () => world.now, maxRuns: options.maxRuns });
 
@@ -412,6 +418,7 @@ Deno.test("SuspendedRunCache: every stale line is corrected in one pass, and one
   h.seed(put(A, "suspended"), put(B, "suspended"), put(C, "suspended"));
   assertEquals(await h.ids(), [A, B, C]);
   assertEquals([h.world.checks, h.world.loads], [[A, B, C], 2]);
+  assertEquals(h.world.batches, 1);
 
   const failing = harness();
   failing.seed(put(A, "running"));

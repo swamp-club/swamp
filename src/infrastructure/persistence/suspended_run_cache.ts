@@ -25,6 +25,7 @@ import {
   type RunIndexStamp,
   sameStamp,
 } from "./run_index_cache.ts";
+import { mapBounded, SCAN_CONCURRENCY } from "./scan_permits.ts";
 import {
   fingerprintMatches,
   isRacyStat,
@@ -72,12 +73,12 @@ export interface SuspendedRunSource {
     workflowId: string,
     runId: string,
   ): Promise<RecordFingerprint | undefined | null>;
-  correctLine(
+  /** every run given is answered for, with its lines corrected together */
+  correctLines(
     workflowId: string,
-    runId: string,
-    lineStatus: string,
+    lineStatuses: ReadonlyMap<string, string>,
     signal?: AbortSignal,
-  ): Promise<LineCorrection>;
+  ): Promise<ReadonlyMap<string, LineCorrection>>;
 }
 
 /** "failed" covers a record that could not be read and a line not written */
@@ -284,12 +285,19 @@ export class SuspendedRunCache {
     signal: AbortSignal | undefined,
   ): Promise<"done" | "pending" | "corrected"> {
     let pending = false;
-    let corrected = false;
-    let reads = 0;
-    for (const [id, run] of unfinished) {
-      signal?.throwIfAborted();
-      if (!isUuid(id)) continue;
-      const stat = await this.#statOf(workflowId, id);
+    const still = new Map<string, RecordFingerprint>();
+    const stats = await mapBounded(
+      [...unfinished.keys()].filter(isUuid),
+      SCAN_CONCURRENCY,
+      async (id) => ({
+        id,
+        statAt: this.#now(),
+        stat: await this.#statOf(workflowId, id),
+      }),
+      signal,
+    );
+    for (const { id, statAt, stat } of stats) {
+      const run = unfinished.get(id)!;
       if (stat === null) continue;
       if (stat === undefined) {
         pending = true;
@@ -301,24 +309,28 @@ export class SuspendedRunCache {
         run.checked = stat;
         continue;
       }
-      const still = run.seen !== undefined &&
-        fingerprintMatches(run.seen, stat) && !isRacyStat(stat, this.#now());
+      const heldStill = fingerprintMatches(run.seen, stat) &&
+        !isRacyStat(stat, statAt);
       run.seen = stat;
-      if (!still || reads === MAX_RECORD_CHECKS) {
-        pending = true;
-        continue;
-      }
-      reads++;
-      const { status } = run.entry;
-      const correction = await this.#source.correctLine(
-        workflowId,
-        id,
-        status,
-        signal,
-      );
-      if (correction === "corrected") corrected = true;
-      else if (correction === "failed") run.failed = stat;
-      else run.checked = stat;
+      if (heldStill && still.size < MAX_RECORD_CHECKS) still.set(id, stat);
+      else pending = true;
+    }
+    if (still.size === 0) return pending ? "pending" : "done";
+
+    const answers = await this.#source.correctLines(
+      workflowId,
+      new Map(
+        [...still.keys()].map((id) => [id, unfinished.get(id)!.entry.status]),
+      ),
+      signal,
+    );
+    let corrected = false;
+    for (const [id, stat] of still) {
+      const run = unfinished.get(id)!;
+      const answer = answers.get(id);
+      if (answer === "corrected") corrected = true;
+      else if (answer === "agrees") run.checked = stat;
+      else run.failed = stat;
     }
     if (corrected) return "corrected";
     return pending ? "pending" : "done";

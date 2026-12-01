@@ -4363,8 +4363,10 @@ save overtaken by another process's. When something changed, the cache stats the
 record of each run listed as `pending`, `running` or `interrupted`, reads one
 that has held still for a pass, outside the two-second window, and once per
 change, and corrects its line if the status differs. At most 64 records are read
-in a pass (`MAX_RECORD_CHECKS`), and what they showed is kept across a whole read. A check that fails is tried
-again after the next whole read, which a failure makes due. A stale line of an ended
+in a pass (`MAX_RECORD_CHECKS`), their lines are appended in one queued change,
+and what they showed is kept when the index is next read whole, unless it has to
+be repaired or rebuilt. A check that fails is tried again after the next whole
+read, which a failure makes due. A stale line of an ended
 run is left to a read of that run or to `swamp run doctor`. Only an index
 returned as read is followed, never one repaired or rebuilt, and the cache holds
 at most 250,000 runs, as the snapshots do.

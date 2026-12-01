@@ -316,11 +316,10 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
           workflowId as WorkflowId,
           runId as WorkflowRunId,
         )),
-      correctLine: (workflowId, runId, lineStatus, signal) =>
-        this.correctIndexLine(
+      correctLines: (workflowId, lineStatuses, signal) =>
+        this.correctIndexLines(
           workflowId as WorkflowId,
-          runId as WorkflowRunId,
-          lineStatus,
+          lineStatuses,
           signal,
         ),
     }, { now: runIndexClock });
@@ -2040,27 +2039,78 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
     return all.filter((s) => s.status === "suspended");
   }
 
+  /**
+   * the lines are appended in one queued change and no index is read: a save
+   * writes its record before it queues its line, so a record read in the queue
+   * is at least as new as every line already written
+   */
+  private async correctIndexLines(
+    workflowId: WorkflowId,
+    lineStatuses: ReadonlyMap<string, string>,
+    signal: AbortSignal | undefined,
+  ): Promise<Map<string, LineCorrection>> {
+    const answers = new Map<string, LineCorrection>();
+    const stale: WorkflowRunId[] = [];
+    for (const [id, lineStatus] of lineStatuses) {
+      signal?.throwIfAborted();
+      const runId = id as WorkflowRunId;
+      const run = await this.findForCorrection(workflowId, runId);
+      if (run && run.status !== lineStatus) stale.push(runId);
+      answers.set(id, run?.status === lineStatus ? "agrees" : "failed");
+    }
+    if (stale.length === 0) return answers;
+    signal?.throwIfAborted();
+    const indexDir = this.getLocalIndexDir(workflowId);
+    try {
+      await withIndexQueue(indexDir, async () => {
+        const lines: RunIndexLine[] = [];
+        for (const runId of stale) {
+          signal?.throwIfAborted();
+          const path = this.getPath(workflowId, runId);
+          const statAt = this.now();
+          const before = await statRecord(path);
+          const run = await this.findForCorrection(workflowId, runId);
+          const after = await statRecord(path);
+          if (!run) continue;
+          const summary = parseWorkflowRunSummary(run.toPersistedData());
+          lines.push({
+            id: runId,
+            entry: indexEntryOf(
+              summary,
+              sameFingerprint(before, after, statAt),
+            ),
+          });
+        }
+        if (lines.length === 0) return;
+        signal?.throwIfAborted();
+        await this.appendIndexLines(
+          this.getRunsDir(workflowId),
+          indexDir,
+          lines,
+          false,
+        );
+        for (const { id } of lines) answers.set(id, "corrected");
+      });
+    } catch (error) {
+      signal?.throwIfAborted();
+      logger
+        .warn`Failed to correct ${stale.length} run index lines of workflow ${workflowId}: ${error}`;
+    }
+    return answers;
+  }
+
   /** a record that cannot be read is left to the reads that report it */
-  private async correctIndexLine(
+  private async findForCorrection(
     workflowId: WorkflowId,
     runId: WorkflowRunId,
-    lineStatus: string,
-    signal: AbortSignal | undefined,
-  ): Promise<LineCorrection> {
-    let run: WorkflowRun | null;
+  ): Promise<WorkflowRun | null> {
     try {
-      run = await this.findById(workflowId, runId);
+      return await this.findById(workflowId, runId);
     } catch (error) {
       logger
         .debug`Could not check the index line of run ${runId} of workflow ${workflowId}: ${error}`;
-      return "failed";
+      return null;
     }
-    if (!run) return "failed";
-    if (run.status === lineStatus) return "agrees";
-    signal?.throwIfAborted();
-    return await this.repairIndexEntry(workflowId, run)
-      ? "corrected"
-      : "failed";
   }
 
   private async listByStatus(
@@ -2617,12 +2667,12 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
   private async repairIndexEntry(
     workflowId: WorkflowId,
     run: WorkflowRun,
-  ): Promise<boolean> {
+  ): Promise<void> {
     const indexDir = this.getLocalIndexDir(workflowId);
     try {
       const seen = await readRunIndex(indexDir);
-      if (!seen || !indexEntryDiffers(seen, run)) return false;
-      return await withIndexQueue(indexDir, async () => {
+      if (!seen || !indexEntryDiffers(seen, run)) return;
+      await withIndexQueue(indexDir, async () => {
         // save() writes the record before it queues its entry, so this read
         // is at least as new as every entry already written.
         const path = this.getPath(workflowId, run.id);
@@ -2631,9 +2681,7 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
         const current = await this.findById(workflowId, run.id);
         const after = await statRecord(path);
         const result = await readRunIndex(indexDir);
-        if (!current || !result || !indexEntryDiffers(result, current)) {
-          return false;
-        }
+        if (!current || !result || !indexEntryDiffers(result, current)) return;
         const summary = parseWorkflowRunSummary(current.toPersistedData());
         await this.appendIndexLines(this.getRunsDir(workflowId), indexDir, [{
           id: current.id,
@@ -2642,11 +2690,9 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
             sameFingerprint(before, after, statAt),
           ),
         }], false);
-        return true;
       });
     } catch (error) {
       logger.warn`Failed to repair run index entry for ${run.id}: ${error}`;
-      return false;
     }
   }
 }

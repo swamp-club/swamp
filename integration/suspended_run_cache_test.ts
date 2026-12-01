@@ -260,6 +260,55 @@ for (const layout of ["beside", "elsewhere"] as const) {
   });
 }
 
+Deno.test("suspended runs: many stale lines are corrected with one whole read of the index", async () => {
+  await withCheckout("beside", async (c) => {
+    const runs: WorkflowRun[] = [];
+    for (let i = 0; i < 10; i++) runs.push(await c.save(started(c.workflow)));
+    const stale = (await readRunIndex(c.indexDir))!.entries;
+    for (const run of runs) {
+      run.suspend();
+      await c.save(run);
+    }
+    await appendRunIndexLines(
+      c.indexDir,
+      runs.map((run) => ({ id: run.id, entry: stale[run.id] })),
+      { create: false },
+    );
+    assertEquals(await c.suspended(), []);
+    assertEquals(await c.suspended(), []);
+    const expected = runs.map((run) => run.id as string).sort();
+    const work = await workOf(async () => {
+      assertEquals(await c.suspended(), expected);
+    });
+    assertEquals(work.indexReads, 1);
+  });
+});
+
+Deno.test({
+  name:
+    "suspended runs: lines that cannot be written are tried again after the next whole read",
+  ignore: Deno.build.os === "windows" || Deno.uid() === 0,
+  fn: async () => {
+    await withCheckout("beside", async (c) => {
+      const run = await c.save(started(c.workflow));
+      const entry = (await readRunIndex(c.indexDir))!.entries[run.id];
+      run.suspend();
+      await c.save(run);
+      await appendRunIndexLines(c.indexDir, [{ id: run.id, entry }], {
+        create: false,
+      });
+      const path = getIndexPath(c.indexDir);
+      await Deno.chmod(path, 0o444);
+      for (let i = 0; i < 4; i++) assertEquals(await c.suspended(), []);
+      await Deno.chmod(path, 0o644);
+      c.clock.aheadMs += SUSPENDED_RUNS_REVALIDATE_MS;
+      await c.suspended();
+      await c.suspended();
+      assertEquals(await c.suspended(), [run.id]);
+    });
+  },
+});
+
 Deno.test("suspended runs: a record with no line is found at once where records are kept elsewhere, and once the interval has passed beside the index", async () => {
   for (const layout of ["beside", "elsewhere"] as const) {
     await withCheckout(layout, async (c) => {
