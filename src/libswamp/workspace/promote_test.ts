@@ -79,6 +79,7 @@ function collection(
 
 const LOCAL_COPY: LocalCopyReport = {
   status: "compared",
+  directory: "/cache/config",
   differing: ["workflows/workflow-a.yaml"],
   missing: [],
 };

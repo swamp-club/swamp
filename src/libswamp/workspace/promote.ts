@@ -68,13 +68,13 @@ import {
   parseWorkspaceNameWithCode,
 } from "./workspace_store.ts";
 
-/** how the files a promote reads compare with the datastore's */
 export interface LocalCopyReport {
-  /** "unchecked" is a provider that cannot be asked for one file */
+  /** "unchecked" has no copy, or a provider that cannot be asked for one file */
   readonly status: "not_applicable" | "unchecked" | "compared";
-  /** paths within the config tier */
+  /** the config tier the paths are in; null unless compared */
+  readonly directory: string | null;
   readonly differing: readonly string[];
-  /** paths within the config tier that the datastore lacks */
+  /** not in the datastore */
   readonly missing: readonly string[];
 }
 

@@ -224,7 +224,12 @@ async function openWorkspace(
   });
   const { lockfilePath, active } = resolveManagedConfigPaths(repoDir, marker);
   let localCopy = (): Promise<LocalCopyReport> =>
-    Promise.resolve({ status: "not_applicable", differing: [], missing: [] });
+    Promise.resolve({
+      status: "not_applicable",
+      directory: null,
+      differing: [],
+      missing: [],
+    });
   if (active && !markerSaysV3(marker)) {
     const config = datastoreResolver.config();
     const configDir = dirname(lockfilePath);

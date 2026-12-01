@@ -61,7 +61,12 @@ function data(
     serverName: "edge",
     address: "https://serve.example/w/edge",
     record: "absent",
-    localCopy: { status: "compared", differing: [], missing: [] },
+    localCopy: {
+      status: "compared",
+      directory: "/cache/config",
+      differing: [],
+      missing: [],
+    },
     items,
     reloadMayFollow: false,
     replacedExtensions: [],
@@ -80,6 +85,7 @@ Deno.test("workspacePromoteLines: names each file that differs, and what either 
   const out = text(data([], {
     localCopy: {
       status: "compared",
+      directory: "/cache/config",
       differing: ["models/a\x1b[31m.yaml"],
       missing: ["workflows/workflow-b.yaml"],
     },
@@ -90,11 +96,24 @@ Deno.test("workspacePromoteLines: names each file that differs, and what either 
     out,
     "workflows/workflow-b.yaml  is not in the datastore",
   );
-  assertStringIncludes(out, "Copy it aside first");
+  assertStringIncludes(out, "Copy them aside first");
   assertStringIncludes(out, `swamp datastore sync --pull${REPO_TARGET}\n`);
-  assertStringIncludes(out, "replaces a local edit");
+  assertStringIncludes(out, "in /cache/config\n");
+  assertStringIncludes(out, "whole datastore");
+  assertStringIncludes(out, "replacing local edits");
   assertStringIncludes(out, `swamp datastore sync --push${REPO_TARGET}\n`);
-  assertStringIncludes(out, "may replace a newer one");
+  assertStringIncludes(out, "may replace newer ones");
+  assertStringIncludes(out, "save that one again through swamp");
+  const unchecked = text(data([], {
+    localCopy: {
+      status: "unchecked",
+      directory: null,
+      differing: [],
+      missing: [],
+    },
+  }));
+  assertStringIncludes(unchecked, "The local copy was not compared");
+  assertEquals(unchecked.includes("datastore sync"), false);
 });
 
 Deno.test("workspacePromoteLines: groups what would be sent, what would not and what is in sync", () => {
@@ -183,7 +202,12 @@ Deno.test("workspacePromoteLines: no text from either side reaches the terminal 
       }),
     ], {
       replacedExtensions: [bad],
-      localCopy: { status: "compared", differing: [bad], missing: [bad] },
+      localCopy: {
+        status: "compared",
+        directory: bad,
+        differing: [bad],
+        missing: [bad],
+      },
     }),
     REPO_TARGET,
   );

@@ -19,6 +19,7 @@
 
 import { walk } from "@std/fs";
 import { join, relative, SEPARATOR } from "@std/path";
+import { SYNC_TIMEOUT_ENV_VAR } from "../domain/datastore/datastore_config.ts";
 import type { DatastoreSyncService } from "../domain/datastore/datastore_sync_service.ts";
 import { assertSafePath } from "../infrastructure/persistence/safe_path.ts";
 import { mapBounded } from "../infrastructure/persistence/scan_permits.ts";
@@ -51,44 +52,64 @@ export async function compareLocalCopy(
   copy: LocalCopy,
 ): Promise<LocalCopyReport> {
   const { service, cachePath, namespace, configDir } = copy;
+  const none = { directory: null, differing: [], missing: [] };
   if (cachePath !== undefined && escapesRoot(relative(cachePath, configDir))) {
-    return { status: "not_applicable", differing: [], missing: [] };
+    return { status: "not_applicable", ...none };
   }
   if (cachePath === undefined || service?.fetchContent === undefined) {
-    return { status: "unchecked", differing: [], missing: [] };
+    return { status: "unchecked", ...none };
   }
   const fetchContent = service.fetchContent.bind(service);
   const files = await collectedFiles(copy);
   const differing: string[] = [];
   const missing: string[] = [];
+  const compare = async (path: string, signal: AbortSignal) => {
+    const local = await readIfThere(path);
+    if (local === undefined) return;
+    let remote: Uint8Array | null | undefined;
+    try {
+      remote = await fetchContent(slashed(relative(cachePath, path)), {
+        ...(namespace ? { namespace } : {}),
+        signal,
+      });
+    } catch (error) {
+      throw datastoreUnreachable(error);
+    }
+    const shown = slashed(relative(configDir, path));
+    // a provider may answer undefined for a file it lacks
+    if (remote === null || remote === undefined) missing.push(shown);
+    else if (!sameBytes(local, remote)) differing.push(shown);
+  };
   await withinDeadline(
     copy.timeoutMs,
-    (signal) =>
-      mapBounded(files, FETCHES_AT_ONCE, async (path) => {
-        const local = await readIfThere(path);
-        if (local === undefined) return;
-        let remote: Uint8Array | null;
-        try {
-          remote = await fetchContent(slashed(relative(cachePath, path)), {
-            ...(namespace ? { namespace } : {}),
-            signal,
-          });
-        } catch (error) {
-          throw datastoreUnreachable(error);
-        }
-        const shown = slashed(relative(configDir, path));
-        if (remote === null) missing.push(shown);
-        else if (!sameBytes(local, remote)) differing.push(shown);
-      }, signal),
+    (deadline) => {
+      // mapBounded raises a failure only once every started call has settled
+      const failed = Promise.withResolvers<never>();
+      const stop = new AbortController();
+      const signal = AbortSignal.any([deadline, stop.signal]);
+      return Promise.race([
+        failed.promise,
+        mapBounded(files, FETCHES_AT_ONCE, async (path) => {
+          try {
+            await compare(path, signal);
+          } catch (error) {
+            failed.reject(error);
+            stop.abort(error);
+            throw error;
+          }
+        }, signal),
+      ]);
+    },
+    `For a slow datastore, raise ${SYNC_TIMEOUT_ENV_VAR} or its syncTimeoutMs.`,
   );
   return {
     status: "compared",
+    directory: configDir,
     differing: differing.sort(comparePathsBySegment),
     missing: missing.sort(comparePathsBySegment),
   };
 }
 
-/** the files the collection reads, and no others */
 async function collectedFiles(
   { configDir, lockfilePath, repoDir }: LocalCopy,
 ): Promise<string[]> {
@@ -109,7 +130,9 @@ async function definitionFiles(
     const path = join(dir, entry.name);
     if (entry.isDirectory) {
       await definitionFiles(path, repoDir, files);
-    } else if (entry.name.endsWith(".yaml")) {
+    } else if (
+      (entry.isFile || entry.isSymlink) && entry.name.endsWith(".yaml")
+    ) {
       if (entry.isSymlink && !await isSafe(path, repoDir)) continue;
       files.push(path);
     }
@@ -157,7 +180,10 @@ async function readIfThere(path: string): Promise<Uint8Array | undefined> {
   try {
     return await Deno.readFile(path);
   } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return undefined;
+    if (
+      error instanceof Deno.errors.NotFound ||
+      error instanceof Deno.errors.IsADirectory
+    ) return undefined;
     throw error;
   }
 }

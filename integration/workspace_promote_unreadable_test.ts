@@ -252,6 +252,7 @@ Deno.test("workspace promote: an edit that was not published is kept when the re
     assertEquals(data.items.map(({ key }) => key), ["workflow:nightly"]);
     assertEquals(data.localCopy, {
       status: "compared",
+      directory: join(cache, "config"),
       differing: [`workflows/workflow-${WORKFLOW_ID}.yaml`],
       missing: [],
     });
@@ -310,6 +311,7 @@ Deno.test("workspace promote: a copy the same as its datastore has nothing to re
       };
       assertEquals(await report(), {
         status: "compared",
+        directory: join(cache, namespace ?? "", "config"),
         differing: [],
         missing: [`workflows/workflow-${WORKFLOW_ID}.yaml`],
       });
@@ -318,11 +320,69 @@ Deno.test("workspace promote: a copy the same as its datastore has nothing to re
       await here.pushChanged(options);
       assertEquals(await report(), {
         status: "compared",
+        directory: join(cache, namespace ?? "", "config"),
         differing: [],
         missing: [],
       });
     });
   }
+});
+
+Deno.test("workspace promote: the files compared are the ones the items are read from", async () => {
+  await withManagedRemote(async ({ f, cache, answer }) => {
+    const config = (path: string) => join(cache, "config", path);
+    const behavior = (name: string) =>
+      stringifyYaml({
+        id: crypto.randomUUID(),
+        name,
+        version: 1,
+        tags: {},
+        globalArguments: {},
+      });
+    const vault = (name: string) =>
+      stringifyYaml({
+        id: crypto.randomUUID(),
+        name,
+        type: "local_encryption",
+        config: {},
+        createdAt: "2026-01-01T00:00:00.000Z",
+      });
+    const named = (name: string) =>
+      workflow("w").replace(WORKFLOW_ID, crypto.randomUUID())
+        .replace("nightly", name);
+    for (
+      const [path, text] of [
+        ["models/test/deep/a.yaml", behavior("read")],
+        ["models/test/deep/b.yml", behavior("left-out")],
+        ["vaults/local_encryption/a.yaml", vault("read")],
+        ["vaults/local_encryption/b.yml", vault("left-out")],
+        ["workflows/workflow-a.yaml", named("read")],
+        ["workflows/other.yaml", named("left-out")],
+        ["workflows/nested/workflow-b.yaml", named("left-out-too")],
+      ]
+    ) await write(config(path), text);
+    const asked: string[] = [];
+    answer((path) => {
+      asked.push(path);
+      return Promise.resolve(null);
+    });
+    const { data, error } = await f.promote();
+    assert(data, String(error));
+    assertEquals(
+      data.items.map(({ key }) => key).toSorted(),
+      ["behavior:read", "vault:read", "workflow:read"],
+    );
+    assertEquals(data.localCopy.missing, [
+      "models/test/deep/a.yaml",
+      "vaults/local_encryption/a.yaml",
+      "workflows/workflow-a.yaml",
+    ]);
+    // the first is the reach probe
+    assertEquals(
+      asked.slice(1).toSorted(),
+      data.localCopy.missing.map((path) => `config/${path}`),
+    );
+  });
 });
 
 Deno.test("workspace promote: a read of the datastore that fails after the first stops before the host is asked", async () => {

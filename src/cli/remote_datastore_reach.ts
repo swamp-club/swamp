@@ -64,6 +64,7 @@ export function datastoreUnreachable(error: unknown): UserError {
 export async function withinDeadline<T>(
   timeoutMs: number,
   fn: (signal: AbortSignal) => Promise<T>,
+  hint?: string,
 ): Promise<T> {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -73,7 +74,9 @@ export async function withinDeadline<T>(
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
           const late = datastoreUnreachable(
-            new Error(`no answer after ${timeoutMs}ms`),
+            new Error(
+              `no answer after ${timeoutMs}ms${hint ? `. ${hint}` : ""}`,
+            ),
           );
           reject(late);
           controller.abort(late);

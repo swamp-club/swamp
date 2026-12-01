@@ -305,7 +305,6 @@ export async function parseDatastoreEnvVar(
   };
 }
 
-/** the marker's repoId with its expression resolved */
 export async function resolveRepoId(
   repoId: string | undefined,
   repoDir: string,

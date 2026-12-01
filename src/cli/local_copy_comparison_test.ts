@@ -105,7 +105,7 @@ Deno.test("compareLocalCopy: asks for the files the collection reads and no othe
 });
 
 Deno.test("compareLocalCopy: tells the same, a differing and a missing file apart, byte for byte", async () => {
-  await withCopy(COLLECTED, async (copy) => {
+  await withCopy(COLLECTED, async (copy, cache) => {
     const remote: Record<string, string> = {
       "config/upstream_extensions.json": "{}",
       "config/models/a.yaml": "A",
@@ -120,6 +120,7 @@ Deno.test("compareLocalCopy: tells the same, a differing and a missing file apar
       ),
       {
         status: "compared",
+        directory: join(cache, "config"),
         differing: ["models/a.yaml", "models/x/y/b.yaml"],
         missing: ["workflows/workflow-1.yaml"],
       },
@@ -154,7 +155,7 @@ Deno.test("compareLocalCopy: asks for a bounded number of files at once", async 
       return encode("a");
     }));
     assertEquals(total, 40);
-    assertEquals(most <= 8, true, `${most} at once`);
+    assertEquals(most > 1 && most <= 8, true, `${most} at once`);
   });
 });
 
@@ -175,6 +176,44 @@ Deno.test("compareLocalCopy: a read that fails is an unreachable datastore", asy
       );
       assertEquals(error.code, "datastore_unreachable");
     }
+  });
+});
+
+Deno.test("compareLocalCopy: a read that fails is told at once, while another never answers", async () => {
+  await withCopy(COLLECTED, async (copy) => {
+    let aborted = false;
+    let first = true;
+    await assertRejects(
+      () =>
+        compareLocalCopy(copy((_path, options) => {
+          if (first) {
+            first = false;
+            options?.signal?.addEventListener("abort", () => {
+              aborted = true;
+            });
+            return new Promise(() => {});
+          }
+          return Promise.reject(new Error("access denied"));
+        })),
+      UserError,
+      "access denied",
+    );
+    assertEquals(aborted, true);
+  });
+});
+
+Deno.test("compareLocalCopy: a link to a directory is left out, and an undefined answer is a missing file", async () => {
+  await withCopy({ "models/a.yaml": "a" }, async (copy, cache) => {
+    await Deno.mkdir(join(cache, "config", "models", "dir"));
+    await Deno.symlink(
+      join(cache, "config", "models", "dir"),
+      join(cache, "config", "models", "dir.yaml"),
+      { type: "dir" },
+    );
+    const report = await compareLocalCopy(
+      copy(() => Promise.resolve(undefined as unknown as null)),
+    );
+    assertEquals(report.missing, ["models/a.yaml"]);
   });
 });
 
@@ -199,7 +238,7 @@ Deno.test("compareLocalCopy: one deadline holds for a provider that never answer
 Deno.test("compareLocalCopy: nothing is compared without fetchContent, a cache, or config in the cache", async () => {
   await withCopy(COLLECTED, async (copy, cache) => {
     const fetchContent: Fetch = () => Promise.reject(new Error("asked"));
-    const none = { differing: [], missing: [] };
+    const none = { directory: null, differing: [], missing: [] };
     assertEquals(await compareLocalCopy(copy()), {
       status: "unchecked",
       ...none,

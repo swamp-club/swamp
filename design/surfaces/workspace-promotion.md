@@ -597,8 +597,9 @@ lockfile) is then compared byte for byte with the datastore's, through
 `fetchContent`, a few at a time and under one deadline
 (`src/cli/local_copy_comparison.ts`). A file that differs or that the datastore
 lacks is named. One that is behind and one that was never published cannot be
-told apart, so neither a pull nor a push is called the safe way out. A read that
-fails stops the command. A v3 workspace's copy catches up on any read, and config
+told apart, so neither a pull nor a push is called the safe way out. A push may
+not send a file edited by hand, which the message says. A read that fails stops
+the command at once. A v3 workspace's copy catches up on any read, and config
 kept outside the datastore has nothing to compare with.
 
 A file startup

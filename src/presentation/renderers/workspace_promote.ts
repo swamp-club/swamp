@@ -133,26 +133,37 @@ function itemLines(item: PromotedItem, mark: string, text: string): string[] {
 }
 
 function localCopyLines(
-  { differing, missing }: LocalCopyReport,
+  { status, directory, differing, missing }: LocalCopyReport,
   repoTarget: string,
 ): string[] {
+  if (status === "unchecked") {
+    return [
+      "",
+      yellow("The local copy was not compared with the workspace's datastore."),
+    ];
+  }
   if (differing.length === 0 && missing.length === 0) return [];
   return [
     "",
     yellow("The local copy differs from the workspace's datastore:"),
+    ...(directory === null ? [] : [dim(`  in ${shown(directory)}`)]),
     ...differing.map((path) => `${yellow("!")} ${shown(path)}  differs`),
     ...missing.map((path) =>
       `${yellow("!")} ${shown(path)}  is not in the datastore`
     ),
-    "Such a file is behind the datastore, or holds an edit that was never published; the two cannot be told apart. Copy it aside first, since either way can lose a version:",
+    "Each is behind the datastore, or holds an edit that was never published; the two cannot be told apart. Copy them aside first, since either command acts on the whole datastore and can lose a version:",
     `  swamp datastore sync --pull${repoTarget}`,
-    dim("    takes the datastore's, and replaces a local edit"),
+    dim(
+      "    takes the datastore's, replacing local edits. A file the datastore lacks may stay or be removed",
+    ),
     `  swamp datastore sync --push${repoTarget}`,
-    dim("    publishes the local one, and may replace a newer one there"),
+    dim(
+      "    publishes the local ones, and may replace newer ones there. It may not send a file edited by hand: save that one again through swamp",
+    ),
   ];
 }
 
-/** repoTarget is the flag that points a command at the workspace's folder */
+/** repoTarget is appended to a command as it is, with its leading space */
 export function workspacePromoteLines(
   data: WorkspacePromoteData,
   repoTarget: string,
