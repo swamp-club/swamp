@@ -944,12 +944,7 @@ export class DatastoreLockLeases {
       const leaderFence = this.#persistence?.leaderFence();
       if (leaderFence === undefined) return false;
       if (this.#covers(ttlMs)) return true;
-      const written = this.#written;
-      const longest = Math.max(
-        ttlMs,
-        this.#liveCommandTtlMs(),
-        written?.leaderFence === leaderFence ? written.ttlMs : 0,
-      );
+      const longest = Math.max(ttlMs, this.#liveCommandTtlMs());
       try {
         await grace.store.record({
           leaderFence,
