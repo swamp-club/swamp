@@ -19,6 +19,7 @@
 
 import { join } from "@std/path";
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
+import { unlockAndClose } from "./unlock_and_close.ts";
 
 // no .lock suffix, so no workspace's .<name>.lock or removal folder can be this file
 export const HOST_STATE_LOCK_FILE = ".host-lock";
@@ -63,8 +64,7 @@ export async function acquireHostStateLock(
     release() {
       if (released) return;
       released = true;
-      // closing the handle drops the lock too
-      file.close();
+      unlockAndClose(file);
     },
   };
 }
