@@ -600,7 +600,7 @@ Deno.test("openV3Datastore: a compaction stopped between batches keeps what it f
       for (let seq = 1; seq <= 3500; seq++) {
         await handle.commitStore.append(
           modelCommit(seq, [await savePut("a", seq), versionOp("a", seq)], {
-            at: new Date(now - 60_000).toISOString(),
+            at: new Date(now - 3 * 60 * 60 * 1000).toISOString(),
           }),
         );
       }
@@ -631,7 +631,7 @@ Deno.test("openV3Datastore: a compaction stopped between batches keeps what it f
   });
 });
 
-Deno.test("openV3Datastore: compactIfDue folds commits written moments ago once 500 lie below the newest 2,500, and a retry of a folded commit is still a duplicate (swamp-club#3916)", async () => {
+Deno.test("openV3Datastore: compactIfDue folds commits written past the 2 h floor once 500 lie below the newest 2,500, and a retry of a folded commit is still a duplicate (swamp-club#3916)", async () => {
   await withTempDir(async (dir) => {
     const datastorePath = join(dir, "datastore");
     await initializeV3Datastore(datastorePath, "test");
@@ -644,7 +644,7 @@ Deno.test("openV3Datastore: compactIfDue folds commits written moments ago once 
     const signal = () => new AbortController().signal;
     const commit = async (seq: number) =>
       modelCommit(seq, [await savePut("a", seq), versionOp("a", seq)], {
-        at: new Date(now - 60_000).toISOString(),
+        at: new Date(now - 3 * 60 * 60 * 1000).toISOString(),
       });
     try {
       for (let seq = 1; seq <= 2999; seq++) {
@@ -690,7 +690,7 @@ Deno.test("openV3Datastore: compactHistoryNow says how far a history short of th
     const signal = () => new AbortController().signal;
     const commit = async (seq: number) =>
       modelCommit(seq, [await savePut("a", seq), versionOp("a", seq)], {
-        at: new Date(now - 60_000).toISOString(),
+        at: new Date(now - 3 * 60 * 60 * 1000).toISOString(),
       });
     try {
       for (let seq = 1; seq <= 2800; seq++) {
