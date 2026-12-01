@@ -17,18 +17,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { unguardedConsole } from "../../domain/models/console_guard.ts";
 import { runFileSink } from "../../infrastructure/logging/run_file_sink.ts";
+import { writeUnguardedLine } from "../../infrastructure/logging/unguarded_line.ts";
 
-/**
- * a method running in process swaps the global console, which would send this
- * line to stderr and into that method's logs, so it goes to stdout unguarded
- */
 export function writeServeJsonLine(line: string): void {
-  try {
-    unguardedConsole.log(runFileSink.redactActive(line));
-  } catch (error) {
-    // a host that stopped reading must not stop serve's shutdown partway
-    if (!(error instanceof Deno.errors.BrokenPipe)) throw error;
-  }
+  writeUnguardedLine(runFileSink.redactActive(line));
 }

@@ -202,6 +202,7 @@ Deno.test("serveCommand has hidden host-child options that serve daemon enable d
       "root-address",
       "root-listener",
       "hosted-workspace",
+      "json-log-lines",
     ]
   ) {
     const opt = serveCommand.getOptions(true).find((o) => o.name === name);

@@ -35,8 +35,12 @@ import {
 import { RUN_ID_PROPERTY, runFileSink } from "./run_file_sink.ts";
 import { initLogs, type InitLogsConfig } from "../tracing/mod.ts";
 import { createOtelLogRecordSink } from "./otel_log_sink.ts";
+import { writeUnguardedLine } from "./unguarded_line.ts";
 
 export { RUN_ID_PROPERTY, runFileSink } from "./run_file_sink.ts";
+
+/** records another serve logged, relayed by the host that runs it */
+export const RELAYED_LOG_CATEGORY = ["serve", "host", "child", "record"];
 
 export interface LoggingOptions {
   prettyOutput?: boolean;
@@ -258,14 +262,16 @@ export async function initializeLogging(
     otelSinks.push("otel");
   }
 
+  const localSinks: string[] = [];
   if (options.jsonMode && options.jsonLogLines) {
+    localSinks.push("jsonLines");
     sinks["jsonLines"] = createRedactingSink((record) =>
-      writeOutput(jsonLogLine(record))
+      writeUnguardedLine(jsonLogLine(record))
     );
     loggers.push({
       category: [],
       lowestLevel: logLevel,
-      sinks: ["jsonLines", ...otelSinks],
+      sinks: [...localSinks, ...otelSinks],
     });
   } else if (options.jsonMode) {
     // in JSON mode renderError is the single fatal emitter, so the root has no
@@ -277,10 +283,11 @@ export async function initializeLogging(
       sinks: [...otelSinks],
     });
   } else {
+    localSinks.push(options.prettyOutput ? "pretty" : "console");
     loggers.push({
       category: [],
       lowestLevel: logLevel,
-      sinks: [options.prettyOutput ? "pretty" : "console", ...otelSinks],
+      sinks: [...localSinks, ...otelSinks],
     });
   }
 
@@ -295,6 +302,15 @@ export async function initializeLogging(
     sinks,
     loggers: [
       ...loggers,
+      // the serve that logged a relayed record exports it itself
+      ...(otelSinks.length > 0
+        ? [{
+          category: RELAYED_LOG_CATEGORY,
+          lowestLevel: logLevel,
+          sinks: localSinks,
+          parentSinks: "override" as const,
+        }]
+        : []),
       {
         category: ["model", "method", "run"],
         lowestLevel: runLogLevel,

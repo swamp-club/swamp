@@ -263,14 +263,22 @@ wait). Observed states are `stopped`, `starting`, `ready`, `backoff` and
   takes, and a workspace whose repo raises its drain timeout is given a longer
   one.
 - A child not ready within a deadline is stopped, and that counts as a crash.
-- A child's stderr goes to the host's log, tagged with its workspace. Its last
-  lines are kept as the reason it exited.
+- A child's log records go to the host's log at their own level, tagged with
+  its serve, as do its stderr lines, at info. Its last stderr lines are kept as
+  the reason it exited; a log record is never part of that reason.
 
-**Children.** Each child is `swamp serve --json` in its repo folder, configured
+**Children.** Each child is `swamp serve --json --json-log-lines` in its repo folder, configured
 by that repo's own `serve.yaml`. The host adds `--host 127.0.0.1`, `--port 0`,
 `--address` with the child's public address, `--trusted-hosts` with the host's
 public name, `--trust-proxy` and `--exit-on-stdin-close`. The child reports the
-port it got on its `--json` listening line. The root alone is also given
+port it got on its `--json` listening line. The hidden `--json-log-lines` adds
+its log records to that output, one `status: "log"` line each, which the host
+reads before and after the listening line (`src/serve/host/child_log_line.ts`).
+A record is written at the level the child's own repo sets and then passes the
+host's; one longer than 8192 characters is cut. Records a run logs under its own
+method or workflow stay out, as they do from plain serve's log. With OTel log
+export on, a child exports its records itself and the host does not export them
+again. The root alone is also given
 the state folder and the host's address, as the hidden
 `--host-workspaces-dir` and `--host-address`, which make it the serve that
 takes the [lifecycle requests](#lifecycle). A workspace is also given the
@@ -631,10 +639,10 @@ after that says the earlier service is gone.
   status. Plain serve's daemon shares all of this.
 
 With `--json`, stdout is one JSON object per line: `listening`, `workspaces`
-and `stopped` by `status`, and every log record, the children's stderr
-included, as `status: "log"` with its level, category and message
-(`JSON_LOG_LINE_COMMANDS` in `src/cli/stdout_contract.ts`). Other commands drop
-records below fatal in JSON mode. A 503 names only the state, since it goes to
+and `stopped` by `status`, and every log record, the children's records
+and stderr included, as `status: "log"` with its level, category and message
+(`isJsonLogLineCommand` in `src/cli/stdout_contract.ts`). Other commands, plain
+serve among them, drop records below fatal in JSON mode. A 503 names only the state, since it goes to
 anyone who can reach the address; the reason, such as an admission refusal or
 a child's exit, is in that log.
 

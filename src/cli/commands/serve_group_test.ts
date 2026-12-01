@@ -23,6 +23,7 @@ import {
   HOST_ADDRESS_FLAG,
   HOST_WORKSPACES_DIR_FLAG,
   HOSTED_WORKSPACE_FLAG,
+  JSON_LOG_LINES_FLAG,
   ROOT_ADDRESS_FLAG,
   ROOT_LISTENER_FLAG,
 } from "../../serve/host/serve_process.ts";
@@ -59,6 +60,7 @@ Deno.test("createServeCommand: the flags a host passes its children stay hidden"
       ROOT_ADDRESS_FLAG,
       ROOT_LISTENER_FLAG,
       HOSTED_WORKSPACE_FLAG,
+      JSON_LOG_LINES_FLAG,
     ]
   ) {
     assert(all.includes(flag), `serve has no ${flag}`);
