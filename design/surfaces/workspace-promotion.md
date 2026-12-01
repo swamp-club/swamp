@@ -1,7 +1,7 @@
 ---
 audience: operator, maintainer
 enables: [serve]
-last-verified: 2026-12-01 @ 81934e9bf
+last-verified: 2026-12-01 @ bcada8cb6
 ---
 
 # Workspace promotion
@@ -9,8 +9,9 @@ last-verified: 2026-12-01 @ 81934e9bf
 **Status:** Partly built. The digests, the diff, the plan, the vault-reference
 rule and the local record are built in `src/domain/promotion/`, and the serve
 adds `definition` to a reply that asks for it. `PromotionServer` and
-`PromotionHost`, the ports to a serve, and their adapter are built too, and
-nothing calls them yet. The rest is designed. It builds on
+`PromotionHost`, the ports to a serve, their adapter, and the collection of a
+workspace's items (`src/libswamp/workspace/collect_promotion_items.ts`) are
+built too, and nothing calls them yet. The rest is designed. It builds on
 [serve workspaces](./serve-workspaces.md), whose host, `workspace.*` requests
 and sign-in exchange are built. [Execution plan](#execution-plan) lists the
 work.
@@ -69,7 +70,16 @@ The client refuses a workspace with local extension code, and a pulled extension
 that is not shown to match the lockfile's checksum of its files, and names them
 (`src/libswamp/extensions/local_edits.ts`). An extension with no checksum to
 compare, from an older lockfile entry or after a failed check, is refused too,
-since the server pulls a fresh copy and a local edit would be lost.
+since the server pulls a fresh copy and a local edit would be lost. So is one
+not pinned to an exact version, and one whose files are of another version than
+the lockfile pins. Two behaviors, workflows or vaults of one name refuse the
+workspace as well. Every refusal is found before any item is built.
+
+Local extension code is a `.ts` file in the models, behaviors, vaults,
+datastores, reports or webhooks dirs, a workflow file in the extension workflows
+dir, or a mount in `.swamp-sources.yaml`. A workflow that comes with an
+extension is not an item, since the extension brings it.
+
 [Later](#later) says what local code needs.
 
 ### Vaults
@@ -79,7 +89,8 @@ is not sent. A vault the server lacks is created by `vault.create` from its type
 and name. A `local_encryption` vault therefore gets the server's own key source
 (`src/libswamp/vaults/create.ts`). A vault whose type requires config cannot be
 created this way. The diff reports it and the command to run on the server, and
-the other items are still sent.
+the other items are still sent. A vault whose type is not loaded here counts as
+one, since nothing shows that it needs no config.
 
 After a send the client reads the key names of each vault on both sides, the
 server's with `vault.list-keys`, and reports the names the server lacks. An
@@ -112,10 +123,14 @@ with text around an expression. The guard's `isRuntimeExpressionOnly` accepts
 some of these (`src/domain/models/sensitive_field_extractor.ts`), so the rule is
 a new domain function and not that one. It also refuses a behavior whose type is
 not loaded, and one with arguments for a method its type does not define, since
-there is no schema to check them against. An array passes when each element
-does. A non-empty object where the schema marks the whole value is refused,
-since its keys are constants. An expression in place of a union is checked
-against every member, since it can resolve to any of them.
+there is no schema to check them against. The types are the named workspace's
+own, as it has loaded them, and collecting never installs one. A process loads
+the types of the repo it started in, and another repo's type of the same name
+may mark other arguments, so the collection is given the types and reads no
+registry. An array passes when each element does. A non-empty object where the
+schema marks the whole value is refused, since its keys are constants. An
+expression in place of a union is checked against every member, since it can
+resolve to any of them.
 
 A run fills a method argument from the global of its name
 (`src/domain/models/method_execution_service.ts`), so globals are checked
@@ -227,10 +242,11 @@ as changed on the server, which it is.
 
 A workflow step may name a behavior or another workflow by its id. An id means
 nothing on the other machine, so before digesting or sending, the client
-replaces a literal id of a local item with that item's name. It refuses the
-workflow when an id does not resolve to one item. An id computed by an
-expression is sent as written, and the diff warns. An id in a workflow read from
-the server is resolved against the server's items in the same way.
+replaces a literal id of a local item with that item's name. An id of a workflow
+that comes with an extension becomes its name too, as it does on the server. It
+refuses the workflow when an id does not resolve to one of these. An id computed
+by an expression is sent as written, and the diff warns. An id in a workflow
+read from the server is resolved against the server's items in the same way.
 
 ## The diff
 
@@ -646,6 +662,10 @@ Each item is one lab issue and one PR. Each leaves `main` working.
 - A fire that falls due between an edit that adds a schedule and its pause is
   not stopped. When a promote stops there, the schedule runs until the next one.
 - A literal secret in a workflow's step inputs is not found, and travels.
+- A local definition or vault file that does not parse is skipped and reads as
+  removed here.
+- An extension whose folder holds another one's is refused as edited when the
+  two are recorded in different lockfiles.
 - An argument under a key the loaded type does not declare, such as a global an
   upgrade has yet to rename, is not checked, and travels.
 - A schema whose own code does what its type does not say is not followed: a
