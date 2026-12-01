@@ -114,7 +114,7 @@ Write in plain English:
 | [dashboard-themes](./surfaces/dashboard-themes.md) | Repo themes, the picker and white-label         |
 | [workspace](./surfaces/workspace.md)             | The workspace registry and `swamp workspace`      |
 | [serve-workspaces](./surfaces/serve-workspaces.md) | Partly built: one host, a serve per workspace   |
-| [workspace-promotion](./surfaces/workspace-promotion.md) | Designed: sending a workspace to a host |
+| [workspace-promotion](./surfaces/workspace-promotion.md) | Partly built: sending a workspace to a host |
 | [mcp](./surfaces/mcp.md)                         | Serve's `/mcp`: opt-in, bearer tokens, read-only tools |
 
 ## Reading order for a new engineer
