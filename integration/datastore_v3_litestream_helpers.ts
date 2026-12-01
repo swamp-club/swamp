@@ -182,6 +182,9 @@ export const TEST_TIMINGS: ReplicatorTimings = {
   pollMs: 25,
 };
 
+/** for a test that expects the sidecar still up after its command released it */
+export const LONG_IDLE = { idleMs: 60_000 };
+
 export interface ReplicationEnv {
   readonly root: string;
   readonly datastorePath: string;

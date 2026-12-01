@@ -30,7 +30,8 @@ setup **team mode** in anything written for users.
    ```
 
 2. Make serve the datastore's owner, with serve stopped, so checkouts holding
-   storage credentials can no longer write it directly:
+   storage credentials can no longer write it directly (data, and control-plane
+   records such as join tokens, app approvals and schedule pauses):
 
    ```bash
    swamp datastore claim --address https://swamp.example.com

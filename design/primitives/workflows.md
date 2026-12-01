@@ -319,7 +319,12 @@ for a signal has an outcome of any kind. `continueSettledRun`
   fetched: a pull overwrites a local file that differs from the remote, and a
   record that is here may hold a change not pushed yet. The download is made
   under the sync gate and given 30 s (`RUN_RECORD_HYDRATE_TIMEOUT_MS`); a
-  run it gives up on is left to the sweep.
+  run it gives up on is left to the sweep. A run still in `ActiveRunRegistry`,
+  because a sibling step is running or it saved `suspended` and has yet to
+  commit, is continued once it leaves (`continueOnceRunLeaves`), without holding
+  the signal's reply; later signals for it join that one wait, which is charged
+  to the latest signaller. A run aborted meanwhile, by a cancel or its max
+  duration, is not continued. The sweep passes a registered run over.
 - The continuation sweep (`src/serve/continuation_sweep_service.ts`) offers
   it every suspended run this instance has, at boot and then every
   `--continuation-sweep-interval` (default 30 s; `0` disables). The boot pass

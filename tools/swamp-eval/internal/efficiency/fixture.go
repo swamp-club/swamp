@@ -100,7 +100,7 @@ func buildSwampFixture(ctx context.Context, exec providers.CommandRunner, swamp,
 			return err
 		}
 	}
-	if err := copyTree(filepath.Join(rendered, "skills", "swamp"), filepath.Join(dir, ".claude", "skills", "swamp")); err != nil {
+	if err := copyTree(filepath.Join(rendered, "skills"), filepath.Join(dir, ".claude", "skills")); err != nil {
 		return err
 	}
 	if err := run("behavior", "create", "@acme/tickets", "tracker", "--global-arg", "baseUrl=https://tickets.acme.example", "--json"); err != nil {

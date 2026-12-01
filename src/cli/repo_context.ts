@@ -330,6 +330,8 @@ import {
   v3BucketNamespacedStoreAt,
   type V3DatastoreConfig,
   v3DatastoreConfigOf,
+  v3DirectControlPlaneAt,
+  v3DirectWriteRefusal,
   type V3OwnerCheck,
   v3RepositoryFactoryConfig,
   v3ServeControlPlaneAt,
@@ -2340,6 +2342,11 @@ export function runRecordCurrencyOver(
   };
 }
 
+export interface LocalControlPlaneOptions {
+  /** what a write refused by a v3 datastore's claim tells the user to do instead */
+  readonly claimedWayOut?: (ownerAddress: string) => string;
+}
+
 /**
  * a checkout writing through serve has no direct reach to the datastore's
  * control plane, nor does a directory that is no repository; both keep the
@@ -2347,32 +2354,71 @@ export function runRecordCurrencyOver(
  */
 export async function localServeControlPlane(
   repoDir: string,
+  options: LocalControlPlaneOptions = {},
 ): Promise<AtomicControlPlaneStore> {
   if (!await new RepoService(VERSION).isInitialized(RepoPath.create(repoDir))) {
     return new FileSystemControlPlaneStore(swampPath(repoDir));
   }
   const resolution = await resolveDatastoreForRepo(repoDir);
   if (resolution.engine === "v3" && resolution.serveUpstream === undefined) {
-    const shared = v3ServeControlPlaneAt(await v3LocationOf(resolution));
-    // import what the checkout's serve kept before team mode moves in, as
-    // serve's boot does: a token command run before serve restarts must not
-    // make a new token key that strands the checkout's tokens
-    await importCheckoutControlPlane(
-      new FileSystemControlPlaneStore(swampPath(resolution.repoDir)),
-      shared,
+    const location = await v3LocationOf(resolution);
+    // import what the checkout's serve kept, as serve's boot does: a token
+    // command before serve restarts must not mint a key that strands them. A
+    // claimed or unreadable claim skips it; the store's own write check decides
+    if (await claimAllowsImport(resolution.repoDir, location)) {
+      await importCheckoutControlPlane(
+        new FileSystemControlPlaneStore(swampPath(resolution.repoDir)),
+        v3ServeControlPlaneAt(location),
+      );
+    }
+    return v3DirectControlPlaneAt(
+      resolution.repoDir,
+      location,
+      options.claimedWayOut,
     );
-    return shared;
   }
   return new FileSystemControlPlaneStore(swampPath(resolution.repoDir));
+}
+
+// a read-only command must still open the store, so a claim that cannot be read skips the import
+async function claimAllowsImport(
+  repoDir: string,
+  location: V3DatastoreConfig,
+): Promise<boolean> {
+  try {
+    return await v3DirectWriteRefusal(repoDir, location) === undefined;
+  } catch {
+    return false;
+  }
+}
+
+/** checked before anything is opened to write */
+export async function localControlPlaneWriteRefusal(
+  resolution: DatastoreResolutionResult,
+  wayOut: (ownerAddress: string) => string,
+): Promise<Error | undefined> {
+  if (resolution.engine !== "v3" || resolution.serveUpstream !== undefined) {
+    return undefined;
+  }
+  return await v3DirectWriteRefusal(
+    resolution.repoDir,
+    await v3LocationOf(resolution),
+    wayOut,
+  );
 }
 
 /** the record serve reads, without taking part in a move into team mode */
 export async function localAppControlPlane(
   repoDir: string,
+  options: LocalControlPlaneOptions = {},
 ): Promise<ControlPlaneStore> {
   const resolution = await resolveDatastoreForRepo(repoDir);
   if (resolution.engine === "v3" && resolution.serveUpstream === undefined) {
-    return v3ServeControlPlaneAt(await v3LocationOf(resolution));
+    return v3DirectControlPlaneAt(
+      resolution.repoDir,
+      await v3LocationOf(resolution),
+      options.claimedWayOut,
+    );
   }
   return new FileSystemControlPlaneStore(swampPath(resolution.repoDir));
 }

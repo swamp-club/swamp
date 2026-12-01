@@ -254,5 +254,13 @@
   {
     "query": "Migrate my .swamp/serve.yaml to version 2",
     "expected_guide": "serve"
+  },
+  {
+    "query": "Run our three team repos behind one swamp address on this server with swamp serve host",
+    "expected_guide": "serve"
+  },
+  {
+    "query": "Create a workspace called edge-dns on our swamp serve host and start it",
+    "expected_guide": "serve"
   }
 ]

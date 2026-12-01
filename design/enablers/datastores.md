@@ -4244,6 +4244,27 @@ entry expires. Commits land only once their chunks are present, so an absent
 answer concerns a chunk that is truly missing, as the bodies of an injected
 seed were (4,490 single 404s and 287 s on a returning member).
 
+**Reading ahead on a storage without a prefetch (swamp-club#5221).** A
+storage that cannot prefetch into a cache of its own (the bucket storages of
+the GCS and S3 extensions) would be read one chunk at a time, a round trip
+per body. `ChunkStore.prefetch` reads ahead for it instead (`ChunkReadAhead`):
+at most `READ_AHEAD_CONCURRENCY` (16) gets at once into memory, and none once
+held and in-flight bytes would pass `READ_AHEAD_BYTES` (64 MiB), so the rest
+are read on demand. A read takes a held chunk and checks its size and SHA-256
+as it checks a chunk it gets; a get the storage answers with nothing is held
+as missing and reads as `ChunkMissingError`. `releaseFetched` after each
+page's barrier drops what is held, and so does the end of each read-model
+run. On a replay the difference from a native prefetch matters: a native
+prefetch takes every put, while the read-ahead takes only puts whose key's
+path holds no file, so a rebuild over an intact checkout reads no chunk.
+
+**Missing chunks, once per run (swamp-club#5221).** A chunk a read found
+missing is remembered for the rest of the read-model run (a catch-up or a
+recovery) and forgotten when it ends. A later put naming it fails with the
+same `ChunkMissingError` without a read, so it is recorded unreadable exactly
+as before, and the prefetch leaves it out. The next run, or the unreadable
+retry, reads it again, so a chunk stored meanwhile is found.
+
 **Netted base load (swamp-club#3916).** A net catch-up that meets a compacted
 base before applying anything plans the base and the tail after it together.
 After staging the base, it seeds a `NetReplayPlanner` with each staged file's
@@ -9858,7 +9879,16 @@ nothing was taken, so a retry is safe), in one place per surface:
   refused token is logged with its reason and the node's uptime, readiness,
   role and catch-up state (the cursor applied, and the leader head named at the
   last check, which can trail it), and a token name locked out after five
-  failures in a row is logged when the lock starts.
+  failures in a row is logged when the lock starts. After that, a team
+  follower answers `/ready` 503 `feed_silent` when its leader's commit feed
+  has sent no frame for 12 s (`FollowerFeed.silenceReason`, counted from each
+  frame's arrival and not reset by following the same leader again after a
+  restore) and the holder's lease, as its last tick read it, is past its lapse
+  plus 1 s, unless it is taking or holding the lease; a team leader whose lease
+  the store has not confirmed within its TTL answers 503 `lead_unconfirmed`
+  (`ServeLeadership.unreadyStatus`). Some node therefore answers `/ready`
+  while a frozen leader is replaced, as "Load balancer health checks on a team"
+  in `design/primitives/serve.md` describes (swamp-club#5231).
 - Webhooks: a verified delivery gets a 503 with `Retry-After`, naming no
   leader. Cron fires are left to the leader (the fire dedup answers
   "claimed by another instance"), as they are by a leader whose lease was
@@ -10424,6 +10454,20 @@ set `serverAddress` or `SWAMP_SERVE_URL` and run `swamp auth server-login`.
   checkout's last copy while another process held the lease, and to run the
   command again once it is done.
 - Reads stay allowed: read-only opens take no writer hold.
+- A direct checkout's control-plane writes (join tokens, hub links, app
+  approvals, schedule pauses, token secrets) take no lease, so
+  `v3DirectControlPlaneAt` checks the claim before each write instead. It
+  reads `commits.db` read-only and fails closed: an absent file or one from
+  before owners is unclaimed, and any other read failure refuses the write
+  while reads go on. Being outside the lease, it does not see a claim that
+  lands between the check and the write. On a replicated datastore each check
+  asks the published lineage again (`ensureV3CopyCurrent`'s `recheck`) and
+  restores the copy when it is behind, so a long-lived process such as the
+  dashboard sees a claim made after it started. A refresh that cannot finish
+  (another process restoring the copy, a failed restore) refuses the write
+  rather than reading the copy as last restored. A process holding a current
+  writer lease skips this: claims are written under the lease, so none can
+  land while it holds it.
 - Serve-mode checkouts are unaffected: they never write storage, and serve
   writes as the owner.
 - A checkout's commits still in its outbox when the claim lands stay there:

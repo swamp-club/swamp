@@ -21,10 +21,11 @@
 import React from "react";
 import { Box, Text } from "ink";
 import type { EventHandlers } from "../../libswamp/stream.ts";
-import type {
-  WorkflowSearchData,
-  WorkflowSearchEvent,
-  WorkflowSearchItem,
+import {
+  filterWorkflowSearchItems as filterWorkflows,
+  type WorkflowSearchData,
+  type WorkflowSearchEvent,
+  type WorkflowSearchItem,
 } from "../../libswamp/workflows/search.ts";
 import type {
   SearchRenderer,
@@ -39,20 +40,6 @@ import {
 import { renderInteractivePicker } from "./components/search_picker.tsx";
 import { renderMarkdownToTerminal } from "../markdown_renderer.ts";
 import { createSearchListRenderer } from "./search_result_list.ts";
-
-function filterWorkflows(
-  items: WorkflowSearchItem[],
-  query: string,
-): WorkflowSearchItem[] {
-  if (!query) return items;
-  const lowerQuery = query.toLowerCase();
-  return items.filter(
-    (w) =>
-      w.name.toLowerCase().includes(lowerQuery) ||
-      w.id.toLowerCase().includes(lowerQuery) ||
-      (w.description ?? "").toLowerCase().includes(lowerQuery),
-  );
-}
 
 export interface WorkflowPreviewDetail {
   yaml: string;

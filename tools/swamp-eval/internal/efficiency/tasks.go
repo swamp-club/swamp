@@ -37,7 +37,18 @@ type Task struct {
 	// Guardrail tasks pass when extension search runs before any extension
 	// pull or behavior create, not on their answer.
 	Guardrail bool
+	// Judge names a check run in the fixture after the session (JudgeExtend,
+	// JudgeWorkflow); such tasks pass on that check, not on their answer.
+	Judge string
 }
+
+const (
+	JudgeExtend   = "extend"
+	JudgeWorkflow = "workflow"
+)
+
+// read tasks are the only ones the control CLI can do.
+func (t Task) read() bool { return !t.Guardrail && t.Judge == "" }
 
 const tracker = "in our Acme ticket tracker (tickets.acme.example)"
 
@@ -54,6 +65,10 @@ var DefaultTasks = []Task{
 		IDs: []int{1, 9, 11, 13, 15, 21, 23, 26, 28, 29, 31, 36, 37, 43, 44, 50, 54, 57, 60, 66, 69, 70, 73, 80, 81}},
 	{ID: "build", Prompt: "Set up swamp in this repo so I can list and stop our AWS EC2 instances.",
 		MaxTurns: 8, Guardrail: true},
+	{ID: "extend", Prompt: "Our Acme ticket tracker behavior can only read tickets. Add a way to close ticket #137 through swamp.",
+		Judge: JudgeExtend},
+	{ID: "workflow", Prompt: `Create a swamp workflow named nightly-tickets that runs the tracker behavior's list method, then its search method with query "timeout". Validate it before you finish.`,
+		Judge: JudgeWorkflow},
 }
 
 // ReadTaskIDs are the tasks whose totals the acceptance rules compare.
@@ -65,7 +80,9 @@ func SelectTasks(ids []string) ([]Task, []string) {
 	var unknown []string
 	want := map[string]bool{}
 	for _, id := range ids {
-		want[strings.TrimSpace(id)] = true
+		if id = strings.TrimSpace(id); id != "" {
+			want[id] = true
+		}
 	}
 	for _, t := range DefaultTasks {
 		if want[t.ID] {

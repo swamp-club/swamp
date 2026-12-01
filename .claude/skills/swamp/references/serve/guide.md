@@ -5,7 +5,8 @@ grant-based access control.
 
 For a team writing one v3 datastore through serve (team mode), see
 [team-mode.md](team-mode.md). To join serves to a hub that sees them all (serve
-federation), see [federation.md](federation.md).
+federation), see [federation.md](federation.md). To run several workspaces
+behind one address (`swamp serve host`), see [host.md](host.md).
 
 ## serve.yaml Version 2
 
@@ -651,19 +652,19 @@ it and needs a personal login.
 
 To keep the collective API token out of the process env, put it in a file and
 pass `swamp serve --club-api-key-file <path>` (also accepted by
-`serve check-config` and forwarded by `serve daemon enable`) or set
-`SWAMP_API_KEY_FILE=<path>`. Precedence is `--club-api-key-file`, then
-`SWAMP_API_KEY_FILE`, then `SWAMP_API_KEY`; setting both env vars is an error.
-Serve reads the key at startup for OAuth registration, username lookup and the
-club heartbeat, so restart it after rotating the key; other lookups re-read the
-file.
+`serve check-config`, forwarded by `serve daemon enable`, and given to a host by
+`serve host daemon enable`) or set `SWAMP_API_KEY_FILE=<path>`. Precedence is
+`--club-api-key-file`, then `SWAMP_API_KEY_FILE`, then `SWAMP_API_KEY`; setting
+both env vars is an error. Serve reads the key at startup for OAuth
+registration, username lookup and the club heartbeat, so restart it after
+rotating the key; other lookups re-read the file.
 
 Every swamp process, serve and worker included, needs a swamp-club credential to
-start. A daemon enabled with `serve daemon enable` or `worker daemon enable`
-reads the enabling user's `auth login` credential and cached proof through
-`SWAMP_CONFIG_DIR`. Container or CI deployments without that config dir set
-`SWAMP_API_KEY` and `SWAMP_SIGNIN_TOKEN` (the signin token lets the process
-start while swamp-club is unreachable).
+start. A daemon enabled with `serve daemon enable`, `serve host daemon enable`
+or `worker daemon enable` reads the enabling user's `auth login` credential and
+cached proof through `SWAMP_CONFIG_DIR`. Container or CI deployments without
+that config dir set `SWAMP_API_KEY` and `SWAMP_SIGNIN_TOKEN` (the signin token
+lets the process start while swamp-club is unreachable).
 
 `SWAMP_SERVER_TOKEN` requires `SWAMP_SERVER_URL` (or `SWAMP_SERVE_URL`) to scope
 which server the token applies to. Without a server URL, the token is silently
@@ -932,3 +933,4 @@ runs signalled by a local command. Things to know:
 | Limit which vaults a bot can read  | `allow read vault:<name>`      |
 | An existing serve.yaml to edit     | `check-config --upgrade`       |
 | See several serves from one place  | [federation.md](federation.md) |
+| Several workspaces at one address  | [host.md](host.md)             |

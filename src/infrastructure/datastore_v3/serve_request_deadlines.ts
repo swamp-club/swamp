@@ -29,3 +29,17 @@ export const SERVE_REQUEST_SYNC_DEADLINE_MS = 10_000;
  * that may go offline
  */
 export const SERVE_READ_REFUSAL_BUDGET_MS = 15_000;
+
+/**
+ * how long a member's writes and lock requests ride out a serve takeover: a
+ * node refusing them as not the leader, or a send lost while the lead moves,
+ * from the old leader stopping to the next one leading
+ */
+export const SERVE_TAKEOVER_RIDE_OUT_MS = 60_000;
+
+/**
+ * the first-byte deadline for a request serve answers at once and that is
+ * safe to send again, so a node that accepts the connection and never
+ * answers is left quickly
+ */
+export const SERVE_PROMPT_RESPONSE_BASE_MS = 5_000;

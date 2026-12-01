@@ -32,6 +32,10 @@ import type { AuditEvent } from "../src/domain/serve_audit/audit_event.ts";
 import { Job } from "../src/domain/workflows/job.ts";
 import { Step } from "../src/domain/workflows/step.ts";
 import { StepTask } from "../src/domain/workflows/step_task.ts";
+import { Definition } from "../src/domain/definitions/definition.ts";
+import { ModelType } from "../src/domain/models/model_type.ts";
+import { modelRegistry } from "../src/domain/models/model.ts";
+import { z } from "zod";
 import { Workflow } from "../src/domain/workflows/workflow.ts";
 import { WorkflowRun } from "../src/domain/workflows/workflow_run.ts";
 import { createWorkflowRunId } from "../src/domain/workflows/workflow_id.ts";
@@ -1478,6 +1482,161 @@ test("a signal resumes the waiting run, records who sent it, and is audited", as
     assert(event, "the signal is audited");
     assertEquals(event.principalId, CALLER.id);
     assertEquals(event.client, CLIENT);
+  });
+});
+
+/** keeps runs registered once they end, until the returned release is called */
+function holdRunsRegistered(ctx: ConnectionContext): () => void {
+  const registry = ctx.activeRunRegistry!;
+  const { promise, resolve } = Promise.withResolvers<void>();
+  const register = registry.register.bind(registry);
+  const deregister = registry.deregister.bind(registry);
+  registry.register = (run) => {
+    // a resume leaves as usual, so only original executions are held
+    if (run.kind !== "workflow-run") return register(run);
+    const { completion } = run;
+    register({ ...run, completion: completion.then(() => promise) });
+  };
+  const held: string[] = [];
+  let released = false;
+  registry.deregister = (runId) => {
+    if (released || registry.get(runId)?.kind !== "workflow-run") {
+      return deregister(runId);
+    }
+    held.push(runId);
+  };
+  return () => {
+    if (released) return;
+    released = true;
+    for (const runId of held) deregister(runId);
+    resolve();
+  };
+}
+
+const signalFor = (name: string) => ({
+  workflow: name,
+  key: "verdict",
+  payload: { verdict: "ship" },
+});
+
+for (const transport of ["HTTP", "WebSocket"] as const) {
+  test(`a signal over ${transport} before the waiting run leaves the registry resumes it once it does (swamp-club#5230)`, async () => {
+    await withRoute([everyAction()], async (route, repo, ctx) => {
+      const release = holdRunsRegistered(ctx);
+      try {
+        const { name, runId } = await startSignalled(route, repo, true);
+        assert(ctx.activeRunRegistry!.get(runId), "the run is registered");
+        if (transport === "HTTP") {
+          const reply = await route.post({
+            type: "workflow.signal",
+            payload: signalFor(name),
+          });
+          assertEquals(reply.status, 200, JSON.stringify(reply.body));
+        } else {
+          const frames = await sendRequest(
+            ctx,
+            {
+              type: "workflow.signal",
+              id: crypto.randomUUID(),
+              payload: signalFor(name),
+            },
+            CALLER,
+            { awaitRuns: false },
+          );
+          assertEquals(errorFrame(frames), undefined);
+        }
+        assertEquals((await storedRun(repo, name, runId))?.status, "suspended");
+        release();
+        await waitFor(
+          async () =>
+            (await storedRun(repo, name, runId))?.status === "succeeded",
+          "the signalled run finishes",
+        );
+      } finally {
+        release();
+      }
+    });
+  });
+}
+
+test("a signal while a sibling job is still running resumes the run once that job ends (swamp-club#5230)", async () => {
+  await withRoute([everyAction()], async (route, repo) => {
+    const type = ModelType.create(
+      `test/blocking-${crypto.randomUUID().slice(0, 8)}`,
+    );
+    const { promise, resolve } = Promise.withResolvers<void>();
+    modelRegistry.register({
+      type,
+      version: "2026.01.01.1",
+      methods: {
+        block: {
+          description: "runs until the test lets it end",
+          kind: "read",
+          arguments: z.object({}),
+          execute: async () => {
+            await promise;
+            return {};
+          },
+        },
+      },
+    });
+    try {
+      const blocker = Definition.create({
+        name: `blocker-${crypto.randomUUID()}`,
+      });
+      await repo.repoContext.definitionRepo.save(type, blocker);
+      const name = await saveWorkflowOf(repo, [
+        {
+          name: "main",
+          steps: [Step.create({
+            name: "wait",
+            task: StepTask.waitForSignal(
+              3600,
+              { type: "object", properties: { verdict: { type: "string" } } },
+              "verdict",
+            ),
+          })],
+        },
+        {
+          name: "sibling",
+          steps: [Step.create({
+            name: "block",
+            task: StepTask.modelMethod(blocker.name, "block"),
+          })],
+        },
+      ], true);
+      const started = await route.post(start(name, crypto.randomUUID()));
+      assertEquals(started.status, 202, JSON.stringify(started.body));
+      const runId = started.body.data.runId as string;
+      const waits = repo.repoContext.signalWaits;
+      assert(waits?.supported);
+      await waitFor(async () => {
+        const run = await storedRun(repo, name, runId);
+        return run?.getJob("sibling")?.getStep("block")?.status === "running" &&
+          (await waits.store.listRegistrations()).some((wait) =>
+            wait.runId === runId
+          );
+      }, "the wait is open beside the running job");
+      const reply = await route.post({
+        type: "workflow.signal",
+        payload: signalFor(name),
+      });
+      assertEquals(reply.status, 200, JSON.stringify(reply.body));
+      const blocked = (await storedRun(repo, name, runId))!;
+      assertEquals(
+        blocked.getJob("sibling")!.getStep("block")!.status,
+        "running",
+      );
+      resolve();
+      await waitFor(
+        async () =>
+          (await storedRun(repo, name, runId))?.status === "succeeded",
+        "the signalled run finishes",
+      );
+    } finally {
+      resolve();
+      modelRegistry.invalidateType(type);
+    }
   });
 });
 

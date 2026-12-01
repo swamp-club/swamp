@@ -49,6 +49,7 @@ export interface AppEntry {
   approvedAt?: string;
   platform: string;
   platformProblem?: string;
+  declaredPlatformProblem?: string;
 }
 
 export interface AppListReply {

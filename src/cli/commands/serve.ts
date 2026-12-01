@@ -571,6 +571,9 @@ import {
 import { ServeShutdownRun } from "../../serve/serve_shutdown_run.ts";
 import { stdinShutdownTrigger } from "../../serve/stdin_close_trigger.ts";
 import { formatListeningLine } from "../../serve/listening_line.ts";
+import { createMcpRoute } from "../../serve/mcp/mcp_route.ts";
+import { mcpSettingRefusal } from "../../serve/mcp/mcp_setting.ts";
+import { splitWorkspaceAddress } from "../../domain/workspace/workspace_address.ts";
 import { ServeRunWriteFence } from "../../serve/run_write_fence.ts";
 import {
   clearCommittedAtBoot,
@@ -618,6 +621,7 @@ import {
   cachedHealthResourceResolver,
   createHealthResourceResolver,
   healthSnapshotFor,
+  readHealthFor,
 } from "../../serve/health_snapshot_view.ts";
 import {
   type AdminAuthDeps,
@@ -671,7 +675,11 @@ import {
   ClubHeartbeatService,
   DEFAULT_CLUB_HEARTBEAT_INTERVAL_MS,
 } from "../../serve/club_heartbeat_service.ts";
-import { SERVE_ACTION_PATH, SERVE_REQUEST_PATH } from "../../serve/protocol.ts";
+import {
+  MCP_PATH,
+  SERVE_ACTION_PATH,
+  SERVE_REQUEST_PATH,
+} from "../../serve/protocol.ts";
 import { handleHttpActionRequest } from "../../serve/http_action_route.ts";
 import { handleHttpRequest } from "../../serve/http_request_route.ts";
 import {
@@ -828,6 +836,7 @@ import {
   holdV3Writer,
   keepV3WriterMarkers,
   onV3CommitOutcome,
+  peekV3DatastoreOwner,
   refreshV3FollowerCopy,
   startV3ReplicationUpkeep,
   v3CommitFeedSource,
@@ -1927,6 +1936,15 @@ export function teamModeManagedConfigWarning(
   return "Team mode needs managedConfig on this v3 datastore. Without it, behavior definitions stay in each checkout, and serve refuses a workflow run a member drives when its behaviors exist only in their checkout; runs serve starts itself (--server, triggers, schedules) are unaffected, so a serve no member writes through can ignore this. To keep definitions in the datastore, run `swamp datastore config migrate`";
 }
 
+export function unclaimedHubWarning(
+  engine: DatastoreEngine,
+  federationHub: boolean,
+  claimed: boolean,
+): string | undefined {
+  if (engine !== "v3" || !federationHub || claimed) return undefined;
+  return "This federation hub's v3 datastore is not claimed: a checkout holding its storage credentials can create and revoke join tokens directly, without admin on access:swamp/federation. To send those writes through serve, stop it and run `swamp datastore claim --address <this serve's address>`; a claim sends every checkout's direct writes through serve, not only these";
+}
+
 export const serveCommand = new Command()
   .name("serve")
   .description(SERVE_DESCRIPTION)
@@ -2285,6 +2303,11 @@ export const serveCommand = new Command()
       "(env: SWAMP_ENABLE_INTERNAL_API)",
   )
   .option(
+    "--mcp",
+    "Answer MCP clients at /mcp with read-only tools, authenticated by serve tokens. " +
+      "Refused with --auth-mode none (env: SWAMP_MCP)",
+  )
+  .option(
     "--remote-only",
     "Disable local (loopback) execution — all steps must declare placement " +
       "and be dispatched to remote workers. Steps without placement will error " +
@@ -2509,6 +2532,9 @@ export const serveCommand = new Command()
       checkReusePortListen({ port, hostname: host, cert, key });
     }
     let trustProxy = merged.trustProxy;
+
+    const mcpRefusal = mcpSettingRefusal(merged.mcp, authConfig.mode);
+    if (mcpRefusal !== null) throw new UserError(mcpRefusal);
 
     if (authConfig.mode === "none" && authConfig.admins.length > 0) {
       logger.warn(
@@ -2803,6 +2829,13 @@ export const serveCommand = new Command()
     if (managedConfigWarning !== undefined) {
       logger.warn(managedConfigWarning);
     }
+    const hubClaimWarning = unclaimedHubWarning(
+      datastoreEngine,
+      federationHubEnabled(merged.federation),
+      v3Location !== undefined &&
+        peekV3DatastoreOwner(resolvedRepoDir, v3Location) !== undefined,
+    );
+    if (hubClaimWarning !== undefined) logger.warn(hubClaimWarning);
     const extensionLockfilePath = managedLockfilePath;
 
     const dispatchRegistry = new DispatchRegistry();
@@ -6749,6 +6782,7 @@ export const serveCommand = new Command()
     }
 
     let enableInternalApi = merged.enableInternalApi;
+    let mcpEnabled = merged.mcp;
     const serverStartedAt = Date.now();
     setTokenRefusalNodeState(() => ({
       uptimeSeconds: Math.round((Date.now() - serverStartedAt) / 1000),
@@ -6831,6 +6865,11 @@ export const serveCommand = new Command()
       createHealthResourceResolver(repoContext),
       { ttlMs: HEALTH_RESOURCE_CACHE_TTL_MS },
     );
+    const healthReadDeps = {
+      collect: (signal: AbortSignal) => healthCollector.collect(signal),
+      resources: healthResources,
+      signal: listenerAc.signal,
+    };
 
     const adminAuthDeps: AdminAuthDeps = {
       authMode: authConfig.mode,
@@ -6855,6 +6894,13 @@ export const serveCommand = new Command()
       const scheme = tlsEnabled ? "https" : "http";
       logger.info("Dashboard enabled at {url}", {
         url: `${scheme}://${host}:${port}/dashboard`,
+      });
+    }
+    if (mcpEnabled && !isJson) {
+      logger.info("MCP endpoint enabled at {url}", {
+        url: `${
+          ownerAddress ?? `${tlsEnabled ? "https" : "http"}://${host}:${port}`
+        }${MCP_PATH}`,
       });
     }
 
@@ -7138,6 +7184,12 @@ export const serveCommand = new Command()
         },
         enableInternalApi: ({ merged }) => {
           enableInternalApi = merged.enableInternalApi;
+        },
+        mcp: ({ merged }) => {
+          // auth mode needs a restart, so the startup mode still holds
+          const refusal = mcpSettingRefusal(merged.mcp, authConfig.mode);
+          if (refusal !== null) logger.warn("{warning}", { warning: refusal });
+          mcpEnabled = refusal === null && merged.mcp;
         },
         autoResume: appliedByOverlay,
         wsIdleTimeout: ({ startup }) => {
@@ -7479,6 +7531,43 @@ export const serveCommand = new Command()
       ownerAddress,
       options.hostedWorkspace === true,
     );
+    const hostedAddress = options.hostedWorkspace === true &&
+        ownerAddress !== undefined
+      ? splitWorkspaceAddress(ownerAddress)
+      : null;
+    const mcpRoute = createMcpRoute({
+      ctx: connectionCtx,
+      enabled: () => mcpEnabled,
+      authenticate: (token, sourceIp) =>
+        authenticateServerToken(
+          token,
+          resolvedRepoDir,
+          repoContext,
+          tokenAdmission,
+          {
+            emitter: connectionCtx.auditEmitter,
+            instanceId: connectionCtx.instanceId,
+            sourceIp,
+            ingress: "mcp",
+            resolvedUserNames: connectionCtx.resolvedUserNames,
+            onUsernamesResolved: rememberTokenUsernames,
+          },
+        ),
+      origin: () => ({ bindHost: host, tlsEnabled, trustedHosts }),
+      readHealth: (principal) =>
+        readHealthFor(
+          createReadAuthorizer(principal, adminAuthDeps),
+          healthReadDeps,
+        ),
+      ...(hostedAddress !== null
+        ? {
+          workspace: hostedAddress.name,
+          hostAddress: hostedAddress.hostAddress,
+        }
+        : hostedWorkspaces !== undefined && ownerAddress !== undefined
+        ? { hostAddress: ownerAddress }
+        : {}),
+    });
     const authenticateDashboardHealth = async (
       req: Request,
       remoteAddr: string,
@@ -7550,6 +7639,7 @@ export const serveCommand = new Command()
             detachRuns: true,
             mode: deploymentMode.mode,
             authMode: authConfig.mode,
+            mcp: mcpEnabled,
           }));
         } else {
           logger.info("WebSocket API server listening on {url}", {
@@ -7994,6 +8084,10 @@ export const serveCommand = new Command()
           );
         }
 
+        if (apiUrl.pathname === MCP_PATH) {
+          return await mcpRoute.handle(req, clientAddress());
+        }
+
         if (apiUrl.pathname === SERVE_ACTION_PATH) {
           return await handleHttpActionRequest(req, clientAddress(), {
             ctx: connectionCtx,
@@ -8279,13 +8373,11 @@ export const serveCommand = new Command()
               info.remoteAddr.hostname,
             );
             if (!auth.ok) return auth.response;
-            const reader = createReadAuthorizer(
-              auth.authResult,
-              adminAuthDeps,
-            );
-            const snapshot = await healthCollector.collect(listenerAc.signal);
             return Response.json(
-              await healthSnapshotFor(snapshot, reader, healthResources),
+              await readHealthFor(
+                createReadAuthorizer(auth.authResult, adminAuthDeps),
+                healthReadDeps,
+              ),
             );
           }
 
@@ -8768,6 +8860,13 @@ export const serveCommand = new Command()
               { status: "follower_broken", reason: broken, instanceId },
               { status: 503 },
             );
+          }
+          // a team node's only: no other node takes over a single node's lease
+          const unready = serveFollowerFeed !== undefined
+            ? serveLeadership?.unreadyStatus()
+            : undefined;
+          if (unready !== undefined) {
+            return Response.json({ ...unready, instanceId }, { status: 503 });
           }
           return Response.json({
             status: "ready",

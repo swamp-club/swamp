@@ -131,6 +131,8 @@ Deno.test("isJsonLogLineCommand: serve host writes its log into its JSON stream,
       ["serve"],
       ["serve", "--json"],
       ["serve", "reload"],
+      ["serve", "host", "daemon", "status", "--json"],
+      ["serve", "host", "--json", "daemon", "enable"],
       ["model", "list", "--json"],
     ]
   ) {

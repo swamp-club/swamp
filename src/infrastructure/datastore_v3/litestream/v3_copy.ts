@@ -384,6 +384,8 @@ export interface V3CopyRefreshOptions {
   readonly signal?: AbortSignal;
   /** the copy follows another writer's lineage: see decideLocalCopy */
   readonly following?: boolean;
+  /** a read that cannot be brought up to date fails instead of reading the last restore */
+  readonly mustBeCurrent?: boolean;
 }
 
 /**
@@ -473,7 +475,10 @@ async function makeV3CopyCurrentNow(
           copy,
           reason,
           // As the copy stands now: that process may have restored it.
-          { neverRestored: copyNeverRestored(await localState(paths)) },
+          {
+            neverRestored: copyNeverRestored(await localState(paths)),
+            strict: options.mustBeCurrent === true,
+          },
         ),
       );
     }
@@ -492,6 +497,7 @@ async function makeV3CopyCurrentNow(
         following,
         reasonOf(error),
         refuseOrSkip(options.mode, copy, reasonOf(error), {
+          strict: options.mustBeCurrent === true,
           cause: error,
           neverRestored,
         }),
@@ -617,7 +623,10 @@ async function makeV3CopyCurrentNow(
       // it read) reads a copy restored before as it is; a writer fails, its
       // copy unchanged, and so does a reader of a copy that never was: it
       // would read as an empty datastore.
-      if (options.mode === "read" && !neverRestored) {
+      if (
+        options.mode === "read" && !neverRestored &&
+        options.mustBeCurrent !== true
+      ) {
         return skippedWhileFollowing(
           following,
           messageOf(error),
@@ -886,17 +895,24 @@ function refuseForeignLineage(
 }
 
 /**
- * fails a writer, or a reader of a never-restored copy, which would read as an
- * empty datastore; otherwise the reader reads the copy as last restored, with a
- * warning
+ * fails a writer, a reader of a never-restored copy, which would read as an
+ * empty datastore, or a strict reader; otherwise the reader reads the copy as
+ * last restored, with a warning
  */
 function refuseOrSkip(
   mode: "read" | "write",
   copy: V3Copy,
   reason: string,
-  options: { readonly cause?: unknown; readonly neverRestored?: boolean } = {},
+  options: {
+    readonly cause?: unknown;
+    readonly neverRestored?: boolean;
+    readonly strict?: boolean;
+  } = {},
 ): V3CopyRefresh {
-  if (mode === "write" || options.neverRestored === true) {
+  if (
+    mode === "write" || options.neverRestored === true ||
+    options.strict === true
+  ) {
     const error = markErrorPaths(
       new UserError(
         `This checkout's copy of the v3 datastore at ${copy.datastorePath} ` +

@@ -55,20 +55,16 @@ type AnyOptions = any;
 
 export const serveHostCommand = new Command()
   .name("host")
-  .hidden()
   .description(
-    "Run one serve per workspace behind a single address.\n\n" +
-      "<config dir>/host.yaml holds the listener, its TLS certificate, the public address and an optional root repo; relative paths in it are taken from the config dir. " +
-      "The root is the serve at the address itself, which swamp serve workspace commands talk to and which issues sign-in codes. With no root: in host.yaml, the host uses its root workspace host-root, an ordinary workspace it makes with swamp workspace create on its first start and finds again by its registry entry; it is never listed among the workspaces. " +
-      "The root workspace takes its auth from its own .swamp/serve.yaml, as plain swamp serve does, so while serve's default is auth mode none anyone on this machine can create, resume and delete workspaces through it and run code as the host's user; set auth.mode there to change that. Off loopback or behind a proxy a root in auth mode none is refused. " +
-      "With no host.yaml there, the first run creates one listening on 127.0.0.1:8080 with address http://127.0.0.1:8080, the other keys written as comments, and starts from it; it never replaces an existing host.yaml, even an invalid one. " +
-      "The host keeps its state files in <data dir>/host/, which holds no repo. The host logs which host.yaml it read. One host runs per state folder: a second exits naming it.\n\n" +
-      "Every workspace in the user's workspace registry is listed, as swamp workspace import or swamp workspace create registered it; a request creates one where swamp workspace create would, in workspaces.dir or <data dir>/workspaces. Each answers at <address>/w/<name>; the root answers at the address itself. A workspace's serve starts only when its <name>.wanted.yaml in the state folder says wanted: active; the root starts with the host. The host has no repo of its own and authenticates no one: each workspace's serve does.\n\n" +
-      "host.yaml can name one OAuth client (oauth-client: id and secret-file, a path outside every repo the host runs). The root and every workspace are started with it through --oauth-client-id and --oauth-client-secret-file, so a workspace in oauth mode needs no client of its own. " +
-      "It replaces a root's own client, so links the root made under that client are no longer found. " +
-      "A workspace's first start still looks up its admins and allowed users; it does so unattended only with SWAMP_API_KEY or SWAMP_API_KEY_FILE in the host's environment, and otherwise needs one device grant.\n\n" +
-      "The host is one trust domain, as plain serve is: every workspace's models see the host's whole environment, cloud credentials included, so host only workspaces whose teams trust each other and the host's operator. " +
-      "Serve settings in the environment (SWAMP_GRANTS_FILE, SWAMP_APPROVE_REQUIRES_EXPLICIT_GRANT and the rest) are not passed on: each workspace's serve settings come from its own repo.",
+    "Run one serve per workspace behind a single address (serve workspaces are a preview feature).\n\n" +
+      "Configured by host.yaml in the config dir (~/.config/swamp by default); the first run creates one listening on 127.0.0.1:8080. " +
+      "Every workspace in the user's workspace registry, except the root, answers at <address>/w/<name>; its serve runs once swamp serve workspace resume starts it. " +
+      "The root answers at the address itself and takes the swamp serve workspace commands; with none named in host.yaml, the host makes one.\n\n" +
+      "The root's auth comes from its own .swamp/serve.yaml. While it is in auth mode none, serve's default, anyone on this machine can create, resume and delete workspaces through it and run code as the host's user; set auth.mode there to change that. " +
+      "Every workspace sees the host's whole environment, cloud credentials included, so host only workspaces whose teams trust each other and the host's operator. " +
+      "An oauth-client in host.yaml replaces a root's own client, so links the root made under its own client are no longer found.\n\n" +
+      "As a preview, host.yaml, the state folder and these commands may change in any release, with no compatibility promised. " +
+      "More about serve: https://swamp-club.com/manual/reference/swamp-serve",
   )
   .example(
     "Run the host from host.yaml in the config dir, which the first run creates",

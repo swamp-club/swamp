@@ -33,6 +33,10 @@ import {
   parseAppDescriptor,
 } from "../apps/app_descriptor.ts";
 import { realAppBuildDir } from "../apps/app_build_dir.ts";
+import {
+  declaredPlatformProblem,
+  platformRequirement,
+} from "../apps/app_platform.ts";
 import { markErrorPaths, UserError } from "../errors.ts";
 import { BUN_LOCKFILE } from "@swamp-club/extension-scoring/dependency-audit";
 
@@ -92,6 +96,17 @@ export async function readAppBundle(
   if (appCollective(descriptor.name) !== owner) {
     throw new UserError(
       `App ${descriptor.name} must use the extension's collective @${owner}.`,
+    );
+  }
+  // a published app that claims too old a platform reaches older swamps unrefused
+  const tooOld = declaredPlatformProblem({
+    platform: platformRequirement(descriptor.platform),
+    capabilities: descriptor.capabilities,
+  });
+  if (tooOld !== null) {
+    throw markErrorPaths(
+      new UserError(`App ${descriptor.name} cannot be published. ${tooOld}`),
+      [descriptorPath],
     );
   }
   const entryPath = join(appDir, descriptor.entry);

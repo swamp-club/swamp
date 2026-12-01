@@ -62,3 +62,23 @@ Deno.test("AppRow: says why an app cannot open on this server", () => {
   assertStringIncludes(html, "and this swamp has 1.0.");
   assert(!render(APP).includes("cannot open"));
 });
+
+Deno.test("AppRow: offers no Enable for an app this server cannot open", () => {
+  const pending = { ...APP, state: "pending" as const };
+  assertStringIncludes(render(pending), ">Enable<");
+  assert(
+    !render({ ...pending, platformProblem: "Upgrade swamp." }).includes(
+      ">Enable<",
+    ),
+  );
+});
+
+Deno.test("AppRow: notes an app.yaml that claims too old a platform, without the cannot-open warning", () => {
+  const html = render({
+    ...APP,
+    declaredPlatformProblem:
+      "It asks for federation:read, added in app platform 1.6, but app.yaml declares platform 1.",
+  });
+  assertStringIncludes(html, "added in app platform 1.6");
+  assert(!html.includes("cannot open"));
+});

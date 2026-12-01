@@ -53,6 +53,7 @@ import {
   commitCount,
   commitIn,
   LITESTREAM_BINARY,
+  LONG_IDLE,
   plantBrokenVerdict,
   presenceOf,
   type ReplicationEnv,
@@ -386,6 +387,7 @@ Deno.test({
       assertEquals(expired.length, 1);
       await Deno.remove(expired[0]);
       await plantBrokenVerdict(paths, first);
+      assert(await presenceOf(env) !== undefined, "the sidecar is still live");
       await writeCommand(env, 2);
       const next = (await readLineage(paths))!.lineageFence;
       assert(next > first);
@@ -393,7 +395,7 @@ Deno.test({
         await restoredCommitCount(env, replicaPathFor(env.replicaRoot, next)),
         commitCount(paths.commitsDb),
       );
-    });
+    }, { timings: { ...LONG_IDLE, verifyIntervalMs: 1_000 } });
   },
 });
 

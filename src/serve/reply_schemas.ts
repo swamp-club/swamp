@@ -1092,6 +1092,7 @@ export const AppListReplySchema = dataOf(
       capabilityKey: text.optional(),
       approvedBy: optText,
       platformProblem: text.optional(),
+      declaredPlatformProblem: text.optional(),
     })),
     problems: z.array(z.object({ message: text })),
   })),

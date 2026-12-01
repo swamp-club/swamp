@@ -364,5 +364,11 @@
     "guide": "serve",
     "answerable_from_guide": true,
     "note": "serve.yaml Version 2 section: check-config then --upgrade"
+  },
+  {
+    "query": "Which keys does host.yaml take for swamp serve host?",
+    "guide": "serve",
+    "answerable_from_guide": false,
+    "note": "host.yaml keys are in host.md"
   }
 ]

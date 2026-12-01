@@ -138,6 +138,11 @@ export class FollowerFeed implements FollowerCopyFeed {
   #followedAt: number | undefined;
   #generation = 0;
   #localApplyFailures = 0;
+  /** when a frame last arrived from the leader in #heardFrom, applied or not */
+  #heardAt: number | undefined;
+  #heardFrom:
+    | { readonly instanceId: string; readonly fence: number }
+    | undefined;
 
   constructor(options: FollowerFeedOptions) {
     this.#options = options;
@@ -201,6 +206,21 @@ export class FollowerFeed implements FollowerCopyFeed {
   }
 
   /**
+   * for /ready: no frame has arrived from the leader last followed at an
+   * address for the silence bound; following that leader again keeps the clock
+   */
+  silenceReason(): string | undefined {
+    const heardAt = this.#heardAt;
+    if (this.#heardFrom === undefined || heardAt === undefined) {
+      return undefined;
+    }
+    const quiet = this.#now() - heardAt;
+    return quiet > FOLLOWER_FEED_SILENCE_MS
+      ? `no frame from the leader for ${quiet} ms, past the ${FOLLOWER_FEED_SILENCE_MS} ms allowed`
+      : undefined;
+  }
+
+  /**
    * applies of the leader's commits that failed on this node since the last
    * frame applied; failures the leader or the network caused never count
    */
@@ -226,6 +246,14 @@ export class FollowerFeed implements FollowerCopyFeed {
     this.#failed = false;
     this.#lastFrameAt = undefined;
     this.#followedAt = this.#now();
+    const heard = this.#heardFrom;
+    if (
+      leader?.address !== undefined &&
+      (heard?.instanceId !== leader.instanceId || heard.fence !== leader.fence)
+    ) {
+      this.#heardFrom = { instanceId: leader.instanceId, fence: leader.fence };
+      this.#heardAt = this.#now();
+    }
     const generation = ++this.#generation;
     if (leader?.address === undefined) return;
     void this.#open(generation).catch((error) => {
@@ -388,6 +416,7 @@ export class FollowerFeed implements FollowerCopyFeed {
       return;
     }
     if (frame.type === "commits.head" && typeof frame.id === "string") {
+      this.#heardAt = this.#now();
       const cursor = frame.payload?.cursor;
       const resolve = this.#heads.get(frame.id);
       this.#heads.delete(frame.id);
@@ -403,6 +432,8 @@ export class FollowerFeed implements FollowerCopyFeed {
       return;
     }
     if (frame.type !== "commits.subscribe") return;
+    // on arrival: a slow apply is not the leader falling silent
+    this.#heardAt = this.#now();
     if (frame.payload?.steppingDown === true) {
       logger.info`The leader is stepping down`;
       this.#options.onLeaderGoing?.("frame");

@@ -66,8 +66,10 @@ import {
   trustDiffersFromFetch,
 } from "./serve_chunk_upload.ts";
 import {
+  SERVE_PROMPT_RESPONSE_BASE_MS,
   SERVE_READ_REFUSAL_BUDGET_MS,
   SERVE_REQUEST_SYNC_DEADLINE_MS,
+  SERVE_TAKEOVER_RIDE_OUT_MS,
 } from "./serve_request_deadlines.ts";
 import {
   advertiseAddressInCleartext,
@@ -217,6 +219,12 @@ export function latchServeUnreachable(baseUrl: string, cause: unknown): void {
   unreachableLatchOf(baseUrl);
   const latch = serveClientState().unreachableLatches.get(baseUrl)!;
   if (!latch.signal.aborted) latch.abort(cause);
+}
+
+/** whether a send of this command already found serve unreachable */
+export function serveUnreachableLatched(baseUrl: string): boolean {
+  return serveClientState().unreachableLatches.get(baseUrl)?.signal.aborted ===
+    true;
 }
 
 /** the command's end: the next command asks serve afresh */
@@ -386,6 +394,10 @@ export interface ServeDatastoreClientOptions {
   readonly responseBaseMs?: number;
   readonly commitResponseBaseMs?: number;
   readonly readRefusalBudgetMs?: number;
+  /** how long a lock request rides refusals out: a serve takeover */
+  readonly lockRefusalBudgetMs?: number;
+  /** the first-byte deadline of a request serve answers at once */
+  readonly promptResponseBaseMs?: number;
   readonly now?: () => number;
   readonly delay?: (ms: number, signal: AbortSignal) => Promise<void>;
 }
@@ -587,7 +599,19 @@ function isReadSpec(spec: RequestSpec): boolean {
  * retried like a read, but never followed: a failed follow is sent again
  */
 function ridesRefusals(spec: RequestSpec): boolean {
-  return isReadSpec(spec) || (spec.method === "POST" && spec.path === "locks");
+  return isReadSpec(spec) || isLockAcquire(spec);
+}
+
+function isLockAcquire(spec: RequestSpec): boolean {
+  return spec.method === "POST" && spec.path === "locks";
+}
+
+/**
+ * answered at once and safe to send again: a lease's release, which serve
+ * answers without waiting on storage, and repeats as already released
+ */
+function answersPromptly(spec: RequestSpec): boolean {
+  return spec.method === "DELETE" && spec.path.startsWith("locks/");
 }
 
 export class ServeDatastoreClient {
@@ -617,6 +641,8 @@ export class ServeDatastoreClient {
   readonly #maxAttempts: number;
   readonly #maxRetryDelayMs: number;
   readonly #readRefusalBudgetMs: number;
+  readonly #lockRefusalBudgetMs: number;
+  readonly #promptResponseBaseMs: number;
   readonly #now: () => number;
   readonly #delay: (ms: number, signal: AbortSignal) => Promise<void>;
   #logCheck: ((logId: string | undefined) => void) | undefined;
@@ -658,6 +684,10 @@ export class ServeDatastoreClient {
     this.#readRefusalBudgetMs = options.readRefusalBudgetMs ??
       refusalBudgetState().readRefusalBudgetForTesting ??
       SERVE_READ_REFUSAL_BUDGET_MS;
+    this.#lockRefusalBudgetMs = options.lockRefusalBudgetMs ??
+      SERVE_TAKEOVER_RIDE_OUT_MS;
+    this.#promptResponseBaseMs = options.promptResponseBaseMs ??
+      SERVE_PROMPT_RESPONSE_BASE_MS;
     this.#now = options.now ?? (() => performance.now());
     this.#delay = options.delay ?? abortableDelay;
   }
@@ -1786,13 +1816,17 @@ export class ServeDatastoreClient {
           latch,
           // a leader's address may not answer members: never past the budget
           ...(following
-            ? [this.#timeoutSignal(Math.max(1, this.#refusalBudgetLeft()))]
+            ? [this.#timeoutSignal(
+              Math.max(1, this.#refusalBudgetLeft(this.#readRefusalBudgetMs)),
+            )]
             : []),
         ]);
         const bodyBytes = bodyBytesOf(spec);
         const responseMs = serveResponseDeadlineMs(
           spec.responseBaseMs ??
-            (answersWithoutConfirm(spec.method, spec.path)
+            (answersPromptly(spec)
+              ? Math.min(this.#promptResponseBaseMs, this.#responseBaseMs)
+              : answersWithoutConfirm(spec.method, spec.path)
               ? this.#responseBaseMs
               : this.#commitResponseBaseMs),
           this.#timeoutMs,
@@ -1962,9 +1996,14 @@ export class ServeDatastoreClient {
             this.#shared.refusalStreaks.set(this.baseUrl, this.#now());
           }
           refusedAt ??= this.#now();
+          // a lock request is refused before the leader takes it, so it rides a
+          // whole takeover out; a read stops sooner, as work may go offline
+          const budget = isLockAcquire(spec)
+            ? this.#lockRefusalBudgetMs
+            : this.#readRefusalBudgetMs;
           const left = Math.min(
-            this.#refusalBudgetLeft(),
-            this.#readRefusalBudgetMs - (this.#now() - refusedAt),
+            this.#refusalBudgetLeft(budget),
+            budget - (this.#now() - refusedAt),
           );
           if (spec.noRefusalRetry === true || left <= 0) throw refusal;
           const hinted = retryAfterMs(response.headers.get("retry-after"));
@@ -2049,10 +2088,10 @@ export class ServeDatastoreClient {
     return new ServeUnreachableError(this.baseUrl, sent, error);
   }
 
-  #refusalBudgetLeft(): number {
+  #refusalBudgetLeft(budget: number): number {
     const started = this.#shared.refusalStreaks.get(this.baseUrl);
-    if (started === undefined) return this.#readRefusalBudgetMs;
-    return this.#readRefusalBudgetMs - (this.#now() - started);
+    if (started === undefined) return budget;
+    return budget - (this.#now() - started);
   }
 
   #url(spec: RequestSpec, origin: string = this.baseUrl): string {

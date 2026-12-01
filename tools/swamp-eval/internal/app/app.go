@@ -39,6 +39,8 @@ const (
 	ExitOK        = 0
 	ExitThreshold = 1
 	ExitUsage     = 2
+	// ExitInterrupted: an efficiency batch stopped before its last session.
+	ExitInterrupted = 3
 )
 
 // Env carries every process dependency, so commands are testable in-process.
