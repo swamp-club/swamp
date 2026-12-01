@@ -661,3 +661,29 @@ Deno.test("resolveDatastoreExpressions: a local_encryption vault whose HOME base
     await removeTempRepo(repoDir);
   }
 });
+
+Deno.test("resolveDatastoreExpressions: a file that does not parse leaves other vaults resolvable and is named for a vault that did not load", async () => {
+  const repoDir = await makeTempRepo();
+  const type = uniqueExtensionVaultType();
+  registerMockVaultType(type);
+  try {
+    await writeVaultDef(repoDir, "healthy", type, {});
+    const path = join(repoDir, "vaults", type, "bad.yaml");
+    await Deno.writeTextFile(path, "config:\n  token: [canary-secret\n");
+    const resolve = (vault: string) =>
+      resolveDatastoreExpressions(
+        { dir: `\${{ vault.get(${vault}, DIR) }}` },
+        { repoDir },
+      );
+
+    const missingKey = await assertRejects(() => resolve("healthy"), UserError);
+    assertEquals(missingKey.message.includes(path), false);
+    const unloaded = await assertRejects(() => resolve("broken"), UserError);
+    assertStringIncludes(unloaded.message, path);
+    assertEquals(unloaded.message.includes("not found"), false);
+    assertEquals(unloaded.message.includes("canary-secret"), false);
+  } finally {
+    vaultTypeRegistry.invalidateType(type);
+    await removeTempRepo(repoDir);
+  }
+});

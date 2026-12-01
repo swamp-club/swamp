@@ -1032,7 +1032,8 @@ async function prepareSensitiveResourceData(
   // control-plane vault serve registers) never hold user data, so only user
   // vaults count.
   const userVaultNames = vaultService.getUserVaultNames();
-  if (userVaultNames.length === 0) {
+  const implicitRefusal = vaultService.implicitVaultRefusal();
+  if (userVaultNames.length === 0 && !implicitRefusal) {
     const fieldList = fieldsWithValues.map((f) => `'${f.path}'`).join(", ");
     throw new Error(
       `Cannot persist data: fields ${fieldList} are marked as sensitive ` +
@@ -1047,6 +1048,9 @@ async function prepareSensitiveResourceData(
     `${modelType.normalized}/${modelId}/${methodName}/${specName}/${instanceName}`;
   const targets = [];
   for (const field of fieldsWithValues) {
+    if (implicitRefusal && (field.vaultName ?? spec.vaultName) === undefined) {
+      throw implicitRefusal;
+    }
     const targetVault = resolveSensitiveOutputVault(
       { fieldVaultName: field.vaultName, specVaultName: spec.vaultName },
       vaultService,

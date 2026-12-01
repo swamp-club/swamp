@@ -217,7 +217,8 @@ swamp vault create @myorg/my-vault my-vault \
 
 **Solution**: A file under `vaults/<type>/<id>.yaml` was hand-edited into
 invalid YAML or lost required fields. Commands that list every vault fail until
-it is fixed. Open it by id and type, or replace it from stdin:
+it is fixed; vaults in other files keep working. Open it by id and type, or
+replace it from stdin:
 
 ```bash
 swamp vault edit <id> --type <type>
@@ -228,6 +229,14 @@ A stdin repair keeps the id from the file name and moves no secrets. If the
 vault had a different name before it broke, give it that name so its
 `local_encryption` secrets still match. Over `--server`, a repair needs `admin`
 on `access:*` plus `write` on the name.
+
+Until it is repaired, errors with code `vault_config_unreadable` mean either:
+
+- The named vault did not load and may be in that file. Do not recreate it. The
+  warning names the file, and so does `reason` in the `--json` errors of the
+  vault commands.
+- No vault was named and `defaultVault` is not loaded, so none is picked. Name
+  one (`vaultName` on the output), set `defaultVault` or repair the file.
 
 ### Expression Evaluation Errors
 

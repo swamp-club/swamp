@@ -22,9 +22,12 @@ import {
   assertEquals,
   assertNotStrictEquals,
   assertRejects,
+  assertStringIncludes,
   assertThrows,
 } from "@std/assert";
 import { join } from "@std/path";
+import { configure, getConfig, type LogRecord, reset } from "@logtape/logtape";
+import { JsonlVaultAuditRepository } from "../../infrastructure/persistence/jsonl_vault_audit_repository.ts";
 import { stringify as stringifyYaml } from "@std/yaml";
 import { MockVaultProvider } from "./mock_vault_provider.ts";
 import { RefreshHook } from "./refresh_hook.ts";
@@ -210,4 +213,189 @@ Deno.test("VaultService.fromRepository: a type whose own loader throws is an una
   } finally {
     vaultTypeRegistry.ensureTypeLoaded = original;
   }
+});
+
+const CANARY = "canary-secret-in-yaml";
+const BAD_FILES: Record<string, string> = {
+  "config of the wrong type":
+    `id: bad\nname: broken\ntype: mock\nconfig: 7\ncreatedAt: "x"\n`,
+  "YAML syntax error": `name: broken\nconfig:\n  token: [${CANARY}\n`,
+};
+
+async function writeBadFile(
+  repoDir: string,
+  content: string,
+  file = "aa-bad.yaml",
+): Promise<string> {
+  const path = join(repoDir, "vaults", "mock", file);
+  await Deno.writeTextFile(path, content);
+  return path;
+}
+
+for (const [fault, content] of Object.entries(BAD_FILES)) {
+  for (const [operation, run] of Object.entries(OPERATIONS)) {
+    Deno.test(`VaultService.${operation}: beside a file with a ${fault}, a vault that did not load is unavailable`, async () => {
+      await withVaults([{ name: "good", type: "mock" }], async (dir) => {
+        const path = await writeBadFile(dir, content);
+        const service = await VaultService.fromRepository(dir);
+        const error = await assertRejects(() => run(service, "broken"));
+        assert(isVaultUnavailableError(error));
+        assertEquals(error.code, "vault_config_unreadable");
+        assertStringIncludes(error.reason, path);
+        assert(!error.message.includes(dir));
+        assert(!error.message.includes(CANARY));
+        assert(!/not found|vault create|good/.test(error.message));
+      });
+    });
+  }
+}
+
+for (const file of ["aa-bad.yaml", "zz-bad.yaml"]) {
+  Deno.test(`VaultService.fromRepository: healthy vaults work beside an unreadable ${file}`, async () => {
+    await withVaults([
+      { name: "good", type: "mock" },
+      { name: "other", type: "mock" },
+    ], async (dir) => {
+      await writeBadFile(dir, BAD_FILES["YAML syntax error"], file);
+      const service = await VaultService.fromRepository(dir);
+      assertEquals(service.getVaultNames(), ["good", "other"]);
+      await service.put("good", "K", "v");
+      assertEquals(await service.get("good", "K"), "v");
+      assertEquals(await service.has("good", "K"), true);
+      assert((await service.list("good")).includes("K"));
+      service.requireLoaded("good");
+    });
+  });
+}
+
+Deno.test("VaultService.fromRepository: an unreadable file keeps global providers, audit and the reserved-name message", async () => {
+  const name = `_global-${crypto.randomUUID()}`;
+  VaultService.registerGlobalProvider(
+    name,
+    "mock",
+    new MockVaultProvider(name, { K: "v" }),
+  );
+  try {
+    await withVaults([{ name: "good", type: "mock" }], async (dir) => {
+      await writeBadFile(dir, BAD_FILES["YAML syntax error"]);
+      const service = await VaultService.fromRepository(dir);
+      assertEquals(await service.get(name, "K"), "v");
+      const error = await assertRejects(() => service.get("_nowhere", "K"));
+      assert(!isVaultUnavailableError(error));
+
+      const appended: string[] = [];
+      const original = JsonlVaultAuditRepository.prototype.append;
+      JsonlVaultAuditRepository.prototype.append = (entry) => {
+        appended.push(entry.vaultName);
+        return Promise.resolve();
+      };
+      try {
+        await service.put(name, "K", "v2");
+      } finally {
+        JsonlVaultAuditRepository.prototype.append = original;
+      }
+      assertEquals(appended, [name]);
+    });
+  } finally {
+    VaultService.unregisterGlobalProvider(name);
+  }
+});
+
+Deno.test("VaultService.implicitVaultRefusal: refuses only while a file is unreadable and no configured default is loaded", async () => {
+  await withVaults([{ name: "good", type: "mock" }], async (dir) => {
+    const refusal = async (defaultVaultName?: string) =>
+      (await VaultService.fromRepository(dir, { defaultVaultName }))
+        .implicitVaultRefusal();
+    assertEquals(await refusal(), undefined);
+    assertEquals(await refusal("broken"), undefined);
+
+    const path = await writeBadFile(dir, BAD_FILES["YAML syntax error"]);
+    assertEquals(await refusal("good"), undefined);
+    for (const defaultVaultName of [undefined, "broken"]) {
+      const error = await refusal(defaultVaultName);
+      assert(isVaultUnavailableError(error));
+      assertEquals(error.code, "vault_config_unreadable");
+      assertStringIncludes(error.reason, path);
+    }
+  });
+});
+
+Deno.test("VaultService.recordConfigFailure: the first cause is kept, whatever its kind", async () => {
+  const service = new VaultService();
+  service.recordConfigFailure(new Error("disk gone"));
+  service.recordConfigFailure(new Error("later"));
+  const error = await assertRejects(() => service.get("v", "K"));
+  assert(isVaultUnavailableError(error));
+  assertEquals(error.reason, "disk gone");
+});
+
+Deno.test("VaultService.fromRepository: the warning names the unreadable file and never quotes it", async () => {
+  const records: LogRecord[] = [];
+  await withVaults([{ name: "good", type: "mock" }], async (dir) => {
+    const path = await writeBadFile(dir, BAD_FILES["YAML syntax error"]);
+    const previous = getConfig();
+    await configure({
+      reset: true,
+      sinks: { capture: (record) => records.push(record) },
+      loggers: [
+        { category: [], sinks: ["capture"], lowestLevel: "debug" },
+        { category: ["logtape", "meta"], sinks: [], lowestLevel: "error" },
+      ],
+    });
+    try {
+      await VaultService.fromRepository(dir);
+    } finally {
+      if (previous) await configure({ ...previous, reset: true });
+      else await reset();
+    }
+    const text = records.map((r) => JSON.stringify([r.message, r.properties]))
+      .join("\n");
+    assert(
+      records.some((r) => r.level === "warning" && r.message.includes(path)),
+      text,
+    );
+    assert(!text.includes(CANARY));
+  });
+});
+
+Deno.test("VaultService.unloadedVaultRefusal: a vault's own load failure is named before an unreadable file", async () => {
+  await withVaults([
+    { name: "good", type: "mock" },
+    { name: "notype", type: unknownType() },
+  ], async (dir) => {
+    const whole = await VaultService.fromRepository(dir);
+    whole.requireLoadedIfConfigsUnread("notype");
+    whole.requireLoadedIfConfigsUnread("nowhere");
+    assertEquals(whole.unloadedVaultRefusal("nowhere"), undefined);
+
+    await writeBadFile(dir, BAD_FILES["YAML syntax error"]);
+    const service = await VaultService.fromRepository(dir);
+    const codeOf = (name: string) => service.unloadedVaultRefusal(name)?.code;
+    assertEquals(codeOf("good"), undefined);
+    assertEquals(codeOf("notype"), "vault_type_unavailable");
+    assertEquals(codeOf("nowhere"), "vault_config_unreadable");
+    assertEquals(codeOf("_reserved"), undefined);
+    service.requireLoadedIfConfigsUnread("good");
+    const error = assertThrows(() =>
+      service.requireLoadedIfConfigsUnread("notype")
+    );
+    assert(isVaultUnavailableError(error));
+    assertEquals(error.code, "vault_type_unavailable");
+  });
+});
+
+Deno.test("VaultService.implicitUserVaultName: the loaded default or first vault, and none while a choice is refused", async () => {
+  await withVaults([
+    { name: "first", type: "mock" },
+    { name: "second", type: "mock" },
+  ], async (dir) => {
+    const choice = async (defaultVaultName?: string) =>
+      (await VaultService.fromRepository(dir, { defaultVaultName }))
+        .implicitUserVaultName();
+    assertEquals(await choice(), "first");
+    assertEquals(await choice("second"), "second");
+    await writeBadFile(dir, BAD_FILES["YAML syntax error"]);
+    assertEquals(await choice(), undefined);
+    assertEquals(await choice("second"), "second");
+  });
 });

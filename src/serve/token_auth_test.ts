@@ -281,6 +281,14 @@ Deno.test("classifyRedeemError: an unavailable vault is a vault error whatever i
   assertEquals(classifyRedeemError(error.message), "vault-error");
 });
 
+Deno.test("classifyRedeemError: an unreadable vault file is a vault error whatever it is called", () => {
+  const error = VaultUnavailableError.configUnreadable(
+    "v",
+    new Error("/repo/vaults/does not exist.yaml has expired"),
+  );
+  assertEquals(classifyRedeemError(error.message), "vault-error");
+});
+
 Deno.test("classifyRedeemError: classifies vault error", () => {
   assertEquals(
     classifyRedeemError(

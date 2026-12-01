@@ -678,6 +678,92 @@ function vaultsWith(...names: string[]): VaultService {
   return vaultService;
 }
 
+const UNREADABLE_CASES: {
+  label: string;
+  fieldVault?: string;
+  vaults: string[];
+  defaultVault?: string;
+  runs: boolean;
+}[] = [
+  { label: "the fallback vault", vaults: ["outputs"], runs: false },
+  {
+    label: "the fallback with the default not loaded",
+    vaults: ["outputs"],
+    defaultVault: "broken",
+    runs: false,
+  },
+  {
+    label: "a named vault that is not loaded",
+    fieldVault: "broken",
+    vaults: ["outputs"],
+    runs: false,
+  },
+  {
+    label: "a named vault, the default loaded and the named one not",
+    fieldVault: "broken",
+    vaults: ["outputs"],
+    defaultVault: "outputs",
+    runs: false,
+  },
+  {
+    label: "a named vault with none loaded",
+    fieldVault: "broken",
+    vaults: [],
+    runs: false,
+  },
+  {
+    label: "a named vault that is loaded",
+    fieldVault: "outputs",
+    vaults: ["outputs"],
+    runs: true,
+  },
+  {
+    label: "the configured default, loaded",
+    vaults: ["other", "outputs"],
+    defaultVault: "outputs",
+    runs: true,
+  },
+];
+
+for (
+  const { label, fieldVault, vaults, defaultVault, runs } of UNREADABLE_CASES
+) {
+  Deno.test(`executeWorkflow: while a vault file is unreadable, a sensitive output for ${label} ${runs ? "runs" : "is refused before running"}`, async () => {
+    let ran = false;
+    const model = sensitiveOutputModel(fieldVault, () => ran = true);
+    const vaultService = new VaultService(undefined, defaultVault);
+    for (const name of vaults) {
+      vaultService.registerVault({ name, type: "mock", config: {} });
+    }
+    vaultService.recordConfigFailure(new Error("bad file"));
+    const { context } = createTestContext({
+      modelType: model.type,
+      vaultService,
+    });
+    const run = () =>
+      new DefaultMethodExecutionService().executeWorkflow(
+        Definition.create({ name: "cred-maker", globalArguments: {} }),
+        model,
+        "create",
+        context,
+      );
+    if (runs) {
+      await run();
+    } else {
+      const error = await assertRejects(run);
+      assertEquals(
+        (error as { code?: string }).code,
+        "vault_config_unreadable",
+      );
+      assertEquals(
+        (error as Error).message.startsWith("No vault was named"),
+        fieldVault === undefined,
+      );
+    }
+    assertEquals(ran, runs);
+  });
+}
+
 function scopeAllowing(
   allowed: string[],
 ): RunVaultAccess {
@@ -689,6 +775,31 @@ function scopeAllowing(
           ? { allowed: true, reason: "granted" }
           : { allowed: false, reason: "no grant allows it" },
     },
+  });
+}
+
+for (const loaded of [["outputs"], []]) {
+  Deno.test(`executeWorkflow: a run that may not use a vault is refused for access, not told its vault is unloaded, with ${loaded.length} loaded`, async () => {
+    const vaultService = vaultsWith(...loaded);
+    vaultService.recordConfigFailure(new Error("bad file"));
+    const model = sensitiveOutputModel("broken", () => {});
+    const { context } = createTestContext({
+      modelType: model.type,
+      vaultService,
+    });
+    const error = await runWithVaultAccess(
+      scopeAllowing([]),
+      () =>
+        assertRejects(() =>
+          new DefaultMethodExecutionService().executeWorkflow(
+            Definition.create({ name: "cred-maker", globalArguments: {} }),
+            model,
+            "create",
+            context,
+          )
+        ),
+    );
+    assertEquals((error as { code?: string }).code, "vault_access_denied");
   });
 }
 

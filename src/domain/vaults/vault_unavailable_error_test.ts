@@ -57,3 +57,20 @@ Deno.test("isVaultUnavailableError: matches the class only", () => {
   ));
   assert(!isVaultUnavailableError(new UserError("x", "vault_load_failed")));
 });
+
+Deno.test("VaultUnavailableError: an unreadable vault file stays out of the message", () => {
+  const cause = new Error("/repo/vaults/t/does not exist.yaml has expired");
+  for (
+    const error of [
+      VaultUnavailableError.configUnreadable("v", cause),
+      VaultUnavailableError.noImplicitChoice(cause),
+    ]
+  ) {
+    assert(isVaultUnavailableError(error));
+    assertEquals(error.code, "vault_config_unreadable");
+    assertEquals(error.vaultType, undefined);
+    assertEquals(error.reason, cause.message);
+    assert(!error.message.includes("/repo"));
+    assert(!/not found|not exist|expired|vault create/i.test(error.message));
+  }
+});
