@@ -1,7 +1,7 @@
 ---
 audience: operator, maintainer
 enables: [serve]
-last-verified: 2026-12-01 @ bcada8cb6
+last-verified: 2026-12-01 @ 08e691680
 ---
 
 # Workspace promotion
@@ -11,7 +11,8 @@ rule and the local record are built in `src/domain/promotion/`, and the serve
 adds `definition` to a reply that asks for it. `PromotionServer` and
 `PromotionHost`, the ports to a serve, their adapter, and the collection of a
 workspace's items (`src/libswamp/workspace/collect_promotion_items.ts`) are
-built too, and nothing calls them yet. The rest is designed. It builds on
+built too. `swamp workspace promote --dry-run` calls them, is hidden from help,
+and refuses without `--dry-run`. The rest is designed. It builds on
 [serve workspaces](./serve-workspaces.md), whose host, `workspace.*` requests
 and sign-in exchange are built. [Execution plan](#execution-plan) lists the
 work.
@@ -200,9 +201,10 @@ Data here means the item parsed through its domain schema, with a behavior's
 `undefined` keys dropped, schema defaults filled in and keys sorted. A
 definition that omits `type`, or a default, then has the digest of the one that
 spells it out. The client computes every digest, the server's too, from the same
-rule. It reads a vault's type from `vault.list-keys` and the extensions from
-`extension.list`. For a behavior or a workflow it needs the stored definition
-whole, and `model.get` and `workflow.get` leave fields out today, among them a
+rule. It reads a vault's type from `vault.search` and the extensions from
+`extension.list`. `vault.list-keys` gives the type too, and lists keys, so it
+fails while a vault has no credentials. For a behavior or a workflow it needs
+the stored definition whole, and `model.get` and `workflow.get` leave fields out today, among them a
 behavior's `inputs` and `checks` and a workflow's `concurrency` and `vaults`
 (`src/libswamp/models/get.ts`, `src/libswamp/workflows/get.ts`). Both replies
 gain a `definition` field that holds it, when the request asks. `model.get`
@@ -267,9 +269,9 @@ sides reads as in sync, and setting S to L removes it from the record.
 | Anything else         | Conflict       | Reported, sent only with `--send`    |
 
 **Whether an item exists** is decided by a listing and never by a failed read,
-since `model.get` and `vault.list-keys` answer an unknown item and a failed one
-with the same code. The listings are `model.search`, `workflow.search`,
-`vault.search` and `extension.list`. An item is missing (R is –) only when its
+since `model.get` answers an unknown item and a failed one with the same code.
+The listings are `model.search`, `workflow.search`, `vault.search` and
+`extension.list`. An item is missing (R is –) only when its
 listing succeeds without it. A listing that fails stops the promote. An item a
 listing names whose read fails is reported as one the client cannot compare, and
 is not sent. A listing leaves out what the caller may not read, so an item the
@@ -442,7 +444,19 @@ removed there and is sent only with `--send`.
 
 ## The first promote
 
-`--name` gives the name on the server. It defaults to the workspace's name.
+`--name` gives the name on the server. It defaults to the name in the record,
+and to the workspace's name when there is no usable record. A name that differs
+from the record's needs `--existing` and is compared with no S, since nothing
+was sent to it. A repo whose marker has no repoId has no usable record.
+
+`--server` is the host's address, and a workspace's is refused. It is normalized
+once, and that one form keys the record, finds the tokens and gives the
+workspace's address as `<host>/w/<name>`, never one a serve answers.
+
+The local workspace is collected, and refused, before any request. Then
+`workspace.get` comes first: a workspace in no usable record is `already_exists`
+without `--existing` before its state is looked at, and one that is not ready
+stops with the command to run.
 
 1. **Sign in.** The client uses the stored sign-in to the host's address, by the
    rules of [serve workspaces](./serve-workspaces.md#sign-in).
@@ -538,6 +552,22 @@ not promise it.
 and json output. `--dry-run` shows the diff and sends nothing. Without it the
 command shows the diff and asks before it writes, and `--yes` answers.
 
+The command opens one connection to the host and one to the workspace's serve,
+and sends its requests over them one at a time, since a serve limits upgrades
+per address.
+
+A command's extensions load from the repo it runs in. For this command they load
+from the folder the registry names for the workspace
+(`src/cli/startup_repo.ts`), so the workspace's own types judge its arguments.
+Startup finds the name with the command's own option definitions. A workspace it
+cannot use loads nothing, and never the current repo's types. The command then
+checks that it started in the folder the registry names. Nothing is installed:
+no auto-resolver is set.
+
+A dry run exits 0 when it completes, whatever it found, and 1 when it stops. It
+changes no item and no record. Signing in can save a workspace token, and
+loading types can write caches under the workspace's `.swamp`.
+
 `swamp workspace promote` with a workspace already in the record updates it.
 "Update on server" on the start page is the same command.
 
@@ -548,6 +578,7 @@ command shows the diff and asks before it writes, and `--yes` answers.
 | `PromotionItem`             | Value object        | Kind, name and content                                                                           |
 | `ItemDigest`                | Value object        | Equal by value; made from an item's data without the fields above                                |
 | `PromotionDiff`             | Domain service      | Three digest sets to one state per item; pure                                                    |
+| `promotionTarget`           | Domain service      | The workspace's name, `--name` and the record to the server name, whether `--existing` is needed and what was last sent; pure |
 | `PromotionPlan`             | Value object        | Drawn from the states, what is known of each side and the `--send` keys; one decision per item; equal by value |
 | `VaultReferenceRule`        | Domain service      | A behavior and its type's schemas to the refused argument and input paths; pure                  |
 | `PromotionRecord`           | Aggregate root      | A workspace and a server address; last-sent digests and pending pauses; using a record from another repo is refused |
@@ -664,6 +695,8 @@ Each item is one lab issue and one PR. Each leaves `main` working.
 - A literal secret in a workflow's step inputs is not found, and travels.
 - A local definition or vault file that does not parse is skipped and reads as
   removed here.
+- A workspace with managed config is read from its local copy, as other read
+  commands do, which can be behind its datastore.
 - An extension whose folder holds another one's is refused as edited when the
   two are recorded in different lockfiles.
 - An argument under a key the loaded type does not declare, such as a global an

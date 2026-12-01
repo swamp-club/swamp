@@ -284,7 +284,18 @@ export const SERVE_UPSTREAM_COMMANDS: Readonly<
       signal: { applies: false, reason: DECIDED_ON_SERVE },
     },
   },
-  workspace: { applies: true, reason: NO_REPO },
+  workspace: {
+    applies: true,
+    reason: NO_REPO,
+    subcommands: {
+      create: { applies: true, reason: NO_REPO },
+      import: { applies: true, reason: NO_REPO },
+      list: { applies: true, reason: NO_REPO },
+      get: { applies: true, reason: NO_REPO },
+      remove: { applies: true, reason: NO_REPO },
+      promote: { applies: true, reason: APPLIES },
+    },
+  },
 };
 
 /**

@@ -21,6 +21,7 @@ import { Command } from "@cliffy/command";
 import { createContext, type GlobalOptions } from "../context.ts";
 import { groupCommandAction } from "../group_action.ts";
 import { unknownCommandErrorHandler } from "../unknown_command_handler.ts";
+import { workspacePromoteCommand } from "./workspace_promote.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { createWorkspaceDeps } from "../../libswamp/workspace/deps.ts";
@@ -157,4 +158,5 @@ export const workspaceCommand = new Command()
   .command("import", workspaceImportCommand)
   .command("list", workspaceListCommand)
   .command("get", workspaceGetCommand)
-  .command("remove", workspaceRemoveCommand);
+  .command("remove", workspaceRemoveCommand)
+  .command("promote", workspacePromoteCommand);

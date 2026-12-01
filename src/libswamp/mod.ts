@@ -2342,6 +2342,23 @@ export {
   type WorkspaceListEvent,
 } from "./workspace/list.ts";
 export {
+  collectPromotionItems,
+  createPromotionCollectionDeps,
+  type PromotionCollectionDeps,
+  typesOfRegistries,
+} from "./workspace/collect_promotion_items.ts";
+export {
+  type IncomparableItem,
+  type PromotedItem,
+  promotedWorkspaceFolder,
+  type StepReferencePlace,
+  workspacePromote,
+  type WorkspacePromoteData,
+  type WorkspacePromoteDeps,
+  type WorkspacePromoteEvent,
+  type WorkspacePromoteInput,
+} from "./workspace/promote.ts";
+export {
   type IncomparableReason,
   type PromotionBehaviorRef,
   type PromotionExtensionPull,
