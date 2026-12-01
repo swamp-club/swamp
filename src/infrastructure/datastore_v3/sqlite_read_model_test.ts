@@ -6199,7 +6199,7 @@ Deno.test("SqliteReadModel.recover: property: a targeted recovery of killed writ
   await fc.assert(
     fc.asyncProperty(
       fc.record({
-        // the touched names own under a quarter of the files: S2b's targeted case
+        // the touched names own under a quarter of the files, so recovery stays targeted
         deepVersions: fc.integer({ min: 900, max: 1_200 }),
         perModel: fc.integer({ min: 45, max: 60 }),
         uncommittedPerModel: fc.integer({ min: 36, max: 44 }),
