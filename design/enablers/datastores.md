@@ -11520,52 +11520,76 @@ fails at once instead. `acquireModelLocks` inspects each requested behavior's
 lock before any wait, so that a structural command draining on the parent's lock
 does not hold the child at the global lock, and throws
 `LockHeldByParentRunError` (`lock_held_by_parent_run`, exit 1) when the lock is
-live and `LockHolderMarker.heldForStartingRun` says it is the starting run's.
+live and its nonce is one the child was told a run waits under.
 Like `LockWaitCycleError` it is not a `LockTimeoutError`, since a retry inside
 that run meets the same lock.
 
-`lockRelation()` returning `ancestor` is not enough. Without a nonce list it
-matches on the pid, which also matches a lock held by a parallel step, another
-`swamp serve` run or a parallel `runModel` target in the same process. Such a
-lock is released while the child runs, and the child then takes it. Refusal
-needs one of two proofs:
+The refusal asks one question: is the run that holds the lock waiting for this
+process? `SWAMP_LOCK_AWAITED_NONCES` answers it. It lists, as
+`<nonce>+<nonce>` and at most 256 of them, the locks whose run waits for the
+process that carries it. A child is refused exactly when the lock's nonce is on
+its list (`LockHolderMarker.awaitedLockIds`). Neither of the other two sources
+answers the question. `lockRelation()` returning `ancestor` on the pid also
+matches a lock a parallel step, another serve run or a parallel `runModel`
+target holds. `SWAMP_LOCK_HOLDER_TOKENS` says the lock is held for the run above
+the child, but reaches children nobody waits for, since it is inherited like any
+variable.
 
-- the lock's nonce was handed down in `SWAMP_LOCK_HOLDER_TOKENS`: a shell step's
-  child, or a swamp under a dispatch runner;
-- the lock is an ancestor's, names this host and carries
-  `LockInfo.heldForProcess`. Only `swamp behavior run` writes it, on the lock it
-  takes for its run: that process does one run and holds the lock until the run
-  ends, so anything it starts is started under it. This covers a child an
-  extension starts with `Deno.Command`, which gets no nonce list. The mark
-  survives every rewrite of the lock file and shows in
-  `datastore lock status --json`. `integration/model_lock_scope_rules_test.ts`
-  pins the one site that sets it.
+The variable is set per spawn, by the starts that wait for their child:
 
-A lock re-keyed since the hop began matches neither, so a child left over from
-an ended hop waits. A lock past its TTL, or whose process on this host is gone,
-is left to the acquire to reclaim. A read run's publish lock (`failIfBusy`) is
-not checked; it defers as it does for any holder. A swamp with no swamp above it
-does no extra read.
+- `Deno.Command`'s `output()` and `outputSync()`. `main.ts` replaces
+  `Deno.Command` with a subclass (`awaitedCommand`,
+  `src/infrastructure/process/awaited_command.ts`) that adds the nonces of the
+  scope the call is made in, so parallel runs never name each other's locks. The
+  caller's own env wins and `clearEnv` is left alone. Tests run `runCli` in
+  process, so only the entry point replaces it;
+  `integration/model_lock_scope_rules_test.ts` pins that.
+- A shell step, through its hand-off.
+- A dispatched step, through `withRemoteLockHolder`, on any host.
+
+`spawn()` adds nothing: it says nothing about waiting, and a fire-and-forget
+child that is refused loses its work with nobody seeing the error. Every swamp
+captures the variable and removes it from its own env at startup (`publish`), so
+its `spawn()` children do not inherit it, and a method that copies
+`Deno.env.toObject()` into a child's env copies no stale value over the one the
+child is given. The structural drain does not read it,
+so what a raw child's `swamp data gc` skips is unchanged.
+
+A lock re-keyed since the hop began is not on the list, so a child left over
+from an ended hop waits. A lock past its TTL, or whose process on this host is
+gone, is left to the acquire to reclaim. A read run's publish lock
+(`failIfBusy`) is not checked; it defers as it does for any holder. A swamp that
+inherited no awaited nonces does no extra read.
 
 What it does not cover, and still waits to `SWAMP_LOCK_TIMEOUT_MS`:
 
-- A `Deno.Command` child of a workflow step, a serve run or a `runModel` target:
-  the pid is all it has. The same for a child under an older swamp.
-- Custom datastores that take the provider's own locks, which carry neither
-  proof, and checkouts that write through serve, which does not say who holds a
-  lock. A v3 bucket datastore locks behaviors under a local root, so it refuses.
+- A `spawn()` child the method then awaits. When it starts it cannot be told
+  from one nobody waits for.
+- A child started through `node:child_process`, with `clearEnv`, or under an
+  older swamp.
+- Custom datastores that take the provider's own locks, which lend no nonces,
+  and checkouts that write through serve, which does not say who holds a lock. A
+  v3 bucket datastore locks behaviors under a local root, so it refuses.
 - A run requested through `--server`. A launch detached under the adopted scope
   can outlive the step that asked, so the adopted nonces are no proof that the
-  step waits for it. They do reach the children of that run's shell steps, which
-  are refused until the hop ends and the lock is re-keyed.
+  step waits for it. They do reach the awaited children of that run's steps,
+  which are refused until the hop ends and the lock is re-keyed.
 
-A timeout whose holder is a process above the child says so. A child the method
-starts and never awaits is refused like any other: it cannot tell whether it is
-awaited. A daemon a marked run leaves behind keeps that run's pid in its
-ancestry, so if a later `swamp behavior run` on this host reuses the pid, the
-daemon is refused a lock it should have waited for. Containers that share a
-hostname but not a pid namespace can collide the same way. A wrong match only
-fails the command; it never lets one run under another's lock.
+A timeout whose holder is a process above the child says so. Refused though
+nobody waits: a child whose `output()` promise the method drops, and what an
+awaited child leaves running, until the run's lock is released or re-keyed. A
+dispatched step's list comes from `DispatchParams.lockHolder`: it also names
+tokens the orchestrator only inherited, and leaves out nonces it was only told
+are awaited, so a grandchild on the worker that needs those waits.
+
+More processes now see a nonce: every `output()` child of a method holding a
+lock, `git` or `aws` included. It is the bearer capability described above, and
+a tool that logs its env exposes it for as long as the lock is held. A wrong
+match only fails a command; it never lets one run under another's lock.
+
+Swamp 20261201.223039 instead wrote a `heldForProcess` mark into the lock of a
+`swamp behavior run` and refused every child of that process. A newer child
+ignores the mark, and an older child of a newer parent finds none and waits.
 
 ##### Hand-offs and re-keying
 

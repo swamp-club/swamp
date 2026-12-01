@@ -1916,6 +1916,7 @@ function makeLockHarness(options: {
   const marker = new LockHolderMarker({
     get: (key) => env.get(key),
     set: (key, value) => void env.set(key, value),
+    delete: (key) => void env.delete(key),
   });
   const events: string[] = [];
   const flushed: WrittenVersion[][] = [];

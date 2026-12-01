@@ -125,6 +125,9 @@ async function childOf(
     set: (key, value) => {
       values.set(key, value);
     },
+    delete: (key) => {
+      values.delete(key);
+    },
   };
   const child = new LockHolderMarker(store, pid);
   child.publish();
@@ -192,6 +195,9 @@ async function childOnAnotherHost(
     get: (key) => values.get(key),
     set: (key, value) => {
       values.set(key, value);
+    },
+    delete: (key) => {
+      values.delete(key);
     },
   };
   const child = new LockHolderMarker(store, pid, () => "another-host");

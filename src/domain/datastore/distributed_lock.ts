@@ -47,11 +47,6 @@ export interface LockInfo {
    * makes names it
    */
   fence?: number;
-  /**
-   * set when the lock is held for its process's only run, so whatever that
-   * process starts is started under it
-   */
-  heldForProcess?: boolean;
 }
 
 /**

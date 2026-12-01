@@ -48,24 +48,28 @@ before execution and releases it after the step completes. This means:
 
 A method that starts a `swamp` command (a shell step, `Deno.Command`) holds its
 behavior's lock while the child runs. `SWAMP_LOCK_ANCESTOR_PIDS`,
-`SWAMP_LOCK_HOLDER_PID` and `SWAMP_LOCK_HOLDER_TOKENS` tell the child so; don't
-set or unset them by hand.
+`SWAMP_LOCK_HOLDER_PID`, `SWAMP_LOCK_HOLDER_TOKENS` and
+`SWAMP_LOCK_AWAITED_NONCES` tell the child so; don't set or unset them by hand.
 
 - A structural child (e.g. `swamp data gc`) skips the per-behavior locks held
   for the run that started it, but waits on locks the same swamp holds for other
   runs (parallel steps, other `swamp serve` runs)
-- A child that needs the lock of a behavior that run holds (a method run, a
-  workflow step, `runModel`, `data delete`, `data rename`) fails at once with
-  `lock_held_by_parent_run` (exit 1, not retryable; `runModel` returns
-  `{ ok: false }`). Call `context.runModel` in the method instead, which runs
-  under the lock already held, or move any other command into a workflow step of
-  its own. This applies to a child the method never awaits too: start it after
-  the run ends
-- Where the child cannot tell whose run holds the lock, it waits and exits 75
-  (`lock_timeout`): a `Deno.Command` child of a workflow step, a `swamp serve`
-  run or a `runModel` target; custom datastores that use their own locks;
-  team-mode checkouts. A timeout that can name the holder says when it is a
-  swamp above the child
+- A child the method waits for (a shell step, `output()`, `outputSync()`, a step
+  dispatched to a worker) that needs the lock of a behavior that run holds, for
+  example for a method run, a workflow step, `runModel` or `data delete`, fails
+  at once with `lock_held_by_parent_run` (exit 1, not retryable; `runModel`
+  returns `{ ok: false }`). Call `context.runModel` in the method instead, which
+  runs under the lock already held, or move any other command into a workflow
+  step of its own
+- A `spawn()` child waits for the lock. Fire and forget works when the method
+  ends within the lock timeout (raise `SWAMP_LOCK_TIMEOUT_MS` in the child's env
+  for a longer method). A method that awaits such a child on its own behavior
+  blocks until the child exits 75 (`lock_timeout`): use `output()` to get the
+  refusal, or `context.runModel`
+- Also waiting, then exit 75: a child started with `clearEnv` or through
+  `node:child_process`; custom datastores that use their own locks; team-mode
+  checkouts. A timeout that can name the holder says when it is a swamp above
+  the child
 - Through `--server`, a step of a `swamp serve` run that calls back into that
   serve hands its lock on: a structural command under the requested run skips
   it, and a run on the step's own behavior waits for it and times out

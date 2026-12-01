@@ -25,7 +25,9 @@ import {
   MAX_FORWARDED_LOCK_TOKENS_LENGTH,
   MAX_LOCK_ANCESTORS,
   MAX_LOCK_NONCE_LENGTH,
+  MAX_REMOTE_LOCK_IDS,
   SWAMP_LOCK_ANCESTOR_PIDS,
+  SWAMP_LOCK_AWAITED_NONCES,
   SWAMP_LOCK_HOLDER_PID,
   SWAMP_LOCK_HOLDER_TOKENS,
   withRemoteLockHolder,
@@ -44,6 +46,9 @@ function fakeEnv(initial: Record<string, string> = {}): {
       set: (key: string, value: string) => {
         writes++;
         values.set(key, value);
+      },
+      delete: (key: string) => {
+        values.delete(key);
       },
     },
     values,
@@ -578,6 +583,7 @@ Deno.test("withRemoteLockHolder: declares a same-host orchestrator an ancestor h
   assertEquals(env, {
     [SWAMP_LOCK_ANCESTOR_PIDS]: "500,700",
     [SWAMP_LOCK_HOLDER_TOKENS]: "500:nonce-a",
+    [SWAMP_LOCK_AWAITED_NONCES]: "nonce-a",
     OTHER: "kept",
   });
 
@@ -604,6 +610,7 @@ Deno.test("withRemoteLockHolder: hands down the locks of an orchestrator on anot
   assertEquals(env, {
     [SWAMP_LOCK_ANCESTOR_PIDS]: "700",
     [SWAMP_LOCK_HOLDER_TOKENS]: "500:nonce-a",
+    [SWAMP_LOCK_AWAITED_NONCES]: "nonce-a",
     OTHER: "kept",
   });
 
@@ -815,14 +822,23 @@ Deno.test("LockHolderMarker.beginChildHandOff: lends the scope's locks and recla
 
   await marker.runHolding(lentLocks("a", log), async () => {
     const first = await marker.beginChildHandOff();
-    assertEquals(first.lent, { [SWAMP_LOCK_HOLDER_TOKENS]: "500:a-1" });
+    assertEquals(first.lent, {
+      [SWAMP_LOCK_HOLDER_TOKENS]: "500:a-1",
+      [SWAMP_LOCK_AWAITED_NONCES]: "a-1",
+    });
     assertEquals(log, []);
     await first.end();
     assertEquals(log, ["reclaim a-1"]);
 
     const second = await marker.beginChildHandOff();
-    assertEquals(second.lent, { [SWAMP_LOCK_HOLDER_TOKENS]: "500:a-2" });
-    assertEquals(marker.childLockEnv(), second.lent);
+    assertEquals(second.lent, {
+      [SWAMP_LOCK_HOLDER_TOKENS]: "500:a-2",
+      [SWAMP_LOCK_AWAITED_NONCES]: "a-2",
+    });
+    assertEquals(
+      { ...marker.childLockEnv(), ...marker.awaitedChildEnv() },
+      second.lent,
+    );
     await second.end();
     await second.end();
   });
@@ -854,6 +870,7 @@ Deno.test("LockHolderMarker.beginChildHandOff: a nested scope's hop counts again
       const innerHop = await marker.beginChildHandOff();
       assertEquals(innerHop.lent, {
         [SWAMP_LOCK_HOLDER_TOKENS]: "500:outer-1+inner-1",
+        [SWAMP_LOCK_AWAITED_NONCES]: "outer-1+inner-1",
       });
       await innerHop.end();
       assertEquals(log, ["reclaim inner-1"]);
@@ -899,6 +916,7 @@ Deno.test("LockHolderMarker.beginChildHandOff: adopted, listed and inherited non
         const hop = await marker.beginChildHandOff();
         assertEquals(hop.lent, {
           [SWAMP_LOCK_HOLDER_TOKENS]: "100:up-a,500:adopted-a+listed-a",
+          [SWAMP_LOCK_AWAITED_NONCES]: "adopted-a+listed-a",
         });
         await hop.end();
       }),
@@ -937,7 +955,10 @@ Deno.test("LockHolderMarker.beginChildHandOff: a hop begun during a reclaim wait
     reclaimed.resolve();
     await ending;
     const hop = await next;
-    assertEquals(hop.lent, { [SWAMP_LOCK_HOLDER_TOKENS]: "500:a-2" });
+    assertEquals(hop.lent, {
+      [SWAMP_LOCK_HOLDER_TOKENS]: "500:a-2",
+      [SWAMP_LOCK_AWAITED_NONCES]: "a-2",
+    });
     await hop.end();
   });
 });
@@ -1018,60 +1039,112 @@ Deno.test("LockHolderMarker.holdsModel: a sibling scope does not see another's b
   await holder;
 });
 
-Deno.test("LockHolderMarker.heldForStartingRun: a pid match alone is no proof", () => {
-  const env = new Map([[SWAMP_LOCK_ANCESTOR_PIDS, "100"]]);
+function awaitedMarker(env: Record<string, string>) {
+  const values = new Map(Object.entries(env));
   const marker = new LockHolderMarker(
-    { get: (key) => env.get(key), set: () => {} },
+    {
+      get: (key) => values.get(key),
+      set: (key, value) => {
+        values.set(key, value);
+      },
+      delete: (key) => {
+        values.delete(key);
+      },
+    },
     200,
     () => "h",
   );
-  const lock = { pid: 100, hostname: "h", nonce: "n" };
-  assertEquals(marker.lockRelation()(lock), "ancestor");
-  assertEquals(marker.heldForStartingRun()(lock), false);
+  return { marker, values };
+}
+
+Deno.test("LockHolderMarker.awaitedLockIds: neither an ancestor's pid nor its tokens are proof it waits", () => {
+  const { marker } = awaitedMarker({
+    [SWAMP_LOCK_ANCESTOR_PIDS]: "100",
+    [SWAMP_LOCK_HOLDER_TOKENS]: "100:n",
+  });
   assertEquals(
-    marker.heldForStartingRun()({ ...lock, heldForProcess: true }),
-    true,
+    marker.lockRelation()({ pid: 100, hostname: "h", nonce: "n" }),
+    "ancestor",
   );
+  assertEquals(marker.awaitedLockIds(), new Set());
 });
 
-Deno.test("LockHolderMarker.heldForStartingRun: a marked lock counts only when it names this host", () => {
-  const env = new Map([[SWAMP_LOCK_ANCESTOR_PIDS, "100"]]);
-  const held = new LockHolderMarker(
-    { get: (key) => env.get(key), set: () => {} },
-    200,
-    () => "h",
-  ).heldForStartingRun();
-  assertEquals(held({ pid: 100, nonce: "n", heldForProcess: true }), false);
-  assertEquals(
-    held({ pid: 100, hostname: "g", nonce: "n", heldForProcess: true }),
-    false,
-  );
+Deno.test("LockHolderMarker.publish: captures the awaited nonces and removes them, so no copy of its env carries them", () => {
+  const { marker, values } = awaitedMarker({
+    [SWAMP_LOCK_AWAITED_NONCES]: "a+b",
+  });
+  marker.publish();
+  assertEquals(values.has(SWAMP_LOCK_AWAITED_NONCES), false);
+  assertEquals(marker.awaitedLockIds(), new Set(["a", "b"]));
 });
 
-Deno.test("LockHolderMarker.heldForStartingRun: a marked lock re-keyed since the hop began is not proof", () => {
-  const env = new Map([
-    [SWAMP_LOCK_ANCESTOR_PIDS, "100"],
-    [SWAMP_LOCK_HOLDER_TOKENS, "100:retired"],
+Deno.test("LockHolderMarker.publish: writes no awaited variable when none was inherited", () => {
+  const { marker, values } = awaitedMarker({});
+  marker.publish();
+  assertEquals(values.has(SWAMP_LOCK_AWAITED_NONCES), false);
+});
+
+Deno.test("LockHolderMarker.awaitedLockIds: ignores malformed nonces and keeps the newest", () => {
+  const { marker } = awaitedMarker({
+    [SWAMP_LOCK_AWAITED_NONCES]: `a+b c+${"x".repeat(200)}++d`,
+  });
+  assertEquals(marker.awaitedLockIds(), new Set(["a", "d"]));
+  const many = Array.from({ length: 300 }, (_, i) => `n${i}`);
+  const ids = awaitedMarker({
+    [SWAMP_LOCK_AWAITED_NONCES]: many.join("+"),
+  }).marker.awaitedLockIds();
+  assertEquals([...ids], many.slice(-MAX_REMOTE_LOCK_IDS));
+});
+
+Deno.test("LockHolderMarker.awaitedChildEnv: adds the scope's locks, and those around it, to the inherited ones", async () => {
+  const { marker } = awaitedMarker({ [SWAMP_LOCK_AWAITED_NONCES]: "up" });
+  marker.publish();
+  assertEquals(marker.awaitedChildEnv(), { [SWAMP_LOCK_AWAITED_NONCES]: "up" });
+  const env = await marker.runHolding(
+    ["outer"],
+    () =>
+      marker.runHolding(
+        ["inner"],
+        () => Promise.resolve(marker.awaitedChildEnv()),
+      ),
+  );
+  assertEquals(env, { [SWAMP_LOCK_AWAITED_NONCES]: "up+outer+inner" });
+});
+
+Deno.test("LockHolderMarker.awaitedChildEnv: parallel runs each name only their own locks", async () => {
+  const { marker } = awaitedMarker({});
+  const run = (nonce: string) =>
+    marker.runHolding([nonce], async () => {
+      await Promise.resolve();
+      return marker.awaitedChildEnv();
+    });
+  assertEquals(await Promise.all([run("a"), run("b")]), [
+    { [SWAMP_LOCK_AWAITED_NONCES]: "a" },
+    { [SWAMP_LOCK_AWAITED_NONCES]: "b" },
   ]);
-  const held = new LockHolderMarker(
-    { get: (key) => env.get(key), set: () => {} },
-    200,
-    () => "h",
-  ).heldForStartingRun();
-  const lock = { pid: 100, hostname: "h", heldForProcess: true };
-  assertEquals(held({ ...lock, nonce: "fresh" }), false);
-  assertEquals(held({ ...lock, nonce: "retired" }), true);
+  assertEquals(marker.awaitedChildEnv(), {});
 });
 
-Deno.test("LockHolderMarker.hasInheritedLocks: true only under another swamp", () => {
-  const under = (env: Record<string, string>) =>
-    new LockHolderMarker(
-      { get: (key) => env[key], set: () => {} },
-      200,
-      () => "h",
-    ).hasInheritedLocks();
-  assertEquals(under({}), false);
-  assertEquals(under({ [SWAMP_LOCK_ANCESTOR_PIDS]: "200" }), false);
-  assertEquals(under({ [SWAMP_LOCK_ANCESTOR_PIDS]: "100" }), true);
-  assertEquals(under({ [SWAMP_LOCK_HOLDER_TOKENS]: "100:n" }), true);
+Deno.test("LockHolderMarker.beginChildHandOff: a shell step's child is told its run waits for it", async () => {
+  const { marker } = awaitedMarker({});
+  const lent = await marker.runHolding(["n"], async () => {
+    const hop = await marker.beginChildHandOff();
+    await hop.end();
+    return hop.lent;
+  });
+  assertEquals(lent[SWAMP_LOCK_AWAITED_NONCES], "n");
+});
+
+Deno.test("withRemoteLockHolder: a runner is told the step waits for it on any host, and only for the locks named", () => {
+  const holder = { pid: 500, hostname: "h", lockIds: ["n"] };
+  for (const host of ["h", "elsewhere"]) {
+    assertEquals(
+      withRemoteLockHolder(
+        { [SWAMP_LOCK_AWAITED_NONCES]: "workers-own" },
+        holder,
+        host,
+      )[SWAMP_LOCK_AWAITED_NONCES],
+      "n",
+    );
+  }
 });

@@ -19796,13 +19796,20 @@ Deno.test("DefaultStepExecutor: parallel steps each hand their children only the
 });
 
 Deno.test("DefaultStepExecutor: a step lends its children the hook's locks, and a hop's end takes them back (swamp-club#3111)", async () => {
-  const { processLockHolderMarker, SWAMP_LOCK_HOLDER_TOKENS } = await import(
+  const {
+    processLockHolderMarker,
+    SWAMP_LOCK_AWAITED_NONCES,
+    SWAMP_LOCK_HOLDER_TOKENS,
+  } = await import(
     "../datastore/lock_holder_marker.ts"
   );
   let generation = 1;
   let lent: Record<string, string> | undefined;
   const { error } = await withMockedEnv(
-    { [SWAMP_LOCK_HOLDER_TOKENS]: undefined },
+    {
+      [SWAMP_LOCK_HOLDER_TOKENS]: undefined,
+      [SWAMP_LOCK_AWAITED_NONCES]: undefined,
+    },
     () =>
       runStepUnderLockHook(
         () => () =>
@@ -19829,7 +19836,10 @@ Deno.test("DefaultStepExecutor: a step lends its children the hook's locks, and 
   );
 
   assertEquals(error, undefined);
-  assertEquals(lent, { [SWAMP_LOCK_HOLDER_TOKENS]: `${Deno.pid}:lock-1` });
+  assertEquals(lent, {
+    [SWAMP_LOCK_HOLDER_TOKENS]: `${Deno.pid}:lock-1`,
+    [SWAMP_LOCK_AWAITED_NONCES]: "lock-1",
+  });
   assertEquals(generation, 2);
 });
 
