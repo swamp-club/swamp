@@ -6698,6 +6698,8 @@ Deno.test("SqliteReadModel.catchUp: a lazy base load killed without cleanup resu
     const files = [READ_MODEL_STATE_FILE, `${READ_MODEL_STATE_FILE}-wal`];
     const options = {
       lazyModelFiles: true,
+      // unpooled, so every file goes through the batch the kill counts
+      pooledWrites: 1,
       bootIdentity: () => Promise.resolve("boot-1"),
       rebuildSteps: { doneFlushMs: 0 },
     };
