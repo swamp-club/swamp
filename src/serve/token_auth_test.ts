@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { VaultUnavailableError } from "../domain/vaults/vault_unavailable_error.ts";
 import {
   DashboardSessionCookie,
   PLAIN_DASHBOARD_SESSION_COOKIE as DASHBOARD_SESSION_COOKIE,
@@ -269,6 +270,15 @@ Deno.test("classifyRedeemError: classifies invalid format", () => {
     classifyRedeemError("Invalid token format: expected <name>.<secret>"),
     "invalid-format",
   );
+});
+
+Deno.test("classifyRedeemError: an unavailable vault is a vault error whatever its provider said", () => {
+  const error = VaultUnavailableError.loadFailed(
+    "v",
+    "@acme/kv",
+    new Error("credential has expired and does not exist"),
+  );
+  assertEquals(classifyRedeemError(error.message), "vault-error");
 });
 
 Deno.test("classifyRedeemError: classifies vault error", () => {

@@ -21,41 +21,39 @@ import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { UserError } from "../errors.ts";
 import {
   isVaultUnavailableError,
-  UnsupportedVaultTypeError,
   VaultUnavailableError,
 } from "./vault_unavailable_error.ts";
 
-Deno.test("VaultUnavailableError: an unsupported type names the type and how to get it", () => {
-  const error = VaultUnavailableError.fromLoadFailure(
+Deno.test("VaultUnavailableError: an unavailable type names the type and how to get it", () => {
+  const error = VaultUnavailableError.typeUnavailable(
     "v",
     "@acme/kv",
-    new UnsupportedVaultTypeError("Unsupported vault type: '@acme/kv'"),
+    new Error("secret detail"),
   );
   assert(error instanceof UserError);
   assertEquals(error.code, "vault_type_unavailable");
-  assertEquals(error.clientMessage, error.message);
   assertStringIncludes(error.message, "Vault 'v' exists");
   assertStringIncludes(error.message, "'@acme/kv' is not available");
   assertStringIncludes(error.message, "swamp extension pull");
-  assert(!/not found|vault create/i.test(error.message));
+  assert(!/not found|vault create|secret detail/i.test(error.message));
 });
 
-Deno.test("VaultUnavailableError: a load failure keeps the reason out of clientMessage", () => {
-  const error = VaultUnavailableError.fromLoadFailure(
+Deno.test("VaultUnavailableError: a load failure keeps provider text out of its message", () => {
+  const error = VaultUnavailableError.loadFailed(
     "v",
     "@acme/kv",
-    new Error("region s3cret was not found"),
+    new Error("profile hunter2 does not exist"),
   );
   assertEquals(error.code, "vault_load_failed");
-  assertStringIncludes(error.message, "region s3cret was not found");
+  assertEquals(error.reason, "profile hunter2 does not exist");
   assertStringIncludes(error.message, "swamp vault edit v");
-  assert(!error.clientMessage.includes("s3cret"));
-  assert(!/not found|vault create/i.test(error.clientMessage));
+  assert(!error.message.includes("hunter2"));
+  assert(!/not found|vault create/i.test(error.message));
 });
 
 Deno.test("isVaultUnavailableError: matches the class only", () => {
   assert(isVaultUnavailableError(
-    VaultUnavailableError.fromLoadFailure("v", "t", "odd"),
+    VaultUnavailableError.loadFailed("v", "t", "odd"),
   ));
   assert(!isVaultUnavailableError(new UserError("x", "vault_load_failed")));
 });

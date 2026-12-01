@@ -20,9 +20,8 @@
 import {
   assert,
   assertEquals,
-  assertInstanceOf,
+  assertNotStrictEquals,
   assertRejects,
-  assertStringIncludes,
   assertThrows,
 } from "@std/assert";
 import { join } from "@std/path";
@@ -32,10 +31,7 @@ import { RefreshHook } from "./refresh_hook.ts";
 import { VaultAnnotation } from "./vault_annotation.ts";
 import { VaultService } from "./vault_service.ts";
 import { vaultTypeRegistry } from "./vault_type_registry.ts";
-import {
-  isVaultUnavailableError,
-  type VaultUnavailableError,
-} from "./vault_unavailable_error.ts";
+import { isVaultUnavailableError } from "./vault_unavailable_error.ts";
 
 async function withVaults(
   vaults: { name: string; type: string }[],
@@ -137,7 +133,8 @@ Deno.test("VaultService.fromRepository: a type that refuses the vault's config i
       const error = await assertRejects(() => service.list("broken"));
       assert(isVaultUnavailableError(error));
       assertEquals(error.code, "vault_load_failed");
-      assertStringIncludes(error.message, "missing required field 'region'");
+      assertEquals(error.reason, "missing required field 'region'");
+      assert(!error.message.includes("region"));
     });
   } finally {
     vaultTypeRegistry.invalidateType(type);
@@ -168,8 +165,12 @@ Deno.test("VaultService.requireLoaded: throws only for a configured vault that c
     service.requireLoaded("good");
     service.requireLoaded("nowhere");
     const error = assertThrows(() => service.requireLoaded("broken"));
-    assertInstanceOf(error, Error);
-    assertEquals((error as VaultUnavailableError).vaultName, "broken");
+    assert(isVaultUnavailableError(error));
+    assertEquals(error.vaultName, "broken");
+    assertNotStrictEquals(
+      assertThrows(() => service.requireLoaded("broken")),
+      error,
+    );
   });
 });
 
@@ -188,5 +189,25 @@ Deno.test("VaultService.fromRepository: a global provider serves a vault whose o
     });
   } finally {
     VaultService.unregisterGlobalProvider(name);
+  }
+});
+
+Deno.test("VaultService.fromRepository: a type whose own loader throws is an unavailable type, not a config fault", async () => {
+  const type = `@test/loader-throws-${crypto.randomUUID()}`;
+  const original = vaultTypeRegistry.ensureTypeLoaded;
+  vaultTypeRegistry.ensureTypeLoaded = (t: string) =>
+    t === type
+      ? Promise.reject(new Error("bundle import failed"))
+      : original.call(vaultTypeRegistry, t);
+  try {
+    await withVaults([{ name: "broken", type }], async (dir) => {
+      const service = await VaultService.fromRepository(dir);
+      const error = await assertRejects(() => service.list("broken"));
+      assert(isVaultUnavailableError(error));
+      assertEquals(error.code, "vault_type_unavailable");
+      assertEquals(error.reason, "bundle import failed");
+    });
+  } finally {
+    vaultTypeRegistry.ensureTypeLoaded = original;
   }
 });

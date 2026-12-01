@@ -1593,13 +1593,14 @@ editing the factory:
 - Invalid vault names or missing configurations
 - Malformed provider-specific settings
 - Authentication credential issues
-- A vault that is configured but could not be loaded. Every operation on it
-  fails with a `VaultUnavailableError`, never as a missing vault. The code is
-  `vault_type_unavailable` when nothing provides its type, and
-  `vault_load_failed` when the type's provider could not be built from its
-  config. Serve sends the same code, without the provider's own text and without
-  the names of other vaults. Such a vault is not offered as available, so it is
-  never picked as a default
+- A vault that is configured but could not be loaded. Operations on it fail with
+  a `VaultUnavailableError`, never as a missing vault, and vault expressions keep
+  its code. The code is `vault_type_unavailable` when nothing provides its type
+  or the type's extension does not load, and `vault_load_failed` when the type's
+  provider could not be built. The message never holds provider text: the reason
+  is logged as a warning and is the `reason` field of local `--json` errors.
+  Serve sends the same code and message. Such a vault is not offered as
+  available, so it is never picked as a default
 
 ### Runtime Errors
 

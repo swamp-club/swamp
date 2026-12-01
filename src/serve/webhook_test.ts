@@ -482,7 +482,7 @@ Deno.test("resolveSecret: a vault that could not be loaded is a refusal that kee
       resolveSecret(
         "@vault=broken:key",
         failingVault(
-          VaultUnavailableError.fromLoadFailure(
+          VaultUnavailableError.typeUnavailable(
             "broken",
             "@acme/kv",
             new UnsupportedVaultTypeError("Unsupported vault type"),

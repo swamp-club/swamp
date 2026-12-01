@@ -221,14 +221,15 @@ export async function resolveSecret(
     try {
       value = await vault.get(vaultName, secretKey);
     } catch (cause) {
-      const message =
+      const context =
         `Webhook secret could not be resolved from vault '${vaultName}', ` +
-        `key '${secretKey}' (via ${VAULT_PREFIX}): ${cause}`;
+        `key '${secretKey}' (via ${VAULT_PREFIX})`;
+      if (isVaultUnavailableError(cause)) {
+        throw new UserError(`${context}: ${cause.message}`, cause.code);
+      }
+      const message = `${context}: ${cause}`;
       // a missing key, a refused read or an unconfigured vault is an answer;
       // only a configured vault failing to answer is an outage
-      if (isVaultUnavailableError(cause)) {
-        throw new UserError(message, cause.code);
-      }
       const configured = vault.getVaultNames?.().includes(vaultName) ?? true;
       if (
         !configured || isSecretNotFoundError(cause) ||

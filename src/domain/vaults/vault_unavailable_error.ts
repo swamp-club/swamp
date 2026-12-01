@@ -34,15 +34,16 @@ export class UnsupportedVaultTypeError extends Error {
   }
 }
 
-/** a vault that is configured but has no usable provider */
+/**
+ * a vault that is configured but has no usable provider; its message reaches
+ * serve clients and workers, so provider text stays in reason and cause
+ */
 export class VaultUnavailableError extends UserError {
   declare readonly code: VaultUnavailableCode;
 
   private constructor(
     readonly vaultName: string,
     readonly vaultType: string,
-    /** safe to send to a serve client: holds no provider text */
-    readonly clientMessage: string,
     code: VaultUnavailableCode,
     message: string,
     cause: unknown,
@@ -52,46 +53,48 @@ export class VaultUnavailableError extends UserError {
     this.cause = cause;
   }
 
-  static fromLoadFailure(
+  static typeUnavailable(
     vaultName: string,
     vaultType: string,
     cause: unknown,
   ): VaultUnavailableError {
-    if (cause instanceof UnsupportedVaultTypeError) {
-      const message =
-        `Vault '${vaultName}' exists, but its type '${vaultType}' is not available. ` +
-        `Pull the extension that provides it (swamp extension pull <extension>), ` +
-        `or run 'swamp doctor extensions' if it is already installed.`;
-      return new VaultUnavailableError(
-        vaultName,
-        vaultType,
-        message,
-        VAULT_TYPE_UNAVAILABLE_CODE,
-        message,
-        cause,
-      );
-    }
-    const summary =
-      `Vault '${vaultName}' exists, but its type '${vaultType}' could not load it`;
-    const fix =
-      `Check its config with 'swamp vault get ${vaultName}' and repair it with ` +
-      `'swamp vault edit ${vaultName}'.`;
-    const reason = cause instanceof Error ? cause.message : String(cause);
     return new VaultUnavailableError(
       vaultName,
       vaultType,
-      `${summary}. ${fix}`,
-      VAULT_LOAD_FAILED_CODE,
-      `${summary}: ${reason}\n${fix}`,
+      VAULT_TYPE_UNAVAILABLE_CODE,
+      `Vault '${vaultName}' exists, but its type '${vaultType}' is not available. ` +
+        `Pull the extension that provides it (swamp extension pull <extension>), ` +
+        `run 'swamp doctor extensions' if it is already installed, or correct ` +
+        `the type in the vault's config.`,
       cause,
     );
   }
+
+  static loadFailed(
+    vaultName: string,
+    vaultType: string,
+    cause: unknown,
+  ): VaultUnavailableError {
+    return new VaultUnavailableError(
+      vaultName,
+      vaultType,
+      VAULT_LOAD_FAILED_CODE,
+      `Vault '${vaultName}' exists, but its type '${vaultType}' could not load it. ` +
+        `The reason is logged as a warning. Check the vault's config with ` +
+        `'swamp vault get ${vaultName}' and repair it with ` +
+        `'swamp vault edit ${vaultName}'.`,
+      cause,
+    );
+  }
+
+  get reason(): string {
+    return this.cause instanceof Error
+      ? this.cause.message
+      : String(this.cause);
+  }
 }
 
-/**
- * callers classify by class, never by message: a load failure's reason is
- * provider text that may say "not found"
- */
+/** by class: a load failure's reason is provider text that may say "not found" */
 export function isVaultUnavailableError(
   error: unknown,
 ): error is VaultUnavailableError {

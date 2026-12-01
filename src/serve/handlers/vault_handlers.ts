@@ -172,14 +172,13 @@ function sendVaultSwampError(
   );
 }
 
-/** replies without the provider's own text or any other vault's name */
 export function sendVaultUnavailable(
   socket: WebSocket,
   requestId: string,
   error: unknown,
 ): boolean {
   if (!isVaultUnavailableError(error)) return false;
-  sendError(socket, requestId, error.code, error.clientMessage);
+  sendError(socket, requestId, error.code, error.message);
   return true;
 }
 

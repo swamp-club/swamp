@@ -113,7 +113,7 @@ export class VaultService {
 
   private readonly providers = new Map<string, VaultProvider>();
   private readonly vaultTypes = new Map<string, string>();
-  private readonly unavailable = new Map<string, VaultUnavailableError>();
+  private readonly unavailable = new Map<string, () => VaultUnavailableError>();
   private readonly auditFlags = new Map<string, boolean>();
   private readonly refreshOptions?: VaultRefreshOptions;
   private auditRepository?: VaultAuditRepository;
@@ -163,6 +163,7 @@ export class VaultService {
     }
     for (const vaultConfig of vaultConfigs) {
       let vaultType = vaultConfig.type;
+      let typeLoaded = false;
       try {
         const renamedTo = RENAMED_VAULT_TYPES[vaultType.toLowerCase()];
         if (renamedTo) {
@@ -178,6 +179,7 @@ export class VaultService {
           await resolveVaultType(vaultType, getAutoResolver());
         }
 
+        typeLoaded = true;
         vaultService.registerVault({
           name: vaultConfig.name,
           type: vaultType,
@@ -185,13 +187,13 @@ export class VaultService {
           auditReads: vaultConfig.auditReads,
         });
       } catch (error) {
+        const unavailable =
+          !typeLoaded || error instanceof UnsupportedVaultTypeError
+            ? VaultUnavailableError.typeUnavailable
+            : VaultUnavailableError.loadFailed;
         vaultService.unavailable.set(
           vaultConfig.name,
-          VaultUnavailableError.fromLoadFailure(
-            vaultConfig.name,
-            vaultType,
-            error,
-          ),
+          () => unavailable(vaultConfig.name, vaultType, error),
         );
         if (error instanceof UnsupportedVaultTypeError) {
           getLogger("vaults").warn`${error.message}`;
@@ -317,14 +319,11 @@ export class VaultService {
     return this.vaultTypes.get(vaultName) ?? "unknown";
   }
 
-  /**
-   * throws for a configured vault that could not be loaded; runs no vault
-   * access check, so the caller must have authorized the vault already
-   */
+  /** runs no vault access check: the caller must have authorized the vault */
   requireLoaded(vaultName: string): void {
     if (this.providers.has(vaultName)) return;
     const unavailable = this.unavailable.get(vaultName);
-    if (unavailable) throw unavailable;
+    if (unavailable) throw unavailable();
   }
 
   private requireProvider(vaultName: string): VaultProvider {

@@ -45,9 +45,10 @@ recreate the vault.
 
 **Code**: `vault_load_failed`
 
-The type is loaded but refused this vault's config. The error gives the reason;
-over `--server` only the server's log does. Repair it with
-`swamp vault edit <vault>`.
+The type is loaded but its provider could not be built, usually because it
+refused this vault's config. The `reason` field in `--json` output and the
+logged warning say why; over `--server` only the server's log does. Repair it
+with `swamp vault edit <vault>`.
 
 ### "no vault is configured"
 
