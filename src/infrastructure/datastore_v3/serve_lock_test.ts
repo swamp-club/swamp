@@ -492,7 +492,6 @@ Deno.test("ServeLock: a lease granted to a request sent long after the ask (a re
   const serve = new FakeServe();
   serve.fence = 2;
   let monotonic = 0;
-  // the ask took 34.5 s; the request serve granted was sent 18.6 s before
   serve.beforeGrant = () => monotonic += 34_500;
   serve.sentElapsedMs = 18_600;
   const lost: Error[] = [];
@@ -524,7 +523,6 @@ Deno.test("ServeLock: a lease whose granted request was the first ask, answered 
   const serve = new FakeServe();
   serve.fence = 2;
   let monotonic = 0;
-  // one request, refused and ridden out for 29 s, then granted at once
   serve.beforeGrant = () => monotonic += 29_000;
   serve.sentElapsedMs = 29_000;
   const lost: Error[] = [];

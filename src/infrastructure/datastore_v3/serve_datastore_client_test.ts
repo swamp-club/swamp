@@ -2925,7 +2925,6 @@ Deno.test("ServeDatastoreClient.acquireLock: a request refused in flight is neve
           return Response.json({ cancelled: true, released: true });
         }
         if (call === 1) return notLeader({ inFlight: true });
-        // serve holds the request it grants for 7 s
         await clock.delay(7_000, signal());
         return Response.json(LEASE, { status: 201 });
       },
