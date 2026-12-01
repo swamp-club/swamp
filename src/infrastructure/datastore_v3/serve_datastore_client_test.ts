@@ -832,14 +832,16 @@ const LEASE = {
 };
 
 Deno.test("ServeDatastoreClient.acquireLock: posts the key, TTL and wait, and reads a lease or that the lock is held", async () => {
-  const { client, requests } = clientWith((_req, call) =>
-    call === 1
-      ? Response.json({
-        code: "lock_held",
-        heldBy: "serve",
-        message: "held by serve's own work",
-      }, { status: 409 })
-      : Response.json(LEASE, { status: 201 })
+  const { client, requests } = clientWith(
+    (_req, call) =>
+      call === 1
+        ? Response.json({
+          code: "lock_held",
+          heldBy: "serve",
+          message: "held by serve's own work",
+        }, { status: 409 })
+        : Response.json(LEASE, { status: 201 }),
+    { now: () => 0 },
   );
   assertEquals(await client.acquireLock(LOCK_KEY, 30_000, 2_000, signal()), {
     acquired: false,
@@ -849,6 +851,7 @@ Deno.test("ServeDatastoreClient.acquireLock: posts the key, TTL and wait, and re
   assertEquals(await client.acquireLock(LOCK_KEY, 30_000, 2_000, signal()), {
     acquired: true,
     lease: LEASE,
+    sentElapsedMs: 0,
   });
   assertEquals(requests[0].method, "POST");
   assertEquals(requests[0].url, `${PREFIX}/locks`);
@@ -867,14 +870,15 @@ Deno.test("ServeDatastoreClient.acquireLock: a fenced lease's fence, floor and h
     floor: [{ name: "vpc", highWater: 3, removed: [[1, 1] as const] }],
     holdMs: 600_000,
   };
-  const { client, requests } = clientWith(() =>
-    Response.json(fenced, { status: 201 })
+  const { client, requests } = clientWith(
+    () => Response.json(fenced, { status: 201 }),
+    { now: () => 0 },
   );
   assertEquals(
     await client.acquireLock(LOCK_KEY, 30_000, 0, signal(), {
       holdMs: 600_000,
     }),
-    { acquired: true, lease: fenced },
+    { acquired: true, lease: fenced, sentElapsedMs: 0 },
   );
   assertEquals(withoutRequestId(await requests[0].json()), {
     lockKey: LOCK_KEY,
@@ -904,10 +908,14 @@ Deno.test("ServeDatastoreClient.acquireLock: a floor past the small reply limit 
   const fenced = { ...LEASE, fence: 1, floor };
   const reply = JSON.stringify(fenced);
   assert(reply.length > SERVE_REPLY_MAX_BYTES, `${reply.length} bytes`);
-  const { client } = clientWith(() => new Response(reply, { status: 201 }));
+  const { client } = clientWith(
+    () => new Response(reply, { status: 201 }),
+    { now: () => 0 },
+  );
   assertEquals(await client.acquireLock(LOCK_KEY, 30_000, 0, signal()), {
     acquired: true,
     lease: fenced,
+    sentElapsedMs: 0,
   });
 });
 
@@ -2185,28 +2193,227 @@ Deno.test("ServeDatastoreClient: on the process-wide pool, a timed-out request m
   }
 });
 
-Deno.test("ServeDatastoreClient.acquireLock: a request that may have reached serve without a reply is cancelled by its id on a fresh connection", async () => {
-  const { client, requests } = clientWith(
-    (req) =>
-      req.method === "POST"
-        ? neverAnswered(req)
-        : Response.json({ cancelled: true }),
-    { responseBaseMs: 20, timeoutSignal: neverTimesOut },
-  );
-  try {
-    await assertRejects(
-      () => client.acquireLock(LOCK_KEY, 30_000, 0, signal()),
-      ServeUnreachableError,
+Deno.test("ServeDatastoreClient.acquireLock: a request that may have reached serve without a reply is cancelled by its id on a fresh connection, and asked again under a new id once serve confirms it", async () => {
+  await withRefusalState(async () => {
+    const clock = refusalClock();
+    const { client, requests } = clientWith(
+      (req, call) =>
+        req.method === "DELETE"
+          ? Response.json({ cancelled: true, released: false })
+          : call === 1
+          ? neverAnswered(req)
+          : Response.json(LEASE, { status: 201 }),
+      { ...clock, responseBaseMs: 20, timeoutSignal: neverTimesOut },
     );
-    assertEquals(requests.length, 2);
-    const asked = await requests[0].json();
-    assertEquals(requests[1].method, "DELETE");
-    assertEquals(
-      requests[1].url,
-      `${PREFIX}/locks/requests/${asked.requestId}`,
+    try {
+      const reply = await client.acquireLock(LOCK_KEY, 30_000, 0, signal());
+      assertEquals(reply.acquired, true);
+      assertEquals(requests.map((req) => req.method), [
+        "POST",
+        "DELETE",
+        "POST",
+      ]);
+      const asked = await requests[0].json();
+      assertEquals(
+        requests[1].url,
+        `${PREFIX}/locks/requests/${asked.requestId}`,
+      );
+      assert((await requests[2].json()).requestId !== asked.requestId);
+      assertEquals(clock.waits, [250]);
+    } finally {
+      client.close();
+    }
+  });
+});
+
+Deno.test("ServeDatastoreClient.acquireLock: a request that may have reached serve is not asked again when its cancel is not confirmed", async () => {
+  const cancels: Array<
+    [string, (req: Request) => Response | Promise<Response>]
+  > = [
+    ["an older serve", () => new Response("no", { status: 404 })],
+    ["a reply naming no cancel", () => Response.json({})],
+    [
+      "a refusal other than not-leader",
+      () =>
+        Response.json({ code: "unavailable", message: "x" }, { status: 503 }),
+    ],
+    ["no reply", (req) => neverAnswered(req)],
+    [
+      "a connection lost",
+      () => Promise.reject(new TypeError("error sending request: reset")),
+    ],
+  ];
+  for (const [name, cancel] of cancels) {
+    await withRefusalState(async () => {
+      const clock = refusalClock();
+      const { client, requests } = clientWith(
+        (req) =>
+          req.method === "DELETE" ? cancel(req) : notLeader({ inFlight: true }),
+        { ...clock, responseBaseMs: 20, timeoutSignal: neverTimesOut },
+      );
+      try {
+        const error = await assertRejects(
+          () => client.acquireLock(LOCK_KEY, 30_000, 0, signal()),
+          ServeNotLeaderError,
+        );
+        assertEquals(error.inFlight, true, name);
+        assertEquals(
+          requests.map((req) => req.method),
+          ["POST", "DELETE"],
+          name,
+        );
+        assertEquals(clock.waits, [], name);
+      } finally {
+        client.close();
+      }
+    });
+  }
+});
+
+Deno.test("ServeDatastoreClient.acquireLock: a cancel refused as not the leader rides the takeover out, then the lock is asked for again", async () => {
+  await withRefusalState(async () => {
+    const clock = refusalClock();
+    let deletes = 0;
+    const { client, requests } = clientWith(
+      (req, call) => {
+        if (req.method === "DELETE") {
+          deletes++;
+          return deletes === 1
+            ? notLeader()
+            : deletes === 2
+            ? notLeader({ inFlight: true })
+            : Response.json({ cancelled: true, released: true });
+        }
+        return call === 1
+          ? notLeader({ inFlight: true })
+          : Response.json(LEASE, { status: 201 });
+      },
+      clock,
     );
-  } finally {
-    client.close();
+    try {
+      const reply = await client.acquireLock(LOCK_KEY, 30_000, 0, signal());
+      assertEquals(reply.acquired, true);
+      assertEquals(requests.map((req) => req.method), [
+        "POST",
+        "DELETE",
+        "DELETE",
+        "DELETE",
+        "POST",
+      ]);
+      assertEquals(clock.waits, [250, 500, 250]);
+    } finally {
+      client.close();
+    }
+  });
+});
+
+Deno.test("ServeDatastoreClient.acquireLock: requests lost in flight again and again are cancelled and asked again only within the ride-out, then the first loss is thrown", async () => {
+  await withRefusalState(async () => {
+    const clock = refusalClock();
+    const { client, requests } = clientWith(
+      (req) =>
+        req.method === "DELETE"
+          ? Response.json({ cancelled: true, released: false })
+          : notLeader({ inFlight: true }),
+      { ...clock, lockRefusalBudgetMs: 3_000 },
+    );
+    try {
+      const error = await assertRejects(
+        () => client.acquireLock(LOCK_KEY, 30_000, 0, signal()),
+        ServeNotLeaderError,
+      );
+      assertEquals(error.inFlight, true);
+      assertEquals(clock.waits.reduce((sum, ms) => sum + ms, 0), 3_000);
+      const posts = requests.filter((req) => req.method === "POST");
+      const ids = await Promise.all(
+        posts.map(async (req) => (await req.json()).requestId),
+      );
+      assertEquals(new Set(ids).size, posts.length);
+      const cancelled = requests
+        .filter((req) => req.method === "DELETE")
+        .map((req) => req.url);
+      assertEquals(
+        cancelled,
+        ids.map((id) => `${PREFIX}/locks/requests/${id}`),
+      );
+    } finally {
+      client.close();
+    }
+  });
+});
+
+Deno.test("ServeDatastoreClient.acquireLock: a request asked for again rides refusals out only for what is left of the first loss's ride-out", async () => {
+  await withRefusalState(async () => {
+    const clock = refusalClock();
+    const { client } = clientWith(
+      (req, call) =>
+        req.method === "DELETE"
+          ? Response.json({ cancelled: true, released: false })
+          : call === 1
+          ? notLeader({ inFlight: true })
+          : notLeader(),
+      { ...clock, lockRefusalBudgetMs: 1_000 },
+    );
+    try {
+      const error = await assertRejects(
+        () => client.acquireLock(LOCK_KEY, 30_000, 0, signal()),
+        ServeNotLeaderError,
+      );
+      assertEquals(error.inFlight, true);
+      assertEquals(clock.waits.reduce((sum, ms) => sum + ms, 0), 1_000);
+    } finally {
+      client.close();
+    }
+  });
+});
+
+Deno.test("ServeDatastoreClient.acquireLock: an explicit lease, a command that found serve unreachable, or a caller that gave up is never asked for again", async () => {
+  const cases: Array<{
+    readonly name: string;
+    readonly onPost?: () => void;
+    readonly options?: { readonly holdMs?: number };
+  }> = [
+    { name: "holdMs", options: { holdMs: 60_000 } },
+    {
+      name: "latched",
+      onPost: () => latchServeUnreachable(BASE, new Error("a write timed out")),
+    },
+  ];
+  const aborted = new AbortController();
+  cases.push({ name: "aborted", onPost: () => aborted.abort() });
+  for (const { name, onPost, options } of cases) {
+    await withRefusalState(async () => {
+      const clock = refusalClock();
+      const { client, requests } = clientWith(
+        (req) => {
+          if (req.method === "DELETE") {
+            return Response.json({ cancelled: true, released: false });
+          }
+          onPost?.();
+          return notLeader({ inFlight: true });
+        },
+        clock,
+      );
+      try {
+        await assertRejects(() =>
+          client.acquireLock(
+            LOCK_KEY,
+            30_000,
+            0,
+            name === "aborted" ? aborted.signal : signal(),
+            options,
+          )
+        );
+        assertEquals(
+          requests.filter((req) => req.method === "POST").length,
+          1,
+          name,
+        );
+        assertEquals(clock.waits, [], name);
+      } finally {
+        client.close();
+      }
+    });
   }
 });
 
@@ -2709,28 +2916,35 @@ Deno.test("ServeDatastoreClient.acquireLock: a request refused past the budget t
   });
 });
 
-Deno.test("ServeDatastoreClient.acquireLock: a request refused in flight is not sent again, and is cancelled by its id", async () => {
+Deno.test("ServeDatastoreClient.acquireLock: a request refused in flight is never sent again as it was, but cancelled by its id and, once serve confirms the cancel, asked for under a new id", async () => {
   await withRefusalState(async () => {
     const clock = refusalClock();
     const { client, requests } = clientWith(
-      (req) =>
-        req.method === "POST"
-          ? notLeader({ inFlight: true })
-          : Response.json({ cancelled: true }),
+      async (req, call) => {
+        if (req.method === "DELETE") {
+          return Response.json({ cancelled: true, released: true });
+        }
+        if (call === 1) return notLeader({ inFlight: true });
+        await clock.delay(7_000, signal());
+        return Response.json(LEASE, { status: 201 });
+      },
       clock,
     );
-    const error = await assertRejects(
-      () => client.acquireLock(LOCK_KEY, 30_000, 0, signal()),
-      ServeNotLeaderError,
-    );
-    assertEquals(error.inFlight, true);
-    assertEquals(clock.waits, []);
-    assertEquals(requests.map((req) => req.method), ["POST", "DELETE"]);
+    const reply = await client.acquireLock(LOCK_KEY, 30_000, 0, signal(), {
+      budgetMs: 10_000,
+    });
+    assertEquals(reply.acquired, true);
+    assertEquals(reply.acquired && reply.sentElapsedMs, 7_000);
+    assertEquals(clock.waits, [250, 7_000]);
+    assertEquals(requests.map((req) => req.method), ["POST", "DELETE", "POST"]);
     const asked = await requests[0].json();
     assertEquals(
       requests[1].url,
       `${PREFIX}/locks/requests/${asked.requestId}`,
     );
+    const again = await requests[2].json();
+    assert(again.requestId !== asked.requestId);
+    assertEquals(again.budgetMs, 9_750);
   });
 });
 
@@ -2817,9 +3031,11 @@ Deno.test("ServeDatastoreClient.acquireLock: a lock request rides refusals past 
         call <= 6 ? notLeader() : Response.json(LEASE, { status: 201 }),
       { ...clock, readRefusalBudgetMs: 1_000, lockRefusalBudgetMs: 60_000 },
     );
+    // the elapsed time counts from the granted request, not the first refused
     assertEquals(await client.acquireLock(LOCK_KEY, 30_000, 0, signal()), {
       acquired: true,
       lease: LEASE,
+      sentElapsedMs: 0,
     });
     assertEquals(requests.length, 7);
     assert(clock.waits.reduce((sum, ms) => sum + ms, 0) > 1_000);
