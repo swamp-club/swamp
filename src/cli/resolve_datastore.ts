@@ -305,27 +305,34 @@ export async function parseDatastoreEnvVar(
   };
 }
 
+export async function resolveRepoId(
+  repoId: string | undefined,
+  repoDir: string,
+): Promise<string | undefined> {
+  if (!repoId) return repoId;
+  const resolved = await resolveDatastoreExpressions(
+    { v: repoId },
+    { repoDir },
+  );
+  const resolvedRepoId = String(resolved.v);
+  if (resolvedRepoId !== repoId && !UUID_PATTERN.test(resolvedRepoId)) {
+    throw new UserError(
+      `repoId must be a valid UUID, got "${resolvedRepoId}"`,
+    );
+  }
+  return resolvedRepoId;
+}
+
 export async function resolveDatastoreConfig(
   marker: RepoMarkerData | null,
   cliArg?: string,
   repoDir?: string,
   options?: ResolveDatastoreOptions,
 ): Promise<DatastoreConfig> {
-  let repoId = marker?.repoId;
-
-  if (repoId) {
-    const resolved = await resolveDatastoreExpressions(
-      { v: repoId },
-      { repoDir: repoDir ?? Deno.cwd() },
-    );
-    const resolvedRepoId = String(resolved.v);
-    if (resolvedRepoId !== repoId && !UUID_PATTERN.test(resolvedRepoId)) {
-      throw new UserError(
-        `repoId must be a valid UUID, got "${resolvedRepoId}"`,
-      );
-    }
-    repoId = resolvedRepoId;
-  }
+  const repoId = await resolveRepoId(
+    marker?.repoId,
+    repoDir ?? Deno.cwd(),
+  );
 
   const envDatastore = Deno.env.get("SWAMP_DATASTORE");
   if (envDatastore) {

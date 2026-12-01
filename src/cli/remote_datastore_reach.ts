@@ -22,6 +22,9 @@ import { UserError } from "../domain/errors.ts";
 
 const REACH_TIMEOUT_MS = 30_000;
 
+/** a longer timer fires at once */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
 /** any key does: a missing one is an answer too */
 const PROBED_FILE = "config/upstream_extensions.json";
 
@@ -37,34 +40,52 @@ export async function requireReachableRemote(
   timeoutMs: number = REACH_TIMEOUT_MS,
 ): Promise<RemoteReach> {
   if (service?.fetchContent === undefined) return "cannot_be_asked";
+  const fetchContent = service.fetchContent.bind(service);
+  await withinDeadline(timeoutMs, async (signal) => {
+    try {
+      await fetchContent(
+        namespace ? `${namespace}/${PROBED_FILE}` : PROBED_FILE,
+        { ...(namespace ? { namespace } : {}), signal },
+      );
+    } catch (error) {
+      throw datastoreUnreachable(error);
+    }
+  });
+  return "reached";
+}
+
+export function datastoreUnreachable(error: unknown): UserError {
+  return new UserError(
+    `The workspace keeps its definitions in its datastore, which could not be reached, so nothing was compared: ${
+      error instanceof Error ? error.message : String(error)
+    }`,
+    "datastore_unreachable",
+  );
+}
+
+/** gives up on a provider that does not look at its signal */
+export async function withinDeadline<T>(
+  timeoutMs: number,
+  fn: (signal: AbortSignal) => Promise<T>,
+  hint?: string,
+): Promise<T> {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    // a provider may not look at the signal
-    await Promise.race([
-      service.fetchContent(
-        namespace ? `${namespace}/${PROBED_FILE}` : PROBED_FILE,
-        {
-          ...(namespace ? { namespace } : {}),
-          signal: controller.signal,
-        },
-      ),
+    return await Promise.race([
+      fn(controller.signal),
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
-          const late = new Error(`no answer after ${timeoutMs}ms`);
+          const late = datastoreUnreachable(
+            new Error(
+              `no answer after ${timeoutMs}ms${hint ? `. ${hint}` : ""}`,
+            ),
+          );
           reject(late);
           controller.abort(late);
-        }, timeoutMs);
+        }, Math.min(timeoutMs, MAX_TIMER_MS));
       }),
     ]);
-    return "reached";
-  } catch (error) {
-    throw new UserError(
-      `The workspace keeps its definitions in its datastore, which could not be reached, so nothing was compared: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-      "datastore_unreachable",
-    );
   } finally {
     clearTimeout(timer);
   }

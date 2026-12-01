@@ -22,7 +22,9 @@ import { normalizeServerUrl } from "../domain/auth/server_url.ts";
 import {
   type DatastoreConfig,
   isCustomDatastoreConfig,
+  resolveSyncTimeoutMs,
 } from "../domain/datastore/datastore_config.ts";
+import type { DatastoreSyncService } from "../domain/datastore/datastore_sync_service.ts";
 import { UserError } from "../domain/errors.ts";
 import { modelRegistry } from "../domain/models/model.ts";
 import { vaultTypeRegistry } from "../domain/vaults/vault_type_registry.ts";
@@ -38,10 +40,14 @@ import {
   type PromotionCollectionDeps,
   typesOfRegistries,
 } from "../libswamp/workspace/collect_promotion_items.ts";
-import { workspacePromote } from "../libswamp/workspace/promote.ts";
+import {
+  type LocalCopyReport,
+  workspacePromote,
+} from "../libswamp/workspace/promote.ts";
 import { createWorkspacePromoteHandlers } from "../presentation/renderers/workspace_promote.ts";
 import type { CommandContext } from "./context.ts";
 import { extensionCodeDirs } from "./extension_code_dirs.ts";
+import { compareLocalCopy } from "./local_copy_comparison.ts";
 import {
   createPromotionHost,
   createPromotionServer,
@@ -60,6 +66,7 @@ import {
   getStartupRepo,
   type StartupRepo,
 } from "./startup_repo.ts";
+import { resolveRepoId } from "./resolve_datastore.ts";
 import { workspaceFolder } from "./workspace_folder.ts";
 
 import "../domain/models/models.ts";
@@ -131,7 +138,10 @@ export async function runWorkspacePromote(
   const startup = requireStartedIn(getStartupRepo(), workspace, folder);
 
   const ctx = createLibSwampContext({ logger: cliCtx.logger });
-  const { repoId, collectionDeps } = await openWorkspace(startup, ctx);
+  const { repoId, collectionDeps, localCopy } = await openWorkspace(
+    startup,
+    ctx,
+  );
   // the host is what the user named, so a token bound to it stays with it
   const session = (server: string) =>
     new PromotionSession({
@@ -145,6 +155,7 @@ export async function runWorkspacePromote(
       workspacePromote(ctx, {
         records: new PromotionRecordFileRepository(),
         collect: () => collectPromotionItems(ctx, collectionDeps),
+        compareLocalCopy: localCopy,
         host,
         openServer: (address) => createPromotionServer(session(address)),
       }, {
@@ -155,7 +166,10 @@ export async function runWorkspacePromote(
         ...(requestedName === undefined ? {} : { requestedName }),
         existing,
       }),
-      createWorkspacePromoteHandlers(cliCtx.outputMode),
+      createWorkspacePromoteHandlers(
+        cliCtx.outputMode,
+        formatCommandTarget({ repoDir: folder }),
+      ),
     );
   } finally {
     await host.close();
@@ -166,8 +180,8 @@ async function requireReachableDatastore(
   repoDir: string,
   config: DatastoreConfig,
   ctx: ReturnType<typeof createLibSwampContext>,
-): Promise<void> {
-  if (!isCustomDatastoreConfig(config)) return;
+): Promise<DatastoreSyncService | undefined> {
+  if (!isCustomDatastoreConfig(config)) return undefined;
   const provider = await resolveCustomProvider(config);
   const service = config.cachePath === undefined
     ? undefined
@@ -177,6 +191,7 @@ async function requireReachableDatastore(
     ctx.logger
       .warn`The workspace's datastore cannot be asked whether it is reachable, so the workspace is compared as its local copy has it`;
   }
+  return service;
 }
 
 /** a datastore that is gone reads as one with nothing in it, so every item would look removed */
@@ -198,6 +213,7 @@ async function openWorkspace(
 ): Promise<{
   repoId: string | undefined;
   collectionDeps: PromotionCollectionDeps;
+  localCopy: () => Promise<LocalCopyReport>;
 }> {
   const { repoDir, marker, repoContext, datastoreResolver } =
     await requireInitializedRepoReadOnly(
@@ -207,9 +223,30 @@ async function openWorkspace(
     autoResolve: false,
   });
   const { lockfilePath, active } = resolveManagedConfigPaths(repoDir, marker);
+  let localCopy = (): Promise<LocalCopyReport> =>
+    Promise.resolve({
+      status: "not_applicable",
+      directory: null,
+      differing: [],
+      missing: [],
+    });
   if (active && !markerSaysV3(marker)) {
-    await requireReachableDatastore(repoDir, datastoreResolver.config(), ctx);
-    await requireConfigTier(dirname(lockfilePath));
+    const config = datastoreResolver.config();
+    const configDir = dirname(lockfilePath);
+    const service = await requireReachableDatastore(repoDir, config, ctx);
+    await requireConfigTier(configDir);
+    if (isCustomDatastoreConfig(config)) {
+      localCopy = () =>
+        compareLocalCopy({
+          service,
+          repoDir,
+          cachePath: config.cachePath,
+          namespace: config.namespace,
+          configDir,
+          lockfilePath,
+          timeoutMs: resolveSyncTimeoutMs(config),
+        });
+    }
   }
   const localLockfilePath = transitionalLocalLockfilePath(
     repoDir,
@@ -217,7 +254,8 @@ async function openWorkspace(
     lockfilePath,
   );
   return {
-    repoId: marker?.repoId,
+    repoId: await resolveRepoId(marker?.repoId, repoDir),
+    localCopy,
     collectionDeps: createPromotionCollectionDeps({
       repoDir,
       lockfilePath,

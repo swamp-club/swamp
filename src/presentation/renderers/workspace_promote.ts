@@ -29,6 +29,7 @@ import { userErrorFromSwampError } from "../../libswamp/errors.ts";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import type {
   IncomparableItem,
+  LocalCopyReport,
   PromotedItem,
   WorkspacePromoteData,
   WorkspacePromoteEvent,
@@ -131,7 +132,42 @@ function itemLines(item: PromotedItem, mark: string, text: string): string[] {
   ];
 }
 
-export function workspacePromoteLines(data: WorkspacePromoteData): string[] {
+function localCopyLines(
+  { status, directory, differing, missing }: LocalCopyReport,
+  repoTarget: string,
+): string[] {
+  if (status === "unchecked") {
+    return [
+      "",
+      yellow("The local copy was not compared with the workspace's datastore."),
+    ];
+  }
+  if (differing.length === 0 && missing.length === 0) return [];
+  return [
+    "",
+    yellow("The local copy differs from the workspace's datastore:"),
+    ...(directory === null ? [] : [dim(`  in ${shown(directory)}`)]),
+    ...differing.map((path) => `${yellow("!")} ${shown(path)}  differs`),
+    ...missing.map((path) =>
+      `${yellow("!")} ${shown(path)}  is not in the datastore`
+    ),
+    "Each is behind the datastore, or holds an edit that was never published; the two cannot be told apart. Copy them aside first, since either command acts on the whole datastore and can lose a version:",
+    `  swamp datastore sync --pull${repoTarget}`,
+    dim(
+      "    takes the datastore's, replacing local edits. A file the datastore lacks may stay or be removed",
+    ),
+    `  swamp datastore sync --push${repoTarget}`,
+    dim(
+      "    publishes the local ones, and may replace newer ones there. It may not send a file edited by hand: save that one again through swamp",
+    ),
+  ];
+}
+
+/** repoTarget is appended to a command as it is, with its leading space */
+export function workspacePromoteLines(
+  data: WorkspacePromoteData,
+  repoTarget: string,
+): string[] {
   const inSync = data.items.filter(({ state }) => state === "in_sync");
   const sent = data.items.filter(({ action }) => action !== "none");
   const held = data.items.filter(({ reason }) => reason !== null);
@@ -148,6 +184,7 @@ export function workspacePromoteLines(data: WorkspacePromoteData): string[] {
         ),
       ]
       : [],
+    localCopyLines(data.localCopy, repoTarget),
     ["", `${key("Would be sent")} ${sent.length}`],
     sent.flatMap((item) =>
       itemLines(
@@ -180,13 +217,14 @@ export function workspacePromoteLines(data: WorkspacePromoteData): string[] {
 
 export function createWorkspacePromoteHandlers(
   mode: OutputMode,
+  repoTarget: string,
 ): EventHandlers<WorkspacePromoteEvent> {
   return {
     completed: ({ data }) => {
       if (mode === "json") {
         console.log(JSON.stringify(data, null, 2));
       } else {
-        writeOutput(workspacePromoteLines(data).join("\n"));
+        writeOutput(workspacePromoteLines(data, repoTarget).join("\n"));
       }
     },
     error: ({ error }) => {

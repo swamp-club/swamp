@@ -134,7 +134,7 @@ const GUARDED_PINNED = [
   // never locks, pulls or pushes
   "src/cli/commands/serve_fingerprint.ts:fingerprintDatastoreFacts",
   "src/cli/retention_teardown.ts:runRetentionAtCommandEnd",
-  // its config comes from requireInitializedRepoReadOnly; it reads one file and
+  // its config comes from requireInitializedRepoReadOnly; it reads files and
   // never locks, pulls or pushes
   "src/cli/workspace_promote_run.ts:requireReachableDatastore (x2)",
   "src/cli/managed_config_sync.ts:coordinatedGlobalLock",

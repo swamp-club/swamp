@@ -2349,6 +2349,7 @@ export {
 } from "./workspace/collect_promotion_items.ts";
 export {
   type IncomparableItem,
+  type LocalCopyReport,
   type PromotedItem,
   promotedWorkspaceFolder,
   type StepReferencePlace,

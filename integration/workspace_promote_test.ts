@@ -523,6 +523,24 @@ Deno.test("workspace promote --dry-run: a record of another repo is reported and
   });
 });
 
+Deno.test("workspace promote --dry-run: one repoId expression that resolves to two ids shares no record", async () => {
+  await withPromote(async (p) => {
+    await Deno.writeTextFile(
+      join(p.dir, ".swamp.yaml"),
+      "swampVersion: 0.0.0\ninitializedAt: 2026-01-01T00:00:00.000Z\nrepoId: ${{ env.SWAMP_TEST_PROMOTE_REPO_ID }}\n",
+    );
+    const repoId = crypto.randomUUID();
+    const record = { repoId };
+    const recordAs = (id: string) =>
+      withMockedEnv(
+        { SWAMP_TEST_PROMOTE_REPO_ID: id },
+        async () => (await p.run({ record })).data?.record,
+      );
+    assertEquals(await recordAs(repoId), "found");
+    assertEquals(await recordAs(crypto.randomUUID()), "other_repo");
+  });
+});
+
 Deno.test("workspace promote --dry-run: --name defaults to the record's, and another needs --existing", async () => {
   await withPromote(async (p) => {
     const record = { serverName: "edge-prod" };

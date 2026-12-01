@@ -61,6 +61,12 @@ function data(
     serverName: "edge",
     address: "https://serve.example/w/edge",
     record: "absent",
+    localCopy: {
+      status: "compared",
+      directory: "/cache/config",
+      differing: [],
+      missing: [],
+    },
     items,
     reloadMayFollow: false,
     replacedExtensions: [],
@@ -68,9 +74,47 @@ function data(
   };
 }
 
+const REPO_TARGET = " --repo-dir '/work/my edge'";
+
 function text(d: WorkspacePromoteData): string {
-  return stripAnsiCode(workspacePromoteLines(d).join("\n"));
+  return stripAnsiCode(workspacePromoteLines(d, REPO_TARGET).join("\n"));
 }
+
+Deno.test("workspacePromoteLines: names each file that differs, and what either remedy can replace", () => {
+  assertEquals(text(data([])).includes("datastore sync"), false);
+  const out = text(data([], {
+    localCopy: {
+      status: "compared",
+      directory: "/cache/config",
+      differing: ["models/a\x1b[31m.yaml"],
+      missing: ["workflows/workflow-b.yaml"],
+    },
+  }));
+  assertEquals(hasControlCharacter(out.replaceAll("\n", "")), false);
+  assertStringIncludes(out, ".yaml  differs");
+  assertStringIncludes(
+    out,
+    "workflows/workflow-b.yaml  is not in the datastore",
+  );
+  assertStringIncludes(out, "Copy them aside first");
+  assertStringIncludes(out, `swamp datastore sync --pull${REPO_TARGET}\n`);
+  assertStringIncludes(out, "in /cache/config\n");
+  assertStringIncludes(out, "whole datastore");
+  assertStringIncludes(out, "replacing local edits");
+  assertStringIncludes(out, `swamp datastore sync --push${REPO_TARGET}\n`);
+  assertStringIncludes(out, "may replace newer ones");
+  assertStringIncludes(out, "save that one again through swamp");
+  const unchecked = text(data([], {
+    localCopy: {
+      status: "unchecked",
+      directory: null,
+      differing: [],
+      missing: [],
+    },
+  }));
+  assertStringIncludes(unchecked, "The local copy was not compared");
+  assertEquals(unchecked.includes("datastore sync"), false);
+});
 
 Deno.test("workspacePromoteLines: groups what would be sent, what would not and what is in sync", () => {
   const out = text(data([
@@ -135,27 +179,38 @@ Deno.test("workspacePromoteLines: says what follows a pull and that a record was
 
 Deno.test("workspacePromoteLines: no text from either side reaches the terminal raw", () => {
   const bad = "a\u001b]0;x\u0007\u009b";
-  const lines = workspacePromoteLines(data([
-    item({
-      name: bad,
-      state: null,
-      action: "none",
-      reason: "cannot_compare",
-      refusedArguments: [bad],
-      computedSteps: [{ job: bad, step: bad, field: "modelName" }],
-      incomparable: {
-        reason: "unresolved_step_id",
-        code: bad,
-        unresolved: [{
-          job: bad,
-          step: bad,
-          field: "modelName",
-          value: bad,
-          reason: "not_found",
-        }],
+  const lines = workspacePromoteLines(
+    data([
+      item({
+        name: bad,
+        state: null,
+        action: "none",
+        reason: "cannot_compare",
+        refusedArguments: [bad],
+        computedSteps: [{ job: bad, step: bad, field: "modelName" }],
+        incomparable: {
+          reason: "unresolved_step_id",
+          code: bad,
+          unresolved: [{
+            job: bad,
+            step: bad,
+            field: "modelName",
+            value: bad,
+            reason: "not_found",
+          }],
+        },
+      }),
+    ], {
+      replacedExtensions: [bad],
+      localCopy: {
+        status: "compared",
+        directory: bad,
+        differing: [bad],
+        missing: [bad],
       },
     }),
-  ], { replacedExtensions: [bad] }));
+    REPO_TARGET,
+  );
   for (const line of lines) {
     assertEquals(hasControlCharacter(stripAnsiCode(line)), false, line);
   }
@@ -166,7 +221,7 @@ Deno.test("createWorkspacePromoteHandlers: json is the data, and an error is thr
   const original = console.log;
   console.log = (line: string) => logs.push(line);
   const given = data([item()]);
-  const handlers = createWorkspacePromoteHandlers("json");
+  const handlers = createWorkspacePromoteHandlers("json", REPO_TARGET);
   try {
     await handlers.completed({ kind: "completed", data: given });
   } finally {
