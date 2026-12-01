@@ -232,7 +232,6 @@ import {
   type LeaseBase,
   type LeaseHolder,
   LeaseRecordNotRemovedError,
-  type LeaseView,
   type LockHolder,
   lockKeyOf,
   type LockTarget,
@@ -2683,6 +2682,13 @@ class DatastoreApi {
     if (this.#deps.locks.adoptionPendingFor(target)) {
       return adoptionPendingResponse();
     }
+    // a command lease the leader before this one granted may still be held
+    const graceMs = this.#deps.locks.takeoverGraceRemainingMs();
+    if (graceMs > 0) {
+      return withHeaders(adoptionPendingResponse(), [
+        ["Retry-After", String(Math.ceil(graceMs / 1000))],
+      ]);
+    }
     const outcome = await this.#deps.locks.acquire({
       principal: this.#caller.principal,
       target,
@@ -2719,6 +2725,8 @@ class DatastoreApi {
           "too_many_leases",
           "This caller holds too many locks: release some before taking another",
         );
+      case "not-leading":
+        return adoptionPendingResponse();
       case "not-kept":
         return withHeaders(
           failure(
@@ -2829,13 +2837,14 @@ class DatastoreApi {
       await this.#deps.locks.release(principal, leaseId);
       return refused;
     }
-    const renewed: LeaseView | undefined = await this.#deps.locks.renew(
+    const renewed = await this.#deps.locks.renew(
       principal,
       leaseId,
       ttlMs,
       holdMs as number | undefined,
     );
     if (renewed === undefined) return leaseNotFound();
+    if (renewed === "not-leading") return adoptionPendingResponse();
     // kept: a leader that regains its lead still holds it for the caller
     if (this.#leadLostSinceEntry()) {
       return notLeaderResponse(new ServeNotLeaderError(undefined), false);

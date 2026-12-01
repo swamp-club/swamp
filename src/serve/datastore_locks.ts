@@ -30,6 +30,11 @@ import {
   persistedLeaseExpiresAt,
   type PersistedLeaseStore,
 } from "../domain/datastore_v3/persisted_lease.ts";
+import {
+  type CommandLeaseTtlStore,
+  type EarlierTerms,
+  takeoverGraceEndsAt,
+} from "../domain/datastore_v3/takeover_grace.ts";
 import { WRITER_LEASE_CLOCK_SKEW_MS } from "../domain/datastore_v3/writer_lease.ts";
 import { ModelType } from "../domain/models/model_type.ts";
 import { LockTimeoutError } from "../domain/datastore/distributed_lock.ts";
@@ -254,12 +259,22 @@ export type AcquireOutcome =
   | { readonly kind: "too-many" }
   // an explicit lease the leader could not record, so a takeover would end it:
   // refused rather than granted
-  | { readonly kind: "not-kept" };
+  | { readonly kind: "not-kept" }
+  // a command lease whose TTL could not be recorded, or asked of a leader
+  // that may have been taken over meanwhile
+  | { readonly kind: "not-leading" };
 
 export interface LeasePersistence {
   readonly store: PersistedLeaseStore;
   readonly leaderFence: () => number | undefined;
   readonly skewMs?: number;
+}
+
+/** only a serve node peers can reach, so one a team can take over from */
+export interface TakeoverGraceOptions {
+  readonly store: CommandLeaseTtlStore;
+  readonly leads: () => boolean;
+  readonly address: string;
 }
 
 export interface DatastoreLockLeasesOptions {
@@ -273,6 +288,7 @@ export interface DatastoreLockLeasesOptions {
   readonly retryIntervalMs?: number;
   readonly persistence?: LeasePersistence;
   readonly adoptRetryMs?: number;
+  readonly takeoverGrace?: TakeoverGraceOptions;
 }
 
 interface Lease {
@@ -346,6 +362,22 @@ export class DatastoreLockLeases {
    * a lease that ended meanwhile.
    */
   readonly #recordWrites = new Map<string, Promise<void>>();
+  readonly #grace: TakeoverGraceOptions | undefined;
+  #graceEndsAt = 0;
+  #graceUntil: string | undefined;
+  /**
+   * the last TTL record this process wrote; it covers a grant only under the
+   * writer fence current at the grant, which a retaken lease moves, and only
+   * while it carries the grace of the current lead
+   */
+  #written:
+    | {
+      readonly leaderFence: number;
+      readonly ttlMs: number;
+      readonly graceUntil: string | undefined;
+    }
+    | undefined;
+  #ttlWrites: Promise<void> = Promise.resolve();
   #disposed = false;
 
   constructor(options: DatastoreLockLeasesOptions) {
@@ -362,6 +394,12 @@ export class DatastoreLockLeases {
     this.#adopting = options.persistence !== undefined;
     if (this.#adopting) this.#pendingAdoption = "all";
     this.#adoptRetryMs = options.adoptRetryMs ?? ADOPT_RETRY_MS;
+    this.#grace = options.takeoverGrace;
+  }
+
+  /** until it passes, a lease an earlier leader granted may still be held */
+  takeoverGraceRemainingMs(): number {
+    return Math.max(0, this.#graceEndsAt - this.#now());
   }
 
   /**
@@ -407,11 +445,13 @@ export class DatastoreLockLeases {
    */
   async whenAdopted(lockKey: string, maxWaitMs: number): Promise<void> {
     const started = this.#now();
-    while (this.adoptionPending(lockKey)) {
+    while (
+      this.adoptionPending(lockKey) || this.takeoverGraceRemainingMs() > 0
+    ) {
       if (this.#disposed || this.#now() - started >= maxWaitMs) {
         throw new LockTimeoutError(lockKey, null, this.#now() - started, {
           message:
-            `Lock "${lockKey}" waits for a lease kept before this serve led to be adopted — timed out after ${
+            `Lock "${lockKey}" waits for the leases granted before this serve led to be adopted or to end — timed out after ${
               this.#now() - started
             }ms`,
         });
@@ -519,6 +559,13 @@ export class DatastoreLockLeases {
     } finally {
       if (queued) this.#leaveQueue(key, waiter, !taken);
     }
+    if (
+      request.holdMs === undefined && this.#grace !== undefined &&
+      !await this.#recordCommandTtl(ttlMs)
+    ) {
+      await this.#releaseTaken(key, lock);
+      return { kind: "not-leading" };
+    }
     // Taken for a caller that hung up or cancelled, or during shutdown:
     // nobody will renew or release it, so it goes now.
     if (signal.aborted || cancelled() || this.#disposed) {
@@ -544,6 +591,16 @@ export class DatastoreLockLeases {
       fence = Math.max(base.leaseFence ?? 0, this.#issued.get(key) ?? 0) + 1;
       this.#issued.set(key, fence);
       floor = base.names;
+    }
+    // a leader taken over, whose fence moved, or leading again in a new
+    // grace since the TTL was recorded may grant nothing
+    if (
+      request.holdMs === undefined && this.#grace !== undefined &&
+      (!this.#covers(ttlMs) || !this.#grace.leads() ||
+        this.takeoverGraceRemainingMs() > 0)
+    ) {
+      await this.#releaseTaken(key, lock);
+      return { kind: "not-leading" };
     }
     // Checked again after the read: the caller may have hung up or
     // cancelled, or shutdown begun, meanwhile; nobody would renew or release
@@ -644,9 +701,24 @@ export class DatastoreLockLeases {
     leaseId: string,
     ttlMs: number,
     holdMs?: number,
-  ): Promise<LeaseView | undefined> {
-    const lease = this.#leases.get(leaseId);
+  ): Promise<LeaseView | undefined | "not-leading"> {
+    let lease = this.#leases.get(leaseId);
     if (lease === undefined || lease.principal !== principal) return undefined;
+    if (
+      this.#grace !== undefined && holdMs === undefined &&
+      lease.holdMs === undefined
+    ) {
+      // unrecorded under the current fence, or deposed meanwhile: kept but
+      // not extended, so the holder asks again within its deadline
+      if (
+        !await this.#recordCommandTtl(ttlMs) || !this.#covers(ttlMs) ||
+        !this.#grace.leads()
+      ) {
+        return "not-leading";
+      }
+      lease = this.#leases.get(leaseId);
+      if (lease === undefined) return undefined;
+    }
     if (holdMs !== undefined) lease.holdMs = holdMs;
     lease.ttlMs = ttlMs;
     lease.expiresAt = this.#now() + ttlMs;
@@ -772,6 +844,8 @@ export class DatastoreLockLeases {
    */
   async adopt(options: {
     readonly leaseFenceOf?: (target: LockTarget) => Promise<number | undefined>;
+    /** it took the lead from following another node */
+    readonly takeover?: boolean;
   } = {}): Promise<void> {
     const persistence = this.#persistence;
     const leaderFence = persistence?.leaderFence();
@@ -783,6 +857,16 @@ export class DatastoreLockLeases {
     // process that led before.
     this.#adopting = true;
     this.#pendingAdoption = "all";
+    if (this.#grace !== undefined) {
+      // no waiting request is granted until this lead's grace is known
+      this.#graceEndsAt = Number.POSITIVE_INFINITY;
+      await this.#startGrace(
+        this.#grace,
+        leaderFence,
+        persistence,
+        options.takeover === true,
+      );
+    }
     const attempt = () =>
       this.#tryAdopt(persistence, leaderFence, options.leaseFenceOf);
     if (await attempt()) {
@@ -790,6 +874,99 @@ export class DatastoreLockLeases {
       return;
     }
     this.#adoptRetry = this.#retryAdopt(attempt);
+  }
+
+  async #startGrace(
+    grace: TakeoverGraceOptions,
+    leaderFence: number,
+    persistence: LeasePersistence,
+    takeover: boolean,
+  ): Promise<void> {
+    const leadAt = this.#now();
+    let terms: EarlierTerms | undefined;
+    try {
+      terms = await grace.store.earlierTerms(leaderFence);
+    } catch (error) {
+      logger
+        .warn`Could not read the command lease TTLs of the leaders before this one, so lock requests wait the longest TTL: ${error}`;
+    }
+    const endsAt = takeoverGraceEndsAt({
+      leadAt,
+      leaderFence,
+      terms,
+      maxTtlMs: this.#maxTtlMs,
+      skewMs: persistence.skewMs ?? WRITER_LEASE_CLOCK_SKEW_MS,
+      address: grace.address,
+      takeover,
+    });
+    this.#graceEndsAt = endsAt;
+    this.#graceUntil = endsAt > leadAt
+      ? new Date(endsAt).toISOString()
+      : undefined;
+    // carries the grace and every live lease, so the records before it may go
+    if (await this.#recordCommandTtl(0)) {
+      try {
+        await grace.store.removeBelow(leaderFence);
+      } catch (error) {
+        logger
+          .warn`Removing the command lease TTLs of earlier leaders failed: ${error}`;
+      }
+    }
+    if (endsAt > leadAt) {
+      logger
+        .info`Lock requests wait ${
+        endsAt - leadAt
+      }ms after this leader took over, until any command lease a leader before it granted has ended`;
+    }
+  }
+
+  #liveCommandTtlMs(): number {
+    let longest = 0;
+    for (const lease of this.#leases.values()) {
+      if (lease.holdMs === undefined) longest = Math.max(longest, lease.ttlMs);
+    }
+    return longest;
+  }
+
+  /**
+   * a record under the writer fence current now covers the TTL and every
+   * live command lease, so a successor's grace counts them
+   */
+  #covers(ttlMs: number): boolean {
+    const written = this.#written;
+    return written !== undefined &&
+      written.leaderFence === this.#persistence?.leaderFence() &&
+      written.graceUntil === this.#graceUntil &&
+      written.ttlMs >= Math.max(ttlMs, this.#liveCommandTtlMs());
+  }
+
+  async #recordCommandTtl(ttlMs: number): Promise<boolean> {
+    const grace = this.#grace;
+    if (grace === undefined) return true;
+    if (this.#covers(ttlMs)) return true;
+    const write = this.#ttlWrites.then(async () => {
+      const leaderFence = this.#persistence?.leaderFence();
+      if (leaderFence === undefined) return false;
+      if (this.#covers(ttlMs)) return true;
+      const longest = Math.max(ttlMs, this.#liveCommandTtlMs());
+      const graceUntil = this.#graceUntil;
+      try {
+        await grace.store.record({
+          leaderFence,
+          ttlMs: longest,
+          address: grace.address,
+          ...(graceUntil !== undefined ? { graceUntil } : {}),
+        });
+      } catch (error) {
+        logger
+          .warn`Recording a command lease TTL of ${longest}ms failed: ${error}`;
+        return false;
+      }
+      this.#written = { leaderFence, ttlMs: longest, graceUntil };
+      return true;
+    });
+    this.#ttlWrites = write.then(() => {}, () => {});
+    return await write;
   }
 
   async #tryAdopt(
