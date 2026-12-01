@@ -389,6 +389,7 @@ Deno.test("workflow_signal: takes a wait id, or a workflow and key, never both o
       { payload: 1 },
       { waitId: "w", workflow: "deploy", key: "k", payload: 1 },
       { workflow: "deploy", payload: 1 },
+      { waitId: "0b6a0f4e-7f53-4c4b-9a43-0c7a4f6d2b11", key: "k", payload: 1 },
     ]
   ) {
     const result = await tool("workflow_signal").run(args, CALLER, deps);

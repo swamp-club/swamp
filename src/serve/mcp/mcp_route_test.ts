@@ -720,6 +720,18 @@ Deno.test("mcp route: on a follower with no sign-in base, a caller's own issuer 
   assertEquals(forwarded[0].headers.get("x-swamp-oauth-issuer"), null);
 });
 
+Deno.test("mcp route: a forwarded write leaves the browser's Origin behind, which this node already checked", async () => {
+  const forwarded: Request[] = [];
+  const req = call("workflow_run", { workflow: "deploy" });
+  req.headers.set("origin", "http://127.0.0.1:8080");
+  const response = await routeOf({
+    ctx: followerCtx(forwarded, { waited: 0 }),
+  }).handle(req, uniqueIp());
+  await response.body?.cancel();
+  assertEquals(forwarded.length, 1);
+  assertEquals(forwarded[0].headers.get("origin"), null);
+});
+
 Deno.test("mcp route: on a follower with no leader link, a write is not forwarded and an unauthenticated caller learns nothing of the leader", async () => {
   const response = await routeOf({
     ctx: runningCtx({

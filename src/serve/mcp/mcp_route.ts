@@ -254,6 +254,8 @@ async function forwardWriteToLeader(
   const headers = new Headers(req.headers);
   // the leader trusts this header on a team forward, so a caller's own never goes on
   headers.delete(OAUTH_ISSUER_HEADER);
+  // this node checked the Origin against its own policy; the leader's differs
+  headers.delete("origin");
   if (base !== null) headers.set(OAUTH_ISSUER_HEADER, base.issuer);
   const forwarding = followerHttpForward(
     // any write type: only that a follower does not answer it matters here

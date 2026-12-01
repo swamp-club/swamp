@@ -448,7 +448,10 @@ export const MCP_TOOLS: readonly McpTool[] = [
         const byWait = typeof args.waitId === "string";
         const byKey = typeof args.workflow === "string" &&
           typeof args.key === "string";
-        if (byWait === byKey || (byWait && args.workflow !== undefined)) {
+        if (
+          byWait === byKey ||
+          (byWait && (args.workflow !== undefined || args.key !== undefined))
+        ) {
           return toolError(
             "invalid_request: Give either waitId, or both workflow and key.",
           );
