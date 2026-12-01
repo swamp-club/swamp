@@ -24,7 +24,16 @@ import { normalizeServerUrl } from "./server_url.ts";
  * a v3 datastore whose upstream is serve takes only SWAMP_SERVE_URL, since
  * --server would run the command on serve
  */
-export type WithheldTokenFileRemedy = "flag-or-env" | "env" | PairedRemedy;
+export type WithheldTokenFileRemedy =
+  | "flag-or-env"
+  | "env"
+  | PairedRemedy
+  | HostTokenRemedy;
+
+/** the token was given for the host, and the address is a workspace of it */
+export interface HostTokenRemedy {
+  readonly hostAddress: string;
+}
 
 export interface PairedRemedy {
   readonly invalidUrl: boolean;
@@ -85,6 +94,9 @@ export function withheldTokenFileMessage(
   remedy: WithheldTokenFileRemedy,
   variable: WithheldTokenVariable = "SWAMP_SERVER_TOKEN_FILE",
 ): string {
+  if (typeof remedy === "object" && "hostAddress" in remedy) {
+    return `${variable} was not sent to ${key} because it is for the host at ${remedy.hostAddress}, and a host's token is never sent to a workspace`;
+  }
   if (typeof remedy === "object") {
     const why = remedy.invalidUrl
       ? "SWAMP_SERVER_URL is not a valid http(s) or ws(s) URL"
@@ -112,6 +124,15 @@ export function serverLoginHint(
     signIn?.hostAddress ?? serverUrl
   }`;
   const withheld = key === undefined ? undefined : withheldTokenFiles.get(key);
+  if (
+    withheld !== undefined && key !== undefined &&
+    typeof withheld.remedy === "object" && "hostAddress" in withheld.remedy
+  ) {
+    const { remedy, variable } = withheld;
+    return `Authentication failed — ${
+      withheldTokenFileMessage(key, remedy, variable)
+    }; sign in to the host: swamp auth server-login --server ${remedy.hostAddress}`;
+  }
   if (key !== undefined && withheld !== undefined) {
     return `Authentication failed — ${
       withheldTokenFileMessage(key, withheld.remedy, withheld.variable)

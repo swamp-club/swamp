@@ -107,6 +107,10 @@ export interface PromotedItem {
   readonly action: PromotionAction;
   /** null when the item would be sent or is in sync */
   readonly reason: NotSentReason | null;
+  /** whether the server has an item of this key, comparable or not */
+  readonly onServer: boolean;
+  /** null unless the item is held for its type */
+  readonly unloadedType: string | null;
   readonly addsSchedule: boolean;
   readonly unsentChange: boolean;
   /** paths of arguments that hold anything but a vault reference, never a value */
@@ -257,8 +261,17 @@ async function planPromotion(
 }
 
 function described(
-  { key, kind, name, state, action, reason, addsSchedule, unsentChange }:
-    PlannedItem,
+  {
+    key,
+    kind,
+    name,
+    state,
+    action,
+    reason,
+    serverDigest,
+    addsSchedule,
+    unsentChange,
+  }: PlannedItem,
   collection: PromotionCollection,
   onServer: PromotionServerItems,
 ): PromotedItem {
@@ -274,6 +287,8 @@ function described(
     state: state ?? null,
     action,
     reason: reason ?? null,
+    onServer: serverDigest !== undefined || unreadable !== undefined,
+    unloadedType: collection.unloadedTypes.get(key) ?? null,
     addsSchedule,
     unsentChange,
     refusedArguments: collection.refusedPaths.get(key) ?? [],

@@ -91,7 +91,8 @@ and name. A `local_encryption` vault therefore gets the server's own key source
 (`src/libswamp/vaults/create.ts`). A vault whose type requires config cannot be
 created this way. The diff reports it and the command to run on the server, and
 the other items are still sent. A vault whose type is not loaded here counts as
-one, since nothing shows that it needs no config.
+one, since nothing shows that it needs no config. Its reason is that its type is
+not loaded, which a pull fixes.
 
 After a send the client reads the key names of each vault on both sides, the
 server's with `vault.list-keys`, and reports the names the server lacks. An
@@ -272,7 +273,8 @@ sides reads as in sync, and setting S to L removes it from the record.
 since `model.get` answers an unknown item and a failed one with the same code.
 The listings are `model.search`, `workflow.search`, `vault.search` and
 `extension.list`. An item is missing (R is –) only when its
-listing succeeds without it. A listing that fails stops the promote. An item a
+listing succeeds without it. A listing that fails stops the promote, and the
+error says which and, when it was denied, the grant that lists it. An item a
 listing names whose read fails is reported as one the client cannot compare, and
 is not sent. A listing leaves out what the caller may not read, so an item the
 caller cannot see looks missing. Sending it starts with a create, which refuses
@@ -291,6 +293,7 @@ an item that is neither a conflict nor removed there, for a key that is not in
 the workspace or the record, and for an item that is blocked:
 
 - an existing vault, or a vault whose type needs config;
+- a new vault, or a behavior, whose type is not loaded here;
 - a behavior whose type differs on the server, or one [the
   rule](#sensitive-arguments) refuses;
 - an extension whose server version is newer, or whose versions cannot be
@@ -576,9 +579,16 @@ set a repo's datastore or its extension and workflow dirs refuse the command
 before anything is opened, since they were set for another repo, and opening a
 datastore rewrites the workspace's materialized config.
 
+A workspace with managed config is read from its datastore, so one that cannot
+be reached stops the command. The config tier of a v2 remote is pulled first, and
+a v2 datastore with no config tier is refused, since an unmounted one looks the
+same as an empty one. Otherwise every item would read as gone. A file startup
+reads that cannot be read stops it too, with an error that quotes none of it.
+
 A dry run exits 0 when it completes, whatever it found, and 1 when it stops. It
 changes no item and no record. Signing in can save a workspace token, and
-loading types can write caches under the workspace's `.swamp`.
+reading the workspace can refresh its datastore's local copy and write caches
+under its `.swamp`.
 
 `swamp workspace promote` with a workspace already in the record updates it.
 "Update on server" on the start page is the same command.
@@ -707,8 +717,8 @@ Each item is one lab issue and one PR. Each leaves `main` working.
 - A literal secret in a workflow's step inputs is not found, and travels.
 - A local definition or vault file that does not parse is skipped and reads as
   removed here.
-- A workspace with managed config is read from its local copy, as other read
-  commands do, which can be behind its datastore.
+- A workspace with managed config on a v3 datastore is read from its local copy
+  as far as it can catch up, as other read commands are.
 - An extension whose folder holds another one's is refused as edited when the
   two are recorded in different lockfiles.
 - An argument under a key the loaded type does not declare, such as a global an

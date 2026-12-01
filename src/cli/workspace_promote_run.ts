@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { dirname } from "@std/path";
 import { normalizeServerUrl } from "../domain/auth/server_url.ts";
 import { UserError } from "../domain/errors.ts";
 import { modelRegistry } from "../domain/models/model.ts";
@@ -44,6 +45,7 @@ import { PromotionSession } from "./promotion_session.ts";
 import { formatCommandTarget, resolveServerToken } from "./remote_run.ts";
 import {
   ensureManagedConfigBase,
+  markerSaysV3,
   requireInitializedRepoReadOnly,
   resolveManagedConfigPaths,
 } from "./repo_context.ts";
@@ -154,6 +156,19 @@ export async function runWorkspacePromote(
   }
 }
 
+/** a datastore that is gone reads as one with nothing in it, so every item would look removed */
+async function requireConfigTier(dir: string): Promise<void> {
+  try {
+    if ((await Deno.stat(dir)).isDirectory) return;
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  }
+  throw new UserError(
+    "The workspace keeps its definitions in its datastore, and the datastore has none there, so nothing was compared. Check that the datastore is reachable and mounted.",
+    "config_tier_missing",
+  );
+}
+
 async function openWorkspace(
   { repoDir: startDir }: StartupRepo & { kind: "workspace" },
   ctx: ReturnType<typeof createLibSwampContext>,
@@ -162,12 +177,16 @@ async function openWorkspace(
   collectionDeps: PromotionCollectionDeps;
 }> {
   const { repoDir, marker, repoContext } = await requireInitializedRepoReadOnly(
-    { repoDir: startDir, outputMode: "json" },
+    // a managed config's local copy says nothing of a remote that is gone
+    { repoDir: startDir, outputMode: "json", pull: true },
   );
   await ensureManagedConfigBase(repoDir, marker, undefined, {
     autoResolve: false,
   });
-  const { lockfilePath } = resolveManagedConfigPaths(repoDir, marker);
+  const { lockfilePath, active } = resolveManagedConfigPaths(repoDir, marker);
+  if (active && !markerSaysV3(marker)) {
+    await requireConfigTier(dirname(lockfilePath));
+  }
   const localLockfilePath = transitionalLocalLockfilePath(
     repoDir,
     marker,

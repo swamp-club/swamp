@@ -38,6 +38,8 @@ function item(overrides: Partial<PromotedItem> = {}): PromotedItem {
     state: "new",
     action: "create_and_edit",
     reason: null,
+    onServer: true,
+    unloadedType: null,
     addsSchedule: false,
     unsentChange: false,
     refusedArguments: [],
@@ -180,4 +182,27 @@ Deno.test("createWorkspacePromoteHandlers: json is the data, and an error is thr
     UserError,
   );
   assertEquals(error.code, "already_exists");
+});
+
+Deno.test("workspacePromoteLines: a type that is not loaded is named and is not called a secret", () => {
+  const out = text(data([
+    item({
+      action: "none",
+      reason: "type_not_loaded",
+      unloadedType: "@acme/edge/dns",
+    }),
+  ]));
+  assertStringIncludes(out, "its type @acme/edge/dns is not loaded here");
+  assertStringIncludes(out, "swamp doctor extensions");
+  assertEquals(out.includes("sensitive"), false);
+});
+
+Deno.test("workspacePromoteLines: a conflict is told apart by whether the server has the item", () => {
+  const conflict = (onServer: boolean) =>
+    text(data([
+      item({ state: "conflict", action: "none", reason: "conflict", onServer }),
+    ]));
+  assertStringIncludes(conflict(true), "differs from the server's");
+  assertEquals(conflict(false).includes("the server's"), false);
+  assertStringIncludes(conflict(false), "removed on the server");
 });

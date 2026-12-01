@@ -97,10 +97,10 @@ export async function readPromotionServer(
     }
   }
 
-  const extensions = await server.listExtensions();
-  const vaults = await server.listVaults();
-  const behaviors = await server.listBehaviors();
-  const workflows = await server.listWorkflows();
+  const extensions = await listing("extension", () => server.listExtensions());
+  const vaults = await listing("vault", () => server.listVaults());
+  const behaviors = await listing("behavior", () => server.listBehaviors());
+  const workflows = await listing("workflow", () => server.listWorkflows());
   const targets = { behaviors: behaviors.items, workflows: workflows.items };
 
   await readAll(
@@ -124,6 +124,33 @@ export async function readPromotionServer(
     (ref) => requested(() => server.readWorkflow(ref, targets)),
   );
   return { items, unreadable, computed };
+}
+
+// extensions are listed by those who may read behaviors
+const LISTING_GRANTS: Readonly<Record<PromotionItemKind, string>> = {
+  extension: "behavior:*",
+  vault: "vault:*",
+  behavior: "behavior:*",
+  workflow: "workflow:*",
+};
+
+async function listing<T>(
+  kind: PromotionItemKind,
+  list: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await list();
+  } catch (error) {
+    if (!(error instanceof PromotionRefusedError)) throw error;
+    throw new PromotionRefusedError(
+      `The server did not list its ${kind}s, so nothing was compared. ${
+        error.code === "unauthorized"
+          ? `You need read on ${LISTING_GRANTS[kind]} in that workspace. `
+          : ""
+      }${error.message}`,
+      error.code,
+    );
+  }
 }
 
 function listed(read: () => PromotionItem): ItemOutcome {

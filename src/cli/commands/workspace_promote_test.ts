@@ -42,6 +42,7 @@ Deno.test("workspace promote: says what a dry run can write", () => {
   const description = workspacePromoteCommand.getDescription();
   assertEquals(/save a token/.test(description), true);
   assertEquals(/caches/.test(description), true);
+  assertEquals(/local copy/.test(description), true);
 });
 
 Deno.test("workspace promote: without --dry-run it refuses before anything else", async () => {

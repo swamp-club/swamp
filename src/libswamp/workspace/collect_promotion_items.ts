@@ -131,6 +131,8 @@ export interface PromotionCollection {
   readonly local: PromotionPlanInput["local"];
   /** by extension name; the stable channel when it has none */
   readonly channels: ReadonlyMap<string, string>;
+  /** by item key: the type that is not loaded */
+  readonly unloadedTypes: ReadonlyMap<string, string>;
   /** by item key; paths only, never a value */
   readonly refusedPaths: ReadonlyMap<string, readonly string[]>;
   /** by item key */
@@ -245,15 +247,25 @@ export async function collectPromotionItems(
     PromotionItem.extension(name, version)
   );
   const held = new Map<string, PromotionHold>();
+  const unloadedTypes = new Map<string, string>();
+  const holdUnloaded = ({ key, content }: PromotionItem) => {
+    held.set(key, "type_not_loaded");
+    unloadedTypes.set(key, content.type as string);
+  };
   for (const vault of vaults) {
-    const { item, needsConfig } = await collectVault(deps.types, vault);
+    const { item, type } = await collectVault(deps.types, vault);
     items.push(item);
-    if (needsConfig) held.set(item.key, "vault_needs_config");
+    if (type === undefined) holdUnloaded(item);
+    else if (requiresConfig(type)) held.set(item.key, "vault_needs_config");
   }
   const refusedPaths = new Map<string, readonly string[]>();
   for (const behavior of behaviors) {
     const { item, refused } = await collectBehavior(deps.types, behavior);
     items.push(item);
+    if (refused === undefined) {
+      holdUnloaded(item);
+      continue;
+    }
     if (refused.length === 0) continue;
     held.set(item.key, "vault_rule");
     refusedPaths.set(item.key, refused);
@@ -284,6 +296,7 @@ export async function collectPromotionItems(
     collection: {
       local: { items, held, dependencies: dependenciesOf(deps, extensions) },
       channels: channelsOf(extensions),
+      unloadedTypes,
       refusedPaths,
       unresolved,
       computed,
@@ -361,12 +374,12 @@ function duplicates(
 async function collectVault(
   types: WorkspaceTypes,
   vault: VaultConfig,
-): Promise<{ item: PromotionItem; needsConfig: boolean }> {
+): Promise<{ item: PromotionItem; type: VaultTypeInfo | undefined }> {
   const item = PromotionItem.vault(vault.type, vault.name);
   const type = await loadedOrUndefined(() =>
     types.vaultType(item.content.type as string)
   );
-  return { item, needsConfig: type === undefined || requiresConfig(type) };
+  return { item, type };
 }
 
 function requiresConfig(type: VaultTypeInfo): boolean {
@@ -384,18 +397,23 @@ function requiresConfig(type: VaultTypeInfo): boolean {
 async function collectBehavior(
   types: WorkspaceTypes,
   { definition, type }: StoredBehavior,
-): Promise<{ item: PromotionItem; refused: readonly string[] }> {
+): Promise<{
+  item: PromotionItem;
+  /** undefined when the type gives no schemas to check with */
+  refused: readonly string[] | undefined;
+}> {
   const item = readItem(
     "behavior",
     definition.name,
     () => PromotionItem.behavior(type.normalized, definition.toData()),
   );
   const schemas = await loadedOrUndefined(() => types.behaviorSchemas(type));
+  if (schemas === undefined) return { item, refused: undefined };
   try {
     return { item, refused: refusedSensitivePaths(item, schemas) };
   } catch {
     // a schema's error can hold a value, so nothing of it is kept
-    return { item, refused: refusedSensitivePaths(item, undefined) };
+    return { item, refused: undefined };
   }
 }
 

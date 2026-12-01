@@ -51,6 +51,8 @@ const REASONS: Readonly<Record<NotSentReason, string>> = {
   server_changed: "changed on the server, not here",
   vault_rule:
     "a sensitive argument holds something other than a vault reference",
+  type_not_loaded:
+    "its type is not loaded here or cannot be read, so it cannot be checked. Pull the extension that has it, or see why it does not load with: swamp doctor extensions",
   vault_needs_config: "its type needs config, so create it on the server",
   unresolved_step_id:
     "a step names an id that does not resolve to one item here",
@@ -78,7 +80,18 @@ const INCOMPARABLE: Readonly<Record<IncomparableItem["reason"], string>> = {
   refused: "the server refused to show it",
 };
 
-function reasonText({ reason, incomparable }: PromotedItem): string {
+function reasonText(
+  { reason, incomparable, onServer, unloadedType }: PromotedItem,
+): string {
+  if (reason === "conflict" && !onServer) {
+    return "changed here, and removed on the server since it was last sent";
+  }
+  if (reason === "type_not_loaded" && unloadedType !== null) {
+    return REASONS.type_not_loaded.replace(
+      "its type",
+      () => `its type ${shown(unloadedType)}`,
+    );
+  }
   if (reason === "cannot_compare" && incomparable !== null) {
     const { reason: why, code } = incomparable;
     return `${REASONS.cannot_compare}: ${INCOMPARABLE[why]}${

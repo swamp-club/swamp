@@ -68,6 +68,7 @@ function collection(
   return {
     local: { items, held: new Map(), dependencies: new Map() },
     channels: new Map(),
+    unloadedTypes: new Map(),
     refusedPaths: new Map(),
     unresolved: new Map(),
     computed: new Map(),
@@ -507,4 +508,47 @@ Deno.test("promotedWorkspaceFolder: the registered folder, while it holds a repo
     await Deno.writeTextFile(join(f.dir, "config", "workspaces.json"), "{");
     assertEquals(await code("edge"), "registry_unreadable");
   });
+});
+
+Deno.test("workspacePromote: an item changed here and removed there is a conflict the server does not have", async () => {
+  const data = await completes({
+    record: found([behavior("dns", "before")]),
+    collected: { ok: true, collection: collection([behavior("dns", "after")]) },
+  });
+  assertEquals(
+    data.items.map(({ state, reason, onServer }) => [state, reason, onServer]),
+    [["conflict", "conflict", false]],
+  );
+});
+
+Deno.test("workspacePromote: an item that cannot be compared is on the server", async () => {
+  const data = await completes({
+    collected: { ok: true, collection: collection([behavior("dns", "a")]) },
+    server: [behavior("dns", "b")],
+    reader: {
+      readBehavior: () =>
+        Promise.reject(new PromotionRefusedError("no", "unauthorized")),
+    },
+  });
+  assertEquals(data.items[0].onServer, true);
+});
+
+Deno.test("workspacePromote: an item held for its type names the type", async () => {
+  const dns = behavior("dns", "a");
+  const data = await completes({
+    collected: {
+      ok: true,
+      collection: collection([dns], {
+        local: {
+          items: [dns],
+          held: new Map([[dns.key, "type_not_loaded"]]),
+          dependencies: new Map(),
+        },
+        unloadedTypes: new Map([[dns.key, "test/dns"]]),
+      }),
+    },
+  });
+  assertEquals(data.items[0].reason, "type_not_loaded");
+  assertEquals(data.items[0].unloadedType, "test/dns");
+  assertEquals(data.items[0].refusedArguments, []);
 });

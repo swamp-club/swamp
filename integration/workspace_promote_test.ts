@@ -26,6 +26,7 @@ import "../src/domain/models/models.ts";
 import { createContext, explicitRepoDir } from "../src/cli/context.ts";
 import { setStartupRepo } from "../src/cli/startup_repo.ts";
 import { runWorkspacePromote } from "../src/cli/workspace_promote_run.ts";
+import { serverLoginHint } from "../src/domain/auth/server_login_hint.ts";
 import { UserError } from "../src/domain/errors.ts";
 import { modelRegistry } from "../src/domain/models/model.ts";
 import { ModelType } from "../src/domain/models/model_type.ts";
@@ -36,7 +37,11 @@ import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
 import { PromotionRecordFileRepository } from "../src/infrastructure/persistence/promotion_record_file_repository.ts";
 import type { WorkspacePromoteData } from "../src/libswamp/workspace/promote.ts";
-import { type ServeRepo, withServeRepo } from "./serve_request_harness.ts";
+import {
+  grant,
+  type ServeRepo,
+  withServeRepo,
+} from "./serve_request_harness.ts";
 import { UNSET_ENV } from "./usecase_sync_fixtures.ts";
 import {
   type PromoteHost,
@@ -582,6 +587,9 @@ Deno.test("workspace promote --dry-run: a token in the env that --server binds t
       assert(data);
       assertEquals(host.upgrades, ["/", "/w/edge"]);
       assertEquals(host.credentials, ["Bearer ops.hunter2", ""]);
+      const hint = serverLoginHint(`${host.address}/w/edge`);
+      assertStringIncludes(hint, `it is for the host at ${host.address}`);
+      assertEquals(hint.includes(".swamp.yaml"), false);
     }
   });
 });
@@ -595,5 +603,51 @@ Deno.test("workspace promote --dry-run: a path that is not the host's stops befo
       assertEquals(host.upgrades.length, 1);
       assertEquals(host.requests, ["workspace.get"]);
     }
+  });
+});
+
+Deno.test("workspace promote --dry-run: a listing grants deny is named with the grant that gives it", async () => {
+  await withPromote(async (p) => {
+    const read = (kind: "model" | "vault" | "workflow") =>
+      grant({ actions: ["read"], resource: { kind, pattern: "*" } });
+    const held = [];
+    for (
+      const [kind, listing, needed] of [
+        ["model", "extensions", "behavior:*"],
+        ["vault", "vaults", "vault:*"],
+        ["workflow", "workflows", "workflow:*"],
+      ] as const
+    ) {
+      const { error } = await p.run({ grants: [...held] });
+      assertEquals(error?.code, "unauthorized");
+      assertStringIncludes(error!.message, `did not list its ${listing}`);
+      assertStringIncludes(error!.message, `read on ${needed}`);
+      held.push(read(kind));
+    }
+    assert((await p.run({ grants: held })).data);
+  });
+});
+
+Deno.test("workspace promote --dry-run: a type that is not loaded is told as that and not as a literal", async () => {
+  await withPromote(async (p) => {
+    const gone = `@test/gone-${crypto.randomUUID().slice(0, 8)}`;
+    const path = join(p.dir, "models", gone, "dns.yaml");
+    await Deno.mkdir(dirname(path), { recursive: true });
+    await Deno.writeTextFile(
+      path,
+      stringifyYaml({
+        id: crypto.randomUUID(),
+        name: "dns",
+        version: 1,
+        type: gone,
+        tags: {},
+        globalArguments: {},
+        methods: {},
+      }),
+    );
+    const found = item(await p.run(), "behavior:dns");
+    assertEquals(found.reason, "type_not_loaded");
+    assertEquals(found.unloadedType, gone);
+    assertEquals(found.refusedArguments, []);
   });
 });

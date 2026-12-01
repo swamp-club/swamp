@@ -90,6 +90,7 @@ const MAYBE: readonly (Value | undefined)[] = [undefined, ...VALUES];
 const HOLDS: readonly (PromotionHold | undefined)[] = [
   undefined,
   "vault_rule",
+  "type_not_loaded",
   "vault_needs_config",
   "unresolved_step_id",
 ];
@@ -208,7 +209,10 @@ Deno.test("drawPromotionPlan property: every combination is sent, refused and co
 
     const exists = unreadable || server !== undefined;
     const blocked = !known ||
-      (hold !== undefined && !(hold === "vault_needs_config" && exists)) ||
+      (hold !== undefined &&
+        !(exists && (hold === "vault_needs_config" ||
+          (hold === "type_not_loaded" && kind === "vault" &&
+            local !== undefined)))) ||
       (exists && (
         kind === "vault" || otherType ||
         (kind === "extension" && combination.local! <= combination.server!)

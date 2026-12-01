@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { UserError } from "../../domain/errors.ts";
 import { PromotionItem } from "../../domain/promotion/promotion_item.ts";
 import {
@@ -222,4 +222,36 @@ Deno.test("readPromotionServer: a workflow's step ids resolve against every item
   };
   assertEquals(targets.behaviors.map(({ name }) => name), ["dns", "own"]);
   assertEquals(targets.workflows.map(({ name }) => name), ["nightly", "own"]);
+});
+
+Deno.test("readPromotionServer: a refused listing says which it is, and for a denial the grant that lists it", async () => {
+  for (
+    const [method, kind, grant] of [
+      ["listExtensions", "extensions", "behavior:*"],
+      ["listVaults", "vaults", "vault:*"],
+      ["listBehaviors", "behaviors", "behavior:*"],
+      ["listWorkflows", "workflows", "workflow:*"],
+    ] as const
+  ) {
+    const refused = (code: string) =>
+      assertRejects(
+        () =>
+          readPromotionServer(
+            reader({
+              [method]: () =>
+                Promise.reject(new PromotionRefusedError("said so", code)),
+            }),
+            WANTED,
+          ),
+        PromotionRefusedError,
+      );
+    const denied = await refused("unauthorized");
+    assertEquals(denied.code, "unauthorized");
+    assertStringIncludes(denied.message, `did not list its ${kind}`);
+    assertStringIncludes(denied.message, `read on ${grant}`);
+    assertStringIncludes(denied.message, "said so");
+    const failed = await refused("search_failed");
+    assertStringIncludes(failed.message, `did not list its ${kind}`);
+    assertEquals(failed.message.includes("You need"), false);
+  }
 });

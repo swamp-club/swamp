@@ -109,13 +109,6 @@ export class PromotionRecordFileRepository
 
   async #load(): Promise<PromotionRecord[]> {
     const path = this.#path;
-    let raw: string;
-    try {
-      raw = await Deno.readTextFile(path);
-    } catch (error) {
-      if (error instanceof Deno.errors.NotFound) return [];
-      throw error;
-    }
     const unreadable = (why: string) =>
       markErrorPaths(
         new UserError(
@@ -124,6 +117,13 @@ export class PromotionRecordFileRepository
         ),
         [path],
       );
+    let raw: string;
+    try {
+      raw = await Deno.readTextFile(path);
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) return [];
+      throw unreadable("it can't be opened");
+    }
     let json: unknown;
     try {
       json = JSON.parse(raw);

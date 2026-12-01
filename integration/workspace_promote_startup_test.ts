@@ -261,3 +261,28 @@ Deno.test("workspace promote startup: without --dry-run it refuses before it rea
     assertEquals(f.host.upgrades, []);
   });
 });
+
+Deno.test("workspace promote startup: a file of the workspace startup cannot read is a plain error and not a stack", async () => {
+  for (
+    const [name, code] of [
+      [".swamp.yaml", "marker_unreadable"],
+      [".swamp-sources.yaml", "sources_unreadable"],
+    ] as const
+  ) {
+    await withWorkspaces(async (f) => {
+      await Deno.writeTextFile(join(f.edge, name), "a: [hunter2\n\tb: {");
+      const error = await refusal(
+        f.run([
+          "edge",
+          "--server",
+          f.host.address,
+          "--existing",
+          "--dry-run",
+        ]),
+      );
+      assertEquals(error.code, code);
+      assertEquals(error.message.includes("hunter2"), false);
+      assertEquals(f.host.upgrades, []);
+    });
+  }
+});

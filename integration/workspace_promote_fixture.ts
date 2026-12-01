@@ -21,7 +21,12 @@ import { join } from "@std/path";
 import { handleConnection } from "../src/serve/connection.ts";
 import { FileSystemControlPlaneStore } from "../src/infrastructure/persistence/fs_control_plane_store.ts";
 import type { ConnectionContext } from "../src/serve/handlers/shared.ts";
-import { createServeCtx, type ServeRepo } from "./serve_request_harness.ts";
+import type { Grant } from "../src/domain/models/access/grant_model.ts";
+import {
+  CALLER,
+  createServeCtx,
+  type ServeRepo,
+} from "./serve_request_harness.ts";
 
 /** every request a promote may send before it can send */
 export const READ_REQUESTS: ReadonlySet<string> = new Set([
@@ -39,6 +44,8 @@ export interface PromoteHostOptions {
   readonly repo: ServeRepo;
   /** undefined answers not_found */
   readonly hosted?: { readonly state: string; readonly wanted: string };
+  /** what the caller is granted in the workspace; everything without it */
+  readonly grants?: Grant[];
   readonly changeCtx?: (ctx: ConnectionContext) => void;
   /** runs before the workspace's serve handles a request */
   readonly before?: (request: { type: string; payload?: unknown }) => void;
@@ -58,7 +65,7 @@ export function startPromoteHost(options: PromoteHostOptions): PromoteHost {
   const requests: string[] = [];
   const upgrades: string[] = [];
   const credentials: string[] = [];
-  const ctx = createServeCtx(options.repo);
+  const ctx = createServeCtx(options.repo, options.grants);
   ctx.controlPlaneStore = new FileSystemControlPlaneStore(
     join(options.repo.repoDir, ".swamp"),
   );
@@ -82,7 +89,7 @@ export function startPromoteHost(options: PromoteHostOptions): PromoteHost {
         socket.addEventListener("message", (event) => {
           options.before?.(note(event.data));
         });
-        handleConnection(socket, ctx, null);
+        handleConnection(socket, ctx, options.grants ? CALLER : null);
         return response;
       }
       socket.onmessage = (event) => {
