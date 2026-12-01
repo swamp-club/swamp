@@ -1826,7 +1826,7 @@ Deno.test("findLatestByWorkflowId: uses index without loading all runs", async (
     const runsDir = join(dir, ".swamp", "workflow-runs", workflow.id);
     const index = await readRunIndex(runsDir);
     assertNotEquals(index, null);
-    assertEquals(Object.keys(index!).length, 2);
+    assertEquals(Object.keys(index!.entries).length, 2);
 
     const latest = await repo.findLatestByWorkflowId(workflow.id);
     assertNotEquals(latest, null);

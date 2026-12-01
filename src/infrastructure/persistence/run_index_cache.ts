@@ -66,10 +66,25 @@ interface CacheEntry {
   snapshot: RunIndexSnapshot;
 }
 
-function sameStamp(a: RunIndexStamp, b: RunIndexStamp): boolean {
+export function sameStamp(a: RunIndexStamp, b: RunIndexStamp): boolean {
   if (a.dirMtimeMs !== b.dirMtimeMs) return false;
   if (a.index === null || b.index === null) return a.index === b.index;
   return fingerprintMatches(a.index, b.index);
+}
+
+/**
+ * a future time is never trusted; the index ctime counts too, since an
+ * in-place rewrite that sets mtime back moves only ctime
+ */
+export function isRacyStamp(
+  stamp: RunIndexStamp,
+  nowMs: number,
+  windowMs: number = RUN_INDEX_RACY_WINDOW_MS,
+): boolean {
+  if (stamp.dirMtimeMs !== null && stamp.dirMtimeMs > nowMs - windowMs) {
+    return true;
+  }
+  return stamp.index !== null && isRacyStat(stamp.index, nowMs, windowMs);
 }
 
 /**
@@ -208,16 +223,8 @@ export class RunIndexCache {
     this.#runs -= entry.snapshot.size;
   }
 
-  /**
-   * a future time is never trusted; the index ctime counts too, since an
-   * in-place rewrite that sets mtime back moves only ctime
-   */
   #racy(stamp: RunIndexStamp): boolean {
-    const now = this.#now();
-    const threshold = now - this.#racyWindowMs;
-    if (stamp.dirMtimeMs !== null && stamp.dirMtimeMs > threshold) return true;
-    if (stamp.index === null) return false;
-    return isRacyStat(stamp.index, now, this.#racyWindowMs);
+    return isRacyStamp(stamp, this.#now(), this.#racyWindowMs);
   }
 
   #evict(): void {

@@ -1,0 +1,461 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { assertEquals, assertRejects } from "@std/assert";
+import type { RunIndexStamp } from "./run_index_cache.ts";
+import {
+  type LoadedSuspendedRuns,
+  MAX_REMOVED_RUN_CHECKS,
+  SUSPENDED_RUNS_REVALIDATE_MS,
+  SuspendedRunCache,
+} from "./suspended_run_cache.ts";
+import type {
+  RecordFingerprint,
+  RunIndexLine,
+  RunIndexPosition,
+  WorkflowRunIndexEntry,
+} from "./workflow_run_index.ts";
+
+const NOW = Date.UTC(2026, 5, 1);
+const OLD = NOW - 60_000;
+const WF = "wf";
+const A = "00000000-0000-4000-8000-00000000000a";
+const B = "00000000-0000-4000-8000-00000000000b";
+const C = "00000000-0000-4000-8000-00000000000c";
+
+function entryOf(
+  status: string,
+  record?: RecordFingerprint,
+): WorkflowRunIndexEntry {
+  return {
+    status,
+    workflowId: WF,
+    workflowName: WF,
+    tags: {},
+    inputs: {},
+    ...(record ? { record } : {}),
+  };
+}
+
+function put(id: string, status: string): RunIndexLine {
+  return { id, entry: entryOf(status) };
+}
+
+function positionAt(offset: number): RunIndexPosition {
+  return {
+    file: { mtimeMs: OLD, size: offset },
+    offset,
+    header: new Uint8Array(),
+    anchor: new Uint8Array(),
+  };
+}
+
+function harness(
+  options: { recordsBesideIndex?: boolean; maxRuns?: number } = {},
+) {
+  const index = new Map<string, WorkflowRunIndexEntry>();
+  const records = new Map<string, RecordFingerprint>();
+  const world = {
+    now: NOW,
+    stamp: {
+      index: { mtimeMs: OLD, size: 1 },
+      dirMtimeMs: OLD,
+    } as RunIndexStamp | undefined,
+    loads: 0,
+    tails: 0,
+    counts: 0,
+    stats: [] as string[],
+    checks: [] as string[],
+    corrects: false,
+    noPosition: false,
+    noIndex: false,
+    tailLost: false,
+    countOf: undefined as number | undefined,
+    lines: [] as RunIndexLine[],
+    duringTail: undefined as (() => Promise<void>) | undefined,
+    loadError: undefined as Error | undefined,
+  };
+  let version = 1;
+  const cache = new SuspendedRunCache({
+    stamp: () => Promise.resolve(world.stamp),
+    load: () => {
+      world.loads++;
+      if (world.loadError) return Promise.reject(world.loadError);
+      if (world.noIndex) return Promise.resolve(null);
+      const loaded: LoadedSuspendedRuns = {
+        entries: Object.fromEntries(index),
+        ...(world.noPosition
+          ? {}
+          : { position: positionAt(world.lines.length) }),
+      };
+      return Promise.resolve(loaded);
+    },
+    tail: async (_workflowId, position) => {
+      world.tails++;
+      await world.duringTail?.();
+      if (world.tailLost) return null;
+      return {
+        lines: world.lines.slice(position.offset),
+        position: positionAt(world.lines.length),
+      };
+    },
+    recordsBesideIndex: options.recordsBesideIndex ?? true,
+    countRecords: () => {
+      world.counts++;
+      return Promise.resolve(world.countOf ?? index.size);
+    },
+    statRecord: (_workflowId, runId) => {
+      world.stats.push(runId);
+      return Promise.resolve(records.get(runId) ?? null);
+    },
+    correctLine: (_workflowId, runId) => {
+      world.checks.push(runId);
+      return Promise.resolve(world.corrects);
+    },
+  }, { now: () => world.now, maxRuns: options.maxRuns });
+
+  const move = () => {
+    version++;
+    world.stamp = {
+      index: { mtimeMs: OLD + version, size: version },
+      dirMtimeMs: OLD + version,
+    };
+  };
+  return {
+    cache,
+    world,
+    records,
+    move,
+    seed(...lines: RunIndexLine[]) {
+      for (const line of lines) {
+        if ("removed" in line) index.delete(line.id);
+        else index.set(line.id, line.entry);
+      }
+    },
+    append(...lines: RunIndexLine[]) {
+      for (const line of lines) {
+        if ("removed" in line) index.delete(line.id);
+        else index.set(line.id, line.entry);
+      }
+      world.lines.push(...lines);
+      move();
+    },
+    async ids(workflowId = WF) {
+      const got = await cache.get(workflowId);
+      return got === null ? null : Object.keys(got).sort();
+    },
+  };
+}
+
+Deno.test("SuspendedRunCache: an unchanged stamp answers with no read of the index", async () => {
+  const h = harness();
+  h.seed(put(A, "suspended"), put(B, "succeeded"));
+  assertEquals(await h.ids(), [A]);
+  assertEquals(await h.ids(), [A]);
+  assertEquals([h.world.loads, h.world.tails], [1, 0]);
+});
+
+Deno.test("SuspendedRunCache: follows appended lines with no listing and no whole read", async () => {
+  const h = harness();
+  h.seed(put(A, "suspended"), put(B, "succeeded"));
+  await h.ids();
+  h.append(put(C, "suspended"));
+  assertEquals(await h.ids(), [A, C]);
+  h.append(put(A, "succeeded"), put(C, "succeeded"), put(C, "suspended"));
+  assertEquals(await h.ids(), [C]);
+  assertEquals(
+    [h.world.loads, h.world.tails, h.world.counts],
+    [1, 2, 0],
+  );
+});
+
+Deno.test("SuspendedRunCache: a racy stamp is followed again though it does not move", async () => {
+  const h = harness();
+  h.seed(put(A, "suspended"));
+  h.world.stamp = {
+    index: { mtimeMs: NOW - 1, size: 1 },
+    dirMtimeMs: NOW - 1,
+  };
+  await h.ids();
+  await h.ids();
+  assertEquals([h.world.loads, h.world.tails], [1, 1]);
+  h.world.now += 5_000;
+  await h.ids();
+  await h.ids();
+  assertEquals([h.world.loads, h.world.tails], [1, 2]);
+});
+
+Deno.test("SuspendedRunCache: a tail that cannot be followed reads the index whole", async () => {
+  const h = harness();
+  h.seed(put(A, "suspended"));
+  await h.ids();
+  h.append(put(B, "suspended"));
+  h.world.tailLost = true;
+  assertEquals(await h.ids(), [A, B]);
+  assertEquals(h.world.loads, 2);
+});
+
+Deno.test("SuspendedRunCache: a removed index is loaded, and no index is null and kept nowhere", async () => {
+  const h = harness();
+  h.seed(put(A, "suspended"));
+  await h.ids();
+  h.world.stamp = { index: null, dirMtimeMs: OLD };
+  h.world.noIndex = true;
+  assertEquals(await h.ids(), null);
+  assertEquals(h.cache.runs, 0);
+  assertEquals(await h.ids(), null);
+  assertEquals(h.world.loads, 3);
+});
+
+Deno.test("SuspendedRunCache: keeps nothing without a stamp or a position", async () => {
+  const h = harness();
+  h.seed(put(A, "suspended"));
+  h.world.noPosition = true;
+  assertEquals(await h.ids(), [A]);
+  assertEquals(h.cache.runs, 0);
+  h.world.noPosition = false;
+  h.world.stamp = undefined;
+  assertEquals(await h.ids(), [A]);
+  assertEquals(h.cache.runs, 0);
+});
+
+Deno.test("SuspendedRunCache: a changing index is checked whole once the interval has passed, an idle one is not", async () => {
+  const h = harness();
+  h.seed(put(A, "suspended"));
+  await h.ids();
+  h.world.now += SUSPENDED_RUNS_REVALIDATE_MS;
+  await h.ids();
+  assertEquals(h.world.loads, 1);
+  h.append(put(B, "succeeded"));
+  await h.ids();
+  assertEquals(h.world.loads, 2);
+
+  h.append(put(C, "succeeded"));
+  h.world.now -= 1;
+  await h.ids();
+  assertEquals(h.world.loads, 3);
+});
+
+Deno.test("SuspendedRunCache: a change followed and then idle is still checked whole once the interval has passed, and only once", async () => {
+  const h = harness();
+  h.seed(put(A, "suspended"));
+  await h.ids();
+  h.move();
+  await h.ids();
+  await h.ids();
+  assertEquals(h.world.loads, 1);
+  h.world.now += SUSPENDED_RUNS_REVALIDATE_MS;
+  await h.ids();
+  assertEquals(h.world.loads, 2);
+  h.world.now += SUSPENDED_RUNS_REVALIDATE_MS;
+  await h.ids();
+  assertEquals(h.world.loads, 2);
+});
+
+Deno.test("SuspendedRunCache: a removed run whose record is gone is followed, one whose record is there reads the index whole", async () => {
+  const h = harness();
+  h.seed(put(A, "suspended"), put(B, "succeeded"));
+  await h.ids();
+  h.append({ id: A, removed: true });
+  assertEquals(await h.ids(), []);
+  assertEquals(h.world.loads, 1);
+
+  h.append({ id: B, removed: true });
+  h.records.set(B, { mtimeMs: OLD, size: 1 });
+  await h.ids();
+  assertEquals(h.world.loads, 2);
+
+  h.append({ id: C, removed: true }, put(C, "suspended"));
+  h.records.set(C, { mtimeMs: OLD, size: 1 });
+  assertEquals(await h.ids(), [C]);
+  assertEquals(h.world.loads, 2);
+});
+
+Deno.test("SuspendedRunCache: no path is built from an id that is not a run id", async () => {
+  const h = harness();
+  h.seed(put(A, "suspended"));
+  await h.ids();
+  h.append({ id: "../../etc/passwd", removed: true });
+  await h.ids();
+  assertEquals(h.world.loads, 2);
+  h.append(put("../x", "running"));
+  await h.ids();
+  assertEquals(h.world.stats, []);
+});
+
+Deno.test("SuspendedRunCache: too many removals read the index whole with no stat of each", async () => {
+  const h = harness();
+  h.seed(put(A, "suspended"));
+  await h.ids();
+  h.append(
+    ...Array.from(
+      { length: MAX_REMOVED_RUN_CHECKS + 1 },
+      (): RunIndexLine => ({ id: crypto.randomUUID(), removed: true }),
+    ),
+  );
+  assertEquals(await h.ids(), [A]);
+  assertEquals([h.world.loads, h.world.stats.length], [2, 0]);
+});
+
+Deno.test("SuspendedRunCache: records kept elsewhere are counted when their directory moved, and a difference reads the index whole", async () => {
+  const h = harness({ recordsBesideIndex: false });
+  h.seed(put(A, "suspended"));
+  await h.ids();
+  h.append(put(B, "succeeded"));
+  await h.ids();
+  assertEquals([h.world.counts, h.world.loads], [1, 1]);
+
+  h.world.stamp = {
+    ...h.world.stamp!,
+    index: { mtimeMs: OLD + 500, size: 500 },
+  };
+  await h.ids();
+  assertEquals([h.world.counts, h.world.loads], [1, 1]);
+
+  h.move();
+  h.world.countOf = 7;
+  assertEquals(await h.ids(), [A]);
+  assertEquals([h.world.counts, h.world.loads], [2, 2]);
+  assertEquals(h.cache.runs, 2);
+});
+
+Deno.test("SuspendedRunCache: an unfinished run's record is read once it has held still, and once per change", async () => {
+  const h = harness();
+  h.seed(put(A, "running"), put(B, "succeeded"));
+  h.records.set(A, { mtimeMs: OLD, size: 1 });
+  h.records.set(B, { mtimeMs: OLD, size: 1 });
+  await h.ids();
+  await h.ids();
+  assertEquals(h.world.checks, []);
+  await h.ids();
+  assertEquals(h.world.checks, [A]);
+  const tails = h.world.tails;
+  await h.ids();
+  assertEquals(h.world.tails, tails);
+
+  h.records.set(A, { mtimeMs: OLD + 1, size: 2 });
+  h.move();
+  await h.ids();
+  h.records.set(A, { mtimeMs: OLD + 2, size: 3 });
+  h.move();
+  await h.ids();
+  assertEquals(h.world.checks, [A]);
+  await h.ids();
+  assertEquals(h.world.checks, [A, A]);
+  assertEquals(h.world.stats.includes(B), false);
+});
+
+Deno.test("SuspendedRunCache: a record whose stat is racy is not read yet", async () => {
+  const h = harness();
+  h.seed(put(A, "running"));
+  h.records.set(A, { mtimeMs: NOW - 1, size: 1 });
+  await h.ids();
+  await h.ids();
+  await h.ids();
+  assertEquals(h.world.checks, []);
+  h.world.now += 5_000;
+  await h.ids();
+  assertEquals(h.world.checks, [A]);
+});
+
+Deno.test("SuspendedRunCache: a line built from the record as it stands needs no read", async () => {
+  const h = harness();
+  const record = { mtimeMs: OLD, size: 1 };
+  h.seed({ id: A, entry: entryOf("interrupted", record) });
+  h.records.set(A, record);
+  for (let i = 0; i < 3; i++) await h.ids();
+  assertEquals(h.world.checks, []);
+  assertEquals(h.world.tails, 1);
+});
+
+Deno.test("SuspendedRunCache: a line found older than its record is corrected and the index read whole", async () => {
+  const h = harness();
+  h.seed(put(A, "running"));
+  h.records.set(A, { mtimeMs: OLD, size: 1 });
+  await h.ids();
+  await h.ids();
+  h.world.corrects = true;
+  h.seed(put(A, "suspended"));
+  assertEquals(await h.ids(), [A]);
+  assertEquals([h.world.checks, h.world.loads], [[A], 2]);
+});
+
+Deno.test("SuspendedRunCache: a read overtaken by another reads the index whole", async () => {
+  const h = harness();
+  h.seed(put(A, "suspended"));
+  await h.ids();
+  h.append(put(B, "suspended"));
+  h.world.duringTail = async () => {
+    h.world.duringTail = undefined;
+    assertEquals(await h.ids(), [A, B]);
+  };
+  assertEquals(await h.ids(), [A, B]);
+  assertEquals(h.world.loads, 2);
+  h.append(put(A, "succeeded"));
+  assertEquals(await h.ids(), [B]);
+  assertEquals(h.cache.runs, 2);
+});
+
+Deno.test("SuspendedRunCache: a failed or aborted read keeps no part of a state", async () => {
+  const h = harness();
+  h.seed(put(A, "suspended"));
+  await h.ids();
+  const abort = new AbortController();
+  h.append(put(B, "suspended"));
+  h.world.duringTail = () => {
+    abort.abort(new DOMException("stopping", "AbortError"));
+    return Promise.resolve();
+  };
+  await assertRejects(
+    () => h.cache.get(WF, abort.signal),
+    DOMException,
+    "stopping",
+  );
+  h.world.duringTail = undefined;
+  assertEquals(await h.ids(), [A, B]);
+  assertEquals(h.world.loads, 1);
+
+  h.append(put(C, "suspended"));
+  h.world.tailLost = true;
+  h.world.loadError = new Error("unreadable");
+  await assertRejects(() => h.cache.get(WF), Error, "unreadable");
+  assertEquals(h.cache.runs, 0);
+  h.world.loadError = undefined;
+  assertEquals(await h.ids(), [A, B, C]);
+});
+
+Deno.test("SuspendedRunCache: evicts the least recently used workflow, and keeps none over the cap", async () => {
+  const h = harness({ maxRuns: 3 });
+  h.seed(put(A, "suspended"), put(B, "succeeded"));
+  await h.ids("one");
+  await h.ids("two");
+  assertEquals(h.cache.runs, 2);
+  await h.ids("two");
+  assertEquals(h.world.loads, 2);
+  await h.ids("one");
+  assertEquals(h.world.loads, 3);
+
+  h.seed(
+    put(C, "suspended"),
+    put(crypto.randomUUID(), "succeeded"),
+  );
+  h.cache.delete("one");
+  assertEquals(await h.ids("one"), [A, C]);
+  assertEquals(h.cache.runs, 0);
+});
