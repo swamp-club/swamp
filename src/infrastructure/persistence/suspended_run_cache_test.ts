@@ -20,6 +20,7 @@
 import { assertEquals, assertRejects } from "@std/assert";
 import type { RunIndexStamp } from "./run_index_cache.ts";
 import {
+  type LineCorrection,
   type LoadedSuspendedRuns,
   MAX_RECORD_CHECKS,
   MAX_REMOVED_RUN_CHECKS,
@@ -83,7 +84,7 @@ function harness(
     counts: 0,
     stats: [] as string[],
     checks: [] as string[],
-    corrects: false,
+    correction: "agrees" as LineCorrection,
     noPosition: false,
     noIndex: false,
     tailLost: false,
@@ -91,6 +92,7 @@ function harness(
     lines: [] as RunIndexLine[],
     duringTail: undefined as (() => Promise<void>) | undefined,
     loadError: undefined as Error | undefined,
+    duringLoad: undefined as (() => void) | undefined,
     statError: undefined as Error | undefined,
   };
   let version = 1;
@@ -98,6 +100,7 @@ function harness(
     stamp: () => Promise.resolve(world.stamp),
     load: () => {
       world.loads++;
+      world.duringLoad?.();
       if (world.loadError) return Promise.reject(world.loadError);
       if (world.noIndex) return Promise.resolve(null);
       const loaded: LoadedSuspendedRuns = {
@@ -129,7 +132,7 @@ function harness(
     },
     correctLine: (_workflowId, runId) => {
       world.checks.push(runId);
-      return Promise.resolve(world.corrects);
+      return Promise.resolve(world.correction);
     },
   }, { now: () => world.now, maxRuns: options.maxRuns });
 
@@ -393,19 +396,19 @@ Deno.test("SuspendedRunCache: a line found older than its record is corrected an
   h.records.set(A, { mtimeMs: OLD, size: 1 });
   await h.ids();
   await h.ids();
-  h.world.corrects = true;
+  h.world.correction = "corrected";
   h.seed(put(A, "suspended"));
   assertEquals(await h.ids(), [A]);
   assertEquals([h.world.checks, h.world.loads], [[A], 2]);
 });
 
-Deno.test("SuspendedRunCache: every stale line is corrected in one pass, and one that cannot be is not tried again", async () => {
+Deno.test("SuspendedRunCache: every stale line is corrected in one pass, and one that cannot be is tried again only after a whole read", async () => {
   const h = harness();
   h.seed(put(A, "running"), put(B, "interrupted"), put(C, "pending"));
   for (const id of [A, B, C]) h.records.set(id, { mtimeMs: OLD, size: 1 });
   await h.ids();
   await h.ids();
-  h.world.corrects = true;
+  h.world.correction = "corrected";
   h.seed(put(A, "suspended"), put(B, "suspended"), put(C, "suspended"));
   assertEquals(await h.ids(), [A, B, C]);
   assertEquals([h.world.checks, h.world.loads], [[A, B, C], 2]);
@@ -413,8 +416,17 @@ Deno.test("SuspendedRunCache: every stale line is corrected in one pass, and one
   const failing = harness();
   failing.seed(put(A, "running"));
   failing.records.set(A, { mtimeMs: OLD, size: 1 });
+  failing.world.correction = "failed";
   for (let i = 0; i < 6; i++) await failing.ids();
   assertEquals([failing.world.checks, failing.world.loads], [[A], 1]);
+
+  failing.world.now += SUSPENDED_RUNS_REVALIDATE_MS;
+  failing.world.correction = "corrected";
+  await failing.ids();
+  assertEquals([failing.world.checks, failing.world.loads], [[A], 2]);
+  failing.seed(put(A, "suspended"));
+  assertEquals(await failing.ids(), [A]);
+  assertEquals([failing.world.checks, failing.world.loads], [[A, A], 3]);
 });
 
 Deno.test("SuspendedRunCache: a pass reads a bounded number of records, and the rest on the passes after", async () => {
@@ -453,6 +465,19 @@ Deno.test("SuspendedRunCache: a whole read keeps what was checked, unless the ru
   h.world.tailLost = false;
   for (let i = 0; i < 3; i++) await h.ids();
   assertEquals([h.world.checks, h.world.loads], [[A, B, B], 2]);
+});
+
+Deno.test("SuspendedRunCache: a stamp racy when taken is not settled by a slow whole read", async () => {
+  const h = harness();
+  h.seed(put(A, "suspended"));
+  h.world.stamp = {
+    index: { mtimeMs: OLD, size: 1 },
+    dirMtimeMs: NOW - 1,
+  };
+  h.world.duringLoad = () => h.world.now += 5_000;
+  await h.ids();
+  await h.ids();
+  assertEquals([h.world.loads, h.world.tails], [1, 1]);
 });
 
 Deno.test("SuspendedRunCache: a stat that fails does not fail the listing, and a removed run it is of reads the index whole", async () => {

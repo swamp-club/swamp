@@ -72,19 +72,23 @@ export interface SuspendedRunSource {
     workflowId: string,
     runId: string,
   ): Promise<RecordFingerprint | undefined | null>;
-  /** true only when it appended a line that says what the record says */
   correctLine(
     workflowId: string,
     runId: string,
     lineStatus: string,
     signal?: AbortSignal,
-  ): Promise<boolean>;
+  ): Promise<LineCorrection>;
 }
+
+/** "failed" covers a record that could not be read and a line not written */
+export type LineCorrection = "agrees" | "corrected" | "failed";
 
 interface UnfinishedRun {
   entry: WorkflowRunIndexEntry;
   seen?: RecordFingerprint;
   checked?: RecordFingerprint;
+  /** not tried again before the index is read whole, unless the record moves */
+  failed?: RecordFingerprint;
 }
 
 interface FollowedIndex {
@@ -132,8 +136,10 @@ export class SuspendedRunCache {
     signal?: AbortSignal,
   ): Promise<WorkflowRunIndex | null> {
     signal?.throwIfAborted();
+    const stampedAt = this.#now();
     const stamp = await this.#source.stamp(workflowId);
     signal?.throwIfAborted();
+    const racy = stamp !== undefined && isRacyStamp(stamp, stampedAt);
     const followed = this.#followed.get(workflowId);
     if (followed && stamp) {
       const due = followed.unvalidated && this.#revalidationDue(followed);
@@ -142,11 +148,17 @@ export class SuspendedRunCache {
         this.#followed.set(workflowId, followed);
         return Object.fromEntries(followed.suspended);
       }
-      const next = await this.#follow(workflowId, followed, stamp, signal);
+      const next = await this.#follow(
+        workflowId,
+        followed,
+        stamp,
+        racy,
+        signal,
+      );
       signal?.throwIfAborted();
       if (next) return Object.fromEntries(next.suspended);
     }
-    return await this.#reload(workflowId, stamp, signal);
+    return await this.#reload(workflowId, stamp, racy, signal);
   }
 
   delete(workflowId: string): void {
@@ -165,6 +177,7 @@ export class SuspendedRunCache {
     workflowId: string,
     from: FollowedIndex,
     stamp: RunIndexStamp,
+    racy: boolean,
     signal: AbortSignal | undefined,
   ): Promise<FollowedIndex | undefined> {
     if (this.#revalidationDue(from) || stamp.index === null) return undefined;
@@ -210,10 +223,9 @@ export class SuspendedRunCache {
     }
     this.#runs += ids.size - sizeBefore;
     if (counted !== undefined && counted !== ids.size) {
-      this.delete(workflowId);
+      this.#followed.set(workflowId, { ...from, unfinished });
       return undefined;
     }
-    const racy = isRacyStamp(stamp, this.#now());
     const next: FollowedIndex = {
       ids,
       suspended,
@@ -224,7 +236,8 @@ export class SuspendedRunCache {
       settled: !racy && checks === "done",
       validatedAt: from.validatedAt,
       unvalidated: from.unvalidated || from.racy ||
-        !sameStamp(from.stamp, stamp),
+        !sameStamp(from.stamp, stamp) ||
+        [...unfinished.values()].some((run) => run.failed !== undefined),
     };
     this.#followed.delete(workflowId);
     this.#followed.set(workflowId, next);
@@ -282,7 +295,8 @@ export class SuspendedRunCache {
         pending = true;
         continue;
       }
-      if (run.checked && fingerprintMatches(run.checked, stat)) continue;
+      if (fingerprintMatches(run.checked, stat)) continue;
+      if (fingerprintMatches(run.failed, stat)) continue;
       if (fingerprintMatches(run.entry.record, stat)) {
         run.checked = stat;
         continue;
@@ -296,11 +310,15 @@ export class SuspendedRunCache {
       }
       reads++;
       const { status } = run.entry;
-      if (await this.#source.correctLine(workflowId, id, status, signal)) {
-        corrected = true;
-      } else {
-        run.checked = stat;
-      }
+      const correction = await this.#source.correctLine(
+        workflowId,
+        id,
+        status,
+        signal,
+      );
+      if (correction === "corrected") corrected = true;
+      else if (correction === "failed") run.failed = stat;
+      else run.checked = stat;
     }
     if (corrected) return "corrected";
     return pending ? "pending" : "done";
@@ -309,6 +327,7 @@ export class SuspendedRunCache {
   async #reload(
     workflowId: string,
     stamp: RunIndexStamp | undefined,
+    racy: boolean,
     signal: AbortSignal | undefined,
   ): Promise<WorkflowRunIndex | null> {
     const before = this.#followed.get(workflowId)?.unfinished;
@@ -324,11 +343,11 @@ export class SuspendedRunCache {
       ids.add(id);
       if (entry.status === SUSPENDED) suspended.set(id, entry);
       else if (isUnfinished(entry)) {
-        unfinished.set(id, nextCheck(entry, before?.get(id)));
+        const run = nextCheck(entry, before?.get(id));
+        unfinished.set(id, { ...run, failed: undefined });
       }
     }
     if (stamp && loaded.position && ids.size <= this.#maxRuns) {
-      const racy = isRacyStamp(stamp, this.#now());
       this.delete(workflowId);
       this.#followed.set(workflowId, {
         ids,

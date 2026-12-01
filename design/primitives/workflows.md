@@ -4319,7 +4319,8 @@ underway and shared work another reader needs may continue. The warm-up races
 its signal against each dependency's promise and stops waiting at once, even
 if the dependency cannot be cancelled. The continuation sweep lists
 each workflow's suspended runs (see below), which can read its index whole, and
-shutdown disposes it after the drain. Disposing aborts the sweep's own signal, which reaches that read in the
+shutdown disposes it after the drain. Disposing aborts the sweep's own signal,
+which reaches that read in the
 same way (swamp-club#3472): its rebuild or repair stops between records once no
 other reader needs it, and the pass stops waiting at once, even for a read
 queued behind a request's rebuild. A run continuation the pass already started is
@@ -4362,7 +4363,8 @@ save overtaken by another process's. When something changed, the cache stats the
 record of each run listed as `pending`, `running` or `interrupted`, reads one
 that has held still for a pass, outside the two-second window, and once per
 change, and corrects its line if the status differs. At most 64 records are read
-in a pass (`MAX_RECORD_CHECKS`), and what they showed is kept across a whole read. A stale line of an ended
+in a pass (`MAX_RECORD_CHECKS`), and what they showed is kept across a whole read. A check that fails is tried
+again after the next whole read, which a failure makes due. A stale line of an ended
 run is left to a read of that run or to `swamp run doctor`. Only an index
 returned as read is followed, never one repaired or rebuilt, and the cache holds
 at most 250,000 runs, as the snapshots do.

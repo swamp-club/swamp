@@ -55,7 +55,10 @@ import {
 import { cleanupEmptyParentDirs } from "./directory_cleanup.ts";
 import { RunIndexCache, type RunIndexStamp } from "./run_index_cache.ts";
 import { SharedIndexRead } from "./shared_index_read.ts";
-import { SuspendedRunCache } from "./suspended_run_cache.ts";
+import {
+  type LineCorrection,
+  SuspendedRunCache,
+} from "./suspended_run_cache.ts";
 import {
   appendRunIndexLines,
   countYamlRunFiles,
@@ -2043,18 +2046,21 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
     runId: WorkflowRunId,
     lineStatus: string,
     signal: AbortSignal | undefined,
-  ): Promise<boolean> {
+  ): Promise<LineCorrection> {
     let run: WorkflowRun | null;
     try {
       run = await this.findById(workflowId, runId);
     } catch (error) {
       logger
         .debug`Could not check the index line of run ${runId} of workflow ${workflowId}: ${error}`;
-      return false;
+      return "failed";
     }
-    if (!run || run.status === lineStatus) return false;
+    if (!run) return "failed";
+    if (run.status === lineStatus) return "agrees";
     signal?.throwIfAborted();
-    return await this.repairIndexEntry(workflowId, run);
+    return await this.repairIndexEntry(workflowId, run)
+      ? "corrected"
+      : "failed";
   }
 
   private async listByStatus(
