@@ -788,14 +788,12 @@ Deno.test("repoInit: a failure looking for prunable settings leaves the init suc
   assertEquals(completed.data.prunableSettings, []);
 });
 
-function completedData<E extends { kind: string }>(
-  events: E[],
-): Extract<E, { kind: "completed" }>["data" & keyof E] {
+function completedData(events: { kind: string }[]): unknown {
   const completed = events.find((e) => e.kind === "completed") as
-    | (E & { data: unknown })
+    | { data: unknown }
     | undefined;
   assert(completed, `no completed event in ${JSON.stringify(events)}`);
-  return completed.data as Extract<E, { kind: "completed" }>["data" & keyof E];
+  return completed.data;
 }
 
 Deno.test("repoInit: registers the initialised repo's path as a workspace", async () => {
@@ -1084,4 +1082,52 @@ Deno.test("createRepoWorkspaceRegistrar: an unreadable list is reported and left
     assertStringIncludes(workspace.reason, "workspace list");
     assertEquals(await Deno.readTextFile(listFile), "{not json");
   });
+});
+
+Deno.test("createRepoWorkspaceRegistrar: no home folder leaves the init successful and unregistered", async () => {
+  const root = await Deno.makeTempDir({ prefix: "swamp_repo_workspace_" });
+  try {
+    const registrar = await withMockedEnv(
+      {
+        HOME: undefined,
+        USERPROFILE: undefined,
+        SWAMP_HOME: undefined,
+        SWAMP_CONFIG_DIR: undefined,
+        XDG_CONFIG_HOME: undefined,
+      },
+      () => createRepoWorkspaceRegistrar("1.0.0"),
+    );
+    const data = await withMockedEnv(
+      {
+        HOME: undefined,
+        USERPROFILE: undefined,
+        SWAMP_HOME: undefined,
+        SWAMP_CONFIG_DIR: undefined,
+        XDG_CONFIG_HOME: undefined,
+      },
+      async () =>
+        completedData(
+          await collect<RepoInitEvent>(
+            repoInit(
+              createLibSwampContext(),
+              { ...createRepoInitDeps("1.0.0"), registerWorkspace: registrar },
+              {
+                path: join(root, "infra"),
+                force: false,
+                tools: [],
+                version: "1.0.0",
+                vault: false,
+              },
+            ),
+          ),
+        ),
+    ) as { workspace?: { registered: boolean } };
+    assertEquals(data.workspace?.registered, false);
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(root, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(root, { recursive: true });
+    }
+  }
 });

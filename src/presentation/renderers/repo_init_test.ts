@@ -840,3 +840,60 @@ Deno.test(
     );
   },
 );
+
+Deno.test(
+  "LogRepoInitRenderer: reports the repo added to, or already in, the workspace list",
+  () => {
+    const added = captureInitOutput([{
+      kind: "completed",
+      data: {
+        ...makeInitData([]),
+        workspace: {
+          registered: true,
+          name: "infra",
+          alreadyRegistered: false,
+        },
+      },
+    }], "log");
+    assertStringIncludes(added, "Added to your workspaces as infra");
+    const listed = captureInitOutput([{
+      kind: "completed",
+      data: {
+        ...makeInitData([]),
+        workspace: { registered: true, name: "infra", alreadyRegistered: true },
+      },
+    }], "log");
+    assertStringIncludes(listed, "Listed in your workspaces as infra");
+    assertEquals(listed.includes("Added to your workspaces"), false);
+  },
+);
+
+Deno.test(
+  "LogRepoUpgradeRenderer: warns when the repo couldn't be added to the workspace list",
+  () => {
+    const event = makeDroppedClaudeUpgrade([]);
+    if (event.kind !== "completed") throw new Error("unreachable");
+    const output = captureUpgradeLog({
+      ...event,
+      data: {
+        ...event.data,
+        workspace: { registered: false, reason: "list unreadable" },
+      },
+    });
+    assertStringIncludes(
+      output,
+      "Couldn't add this repo to your workspaces: list unreadable",
+    );
+  },
+);
+
+Deno.test(
+  "LogRepoInitRenderer: prints no workspace line when none was attempted",
+  () => {
+    const output = captureInitOutput([{
+      kind: "completed",
+      data: makeInitData([]),
+    }], "log");
+    assertEquals(output.includes("workspaces"), false);
+  },
+);

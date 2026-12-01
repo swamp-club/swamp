@@ -126,9 +126,12 @@ export type RegisterRepoWorkspace = (
 export function createRepoWorkspaceRegistrar(
   version: string,
 ): RegisterRepoWorkspace {
-  const deps = createWorkspaceDeps({ version });
+  // deps are built per call: a missing HOME throws there, inside the caller's catch
   return async (path) => {
-    const { name, alreadyRegistered } = await importWorkspace(deps, { path });
+    const { name, alreadyRegistered } = await importWorkspace(
+      createWorkspaceDeps({ version }),
+      { path },
+    );
     return { name, alreadyRegistered };
   };
 }
