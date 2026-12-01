@@ -31,6 +31,7 @@ import {
   extractFieldsWithMetadata,
   type FieldMetadata,
   findValuesWithMetadata,
+  keyReachesMetadata,
   schemaHoldsMetadata,
   type ValueWithMetadata,
 } from "./zod_field_metadata.ts";
@@ -266,6 +267,29 @@ export function findSensitiveValues(
       value,
       ...(rawInput ? { rawInput } : {}),
     }));
+}
+
+/** the widest reading, for a rule that must refuse rather than miss a value */
+export function findSensitiveArgumentValues(
+  schema: z.ZodTypeAny,
+  args: Record<string, unknown>,
+): ValueWithMetadata[] {
+  return findValuesWithMetadata(schema, args, isSensitive, {
+    rawInputs: true,
+    reportRoot: true,
+    // a run resolves an expression, and parses JSON text, to any shape
+    fitsAny: (value) =>
+      typeof value === "string" &&
+      (scanExpressions(value).length > 0 || /^\s*[[{]/.test(value)),
+  });
+}
+
+/** whether an argument of this name may be, or hold, a sensitive field */
+export function isSensitiveArgument(
+  schema: z.ZodTypeAny,
+  name: string,
+): boolean {
+  return keyReachesMetadata(schema, name, isSensitive);
 }
 
 export function literalSensitiveGlobalArgsMessage(paths: string[]): string {

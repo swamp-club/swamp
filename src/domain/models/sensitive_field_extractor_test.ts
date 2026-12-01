@@ -29,10 +29,12 @@ import {
   extractSensitiveFieldValues,
   findLiteralSensitiveGlobalArgs,
   findLiteralSensitiveValues,
+  findSensitiveArgumentValues,
   findSensitiveResourceValues,
   getNestedValue,
   hasSensitiveFields,
   holdsRuntimeExpression,
+  isSensitiveArgument,
   literalSensitiveGlobalArgsMessage,
   maskLiteralSensitiveValues,
   maskRefusedIssues,
@@ -2353,5 +2355,41 @@ Deno.test("withheldSensitiveTextLine: names the path and never the value", () =>
   assertEquals(
     withheldSensitiveTextLine("apiKey"),
     "  apiKey: (value withheld) (is in a sensitive field, which would store it in cleartext)",
+  );
+});
+
+Deno.test("findSensitiveArgumentValues: reports a union's sensitive member for an expression, a marked root and a raw pipeline input", () => {
+  const sensitive = z.string().meta({ sensitive: true });
+  const keysOf = (schema: z.ZodTypeAny, args: Record<string, unknown>) =>
+    findSensitiveArgumentValues(schema, args).map(({ keys }) => keys);
+  const union = z.object({
+    auth: z.union([z.string(), z.object({ token: sensitive })]),
+  });
+  assertEquals(keysOf(union, { auth: "${{ inputs.auth }}" }), [["auth"]]);
+  assertEquals(keysOf(union, { auth: "anonymous" }), []);
+  assertEquals(
+    keysOf(z.object({ a: z.string() }).meta({ sensitive: true }), { a: "x" }),
+    [[]],
+  );
+  assertEquals(
+    keysOf(
+      z.object({ key: z.string().transform((v) => v).pipe(sensitive) }),
+      { key: "x" },
+    ),
+    [["key"]],
+  );
+});
+
+Deno.test("isSensitiveArgument: an argument that is sensitive or holds a sensitive field", () => {
+  const schema = z.object({
+    token: z.string().meta({ sensitive: true }),
+    auth: z.object({ key: z.string().meta({ sensitive: true }) }),
+    region: z.string(),
+  });
+  assertEquals(
+    ["token", "auth", "region", "absent"].map((name) =>
+      isSensitiveArgument(schema, name)
+    ),
+    [true, true, false, false],
   );
 });

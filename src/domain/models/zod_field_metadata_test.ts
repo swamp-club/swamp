@@ -27,6 +27,7 @@ import {
   findFieldMetadata,
   findFieldsWhere,
   findValuesWithMetadata,
+  keyReachesMetadata,
   schemaHoldsMetadata,
 } from "./zod_field_metadata.ts";
 
@@ -1282,5 +1283,117 @@ Deno.test("collectFieldMetadata: ends on a recursive schema", () => {
   assertEquals(
     collectFieldMetadata(node, isMarked).map(({ perElement }) => perElement),
     [false, true],
+  );
+});
+
+Deno.test("keyReachesMetadata: reads a key through every wrapper and container the value walk reads", () => {
+  const marked = z.string().meta({ marked: true });
+  const object = z.object({ token: marked, plain: z.string() });
+  const holds: [string, z.ZodTypeAny][] = [
+    ["object", object],
+    ["optional", object.optional()],
+    ["nullable", object.nullable()],
+    ["default", object.default({ token: "t", plain: "p" })],
+    ["readonly", object.readonly()],
+    ["catch", object.catch({ token: "t", plain: "p" })],
+    ["lazy", z.lazy(() => object)],
+    ["union", z.union([z.string(), object])],
+    ["intersection", z.intersection(z.object({ other: z.string() }), object)],
+    ["pipe input", object.pipe(z.any())],
+    [
+      "pipe output",
+      z.any().pipe(object),
+    ],
+    ["transform", object.transform((value) => value)],
+  ];
+  for (const [label, schema] of holds) {
+    assertEquals(keyReachesMetadata(schema, "token", isMarked), true, label);
+    assertEquals(keyReachesMetadata(schema, "plain", isMarked), false, label);
+    assertEquals(keyReachesMetadata(schema, "absent", isMarked), false, label);
+  }
+});
+
+Deno.test("keyReachesMetadata: a field that holds a marked one counts, through containers and a union with a scalar member", () => {
+  const marked = z.string().meta({ marked: true });
+  const schema = z.object({
+    nested: z.object({ deep: z.object({ token: marked }) }),
+    list: z.array(marked),
+    tuple: z.tuple([z.string(), marked]),
+    map: z.record(z.string(), marked),
+    either: z.union([z.string(), z.object({ token: marked })]),
+    plain: z.object({ name: z.string() }),
+  });
+  for (const key of ["nested", "list", "tuple", "map", "either"]) {
+    assertEquals(keyReachesMetadata(schema, key, isMarked), true, key);
+  }
+  assertEquals(keyReachesMetadata(schema, "plain", isMarked), false);
+});
+
+Deno.test("keyReachesMetadata: a record, a catchall, a marked root and a pipe that may rename keys answer for a key the schema does not name", () => {
+  const marked = z.string().meta({ marked: true });
+  const transform = (): { token: string } => {
+    throw new Error("must not execute");
+  };
+  for (
+    const [label, schema] of [
+      ["record", z.record(z.string(), marked)],
+      ["catchall", z.object({}).catchall(marked)],
+      ["root", z.object({ a: z.string() }).meta({ marked: true })],
+      ["preprocess", z.preprocess(transform, z.object({ token: marked }))],
+      [
+        "transform",
+        z.object({ a: z.string() }).transform(transform).pipe(
+          z.object({ token: marked }),
+        ),
+      ],
+    ] as [string, z.ZodTypeAny][]
+  ) {
+    assertEquals(keyReachesMetadata(schema, "any", isMarked), true, label);
+  }
+  const plain = z.object({ a: z.string() }).catchall(marked);
+  assertEquals(keyReachesMetadata(plain, "a", isMarked), false);
+});
+
+Deno.test("keyReachesMetadata: a key named like a prototype member is absent, and a recursive schema ends", () => {
+  const marked = z.string().meta({ marked: true });
+  const schema = z.object({ token: marked });
+  for (const key of ["constructor", "toString", "__proto__"]) {
+    assertEquals(keyReachesMetadata(schema, key, isMarked), false, key);
+  }
+  const node: z.ZodTypeAny = z.lazy(() =>
+    z.object({ child: node.optional(), name: z.string() })
+  );
+  assertEquals(keyReachesMetadata(node, "child", isMarked), false);
+});
+
+Deno.test("findValuesWithMetadata: with rawInputs, a set or map that holds a marked field is reported whole", () => {
+  const marked = z.string().meta({ marked: true });
+  const schema = z.object({
+    set: z.set(marked),
+    map: z.map(z.string(), marked),
+    plain: z.set(z.string()),
+  });
+  const value = { set: ["a"], map: { k: "a" }, plain: ["a"] };
+  assertEquals(
+    findValuesWithMetadata(schema, value, isMarked, { rawInputs: true })
+      .map(({ keys }) => keys),
+    [["set"], ["map"]],
+  );
+  assertEquals(findValuesWithMetadata(schema, value, isMarked), []);
+});
+
+Deno.test("findValuesWithMetadata: fitsAny keeps the union members a value would rule out", () => {
+  const schema = z.object({
+    auth: z.union([
+      z.string(),
+      z.object({ token: z.string().meta({ marked: true }) }),
+    ]),
+  });
+  const value = { auth: "an expression" };
+  assertEquals(findValuesWithMetadata(schema, value, isMarked), []);
+  assertEquals(
+    findValuesWithMetadata(schema, value, isMarked, { fitsAny: () => true })
+      .map(({ keys, value }) => ({ keys, value })),
+    [{ keys: ["auth"], value: "an expression" }],
   );
 });
