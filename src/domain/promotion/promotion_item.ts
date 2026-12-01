@@ -21,6 +21,7 @@ import { UserError } from "../errors.ts";
 import { Definition, type DefinitionData } from "../definitions/definition.ts";
 import { canonicalJson } from "../expressions/expression_references.ts";
 import { ModelType } from "../models/model_type.ts";
+import { RENAMED_VAULT_TYPES } from "../vaults/vault_types.ts";
 import { Workflow, type WorkflowInput } from "../workflows/workflow.ts";
 import {
   namedStepReferences,
@@ -73,6 +74,13 @@ function requireText(
   }
 }
 
+function currentVaultType(type: string): string {
+  const key = type.toLowerCase();
+  return Object.hasOwn(RENAMED_VAULT_TYPES, key)
+    ? RENAMED_VAULT_TYPES[key]
+    : type;
+}
+
 export class PromotionItem {
   private constructor(
     readonly kind: PromotionItemKind,
@@ -89,7 +97,10 @@ export class PromotionItem {
   static vault(type: string, name: string): PromotionItem {
     requireText("vault", "type", type);
     requireText("vault", "name", name);
-    return new PromotionItem("vault", name, { type, name });
+    return new PromotionItem("vault", name, {
+      type: currentVaultType(type),
+      name,
+    });
   }
 
   static behavior(type: string, data: unknown): PromotionItem {

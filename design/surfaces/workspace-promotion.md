@@ -1,15 +1,15 @@
 ---
 audience: operator, maintainer
 enables: [serve]
-last-verified: 2026-12-01 @ d9c7a30ff
+last-verified: 2026-12-01 @ 81934e9bf
 ---
 
 # Workspace promotion
 
-**Status:** Partly built. The digests, the diff, the vault-reference rule and the
-local record are built in `src/domain/promotion/`, and the serve adds
-`definition` to a reply that asks for it. The rest is designed. It builds on
-[serve workspaces](./serve-workspaces.md), whose host, `workspace.*` requests
+**Status:** Partly built. The digests, the diff, the plan, the vault-reference
+rule and the local record are built in `src/domain/promotion/`, and the serve
+adds `definition` to a reply that asks for it. The rest is designed. It builds
+on [serve workspaces](./serve-workspaces.md), whose host, `workspace.*` requests
 and sign-in exchange are built. [Execution plan](#execution-plan) lists the
 work.
 
@@ -82,6 +82,12 @@ the other items are still sent.
 After a send the client reads the key names of each vault on both sides, the
 server's with `vault.list-keys`, and reports the names the server lacks. An
 existing vault is never edited.
+
+A vault type that was renamed (`RENAMED_VAULT_TYPES` in
+`src/domain/vaults/vault_types.ts`) is read as its new name on both sides,
+before it is digested, compared or sent. A run reads it so too, and
+`vault.create` refuses the old name. Otherwise a vault of type `aws` here and
+`@swamp/aws-sm` there would be a conflict at every promote.
 
 ### Sensitive arguments
 
@@ -173,14 +179,14 @@ fields each machine keeps for itself:
 | Extension | Name and version                              |
 
 Data here means the item parsed through its domain schema, with a behavior's
-`type` normalized as a save stores it, `undefined` keys dropped, schema defaults
-filled in and keys sorted. A definition that omits `type`, or a default, then
-has the digest of the one that spells it out. The client computes every digest,
-the server's too, from the same rule. It reads a vault's type from
-`vault.list-keys` and the extensions from `extension.list`. For a behavior or a
-workflow it needs the stored definition whole, and `model.get` and
-`workflow.get` leave fields out today, among them a behavior's `inputs` and
-`checks` and a workflow's `concurrency` and `vaults`
+`type` normalized as a save stores it, a renamed vault type as its new name,
+`undefined` keys dropped, schema defaults filled in and keys sorted. A
+definition that omits `type`, or a default, then has the digest of the one that
+spells it out. The client computes every digest, the server's too, from the same
+rule. It reads a vault's type from `vault.list-keys` and the extensions from
+`extension.list`. For a behavior or a workflow it needs the stored definition
+whole, and `model.get` and `workflow.get` leave fields out today, among them a
+behavior's `inputs` and `checks` and a workflow's `concurrency` and `vaults`
 (`src/libswamp/models/get.ts`, `src/libswamp/workflows/get.ts`). Both replies
 gain a `definition` field that holds it, when the request asks. `model.get`
 leaves it out for a behavior [the check](#sensitive-arguments) refuses. Asked,
@@ -259,12 +265,38 @@ the client cannot tell what it would overwrite.
 
 `--send <item>` sends the workspace's version of a conflict or of an item
 removed there, and S becomes L. Without it the item is reported at every promote
-until the two sides agree. `--send` is refused for an existing vault, for a
-behavior whose type differs on the server, and for an extension whose server
-version is newer, and the diff says so for each. An extension is sent only when
-its version here is newer than the server's, or the server lacks it. A person
-who means to downgrade pulls the version on the server. The local item is never
-rewritten, since pulling definitions back is not in this design.
+until the two sides agree. Every `--send` is sent or refused with its reason,
+and a refused one stops the promote before anything is sent. One is refused for
+an item that is neither a conflict nor removed there, for a key that is not in
+the workspace or the record, and for an item that is blocked:
+
+- an existing vault, or a vault whose type needs config;
+- a behavior whose type differs on the server, or one [the
+  rule](#sensitive-arguments) refuses;
+- an extension whose server version is newer, or whose versions cannot be
+  compared;
+- a workflow with a step id that does not resolve;
+- an item that cannot be compared with the server's.
+
+A blocked item is not sent without `--send` either, and the diff shows the block
+in place of a conflict or a removal there. An extension is sent only when its
+version here is newer than the server's, or the server lacks it. A person who
+means to downgrade pulls the version on the server. Versions compare as CalVer.
+Two that differ and rank the same, or one that is not a CalVer, cannot be
+compared. The local item is never rewritten, since pulling definitions back is
+not in this design.
+
+An item is **a change that could not be sent** when it is in the workspace, is
+not in sync, is not sent, and is not what was last sent. One whose own digest is
+not known counts too. The rule is on the local change and not on the reason: a
+type that differs, an existing vault and a newer server version count like a
+conflict. An item unchanged here since the last send never counts, even one that
+cannot be compared or is blocked, since nothing of the user's waits to be sent.
+A promote that leaves such a change exits 1.
+
+The decisions for all items are the **plan**. Two plans are equal only when
+their digests are, so a conflict whose server side changed again is a different
+plan. An item that is the server's own is in no plan.
 
 ## Sending
 
@@ -276,6 +308,10 @@ The client sends in this order, since each kind may need the one before:
 | Vault     | `vault.create` with its type and name                    | Never                |
 | Behavior  | `model.create` with its type and name, then `model.edit` | `model.edit`         |
 | Workflow  | `workflow.create` with its name, then `workflow.edit`    | `workflow.edit`      |
+
+Extensions are sent dependencies first, and the members of a cycle by name.
+`extension.pull` installs the latest version of a dependency the server lacks,
+so a dependency sent first keeps the version pinned here.
 
 An edit carries the whole definition. It keeps the id the server gave the item,
 whatever the content says (`src/libswamp/models/edit.ts`,
@@ -494,6 +530,7 @@ command shows the diff and asks before it writes, and `--yes` answers.
 | `PromotionItem`             | Value object        | Kind, name and content                                                                           |
 | `ItemDigest`                | Value object        | Equal by value; made from an item's data without the fields above                                |
 | `PromotionDiff`             | Domain service      | Three digest sets to one state per item; pure                                                    |
+| `PromotionPlan`             | Value object        | Drawn from the states, what is known of each side and the `--send` keys; one decision per item; equal by value |
 | `VaultReferenceRule`        | Domain service      | A behavior and its type's schemas to the refused argument and input paths; pure                  |
 | `PromotionRecord`           | Aggregate root      | A workspace and a server address; last-sent digests and pending pauses; using a record from another repo is refused |
 | `PromotionRecordRepository` | Repository          | Over `promotions.json`                                                                           |
@@ -503,8 +540,10 @@ Tests, as the ddd skill maps them:
 
 - Property tests for `ItemDigest` (key order, ignored fields and round trip
   change nothing, any other field change does), `PromotionDiff` (every state
-  combination, a send followed by the diff is in sync) and `PromotionRecord`
-  (the invariants hold over random commands).
+  combination, a send followed by the diff is in sync), `PromotionPlan` (every
+  state combination, every `--send` key is sent or refused, a send followed by a
+  plan is in sync, equality sees a changed digest, dependencies precede
+  dependents) and `PromotionRecord` (the invariants hold over random commands).
 - An integration test of the record repository beside an unknown later schema
   version and a concurrent writer.
 - An integration test of promote against a serve on a temp repo: a new and a
@@ -546,16 +585,25 @@ Each item is one lab issue and one PR. Each leaves `main` working.
    reply's `definition` holds a value the rule refuses, is given without
    `write`, or is of a type that is not loaded, and a caller without `read` gets
    nothing more than today. After 3.
-5. **`swamp workspace promote`, update and dry run**, for a workspace that
+5. **The plan** (swamp-club#5287). `PromotionPlan` in `src/domain/promotion/`.
+   No I/O, and nothing calls it yet. Done when its property tests pass. After 1.
+6. **The server port** (swamp-club#5288). The requests promote sends, over one
+   connection. Nothing calls it yet. After 4.
+7. **The collection** (swamp-club#5289). The items of a local workspace, and the
+   workspaces that are refused. Read only, and nothing calls it yet. After 3.
+8. **`swamp workspace promote --dry-run`** (swamp-club#5290), for a workspace
+   that exists. Hidden, and it refuses without `--dry-run`. Done when it shows
+   each state and sends no request that writes an item. After 2, 5, 6 and 7.
+9. **`swamp workspace promote`, sending** (swamp-club#5275), to a workspace that
    exists, with conflicts sent by `--send`. Done when a second promote sends
    only what changed and a promote stopped part way finishes when run again,
    with `--send` only for a create stopped before its digest is recorded. After
-   2 and 4.
-6. **The first promote.** Create, resume, wait and continue. Done when a promote
-   stopped at each step finishes when run again, and a caller without `admin`
-   stops after create with the command to run. After 5.
-7. **Documentation.** The manual page for `workspace promote` and the pointers
-   in `design/`. After 6.
+   8.
+10. **The first promote** (swamp-club#5276). Create, resume, wait and continue.
+    Done when a promote stopped at each step finishes when run again, and a
+    caller without `admin` stops after create with the command to run. After 9.
+11. **Documentation** (swamp-club#5277). The manual page for `workspace promote`
+    and the pointers in `design/`. After 10.
 
 ## Later
 
@@ -597,8 +645,8 @@ Each item is one lab issue and one PR. Each leaves `main` working.
 - An argument under a key the loaded type does not declare, such as a global an
   upgrade has yet to rename, is not checked, and travels.
 - A schema whose own code does what its type does not say is not followed: a
-  custom check that replaces its value, or an overwrite that returns another type
-  than its scalar. An extension's schemas are code an admin pulled.
+  custom check that replaces its value, or an overwrite that returns another
+  type than its scalar. An extension's schemas are code an admin pulled.
 - A sensitive mark on the key of a record or a map is not read, and neither is
   one a method's own `overwrite` moves a plain argument under. Both travel.
 - `model.search` skips a server definition that does not parse, so one looks
@@ -612,3 +660,6 @@ Each item is one lab issue and one PR. Each leaves `main` working.
   deleted on the server keeps one too, until `--drop-pause`.
 - A caller who may pull extensions and may not reload the serve leaves them
   pulled and not loaded until an admin reloads.
+- A dependency that is not sent, such as one removed there and not named by
+  `--send`, loses the version pinned here: pulling what depends on it installs
+  the latest.
