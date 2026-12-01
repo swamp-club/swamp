@@ -431,11 +431,13 @@ Deno.test("serve host: a root and two registered workspaces answer at their own 
     assertEquals(edge.oauthClient, null);
     assertEquals(edge.hostWorkspaces, undefined);
     assertEquals(edge.rootAddress, "https://serve.acme.internal");
+    assertEquals(edge.rootListener, base);
     assertEquals(
       port.of("workspace:cost-reports")[0].spec.rootAddress,
       "https://serve.acme.internal",
     );
     assertEquals(port.of("root")[0].spec.rootAddress, undefined);
+    assertEquals(port.of("root")[0].spec.rootListener, undefined);
     assertEquals(
       port.of("root")[0].spec.address,
       "https://serve.acme.internal",
@@ -468,6 +470,7 @@ Deno.test("serve host: a workspace registered while the host runs answers, and o
     );
     // a host with no root has nowhere for a workspace to sign in through
     assertEquals(port.of("workspace:late")[0].spec.rootAddress, undefined);
+    assertEquals(port.of("workspace:late")[0].spec.rootListener, undefined);
 
     await waitFor(
       () => answers(`${base}/w/edge-dns/`, "workspace:edge-dns"),
@@ -1714,6 +1717,63 @@ Deno.test("serve host: a second host on one state folder is refused, the first k
   }
   const again = await start(h, NO_ROOT, new StandInPort());
   await again.shutdown();
+});
+
+Deno.test("serve host: a TLS listener gives a workspace no direct route, and an http address behind one is warned about once", async () => {
+  const cases = [
+    { yaml: "address: https://localhost\n", tls: true, warned: false },
+    { yaml: "address: http://localhost\n", tls: true, warned: true },
+    { yaml: "address: http://localhost\n", tls: false, warned: false },
+    {
+      yaml: "address: http://localhost\n",
+      tls: true,
+      noRoot: true,
+      warned: false,
+    },
+  ];
+  for (const { yaml, tls, warned, noRoot } of cases) {
+    await using h = await hostDirs();
+    await makeRepo(join(h.configDir, "root-repo"));
+    await makeWorkspace(h, "edge-dns");
+    await Deno.writeTextFile(
+      join(h.configDir, "cert.pem"),
+      TEST_LOCALHOST_CERT_PEM,
+    );
+    await Deno.writeTextFile(
+      join(h.configDir, "key.pem"),
+      TEST_LOCALHOST_KEY_PEM,
+    );
+    const port = new StandInPort();
+    const records = await hostLogs(async () => {
+      const host = await start(
+        h,
+        `${yaml}listen: {port: 0${
+          tls ? ", cert-file: cert.pem, key-file: key.pem" : ""
+        }}\n${noRoot ? "" : "root: root-repo\n"}`,
+        port,
+      );
+      try {
+        await waitFor(
+          () => port.of("workspace:edge-dns").length > 0,
+          "edge-dns to be started",
+        );
+        assertEquals(
+          port.of("workspace:edge-dns")[0].spec.rootListener,
+          tls ? undefined : `http://127.0.0.1:${host.port}`,
+        );
+      } finally {
+        await host.shutdown();
+      }
+    });
+    assertEquals(
+      records.filter((r) =>
+        r.level === "warning" &&
+        logText(r).includes("Signing in to a workspace through the root is off")
+      ).length,
+      warned ? 1 : 0,
+      yaml,
+    );
+  }
 });
 
 Deno.test("serve host: a start that fails after taking the lock leaves the state folder free", async () => {

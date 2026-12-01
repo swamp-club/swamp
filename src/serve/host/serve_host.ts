@@ -37,6 +37,7 @@ import {
   type HostStateLock,
 } from "../../infrastructure/persistence/host_state_lock.ts";
 import { type HostConfig, isWithin } from "./host_config.ts";
+import { RootListener, rootRoute } from "./root_route.ts";
 import type { ServeChildSpec, ServeProcessPort } from "./serve_process.ts";
 import { createStatusWriter, type StatusWriter } from "./status_writer.ts";
 import {
@@ -237,6 +238,14 @@ async function startLocked(
     );
   }
   const bound = server.addr;
+  const rootListener = config.protocol === "http"
+    ? RootListener.bound(bound)
+    : null;
+  // the host's own log: a workspace's is dropped under serve --json
+  if (root !== null && rootRoute(config.address, rootListener) === null) {
+    logger
+      .warn`Signing in to a workspace through the root is off: the host's listener is not plain http on loopback and address ${config.address} is http, so a workspace cannot verify the root's reply. Set an https address in host.yaml and restart the host`;
+  }
 
   const specOf = (id: ServeId, repoDir: string): ServeChildSpec => ({
     id,
@@ -254,7 +263,12 @@ async function startLocked(
       }
       // the root answers at the host's address
       : root !== null
-      ? { rootAddress: config.address }
+      ? {
+        rootAddress: config.address,
+        ...(rootListener !== null
+          ? { rootListener: rootListener.toString() }
+          : {}),
+      }
       : {}),
   });
 

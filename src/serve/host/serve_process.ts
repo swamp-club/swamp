@@ -39,6 +39,8 @@ export interface ServeChildSpec {
   readonly hostWorkspaces?: HostWorkspacesHandle;
   /** a workspace's alone, when the host has a root: passed as --root-address */
   readonly rootAddress?: string;
+  /** the host's plain http listener, with rootAddress: passed as --root-listener */
+  readonly rootListener?: string;
 }
 
 /** what makes a serve a host's root, able to answer workspace requests */
@@ -51,6 +53,7 @@ export interface HostWorkspacesHandle {
 export const HOST_WORKSPACES_DIR_FLAG = "--host-workspaces-dir";
 export const HOST_ADDRESS_FLAG = "--host-address";
 export const ROOT_ADDRESS_FLAG = "--root-address";
+export const ROOT_LISTENER_FLAG = "--root-listener";
 export const HOSTED_WORKSPACE_FLAG = "--hosted-workspace";
 
 /** `code` is null when the child died by a signal or could not be spawned. */
@@ -100,6 +103,9 @@ export function serveChildArgs(spec: ServeChildSpec): string[] {
   const root = spec.rootAddress !== undefined
     ? [ROOT_ADDRESS_FLAG, spec.rootAddress]
     : [];
+  const listener = spec.rootListener !== undefined
+    ? [ROOT_LISTENER_FLAG, spec.rootListener]
+    : [];
   const hosted = spec.id.kind === "workspace" ? [HOSTED_WORKSPACE_FLAG] : [];
   return [
     "serve",
@@ -118,6 +124,7 @@ export function serveChildArgs(spec: ServeChildSpec): string[] {
     "--repo-dir",
     spec.repoDir,
     ...root,
+    ...listener,
     ...client,
     ...workspaces,
   ];

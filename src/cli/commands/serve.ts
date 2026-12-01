@@ -53,6 +53,7 @@ import {
   HOST_WORKSPACES_DIR_FLAG,
   HOSTED_WORKSPACE_FLAG,
   ROOT_ADDRESS_FLAG,
+  ROOT_LISTENER_FLAG,
 } from "../../serve/host/serve_process.ts";
 import {
   authInfoBody,
@@ -60,6 +61,7 @@ import {
   exchangeTarget,
   handleAuthExchange,
 } from "../../serve/auth_exchange_handler.ts";
+import { createRootTransport } from "../../serve/root_transport.ts";
 import { createSignInCodeRedeemClient } from "../../serve/sign_in_code_redeem_client.ts";
 import { AUTH_EXCHANGE_PATH } from "../../serve/protocol.ts";
 import { DelegationSyncService } from "../../serve/delegation_sync_service.ts";
@@ -2300,6 +2302,11 @@ export const serveCommand = new Command()
     { hidden: true },
   )
   .option(
+    `${ROOT_LISTENER_FLAG} <url:string>`,
+    "The host's plain http listener, where this workspace reaches the root directly",
+    { hidden: true },
+  )
+  .option(
     HOSTED_WORKSPACE_FLAG,
     "This serve is a workspace a host runs, sharing its browser origin with other serves",
     { hidden: true },
@@ -2446,6 +2453,7 @@ export const serveCommand = new Command()
     const signInExchange = exchangeTarget(
       options.rootAddress as string | undefined,
       options.address as string | undefined,
+      options.rootListener as string | undefined,
     );
 
     const port = merged.port;
@@ -2513,21 +2521,11 @@ export const serveCommand = new Command()
       key = await readTlsFile("private key", keyFile);
     }
     const caCerts = await loadServeCaCerts(merged.caCert);
-    let redeemHttpClient: Deno.HttpClient | undefined;
     const signInCodeRedeemer = signInExchange === undefined
       ? undefined
       : createSignInCodeRedeemClient({
-        ...signInExchange,
-        ...(caCerts !== undefined && caCerts.length > 0
-          ? {
-            fetch: (input, init) => {
-              redeemHttpClient ??= Deno.createHttpClient({
-                caCerts: [...caCerts],
-              });
-              return fetch(input, { ...init, client: redeemHttpClient });
-            },
-          }
-          : {}),
+        workspace: signInExchange.workspace,
+        transport: createRootTransport(signInExchange, { caCerts }),
       });
 
     if (cert) {
