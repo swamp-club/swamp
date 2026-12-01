@@ -1853,6 +1853,7 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
             commitStore,
             copyDir: dirname(commitsDbPath),
             namespace,
+            readModelRebuilding: () => readModel.rebuildInProgress(),
           }).follow(budgetMs, () => readModel.cursor()),
         goOfflineOnUnreachable: (error: unknown) => goOfflineOn(error),
         serveHasReadFeed: () => serveState?.hasReadFeed() === true,

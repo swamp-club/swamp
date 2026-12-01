@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import fc from "fast-check";
 import {
   assert,
   assertEquals,
@@ -6080,6 +6081,842 @@ Deno.test("SqliteReadModel.catchUp: a chunk the page's batch read reported missi
       );
     } finally {
       await readModel.close();
+    }
+  });
+});
+
+/** a deep history on a few names, then many shallow ones, caught up */
+async function deepAndShallowCheckout(
+  env: Env,
+  deep: { readonly names: number; readonly versions: number },
+  shallow: number,
+): Promise<void> {
+  let seq = 1;
+  for (let d = 0; d < deep.names; d++) {
+    const ops: Op[] = [];
+    for (let v = 1; v <= deep.versions; v++) {
+      ops.push(await savePut(`deep${d}`, v), versionOp(`deep${d}`, v));
+    }
+    await env.append(seq++, "", ops);
+  }
+  const ops: Op[] = [];
+  for (let i = 0; i < shallow; i++) {
+    ops.push(await savePut(`s${i}`, 1), versionOp(`s${i}`, 1));
+  }
+  if (ops.length > 0) await env.append(seq, "", ops);
+  const readModel = env.open({ clock: () => new Date(1_000) });
+  try {
+    await readModel.catchUp(signal());
+  } finally {
+    await readModel.close();
+  }
+}
+
+Deno.test("SqliteReadModel.recover: names left by several killed writers stay targeted while they own few of the files a deep history holds, and their uncommitted versions are removed (swamp-club#5234)", async () => {
+  await withEnv(async (env) => {
+    await deepAndShallowCheckout(env, { names: 10, versions: 100 }, 200);
+    const committed = env.catalogRows().length;
+    const since = Date.now() + 60_000;
+    // four killed writers, forty distinct names each
+    for (let i = 0; i < 160; i++) await writeUncommittedRow(env, `s${i}`, 2);
+    const readModel = env.open();
+    try {
+      const result = await recoverWithSpan(readModel, targetedOptions(since));
+      assertEquals(result.attributes["path"], "targeted");
+      assertEquals(result.attributes["fallback"], undefined);
+    } finally {
+      await readModel.close();
+    }
+    assertEquals(env.catalogRows().length, committed);
+  });
+});
+
+/** what a reader sees: every data file with its content, and the catalog */
+async function readModelView(env: Env): Promise<string[]> {
+  const view: string[] = [];
+  const root = join(v3CacheRoot(env.repoDir, ""), "data");
+  const walk = async (dir: string, rel: string) => {
+    let entries: Deno.DirEntry[] = [];
+    try {
+      entries = await Array.fromAsync(Deno.readDir(dir));
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) return;
+      throw error;
+    }
+    for (const entry of entries) {
+      const path = join(dir, entry.name);
+      const key = `${rel}/${entry.name}`;
+      if (entry.isDirectory) await walk(path, key);
+      else view.push(`${key}=${await Deno.readTextFile(path)}`);
+    }
+  };
+  await walk(root, "data");
+  for (const row of env.catalogRows()) view.push(`catalog:${row.join("|")}`);
+  return view.sort();
+}
+
+/** the models killed writers wrote into, each its own partition */
+const KILLED_WRITER_MODELS = [
+  "6b1e7c52-0f3a-4c8d-9e21-3a4b5c6d7e01",
+  "6b1e7c52-0f3a-4c8d-9e21-3a4b5c6d7e02",
+  "6b1e7c52-0f3a-4c8d-9e21-3a4b5c6d7e03",
+];
+
+function rawPathOf(env: Env, modelId: string, name: string): string {
+  return join(
+    v3CacheRoot(env.repoDir, ""),
+    "data",
+    ...MODEL_TYPE.normalized.split("/"),
+    modelId,
+    name,
+    "1",
+    "raw",
+  );
+}
+
+function writeUncommittedRowOf(
+  env: Env,
+  modelId: string,
+  name: string,
+): void {
+  const writer = new CatalogStore(
+    join(readModelStateDir(env.repoDir), CATALOG_V3_FILE),
+  );
+  try {
+    writer.upsertNewVersion(
+      catalogRow(
+        "",
+        MODEL_TYPE.normalized,
+        modelId,
+        DataMetadataSchema.parse(metadata(name, 2)),
+      ),
+    );
+  } finally {
+    writer.close();
+  }
+}
+
+Deno.test("SqliteReadModel.recover: property: a targeted recovery of killed writers' leftovers across partitions, killed between partitions and run again, ends exactly as a full rebuild does (swamp-club#5234)", async () => {
+  await fc.assert(
+    fc.asyncProperty(
+      fc.record({
+        // the touched names own under a quarter of the files, so recovery stays targeted
+        deepVersions: fc.integer({ min: 900, max: 1_200 }),
+        perModel: fc.integer({ min: 45, max: 60 }),
+        uncommittedPerModel: fc.integer({ min: 36, max: 44 }),
+        torn: fc.array(
+          fc.tuple(
+            fc.integer({ min: 0, max: 2 }),
+            fc.integer({ min: 0, max: 44 }),
+          ),
+          { maxLength: 6 },
+        ),
+        removed: fc.array(
+          fc.tuple(
+            fc.integer({ min: 0, max: 2 }),
+            fc.integer({ min: 0, max: 44 }),
+          ),
+          { maxLength: 6 },
+        ),
+        killAt: fc.integer({ min: 0, max: KILLED_WRITER_MODELS.length - 1 }),
+      }),
+      async (scenario) => {
+        await withEnv(async (env) => {
+          await deepAndShallowCheckout(
+            env,
+            { names: 1, versions: scenario.deepVersions },
+            0,
+          );
+          for (const [m, modelId] of KILLED_WRITER_MODELS.entries()) {
+            const ops: Op[] = [];
+            for (let i = 0; i < scenario.perModel; i++) {
+              ops.push(...await opsOfModel(modelId, `m${m}s${i}`, 1));
+            }
+            await env.store.append(
+              modelCommit(1, ops, {
+                partition: partitionOf({
+                  kind: "model",
+                  type: MODEL_TYPE,
+                  id: modelId,
+                }),
+                txnId: `seed-${m}`,
+              }),
+            );
+          }
+          let readModel = env.open({ clock: () => new Date(1_000) });
+          try {
+            await readModel.catchUp(signal());
+          } finally {
+            await readModel.close();
+          }
+          const since = Date.now() + 60_000;
+          for (const [m, modelId] of KILLED_WRITER_MODELS.entries()) {
+            for (let i = 0; i < scenario.uncommittedPerModel; i++) {
+              writeUncommittedRowOf(env, modelId, `m${m}s${i}`);
+            }
+          }
+          for (const [m, i] of scenario.torn) {
+            const path = rawPathOf(env, KILLED_WRITER_MODELS[m], `m${m}s${i}`);
+            await Deno.writeTextFile(path, "torn");
+            await touchAfter(path, since);
+          }
+          for (const [m, i] of scenario.removed) {
+            await Deno.remove(
+              rawPathOf(env, KILLED_WRITER_MODELS[m], `m${m}s${i}`),
+            ).catch(() => {});
+          }
+          recordWholeCheckout(env);
+          if (scenario.killAt > 0) {
+            const stop = new AbortController();
+            const inner = V3Catalog.open(
+              join(readModelStateDir(env.repoDir), CATALOG_V3_FILE),
+            );
+            let batches = 0;
+            // stopped once killAt partitions' names are re-projected
+            const killing = proxied(inner, {
+              commitBatch: () => {
+                inner.commitBatch();
+                if (++batches === scenario.killAt) stop.abort();
+              },
+              commitBatchInSlices: async (
+                between: () => Promise<void>,
+                sliceMs: number,
+              ) => {
+                await inner.commitBatchInSlices(between, sliceMs);
+                if (++batches === scenario.killAt) stop.abort();
+              },
+            });
+            const killed = env.open({ catalog: killing });
+            try {
+              await assertRejects(() =>
+                killed.recover("", {
+                  ...targetedOptions(since),
+                  signal: stop.signal,
+                })
+              );
+            } finally {
+              await killed.close();
+            }
+          }
+          readModel = env.open();
+          try {
+            const finished = await recoverWithSpan(
+              readModel,
+              targetedOptions(since),
+            );
+            assertEquals(finished.attributes["path"], "targeted");
+          } finally {
+            await readModel.close();
+          }
+          const targeted = await readModelView(env);
+          const full = env.open();
+          try {
+            await full.recover("", {
+              ...targetedOptions(since),
+              targeted: false,
+            });
+          } finally {
+            await full.close();
+          }
+          assertEquals(targeted, await readModelView(env));
+        });
+      },
+    ),
+    { numRuns: 10 },
+  );
+});
+
+Deno.test("SqliteReadModel.rebuildInProgress: a full rebuild stopped part way reports itself until a recovery finishes it (swamp-club#5234)", async () => {
+  await withEnv(async (env) => {
+    const { since, clock } = await interruptedCheckout(env);
+    const stop = new AbortController();
+    let pages = 0;
+    const stopping = new Proxy(env.store, {
+      get(target, property) {
+        if (property === "changesSince") {
+          return (cursor: number, limit: number) => {
+            if (++pages === 3) stop.abort();
+            return target.changesSince(cursor, limit);
+          };
+        }
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    let readModel = env.open({ clock, pageSize: 5 });
+    try {
+      assertEquals(readModel.rebuildInProgress(), false);
+    } finally {
+      await readModel.close();
+    }
+    readModel = env.open({ commitStore: stopping, clock, pageSize: 5 });
+    try {
+      await assertRejects(() =>
+        readModel.recover("", {
+          since,
+          admits: () => true,
+          signal: stop.signal,
+          entry: "interrupted_writer",
+        })
+      );
+    } finally {
+      await readModel.close();
+    }
+    readModel = env.open({ clock, pageSize: 5 });
+    try {
+      assertEquals(readModel.rebuildInProgress(), true);
+      await readModel.recover("", {
+        since,
+        admits: () => true,
+        signal: signal(),
+        entry: "interrupted_writer",
+      });
+      assertEquals(readModel.rebuildInProgress(), false);
+    } finally {
+      await readModel.close();
+    }
+  });
+});
+
+async function readModelInfo(fn: () => Promise<void>): Promise<string[]> {
+  const records: LogRecord[] = [];
+  await configure({
+    sinks: { capture: (record: LogRecord) => records.push(record) },
+    loggers: [
+      {
+        category: ["swamp", "datastore", "read-model"],
+        lowestLevel: "info",
+        sinks: ["capture"],
+      },
+      { category: ["logtape", "meta"], lowestLevel: "error", sinks: [] },
+    ],
+    reset: true,
+  });
+  try {
+    await fn();
+  } finally {
+    await reset();
+  }
+  return records.map((record) =>
+    `${record.level}: ${record.message.map(String).join("")}`
+  );
+}
+
+Deno.test("SqliteReadModel.recover: a full rebuild records why it began and warns once, a stopped one keeps the reason, and its resumption says so and reports its phases (swamp-club#5234)", async () => {
+  await withEnv(async (env) => {
+    const { since, clock } = await interruptedCheckout(env);
+    const stop = new AbortController();
+    let pages = 0;
+    const stopping = new Proxy(env.store, {
+      get(target, property) {
+        if (property === "changesSince") {
+          return (cursor: number, limit: number) => {
+            if (++pages === 3) stop.abort();
+            return target.changesSince(cursor, limit);
+          };
+        }
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const stopped = await readModelInfo(async () => {
+      const readModel = env.open({ commitStore: stopping, clock, pageSize: 5 });
+      try {
+        await assertRejects(() =>
+          readModel.recover("", {
+            since,
+            admits: () => true,
+            signal: stop.signal,
+            entry: "interrupted_writer",
+          })
+        );
+      } finally {
+        await readModel.close();
+      }
+    });
+    const warned = stopped.filter((line) =>
+      line.startsWith("warning: Rebuilding the local read model because")
+    );
+    assertEquals(warned.length, 1, stopped.join("\n"));
+    assertStringIncludes(warned[0], "not_requested");
+
+    const state = ReadModelState.open(
+      join(readModelStateDir(env.repoDir), READ_MODEL_STATE_FILE),
+    );
+    try {
+      assertEquals(state.rebuildInProgress()?.reason, {
+        reason: "not_requested",
+      });
+    } finally {
+      state.close();
+    }
+
+    const resumed = await readModelInfo(async () => {
+      const readModel = env.open({ clock, pageSize: 5 });
+      try {
+        await readModel.recover("", {
+          since,
+          admits: () => true,
+          signal: signal(),
+          entry: "interrupted_writer",
+        });
+      } finally {
+        await readModel.close();
+      }
+    });
+    assert(
+      resumed.some((line) =>
+        line.startsWith("info: Resuming the local read model rebuild") &&
+        line.includes("not_requested")
+      ),
+      resumed.join("\n"),
+    );
+    assert(
+      !resumed.some((line) => line.startsWith("warning: Rebuilding")),
+      "a resumption does not warn again",
+    );
+    assert(
+      resumed.some((line) =>
+        line.includes("Rebuilding the local read model: sweeping files")
+      ),
+      resumed.join("\n"),
+    );
+  });
+});
+
+Deno.test("SqliteReadModel.recover: a full rebuild's sweep cut off again and again resumes after the last directory it finished, composed and decomposed names alike, and removes every file no commit owns (swamp-club#5234)", async () => {
+  await withEnv(async (env) => {
+    const { since, clock } = await interruptedCheckout(env);
+    const stale = ["nfd-é", "nfc-é", "plain-a", "plain-z"].map((
+      name,
+    ) => env.contentPath("", name, 9));
+    for (const path of stale) {
+      await writeLocal(path, "torn");
+      await touchAfter(path, since);
+    }
+    let attempts = 0;
+    let done = false;
+    const lines: string[] = [];
+    while (!done && attempts < 60) {
+      attempts++;
+      const stop = new AbortController();
+      let listed = 0;
+      // the sweep's walk lists directories; any other walk counts as well
+      const readDir = (path: string) => {
+        if (++listed === 9) stop.abort(new Error("cut off"));
+        return Deno.readDir(path);
+      };
+      lines.push(
+        ...await readModelInfo(async () => {
+          const readModel = env.open({
+            clock,
+            pageSize: 5,
+            readDir,
+            rebuildSteps: { sweepCheckpointMs: 0 },
+          });
+          try {
+            await readModel.recover("", {
+              since,
+              admits: () => true,
+              signal: stop.signal,
+              entry: "interrupted_writer",
+            });
+            done = true;
+          } catch (error) {
+            if (!stop.signal.aborted) throw error;
+          } finally {
+            await readModel.close();
+          }
+        }),
+      );
+    }
+    assert(done, `still sweeping after ${attempts} commands`);
+    assert(attempts > 1, "the cap cut the sweep off");
+    assert(
+      lines.some((line) =>
+        line.startsWith("info: Resuming the read model rebuild's sweep after")
+      ),
+      lines.join("\n"),
+    );
+    for (const path of stale) {
+      assertEquals(await readOrAbsent(path), undefined, path);
+    }
+    for (const i of [1, 20, RECOVERY_COMMITS]) {
+      assertEquals(
+        await readOrAbsent(env.contentPath("", `r${i}`, 1)),
+        `r${i}@1`,
+      );
+    }
+  });
+});
+
+Deno.test("SqliteReadModel.recover: a base load's done marks are in the state before the load ends, so a command killed without cleanup keeps the files it wrote (swamp-club#5234)", async () => {
+  await withEnv(async (env) => {
+    // every record in the compacted base, so the kill lands in its load
+    for (let i = 1; i <= RECOVERY_COMMITS; i++) {
+      await env.append(i, "", [
+        await savePut(`r${i}`, 1),
+        versionOp(`r${i}`, 1),
+      ]);
+    }
+    await env.store.compactHistory(Number.MAX_SAFE_INTEGER);
+    const since = Date.now() + 60_000;
+    const clock = () => new Date(since + 60_000);
+    const stateDir = readModelStateDir(env.repoDir);
+    const killed = await Deno.makeTempDir({ prefix: "swamp-killed-state-" });
+    try {
+      const stop = new AbortController();
+      let writes = 0;
+      const readModel = env.open({
+        clock,
+        pageSize: 5,
+        bootIdentity: () => Promise.resolve("boot-1"),
+        rebuildSteps: { doneFlushMs: 0 },
+        writeBatch: () => {
+          const batch = new DurableWriteBatch({ sync: false });
+          const write = batch.write.bind(batch);
+          batch.write = (...args) => {
+            if (++writes === 5) {
+              // what a killed process leaves: the state as it stands now
+              for (
+                const name of [
+                  READ_MODEL_STATE_FILE,
+                  `${READ_MODEL_STATE_FILE}-wal`,
+                ]
+              ) {
+                Deno.copyFileSync(join(stateDir, name), join(killed, name));
+              }
+              stop.abort(new Error("killed"));
+            }
+            return write(...args);
+          };
+          return batch;
+        },
+      });
+      try {
+        await assertRejects(() =>
+          readModel.recover("", {
+            since,
+            admits: () => true,
+            signal: stop.signal,
+            entry: "interrupted_writer",
+          })
+        );
+      } finally {
+        await readModel.close();
+      }
+      assert(writes >= 5, `the rebuild wrote ${writes} files`);
+      const db = new DatabaseSync(join(killed, READ_MODEL_STATE_FILE));
+      try {
+        const done =
+          (db.prepare("SELECT COUNT(*) AS n FROM load_done").get() as {
+            n: number;
+          }).n;
+        assert(
+          done >= 4,
+          `${done} of the 4 files written before the kill marked`,
+        );
+      } finally {
+        db.close();
+      }
+    } finally {
+      await Deno.remove(killed, { recursive: true });
+    }
+  });
+});
+
+Deno.test("SqliteReadModel.catchUp: a base load fetches and writes its files a window at a time, so a command cut off keeps what it wrote (swamp-club#5234)", async () => {
+  await withEnv(async (env) => {
+    const events: string[] = [];
+    const storage = new PrefetchRecorder();
+    const prefetch = storage.prefetch.bind(storage);
+    storage.prefetch = (namespace, hashes, signal) => {
+      events.push(`fetch ${hashes.length}`);
+      return prefetch(namespace, hashes, signal);
+    };
+    const chunks = new ChunkStore(storage);
+    let seq = 0;
+    for (let i = 0; i < 6; i++) {
+      const blob = await chunks.write(
+        SOLO_NAMESPACE,
+        new Uint8Array(20_000).fill(i + 1),
+        signal(),
+      );
+      await env.append(++seq, "", [
+        await blobPut(`w${i}`, 1, blob),
+        versionOp(`w${i}`, 1),
+      ]);
+    }
+    await env.store.compactHistory(Number.MAX_SAFE_INTEGER);
+    const readModel = env.open({
+      chunkStore: chunks,
+      bootIdentity: () => Promise.resolve("boot-1"),
+      rebuildSteps: { writeWindow: 4 },
+      writeBatch: () => {
+        const batch = new DurableWriteBatch({ sync: false });
+        const write = batch.write.bind(batch);
+        batch.write = (...args) => {
+          events.push("write");
+          return write(...args);
+        };
+        return batch;
+      },
+    });
+    try {
+      await readModel.catchUp(signal());
+    } finally {
+      await readModel.close();
+    }
+    const fetches = events.flatMap((event, index) =>
+      event.startsWith("fetch") ? [index] : []
+    );
+    assert(fetches.length >= 2, events.join(", "));
+    assert(
+      events.slice(fetches[0], fetches[1]).includes("write"),
+      `a window is written before the next is fetched: ${events.join(", ")}`,
+    );
+    for (const index of fetches) {
+      assert(Number(events[index].split(" ")[1]) <= 4 * 2, events[index]);
+    }
+    for (let i = 0; i < 6; i++) {
+      assert(await readOrAbsent(env.contentPath("", `w${i}`, 1)) !== undefined);
+    }
+  });
+});
+
+Deno.test("SqliteReadModel.catchUp: a lazy base load killed without cleanup resumes past the files it already owed, owing only the rest, and lists no owed file as unsynced (swamp-club#5234)", async () => {
+  await withEnv(async (env) => {
+    const names = 30;
+    for (let i = 0; i < names; i++) {
+      const name = `n${String(i).padStart(2, "0")}`;
+      await env.append(i + 1, "", [
+        await savePut(name, 1),
+        versionOp(name, 1),
+        // written, not owed, and listed before the owed content beside it
+        await putOp({
+          intent: modelIntent({ kind: "data.save", name, version: 1 }),
+          key: RecordKey.create(
+            `data/${MODEL_TYPE.normalized}/${MODEL_ID}/${name}/1/note.txt`,
+          ),
+          inline: base64("note"),
+        }),
+      ]);
+    }
+    await env.store.compactHistory(Number.MAX_SAFE_INTEGER);
+    const stateDir = readModelStateDir(env.repoDir);
+    const killed = await Deno.makeTempDir({ prefix: "swamp-killed-lazy-" });
+    const files = [READ_MODEL_STATE_FILE, `${READ_MODEL_STATE_FILE}-wal`];
+    const options = {
+      lazyModelFiles: true,
+      // unpooled, so every file goes through the batch the kill counts
+      pooledWrites: 1,
+      bootIdentity: () => Promise.resolve("boot-1"),
+      rebuildSteps: { doneFlushMs: 0 },
+    };
+    try {
+      const stop = new AbortController();
+      let writes = 0;
+      const first = env.open({
+        ...options,
+        writeBatch: () => {
+          const batch = new DurableWriteBatch({ sync: false });
+          const write = batch.write.bind(batch);
+          batch.write = (...args) => {
+            if (++writes === 10) {
+              // what a killed process leaves: the state as it stands now
+              for (const name of files) {
+                Deno.copyFileSync(join(stateDir, name), join(killed, name));
+              }
+              stop.abort(new Error("killed"));
+            }
+            return write(...args);
+          };
+          return batch;
+        },
+      });
+      try {
+        // a stopped catch-up may end quietly; the kill is what counts
+        await first.catchUp(stop.signal).catch(() => {});
+      } finally {
+        await first.close();
+      }
+      assert(stop.signal.aborted, `the load wrote only ${writes} files`);
+      await Deno.remove(join(stateDir, `${READ_MODEL_STATE_FILE}-shm`))
+        .catch(() => {});
+      for (const name of files) {
+        Deno.copyFileSync(join(killed, name), join(stateDir, name));
+      }
+      const before = stateDb(env);
+      let owedBefore: number;
+      try {
+        owedBefore = (before.prepare("SELECT COUNT(*) AS n FROM owed_files")
+          .get() as { n: number }).n;
+      } finally {
+        before.close();
+      }
+      assert(owedBefore > 0, "the killed load had owed files");
+
+      const resumed = env.open(options);
+      try {
+        await withCapturedSpans(async (spans) => {
+          await resumed.catchUp(signal());
+          const load = findSpan(spans, "swamp.datastore.v3.readmodel.catchup");
+          assertEquals(
+            Number(load.attributes["swamp.datastore.v3.base_writes_owed"]) +
+              owedBefore,
+            names,
+            "the resumed load owed only what the killed one had not",
+          );
+        });
+        assertEquals(resumed.owedCount(), names);
+        assert(resumed.isComplete());
+      } finally {
+        await resumed.close();
+      }
+      const after = stateDb(env);
+      try {
+        assertEquals(
+          (after.prepare(
+            "SELECT COUNT(*) AS n FROM unsynced_keys AS u JOIN owed_files AS o " +
+              "ON o.namespace = u.namespace AND o.record_key = u.record_key",
+          ).get() as { n: number }).n,
+          0,
+        );
+      } finally {
+        after.close();
+      }
+      assertEquals(
+        env.catalogRows().map((row) => row[1]),
+        Array.from(
+          { length: names },
+          (_, i) => `n${String(i).padStart(2, "0")}`,
+        ),
+      );
+    } finally {
+      await Deno.remove(killed, { recursive: true });
+    }
+  });
+});
+
+Deno.test("SqliteReadModel.catchUp: a base load killed without cleanup keeps each unreadable file's record and resumes past it, asking for no missing chunk again (swamp-club#5234)", async () => {
+  await withEnv(async (env) => {
+    const storage = new MemoryStorage();
+    const chunks = new ChunkStore(storage);
+    const names = 20;
+    const missing = new Set<string>();
+    for (let i = 0; i < names; i++) {
+      const name = `u${String(i).padStart(2, "0")}`;
+      const blob = await chunks.write(
+        SOLO_NAMESPACE,
+        new Uint8Array(20_000).fill(i + 1),
+        signal(),
+      );
+      // every other file's body is gone from storage, so it cannot be read
+      if (i % 2 === 1) {
+        for (const hash of hashesOf(blob)) {
+          missing.add(hash);
+          for (const key of [...storage.chunks.keys()]) {
+            if (key.endsWith(`/${hash}`)) storage.chunks.delete(key);
+          }
+        }
+      }
+      await env.append(i + 1, "", [
+        await blobPut(name, 1, blob),
+        versionOp(name, 1),
+      ]);
+    }
+    await env.store.compactHistory(Number.MAX_SAFE_INTEGER);
+    const asked: string[] = [];
+    const get = storage.get.bind(storage);
+    storage.get = (namespace, sha256, signal) => {
+      if (missing.has(sha256)) asked.push(sha256);
+      return get(namespace, sha256, signal);
+    };
+    const stateDir = readModelStateDir(env.repoDir);
+    const killed = await Deno.makeTempDir({ prefix: "swamp-killed-unread-" });
+    const files = [READ_MODEL_STATE_FILE, `${READ_MODEL_STATE_FILE}-wal`];
+    const options = {
+      chunkStore: chunks,
+      pooledWrites: 1,
+      bootIdentity: () => Promise.resolve("boot-1"),
+      rebuildSteps: { doneFlushMs: 0 },
+    };
+    try {
+      const stop = new AbortController();
+      let writes = 0;
+      const first = env.open({
+        ...options,
+        writeBatch: () => {
+          const batch = new DurableWriteBatch({ sync: false });
+          const write = batch.write.bind(batch);
+          batch.write = (...args) => {
+            if (++writes === 6) {
+              // what a killed process leaves: the state as it stands now
+              for (const name of files) {
+                Deno.copyFileSync(join(stateDir, name), join(killed, name));
+              }
+              stop.abort(new Error("killed"));
+            }
+            return write(...args);
+          };
+          return batch;
+        },
+      });
+      try {
+        // a stopped catch-up may end quietly; the kill is what counts
+        await first.catchUp(stop.signal).catch(() => {});
+      } finally {
+        await first.close();
+      }
+      assert(stop.signal.aborted, `the load wrote only ${writes} files`);
+      await Deno.remove(join(stateDir, `${READ_MODEL_STATE_FILE}-shm`))
+        .catch(() => {});
+      for (const name of files) {
+        Deno.copyFileSync(join(killed, name), join(stateDir, name));
+      }
+      const before = stateDb(env);
+      let kept: string[];
+      try {
+        kept =
+          (before.prepare("SELECT chunk FROM unreadable_records").all() as {
+            chunk: string | null;
+          }[]).flatMap((row) => row.chunk === null ? [] : [row.chunk]);
+      } finally {
+        before.close();
+      }
+      assert(kept.length > 0, "the killed load kept unreadable records");
+
+      asked.length = 0;
+      const resumed = env.open(options);
+      try {
+        await resumed.catchUp(signal());
+        assert(resumed.isComplete());
+      } finally {
+        await resumed.close();
+      }
+      assertEquals(
+        asked.filter((hash) => kept.includes(hash)),
+        [],
+        "the resumed load asked again for a body it knew was missing",
+      );
+      const after = stateDb(env);
+      try {
+        assertEquals(
+          (after.prepare("SELECT COUNT(*) AS n FROM unreadable_records")
+            .get() as {
+              n: number;
+            }).n,
+          names / 2,
+        );
+      } finally {
+        after.close();
+      }
+      for (let i = 0; i < names; i += 2) {
+        const name = `u${String(i).padStart(2, "0")}`;
+        assert(await readOrAbsent(env.contentPath("", name, 1)) !== undefined);
+      }
+    } finally {
+      await Deno.remove(killed, { recursive: true });
     }
   });
 });

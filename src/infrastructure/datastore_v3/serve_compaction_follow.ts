@@ -36,6 +36,12 @@ const logger = getSwampLogger(["datastore", "v3", "follow"]);
 /** the most a command's exit waits on following serve's compaction */
 export const FOLLOW_COMPACTION_BUDGET_MS = 1_000;
 
+/**
+ * serve's base index arrives through whatever fronts serve, often slower than
+ * the install budget; that budget starts once the index is here
+ */
+export const BASE_INDEX_DEADLINE_MS = 5_000;
+
 /** serve folds hourly: an index that showed nothing to do is not asked again sooner */
 export const IDLE_RECHECK_MS = 10 * 60 * 1000;
 
@@ -86,6 +92,9 @@ export interface ServeCompactionFollowerOptions {
   readonly clock?: () => number;
   /** wall time, for when the index was last asked across commands */
   readonly now?: () => number;
+  readonly baseIndexDeadlineMs?: number;
+  /** a rebuild replaces the read model the installs are judged against */
+  readonly readModelRebuilding: () => boolean;
 }
 
 export interface FollowCompactionReport {
@@ -94,6 +103,8 @@ export interface FollowCompactionReport {
     | "below-threshold"
     | "recently-idle"
     | "busy"
+    | "rebuilding"
+    | "index-unavailable"
     | "followed";
   readonly installed: number;
   readonly deferred: number;
@@ -123,6 +134,8 @@ export class ServeCompactionFollower {
   readonly #tryLockCopy: () => Promise<() => Promise<void>>;
   readonly #clock: () => number;
   readonly #now: () => number;
+  readonly #baseIndexDeadlineMs: number;
+  readonly #readModelRebuilding: () => boolean;
 
   constructor(options: ServeCompactionFollowerOptions) {
     this.#client = options.client;
@@ -132,6 +145,9 @@ export class ServeCompactionFollower {
       (() => acquireV3WriterLock(options.copyDir, { maxWaitMs: 0 }));
     this.#clock = options.clock ?? (() => performance.now());
     this.#now = options.now ?? (() => Date.now());
+    this.#baseIndexDeadlineMs = options.baseIndexDeadlineMs ??
+      BASE_INDEX_DEADLINE_MS;
+    this.#readModelRebuilding = options.readModelRebuilding;
   }
 
   follow(
@@ -188,6 +204,7 @@ export class ServeCompactionFollower {
       budgetUsedMs: this.#clock() - started,
     });
     if (!this.#client.takesBaseDifference()) return empty("no-feature");
+    if (this.#readModelRebuilding()) return empty("rebuilding");
     if (
       await this.#commitStore.foldableCommits(FOLLOW_COMPACTION_THRESHOLD) <
         FOLLOW_COMPACTION_THRESHOLD
@@ -209,7 +226,8 @@ export class ServeCompactionFollower {
       throw error;
     }
     try {
-      const report = await this.#install(started, budgetMs, readModelCursor);
+      const report = await this.#install(budgetMs, readModelCursor) ??
+        empty("index-unavailable");
       const idle = report.installed === 0 && report.deferred === 0 &&
         report.staged === 0 && report.refused === 0;
       await this.#commitStore.setFollowState(
@@ -223,13 +241,23 @@ export class ServeCompactionFollower {
     }
   }
 
+  /** undefined when serve's index did not arrive: recorded as checked, idle */
   async #install(
-    started: number,
     budgetMs: number,
     readModelCursor: () => number,
-  ): Promise<FollowCompactionReport> {
+  ): Promise<FollowCompactionReport | undefined> {
+    let index;
+    try {
+      index = await this.#client.baseIndex(
+        AbortSignal.timeout(Math.max(1, this.#baseIndexDeadlineMs)),
+      );
+    } catch (error) {
+      logger
+        .debug`Serve's base index did not arrive; the copy follows its compaction at a later check: ${error}`;
+      return undefined;
+    }
+    const started = this.#clock();
     const signal = AbortSignal.timeout(Math.max(1, budgetMs));
-    const index = await this.#client.baseIndex(signal);
     const positions = await this.#commitStore.basePositions(this.#namespace);
     const staging = await this.#commitStore.stagedPartition();
     const candidates: Candidate[] = [];

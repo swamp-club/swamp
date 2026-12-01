@@ -122,9 +122,11 @@ import {
   type FileOwnership,
   type LiveRecordWriter,
   type LoadKey,
+  type LoadName,
   type LoadResume,
   type OwedFile,
   ReadModelState,
+  type RebuildReason,
   type RecordContent,
   REPLAY_PENDING,
   type ShownOutputs,
@@ -158,6 +160,7 @@ import { writerInstance } from "./writer_instance.ts";
 import { isNetworkFailure } from "./network_failure.ts";
 import { TimeSlice } from "../persistence/scan_permits.ts";
 import { OrderedLookahead } from "./ordered_lookahead.ts";
+import { RebuildProgress } from "./rebuild_progress.ts";
 
 export const UNSYNCED_SYNC_BATCH = 500;
 
@@ -255,6 +258,36 @@ const LOAD_DONE_FLUSH = 256;
 /** names a base load holds in memory before committing their catalog rows */
 const BASE_CATALOG_NAMES = 1_000;
 const BASE_STAGE_ENTRIES = 5_000;
+/** how long a resumable sweep's removals run before its place is kept */
+const SWEEP_CHECKPOINT_MS = 2_000;
+/** a killed command runs no cleanup, so done marks also flush on a timer */
+const DONE_FLUSH_MS = 1_000;
+/** base files fetched together before they are written */
+const BASE_WRITE_WINDOW = 1_000;
+
+/** a walk in name order that skips what an earlier walk finished */
+interface OrderedWalk {
+  /** the key segments of the last directory an earlier walk finished */
+  readonly after?: readonly string[];
+  completed(segments: readonly string[]): Promise<void>;
+}
+
+/** by UTF-16 code unit, which is all a resumed walk needs: the same each time */
+function compareNames(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function isPrefixOf(
+  prefix: readonly string[],
+  full: readonly string[],
+): boolean {
+  return prefix.length < full.length &&
+    prefix.every((segment, index) => segment === full[index]);
+}
+
+function catalogNameKey(name: LoadName): string {
+  return JSON.stringify([name.namespace, name.partition, name.name]);
+}
 
 export { CATALOG_V3_FILE };
 
@@ -400,6 +433,14 @@ export interface SqliteReadModelOptions {
   readonly syncFile?: (path: string) => Promise<void>;
   readonly atRiskCopyBytes?: number;
   readonly recoverySliceMs?: number;
+  /** how a full rebuild sizes its durable steps; the defaults suit a real copy */
+  readonly rebuildSteps?: {
+    readonly stageEntries?: number;
+    readonly catalogNames?: number;
+    readonly sweepCheckpointMs?: number;
+    readonly doneFlushMs?: number;
+    readonly writeWindow?: number;
+  };
   readonly os?: typeof Deno.build.os;
   /**
    * false replays every commit in full from the start of the feed, as a
@@ -717,6 +758,11 @@ export class SqliteReadModel implements ReadModel {
   readonly #stateDir: string;
   readonly #pageSize: number;
   readonly #recoverySliceMs: number;
+  readonly #stageEntries: number;
+  readonly #catalogNames: number;
+  readonly #sweepCheckpointMs: number;
+  readonly #doneFlushMs: number;
+  readonly #writeWindow: number;
   readonly #catalog: ReadModelCatalog;
   readonly #state: ReadModelState;
   readonly #writeBatch: () => DurableWriteBatch;
@@ -758,6 +804,8 @@ export class SqliteReadModel implements ReadModel {
    * for work the files hold; a root waiting on the recovery counts as open
    */
   #recovering = false;
+  /** set while a full rebuild runs, so its phases report how far they are */
+  #progress?: (phase: string, detail: string, fraction?: number) => void;
   readonly #recordsChanged:
     | ((namespace: string, keys: readonly string[]) => Promise<void>)
     | undefined;
@@ -836,6 +884,14 @@ export class SqliteReadModel implements ReadModel {
     this.#stateDir = options.stateDir;
     this.#pageSize = pageSize;
     this.#recoverySliceMs = options.recoverySliceMs ?? RECOVERY_SLICE_MS;
+    this.#stageEntries = options.rebuildSteps?.stageEntries ??
+      BASE_STAGE_ENTRIES;
+    this.#catalogNames = options.rebuildSteps?.catalogNames ??
+      BASE_CATALOG_NAMES;
+    this.#sweepCheckpointMs = options.rebuildSteps?.sweepCheckpointMs ??
+      SWEEP_CHECKPOINT_MS;
+    this.#doneFlushMs = options.rebuildSteps?.doneFlushMs ?? DONE_FLUSH_MS;
+    this.#writeWindow = options.rebuildSteps?.writeWindow ?? BASE_WRITE_WINDOW;
     const checkout = options.checkout;
     this.#checkout = checkout;
     // one filter for every catalog action, from commits and the compacted base
@@ -901,6 +957,11 @@ export class SqliteReadModel implements ReadModel {
       state.close();
       throw error;
     }
+  }
+
+  /** an unfinished full rebuild, which a later recovery resumes */
+  rebuildInProgress(): boolean {
+    return this.#state.rebuildInProgress() !== undefined;
   }
 
   cursor(): number {
@@ -1139,6 +1200,7 @@ export class SqliteReadModel implements ReadModel {
                 this.#sectionOpen.checksMs,
             }),
           });
+          let fallbackDetail: string | undefined;
           let fallback: RecoveryFallback | undefined = rebuild !== undefined
             ? (options.targeted === true ? "rebuild_in_progress" : undefined)
             : await this.#targetedFallback(options);
@@ -1161,6 +1223,7 @@ export class SqliteReadModel implements ReadModel {
               fallback = error instanceof TargetedRecoveryFallback
                 ? error.reason
                 : "error";
+              fallbackDetail = errorMessage(error);
               logger
                 .info`A targeted recovery could not finish (${
                 errorMessage(error)
@@ -1181,6 +1244,7 @@ export class SqliteReadModel implements ReadModel {
             rebuild,
             resuming,
             fallback,
+            fallbackDetail,
           );
         }),
       options.signal,
@@ -1767,10 +1831,15 @@ export class SqliteReadModel implements ReadModel {
     options: RecoverOptions,
     span: Span,
     rebuild:
-      | { readonly resumable: boolean; readonly since: number }
+      | {
+        readonly resumable: boolean;
+        readonly since: number;
+        readonly reason?: RebuildReason;
+      }
       | undefined,
     resuming: boolean,
     fallback: RecoveryFallback | undefined,
+    fallbackDetail?: string,
   ): Promise<string[]> {
     // a targeted attempt stopped just now must not clear the catalog
     options.signal.throwIfAborted();
@@ -1787,7 +1856,25 @@ export class SqliteReadModel implements ReadModel {
         ? {}
         : { "swamp.datastore.v3.readmodel.recover.fallback": fallback }),
     });
-    if (!resuming) {
+    // a rebuild started again keeps the reason the first one gave
+    const why: RebuildReason = rebuild?.reason !== undefined &&
+        (fallback === undefined || fallback === "rebuild_in_progress")
+      ? rebuild.reason
+      : {
+        reason: fallback ?? "unknown",
+        ...(fallbackDetail === undefined ? {} : { detail: fallbackDetail }),
+      };
+    span.setAttribute(
+      "swamp.datastore.v3.readmodel.recover.reason",
+      why.reason,
+    );
+    if (resuming) {
+      logger
+        .info`Resuming the local read model rebuild (started because ${why.reason})`;
+    } else {
+      logger.warn`Rebuilding the local read model because ${why.reason}${
+        why.detail === undefined ? "" : `: ${why.detail}`
+      }; a command cut short resumes it`;
       // Every namespace's rows are judged by this checkout's filter: the
       // replay below rebuilds every namespace, and a checkout writes one.
       const generation = await this.#clearCatalog(
@@ -1799,8 +1886,25 @@ export class SqliteReadModel implements ReadModel {
       this.#state.markRebuildStarted(
         options.entry === "interrupted_writer",
         options.since,
+        why,
       );
     }
+    const progress = new RebuildProgress((line) => logger.info`${line}`);
+    this.#progress = (phase, detail, fraction) =>
+      progress.report(phase, detail, fraction);
+    try {
+      return await this.#rebuildFrom(namespace, options, since, resuming);
+    } finally {
+      this.#progress = undefined;
+    }
+  }
+
+  async #rebuildFrom(
+    namespace: string,
+    options: RecoverOptions,
+    since: number,
+    resuming: boolean,
+  ): Promise<string[]> {
     // a resumed rebuild replays as the run it continues did
     if (resuming) this.#replaying = true;
     await withSpan(
@@ -1825,6 +1929,7 @@ export class SqliteReadModel implements ReadModel {
         this.#sweepUnowned(namespace, {
           ...options,
           since,
+          resumable: true,
         }),
     );
     this.#catalog.dirtyTracking?.()?.forgetAllDirty();
@@ -1923,17 +2028,13 @@ export class SqliteReadModel implements ReadModel {
         (ns === namespace && deadDirs.some((dir) => scopeCovers(dir, key))),
     );
     const dirty = tracking.dirtyNames();
-    this.#judgeNameShare(
-      new Set([
-        ...dirty.map(nameIdentity),
-        ...(options.droppedDirs ?? []).flatMap((dir) => {
-          const name = dataNameOfKey(dir);
-          return name === undefined
-            ? []
-            : [nameIdentity({ namespace, ...name })];
-        }),
-      ]).size,
-    );
+    this.#judgeNameShare([
+      ...dirty,
+      ...(options.droppedDirs ?? []).flatMap((dir) => {
+        const name = dataNameOfKey(dir);
+        return name === undefined ? [] : [{ namespace, ...name }];
+      }),
+    ]);
     const touchedRows = allRows.filter((row) =>
       row.namespace === namespace &&
       (options.instance === undefined || row.instance === options.instance)
@@ -2037,7 +2138,7 @@ export class SqliteReadModel implements ReadModel {
           }
         }
         boundedWalk = bounded?.walk;
-        this.#judgeNameShare(scope.nameCount);
+        this.#judgeNameShare(scope.names());
         scanSpan.setAttributes({
           "swamp.datastore.v3.readmodel.recover.files_listed": scan.listed.size,
           ...listedPerSubdir(scan.listed),
@@ -2329,14 +2430,32 @@ export class SqliteReadModel implements ReadModel {
     return { walk, missing };
   }
 
-  /** judged before the walk on the names already known, and again after it */
-  #judgeNameShare(touched: number): void {
+  /**
+   * judged before the walk on the names already known, and again after it; a
+   * full replay costs every file, so many names owning few of them stay targeted
+   */
+  #judgeNameShare(names: readonly CatalogNameKey[]): void {
+    const unique = new Map(names.map((name) => [nameIdentity(name), name]));
+    const touched = unique.size;
     if (touched <= TARGETED_NAMES_FLOOR) return;
     const liveNames = this.#state.liveNameCount();
-    if (touched > this.#targetedShare * Math.max(liveNames, 1)) {
+    if (touched <= this.#targetedShare * Math.max(liveNames, 1)) return;
+    const prefixes = new Map<string, string[]>();
+    for (const name of unique.values()) {
+      const list = prefixes.get(name.namespace) ?? [];
+      list.push(dataNamePrefix(name));
+      prefixes.set(name.namespace, list);
+    }
+    let owned = 0;
+    let present = 0;
+    for (const [namespace, list] of prefixes) {
+      owned += this.#state.presentKeyCountUnder(namespace, list);
+      present += this.#state.presentKeyCount(namespace);
+    }
+    if (owned > this.#targetedShare * Math.max(present, 1)) {
       throw new TargetedRecoveryFallback(
         "scope_too_large",
-        `${touched} data names touched against ${liveNames} the read model holds`,
+        `${touched} data names touched against ${liveNames} the read model holds, owning ${owned} of its ${present} files`,
       );
     }
   }
@@ -2980,8 +3099,13 @@ export class SqliteReadModel implements ReadModel {
       readonly admits: (key: string) => boolean;
       readonly signal: AbortSignal;
       readonly droppedDirs?: readonly string[];
+      /** a full rebuild's sweep, which removes as it walks and keeps its place */
+      readonly resumable?: boolean;
     },
   ): Promise<string[]> {
+    if (options.resumable === true) {
+      return await this.#sweepResumably(namespace, options);
+    }
     const { unowned } = await this.#scanSince(namespace, {
       ...options,
       owned: false,
@@ -3005,6 +3129,114 @@ export class SqliteReadModel implements ReadModel {
       batch.discard();
     }
     return removed;
+  }
+
+  /**
+   * walks in name order, removing each unowned file as it is found, and keeps
+   * the last directory walked whole once its removals are durable; whether a
+   * file is unowned turns on its own spellings alone, so the order is free
+   */
+  async #sweepResumably(
+    namespace: string,
+    options: {
+      readonly since: number;
+      readonly admits: (key: string) => boolean;
+      readonly signal: AbortSignal;
+      readonly droppedDirs?: readonly string[];
+    },
+  ): Promise<string[]> {
+    const after = this.#state.sweepCheckpoint();
+    if (after !== undefined) {
+      logger.info`Resuming the read model rebuild's sweep after ${
+        after.join("/")
+      }`;
+    }
+    const isUnowned = this.#unownedJudge(namespace, options);
+    const removed: string[] = [];
+    let checked = 0;
+    let walked: string[] | undefined;
+    let kept = performance.now();
+    const batch = new DurableWriteBatch();
+    try {
+      await this.#forEachMaterialisedFile(
+        namespace,
+        options.admits,
+        options.signal,
+        async (key, path, spellings) => {
+          checked++;
+          if (await isUnowned(key, path, spellings)) {
+            await this.#removeRecord(
+              namespace,
+              key,
+              path,
+              batch,
+              options.signal,
+              NO_COMMIT,
+            );
+            removed.push(key);
+          }
+          this.#progress?.(
+            "sweeping files no commit owns",
+            `${checked} files checked, ${removed.length} removed`,
+          );
+          return true;
+        },
+        undefined,
+        {
+          ...(after === undefined ? {} : { after }),
+          completed: async (segments) => {
+            walked = [...segments];
+            if (performance.now() - kept < this.#sweepCheckpointMs) return;
+            await batch.barrier();
+            this.#state.setSweepCheckpoint(walked);
+            kept = performance.now();
+          },
+        },
+      );
+      await batch.barrier();
+    } finally {
+      batch.discard();
+    }
+    return removed;
+  }
+
+  /** whether a walked file is one no commit owns that the sweep removes */
+  #unownedJudge(
+    namespace: string,
+    options: {
+      readonly since: number;
+      readonly droppedDirs?: readonly string[];
+    },
+  ): (
+    key: string,
+    path: string,
+    spellings: readonly string[],
+  ) => Promise<boolean> {
+    const droppedDirs = new Set(options.droppedDirs);
+    // One lookup per ancestor, so a unit that created many versions does
+    // not make the walk quadratic.
+    const inDroppedDir = (segments: readonly string[]) => {
+      for (let depth = segments.length - 1; depth > 0; depth--) {
+        if (droppedDirs.has(segments.slice(0, depth).join("/"))) return true;
+      }
+      return false;
+    };
+    return async (key, path, spellings) => {
+      if (
+        spellings.some((spelling) =>
+          this.#state.fileOwnership(namespace, spelling)?.present === true
+        )
+      ) {
+        return false;
+      }
+      const segments = key.split("/");
+      const composed = spellings[spellings.length - 1].split("/");
+      if (!inDroppedDir(segments) && !inDroppedDir(composed)) {
+        const modified = (await Deno.lstat(path)).mtime?.getTime();
+        if (modified === undefined || modified < options.since) return false;
+      }
+      return true;
+    };
   }
 
   /**
@@ -3099,9 +3331,11 @@ export class SqliteReadModel implements ReadModel {
       spellings: readonly string[],
     ) => Promise<boolean>,
     from?: { readonly dir: string; readonly segments: readonly string[] },
+    ordered?: OrderedWalk,
   ): Promise<void> {
     const root = this.#cacheRoot(namespace);
     const slice = new TimeSlice(signal, this.#recoverySliceMs);
+    const after = ordered?.after;
     const visit = async (
       dir: string,
       segments: readonly string[],
@@ -3113,11 +3347,24 @@ export class SqliteReadModel implements ReadModel {
         if (error instanceof Deno.errors.NotFound) return true;
         throw error;
       }
+      // names before the completed directory's on its path were walked whole
+      let cut: string | undefined;
+      if (ordered !== undefined) {
+        entries.sort((a, b) => compareNames(a.name, b.name));
+        if (after !== undefined && isPrefixOf(segments, after)) {
+          cut = after[segments.length];
+        }
+      }
       for (const entry of entries) {
         signal.throwIfAborted();
         if (slice.over) await slice.next();
         // A symlink is never followed or removed: the read model writes none.
         if (entry.isSymlink) continue;
+        if (cut !== undefined) {
+          const order = compareNames(entry.name, cut);
+          if (order < 0) continue;
+          if (order === 0 && segments.length + 1 === after!.length) continue;
+        }
         const path = join(dir, entry.name);
         const keySegments = [...segments, entry.name];
         const composed = keySegments.map((segment) => segment.normalize("NFC"));
@@ -3126,6 +3373,7 @@ export class SqliteReadModel implements ReadModel {
         }
         if (entry.isDirectory) {
           if (!await visit(path, keySegments)) return false;
+          await ordered?.completed(keySegments);
           continue;
         }
         if (!entry.isFile) continue;
@@ -3147,8 +3395,15 @@ export class SqliteReadModel implements ReadModel {
       await visit(from.dir, from.segments);
       return;
     }
-    for (const subdir of MATERIALISED_SUBDIRS) {
+    const subdirs = [...MATERIALISED_SUBDIRS];
+    if (ordered !== undefined) subdirs.sort(compareNames);
+    for (const subdir of subdirs) {
+      if (after !== undefined) {
+        const order = compareNames(subdir, after[0]);
+        if (order < 0 || (order === 0 && after.length === 1)) continue;
+      }
       if (!await visit(join(root, subdir), [subdir])) return;
+      await ordered?.completed([subdir]);
     }
   }
 
@@ -5215,13 +5470,35 @@ export class SqliteReadModel implements ReadModel {
   ): Promise<void> {
     const started = performance.now();
     let point: number | undefined;
+    const kept = this.#state.loadStage();
+    // an earlier attempt's staging stands only for the base it was reading
+    let resumeStage = kept !== undefined &&
+      kept.point === await this.#commitStore.compactionPoint();
+    if (kept !== undefined && resumeStage) {
+      span.setAttribute(
+        "swamp.datastore.v3.readmodel.load_base.resumed_stage",
+        kept.complete ? "complete" : "partial",
+      );
+      logger
+        .info`Resuming the read model rebuild's base load at position ${kept.point}${
+        kept.complete ? ", already staged" : ""
+      }`;
+    }
     for (let staged = false; !staged;) {
-      this.#state.beginLoad();
-      point = undefined;
       let after: string | undefined;
+      if (resumeStage && kept !== undefined) {
+        point = kept.point;
+        after = kept.next;
+        resumeStage = false;
+        if (kept.complete) break;
+      } else {
+        this.#state.beginLoad();
+        point = undefined;
+      }
       staged = true;
-      // a crash mid-staging restarts it, so a page need not commit alone
+      // only flushed pages count as staged: a crash re-reads from the last flush
       let held: CompactedBaseEntry[] = [];
+      let pages = 0;
       do {
         signal.throwIfAborted();
         const page = await this.#commitStore.readCompactedBase(
@@ -5237,9 +5514,14 @@ export class SqliteReadModel implements ReadModel {
         point = page.point;
         for (const entry of page.entries) held.push(entry);
         after = page.next;
-        if (held.length >= BASE_STAGE_ENTRIES || after === undefined) {
-          this.#state.stageBase(held);
+        pages++;
+        if (held.length >= this.#stageEntries || after === undefined) {
+          this.#state.stageBase(held, { point, next: after });
           held = [];
+          this.#progress?.(
+            "staging the base",
+            `${pages} pages read at position ${point}`,
+          );
         }
       } while (after !== undefined);
     }
@@ -5252,7 +5534,7 @@ export class SqliteReadModel implements ReadModel {
     const resume: LoadResume | undefined = this.#boot === undefined
       ? undefined
       : { point, boot: this.#boot };
-    const removals = this.#state.loadRemovals();
+    const removals = this.#state.loadRemovals(resume);
     const writes = this.#state.loadWrites(resume);
     span.setAttributes({
       "swamp.datastore.v3.readmodel.load_base.point": point,
@@ -5262,6 +5544,10 @@ export class SqliteReadModel implements ReadModel {
           undefined
         ? 0
         : this.#state.loadDoneCount(resume),
+      "swamp.datastore.v3.readmodel.load_base.resumed_removals": resume ===
+          undefined
+        ? 0
+        : this.#state.loadRemovedCount(resume),
     });
     this.#state.touchKeys([...removals, ...writes]);
     this.#stats?.bump("base_removals", removals.length);
@@ -5294,13 +5580,26 @@ export class SqliteReadModel implements ReadModel {
     const catalogStarted = performance.now();
     const names = this.#state.loadCatalogNames();
     this.#state.touchNames(names);
-    // a crash between groups leaves the load unfinished, and its retry
-    // rewrites every name
+    // a group is applied whole and committed before its checkpoint, so a crash
+    // between the two re-applies one group, which leaves the same rows
+    const applied = this.#state.loadStage();
+    let first = 0;
+    if (
+      applied !== undefined && applied.point === point &&
+      applied.catalogDone > 0 && applied.catalogDone <= names.length &&
+      catalogNameKey(names[applied.catalogDone - 1]) === applied.catalogLast
+    ) {
+      first = applied.catalogDone;
+    }
+    span.setAttribute(
+      "swamp.datastore.v3.readmodel.load_base.resumed_names",
+      first,
+    );
     const slice = new TimeSlice(signal, this.#recoverySliceMs);
-    for (let next = 0; next < names.length;) {
+    for (let next = first; next < names.length;) {
       this.#catalog.beginBatch();
       try {
-        const until = Math.min(names.length, next + BASE_CATALOG_NAMES);
+        const until = Math.min(names.length, next + this.#catalogNames);
         for (; next < until; next++) {
           signal.throwIfAborted();
           if (slice.over) await slice.next();
@@ -5321,6 +5620,12 @@ export class SqliteReadModel implements ReadModel {
           ]);
         }
         await this.#commitCatalog(signal);
+        this.#state.markCatalogApplied(next, catalogNameKey(names[next - 1]));
+        this.#progress?.(
+          "applying the catalog",
+          `${next} of ${names.length} names`,
+          next / names.length,
+        );
       } finally {
         this.#catalog.rollbackBatch();
       }
@@ -5366,24 +5671,42 @@ export class SqliteReadModel implements ReadModel {
     const unreadable: StoredUnreadableRecord[] = [];
     const skipped = new Set<string>();
     const done: LoadKey[] = [];
+    const removed: LoadKey[] = [];
     const owed: OwedFile[] = [];
+    const kept: StoredUnreadableRecord[] = [];
+    let landedCount = 0;
+    let flushed = performance.now();
     // a file joins the done list only once its own write has landed, pooled or
     // not, so the list never names one not yet in place
     const recordDone = (force: boolean) => {
-      if (force || owed.length >= LOAD_DONE_FLUSH) {
+      // what a done mark skips must be kept first: an owed file is never
+      // marked done without its debt
+      const due = force ||
+        (resume !== undefined &&
+          (performance.now() - flushed >= this.#doneFlushMs ||
+            done.length >= LOAD_DONE_FLUSH));
+      if (due || owed.length >= LOAD_DONE_FLUSH) {
         this.#state.oweFiles(owed);
         owed.length = 0;
       }
+      if (due || kept.length >= LOAD_DONE_FLUSH) {
+        this.#state.noteUnreadableAttempts(kept.splice(0));
+      }
       const written = this.#writtenBuffer;
       if (
-        written !== undefined && (force || written.length >= LOAD_DONE_FLUSH)
+        written !== undefined && (due || written.length >= LOAD_DONE_FLUSH)
       ) {
         this.#state.recordWrittenFiles(written.splice(0));
       }
       if (resume === undefined) return;
-      if (!force && done.length < LOAD_DONE_FLUSH) return;
+      if (due || removed.length >= LOAD_DONE_FLUSH) {
+        this.#state.markLoadRemoved(removed, resume);
+        removed.length = 0;
+      }
+      if (!due) return;
       this.#state.markLoadDone(done, resume);
       done.length = 0;
+      flushed = performance.now();
     };
     this.#pool = batch.syncs || this.#recovering || this.#pooledWrites < 2
       ? undefined
@@ -5402,9 +5725,35 @@ export class SqliteReadModel implements ReadModel {
         (key) => {
           done.push(key);
           recordDone(false);
+          landedCount++;
+          this.#progress?.(
+            "writing files",
+            `${landedCount} of ${writes.length} files`,
+            landedCount / writes.length,
+          );
         },
         (file) => {
           owed.push(file);
+          // settled once its debt is kept, which recordDone saves first
+          done.push({ namespace: file.namespace, record_key: file.recordKey });
+          recordDone(false);
+        },
+        (key, index) => {
+          removed.push(key);
+          recordDone(false);
+          this.#progress?.(
+            "removing files",
+            `${index + 1} of ${removals.length} files`,
+            (index + 1) / removals.length,
+          );
+        },
+        (record) => {
+          // settled once its unreadable record is kept, which recordDone saves first
+          kept.push(record);
+          done.push({
+            namespace: record.namespace,
+            record_key: record.recordKey,
+          });
           recordDone(false);
         },
       );
@@ -5438,8 +5787,11 @@ export class SqliteReadModel implements ReadModel {
     skipped: Set<string>,
     landed: (key: LoadKey) => void,
     owe: (file: OwedFile) => void,
+    gone: (key: LoadKey, index: number) => void,
+    unreadableKept: (record: StoredUnreadableRecord) => void,
   ): Promise<{ unreadable: StoredUnreadableRecord[]; skipped: Set<string> }> {
-    for (const { namespace, record_key } of removals) {
+    for (let index = 0; index < removals.length; index++) {
+      const { namespace, record_key } = removals[index];
       signal.throwIfAborted();
       const path = await this.#target(
         namespace,
@@ -5447,46 +5799,54 @@ export class SqliteReadModel implements ReadModel {
         false,
         "the compacted base",
       );
-      if (path === undefined) continue;
-      await this.#removeRecord(
-        namespace,
-        record_key,
-        path,
-        batch,
-        signal,
-        NO_COMMIT,
-      );
+      if (path !== undefined) {
+        await this.#removeRecord(
+          namespace,
+          record_key,
+          path,
+          batch,
+          signal,
+          NO_COMMIT,
+        );
+      }
+      gone({ namespace, record_key }, index);
     }
-    await this.#prefetchBaseChunks(writes, signal);
     const baseItem = (namespace: string, record_key: string): TargetItem => ({
       namespace,
       key: record_key,
       isPut: true,
       source: "the compacted base",
     });
-    this.#targets = this.#lookahead(
-      () =>
-        writes.map(({ namespace, record_key }) => ({
-          key: `${namespace}\0${record_key}`,
-          item: baseItem(namespace, record_key),
-        })),
-      signal,
-    );
-    try {
-      await this.#loadWrites(
-        writes,
-        batch,
+    // a window is fetched, then written, so a command cut off still keeps
+    // what it wrote rather than spending its time fetching for every file
+    for (let start = 0; start < writes.length; start += this.#writeWindow) {
+      const window = writes.slice(start, start + this.#writeWindow);
+      await this.#prefetchBaseChunks(window, signal);
+      this.#targets = this.#lookahead(
+        () =>
+          window.map(({ namespace, record_key }) => ({
+            key: `${namespace}\0${record_key}`,
+            item: baseItem(namespace, record_key),
+          })),
         signal,
-        unreadable,
-        skipped,
-        landed,
-        owe,
-        baseItem,
       );
-    } finally {
-      const targets = this.#targets;
-      this.#targets = undefined;
-      await targets?.settle();
+      try {
+        await this.#loadWrites(
+          window,
+          batch,
+          signal,
+          unreadable,
+          skipped,
+          landed,
+          owe,
+          baseItem,
+          unreadableKept,
+        );
+      } finally {
+        const targets = this.#targets;
+        this.#targets = undefined;
+        await targets?.settle();
+      }
     }
     return { unreadable, skipped };
   }
@@ -5500,6 +5860,7 @@ export class SqliteReadModel implements ReadModel {
     landed: (key: LoadKey) => void,
     owe: (file: OwedFile) => void,
     baseItem: (namespace: string, record_key: string) => TargetItem,
+    unreadableKept: (record: StoredUnreadableRecord) => void,
   ): Promise<void> {
     for (const { namespace, record_key } of writes) {
       signal.throwIfAborted();
@@ -5586,16 +5947,15 @@ export class SqliteReadModel implements ReadModel {
         ) {
           throw error;
         }
-        unreadable.push(
-          await this.#unreadable(
-            namespace,
-            record_key,
-            withAccess({ ...source, position: owner.mark }, content.access),
-            content.blob,
-            error,
-            signal,
-          ),
+        const record = await this.#unreadable(
+          namespace,
+          record_key,
+          withAccess({ ...source, position: owner.mark }, content.access),
+          content.blob,
+          error,
+          signal,
         );
+        unreadable.push(record);
         await this.#removeRecord(
           namespace,
           record_key,
@@ -5604,6 +5964,7 @@ export class SqliteReadModel implements ReadModel {
           signal,
           source,
         );
+        unreadableKept(record);
       }
     }
   }

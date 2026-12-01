@@ -282,6 +282,29 @@ const MIGRATIONS: readonly SqliteMigration[] = [
   ) STRICT, WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS owed_files_owner ON owed_files (namespace, owner, record_key);
   `,
+  // a full rebuild's progress, so an attempt a time limit kills is resumed by
+  // the next rather than started again; cleared once the load or rebuild ends
+  `
+  CREATE TABLE IF NOT EXISTS load_stage (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    point INTEGER NOT NULL,
+    next TEXT,
+    complete INTEGER NOT NULL,
+    catalog_done INTEGER NOT NULL DEFAULT 0,
+    catalog_last TEXT
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS load_removed (
+    namespace TEXT NOT NULL,
+    record_key TEXT NOT NULL,
+    point INTEGER NOT NULL,
+    boot TEXT NOT NULL,
+    PRIMARY KEY (namespace, record_key)
+  ) STRICT, WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS rebuild_progress (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  ) STRICT, WITHOUT ROWID;
+  `,
 ];
 
 export type { FileOwnership };
@@ -355,6 +378,22 @@ export interface ShownOutputs {
 export interface LoadResume {
   readonly point: number;
   readonly boot: string;
+}
+
+/** how far an earlier attempt staged the base at point, and applied its catalog */
+export interface LoadStage {
+  readonly point: number;
+  /** the page cursor to read next; undefined once the base is staged whole */
+  readonly next: string | undefined;
+  readonly complete: boolean;
+  readonly catalogDone: number;
+  readonly catalogLast: string | undefined;
+}
+
+/** why a full rebuild began, kept so a killed attempt's reason survives it */
+export interface RebuildReason {
+  readonly reason: string;
+  readonly detail?: string;
 }
 
 export interface LoadName {
@@ -645,28 +684,75 @@ export class ReadModelState {
    * only an interrupted writer's rebuild resumes, since any other was for a
    * view or log the next recovery may no longer have
    */
-  markRebuildStarted(resumable: boolean, since: number): void {
+  markRebuildStarted(
+    resumable: boolean,
+    since: number,
+    why?: RebuildReason,
+  ): void {
     this.#transaction(() => {
       this.#upsertMeta.run("recovery_rebuild", resumable ? 1 : 2);
       this.#upsertMeta.run("recovery_rebuild_since", since);
+      this.#db.exec("DELETE FROM rebuild_progress;");
+      if (why !== undefined) {
+        this.#setRebuildProgress("reason", why.reason);
+        if (why.detail !== undefined) {
+          this.#setRebuildProgress("detail", why.detail);
+        }
+      }
     });
   }
 
   rebuildInProgress():
-    | { readonly resumable: boolean; readonly since: number }
+    | {
+      readonly resumable: boolean;
+      readonly since: number;
+      readonly reason?: RebuildReason;
+    }
     | undefined {
     const flag = this.#meta("recovery_rebuild");
     if (flag === undefined) return undefined;
+    const reason = this.#rebuildProgress("reason");
+    const detail = this.#rebuildProgress("detail");
     return {
       resumable: flag === 1,
       since: this.#meta("recovery_rebuild_since") ?? 0,
+      ...(reason === undefined ? {} : {
+        reason: { reason, ...(detail === undefined ? {} : { detail }) },
+      }),
     };
   }
 
   clearRebuild(): void {
-    this.#db.exec(
-      "DELETE FROM meta WHERE key IN ('recovery_rebuild', 'recovery_rebuild_since');",
-    );
+    this.#transaction(() => {
+      this.#db.exec(
+        "DELETE FROM meta WHERE key IN ('recovery_rebuild', 'recovery_rebuild_since'); DELETE FROM rebuild_progress;",
+      );
+    });
+  }
+
+  /** the last subtree a full rebuild's sweep finished, as its key segments */
+  sweepCheckpoint(): string[] | undefined {
+    const value = this.#rebuildProgress("sweep_after");
+    return value === undefined ? undefined : JSON.parse(value) as string[];
+  }
+
+  setSweepCheckpoint(segments: readonly string[]): void {
+    this.#setRebuildProgress("sweep_after", JSON.stringify(segments));
+  }
+
+  #rebuildProgress(key: string): string | undefined {
+    this.#requireOpen();
+    const row = this.#db.prepare(
+      "SELECT value FROM rebuild_progress WHERE key = ?",
+    ).get(key) as { value: string } | undefined;
+    return row?.value;
+  }
+
+  #setRebuildProgress(key: string, value: string): void {
+    this.#requireOpen();
+    this.#db.prepare(
+      "INSERT INTO rebuild_progress (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+    ).run(key, value);
   }
 
   filterInputs(): string | undefined {
@@ -1220,8 +1306,17 @@ export class ReadModelState {
             "SELECT namespace, record_key FROM unsynced_keys;",
         );
       }
+      // an unreadable file is done only while its record stands
+      this.#db.exec(
+        "DELETE FROM load_done WHERE EXISTS (SELECT 1 FROM unreadable_records AS u " +
+          "WHERE u.namespace = load_done.namespace AND u.record_key = load_done.record_key);",
+      );
       this.#db.exec(
         "DELETE FROM partition_progress; DELETE FROM live_records; DELETE FROM data_versions; DELETE FROM materialised_keys; DELETE FROM meta; DELETE FROM unsynced_keys; DELETE FROM unsynced_boot; DELETE FROM unreadable_records; DELETE FROM written_files;",
+      );
+      // a reset comes with a cleared catalog, so no applied name stands
+      this.#db.exec(
+        "UPDATE load_stage SET catalog_done = 0, catalog_last = NULL;",
       );
       this.#upsertMeta.run("catalog_generation", catalogGeneration);
       this.#upsertMeta.run("incomplete_pid", this.#pid);
@@ -1236,13 +1331,64 @@ export class ReadModelState {
     this.#transaction(() =>
       this.#db.exec(
         "DELETE FROM load_records; DELETE FROM load_versions; DELETE FROM load_catalog; " +
-          "DELETE FROM load_forwards; DELETE FROM load_files; DELETE FROM load_progress;",
+          "DELETE FROM load_forwards; DELETE FROM load_files; DELETE FROM load_progress; " +
+          "DELETE FROM load_stage; DELETE FROM load_removed;",
       )
     );
   }
 
-  stageBase(entries: readonly CompactedBaseEntry[]): void {
+  /** what an earlier attempt staged and applied, undefined when nothing is kept */
+  loadStage(): LoadStage | undefined {
+    this.#requireOpen();
+    const row = this.#db.prepare(
+      "SELECT point, next, complete, catalog_done, catalog_last FROM load_stage WHERE id = 1",
+    ).get() as
+      | {
+        point: number;
+        next: string | null;
+        complete: number;
+        catalog_done: number;
+        catalog_last: string | null;
+      }
+      | undefined;
+    if (row === undefined) return undefined;
+    return {
+      point: row.point,
+      next: row.next ?? undefined,
+      complete: row.complete === 1,
+      catalogDone: row.catalog_done,
+      catalogLast: row.catalog_last ?? undefined,
+    };
+  }
+
+  /** after the catalog has committed the names before index done */
+  markCatalogApplied(done: number, last: string): void {
+    this.#requireOpen();
+    this.#db.prepare(
+      "UPDATE load_stage SET catalog_done = ?, catalog_last = ? WHERE id = 1",
+    ).run(done, last);
+  }
+
+  /**
+   * stages entries and, in the same transaction, how far the base at point has
+   * been read, so a retry reads on from next rather than from the start
+   */
+  stageBase(
+    entries: readonly CompactedBaseEntry[],
+    checkpoint?: { readonly point: number; readonly next: string | undefined },
+  ): void {
     this.#transaction(() => {
+      if (checkpoint !== undefined) {
+        this.#db.prepare(
+          "INSERT INTO load_stage (id, point, next, complete) VALUES (1, ?, ?, ?) " +
+            "ON CONFLICT (id) DO UPDATE SET point = excluded.point, next = excluded.next, " +
+            "complete = excluded.complete",
+        ).run(
+          checkpoint.point,
+          checkpoint.next ?? null,
+          checkpoint.next === undefined ? 1 : 0,
+        );
+      }
       for (const entry of entries) {
         switch (entry.kind) {
           case "partition":
@@ -1309,14 +1455,41 @@ export class ReadModelState {
    * The files a load removes: those the state shows present, or an earlier
    * attempt touched, that the staged base does not show present.
    */
-  loadRemovals(): LoadKey[] {
+  loadRemovals(resume?: LoadResume): LoadKey[] {
     this.#requireOpen();
-    return this.#db.prepare(
+    const sql =
       "SELECT namespace, record_key FROM materialised_keys WHERE present = 1 " +
-        "UNION SELECT namespace, record_key FROM load_touched_keys " +
-        "EXCEPT SELECT namespace, record_key FROM load_files WHERE present = 1 " +
-        "ORDER BY 1, 2",
-    ).all() as unknown as LoadKey[];
+      "UNION SELECT namespace, record_key FROM load_touched_keys " +
+      "EXCEPT SELECT namespace, record_key FROM load_files WHERE present = 1";
+    if (resume === undefined) {
+      return this.#db.prepare(`${sql} ORDER BY 1, 2`)
+        .all() as unknown as LoadKey[];
+    }
+    return this.#db.prepare(
+      `${sql} EXCEPT SELECT namespace, record_key FROM load_removed ` +
+        "WHERE point = ? AND boot = ? ORDER BY 1, 2",
+    ).all(resume.point, resume.boot) as unknown as LoadKey[];
+  }
+
+  loadRemovedCount(resume: LoadResume): number {
+    this.#requireOpen();
+    return (this.#db.prepare(
+      "SELECT COUNT(*) AS n FROM load_removed WHERE point = ? AND boot = ?",
+    ).get(resume.point, resume.boot) as { n: number }).n;
+  }
+
+  /** only after the files are gone */
+  markLoadRemoved(files: readonly LoadKey[], resume: LoadResume): void {
+    if (files.length === 0) return;
+    this.#transaction(() => {
+      const insert = this.#db.prepare(
+        "INSERT INTO load_removed (namespace, record_key, point, boot) VALUES (?, ?, ?, ?) " +
+          "ON CONFLICT (namespace, record_key) DO UPDATE SET point = excluded.point, boot = excluded.boot",
+      );
+      for (const file of files) {
+        insert.run(file.namespace, file.record_key, resume.point, resume.boot);
+      }
+    });
   }
 
   /**
@@ -1523,18 +1696,30 @@ export class ReadModelState {
       for (const record of unreadable) this.#insertUnreadable(record);
       if (unsynced !== undefined) {
         // what an earlier attempt wrote is as unsynced as what this one wrote
-        const resumed = this.#db.prepare(
-          "INSERT OR IGNORE INTO unsynced_keys (namespace, record_key) " +
-            "SELECT namespace, record_key FROM load_done WHERE boot = ? AND point = ?",
-        ).run(unsynced.boot, point).changes;
+        const resumed = Number(
+          this.#db.prepare(
+            "INSERT OR IGNORE INTO unsynced_keys (namespace, record_key) " +
+              "SELECT d.namespace, d.record_key FROM load_done AS d WHERE d.boot = ? AND d.point = ? " +
+              // an owed file is not on disk, so a later boot has none to check
+              "AND NOT EXISTS (SELECT 1 FROM owed_files AS o WHERE o.namespace = d.namespace " +
+              "AND o.record_key = d.record_key)",
+          ).run(unsynced.boot, point).changes,
+        ) + Number(
+          this.#db.prepare(
+            "INSERT OR IGNORE INTO unsynced_keys (namespace, record_key) " +
+              "SELECT namespace, record_key FROM load_removed WHERE boot = ? AND point = ?",
+          ).run(unsynced.boot, point).changes,
+        );
         for (const { namespace, record_key } of unsynced.keys) {
           this.#insertUnsynced.run(namespace, record_key);
         }
-        if (unsynced.keys.length > 0 || Number(resumed) > 0) {
+        if (unsynced.keys.length > 0 || resumed > 0) {
           this.#upsertUnsyncedBoot.run(unsynced.boot);
         }
       }
-      this.#db.exec("DELETE FROM load_done;");
+      this.#db.exec(
+        "DELETE FROM load_done; DELETE FROM load_removed; DELETE FROM load_stage;",
+      );
       this.#upsertMeta.run("cursor", point);
       this.#upsertMeta.run("incomplete_pid", this.#pid);
     });
@@ -1701,6 +1886,21 @@ export class ReadModelState {
     return (this.#db.prepare(
       "SELECT COUNT(*) AS count FROM materialised_keys WHERE namespace = ? AND present = 1",
     ).get(namespace) as { count: number }).count;
+  }
+
+  /** present keys equal to or under each prefix, each a primary-key range */
+  presentKeyCountUnder(namespace: string, prefixes: readonly string[]): number {
+    this.#requireOpen();
+    const count = this.#db.prepare(
+      "SELECT COUNT(*) AS count FROM materialised_keys WHERE namespace = ? AND present = 1 AND (record_key = ? OR (record_key > ? AND record_key < ?))",
+    );
+    let total = 0;
+    for (const prefix of new Set(prefixes)) {
+      total += (count.get(namespace, prefix, `${prefix}/`, `${prefix}0`) as {
+        count: number;
+      }).count;
+    }
+    return total;
   }
 
   presentKeys(namespace: string): Set<string> {
