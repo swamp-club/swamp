@@ -23,6 +23,7 @@
  * the group stops both
  */
 
+import { unlockAndClose } from "../../persistence/unlock_and_close.ts";
 import { shouldIdleExit } from "../../../domain/datastore_v3/litestream_replication.ts";
 import {
   REPLICA_VERIFY_BACKSTOP_MS,
@@ -235,8 +236,7 @@ export async function runReplicationSupervisor(
     if (!await takeSupervisorLock(lock, deps)) return "another-supervisor";
     return await superviseHeld(paths, options, deps);
   } finally {
-    // Closing the file releases the lock.
-    lock.close();
+    unlockAndClose(lock);
   }
 }
 
@@ -346,7 +346,7 @@ async function superviseHeld(
         await cleanUp(paths);
         return "idle";
       } finally {
-        use.close();
+        unlockAndClose(use);
       }
     }
   } finally {
