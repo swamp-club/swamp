@@ -6611,8 +6611,11 @@ leave every checkout with the same records.
   - the compacted base's staging keeps its base point and page cursor in
     the same transaction as each staged batch, and is redone only when the
     base point has changed;
-  - base removals and writes are marked done for the base point and this
-    boot (an earlier boot's unsynced work is redone);
+  - base removals, writes and files owed lazily are marked done for the base
+    point and this boot (an earlier boot's unsynced work is redone), each
+    owed file's debt saved before its mark; a killed command runs no
+    cleanup, so marks are saved every second as well as every 256 files, and
+    the base is fetched and written 1,000 files at a time;
   - the catalog keeps how many names it has applied, each group committed
     before its place, and a reset of the state drops that place with the
     catalog it cleared;
