@@ -23,6 +23,7 @@ import type {
   NotSentReason,
   PromotionAction,
 } from "../../domain/promotion/promotion_plan.ts";
+import type { UnresolvedStepReference } from "../../domain/promotion/step_references.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
 import { userErrorFromSwampError } from "../../libswamp/errors.ts";
 import type { EventHandlers } from "../../libswamp/stream.ts";
@@ -51,12 +52,20 @@ const REASONS: Readonly<Record<NotSentReason, string>> = {
   vault_rule:
     "a sensitive argument holds something other than a vault reference",
   vault_needs_config: "its type needs config, so create it on the server",
-  unresolved_step_id: "a step names an id that resolves to nothing here",
+  unresolved_step_id:
+    "a step names an id that does not resolve to one item here",
   cannot_compare: "cannot be compared with the server's",
   server_version_newer: "the server's version is newer",
   existing_vault: "the server has a vault of this name and another type",
   type_differs: "the server's is of another type",
 };
+
+const UNRESOLVED: Readonly<Record<UnresolvedStepReference["reason"], string>> =
+  {
+    not_found: "names nothing",
+    ambiguous: "names more than one item",
+    unusable_name: "names an item whose name cannot stand for it",
+  };
 
 const INCOMPARABLE: Readonly<Record<IncomparableItem["reason"], string>> = {
   no_definition:
@@ -64,7 +73,7 @@ const INCOMPARABLE: Readonly<Record<IncomparableItem["reason"], string>> = {
   unparseable: "the server's does not parse",
   not_the_item_asked_for: "the server answered with another item",
   unresolved_step_id:
-    "a step on the server names an id that resolves to nothing there",
+    "a step on the server names an id that does not resolve to one item there",
   duplicated: "the server has more than one of this name",
   refused: "the server refused to show it",
 };
@@ -86,13 +95,15 @@ function detailLines(item: PromotedItem): string[] {
   ];
   return [
     ...item.refusedArguments.map((path) => `argument ${shown(path)}`),
-    ...steps.map(({ job, step, field, value }) =>
-      `job ${shown(job)}, step ${shown(step)}: ${field} ${shown(value)}`
+    ...steps.map(({ job, step, field, value, reason }) =>
+      `job ${shown(job)}, step ${shown(step)}: ${field} ${shown(value)} ${
+        UNRESOLVED[reason]
+      }`
     ),
     ...item.computedSteps.map(({ job, step, field }) =>
       `job ${shown(job)}, step ${
         shown(step)
-      }: ${field} is computed, so it is sent as written`
+      }: ${field} is computed, so it is compared as written`
     ),
     ...(item.addsSchedule
       ? ["adds a schedule, which would be paused once sent"]

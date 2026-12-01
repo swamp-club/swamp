@@ -113,7 +113,10 @@ Deno.test("workspacePromoteLines: names the arguments, steps and codes behind an
     }),
   ]));
   assertStringIncludes(out, "argument globalArguments.token");
-  assertStringIncludes(out, "job main, step run: modelIdOrName some-id");
+  assertStringIncludes(
+    out,
+    "job main, step run: modelIdOrName some-id names nothing",
+  );
   assertStringIncludes(out, "refused to show it (unauthorized)");
 });
 

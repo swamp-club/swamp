@@ -206,9 +206,8 @@ rule. It reads a vault's type from `vault.search` and the extensions from
 fails while a vault has no credentials. For a behavior or a workflow it needs
 the stored definition whole, and `model.get` and `workflow.get` leave fields out
 today, among them a behavior's `inputs` and `checks` and a workflow's
-`concurrency` and `vaults`
-(`src/libswamp/models/get.ts`, `src/libswamp/workflows/get.ts`). Both replies
-gain a `definition` field that holds it, when the request asks. `model.get`
+`concurrency` and `vaults` (`src/libswamp/models/get.ts`,
+`src/libswamp/workflows/get.ts`). Both replies gain a `definition` field that holds it, when the request asks. `model.get`
 leaves it out for a behavior [the check](#sensitive-arguments) refuses. Asked,
 `workflow.get` always adds it, except for an app. The fields it adds to a
 workflow, such as `concurrency` and `vaults`, name no value the reply masks,
