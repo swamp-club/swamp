@@ -450,7 +450,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
           typeof args.key === "string";
         if (byWait === byKey || (byWait && args.workflow !== undefined)) {
           return toolError(
-            "invalid_request: Give waitId, or workflow and key, not both.",
+            "invalid_request: Give either waitId, or both workflow and key.",
           );
         }
         const oversized = oversizedArgument(args.payload, "payload");
@@ -618,11 +618,12 @@ function refused(reply: Extract<ServeReply, { ok: false }>): McpToolResult {
     ? "The server could not answer; its log has the cause."
     : reply.message;
   const gate = reply.details?.gate;
-  return toolError(
-    `${reply.code}: ${message}${
-      isRecord(gate) ? ` (gate: job ${gate.job}, step ${gate.step})` : ""
-    }`,
-  );
+  const where = isRecord(gate)
+    ? ` (gate: ${
+      typeof gate.job === "string" ? `job ${gate.job}, ` : ""
+    }step ${gate.step})`
+    : "";
+  return toolError(`${reply.code}: ${message}${where}`);
 }
 
 const HIDDEN_RUN_CODES: ReadonlySet<string> = new Set([

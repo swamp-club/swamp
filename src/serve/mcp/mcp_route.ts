@@ -74,19 +74,14 @@ const MAX_MCP_BODY_BYTES = 1024 * 1024;
 const SERVER_FAILURE_TEXT =
   "The server could not answer; its log has the cause.";
 
-/** a forwarded start waits this long for this node's copy to hold the run */
-const FORWARDED_START_BARRIER_MS = 2_000;
+/** a forwarded write waits this long for this node's copy to hold its effect */
+const FORWARDED_BARRIER_MS = 2_000;
 
 const WRITE_TOOLS: ReadonlySet<string> = new Set(
   MCP_TOOLS.filter((tool) => !tool.annotations.readOnlyHint).map((tool) =>
     tool.name
   ),
 );
-
-const DETACHED_TOOLS: ReadonlySet<string> = new Set([
-  "workflow_run",
-  "workflow_resume",
-]);
 
 export interface McpRouteDeps {
   readonly ctx: ConnectionContext;
@@ -240,7 +235,12 @@ async function forwardWriteToLeader(
   sourceIp: string,
 ): Promise<Request | Response> {
   const { ctx } = deps;
-  if (ctx.followerGate?.role !== "follower" || req.method !== "POST") {
+  // with no leader to reach, the local path refuses after authentication, so
+  // an unauthenticated caller is never told where the leader is
+  if (
+    ctx.followerGate?.role !== "follower" || ctx.leaderLink === undefined ||
+    req.method !== "POST"
+  ) {
     return req;
   }
   const read = await readBodyWithLimit(req, MAX_MCP_BODY_BYTES);
@@ -252,8 +252,11 @@ async function forwardWriteToLeader(
   const tool = bytes === null ? undefined : writeToolCalled(bytes);
   if (tool === undefined) return replay;
   const headers = new Headers(req.headers);
+  // the leader trusts this header on a team forward, so a caller's own never goes on
+  headers.delete(OAUTH_ISSUER_HEADER);
   if (base !== null) headers.set(OAUTH_ISSUER_HEADER, base.issuer);
   const forwarding = followerHttpForward(
+    // any write type: only that a follower does not answer it matters here
     MCP_WRITE_REQUEST_TYPES[0],
     new Request(req.url, { method: "POST", headers, body: bytes }),
     { followerGate: ctx.followerGate, leaderLink: ctx.leaderLink },
@@ -263,12 +266,11 @@ async function forwardWriteToLeader(
   const response = await forwarding;
   if (response.ok && ctx.feedBarrier) {
     // a failed or slow barrier costs a stale local read, not the write's reply
-    const barrier = ctx.feedBarrier().catch(() => {});
-    if (DETACHED_TOOLS.has(tool)) {
-      await withDeadline(barrier, FORWARDED_START_BARRIER_MS);
-    } else {
-      await barrier;
-    }
+    // a JSON-RPC 200 may carry a refusal, so no write waits on it unbounded
+    await withDeadline(
+      ctx.feedBarrier().catch(() => {}),
+      FORWARDED_BARRIER_MS,
+    );
   }
   return response;
 }
@@ -412,7 +414,7 @@ async function dispatchServeRequest(
   // a write carries on past a disconnect, as on the action route
   const abandon = () => reply.close(1001, "client disconnected");
   if (!writes) call.signal.addEventListener("abort", abandon, { once: true });
-  // settled by the deadline or a frame; its catch and finally end it either way
+  // not awaited on purpose: its finally always settles the answer
   void (async () =>
     await (deps.dispatch ?? handleMessage)(
       socket,

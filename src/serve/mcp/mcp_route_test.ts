@@ -705,3 +705,40 @@ Deno.test("mcp route: the forwarded issuer sets the audience only on a team peer
     "http://127.0.0.1:8080/mcp",
   ]);
 });
+
+Deno.test("mcp route: on a follower with no sign-in base, a caller's own issuer header never reaches the leader", async () => {
+  const forwarded: Request[] = [];
+  const barrier = { waited: 0 };
+  const req = call("workflow_run", { workflow: "deploy" });
+  req.headers.set("x-swamp-oauth-issuer", "https://serve-b.acme.internal");
+  const response = await routeOf({
+    ctx: followerCtx(forwarded, barrier),
+    oauthBase: () => null,
+  }).handle(req, uniqueIp());
+  await response.body?.cancel();
+  assertEquals(forwarded.length, 1);
+  assertEquals(forwarded[0].headers.get("x-swamp-oauth-issuer"), null);
+});
+
+Deno.test("mcp route: on a follower with no leader link, a write is not forwarded and an unauthenticated caller learns nothing of the leader", async () => {
+  const response = await routeOf({
+    ctx: runningCtx({
+      followerGate: {
+        role: "follower",
+        leader: () => ({
+          instanceId: "leader-1",
+          address: "https://leader.acme.internal",
+        }),
+        isStale: () => false,
+      },
+    }),
+    authenticate: () =>
+      Promise.resolve({
+        ok: false,
+        error: "Unauthorized: invalid token",
+        reason: "secret-mismatch",
+      } as ServerTokenAuthResult),
+  }).handle(call("workflow_run", { workflow: "deploy" }), uniqueIp());
+  assertEquals(response.status, 401);
+  assertEquals((await response.text()).includes("leader.acme.internal"), false);
+});
