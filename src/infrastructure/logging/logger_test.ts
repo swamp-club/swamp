@@ -29,11 +29,14 @@ import {
   getSwampLogger,
   getWorkflowRunLogger,
   initializeLogging,
+  RELAYED_LOG_CATEGORY,
   setSystemPipeWidth,
 } from "./logger.ts";
 import { interactiveFormatter } from "./log_format.ts";
 import { runFileSink } from "./run_file_sink.ts";
 import { SecretRedactor } from "../../domain/secrets/mod.ts";
+import { withConsoleGuard } from "../../domain/models/console_guard.ts";
+import { shutdownLogs } from "../tracing/mod.ts";
 
 // Note: LogTape can only be configured once per process.
 // These tests are structured to work within that limitation.
@@ -736,5 +739,85 @@ Deno.test("initializeLogging: json mode without jsonLogLines still drops records
     assertEquals(capture.stderr, []);
   } finally {
     capture.restore();
+  }
+});
+
+Deno.test("initializeLogging: jsonLogLines keeps records on stdout and out of a running method's logs, secrets masked", async () => {
+  const capture = captureStreams();
+  const redactor = new SecretRedactor();
+  redactor.addSecret("line-secret-5297");
+  const handle = runFileSink.registerRedactor(redactor);
+  const logs: string[] = [];
+  try {
+    await initializeLogging({
+      jsonMode: true,
+      jsonLogLines: true,
+      _reset: true,
+      _logsConfig: { exporterKind: "none" },
+    });
+    await withConsoleGuard(
+      () => {
+        getSwampLogger(["serve"]).warn("token {token}", {
+          token: "line-secret-5297",
+        });
+      },
+      logs,
+      { jsonMode: true },
+    );
+    assertEquals(logs, []);
+    assertEquals(capture.stderr, []);
+    assertEquals(
+      capture.stdout.map((line) => JSON.parse(line).message),
+      ['token "***"'],
+    );
+  } finally {
+    runFileSink.unregisterRedactor(handle);
+    capture.restore();
+  }
+});
+
+Deno.test("initializeLogging: jsonLogLines with no reader on stdout drops the record", async () => {
+  const capture = captureStreams();
+  try {
+    await initializeLogging({
+      jsonMode: true,
+      jsonLogLines: true,
+      _reset: true,
+      _logsConfig: { exporterKind: "none" },
+    });
+    console.log = () => {
+      throw new Deno.errors.BrokenPipe("Broken pipe (os error 32)");
+    };
+    getSwampLogger(["serve"]).warn`nobody reads this`;
+    assertEquals(capture.stderr, []);
+  } finally {
+    capture.restore();
+  }
+});
+
+Deno.test("initializeLogging: a relayed record reaches the local sink and is not exported again", async () => {
+  for (const jsonMode of [false, true]) {
+    const capture = captureStreams();
+    try {
+      await initializeLogging({
+        jsonMode,
+        jsonLogLines: true,
+        _reset: true,
+        _logsConfig: { exporterKind: "console", useBatch: false },
+      });
+      getSwampLogger(RELAYED_LOG_CATEGORY).info`relayed-5297`;
+      getSwampLogger(["serve", "host", "child"]).info`exported-5297`;
+      await shutdownLogs();
+
+      const out = capture.stdout.join("\n");
+      const exported = capture.stderr.join("\n");
+      assertStringIncludes(out, "relayed-5297");
+      assertStringIncludes(out, "exported-5297");
+      assertStringIncludes(exported, "exported-5297");
+      assertEquals(exported.includes("relayed-5297"), false, exported);
+    } finally {
+      await shutdownLogs();
+      capture.restore();
+    }
   }
 });

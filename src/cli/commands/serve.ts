@@ -52,6 +52,7 @@ import {
   HOST_ADDRESS_FLAG,
   HOST_WORKSPACES_DIR_FLAG,
   HOSTED_WORKSPACE_FLAG,
+  JSON_LOG_LINES_FLAG,
   ROOT_ADDRESS_FLAG,
   ROOT_LISTENER_FLAG,
 } from "../../serve/host/serve_process.ts";
@@ -2309,6 +2310,12 @@ export const serveCommand = new Command()
   .option(
     HOSTED_WORKSPACE_FLAG,
     "This serve is a workspace a host runs, sharing its browser origin with other serves",
+    { hidden: true },
+  )
+  // read from the raw arguments before parsing: no serve.yaml key or env var
+  .option(
+    JSON_LOG_LINES_FLAG,
+    "With --json, write log records to stdout as JSON lines for the host to log",
     { hidden: true },
   )
   .option(

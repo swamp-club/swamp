@@ -51,6 +51,21 @@ Deno.test("readListening: returns the port and auth mode from the listening line
   assertEquals((await lines.read()).value, "after");
 });
 
+Deno.test("readListening: hands every line before the listening line to its caller, in order", async () => {
+  const others: string[] = [];
+  const lines = linesOf(bytes(
+    "first\n",
+    '{"status":"log","level":"warning","message":"early"}\n',
+    '{"status":"listening","port":7,"authMode":"none"}\n',
+    "after\n",
+  ));
+  await readListening(lines, (line) => others.push(line));
+  assertEquals(others, [
+    "first",
+    '{"status":"log","level":"warning","message":"early"}',
+  ]);
+});
+
 Deno.test("readListening: reads a line split across chunks", async () => {
   const lines = linesOf(
     bytes('{"status":"list', 'ening","po', 'rt":7,"authMode":"none"}\n'),
@@ -141,6 +156,7 @@ Deno.test("serveChildArgs: the flags the host adds to every child", () => {
     [
       "serve",
       "--json",
+      "--json-log-lines",
       "--host",
       "127.0.0.1",
       "--port",

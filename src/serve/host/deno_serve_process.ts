@@ -18,10 +18,14 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { serveIdKey } from "../../domain/serve/managed_serve.ts";
-import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
+import {
+  getSwampLogger,
+  RELAYED_LOG_CATEGORY,
+} from "../../infrastructure/logging/logger.ts";
 import { type ListenedServe, parseListeningLine } from "../listening_line.ts";
 import { swampInvocation } from "../swamp_invocation.ts";
 import { CHILD_HOSTNAME, childHttpClient } from "./child_client.ts";
+import { parseChildLogLine } from "./child_log_line.ts";
 import {
   type ServeChild,
   serveChildArgs,
@@ -30,15 +34,16 @@ import {
 } from "./serve_process.ts";
 
 const childLogger = getSwampLogger(["serve", "host", "child"]);
+const relayLogger = getSwampLogger(RELAYED_LOG_CATEGORY);
 
 export const READY_POLL_INTERVAL_MS = 250;
 const READY_ATTEMPT_TIMEOUT_MS = 2_000;
 const STDERR_TAIL_LINES = 20;
 // a child writing without newlines must not grow the host's memory
 export const MAX_LINE_CHARS = 8_192;
-// the last stderr lines explain an exit, but a grandchild holding the pipe
-// open must not hold the exit back
-const STDERR_SETTLE_MS = 1_000;
+// the last stderr lines explain an exit and the last records are still to be
+// logged, but a grandchild holding a pipe open must not hold the exit back
+const OUTPUT_SETTLE_MS = 1_000;
 
 export function linesOf(
   bytes: ReadableStream<Uint8Array>,
@@ -85,16 +90,28 @@ function withoutCr(line: string): string {
   return line.endsWith("\r") ? line.slice(0, -1) : line;
 }
 
-/** null when the stream ends before a listening line */
+/** null when the stream ends before a listening line; onOther gets every line before it */
 export async function readListening(
   lines: ReadableStreamDefaultReader<string>,
+  onOther: (line: string) => void = () => {},
 ): Promise<ListenedServe | null> {
   while (true) {
     const { value, done } = await lines.read();
     if (done) return null;
     const listened = parseListeningLine(value);
     if (listened !== null) return listened;
+    onOther(value);
   }
+}
+
+/** logs a child's log record at its own level; any other stdout line is dropped */
+export function relayChildLog(serve: string, line: string): void {
+  const record = parseChildLogLine(line);
+  if (record === null) return;
+  relayLogger[record.level]("{serve}: {message}", {
+    serve,
+    message: record.message,
+  });
 }
 
 /** true once /ready answers 200; false when the signal aborts first */
@@ -180,7 +197,13 @@ export const DENO_SERVE_PROCESS_PORT: ServeProcessPort = {
   },
 };
 
-function childOf(process: Deno.ChildProcess, serve: string): ServeChild {
+export function childOf(
+  process: Pick<
+    Deno.ChildProcess,
+    "stdin" | "stdout" | "stderr" | "status" | "kill"
+  >,
+  serve: string,
+): ServeChild {
   const stdin = process.stdin.getWriter();
   let stdinClosed: Promise<void> | undefined;
   const closeStdin = () => stdinClosed ??= stdin.close().catch(() => {});
@@ -203,8 +226,9 @@ function childOf(process: Deno.ChildProcess, serve: string): ServeChild {
   })();
 
   const stdoutLines = linesOf(process.stdout);
+  const onStdoutLine = (line: string) => relayChildLog(serve, line);
   const listening = (async () => {
-    const listened = await readListening(stdoutLines);
+    const listened = await readListening(stdoutLines, onStdoutLine);
     if (listened === null) throw new Error("serve exited before listening");
     return listened;
   })();
@@ -212,7 +236,11 @@ function childOf(process: Deno.ChildProcess, serve: string): ServeChild {
   const stdoutDrained = (async () => {
     try {
       await listening.catch(() => {});
-      while (!(await stdoutLines.read()).done) { /* discard */ }
+      while (true) {
+        const { value, done } = await stdoutLines.read();
+        if (done) return;
+        onStdoutLine(value);
+      }
     } catch {
       // Cancelled by release.
     }
@@ -229,7 +257,10 @@ function childOf(process: Deno.ChildProcess, serve: string): ServeChild {
   const exited = (async (): Promise<ServeChildExit> => {
     const result = await status;
     polling.abort();
-    await settlesWithin(stderrDrained, STDERR_SETTLE_MS);
+    await settlesWithin(
+      Promise.all([stderrDrained, stdoutDrained]),
+      OUTPUT_SETTLE_MS,
+    );
     return { code: exitCode(result), stderrTail: tail.lines() };
   })();
 
@@ -292,7 +323,10 @@ function unstartedChild(error: unknown): ServeChild {
   };
 }
 
-function signalQuietly(process: Deno.ChildProcess, signal: Deno.Signal): void {
+function signalQuietly(
+  process: Pick<Deno.ChildProcess, "kill">,
+  signal: Deno.Signal,
+): void {
   try {
     process.kill(signal);
   } catch {

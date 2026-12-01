@@ -55,6 +55,7 @@ export const HOST_ADDRESS_FLAG = "--host-address";
 export const ROOT_ADDRESS_FLAG = "--root-address";
 export const ROOT_LISTENER_FLAG = "--root-listener";
 export const HOSTED_WORKSPACE_FLAG = "--hosted-workspace";
+export const JSON_LOG_LINES_FLAG = "--json-log-lines";
 
 /** `code` is null when the child died by a signal or could not be spawned. */
 export interface ServeChildExit {
@@ -110,6 +111,7 @@ export function serveChildArgs(spec: ServeChildSpec): string[] {
   return [
     "serve",
     "--json",
+    JSON_LOG_LINES_FLAG,
     "--host",
     "127.0.0.1",
     "--port",
