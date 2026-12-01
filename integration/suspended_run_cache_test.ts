@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { basename, dirname, join } from "@std/path";
 import { Job } from "../src/domain/workflows/job.ts";
 import { Step } from "../src/domain/workflows/step.ts";
@@ -25,7 +25,14 @@ import { StepTask } from "../src/domain/workflows/step_task.ts";
 import { Workflow } from "../src/domain/workflows/workflow.ts";
 import { createWorkflowRunId } from "../src/domain/workflows/workflow_id.ts";
 import { WorkflowRun } from "../src/domain/workflows/workflow_run.ts";
-import { SUSPENDED_RUNS_REVALIDATE_MS } from "../src/infrastructure/persistence/suspended_run_cache.ts";
+import {
+  BULK_SCAN_SHARE,
+  withScanPermit,
+} from "../src/infrastructure/persistence/scan_permits.ts";
+import {
+  MAX_RECORD_CHECKS,
+  SUSPENDED_RUNS_REVALIDATE_MS,
+} from "../src/infrastructure/persistence/suspended_run_cache.ts";
 import {
   appendRunIndexLines,
   compactRunIndex,
@@ -281,6 +288,122 @@ Deno.test("suspended runs: many stale lines are corrected with one whole read of
       assertEquals(await c.suspended(), expected);
     });
     assertEquals(work.indexReads, 1);
+  });
+});
+
+type Checkout = ReturnType<typeof open>;
+
+/** more unchecked interrupted runs than one pass reads, then one stale line */
+async function saveBacklog(c: Checkout): Promise<WorkflowRun> {
+  for (let i = 0; i < MAX_RECORD_CHECKS + 6; i++) {
+    const run = started(c.workflow);
+    run.interrupt("test");
+    await c.save(run);
+  }
+  const run = await c.save(started(c.workflow));
+  const entry = (await readRunIndex(c.indexDir))!.entries[run.id];
+  run.suspend();
+  await c.save(run);
+  await appendRunIndexLines(c.indexDir, [{ id: run.id, entry }], {
+    create: false,
+  });
+  return run;
+}
+
+async function withRecordStats(
+  around: (stat: () => Promise<Deno.FileInfo>) => Promise<Deno.FileInfo>,
+  fn: () => Promise<unknown>,
+): Promise<void> {
+  const { stat } = Deno;
+  Deno.stat = (path) =>
+    basename(String(path)).endsWith(".yaml")
+      ? around(() => stat(path))
+      : stat(path);
+  try {
+    await fn();
+  } finally {
+    Deno.stat = stat;
+  }
+}
+
+Deno.test("suspended runs: a stale line is found on the third pass behind a backlog of interrupted runs", async () => {
+  await withCheckout("beside", async (c) => {
+    const run = await saveBacklog(c);
+    assertEquals(await c.suspended(), []);
+    assertEquals(await c.suspended(), []);
+    assertEquals(await c.suspended(), [run.id]);
+  });
+});
+
+Deno.test("suspended runs: a repair with a backlog half checked finds the stale line, and the passes after it read no record", async () => {
+  await withCheckout("beside", async (c) => {
+    const run = await saveBacklog(c);
+    assertEquals(await c.suspended(), []);
+    assertEquals(await c.suspended(), []);
+    await Deno.writeTextFile(getIndexPath(c.indexDir), '{"id":"torn\n', {
+      append: true,
+    });
+    assertEquals(await c.suspended(), [run.id]);
+    const work = await workOf(async () => {
+      for (let i = 0; i < 4; i++) assertEquals(await c.suspended(), [run.id]);
+    });
+    assertEquals(work.recordReads, 0);
+  });
+});
+
+Deno.test("suspended runs: a pass stats records under the bulk share of the scan permits", async () => {
+  await withCheckout("beside", async (c) => {
+    await saveBacklog(c);
+    await c.suspended();
+    let open = 0;
+    let peak = 0;
+    await withRecordStats(async (stat) => {
+      peak = Math.max(peak, ++open);
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        return await stat();
+      } finally {
+        open--;
+      }
+    }, () => c.suspended());
+    assert(peak > 1 && peak <= BULK_SCAN_SHARE, `${peak} open at once`);
+  });
+});
+
+Deno.test("suspended runs: a pass aborted while its stats wait for a permit rejects with the reason and stats no more", async () => {
+  await withCheckout("beside", async (c) => {
+    const run = await saveBacklog(c);
+    await c.suspended();
+    const release = Promise.withResolvers<void>();
+    const held = Array.from(
+      { length: BULK_SCAN_SHARE - 1 },
+      () => withScanPermit("bulk", () => release.promise),
+    );
+    try {
+      const abort = new AbortController();
+      let stats = 0;
+      await withRecordStats((stat) => {
+        stats++;
+        abort.abort(new DOMException("stopping", "AbortError"));
+        return stat();
+      }, () =>
+        assertRejects(
+          () =>
+            c.reader.findSummariesByStatus(
+              c.workflow.id,
+              "suspended",
+              abort.signal,
+            ),
+          DOMException,
+          "stopping",
+        ));
+      assertEquals(stats, 1);
+    } finally {
+      release.resolve();
+      await Promise.all(held);
+    }
+    await c.suspended();
+    assertEquals(await c.suspended(), [run.id]);
   });
 });
 

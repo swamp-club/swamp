@@ -95,6 +95,7 @@ function harness(
     loadError: undefined as Error | undefined,
     duringLoad: undefined as (() => void) | undefined,
     statError: undefined as Error | undefined,
+    duringStat: undefined as (() => void) | undefined,
   };
   let version = 1;
   const cache = new SuspendedRunCache({
@@ -128,6 +129,7 @@ function harness(
     },
     statRecord: (_workflowId, runId) => {
       world.stats.push(runId);
+      world.duringStat?.();
       if (world.statError) return Promise.reject(world.statError);
       return Promise.resolve(records.get(runId) ?? null);
     },
@@ -417,7 +419,7 @@ Deno.test("SuspendedRunCache: every stale line is corrected in one pass, and one
   h.world.correction = "corrected";
   h.seed(put(A, "suspended"), put(B, "suspended"), put(C, "suspended"));
   assertEquals(await h.ids(), [A, B, C]);
-  assertEquals([h.world.checks, h.world.loads], [[A, B, C], 2]);
+  assertEquals([h.world.checks, h.world.loads], [[A, C, B], 2]);
   assertEquals(h.world.batches, 1);
 
   const failing = harness();
@@ -455,6 +457,27 @@ Deno.test("SuspendedRunCache: a pass reads a bounded number of records, and the 
   const tails = h.world.tails;
   await h.ids();
   assertEquals(h.world.tails, tails);
+});
+
+Deno.test("SuspendedRunCache: the record reads of a pass go to pending and running runs first, then to the newest records", async () => {
+  const h = harness();
+  const backlog = Array.from(
+    { length: MAX_RECORD_CHECKS + 5 },
+    () => crypto.randomUUID() as string,
+  );
+  backlog.forEach((id, i) => {
+    h.seed(put(id, "interrupted"));
+    h.records.set(id, { mtimeMs: OLD + i, size: 1 });
+  });
+  h.seed(put(A, "running"), put(B, "pending"), put(C, "interrupted"));
+  h.records.set(A, { mtimeMs: OLD - 2, size: 1 });
+  h.records.set(B, { mtimeMs: OLD - 1, size: 1 });
+  h.records.set(C, { mtimeMs: OLD + 1_000, size: 1 });
+  for (let i = 0; i < 3; i++) await h.ids();
+  const newestFirst = [B, A, C, ...backlog.toReversed()];
+  assertEquals(h.world.checks, newestFirst.slice(0, MAX_RECORD_CHECKS));
+  await h.ids();
+  assertEquals(h.world.checks, newestFirst);
 });
 
 Deno.test("SuspendedRunCache: a whole read keeps what was checked, unless the run's line changed status", async () => {
@@ -504,6 +527,25 @@ Deno.test("SuspendedRunCache: a stat that fails does not fail the listing, and a
   await h.ids();
   await h.ids();
   assertEquals(h.world.checks, [B]);
+});
+
+Deno.test("SuspendedRunCache: a stat that fails once the read is aborted rejects with the reason", async () => {
+  for (const line of [put(B, "running"), { id: B, removed: true as const }]) {
+    const h = harness();
+    h.seed(put(A, "suspended"));
+    await h.ids();
+    h.append(line);
+    const abort = new AbortController();
+    h.world.statError = new Error("stale handle");
+    h.world.duringStat = () =>
+      abort.abort(new DOMException("stopping", "AbortError"));
+    await assertRejects(
+      () => h.cache.get(WF, abort.signal),
+      DOMException,
+      "stopping",
+    );
+    assertEquals(h.world.loads, 1);
+  }
 });
 
 Deno.test("SuspendedRunCache: a read overtaken by another reads the index whole", async () => {
