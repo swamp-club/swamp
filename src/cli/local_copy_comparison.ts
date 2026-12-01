@@ -21,7 +21,10 @@ import { walk } from "@std/fs";
 import { join, relative, SEPARATOR } from "@std/path";
 import { SYNC_TIMEOUT_ENV_VAR } from "../domain/datastore/datastore_config.ts";
 import type { DatastoreSyncService } from "../domain/datastore/datastore_sync_service.ts";
-import { assertSafePath } from "../infrastructure/persistence/safe_path.ts";
+import {
+  assertSafePath,
+  PathTraversalError,
+} from "../infrastructure/persistence/safe_path.ts";
 import { mapBounded } from "../infrastructure/persistence/scan_permits.ts";
 import {
   comparePathsBySegment,
@@ -100,7 +103,7 @@ export async function compareLocalCopy(
         }, signal),
       ]);
     },
-    `For a slow datastore, raise ${SYNC_TIMEOUT_ENV_VAR} or its syncTimeoutMs.`,
+    `For a slow datastore, raise its syncTimeoutMs, or ${SYNC_TIMEOUT_ENV_VAR} if it sets none.`,
   );
   return {
     status: "compared",
@@ -171,19 +174,19 @@ async function isSafe(path: string, boundary: string): Promise<boolean> {
   try {
     await assertSafePath(path, boundary);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    if (error instanceof PathTraversalError) return false;
+    throw error;
   }
 }
 
 async function readIfThere(path: string): Promise<Uint8Array | undefined> {
   try {
+    // Windows has no IsADirectory, so a read cannot tell a directory by its error
+    if (!(await Deno.stat(path)).isFile) return undefined;
     return await Deno.readFile(path);
   } catch (error) {
-    if (
-      error instanceof Deno.errors.NotFound ||
-      error instanceof Deno.errors.IsADirectory
-    ) return undefined;
+    if (error instanceof Deno.errors.NotFound) return undefined;
     throw error;
   }
 }

@@ -602,8 +602,8 @@ not send a file edited by hand, which the message says. A read that fails stops
 the command at once. A v3 workspace's copy catches up on any read, and config
 kept outside the datastore has nothing to compare with.
 
-A file startup
-reads that cannot be read stops it too, with an error that quotes none of it.
+A file startup reads that cannot be read stops it too, with an error that quotes
+none of it.
 
 A dry run exits 0 when it completes, whatever it found, and 1 when it stops. It
 changes no item and no record, and pulls no v2 datastore. A v3 workspace's local

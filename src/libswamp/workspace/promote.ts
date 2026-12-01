@@ -74,7 +74,6 @@ export interface LocalCopyReport {
   /** the config tier the paths are in; null unless compared */
   readonly directory: string | null;
   readonly differing: readonly string[];
-  /** not in the datastore */
   readonly missing: readonly string[];
 }
 

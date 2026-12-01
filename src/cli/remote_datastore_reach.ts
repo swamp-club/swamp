@@ -22,6 +22,9 @@ import { UserError } from "../domain/errors.ts";
 
 const REACH_TIMEOUT_MS = 30_000;
 
+/** a longer timer fires at once */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
 /** any key does: a missing one is an answer too */
 const PROBED_FILE = "config/upstream_extensions.json";
 
@@ -80,7 +83,7 @@ export async function withinDeadline<T>(
           );
           reject(late);
           controller.abort(late);
-        }, timeoutMs);
+        }, Math.min(timeoutMs, MAX_TIMER_MS));
       }),
     ]);
   } finally {

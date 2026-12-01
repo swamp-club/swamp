@@ -147,10 +147,11 @@ Deno.test("compareLocalCopy: asks for a bounded number of files at once", async 
     let now = 0;
     let most = 0;
     let total = 0;
+    const second = Promise.withResolvers<void>();
     await compareLocalCopy(copy(async () => {
-      total++;
+      if (++total === 2) second.resolve();
       most = Math.max(most, ++now);
-      await Promise.resolve();
+      await second.promise;
       now--;
       return encode("a");
     }));
@@ -214,6 +215,24 @@ Deno.test("compareLocalCopy: a link to a directory is left out, and an undefined
       copy(() => Promise.resolve(undefined as unknown as null)),
     );
     assertEquals(report.missing, ["models/a.yaml"]);
+  });
+});
+
+Deno.test("compareLocalCopy: a deadline too long for a timer is not one that has passed", async () => {
+  await withCopy({ "models/a.yaml": "a" }, async (copy) => {
+    const answer = Promise.withResolvers<Uint8Array>();
+    const asked = Promise.withResolvers<void>();
+    const report = compareLocalCopy(copy(() => {
+      asked.resolve();
+      return answer.promise;
+    }, { timeoutMs: 9_999_999_999 }));
+    await asked.promise;
+    // an overflowing timer would have fired within this many turns
+    for (let i = 0; i < 20; i++) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    }
+    answer.resolve(encode("a"));
+    assertEquals((await report).status, "compared");
   });
 });
 
