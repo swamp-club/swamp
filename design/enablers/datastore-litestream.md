@@ -1914,7 +1914,9 @@ A two-step workflow made 13 commits, each paying a full confirm.
 - A page of new changes fetches its chunks eight at a time into the member's
   cache before it applies them (`ChunkStore.prefetch`), and stops at the first
   failure, so a hung serve costs one timeout. A replay does not prefetch, as
-  it skips content a later change replaces.
+  it skips content a later change replaces. A bucket-backed serve, whose
+  storage has no prefetch, reads a page's chunks ahead 16 at a time in memory
+  instead (swamp-club#5221).
 
 `integration/serve_team_write_round_trips_test.ts` pins the requests a member
 sends: 8 for a small write (was 12), 9 for a chunked one (13), 31 for a two-step

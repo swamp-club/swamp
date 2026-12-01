@@ -129,7 +129,14 @@ export interface FollowerCopyFeed {
   silentAt?(): number | undefined;
   /** past silentAt on this leader and fence, not failed; absent, never held */
   silent?(leader: ServeLeader | undefined): boolean;
+  /** why /ready may count the leader silent; absent, it never is */
+  silenceReason?(): string | undefined;
 }
+
+/** why a team node's /ready answers 503, past the gates every node shares */
+export type ServeUnready =
+  | { readonly status: "lead_unconfirmed" }
+  | { readonly status: "feed_silent"; readonly reason: string };
 
 export interface ServeLeadershipDeps {
   readonly instanceId: string;
@@ -210,6 +217,9 @@ export class ServeLeadership {
    */
   #leadPending = false;
   #lastTakeAt: number | undefined;
+  /** from the holder's lapse read on the last follower tick; undefined when unread */
+  #eligibleAt: number | undefined;
+  #taking = false;
   #lostLead: Promise<void> | undefined;
   #leaseLost = false;
   #leadCheck: Promise<void> | undefined;
@@ -281,6 +291,34 @@ export class ServeLeadership {
   leadLost(): boolean {
     if (this.#lostLead !== undefined) return true;
     return this.#role === "leader" && this.#leaseLost;
+  }
+
+  /**
+   * a follower counts its leader silent only past the lease's lapse, when a
+   * follower takes over: one taking or holding the lease is never silent, so
+   * some node answers /ready while the lead changes hands
+   */
+  unreadyStatus(): ServeUnready | undefined {
+    if (this.#role === "leader") {
+      return this.leadUnconfirmed()
+        ? { status: "lead_unconfirmed" }
+        : undefined;
+    }
+    const silence = this.#deps.feed?.silenceReason?.();
+    const eligibleAt = this.#eligibleAt;
+    if (
+      silence === undefined || eligibleAt === undefined ||
+      this.#now() < eligibleAt
+    ) return undefined;
+    // a restore past the lapse ends in a take, as in #tickOnce
+    if (
+      this.#taking || this.#refreshing !== undefined ||
+      this.#deps.lease.holdsCurrent()
+    ) return undefined;
+    return {
+      status: "feed_silent",
+      reason: `${silence}, and its writer lease is past its lapse`,
+    };
   }
 
   isStale(): boolean {
@@ -457,6 +495,12 @@ export class ServeLeadership {
         Number.isFinite(expiresAt.value) && expiresAt.value > 0
       ? expiresAt.value
       : undefined;
+    // a released lease reads 0: takeable now
+    this.#eligibleAt = expiresAt.done && expiresAt.value === 0
+      ? start
+      : lapse === undefined
+      ? undefined
+      : lapse + LEASE_EXPIRY_MARGIN_MS;
     if (lapse !== undefined && lapse > start) {
       return {
         deadline: Math.min(tickEnd, lapse + LEASE_EXPIRY_MARGIN_MS),
@@ -588,9 +632,11 @@ export class ServeLeadership {
     );
     let taken: "writer" | "follower";
     const pending = this.#leadPending && lease.holdsCurrent();
+    this.#taking = true;
     try {
       taken = pending ? "writer" : await lease.take(follow.signal);
     } finally {
+      this.#taking = false;
       clearTimeout(followTimer);
     }
     const takeEndedAt = this.#now();

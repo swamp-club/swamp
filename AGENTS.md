@@ -141,8 +141,8 @@ a pre-PR gate — the verification workflows cover all of them.
 - Uses Cliffy for the command line; top-level commands load lazily through
   `src/cli/root_routes.ts`, never by a static import from startup code, and
   `data`, `workflow`, `behavior`, `model`, `model method`, `extension`, `vault`,
-  `datastore`, `access`, `access token`, `serve` and `serve workspace`
-  subcommands through their group's `*_routes.ts` table
+  `datastore`, `access`, `access token`, `serve`, `serve host` and
+  `serve workspace` subcommands through their group's `*_routes.ts` table
 - Uses Ink for interactive terminal UIs (search, TUI dashboard)
 - Uses LogTape for logging and non-interactive output (`"log"` mode)
 - Uses JSON for structured output (`"json"` mode via `--json`)
@@ -150,6 +150,8 @@ a pre-PR gate — the verification workflows cover all of them.
 - Start at `design/README.md` (the six primitives and the index) and
   `design/architecture.md` to understand the design
 
+- Serve's MCP endpoint lives in `src/serve/mcp/`, the only place the MCP SDK is
+  imported; see `design/surfaces/mcp.md`
 - Swamp apps run sandboxed and reach serve only through the broker; see
   `design/surfaces/apps.md` before changing what they can reach
 

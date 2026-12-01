@@ -71,6 +71,7 @@ import {
   COMMIT_STORE_SCHEMA_VERSION,
   CommitStoreTruncateRefusedError,
   ObservedBaseStaging,
+  readDatastoreOwnerStrict,
   RUN_PARTITIONS_SQL,
   SqliteCommitStore,
   type SqliteCommitStoreOptions,
@@ -1531,6 +1532,43 @@ Deno.test("SqliteCommitStore.owner: a store from before owners migrates with non
     );
     // A swamp at schema 9 would write past a claim it cannot see.
     assertGreater(COMMIT_STORE_SCHEMA_VERSION, 9);
+  });
+});
+
+Deno.test("readDatastoreOwnerStrict: reads none for an absent file or a store from before owners, and the claim once one is made", async () => {
+  await withTempDir(async (dir) => {
+    const path = join(dir, "commits.db");
+    assertEquals(readDatastoreOwnerStrict(path), undefined);
+    const store = SqliteCommitStore.open(path);
+    try {
+      assertEquals(readDatastoreOwnerStrict(path), undefined);
+      await store.claimOwner(1, owner());
+      // read while the writer still holds its connection open
+      assertEquals(
+        readDatastoreOwnerStrict(path)?.address,
+        "https://swamp.example.com",
+      );
+    } finally {
+      await store.close();
+    }
+    const db = new DatabaseSync(path);
+    try {
+      db.exec("DROP TABLE datastore_owner");
+    } finally {
+      db.close();
+    }
+    assertEquals(readDatastoreOwnerStrict(path), undefined);
+  });
+});
+
+Deno.test("readDatastoreOwnerStrict: a file that cannot be read as a store throws instead of reading no owner", async () => {
+  await withTempDir(async (dir) => {
+    const path = join(dir, "commits.db");
+    await Deno.writeTextFile(
+      path,
+      "not a sqlite database, long enough to be read as one",
+    );
+    assertThrows(() => readDatastoreOwnerStrict(path));
   });
 });
 

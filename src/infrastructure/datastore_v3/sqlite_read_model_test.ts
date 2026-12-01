@@ -29,6 +29,7 @@ import { waitFor } from "@swamp-club/swamp-testing";
 import { dirname, join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
 import { ChunkStore } from "../../domain/datastore_v3/chunk_store.ts";
+import { READ_AHEAD_CONCURRENCY } from "../../domain/datastore_v3/chunk_read_ahead.ts";
 import type { BlobRef } from "../../domain/datastore_v3/blob_ref.ts";
 import {
   dataVersionOp,
@@ -6916,6 +6917,212 @@ Deno.test("SqliteReadModel.catchUp: a base load killed without cleanup keeps eac
       }
     } finally {
       await Deno.remove(killed, { recursive: true });
+    }
+  });
+});
+
+/** a storage that cannot prefetch, whose gets take a moment and are counted */
+class SlowCountingStorage extends MemoryStorage {
+  readonly gets = new Map<string, number>();
+  inFlight = 0;
+  peak = 0;
+
+  override async get(namespace: string, sha256: string, signal: AbortSignal) {
+    this.gets.set(sha256, (this.gets.get(sha256) ?? 0) + 1);
+    this.inFlight++;
+    this.peak = Math.max(this.peak, this.inFlight);
+    try {
+      // a stand-in for a bucket round trip, so gets overlap when they can
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      return await super.get(namespace, sha256, signal);
+    } finally {
+      this.inFlight--;
+    }
+  }
+
+  totalGets(): number {
+    return [...this.gets.values()].reduce((a, b) => a + b, 0);
+  }
+
+  lose(sha256: string): void {
+    for (const key of [...this.chunks.keys()]) {
+      if (key.endsWith(`/${sha256}`)) this.chunks.delete(key);
+    }
+  }
+}
+
+async function slowBlobs(
+  env: Env,
+  storage: SlowCountingStorage,
+  count: number,
+): Promise<{ chunks: ChunkStore; blobs: BlobRef[] }> {
+  const chunks = new ChunkStore(storage);
+  const blobs: BlobRef[] = [];
+  for (let i = 0; i < count; i++) {
+    blobs.push(
+      await chunks.write(
+        SOLO_NAMESPACE,
+        new Uint8Array(20_000).fill(i % 251),
+        signal(),
+      ),
+    );
+  }
+  for (const [i, blob] of blobs.entries()) {
+    await env.append(i + 1, "", [
+      await blobPut(`item-${i}`, 1, blob),
+      versionOp(`item-${i}`, 1),
+    ]);
+  }
+  storage.gets.clear();
+  storage.peak = 0;
+  return { chunks, blobs };
+}
+
+Deno.test("SqliteReadModel.catchUp: on a storage without a prefetch of its own, a page's chunks are fetched several at a time, never past the read-ahead's bound (swamp-club#5221)", async () => {
+  await withEnv(async (env) => {
+    const storage = new SlowCountingStorage();
+    const { chunks, blobs } = await slowBlobs(env, storage, 40);
+    const readModel = env.open({ chunkStore: chunks });
+    try {
+      await readModel.catchUp(signal());
+    } finally {
+      await readModel.close();
+    }
+    assert(storage.peak > 1, `peak ${storage.peak}`);
+    assert(storage.peak <= READ_AHEAD_CONCURRENCY, `peak ${storage.peak}`);
+    assertEquals(storage.totalGets(), blobs.length);
+    for (let i = 0; i < blobs.length; i++) {
+      assertEquals(
+        (await Deno.readFile(env.contentPath("", `item-${i}`, 1))).length,
+        20_000,
+      );
+    }
+  });
+});
+
+Deno.test("SqliteReadModel.recover: a rebuild over an intact checkout on a storage without a prefetch of its own fetches no chunk (swamp-club#5221)", async () => {
+  await withEnv(async (env) => {
+    const storage = new SlowCountingStorage();
+    const { chunks } = await slowBlobs(env, storage, 10);
+    const readModel = env.open({ chunkStore: chunks });
+    try {
+      await readModel.catchUp(signal());
+      storage.gets.clear();
+      await readModel.recover("", {
+        since: 0,
+        admits: () => true,
+        signal: signal(),
+        entry: "rebuilt",
+      });
+    } finally {
+      await readModel.close();
+    }
+    assertEquals(storage.totalGets(), 0);
+  });
+});
+
+Deno.test("SqliteReadModel.catchUp: a chunk found missing is got once per run, every put naming it is still recorded unreadable, and the next run reads it again (swamp-club#5221)", async () => {
+  await withEnv(async (env) => {
+    const storage = new SlowCountingStorage();
+    const chunks = new ChunkStore(storage);
+    const lost = await chunks.write(
+      SOLO_NAMESPACE,
+      new Uint8Array(20_000).fill(7),
+      signal(),
+    );
+    const kept = await chunks.write(
+      SOLO_NAMESPACE,
+      new Uint8Array(20_000).fill(8),
+      signal(),
+    );
+    storage.lose(lost.sha256);
+    await env.append(1, "", [await blobPut("a", 1, lost), versionOp("a", 1)]);
+    await env.append(2, "", [await blobPut("b", 1, lost), versionOp("b", 1)]);
+    await env.append(3, "", [
+      await blobPut("c", 1, lost),
+      versionOp("c", 1),
+      await blobPut("d", 1, kept),
+      versionOp("d", 1),
+    ]);
+    storage.gets.clear();
+    const readModel = env.open({ chunkStore: chunks, pageSize: 1 });
+    try {
+      await readModel.catchUp(signal());
+      assertEquals(storage.gets.get(lost.sha256), 1);
+      for (const name of ["a", "b", "c"]) {
+        const record = await readModel.unreadableRecord(
+          "",
+          dataKey(name, 1).toString(),
+        );
+        assertEquals(record?.reason, "missing", name);
+        assertEquals(record?.chunk, lost.sha256, name);
+      }
+      assertEquals(
+        await readModel.unreadableRecord("", dataKey("d", 1).toString()),
+        undefined,
+      );
+      assertEquals(
+        (await Deno.readFile(env.contentPath("", "d", 1))).length,
+        20_000,
+      );
+
+      await env.append(4, "", [await blobPut("e", 1, lost), versionOp("e", 1)]);
+      await readModel.catchUp(signal());
+      assertEquals(storage.gets.get(lost.sha256), 2);
+      assertEquals(
+        (await readModel.unreadableRecord("", dataKey("e", 1).toString()))
+          ?.reason,
+        "missing",
+      );
+    } finally {
+      await readModel.close();
+    }
+  });
+});
+
+Deno.test("SqliteReadModel.catchUp: the unreadable retry reads a chunk again that this run found missing, so one stored since is found (swamp-club#5221)", async () => {
+  await withEnv(async (env) => {
+    const storage = new SlowCountingStorage();
+    const chunks = new ChunkStore(storage);
+    const late = await chunks.write(
+      SOLO_NAMESPACE,
+      new Uint8Array(20_000).fill(5),
+      signal(),
+    );
+    const stored = new Map(
+      [...storage.chunks].filter(([key]) => key.endsWith(`/${late.sha256}`)),
+    );
+    storage.lose(late.sha256);
+    let now = new Date("2026-11-30T00:00:00Z");
+    const readModel = env.open({ chunkStore: chunks, clock: () => now });
+    try {
+      await env.append(1, "", [await blobPut("a", 1, late), versionOp("a", 1)]);
+      await readModel.catchUp(signal());
+      const key = dataKey("a", 1).toString();
+      assert(await readModel.unreadableRecord("", key) !== undefined);
+
+      now = new Date(now.getTime() + 2 * 60 * 60 * 1000);
+      // the next read of the chunk finds it missing, and it is stored at once
+      const get = storage.get.bind(storage);
+      let missedOnce = false;
+      storage.get = async (namespace, sha256, getSignal) => {
+        if (sha256 === late.sha256 && !missedOnce) {
+          missedOnce = true;
+          for (const [k, v] of stored) storage.chunks.set(k, v);
+          return null;
+        }
+        return await get(namespace, sha256, getSignal);
+      };
+      await env.append(2, "", [await blobPut("b", 1, late), versionOp("b", 1)]);
+      await readModel.catchUp(signal());
+      assert(missedOnce);
+      assertEquals(await readModel.unreadableRecord("", key), undefined);
+      assertEquals(
+        (await Deno.readFile(env.contentPath("", "a", 1))).length,
+        20_000,
+      );
+    } finally {
+      await readModel.close();
     }
   });
 });

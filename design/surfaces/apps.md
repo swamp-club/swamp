@@ -381,7 +381,17 @@ relative path, so one React instance is shared.
 
 `app.yaml` names the platform it was built for: `platform: 1`, or `platform: "1.4"`
 for an app using something added in 1.4. Serve refuses an app whose platform it
-does not hold, or whose minimum minor is newer than its own, and says which.
+does not hold, or whose minimum minor is newer than its own, and says which:
+`app list` reports it as the app's `platformProblem` (the catalog's `problems`
+holds only unreadable apps), launch refuses it, and `app approve` refuses to
+enable it.
+
+Each read capability names the platform it arrived in (`CAPABILITY_PLATFORM` in
+`src/domain/apps/app_platform.ts`; `federation:read` is 1.6). An `app.yaml` that
+declares an older platform than a capability it names is warned about by `app
+build` and `app dev`, refused by `extension push`, and noted by `app list` as
+`declaredPlatformProblem`. Serve still runs such an app when it holds the
+platform, since only an older swamp would be misled by the claim.
 
 - Within a major the platform only adds. A dependency's patch or minor release
   ships in the next minor, in place, to every app on that major.

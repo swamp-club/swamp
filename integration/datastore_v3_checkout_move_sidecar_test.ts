@@ -33,6 +33,7 @@ import {
   commitCount,
   commitIn,
   killSidecarAtTeardown,
+  LONG_IDLE,
   presenceOf,
   SIDECAR_TESTS_IGNORED,
   withReplicationEnv,
@@ -76,6 +77,6 @@ Deno.test({
       } finally {
         for (const pid of pids) killSidecarAtTeardown(pid);
       }
-    });
+    }, { timings: LONG_IDLE });
   },
 });

@@ -377,6 +377,7 @@ const BUNDLED_SKILLS: SkillInfo[] = [
   },
   { relativePath: "swamp/references/serve/guide.md", name: "swamp" },
   { relativePath: "swamp/references/serve/federation.md", name: "swamp" },
+  { relativePath: "swamp/references/serve/host.md", name: "swamp" },
   { relativePath: "swamp/references/serve/team-mode.md", name: "swamp" },
   {
     relativePath: "swamp/references/serve/dashboard-theme.md",

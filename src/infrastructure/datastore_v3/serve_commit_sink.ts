@@ -35,7 +35,10 @@ import type { DatastoreStorage } from "../../domain/datastore/datastore_storage.
 import type { StreamedBody } from "./serve_chunk_upload.ts";
 import type { PartitionKey } from "../../domain/datastore_v3/partition_key.ts";
 import { CommitRejectedError } from "../../domain/datastore_v3/partition.ts";
-import { ServeNotLeaderError } from "../../domain/datastore_v3/serve_leader.ts";
+import {
+  ServeFollowerBehindError,
+  ServeNotLeaderError,
+} from "../../domain/datastore_v3/serve_leader.ts";
 import {
   CommitNotTriedError,
   CommitQueuedOfflineError,
@@ -63,7 +66,10 @@ import {
   type CommitReply,
   MAX_BATCH_COMMITS,
   type ServeDatastoreClient,
+  serveUnreachableLatched,
 } from "./serve_datastore_client.ts";
+import { SERVE_TAKEOVER_RIDE_OUT_MS } from "./serve_request_deadlines.ts";
+import { processRuntimeSlot } from "../runtime/process_runtime.ts";
 
 import {
   ChunkNotCachedError,
@@ -111,6 +117,50 @@ export const SERVE_SEQ_GAP_ATTEMPTS = 8;
 
 /** a may-land is re-sent this many times, each under the client's response deadline */
 export const MAY_LAND_RESENDS = 2;
+
+const FIRST_RIDE_OUT_WAIT_MS = 1_000;
+const MAX_RIDE_OUT_WAIT_MS = 8_000;
+
+const rideOutState = processRuntimeSlot<{
+  budgetMsForTesting: number | undefined;
+}>(() => ({ budgetMsForTesting: undefined }));
+
+/** undefined restores the default; 0 fails a takeover-shaped send at once */
+export function setServeTakeoverRideOutForTesting(
+  ms: number | undefined,
+): void {
+  rideOutState().budgetMsForTesting = ms;
+}
+
+/**
+ * serve refused a send the way a takeover refuses it, so the same envelope may
+ * go again: serve answers a txnId it already landed with that commit's seq
+ */
+export function ridesTakeover(error: unknown): boolean {
+  // a send serve never answered ends the command, never sent again blind
+  if (error instanceof ServeUnreachableError) return false;
+  return error instanceof ServeNotLeaderError ||
+    error instanceof ServeFollowerBehindError ||
+    error instanceof ServeCommitMayLandError;
+}
+
+function abortableWait(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 /** a cached chunk's open file, its size known before any byte is read */
 export interface CachedChunkFile extends StreamedBody {
@@ -179,6 +229,12 @@ export interface ServeCommitSinkOptions {
       readonly noteQueued: (txnId: string) => void;
     }
     | undefined;
+  /** how a send rides out a serve takeover; the clock and wait are a test's */
+  readonly takeoverRideOut?: {
+    readonly budgetMs?: number;
+    readonly now?: () => number;
+    readonly delay?: (ms: number, signal: AbortSignal) => Promise<void>;
+  };
 }
 
 /**
@@ -464,6 +520,48 @@ export function createServeCommitSink(
     }
   };
 
+  const rideOutNow = options.takeoverRideOut?.now ?? (() => performance.now());
+  const rideOutBudgetMs = (): number =>
+    options.takeoverRideOut?.budgetMs ?? rideOutState().budgetMsForTesting ??
+      SERVE_TAKEOVER_RIDE_OUT_MS;
+  /** a takeover-shaped failure that a send may still ride out */
+  const mayRideOut = (error: unknown, signal: AbortSignal): boolean =>
+    rideOutBudgetMs() > 0 && ridesTakeover(error) && !signal.aborted &&
+    sendsStopped === undefined && !serveUnreachableLatched(client.baseUrl);
+  const rideOutDelay = options.takeoverRideOut?.delay ?? abortableWait;
+
+  /**
+   * one send's ride-out: each takeover-shaped failure waits, then the same
+   * envelope goes again, until the budget runs out, the command is cancelled,
+   * or another send of the command found serve unreachable
+   */
+  const rideOut = (signal: AbortSignal) => {
+    let startedAt: number | undefined;
+    let wait = FIRST_RIDE_OUT_WAIT_MS;
+    let mayHaveRunBefore: { readonly error: unknown } | undefined;
+    return {
+      /** a send of this ride-out may have run, though the last did not */
+      mayHaveRunBefore: (last: unknown): unknown =>
+        mayHaveRunBefore !== undefined && !mayHaveRun(last)
+          ? mayHaveRunBefore.error
+          : undefined,
+      async again(error: unknown): Promise<boolean> {
+        if (!mayRideOut(error, signal)) return false;
+        startedAt ??= rideOutNow();
+        const left = rideOutBudgetMs() - (rideOutNow() - startedAt);
+        if (left <= 0) return false;
+        if (mayHaveRun(error)) mayHaveRunBefore ??= { error };
+        try {
+          await rideOutDelay(Math.min(wait, left), signal);
+        } catch {
+          return false;
+        }
+        wait = Math.min(wait * 2, MAX_RIDE_OUT_WAIT_MS);
+        return true;
+      },
+    };
+  };
+
   const forward = (
     commit: Commit,
     leaseId: string | undefined,
@@ -609,11 +707,17 @@ export function createServeCommitSink(
     const signal = options.signal();
     const envelope = envelopeOf(commit, leaseId);
     const refs = [...new Set(commit.chunkRefs())];
-    let chunks = prepared ?? await withSpan(
-      "swamp.datastore.v3.serve.carry_chunks",
-      {},
-      () => carried(commit, refs),
-    );
+    const ride = rideOut(signal);
+    let chunks: CommitChunk[] = [];
+    // a re-send asks serve again which chunks it lacks: it may hold them now
+    const carry = async (first: boolean): Promise<void> => {
+      chunks = [];
+      chunks = first && prepared !== undefined ? prepared : await withSpan(
+        "swamp.datastore.v3.serve.carry_chunks",
+        {},
+        () => carried(commit, refs),
+      );
+    };
     const post = async (): Promise<CommitReply> => {
       try {
         return await client.postCommit(
@@ -643,14 +747,12 @@ export function createServeCommitSink(
         );
       }
     };
-    let reply: CommitReply;
-    try {
+    const postMayLand = async (): Promise<CommitReply> => {
       // serve answers a landed txnId with its seq once confirmed, never
       // appending it twice, so a may-land is asked again before it fails
       for (let resends = MAY_LAND_RESENDS;; resends--) {
         try {
-          reply = await post();
-          break;
+          return await post();
         } catch (error) {
           if (!(error instanceof ServeCommitMayLandError)) throw error;
           noteMayLandAnswered(commit);
@@ -659,9 +761,25 @@ export function createServeCommitSink(
           throw error;
         }
       }
-    } catch (error) {
-      noteCarriedFailure(commit, chunks.length, error);
-      throw await refusedWith(commit, error, signal);
+    };
+    let reply: CommitReply;
+    for (let first = true;; first = false) {
+      try {
+        await carry(first);
+      } catch (error) {
+        if (await ride.again(error)) continue;
+        throw error;
+      }
+      try {
+        reply = await postMayLand();
+        break;
+      } catch (error) {
+        if (await ride.again(error)) continue;
+        const ranBefore = ride.mayHaveRunBefore(error);
+        if (ranBefore !== undefined) noteMayHaveRun(commit, ranBefore);
+        noteCarriedFailure(commit, chunks.length, error);
+        throw await refusedWith(commit, error, signal);
+      }
     }
     return await landedWith(commit, leaseId, reply, signal);
   };
@@ -833,6 +951,14 @@ export function createServeCommitSink(
         await sendAlone(waiting);
         return;
       }
+      // each goes alone under its own txnId, riding the takeover out
+      if (mayRideOut(error, signal)) {
+        if (mayHaveEnded) {
+          for (const entry of waiting) mayHaveRunTxns.add(entry.commit.txnId);
+        }
+        await sendAlone(waiting);
+        return;
+      }
       if (error instanceof ServeUnreachableError) {
         latchServeUnreachable(client.baseUrl, error);
       }
@@ -858,6 +984,11 @@ export function createServeCommitSink(
     // distinct partitions land together, so the copy's store shares
     // transactions; one partition's commits land in order
     const outcomes = batch.outcomes;
+    // a commit refused the way a takeover refuses goes alone, with every one
+    // after it the batch did not try, in order
+    const takeoverAt = outcomes.findIndex((outcome) =>
+      outcome.kind === "refused" && mayRideOut(outcome.error, signal)
+    );
     const landedByPartition = new Map<string, number[]>();
     for (const [index, entry] of waiting.entries()) {
       if (outcomes[index].kind !== "landed") continue;
@@ -888,7 +1019,19 @@ export function createServeCommitSink(
         }
       }),
     );
+    if (takeoverAt !== -1) {
+      const refused = outcomes[takeoverAt];
+      if (refused.kind === "refused" && mayHaveRun(refused.error)) {
+        mayHaveRunTxns.add(waiting[takeoverAt].commit.txnId);
+      }
+      await sendAlone(
+        waiting.slice(takeoverAt).filter((_, offset) =>
+          outcomes[takeoverAt + offset].kind !== "landed"
+        ),
+      );
+    }
     for (const [index, entry] of waiting.entries()) {
+      if (takeoverAt !== -1 && index >= takeoverAt) continue;
       const outcome = outcomes[index];
       try {
         if (outcome.kind === "landed") {

@@ -132,3 +132,33 @@ Deno.test("serve admission rules: a team follower is held while its read model s
     /before\.handle === after\.handle && before\.resets === after\.resets/,
   );
 });
+
+Deno.test("serve admission rules: /ready asks a team node's leadership whether its lease is unconfirmed or its leader silent past the lapse, after every shared gate (swamp-club#5231)", async () => {
+  const ready = between(
+    await Deno.readTextFile(SERVE),
+    'new URL(req.url).pathname === "/ready"',
+    'status: "ready",',
+  );
+  const unready = ready.indexOf("serveLeadership?.unreadyStatus()");
+  assert(unready > 0, "/ready does not ask unreadyStatus()");
+  assertMatch(
+    ready,
+    /const unready = serveFollowerFeed !== undefined\s*\? serveLeadership\?\.unreadyStatus\(\)\s*: undefined;/,
+  );
+  for (
+    const gate of [
+      "if (!isReady)",
+      "readinessRefusal(admission)",
+      "leadLost()",
+      '"follower_broken"',
+    ]
+  ) {
+    const at = ready.indexOf(gate);
+    assert(at > 0, `/ready no longer checks ${gate}`);
+    assert(at < unready, `${gate} comes after unreadyStatus()`);
+  }
+  assertMatch(
+    ready,
+    /return Response\.json\(\{ \.\.\.unready, instanceId \}, \{ status: 503 \}\);/,
+  );
+});

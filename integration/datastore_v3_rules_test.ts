@@ -471,6 +471,7 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   "src/serve/datastore_locks.ts -> src/domain/datastore_v3/commit_store.ts",
   "src/serve/datastore_locks.ts -> src/domain/datastore_v3/partition_key.ts",
   "src/serve/datastore_locks.ts -> src/domain/datastore_v3/persisted_lease.ts",
+  "src/serve/datastore_locks.ts -> src/domain/datastore_v3/takeover_grace.ts",
   "src/serve/datastore_locks.ts -> src/domain/datastore_v3/writer_lease.ts",
   "src/cli/commands/datastore_lock.ts -> src/infrastructure/datastore_v3/serve_upstream_registry.ts",
   "src/cli/commands/datastore_status.ts -> src/infrastructure/datastore_v3/serve_upstream_registry.ts",
@@ -588,12 +589,12 @@ const CHECKPOINT = /wal_(?:auto)?checkpoint/i;
 const PINNED_V3_CHECKPOINTS: readonly string[] = [
   // A restored temp file, never replicated, checkpointed so it holds the whole
   // database before an install renames it into place.
-  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:4513",
+  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:4534",
   // Off on every open connection before this node's sidecar starts on a copy
   // a serve follower opened with the default.
-  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:4757",
+  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:4778",
   // Auto-checkpoint off on a copy Litestream replicates (swamp-club#3935).
-  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:4792",
+  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:4813",
 ];
 
 Deno.test("datastore v3: no v3 code forces or tunes a WAL checkpoint", async () => {

@@ -143,6 +143,34 @@ Deno.test("renderAppList: an app this swamp cannot serve says why", () => {
   assertStringIncludes(out, "Upgrade swamp.");
 });
 
+Deno.test("renderAppList: an app.yaml that claims too old a platform is noted, apart from the cannot-open line", () => {
+  const out = stripAnsiCode(captured(() =>
+    renderAppList("log", {
+      apps: [{
+        name: "@acme/cost",
+        title: "Cost",
+        state: "enabled",
+        origin: "local",
+        built: true,
+        dev: false,
+        platform: "1",
+        declaredPlatformProblem:
+          'It asks for federation:read, added in app platform 1.6, but app.yaml declares platform 1. Set platform: "1.6" in app.yaml.',
+        capabilities: ["federation:read"],
+        run: [],
+        methods: [],
+        capabilityKey: "k",
+      }],
+      problems: [],
+    })
+  ));
+  assertStringIncludes(
+    out,
+    "  Platform declared too old. It asks for federation:read, added in app platform 1.6",
+  );
+  assertEquals(out.includes("Cannot open here."), false);
+});
+
 Deno.test("renderAppInit: the next step serves Bun users and mise users", () => {
   const out = stripAnsiCode(captured(() =>
     renderAppInit("log", {

@@ -211,6 +211,7 @@ export async function memberNode(
     readonly token?: string;
     readonly hubUrl?: string;
     readonly instanceId?: string;
+    readonly now?: () => number;
   } = {},
 ): Promise<MemberNode> {
   const provider = new ControlPlaneVaultProvider(store, { migrate: false });
@@ -227,6 +228,7 @@ export async function memberNode(
     client: hub.client(),
     fingerprint: () => Promise.resolve(TEST_FINGERPRINT),
     readJoinToken: () => Promise.resolve(options.token),
+    ...(options.now !== undefined ? { now: options.now } : {}),
     schedule: {
       intervalBounds: { minSeconds: 0.005, maxSeconds: 3600 },
       maxBackoffMs: 40,

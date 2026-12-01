@@ -508,12 +508,14 @@ async function handle(request: TeamNodeRequest): Promise<unknown> {
         ? { kind: outcome.kind, leaseId: outcome.lease.leaseId }
         : { kind: outcome.kind };
     }
-    case "lease-renew":
-      return (await locks!.renew(
+    case "lease-renew": {
+      const renewed = await locks!.renew(
         request.principal,
         request.leaseId,
         request.holdMs,
-      ))?.leaseId;
+      );
+      return typeof renewed === "object" ? renewed.leaseId : renewed;
+    }
     case "lease-on": {
       if (locks!.adopting) return "adopting";
       return locks!.fencedLeaseOn(parseLockKey(request.lockKey)!);

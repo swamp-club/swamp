@@ -49,7 +49,7 @@ const CONFIG_KEYS: Record<string, { description: string; values?: string[] }> =
     },
     "update.restart-daemons": {
       description:
-        "After a background update, restart running worker and serve daemons (serve drops open clients and hands off a team-mode lease)",
+        "After a background update, restart running worker, serve and serve host daemons (serve drops open clients and hands off a team-mode lease)",
       values: ["enabled", "disabled"],
     },
     "telemetry.collection": {
@@ -262,7 +262,7 @@ const configSetCommand = new Command()
         } else {
           ctx.logger.info(
             enabling
-              ? "Running worker and serve daemons will restart after each background update"
+              ? "Running worker, serve and serve host daemons will restart after each background update"
               : "Daemons will not be restarted after a background update",
           );
         }

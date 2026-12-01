@@ -94,7 +94,10 @@ Deno.test("MemberCheckInService: the next check-in follows the hub's interval", 
   const store = new AtomicMemoryStore();
   const hub = new FakeHub();
   hub.intervalSeconds = 120;
-  const node = await memberNode(store, hub, { token: hub.mintToken() });
+  const node = await memberNode(store, hub, {
+    token: hub.mintToken(),
+    now: tickingClock(),
+  });
   node.service.start();
   try {
     await waitFor(
@@ -105,6 +108,39 @@ Deno.test("MemberCheckInService: the next check-in follows the hub's interval", 
     assertEquals(
       Date.parse(instance.nextAttemptAt!) - Date.parse(instance.lastAttemptAt!),
       120_000,
+    );
+  } finally {
+    await node.service.stop();
+  }
+});
+
+// a millisecond passes on every read, so two reads of one outcome never agree
+function tickingClock(): () => number {
+  let now = Date.parse("2026-12-01T00:00:00.000Z");
+  return () => now++;
+}
+
+Deno.test("MemberCheckInService: a refused check-in's next attempt is exactly the backoff after it", async () => {
+  const store = new AtomicMemoryStore();
+  const hub = fastHub();
+  const node = await memberNode(store, hub, {
+    token: hub.mintToken(),
+    now: tickingClock(),
+  });
+  // refused until stopped, so the polled instance stays the refused one
+  for (let i = 0; i < 1000; i++) {
+    hub.scriptedCheckIns.push({ kind: "conflict", error: "instance_limit" });
+  }
+  node.service.start();
+  try {
+    await waitFor(
+      async () => (await instanceOf(node))?.result === "instance_limit",
+      "a refused check-in",
+    );
+    const instance = (await instanceOf(node))!;
+    assertEquals(
+      Date.parse(instance.nextAttemptAt!) - Date.parse(instance.lastAttemptAt!),
+      40,
     );
   } finally {
     await node.service.stop();

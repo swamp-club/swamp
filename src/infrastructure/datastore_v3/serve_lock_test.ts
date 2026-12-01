@@ -51,6 +51,7 @@ import {
 import {
   clearServeUnreachableLatches,
   ServeDatastoreClient,
+  serveUnreachableLatched,
 } from "./serve_datastore_client.ts";
 import {
   heldServeLeaseOf,
@@ -96,6 +97,10 @@ class FakeServe implements ServeLockClient {
   /** what a held answer says of its holder */
   heldReply: { heldBy?: string; holder?: unknown } = {};
   readonly budgets: (number | undefined)[] = [];
+  /** runs as the grant is answered: the time the ask took */
+  beforeGrant: (() => void) | undefined;
+  /** how long ago the granted request was sent, as the real client says */
+  sentElapsedMs: number | undefined;
 
   acquireLock(
     lockKey: string,
@@ -118,7 +123,14 @@ class FakeServe implements ServeLockClient {
         ...this.heldReply,
       } as LockAcquireReply);
     }
-    return Promise.resolve({ acquired: true, lease: this.#lease(ttlMs) });
+    this.beforeGrant?.();
+    return Promise.resolve({
+      acquired: true,
+      lease: this.#lease(ttlMs),
+      ...(this.sentElapsedMs === undefined
+        ? {}
+        : { sentElapsedMs: this.sentElapsedMs }),
+    });
   }
 
   readonly renewDeadlines: (number | undefined)[] = [];
@@ -472,6 +484,63 @@ Deno.test("ServeLock: a fenced lease that cannot be renewed before its local dea
     clearServeUnreachableLatches();
   }
   await subject.release();
+});
+
+Deno.test("ServeLock: a lease granted to a request sent long after the ask (a re-acquire) is timed from that send, so it neither lapses nor stops the command's requests, and its release is sent", async () => {
+  resetServeLeasesForTesting();
+  clearServeUnreachableLatches();
+  const serve = new FakeServe();
+  serve.fence = 2;
+  let monotonic = 0;
+  serve.beforeGrant = () => monotonic += 34_500;
+  serve.sentElapsedMs = 18_600;
+  const lost: Error[] = [];
+  const subject = lock(serve, {
+    root: ROOT,
+    ttlMs: 30_000,
+    monotonic: () => monotonic,
+    onLost: (error) => lost.push(error),
+  });
+  try {
+    await subject.acquire();
+    const leaseId = heldServeLeaseOf(ROOT, PARTITION)?.leaseId;
+    assert(leaseId !== undefined, "the lease is held");
+    // a deadline already due would be a zero-delay timer armed before this one
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assertEquals(lost, []);
+    assertEquals(serveUnreachableLatched(serve.baseUrl), false);
+    await subject.release();
+    assert(serve.calls.includes(`release ${leaseId}`));
+    assertEquals(lost, []);
+  } finally {
+    clearServeUnreachableLatches();
+  }
+});
+
+Deno.test("ServeLock: a lease whose granted request was the first ask, answered past its local deadline, is timed from that send and lapses", async () => {
+  resetServeLeasesForTesting();
+  clearServeUnreachableLatches();
+  const serve = new FakeServe();
+  serve.fence = 2;
+  let monotonic = 0;
+  serve.beforeGrant = () => monotonic += 29_000;
+  serve.sentElapsedMs = 29_000;
+  const lost: Error[] = [];
+  const subject = lock(serve, {
+    root: ROOT,
+    ttlMs: 30_000,
+    monotonic: () => monotonic,
+    onLost: (error) => lost.push(error),
+  });
+  try {
+    await subject.acquire();
+    await waitFor(() => lost.length > 0, "the lapse");
+    assertStringIncludes(lost[0].message, "could not be renewed in time");
+    assertEquals(serveUnreachableLatched(serve.baseUrl), true);
+    await subject.release();
+  } finally {
+    clearServeUnreachableLatches();
+  }
 });
 
 Deno.test("ServeLock: a renewed fenced lease keeps its fence and floor", async () => {

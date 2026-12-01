@@ -47,6 +47,7 @@ import {
   ACCESS_TOKEN_ROUTES,
 } from "../src/cli/commands/access_routes.ts";
 import {
+  SERVE_HOST_ROUTES,
   SERVE_ROUTES,
   SERVE_WORKSPACE_ROUTES,
 } from "../src/cli/commands/serve_routes.ts";
@@ -135,6 +136,11 @@ const GROUP_TABLES: readonly GroupTable[] = [
     path: ["serve"],
     file: "src/cli/commands/serve_routes.ts",
     routes: SERVE_ROUTES,
+  },
+  {
+    path: ["serve", "host"],
+    file: "src/cli/commands/serve_routes.ts",
+    routes: SERVE_HOST_ROUTES,
   },
   {
     path: ["serve", "workspace"],
@@ -407,6 +413,8 @@ Deno.test("command routes: a serve subcommand path never reaches serve.ts static
   const entries = [
     "src/cli/commands/serve_group.ts",
     ...SERVE_ROUTES.map((route) => route.module),
+    "src/cli/commands/serve_host.ts",
+    ...SERVE_HOST_ROUTES.map((route) => route.module),
   ];
   const reaching: string[] = [];
   for (const entry of entries) {

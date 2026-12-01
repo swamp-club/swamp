@@ -24,6 +24,10 @@ export interface ServiceStatus {
   readonly running: boolean;
   readonly pid?: number;
   readonly logPath?: string;
+  /** of the last run, under launchd only */
+  readonly lastExitCode?: number;
+  /** the definition is gone, but the service manager still holds the service */
+  readonly leftover?: boolean;
 }
 
 export type ServiceRestartOutcome =
@@ -31,8 +35,8 @@ export type ServiceRestartOutcome =
   | "not_running"
   | "not_installed";
 
-export interface ServiceScheduler {
-  enable(config: ServiceConfig): Promise<void>;
+export interface ServiceScheduler<C = ServiceConfig> {
+  enable(config: C): Promise<void>;
   disable(): Promise<void>;
   status(): Promise<ServiceStatus>;
   /** Restarts only a running daemon; a stopped one stays stopped. */

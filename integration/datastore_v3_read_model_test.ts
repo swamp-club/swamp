@@ -1626,18 +1626,26 @@ Deno.test("read model: an abort during a chunk read leaves no partial file and r
       return get(namespace, sha256, s);
     };
     const aborting = env.openReadModel({ chunkStore: new ChunkStore(storage) });
+    let stoppedAt = -1;
     try {
       await assertRejects(
         () => aborting.catchUp(controller.signal),
         Error,
         "stopped",
       );
+      stoppedAt = aborting.cursor();
     } finally {
       await aborting.close();
     }
+    // a storage without a prefetch of its own reads a page's chunks ahead, so
+    // the abort can land before the page's first commit applies
+    assert(stoppedAt >= 0 && stoppedAt <= 1, `stopped at ${stoppedAt}`);
     const resumed = env.openReadModel();
     try {
-      assertEquals(await resumed.catchUp(signal()), { applied: 4, cursor: 5 });
+      assertEquals(await resumed.catchUp(signal()), {
+        applied: 5 - stoppedAt,
+        cursor: 5,
+      });
     } finally {
       await resumed.close();
     }

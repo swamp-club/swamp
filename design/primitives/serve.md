@@ -116,6 +116,7 @@ without it the default file is optional.
 | `--max-concurrent-runs`, `--max-runs-per-principal`, `--max-run-duration` | `SWAMP_MAX_*` | `100`, unset, unset | Enforced by `ActiveRunRegistry` |
 | `--hot-reload` | — | `false` | Makes SIGHUP reload even when serve runs on a terminal (a serve not on a terminal reloads on SIGHUP anyway), and an extension pull, update, install or rm made through serve reloads it (swamp-club#3594); `swamp serve reload --server` works without it; not supported on Windows |
 | `--enable-internal-api` | `SWAMP_ENABLE_INTERNAL_API` | `false` | Exposes `/internal/runs` (`limit` default 100, clamped 1–10 000) |
+| `--mcp` / `mcp` | `SWAMP_MCP` | `false` | Answers MCP clients at `/mcp`; refused with `--auth-mode none`. See [mcp](../surfaces/mcp.md) |
 | `--remote-only` | `SWAMP_REMOTE_ONLY` | `false` | User steps run only on workers |
 | `--reuse-port` | `SWAMP_REUSE_PORT` | `false` | Listens with `SO_REUSEPORT` and opens the port only once startup completes, so a new process can start beside the old one. Only Linux lets two processes share the port: elsewhere serve warns at startup, and a second serve beside the first fails before startup does any work. On Linux both processes must run as the same user, or the second fails the same way. Set at startup, not on reload (see Rolling restart) |
 | `--dashboard` | `SWAMP_DASHBOARD` | `false` | Serves `/dashboard/*` when the build embeds the SPA |
@@ -247,6 +248,7 @@ Everything below shares the one listener, dispatched in table order
 | HTTP POST | `/api/v1/signal/{waitId}`, `/api/v1/signal` (by workflow and key, in the body) | token + `signal` on the wait's workflow (IP burst and per-token rate limits) | Delivers a signal to a `wait_for_signal` step (`src/serve/signal_http.ts`; see "Signal" below) |
 | HTTP POST | `/api/v1/request` | bearer token, or the dashboard session cookie from its own `Origin`, unless mode `none` | Reads whose replies can outgrow a WebSocket frame (`HTTP_REQUEST_TYPES`), streamed as NDJSON (`src/serve/http_request_route.ts`) |
 | HTTP POST | `/api/v1/action` | bearer token only, unless mode `none` (per-principal rate; failed credentials counted per token name and address) | Workflow actions for an integration (`HTTP_ACTION_TYPES`), one JSON reply each (`src/serve/http_action_route.ts`; see "Actions over HTTP" below) |
+| HTTP POST | `/mcp` | bearer token only; refused in mode `none` (per-principal rate; failed credentials counted per token name and address); `Origin` checked as on the WebSocket; 404 unless `--mcp` | MCP over Streamable HTTP, versions 2025-11-25 and 2026-07-28, with read-only tools (`src/serve/mcp/`; see [mcp](../surfaces/mcp.md)) |
 | HTTP GET | `/api/v1/health` | any valid bearer token or dashboard session (`authenticateToken`, `src/serve/admin_auth.ts`) | Health snapshot (`src/serve/health_collector.ts`). Admins get it whole; other tokens get it narrowed by `healthSnapshotFor` (`src/serve/health_snapshot_view.ts`) to the runs, schedules and webhooks of workflows and behaviors they may `read`, decided on each resource's resolved name, tags and behavior type (entries that do not resolve are hidden), without run principals, workers or component detail |
 | SSE | `/api/v1/health/stream?interval=` | any valid bearer token or dashboard session; at most 10 open streams per token, else 429 | The same narrowed snapshot every 1–60 s (default 5 s), resumable via `Last-Event-ID` (`src/serve/health_stream.ts`). The stream is a token session: when its token is revoked, rotated or expires, or its principal loses access, it ends with a `session-ended` event carrying the close code and reason. A change to the principal's collectives or groups ends it with 4004 so the client reconnects under the new access |
 | HTTP GET | `/api/v1/cluster/instances`, `/api/v1/serve/config` | admin (`authenticateAdmin`, `src/serve/admin_auth.ts`) | Heartbeat roster, redacted merged options |
@@ -257,7 +259,7 @@ Everything below shares the one listener, dispatched in table order
 | HTTP POST | `/auth/sign-in-code/redeem` | none: the code is the credential | A host's root only: a workspace redeems a sign-in code for who it was issued to (`src/serve/sign_in_code_redeem_handler.ts`; see [serve workspaces](../surfaces/serve-workspaces.md#sign-in)) |
 | HTTP POST | `/auth/exchange` | none (IP burst limit; refused codes counted per address) | A host's workspace given `--root-address`, in mode `token` or `oauth`: trades a root's sign-in code for a server token of its own (`src/serve/auth_exchange_handler.ts`); any other serve answers 404 `exchange_not_offered` |
 | HTTP GET | `/auth/info` | none | `{ mode, verificationBaseUri?, exchange? }` so clients pick a login flow; `exchange: true` when `/auth/exchange` is offered |
-| HTTP GET | `/ready`, `/` and `/health` | none | `/ready` is 503 until startup completes (a team follower's included: its copy and commit effects caught up with the leader, with no timeout, see `design/enablers/datastores.md`) and again (`shutting_down`) once shutdown begins; a follower also answers 503 `follower_broken`, with a `reason`, after three local failures in a row to apply the leader's commits (a full disk, a read-model apply error) or once its copy's WAL passes 1 GiB, a team leader answers 503 `lead_lost` from the moment it finds its writer lease gone until it stops (a lost lease starts the leadership check at once, not on the next tick), a leader that cannot commit answers 503 `cannot_commit`, ahead of `shutting_down`, with a `reason` naming only the class of storage failure (full, I/O error, read-only) while it steps down, while failures the leader or the network cause, dropped sockets, staleness and restores never count, since the load balancer drops a node whose `/ready` fails; `/` and `/health` answer 200 `{ status: "ok", version: "1" }`, or `{ status: "draining", version: "1" }` once shutdown begins (still 200, so a liveness probe never ends a drain), in every auth mode and name no schedule, webhook or setting: the dashboard and `/api/v1/health` show those to a caller who may read them (swamp-club#3842) |
+| HTTP GET | `/ready`, `/` and `/health` | none | `/ready` is 503 until startup completes (a team follower's included: its copy and commit effects caught up with the leader, with no timeout, see `design/enablers/datastores.md`) and again (`shutting_down`) once shutdown begins; a follower also answers 503 `follower_broken`, with a `reason`, after three local failures in a row to apply the leader's commits (a full disk, a read-model apply error) or once its copy's WAL passes 1 GiB, a team leader answers 503 `lead_lost` from the moment it finds its writer lease gone until it stops (a lost lease starts the leadership check at once, not on the next tick), a leader that cannot commit answers 503 `cannot_commit`, ahead of `shutting_down`, with a `reason` naming only the class of storage failure (full, I/O error, read-only) while it steps down, while failures the leader or the network cause, dropped sockets, staleness and restores never count toward `follower_broken`, since the load balancer drops a node whose `/ready` fails; on a team, a leader whose writer lease the store has not confirmed within its TTL (as after the process was stopped and resumed) answers 503 `lead_unconfirmed` until a renewal confirms it, and a follower that has had no frame from its leader's commit feed for 12 s answers 503 `feed_silent`, with a `reason`, but only once the leader's lease, as its last leadership check read it, is past its lapse plus 1 s, and never while it is taking or holding the lease itself; a frame, a renewal it reads, or leading ends it (see "Load balancer health checks on a team"); `/` and `/health` answer 200 `{ status: "ok", version: "1" }`, or `{ status: "draining", version: "1" }` once shutdown begins (still 200, so a liveness probe never ends a drain), in every auth mode and name no schedule, webhook or setting: the dashboard and `/api/v1/health` show those to a caller who may read them (swamp-club#3842) |
 | HTTP GET | `/apps/<launch-id>/*` | the launch id; no credential is read | An enabled app's build, sandboxed by its response headers. See [apps](../surfaces/apps.md) |
 | HTTP GET | `/dashboard`, `/dashboard/*` | none for assets (the SPA logs in itself) | Static files from `packages/dashboard/dist`, SPA fallback to `index.html`; without the dist, 404 "Dashboard assets not available in this build" |
 
@@ -572,7 +574,10 @@ per address, since one app sends many people's calls from one address.
 filter, so
 `total` counts only what the principal may read. `workflow.run.search` defaults
 to limit 500; `workflow.search` has none, because the CLI's interactive picker
-needs the full list. `workflow.run.search` also filters, before paging, by
+needs the full list. `workflow.search` filters by `query` before the
+authorization filter and paging (case-insensitive on name, id and description,
+`filterWorkflowSearchItems`), so `total` counts matches; the CLI's picker asks
+with no query and filters as the user types. `workflow.run.search` also filters, before paging, by
 `until` (exclusive), `workflows` (exact names) and `triggerSource`; `since` and
 `until` take a duration back from now or an ISO time. `statuses` and
 `triggerSources` take several values and keep runs matching any of them
@@ -2315,6 +2320,27 @@ webhook deliveries while it drains instead of queuing them, and its
 refusals carry no code a newer follower holds on, so senders see 503s
 during that roll as before; later rolls get the full handover.
 
+**Load balancer health checks on a team.** `/ready` keeps some node in
+rotation while the lead changes hands, so a load balancer that fails closed
+when every target is unhealthy (HAProxy, nginx, Kubernetes readiness) and one
+that fails open (a passthrough network load balancer) behave the same. When
+the leader freezes (SIGSTOP, a hung VM), it stops answering and leaves
+rotation after the check's interval times its failure threshold. Its
+followers stay 200 until its lease lapses, at most 25 s after its last
+renewal (the 15 s TTL plus the 10 s skew allowance): writes they forward to
+it fail in that window, and clients retry them. From the lapse plus 1 s, the
+point at which a follower tries the lease, a follower with no frame for 12 s
+answers `feed_silent`, while the follower taking the lease stays 200 through
+the take and its promotion and then leads. The others turn 200 again once
+their next leadership check (within 10 s) follows the new leader. A leader
+that resumes after a stall of at least its TTL answers `lead_unconfirmed`
+from its first check after resuming, until a renewal confirms the lease or it
+finds the lease lost (`lead_lost`) and restarts as a follower; a shorter
+stall cannot have lost the lease. Poll `/ready` every 2 s with a timeout of
+at most 2 s, unhealthy after 2 failures and healthy after 1 or 2 successes:
+a frozen leader leaves rotation in about 4 s, and a resumed ex-leader is
+never readmitted.
+
 `swamp … --server` retries a refused connection, a 502, 503 or 504 at the
 upgrade, and a `draining` or `not_ready` refusal for up to 30 s before it has
 a run id; once it has one it reattaches for up to 120 s. A single instance
@@ -2535,6 +2561,20 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   files, certificate contents, webhook secrets, datastore-dependent limits)
   still run only when the daemon starts. Linux without `systemctl` is refused with a
   pointer to file a feature request. Worker daemons have parallel schedulers.
+  A serve host has its own unit beside serve's, installed by `swamp serve host
+  daemon`: see
+  [serve workspaces §Running it as a service](../surfaces/serve-workspaces.md#running-it-as-a-service).
+
+  **Stopping under launchd:** launchd allows at most 60 s between SIGTERM and
+  SIGKILL whatever `ExitTimeOut` asks for (and kills at once on 0), so both
+  plists say 60. Serve's stages after the drain take up to 25 s of it, so on
+  macOS enable warns about a `--shutdown-drain-timeout` over 35 s, from the flag
+  or `serve.yaml`; one raised later by a reload is not warned about. `bootout`
+  returns while the old job is still stopping and `bootstrap` fails until it has
+  gone, so enable boots a loaded job out (with or without a plist on disk) and
+  waits up to 70 s for it to leave launchd (`stopLoadedJob` in
+  `src/infrastructure/daemon/launchd_job.ts`) before it writes the plist. A wait
+  that runs out fails enable and keeps the old plist. `disable` does not wait.
 
   **User vs system scope:** system services (`multi-user.target`) start at
   boot. User services (`default.target`, launchd agents) run only while the

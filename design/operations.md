@@ -109,8 +109,9 @@ something a primitive depends on, move it to `enablers/` and give it an
 - **Self-update**: version check, integrity check, and OS-scheduled autoupdate
   (launchd / systemd / cron), set up interactively or with
   `--setup-auto --cadence`. With `update.restart-daemons` enabled, a
-  background update that installs a new version restarts the running worker
-  and serve daemons in the scheduler's own scope, each draining on SIGTERM.
+  background update that installs a new version restarts the running worker,
+  serve and serve host daemons in the scheduler's own scope, each draining on
+  SIGTERM; launchd kills one still draining after 60 s.
   `src/domain/update/`, `src/infrastructure/update/`.
 - **Issues**: `swamp issue` files redacted bug reports to the swamp-club Lab and
   to GitHub via `gh`. `src/domain/issues/`, `src/libswamp/issues/`,

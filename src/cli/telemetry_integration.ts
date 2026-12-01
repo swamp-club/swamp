@@ -29,7 +29,7 @@ import type { TelemetryService } from "../domain/telemetry/telemetry_service.ts"
 
 import type { DatastoreConfigData } from "../domain/datastore/datastore_config.ts";
 import type { VaultConfigData } from "../domain/vaults/vault_config.ts";
-import { isBooleanFlag } from "./boolean_flags.ts";
+import { consumesNextArg } from "./boolean_flags.ts";
 
 const BUILTIN_VAULT_TYPES = new Set(["local_encryption", "mock"]);
 
@@ -246,18 +246,6 @@ export function extractCommandInfo(args: string[]): CommandInvocationData {
   }
 
   return result;
-}
-
-/**
- * an option written `--log-level=debug` carries its value, so the next argument
- * is the command; swallowing it would misparse `--log-level=debug invite link`
- * and corrupt stdout routing
- */
-function consumesNextArg(arg: string, next: string | undefined): boolean {
-  return next !== undefined &&
-    !next.startsWith("-") &&
-    !isBooleanFlag(arg) &&
-    !arg.includes("=");
 }
 
 export function isTelemetryDisabled(args: string[]): boolean {

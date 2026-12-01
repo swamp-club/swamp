@@ -44,6 +44,7 @@ import {
   runWithParentTrace,
 } from "../infrastructure/tracing/mod.ts";
 import {
+  type ActiveRun,
   type ActiveRunRegistry,
   RegistryCapacityError,
 } from "./active_run_registry.ts";
@@ -1104,6 +1105,59 @@ export async function noteParkedParent(
   return true;
 }
 
+interface PendingContinuation {
+  readonly active: ActiveRun;
+  cause: ContinuationCause;
+}
+
+// one entry per registered run, so retried signals add no waiters
+const pendingContinuations = new WeakMap<
+  ActiveRunRegistry,
+  Map<string, PendingContinuation>
+>();
+
+/**
+ * a running step or a commit still under way keeps a run registered with its
+ * waits open; not awaited by the signal's reply
+ */
+function continueOnceRunLeaves(
+  ctx: ConnectionContext,
+  registry: ActiveRunRegistry,
+  active: ActiveRun,
+  target: { workflowId: string; runId: string },
+  cause: ContinuationCause,
+  now: () => number,
+): void {
+  let pending = pendingContinuations.get(registry);
+  if (!pending) {
+    pending = new Map();
+    pendingContinuations.set(registry, pending);
+  }
+  const waiting = pending.get(target.runId);
+  if (waiting?.active.completion === active.completion) {
+    waiting.cause = cause;
+    return;
+  }
+  const entry: PendingContinuation = { active, cause };
+  pending.set(target.runId, entry);
+  const entries = pending;
+  active.completion.then(() => {
+    // the run may be registered again, and wait under an entry of its own
+    if (entries.get(target.runId) === entry) entries.delete(target.runId);
+    // an aborted run is the cancel's to end, so it is not relaunched here
+    if (active.controller.signal.aborted) return;
+    return continueSettledRun(ctx, target, entry.cause, now);
+  }).catch((error) => {
+    logger.warn(
+      "Could not continue run {runId} after its signal: {error}",
+      {
+        runId: target.runId,
+        error: error instanceof Error ? error.message : String(error),
+      },
+    );
+  });
+}
+
 export async function continueSettledRun(
   ctx: ConnectionContext,
   target: { workflowId: string; runId: string },
@@ -1112,7 +1166,13 @@ export async function continueSettledRun(
 ): Promise<boolean> {
   const registry = ctx.activeRunRegistry;
   if (!registry || registry.draining) return false;
-  if (registry.get(target.runId)) return false;
+  const active = registry.get(target.runId);
+  if (active) {
+    if (cause.kind === "signal") {
+      continueOnceRunLeaves(ctx, registry, active, target, cause, now);
+    }
+    return false;
+  }
 
   const workflowRepo = ctx.repoContext.workflowRepo;
   const run = await ctx.repoContext.workflowRunRepo.findById(

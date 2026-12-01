@@ -17,8 +17,8 @@ wanted file says `active` and names its folder, and its root takes the
 sign-in codes. A dashboard session cookie per path (step 16), the sign-in
 under a workspace segment (step 17) and the switcher listing the host's
 workspaces (step 18) are built.
-It describes how one address hosts several serves, which promoting a local
-workspace to a server assumes.
+It describes how one address hosts several serves, which
+[promoting a local workspace](./workspace-promotion.md) to a server assumes.
 
 ## Outcome
 
@@ -140,9 +140,8 @@ reverse proxy. The dashboard is the exception; see [Dashboard](#dashboard).
 
 ## The host
 
-`swamp serve host` is a hidden command for now: it runs, but serve's help and
-`swamp help serve` do not list it. It reads `<config dir>/host.yaml` and keeps
-a **state folder** at `<data dir>/host/` of small files, one wanted file, one
+`swamp serve host` is listed as a preview feature. It reads
+`<config dir>/host.yaml` and keeps a **state folder** at `<data dir>/host/` of small files, one wanted file, one
 status file and one lock per workspace, and no repo
 (`src/serve/host/host_layout.ts`). Its workspaces are the registry's entries,
 and a workspace a request creates goes in the workspace location, beside the
@@ -206,6 +205,10 @@ that is itself behind a proxy is told so in `host.yaml` and passes on what that
 proxy reports, with a workspace's `/w/<name>` appended to the proxy's prefix. A
 workspace that is not running answers 503 with its state. An unknown name
 answers 404.
+
+The router needs nothing for MCP: a serve that turns on `/mcp` is reached at
+`<host>/mcp` for the root and `<host>/w/<name>/mcp` for a workspace, and
+authenticates the call itself ([mcp](./mcp.md)).
 
 HTTP goes to the child over `node:http`, not `fetch`: Deno's `fetch` sends a
 streamed body chunked and drops its `Content-Length`, which the v3 datastore's
@@ -306,7 +309,8 @@ default auth, which is `none` today. Until an auth mode is set in that
 workspace's `serve.yaml`, anyone on the machine can create, resume and delete
 workspaces through the root, and a workspace it creates copies that mode, so
 anyone on the machine can run code as the host's user. Both of the host's
-lines about the root workspace say so, as `swamp serve host --help` does.
+lines about the root workspace say so, as `swamp serve host --help` does. The
+listed command keeps that default, as plain serve has it on loopback.
 
 `--exit-on-stdin-close` is a new hidden flag: serve starts its drain when stdin
 reaches end of file, as the dashboard child already does. The host keeps each
@@ -564,6 +568,58 @@ reload (stdin is not a terminal) the host sends SIGHUP to every ready child,
 skipping any still starting, which may not handle it yet; at a terminal it is a
 hangup and drains like SIGTERM.
 
+#### Running it as a service
+
+`swamp serve host daemon enable|disable|status` installs the host as
+`swamp-serve-host` (systemd) or `club.swamp.serve-host` (launchd), beside any
+`swamp-serve`. Both services share the schedulers in
+`src/infrastructure/daemon/*_service_scheduler.ts`; each has its own unit and
+rendering. Enable refuses what a start would, through the checks a start runs
+(`checkHostConfig`, `planRootWorkspace`, `requireRootPlacement`), before it
+touches an installed service, and creates a missing `host.yaml` as a first run
+does. It never creates the root workspace. It refuses a root in auth mode
+`none` that the host would refuse, and warns about one it would serve. After it
+stops its own service it tries the host state lock, so a host run by hand is
+reported rather than leaving a service that exits on every start. A folder that
+cannot be locked at all is refused before the service is touched, and a failure
+after that says the earlier service is gone.
+
+- **Stopping.** Under systemd the unit has `KillMode=mixed` and a 180 s stop
+  timeout: the children's 120 s grace and 60 s for the host. launchd grants at
+  most 60 s whatever `ExitTimeOut` says (macOS 26), so there the plist says 60,
+  enable says a longer drain is cut short, and a child the host left draining
+  ends by its closed stdin. Enable waits for a draining job to go as serve's does
+  (`stopLoadedJob`). The host's disable waits too, and stops a job whose plist is
+  gone; serve's disable does neither.
+- **Environment.** The service gets `SWAMP_HOME` and `SWAMP_CONFIG_DIR`, as
+  serve's does, and `SWAMP_API_KEY_FILE` from `--club-api-key-file`, since the
+  host takes no flags and its children inherit its environment. A `--user`
+  service also gets the enabling shell's `PATH`, absolute entries only. A
+  system-wide one runs as root and keeps the manager's default `PATH`: its
+  children find tools elsewhere only through a systemd drop-in, and launchd has
+  no equivalent.
+- **Whose workspaces.** The registry, config dir and data dir are per user. A
+  system-wide host serves root's and says so. It would run as root whatever
+  another user can change, so enable refuses it unless root alone can change the
+  swamp binary, data dir, config dir, state dir, root repo and every registered
+  workspace: each file in them, each folder above them, and each link's target
+  (`RootOnlyPaths`). `workspaces.dir` and the folders above it are checked too.
+  A link to a standard device (`/dev/null`) is accepted; one into the rest of
+  `/dev`, or `/proc` or `/sys`, is refused, as Deno lets no binary without
+  `--allow-all` look there. Not checked: ACLs, what is inside the target of a
+  link out of the folder, folders a repo's config names (`modelsDir` and the
+  like, `.swamp-sources.yaml`), and the key, secret and TLS files. The check is
+  enable's: a workspace root imports later is listed and can be resumed without
+  it.
+- **Reporting.** Disable and enable fail when systemd cannot be reached (no user
+  bus, as under cron or `sudo -u`); status does too for an installed unit, and
+  says not configured for one that is not. Disable and enable also fail when
+  systemd refuses to stop or disable the unit, or when the unit or plist cannot
+  be removed; the definition stays until the service has stopped. A launchd job
+  with no pid is loaded, not running. A
+  service still held after its definition is gone has `leftover: true` in
+  status. Plain serve's daemon shares all of this.
+
 With `--json`, stdout is one JSON object per line: `listening`, `workspaces`
 and `stopped` by `status`, and every log record, the children's stderr
 included, as `status: "log"` with its level, category and message
@@ -574,9 +630,11 @@ a child's exit, is in that log.
 
 ## Compatibility
 
-The command is hidden, so removing the host folder layout (step 26) keeps no
-compatibility for it: a host folder is no longer read. The command's addresses
-and its clients stay compatible:
+Serve workspaces are a preview feature and may change in any release.
+
+The command was hidden when the host folder layout was removed (step 26), which
+kept no compatibility for it: a host folder is no longer read. The command's
+addresses and its clients stayed compatible:
 
 - The same addresses, and the same `host.yaml` keys.
 - The registry file gains no field and no schema version, so an older swamp
@@ -811,9 +869,8 @@ are gone, an operator on the host suspends it, edits the admins in its
 
 CLI: `swamp serve workspace create|list|get|suspend|resume|rm`, each with log
 and json output, each a request to the root at the host's address
-(`src/cli/serve_workspace_request.ts`). The group is hidden while
-`swamp serve host` is. `create` makes a workspace without starting it, and
-`resume` starts it. `rm` sends `workspace.delete` and asks first in log mode
+(`src/cli/serve_workspace_request.ts`). `create` makes a workspace without
+starting it, and `resume` starts it. `rm` sends `workspace.delete` and asks first in log mode
 unless given `--yes`. The client checks a name with `parseWorkspaceName` before
 sending it, since serve refuses a malformed name as `invalid_request`, which the
 client reads as a serve that predates workspace requests. The root's own
@@ -1274,8 +1331,8 @@ After 7 an operator who sets each workspace up has a multi-workspace host.
 Issues 16 and 17 need only the first two groups, so the dashboard can proceed
 beside the lifecycle. Issues 19 to 23, 26 and 27 run in order, after issue 10,
 issue 24 needs only issue 8, and issue 25 needs issue 22.
-Promoting a local workspace builds on issues 13 and 15 and is designed
-separately.
+Promoting a local workspace builds on issues 13 and 15. See
+[workspace promotion](./workspace-promotion.md).
 
 ## Limits
 
@@ -1285,6 +1342,8 @@ separately.
   everything in the host's environment, cloud credentials included. This
   design separates failures, not hostile code. A child trusts the forwarding headers of anything that reaches
   its loopback port, not only the router.
+- **One environment.** Workspaces on a host cannot have environment variables of
+  their own (swamp-club#4843).
 - **One host.** A workspace's folder is on one machine, and its serve listens
   on that machine's loopback.
 - **One worker pool per workspace.** A workspace's workers connect to its

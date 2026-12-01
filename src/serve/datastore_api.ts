@@ -232,7 +232,6 @@ import {
   type LeaseBase,
   type LeaseHolder,
   LeaseRecordNotRemovedError,
-  type LeaseView,
   type LockHolder,
   lockKeyOf,
   type LockTarget,
@@ -1923,6 +1922,13 @@ class DatastoreApi {
     });
   }
 
+  /** checked again after the entry gate, before a grant or renewal is answered */
+  #leadLostSinceEntry(): boolean {
+    const gate = this.#deps.ctx.followerGate;
+    return gate !== undefined &&
+      (gate.role !== "leader" || gate.leadUnconfirmed?.() === true);
+  }
+
   /** a loss the renewal already saw keeps its own fenced refusal */
   #leadUnconfirmed(): boolean {
     const gate = this.#deps.ctx.followerGate;
@@ -2676,6 +2682,13 @@ class DatastoreApi {
     if (this.#deps.locks.adoptionPendingFor(target)) {
       return adoptionPendingResponse();
     }
+    // a command lease the leader before this one granted may still be held
+    const graceMs = this.#deps.locks.takeoverGraceRemainingMs();
+    if (graceMs > 0) {
+      return withHeaders(adoptionPendingResponse(), [
+        ["Retry-After", String(Math.ceil(graceMs / 1000))],
+      ]);
+    }
     const outcome = await this.#deps.locks.acquire({
       principal: this.#caller.principal,
       target,
@@ -2692,6 +2705,15 @@ class DatastoreApi {
         const page = catchUp === undefined
           ? undefined
           : await this.#lockCatchUp(req, catchUp);
+        // a command grant made as the lead went unconfirmed is undone; a held
+        // one is kept, and a next leader may already have adopted its record
+        if (holdMs === undefined && this.#leadLostSinceEntry()) {
+          await this.#deps.locks.release(
+            this.#caller.principal,
+            outcome.lease.leaseId,
+          );
+          return notLeaderResponse(new ServeNotLeaderError(undefined), false);
+        }
         return Response.json({
           ...outcome.lease,
           ...(page === undefined ? {} : { catchUp: page }),
@@ -2703,6 +2725,8 @@ class DatastoreApi {
           "too_many_leases",
           "This caller holds too many locks: release some before taking another",
         );
+      case "not-leading":
+        return adoptionPendingResponse();
       case "not-kept":
         return withHeaders(
           failure(
@@ -2813,13 +2837,19 @@ class DatastoreApi {
       await this.#deps.locks.release(principal, leaseId);
       return refused;
     }
-    const renewed: LeaseView | undefined = await this.#deps.locks.renew(
+    const renewed = await this.#deps.locks.renew(
       principal,
       leaseId,
       ttlMs,
       holdMs as number | undefined,
     );
-    return renewed === undefined ? leaseNotFound() : Response.json(renewed);
+    if (renewed === undefined) return leaseNotFound();
+    if (renewed === "not-leading") return adoptionPendingResponse();
+    // kept: a leader that regains its lead still holds it for the caller
+    if (this.#leadLostSinceEntry()) {
+      return notLeaderResponse(new ServeNotLeaderError(undefined), false);
+    }
+    return Response.json(renewed);
   }
 
   /**

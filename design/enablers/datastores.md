@@ -4244,6 +4244,27 @@ entry expires. Commits land only once their chunks are present, so an absent
 answer concerns a chunk that is truly missing, as the bodies of an injected
 seed were (4,490 single 404s and 287 s on a returning member).
 
+**Reading ahead on a storage without a prefetch (swamp-club#5221).** A
+storage that cannot prefetch into a cache of its own (the bucket storages of
+the GCS and S3 extensions) would be read one chunk at a time, a round trip
+per body. `ChunkStore.prefetch` reads ahead for it instead (`ChunkReadAhead`):
+at most `READ_AHEAD_CONCURRENCY` (16) gets at once into memory, and none once
+held and in-flight bytes would pass `READ_AHEAD_BYTES` (64 MiB), so the rest
+are read on demand. A read takes a held chunk and checks its size and SHA-256
+as it checks a chunk it gets; a get the storage answers with nothing is held
+as missing and reads as `ChunkMissingError`. `releaseFetched` after each
+page's barrier drops what is held, and so does the end of each read-model
+run. On a replay the difference from a native prefetch matters: a native
+prefetch takes every put, while the read-ahead takes only puts whose key's
+path holds no file, so a rebuild over an intact checkout reads no chunk.
+
+**Missing chunks, once per run (swamp-club#5221).** A chunk a read found
+missing is remembered for the rest of the read-model run (a catch-up or a
+recovery) and forgotten when it ends. A later put naming it fails with the
+same `ChunkMissingError` without a read, so it is recorded unreadable exactly
+as before, and the prefetch leaves it out. The next run, or the unreadable
+retry, reads it again, so a chunk stored meanwhile is found.
+
 **Netted base load (swamp-club#3916).** A net catch-up that meets a compacted
 base before applying anything plans the base and the tail after it together.
 After staging the base, it seeds a `NetReplayPlanner` with each staged file's
@@ -8835,6 +8856,37 @@ which behaves as above.
     leave out the leases not adopted yet. A commit is judged again under
     the forwarded-commit lock, where its lease is decided, and so is an
     accepted quarantined change.
+  - **Takeover grace** (swamp-club#5237). A command lease is never kept, so
+    a leader deposed while partitioned could still have a holder working
+    under one. Only a serve node peers can reach (one with an advertised or
+    reachable listener address, which a team needs to forward writes) takes
+    part; a node bound to a wildcard or loopback address serves alone and
+    is unchanged. Before it grants or renews a command lease, such a leader
+    makes sure a record at `command-lease-ttls/<writer fence>` in the control
+    plane, under the fence current at that moment, covers that TTL and every
+    command lease it still holds, writing one (with its address) if not; it
+    checks the record, the fence and that its writer lease is confirmed
+    again just before the grant or the extension, and otherwise answers the
+    retryable `503 serve_not_leader` (a renewal keeps its lease, unextended).
+    A lease retaken in place at a new fence, which leaves the process
+    leading without adopting again, or a new lead, therefore records again
+    under the new fence before any further grant, so no live lease is ever
+    covered only by the record of a fence that has passed. A new leader
+    reads the records at or below its fence before it adopts, and until
+    its lead time plus the longest TTL another
+    node's term recorded (or a predecessor's own grace, carried in its
+    record as `graceUntil`, plus `WRITER_LEASE_CLOCK_SKEW_MS`) it answers
+    `POST locks` with `503 serve_not_leader` and a `Retry-After`, and
+    serve's own runs wait at the own-lock gate. Commits, renewals, releases
+    and the lease listing are not held. A term that granted no command
+    lease records 0, and a node's own earlier terms (a restart) count for
+    nothing, so a single node, or the first leader of a datastore, waits
+    for nothing. At a takeover only, a serve that led without a record
+    (`leases/<fence>/complete` with no TTL record: the first takeover after
+    an upgrade) or records that cannot be read cost the longest TTL,
+    120 s; serve's own runs whose lock wait is shorter fail with a lock
+    timeout then, as during a slow adoption. With swamp's own 30 s command
+    leases the grace is 30 s, inside a member's 60 s lock ride-out.
 - **Forced release** (swamp-club#4195). Without `--behavior`, `swamp
   datastore lock release --force` on a serve-mode checkout releases nothing
   (`released: false`, `no lock held`): serve's writer lease is serve's, and a
@@ -9216,10 +9268,34 @@ request id, the lease granted for it or that it was cancelled, for
 `LOCK_REQUEST_MEMORY_MS` (2 min), at most `MAX_REMEMBERED_LOCK_REQUESTS`
 (10,000) of them and `MAX_REMEMBERED_LOCK_REQUESTS_PER_PRINCIPAL` (1,000) a
 principal, so one caller's requests push out only its own; they are keyed by
-principal, so no caller can cancel another's. The
-record lives on the node that saw it, so a cancel that reaches a new leader
-before the old one's grant was adopted does not find the adopted lease; that
-lease ends with its TTL as before. An older serve answers the cancel 404.
+principal, so no caller can cancel another's. The record lives on the node
+that saw it. An older serve answers the cancel 404.
+
+**A lock request lost in a takeover is asked for again once its cancel is
+confirmed** (swamp-club#5236). The same applies to a `serve_not_leader` reply
+with `inFlight`. The cancel is confirmed only by a 2xx reply naming
+`cancelled: true`, which only a leader whose lease is confirmed sends: it has
+released any lease granted for the id and refuses the id from then on. A
+cancel refused as not the leader, even in flight, is sent again, since
+cancelling is idempotent. A confirmed cancel is followed by a new `POST locks`
+under a new `requestId`, all within the 60 s takeover ride-out from the first
+loss and with the same backoff. An unconfirmed cancel (404, a timeout, a lost
+connection, the unreachable latch) fails as before, with the first error, and
+nothing is sent again. A request naming `holdMs` is never asked for again:
+its lease is kept, so a new leader could adopt it without its id. The
+local lease deadline runs from the send of the request serve granted, not
+from the first ask, since serve's TTL starts no earlier.
+
+A command grant made elsewhere stays unusable. A `POST locks` lease without
+`holdMs` is never kept, so no new leader adopts it. A leader checks its lease
+again before answering a grant or a renewal. A command grant made while its
+lead went unconfirmed (a process stopped past its lease, perhaps taken over) is
+released and answered as `serve_not_leader`, so no caller learns it. A grant
+naming `holdMs` is answered 201 as before: its record is kept, and a next
+leader may already have adopted it, so undoing it here would leave the key held
+by a lease no caller knows, for up to its hold; its holder renews it at the next
+leader. A renewal made while the lead went unconfirmed is answered as
+`serve_not_leader` too, and keeps the lease for a leader that regains its lead.
 
 **A node that stops answering fails a request in seconds** (swamp-club#4559).
 Behind a load balancer whose health check only opens a TCP connection, a
@@ -9851,7 +9927,16 @@ nothing was taken, so a retry is safe), in one place per surface:
   refused token is logged with its reason and the node's uptime, readiness,
   role and catch-up state (the cursor applied, and the leader head named at the
   last check, which can trail it), and a token name locked out after five
-  failures in a row is logged when the lock starts.
+  failures in a row is logged when the lock starts. After that, a team
+  follower answers `/ready` 503 `feed_silent` when its leader's commit feed
+  has sent no frame for 12 s (`FollowerFeed.silenceReason`, counted from each
+  frame's arrival and not reset by following the same leader again after a
+  restore) and the holder's lease, as its last tick read it, is past its lapse
+  plus 1 s, unless it is taking or holding the lease; a team leader whose lease
+  the store has not confirmed within its TTL answers 503 `lead_unconfirmed`
+  (`ServeLeadership.unreadyStatus`). Some node therefore answers `/ready`
+  while a frozen leader is replaced, as "Load balancer health checks on a team"
+  in `design/primitives/serve.md` describes (swamp-club#5231).
 - Webhooks: a verified delivery gets a 503 with `Retry-After`, naming no
   leader. Cron fires are left to the leader (the fire dedup answers
   "claimed by another instance"), as they are by a leader whose lease was
@@ -10417,6 +10502,20 @@ set `serverAddress` or `SWAMP_SERVE_URL` and run `swamp auth server-login`.
   checkout's last copy while another process held the lease, and to run the
   command again once it is done.
 - Reads stay allowed: read-only opens take no writer hold.
+- A direct checkout's control-plane writes (join tokens, hub links, app
+  approvals, schedule pauses, token secrets) take no lease, so
+  `v3DirectControlPlaneAt` checks the claim before each write instead. It
+  reads `commits.db` read-only and fails closed: an absent file or one from
+  before owners is unclaimed, and any other read failure refuses the write
+  while reads go on. Being outside the lease, it does not see a claim that
+  lands between the check and the write. On a replicated datastore each check
+  asks the published lineage again (`ensureV3CopyCurrent`'s `recheck`) and
+  restores the copy when it is behind, so a long-lived process such as the
+  dashboard sees a claim made after it started. A refresh that cannot finish
+  (another process restoring the copy, a failed restore) refuses the write
+  rather than reading the copy as last restored. A process holding a current
+  writer lease skips this: claims are written under the lease, so none can
+  land while it holds it.
 - Serve-mode checkouts are unaffected: they never write storage, and serve
   writes as the owner.
 - A checkout's commits still in its outbox when the claim lands stay there:

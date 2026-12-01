@@ -45,9 +45,13 @@ import { WriterFencedError } from "../src/domain/datastore_v3/writer_lease.ts";
 import { plantV3WriterLease } from "../src/infrastructure/datastore_v3/v3_writer_lock_test_helpers.ts";
 import { SqliteCommitStore } from "../src/infrastructure/datastore_v3/sqlite_commit_store.ts";
 import {
+  localAppControlPlane,
+  localServeControlPlane,
   requireInitializedRepoReadOnly,
   requireInitializedRepoUnlocked,
 } from "../src/cli/repo_context.ts";
+import { openLocalHubForTokens } from "../src/cli/commands/serve_member_local.ts";
+import { openLocalHubLinkForForget } from "../src/cli/commands/serve_hub_local.ts";
 import type { V3OwnerCheck } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
 import { createLibSwampContext } from "../src/libswamp/context.ts";
 import { consumeStream } from "../src/libswamp/stream.ts";
@@ -537,5 +541,121 @@ Deno.test("datastore claim: a writer that waits for the lease while the claim la
       writer.worker.terminate();
       await closeV3Datastores();
     }
+  });
+});
+
+Deno.test("datastore claim: a direct checkout's control-plane writes (join tokens, hub links, app and schedule records) are refused with datastore_claimed while its reads still work, and a release restores them", async () => {
+  await withV3RowRepos({}, async (repos) => {
+    await closeV3Datastores();
+    await Deno.writeTextFile(
+      join(repos.repoB, ".swamp", "serve.yaml"),
+      "version: 2\nfederation:\n  role: hub\n  name: central\n",
+    );
+    await Deno.writeTextFile(
+      join(repos.repoA, ".swamp", "serve.yaml"),
+      "version: 2\nfederation:\n  hub: https://hub.example.com\n",
+    );
+    const hubOf = () =>
+      openLocalHubForTokens({ repoDir: repos.repoB, outputMode: "json" });
+    await (await hubOf()).createToken("edge-1");
+    await (await hubOf()).createToken("edge-2");
+    // a long-lived process keeps one store across a claim
+    const early = await localAppControlPlane(repos.repoB);
+    await early.put("early", new TextEncoder().encode("x"));
+    await closeV3Datastores();
+
+    await claim(repos.repoA, OWNER);
+    await assertRejects(
+      () => early.put("early", new TextEncoder().encode("y")),
+      DatastoreClaimedError,
+    );
+
+    const created = await assertRejects(
+      async () => await (await hubOf()).createToken("intruder"),
+      DatastoreClaimedError,
+    );
+    assertEquals(created.code, DATASTORE_CLAIMED_CODE);
+    assert(created.message.includes(`--server ${OWNER}`), created.message);
+    await assertRejects(
+      async () => await (await hubOf()).revokeToken("edge-2"),
+      DatastoreClaimedError,
+    );
+    assertEquals(
+      (await (await hubOf()).listTokens()).map((t) => [t.memberName, t.state]),
+      [["edge-1", "unused"], ["edge-2", "unused"]],
+    );
+
+    const serveStore = await localServeControlPlane(repos.repoB);
+    const appStore = await localAppControlPlane(repos.repoB);
+    const bytes = new TextEncoder().encode("x");
+    await assertRejects(
+      () => serveStore.put("probe", bytes),
+      DatastoreClaimedError,
+    );
+    await assertRejects(
+      () => serveStore.putIfAbsent!("probe", bytes),
+      DatastoreClaimedError,
+    );
+    await assertRejects(
+      () => serveStore.delete("federation/tokens/edge-1"),
+      DatastoreClaimedError,
+    );
+    await assertRejects(
+      () => appStore.put("probe", bytes),
+      DatastoreClaimedError,
+    );
+    assertEquals(await serveStore.get("probe"), null);
+    assertEquals(await appStore.get("probe"), null);
+
+    const forget = await assertRejects(
+      () =>
+        openLocalHubLinkForForget({
+          repoDir: repos.repoA,
+          outputMode: "json",
+          forget: true,
+        }),
+      DatastoreClaimedError,
+    );
+    assert(forget.message.includes("swamp datastore release"), forget.message);
+    await closeV3Datastores();
+
+    await release(repos.repoA);
+    await (await hubOf()).createToken("edge-3");
+    assertEquals(
+      (await (await hubOf()).listTokens()).map((t) => t.memberName),
+      ["edge-1", "edge-2", "edge-3"],
+    );
+  });
+});
+
+Deno.test("datastore claim: when commits.db cannot be read, a direct checkout's control plane still opens and reads, and its writes are refused", async () => {
+  await withV3RowRepos({}, async (repos, datastorePath) => {
+    await closeV3Datastores();
+    const before = await localServeControlPlane(repos.repoB);
+    await before.put("probe", new TextEncoder().encode("x"));
+    await Deno.writeTextFile(
+      commitsDb(datastorePath),
+      "not a sqlite database, long enough to be read as one",
+    );
+
+    const store = await localServeControlPlane(repos.repoB);
+    assertEquals(
+      new TextDecoder().decode((await store.get("probe"))!),
+      "x",
+    );
+    await assertRejects(
+      () => store.put("probe", new TextEncoder().encode("y")),
+      Error,
+      "Could not read whether this v3 datastore is claimed",
+    );
+    await assertRejects(
+      () => store.delete("probe"),
+      Error,
+      "Nothing was changed",
+    );
+    assertEquals(
+      new TextDecoder().decode((await store.get("probe"))!),
+      "x",
+    );
   });
 });

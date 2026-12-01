@@ -246,6 +246,31 @@ Deno.test("handleAppApprove: an unknown app is refused as not found", async () =
   assertEquals(error.details?.reason, "not_found");
 });
 
+Deno.test("handleAppApprove: an app this serve's platform cannot run is refused with the platform it needs", async () => {
+  const ws = socket();
+  const { ctx, approvals } = context(null);
+  ctx.appDeps!.platforms = () => Promise.resolve([{ major: 1, minor: 0 }]);
+  ctx.appDeps!.catalog = {
+    list: () =>
+      Promise.resolve({
+        apps: [{
+          ...installed("@acme/future"),
+          descriptor: { ...descriptor("@acme/future"), platform: "1.99" },
+        }],
+        problems: [],
+      }),
+  };
+  await handleAppApprove(ws, ctx, "r", { name: "@acme/future" }, null);
+  const { error } = JSON.parse(ws.sent[0]);
+  assertEquals(error.code, "app_approve_failed");
+  assertEquals(error.details?.reason, "validation_failed");
+  assertEquals(
+    error.message,
+    "@acme/future cannot be enabled here. It needs app platform 1.99, and this swamp has 1.0. Upgrade swamp.",
+  );
+  assertEquals(approvals.has("@acme/future"), false);
+});
+
 Deno.test("handleAppRevoke: an unknown app is refused as not found", async () => {
   const ws = socket();
   await handleAppRevoke(

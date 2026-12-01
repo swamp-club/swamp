@@ -516,7 +516,9 @@ export class MemberCheckInService {
   }
 
   async #succeeded(delayMs: number): Promise<void> {
-    const at = this.#iso();
+    // one reading, so the next attempt is exactly the delay after this one
+    const now = this.#now();
+    const at = new Date(now).toISOString();
     if (this.#lastLogged !== undefined && this.#lastLogged !== "joined") {
       logger.info("Federation check-in succeeded again");
     }
@@ -527,7 +529,7 @@ export class MemberCheckInService {
       lastSuccessAt: at,
       result: "ok",
       consecutiveFailures: 0,
-      nextAttemptAt: new Date(this.#now() + delayMs).toISOString(),
+      nextAttemptAt: new Date(now + delayMs).toISOString(),
     };
     await this.#saveInstance();
   }
@@ -541,12 +543,13 @@ export class MemberCheckInService {
         failures,
         outcome.kind === "rate_limited" ? outcome.retryAfterSeconds : undefined,
       );
+    const now = this.#now();
     this.#instance = {
       ...this.#instance,
-      lastAttemptAt: this.#iso(),
+      lastAttemptAt: new Date(now).toISOString(),
       result,
       consecutiveFailures: failures,
-      nextAttemptAt: new Date(this.#now() + delayMs).toISOString(),
+      nextAttemptAt: new Date(now + delayMs).toISOString(),
     };
     this.#logOnce(result, () =>
       logger.warn(

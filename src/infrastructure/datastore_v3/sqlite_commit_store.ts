@@ -48,7 +48,7 @@
 
 import type { DatabaseSync, SQLInputValue, StatementSync } from "node:sqlite";
 import { dirname, resolve } from "@std/path";
-import { ensureDirSync } from "@std/fs";
+import { ensureDirSync, existsSync } from "@std/fs";
 import { maxOf } from "../../domain/array_extrema.ts";
 import { BlobRef } from "../../domain/datastore_v3/blob_ref.ts";
 import { readFileAccess } from "../../domain/datastore_v3/file_access.ts";
@@ -617,6 +617,27 @@ export function peekDatastoreOwner(path: string): DatastoreOwner | undefined {
     return readOwner(connection.db);
   } catch {
     return undefined;
+  } finally {
+    connection.close();
+  }
+}
+
+/**
+ * The owner the `commits.db` at `path` names, for a check no lease decides:
+ * undefined when none is named (an absent file, a store from before owners,
+ * an unclaimed one); a read failure throws, so the guarded write is refused.
+ */
+export function readDatastoreOwnerStrict(
+  path: string,
+): DatastoreOwner | undefined {
+  if (!existsSync(path)) return undefined;
+  const connection = openGatedDatabase(path, { readOnly: true });
+  try {
+    const table = connection.db.prepare(
+      "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'datastore_owner'",
+    ).get();
+    if (table === undefined) return undefined;
+    return readOwner(connection.db);
   } finally {
     connection.close();
   }

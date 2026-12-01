@@ -2263,6 +2263,49 @@ Deno.test("mergeServeOptions: auto-resume from config when no CLI or env", () =>
   assertEquals(merged.autoResume, true);
 });
 
+Deno.test("mergeServeOptions: mcp defaults to off", () => {
+  const merged = mergeServeOptions(
+    null,
+    {},
+    new Set<string>(),
+    () => undefined,
+  );
+  assertEquals(merged.mcp, false);
+});
+
+Deno.test("mergeServeOptions: mcp turns on from the CLI flag, SWAMP_MCP or serve.yaml", () => {
+  assertEquals(
+    mergeServeOptions(null, { mcp: true }, new Set(["mcp"]), () => undefined)
+      .mcp,
+    true,
+  );
+  assertEquals(
+    mergeServeOptions(
+      null,
+      {},
+      new Set<string>(),
+      (name: string) => name === "SWAMP_MCP" ? "true" : undefined,
+    ).mcp,
+    true,
+  );
+  assertEquals(
+    mergeServeOptions({ mcp: true }, {}, new Set<string>(), () => undefined)
+      .mcp,
+    true,
+  );
+});
+
+Deno.test("loadServeConfig: non-boolean mcp produces error", () => {
+  withTempDir((dir) => {
+    writeConfig(dir, { mcp: "yes" });
+    assertThrows(
+      () => loadServeConfig(undefined, dir),
+      Error,
+      "Invalid mcp",
+    );
+  });
+});
+
 Deno.test("loadServeConfig: non-boolean auto-resume produces error", () => {
   withTempDir((dir) => {
     writeConfig(dir, { "auto-resume": "yes" });
