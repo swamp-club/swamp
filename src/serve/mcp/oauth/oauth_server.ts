@@ -256,6 +256,11 @@ export class McpOAuthServer {
     burst: AUTHORIZE_STARTS_PER_MINUTE,
     perMinute: AUTHORIZE_STARTS_PER_MINUTE,
   });
+  // each return-token check is a call to swamp-club on the serve's credential
+  readonly #redeemLimiter = new PrincipalRateLimiter({
+    burst: AUTHORIZE_STARTS_PER_MINUTE,
+    perMinute: AUTHORIZE_STARTS_PER_MINUTE,
+  });
 
   constructor(deps: McpOAuthServerDeps) {
     this.#deps = deps;
@@ -298,7 +303,7 @@ export class McpOAuthServer {
           : oauthError(405, "invalid_request", "Use GET");
       case OAUTH_CONSENT_RETURN_PATH:
         return req.method === "GET"
-          ? await this.#consentReturn(req, url, base)
+          ? await this.#consentReturn(req, url, base, sourceIp)
           : oauthError(405, "invalid_request", "Use GET");
       case OAUTH_TOKEN_PATH:
         return req.method === "POST"
@@ -316,6 +321,7 @@ export class McpOAuthServer {
     type: string,
     req: Request,
     base: ServeBase,
+    sourceIp: string,
   ): Promise<Response> | undefined {
     // building the forwarded request takes the body, so only when it goes on
     if (followerRefusal(type, this.#deps.links.followerGate) === undefined) {
@@ -323,10 +329,16 @@ export class McpOAuthServer {
     }
     const headers = new Headers(req.headers);
     headers.set(OAUTH_ISSUER_HEADER, base.issuer);
-    return followerHttpForward(type, new Request(req, { headers }), {
-      followerGate: this.#deps.links.followerGate,
-      leaderLink: this.#deps.links.leaderLink,
-    });
+    // the leader limits per caller, so it must see the caller, not this node
+    return followerHttpForward(
+      type,
+      new Request(req, { headers }),
+      {
+        followerGate: this.#deps.links.followerGate,
+        leaderLink: this.#deps.links.leaderLink,
+      },
+      { clientIp: sourceIp, nameLeader: false },
+    );
   }
 
   /** limited per address apart from starts, so refusals can't flood log and audit */
@@ -410,7 +422,7 @@ export class McpOAuthServer {
     base: ServeBase,
     sourceIp: string,
   ): Promise<Response> {
-    const forwarded = this.#forward("oauth.authorize", req, base);
+    const forwarded = this.#forward("oauth.authorize", req, base, sourceIp);
     if (forwarded !== undefined) return await forwarded;
     const q = url.searchParams;
     const policy = this.#deps.policy();
@@ -623,8 +635,14 @@ export class McpOAuthServer {
     req: Request,
     url: URL,
     base: ServeBase,
+    sourceIp: string,
   ): Promise<Response> {
-    const forwarded = this.#forward("oauth.consent.return", req, base);
+    const forwarded = this.#forward(
+      "oauth.consent.return",
+      req,
+      base,
+      sourceIp,
+    );
     if (forwarded !== undefined) return await forwarded;
     const q = url.searchParams;
     const requestId = q.get("link_request") ?? "";
@@ -679,6 +697,13 @@ export class McpOAuthServer {
       }
       await this.#endSignIn(id, "denied", now, "oauth_return_refused");
       return redirectResponse(back("access_denied", "The sign-in was denied"));
+    }
+    if (!this.#redeemLimiter.check(sourceIp, now).allowed) {
+      return errorPage(
+        429,
+        "Too many attempts",
+        "Wait a minute, then reload this page.",
+      );
     }
     if (!sameBrowser) {
       // ended only when swamp-club confirms a real approval landed here, so
@@ -884,7 +909,7 @@ export class McpOAuthServer {
     base: ServeBase,
     sourceIp: string,
   ): Promise<Response> {
-    const forwarded = this.#forward("oauth.token", req, base);
+    const forwarded = this.#forward("oauth.token", req, base, sourceIp);
     if (forwarded !== undefined) return await forwarded;
     const form = await readForm(req);
     if (form === null) {
@@ -1180,7 +1205,7 @@ export class McpOAuthServer {
     base: ServeBase,
     sourceIp: string,
   ): Promise<Response> {
-    const forwarded = this.#forward("oauth.revoke", req, base);
+    const forwarded = this.#forward("oauth.revoke", req, base, sourceIp);
     if (forwarded !== undefined) return await forwarded;
     const ok = new Response(null, {
       status: 200,

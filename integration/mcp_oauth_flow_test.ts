@@ -38,6 +38,8 @@ import type { DelegationRouteDeps } from "../src/serve/delegation_routes.ts";
 import { DelegationStore } from "../src/serve/delegation_store.ts";
 import { createRecordLock } from "../src/serve/deps.ts";
 import { IntegrationStore } from "../src/serve/integration_store.ts";
+import type { FollowerGate } from "../src/serve/follower_requests.ts";
+import type { ForwardOptions, LeaderLink } from "../src/serve/leader_link.ts";
 import { createMcpRoute } from "../src/serve/mcp/mcp_route.ts";
 import {
   createMcpOAuthRoute,
@@ -91,7 +93,10 @@ interface Rig {
   >;
 }
 
-async function withRig(fn: (rig: Rig) => Promise<void>): Promise<void> {
+async function withRig(
+  fn: (rig: Rig) => Promise<void>,
+  options: { links?: Partial<DelegationRouteDeps> } = {},
+): Promise<void> {
   resetRateLimitState();
   await withServeRepo(async (repo) => {
     const model = await saveModel(repo, "m");
@@ -148,6 +153,7 @@ async function withRig(fn: (rig: Rig) => Promise<void>): Promise<void> {
       audit: auditor,
       admission: null,
       now,
+      ...options.links,
     };
     const service = new DelegationLinkService({
       now: () => now() + 120_000,
@@ -1068,6 +1074,82 @@ Deno.test("mcp oauth: a follower's forwarded issuer is honoured only from a veri
       "an untrusted Host offers nothing, and the header is ignored",
     );
     await fromCaller?.body?.cancel();
+  });
+});
+
+Deno.test("mcp oauth: a follower forwards with the caller's address, so the leader limits each caller", async () => {
+  const forwards: {
+    clientIp?: string;
+    nameLeader?: boolean;
+    issuer: string;
+  }[] = [];
+  const leaderLink = {
+    forward: (req: Request, opts: ForwardOptions = {}) => {
+      forwards.push({
+        clientIp: opts.clientIp,
+        nameLeader: opts.nameLeader,
+        issuer: req.headers.get("x-swamp-oauth-issuer") ?? "",
+      });
+      return Promise.resolve(new Response("from leader", { status: 200 }));
+    },
+  } as unknown as LeaderLink;
+  const followerGate: FollowerGate = {
+    role: "follower",
+    leader: () => undefined,
+    isStale: () => false,
+  };
+  await withRig(async (rig) => {
+    for (const ip of ["198.51.100.7", "198.51.100.8"]) {
+      const answer = await rig.send("POST", "/oauth/token", {
+        body: "grant_type=refresh_token&refresh_token=x",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        ip,
+      });
+      assertEquals(await answer.text(), "from leader");
+    }
+    const returned = await rig.send(
+      "GET",
+      "/oauth/consent/return?link_request=r&outcome=approved",
+      { ip: "198.51.100.9" },
+    );
+    assertEquals(await returned.text(), "from leader");
+    assertEquals(forwards, [
+      {
+        clientIp: "198.51.100.7",
+        nameLeader: false,
+        issuer: "http://serve.test",
+      },
+      {
+        clientIp: "198.51.100.8",
+        nameLeader: false,
+        issuer: "http://serve.test",
+      },
+      {
+        clientIp: "198.51.100.9",
+        nameLeader: false,
+        issuer: "http://serve.test",
+      },
+    ]);
+  }, { links: { followerGate, leaderLink } });
+});
+
+Deno.test("mcp oauth: the return page checks with swamp-club at most a limited number of times per address", async () => {
+  await withRig(async (rig) => {
+    const started = await signIn(rig);
+    const path =
+      `/oauth/consent/return?link_request=${started.requestId}&outcome=approved&return_token=forged`;
+    const statuses: number[] = [];
+    for (let i = 0; i < 12; i++) {
+      const answer = await rig.send("GET", path, { ip: "203.0.113.5" });
+      statuses.push(answer.status);
+      await answer.body?.cancel();
+    }
+    assertEquals(statuses.slice(0, 10), Array(10).fill(403));
+    assertEquals(statuses.slice(10), [429, 429]);
+    assertEquals(rig.club.redeemCalls, 10);
+    const elsewhere = await rig.send("GET", path, { ip: "203.0.113.6" });
+    assertEquals(elsewhere.status, 403, "another address is not held back");
+    await elsewhere.body?.cancel();
   });
 });
 

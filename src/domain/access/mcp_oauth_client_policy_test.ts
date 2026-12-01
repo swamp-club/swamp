@@ -50,6 +50,26 @@ Deno.test("urlMatchesPattern: * is one non-empty segment", () => {
   );
 });
 
+Deno.test("urlMatchesPattern: an encoded slash or backslash never matches a segment", () => {
+  const p = "https://chatgpt.com/connector/oauth/*";
+  for (
+    const value of [
+      "https://chatgpt.com/connector/oauth/a%2F..%2Fx",
+      "https://chatgpt.com/connector/oauth/a%2f..%2fx",
+      "https://chatgpt.com/connector/oauth/a%5C..%5Cx",
+    ]
+  ) {
+    assertEquals(urlMatchesPattern(p, value), false, value);
+  }
+  assertEquals(
+    urlMatchesPattern(
+      "http://localhost/**",
+      "http://localhost:3000/cb%2F..%2Fother",
+    ),
+    false,
+  );
+});
+
 Deno.test("urlMatchesPattern: a loopback pattern ignores the port, ** takes any path", () => {
   const p = "http://127.0.0.1/**";
   assertEquals(

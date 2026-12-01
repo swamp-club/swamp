@@ -136,6 +136,8 @@ function parseAbsolute(value: string): ParsedUrl | null {
     return null;
   }
   if (url.username !== "" || url.password !== "") return null;
+  // an encoded slash hides a path step from segment matching
+  if (/%2f|%5c/i.test(url.pathname)) return null;
   return {
     protocol: url.protocol,
     hostname: url.hostname.toLowerCase(),

@@ -306,7 +306,7 @@ async function withNewAccess(
 
 export const OAUTH_CODE_LIFE_MS = 60_000;
 
-/** a page reload asks again, and the newest code replaces the one before */
+/** issued once per sign-in: if its redirect is lost, the app starts again */
 export async function issueAuthorizationCode(
   record: DelegationRecord,
   nowMs: number,
