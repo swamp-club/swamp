@@ -30,9 +30,8 @@ released before the calling method continues.
   wait on each other's lock; the call fails with a lock timeout
   (`SWAMP_LOCK_TIMEOUT_MS`, default 60 s) and `runModel` returns
   `{ ok: false }`. Avoid such cycles, or call in one direction only
-- A child `swamp` process (a shell step, `Deno.Command`) whose method calls
-  `runModel` on a behavior its parent run holds waits on that lock, as a direct
-  child `swamp behavior run` of that behavior does
+- A child `swamp` process (a shell step, `Deno.Command`) never runs under its
+  parent's lock. See [Child Swamp Processes](#child-swamp-processes)
 
 ## Workflow Step Locking
 
@@ -44,15 +43,32 @@ before execution and releases it after the step completes. This means:
   concurrently
 - Parallel steps on the **same behavior** serialize at the lock (correct —
   concurrent writes to the same behavior are unsafe)
-- Nested processes don't deadlock: a child `swamp` command run from a shell step
-  skips the per-behavior locks held for the run that started it.
-  `SWAMP_LOCK_ANCESTOR_PIDS`, `SWAMP_LOCK_HOLDER_PID` and
-  `SWAMP_LOCK_HOLDER_TOKENS` carry this; don't set or unset them by hand. It
-  still waits on locks the same swamp holds for other runs (parallel steps,
-  other `swamp serve` runs)
-- The same holds through `--server`: a step of a `swamp serve` run that calls
-  `swamp behavior run --server` (or `workflow run`) back into that serve hands
-  its lock on, so a nested command under the requested run skips it
+
+## Child Swamp Processes
+
+A method that starts a `swamp` command (a shell step, `Deno.Command`) holds its
+behavior's lock while the child runs. `SWAMP_LOCK_ANCESTOR_PIDS`,
+`SWAMP_LOCK_HOLDER_PID` and `SWAMP_LOCK_HOLDER_TOKENS` tell the child so; don't
+set or unset them by hand.
+
+- A structural child (e.g. `swamp data gc`) skips the per-behavior locks held
+  for the run that started it, but waits on locks the same swamp holds for other
+  runs (parallel steps, other `swamp serve` runs)
+- A child that needs the lock of a behavior that run holds (a method run, a
+  workflow step, `runModel`, `data delete`, `data rename`) fails at once with
+  `lock_held_by_parent_run` (exit 1, not retryable; `runModel` returns
+  `{ ok: false }`). Call `context.runModel` in the method instead, which runs
+  under the lock already held, or move any other command into a workflow step of
+  its own. This applies to a child the method never awaits too: start it after
+  the run ends
+- Where the child cannot tell whose run holds the lock, it waits and exits 75
+  (`lock_timeout`): a `Deno.Command` child of a workflow step, a `swamp serve`
+  run or a `runModel` target; custom datastores that use their own locks;
+  team-mode checkouts. A timeout that can name the holder says when it is a
+  swamp above the child
+- Through `--server`, a step of a `swamp serve` run that calls back into that
+  serve hands its lock on: a structural command under the requested run skips
+  it, and a run on the step's own behavior waits for it and times out
 - Don't run nested structural commands (e.g. `swamp data gc`) from parallel
   steps: each waits on the other's step lock, so one of them fails within
   seconds with `lock_wait_cycle` (exit 1, not retryable from inside the step).

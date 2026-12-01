@@ -47,6 +47,11 @@ export interface LockInfo {
    * makes names it
    */
   fence?: number;
+  /**
+   * set when the lock is held for its process's only run, so whatever that
+   * process starts is started under it
+   */
+  heldForProcess?: boolean;
 }
 
 /**
@@ -181,6 +186,53 @@ export class LockWaitCycleError extends UserError {
     this.opponentPid = details.opponentPid;
     this.waitedMs = details.waitedMs;
   }
+}
+
+const RUN_UNDER_PARENT_ADVICE =
+  `To run a method, call context.runModel instead of starting a swamp ` +
+  `command: it runs under the lock already held. Otherwise move the command ` +
+  `into a workflow step of its own.`;
+
+export interface LockHeldByParentRunDetails {
+  modelType: string;
+  modelId: string;
+  behaviorName?: string;
+  holderPid: number;
+}
+
+/**
+ * not a LockTimeoutError; exits 1 rather than 75 because a retry inside the run
+ * that holds the lock meets the same lock
+ */
+export class LockHeldByParentRunError extends UserError {
+  override readonly name = "LockHeldByParentRunError";
+  readonly holderPid: number;
+
+  constructor(details: LockHeldByParentRunDetails) {
+    const behavior = details.behaviorName === undefined
+      ? `${details.modelType}/${details.modelId}`
+      : `"${details.behaviorName}"`;
+    super(
+      `Behavior ${behavior} is locked by the run that started this command ` +
+        `(pid ${details.holderPid}), which keeps the lock until it ends, so ` +
+        `this command did not wait for it. ${RUN_UNDER_PARENT_ADVICE}`,
+      "lock_held_by_parent_run",
+    );
+    this.holderPid = details.holderPid;
+  }
+}
+
+/** the original stays as the cause, which still marks the paths it names */
+export function explainAncestorLockTimeout(
+  error: LockTimeoutError,
+  holderPid: number,
+): LockTimeoutError {
+  return new LockTimeoutError(error.lockKey, error.holder, error.waitedMs, {
+    message: `${error.message}. The holder, swamp pid ${holderPid}, is above ` +
+      `this command: if its run is waiting for this command, neither can ` +
+      `continue. ${RUN_UNDER_PARENT_ADVICE}`,
+    cause: error,
+  });
 }
 
 export interface LockTimeoutErrorOptions {

@@ -283,7 +283,7 @@ Deno.test("behaviorRunCommand: describes the run in behavior words, otherwise as
         "Execute a method on a model.",
         "Execute a method on a behavior.",
       )
-      .replace("holds the model lock", "holds the behavior lock")
+      .replaceAll("holds the model lock", "holds the behavior lock")
       .replace("No model matches", "No behavior matches")
       .replace("The model does not define", "The behavior does not define"),
   );

@@ -24,9 +24,11 @@ import {
   assertStrictEquals,
   assertStringIncludes,
 } from "@std/assert";
-import { UserError } from "../errors.ts";
+import { errorPaths, markErrorPaths, UserError } from "../errors.ts";
 import {
   type DistributedLock,
+  explainAncestorLockTimeout,
+  LockHeldByParentRunError,
   type LockInfo,
   lockStillNames,
   LockTimeoutError,
@@ -306,4 +308,47 @@ Deno.test("lockStillNames: a new hold by the same process is not the hold that w
     true,
   );
   assertEquals(lockStillNames(held({ nonce: undefined }), held()), true);
+});
+
+Deno.test("LockHeldByParentRunError: names the behavior, the holder and what to do instead", () => {
+  const error = new LockHeldByParentRunError({
+    modelType: "@acme/thing",
+    modelId: "id-1",
+    behaviorName: "my-thing",
+    holderPid: 4242,
+  });
+
+  assertEquals(error.name, "LockHeldByParentRunError");
+  assertEquals(error.code, "lock_held_by_parent_run");
+  assertInstanceOf(error, UserError);
+  assertEquals(error instanceof LockTimeoutError, false);
+  assertStringIncludes(error.message, '"my-thing"');
+  assertStringIncludes(error.message, "4242");
+  assertStringIncludes(error.message, "context.runModel");
+  assertStringIncludes(error.message, "workflow step of its own");
+});
+
+Deno.test("LockHeldByParentRunError: falls back to the type and id without a name", () => {
+  const error = new LockHeldByParentRunError({
+    modelType: "@acme/thing",
+    modelId: "id-1",
+    holderPid: 4242,
+  });
+  assertStringIncludes(error.message, "@acme/thing/id-1");
+});
+
+Deno.test("explainAncestorLockTimeout: keeps the timeout's fields and marked paths", () => {
+  const timeout = markErrorPaths(
+    new LockTimeoutError("/data/x/.lock", null, 1000),
+    ["/data/x/.lock"],
+  );
+
+  const explained = explainAncestorLockTimeout(timeout, 4242);
+
+  assertEquals(explained.code, "lock_timeout");
+  assertEquals(explained.lockKey, "/data/x/.lock");
+  assertEquals(explained.waitedMs, 1000);
+  assertEquals(errorPaths(explained), ["/data/x/.lock"]);
+  assertStringIncludes(explained.message, timeout.message);
+  assertStringIncludes(explained.message, "4242");
 });

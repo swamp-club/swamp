@@ -1017,3 +1017,61 @@ Deno.test("LockHolderMarker.holdsModel: a sibling scope does not see another's b
   release();
   await holder;
 });
+
+Deno.test("LockHolderMarker.heldForStartingRun: a pid match alone is no proof", () => {
+  const env = new Map([[SWAMP_LOCK_ANCESTOR_PIDS, "100"]]);
+  const marker = new LockHolderMarker(
+    { get: (key) => env.get(key), set: () => {} },
+    200,
+    () => "h",
+  );
+  const lock = { pid: 100, hostname: "h", nonce: "n" };
+  assertEquals(marker.lockRelation()(lock), "ancestor");
+  assertEquals(marker.heldForStartingRun()(lock), false);
+  assertEquals(
+    marker.heldForStartingRun()({ ...lock, heldForProcess: true }),
+    true,
+  );
+});
+
+Deno.test("LockHolderMarker.heldForStartingRun: a marked lock counts only when it names this host", () => {
+  const env = new Map([[SWAMP_LOCK_ANCESTOR_PIDS, "100"]]);
+  const held = new LockHolderMarker(
+    { get: (key) => env.get(key), set: () => {} },
+    200,
+    () => "h",
+  ).heldForStartingRun();
+  assertEquals(held({ pid: 100, nonce: "n", heldForProcess: true }), false);
+  assertEquals(
+    held({ pid: 100, hostname: "g", nonce: "n", heldForProcess: true }),
+    false,
+  );
+});
+
+Deno.test("LockHolderMarker.heldForStartingRun: a marked lock re-keyed since the hop began is not proof", () => {
+  const env = new Map([
+    [SWAMP_LOCK_ANCESTOR_PIDS, "100"],
+    [SWAMP_LOCK_HOLDER_TOKENS, "100:retired"],
+  ]);
+  const held = new LockHolderMarker(
+    { get: (key) => env.get(key), set: () => {} },
+    200,
+    () => "h",
+  ).heldForStartingRun();
+  const lock = { pid: 100, hostname: "h", heldForProcess: true };
+  assertEquals(held({ ...lock, nonce: "fresh" }), false);
+  assertEquals(held({ ...lock, nonce: "retired" }), true);
+});
+
+Deno.test("LockHolderMarker.hasInheritedLocks: true only under another swamp", () => {
+  const under = (env: Record<string, string>) =>
+    new LockHolderMarker(
+      { get: (key) => env[key], set: () => {} },
+      200,
+      () => "h",
+    ).hasInheritedLocks();
+  assertEquals(under({}), false);
+  assertEquals(under({ [SWAMP_LOCK_ANCESTOR_PIDS]: "200" }), false);
+  assertEquals(under({ [SWAMP_LOCK_ANCESTOR_PIDS]: "100" }), true);
+  assertEquals(under({ [SWAMP_LOCK_HOLDER_TOKENS]: "100:n" }), true);
+});

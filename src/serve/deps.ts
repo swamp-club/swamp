@@ -474,10 +474,10 @@ export function createStepLockHook(
   /** false only for a checkout, whose lease at serve commits before release */
   commitBeforeRelease = true,
 ): StepLockHook {
-  return async (modelType, modelId, _step, signal) => {
+  return async (modelType, modelId, step, signal) => {
     const result = await acquireModelLocks(
       datastoreConfig,
-      [{ modelType, modelId }],
+      [{ modelType, modelId, name: step?.behaviorName }],
       repoDir,
       syncService,
       repoContext.catalogStore,

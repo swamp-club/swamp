@@ -20,6 +20,7 @@
 import "../src/domain/models/models.ts";
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { join } from "@std/path";
+import { hostname } from "node:os";
 import { z } from "zod";
 import { Definition } from "../src/domain/definitions/definition.ts";
 import type { FilesystemDatastoreConfig } from "../src/domain/datastore/datastore_config.ts";
@@ -420,5 +421,56 @@ Deno.test("runModel: a run nested two deep locks its innermost target against a 
     assertEquals(lastKind(handEvents), "completed", errorText(handEvents));
     assertEquals(lastKind(nestedEvents), "completed", errorText(nestedEvents));
     assertEquals(await count(fx, counterType, ctr), 2);
+  });
+});
+
+Deno.test("runModel: in a child swamp, a target the parent run holds fails with the refusal, not a wait", async () => {
+  await withFixture(async (fx) => {
+    const targetType = fx.type("held-target");
+    const callerType = fx.type("child-caller");
+    registerCaller(targetType, { ping: () => Promise.resolve() });
+    let result: unknown;
+    registerCaller(callerType, {
+      go: async (context) => {
+        result = await context.runModel!({
+          definition: "held-target",
+          method: "ping",
+        });
+      },
+    });
+    const target = await fx.define(targetType, "held-target");
+    const caller = await fx.define(callerType, "child-caller");
+    const lockDir = join(
+      fx.config.path,
+      "data",
+      targetType.normalized,
+      target.id,
+    );
+    await Deno.mkdir(lockDir, { recursive: true });
+    await Deno.writeTextFile(
+      join(lockDir, ".lock"),
+      JSON.stringify({
+        holder: "parent@here",
+        hostname: hostname(),
+        pid: Deno.ppid,
+        acquiredAt: new Date().toISOString(),
+        ttlMs: 60_000,
+        nonce: "handed-down",
+      }),
+    );
+
+    const events = await withMockedEnv(
+      {
+        SWAMP_LOCK_ANCESTOR_PIDS: String(Deno.ppid),
+        SWAMP_LOCK_HOLDER_TOKENS: `${Deno.ppid}:handed-down`,
+      },
+      () => runLocked(fx, callerType, caller, "go"),
+    );
+
+    assertEquals(lastKind(events), "completed", errorText(events));
+    const { ok, error } = result as { ok: boolean; error: { message: string } };
+    assertEquals(ok, false);
+    assertStringIncludes(error.message, '"held-target"');
+    assertStringIncludes(error.message, "run that started this command");
   });
 });

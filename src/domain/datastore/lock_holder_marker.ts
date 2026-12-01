@@ -70,6 +70,7 @@ export interface LockOwner {
   readonly pid?: number;
   readonly hostname?: string;
   readonly nonce?: string;
+  readonly heldForProcess?: boolean;
 }
 
 /**
@@ -396,6 +397,25 @@ export class LockHolderMarker {
       }
       return "ancestor-other-run";
     };
+  }
+
+  /**
+   * ancestor alone is no proof: on the pid it also matches a lock a sibling run
+   * of that process holds and will release while this process still runs
+   */
+  heldForStartingRun(): (lock: LockOwner) => boolean {
+    const relationTo = this.lockRelation();
+    const handedDown = this.inheritedLockIds();
+    const host = this.host();
+    return (lock) =>
+      relationTo(lock) === "ancestor" &&
+      ((lock.nonce !== undefined && handedDown.has(lock.nonce)) ||
+        (lock.heldForProcess === true && lock.hostname === host));
+  }
+
+  /** false for a swamp no other swamp started, which can skip any lock check */
+  hasInheritedLocks(): boolean {
+    return this.ancestorPids().size > 0 || this.inheritedLockIds().size > 0;
   }
 
   /**

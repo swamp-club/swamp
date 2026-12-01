@@ -1393,9 +1393,10 @@ credential.
   from a live ancestor started before the proof expired. It does expose the
   proof's identity metadata (`sub`, `org`, `fpr`) to the child.
 - `SWAMP_LOCK_HOLDER_PID`, `SWAMP_LOCK_ANCESTOR_PIDS` and
-  `SWAMP_LOCK_HOLDER_TOKENS` let the nested swamp skip the per-behavior locks
-  that its parent and every swamp above it hold for the run that started it
-  ([datastores](datastores.md), "Parent-Process Lock Awareness").
+  `SWAMP_LOCK_HOLDER_TOKENS` tell the nested swamp which per-behavior locks its
+  parent and every swamp above it hold for the run that started it: a structural
+  command skips them, and a per-behavior acquire is refused rather than left
+  waiting ([datastores](datastores.md), "Parent-Process Lock Awareness").
 
 `SWAMP_API_KEY`, `SWAMP_API_KEY_FILE`, `SWAMP_SIGNIN_TOKEN` and every other
 `SWAMP_*` variable stay stripped. `integration/nested_swamp_env_rules_test.ts`

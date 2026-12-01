@@ -245,6 +245,7 @@ export function createModelMethodRunCommand(syntax: RunCommandSyntax) {
 Errors follow the --json envelope and exit codes in 'swamp --help'. Error codes this command reports (match on "code", not the message):
 
     lock_timeout             Another invocation holds the ${syntax.surface} lock (exit 75)
+    lock_held_by_parent_run  The run that started this command holds the ${syntax.surface} lock; a retry in that run fails too
     datastore_v3_writer_busy Another process is writing the v3 datastore (exit 75)
     model_not_found          No ${syntax.surface} matches the given name
     unknown_model_type       The @type prefix does not match any installed type
@@ -662,12 +663,12 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
             if (lockMode === "run") {
               const lockResult = await acquireModelLocks(
                 datastoreConfig,
-                [model],
+                [{ ...model, name: preResult.definition.name }],
                 repoDir,
                 syncService,
                 repoContext.catalogStore,
                 undefined,
-                { repoContext },
+                { repoContext, heldForProcess: true },
               );
               // a lock that found serve unreachable may have put the checkout
               // offline: judged again, as an offline command is from the start
