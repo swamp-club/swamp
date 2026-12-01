@@ -6682,3 +6682,104 @@ Deno.test("SqliteReadModel.catchUp: a base load fetches and writes its files a w
     }
   });
 });
+
+Deno.test("SqliteReadModel.catchUp: a lazy base load killed without cleanup resumes past the files it already owed, owing only the rest, and lists no owed file as unsynced (swamp-club#5234)", async () => {
+  await withEnv(async (env) => {
+    const names = 30;
+    for (let i = 0; i < names; i++) {
+      await env.append(i + 1, "", [
+        await savePut(`n${String(i).padStart(2, "0")}`, 1),
+        versionOp(`n${String(i).padStart(2, "0")}`, 1),
+      ]);
+    }
+    await env.store.compactHistory(Number.MAX_SAFE_INTEGER);
+    const stateDir = readModelStateDir(env.repoDir);
+    const killed = await Deno.makeTempDir({ prefix: "swamp-killed-lazy-" });
+    const files = [READ_MODEL_STATE_FILE, `${READ_MODEL_STATE_FILE}-wal`];
+    const options = {
+      lazyModelFiles: true,
+      bootIdentity: () => Promise.resolve("boot-1"),
+      rebuildSteps: { doneFlushMs: 0 },
+    };
+    try {
+      const stop = new AbortController();
+      let writes = 0;
+      const first = env.open({
+        ...options,
+        writeBatch: () => {
+          const batch = new DurableWriteBatch({ sync: false });
+          const write = batch.write.bind(batch);
+          batch.write = (...args) => {
+            if (++writes === 10) {
+              // what a killed process leaves: the state as it stands now
+              for (const name of files) {
+                Deno.copyFileSync(join(stateDir, name), join(killed, name));
+              }
+              stop.abort(new Error("killed"));
+            }
+            return write(...args);
+          };
+          return batch;
+        },
+      });
+      try {
+        await assertRejects(() => first.catchUp(stop.signal));
+      } finally {
+        await first.close();
+      }
+      await Deno.remove(join(stateDir, `${READ_MODEL_STATE_FILE}-shm`))
+        .catch(() => {});
+      for (const name of files) {
+        Deno.copyFileSync(join(killed, name), join(stateDir, name));
+      }
+      const before = stateDb(env);
+      let owedBefore: number;
+      try {
+        owedBefore = (before.prepare("SELECT COUNT(*) AS n FROM owed_files")
+          .get() as { n: number }).n;
+      } finally {
+        before.close();
+      }
+      assert(owedBefore > 0, "the killed load had owed files");
+
+      const resumed = env.open(options);
+      try {
+        await withCapturedSpans(async (spans) => {
+          await resumed.catchUp(signal());
+          const load = findSpan(spans, "swamp.datastore.v3.readmodel.catchup");
+          assertEquals(
+            Number(load.attributes["swamp.datastore.v3.base_writes_owed"]) +
+              owedBefore,
+            names,
+            "the resumed load owed only what the killed one had not",
+          );
+        });
+        assertEquals(resumed.owedCount(), names);
+        assert(resumed.isComplete());
+      } finally {
+        await resumed.close();
+      }
+      const after = stateDb(env);
+      try {
+        assertEquals(
+          (after.prepare(
+            "SELECT COUNT(*) AS n FROM unsynced_keys AS u JOIN owed_files AS o " +
+              "ON o.namespace = u.namespace AND o.record_key = u.record_key",
+          ).get() as { n: number }).n,
+          0,
+        );
+      } finally {
+        after.close();
+      }
+      assertEquals(
+        env.catalogRows().map((row) => row[1]),
+        Array.from(
+          { length: names },
+          (_, i) => `n${String(i).padStart(2, "0")}`,
+        ),
+      );
+    } finally {
+      await Deno.remove(killed, { recursive: true });
+    }
+  });
+});

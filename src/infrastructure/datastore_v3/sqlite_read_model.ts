@@ -5660,6 +5660,8 @@ export class SqliteReadModel implements ReadModel {
         },
         (file) => {
           owed.push(file);
+          // settled once its debt is kept, which recordDone saves first
+          done.push({ namespace: file.namespace, record_key: file.recordKey });
           recordDone(false);
         },
         (key, index) => {

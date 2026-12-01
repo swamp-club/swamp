@@ -1694,7 +1694,10 @@ export class ReadModelState {
         const resumed = Number(
           this.#db.prepare(
             "INSERT OR IGNORE INTO unsynced_keys (namespace, record_key) " +
-              "SELECT namespace, record_key FROM load_done WHERE boot = ? AND point = ?",
+              "SELECT d.namespace, d.record_key FROM load_done AS d WHERE d.boot = ? AND d.point = ? " +
+              // an owed file is not on disk, so a later boot has none to check
+              "AND NOT EXISTS (SELECT 1 FROM owed_files AS o WHERE o.namespace = d.namespace " +
+              "AND o.record_key = d.record_key)",
           ).run(unsynced.boot, point).changes,
         ) + Number(
           this.#db.prepare(
