@@ -62,6 +62,7 @@ import {
   normalizeServerUrl as normalizeServerUrlForCredentials,
   redactServerUrl,
 } from "../domain/auth/server_url.ts";
+import { splitWorkspaceAddress } from "../domain/workspace/workspace_address.ts";
 import { FileServerCredentialRepository } from "../infrastructure/persistence/server_credential_repository.ts";
 import { resolveExtraHeaders } from "../domain/auth/extra_headers.ts";
 import {
@@ -783,8 +784,9 @@ export async function resolveServerToken(
     credentialRepo,
   );
   // A set token file that reached here was not bound to the address.
+  const host = hostTokenRemedy(key, serverFlag);
   if (!token && envTokenFile) {
-    warnWithheldTokenFile(key, "flag-or-env");
+    warnWithheldTokenFile(key, host ?? "flag-or-env");
   }
   // the workspace wants a token no source has, so asking would only be refused
   if (!token && hasWorkspaceSignInGap(key)) {
@@ -794,11 +796,24 @@ export async function resolveServerToken(
   if (!token && envToken && !envTokenFile) {
     warnWithheldTokenFile(
       key,
-      envTokenBinding?.kind === "paired" ? envTokenBinding : "flag-or-env",
+      host ??
+        (envTokenBinding?.kind === "paired" ? envTokenBinding : "flag-or-env"),
       "SWAMP_SERVER_TOKEN",
     );
   }
   return token;
+}
+
+/** undefined unless --server named the host this workspace address is under */
+function hostTokenRemedy(
+  key: string,
+  serverFlag: string | undefined,
+): { readonly hostAddress: string } | undefined {
+  const workspace = splitWorkspaceAddress(key);
+  return workspace !== null &&
+      tokenFileBoundTo(workspace.hostAddress, [serverFlag])
+    ? { hostAddress: workspace.hostAddress }
+    : undefined;
 }
 
 export async function signInThroughHost(

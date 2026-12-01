@@ -292,6 +292,16 @@ const CASES: [string, Given, Expected, string?][] = [
     unreadable: [MAIN.key],
     held: { [MAIN.key]: "vault_needs_config" },
   }, { state: undefined, reason: "cannot_compare", unsentChange: true }],
+  ["a new vault whose type is not loaded", {
+    local: [MAIN],
+    held: { [MAIN.key]: "type_not_loaded" },
+  }, { state: "new", reason: "type_not_loaded", unsentChange: true }],
+  ["a vault that exists needs no loaded type", {
+    local: [MAIN_OTHER],
+    sent: [MAIN],
+    server: [MAIN],
+    held: { [MAIN.key]: "type_not_loaded" },
+  }, { state: "changed", reason: "existing_vault", unsentChange: true }],
   ["a vault of a renamed type is in sync with the current one", {
     local: [vault("aws", "main")],
     server: [vault("@swamp/aws-sm", "main")],

@@ -315,7 +315,7 @@ export function findAncestorRepoDir(startDir: string): string | null {
  * symlinks are resolved because node:sqlite refuses a database path through a
  * symlink; Windows keeps the path as given
  */
-function explicitRepoDir(path: string): string {
+export function explicitRepoDir(path: string): string {
   return Deno.build.os === "windows" ? resolve(path) : canonicalize(path);
 }
 

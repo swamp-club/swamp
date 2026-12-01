@@ -55,6 +55,8 @@ export function resetServeUpstreamCommandPath(): void {
 export interface ServeUpstreamDecision {
   readonly applies: boolean;
   readonly reason: string;
+  /** the command names its repo, so a serve the environment names is not its upstream */
+  readonly markerOnly?: boolean;
 }
 
 /**
@@ -284,7 +286,18 @@ export const SERVE_UPSTREAM_COMMANDS: Readonly<
       signal: { applies: false, reason: DECIDED_ON_SERVE },
     },
   },
-  workspace: { applies: true, reason: NO_REPO },
+  workspace: {
+    applies: true,
+    reason: NO_REPO,
+    subcommands: {
+      create: { applies: true, reason: NO_REPO },
+      import: { applies: true, reason: NO_REPO },
+      list: { applies: true, reason: NO_REPO },
+      get: { applies: true, reason: NO_REPO },
+      remove: { applies: true, reason: NO_REPO },
+      promote: { applies: true, reason: APPLIES, markerOnly: true },
+    },
+  },
 };
 
 /**
@@ -310,6 +323,17 @@ export function serveUpstreamAppliesTo(
   return family.applies;
 }
 
+function serveUpstreamIsMarkerOnly(commandPath: readonly string[]): boolean {
+  const [command, subcommand] = commandPath;
+  if (
+    command === undefined || subcommand === undefined ||
+    !Object.hasOwn(SERVE_UPSTREAM_COMMANDS, command)
+  ) return false;
+  const { subcommands } = SERVE_UPSTREAM_COMMANDS[command];
+  return subcommands !== undefined && Object.hasOwn(subcommands, subcommand) &&
+    subcommands[subcommand].markerOnly === true;
+}
+
 export interface ResolveServeUpstreamOptions {
   engine: DatastoreEngine;
   commandPath: readonly string[];
@@ -329,7 +353,9 @@ export async function resolveServeUpstream(
   if (opts.engine !== "v3") return undefined;
   if (!serveUpstreamAppliesTo(opts.commandPath)) return undefined;
 
-  const address = implicitServeUrl(opts.markerServerAddress);
+  const address = serveUpstreamIsMarkerOnly(opts.commandPath)
+    ? opts.markerServerAddress
+    : implicitServeUrl(opts.markerServerAddress);
   if (address === undefined || address === "") return undefined;
 
   // Validates and normalizes the address before any credential lookup, so

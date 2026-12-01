@@ -83,7 +83,6 @@ import {
   type GlobalOptions,
   hasExplicitRepoDir,
   isStdinTty,
-  rebaseOntoRepoDir,
 } from "./context.ts";
 import { registerCompletionTypes } from "./completion_types.ts";
 import { isTransientError } from "../infrastructure/persistence/io_errors.ts";
@@ -319,6 +318,12 @@ import {
   setLockProgressQuiet,
   setServeOfflineOutputMode,
 } from "./repo_context.ts";
+import { ownExtensionDirs } from "./extension_code_dirs.ts";
+import {
+  PROMOTE_COMMAND_PATH,
+  resolveStartupRepo,
+  setStartupRepo,
+} from "./startup_repo.ts";
 import { resolveWorkflowsDir } from "./resolve_workflows_dir.ts";
 export { resolveWorkflowsDir };
 import { resolveVaultsDir } from "./resolve_vaults_dir.ts";
@@ -510,9 +515,11 @@ export async function configureStartupExtensions(
     deferCatalog = false,
     readDatastoreEnv,
   } = options;
-  const effectiveExtDir = extensionsDir === undefined
-    ? repoDir
-    : rebaseOntoRepoDir(extensionsDir, repoDir);
+  const { baseDir: effectiveExtDir, byKind: ownDirs } = ownExtensionDirs({
+    repoDir,
+    marker,
+    extensionsDir,
+  });
 
   // extensions load through an embedded runtime under the home dir; without
   // HOME or USERPROFILE (e.g. systemd) each loader would fail with misleading
@@ -544,40 +551,19 @@ export async function configureStartupExtensions(
   const sourceWebhooksDirs = collectDirsForKind(resolvedSources, "webhooks");
   const mountedSourceDirs = flattenSourceKindDirs(resolvedSources);
 
-  const resolveAbsoluteKindDir = (
-    resolveDir: (m: RepoMarkerData | null) => string,
-  ): string => {
-    const dir = resolveDir(marker);
-    return isAbsolute(dir)
-      ? rebaseOntoRepoDir(dir, repoDir)
-      : resolve(effectiveExtDir, dir);
+  const sourceDirsByKind: Partial<Record<ExtensionKind, string[]>> = {
+    models: sourceModelsDirs,
+    vaults: sourceVaultsDirs,
+    datastores: sourceDatastoresDirs,
+    reports: sourceReportsDirs,
+    webhooks: sourceWebhooksDirs,
   };
-
-  const behaviorsDir = resolveBehaviorsDir(marker);
-  const kindDirs = new Map<ExtensionKind, string[]>([
-    ["models", [
-      resolveAbsoluteKindDir(resolveModelsDir),
-      // the behavior-spelled sibling of the default models directory; discovery
-      // skips it when it does not exist
-      ...(behaviorsDir === undefined
-        ? []
-        : [resolve(effectiveExtDir, behaviorsDir)]),
-      ...sourceModelsDirs,
-    ]],
-    ["vaults", [resolveAbsoluteKindDir(resolveVaultsDir), ...sourceVaultsDirs]],
-    [
-      "datastores",
-      [resolveAbsoluteKindDir(resolveDatastoresDir), ...sourceDatastoresDirs],
-    ],
-    [
-      "reports",
-      [resolveAbsoluteKindDir(resolveReportsDir), ...sourceReportsDirs],
-    ],
-    [
-      "webhooks",
-      [resolveAbsoluteKindDir(resolveWebhooksDir), ...sourceWebhooksDirs],
-    ],
-  ]);
+  const kindDirs = new Map<ExtensionKind, string[]>(
+    [...ownDirs].map(([kind, dirs]) => [
+      kind,
+      [...dirs, ...(sourceDirsByKind[kind] ?? [])],
+    ]),
+  );
   const manifestCrossKindDirs = await discoverManifestCrossKindDirs(kindDirs);
 
   const mergeManifestDirs = (
@@ -980,7 +966,7 @@ export function runsLocallyWithServeUpstream(
 }
 
 export function isThinClientCommand(
-  commandInfo: { command: string; optionKeys: string[] },
+  commandInfo: { command: string; subcommand?: string; optionKeys: string[] },
   readEnv: (name: string) => string | undefined = (name) => Deno.env.get(name),
   /**
    * the command runs locally with serve as its v3 datastore's upstream: only an
@@ -989,6 +975,8 @@ export function isThinClientCommand(
   servesUpstreamLocally = false,
 ): boolean {
   if (commandInfo.command === "serve") return false;
+  // reads the workspace's own repo, and --server names where it would go
+  if (isWorkspacePromote(commandInfo)) return false;
   if (commandInfo.optionKeys.includes("--server")) return true;
   if (servesUpstreamLocally) return false;
   return Boolean(readEnv("SWAMP_SERVE_URL") || readEnv("SWAMP_SERVER_URL"));
@@ -1095,8 +1083,16 @@ export function configureExtensionAutoResolver(
   );
 }
 
+function isWorkspacePromote(
+  commandInfo: Pick<CommandInvocationData, "command" | "subcommand">,
+): boolean {
+  return commandInfo.command === "workspace" &&
+    commandInfo.subcommand === "promote";
+}
+
 export function commandNeedsLoaderSetup(args: string[]): boolean {
   const commandInfo = extractCommandInfo(args);
+  if (isWorkspacePromote(commandInfo)) return true;
   if (NON_REPO_COMMANDS.has(commandInfo.command)) return false;
   if (commandInfo.command === "audit" && commandInfo.subcommand === "record") {
     return false;
@@ -2074,6 +2070,7 @@ function endInvocation(): void {
   // runCli is the single setter and must be the single clearer.
   clearActiveTelemetryService();
   clearActiveTelemetryContext();
+  setStartupRepo(undefined);
   setApiKeyFileOverride(undefined);
   endAuthGateSession();
 }
@@ -2221,6 +2218,12 @@ export async function runCli(args: string[]): Promise<void> {
     "swamp.option_keys": commandInfo.optionKeys.join(" "),
     "swamp.global_options": commandInfo.globalOptions.join(" "),
   }, () => runInvocation(args, commandInfo));
+}
+
+/** imported on use: only workspace promote starts in another folder */
+async function startupWorkspaceFolder(name: string): Promise<string> {
+  const { workspaceFolder } = await import("./workspace_folder.ts");
+  return await workspaceFolder(name);
 }
 
 async function runInvocation(
@@ -2431,13 +2434,29 @@ async function runInvocation(
     hook: hookMode || isDispatchRunnerCommand(commandInfo),
   });
 
+  // help and version run no command, so they open no workspace
+  const startupRepo = await resolveStartupRepo(
+    gateTiming === "exempt" ? undefined : commandTree,
+    args,
+    repoDir,
+    { workspaceFolder: startupWorkspaceFolder },
+  );
+  setStartupRepo(startupRepo);
+  if (startupRepo.kind === "workspace") {
+    setServeUpstreamCommandPath(PROMOTE_COMMAND_PATH);
+  }
+  // undefined for a promote that names no usable workspace
+  const startupRepoDir = startupRepo.kind === "none"
+    ? undefined
+    : startupRepo.repoDir;
+
   // hook commands skip this: a null marker gives the default info log level and
   // no serverAddress fallback
   let marker: RepoMarkerData | null = null;
-  if (!hookMode) {
+  if (!hookMode && startupRepoDir !== undefined) {
     try {
       const markerRepo = new RepoMarkerRepository();
-      const repoPath = RepoPath.create(repoDir);
+      const repoPath = RepoPath.create(startupRepoDir);
       marker = await markerRepo.read(repoPath);
     } catch {
       // Not in a swamp repo - marker stays null
@@ -2450,19 +2469,19 @@ async function runInvocation(
 
   // see resolveSourceBaseDirs and expandSourcePaths for where sources resolve
   let resolvedSources: ResolvedSourceDirs[] = [];
-  if (!hookMode) {
-    const sourcesConfig = await readSwampSources(repoDir);
+  if (!hookMode && startupRepoDir !== undefined) {
+    const sourcesConfig = await readSwampSources(startupRepoDir);
     if (sourcesConfig) {
       const { baseDir, legacyBaseDir, workingTree } =
         await resolveSourceBaseDirs(
-          repoDir,
+          startupRepoDir,
         );
       // logging starts only after Cliffy parses, so buffer the warning for a
       // source still resolved against the git root
       if (legacyBaseDir !== undefined) await bufferStartupWarnings();
       const expanded = await expandSourcePaths(
         sourcesConfig,
-        repoDir,
+        startupRepoDir,
         baseDir,
         legacyBaseDir,
         workingTree,
@@ -2478,7 +2497,9 @@ async function runInvocation(
   // registry.ensureLoaded(); loaders log warnings directly since logging is
   // initialized by then
   const deferredWarnings: DeferredWarning[] = [];
-  if (commandNeedsLoaderSetup(args) && marker !== null) {
+  const needsLoaders = startupRepo.kind === "workspace" ||
+    commandNeedsLoaderSetup(args);
+  if (needsLoaders && marker !== null && startupRepoDir !== undefined) {
     await withActiveSpan(
       bootstrapSpan,
       () =>
@@ -2487,17 +2508,20 @@ async function runInvocation(
           // would be dropped otherwise: logging starts only after Cliffy parses
           await bufferStartupWarnings();
           await configureStartupExtensions({
-            repoDir,
+            repoDir: startupRepoDir,
             marker,
             resolvedSources,
             deferredWarnings,
             quiet: isQuietFromArgs(args),
-            extensionsDir,
-            thinClient: isThinClientCommand(
-              commandInfo,
-              undefined,
-              runsLocallyWithServeUpstream(marker, commandInfo),
-            ),
+            extensionsDir: startupRepo.kind === "current"
+              ? extensionsDir
+              : undefined,
+            thinClient: startupRepo.kind === "current" &&
+              isThinClientCommand(
+                commandInfo,
+                undefined,
+                runsLocallyWithServeUpstream(marker, commandInfo),
+              ),
             deferCatalog: defersExtensionCatalog(commandInfo),
             suppressWarning: (warning) =>
               shouldSuppressMissingExtensionsWarning(commandInfo, warning),
@@ -2594,18 +2618,23 @@ async function runInvocation(
   if (!hookMode) {
     const autoResolverIdentity = await loadIdentity();
     setAuthenticated(Boolean(autoResolverIdentity.bearerToken));
-    if (!commandNeedsLoaderSetup(args) || marker === null) {
-      await ensureManagedConfigBase(repoDir, marker);
+    if (startupRepo.kind === "current") {
+      if (!needsLoaders || marker === null) {
+        await ensureManagedConfigBase(repoDir, marker);
+      }
+      configureExtensionAutoResolver(
+        repoDir,
+        marker,
+        authCollectives,
+        getOutputModeFromArgs(args),
+        autoResolverIdentity,
+        resolveAutoResolverLockfilePath(repoDir, marker),
+        flattenSourceKindDirs(resolvedSources),
+      );
+    } else {
+      // a promote reads the workspace as it is and installs nothing in it
+      setAutoResolver(null);
     }
-    configureExtensionAutoResolver(
-      repoDir,
-      marker,
-      authCollectives,
-      getOutputModeFromArgs(args),
-      autoResolverIdentity,
-      resolveAutoResolverLockfilePath(repoDir, marker),
-      flattenSourceKindDirs(resolvedSources),
-    );
   }
 
   // Cliffy's own reading of -q, for the notices printed after the command;
@@ -2998,7 +3027,12 @@ async function runInvocation(
         telemetryInvocation,
         startTime,
         reported,
-        knownSensitiveValues(redactedValues, repoDir),
+        knownSensitiveValues(
+          startupRepo.kind === "workspace"
+            ? [...redactedValues, startupRepo.repoDir]
+            : redactedValues,
+          repoDir,
+        ),
       );
     }
     throw reported;

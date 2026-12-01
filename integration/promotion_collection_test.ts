@@ -186,10 +186,10 @@ Deno.test("promotion collection: a workspace on disk feeds the plan, writes noth
       [
         ["extension:@acme/edge", "pull", undefined],
         ["vault:prod", "create", undefined],
-        ["vault:remote", "none", "vault_needs_config"],
+        ["vault:remote", "none", "type_not_loaded"],
         ["behavior:dns", "create_and_edit", undefined],
         ["behavior:literal", "none", "vault_rule"],
-        ["behavior:unloaded", "none", "vault_rule"],
+        ["behavior:unloaded", "none", "type_not_loaded"],
         ["workflow:dangling", "none", "unresolved_step_id"],
         ["workflow:deploy", "create_and_edit", undefined],
       ],

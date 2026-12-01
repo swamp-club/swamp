@@ -592,3 +592,32 @@ Deno.test("resolveServeUpstream: a SWAMP_SERVER_TOKEN pair naming a workspace is
     );
   });
 });
+
+Deno.test("resolveServeUpstream: workspace promote takes the serve its marker names and none the environment names", async () => {
+  const promote = (markerServerAddress?: string) =>
+    resolveServeUpstream({
+      engine: "v3",
+      commandPath: ["workspace", "promote"],
+      getCaCerts: noCaCerts,
+      ...(markerServerAddress === undefined ? {} : { markerServerAddress }),
+    });
+  resetMarkerServerAddress();
+  await withTemp(async (dir) => {
+    for (const name of ["SWAMP_SERVE_URL", "SWAMP_SERVER_URL"]) {
+      await withMockedEnv(
+        {
+          ...UNSET_ENV,
+          SWAMP_CONFIG_DIR: dir,
+          [name]: "http://unrelated.test:9090",
+        },
+        async () => {
+          assertEquals(await promote(), undefined);
+          assertEquals(
+            (await promote("http://own.test:9090"))?.serverUrl,
+            "http://own.test:9090",
+          );
+        },
+      );
+    }
+  });
+});

@@ -1246,3 +1246,37 @@ Deno.test("checkForMissingPulledExtensions: a shared entry gone from disk awaits
     assertEquals(warnings, []);
   });
 });
+
+Deno.test("commandNeedsLoaderSetup: of the workspace commands only promote loads extensions", () => {
+  assertEquals(
+    commandNeedsLoaderSetup(["workspace", "promote", "edge"]),
+    true,
+  );
+  assertEquals(
+    commandNeedsLoaderSetup(["--json", "workspace", "promote", "edge"]),
+    true,
+  );
+  for (const sub of ["create", "import", "list", "get", "remove"]) {
+    assertEquals(commandNeedsLoaderSetup(["workspace", sub, "edge"]), false);
+  }
+  assertEquals(commandNeedsLoaderSetup(["workspace"]), false);
+});
+
+Deno.test("isThinClientCommand: workspace promote is never one, whatever names a server", () => {
+  const info = extractCommandInfo([
+    "workspace",
+    "promote",
+    "edge",
+    "--server",
+    "https://host",
+  ]);
+  assertEquals(isThinClientCommand(info, () => undefined), false);
+  assertEquals(isThinClientCommand(info, () => "https://host"), false);
+  assertEquals(
+    isThinClientCommand(
+      extractCommandInfo(["extension", "promote", "--server", "https://host"]),
+      () => undefined,
+    ),
+    true,
+  );
+});

@@ -19,6 +19,7 @@
 
 import { UserError } from "../domain/errors.ts";
 import type { PromotionItemContent } from "../domain/promotion/promotion_item.ts";
+import { hostedWorkspaceAddress } from "../domain/workspace/workspace_address.ts";
 import { parseWorkspaceName } from "../domain/workspace/workspace_name.ts";
 import {
   type PromotionHost,
@@ -75,6 +76,14 @@ export const WRONG_WORKSPACE_CODE = "wrong_workspace";
 
 function printableOrNull(text: string | null): string | null {
   return text === null ? null : printableText(text);
+}
+
+function pathOf(address: string): string | undefined {
+  try {
+    return new URL(address).pathname.replace(/\/+$/, "");
+  } catch {
+    return undefined;
+  }
 }
 
 function editContent(content: PromotionItemContent): string {
@@ -287,6 +296,18 @@ export function createPromotionHost(session: PromotionSession): PromotionHost {
           `The server answered for workspace "${
             printableText(data.name)
           }" in place of "${payload.name}". Check that --server is the host's address.`,
+          WRONG_WORKSPACE_CODE,
+        );
+      }
+      // a root answers on any path, and its own serve on every path under it
+      if (
+        pathOf(data.address) !==
+          pathOf(hostedWorkspaceAddress(session.server, payload.name))
+      ) {
+        throw new UserError(
+          `The server has workspace "${payload.name}" at ${
+            printableText(data.address)
+          }, which is not a path under the address given. Check that --server is the host's address.`,
           WRONG_WORKSPACE_CODE,
         );
       }

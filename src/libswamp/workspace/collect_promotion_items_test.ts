@@ -368,14 +368,15 @@ Deno.test("collectPromotionItems: a vault reference in a sensitive argument is n
 
 Deno.test("collectPromotionItems: a behavior of a type that is not loaded, or fails to load, is held", async () => {
   await withWorkspace(async ({ behavior, collect }) => {
-    await behavior(`@test/gone-${crypto.randomUUID().slice(0, 8)}`, "dns");
+    const type = `@test/gone-${crypto.randomUUID().slice(0, 8)}`;
+    await behavior(type, "dns");
     for (
       const behaviorSchemas of [
         typesOfRegistries(modelRegistry, vaultTypeRegistry).behaviorSchemas,
         () => Promise.reject(new Error(SECRET)),
       ]
     ) {
-      const { local, refusedPaths } = collected(
+      const { local, refusedPaths, unloadedTypes } = collected(
         await collect({
           types: {
             behaviorSchemas,
@@ -383,8 +384,9 @@ Deno.test("collectPromotionItems: a behavior of a type that is not loaded, or fa
           },
         }),
       );
-      assertEquals([...local.held], [["behavior:dns", "vault_rule"]]);
-      assertEquals([...refusedPaths], [["behavior:dns", ["type"]]]);
+      assertEquals([...local.held], [["behavior:dns", "type_not_loaded"]]);
+      assertEquals([...refusedPaths], []);
+      assertEquals([...unloadedTypes], [["behavior:dns", type]]);
     }
   });
 });
@@ -419,7 +421,7 @@ Deno.test("collectPromotionItems: a schema that throws holds the behavior and ke
   };
   await withWorkspace(async ({ behavior, collect }) => {
     await behavior("test/throws", "dns");
-    const { refusedPaths } = collected(
+    const { local, refusedPaths } = collected(
       await collect({
         types: {
           behaviorSchemas: () => Promise.resolve(schemas),
@@ -427,7 +429,8 @@ Deno.test("collectPromotionItems: a schema that throws holds the behavior and ke
         },
       }),
     );
-    assertEquals([...refusedPaths], [["behavior:dns", ["type"]]]);
+    assertEquals([...local.held], [["behavior:dns", "type_not_loaded"]]);
+    assertEquals([...refusedPaths], []);
   });
 });
 
@@ -493,11 +496,11 @@ Deno.test("collectPromotionItems: reserved vaults are left out and a renamed typ
     await vault("prod", "aws");
     const { local } = collected(await collect());
     assertEquals(local.items, [PromotionItem.vault("@swamp/aws-sm", "prod")]);
-    assertEquals([...local.held], [["vault:prod", "vault_needs_config"]]);
+    assertEquals([...local.held], [["vault:prod", "type_not_loaded"]]);
   });
 });
 
-Deno.test("collectPromotionItems: a vault type that fails to load counts as needing config", async () => {
+Deno.test("collectPromotionItems: a vault of a type that fails to load is held for its type", async () => {
   await withWorkspace(async ({ vault, collect }) => {
     await vault("prod", "local_encryption");
     const { local } = collected(
@@ -508,7 +511,7 @@ Deno.test("collectPromotionItems: a vault type that fails to load counts as need
         },
       }),
     );
-    assertEquals([...local.held], [["vault:prod", "vault_needs_config"]]);
+    assertEquals([...local.held], [["vault:prod", "type_not_loaded"]]);
   });
 });
 

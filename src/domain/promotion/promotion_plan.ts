@@ -44,6 +44,8 @@ export type PromotionAction =
 /** found while the workspace's items are collected */
 export type PromotionHold =
   | "vault_rule"
+  /** nothing shows what the behavior holds or the vault needs */
+  | "type_not_loaded"
   | "vault_needs_config"
   | "unresolved_step_id";
 
@@ -174,8 +176,10 @@ function blockOf(
   },
 ): PromotionBlock | undefined {
   const exists = unreadable || server !== undefined;
-  // config is needed only to create the vault
-  const held = hold === "vault_needs_config" && exists ? undefined : hold;
+  // a vault's type and config are needed only to create it
+  const onlyToCreate = hold === "vault_needs_config" ||
+    (hold === "type_not_loaded" && local?.kind === "vault");
+  const held = onlyToCreate && exists ? undefined : hold;
   if (local === undefined || unreadable) return held ?? "cannot_compare";
   if (server === undefined) return held;
   switch (local.kind) {
