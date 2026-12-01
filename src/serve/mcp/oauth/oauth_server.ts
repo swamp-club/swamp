@@ -52,6 +52,7 @@ import {
   checkIpBurst,
   failedAttemptKey,
   limitFailedAttempts,
+  networkOf,
   PrincipalRateLimiter,
 } from "../../rate_limiter.ts";
 import { readBodyWithLimit } from "../../webhook.ts";
@@ -343,7 +344,12 @@ export class McpOAuthServer {
 
   /** limited per address apart from starts, so refusals can't flood log and audit */
   #clientRefused(refusal: ClientRefusal): void {
-    if (!this.#refusalLimiter.check(refusal.sourceIp, this.#now()).allowed) {
+    if (
+      !this.#refusalLimiter.check(
+        networkOf(refusal.sourceIp),
+        this.#now(),
+      ).allowed
+    ) {
       return;
     }
     const clientId = bounded(refusal.clientId ?? "");
@@ -428,7 +434,7 @@ export class McpOAuthServer {
     const policy = this.#deps.policy();
     if (
       (q.get("client_id") ?? "").startsWith("https://") &&
-      !this.#fetchLimiter.check(sourceIp, this.#now()).allowed
+      !this.#fetchLimiter.check(networkOf(sourceIp), this.#now()).allowed
     ) {
       return errorPage(
         429,
@@ -509,7 +515,10 @@ export class McpOAuthServer {
       );
     }
     const cancel = back("access_denied", "The person cancelled the sign-in");
-    const limited = this.#startLimiter.check(sourceIp, this.#now());
+    const limited = this.#startLimiter.check(
+      networkOf(sourceIp),
+      this.#now(),
+    );
     if (!limited.allowed) {
       return refusalPage(
         429,
@@ -698,7 +707,7 @@ export class McpOAuthServer {
       await this.#endSignIn(id, "denied", now, "oauth_return_refused");
       return redirectResponse(back("access_denied", "The sign-in was denied"));
     }
-    if (!this.#redeemLimiter.check(sourceIp, now).allowed) {
+    if (!this.#redeemLimiter.check(networkOf(sourceIp), now).allowed) {
       return errorPage(
         429,
         "Too many attempts",
@@ -939,7 +948,7 @@ export class McpOAuthServer {
     }
     const client = await this.#clientOf(req, form);
     if (!client.ok) {
-      const spent = checkIpBurst(sourceIp);
+      const spent = checkIpBurst(networkOf(sourceIp));
       if (!spent.allowed) {
         return oauthError(429, "slow_down", "Too many refused requests");
       }
@@ -964,6 +973,17 @@ export class McpOAuthServer {
       : await this.#refresh(form, client.client, sourceIp);
   }
 
+  /**
+   * a hint for which bucket a failure counts in, never a refusal: the store
+   * still decides, since this copy may lag it or not have loaded at all
+   */
+  #holdsRecord(delegationId: string): boolean {
+    const directory = this.#deps.links.directory;
+    return directory.known === true &&
+      directory.standingOf !== undefined &&
+      directory.standingOf(delegationId).kind !== "unknown";
+  }
+
   async #exchangeCode(
     form: Form,
     client: ResolvedClient,
@@ -981,8 +1001,15 @@ export class McpOAuthServer {
       );
     }
     const now = this.#now();
+    const known = this.#holdsRecord(parsed.delegationId);
+    // a known sign-in's failures count against it alone, so bad codes from a
+    // shared address refuse no other member; any other id counts per address
     const guarded = await limitFailedAttempts(
-      failedAttemptKey(null, sourceIp, "mcp-oauth-code"),
+      failedAttemptKey(
+        known ? code : null,
+        networkOf(sourceIp),
+        known ? "mcp-oauth-code" : "mcp-oauth-code-unknown",
+      ),
       async () => {
         const outcome = await this.#deps.links.store.transition<
           CodeExchangeOutcome
@@ -1086,8 +1113,14 @@ export class McpOAuthServer {
         access: string;
         accessExpiresAt: string;
       };
+    const known = this.#holdsRecord(id);
+    // per known sign-in, as for codes
     const guarded = await limitFailedAttempts(
-      failedAttemptKey(null, sourceIp, "mcp-oauth-refresh"),
+      failedAttemptKey(
+        known ? presented : null,
+        networkOf(sourceIp),
+        known ? "mcp-oauth-refresh" : "mcp-oauth-refresh-unknown",
+      ),
       async () => {
         const outcome = await links.store.transition<Out>(
           id,
@@ -1217,7 +1250,7 @@ export class McpOAuthServer {
     }
     const client = await this.#clientOf(req, form);
     if (!client.ok) {
-      const spent = checkIpBurst(sourceIp);
+      const spent = checkIpBurst(networkOf(sourceIp));
       if (!spent.allowed) {
         return oauthError(429, "slow_down", "Too many refused requests");
       }

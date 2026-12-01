@@ -124,6 +124,11 @@ function auditCreated(
   }
 }
 
+// a lone surrogate would make encodeURIComponent throw and lose the event
+function detailValue(value: string): string {
+  return encodeURIComponent(value.toWellFormed());
+}
+
 function auditRefused(
   audit: McpOAuthRouteDeps["audit"],
   refusal: ClientRefusal,
@@ -143,10 +148,13 @@ function auditRefused(
       initiatedBy: "anonymous",
       sourceIp: refusal.sourceIp,
       requestId: crypto.randomUUID(),
+      // values are caller text, so encoded: none can add a pair to the list
       detail: [
-        `reason=${refusal.reason}`,
-        ...(refusal.clientId ? [`client_id=${refusal.clientId}`] : []),
-        ...refusal.redirectUris.map((r) => `redirect_uri=${r}`),
+        `reason=${detailValue(refusal.reason)}`,
+        ...(refusal.clientId
+          ? [`client_id=${detailValue(refusal.clientId)}`]
+          : []),
+        ...refusal.redirectUris.map((r) => `redirect_uri=${detailValue(r)}`),
       ].join(" "),
     }));
   } catch (error) {

@@ -624,6 +624,11 @@ ending and audit are the delegation rules above.
   confidential client's does not. `/oauth/revoke` ends it. A sign-in's access
   token carries its resource, and only `/mcp` passes one to authentication, so
   every other transport refuses it.
+  Refused codes and refresh tokens are limited per sign-in (5 a minute, the
+  delegation id read from the token, at each address; see **Addresses**), so
+  bad tokens from a shared egress address never refuse another member's. An id
+  the leader's loaded directory doesn't hold (forged, pruned, or not yet read)
+  shares one limit per address, and the store still decides every exchange.
 - **Team and pruning.** Authorize and token need every live node to advertise
   `delegation-oauth-1`. The leader deletes an ended sign-in 24 hours after it
   ended when nobody consented, else 30 days, once swamp-club has heard of the
@@ -634,7 +639,11 @@ ending and audit are the delegation rules above.
   client. An app refused before a sign-in exists is logged and audited as
   `mcp_oauth.register_refused` or `mcp_oauth.authorize_refused` with its
   `client_id` and `redirect_uri`, so an operator can tell what to allow, at most
-  10 per address a minute, counted apart from sign-ins.
+  10 per address a minute, counted apart from sign-ins. Each value in `detail`
+  is percent-encoded, so caller text can't add a pair.
+- **Addresses.** Every per-address limit here counts an IPv4 address, or an
+  IPv6 address by its /64, since one host holds a whole /64; audit and logs
+  keep the full address.
 
 Implementation: `src/domain/access/mcp_oauth_client_policy.ts`,
 `src/serve/mcp/oauth/`, `src/serve/delegation_link_starter.ts`,
