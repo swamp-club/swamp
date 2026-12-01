@@ -47,6 +47,7 @@ export const MAX_REMOVED_RUN_CHECKS = 64;
 export const MAX_RECORD_CHECKS = 64;
 
 const SUSPENDED = "suspended";
+const INTERRUPTED = "interrupted";
 
 export interface LoadedSuspendedRuns {
   entries: WorkflowRunIndex;
@@ -72,6 +73,7 @@ export interface SuspendedRunSource {
   statRecord(
     workflowId: string,
     runId: string,
+    signal?: AbortSignal,
   ): Promise<RecordFingerprint | undefined | null>;
   /** every run given is answered for, with its lines corrected together */
   correctLines(
@@ -90,6 +92,12 @@ interface UnfinishedRun {
   checked?: RecordFingerprint;
   /** not tried again before the index is read whole, unless the record moves */
   failed?: RecordFingerprint;
+}
+
+interface RecordCheck {
+  id: string;
+  run: UnfinishedRun;
+  stat: RecordFingerprint;
 }
 
 interface FollowedIndex {
@@ -258,7 +266,7 @@ export class SuspendedRunCache {
       signal?.throwIfAborted();
       // the index is not trusted, so no path is built from any other id
       if (!isUuid(id)) return true;
-      if (await this.#statOf(workflowId, id) !== null) return true;
+      if (await this.#statOf(workflowId, id, signal) !== null) return true;
     }
     return false;
   }
@@ -267,10 +275,12 @@ export class SuspendedRunCache {
   async #statOf(
     workflowId: string,
     runId: string,
+    signal: AbortSignal | undefined,
   ): Promise<RecordFingerprint | undefined | null> {
     try {
-      return await this.#source.statRecord(workflowId, runId);
+      return await this.#source.statRecord(workflowId, runId, signal);
     } catch {
+      signal?.throwIfAborted();
       return undefined;
     }
   }
@@ -285,14 +295,14 @@ export class SuspendedRunCache {
     signal: AbortSignal | undefined,
   ): Promise<"done" | "pending" | "corrected"> {
     let pending = false;
-    const still = new Map<string, RecordFingerprint>();
+    const heldStill: RecordCheck[] = [];
     const stats = await mapBounded(
       [...unfinished.keys()].filter(isUuid),
       SCAN_CONCURRENCY,
       async (id) => ({
         id,
         statAt: this.#now(),
-        stat: await this.#statOf(workflowId, id),
+        stat: await this.#statOf(workflowId, id, signal),
       }),
       signal,
     );
@@ -309,24 +319,23 @@ export class SuspendedRunCache {
         run.checked = stat;
         continue;
       }
-      const heldStill = fingerprintMatches(run.seen, stat) &&
+      const still = fingerprintMatches(run.seen, stat) &&
         !isRacyStat(stat, statAt);
       run.seen = stat;
-      if (heldStill && still.size < MAX_RECORD_CHECKS) still.set(id, stat);
+      if (still) heldStill.push({ id, run, stat });
       else pending = true;
     }
-    if (still.size === 0) return pending ? "pending" : "done";
+    if (heldStill.length > MAX_RECORD_CHECKS) pending = true;
+    const checks = heldStill.sort(byCheckOrder).slice(0, MAX_RECORD_CHECKS);
+    if (checks.length === 0) return pending ? "pending" : "done";
 
     const answers = await this.#source.correctLines(
       workflowId,
-      new Map(
-        [...still.keys()].map((id) => [id, unfinished.get(id)!.entry.status]),
-      ),
+      new Map(checks.map(({ id, run }) => [id, run.entry.status])),
       signal,
     );
     let corrected = false;
-    for (const [id, stat] of still) {
-      const run = unfinished.get(id)!;
+    for (const { id, run, stat } of checks) {
       const answer = answers.get(id);
       if (answer === "corrected") corrected = true;
       else if (answer === "agrees") run.checked = stat;
@@ -384,6 +393,13 @@ export class SuspendedRunCache {
       this.delete(workflowId);
     }
   }
+}
+
+/** interrupted runs pile up, and may all be newer than a stale running line */
+function byCheckOrder(a: RecordCheck, b: RecordCheck): number {
+  return Number(a.run.entry.status === INTERRUPTED) -
+      Number(b.run.entry.status === INTERRUPTED) ||
+    b.stat.mtimeMs - a.stat.mtimeMs;
 }
 
 function isUnfinished(entry: WorkflowRunIndexEntry): boolean {

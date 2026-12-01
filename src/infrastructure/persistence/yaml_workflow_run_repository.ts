@@ -311,11 +311,16 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
         resolve(this.getLocalRunsDir()),
       countRecords: (workflowId, signal) =>
         this.countRunRecords(workflowId as WorkflowId, signal),
-      statRecord: (workflowId, runId) =>
-        statRecord(this.getPath(
-          workflowId as WorkflowId,
-          runId as WorkflowRunId,
-        )),
+      statRecord: (workflowId, runId, signal) =>
+        withScanPermit(
+          "bulk",
+          () =>
+            statRecord(this.getPath(
+              workflowId as WorkflowId,
+              runId as WorkflowRunId,
+            )),
+          signal,
+        ),
       correctLines: (workflowId, lineStatuses, signal) =>
         this.correctIndexLines(
           workflowId as WorkflowId,
