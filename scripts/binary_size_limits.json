@@ -1,9 +1,9 @@
 {
   "maxMegabytes": {
-    "x86_64-unknown-linux-gnu": 306,
-    "aarch64-unknown-linux-gnu": 296,
-    "x86_64-apple-darwin": 284,
-    "aarch64-apple-darwin": 256,
-    "x86_64-pc-windows-msvc": 283
+    "x86_64-unknown-linux-gnu": 298,
+    "aarch64-unknown-linux-gnu": 288,
+    "x86_64-apple-darwin": 276,
+    "aarch64-apple-darwin": 248,
+    "x86_64-pc-windows-msvc": 275
   }
 }

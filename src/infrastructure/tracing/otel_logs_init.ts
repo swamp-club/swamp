@@ -106,7 +106,7 @@ export async function initLogs(
   ] = await Promise.all([
     import("@opentelemetry/sdk-logs"),
     import("@opentelemetry/resources"),
-    import("@opentelemetry/semantic-conventions"),
+    import("./otel_commonjs.ts"),
     import("./otel_resource.ts"),
   ]);
 

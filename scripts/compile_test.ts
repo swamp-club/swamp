@@ -33,6 +33,7 @@ import {
   BuildRunner,
   BUNDLE_DIR,
   bundleArgs,
+  commonJsEntryChunks,
   compileArgs,
   inlinedNpmPackages,
   isInlinedNpmPackage,
@@ -465,6 +466,118 @@ Deno.test("isInlinedNpmPackage: a listed package and files its maps place in its
   assertEquals(isInlinedNpmPackage("zod"), false);
   assertEquals(isInlinedNpmPackage("ajv"), false);
   assertEquals(isInlinedNpmPackage("@scope/node_modules"), false);
+});
+
+Deno.test("isInlinedNpmPackage: opentelemetry, babel and mermaid are inlined with the dependencies they bundle, but not what ink or extensions need", () => {
+  for (
+    const name of [
+      "@opentelemetry/api",
+      "@opentelemetry/context-async-hooks",
+      "@opentelemetry/otlp-transformer",
+      "@opentelemetry/node_modules",
+      "@babel/parser",
+      "@vercel/beautiful-mermaid",
+      "@dagrejs/dagre",
+    ]
+  ) assertEquals(isInlinedNpmPackage(name), true, name);
+  for (
+    const name of [
+      "@opentelemetry/sdk-node",
+      "@babel/core",
+      "protobufjs",
+      "es-toolkit",
+      "ink",
+      "react",
+      "zod",
+    ]
+  ) assertEquals(isInlinedNpmPackage(name), false, name);
+});
+
+// the shape deno bundle (pinned in .tool-versions) emits for a CommonJS package
+// imported dynamically, trimmed
+const COMMONJS_ENTRY_CHUNK = `var __commonJS = (cb, mod) => function __require2() {
+  return mod || (0, cb[__getOwnPropNames(cb)[0]])((mod = { exports: {} }).exports, mod), mod.exports;
+};
+var require_src2 = __commonJS({
+  "../../../../.cache/deno/npm/registry.npmjs.org/@opentelemetry/context-async-hooks/1.30.1/build/src/index.js"(exports) {
+    Object.defineProperty(exports, "__esModule", { value: true });
+  }
+});
+export default require_src2();
+`;
+
+Deno.test("commonJsEntryChunks: finds a chunk whose only export is a CommonJS module, with its source", () => {
+  assertEquals(
+    commonJsEntryChunks([
+      { name: "src-PAHGNZFU.js", text: COMMONJS_ENTRY_CHUNK },
+      {
+        name: "a$-1.js",
+        text: "export default require_a$b();\n",
+      },
+    ]),
+    [
+      { chunk: "a$-1.js", source: undefined },
+      {
+        chunk: "src-PAHGNZFU.js",
+        source:
+          "../../../../.cache/deno/npm/registry.npmjs.org/@opentelemetry/context-async-hooks/1.30.1/build/src/index.js",
+      },
+    ],
+  );
+});
+
+Deno.test("commonJsEntryChunks: follows a require_ function imported from a sibling chunk, aliased or not", () => {
+  const sibling = {
+    name: "chunk-ROILNJ7L.js",
+    text: 'var require_src = __commonJS({\n  "../npm/@opentelemetry/api/1.9.1/build/src/index.js"(exports) {\n  }\n});\nexport { require_src };\n',
+  };
+  assertEquals(
+    commonJsEntryChunks([
+      sibling,
+      {
+        name: "src-RXKQJC5N.js",
+        text: 'import {\n  require_src\n} from "./chunk-ROILNJ7L.js";\nimport "./chunk-6AXVLTU5.js";\nexport default require_src();\n',
+      },
+      {
+        name: "src-ALIASED1.js",
+        text: 'import { a, require_src as require_src3 } from "./chunk-ROILNJ7L.js";\nexport default require_src3();\n',
+      },
+      {
+        name: "src-MISSING1.js",
+        text: 'import { require_src } from "./chunk-GONE.js";\nexport default require_src();\n',
+      },
+    ]),
+    [
+      {
+        chunk: "src-ALIASED1.js",
+        source: "../npm/@opentelemetry/api/1.9.1/build/src/index.js",
+      },
+      { chunk: "src-MISSING1.js", source: undefined },
+      {
+        chunk: "src-RXKQJC5N.js",
+        source: "../npm/@opentelemetry/api/1.9.1/build/src/index.js",
+      },
+    ],
+  );
+});
+
+Deno.test("commonJsEntryChunks: ignores ESM chunks and CommonJS used through a static import", () => {
+  assertEquals(
+    commonJsEntryChunks([
+      { name: "main.js", text: 'var m = await import("./src-1.js");\n' },
+      {
+        name: "chunk-1.js",
+        text: "var import_x = __toESM(require_x());\nexport { a, b as default };\n",
+      },
+      {
+        name: "wrapper-1.js",
+        text: "var import_src = __toESM(require_src2());\n" +
+          "var export_A = import_src.A;\nexport { export_A as A };\n",
+      },
+      { name: "text-1.js", text: "// export default require_x();\n" },
+    ]),
+    [],
+  );
 });
 
 Deno.test("requireNpmExternals: an inlined package is never passed to the bundler as external", () => {

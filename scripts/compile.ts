@@ -152,10 +152,24 @@ export function npmExternals(sources: readonly ImportSource[]): string[] {
   return [...names].sort();
 }
 
-// pure ESM that bundles cleanly, and whose npm folder dwarfs the code it runs
+// bundles cleanly and its folder dwarfs the code it runs; a transitive package is
+// listed only once its code reaches the bundle, so new ones fail the check
 export const INLINED_NPM_PACKAGES: readonly string[] = [
   "@modelcontextprotocol/server",
   "@modelcontextprotocol/core",
+  "@opentelemetry/api",
+  "@opentelemetry/api-logs",
+  "@opentelemetry/context-async-hooks",
+  "@opentelemetry/core",
+  "@opentelemetry/otlp-transformer",
+  "@opentelemetry/resources",
+  "@opentelemetry/sdk-logs",
+  "@opentelemetry/sdk-metrics",
+  "@opentelemetry/sdk-trace-base",
+  "@opentelemetry/semantic-conventions",
+  "@babel/parser",
+  "@vercel/beautiful-mermaid",
+  "@dagrejs/dagre",
 ];
 
 // a listed package's own source maps can place files under its scope's folder
@@ -279,6 +293,57 @@ export function requireRepoSources(
         "inlined npm packages cannot run",
     );
   }
+}
+
+export interface BundleChunk {
+  name: string;
+  text: string;
+}
+
+export interface CommonJsEntryChunk {
+  chunk: string;
+  /** The module's path as esbuild wrote it, relative to the bundling cwd. */
+  source: string | undefined;
+}
+
+// esbuild gives a dynamically imported CommonJS module only a default export
+export function commonJsEntryChunks(
+  chunks: readonly BundleChunk[],
+): CommonJsEntryChunk[] {
+  const byName = new Map(chunks.map((chunk) => [chunk.name, chunk.text]));
+  const found: CommonJsEntryChunk[] = [];
+  for (const { name, text } of chunks) {
+    const entry = /^export default (require_[\w$]+)\(\);$/m.exec(text);
+    if (entry === null) continue;
+    found.push({ chunk: name, source: commonJsSource(entry[1], text, byName) });
+  }
+  return found.sort((a, b) => a.chunk.localeCompare(b.chunk));
+}
+
+function escapeIdentifier(id: string): string {
+  return id.replaceAll("$", "\\$");
+}
+
+// the require_ function is defined in the chunk or imported from a sibling
+function commonJsSource(
+  id: string,
+  text: string,
+  byName: ReadonlyMap<string, string>,
+): string | undefined {
+  const defined = (name: string, body: string) =>
+    new RegExp(`var ${escapeIdentifier(name)} = __commonJS\\(\\{\\s*"([^"]+)"`)
+      .exec(body)?.[1];
+  const local = defined(id, text);
+  if (local !== undefined) return local;
+  for (const match of text.matchAll(/import \{([^}]*)\} from "\.\/([^"]+)"/g)) {
+    for (const binding of match[1].split(",")) {
+      const [original, alias] = binding.trim().split(/\s+as\s+/);
+      if ((alias ?? original) !== id) continue;
+      const sibling = byName.get(match[2]);
+      return sibling === undefined ? undefined : defined(original, sibling);
+    }
+  }
+  return undefined;
 }
 
 function nodeModulesPackage(path: string): string | undefined {
@@ -717,9 +782,16 @@ async function bundle(
   }
   const fileNames: string[] = [];
   const sources: string[] = [];
+  const chunks: BundleChunk[] = [];
   for await (const entry of Deno.readDir(join(root, BUNDLE_DIR))) {
     if (!entry.isFile) continue;
     fileNames.push(entry.name);
+    if (entry.name.endsWith(".js")) {
+      chunks.push({
+        name: entry.name,
+        text: await Deno.readTextFile(join(root, BUNDLE_DIR, entry.name)),
+      });
+    }
     if (entry.name.endsWith(".map")) {
       const map = JSON.parse(
         await Deno.readTextFile(join(root, BUNDLE_DIR, entry.name)),
@@ -747,6 +819,22 @@ async function bundle(
         `${inlined.join(", ")}. Declare each in a workspace deno.json, ` +
         "deno.jsonc or package.json, and import it by that bare name rather " +
         'than an npm: specifier (for example "zod", not "npm:zod@4").',
+    );
+  }
+  const commonJsEntries = commonJsEntryChunks(chunks);
+  if (commonJsEntries.length > 0) {
+    const described = commonJsEntries.map(({ chunk, source }) => {
+      const pkg = source === undefined ? [] : inlinedNpmPackages([source], {
+        bundleDir: realRoot,
+        npmCache: realNpmCache,
+      });
+      return pkg.length > 0 ? `${chunk} (${pkg[0]})` : chunk;
+    });
+    throw new Error(
+      `The bundle has CommonJS modules imported dynamically, which expose ` +
+        `only a default export: ${described.join(", ")}. Import the package ` +
+        "statically, or re-export what you use from a local module and " +
+        "import that dynamically.",
     );
   }
   return sourceMapIncludes(BUNDLE_DIR, fileNames);
