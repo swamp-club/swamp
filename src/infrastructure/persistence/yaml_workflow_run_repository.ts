@@ -56,6 +56,10 @@ import { cleanupEmptyParentDirs } from "./directory_cleanup.ts";
 import { RunIndexCache, type RunIndexStamp } from "./run_index_cache.ts";
 import { SharedIndexRead } from "./shared_index_read.ts";
 import {
+  type LineCorrection,
+  SuspendedRunCache,
+} from "./suspended_run_cache.ts";
+import {
   appendRunIndexLines,
   countYamlRunFiles,
   deleteRunIndex,
@@ -71,10 +75,12 @@ import {
   type ReadIndexResult,
   readRunIndex,
   readRunIndexHeader,
+  readRunIndexTail,
   type RecordFingerprint,
   removeRunIndexFiles,
   runIndexFilesExist,
   type RunIndexLine,
+  type RunIndexPosition,
   statRecord,
   withIndexQueue,
   type WorkflowRunIndex,
@@ -170,6 +176,8 @@ interface SinceCandidate {
 interface ValidatedIndex {
   entries: WorkflowRunIndex;
   inStep: boolean;
+  /** set only for an index returned as it was read, not repaired or rebuilt */
+  position?: RunIndexPosition;
 }
 
 /**
@@ -262,6 +270,7 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
   beforeSave?: (run: WorkflowRun) => Promise<void>;
 
   private readonly runIndexCache: RunIndexCache;
+  private readonly suspendedRunCache: SuspendedRunCache;
   private readonly now: () => number;
 
   // the status each run object's last landed save wrote, so save need not read the record back
@@ -285,6 +294,35 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
       stamp: (workflowId) => this.stampRunIndex(workflowId as WorkflowId),
       now: runIndexClock,
     });
+    this.suspendedRunCache = new SuspendedRunCache({
+      stamp: (workflowId) => this.stampRunIndex(workflowId as WorkflowId),
+      load: (workflowId, signal) =>
+        this.validateIndex(
+          this.getRunsDir(workflowId as WorkflowId),
+          this.getLocalIndexDir(workflowId as WorkflowId),
+          signal,
+        ),
+      tail: (workflowId, position) =>
+        readRunIndexTail(
+          this.getLocalIndexDir(workflowId as WorkflowId),
+          position,
+        ),
+      recordsBesideIndex: resolve(this.baseDir) ===
+        resolve(this.getLocalRunsDir()),
+      countRecords: (workflowId, signal) =>
+        this.countRunRecords(workflowId as WorkflowId, signal),
+      statRecord: (workflowId, runId) =>
+        statRecord(this.getPath(
+          workflowId as WorkflowId,
+          runId as WorkflowRunId,
+        )),
+      correctLines: (workflowId, lineStatuses, signal) =>
+        this.correctIndexLines(
+          workflowId as WorkflowId,
+          lineStatuses,
+          signal,
+        ),
+    }, { now: runIndexClock });
   }
 
   findById(
@@ -1378,6 +1416,7 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
   async deleteAllByWorkflowId(workflowId: WorkflowId): Promise<number> {
     const dir = this.getRunsDir(workflowId);
     this.runIndexCache.delete(workflowId);
+    this.suspendedRunCache.delete(workflowId);
 
     const runs = await this.readAllByWorkflowId(workflowId);
     const count = runs.length;
@@ -1984,7 +2023,94 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
     status: string,
     signal?: AbortSignal,
   ): Promise<WorkflowRunSummary[]> {
-    return this.listByStatus(workflowId, status, signal, openDirectly);
+    return status === "suspended"
+      ? this.listSuspended(workflowId, signal)
+      : this.listByStatus(workflowId, status, signal, openDirectly);
+  }
+
+  private async listSuspended(
+    workflowId: WorkflowId,
+    signal: AbortSignal | undefined,
+  ): Promise<WorkflowRunSummary[]> {
+    const index = await this.suspendedRunCache.get(workflowId, signal);
+    await this.warnLeftOut(this.getRunsDir(workflowId));
+    if (index) return indexToSummaries(index);
+    const all = await this.readSummariesByWorkflowId(workflowId);
+    return all.filter((s) => s.status === "suspended");
+  }
+
+  /**
+   * the lines are appended in one queued change and no index is read: a save
+   * writes its record before it queues its line, so a record read in the queue
+   * is at least as new as every line already written
+   */
+  private async correctIndexLines(
+    workflowId: WorkflowId,
+    lineStatuses: ReadonlyMap<string, string>,
+    signal: AbortSignal | undefined,
+  ): Promise<Map<string, LineCorrection>> {
+    const answers = new Map<string, LineCorrection>();
+    const stale: WorkflowRunId[] = [];
+    for (const [id, lineStatus] of lineStatuses) {
+      signal?.throwIfAborted();
+      const runId = id as WorkflowRunId;
+      const run = await this.findForCorrection(workflowId, runId);
+      if (run && run.status !== lineStatus) stale.push(runId);
+      answers.set(id, run?.status === lineStatus ? "agrees" : "failed");
+    }
+    if (stale.length === 0) return answers;
+    signal?.throwIfAborted();
+    const indexDir = this.getLocalIndexDir(workflowId);
+    try {
+      await withIndexQueue(indexDir, async () => {
+        const lines: RunIndexLine[] = [];
+        for (const runId of stale) {
+          signal?.throwIfAborted();
+          const path = this.getPath(workflowId, runId);
+          const statAt = this.now();
+          const before = await statRecord(path);
+          const run = await this.findForCorrection(workflowId, runId);
+          const after = await statRecord(path);
+          if (!run) continue;
+          const summary = parseWorkflowRunSummary(run.toPersistedData());
+          lines.push({
+            id: runId,
+            entry: indexEntryOf(
+              summary,
+              sameFingerprint(before, after, statAt),
+            ),
+          });
+        }
+        if (lines.length === 0) return;
+        signal?.throwIfAborted();
+        await this.appendIndexLines(
+          this.getRunsDir(workflowId),
+          indexDir,
+          lines,
+          false,
+        );
+        for (const { id } of lines) answers.set(id, "corrected");
+      });
+    } catch (error) {
+      signal?.throwIfAborted();
+      logger
+        .warn`Failed to correct ${stale.length} run index lines of workflow ${workflowId}: ${error}`;
+    }
+    return answers;
+  }
+
+  /** a record that cannot be read is left to the reads that report it */
+  private async findForCorrection(
+    workflowId: WorkflowId,
+    runId: WorkflowRunId,
+  ): Promise<WorkflowRun | null> {
+    try {
+      return await this.findById(workflowId, runId);
+    } catch (error) {
+      logger
+        .debug`Could not check the index line of run ${runId} of workflow ${workflowId}: ${error}`;
+      return null;
+    }
   }
 
   private async listByStatus(
@@ -2080,7 +2206,11 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
       return await this.repairIndex(runsDir, indexDir, signal);
     }
 
-    return { entries: result.entries, inStep: true };
+    return {
+      entries: result.entries,
+      inStep: true,
+      position: result.position,
+    };
   }
 
   /**
@@ -2497,6 +2627,7 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
   ): Promise<void> {
     const indexDir = this.getLocalIndexDir(workflowId);
     this.runIndexCache.delete(workflowId);
+    this.suspendedRunCache.delete(workflowId);
     if (!await runIndexFilesExist(indexDir)) return;
     await withIndexQueue(indexDir, async () => {
       try {

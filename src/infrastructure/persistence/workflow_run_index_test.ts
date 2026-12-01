@@ -37,12 +37,14 @@ import {
   needsCompaction,
   readRunIndex,
   readRunIndexHeader,
+  readRunIndexTail,
   removeRunIndexes,
   removeRunIndexFiles,
   removeStaleRunIndexes,
   RUN_INDEX_RACY_WINDOW_MS,
   RUNS_INDEX_FILENAME,
   RUNS_INDEX_LOCK_FILENAME,
+  RUNS_INDEX_REPAIR_FILENAME,
   statRecord,
   withIndexQueue,
   type WorkflowRunIndex,
@@ -835,4 +837,181 @@ Deno.test("isRacyStat: without a ctime (Windows) only mtime decides", () => {
   const now = 1_700_000_000_000;
   assertEquals(isRacyStat({ mtimeMs: now - 60_000, size: 1 }, now), false);
   assertEquals(isRacyStat({ mtimeMs: now - 500, size: 1 }, now), true);
+});
+
+async function positionOf(dir: string) {
+  const position = (await readRunIndex(dir))?.position;
+  if (!position) throw new Error("the index gave no position");
+  return position;
+}
+
+const CHANGED = { ...SAMPLE_INDEX["run-1"], status: "suspended" };
+
+Deno.test("readRunIndexTail: returns the lines appended since, then nothing until the next", async () => {
+  await withTempDir(async (dir) => {
+    await writeRunIndex(dir, SAMPLE_INDEX);
+    const start = await positionOf(dir);
+    const none = await readRunIndexTail(dir, start);
+    assertEquals(none?.lines, []);
+
+    await appendRunIndexLines(dir, [
+      { id: "run-9", entry: CHANGED },
+      { id: "run-1", removed: true },
+    ], { create: false });
+    const first = await readRunIndexTail(dir, start);
+    assertEquals(first?.lines, [
+      { id: "run-9", entry: CHANGED },
+      { id: "run-1", removed: true },
+    ]);
+    assertEquals((await readRunIndexTail(dir, first!.position))?.lines, []);
+
+    await appendRunIndexLines(dir, [{ id: "run-10", entry: CHANGED }], {
+      create: false,
+    });
+    assertEquals(
+      (await readRunIndexTail(dir, first!.position))?.lines,
+      [{ id: "run-10", entry: CHANGED }],
+    );
+  });
+});
+
+Deno.test("readRunIndexTail: leaves a line still being appended for the next read", async () => {
+  await withTempDir(async (dir) => {
+    await writeRunIndex(dir, SAMPLE_INDEX);
+    const start = await positionOf(dir);
+    const line = JSON.stringify({ id: "run-9", entry: CHANGED });
+    await Deno.writeTextFile(getIndexPath(dir), line.slice(0, 20), {
+      append: true,
+    });
+    const partial = await readRunIndexTail(dir, start);
+    assertEquals(partial?.lines, []);
+    assertEquals(partial?.position.offset, start.offset);
+    assertEquals(
+      (await readRunIndexTail(dir, partial!.position))?.lines,
+      [],
+    );
+
+    await Deno.writeTextFile(getIndexPath(dir), `${line.slice(20)}\n`, {
+      append: true,
+    });
+    assertEquals(
+      (await readRunIndexTail(dir, partial!.position))?.lines,
+      [{ id: "run-9", entry: CHANGED }],
+    );
+  });
+});
+
+Deno.test("readRunIndexTail: refuses a torn line, a missing file and a tail past its bound", async () => {
+  await withTempDir(async (dir) => {
+    await writeRunIndex(dir, SAMPLE_INDEX);
+    const start = await positionOf(dir);
+    await Deno.writeTextFile(getIndexPath(dir), '{"id":"run-9"\n', {
+      append: true,
+    });
+    assertEquals(await readRunIndexTail(dir, start), null);
+
+    await writeRunIndex(dir, SAMPLE_INDEX);
+    const again = await positionOf(dir);
+    await appendRunIndexLines(dir, [{
+      id: "run-9",
+      entry: { ...CHANGED, failureReason: "x".repeat(1024 * 1024) },
+    }], { create: false });
+    assertEquals(await readRunIndexTail(dir, again), null);
+
+    await Deno.remove(getIndexPath(dir));
+    assertEquals(await readRunIndexTail(dir, again), null);
+  });
+});
+
+Deno.test("readRunIndexTail: refuses a file replaced, shrunk or rewritten in place", async () => {
+  await withTempDir(async (dir) => {
+    const path = getIndexPath(dir);
+    const start = async () => {
+      await writeRunIndex(dir, SAMPLE_INDEX);
+      return await positionOf(dir);
+    };
+
+    let position = await start();
+    await appendRunIndexLines(dir, [{ id: "run-9", entry: CHANGED }], {
+      create: false,
+    });
+    await compactRunIndex(dir);
+    assertEquals(await readRunIndexTail(dir, position), null);
+
+    position = await start();
+    await Deno.truncate(path, position.offset - 10);
+    assertEquals(await readRunIndexTail(dir, position), null);
+
+    position = await start();
+    const later = new Date(Date.now() - 3_600_000);
+    await Deno.utime(path, later, later);
+    assertEquals(await readRunIndexTail(dir, position), null);
+  });
+});
+
+for (const part of ["header", "anchor"] as const) {
+  Deno.test(`readRunIndexTail: refuses a grown file whose ${part} differs, whatever its inode`, async () => {
+    await withTempDir(async (dir) => {
+      const path = getIndexPath(dir);
+      await writeRunIndex(dir, SAMPLE_INDEX);
+      const position = await positionOf(dir);
+      const bytes = await Deno.readFile(path);
+      const at = part === "header"
+        ? position.header.length - 3
+        : position.offset - 5;
+      bytes[at] = bytes[at] === 49 ? 50 : 49;
+      await Deno.writeFile(path, bytes);
+      await Deno.writeTextFile(
+        path,
+        `${JSON.stringify({ id: "run-9", entry: CHANGED })}\n`,
+        { append: true },
+      );
+      assertEquals(await readRunIndexTail(dir, position), null);
+    });
+  });
+}
+
+Deno.test("readRunIndex: gives no position for a damaged, parked or unfinished index", async () => {
+  await withTempDir(async (dir) => {
+    const path = getIndexPath(dir);
+    await writeRunIndex(dir, SAMPLE_INDEX);
+    const whole = await Deno.readFile(path);
+    await Deno.writeFile(path, whole.subarray(0, whole.length - 1));
+    assertEquals((await readRunIndex(dir))?.position, undefined);
+
+    await Deno.writeTextFile(path, "\nnot a change\n", { append: true });
+    assertEquals((await readRunIndex(dir))?.position, undefined);
+
+    await writeRunIndex(dir, SAMPLE_INDEX);
+    await Deno.rename(path, join(dir, RUNS_INDEX_REPAIR_FILENAME));
+    const parked = await readRunIndex(dir);
+    assertEquals(parked?.damaged, true);
+    assertEquals(parked?.position, undefined);
+  });
+});
+
+Deno.test({
+  name:
+    "readRunIndexTail: refuses a replacement with the same header and last bytes",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withTempDir(async (dir) => {
+      const path = getIndexPath(dir);
+      const entries: WorkflowRunIndex = Object.fromEntries(
+        Array.from({ length: 10 }, (_, i) => [`run-${i}`, CHANGED]),
+      );
+      await writeRunIndex(dir, entries);
+      const position = await positionOf(dir);
+      const text = await Deno.readTextFile(path);
+      const replacement = join(dir, "replacement");
+      await Deno.writeTextFile(
+        replacement,
+        `${text.replace('"run-0"', '"run-x"')}${
+          JSON.stringify({ id: "run-11", entry: CHANGED })
+        }\n`,
+      );
+      await Deno.rename(replacement, path);
+      assertEquals(await readRunIndexTail(dir, position), null);
+    });
+  },
 });

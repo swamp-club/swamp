@@ -4317,15 +4317,59 @@ between records once no other reader needs it. Shutdown does not wait for the
 read in flight to end, though (swamp-club#3468): filesystem reads already
 underway and shared work another reader needs may continue. The warm-up races
 its signal against each dependency's promise and stops waiting at once, even
-if the dependency cannot be cancelled. The continuation sweep reads each
-workflow's index too, to list its suspended runs, and shutdown disposes it after
-the drain. Disposing aborts the sweep's own signal, which reaches that read in the
+if the dependency cannot be cancelled. The continuation sweep lists
+each workflow's suspended runs (see below), which can read its index whole, and
+shutdown disposes it after the drain. Disposing aborts the sweep's own signal,
+which reaches that read in the
 same way (swamp-club#3472): its rebuild or repair stops between records once no
 other reader needs it, and the pass stops waiting at once, even for a read
 queued behind a request's rebuild. A run continuation the pass already started is
 still awaited, so the claim it took is released while the instance is live.
 The run search and run summary handlers pass no signal to their reads, but
 shutdown does not wait for those reads.
+
+**Suspended runs.** The continuation sweep asks for a workflow's suspended runs
+every 30 s, so `findSummariesByStatus(id, "suspended")` must not cost the whole
+history each time (swamp-club#5300). `SuspendedRunCache` keeps, in memory and per
+workflow, the ids the index lists, the entries of suspended runs, and where its
+last read of the index ended (`RunIndexPosition`). While the same stat that
+guards a snapshot shows no change, a pass costs two stats. Otherwise it reads
+only the lines appended since (`readRunIndexTail`). It is never authoritative:
+`continueSettledRun` reads the run's record before acting, so a run listed
+wrongly is harmless, and a doubt about one left out reads the index whole, as
+any other read does:
+
+- the index is missing or parked, or the file is not the one read before: its
+  inode, its header or the bytes before the position differ, it shrank, it
+  changed without growing, or it grew by more than 1 MiB;
+- an appended line does not parse. A last line with no newline yet is left for
+  the next pass;
+- a removal line names a run whose record is still there, as a datastore pull
+  leaves it; an id that is not a UUID, before a path is built from it; or more
+  than 64 runs were removed;
+- records are kept outside the index's directory, their directory moved, and it
+  holds another number of records than the index lists. Beside the index, a
+  writer of a record also appends its line, so the directory is not counted;
+- something changed since the last whole read, and it is 10 minutes old
+  (`SUSPENDED_RUNS_REVALIDATE_MS`);
+- another read of the workflow moved on meanwhile.
+
+So a suspended record with no index line, such as one copied into
+`.swamp/workflow-runs` by hand while serve runs, is seen by the sweep within
+about 10 minutes and one pass; every other read still counts the records.
+
+A line can also be older than its record, after a crash between the two or a
+save overtaken by another process's. When something changed, the cache stats the
+record of each run listed as `pending`, `running` or `interrupted`, reads one
+that has held still for a pass, outside the two-second window, and once per
+change, and corrects its line if the status differs. At most 64 records are read
+in a pass (`MAX_RECORD_CHECKS`), their lines are appended in one queued change,
+and what they showed is kept when the index is next read whole, unless it has to
+be repaired or rebuilt. A check that fails is tried again after the next whole
+read, which a failure makes due. A stale line of an ended
+run is left to a read of that run or to `swamp run doctor`. Only an index
+returned as read is followed, never one repaired or rebuilt, and the cache holds
+at most 250,000 runs, as the snapshots do.
 
 Run search and run summary list workflows through
 `WorkflowRepository.findAllListings` (`WorkflowListing`: id, name, whether it

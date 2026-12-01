@@ -21,7 +21,7 @@ import { join, resolve } from "@std/path";
 import { atomicWriteTextFile } from "./atomic_write.ts";
 import { markErrorPaths } from "../../domain/errors.ts";
 import { getSwampLogger } from "../logging/logger.ts";
-import { chunkEnd } from "./ndjson_chunks.ts";
+import { chunkEnd, NDJSON_CHUNK_BYTES, NEWLINE } from "./ndjson_chunks.ts";
 import { SWAMP_SUBDIRS, swampPath } from "./paths.ts";
 import { inTimeSlices } from "./scan_permits.ts";
 
@@ -119,7 +119,27 @@ export interface ReadIndexResult {
    * its record
    */
   damaged?: boolean;
+  /** set only when the file can be followed from where this read ended */
+  position?: RunIndexPosition;
 }
+
+/**
+ * appends leave the header and the bytes before the offset as they were, so a
+ * file where either differs was replaced, even by one given the same inode
+ */
+export interface RunIndexPosition {
+  readonly file: RecordFingerprint;
+  readonly offset: number;
+  readonly header: Uint8Array;
+  readonly anchor: Uint8Array;
+}
+
+export interface RunIndexTail {
+  lines: RunIndexLine[];
+  position: RunIndexPosition;
+}
+
+const ANCHOR_BYTES = 256;
 
 /**
  * the index is a header line then one line per change, the last line for a run
@@ -342,27 +362,32 @@ function setEntry(
   });
 }
 
-/** the index is not trusted: a line that is not a change marks it damaged */
-function applyLine(entries: WorkflowRunIndex, line: string): boolean {
+/** the index is not trusted: undefined for a line that is not a change */
+function parseLine(line: string): RunIndexLine | undefined {
   let parsed: unknown;
   try {
     parsed = JSON.parse(line);
   } catch {
-    return false;
+    return undefined;
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    return false;
+    return undefined;
   }
   const { id, entry, removed } = parsed as Record<string, unknown>;
-  if (typeof id !== "string" || id === "") return false;
-  if (removed === true) {
-    delete entries[id];
-    return true;
-  }
+  if (typeof id !== "string" || id === "") return undefined;
+  if (removed === true) return { id, removed: true };
   if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
-    return false;
+    return undefined;
   }
-  setEntry(entries, id, entry as WorkflowRunIndexEntry);
+  return { id, entry: entry as WorkflowRunIndexEntry };
+}
+
+/** a line that is not a change marks the index damaged */
+function applyLine(entries: WorkflowRunIndex, text: string): boolean {
+  const line = parseLine(text);
+  if (line === undefined) return false;
+  if ("removed" in line) delete entries[line.id];
+  else setEntry(entries, line.id, line.entry);
   return true;
 }
 
@@ -386,7 +411,7 @@ export async function readRunIndex(
     signal,
   );
   if (parked === null || parked.version !== INDEX_SCHEMA_VERSION) return parked;
-  return { ...parked, damaged: true };
+  return { entries: parked.entries, version: parked.version, damaged: true };
 }
 
 async function readRunIndexFile(
@@ -395,12 +420,16 @@ async function readRunIndexFile(
   signal?: AbortSignal,
 ): Promise<ReadIndexResult | null> {
   let content: Uint8Array;
+  let file: RecordFingerprint | undefined;
   try {
     const peeked = await readRunIndexHeader(workflowRunsDir, path);
     if (peeked && peeked.version !== INDEX_SCHEMA_VERSION) {
       return { entries: {}, version: peeked.version };
     }
+    const before = await statRecord(path);
     content = await Deno.readFile(path);
+    const after = await statRecord(path);
+    if (before && after && fingerprintMatches(before, after)) file = after;
   } catch {
     return null;
   }
@@ -442,9 +471,112 @@ async function readRunIndexFile(
     },
     signal,
   );
-  return damaged
-    ? { entries, version: INDEX_SCHEMA_VERSION, damaged }
-    : { entries, version: INDEX_SCHEMA_VERSION };
+  if (damaged) return { entries, version: INDEX_SCHEMA_VERSION, damaged };
+  const position = file && positionAtEnd(file, content, bodyStart);
+  return {
+    entries,
+    version: INDEX_SCHEMA_VERSION,
+    ...(position ? { position } : {}),
+  };
+}
+
+function positionAtEnd(
+  file: RecordFingerprint,
+  content: Uint8Array,
+  bodyStart: number,
+): RunIndexPosition | undefined {
+  if (file.size !== content.length || content.at(-1) !== NEWLINE) {
+    return undefined;
+  }
+  return {
+    file,
+    offset: content.length,
+    header: content.slice(0, bodyStart),
+    anchor: content.slice(-ANCHOR_BYTES),
+  };
+}
+
+/**
+ * the changes appended since position, or null when the file must be read whole:
+ * it was replaced, shrank, grew too far, or holds a line that is not a change. A
+ * line still being appended is left for the next read
+ */
+export async function readRunIndexTail(
+  workflowRunsDir: string,
+  position: RunIndexPosition,
+): Promise<RunIndexTail | null> {
+  let file: Deno.FsFile;
+  try {
+    file = await Deno.open(getIndexPath(workflowRunsDir), { read: true });
+  } catch {
+    return null;
+  }
+  try {
+    const current = fingerprintOf(await file.stat());
+    if (current === undefined || current.ino !== position.file.ino) return null;
+    const unchanged = fingerprintMatches(position.file, current);
+    if (!unchanged && current.size <= position.file.size) return null;
+    const { offset, header, anchor } = position;
+    if (current.size - offset > NDJSON_CHUNK_BYTES) return null;
+    if (
+      !sameBytes(await readAt(file, 0, header.length), header) ||
+      !sameBytes(
+        await readAt(file, offset - anchor.length, anchor.length),
+        anchor,
+      )
+    ) return null;
+
+    const tail = await readAt(file, offset, current.size - offset);
+    const complete = tail.subarray(0, tail.lastIndexOf(NEWLINE) + 1);
+    const lines: RunIndexLine[] = [];
+    for (const text of new TextDecoder().decode(complete).split("\n")) {
+      if (text.length === 0) continue;
+      const line = parseLine(text);
+      if (line === undefined) return null;
+      lines.push(line);
+    }
+    return {
+      lines,
+      position: {
+        file: current,
+        offset: offset + complete.length,
+        header,
+        anchor: lastBytes(anchor, complete),
+      },
+    };
+  } catch {
+    return null;
+  } finally {
+    file.close();
+  }
+}
+
+/** shorter than length when the file ends first */
+async function readAt(
+  file: Deno.FsFile,
+  offset: number,
+  length: number,
+): Promise<Uint8Array> {
+  await file.seek(offset, Deno.SeekMode.Start);
+  const buffer = new Uint8Array(length);
+  let filled = 0;
+  while (filled < length) {
+    const read = await file.read(buffer.subarray(filled));
+    if (read === null) break;
+    filled += read;
+  }
+  return buffer.subarray(0, filled);
+}
+
+function lastBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
+  const joined = new Uint8Array(a.length + b.length);
+  joined.set(a);
+  joined.set(b, a.length);
+  return joined.slice(-ANCHOR_BYTES);
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  return a.length === b.length && a.every((byte, i) => byte === b[i]);
 }
 
 function headerLine(compactedBytes: number): string {
