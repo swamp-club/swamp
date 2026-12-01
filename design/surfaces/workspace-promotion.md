@@ -1,16 +1,16 @@
 ---
 audience: operator, maintainer
 enables: [serve]
-last-verified: 2026-12-01 @ ca7b20d73
+last-verified: 2026-12-01 @ d9c7a30ff
 ---
 
 # Workspace promotion
 
-**Status:** Partly built. The digests, the diff and the vault-reference rule are
-built in `src/domain/promotion/`, and the rest is designed. It builds on
-[serve workspaces](./serve-workspaces.md), whose host, `workspace.*` requests
-and sign-in exchange are built. [Execution plan](#execution-plan) lists the
-work.
+**Status:** Partly built. The digests, the diff, the vault-reference rule and the
+local record are built in `src/domain/promotion/`, and the rest is designed. It
+builds on [serve workspaces](./serve-workspaces.md), whose host, `workspace.*`
+requests and sign-in exchange are built. [Execution plan](#execution-plan) lists
+the work.
 
 ## Outcome
 
@@ -320,10 +320,13 @@ reload.
 
 ## The local record
 
-`<config dir>/promotions.json`, schema-versioned, written atomically under its
-own lock and never rewritten when it cannot be read. It is a file of its own
-because the schema of `workspaces.json` drops keys it does not know, so an older
-swamp that rewrites that file would lose the link
+`<config dir>/promotions.json`, schema-versioned, mode 0600, written atomically
+under its own lock and never rewritten when it cannot be read. A file from a
+later schema version, or holding a key this version does not know, is
+unreadable and not empty, since the next write would drop what it does not know.
+So a new key needs a new schema version. It is a file of its own because the
+schema of `workspaces.json` drops keys it does not know, so an older swamp that
+rewrites that file would lose the link
 (`src/infrastructure/persistence/workspace_registry_file_repository.ts`).
 
 A record is keyed by workspace name and server address. It holds:
@@ -339,9 +342,15 @@ A record whose local repoId is not the workspace's is not used. The user is
 told, and the next promote compares with no S. An item that differs on both
 sides is then a conflict, never overwritten.
 
-A promote that creates the server workspace starts its record empty. A server
-workspace that someone else deleted and created again holds none of the items
-sent, so each reads as removed there and is sent only with `--send`.
+A pending pause is kept one per workflow. Settling removes it only when its
+server id is the one that was read, so a pause another promote recorded since
+under a new id stays. `--drop-pause` removes it by name, whatever the id.
+
+A promote that creates the server workspace starts its record empty. Starting
+replaces the record of that workspace and server and returns it, so the client
+can report the pending pauses that went with it. A server workspace that someone
+else deleted and created again holds none of the items sent, so each reads as
+removed there and is sent only with `--send`.
 
 ## The first promote
 
@@ -452,7 +461,7 @@ command shows the diff and asks before it writes, and `--yes` answers.
 | `ItemDigest`                | Value object        | Equal by value; made from an item's data without the fields above                                |
 | `PromotionDiff`             | Domain service      | Three digest sets to one state per item; pure                                                    |
 | `VaultReferenceRule`        | Domain service      | A behavior and its type's schemas to the refused argument and input paths; pure                  |
-| `PromotionRecord`           | Aggregate root      | A workspace and a server address; last-sent digests; using a record from another repo is refused |
+| `PromotionRecord`           | Aggregate root      | A workspace and a server address; last-sent digests and pending pauses; using a record from another repo is refused |
 | `PromotionRecordRepository` | Repository          | Over `promotions.json`                                                                           |
 | Promote                     | Application service | Builds the items, draws the diff, sends the requests, writes the record                          |
 

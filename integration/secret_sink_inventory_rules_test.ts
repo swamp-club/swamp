@@ -486,6 +486,8 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       CONFIG_WRITE,
     "src/infrastructure/persistence/pending_lockfile_publish.ts: markLockfilePublishPending":
       CONFIG_WRITE,
+    "src/infrastructure/persistence/promotion_record_file_repository.ts: PromotionRecordFileRepository":
+      CONFIG_WRITE,
     "src/infrastructure/persistence/repo_marker_repository.ts: RepoMarkerRepository":
       CONFIG_WRITE,
     "src/infrastructure/persistence/hosted_workspace_file_repository.ts: HostedWorkspaceFileRepository":
