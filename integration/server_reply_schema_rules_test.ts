@@ -34,6 +34,7 @@ const SCHEMA_ARGUMENT: Record<string, number> = {
   requestNewerServerResponse: 3,
   requestServerParts: 2,
   sendWorkspaceRequest: 3,
+  sendPromotionRequest: 2,
 };
 
 const SENDER = new RegExp(

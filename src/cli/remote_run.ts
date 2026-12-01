@@ -469,7 +469,7 @@ const CONNECT_TIMEOUT_MS = 15_000;
 const ELSEWHERE_RETRY_DELAY_MS = 1_500;
 
 /** how long a request that serve refused without acting keeps being retried */
-const RESTART_RETRY_BUDGET_MS = 30_000;
+export const RESTART_RETRY_BUDGET_MS = 30_000;
 
 /** a run's start rides out a team takeover, as a reattach does */
 const START_RETRY_BUDGET_MS = 120_000;
@@ -483,7 +483,7 @@ const RETRY_BACKOFF_JITTER_RATIO = 0.25;
 const RETRY_AFTER_JITTER_MS = 500;
 
 /** frame codes serve sends only for a request it refused before acting on it */
-const RESTART_REFUSAL_CODES: ReadonlySet<string> = new Set([
+export const RESTART_REFUSAL_CODES: ReadonlySet<string> = new Set([
   "draining",
   "not_ready",
 ]);
@@ -495,7 +495,7 @@ const HTTP_RESTART_REFUSAL_CODES: ReadonlySet<string> = new Set([
 
 export const RESTART_STATUSES: ReadonlySet<number> = new Set([502, 503, 504]);
 
-interface RetryTiming {
+export interface RetryTiming {
   sleep?: Sleep;
   random?: () => number;
   now?: () => number;
@@ -505,7 +505,7 @@ interface RetryTiming {
 }
 
 /** one stretch of retries against a time budget, started by the first wait */
-class RetryWindow {
+export class RetryWindow {
   private start: number | undefined;
   private waits = 0;
 
@@ -608,7 +608,7 @@ function startMayHaveRun(err: ServerResponseError): UserError {
 }
 
 /** why serve refused without acting, when the refusal proves it did not act */
-function restartRefusal(
+export function restartRefusal(
   err: unknown,
   codes: ReadonlySet<string>,
 ): { reason: string; retryAfterSeconds?: number } | undefined {
@@ -622,7 +622,7 @@ function restartRefusal(
   return undefined;
 }
 
-function withRetriedFor(err: UserError, window: RetryWindow): UserError {
+export function withRetriedFor(err: UserError, window: RetryWindow): UserError {
   if (window.retries === 0) return err;
   const suffix = ` (serve was still unavailable after retrying for ${
     formatSeconds(window.elapsedMs())
@@ -641,7 +641,7 @@ function withRetriedFor(err: UserError, window: RetryWindow): UserError {
 }
 
 // once per budget window, so a long restart prints one notice
-function restartNotifier(
+export function restartNotifier(
   timing: RetryTiming,
 ): (server: string, reason: string, budgetMs: number) => void {
   let shown = false;
@@ -1056,7 +1056,7 @@ export function resumeWorkflowOverServer(
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 
-function resolveRequestTimeoutMs(): number {
+export function resolveRequestTimeoutMs(): number {
   const env = Deno.env.get("SWAMP_SERVE_TIMEOUT_MS");
   if (env !== undefined) {
     const parsed = parseInt(env, 10);
@@ -1106,13 +1106,13 @@ export interface RequestResponseOptions extends RetryTiming {
  * older servers ignore the parameter and keep sending text frames, which are
  * still handled
  */
-function withCompressionOptIn(url: string): string {
+export function withCompressionOptIn(url: string): string {
   const parsed = new URL(url);
   parsed.searchParams.set("compress", "gzip");
   return parsed.href;
 }
 
-async function gunzipFrame(data: ArrayBuffer): Promise<string> {
+export async function gunzipFrame(data: ArrayBuffer): Promise<string> {
   const stream = new Blob([data]).stream().pipeThrough(
     new DecompressionStream("gzip"),
   );
@@ -1227,7 +1227,7 @@ type ReplyFrame<T> =
   | { kind: "payload"; payload: T };
 
 /** what a frame means for this request; a part frame is never its reply */
-function readReplyFrame<T>(
+export function readReplyFrame<T>(
   text: string,
   requestId: string,
   requestType: string,
@@ -2082,7 +2082,7 @@ function isHttp2RetryFailure(message: string): boolean {
     message.includes("stream error received");
 }
 
-async function classifyConnectionError(
+export async function classifyConnectionError(
   wsUrl: string,
   originalMessage: string,
   headers: Record<string, string>,
@@ -2294,7 +2294,7 @@ export function resetEnvCaCertsForTesting(): void {
   state.resolvedEnvCaCertPath = undefined;
 }
 
-function createSocket(
+export function createSocket(
   url: string,
   headers?: Record<string, string>,
   caCerts?: string[],
@@ -2323,7 +2323,7 @@ function createSocket(
  */
 const SESSION_REVOKED_CLOSE_CODE = 4003;
 
-function describeServerClose(event: CloseEvent): string {
+export function describeServerClose(event: CloseEvent): string {
   const parts: string[] = [];
   if (event.code !== 1000 && event.code !== 1005) {
     parts.push(`code ${event.code}`);
@@ -2805,7 +2805,7 @@ function getReconnectLogger(): (msg: string) => void {
   };
 }
 
-function delay(ms: number, signal?: AbortSignal): Promise<void> {
+export function delay(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) return Promise.reject(signal.reason);
   return new Promise((resolve, reject) => {
     const onAbort = () => {

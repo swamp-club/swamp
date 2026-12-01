@@ -1912,6 +1912,16 @@ export const ModelIdentityReplySchema = dataOf(
   accepting<ModelGetData>()(z.object({ type: text, id: text })),
 );
 
+/** a promotion reads the server's item by id and checks which item answered */
+export const PromotionModelGetReplySchema = dataOf(
+  accepting<ModelGetData>()(z.object({
+    id: text,
+    name: text,
+    type: text,
+    definition: anyRecord.nullish(),
+  })),
+);
+
 export const ModelMethodDescribeReplySchema = dataOf(
   accepting<ModelMethodDescribeData>()(z.object({
     modelName: text,
@@ -2326,6 +2336,31 @@ export const WorkflowGetReplySchema = dataOf(
     definition: anyRecord.nullish(),
   })),
 );
+
+export const PromotionWorkflowGetReplySchema = dataOf(
+  accepting<WorkflowGetData>()(z.object({
+    id: text,
+    name: text,
+    definition: anyRecord.nullish(),
+  })),
+);
+
+/** the serve looks a name up before an id, so a pause says which workflow it paused */
+export const PromotionSchedulePauseReplySchema = accepting<
+  WorkflowSchedulePauseResponse
+>()(dataOf(z.object({ workflowId: text, workflowName: text })));
+
+/** settling a pause matches on the id and needs to know whether one holds */
+export const PromotionScheduleListReplySchema = dataOf(z.object({
+  schedules: z.array(
+    accepting<WorkflowScheduleListEntry>()(z.object({
+      workflowId: text,
+      workflowName: text,
+      schedule: text.nullable(),
+      paused: z.boolean(),
+    })),
+  ),
+}));
 
 export const WorkflowHistoryLogsReplySchema = dataOf(
   accepting<WorkflowHistoryLogsCompletedData>()(
