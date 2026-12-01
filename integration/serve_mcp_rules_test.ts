@@ -20,7 +20,12 @@
 import { assert, assertEquals } from "@std/assert";
 import { fromFileUrl } from "@std/path";
 import { FOLLOWER_READ_REQUESTS } from "../src/serve/follower_requests.ts";
-import { MCP_REQUEST_TYPES } from "../src/serve/mcp/tools.ts";
+import {
+  MCP_READ_REQUEST_TYPES,
+  MCP_REQUEST_TYPES,
+  MCP_TOOLS,
+  MCP_WRITE_REQUEST_TYPES,
+} from "../src/serve/mcp/tools.ts";
 
 const SERVE_COMMAND = fromFileUrl(
   new URL("../src/cli/commands/serve.ts", import.meta.url),
@@ -42,11 +47,34 @@ Deno.test("serve mcp rules: serve.ts answers MCP_PATH only through the MCP route
   );
 });
 
-Deno.test("serve mcp rules: every request an MCP tool sends is a read a follower answers", () => {
-  for (const type of MCP_REQUEST_TYPES) {
+Deno.test("serve mcp rules: a read an MCP tool sends is one a follower answers, and a write one it forwards", () => {
+  for (const type of MCP_READ_REQUEST_TYPES) {
     assert(
       FOLLOWER_READ_REQUESTS.has(type),
-      `${type} is sent by an MCP tool but a follower would refuse it`,
+      `${type} is sent by an MCP read tool but a follower would refuse it`,
     );
   }
+  for (const type of MCP_WRITE_REQUEST_TYPES) {
+    assert(
+      !FOLLOWER_READ_REQUESTS.has(type),
+      `${type} is a write but a follower would run it itself`,
+    );
+  }
+  assertEquals(
+    new Set(MCP_REQUEST_TYPES).size,
+    MCP_READ_REQUEST_TYPES.length + MCP_WRITE_REQUEST_TYPES.length,
+  );
+});
+
+Deno.test("serve mcp rules: only a tool that sends a write is marked as writing", () => {
+  const writers = MCP_TOOLS.filter((t) => !t.annotations.readOnlyHint)
+    .map((t) => t.name).sort();
+  assertEquals(writers, [
+    "workflow_approve",
+    "workflow_cancel",
+    "workflow_reject",
+    "workflow_resume",
+    "workflow_run",
+    "workflow_signal",
+  ]);
 });

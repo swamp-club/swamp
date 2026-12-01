@@ -8149,7 +8149,7 @@ export const serveCommand = new Command()
         if (oauthResponse !== null) return oauthResponse;
 
         if (apiUrl.pathname === MCP_PATH) {
-          return await mcpRoute.handle(req, clientAddress());
+          return await mcpRoute.handle(req, clientAddress(), { fromTeamPeer });
         }
 
         if (apiUrl.pathname === SERVE_ACTION_PATH) {
