@@ -19,6 +19,8 @@
 
 import { assert, assertEquals, assertThrows } from "@std/assert";
 import { UserError } from "../errors.ts";
+import { RENAMED_VAULT_TYPES } from "../vaults/vault_types.ts";
+import { ItemDigest } from "./item_digest.ts";
 import { PromotionItem } from "./promotion_item.ts";
 
 const ID = "3f0c8a52-6a1e-4b1c-9d52-0d6f5a1b2c3d";
@@ -173,4 +175,29 @@ Deno.test("PromotionItem: content is a copy", () => {
   });
   (item.content.tags as Record<string, string>).a = "2";
   assertEquals(item.content.tags, { a: "1" });
+});
+
+Deno.test("PromotionItem.vault: a renamed type is the current one, whatever its case", () => {
+  for (const [renamed, current] of Object.entries(RENAMED_VAULT_TYPES)) {
+    for (const type of [renamed, renamed.toUpperCase()]) {
+      const item = PromotionItem.vault(type, "main");
+      const expected = PromotionItem.vault(current, "main");
+      assertEquals(item.content, { type: current, name: "main" });
+      assert(item.equals(expected));
+      assert(ItemDigest.of(item).equals(ItemDigest.of(expected)));
+    }
+  }
+});
+
+Deno.test("PromotionItem.vault: keeps a type that was not renamed", () => {
+  for (
+    const type of [
+      "local_encryption",
+      "@acme/Vault",
+      "constructor",
+      "__proto__",
+    ]
+  ) {
+    assertEquals(PromotionItem.vault(type, "main").content.type, type);
+  }
 });
