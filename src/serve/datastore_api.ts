@@ -232,7 +232,6 @@ import {
   type LeaseBase,
   type LeaseHolder,
   LeaseRecordNotRemovedError,
-  type LeaseView,
   type LockHolder,
   lockKeyOf,
   type LockTarget,
@@ -2838,13 +2837,14 @@ class DatastoreApi {
       await this.#deps.locks.release(principal, leaseId);
       return refused;
     }
-    const renewed: LeaseView | undefined = await this.#deps.locks.renew(
+    const renewed = await this.#deps.locks.renew(
       principal,
       leaseId,
       ttlMs,
       holdMs as number | undefined,
     );
     if (renewed === undefined) return leaseNotFound();
+    if (renewed === "not-leading") return adoptionPendingResponse();
     // kept: a leader that regains its lead still holds it for the caller
     if (this.#leadLostSinceEntry()) {
       return notLeaderResponse(new ServeNotLeaderError(undefined), false);

@@ -59,6 +59,8 @@ interface Request {
   readonly renew: boolean;
   /** how long its TTL record takes to land */
   readonly writeMs: number;
+  /** its node's lease was retaken in place first: the fence moves, no adopt */
+  readonly retake: boolean;
 }
 
 const termArb: fc.Arbitrary<Term> = fc.record({
@@ -85,6 +87,7 @@ const scenarioArb = fc.array(termArb, { minLength: 2, maxLength: 4 }).chain((
         key: fc.integer({ min: 0, max: TARGETS.length - 1 }),
         ttlMs: fc.integer({ min: MIN_TTL_MS, max: MAX_TTL_MS }),
         renew: fc.boolean(),
+        retake: fc.integer({ min: 0, max: 4 }).map((n) => n === 0),
         writeMs: fc.oneof(
           fc.constant(0),
           fc.integer({ min: 0, max: 30_000 }),
@@ -193,6 +196,8 @@ Deno.test("takeover grace: no leader grants a key while a lease an earlier leade
         leaseEnd.push(at + term.lengthMs);
         at += term.lengthMs + term.gapMs;
       }
+      // each term's fences sit above every earlier term's, retakes included
+      const fenceOf = terms.map((_, i) => 10 * (i + 1));
       const nodes = terms.map((term, i) =>
         new DatastoreLockLeases({
           createLock: nodeLocks(),
@@ -209,7 +214,7 @@ Deno.test("takeover grace: no leader grants a key while a lease an earlier leade
                 return Promise.resolve([]);
               },
             },
-            leaderFence: () => i + 1,
+            leaderFence: () => fenceOf[i],
             skewMs: 0,
           },
           ...(term.unrecording ? {} : {
@@ -250,6 +255,9 @@ Deno.test("takeover grace: no leader grants a key while a lease an earlier leade
             clock.now < leadAt[request.term] ||
             clock.now >= leaseEnd[request.term]
           ) continue;
+          if (request.retake && fenceOf[request.term] % 10 < 9) {
+            fenceOf[request.term]++;
+          }
           clock.writeMs = request.writeMs;
           if (request.renew) {
             const lease = granted.findLast((g) =>
@@ -262,7 +270,9 @@ Deno.test("takeover grace: no leader grants a key while a lease an earlier leade
               request.ttlMs,
             );
             busyUntil[request.term] = clock.now;
-            if (view !== undefined) lease.until = Date.parse(view.expiresAt);
+            if (typeof view === "object") {
+              lease.until = Date.parse(view.expiresAt);
+            }
             continue;
           }
           if (node.takeoverGraceRemainingMs() > 0) continue;

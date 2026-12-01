@@ -8835,13 +8835,19 @@ which behaves as above.
     under one. Only a serve node peers can reach (one with an advertised or
     reachable listener address, which a team needs to forward writes) takes
     part; a node bound to a wildcard or loopback address serves alone and
-    is unchanged. Each such leader records the longest command-lease TTL it
-    grants, with its address, at `command-lease-ttls/<leader fence>` in the
-    control plane, writing it before the grant (or a renewal to a longer
-    TTL) and checking its writer lease is still confirmed after, so a
-    record that lands too late for the next leader belongs to a grant that
-    never happened. A new leader reads the records at or below its fence
-    before it adopts, and until its lead time plus the longest TTL another
+    is unchanged. Before it grants or renews a command lease, such a leader
+    makes sure a record at `command-lease-ttls/<writer fence>` in the control
+    plane, under the fence current at that moment, covers that TTL and every
+    command lease it still holds, writing one (with its address) if not; it
+    checks the record, the fence and that its writer lease is confirmed
+    again just before the grant or the extension, and otherwise answers the
+    retryable `503 serve_not_leader` (a renewal keeps its lease, unextended).
+    A lease retaken in place at a new fence, which leaves the process
+    leading without adopting again, or a new lead, therefore records again
+    under the new fence before any further grant, so no live lease is ever
+    covered only by the record of a fence that has passed. A new leader
+    reads the records at or below its fence before it adopts, and until
+    its lead time plus the longest TTL another
     node's term recorded (or a predecessor's own grace, carried in its
     record as `graceUntil`, plus `WRITER_LEASE_CLOCK_SKEW_MS`) it answers
     `POST locks` with `503 serve_not_leader` and a `Retry-After`, and

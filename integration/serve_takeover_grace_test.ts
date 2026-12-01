@@ -50,7 +50,12 @@ import { ServeUpstreamState } from "../src/infrastructure/datastore_v3/serve_ups
 import { SqliteCommitOutbox } from "../src/infrastructure/datastore_v3/sqlite_commit_outbox.ts";
 import { SqliteCommitStore } from "../src/infrastructure/datastore_v3/sqlite_commit_store.ts";
 import { DatastoreLockLeases } from "../src/serve/datastore_locks.ts";
-import { modelKey, withServer, writer } from "./serve_datastore_api_harness.ts";
+import {
+  call,
+  modelKey,
+  withServer,
+  writer,
+} from "./serve_datastore_api_harness.ts";
 
 const NO_SYNC = {
   syncFile: () => Promise.resolve(),
@@ -200,6 +205,66 @@ Deno.test({
           await store.close();
           await removeTempDir(dir);
         }
+      },
+      undefined,
+      {
+        locks: (createLock) =>
+          new DatastoreLockLeases({
+            createLock,
+            minTtlMs: 1_000,
+            retryIntervalMs: 5,
+            persistence: {
+              store: {
+                save: () => Promise.resolve(),
+                remove: () => Promise.resolve(),
+                adopt: () => Promise.resolve([]),
+              },
+              leaderFence: () => 2,
+            },
+            takeoverGrace: {
+              store: new ControlPlaneCommandLeaseTtlStore(shared),
+              leads: () => true,
+              address: "https://serve-b:9090",
+            },
+          }),
+      },
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "serve takeover grace: a renewal its leader cannot record is refused retryably as not the leader, and the lease stays held",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const shared = controlPlane();
+    await withServer(
+      writer(),
+      async (server) => {
+        await server.locks.adopt({ takeover: true });
+        const taken = await call(server, "POST", "locks", "alice-token", {
+          lockKey: modelKey(server),
+          ttlMs: 10_000,
+        });
+        assertEquals(taken.status, 201, JSON.stringify(taken.json));
+        const leaseId = taken.json.leaseId as string;
+        shared.put = () =>
+          Promise.reject(new Error("control plane unreachable"));
+        const refused = await call(
+          server,
+          "PUT",
+          `locks/${leaseId}`,
+          "alice-token",
+          { ttlMs: 60_000 },
+        );
+        assertEquals(refused.status, 503, JSON.stringify(refused.json));
+        assertEquals(refused.json.code, SERVE_NOT_LEADER_CODE);
+        assertEquals(refused.json.inFlight, undefined);
+        assertEquals(
+          server.locks.lease("user:caller", leaseId)?.view.ttlMs,
+          10_000,
+        );
       },
       undefined,
       {
