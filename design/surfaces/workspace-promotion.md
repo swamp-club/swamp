@@ -1,13 +1,13 @@
 ---
 audience: operator, maintainer
 enables: [serve]
-last-verified: 2026-11-30 @ 09071f0a8
+last-verified: 2026-12-01 @ ca7b20d73
 ---
 
 # Workspace promotion
 
-**Status:** Partly built. The digests and the diff are built in
-`src/domain/promotion/`, and the rest is designed. It builds on
+**Status:** Partly built. The digests, the diff and the vault-reference rule are
+built in `src/domain/promotion/`, and the rest is designed. It builds on
 [serve workspaces](./serve-workspaces.md), whose host, `workspace.*` requests
 and sign-in exchange are built. [Execution plan](#execution-plan) lists the
 work.
@@ -91,33 +91,42 @@ in a definition written before the guard or while its type was not loaded.
 
 The rule for promotion is stricter than the guard's. A value of a sensitive
 argument, global or of a method, passes only as a **vault reference**: the whole
-string is one expression, and that expression is one `vault.get` call with
-constant arguments. Anything else present is refused: a literal, a path such as
-`inputs.token` or `self.globalArguments.x`, whose value the definition can hold
-itself, an expression that mixes a literal with a reference, one that reads
-nothing, one that does not parse, or a string with text around an expression.
-The guard's `isRuntimeExpressionOnly` accepts some of these
-(`src/domain/models/sensitive_field_extractor.ts`), so the rule is a new domain
-function and not that one. It also refuses a behavior whose type is not loaded,
-and one with arguments for a method its type does not define, since there is no
-schema to check them against.
+string is one expression, and that expression is one `vault.get` call with two
+constant arguments, each a quoted string or a bare name. An escape or a backtick
+in an argument, parentheses around the call, whitespace around the expression
+and a comment anywhere are not part of that form, which is read from the text,
+since the parsed expression does not show a comment. Anything else present is
+refused: a literal, a path such as `inputs.token` or `self.globalArguments.x`,
+whose value the definition can hold itself, an expression that mixes a literal
+with a reference, one that reads nothing, one that does not parse, or a string
+with text around an expression. The guard's `isRuntimeExpressionOnly` accepts
+some of these (`src/domain/models/sensitive_field_extractor.ts`), so the rule is
+a new domain function and not that one. It also refuses a behavior whose type is
+not loaded, and one with arguments for a method its type does not define, since
+there is no schema to check them against. An array passes when each element
+does. A non-empty object where the schema marks the whole value is refused,
+since its keys are constants. An expression in place of a union is checked
+against every member, since it can resolve to any of them.
 
 An input's default is applied before the arguments are resolved
 (`src/libswamp/models/run.ts`), and an input can supply the argument it shares a
 name with. So an input named for a sensitive argument, or for an argument that
 holds a sensitive field, may declare only `type`, `description`, `properties`,
 `items`, `required` and `additionalProperties`, at every depth. A `default`, an
-`enum` or any other keyword there is refused.
+`enum` or any other keyword there is refused. A run reads inputs written without
+`properties` as the declarations themselves, and so does the rule. Where a
+record or a catchall holds sensitive values, every input name counts.
 
 - **Sending.** The client does not send a behavior the rule refuses, and names
   the argument. Its other items are still sent.
 - **Reading.** The serve applies the rule to the stored behavior before it adds
   `definition` to its reply, described in [Digests](#digests), and leaves the
-  field out when the rule refuses. It adds it only for a caller who may also
-  `write` the behavior, since a vault reference names a vault and key that
-  `model.get` masks for a reader, and only a writer can promote over the item.
-  The client reports an item without it as one it cannot compare and does not
-  send it, with or without `--send`.
+  field out when the rule refuses. The field is the content of the item the rule
+  checked, never a second read of the store. It adds it only for a caller who
+  may also `write` the behavior, since a vault reference names a vault and key
+  that `model.get` masks for a reader, and only a writer can promote over the
+  item. The client reports an item without it as one it cannot compare and does
+  not send it, with or without `--send`.
 
 A hash of the definition is not sent instead. A caller could guess a short
 secret from it. After a pull loads a type, running the promote again reads the
@@ -434,7 +443,7 @@ command shows the diff and asks before it writes, and `--yes` answers.
 | `PromotionItem`             | Value object        | Kind, name and content                                                                           |
 | `ItemDigest`                | Value object        | Equal by value; made from an item's data without the fields above                                |
 | `PromotionDiff`             | Domain service      | Three digest sets to one state per item; pure                                                    |
-| Vault-reference rule        | Domain service      | A behavior and its type's schemas to the refused argument and input paths; pure                  |
+| `VaultReferenceRule`        | Domain service      | A behavior and its type's schemas to the refused argument and input paths; pure                  |
 | `PromotionRecord`           | Aggregate root      | A workspace and a server address; last-sent digests; using a record from another repo is refused |
 | `PromotionRecordRepository` | Repository          | Over `promotions.json`                                                                           |
 | Promote                     | Application service | Builds the items, draws the diff, sends the requests, writes the record                          |
@@ -478,21 +487,24 @@ Each item is one lab issue and one PR. Each leaves `main` working.
 2. **The record.** `PromotionRecord` and `promotions.json`. Done when the
    integration test passes and the record survives an older swamp rewriting
    `workspaces.json`. After 1.
-3. **The `definition` field** in the replies of `model.get` and `workflow.get`.
+3. **The vault-reference rule.** `VaultReferenceRule` in
+   `src/domain/promotion/`. No I/O, and nothing calls it yet. Done when its
+   tests pass and a refusal names paths only.
+4. **The `definition` field** in the replies of `model.get` and `workflow.get`.
    Done when a caller with `read` and `write` gets back what an edit saved, no
    reply's `definition` holds a value the rule refuses, is given without
    `write`, or is of a type that is not loaded, and a caller without `read` gets
-   nothing more than today.
-4. **`swamp workspace promote`, update and dry run**, for a workspace that
+   nothing more than today. After 3.
+5. **`swamp workspace promote`, update and dry run**, for a workspace that
    exists, with conflicts sent by `--send`. Done when a second promote sends
    only what changed and a promote stopped part way finishes when run again,
    with `--send` only for a create stopped before its digest is recorded. After
-   2 and 3.
-5. **The first promote.** Create, resume, wait and continue. Done when a promote
+   2 and 4.
+6. **The first promote.** Create, resume, wait and continue. Done when a promote
    stopped at each step finishes when run again, and a caller without `admin`
-   stops after create with the command to run. After 4.
-6. **Documentation.** The manual page for `workspace promote` and the pointers
-   in `design/`. After 5.
+   stops after create with the command to run. After 5.
+7. **Documentation.** The manual page for `workspace promote` and the pointers
+   in `design/`. After 6.
 
 ## Later
 
@@ -531,6 +543,8 @@ Each item is one lab issue and one PR. Each leaves `main` working.
 - A fire that falls due between an edit that adds a schedule and its pause is
   not stopped. When a promote stops there, the schedule runs until the next one.
 - A literal secret in a workflow's step inputs is not found, and travels.
+- An argument under a key the loaded type does not declare, such as a global an
+  upgrade has yet to rename, is not checked, and travels.
 - `model.search` skips a server definition that does not parse, so one looks
   missing. A create's name check may not see it either, and a second definition
   of the name can be made.
