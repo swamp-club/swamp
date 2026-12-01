@@ -884,6 +884,10 @@ Deno.test(
       output,
       "Couldn't add this repo to your workspaces: list unreadable",
     );
+    assertStringIncludes(
+      output,
+      'To add it later: swamp workspace import "/tmp/x"',
+    );
   },
 );
 
@@ -895,5 +899,33 @@ Deno.test(
       data: makeInitData([]),
     }], "log");
     assertEquals(output.includes("workspaces"), false);
+  },
+);
+
+Deno.test(
+  "LogRepoUpgradeRenderer: shows the workspace as a field beside the other upgrade fields",
+  () => {
+    const event = makeDroppedClaudeUpgrade([]);
+    if (event.kind !== "completed") throw new Error("unreachable");
+    const listed = captureUpgradeLog({
+      ...event,
+      data: {
+        ...event.data,
+        workspace: { registered: true, name: "infra", alreadyRegistered: true },
+      },
+    });
+    assertStringIncludes(listed, "  Workspace: listed as infra");
+    const added = captureUpgradeLog({
+      ...event,
+      data: {
+        ...event.data,
+        workspace: {
+          registered: true,
+          name: "infra",
+          alreadyRegistered: false,
+        },
+      },
+    });
+    assertStringIncludes(added, "  Workspace: added as infra");
   },
 );

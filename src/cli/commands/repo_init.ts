@@ -132,7 +132,9 @@ const TOOL_FLAG_DESCRIPTION =
   "Custom tools defined via `swamp agent setup` are also accepted.";
 
 export const repoInitCommand = new Command()
-  .description("Initialize a new swamp repository")
+  .description(
+    "Initialize a new swamp repository and add it to your workspaces",
+  )
   .example("Initialize in current directory", "swamp repo init")
   .example("Initialize in a specific path", "swamp repo init ./my-project")
   .example(
@@ -161,7 +163,9 @@ export const repoInitCommand = new Command()
   .action(repoInitAction);
 
 export const repoUpgradeCommand = new Command()
-  .description("Upgrade an existing swamp repository")
+  .description(
+    "Upgrade an existing swamp repository and add it to your workspaces, again if it was removed",
+  )
   .example(
     "Upgrade preserving the enrolled tools",
     "swamp repo upgrade",
