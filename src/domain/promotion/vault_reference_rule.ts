@@ -29,7 +29,11 @@ import {
   findSensitiveArgumentValues,
   isSensitiveArgument,
 } from "../models/sensitive_field_extractor.ts";
-import { appendKey } from "../models/zod_field_metadata.ts";
+import {
+  appendKey,
+  type ValueWithMetadata,
+} from "../models/zod_field_metadata.ts";
+import { isRecordSchema } from "../models/zod_type_coercion.ts";
 import type { PromotionItem } from "./promotion_item.ts";
 
 export type BehaviorSchemas = Pick<
@@ -78,18 +82,24 @@ export function refusedSensitivePaths(
   }
   if (type === undefined) return ["type"];
   const behavior = item.content as unknown as DefinitionData;
-  const schemas = type.globalArguments ? [type.globalArguments] : [];
+  const methodSchemas = Object.values(type.methods).map((m) => m.arguments);
+  const globalSchemas = type.globalArguments ? [type.globalArguments] : [];
+  const schemas = [...globalSchemas, ...methodSchemas];
   const refused = new Set<string>();
   const refuse = (paths: readonly string[]) => {
     for (const path of paths) refused.add(path);
   };
 
-  if (type.globalArguments) {
-    refuse(refusedArguments(
-      type.globalArguments,
-      behavior.globalArguments,
-      "globalArguments",
-    ));
+  // a run fills a method argument from the global of its name, except for records
+  for (
+    const schema of [
+      ...globalSchemas,
+      ...methodSchemas.filter((schema) => !isRecordSchema(schema)),
+    ]
+  ) {
+    refuse(
+      refusedArguments(schema, behavior.globalArguments, "globalArguments"),
+    );
   }
 
   for (const [name, { arguments: args }] of Object.entries(behavior.methods)) {
@@ -106,9 +116,6 @@ export function refusedSensitivePaths(
     ));
   }
 
-  for (const method of Object.values(type.methods)) {
-    schemas.push(method.arguments);
-  }
   for (const [name, declaration] of declaredInputs(behavior.inputs)) {
     if (schemas.some((schema) => isSensitiveArgument(schema, name))) {
       refuse(refusedKeywords(declaration, appendKey("inputs", name)));
@@ -123,6 +130,12 @@ function refusedArguments(
   base: string,
 ): string[] {
   const refused = findSensitiveArgumentValues(schema, args)
+    // arguments a root pipe may carry anywhere are judged one by one
+    .flatMap<Pick<ValueWithMetadata, "keys" | "value">>((found) =>
+      found.rawInput && found.keys.length === 0
+        ? Object.entries(args).map(([key, value]) => ({ keys: [key], value }))
+        : [found]
+    )
     .filter(({ value }) => !holdsOnlyVaultReferences(value));
   const places = new Set(refused.map(({ keys }) => JSON.stringify(keys)));
   return refused
@@ -168,11 +181,19 @@ function isVaultReference(text: string): boolean {
 // a run reads inputs without `properties` as the declarations themselves
 function declaredInputs(inputs: DefinitionData["inputs"]): [string, unknown][] {
   if (inputs === undefined) return [];
-  if (inputs.properties === undefined) return Object.entries(inputs);
+  if (inputs.properties === undefined) {
+    return Object.entries(inputs).filter(([key, value]) =>
+      !INPUTS_KEYWORDS.has(key) || isDeclaration(value)
+    );
+  }
   return [
     ...Object.entries(inputs.properties),
     ...Object.entries(inputs).filter(([key]) => !INPUTS_KEYWORDS.has(key)),
   ];
+}
+
+function isDeclaration(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function refusedKeywords(declaration: unknown, base: string): string[] {
@@ -180,7 +201,7 @@ function refusedKeywords(declaration: unknown, base: string): string[] {
   const pending: [unknown, string][] = [[declaration, base]];
   while (pending.length > 0) {
     const [node, path] = pending.pop()!;
-    if (typeof node !== "object" || node === null || Array.isArray(node)) {
+    if (!isDeclaration(node)) {
       refused.push(path);
       continue;
     }
@@ -188,12 +209,12 @@ function refusedKeywords(declaration: unknown, base: string): string[] {
       const at = appendKey(path, keyword);
       if (!DECLARATION_KEYWORDS.has(keyword)) {
         refused.push(at);
-      } else if (keyword === "properties") {
-        for (const [name, property] of Object.entries(value ?? {})) {
+      } else if (keyword === "properties" && isDeclaration(value)) {
+        for (const [name, property] of Object.entries(value)) {
           pending.push([property, appendKey(at, name)]);
         }
       } else if (
-        keyword === "items" ||
+        keyword === "items" || keyword === "properties" ||
         (keyword === "additionalProperties" && typeof value !== "boolean")
       ) {
         pending.push([value, at]);

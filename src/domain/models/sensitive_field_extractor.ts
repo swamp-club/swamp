@@ -269,11 +269,7 @@ export function findSensitiveValues(
     }));
 }
 
-/**
- * the widest reading of where args can hold a sensitive value, for a rule that
- * must refuse rather than miss one: raw pipeline inputs, a marked root, and an
- * expression taken to resolve to any shape the schema allows
- */
+/** the widest reading, for a rule that must refuse rather than miss a value */
 export function findSensitiveArgumentValues(
   schema: z.ZodTypeAny,
   args: Record<string, unknown>,

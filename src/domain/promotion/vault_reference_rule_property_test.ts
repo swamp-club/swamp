@@ -60,7 +60,7 @@ const arbReference = fc.record({
   pad + "}}"
 );
 
-/** text that puts the canary in the definition outside a vault.get argument */
+/** text that puts the canary anywhere but the two arguments of a lone vault.get */
 const arbBad = fc.tuple(arbReference, fc.constantFrom("\n", " ")).chain(
   ([reference, gap]) => {
     const inner = reference.slice(3, -2).trim();
@@ -122,6 +122,12 @@ const { node: arbNode } = fc.letrec<{ node: Node }>((tie) => ({
 }));
 
 const arbArguments = fc.dictionary(arbKey, arbNode, { minKeys: 1, maxKeys: 3 });
+
+const arbMethodArguments = fc.dictionary(
+  fc.constantFrom("e", "f", "g", "h"),
+  arbNode,
+  { minKeys: 1, maxKeys: 3 },
+);
 
 function schemaOf(node: Node): z.ZodTypeAny {
   switch (node.kind) {
@@ -209,7 +215,7 @@ function behavior(data: Record<string, unknown>): PromotionItem {
 
 Deno.test("refusedSensitivePaths property: refuses one path per sensitive value that is not a vault reference, accepts the rest, and spells no value", () => {
   fc.assert(
-    fc.property(arbArguments, arbArguments, (globals, method) => {
+    fc.property(arbArguments, arbMethodArguments, (globals, method) => {
       const refused = refusedSensitivePaths(
         behavior({
           globalArguments: objectValue(globals),
@@ -223,6 +229,22 @@ Deno.test("refusedSensitivePaths property: refuses one path per sensitive value 
       for (const path of refused) assert(!path.includes(CANARY), path);
     }),
     { numRuns: 500 },
+  );
+});
+
+Deno.test("refusedSensitivePaths property: a global is refused when only a method's schema marks it", () => {
+  fc.assert(
+    fc.property(arbArguments, fc.boolean(), (globals, declared) => {
+      const type = typeOf(objectSchema(globals), z.looseObject({}));
+      const refused = refusedSensitivePaths(
+        behavior({ globalArguments: objectValue(globals) }),
+        declared ? type : { methods: type.methods },
+      );
+      const bad = Object.values(globals).flatMap(leaves)
+        .filter((leaf) => leaf.bad);
+      assertEquals(refused.length, bad.length);
+    }),
+    { numRuns: 300 },
   );
 });
 

@@ -241,6 +241,64 @@ Deno.test("refusedSensitivePaths: a type that is not loaded, and arguments for a
   );
 });
 
+Deno.test("refusedSensitivePaths: a global that fills a method's sensitive argument is checked, whatever the global schema marks", () => {
+  for (
+    const globals of [undefined, z.object({ token: z.string() })]
+  ) {
+    for (const token of ["hunter2", "${{ inputs.other }}"]) {
+      assertEquals(
+        refusedSensitivePaths(
+          behavior({ globalArguments: { token, region: "us" } }),
+          typeOf(SCALAR, globals),
+        ),
+        ["globalArguments.token"],
+      );
+    }
+    assertEquals(
+      refusedSensitivePaths(
+        behavior({ globalArguments: { token: REFERENCE, region: "us" } }),
+        typeOf(SCALAR, globals),
+      ),
+      [],
+    );
+  }
+  assertEquals(
+    refusedSensitivePaths(
+      behavior({ globalArguments: { region: "us" } }),
+      typeOf(z.record(z.string(), sensitive())),
+    ),
+    [],
+  );
+});
+
+Deno.test("refusedSensitivePaths: a pipe at the root judges each argument on its own", () => {
+  const object = z.object({ token: sensitive(), region: z.string() });
+  for (
+    const schema of [
+      z.preprocess((value) => value, object),
+      z.any().pipe(z.preprocess((value) => value, object)),
+    ]
+  ) {
+    assertEquals(refusedBothWays(schema, { token: REFERENCE }), []);
+    assertEquals(
+      refusedBothWays(schema, { token: REFERENCE, bearer: "hunter2" }),
+      [".bearer"],
+    );
+  }
+});
+
+Deno.test("refusedSensitivePaths: a set or map of sensitive values is judged whole", () => {
+  const schema = z.object({
+    set: z.set(sensitive()).optional(),
+    map: z.map(z.string(), sensitive()).optional(),
+  });
+  assertEquals(
+    refusedBothWays(schema, { set: ["hunter2"], map: { a: "hunter2" } }),
+    [".set", ".map"],
+  );
+  assertEquals(refusedBothWays(schema, { set: REFERENCE }), []);
+});
+
 Deno.test("refusedSensitivePaths: an argument the loaded type does not declare is not checked", () => {
   assertEquals(refusedBothWays(SCALAR, { old: "x" }), []);
 });
@@ -328,10 +386,29 @@ Deno.test("refusedSensitivePaths: inputs written without properties are read as 
   assertEquals(refusedInputs({ token: "hunter2" }), ["inputs.token"]);
   assertEquals(refusedInputs({ token: { type: "string" } }), []);
   assertEquals(
-    refusedInputs({ token: { properties: "hunter2" } }).length > 0,
-    true,
+    refusedInputs({ token: { properties: "xy" } }),
+    ["inputs.token.properties"],
   );
-  assertEquals(refusedInputs({ token: { properties: null } }), []);
+  assertEquals(
+    refusedSensitivePaths(
+      behavior({
+        inputs: { type: "object", required: ["a"], a: { type: "string" } },
+      }),
+      typeOf(z.record(z.string(), sensitive())),
+    ),
+    [],
+  );
+  assertEquals(
+    refusedSensitivePaths(
+      behavior({ inputs: { additionalProperties: { default: "x" } } }),
+      typeOf(z.record(z.string(), sensitive())),
+    ),
+    ["inputs.additionalProperties.default"],
+  );
+  assertEquals(
+    refusedInputs({ token: { properties: null } }),
+    ["inputs.token.properties"],
+  );
   assertEquals(
     refusedInputs({ properties: {}, token: { default: "hunter2" } }),
     ["inputs.token.default"],

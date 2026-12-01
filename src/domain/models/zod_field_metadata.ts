@@ -630,7 +630,8 @@ function visitValue(
   const isArraySchema = schemaType === "array" || schemaType === "tuple";
   if (
     (isObjectSchema && !isPlainObject(value)) ||
-    (isArraySchema && !Array.isArray(value))
+    (isArraySchema && !Array.isArray(value)) ||
+    (walk.rawInputs && (schemaType === "map" || schemaType === "set"))
   ) {
     // The value cannot be walked against the container the schema declares
     // (`tokens: "hunter2"` for an array of tokens), so nothing inside it can
@@ -781,9 +782,8 @@ export function findValuesWithMetadata(
 }
 
 /**
- * reads the schema alone, afresh each call: whether a value under this top-level
- * key can be, or hold, one findValuesWithMetadata reports with rawInputs and
- * reportRoot
+ * reads the schema alone: whether a value under this top-level key can be, or
+ * hold, one findValuesWithMetadata reports with rawInputs and reportRoot
  */
 export function keyReachesMetadata(
   schema: z.ZodTypeAny,
