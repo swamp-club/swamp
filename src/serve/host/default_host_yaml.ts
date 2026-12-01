@@ -48,7 +48,8 @@ address: http://127.0.0.1:8080
 # allow-unauthenticated-behind-proxy: true
 
 # One OAuth client every workspace is started with. Keep the secret file
-# outside every repo the host runs.
+# outside every repo the host runs. The client replaces a root's own, so links
+# the root made under its own client are no longer found.
 # oauth-client:
 #   id: my-client-id
 #   secret-file: /path/to/oauth-client-secret

@@ -21,6 +21,7 @@ import { assertEquals } from "@std/assert";
 import { collect } from "../testing.ts";
 import { createLibSwampContext } from "../context.ts";
 import {
+  filterWorkflowSearchItems,
   workflowSearch,
   type WorkflowSearchDeps,
   type WorkflowSearchEvent,
@@ -114,4 +115,37 @@ Deno.test("workflowSearch: returns empty results when no workflows exist", async
     { kind: "completed" }
   >;
   assertEquals(completed.data.results.length, 0);
+});
+
+Deno.test("filterWorkflowSearchItems: matches name, id or description, ignoring case", () => {
+  const items = [
+    { id: "id-1", name: "Deploy", description: "ships the app" },
+    { id: "id-2", name: "backup", description: "Nightly DUMP" },
+    { id: "abc-3", name: "report" },
+  ];
+  assertEquals(filterWorkflowSearchItems(items, "deploy").map((w) => w.id), [
+    "id-1",
+  ]);
+  assertEquals(filterWorkflowSearchItems(items, "dump").map((w) => w.id), [
+    "id-2",
+  ]);
+  assertEquals(filterWorkflowSearchItems(items, "ABC").map((w) => w.id), [
+    "abc-3",
+  ]);
+});
+
+Deno.test("filterWorkflowSearchItems: a query that matches nothing returns nothing", () => {
+  assertEquals(
+    filterWorkflowSearchItems([{ id: "id-1", name: "deploy" }], "zzqx-nomatch"),
+    [],
+  );
+});
+
+Deno.test("filterWorkflowSearchItems: no query or an empty one returns every item", () => {
+  const items = [{ id: "id-1", name: "deploy" }, {
+    id: "id-2",
+    name: "backup",
+  }];
+  assertEquals(filterWorkflowSearchItems(items, undefined), items);
+  assertEquals(filterWorkflowSearchItems(items, ""), items);
 });

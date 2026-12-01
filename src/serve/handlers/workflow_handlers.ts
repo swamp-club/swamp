@@ -104,6 +104,7 @@ import {
 import { workflowSchema } from "../../libswamp/workflows/schema.ts";
 import { workflowsDirFor } from "../../libswamp/workflows/broken_workflow.ts";
 import {
+  filterWorkflowSearchItems,
   workflowSearch,
   type WorkflowSearchDeps,
 } from "../../libswamp/workflows/search.ts";
@@ -936,12 +937,13 @@ export async function handleWorkflowSearch(
     }
 
     const data = (result ?? {}) as {
-      results?: Array<{ id: string; name: string }>;
+      results?: Array<{ id: string; name: string; description?: string }>;
     };
     const canonical = canonicalResources(ctx);
+    // filtered before paging, so total counts matches and a page holds only them
     const { page, total } = paginate(
       await filterByResources(
-        data.results ?? [],
+        filterWorkflowSearchItems(data.results ?? [], payload?.query),
         (item) => canonical.workflowOwners(item.id, item.name),
         socket,
         principal,

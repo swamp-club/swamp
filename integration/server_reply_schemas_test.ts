@@ -2130,6 +2130,27 @@ Deno.test("reply schemas: capabilities sent as a string are refused, so includes
   );
 });
 
+Deno.test("reply schemas: an app list keeps both platform notes, which the schema would otherwise strip", () => {
+  const parsed = schemas.AppListReplySchema.parse({
+    data: {
+      apps: [{
+        name: "n",
+        title: "t",
+        state: "enabled",
+        origin: "local",
+        capabilities: ["federation:read"],
+        run: [],
+        methods: [],
+        platformProblem: "p",
+        declaredPlatformProblem: "d",
+      }],
+      problems: [],
+    },
+  });
+  assertEquals(parsed.data.apps[0].platformProblem, "p");
+  assertEquals(parsed.data.apps[0].declaredPlatformProblem, "d");
+});
+
 Deno.test("serveSectionOf: a reply that cannot be read leaves the serve section out, not reported as an unreachable serve", async () => {
   const error = new MalformedServerReplyError(
     "http://localhost:1",

@@ -82,6 +82,13 @@ export function renderAppList(mode: OutputMode, data: AppListData): void {
         `  ${yellow("Cannot open here.")} ${safe(app.platformProblem)}`,
       );
     }
+    if (app.declaredPlatformProblem !== undefined) {
+      lines.push(
+        `  ${yellow("Platform declared too old.")} ${
+          safe(app.declaredPlatformProblem)
+        }`,
+      );
+    }
     if (!app.built) {
       lines.push(
         `  ${yellow("Not built yet.")} ${

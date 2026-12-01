@@ -1516,7 +1516,10 @@ worker sends `worker.drain` a second time and waits for the answer before it
 closes the connection: frames arrive in order, so the answer proves the last
 dispatch response reached the orchestrator, and a worker process that exits
 straight after closing cannot lose it. The orchestrator ignores the repeat. The
-gateway removes a draining worker on disconnect with no grace window.
+gateway removes a draining worker on disconnect with no grace window. A drain
+has no limit of its own: a worker daemon's service manager ends it, systemd
+after 300 s and launchd after 60 s (see **Daemon units** in
+[serve](../primitives/serve.md)).
 
 ## Shipping extension code
 

@@ -215,3 +215,24 @@ Deno.test("memberGet: a missing member is not_found; an unexpected failure keeps
     message: "disk on fire",
   });
 });
+
+Deno.test("memberTokenCreate and memberTokenRevoke: a claimed datastore's refusal keeps datastore_claimed", async () => {
+  const claimed = Object.assign(new Error("claimed by swamp serve"), {
+    code: "datastore_claimed",
+  });
+  const admin: FederationAdmin = {
+    ...fakeAdmin(),
+    createToken: () => Promise.reject(claimed),
+    revokeToken: () => Promise.reject(claimed),
+  };
+  for (
+    const events of [
+      await collect(memberTokenCreate(ctx, { admin }, { name: "edge-1" })),
+      await collect(memberTokenRevoke(ctx, { admin }, { name: "edge-1" })),
+    ]
+  ) {
+    const last = events[events.length - 1];
+    if (last.kind !== "error") throw new Error("not refused");
+    assertEquals(last.error.code, "datastore_claimed");
+  }
+});

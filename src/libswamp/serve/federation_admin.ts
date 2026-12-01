@@ -62,9 +62,11 @@ const HUB_ERROR_CODES: ReadonlySet<string> = new Set([
   "invalid_duration",
   "not_found",
   "token_not_unused",
+  // a claimed v3 datastore refusing a direct checkout's write, not the hub's own
+  "datastore_claimed",
 ]);
 
-/** a hub refusal keeps its code, so a caller can tell a missing member from a failure */
+/** a refusal keeps its code, so a caller can tell a missing member or a claim from a failure */
 export function federationAdminError(
   error: unknown,
   fallbackCode: string,

@@ -60,7 +60,13 @@ list comes from the `npm:` imports in the root's and each workspace member's
 `deno.json` or `deno.jsonc`, plus their `package.json` dependencies, and the
 build fails if the bundle's source maps show a file from Deno's npm cache (any
 registry) or a `node_modules` directory, which means a package was inlined
-anyway. The bundle lands in `build/bundle/`, which a bundled build removes when
+anyway. The exception is `INLINED_NPM_PACKAGES` in `scripts/compile.ts`: a
+package listed there is bundled into swamp's own chunks, and only the code it
+uses ships, instead of its whole npm folder with source maps, a CommonJS copy
+and type declarations. List a package only when it is pure ESM, bundles
+without unresolved imports, and its folder is much larger than the code it
+runs; the MCP SDK saves about 6 MB this way. The `--no-bundle` fallback still
+embeds the whole folder. The bundle lands in `build/bundle/`, which a bundled build removes when
 it ends, pass or fail. Its linked source maps are embedded, so stack traces
 name source files.
 

@@ -294,3 +294,50 @@ Deno.test({
     });
   },
 });
+
+Deno.test({
+  name:
+    "serve member: every local refusal carries the hub's code, and a bad --duration is refused as invalid_duration before --server is reached",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    await withRepo(HUB_YAML, async (dir) => {
+      const codeOf = async (args: string[]) =>
+        (await assertRejects(
+          () => runJson([...args, "--repo-dir", dir]),
+          UserError,
+        )).code;
+
+      for (const duration of ["0s", "abc", "31d", "0h"]) {
+        assertEquals(
+          await codeOf(["token", "create", "edge-1", "--duration", duration]),
+          "invalid_duration",
+          duration,
+        );
+      }
+      assertEquals(
+        await codeOf([
+          "token",
+          "create",
+          "edge-1",
+          "--duration",
+          "31d",
+          "--server",
+          "ws://127.0.0.1:9",
+        ]),
+        "invalid_duration",
+      );
+      for (const name of ["a".repeat(65), "bad-name!"]) {
+        assertEquals(
+          await codeOf(["token", "create", name]),
+          "invalid_name",
+          name,
+        );
+      }
+      assertEquals(await codeOf(["token", "create", "central"]), "hub_name");
+      assertEquals(await codeOf(["get", "nobody"]), "not_found");
+      assertEquals(await codeOf(["remove", "nobody"]), "not_found");
+      assertEquals(await codeOf(["token", "revoke", "nobody"]), "not_found");
+    });
+  },
+});

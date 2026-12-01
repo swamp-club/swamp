@@ -18,7 +18,10 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertStringIncludes } from "@std/assert";
+import { APP_READ_CAPABILITIES } from "@swamp-club/app-sdk/capabilities";
 import {
+  CAPABILITY_PLATFORM,
+  declaredPlatformProblem,
   PlatformFieldSchema,
   platformRefusal,
   platformRequirement,
@@ -61,4 +64,57 @@ Deno.test("platformRefusal: a build without any platform says so instead of aski
   const refusal = platformRefusal({ major: 1, minor: 4 }, []) ?? "";
   assertStringIncludes(refusal, "this swamp build has no app platform");
   assertEquals(refusal.includes("Upgrade swamp"), false);
+});
+
+Deno.test("CAPABILITY_PLATFORM: names a platform for every read capability", () => {
+  assertEquals(
+    Object.keys(CAPABILITY_PLATFORM).sort(),
+    [...APP_READ_CAPABILITIES].sort(),
+  );
+});
+
+Deno.test("declaredPlatformProblem: federation:read needs platform 1.6", () => {
+  for (const platform of [{ major: 1, minor: 0 }, { major: 1, minor: 5 }]) {
+    assertEquals(
+      declaredPlatformProblem({
+        platform,
+        capabilities: ["data:read", "federation:read"],
+      }),
+      `It asks for federation:read, added in app platform 1.6, but app.yaml declares platform ${
+        platform.minor === 0 ? "1" : "1.5"
+      }. Set platform: "1.6" in app.yaml.`,
+    );
+  }
+});
+
+Deno.test("declaredPlatformProblem: a platform at or past the capability's covers it", () => {
+  for (
+    const platform of [
+      { major: 1, minor: 6 },
+      { major: 1, minor: 99 },
+      { major: 2, minor: 0 },
+    ]
+  ) {
+    assertEquals(
+      declaredPlatformProblem({ platform, capabilities: ["federation:read"] }),
+      null,
+    );
+  }
+  assertEquals(
+    declaredPlatformProblem({
+      platform: { major: 1, minor: 0 },
+      capabilities: ["runs:read", "data:read", "catalog:read"],
+    }),
+    null,
+  );
+});
+
+Deno.test("declaredPlatformProblem: a capability it does not know is left to the descriptor", () => {
+  assertEquals(
+    declaredPlatformProblem({
+      platform: { major: 1, minor: 0 },
+      capabilities: ["toString"],
+    }),
+    null,
+  );
 });

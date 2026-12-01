@@ -36,6 +36,7 @@
     "npm:@fontsource/plus-jakarta-sans@^5.3.0": "5.3.0",
     "npm:@fontsource/space-grotesk@^5.3.0": "5.3.0",
     "npm:@marcbachmann/cel-js@7.6.1": "7.6.1",
+    "npm:@modelcontextprotocol/server@2.4.0": "2.4.0",
     "npm:@opentelemetry/api-logs@~0.57.2": "0.57.2",
     "npm:@opentelemetry/api@^1.9.1": "1.9.1",
     "npm:@opentelemetry/context-async-hooks@^1.30.1": "1.30.1_@opentelemetry+api@1.9.1",
@@ -914,6 +915,19 @@
     "@marcbachmann/cel-js@7.6.1": {
       "integrity": "sha512-YyY8yiDU07ByKb2rJUoNgMAkYeeDvkdrONBREV2MP9siAW7yNft0KfbIoonWTIMY0fGtv8og0EhzKx3Xsi1Nmg==",
       "bin": true
+    },
+    "@modelcontextprotocol/core@2.4.0": {
+      "integrity": "sha512-z8QBKqdfXLPzkLQuG4xp8hrVEMm1PZ1IgxMN2sMbJiFiAKOWXnAzogXn2W4aqIBlP1ea6U5yiqVquvUNM1Cj6Q==",
+      "dependencies": [
+        "zod"
+      ]
+    },
+    "@modelcontextprotocol/server@2.4.0": {
+      "integrity": "sha512-rgR9yxSaAJ+bcsi/XroT/S2AfPiIWloXAnrdfYSCms9ivVju0ishu/wW0J21Ho6+ZOR1r7RyeRbjiRuF87ix5Q==",
+      "dependencies": [
+        "@modelcontextprotocol/core",
+        "zod"
+      ]
     },
     "@nodable/entities@2.1.0": {
       "integrity": "sha512-nyT7T3nbMyBI/lvr6L5TyWbFJAI9FTgVRakNoBqCD+PmID8DzFrrNdLLtHMwMszOtqZa8PAOV24ZqDnQrhQINA=="
@@ -2761,6 +2775,7 @@
       "npm:@aws-sdk/client-cloudcontrol@^3.1042.0",
       "npm:@babel/parser@^7.29.7",
       "npm:@marcbachmann/cel-js@7.6.1",
+      "npm:@modelcontextprotocol/server@2.4.0",
       "npm:@opentelemetry/api-logs@~0.57.2",
       "npm:@opentelemetry/api@^1.9.1",
       "npm:@opentelemetry/context-async-hooks@^1.30.1",

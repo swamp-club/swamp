@@ -318,7 +318,7 @@ Deno.test("setupAutoCadence: an unknown cadence is refused", () => {
   );
 });
 
-Deno.test("daemonRestartTargets: asks for the worker and serve schedulers of the updater's mode", async () => {
+Deno.test("daemonRestartTargets: asks for the worker, serve and serve host schedulers of the updater's mode", async () => {
   const asked: string[] = [];
   for (const mode of ["agent", "daemon"] as LaunchdMode[]) {
     const targets = daemonRestartTargets(mode, {
@@ -332,16 +332,23 @@ Deno.test("daemonRestartTargets: asks for the worker and serve schedulers of the
           restart: () => Promise.resolve("not_running"),
         });
       },
+      host: (m) => {
+        asked.push(`host:${m}`);
+        return Promise.resolve({ restart: () => Promise.resolve("restarted") });
+      },
     });
-    assertEquals(targets.map((t) => t.name), ["worker", "serve"]);
+    assertEquals(targets.map((t) => t.name), ["worker", "serve", "serve host"]);
     assertEquals(await (await targets[0].scheduler()).restart(), "restarted");
     assertEquals(await (await targets[1].scheduler()).restart(), "not_running");
+    assertEquals(await (await targets[2].scheduler()).restart(), "restarted");
   }
   assertEquals(asked, [
     "worker:agent",
     "serve:agent",
+    "host:agent",
     "worker:daemon",
     "serve:daemon",
+    "host:daemon",
   ]);
 });
 
@@ -352,6 +359,8 @@ Deno.test("daemonRestartTargets: a platform without daemon support reads as not 
         new UserError("swamp worker daemon currently requires systemd"),
       ),
     serve: () => Promise.reject(new Error("systemctl crashed")),
+    host: () =>
+      Promise.resolve({ restart: () => Promise.resolve("not_installed") }),
   });
   assertEquals(await (await worker.scheduler()).restart(), "not_installed");
   await assertRejects(() => serve.scheduler(), Error, "systemctl crashed");

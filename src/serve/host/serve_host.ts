@@ -183,29 +183,11 @@ async function startLocked(
   const { config, processPort, childEnv } = options;
   const rescanMs = options.rescanMs ?? DEFAULT_RESCAN_MS;
 
-  const tls = await readTls(config);
-  if (config.root !== null) await requireRootRepo(config.root);
-  if (config.oauthClient !== null) {
-    // read only to refuse what each child would refuse; the value is dropped
-    readCredentialFile(
-      config.oauthClient.secretFile,
-      "host.yaml oauth-client.secret-file",
-    );
-  }
+  const tls = await checkHostConfig(config);
   const rootWorkspace = config.root === null && options.rootWorkspace
     ? await options.rootWorkspace()
     : null;
-  if (rootWorkspace !== null) {
-    const refusal = config.rootRefusal(rootWorkspace.folder);
-    if (refusal !== null) {
-      throw markErrorPaths(
-        new UserError(
-          `The root workspace ${rootWorkspace.name} cannot be the host's root: ${refusal}. Set root: in host.yaml to a swamp repo of your own.`,
-        ),
-        [rootWorkspace.folder],
-      );
-    }
-  }
+  if (rootWorkspace !== null) requireRootPlacement(config, rootWorkspace);
   const root = config.root ?? rootWorkspace?.folder ?? null;
   const scan = await scanWorkspaces(config.stateDir);
   const repository = new HostedWorkspaceFileRepository(config.stateDir);
@@ -378,18 +360,26 @@ async function stopAll(stack: HostStack): Promise<void> {
   }
 }
 
+/** why the root in auth mode none may not run behind this host, or null */
+export function rootNoAuthRefusal(
+  config: HostConfig,
+  rootWorkspace: Pick<RootWorkspace, "name" | "folder"> | null,
+): string | null {
+  const refusal = config.noAuthRefusal();
+  if (refusal === null || rootWorkspace === null) return refusal;
+  // the root workspace has serve's default auth, which only its own serve.yaml changes
+  return `${refusal}. The root workspace ${rootWorkspace.name} takes its auth from ${
+    join(rootWorkspace.folder, SERVE_CONFIG_PATH)
+  }: set auth.mode there, or set root: in host.yaml to a swamp repo of your own`;
+}
+
 export function noAuthAdmission(
   config: HostConfig,
   rootWorkspace: RootWorkspace | null = null,
 ): ServeAdmission | undefined {
   const refusal = config.noAuthRefusal();
   if (refusal === null) return undefined;
-  // the root workspace has serve's default auth, which only its own serve.yaml changes
-  const rootRefusal = rootWorkspace === null
-    ? refusal
-    : `${refusal}. The root workspace ${rootWorkspace.name} takes its auth from ${
-      join(rootWorkspace.folder, SERVE_CONFIG_PATH)
-    }: set auth.mode there, or set root: in host.yaml to a swamp repo of your own`;
+  const rootRefusal = rootNoAuthRefusal(config, rootWorkspace);
   return (spec, listened) =>
     listened.authMode !== "none"
       ? null
@@ -429,9 +419,37 @@ function realPathSyncOrSelf(path: string): string {
   }
 }
 
-async function readTls(
+type HostTls = { cert: string; key: string } | Record<never, never>;
+
+/** refuses what a start refuses before it looks for a root workspace; resolves with the listener's TLS */
+export async function checkHostConfig(config: HostConfig): Promise<HostTls> {
+  const tls = await readTls(config);
+  if (config.root !== null) await requireRootRepo(config.root);
+  if (config.oauthClient !== null) {
+    // read only to refuse what each child would refuse; the value is dropped
+    readCredentialFile(
+      config.oauthClient.secretFile,
+      "host.yaml oauth-client.secret-file",
+    );
+  }
+  return tls;
+}
+
+export function requireRootPlacement(
   config: HostConfig,
-): Promise<{ cert: string; key: string } | Record<never, never>> {
+  rootWorkspace: Pick<RootWorkspace, "name" | "folder">,
+): void {
+  const refusal = config.rootRefusal(rootWorkspace.folder);
+  if (refusal === null) return;
+  throw markErrorPaths(
+    new UserError(
+      `The root workspace ${rootWorkspace.name} cannot be the host's root: ${refusal}. Set root: in host.yaml to a swamp repo of your own.`,
+    ),
+    [rootWorkspace.folder],
+  );
+}
+
+async function readTls(config: HostConfig): Promise<HostTls> {
   const { certFile, keyFile } = config.listen;
   if (certFile === null || keyFile === null) return {};
   const cert = await readListenFile("listen.cert-file", certFile);

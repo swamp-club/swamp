@@ -28,6 +28,7 @@ import {
 } from "./datastore_routes.ts";
 import {
   AUTH_EXCHANGE_PATH,
+  MCP_PATH,
   SERVE_ACTION_PATH,
   SERVE_REQUEST_PATH,
   SIGN_IN_CODE_REDEEM_PATH,
@@ -54,6 +55,7 @@ const EXACT_ROUTES: ReadonlySet<string> = new Set([
   "/api/v1/cancel",
   SERVE_REQUEST_PATH,
   SERVE_ACTION_PATH,
+  MCP_PATH,
   "/internal/runs",
   "/dashboard",
 ]);

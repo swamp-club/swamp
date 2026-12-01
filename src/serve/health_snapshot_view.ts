@@ -133,6 +133,21 @@ export function cachedHealthResourceResolver(
   };
 }
 
+export async function readHealthFor(
+  reader: ReadAuthorizer,
+  deps: {
+    collect(signal: AbortSignal): Promise<HealthSnapshot>;
+    resources: HealthResourceResolver;
+    signal: AbortSignal;
+  },
+): Promise<HealthSnapshot> {
+  return await healthSnapshotFor(
+    await deps.collect(deps.signal),
+    reader,
+    deps.resources,
+  );
+}
+
 /**
  * non-admins see only entries for workflows and models they may read, without
  * who started each run and without worker or component detail; unresolvable

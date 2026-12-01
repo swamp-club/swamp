@@ -26,6 +26,7 @@ import {
 } from "../../domain/workspace/workspace_registry.ts";
 import { assertPathEquals } from "../../infrastructure/persistence/path_test_helpers.ts";
 import {
+  planRootWorkspace,
   resolveRootWorkspace,
   ROOT_WORKSPACE_NAME,
   ROOT_WORKSPACE_RECORD_FILE,
@@ -370,6 +371,49 @@ Deno.test("resolveRootWorkspace: a record that is not one the host writes is rep
       assertEquals(f.creates, []);
     });
   }
+});
+
+function planWith(f: Fixture) {
+  return planRootWorkspace({
+    stateDir: f.stateDir,
+    store: { registry: f.registry },
+    location: () => Promise.resolve(f.location),
+  });
+}
+
+Deno.test("planRootWorkspace: names the folder a first start would create, and creates nothing", async () => {
+  await withFixture(async (f) => {
+    assertEquals(await planWith(f), {
+      kind: "create",
+      location: f.location,
+      leftFolder: null,
+    });
+    await assertRejects(() => Deno.lstat(f.location), Deno.errors.NotFound);
+    await assertRejects(() => Deno.lstat(f.recordFile), Deno.errors.NotFound);
+  });
+});
+
+Deno.test("planRootWorkspace: leaves a pending record for a start to finish", async () => {
+  await withFixture(async (f) => {
+    await makeRepo(f.location, "repo-1");
+    register(f, f.location, "created");
+    await writeRecord(f, f.location, null);
+    const record = await Deno.readTextFile(f.recordFile);
+    assertEquals(await planWith(f), {
+      kind: "registered",
+      folder: f.location,
+      pendingRepoId: "repo-1",
+    });
+    assertEquals(await Deno.readTextFile(f.recordFile), record);
+  });
+});
+
+Deno.test("planRootWorkspace: refuses what a start refuses", async () => {
+  await withFixture(async (f) => {
+    await Deno.mkdir(f.location);
+    const planned = await assertRejects(() => planWith(f), UserError);
+    assertEquals(planned.message, await refusal(f));
+  });
 });
 
 Deno.test("SERVE_CONFIG_PATH: is serve's own default config path", () => {

@@ -17,12 +17,23 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { HostServiceConfig } from "../../domain/serve/service_config.ts";
 import type { ServiceScheduler } from "../../domain/serve/service_scheduler.ts";
 import type { LaunchdMode } from "../update/launchd_scheduler.ts";
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
 import { detectBinaryOwnership } from "../update/scheduler_factory.ts";
-import { LaunchdServiceScheduler } from "./launchd_service_scheduler.ts";
-import { SystemdServiceScheduler } from "./systemd_service_scheduler.ts";
+import {
+  HOST_JOB,
+  type LaunchdServiceJob,
+  LaunchdServiceScheduler,
+  SERVE_JOB,
+} from "./launchd_service_scheduler.ts";
+import {
+  HOST_UNIT,
+  SERVE_UNIT,
+  SystemdServiceScheduler,
+  type SystemdServiceUnit,
+} from "./systemd_service_scheduler.ts";
 import { hasSystemctl } from "./has_systemctl.ts";
 
 export async function resolveServiceMode(
@@ -62,25 +73,45 @@ export interface ServiceSchedulerOptions {
   mode?: LaunchdMode;
 }
 
-export async function createServiceScheduler(
+export function createServiceScheduler(
   options?: ServiceSchedulerOptions,
 ): Promise<ServiceScheduler> {
+  return createScheduler("swamp serve daemon", SERVE_JOB, SERVE_UNIT, options);
+}
+
+export function createHostServiceScheduler(
+  options?: ServiceSchedulerOptions,
+): Promise<ServiceScheduler<HostServiceConfig>> {
+  return createScheduler(
+    "swamp serve host daemon",
+    HOST_JOB,
+    HOST_UNIT,
+    options,
+  );
+}
+
+async function createScheduler<C>(
+  command: string,
+  job: LaunchdServiceJob<C>,
+  unit: SystemdServiceUnit<C>,
+  options?: ServiceSchedulerOptions,
+): Promise<ServiceScheduler<C>> {
   const mode = options?.mode ?? "agent";
   switch (Deno.build.os) {
     case "darwin":
-      return new LaunchdServiceScheduler(mode);
+      return new LaunchdServiceScheduler(mode, job);
     case "linux":
       if (await hasSystemctl()) {
-        return new SystemdServiceScheduler(mode);
+        return new SystemdServiceScheduler(mode, unit);
       }
       throw new UserError(
-        "swamp serve daemon currently requires systemd on Linux, but systemctl was not found.\n" +
+        `${command} currently requires systemd on Linux, but systemctl was not found.\n` +
           "If you need support for your init system, please file a feature request:\n\n" +
           "  swamp issue feature",
       );
     default:
       throw new UserError(
-        `swamp serve daemon is not yet supported on ${Deno.build.os}`,
+        `${command} is not yet supported on ${Deno.build.os}`,
       );
   }
 }

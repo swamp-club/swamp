@@ -54,6 +54,7 @@ export const SERVE_ENV_MAP: Readonly<Record<string, string>> = {
   maxRunsPerPrincipal: "SWAMP_MAX_RUNS_PER_PRINCIPAL",
   maxRunDuration: "SWAMP_MAX_RUN_DURATION",
   enableInternalApi: "SWAMP_ENABLE_INTERNAL_API",
+  mcp: "SWAMP_MCP",
   remoteOnly: "SWAMP_REMOTE_ONLY",
   reusePort: "SWAMP_REUSE_PORT",
   dashboard: "SWAMP_DASHBOARD",

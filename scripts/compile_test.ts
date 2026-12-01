@@ -35,6 +35,7 @@ import {
   bundleArgs,
   compileArgs,
   inlinedNpmPackages,
+  isInlinedNpmPackage,
   npmExternals,
   type PackageJson,
   parseCompileOptions,
@@ -454,6 +455,29 @@ Deno.test("requireRepoSources: refuses maps whose sources are URLs or specifiers
     "inlined npm packages cannot run",
   );
   assertThrows(() => requireRepoSources([], { bundleDir, root }), Error);
+});
+
+Deno.test("isInlinedNpmPackage: a listed package and files its maps place in its scope are inlined, nothing else", () => {
+  assertEquals(isInlinedNpmPackage("@modelcontextprotocol/server"), true);
+  assertEquals(isInlinedNpmPackage("@modelcontextprotocol/core"), true);
+  assertEquals(isInlinedNpmPackage("@modelcontextprotocol/node_modules"), true);
+  assertEquals(isInlinedNpmPackage("@modelcontextprotocol/sdk"), false);
+  assertEquals(isInlinedNpmPackage("zod"), false);
+  assertEquals(isInlinedNpmPackage("ajv"), false);
+  assertEquals(isInlinedNpmPackage("@scope/node_modules"), false);
+});
+
+Deno.test("requireNpmExternals: an inlined package is never passed to the bundler as external", () => {
+  const externals = requireNpmExternals({
+    configs: [{
+      imports: {
+        zod: "npm:zod@^4.6.7",
+        "@modelcontextprotocol/server": "npm:@modelcontextprotocol/server@2.4.0",
+      },
+    }],
+    paths: ["/repo/deno.json"],
+  });
+  assertEquals(externals, ["zod"]);
 });
 
 Deno.test("requireNpmExternals: refuses an empty list and names the configs read", () => {

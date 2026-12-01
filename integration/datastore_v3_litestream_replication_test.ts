@@ -34,16 +34,19 @@ import {
   V3ReplicationError,
   V3ReplicationUnavailableError,
 } from "../src/domain/datastore_v3/litestream_replication.ts";
-import { basename, join, relative } from "@std/path";
+import { basename, dirname, join, relative } from "@std/path";
 import { waitFor } from "@swamp-club/swamp-testing";
 import {
   bytesUnder,
   commitCount,
   commitIn,
   logicalBytes,
+  LONG_IDLE,
   presenceOf,
   restoredCommitCount,
+  runThenTearDown,
   SIDECAR_TESTS_IGNORED,
+  stopSidecarsAtTeardown,
   TEST_TIMINGS,
   withReplicationEnv,
   writeCommand,
@@ -106,7 +109,7 @@ Deno.test({
         ),
         local,
       );
-    });
+    }, { timings: LONG_IDLE });
   },
 });
 
@@ -157,7 +160,7 @@ Deno.test({
         ),
         3,
       );
-    });
+    }, { timings: LONG_IDLE });
   },
 });
 
@@ -188,7 +191,7 @@ Deno.test({
         ),
         2,
       );
-    });
+    }, { timings: LONG_IDLE });
   },
 });
 
@@ -253,7 +256,7 @@ Deno.test({
         ),
         2,
       );
-    }, { timings: { startWaitMs: 3_000 } });
+    }, { timings: { ...LONG_IDLE, startWaitMs: 3_000 } });
   },
 });
 
@@ -278,7 +281,7 @@ Deno.test({
       );
       const fresh = (await presenceOf(env))!;
       assertNotEquals(fresh.supervisorPid, old.supervisorPid);
-    });
+    }, { timings: LONG_IDLE });
   },
 });
 
@@ -304,7 +307,7 @@ Deno.test({
       await writeCommand(env, 1);
       assert(hostLitestreamProcesses.isAlive(Deno.ppid));
       assertNotEquals((await presenceOf(env))!.supervisorPid, Deno.ppid);
-    });
+    }, { timings: LONG_IDLE });
   },
 });
 
@@ -313,17 +316,23 @@ Deno.test({
   ignore,
   async fn() {
     await withReplicationEnv(async (env) => {
-      await writeCommand(env, 1);
-      const first = (await presenceOf(env))!;
-      const link = join(env.root, "ds-link");
-      await Deno.symlink(env.datastorePath, link, { type: "dir" });
-      await holdV3Writer(
-        { type: "filesystem", path: link },
-        join(env.root, "repo2"),
-      );
-      await closeV3Datastores();
-      assertEquals((await presenceOf(env))!.supervisorPid, first.supervisorPid);
-    });
+      await runThenTearDown(async () => {
+        await writeCommand(env, 1);
+        const first = (await presenceOf(env))!;
+        const link = join(env.root, "ds-link");
+        await Deno.symlink(env.datastorePath, link, { type: "dir" });
+        await holdV3Writer({ type: "filesystem", path: link }, env.repoDir);
+        await closeV3Datastores();
+        assertEquals(env.launchedSupervisors(), [first.supervisorPid]);
+        const copy = dirname((await env.paths()).commitsDb);
+        assertEquals(
+          (await Array.fromAsync(Deno.readDir(dirname(copy)))).map((e) =>
+            e.name
+          ),
+          [basename(copy)],
+        );
+      }, () => stopSidecarsAtTeardown(env.launchedSupervisors()));
+    }, { timings: LONG_IDLE });
   },
 });
 
@@ -355,7 +364,7 @@ Deno.test({
         } bytes of a ${dbBytes}-byte database`,
       );
       assertEquals(await restoredCommitCount(env, path), 41);
-    });
+    }, { timings: LONG_IDLE });
   },
 });
 
@@ -426,7 +435,7 @@ Deno.test({
       const later = (await presenceOf(env))!;
       assertEquals(later.lineageFence, first.lineageFence);
       assertEquals(later.supervisorPid, first.supervisorPid);
-    });
+    }, { timings: LONG_IDLE });
   },
 });
 
@@ -436,8 +445,11 @@ Deno.test({
   ignore,
   async fn() {
     await withReplicationEnv(async (env) => {
-      await writeCommand(env, 4, { bytes: 256 * 1024 });
+      await holdV3Writer(env.config, env.repoDir);
+      await commitIn(env, 4, 256 * 1024);
+      // read while held: released, the sidecar may idle out before the read
       const first = (await presenceOf(env))!;
+      await closeV3Datastores();
       const path = replicaPathFor(env.replicaRoot, first.lineageFence);
       await waitFor(
         () => !hostLitestreamProcesses.isAlive(first.supervisorPid),
@@ -666,7 +678,7 @@ Deno.test({
           first.supervisorPid,
         );
       });
-    });
+    }, { timings: LONG_IDLE });
   },
 });
 
