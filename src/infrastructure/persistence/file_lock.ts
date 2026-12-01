@@ -90,6 +90,11 @@ export interface FileLockOptions extends LockOptions {
   headMaxBackoffMs?: number;
   /** how long a queued ticket's heartbeat may stand still before it is dead */
   ticketTtlMs?: number;
+  /**
+   * only for a process that runs one thing under this lock: a child of it on
+   * the same behavior is refused rather than left waiting
+   */
+  heldForProcess?: boolean;
 }
 
 /**
@@ -118,6 +123,7 @@ function buildLockInfo(
   ttlMs: number,
   nonce: string,
   skipping?: readonly string[],
+  heldForProcess?: boolean,
 ): LockInfo {
   const host = hostname();
   return {
@@ -128,6 +134,7 @@ function buildLockInfo(
     ttlMs,
     nonce,
     ...(skipping && skipping.length > 0 ? { skipping: [...skipping] } : {}),
+    ...(heldForProcess ? { heldForProcess } : {}),
   };
 }
 
@@ -302,6 +309,7 @@ export class FileLock implements DistributedLock {
   readonly fairQueue: boolean;
   readonly headMaxBackoffMs: number;
   private readonly ticketTtlMs: number;
+  readonly heldForProcess: boolean;
   private readonly basePath: string;
   private readonly namespace: string | undefined;
   private readonly lockFile: string;
@@ -338,6 +346,7 @@ export class FileLock implements DistributedLock {
     this.fairQueue = options?.fairQueue ?? false;
     this.headMaxBackoffMs = options?.headMaxBackoffMs ?? this.maxBackoffMs;
     this.ticketTtlMs = options?.ticketTtlMs ?? defaultTicketTtlMs();
+    this.heldForProcess = options?.heldForProcess ?? false;
   }
 
   private async ensureLockDir(): Promise<void> {
@@ -619,7 +628,7 @@ export class FileLock implements DistributedLock {
       const retired = this.nonce!;
       const nonce = crypto.randomUUID();
       await this.replaceLockFile(
-        buildLockInfo(this.ttlMs, nonce, this.skipping),
+        this.lockInfo(nonce),
       );
       if (!await this.keptAfterWrite()) return undefined;
       this.nonce = nonce;
@@ -635,7 +644,7 @@ export class FileLock implements DistributedLock {
       if (!await this.stillOwned()) return;
       this.skipping = nonces.slice(0, MAX_LOCK_SKIPPING);
       await this.replaceLockFile(
-        buildLockInfo(this.ttlMs, this.nonce!, this.skipping),
+        this.lockInfo(this.nonce!),
       );
       await this.keptAfterWrite();
     });
@@ -650,6 +659,15 @@ export class FileLock implements DistributedLock {
     const run = this.rewrites.then(fn, fn);
     this.rewrites = run.catch(() => {});
     return run;
+  }
+
+  private lockInfo(nonce: string): LockInfo {
+    return buildLockInfo(
+      this.ttlMs,
+      nonce,
+      this.skipping,
+      this.heldForProcess,
+    );
   }
 
   private async stillOwned(): Promise<boolean> {
@@ -718,7 +736,7 @@ export class FileLock implements DistributedLock {
   }
 
   private async tryCreate(nonce: string): Promise<boolean> {
-    const content = JSON.stringify(buildLockInfo(this.ttlMs, nonce), null, 2);
+    const content = JSON.stringify(this.lockInfo(nonce), null, 2);
     const file = await this.ops.createExclusive(this.lockPath);
     if (!file) return false;
     try {
@@ -853,7 +871,7 @@ export class FileLock implements DistributedLock {
       // Replaced whole, like every rewrite of a held lock: a reader that
       // caught the file mid-write would take the lock for absent.
       await this.replaceLockFile(
-        buildLockInfo(this.ttlMs, this.nonce!, this.skipping),
+        this.lockInfo(this.nonce!),
       );
 
       // if release ran while the write was in flight, remove the lock just

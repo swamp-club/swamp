@@ -355,3 +355,44 @@ Deno.test("LockHolderMarker property: a scope reclaims exactly when its live han
     ),
   );
 });
+
+Deno.test("LockHolderMarker.heldForStartingRun property: only a handed-down nonce, or a marked lock of an ancestor on this host, is proof", () => {
+  fc.assert(
+    fc.property(
+      fc.uniqueArray(pidArb, { minLength: 1, maxLength: 6 }),
+      fc.array(
+        fc.tuple(pidArb, fc.array(nonceArb, { maxLength: 4 })),
+        { maxLength: 4 },
+      ),
+      fc.nat(),
+      fc.option(fc.constantFrom(HOST, "host-b"), { nil: undefined }),
+      fc.option(nonceArb, { nil: undefined }),
+      fc.option(fc.boolean(), { nil: undefined }),
+      (chain, entries, pick, lockHost, freshNonce, heldForProcess) => {
+        const handedDown = entries.flatMap(([, nonces]) => nonces);
+        const nonces = [freshNonce, ...handedDown];
+        const lock = {
+          pid: chain[pick % chain.length],
+          hostname: lockHost,
+          nonce: nonces[pick % nonces.length],
+          heldForProcess,
+        };
+        const marker = new LockHolderMarker(
+          envStore({
+            [SWAMP_LOCK_ANCESTOR_PIDS]: chain.join(","),
+            [SWAMP_LOCK_HOLDER_TOKENS]: entries
+              .map(([pid, listed]) => `${pid}:${listed.join("+")}`).join(","),
+          }),
+          CHILD_PID,
+          () => HOST,
+        );
+
+        const byNonce = lock.nonce !== undefined &&
+          handedDown.includes(lock.nonce);
+        const byMark = heldForProcess === true && lockHost === HOST &&
+          marker.lockRelation()(lock) === "ancestor";
+        assertEquals(marker.heldForStartingRun()(lock), byNonce || byMark);
+      },
+    ),
+  );
+});

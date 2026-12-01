@@ -1853,3 +1853,34 @@ Deno.test("FileLock: headMaxBackoffMs defaults to maxBackoffMs", () => {
     5,
   );
 });
+
+Deno.test("FileLock: every rewrite of the lock file keeps heldForProcess", async () => {
+  await withTempDir(async (dir) => {
+    const lock = new FileLock(dir, { ttlMs: 90, heldForProcess: true });
+    await lock.acquire();
+    assertEquals((await lock.inspect())?.heldForProcess, true);
+
+    await lock.publishSkipping([crypto.randomUUID()]);
+    assertEquals((await lock.inspect())?.heldForProcess, true);
+
+    await lock.rekey();
+    const rekeyed = (await lock.inspect())!;
+    assertEquals(rekeyed.heldForProcess, true);
+
+    await waitFor(async () => {
+      const info = await lock.inspect();
+      return info !== null && info.acquiredAt > rekeyed.acquiredAt;
+    }, "a heartbeat after the re-key");
+    assertEquals((await lock.inspect())?.heldForProcess, true);
+    await lock.release();
+  });
+});
+
+Deno.test("FileLock: a lock not held for its process carries no mark", async () => {
+  await withTempDir(async (dir) => {
+    const lock = new FileLock(dir, { ttlMs: 60_000 });
+    await lock.acquire();
+    assertEquals("heldForProcess" in (await lock.inspect())!, false);
+    await lock.release();
+  });
+});

@@ -11341,6 +11341,9 @@ A workflow shell step can run a nested `swamp` command (e.g.
 child's drain waited on that lock it would deadlock: the parent waits on the
 child, the child on the parent's lock.
 
+Skipping is the structural drain's alone. A child's own per-behavior acquire
+never skips a lock; see "Per-behavior acquires in a child" below.
+
 Every swamp hands three variables to the swamps it starts, through
 `LockHolderMarker` in `src/domain/datastore/lock_holder_marker.ts`. It never
 clears the first two from its own env:
@@ -11506,6 +11509,63 @@ schema bounds it and `withRemoteLockHolder` checks the pid and nonces again,
 dropping anything malformed. If the orchestrator releases the step's lock
 while the runner's child is still running, the nonce matches no lock file and
 nothing is skipped.
+
+##### Per-behavior acquires in a child
+
+A child that asks for the lock of a behavior held by the run that started it
+would wait on a holder that is usually waiting on it (swamp-club#5001). It does
+not run under that lock: its writes would be outside the parent's hold, and in
+team and custom datastores outside the lease that fences and publishes them. It
+fails at once instead. `acquireModelLocks` inspects each requested behavior's
+lock before any wait, so that a structural command draining on the parent's lock
+does not hold the child at the global lock, and throws
+`LockHeldByParentRunError` (`lock_held_by_parent_run`, exit 1) when the lock is
+live and `LockHolderMarker.heldForStartingRun` says it is the starting run's.
+Like `LockWaitCycleError` it is not a `LockTimeoutError`, since a retry inside
+that run meets the same lock.
+
+`lockRelation()` returning `ancestor` is not enough. Without a nonce list it
+matches on the pid, which also matches a lock held by a parallel step, another
+`swamp serve` run or a parallel `runModel` target in the same process. Such a
+lock is released while the child runs, and the child then takes it. Refusal
+needs one of two proofs:
+
+- the lock's nonce was handed down in `SWAMP_LOCK_HOLDER_TOKENS`: a shell step's
+  child, or a swamp under a dispatch runner;
+- the lock is an ancestor's, names this host and carries
+  `LockInfo.heldForProcess`. Only `swamp behavior run` writes it, on the lock it
+  takes for its run: that process does one run and holds the lock until the run
+  ends, so anything it starts is started under it. This covers a child an
+  extension starts with `Deno.Command`, which gets no nonce list. The mark
+  survives every rewrite of the lock file and shows in
+  `datastore lock status --json`. `integration/model_lock_scope_rules_test.ts`
+  pins the one site that sets it.
+
+A lock re-keyed since the hop began matches neither, so a child left over from
+an ended hop waits. A lock past its TTL, or whose process on this host is gone,
+is left to the acquire to reclaim. A read run's publish lock (`failIfBusy`) is
+not checked; it defers as it does for any holder. A swamp with no swamp above it
+does no extra read.
+
+What it does not cover, and still waits to `SWAMP_LOCK_TIMEOUT_MS`:
+
+- A `Deno.Command` child of a workflow step, a serve run or a `runModel` target:
+  the pid is all it has. The same for a child under an older swamp.
+- Custom datastores that take the provider's own locks, which carry neither
+  proof, and checkouts that write through serve, which does not say who holds a
+  lock. A v3 bucket datastore locks behaviors under a local root, so it refuses.
+- A run requested through `--server`. A launch detached under the adopted scope
+  can outlive the step that asked, so the adopted nonces are no proof that the
+  step waits for it. They do reach the children of that run's shell steps, which
+  are refused until the hop ends and the lock is re-keyed.
+
+A timeout whose holder is a process above the child says so. A child the method
+starts and never awaits is refused like any other: it cannot tell whether it is
+awaited. A daemon a marked run leaves behind keeps that run's pid in its
+ancestry, so if a later `swamp behavior run` on this host reuses the pid, the
+daemon is refused a lock it should have waited for. Containers that share a
+hostname but not a pid namespace can collide the same way. A wrong match only
+fails the command; it never lets one run under another's lock.
 
 ##### Hand-offs and re-keying
 

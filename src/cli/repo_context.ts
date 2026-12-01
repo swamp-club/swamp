@@ -105,6 +105,7 @@ import { summarizeSyncError } from "../infrastructure/persistence/sync_error_dia
 import {
   DEFAULT_LOCK_TTL_MS,
   FileLock,
+  type FileLockOptions,
   readLockFileState,
 } from "../infrastructure/persistence/file_lock.ts";
 import type { ControlPlaneStore } from "../domain/datastore/control_plane_store.ts";
@@ -148,6 +149,8 @@ import {
 } from "../infrastructure/persistence/managed_config_lockfile.ts";
 import {
   type DistributedLock,
+  explainAncestorLockTimeout,
+  LockHeldByParentRunError,
   type LockInfo,
   lockSkipping,
   lockStillNames,
@@ -2088,7 +2091,7 @@ export async function createModelLock(
   datastoreConfig: DatastoreConfig,
   modelType: string,
   modelId: string,
-  options?: ServeLockHoldOptions,
+  options?: ServeLockHoldOptions & Pick<FileLockOptions, "heldForProcess">,
 ): Promise<DistributedLock> {
   const config = lockingConfigOf(datastoreConfig);
   const lockKey = modelLockKey(config.namespace, modelType, modelId);
@@ -2113,6 +2116,7 @@ export async function createModelLock(
     maxBackoffMs: MODEL_LOCK_MAX_BACKOFF_MS,
     syncCreatedDirectories: resolveDurableWrites(datastoreConfig) &&
       (config.format !== 3 || mayKeepDataLocal(config)),
+    heldForProcess: options?.heldForProcess,
     ...(config.format === 3
       ? { fairQueue: true, headMaxBackoffMs: MODEL_LOCK_HEAD_MAX_BACKOFF_MS }
       : {}),
@@ -3108,6 +3112,12 @@ export interface AcquireModelLocksOptions {
    * only committed versions: a step staged under one commits before release
    */
   commitBeforeRelease?: boolean;
+  /** only for a process whose single run holds these locks until it exits */
+  heldForProcess?: boolean;
+  lockHolderMarker?: Pick<
+    LockHolderMarker,
+    "hasInheritedLocks" | "heldForStartingRun" | "lockRelation"
+  >;
 }
 
 /**
@@ -3864,9 +3874,75 @@ interface LockCheck {
   state: "reading" | "confirmed" | "refused";
 }
 
+export interface LockedModel {
+  modelType: string;
+  modelId: string;
+  /** the definition's name, for an error to show; never part of the lock key */
+  name?: string;
+}
+
+/**
+ * fails before any wait, so a structural command draining on the parent's lock
+ * does not hold this one at the global lock; a custom datastore's own lock and
+ * a lease at serve carry neither proof and are left to the wait
+ */
+export async function refuseLocksOfStartingRun(
+  config: DatastoreConfig,
+  models: readonly LockedModel[],
+  marker: Pick<LockHolderMarker, "hasInheritedLocks" | "heldForStartingRun">,
+): Promise<void> {
+  if (
+    !marker.hasInheritedLocks() ||
+    isCustomDatastoreConfig(lockingConfigOf(config)) ||
+    writesThroughServe(config)
+  ) {
+    return;
+  }
+  const heldForStartingRun = marker.heldForStartingRun();
+  for (const { modelType, modelId, name } of models) {
+    const info = await (await createModelLock(config, modelType, modelId))
+      .inspect();
+    if (info === null || !heldForStartingRun(info)) continue;
+    // a crashed holder's lock is the acquire's to reclaim
+    if (
+      Date.now() - new Date(info.acquiredAt).getTime() > info.ttlMs ||
+      (info.hostname === hostname() && isProcessGone(info.pid))
+    ) {
+      continue;
+    }
+    throw new LockHeldByParentRunError({
+      modelType,
+      modelId,
+      behaviorName: name,
+      holderPid: info.pid,
+    });
+  }
+}
+
+export function explainLockTimeout(
+  error: unknown,
+  config: DatastoreConfig,
+  marker: Pick<LockHolderMarker, "lockRelation">,
+): unknown {
+  // an extension's holder may name no host, and a pid means nothing without one
+  if (
+    !(error instanceof LockTimeoutError) || error.holder === null ||
+    error.holder.hostname === undefined
+  ) {
+    return error;
+  }
+  const relation = marker.lockRelation()(error.holder);
+  // a custom datastore's own locks hand down no nonces, so the parent's lock
+  // reads as another run's there
+  const above = relation === "ancestor" ||
+    (relation === "ancestor-other-run" &&
+      isCustomDatastoreConfig(lockingConfigOf(config)));
+  return above ? explainAncestorLockTimeout(error, error.holder.pid) : error;
+}
+
 export async function acquireModelLocks(
   config: DatastoreConfig,
-  models: Array<{ modelType: string; modelId: string }>,
+  models: LockedModel[],
   repoDir?: string,
   /**
    * normally supplied by the caller so one instance handles both the markDirty
@@ -3886,9 +3962,15 @@ export async function acquireModelLocks(
   const leaseLost = new AbortController();
   const logger = getSwampLogger(["datastore", "lock"]);
   const wrapSync: SyncCallWrapper = options?.wrapSync ?? ((fn) => fn());
+  const lockHolderMarker = options?.lockHolderMarker ?? processLockHolderMarker;
   let synced = false;
 
   await ensureSupportedDatastoreFormat(repoDir ?? ".", config);
+
+  // a run that only publishes defers when the lock is held
+  if (!options?.failIfBusy) {
+    await refuseLocksOfStartingRun(config, models, lockHolderMarker);
+  }
 
   let customProvider: DatastoreProvider | undefined;
   let customSyncService = syncService;
@@ -3993,6 +4075,7 @@ export async function acquireModelLocks(
             createModelLock(config, modelType, modelId, {
               onLost: (error) => leaseLost.abort(error),
               ...(options?.ignoresStop === true ? { ignoresStop: true } : {}),
+              heldForProcess: options?.heldForProcess,
             }),
         );
       // unique coordinator key so parallel steps on the same model do not
@@ -4000,15 +4083,19 @@ export async function acquireModelLocks(
       const coordinatorKey = `${lockFileKey}#${
         crypto.randomUUID().slice(0, 8)
       }`;
-      await registerDatastoreSyncNamed(coordinatorKey, {
-        lock,
-        namespace: config.namespace,
-        slowLockScope: {
-          scope: { kind: "model", modelType, modelId },
-          shareable: isCustomDatastoreConfig(config),
-        },
-        signal: options?.signal,
-      });
+      try {
+        await registerDatastoreSyncNamed(coordinatorKey, {
+          lock,
+          namespace: config.namespace,
+          slowLockScope: {
+            scope: { kind: "model", modelType, modelId },
+            shareable: isCustomDatastoreConfig(config),
+          },
+          signal: options?.signal,
+        });
+      } catch (error) {
+        throw explainLockTimeout(error, config, lockHolderMarker);
+      }
       lockKeys.push(coordinatorKey);
       heldLocks.push(lock);
       heldLockModels.push({ modelType, modelId });

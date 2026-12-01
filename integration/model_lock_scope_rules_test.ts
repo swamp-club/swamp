@@ -242,3 +242,27 @@ Deno.test("every site that starts a method run hands its nested runs a target lo
   );
   assertEquals(unlocked, [], "these sites must pass nestedRunLock");
 });
+
+/**
+ * a process that runs several things at once would refuse a child on a lock a
+ * sibling run is about to release
+ */
+Deno.test("only swamp behavior run marks its lock as held for its process", async () => {
+  const sites: string[] = [];
+  for await (const filePath of productionSourceFiles(SRC_DIR)) {
+    const site = repoRelative(filePath);
+    const code = (await Deno.readTextFile(filePath)).split("\n")
+      .filter((line) => !isCommentLine(line)).join("\n");
+    for (const [, value] of code.matchAll(/\bheldForProcess:\s*([^,;\n}]+)/g)) {
+      if (value !== "boolean" && value !== "options?.heldForProcess") {
+        sites.push(`${site}: ${value}`.trim());
+      }
+    }
+  }
+  assertPinnedSet(
+    sites.sort(),
+    ["src/cli/commands/model_method_run.ts: true"],
+    "sites that take a lock with heldForProcess",
+    "Only a process whose one run holds the lock until it exits may set it.",
+  );
+});

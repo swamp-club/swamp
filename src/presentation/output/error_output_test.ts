@@ -65,6 +65,7 @@ import {
 } from "../../domain/datastore_v3/litestream_replication.ts";
 import { AuthGateBlockedError } from "../../domain/auth/auth_gate_blocked_error.ts";
 import {
+  LockHeldByParentRunError,
   LockTimeoutError,
   LockWaitCycleError,
 } from "../../domain/datastore/distributed_lock.ts";
@@ -886,6 +887,17 @@ Deno.test("exitCodeForError: returns 1 for LockWaitCycleError, which a retry can
   });
   assertEquals(exitCodeForError(err), 1);
   assertEquals(buildErrorJson(err).code, "lock_wait_cycle");
+  assertEquals(buildErrorJson(err).stack, undefined);
+});
+
+Deno.test("exitCodeForError: returns 1 for LockHeldByParentRunError, which a retry cannot clear", () => {
+  const err = new LockHeldByParentRunError({
+    modelType: "@acme/thing",
+    modelId: "id-1",
+    holderPid: 4242,
+  });
+  assertEquals(exitCodeForError(err), 1);
+  assertEquals(buildErrorJson(err).code, "lock_held_by_parent_run");
   assertEquals(buildErrorJson(err).stack, undefined);
 });
 
