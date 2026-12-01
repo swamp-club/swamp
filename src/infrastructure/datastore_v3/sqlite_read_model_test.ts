@@ -6687,9 +6687,18 @@ Deno.test("SqliteReadModel.catchUp: a lazy base load killed without cleanup resu
   await withEnv(async (env) => {
     const names = 30;
     for (let i = 0; i < names; i++) {
+      const name = `n${String(i).padStart(2, "0")}`;
       await env.append(i + 1, "", [
-        await savePut(`n${String(i).padStart(2, "0")}`, 1),
-        versionOp(`n${String(i).padStart(2, "0")}`, 1),
+        await savePut(name, 1),
+        versionOp(name, 1),
+        // written, not owed, and listed before the owed content beside it
+        await putOp({
+          intent: modelIntent({ kind: "data.save", name, version: 1 }),
+          key: RecordKey.create(
+            `data/${MODEL_TYPE.normalized}/${MODEL_ID}/${name}/1/note.txt`,
+          ),
+          inline: base64("note"),
+        }),
       ]);
     }
     await env.store.compactHistory(Number.MAX_SAFE_INTEGER);
