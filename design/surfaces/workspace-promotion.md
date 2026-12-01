@@ -8,8 +8,10 @@ last-verified: 2026-12-01 @ 81934e9bf
 
 **Status:** Partly built. The digests, the diff, the plan, the vault-reference
 rule and the local record are built in `src/domain/promotion/`, and the serve
-adds `definition` to a reply that asks for it. The rest is designed. It builds
-on [serve workspaces](./serve-workspaces.md), whose host, `workspace.*` requests
+adds `definition` to a reply that asks for it. `PromotionServer` and
+`PromotionHost`, the ports to a serve, and their adapter are built too, and
+nothing calls them yet. The rest is designed. It builds on
+[serve workspaces](./serve-workspaces.md), whose host, `workspace.*` requests
 and sign-in exchange are built. [Execution plan](#execution-plan) lists the
 work.
 
@@ -534,6 +536,8 @@ command shows the diff and asks before it writes, and `--yes` answers.
 | `VaultReferenceRule`        | Domain service      | A behavior and its type's schemas to the refused argument and input paths; pure                  |
 | `PromotionRecord`           | Aggregate root      | A workspace and a server address; last-sent digests and pending pauses; using a record from another repo is refused |
 | `PromotionRecordRepository` | Repository          | Over `promotions.json`                                                                           |
+| `PromotionServer`           | Port                | One method per request sent to the workspace's serve; a read is checked to be of the item asked for, and one that cannot be compared has a fixed reason |
+| `PromotionHost`             | Port                | `workspace.get` on the root |
 | Promote                     | Application service | Builds the items, draws the diff, sends the requests, writes the record                          |
 
 Tests, as the ddd skill maps them:

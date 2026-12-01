@@ -2342,6 +2342,25 @@ export {
   type WorkspaceListEvent,
 } from "./workspace/list.ts";
 export {
+  type IncomparableReason,
+  type PromotionBehaviorRef,
+  type PromotionExtensionPull,
+  type PromotionExtensionRef,
+  type PromotionHost,
+  type PromotionHostedWorkspace,
+  type PromotionItemRead,
+  type PromotionItemRef,
+  type PromotionListing,
+  promotionListing,
+  PromotionRefusedError,
+  type PromotionReload,
+  type PromotionSchedule,
+  type PromotionServer,
+  type PromotionVaultRef,
+  readServerBehavior,
+  readServerWorkflow,
+} from "./workspace/promotion_server.ts";
+export {
   workspaceRemove,
   type WorkspaceRemoveData,
   type WorkspaceRemoveEvent,
