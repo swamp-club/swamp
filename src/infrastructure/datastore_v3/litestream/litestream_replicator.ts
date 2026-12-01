@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { unlockAndClose } from "../../persistence/unlock_and_close.ts";
 import { basename, dirname, fromFileUrl, join } from "@std/path";
 import { padFence } from "../../../domain/datastore_v3/writer_lease.ts";
 import { normalizeTxid } from "../../../domain/datastore_v3/published_lineage.ts";
@@ -329,7 +330,7 @@ export class LitestreamReplicator {
     } catch (error) {
       // A failed acquire records no use: retrying must not keep an old
       // sidecar from idling out.
-      use.close();
+      unlockAndClose(use);
       throw error;
     }
   }
@@ -482,7 +483,7 @@ export class LitestreamReplicator {
     const release = () => {
       if (released) return;
       released = true;
-      probe.close();
+      unlockAndClose(probe);
     };
     try {
       const free = await probe.tryLock(true);
@@ -779,14 +780,14 @@ export class LitestreamReplicator {
       }
       await Deno.remove(paths.socket).catch(() => {});
     } catch (error) {
-      use.close();
+      unlockAndClose(use);
       throw error;
     }
     let released = false;
     return () => {
       if (released) return;
       released = true;
-      use.close();
+      unlockAndClose(use);
     };
   }
 
@@ -799,7 +800,7 @@ export class LitestreamReplicator {
     try {
       return await probe.tryLock(true);
     } finally {
-      probe.close();
+      unlockAndClose(probe);
     }
   }
 }
@@ -1042,7 +1043,7 @@ class SharedHandle {
     try {
       await touchUseLock(this.paths, this.deps.now());
     } finally {
-      this.use.close();
+      unlockAndClose(this.use);
     }
   }
 }

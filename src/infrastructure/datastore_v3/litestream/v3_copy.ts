@@ -23,6 +23,7 @@
  * copy costs one listing and no download
  */
 
+import { unlockAndClose } from "../../persistence/unlock_and_close.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { dirname, join, resolve } from "@std/path";
 import { markErrorPaths, UserError } from "../../../domain/errors.ts";
@@ -671,7 +672,7 @@ async function makeV3CopyCurrentNow(
     };
   } finally {
     quiesced?.();
-    lock.close();
+    unlockAndClose(lock);
   }
 }
 
@@ -770,7 +771,7 @@ async function seedFromSharedDatabase(
     return { restored: { exactTxid: true, truncated: 0, readModelMoved } };
   } finally {
     quiesced?.();
-    lock.close();
+    unlockAndClose(lock);
   }
 }
 

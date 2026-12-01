@@ -17,10 +17,15 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
+import { V3ReplicationUnavailableError } from "../src/domain/datastore_v3/litestream_replication.ts";
 import { UserError } from "../src/domain/errors.ts";
 import { CommitsDbGate } from "../src/infrastructure/datastore_v3/commits_db_gate.ts";
+import {
+  DEFAULT_REPLICATOR_TIMINGS,
+  LitestreamReplicator,
+} from "../src/infrastructure/datastore_v3/litestream/litestream_replicator.ts";
 import { acquireHostStateLock } from "../src/infrastructure/persistence/host_state_lock.ts";
 import { startLoadedWorker } from "./graph_worker.ts";
 import type { SpawnerMessage } from "./unlock_release_spawn_worker.ts";
@@ -112,5 +117,71 @@ Deno.test({
       });
       assertEquals(refused, 0);
     });
+  },
+});
+
+Deno.test({
+  name:
+    "LitestreamReplicator.acquire: its probe of the supervisor lock is free again at once while another thread spawns children",
+  ignore: noFork,
+  fn: async () => {
+    // Under /tmp: macOS TMPDIR is too long for a socket path.
+    const dir = await Deno.realPath(
+      await Deno.makeTempDir({ dir: "/tmp", prefix: "swamp-unlock-ls-" }),
+    );
+    try {
+      const db = join(dir, "ds", "commits.db");
+      await Deno.mkdir(join(dir, "ds"));
+      await Deno.writeTextFile(db, "");
+      let time = 0;
+      let nextPid = 900_000;
+      // a supervisor that lives but never takes its lock: every poll is a probe
+      const replicator = new LitestreamReplicator({
+        processes: {
+          launch: () => nextPid++,
+          commandLine: () => Promise.resolve(undefined),
+          isAlive: () => true,
+          signal: () => {},
+          signalGroup: () => {},
+        },
+        control: {
+          info: () => Promise.reject(new Error("no sidecar")),
+          sync: () => Promise.reject(new Error("no sidecar")),
+        },
+        resolveBinary: () => Promise.resolve("/bin/litestream"),
+        supervisor: { command: "swamp", prefixArgs: [] },
+        timings: {
+          ...DEFAULT_REPLICATOR_TIMINGS,
+          lockWaitMs: 1,
+          startWaitMs: 1,
+          pollMs: 1,
+        },
+        now: () => time,
+        sleep: async (ms) => {
+          time += ms;
+          await new Promise((done) => setTimeout(done, 0));
+        },
+        privateRoot: join(dir, "priv"),
+      });
+      const refusals: string[] = [];
+      await whileSpawning(async () => {
+        const error = await assertRejects(
+          () =>
+            replicator.acquire({
+              commitsDb: db,
+              replica: { type: "file", path: join(dir, "replica") },
+              fence: 1,
+              assertLeaseCurrent: () => Promise.resolve(),
+            }),
+          V3ReplicationUnavailableError,
+        );
+        if (!error.message.includes("did not start in time")) {
+          refusals.push(error.message);
+        }
+      });
+      assertEquals(refusals, []);
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+    }
   },
 });

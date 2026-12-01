@@ -1942,36 +1942,49 @@ Deno.test("startStartServer: with idleStop off, no page open never ends it, whil
 });
 
 Deno.test("startStartServer: listens on the port it is given, and a port in use is a UserError naming it", async () => {
-  const taken = Deno.listen({ hostname: "127.0.0.1", port: 0 });
-  const port = (taken.addr as Deno.NetAddr).port;
-  try {
-    const error = await assertRejects(
-      () =>
-        withStartServer(() => Promise.resolve(), LONG, undefined, false, {
-          port,
-        }),
-      UserError,
-    );
-    assertStringIncludes(error.message, `Port ${port}`);
-  } finally {
-    taken.close();
-  }
-  await withStartServer(
-    async ({ handle }) => {
-      assertEquals(handle.port, port);
-      assertEquals(
-        await rawStatus(port, [
-          "GET /dashboard/w/x/ HTTP/1.1",
-          `Host: 127.0.0.1:${port}`,
-        ]),
-        200,
+  const attempts = 5;
+  for (let attempt = 1;; attempt++) {
+    const taken = Deno.listen({ hostname: "127.0.0.1", port: 0 });
+    const port = (taken.addr as Deno.NetAddr).port;
+    try {
+      const error = await assertRejects(
+        () =>
+          withStartServer(() => Promise.resolve(), LONG, undefined, false, {
+            port,
+          }),
+        UserError,
       );
-    },
-    LONG,
-    undefined,
-    false,
-    { port },
-  );
+      assertStringIncludes(error.message, `Port ${port}`);
+    } finally {
+      taken.close();
+    }
+    let started = false;
+    try {
+      await withStartServer(
+        async ({ handle }) => {
+          started = true;
+          assertEquals(handle.port, port);
+          assertEquals(
+            await rawStatus(port, [
+              "GET /dashboard/w/x/ HTTP/1.1",
+              `Host: 127.0.0.1:${port}`,
+            ]),
+            200,
+          );
+        },
+        LONG,
+        undefined,
+        false,
+        { port },
+      );
+      return;
+    } catch (error) {
+      // a parallel test can take the port between the close and the start
+      const lostRace = !started && error instanceof UserError &&
+        error.message.includes(`Port ${port} `);
+      if (!lostRace || attempt === attempts) throw error;
+    }
+  }
 });
 
 Deno.test("startStartServer: serves a trusted Host on any port and in any case, and still answers every other Host with 421", async () => {
