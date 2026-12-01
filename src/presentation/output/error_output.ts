@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { isVaultUnavailableError } from "../../domain/vaults/vault_unavailable_error.ts";
 import {
   OFFLINE_CONFIG_EDIT_CODE,
   OFFLINE_LEASE_REQUIRED_CODE,
@@ -256,6 +257,7 @@ export function buildErrorJson(
       ? "lock_timeout"
       : maybeCode;
   }
+  if (isVaultUnavailableError(err)) data.reason = err.reason;
   if (forwardedInFlight(err) || mayLandInFlight(err)) data.inFlight = true;
   if (err instanceof AuthGateBlockedError) {
     // Why the auth gate blocked, as data: `kind` plus any retry or age hint,

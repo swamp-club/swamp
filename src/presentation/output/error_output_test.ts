@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { VaultUnavailableError } from "../../domain/vaults/vault_unavailable_error.ts";
 import { stripAnsiCode } from "@std/fmt/colors";
 import { hasControlCharacter } from "../../domain/control_characters.ts";
 import {
@@ -313,6 +314,28 @@ Deno.test("renderError: json mode without a held warning adds no warning fields"
   try {
     renderError(new UserError("Model not found"), "json");
     assertEquals(JSON.parse(stderrLogs[0]), { error: "Model not found" });
+  } finally {
+    console.log = originalLog;
+    console.error = originalError;
+  }
+});
+
+Deno.test("renderError: json mode gives an unavailable vault's reason", () => {
+  const stderrLogs: string[] = [];
+  const originalLog = console.log;
+  const originalError = console.error;
+  console.log = () => {};
+  console.error = (...args: unknown[]) => stderrLogs.push(args.join(" "));
+
+  try {
+    renderError(
+      VaultUnavailableError.loadFailed("v", "@acme/kv", new Error("no region")),
+      "json",
+    );
+    const parsed = JSON.parse(stderrLogs[0]);
+    assertEquals(parsed.code, "vault_load_failed");
+    assertEquals(parsed.reason, "no region");
+    assertEquals(parsed.stack, undefined);
   } finally {
     console.log = originalLog;
     console.error = originalError;

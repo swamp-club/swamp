@@ -272,7 +272,7 @@ import {
   resolveLockfilePath,
   type ServeReloadOptions,
 } from "../extension_reload.ts";
-import { isReservedVaultName } from "./vault_handlers.ts";
+import { isReservedVaultName, sendVaultUnavailable } from "./vault_handlers.ts";
 import { TOKEN_SECRETS_VAULT_NAME } from "../../domain/vaults/control_plane_vault_provider.ts";
 import { createV3LockfileSync } from "../../infrastructure/datastore_v3/v3_lockfile_sync.ts";
 import { resolverEngine } from "../../domain/datastore/datastore_path_resolver.ts";
@@ -1902,6 +1902,7 @@ export async function handleVaultMigrate(
         });
         replied = true;
       } catch (error) {
+        if (sendVaultUnavailable(socket, requestId, error)) return;
         const raw = error instanceof Error
           ? error
           : typeof error === "object" && error !== null && "message" in error

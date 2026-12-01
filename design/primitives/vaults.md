@@ -1,6 +1,6 @@
 ---
 audience: maintainer, operator
-last-verified: 2026-10-22 @ uncommitted
+last-verified: 2026-12-01 @ uncommitted
 ---
 
 # swamp vaults
@@ -1593,6 +1593,16 @@ editing the factory:
 - Invalid vault names or missing configurations
 - Malformed provider-specific settings
 - Authentication credential issues
+- A vault that is configured but could not be loaded. Operations on it fail with
+  a `VaultUnavailableError`, never as a missing vault. The code is
+  `vault_type_unavailable` when nothing provides its type or the type's
+  extension does not load, and `vault_load_failed` when the type's provider could
+  not be built. The message never holds provider text. The reason is logged as a
+  warning, and local `--json` errors of the vault commands give it as `reason`.
+  Serve answers `vault.*` requests with the same code and message. A vault
+  expression resolved in the process keeps the code but not `reason`; worker RPC
+  and dispatch secret loads keep neither. Such a vault is not offered as
+  available, so it is never picked as a default
 
 ### Runtime Errors
 

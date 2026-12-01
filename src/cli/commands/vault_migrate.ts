@@ -42,6 +42,7 @@ import { runManagedConfigMutation } from "../managed_config_sync.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
 import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { UserError } from "../../domain/errors.ts";
+import { vaultPreviewError } from "./vault_preview_error.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import {
   promptChoice,
@@ -345,10 +346,7 @@ than the server's defaults. Leave them out and the server's defaults are used.`,
       trustKeySource: true,
     });
   } catch (error) {
-    if ("code" in (error as Record<string, unknown>)) {
-      throw new UserError((error as { message: string }).message);
-    }
-    throw error;
+    throw vaultPreviewError(error);
   }
 
   const logger = getSwampLogger(["vault", "migrate"]);

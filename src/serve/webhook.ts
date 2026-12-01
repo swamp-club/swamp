@@ -37,6 +37,7 @@ import {
   VaultAccessDeniedError,
   withoutVaultAccess,
 } from "../domain/vaults/run_vault_access.ts";
+import { isVaultUnavailableError } from "../domain/vaults/vault_unavailable_error.ts";
 import { isSecretNotFoundError } from "../domain/vaults/secret_not_found_error.ts";
 import type { ServeRunVaultScope } from "./run_vault_access_policy.ts";
 import type { SyncGate } from "./sync_gate.ts";
@@ -220,9 +221,13 @@ export async function resolveSecret(
     try {
       value = await vault.get(vaultName, secretKey);
     } catch (cause) {
-      const message =
+      const context =
         `Webhook secret could not be resolved from vault '${vaultName}', ` +
-        `key '${secretKey}' (via ${VAULT_PREFIX}): ${cause}`;
+        `key '${secretKey}' (via ${VAULT_PREFIX})`;
+      if (isVaultUnavailableError(cause)) {
+        throw new UserError(`${context}: ${cause.message}`, cause.code);
+      }
+      const message = `${context}: ${cause}`;
       // a missing key, a refused read or an unconfigured vault is an answer;
       // only a configured vault failing to answer is an outage
       const configured = vault.getVaultNames?.().includes(vaultName) ?? true;
