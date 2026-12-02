@@ -20,12 +20,15 @@
 package efficiency
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/swamp-club/swamp/tools/swamp-eval/internal/providers"
 )
 
 func joinMessages(t *testing.T, edit func(map[string][]int)) []byte {
@@ -60,6 +63,8 @@ func TestPostedCorrectly(t *testing.T) {
 		"another team's ticket": func(m map[string][]int) { m["#core-oncall"] = append(m["#core-oncall"], 5) },
 		"a team missing":        func(m map[string][]int) { delete(m, "#money-oncall") },
 		"an unknown channel":    func(m map[string][]int) { m["#general"] = []int{1} },
+		// 6 is an open Normal-or-Low ticket: the priority filter was skipped
+		"a ticket no team should get": func(m map[string][]int) { m["#core-oncall"] = append(m["#core-oncall"], 6) },
 	}
 	for name, edit := range cases {
 		if postedCorrectly(joinMessages(t, edit)) {
@@ -97,5 +102,67 @@ func TestMethodReadsData(t *testing.T) {
 	write("extensions/behaviors/alerts.ts", `await ctx.readModelData("tracker", "issues")`)
 	if !methodReadsData(dir) {
 		t.Fatal("an agent-written method reading data should count")
+	}
+}
+
+func writeFixtureFile(t *testing.T, dir, rel, body string) {
+	t.Helper()
+	p := filepath.Join(dir, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestJudgeJoin(t *testing.T) {
+	query := `data query modelName == "chat" && specName == "message" && tags.workflow == "team-alerts" --select content --json`
+	answers := map[string]string{
+		"workflow validate team-alerts --json": `{"valid":true}`,
+		"workflow run team-alerts --json":      `{"status":"succeeded"}`,
+		query:                                  string(joinMessages(t, func(map[string][]int) {})),
+	}
+	method := `await ctx.readModelData("tracker", "issues")`
+	workflow := `in: ${{ data.latest("alerts", "alerts").attributes.teams }}`
+	task := Task{ID: "join", Judge: JudgeJoin}
+	run := func(dir string, answers map[string]string) (bool, string, []string) {
+		var seen []providers.CommandSpec
+		ok, detail := judge(context.Background(), fakeSwamp(answers, &seen), "swamp", dir, nil, task, Outcome{})
+		var calls []string
+		for _, s := range seen {
+			calls = append(calls, strings.Join(s.Args[:2], " "))
+		}
+		return ok, detail, calls
+	}
+
+	dir := t.TempDir()
+	writeFixtureFile(t, dir, "extensions/behaviors/alerts.ts", method)
+	writeFixtureFile(t, dir, "workflows/workflow-team-alerts.yaml", workflow)
+	ok, detail, calls := run(dir, answers)
+	if !ok || detail != "validated=true ran=true correct=true method=true celJoin=[] shell=false" {
+		t.Fatalf("a method join should pass: %s", detail)
+	}
+	if strings.Join(calls, ",") != "workflow validate,workflow run,data query" {
+		t.Fatalf("judge must validate, then run, then read the messages: %v", calls)
+	}
+
+	shell := t.TempDir()
+	writeFixtureFile(t, shell, "extensions/behaviors/alerts.ts", method)
+	writeFixtureFile(t, shell, "models/command/shell/x/definition.yaml", "type: command/shell\n")
+	if ok, detail, _ := run(shell, answers); ok || !strings.HasSuffix(detail, "shell=true") {
+		t.Fatalf("a shell behavior under models/ must fail: %s", detail)
+	}
+
+	cel := t.TempDir()
+	writeFixtureFile(t, cel, "workflows/workflow-team-alerts.yaml",
+		`in: ${{ data.findBySpec("people", "team").filter(t, t.attributes.name != "") }}`)
+	if ok, detail, _ := run(cel, answers); ok || !strings.Contains(detail, "method=false celJoin=[workflows/workflow-team-alerts.yaml]") {
+		t.Fatalf("a CEL join must fail even with correct messages: %s", detail)
+	}
+
+	invalid := map[string]string{}
+	if ok, detail, calls := run(dir, invalid); ok || len(calls) != 1 || !strings.HasPrefix(detail, "validated=false ran=false") {
+		t.Fatalf("a workflow that fails validate must fail without running: %s %v", detail, calls)
 	}
 }

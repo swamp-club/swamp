@@ -29,6 +29,28 @@ typed resource. It calls no external API, so it needs no registry search.
 // extensions/behaviors/exposure_alerts.ts
 import { z } from "npm:zod@4";
 
+// the shapes the input behaviors write
+type Instance = {
+  instanceId: string;
+  exposed: boolean;
+  vpcId: string;
+  tags?: { Team?: string };
+};
+type Vpc = { vpcId: string; team: string };
+type Team = { name: string; slack: string };
+// only the context fields this method uses (see the extension typing guide)
+type Context = {
+  readModelData: (
+    behavior: string,
+    spec?: string,
+  ) => Promise<{ attributes: unknown }[]>;
+  writeResource: (
+    spec: string,
+    name: string,
+    data: Record<string, unknown>,
+  ) => Promise<unknown>;
+};
+
 const Alerts = z.object({
   teams: z.array(
     z.object({ channel: z.string(), instanceIds: z.array(z.string()) }),
@@ -52,16 +74,16 @@ export const behavior = {
     compute: {
       description: "Group exposed instances by the team that owns them",
       arguments: z.object({}),
-      execute: async (_args, context) => {
+      execute: async (_args: Record<string, never>, context: Context) => {
         // latest record of each instance of a spec; attributes is the stored JSON
-        const read = async (behavior: string, spec: string) =>
-          (await context.readModelData!(behavior, spec)).map((r) =>
-            r.attributes as any
+        const read = async <T>(behavior: string, spec: string): Promise<T[]> =>
+          (await context.readModelData(behavior, spec)).map((r) =>
+            r.attributes as T
           );
         const [instances, vpcs, teams] = await Promise.all([
-          read("inventory", "instance"),
-          read("inventory", "vpc"),
-          read("directory", "team"),
+          read<Instance>("inventory", "instance"),
+          read<Vpc>("inventory", "vpc"),
+          read<Team>("directory", "team"),
         ]);
         const vpcOwner = new Map(vpcs.map((v) => [v.vpcId, v.team]));
         const groups = new Map(

@@ -41,7 +41,8 @@ var joinExpected = map[string][]int{
 var (
 	celExpression = regexp.MustCompile(`\$\{\{([\s\S]*?)\}\}`)
 	celMacro      = regexp.MustCompile(`\.(map|filter|exists|exists_one|all)\(\s*\w+\s*,`)
-	// the raw inputs the join combines; a method's output has its own name
+	// the raw inputs the join combines, by this fixture's behavior and spec
+	// names; a heuristic that misses a CEL join reaching them by type instead
 	rawSource = regexp.MustCompile(`["'.](tracker|people|person)["'.]`)
 	shellType = regexp.MustCompile(`(?m)^\s*type:\s*["']?command/shell\b`)
 	ticketID  = regexp.MustCompile(`\d+`)
@@ -97,8 +98,8 @@ func methodReadsData(dir string) bool {
 }
 
 // postedCorrectly reports whether the run's messages give each team exactly its
-// tickets: every expected id, and none of another team's, in one message per
-// team's channel.
+// tickets: one message per team's channel, holding every expected id and no
+// other number.
 func postedCorrectly(out []byte) bool {
 	var q struct {
 		Results []struct {
@@ -109,12 +110,6 @@ func postedCorrectly(out []byte) bool {
 	if json.Unmarshal(out, &q) != nil || len(q.Results) != len(joinExpected) {
 		return false
 	}
-	owner := map[int]string{}
-	for ch, ids := range joinExpected {
-		for _, id := range ids {
-			owner[id] = ch
-		}
-	}
 	seen := map[string]bool{}
 	for _, m := range q.Results {
 		want, ok := joinExpected[m.Channel]
@@ -122,11 +117,16 @@ func postedCorrectly(out []byte) bool {
 			return false
 		}
 		seen[m.Channel] = true
+		expected := map[int]bool{}
+		for _, id := range want {
+			expected[id] = true
+		}
 		got := map[int]bool{}
 		for _, s := range ticketID.FindAllString(m.Text, -1) {
 			n, _ := strconv.Atoi(s)
-			// a count of the team's own tickets is not another team's id
-			if o, isID := owner[n]; isID && o != m.Channel && n != len(want) {
+			// a message may state its own ticket count; a wrong ticket whose id
+			// equals that count is the one extra this cannot tell apart
+			if !expected[n] && n != len(want) {
 				return false
 			}
 			got[n] = true
