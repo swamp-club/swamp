@@ -52,6 +52,27 @@ Deno.test("waitPage: names the app, the return host and the ceiling, escapes eve
   assertEquals(response.headers.get("cache-control"), "no-store");
 });
 
+Deno.test("waitPage: shows the return host in bold on its own line, inside the redirect sentence", async () => {
+  const html = await waitPage({
+    appName: "Gemini",
+    redirectHost: `oauth-redirect.googleusercontent.com${XSS}`,
+    localOnly: false,
+    serveHost: "serve.example.com",
+    ceiling: { version: 1, ceiling: [] },
+    consentUrl: "https://club.example/link",
+    cancelUrl:
+      "https://oauth-redirect.googleusercontent.com/r/my-team-project-123?error=access_denied",
+  }).text();
+  assertStringIncludes(
+    html,
+    '<p>Once you approve it will be sent back to <strong class="host">oauth-redirect.googleusercontent.com&lt;script&gt;',
+  );
+  assertStringIncludes(html, "&lt;/script&gt;</strong></p>");
+  assertStringIncludes(html, ".host { display: block;");
+  const visible = html.replace(/href="[^"]*"/g, "");
+  assert(!visible.includes("my-team-project-123"), "no path is shown");
+});
+
 Deno.test("waitPage: warns when the app returns to this computer", async () => {
   const html = await waitPage({
     appName: "A local MCP client",

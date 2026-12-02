@@ -41,6 +41,7 @@ p, li { color: var(--fg); }
 .warn { color: var(--warn); }
 ul { padding-left: 1.2rem; }
 code { font-size: .9em; }
+.host { display: block; overflow-wrap: anywhere; }
 button, a.button { display: inline-block; font: inherit; padding: .6rem 1rem; border-radius: 6px; border: 1px solid var(--accent); background: var(--accent); color: var(--bg); text-decoration: none; cursor: pointer; }
 button.secondary, a.button.secondary { background: transparent; color: var(--accent); margin-left: .5rem; }
 section { border-top: 1px solid var(--line); margin-top: 1.5rem; padding-top: 1rem; }
@@ -124,9 +125,9 @@ export function waitPage(input: WaitPageInput): Response {
 <h1>${escapeHtml(input.appName)} wants to act as you on ${
     escapeHtml(input.serveHost)
   }</h1>
-<p>Once you approve it will be sent back to <strong>${
+<p>Once you approve it will be sent back to <strong class="host">${
     escapeHtml(input.redirectHost)
-  }</strong>.</p>
+  }</strong></p>
 ${
     input.localOnly
       ? `<p class="warn">This app runs on your own computer (it returns to localhost). Approve only if you started this sign-in yourself.</p>`
