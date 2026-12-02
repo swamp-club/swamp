@@ -1565,3 +1565,54 @@ Deno.test("workflowEvaluate: persist leaves a rejected workflow unsaved, with an
   );
   assertEquals(saved.length, 1);
 });
+
+Deno.test("workflowEvaluate never evaluates guidance and saves the evaluated workflow without it", async () => {
+  const guided = Workflow.fromData({
+    id: "00000000-0000-4000-8000-000000000002",
+    name: "guided",
+    inputs: {},
+    guidance: {
+      description: "Use when rolling back.",
+      body: "Show ${{ inputs.service }} to the member; an unclosed ${{ stays.",
+    },
+    jobs: [{
+      name: "default",
+      steps: [{
+        name: "step-1",
+        task: {
+          type: "model_method",
+          modelIdOrName: "test-model",
+          methodName: "lookup",
+        },
+      }],
+    }],
+  });
+  const saved: Workflow[] = [];
+  const deps = makeDeps({
+    findWorkflowByName: () => Promise.resolve(guided),
+    passEvaluatorFor: passOver(() => {
+      throw new Error("guidance was evaluated");
+    }),
+    saveEvaluatedWorkflow: (workflow) => {
+      saved.push(workflow);
+      return Promise.resolve();
+    },
+  });
+  const events = await collect<WorkflowEvaluateEvent>(
+    workflowEvaluate(createLibSwampContext(), deps, {
+      workflowIdOrName: "guided",
+      inputs: {},
+    }),
+  );
+
+  const completed = events[1] as Extract<
+    WorkflowEvaluateEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(completed.kind, "completed");
+  assertEquals(
+    (completed.data as WorkflowEvaluateItemData).hadExpressions,
+    false,
+  );
+  for (const workflow of saved) assertEquals(workflow.guidance, undefined);
+});

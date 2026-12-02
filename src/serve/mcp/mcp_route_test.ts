@@ -24,6 +24,7 @@ import type { handleMessage } from "../connection.ts";
 import type { ConnectionContext } from "../handlers/shared.ts";
 import type { ServerTokenAuthResult } from "../token_auth.ts";
 import { createMcpRoute, type McpRouteDeps } from "./mcp_route.ts";
+import { MCP_INSTRUCTIONS } from "./tools.ts";
 
 const MODERN = "2026-07-28";
 const LEGACY = "2025-11-25";
@@ -807,4 +808,31 @@ Deno.test("mcp route: on a follower an unauthenticated write is refused here and
   await response.body?.cancel();
   assertEquals(response.status, 401);
   assertEquals(forwarded, []);
+});
+
+Deno.test("mcp route: both versions send the server instructions at connect", async () => {
+  const discover = (await rpcOf(
+    await routeOf().handle(modern("server/discover"), uniqueIp()),
+  )).result as { instructions?: string };
+  assertEquals(discover.instructions, MCP_INSTRUCTIONS);
+
+  const initialize = (await rpcOf(
+    await routeOf().handle(
+      legacy("initialize", {
+        protocolVersion: LEGACY,
+        capabilities: {},
+        clientInfo: { name: "test", version: "1" },
+      }),
+      uniqueIp(),
+    ),
+  )).result as { instructions?: string };
+  assertEquals(initialize.instructions, MCP_INSTRUCTIONS);
+});
+
+Deno.test("MCP_INSTRUCTIONS: names the tools it points at, stays under 512 characters, and asks for workflow_get only on first use", () => {
+  assertEquals(MCP_INSTRUCTIONS.length <= 512, true);
+  for (const tool of ["workflow_search", "workflow_get", "workflow_run"]) {
+    assertStringIncludes(MCP_INSTRUCTIONS, tool);
+  }
+  assertStringIncludes(MCP_INSTRUCTIONS, "The first time you use a workflow");
 });

@@ -299,6 +299,8 @@ export interface WorkflowSearchPayload {
   limit?: number;
   /** Number of authorized workflows to skip before the page. */
   offset?: number;
+  /** Only workflows with guidance, counted before paging. */
+  hasGuidance?: boolean;
 }
 
 export interface WorkflowHistoryGetPayload {
@@ -1834,6 +1836,8 @@ export interface WorkflowGetData {
   id: string;
   name: string;
   description?: string;
+  /** For agents: when to use the workflow, and how. */
+  guidance?: { description: string; body: string };
   version: number;
   inputs?: InputsSchema;
   trigger?: { schedule?: string; inputs?: Record<string, unknown> };
@@ -1867,6 +1871,8 @@ export interface WorkflowSearchItem {
   stepCount: number;
   hasInputs: boolean;
   trigger?: { schedule?: string; inputs?: Record<string, unknown> };
+  /** The body comes from workflow.get. */
+  guidance?: { description: string };
 }
 
 export interface WorkflowSearchData {

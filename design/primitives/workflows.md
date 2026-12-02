@@ -2810,6 +2810,65 @@ Implementation: `vaults` in `src/domain/workflows/workflow.ts`, the check in
 `src/domain/workflows/validation_service.ts`, the scope in
 `src/domain/vaults/run_vault_access.ts`.
 
+### Guidance
+
+A workflow can carry `guidance:`, written for an AI agent choosing and running
+it: when the workflow fits a request, what its inputs mean, and what to confirm
+before and check after a run (swamp-club#5329).
+
+```yaml
+name: rollback
+description: Rolls a service back to its previous release
+guidance:
+  description: Use when a member wants to roll a service back to its last good release.
+  body: |
+    Confirm the service and environment with the member before running.
+    After the run, read the `verify` step's log and report its result.
+jobs:
+# ...
+```
+
+- `description` is required: one line saying when to use the workflow,
+  1–1024 characters, with no line breaks or control characters. It is separate
+  from the workflow's own `description`, which is written for people listing
+  workflows; nothing falls back to it. Aim for 250 characters or fewer.
+- `body` is required markdown, at most 32 KiB in UTF-8 bytes. Write it as one
+  self-contained page, with no links to sibling files and no scripts: it is
+  served as text.
+
+A guidance that breaks these rules is a schema error, so `workflow create`,
+`workflow edit` (and serve's `workflow.edit`, which needs `write` on the
+workflow) and `workflow validate` refuse it. A repository or extension workflow
+carrying one fails to load, like any invalid workflow.
+
+`swamp workflow get` and serve's `workflow.get` return `guidance` whole;
+`workflow search` and `workflow.search` return `guidance: { description }` on
+each result that has it. Both answer only for workflows the caller may `read`,
+under their grants and a delegated token's ceiling, the same decision as the
+rest of the definition. `workflow.search` takes `hasGuidance: true` to list only
+workflows with guidance, counted before paging. Guidance is therefore shown to
+the AI client of anyone who can read the workflow, and an agent follows it once
+read: write it as you would any instruction to an assistant acting for that
+reader. An extension's workflows bring their author's guidance with them; pulling
+the extension is the only approval it gets. Agents reach it through `/mcp`
+([MCP](../surfaces/mcp.md#instructions)) and, locally, through the bundled
+`swamp` skill, which reads it only when choosing a workflow or using one for the
+first time.
+
+Guidance is text, never evaluated: a `${{ ... }}` in it stays as written, and it
+is left out of the evaluated copy a run or `workflow evaluate` writes. It is not
+part of the run fingerprint, so editing it never blocks a resume.
+
+The workflow schema is strict, so a release older than the field rejects a
+workflow file that sets `guidance:`. Upgrade every machine and serve replica
+(followers included) that loads the workflow first. An extension that ships
+workflows with guidance needs its users on that release or later; the manifest
+has no field to say so.
+
+Implementation: `src/domain/workflows/workflow_guidance.ts`, carried by
+`Workflow` in `src/domain/workflows/workflow.ts` and left out by
+`Workflow.withoutGuidance()` before expressions are read.
+
 ### Workflow Triggers
 
 A workflow can declare an optional `trigger` object holding trigger

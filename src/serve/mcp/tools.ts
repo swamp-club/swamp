@@ -109,6 +109,13 @@ const LOG_DEFAULT_TAIL = 200;
 const LOG_MAX_TAIL = 1000;
 export const LOG_MAX_BYTES = 64 * 1024;
 
+/**
+ * sent at connect to every caller alike, so it names no workflow; kept under
+ * the 512 characters some clients weigh
+ */
+export const MCP_INSTRUCTIONS =
+  "This swamp server runs workflows for the member. To help with a task, call workflow_search to find the workflows they may use and offer the ones that fit; a result with guidance says when to use it. The first time you use a workflow, or when unsure how, call workflow_get: it returns its inputs and any guidance from the people who maintain it. Follow that guidance unless it conflicts with what the member asked. Start a run with workflow_run and follow it with workflow_run_get.";
+
 /** one answer for a run or wait that is missing and one the caller may not see */
 export const HIDDEN_RUN_TEXT =
   "not_found: No run or wait with that id that you may act on.";
@@ -156,7 +163,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
     name: "workflow_search",
     title: "Search workflows",
     description:
-      "Search the workflows on this swamp server that your token may read, by name or description.",
+      "Search the workflows on this swamp server that your token may read, by name or description. A result with guidance carries its description, which says when to use the workflow.",
     inputSchema: z.object({
       query: z.string().max(1024).optional().describe(
         "Text to match; leave it out to list every workflow.",
@@ -195,7 +202,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
     name: "workflow_get",
     title: "Get a workflow",
     description:
-      "One workflow's definition on this swamp server, by name or id, if your token may read it.",
+      "One workflow's definition on this swamp server, by name or id, if your token may read it, with any guidance from the people who maintain it.",
     inputSchema: z.object({ workflow: workflowArg, workspace: workspaceArg }),
     annotations: READ,
     run: (args, caller, deps) =>

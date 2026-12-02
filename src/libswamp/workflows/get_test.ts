@@ -212,3 +212,36 @@ Deno.test("workflowGet: the stored definition is whole and only there when asked
     );
   }
 });
+
+Deno.test("workflowGet: returns a workflow's guidance", async () => {
+  const guidance = {
+    description: "Use when rolling back.",
+    body: "# Rollback\n\nConfirm first.",
+  };
+  const deps = makeDeps({
+    workflow: { ...testWorkflow, guidance } as typeof testWorkflow,
+  });
+  const events = await collect<WorkflowGetEvent>(
+    workflowGet(createLibSwampContext(), deps, "my-workflow"),
+  );
+  const completed = events[1] as Extract<
+    WorkflowGetEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(completed.data.guidance, guidance);
+});
+
+Deno.test("workflowGet: a workflow without guidance has no guidance key", async () => {
+  const events = await collect<WorkflowGetEvent>(
+    workflowGet(
+      createLibSwampContext(),
+      makeDeps({ workflow: testWorkflow }),
+      "my-workflow",
+    ),
+  );
+  const completed = events[1] as Extract<
+    WorkflowGetEvent,
+    { kind: "completed" }
+  >;
+  assertEquals("guidance" in completed.data, false);
+});

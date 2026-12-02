@@ -582,6 +582,7 @@ const WorkflowSearchRequestSchema = z.object({
     query: z.string().optional(),
     limit: z.number().int().positive().max(10_000).optional(),
     offset: z.number().int().nonnegative().optional(),
+    hasGuidance: z.boolean().optional(),
   }).optional(),
 });
 

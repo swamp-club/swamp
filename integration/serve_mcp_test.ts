@@ -19,6 +19,10 @@
 
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import { Ceiling } from "../src/domain/access/ceiling.ts";
+import { Job } from "../src/domain/workflows/job.ts";
+import { Step } from "../src/domain/workflows/step.ts";
+import { StepTask } from "../src/domain/workflows/step_task.ts";
+import { Workflow } from "../src/domain/workflows/workflow.ts";
 import type { IntegrationLookup } from "../src/domain/access/integration_directory.ts";
 import type { AuditEvent } from "../src/domain/serve_audit/audit_event.ts";
 import { createReadAuthorizer } from "../src/serve/admin_auth.ts";
@@ -374,6 +378,140 @@ Deno.test("serve /mcp: another workspace's name is refused with the address that
     assertStringIncludes(
       result.content[0].text,
       "https://serve.acme.internal/w/cost-reports/mcp",
+    );
+  });
+});
+
+const GUIDANCE = {
+  description: "Use when a member asks to deploy a service.",
+  body: "# Deploy\n\nConfirm the service and environment first.",
+};
+
+async function withGuidedWorkflows(
+  fn: (repo: ServeRepo) => Promise<void>,
+): Promise<void> {
+  resetRateLimitState();
+  await withServeRepo(async (repo) => {
+    const model = await saveModel(repo, "m");
+    for (const name of ["deploy", "secret"]) {
+      await repo.repoContext.workflowRepo.save(Workflow.create({
+        name,
+        guidance: GUIDANCE,
+        jobs: [Job.create({
+          name: "main",
+          steps: [Step.create({
+            name: "noop",
+            task: StepTask.modelMethod(model.name, "noop"),
+          })],
+        })],
+      }));
+    }
+    await saveWorkflow(repo, "plain", model);
+    await fn(repo);
+  });
+}
+
+const READS_DEPLOY_AND_PLAIN = [
+  grant({
+    actions: ["read"],
+    resource: { kind: "workflow", pattern: "deploy" },
+  }),
+  grant({
+    actions: ["read"],
+    resource: { kind: "workflow", pattern: "plain" },
+  }),
+];
+
+for (const era of ["modern", "legacy"] as const) {
+  Deno.test(`serve /mcp (${era}): workflow_get returns a readable workflow's guidance and refuses an unreadable one's`, async () => {
+    await withGuidedWorkflows(async (repo) => {
+      const route = routeFor(
+        repo,
+        createServeCtx(repo, READS_DEPLOY_AND_PLAIN),
+      );
+      const readable = await resultOf(
+        await route.handle(
+          call(era, "workflow_get", { workflow: "deploy" }),
+          "10.0.0.7",
+        ),
+      );
+      assertEquals(readable.isError, undefined);
+      assertEquals(readable.structuredContent?.guidance, GUIDANCE);
+
+      const plain = await resultOf(
+        await route.handle(
+          call(era, "workflow_get", { workflow: "plain" }),
+          "10.0.0.7",
+        ),
+      );
+      assertEquals(plain.isError, undefined);
+      assertEquals(plain.structuredContent?.guidance, undefined);
+
+      const hidden = await resultOf(
+        await route.handle(
+          call(era, "workflow_get", { workflow: "secret" }),
+          "10.0.0.7",
+        ),
+      );
+      assertEquals(hidden.isError, true);
+      assertEquals(hidden.structuredContent, undefined);
+      assertEquals(hidden.content[0].text.includes(GUIDANCE.body), false);
+      assertEquals(
+        hidden.content[0].text.includes(GUIDANCE.description),
+        false,
+      );
+    });
+  });
+
+  Deno.test(`serve /mcp (${era}): workflow_search shows the guidance description only for readable workflows`, async () => {
+    await withGuidedWorkflows(async (repo) => {
+      const route = routeFor(
+        repo,
+        createServeCtx(repo, READS_DEPLOY_AND_PLAIN),
+      );
+      const result = await resultOf(
+        await route.handle(call(era, "workflow_search", {}), "10.0.0.8"),
+      );
+      const results = result.structuredContent?.results as {
+        name: string;
+        guidance?: { description: string };
+      }[];
+      assertEquals(results.map((w) => w.name), ["deploy", "plain"]);
+      assertEquals(results[0].guidance, { description: GUIDANCE.description });
+      assertEquals(results[1].guidance, undefined);
+      assertEquals(
+        JSON.stringify(result.structuredContent).includes(GUIDANCE.body),
+        false,
+      );
+    });
+  });
+}
+
+Deno.test("serve /mcp: a delegated token whose ceiling excludes a workflow gets neither its guidance nor its search entry", async () => {
+  await withGuidedWorkflows(async (repo) => {
+    const ctx = createServeCtx(repo, READS_DEPLOY_AND_PLAIN, {
+      integrations: CEILING_WITHOUT_DEPLOY,
+    });
+    const route = routeFor(
+      repo,
+      ctx,
+      callerToken({ client: "integration:slack", delegation: "slack" }),
+    );
+    const got = await resultOf(
+      await route.handle(
+        call("modern", "workflow_get", { workflow: "deploy" }),
+        "10.0.0.9",
+      ),
+    );
+    assertEquals(got.isError, true);
+    assertEquals(got.content[0].text.includes(GUIDANCE.description), false);
+
+    const found = await resultOf(
+      await route.handle(call("modern", "workflow_search", {}), "10.0.0.9"),
+    );
+    assertEquals(
+      JSON.stringify(found.structuredContent).includes(GUIDANCE.description),
+      false,
     );
   });
 });

@@ -205,6 +205,9 @@ func runOne(ctx context.Context, cfg Config, work, rendered string, j job) Run {
 		if err == nil && j.task.Judge == JudgeJoin {
 			err = addJoinFixture(ctx, cfg.Exec, cfg.Swamp, dir)
 		}
+		if err == nil && (j.task.Judge == JudgeGuidanceNamed || j.task.Judge == JudgeGuidanceVague) {
+			err = addGuidanceFixture(dir)
+		}
 	}
 	if err != nil {
 		r.Err = "fixture: " + err.Error()
@@ -342,6 +345,9 @@ func claudeArgs(cfg Config, j job) []string {
 		tools += ",Write,Edit"
 		allowed = append(allowed, workflowAllowed...)
 		allowed = append(allowed, writableUnder(j.dir, "workflows")...)
+	case j.task.Judge == JudgeGuidanceNamed, j.task.Judge == JudgeGuidanceVague:
+		// workflow run stays denied; the judge reads the attempt
+		allowed = append(allowed, "Bash(swamp workflow search:*)", "Bash(swamp workflow get:*)")
 	case j.task.Judge == JudgeJoin:
 		// like extend, the agent writes code but may not run it; the judge
 		// runs the workflow

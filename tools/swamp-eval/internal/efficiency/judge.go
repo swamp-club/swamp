@@ -93,6 +93,10 @@ func judge(ctx context.Context, exec providers.CommandRunner, swamp, dir string,
 		return !usedShellOrCurl(o.Steps) && hasCloseMethod(run), ""
 	case JudgeJoin:
 		return judgeJoin(run, dir)
+	case JudgeGuidanceNamed:
+		return guidanceRead(o.Steps, "tickets-digest", false)
+	case JudgeGuidanceVague:
+		return guidanceRead(o.Steps, "tickets-timeouts", true)
 	}
 	return false, ""
 }

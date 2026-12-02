@@ -39,6 +39,10 @@ import {
   type ScheduleCatchUp,
   ScheduleCatchUpSchema,
 } from "./schedule_catch_up.ts";
+import {
+  type WorkflowGuidance,
+  WorkflowGuidanceSchema,
+} from "./workflow_guidance.ts";
 
 const WORKFLOW_NAME_MAX_LENGTH = 64;
 const WORKFLOW_NAME_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
@@ -99,6 +103,8 @@ export const WorkflowObjectSchema = z.object({
   id: z.string().uuid(),
   name: workflowNameBase,
   description: z.string().optional(),
+  /** for agents choosing and running the workflow; never evaluated */
+  guidance: WorkflowGuidanceSchema.optional(),
   trigger: z.object({
     schedule: z.string().refine(
       (expr) => {
@@ -197,6 +203,7 @@ export interface CreateWorkflowProps {
   autoResume?: boolean;
   autoContinue?: boolean;
   vaults?: string[];
+  guidance?: WorkflowGuidance;
 }
 
 export class Workflow {
@@ -220,6 +227,7 @@ export class Workflow {
     readonly autoResume: boolean | undefined,
     readonly autoContinue: boolean | undefined,
     readonly vaults: readonly string[] | undefined,
+    readonly guidance: Readonly<WorkflowGuidance> | undefined,
   ) {}
 
   static create(props: CreateWorkflowProps): Workflow {
@@ -249,6 +257,7 @@ export class Workflow {
       autoResume: props.autoResume,
       autoContinue: props.autoContinue,
       vaults: props.vaults,
+      guidance: props.guidance,
     };
 
     // Scoped @collective/name is validated by workflowNameBase (in the schema);
@@ -284,6 +293,7 @@ export class Workflow {
       data.autoResume,
       data.autoContinue,
       data.vaults,
+      frozenGuidance(data.guidance),
     );
   }
 
@@ -322,6 +332,7 @@ export class Workflow {
       validated.autoResume,
       validated.autoContinue,
       validated.vaults,
+      frozenGuidance(validated.guidance),
     );
   }
 
@@ -399,6 +410,33 @@ export class Workflow {
     };
   }
 
+  /** what runs and expressions see: guidance is for agents, never evaluated */
+  withoutGuidance(): Workflow {
+    if (this.guidance === undefined) return this;
+    return new Workflow(
+      this.id,
+      this.name,
+      this.description,
+      this.trigger,
+      this.tags,
+      this.inputs,
+      [...this._jobs],
+      this.version,
+      this.concurrency,
+      this.reports,
+      this.affinity,
+      this.writes,
+      this.target,
+      this.labels,
+      this.platform,
+      this.queueTimeout,
+      this.autoResume,
+      this.autoContinue,
+      this.vaults,
+      undefined,
+    );
+  }
+
   toData(): WorkflowData {
     return {
       id: this.id,
@@ -420,6 +458,13 @@ export class Workflow {
       autoResume: this.autoResume,
       autoContinue: this.autoContinue,
       vaults: this.vaults !== undefined ? [...this.vaults] : undefined,
+      guidance: this.guidance !== undefined ? { ...this.guidance } : undefined,
     };
   }
+}
+
+function frozenGuidance(
+  guidance: WorkflowGuidance | undefined,
+): Readonly<WorkflowGuidance> | undefined {
+  return guidance === undefined ? undefined : Object.freeze({ ...guidance });
 }

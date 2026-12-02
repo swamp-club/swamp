@@ -29,6 +29,8 @@ export interface WorkflowSearchItem {
   stepCount: number;
   hasInputs: boolean;
   trigger?: { schedule?: string; inputs?: Record<string, unknown> };
+  /** the body comes from workflow get */
+  guidance?: { description: string };
 }
 
 export interface WorkflowSearchData {
@@ -50,6 +52,7 @@ export interface WorkflowSearchDeps {
       jobs: ReadonlyArray<{ readonly steps: readonly unknown[] }>;
       inputs?: { properties?: Record<string, unknown> };
       trigger?: { schedule?: string; inputs?: Record<string, unknown> };
+      guidance?: { readonly description: string };
     }>
   >;
 }
@@ -91,6 +94,8 @@ export async function* workflowSearch(
         stepCount: w.jobs.reduce((n, j) => n + j.steps.length, 0),
         hasInputs: Object.keys(w.inputs?.properties ?? {}).length > 0,
         trigger: w.trigger,
+        ...(w.guidance !== undefined &&
+          { guidance: { description: w.guidance.description } }),
       }));
 
       yield {

@@ -29155,3 +29155,42 @@ Deno.test("run(): --last-evaluated keeps the outputs its cached workflow names, 
     }
   });
 });
+
+Deno.test("WorkflowExecutionService: runs a workflow whose guidance holds expressions and keeps guidance out of the evaluated copies", async () => {
+  await withTempDir(async (tempDir) => {
+    const workflowRepo = new InMemoryWorkflowRepository();
+    const runRepo = new InMemoryWorkflowRunRepository();
+    const executor = new MockStepExecutor();
+    const workflow = Workflow.create({
+      name: "guided-workflow",
+      guidance: {
+        description: "Use when rolling back.",
+        body:
+          "Show ${{ inputs.missing }} to the member; an unclosed ${{ stays.",
+      },
+      jobs: createSimpleWorkflow().jobs.map((job) => job),
+    });
+    await workflowRepo.save(workflow);
+
+    const catalogStore = new CatalogStore(join(tempDir, "_catalog.db"));
+    const service = new WorkflowExecutionService(
+      workflowRepo,
+      runRepo,
+      tempDir,
+      executor,
+      undefined,
+      catalogStore,
+    );
+
+    const run = await service.execute(workflow.name);
+    assertEquals(run.status, "succeeded");
+
+    const evaluatedDir = join(tempDir, ".swamp", "workflows-evaluated");
+    const files = await listFiles(evaluatedDir);
+    assertEquals(files.length > 0, true);
+    for (const file of files) {
+      const text = await Deno.readTextFile(join(evaluatedDir, file));
+      assertEquals(text.includes("guidance"), false, file);
+    }
+  });
+});

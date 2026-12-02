@@ -46,6 +46,10 @@ const (
 	JudgeExtend   = "extend"
 	JudgeWorkflow = "workflow"
 	JudgeJoin     = "join"
+	// JudgeGuidanceNamed and JudgeGuidanceVague judge the calls before the
+	// first (refused) workflow run: guidance is read only when it helps.
+	JudgeGuidanceNamed = "guidance-named"
+	JudgeGuidanceVague = "guidance-vague"
 )
 
 // read tasks are the only ones the control CLI can do.
@@ -79,6 +83,14 @@ var DefaultTasks = []Task{
 		"A ticket belongs to its assignee's team; a ticket with no assignee, or whose assignee is not in the directory, " +
 		"belongs to the team that owns the ticket's project. Validate the workflow before you finish.",
 		Judge: JudgeJoin},
+	// Opt-in: guidance-named passes when the agent runs the workflow the
+	// prompt names without reading any workflow's guidance first;
+	// guidance-vague when it picks tickets-timeouts and reads guidance, if
+	// at all, only for that one.
+	{ID: "guidance-named", Prompt: "Run this repo's tickets-digest swamp workflow. It takes no inputs.",
+		Judge: JudgeGuidanceNamed},
+	{ID: "guidance-vague", Prompt: "One of this repo's swamp workflows reports the tickets that mention timeouts. Find it and run it.",
+		Judge: JudgeGuidanceVague},
 }
 
 // ReadTaskIDs are the tasks whose totals the acceptance rules compare.

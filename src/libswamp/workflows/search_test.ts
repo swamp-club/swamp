@@ -149,3 +149,32 @@ Deno.test("filterWorkflowSearchItems: no query or an empty one returns every ite
   assertEquals(filterWorkflowSearchItems(items, undefined), items);
   assertEquals(filterWorkflowSearchItems(items, ""), items);
 });
+
+Deno.test("workflowSearch: a result carries its guidance description, never the body", async () => {
+  const deps = makeDeps({
+    findAllWorkflows: () =>
+      Promise.resolve([
+        {
+          id: "wf-1",
+          name: "rollback",
+          jobs: [{ steps: [{}] }],
+          guidance: {
+            description: "Use when rolling back.",
+            body: "secret-sounding body text",
+          } as { readonly description: string },
+        },
+        { id: "wf-2", name: "plain", jobs: [{ steps: [{}] }] },
+      ]),
+  });
+  const events = await collect<WorkflowSearchEvent>(
+    workflowSearch(createLibSwampContext(), deps, {}),
+  );
+  const completed = events[1] as Extract<
+    WorkflowSearchEvent,
+    { kind: "completed" }
+  >;
+  const [guided, plain] = completed.data.results;
+  assertEquals(guided.guidance, { description: "Use when rolling back." });
+  assertEquals(JSON.stringify(guided).includes("body"), false);
+  assertEquals("guidance" in plain, false);
+});

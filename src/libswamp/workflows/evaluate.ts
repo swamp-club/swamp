@@ -293,6 +293,7 @@ async function evaluateWorkflowInternal(
   inputs: Record<string, unknown>,
   save = true,
 ): Promise<WorkflowEvaluateItemData> {
+  workflow = workflow.withoutGuidance();
   const workflowData = workflow.toData();
   const expressions = extractExpressions(workflowData, "", isAssertExprPath);
   // Persisted with the cache so `workflow run --last-evaluated` can vouch
