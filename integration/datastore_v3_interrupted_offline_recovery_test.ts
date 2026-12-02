@@ -166,7 +166,7 @@ async function queuedEntry(
     );
   }
   return {
-    commit: modelCommit(0, ops, {
+    commit: modelCommit(100 + sequence, ops, {
       partition: PARTITION,
       txnId: `queued-${sequence}`,
     }),
@@ -450,7 +450,7 @@ Deno.test("interrupted-writer recovery: a queued file whose content is not in th
     // chunked content this checkout never stored
     const missing = BlobRef.create({ sha256: "f".repeat(64), size: 9 });
     const queued: OutboxEntry = {
-      commit: modelCommit(0, [
+      commit: modelCommit(101, [
         await putOp({
           intent: intent("a", 2),
           key: RecordKey.create(key),
