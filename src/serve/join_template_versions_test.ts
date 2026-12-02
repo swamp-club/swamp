@@ -186,3 +186,30 @@ Deno.test("TemplateVersions.hold: a caller who no longer answers as the version 
   await versions.drained();
   assertEquals(dropped, ["v1"]);
 });
+
+Deno.test("TemplateVersions.retiredHeldBytes: counts a retired version only while a download holds it", async () => {
+  const versions = new TemplateVersions(() => Promise.resolve());
+  const sized = (id: string, artifact: string) => ({
+    ...version(id, artifact, ["web"]),
+    manifest: {
+      artifact,
+      position: { feedCursor: 10, basePoint: 5, heads: [] },
+      parts: {
+        commits: { sha256: "", size: 100 },
+        files: { sha256: "", size: 23 },
+      },
+    } as unknown as JoinArtifactManifest,
+  });
+  versions.publish(sized("v1", "aaaaaaaaaaaaaaaa"));
+  assertEquals(
+    versions.retiredHeldBytes(),
+    0,
+    "a current version is not retired",
+  );
+  const held = await versions.hold(request(yes), "aaaaaaaaaaaaaaaa", "files");
+  versions.publish(sized("v2", "bbbbbbbbbbbbbbbb"));
+  assertEquals(versions.retiredHeldBytes(), 123);
+  held!.release();
+  await versions.drained();
+  assertEquals(versions.retiredHeldBytes(), 0);
+});

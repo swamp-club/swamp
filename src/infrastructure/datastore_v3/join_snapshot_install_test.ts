@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assert, assertEquals, assertFalse } from "@std/assert";
-import { join } from "@std/path";
+import { join, SEPARATOR } from "@std/path";
 import { createHash } from "node:crypto";
 import {
   JOIN_INSTALL_MARKER,
@@ -31,6 +31,8 @@ import {
   OWN_JOIN_SCHEMAS,
 } from "./join_snapshot.ts";
 import { READER_FEATURES } from "./serve_datastore_client.ts";
+import { V3WriterBusyError } from "./v3_writer_lock.ts";
+import { LockTimeoutError } from "../../domain/datastore/distributed_lock.ts";
 
 // a gzip of nothing: every part decompresses, and none is read
 const EMPTY_GZIP = new Uint8Array([
@@ -88,6 +90,11 @@ interface Fakes {
   installJoinFails: boolean;
   installCopyFails: boolean;
   refusal: string | undefined;
+  /** every lock the join asks for fails as busy */
+  lockBusy: boolean;
+  leaseLost: boolean;
+  /** runs as the lock is taken: another process finishing meanwhile */
+  onLock?: () => Promise<void>;
 }
 
 async function withPorts(
@@ -106,6 +113,8 @@ async function withPorts(
     installJoinFails: false,
     installCopyFails: false,
     refusal: undefined,
+    lockBusy: false,
+    leaseLost: false,
   };
   const ports: JoinSnapshotPorts = {
     client: {
@@ -149,13 +158,21 @@ async function withPorts(
       },
     },
     outboxEmpty: () => Promise.resolve(true),
-    lockCopy: () => {
+    lockCopy: async () => {
+      if (fakes.lockBusy) {
+        throw new V3WriterBusyError(
+          copyDir,
+          new LockTimeoutError("copy", null, 0),
+        );
+      }
+      await fakes.onLock?.();
       locked = true;
-      return Promise.resolve(() => {
+      return () => {
         locked = false;
         return Promise.resolve();
-      });
+      };
     },
+    leaseCurrent: () => !fakes.leaseLost,
   };
   try {
     await fn(ports, fakes, copyDir);
@@ -280,5 +297,69 @@ Deno.test("joinFromSnapshot: a snapshot of another log is refused before anythin
     assertEquals(outcome, { installed: false, reason: fakes.refusal });
     assertEquals(fakes.calls, []);
     assertEquals(await leftovers(copyDir), []);
+  });
+});
+
+Deno.test("joinFromSnapshot: a marker another process is installing behind is waited out under the lease, never taken for a crash", async () => {
+  await withPorts(async (ports, fakes, copyDir) => {
+    const marker = join(copyDir, JOIN_INSTALL_MARKER);
+    await Deno.writeTextFile(marker, "{}");
+    // the other process finishes while this one waits on the lease
+    fakes.onLock = async () => {
+      fakes.onLock = undefined;
+      await Deno.remove(marker);
+      fakes.fresh = false;
+    };
+    const outcome = await joinFromSnapshot(ports, signal());
+    assertFalse(outcome.installed);
+    assertEquals(fakes.calls, [], "no replay, no install");
+  });
+});
+
+Deno.test("joinFromSnapshot: a marker seen while the lease stays busy marks a replay and is left for its holder", async () => {
+  await withPorts(async (ports, fakes, copyDir) => {
+    const marker = join(copyDir, JOIN_INSTALL_MARKER);
+    await Deno.writeTextFile(marker, "{}");
+    fakes.lockBusy = true;
+    const outcome = await joinFromSnapshot(ports, signal());
+    assertFalse(outcome.installed);
+    assertEquals(fakes.calls, ["markReplayPending"]);
+    assert((await leftovers(copyDir)).includes(JOIN_INSTALL_MARKER));
+  });
+});
+
+Deno.test("joinFromSnapshot: a copy another writer holds past the wait loads the base quietly, with no replay", async () => {
+  await withPorts(async (ports, fakes) => {
+    fakes.lockBusy = true;
+    const outcome = await joinFromSnapshot(ports, signal());
+    assertEquals(outcome, { installed: false, reason: "the copy is busy" });
+    assertEquals(fakes.calls, []);
+  });
+});
+
+Deno.test("joinFromSnapshot: a lease lost mid-install never installs the copy, and marks a replay", async () => {
+  await withPorts(async (ports, fakes, copyDir) => {
+    fakes.leaseLost = true;
+    const outcome = await joinFromSnapshot(ports, signal());
+    assertFalse(outcome.installed);
+    assertEquals(fakes.calls, ["installJoin", "markReplayPending"]);
+    assertEquals(await leftovers(copyDir), []);
+  });
+});
+
+Deno.test("joinFromSnapshot: two joins of one copy in one process, spelt apart, install once", async () => {
+  await withPorts(async (ports, fakes, copyDir) => {
+    const [a, b] = await Promise.all([
+      joinFromSnapshot(ports, signal()),
+      joinFromSnapshot(
+        { ...ports, copyDir: `${copyDir}${SEPARATOR}.` },
+        signal(),
+      ),
+    ]);
+    assertEquals(a, b);
+    assertEquals(
+      fakes.calls.filter((call) => call === "installJoin").length,
+      1,
+    );
   });
 });

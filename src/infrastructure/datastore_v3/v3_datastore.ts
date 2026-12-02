@@ -113,7 +113,11 @@ import {
   ServeCatchUp,
   serveLogCheck,
 } from "./serve_catch_up.ts";
-import { acquireV3WriterLock, v3WriterFence } from "./v3_writer_lock.ts";
+import {
+  acquireV3WriterLock,
+  holdsCurrentV3WriterLease,
+  v3WriterFence,
+} from "./v3_writer_lock.ts";
 import {
   createServeCommitSink,
   type ServeUpstreamCommitStore,
@@ -1539,6 +1543,7 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         acquireV3WriterLock(dirname(commitsDbPath), {
           maxWaitMs: resolveLockTimeoutMs(),
         }),
+      leaseCurrent: () => holdsCurrentV3WriterLease(dirname(commitsDbPath)),
     }
     : undefined;
   let joinTried = false;

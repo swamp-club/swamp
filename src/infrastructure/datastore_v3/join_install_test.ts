@@ -237,35 +237,46 @@ for (const refusal of refusals) {
   });
 }
 
-Deno.test("SqliteReadModel.installJoin: a refusal is a JoinInstallRefusedError, and no write lands after it", async () => {
-  await withFreshReadModel(async ({ dir, repoDir, readModel }) => {
-    const many: Row[] = Array.from({ length: 40 }, (_, i) => ({
-      key: `outputs/o-${i}.yaml`,
-      bytes: `o ${i}`,
-    }));
-    async function* failing(): AsyncGenerator<JoinFileEntry> {
-      yield* entries(many.slice(0, 30));
-      throw new JoinInstallRefusedError("the stream broke");
-    }
-    await assertRejects(
-      () =>
-        readModel.installJoin(
-          { ...source(dir, many), files: failing() },
-          signal(),
-        ),
-      JoinInstallRefusedError,
-    );
-    const count = async () => {
-      let n = 0;
-      for await (const _ of Deno.readDir(join(repoDir, ".swamp", "outputs"))) {
-        n++;
+Deno.test("SqliteReadModel.installJoin: a refusal is a JoinInstallRefusedError, and takes back every file and directory it made", async () => {
+  for (const kept of [false, true]) {
+    await withFreshReadModel(async ({ dir, repoDir, readModel }) => {
+      const many: Row[] = Array.from({ length: 40 }, (_, i) => ({
+        key: `outputs/o-${i}.yaml`,
+        bytes: `o ${i}`,
+      }));
+      const outputs = join(repoDir, ".swamp", "outputs");
+      if (kept) {
+        // a directory that was there first, and a file of its own
+        await Deno.mkdir(outputs, { recursive: true });
+        await Deno.writeTextFile(join(outputs, "mine.txt"), "mine");
       }
-      return n;
-    };
-    const after = await count();
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    assertEquals(await count(), after, "writes settled before the refusal");
-  });
+      async function* failing(): AsyncGenerator<JoinFileEntry> {
+        yield* entries(many.slice(0, 30));
+        throw new JoinInstallRefusedError("the stream broke");
+      }
+      await assertRejects(
+        () =>
+          readModel.installJoin(
+            { ...source(dir, many), files: failing() },
+            signal(),
+          ),
+        JoinInstallRefusedError,
+      );
+      const left = async () => {
+        const names: string[] = [];
+        try {
+          for await (const entry of Deno.readDir(outputs)) {
+            names.push(entry.name);
+          }
+        } catch (error) {
+          if (!(error instanceof Deno.errors.NotFound)) throw error;
+          return undefined;
+        }
+        return names;
+      };
+      assertEquals(await left(), kept ? ["mine.txt"] : undefined);
+    });
+  }
 });
 
 Deno.test("ReadModelState.installJoinFrom: refuses another schema and a state that is not fresh", async () => {

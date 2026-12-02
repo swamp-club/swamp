@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { join } from "@std/path";
+import { join, resolve } from "@std/path";
 import { getSwampLogger } from "../logging/logger.ts";
 import { writeFileDurably } from "./atomic_stream_write.ts";
 import { withSpan } from "../tracing/tracer.ts";
@@ -33,6 +33,7 @@ import type { ServeDatastoreClient } from "./serve_datastore_client.ts";
 import type { ServeUpstreamState } from "./serve_upstream_state.ts";
 import type { SqliteCommitStore } from "./sqlite_commit_store.ts";
 import type { JoinFileEntry, SqliteReadModel } from "./sqlite_read_model.ts";
+import { V3WriterBusyError } from "./v3_writer_lock.ts";
 
 const logger = getSwampLogger(["datastore", "v3", "serve"]);
 
@@ -67,6 +68,8 @@ export interface JoinSnapshotPorts {
   readonly outboxEmpty: () => Promise<boolean>;
   /** the copy's writer lease, taken before the read model's section */
   readonly lockCopy: () => Promise<() => Promise<void>>;
+  /** false once another writer took the lease over */
+  readonly leaseCurrent: () => boolean;
 }
 
 export type JoinOutcome =
@@ -77,6 +80,9 @@ const joinsInProcess = processRuntimeSlot(() =>
   new Map<string, Promise<JoinOutcome>>()
 );
 
+/** copies this runtime is installing into: their marker is never a crash */
+const installingInProcess = processRuntimeSlot(() => new Set<string>());
+
 /**
  * a brand-new copy installs serve's join snapshot for its caller instead of
  * paging the base and rebuilding; anything short of a whole install leaves the
@@ -86,7 +92,8 @@ export function joinFromSnapshot(
   ports: JoinSnapshotPorts,
   signal: AbortSignal,
 ): Promise<JoinOutcome> {
-  const running = joinsInProcess().get(ports.copyDir);
+  const key = resolve(ports.copyDir);
+  const running = joinsInProcess().get(key);
   if (running !== undefined) return running;
   const join = withSpan(
     "swamp.datastore.v3.join_snapshot",
@@ -101,8 +108,8 @@ export function joinFromSnapshot(
       });
       return outcome;
     },
-  ).finally(() => joinsInProcess().delete(ports.copyDir));
-  joinsInProcess().set(ports.copyDir, join);
+  ).finally(() => joinsInProcess().delete(key));
+  joinsInProcess().set(key, join);
   return join;
 }
 
@@ -129,12 +136,8 @@ async function joinOnce(
   signal: AbortSignal,
 ): Promise<JoinOutcome> {
   const marker = join(ports.copyDir, JOIN_INSTALL_MARKER);
-  if (await exists(marker)) {
-    // a crash part way: whatever went in is replayed over from the copy
-    ports.readModel.markReplayPending();
-    await Deno.remove(marker);
-    return { installed: false, reason: "an earlier install was cut short" };
-  }
+  const judged = await judgeMarker(ports, marker);
+  if (judged !== undefined) return judged;
   const notFresh = await fresh(ports);
   if (notFresh !== undefined) return { installed: false, reason: notFresh };
   let manifest: JoinSnapshotManifest;
@@ -162,7 +165,18 @@ async function joinOnce(
       if (signal.aborted) throw error;
       return { installed: false, reason: describe(error) };
     }
-    const release = await ports.lockCopy();
+    let release: () => Promise<void>;
+    try {
+      release = await ports.lockCopy();
+    } catch (error) {
+      if (!(error instanceof V3WriterBusyError)) throw error;
+      // another writer holds the copy for longer than a join waits
+      logger.debug`Not installing serve's join snapshot: ${error}`;
+      return { installed: false, reason: "the copy is busy" };
+    }
+    const installing = installingInProcess();
+    const key = resolve(ports.copyDir);
+    installing.add(key);
     try {
       const raced = await fresh(ports);
       if (raced !== undefined) return { installed: false, reason: raced };
@@ -183,6 +197,9 @@ async function joinOnce(
           catalogDb: join(staging, "catalog.sqlite"),
           files: stagedFiles(join(staging, "files.gz")),
         }, signal);
+        if (!ports.leaseCurrent()) {
+          throw new Error("another writer took the copy's lease over");
+        }
         // last: until the copy holds commits, a failure leaves a fresh join
         await ports.commitStore.installJoinCopy(
           join(staging, "commits.sqlite"),
@@ -202,10 +219,43 @@ async function joinOnce(
         return { installed: false, reason: describe(error) };
       }
     } finally {
+      installing.delete(key);
       await release();
     }
   } finally {
     await Deno.remove(staging, { recursive: true }).catch(() => {});
+  }
+}
+
+/**
+ * a marker is judged only under the copy's lease: one another process is
+ * installing behind is waited out, and one no live holder keeps is a crash
+ */
+async function judgeMarker(
+  ports: JoinSnapshotPorts,
+  marker: string,
+): Promise<JoinOutcome | undefined> {
+  if (!await exists(marker)) return undefined;
+  if (installingInProcess().has(resolve(ports.copyDir))) {
+    return { installed: false, reason: "this process is installing a join" };
+  }
+  let release: () => Promise<void>;
+  try {
+    release = await ports.lockCopy();
+  } catch (error) {
+    if (!(error instanceof V3WriterBusyError)) throw error;
+    // never judged: a replay over a live install costs only a replay
+    ports.readModel.markReplayPending();
+    return { installed: false, reason: "an install holds the copy" };
+  }
+  try {
+    if (!await exists(marker)) return undefined;
+    // a crash part way: whatever went in is replayed over from the copy
+    ports.readModel.markReplayPending();
+    await Deno.remove(marker);
+    return { installed: false, reason: "an earlier install was cut short" };
+  } finally {
+    await release();
   }
 }
 

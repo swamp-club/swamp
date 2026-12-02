@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { statfs } from "node:fs/promises";
 import { join } from "@std/path";
 import { walk } from "@std/fs";
 import { TranscriptRecorder } from "../domain/datastore_v3/access_transcript.ts";
@@ -58,8 +59,21 @@ export const JOIN_TEMPLATES_DIR = "_join_templates";
 /** env: the disk join templates may use, in bytes; 0 builds none */
 export const JOIN_TEMPLATES_BYTES_ENV = "SWAMP_SERVE_JOIN_TEMPLATES_BYTES";
 
-/** small serve disks keep room */
+/** the least a store's templates are given, however small the store */
 export const DEFAULT_JOIN_TEMPLATES_BYTES = 2 * 1024 * 1024 * 1024;
+
+/**
+ * one template measured 2.6 times its store (checkout copy plus artifact); a
+ * refresh holds a new artifact beside the old one
+ */
+const TEMPLATE_STORE_RATIO = 2.75;
+
+/** templates leave the disk this much free, a tenth of it at most this */
+const MIN_FREE_BYTES = 5 * 1024 * 1024 * 1024;
+const MAX_RESERVE_BYTES = 20 * 1024 * 1024 * 1024;
+
+/** a refused size is tried again once the budget grows past it by this */
+const BUDGET_RETRY_GROWTH = 1.1;
 
 export const JOIN_TEMPLATES_MAX = 4;
 
@@ -74,16 +88,49 @@ const MAX_QUEUED_BUILDS = 8;
 /** an artifact this many commits behind its template is written again */
 const ARTIFACT_STALE_COMMITS = 200;
 
-export function joinTemplatesBytes(): number {
+/** undefined when unset: the budget then follows serve's store */
+export function joinTemplatesBytes(): number | undefined {
   const raw = Deno.env.get(JOIN_TEMPLATES_BYTES_ENV);
-  if (raw === undefined || raw.trim() === "") {
-    return DEFAULT_JOIN_TEMPLATES_BYTES;
-  }
+  if (raw === undefined || raw.trim() === "") return undefined;
   const bytes = Number(raw);
   if (!Number.isSafeInteger(bytes) || bytes < 0) {
     logger
-      .warn`${JOIN_TEMPLATES_BYTES_ENV} must be a whole number of bytes; using ${DEFAULT_JOIN_TEMPLATES_BYTES}`;
-    return DEFAULT_JOIN_TEMPLATES_BYTES;
+      .warn`${JOIN_TEMPLATES_BYTES_ENV} must be a whole number of bytes; the budget follows serve's store instead`;
+    return undefined;
+  }
+  return bytes;
+}
+
+export interface DiskSpace {
+  readonly free: number;
+  readonly total: number;
+}
+
+/** the volume holding `path`; undefined where it cannot be read */
+export async function diskSpaceOf(
+  path: string,
+): Promise<DiskSpace | undefined> {
+  try {
+    const space = await statfs(path);
+    return {
+      free: Number(space.bavail) * Number(space.bsize),
+      total: Number(space.blocks) * Number(space.bsize),
+    };
+  } catch (error) {
+    logger.debug`The disk's free space could not be read: ${error}`;
+    return undefined;
+  }
+}
+
+/** a SQLite file and its write-ahead log */
+export async function databaseBytes(path: string): Promise<number> {
+  let bytes = 0;
+  for (const file of [path, `${path}-wal`]) {
+    try {
+      bytes += (await Deno.lstat(file)).size;
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
   }
   return bytes;
 }
@@ -94,7 +141,12 @@ export interface JoinTemplatesOptions {
   readonly namespace: string;
   /** names the copy; never dialled */
   readonly serverUrl: string;
-  readonly diskBytes: number;
+  /** set by the env; 0 builds none; unset follows the store */
+  readonly diskBytes?: number;
+  /** serve's store on disk, which the default budget follows */
+  readonly storeBytes?: () => Promise<number>;
+  /** the volume the templates live on; undefined when it cannot be read */
+  readonly diskSpace?: () => Promise<DiskSpace | undefined>;
   readonly maxTemplates?: number;
   readonly refreshMs?: number;
   /** builds run only while this node may answer joins */
@@ -136,8 +188,12 @@ export class JoinTemplates implements JoinSnapshotSource {
   readonly #versions: TemplateVersions;
   readonly #queue = new Map<string, HttpCaller>();
   readonly #stopping = new AbortController();
-  /** a build came out over budget at this point; none is tried again before it moves */
-  #overBudgetAt: number | undefined;
+  /**
+   * a build came out over budget: none is tried again at its point until the
+   * budget grows past what it needed
+   */
+  #overBudget: { readonly point: number; readonly needed: number } | undefined;
+  #lastBudget = 0;
   #wake: (() => void) | undefined;
   #loop: Promise<void> | undefined;
   #next = 0;
@@ -167,7 +223,7 @@ export class JoinTemplates implements JoinSnapshotSource {
   }
 
   get enabled(): boolean {
-    return this.#options.diskBytes > 0;
+    return this.#options.diskBytes !== 0;
   }
 
   async start(): Promise<void> {
@@ -207,7 +263,11 @@ export class JoinTemplates implements JoinSnapshotSource {
       if (template !== undefined) template.lastUsed = this.#now();
       return version.manifest;
     }
-    if (this.#overBudgetAt !== request.compactionPoint) {
+    const refused = this.#overBudget;
+    if (
+      refused === undefined || refused.point !== request.compactionPoint ||
+      this.#lastBudget >= refused.needed * BUDGET_RETRY_GROWTH
+    ) {
       this.askFor(request.caller);
     }
     return undefined;
@@ -287,6 +347,8 @@ export class JoinTemplates implements JoinSnapshotSource {
       const checkout = join(this.#options.root, id);
       const started = performance.now();
       const point = await this.#options.compactionPoint();
+      // measured before the build, whose own bytes the free space then lacks
+      const budget = await this.#budget();
       let template: JoinTemplate | undefined;
       let version: TemplateVersion | undefined;
       try {
@@ -329,19 +391,22 @@ export class JoinTemplates implements JoinSnapshotSource {
           "swamp.serve.join_templates.questions": version.transcript.size,
           "swamp.serve.join_templates.bytes": entry.bytes,
         });
-        if (entry.bytes > this.#options.diskBytes) {
+        span.setAttributes({
+          "swamp.serve.join_templates.budget": budget.bytes,
+        });
+        if (entry.bytes > budget.bytes) {
           logger
-            .warn`A join template needs ${entry.bytes} bytes, more than ${JOIN_TEMPLATES_BYTES_ENV} allows (${this.#options.diskBytes}); members load serve's base until serve folds again`;
-          this.#overBudgetAt = point;
+            .warn`A join template needs ${entry.bytes} bytes, more than the ${budget.bytes} join templates may use (${budget.how}); new members load serve's base. Set ${JOIN_TEMPLATES_BYTES_ENV} to allow more.`;
+          this.#overBudget = { point, needed: entry.bytes };
           await runtime.run(() => opened.close()).catch(() => {});
           await Deno.remove(checkout, { recursive: true }).catch(() => {});
           await Deno.remove(version.dir, { recursive: true }).catch(() => {});
           return;
         }
-        this.#overBudgetAt = undefined;
+        this.#overBudget = undefined;
         this.#templates.set(id, entry);
         this.#versions.publish(version);
-        await this.#evict();
+        await this.#evict(budget.bytes);
       } catch (error) {
         const opened = template;
         if (opened !== undefined) {
@@ -408,7 +473,7 @@ export class JoinTemplates implements JoinSnapshotSource {
         await this.#discard(entry);
       }
     }
-    await this.#evict();
+    await this.#evict((await this.#budget()).bytes);
   }
 
   async #refresh(
@@ -440,13 +505,56 @@ export class JoinTemplates implements JoinSnapshotSource {
       await sizeOf(version.dir);
   }
 
-  async #evict(): Promise<void> {
+  /** what templates may hold now, and what set it */
+  async #budget(): Promise<{ bytes: number; how: string }> {
+    const set = this.#options.diskBytes;
+    let bytes: number;
+    let how: string;
+    if (set !== undefined) {
+      bytes = set;
+      how = `set by ${JOIN_TEMPLATES_BYTES_ENV}`;
+    } else {
+      const store = await this.#options.storeBytes?.() ?? 0;
+      const max = this.#options.maxTemplates ?? JOIN_TEMPLATES_MAX;
+      bytes = Math.max(
+        DEFAULT_JOIN_TEMPLATES_BYTES,
+        Math.ceil(max * TEMPLATE_STORE_RATIO * store),
+      );
+      how = `room for ${max} templates of a ${store}-byte store`;
+    }
+    const space = await this.#options.diskSpace?.();
+    if (space !== undefined) {
+      const reserve = Math.max(
+        MIN_FREE_BYTES,
+        Math.min(space.total * 0.1, MAX_RESERVE_BYTES),
+      );
+      // the templates' own bytes are theirs, so filling the disk never shrinks it
+      const cap = space.free + this.#heldBytes() - reserve;
+      if (cap < bytes) {
+        bytes = Math.max(0, Math.floor(cap));
+        how = `capped by the disk's free space`;
+      }
+    }
+    this.#lastBudget = bytes;
+    return { bytes, how };
+  }
+
+  #heldBytes(): number {
+    let bytes = this.#versions.retiredHeldBytes();
+    for (const template of this.#templates.values()) bytes += template.bytes;
+    return bytes;
+  }
+
+  async #evict(budget: number): Promise<void> {
     const max = this.#options.maxTemplates ?? JOIN_TEMPLATES_MAX;
     const total = () =>
       [...this.#templates.values()].reduce((sum, t) => sum + t.bytes, 0);
     while (
       this.#templates.size > max ||
-      (this.#templates.size > 0 && total() > this.#options.diskBytes)
+      // a download's hold on a retired version is passing: it never empties the cache
+      (this.#templates.size > 1 &&
+        total() > budget - this.#versions.retiredHeldBytes()) ||
+      (this.#templates.size === 1 && total() > budget)
     ) {
       const oldest = [...this.#templates.values()].sort((a, b) =>
         a.lastUsed - b.lastUsed

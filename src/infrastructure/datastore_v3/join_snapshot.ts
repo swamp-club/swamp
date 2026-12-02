@@ -331,34 +331,61 @@ export async function* readJoinFiles(
   }
 }
 
-class ByteReader {
+/** reads a stream in takes, copying each byte once however chunks fall */
+export class ByteReader {
   readonly #reader: ReadableStreamDefaultReader<Uint8Array>;
-  #buffer = new Uint8Array(0);
+  #chunks: Uint8Array[] = [];
+  /** the chunk being read, and how far into it */
+  #head = 0;
+  #offset = 0;
+  #buffered = 0;
   #done = false;
+  readonly #copied?: (bytes: number) => void;
 
-  constructor(stream: ReadableStream<Uint8Array>) {
+  constructor(
+    stream: ReadableStream<Uint8Array>,
+    copied?: (bytes: number) => void,
+  ) {
     this.#reader = stream.getReader();
+    this.#copied = copied;
   }
 
   /** undefined at a clean end, before any byte of the take */
   async take(n: number): Promise<Uint8Array | undefined> {
-    while (this.#buffer.length < n && !this.#done) {
+    while (this.#buffered < n && !this.#done) {
       const { value, done } = await this.#reader.read();
       if (done) {
         this.#done = true;
         break;
       }
-      const joined = new Uint8Array(this.#buffer.length + value.length);
-      joined.set(this.#buffer);
-      joined.set(value, this.#buffer.length);
-      this.#buffer = joined;
+      if (value.length === 0) continue;
+      this.#chunks.push(value);
+      this.#buffered += value.length;
     }
-    if (this.#buffer.length === 0 && this.#done) return undefined;
-    if (this.#buffer.length < n) {
+    if (this.#buffered === 0 && this.#done) return undefined;
+    if (this.#buffered < n) {
       throw new Error("A join snapshot's files part ends mid-entry");
     }
-    const out = this.#buffer.slice(0, n);
-    this.#buffer = this.#buffer.subarray(n);
+    // allocated only once the bytes are here, so a lying size costs nothing
+    const out = new Uint8Array(n);
+    let filled = 0;
+    while (filled < n) {
+      const chunk = this.#chunks[this.#head];
+      const count = Math.min(n - filled, chunk.length - this.#offset);
+      out.set(chunk.subarray(this.#offset, this.#offset + count), filled);
+      this.#copied?.(count);
+      filled += count;
+      this.#offset += count;
+      if (this.#offset === chunk.length) {
+        this.#head++;
+        this.#offset = 0;
+      }
+    }
+    this.#buffered -= n;
+    if (this.#head > 1024 || this.#head === this.#chunks.length) {
+      this.#chunks = this.#chunks.slice(this.#head);
+      this.#head = 0;
+    }
     return out;
   }
 

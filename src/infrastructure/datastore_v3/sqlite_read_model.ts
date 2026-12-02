@@ -1196,6 +1196,10 @@ export class SqliteReadModel implements ReadModel {
     const directories = new Set<string>();
     const written = new Map<string, string[]>();
     const recorded: WrittenFile[] = [];
+    // what this install made, so a failure takes back only its own
+    const created: { path: string; dev: number; ino: number | null }[] = [];
+    const made: string[] = [];
+    const roots = new Map<string, Promise<void>>();
     const claim = (path: string) => {
       const key = foldSpelling(path);
       const held = folded.get(key);
@@ -1214,6 +1218,7 @@ export class SqliteReadModel implements ReadModel {
         claim(dir);
         try {
           await Deno.mkdir(dir);
+          made.push(dir);
         } catch (error) {
           if (!(error instanceof Deno.errors.AlreadyExists)) throw error;
           const info = await Deno.lstat(dir);
@@ -1251,13 +1256,29 @@ export class SqliteReadModel implements ReadModel {
         );
       }
       assertContainedPath(entry.key, root);
-      await Deno.mkdir(root, { recursive: true });
+      let rooted = roots.get(root);
+      if (rooted === undefined) {
+        rooted = (async () => {
+          try {
+            await Deno.lstat(root);
+            return;
+          } catch (error) {
+            if (!(error instanceof Deno.errors.NotFound)) throw error;
+          }
+          await Deno.mkdir(root, { recursive: true });
+          made.push(root);
+        })();
+        roots.set(root, rooted);
+      }
+      await rooted;
       const segments = entry.key.split("/");
       await ensureDirectories(root, segments.slice(0, -1));
       const path = join(root, ...segments);
       claim(path);
       const file = await Deno.open(path, { write: true, createNew: true });
       try {
+        const opened = await file.stat();
+        created.push({ path, dev: opened.dev, ino: opened.ino });
         await writeAllBytes(file, entry.bytes);
         if (expect.access !== undefined && Deno.build.os !== "windows") {
           const created = (await file.stat()).mode ?? 0o666;
@@ -1290,33 +1311,38 @@ export class SqliteReadModel implements ReadModel {
     const inFlight = new Set<Promise<void>>();
     let failure: unknown;
     try {
-      for await (const entry of files) {
-        signal.throwIfAborted();
-        if (failure !== undefined) break;
-        // a directory a pooled write is still making is made once, by it
-        const settle = write(entry).catch((error) => {
-          failure ??= error;
-        }).finally(() => inFlight.delete(settle));
-        inFlight.add(settle);
-        if (inFlight.size >= JOIN_WRITE_POOL) await Promise.race(inFlight);
+      try {
+        for await (const entry of files) {
+          signal.throwIfAborted();
+          if (failure !== undefined) break;
+          // a directory a pooled write is still making is made once, by it
+          const settle = write(entry).catch((error) => {
+            failure ??= error;
+          }).finally(() => inFlight.delete(settle));
+          inFlight.add(settle);
+          if (inFlight.size >= JOIN_WRITE_POOL) await Promise.race(inFlight);
+        }
+      } finally {
+        // no write outlives the install, whatever ended the stream
+        await Promise.allSettled(inFlight);
       }
-    } finally {
-      // no write outlives the install, whatever ended the stream
-      await Promise.allSettled(inFlight);
+      if (failure !== undefined) throw failure;
+      if (expected.size > 0) {
+        throw new JoinInstallRefusedError(
+          `the join's files lack ${expected.size} the state shows present`,
+        );
+      }
+      let count = 0;
+      for (const [namespace, keys] of written) {
+        this.#state.recordJoinFilesWritten(namespace, keys, boot);
+        count += keys.length;
+      }
+      if (recorded.length > 0) this.#state.recordWrittenFiles(recorded);
+      return count;
+    } catch (error) {
+      await takeBackJoinFiles(created, made);
+      throw error;
     }
-    if (failure !== undefined) throw failure;
-    if (expected.size > 0) {
-      throw new JoinInstallRefusedError(
-        `the join's files lack ${expected.size} the state shows present`,
-      );
-    }
-    let count = 0;
-    for (const [namespace, keys] of written) {
-      this.#state.recordJoinFilesWritten(namespace, keys, boot);
-      count += keys.length;
-    }
-    if (recorded.length > 0) this.#state.recordWrittenFiles(recorded);
-    return count;
   }
 
   /** read before a replay, for removeNoLongerShown after it */
@@ -8238,4 +8264,26 @@ function pendingChangeOf(
 ): PendingChange | undefined {
   return pending.changeOf(namespace, key) ??
     pending.changeOf(namespace, key.normalize("NFC"));
+}
+
+/**
+ * a failed install's own files and directories: a file is removed only while
+ * it is still the one it created, a directory only while empty
+ */
+async function takeBackJoinFiles(
+  created: readonly { path: string; dev: number; ino: number | null }[],
+  made: readonly string[],
+): Promise<void> {
+  for (const file of created) {
+    try {
+      const info = await Deno.lstat(file.path);
+      if (info.dev !== file.dev || info.ino !== file.ino) continue;
+      await Deno.remove(file.path);
+    } catch (error) {
+      logger.debug`A join install could not take back ${file.path}: ${error}`;
+    }
+  }
+  for (const dir of [...made].sort((a, b) => b.length - a.length)) {
+    await Deno.remove(dir).catch(() => {});
+  }
 }

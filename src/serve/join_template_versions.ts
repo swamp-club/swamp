@@ -164,6 +164,18 @@ export class TemplateVersions {
     }
   }
 
+  /** bytes of retired versions a download still reads */
+  retiredHeldBytes(): number {
+    let bytes = 0;
+    for (const kept of this.#kept.values()) {
+      if (!kept.retired || kept.holds === 0) continue;
+      for (const part of Object.values(kept.version.manifest.parts)) {
+        bytes += part.size;
+      }
+    }
+    return bytes;
+  }
+
   /** every drop this started, for a stop to await */
   async drained(): Promise<void> {
     while (this.#dropping.size > 0) await Promise.all([...this.#dropping]);

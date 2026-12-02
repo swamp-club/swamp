@@ -21,6 +21,7 @@ import { assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
 import {
+  ByteReader,
   JOIN_SNAPSHOT_FORMAT,
   JOIN_SNAPSHOT_PARTS,
   JoinManifestError,
@@ -228,4 +229,44 @@ Deno.test("JOIN_INSTALL_POLICY: names every table of the read model's state", as
   } finally {
     await Deno.remove(dir, { recursive: true }).catch(() => {});
   }
+});
+
+function chunked(bytes: Uint8Array, size: number, empties = false) {
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (let at = 0; at < bytes.length; at += size) {
+        if (empties) controller.enqueue(new Uint8Array(0));
+        controller.enqueue(bytes.subarray(at, at + size));
+      }
+      controller.close();
+    },
+  });
+}
+
+Deno.test("ByteReader: a 64 MiB entry in 4 KiB chunks is copied once, byte for byte", async () => {
+  const size = 64 * 1024 * 1024;
+  const bytes = new Uint8Array(size);
+  for (let i = 0; i < size; i += 4093) bytes[i] = i % 251;
+  let copied = 0;
+  const reader = new ByteReader(chunked(bytes, 4096), (n) => copied += n);
+  const out = await reader.need(size);
+  assertEquals(copied, size);
+  assertEquals(out.length, size);
+  assertEquals(out[size - 1], bytes[size - 1]);
+  assertEquals(out[4093 * 7], bytes[4093 * 7]);
+  assertEquals(await reader.take(1), undefined);
+});
+
+Deno.test("ByteReader: empty chunks, a take of nothing, a clean end and an end mid-entry", async () => {
+  const bytes = new Uint8Array([1, 2, 3, 4, 5]);
+  const reader = new ByteReader(chunked(bytes, 2, true));
+  assertEquals(await reader.take(0), new Uint8Array(0));
+  assertEquals(await reader.need(3), new Uint8Array([1, 2, 3]));
+  assertEquals(await reader.need(2), new Uint8Array([4, 5]));
+  assertEquals(await reader.take(4), undefined, "a clean end");
+  const short = new ByteReader(chunked(bytes, 2));
+  await assertRejects(() => short.need(6), Error, "ends mid-entry");
+  const cancelled = new ByteReader(chunked(bytes, 1));
+  await cancelled.need(1);
+  await cancelled.cancel();
 });

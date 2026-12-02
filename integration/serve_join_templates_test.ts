@@ -23,7 +23,7 @@ import { join } from "@std/path";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { clearServeUnreachableLatches } from "../src/infrastructure/datastore_v3/serve_datastore_client.ts";
-import { JoinTemplates } from "../src/serve/join_templates.ts";
+import { type DiskSpace, JoinTemplates } from "../src/serve/join_templates.ts";
 import { currentProcessRuntime } from "../src/infrastructure/runtime/process_runtime.ts";
 import {
   type Server,
@@ -84,6 +84,8 @@ async function withTemplates(
     readonly artifactStaleCommits?: number;
     /** the log serve says it keeps, when not its own */
     readonly logId?: () => string | undefined;
+    /** no budget set: it follows the store, capped by this disk */
+    readonly diskSpace?: () => Promise<DiskSpace | undefined>;
   } = {},
 ): Promise<void> {
   answeredOutsideServe = 0;
@@ -111,7 +113,12 @@ async function withTemplates(
             root: join(root, "templates"),
             namespace: "",
             serverUrl: "http://join-template.invalid",
-            diskBytes: limits.diskBytes ?? Number.MAX_SAFE_INTEGER,
+            ...(limits.diskSpace !== undefined
+              ? {
+                diskSpace: limits.diskSpace,
+                storeBytes: () => Promise.resolve(0),
+              }
+              : { diskBytes: limits.diskBytes ?? Number.MAX_SAFE_INTEGER }),
             ...(limits.maxTemplates === undefined
               ? {}
               : { maxTemplates: limits.maxTemplates }),
@@ -233,6 +240,30 @@ Deno.test({
         timeoutMs: 60_000,
       });
     }, { logId: () => reset });
+  },
+});
+
+Deno.test({
+  name:
+    "join templates: with no budget set, a disk short of free space keeps no template, and one with room again builds it (swamp-club#5316)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const GiB = 1024 * 1024 * 1024;
+    let free = GiB;
+    await withTemplates(async (server, root, templates) => {
+      await joined(server, root, "bob-first", "bob-token");
+      await waitFor(() => templates().built === 1, "bob's build", {
+        timeoutMs: 60_000,
+      });
+      assertEquals(templates().size, 0, "under the reserve, nothing is kept");
+      // the disk has room again: the next join builds and keeps one
+      free = 100 * GiB;
+      await joined(server, root, "bob-second", "bob-token");
+      await waitFor(() => templates().size === 1, "bob's template", {
+        timeoutMs: 60_000,
+      });
+    }, { diskSpace: () => Promise.resolve({ free, total: 200 * GiB }) });
   },
 });
 
