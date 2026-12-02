@@ -1024,7 +1024,7 @@ function offlineRefusalFor(partition: PartitionKey): Error {
  * the entries still queued for serve, oldest first, each with the keys a commit
  * other than this checkout's own landed offline ones changed after its base
  */
-async function queuedOverlayOf(
+export async function queuedOverlayOf(
   commitStore: Pick<SqliteCommitStore, "landedSeq" | "readPartition">,
   outbox: SqliteCommitOutbox,
   namespace: string,
@@ -1036,7 +1036,8 @@ async function queuedOverlayOf(
     if (commit.namespace !== namespace || entry.abandonedAt !== undefined) {
       continue;
     }
-    if (entry.state !== undefined && entry.state !== "offline") continue;
+    // a prepared entry may still drop until outbox recovery settles it
+    if (entry.state !== "offline") continue;
     if (
       await commitStore.landedSeq(namespace, commit.partition, commit.txnId) !==
         undefined

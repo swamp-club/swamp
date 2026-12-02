@@ -154,6 +154,11 @@ export async function queuedEntry(
         }),
       );
     }
+    // the version's catalog row, as a real save's commit carries it
+    ops.push(dataVersionOp({
+      key: RecordKey.create(`${nameDir(name)}/${version}/metadata.yaml`),
+      metadata: metadata(name, version) as never,
+    }));
     ops.push(
       await putOp({
         intent: intent(name, version),
@@ -271,6 +276,29 @@ export async function pinQueued(
   } finally {
     await readModel.close();
   }
+}
+
+/** a read model that shows queued writes again after recovery, as a checkout's does */
+export function recoveringReadModel(
+  env: V3Env,
+  entries: readonly OutboxEntry[],
+  foreignOf: (entry: OutboxEntry) => ReadonlySet<string> | "all" = () =>
+    new Set(),
+): SqliteReadModel {
+  return env.openReadModel({
+    queuedOverlay: (namespace) =>
+      Promise.resolve(
+        entries
+          .filter((entry) =>
+            entry.commit.namespace === namespace &&
+            entry.abandonedAt === undefined && entry.state === "offline"
+          )
+          .map((entry) => ({
+            commit: entry.commit,
+            foreignKeys: foreignOf(entry),
+          })),
+      ),
+  });
 }
 
 export function recoverOptions(

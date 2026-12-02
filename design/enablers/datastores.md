@@ -6715,8 +6715,10 @@ leave every checkout with the same records.
   (swamp-club#5316).* A command that ends with writes queued offline keeps
   its touched scopes until its outbox entries land, and it has no marker any
   more. When recovery can read every outbox entry, it is handed every
-  instance a marker names and the writes still pending: entries offline or
-  prepared and not abandoned, last change per key in outbox order. A row of
+  instance a marker names and the writes still pending: entries marked
+  offline and not abandoned, last change per key in outbox order. A prepared
+  entry is not pending: it may still drop until outbox recovery settles it,
+  and a read-only command recovers before any outbox recovery runs. A row of
   an instance no marker names has ended and is never waited on; a row with
   no instance, or of an instance first seen after the markers were judged,
   is still taken as live, and a dead writer's own rows never are. Within the
@@ -6727,10 +6729,9 @@ leave every checkout with the same records.
   restored or removed as before. The dead writer's walk also checks the
   queued keys under its scopes, since a queued file it removed is on no disk
   and in no state. A name it touched is re-projected and its `latest` marker
-  checked whoever wrote it, so the name reads as the read model applied it
-  until the flush lands the queued version; until then that version's
-  directory still lists and reads with `--version`, as any queued write's
-  does before its flush. A queued name it never touched stays as the offline
+  checked whoever wrote it, so the name reads as the read model applied it;
+  the queued overlay below then shows its queued version again, unless that
+  is hidden. A queued name it never touched stays as the offline
   command left it. Recovery never writes a byte a commit or a queued entry
   does not hold. A queued file whose chunks are not in this checkout waits
   (`PendingContentUnavailableError`): every other name is recovered, the
@@ -9580,7 +9581,7 @@ twice.
   interrupted-writer recovery, which sweeps the data names the flush journaled.
 - **A recovery shows the checkout's own queued writes again.** Every read-model
   recovery, targeted or full, ends by re-projecting the outbox's still-queued
-  entries (offline or pending, not abandoned, not landed) in outbox order: each
+  entries (marked offline, not abandoned, not landed) in outbox order: each
   key's queued bytes and the entry's catalog rows (`projectCatalog`, per commit,
   no seq filter), with no applied or ownership row, so a landing catch-up
   replaces them with serve's commit (swamp-club#5331). Without it a dropped

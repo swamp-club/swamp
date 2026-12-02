@@ -29,9 +29,10 @@ export interface PendingChange {
 }
 
 /**
- * what the outbox has yet to land: entries still offline or prepared, whatever
- * their writer, in the order the flush sends them; rejected, quarantined and
- * abandoned entries never land, so they are not pending
+ * what the outbox has yet to land: entries marked offline, whatever their
+ * writer, in the order the flush sends them; a prepared entry may still drop
+ * until outbox recovery settles it, and rejected, quarantined and abandoned
+ * entries never land, so none of those is pending
  */
 export class PendingWrites {
   readonly #changes = new Map<string, PendingChange>();
@@ -48,8 +49,7 @@ export class PendingWrites {
     const pending = new PendingWrites();
     const landing = entries
       .filter((entry) =>
-        entry.abandonedAt === undefined &&
-        (entry.state === undefined || entry.state === "offline")
+        entry.abandonedAt === undefined && entry.state === "offline"
       )
       .sort((a, b) => a.sequence - b.sequence);
     for (const entry of landing) {

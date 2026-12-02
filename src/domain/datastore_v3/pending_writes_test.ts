@@ -60,7 +60,7 @@ async function entry(
 
 const key = (name: string) => dataKey(name, 1).toString();
 
-Deno.test("PendingWrites.of: only offline and prepared entries not given up are pending", async () => {
+Deno.test("PendingWrites.of: only offline entries not given up are pending", async () => {
   const pending = PendingWrites.of([
     await entry(1, [{ name: "offline", text: "o" }]),
     await entry(2, [{ name: "prepared", text: "p" }], { state: undefined }),
@@ -71,8 +71,7 @@ Deno.test("PendingWrites.of: only offline and prepared entries not given up are 
     await entry(5, [{ name: "abandoned", text: "a" }], { abandonedAt: 1 }),
   ]);
   assert(pending.changeOf("", key("offline")) !== undefined);
-  assert(pending.changeOf("", key("prepared")) !== undefined);
-  for (const name of ["rejected", "quarantined", "abandoned"]) {
+  for (const name of ["prepared", "rejected", "quarantined", "abandoned"]) {
     assertEquals(pending.changeOf("", key(name)), undefined, name);
   }
   assert(pending.holdsUnit("unit-1"));

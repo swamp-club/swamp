@@ -41,6 +41,7 @@ import {
   PARTITION,
   pinQueued,
   queuedEntry,
+  recoveringReadModel,
   recoverOptions,
   recoverPath,
   repoData,
@@ -101,10 +102,21 @@ Deno.test({
             const { env, root } = checkout;
             const entries: OutboxEntry[] = [];
             let seq = NAMES.length;
+            // what the overlay counts as foreign since each entry's base, as
+            // queuedOverlayOf reads it from the history
+            const foreignSince = new Map<number, Set<string> | "all">();
+            const touchedByOthers = (keys: Iterable<string> | "all") => {
+              for (const [sequence, seen] of foreignSince) {
+                if (seen === "all") continue;
+                if (keys === "all") foreignSince.set(sequence, "all");
+                else for (const key of keys) seen.add(key);
+              }
+            };
             const ended = checkout.writer(ENDED, "unit-ended");
             for (const step of before) {
               if (step.kind === "compact") {
                 await env.store.compactHistory(Number.MAX_SAFE_INTEGER);
+                touchedByOthers("all");
               } else if (step.kind === "foreign") {
                 // another member's commit, caught up, possibly at a version a
                 // queued write already took here
@@ -112,12 +124,18 @@ Deno.test({
                 seq++;
                 const version = await nextVersion(root, step.name) -
                   (entries.length > 0 ? 1 : 0);
-                await env.store.append(
-                  modelCommit(seq, await saveOps(step.name, version), {
+                const ops = await saveOps(step.name, version);
+                const appended = await env.store.append(
+                  modelCommit(seq, ops, {
                     partition: PARTITION,
                     txnId: `foreign-${seq}`,
                   }),
-                ).catch(() => {});
+                ).then(() => true, () => false);
+                if (appended) {
+                  touchedByOthers(
+                    ops.flatMap((op) => "key" in op ? [op.key.toString()] : []),
+                  );
+                }
                 const readModel = env.openReadModel();
                 try {
                   await readModel.catchUp(AbortSignal.timeout(30_000));
@@ -140,6 +158,7 @@ Deno.test({
                     entries.length + 1,
                   ),
                 );
+                foreignSince.set(entries.length, new Set());
               }
             }
             await pinQueued(env, [...NAMES], "unit-ended");
@@ -185,7 +204,11 @@ Deno.test({
               }
             }
 
-            const readModel = env.openReadModel();
+            const readModel = recoveringReadModel(
+              env,
+              entries,
+              (entry) => foreignSince.get(entry.sequence) ?? "all",
+            );
             let applied: Map<string, string>;
             try {
               const run = await recoverPath(
@@ -203,17 +226,42 @@ Deno.test({
               await readModel.close();
             }
             const after = dataFiles(await readTree(root));
-            // every file holds what was there before the cut, or what the read
-            // model applied: never a byte only the cut writer wrote
+            const pending = PendingWrites.of(entries);
+            const shownRows = readCatalog(catalogV3Path(env)).rows;
+            // the overlay decides what it shows; read it from the catalog
+            const shownQueued = (key: string, sha: string): boolean => {
+              const change = pending.changeOf("", key);
+              if (change?.put?.sha256 !== sha) return false;
+              const name = NAMES.find((n) => key.startsWith(`${nameDir(n)}/`));
+              const entry = entries.find((e) => e.sequence === change.sequence);
+              if (name === undefined || entry === undefined) return false;
+              const versions = new Set(
+                entry.commit.ops
+                  .flatMap((op) => op.kind === "put" ? [op] : [])
+                  .map((op) =>
+                    op.key.toString().slice(nameDir(name).length + 1).split(
+                      "/",
+                    )[0]
+                  )
+                  .filter((segment) => /^[0-9]+$/.test(segment))
+                  .map(Number),
+              );
+              return shownRows.some((row) =>
+                row.data_name === name && versions.has(Number(row.version))
+              );
+            };
+            // every file holds what was there before the cut, what the read
+            // model applied, or the latest queued bytes of a name the overlay
+            // showed: never a byte only the cut writer wrote
             for (const [key, sha] of after) {
               assert(
-                sha === snapshot.get(key) || sha === applied.get(key),
-                `${key} holds bytes neither the checkout nor a commit held`,
+                sha === snapshot.get(key) || sha === applied.get(key) ||
+                  shownQueued(key, sha),
+                `${key} holds bytes neither the checkout, a commit nor a shown queued write held`,
               );
               if (sha !== snapshot.get(key)) coverage.rewritten++;
             }
             // a queued write no commit holds keeps the bytes its entry lands
-            const pending = PendingWrites.of(entries);
             for (const entry of entries) {
               for (const op of entry.commit.ops) {
                 if (op.kind !== "put") continue;

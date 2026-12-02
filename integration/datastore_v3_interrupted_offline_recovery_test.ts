@@ -20,7 +20,10 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { BlobRef } from "../src/domain/datastore_v3/blob_ref.ts";
-import type { OutboxEntry } from "../src/domain/datastore_v3/commit_outbox.ts";
+import {
+  type OutboxEntry,
+  outboxKeyOf,
+} from "../src/domain/datastore_v3/commit_outbox.ts";
 import { putOp } from "../src/domain/datastore_v3/op.ts";
 import { RecordKey } from "../src/domain/datastore_v3/record_key.ts";
 import {
@@ -31,7 +34,9 @@ import {
   PendingContentUnavailableError,
   RecoveryDeferredError,
 } from "../src/infrastructure/datastore_v3/sqlite_read_model.ts";
+import { SqliteCommitOutbox } from "../src/infrastructure/datastore_v3/sqlite_commit_outbox.ts";
 import { touchedScopeOf } from "../src/infrastructure/datastore_v3/touched_scope_journal.ts";
+import { queuedOverlayOf } from "../src/infrastructure/datastore_v3/v3_datastore.ts";
 import {
   backdate,
   catalogVersions,
@@ -44,6 +49,7 @@ import {
   PARTITION,
   pinQueued,
   queuedEntry,
+  recoveringReadModel,
   recoverOptions,
   recoverPath,
   repoData,
@@ -71,7 +77,7 @@ Deno.test("interrupted-writer recovery: a command that ended with writes queued 
     await cut.repo.save(MODEL_TYPE, ID, repoData("a"), utf8("a@3 cut"));
     await cut.repo.save(MODEL_TYPE, ID, repoData("c"), utf8("c@2 cut"));
 
-    const readModel = env.openReadModel();
+    const readModel = recoveringReadModel(env, [queued]);
     try {
       const run = await recoverPath(
         readModel,
@@ -85,10 +91,10 @@ Deno.test("interrupted-writer recovery: a command that ended with writes queued 
     assertEquals(await fileText(root, `${nameDir("a")}/3/raw`), null);
     assertEquals(await fileText(root, `${nameDir("c")}/2/raw`), null);
     assertEquals(await fileText(root, `${nameDir("c")}/latest`), "1");
-    // a name both wrote reads as applied; its queued version stays for the flush
-    assertEquals(await fileText(root, `${nameDir("a")}/latest`), "1");
+    // a name both wrote shows its queued version again until the flush lands it
+    assertEquals(await fileText(root, `${nameDir("a")}/latest`), "2");
     assertEquals(await fileText(root, `${nameDir("a")}/2/raw`), "a@2 queued");
-    assertEquals(catalogVersions(env, "a"), { versions: [1], latest: 1 });
+    assertEquals(catalogVersions(env, "a"), { versions: [1, 2], latest: 2 });
     // a queued name the cut writer never touched keeps its queued view
     assertEquals(await fileText(root, `${nameDir("b")}/latest`), "2");
     assertEquals(await fileText(root, `${nameDir("b")}/2/raw`), "b@2 queued");
@@ -120,7 +126,7 @@ Deno.test("interrupted-writer recovery: a queued file the cut writer rewrote get
     await Deno.writeTextFile(raw, "a@2 queued, then half an append");
     await cut.repo.save(MODEL_TYPE, ID, repoData("c"), utf8("c@2 cut"));
 
-    const readModel = env.openReadModel();
+    const readModel = recoveringReadModel(env, [queued]);
     try {
       const run = await recoverPath(
         readModel,
@@ -131,8 +137,8 @@ Deno.test("interrupted-writer recovery: a queued file the cut writer rewrote get
       await readModel.close();
     }
     assertEquals(await fileText(root, `${nameDir("a")}/2/raw`), "a@2 queued");
-    // the name both wrote reads as applied until its entry lands
-    assertEquals(await fileText(root, `${nameDir("a")}/latest`), "1");
+    // the name both wrote shows its queued version again until its entry lands
+    assertEquals(await fileText(root, `${nameDir("a")}/latest`), "2");
     assertEquals(await fileText(root, `${nameDir("c")}/2/raw`), null);
   });
 });
@@ -153,7 +159,7 @@ Deno.test("interrupted-writer recovery: a queued first version keeps its latest 
     const cut = checkout.writer(CUT, "unit-cut");
     await cut.repo.save(MODEL_TYPE, ID, repoData("d"), utf8("d@2 cut"));
 
-    const readModel = env.openReadModel();
+    const readModel = recoveringReadModel(env, [queued]);
     try {
       const run = await recoverPath(
         readModel,
@@ -199,7 +205,7 @@ Deno.test("interrupted-writer recovery: a queued file whose content is not in th
     await Deno.writeTextFile(raw, "torn");
     await cut.repo.save(MODEL_TYPE, ID, repoData("c"), utf8("c@2 cut"));
 
-    const readModel = env.openReadModel();
+    const readModel = recoveringReadModel(env, [queued]);
     try {
       await assertRejects(
         () => readModel.recover("", recoverOptions(checkout.since, [queued])),
@@ -314,7 +320,7 @@ Deno.test("interrupted-writer recovery: a rejected or abandoned entry is not que
       cut.journal.record("unit-cut", "", touchedScopeOf(root, raw)!);
       await Deno.writeTextFile(raw, "cut over a refused write");
 
-      const readModel = env.openReadModel();
+      const readModel = recoveringReadModel(env, [refused]);
       try {
         const run = await recoverPath(
           readModel,
@@ -329,4 +335,56 @@ Deno.test("interrupted-writer recovery: a rejected or abandoned entry is not que
       assertEquals(await fileText(root, `${nameDir("a")}/latest`), "1", shape);
     });
   }
+});
+
+Deno.test("interrupted-writer recovery: the cut writer's prepared entry is neither kept nor shown again, so if it later drops no version it held stays (swamp-club#5316)", async () => {
+  await withCheckout(["a"], async (checkout) => {
+    const { env, root } = checkout;
+    // the cut writer saved a v2 and prepared its commit, then was cut mid-send
+    const cut = checkout.writer(CUT, "unit-cut");
+    await cut.repo.save(MODEL_TYPE, ID, repoData("a"), utf8("a@2 in flight"));
+    const prepared = await queuedEntry(
+      root,
+      [{ name: "a", version: 2 }],
+      "unit-cut",
+      1,
+    );
+    const outbox = new SqliteCommitOutbox(join(env.dir, "outbox.db"));
+    try {
+      // based on the head it saw, so the overlay counts nothing as foreign
+      await outbox.prepare({
+        commit: prepared.commit,
+        unitId: "unit-cut",
+        base: { seq: 1, txnId: "h-1" },
+      });
+      const listed = (await outbox.entries()).entries;
+      assertEquals(listed.map((entry) => entry.state), [undefined]);
+
+      // the read model as a checkout opens it, its overlay read from the outbox
+      const readModel = env.openReadModel({
+        queuedOverlay: (namespace) =>
+          queuedOverlayOf(env.store, outbox, namespace),
+      });
+      try {
+        const run = await recoverPath(
+          readModel,
+          recoverOptions(checkout.since, listed),
+        );
+        assertEquals(run.path, "targeted");
+      } finally {
+        await readModel.close();
+      }
+      assertEquals(await fileText(root, `${nameDir("a")}/2/raw`), null);
+      assertEquals(await fileText(root, `${nameDir("a")}/latest`), "1");
+      assertEquals(catalogVersions(env, "a"), { versions: [1], latest: 1 });
+
+      // the send never landed: the entry drops, and nothing it held is left
+      await outbox.discard([outboxKeyOf(prepared.commit)]);
+      assertEquals((await outbox.entries()).entries, []);
+      assertEquals(await fileText(root, `${nameDir("a")}/2/raw`), null);
+      assertEquals(await fileText(root, `${nameDir("a")}/latest`), "1");
+    } finally {
+      outbox.close();
+    }
+  });
 });
