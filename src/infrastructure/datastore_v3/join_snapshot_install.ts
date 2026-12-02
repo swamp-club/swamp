@@ -32,7 +32,7 @@ import {
 import type { ServeDatastoreClient } from "./serve_datastore_client.ts";
 import type { ServeUpstreamState } from "./serve_upstream_state.ts";
 import type { SqliteCommitStore } from "./sqlite_commit_store.ts";
-import type { SqliteReadModel } from "./sqlite_read_model.ts";
+import type { JoinFileEntry, SqliteReadModel } from "./sqlite_read_model.ts";
 
 const logger = getSwampLogger(["datastore", "v3", "serve"]);
 
@@ -174,11 +174,7 @@ async function joinOnce(
         const files = await ports.readModel.installJoin({
           stateDb: join(staging, "readModel.sqlite"),
           catalogDb: join(staging, "catalog.sqlite"),
-          files: readJoinFiles(
-            (await Deno.open(join(staging, "files.gz"), { read: true }))
-              .readable.pipeThrough(new DecompressionStream("gzip")),
-            MAX_JOIN_FILE_BYTES,
-          ),
+          files: stagedFiles(join(staging, "files.gz")),
         }, signal);
         // last: until the copy holds commits, a failure leaves a fresh join
         await ports.commitStore.installJoinCopy(
@@ -249,6 +245,15 @@ async function download(
   );
   const failed = settled.find((result) => result.status === "rejected");
   if (failed !== undefined) throw (failed as PromiseRejectedResult).reason;
+}
+
+/** opened only once read, so an install refused before it leaves no handle */
+async function* stagedFiles(path: string): AsyncGenerator<JoinFileEntry> {
+  const file = await Deno.open(path, { read: true });
+  yield* readJoinFiles(
+    file.readable.pipeThrough(new DecompressionStream("gzip")),
+    MAX_JOIN_FILE_BYTES,
+  );
 }
 
 async function exists(path: string): Promise<boolean> {

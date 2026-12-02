@@ -389,9 +389,8 @@ export interface JoinTemplateFiles {
 }
 
 /**
- * a database's schema and rows into one new file, read through a connection
- * of its own: ATTACH, and so VACUUM INTO, is refused under granular
- * permissions. Triggers and indexes go in after the rows, so none fires
+ * through a connection of its own, as ATTACH (and VACUUM INTO) is refused under
+ * granular permissions; triggers and indexes go in after the rows
  */
 export async function copyDatabase(
   source: string,

@@ -73,8 +73,8 @@ const MAX_QUEUED_BUILDS = 8;
 const ARTIFACT_STALE_COMMITS = 200;
 
 /**
- * a manifest's parts follow it within this, so they reuse its replay; keyed by
- * the caller's read access, so a grant change is never served from it
+ * a manifest's parts reuse its replay for this long; a grant change is never
+ * served from it, a changed definition only until its template's next refresh
  */
 const MATCH_CACHE_MS = 30_000;
 
@@ -149,6 +149,8 @@ export class JoinTemplates implements JoinSnapshotSource {
   #wake: (() => void) | undefined;
   #loop: Promise<void> | undefined;
   #next = 0;
+  #built = 0;
+  #exported = 0;
 
   constructor(options: JoinTemplatesOptions) {
     this.#options = options;
@@ -157,6 +159,15 @@ export class JoinTemplates implements JoinSnapshotSource {
 
   get size(): number {
     return this.#templates.size;
+  }
+
+  /** builds that ran to the end, kept or not */
+  get built(): number {
+    return this.#built;
+  }
+
+  get artifactsWritten(): number {
+    return this.#exported;
   }
 
   get enabled(): boolean {
@@ -257,10 +268,17 @@ export class JoinTemplates implements JoinSnapshotSource {
   }
 
   /**
+   * a member reads on from the artifact's cursor, so serve must still hold it;
    * across a fold, a template equals a fresh join only if its feed never
    * dropped a commit some of whose ops the caller may read
    */
   #stillValid(template: Template, point: number): boolean {
+    const position = template.artifact.manifest.position;
+    return position.feedCursor >= point &&
+      (position.basePoint === point || !template.recorder.droppedPartial);
+  }
+
+  #canRefresh(template: Template, point: number): boolean {
     return template.artifact.manifest.position.basePoint === point ||
       !template.recorder.droppedPartial;
   }
@@ -368,6 +386,7 @@ export class JoinTemplates implements JoinSnapshotSource {
           "swamp.serve.join_templates.questions": entry.transcript.size,
           "swamp.serve.join_templates.bytes": entry.bytes,
         });
+        this.#built++;
         if (entry.bytes > this.#options.diskBytes) {
           logger
             .warn`A join template needs ${entry.bytes} bytes, more than ${JOIN_TEMPLATES_BYTES_ENV} allows (${this.#options.diskBytes}); members load serve's base until serve folds again`;
@@ -400,6 +419,7 @@ export class JoinTemplates implements JoinSnapshotSource {
       const manifest = await runtime.run(() =>
         template.writeArtifact(dir, signal)
       );
+      this.#exported++;
       return { manifest, dir };
     } catch (error) {
       await Deno.remove(dir, { recursive: true }).catch(() => {});
@@ -411,7 +431,7 @@ export class JoinTemplates implements JoinSnapshotSource {
     const point = await this.#options.compactionPoint();
     for (const entry of [...this.#templates.values()]) {
       if (signal.aborted) return;
-      if (!this.#stillValid(entry, point)) {
+      if (!this.#canRefresh(entry, point)) {
         await this.#discard(entry);
         if (this.#now() - entry.lastUsed < JOIN_TEMPLATE_KEEP_MS) {
           this.askFor(entry.caller);
@@ -419,7 +439,7 @@ export class JoinTemplates implements JoinSnapshotSource {
         continue;
       }
       try {
-        await this.#refresh(entry, signal);
+        await this.#refresh(entry, point, signal);
       } catch (error) {
         if (signal.aborted) return;
         // an answer that changed mid-life cannot stand for any caller
@@ -430,13 +450,18 @@ export class JoinTemplates implements JoinSnapshotSource {
     await this.#evict();
   }
 
-  async #refresh(entry: Template, signal: AbortSignal): Promise<void> {
+  async #refresh(
+    entry: Template,
+    point: number,
+    signal: AbortSignal,
+  ): Promise<void> {
     const before = entry.artifact.manifest.position.feedCursor;
     await entry.runtime.run(() => entry.template.catchUp(signal));
     entry.transcript = entry.recorder.finish();
     const moved = await entry.runtime.run(() => entry.template.feedCursor()) -
       before;
-    if (moved < ARTIFACT_STALE_COMMITS) return;
+    // an artifact serve folded past is written again whatever moved
+    if (moved < ARTIFACT_STALE_COMMITS && before >= point) return;
     const artifact = await this.#writeArtifact(
       entry.runtime,
       entry.template,

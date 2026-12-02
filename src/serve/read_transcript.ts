@@ -171,18 +171,24 @@ export function readAnswerer(
   ctx: ConnectionContext,
   v3: V3Datastore,
 ): TranscriptAnswerer {
-  const resolver = memoized(serveResolver(ctx, v3));
+  return readAnswererFor(
+    memoized(serveResolver(ctx, v3)),
+    (action) => callerResourceDecider(caller, action, ctx),
+  );
+}
+
+/** asks each recorded question of `resolver` and `deciderFor`, spelled as recorded */
+export function readAnswererFor(
+  resolver: AggregateResourceResolver,
+  deciderFor: (action: Action) => (resource: AccessResource) => boolean,
+): TranscriptAnswerer {
   const deciders = new Map<string, (resource: AccessResource) => boolean>();
   return {
     answer: async (question) => {
       if (question.kind === "decide") {
         let decide = deciders.get(question.action);
         if (decide === undefined) {
-          decide = callerResourceDecider(
-            caller,
-            question.action as Action,
-            ctx,
-          );
+          decide = deciderFor(question.action as Action);
           deciders.set(question.action, decide);
         }
         return canonicalAnswer(decide(question.resource as AccessResource));

@@ -2428,7 +2428,14 @@ class DatastoreApi {
     if (path === undefined) {
       return failure(410, "join_snapshot_gone", "That join snapshot is gone");
     }
-    const file = await Deno.open(path, { read: true });
+    let file: Deno.FsFile;
+    try {
+      file = await Deno.open(path, { read: true });
+    } catch (error) {
+      // evicted between the lookup and the open
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+      return failure(410, "join_snapshot_gone", "That join snapshot is gone");
+    }
     return new Response(file.readable, {
       headers: { "content-type": "application/gzip" },
     });

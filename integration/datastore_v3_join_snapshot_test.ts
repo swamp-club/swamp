@@ -24,6 +24,12 @@ import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { clearServeUnreachableLatches } from "../src/infrastructure/datastore_v3/serve_datastore_client.ts";
 import { JOIN_INSTALL_MARKER } from "../src/infrastructure/datastore_v3/join_snapshot_install.ts";
 import {
+  readJoinFiles,
+  writeJoinFiles,
+} from "../src/infrastructure/datastore_v3/join_snapshot.ts";
+import type { JoinFileEntry } from "../src/infrastructure/datastore_v3/sqlite_read_model.ts";
+import { createHash } from "node:crypto";
+import {
   countFeedReads,
   type Server,
   withServer,
@@ -279,3 +285,72 @@ Deno.test({
     });
   },
 });
+
+/** the files part with one entry's bytes changed, and a manifest naming it */
+async function withBadEntry(artifact: ArtifactServed): Promise<ArtifactServed> {
+  const path = join(artifact.dir, "files.gz");
+  const entries: JoinFileEntry[] = [];
+  const input = await Deno.open(path, { read: true });
+  for await (
+    const entry of readJoinFiles(
+      input.readable.pipeThrough(new DecompressionStream("gzip")),
+      1024 * 1024 * 1024,
+    )
+  ) {
+    entries.push(entry);
+  }
+  // past the first entries, so some files land before the refusal
+  const at = Math.floor(entries.length * 0.75);
+  entries[at] = { ...entries[at], bytes: new TextEncoder().encode("bad") };
+  const framed = new TransformStream<Uint8Array, Uint8Array>();
+  const writer = framed.writable.getWriter();
+  const gz = new Response(
+    framed.readable.pipeThrough(
+      new CompressionStream("gzip") as unknown as TransformStream<
+        Uint8Array,
+        Uint8Array
+      >,
+    ),
+  ).bytes();
+  await writeJoinFiles((async function* () {
+    yield* entries;
+  })(), writer);
+  await writer.close();
+  const bytes = await gz;
+  await Deno.writeFile(path, bytes);
+  const parts = {
+    ...artifact.manifest.parts,
+    files: {
+      sha256: createHash("sha256").update(bytes).digest("hex"),
+      size: bytes.length,
+    },
+  };
+  return { ...artifact, manifest: { ...artifact.manifest, parts } };
+}
+
+Deno.test({
+  name:
+    "join snapshot: an install refused part way, after state, catalog rows and some files went in, still ends as a classic join does",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withMembers(async (server, root, _seeded, offered) => {
+      const artifact = await withBadEntry(
+        await artifactAs(server, root, "alice-token"),
+      );
+      const half = await joinAndCompare(
+        server,
+        root,
+        "alice-token",
+        offered,
+        artifact,
+      );
+      assert(half.snapshotBaseReads > 0, "the refused install loads the base");
+      assertEquals(half.snapshot.files, half.classic.files);
+      assertEquals(half.snapshot.readModel, half.classic.readModel);
+      assertEquals(half.snapshot.catalog, half.classic.catalog);
+      assertEquals(half.snapshot.commits, half.classic.commits);
+    });
+  },
+});
+

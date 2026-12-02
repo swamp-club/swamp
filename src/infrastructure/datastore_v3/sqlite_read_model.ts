@@ -1260,17 +1260,21 @@ export class SqliteReadModel implements ReadModel {
     };
     const inFlight = new Set<Promise<void>>();
     let failure: unknown;
-    for await (const entry of files) {
-      signal.throwIfAborted();
-      if (failure !== undefined) break;
-      // a directory a pooled write is still making is made once, by it
-      const settle = write(entry).catch((error) => {
-        failure ??= error;
-      }).finally(() => inFlight.delete(settle));
-      inFlight.add(settle);
-      if (inFlight.size >= JOIN_WRITE_POOL) await Promise.race(inFlight);
+    try {
+      for await (const entry of files) {
+        signal.throwIfAborted();
+        if (failure !== undefined) break;
+        // a directory a pooled write is still making is made once, by it
+        const settle = write(entry).catch((error) => {
+          failure ??= error;
+        }).finally(() => inFlight.delete(settle));
+        inFlight.add(settle);
+        if (inFlight.size >= JOIN_WRITE_POOL) await Promise.race(inFlight);
+      }
+    } finally {
+      // no write outlives the install, whatever ended the stream
+      await Promise.allSettled(inFlight);
     }
-    await Promise.all(inFlight);
     if (failure !== undefined) throw failure;
     if (expected.size > 0) {
       throw new JoinInstallRefusedError(

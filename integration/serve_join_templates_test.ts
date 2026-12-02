@@ -73,6 +73,8 @@ async function withTemplates(
     templates: () => JoinTemplates,
     secretId: string,
   ) => Promise<void>,
+  limits: { readonly diskBytes?: number; readonly maxTemplates?: number } =
+    {},
 ): Promise<void> {
   answeredOutsideServe = 0;
   const root = await Deno.realPath(
@@ -99,7 +101,10 @@ async function withTemplates(
             root: join(root, "templates"),
             namespace: "",
             serverUrl: "http://join-template.invalid",
-            diskBytes: Number.MAX_SAFE_INTEGER,
+            diskBytes: limits.diskBytes ?? Number.MAX_SAFE_INTEGER,
+            ...(limits.maxTemplates === undefined
+              ? {}
+              : { maxTemplates: limits.maxTemplates }),
             refreshMs: 50,
             builds: () => true,
             answerAs: (req, caller, recorder) => {
@@ -165,3 +170,77 @@ Deno.test({
     });
   },
 });
+
+Deno.test({
+  name:
+    "join templates: across a fold with no partly readable commit, a template is written again and still serves",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withTemplates(async (server, root, templates, secretId) => {
+      await joined(server, root, "bob-first", "bob-token");
+      await waitFor(() => templates().size === 1, "bob's template", {
+        timeoutMs: 60_000,
+      });
+      const written = templates().artifactsWritten;
+      const store = server.v3.commitStore;
+      const fence = store.writerFence();
+      await store.compactHistory(Number.MAX_SAFE_INTEGER, {
+        ...(fence !== undefined ? { fence } : {}),
+      });
+      await waitFor(
+        () => templates().artifactsWritten > written,
+        "the artifact written again past the fold",
+        { timeoutMs: 60_000 },
+      );
+      const carol = await joined(server, root, "carol", "carol-token");
+      assertEquals(carol.baseReads, 0, "carol installed past the fold");
+      assertFalse(JSON.stringify(carol.state).includes(secretId));
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "join templates: a build over the disk budget is not kept, nor built again before serve folds",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withTemplates(async (server, root, templates) => {
+      await joined(server, root, "bob-1", "bob-token");
+      await waitFor(() => templates().built === 1, "the build to end", {
+        timeoutMs: 60_000,
+      });
+      assertEquals(templates().size, 0);
+      const second = await joined(server, root, "bob-2", "bob-token");
+      assert(second.baseReads > 0);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      assertEquals(templates().built, 1, "no build again at the same point");
+    }, { diskBytes: 1 });
+  },
+});
+
+Deno.test({
+  name:
+    "join templates: past the template limit the least recently used is dropped",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withTemplates(async (server, root, templates) => {
+      await joined(server, root, "bob-1", "bob-token");
+      await waitFor(() => templates().built === 1, "bob's build", {
+        timeoutMs: 60_000,
+      });
+      await joined(server, root, "alice-1", "alice-token");
+      await waitFor(() => templates().built === 2, "alice's build", {
+        timeoutMs: 60_000,
+      });
+      assertEquals(templates().size, 1);
+      const alice = await joined(server, root, "alice-2", "alice-token");
+      assertEquals(alice.baseReads, 0, "alice's template is the one kept");
+      const bob = await joined(server, root, "bob-2", "bob-token");
+      assert(bob.baseReads > 0, "bob's was dropped");
+    }, { maxTemplates: 1 });
+  },
+});
+

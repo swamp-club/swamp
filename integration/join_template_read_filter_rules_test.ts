@@ -52,7 +52,9 @@ function methodBodies(source: string): Map<string, string> {
   const lines = source.split("\n");
   const starts: { name: string; at: number }[] = [];
   lines.forEach((line, at) => {
-    const match = /^ {2}(?:async )?(#?\w+)\(/.exec(line);
+    const match =
+      /^ {2}(?:(?:static|async|get|set|readonly)\s+|\*\s*)*(#?\w+)\s*(?:\(|=|:)/
+        .exec(line);
     if (match !== null) starts.push({ name: match[1], at });
   });
   const bodies = new Map<string, string>();
