@@ -151,6 +151,18 @@ to every child and relays their log records as `status: "log"` lines
 plain serve prints, in both modes. The exact contract is settled in
 [item 10](#execution-plan).
 
+## Windows
+
+Stage 1 supports Windows. Deno's SIGTERM ends a Windows child outright, so the
+host already stops a child there by closing its stdin, which
+`--exit-on-stdin-close` turns into a drain
+(`src/serve/host/deno_serve_process.ts`). On Windows the host does not listen
+for SIGTERM (`src/cli/commands/serve_host.ts`). Windows has no SIGHUP, so
+`swamp serve reload` reaches a serve there only with `--server`, and the parity
+suite checks it that way. The parity test runs on Linux, macOS and Windows.
+Running a host as a Windows service is not part of stage 1: `swamp serve daemon`
+covers systemd and launchd only.
+
 ## Proving parity
 
 - **A settings guarantee.** For any flags, environment and `serve.yaml`, the
@@ -222,8 +234,8 @@ and 10) and the settings track (7, then 8) run side by side and meet at 11.
     with `startProcessHost`, each in its own `ProcessRuntime`, and run the same
     client checks against both: WebSocket requests, `/api/v1/request`, SSE, the
     worker data plane, webhooks (one under `/w/`), MCP, `/ready`, the dashboard
-    cookie and `serve reload`. Done when every difference is fixed or recorded
-    as a named blocker here. After 11.
+    cookie and `serve reload`. It runs on Linux, macOS and Windows. Done when
+    every difference is fixed or recorded as a named blocker here. After 11.
 13. **`swamp-uat` runs the serve journeys both ways**, against the compiled
     binary, checking output and exit codes. After 11 is released.
 14. **`host.yaml` out of preview.** Remove the preview wording from
@@ -237,8 +249,5 @@ preview.
 
 ## Open questions
 
-- Does the host need to run on Windows? Its stop sequence relies on SIGTERM and
-  a closed stdin, and its daemon support covers only systemd and launchd.
-  Whether plain serve runs on Windows today has not been checked.
 - Should a workspaces-off host get its own `host.yaml` key once stage 1 is done,
   or stay reachable only through `swamp serve`?
