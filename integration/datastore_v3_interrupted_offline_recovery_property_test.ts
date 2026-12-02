@@ -21,6 +21,7 @@ import { assert, assertEquals } from "@std/assert";
 import { dirname, join } from "@std/path";
 import fc from "fast-check";
 import type { OutboxEntry } from "../src/domain/datastore_v3/commit_outbox.ts";
+import { PendingWrites } from "../src/domain/datastore_v3/pending_writes.ts";
 import {
   MODEL_TYPE,
   modelCommit,
@@ -210,6 +211,22 @@ Deno.test({
                 `${key} holds bytes neither the checkout nor a commit held`,
               );
               if (sha !== snapshot.get(key)) coverage.rewritten++;
+            }
+            // a queued write no commit holds keeps the bytes its entry lands
+            const pending = PendingWrites.of(entries);
+            for (const entry of entries) {
+              for (const op of entry.commit.ops) {
+                if (op.kind !== "put") continue;
+                const key = op.key.toString();
+                if (applied.has(key)) continue;
+                const change = pending.changeOf("", key);
+                if (change?.sequence !== entry.sequence) continue;
+                assertEquals(
+                  after.get(key),
+                  op.sha256,
+                  `${key}: a queued write was lost`,
+                );
+              }
             }
             // a name's marker names a version whose files are there, and the
             // catalog agrees with it
