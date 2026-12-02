@@ -490,6 +490,7 @@ Deno.test("recoverInterruptedWriter: hands the recovery what the outbox has yet 
         await queuedStart(workflowId, runId, `${"d".repeat(64)}.yaml`),
       ];
       const seen: Record<string, unknown>[] = [];
+      let reads = 0;
       const handle = {
         datastorePath: dir,
         recoverInterruptedWriter: (
@@ -501,10 +502,15 @@ Deno.test("recoverInterruptedWriter: hands the recovery what the outbox has yet 
           return Promise.resolve([]);
         },
         outbox: {
+          // the first read fails, as a busy database does, the step starts'
+          // read after the recovery does not
           entries: () =>
-            unreadable === "throws"
+            unreadable === "throws" && reads++ === 0
               ? Promise.reject(new Error("database is locked"))
-              : Promise.resolve({ entries, unreadable }),
+              : Promise.resolve({
+                entries,
+                unreadable: unreadable === "throws" ? [] : unreadable,
+              }),
         },
       } as unknown as V3Datastore;
       await writeRaw(dir, "");
