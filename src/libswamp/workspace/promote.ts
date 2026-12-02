@@ -506,7 +506,7 @@ const NOTHING_ON_SERVER: PromotionServerItems = {
   computed: new Map(),
 };
 
-// the record starts before the create, so a run stopped after it finds the workspace recorded and carries on
+// the record starts before the create, so a run stopped after it carries on, with --existing only after a create whose reply was lost
 async function* promoteToNew(
   deps: WorkspacePromoteDeps,
   input: WorkspacePromoteInput,

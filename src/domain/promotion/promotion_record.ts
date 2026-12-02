@@ -207,7 +207,6 @@ export class PromotionRecord {
     return carried;
   }
 
-  /** still as the start left it */
   isUntouchedStart(started: PromotionRecord): boolean {
     if (
       this.serverName !== started.serverName ||

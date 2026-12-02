@@ -59,7 +59,7 @@ import {
 import type { PromoteRoot } from "./workspace_promote_fixture.ts";
 
 export const ADMIN: Principal = { kind: "user", id: "sub-alice" };
-/** read and write on workspace:edge and workspace:edge-2, and no admin */
+/** read and write on every workspace whose name starts with edge, and no admin */
 export const WRITER: Principal = { kind: "user", id: "sub-bob" };
 export const OTHER: Principal = { kind: "user", id: "sub-carol" };
 /** read on every workspace, and no write */
