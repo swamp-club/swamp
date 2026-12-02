@@ -207,7 +207,7 @@ export class PromotionRecord {
     return carried;
   }
 
-  /** still as the start left it: same server name, repo and pending create, nothing sent, and the same pending pauses */
+  /** still as the start left it */
   isUntouchedStart(started: PromotionRecord): boolean {
     if (
       this.serverName !== started.serverName ||

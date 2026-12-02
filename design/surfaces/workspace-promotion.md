@@ -581,7 +581,9 @@ only a workspace it created or one in a usable record.
    s, longer than the host's own ready timeout and rescan, so the host reports
    ready or failed first. Starting, restarting and no state yet keep waiting.
    `failed`, a workspace being removed or suspended, and the deadline stop the
-   wait with the state and the command to see it, as `workspace_not_ready`.
+   wait with the state and the command to see it, as `workspace_not_ready`. A
+   `failed` that this promote's own resume just cleared keeps waiting until the
+   host reports another state, since the host reports it until it rescans.
 7. **Exchange** the host sign-in for a workspace token, by the existing rules.
 8. **Diff, then send.** The plan is drawn again from the live server and must
    equal the one asked about.

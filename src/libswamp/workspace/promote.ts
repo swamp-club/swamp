@@ -632,7 +632,7 @@ async function* promoteToNew(
   }
 }
 
-/** a refused create puts back the record its start replaced; one that may have landed keeps it for the next run to ask about */
+/** a refused create puts back the record its start replaced, except when the name is taken; one that may have landed keeps it pending */
 async function createWorkspace(
   deps: WorkspacePromoteDeps,
   { serverAddress }: WorkspacePromoteInput,
@@ -731,7 +731,12 @@ async function* bringUp(
   } else if (stopsTheWait(hosted)) {
     requireReady(hosted, name, input.commandTarget);
   }
-  yield* waitUntilReady(deps, name, input);
+  yield* waitUntilReady(
+    deps,
+    name,
+    input,
+    suspended && hosted.state === "failed",
+  );
   return suspended ? "resumed" : "running";
 }
 
@@ -740,13 +745,16 @@ function createPendingFor({ record, target }: HereSide): boolean {
     record.record.serverName === target.serverName;
 }
 
+/** failedBefore: the state a resume just cleared, which the host reports until it rescans */
 async function* waitUntilReady(
   deps: WorkspacePromoteDeps,
   name: string,
   input: WorkspacePromoteInput,
+  failedBefore = false,
 ): AsyncGenerator<WorkspacePromoteEvent> {
   yield { kind: "workspace", step: "waiting", name };
   const deadline = deps.clock.now() + READY_WAIT_MS;
+  let staleFailure = failedBefore;
   for (;;) {
     await deps.clock.sleep(READY_POLL_MS);
     const hosted = await lookAtWorkspace(deps.host, name, input);
@@ -760,7 +768,12 @@ async function* waitUntilReady(
       yield { kind: "workspace", step: "ready", name };
       return;
     }
-    if (stopsTheWait(hosted)) requireReady(hosted, name, input.commandTarget);
+    if (hosted.state !== "failed") staleFailure = false;
+    const stale = staleFailure && hosted.wanted !== "suspended" &&
+      hosted.wanted !== "deleted";
+    if (!stale && stopsTheWait(hosted)) {
+      requireReady(hosted, name, input.commandTarget);
+    }
     if (deps.clock.now() >= deadline) {
       throw new UserError(
         `Workspace "${name}" on the server was not ready within ${

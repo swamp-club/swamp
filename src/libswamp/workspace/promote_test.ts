@@ -1526,3 +1526,42 @@ Deno.test("workspacePromote: a refused create stays the error when its record ca
     );
   }
 });
+
+Deno.test("workspacePromote: after its own resume of a failed workspace, the wait outlasts the failure the host still reports, and stops on a new one", async () => {
+  const failedAndSuspended = {
+    state: "failed",
+    wanted: "suspended",
+    reason: "old",
+  } as const;
+  const stale = { state: "failed", wanted: "active", reason: "old" } as const;
+  const recovered = await sends({
+    record: found(),
+    hosted: failedAndSuspended,
+    later: [stale, { state: "starting", wanted: "active" }, {}],
+    collected: here(behavior("dns", "a")),
+  }, { existing: false, yes: true });
+  assertEquals(outcomeOf(recovered.events).resumed, true);
+
+  for (
+    const [later, text] of [
+      [
+        [stale, { state: "starting", wanted: "active" }, {
+          state: "failed",
+          wanted: "active",
+          reason: "new",
+        }],
+        "has failed (new)",
+      ],
+      [[stale], "not ready within 180 seconds (failed)"],
+      [[stale, { state: "failed", wanted: "suspended" }], "is suspended"],
+    ] as const
+  ) {
+    const { message } = await refuses("workspace_not_ready", {
+      copies: [SAME_COPY],
+      record: found(),
+      hosted: failedAndSuspended,
+      later: [...later],
+    }, { existing: false, yes: true, dryRun: false });
+    assertStringIncludes(message, text);
+  }
+});
