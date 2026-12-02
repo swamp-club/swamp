@@ -312,7 +312,7 @@ export function pathsToRemoveForReinstall(
 
 export interface OtherLockfileNames {
   names: string[];
-  /** the other lockfile exists but could not be read, even after a retry */
+  /** the other lockfile exists but could not be read */
   unreadable: boolean;
 }
 

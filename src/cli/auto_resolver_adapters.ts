@@ -306,10 +306,7 @@ export function createAutoResolveInstallerAdapter(
         isUnderAny(path, recordedDirs) &&
         pinnedFiles.some((f) => f === path || f.startsWith(`${path}/`));
       async function runInstall(force: boolean) {
-        // installExtension treats a dependency as installed only when its
-        // lockfile records it. A dependency the team's lockfile records is
-        // installed too: seeding it keeps it from being reinstalled over its
-        // files, or at an unpinned version on a fresh checkout.
+        // team-recorded dependencies count as installed, so none is reinstalled over its files or unpinned
         const resolvedPath = separateResolvedLockfilePath();
         const { ref, ctx: installCtx } = buildLocalInstallContext({
           name: extensionName,

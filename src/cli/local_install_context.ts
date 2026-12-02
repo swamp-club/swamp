@@ -33,7 +33,6 @@ import type {
   InstallContext,
 } from "../libswamp/extensions/pull.ts";
 
-/** where an instance-local install puts the target's skills */
 export function localSkillsDirs(
   repoDir: string,
   pinnedEntry: UpstreamExtensionEntry | null,
@@ -45,9 +44,7 @@ export function localSkillsDirs(
   const pinnedFiles = (pinnedEntry?.files ?? []).map((f) =>
     f.replaceAll("\\", "/")
   );
-  // a pinned entry's skills go back where it records them, so the reinstall
-  // keeps and prunes none of their paths; otherwise they go to the pulled
-  // skills dir.
+  // skills return to the dirs the entry records, so a reinstall prunes none of them
   const recordedDirs = recordedSkillsDirs(pinnedFiles);
   const pulledSkillsDirs = [swampPath(repoDir, SWAMP_SUBDIRS.pulledSkills)];
   return {
