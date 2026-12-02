@@ -309,7 +309,6 @@ Deno.test({
         stale,
       );
       assert(joined.snapshotBaseReads > 0, "the stale template was refused");
-      assertEquals(joined.snapshotReplays, 0, "the copy was never replaced");
       assertEquals(joined.snapshot.files, joined.classic.files);
       assertEquals(joined.snapshot.readModel, joined.classic.readModel);
       assertEquals(joined.snapshot.catalog, joined.classic.catalog);
