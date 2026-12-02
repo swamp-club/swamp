@@ -33,6 +33,7 @@ import { validationFailed } from "../errors.ts";
 import {
   ConflictError,
   type InstallResult,
+  isScopedExtensionName,
   type ShadowedTypeInfo,
 } from "./pull.ts";
 
@@ -197,7 +198,17 @@ export async function* extensionUpdate(
 
       let targetNames: string[];
       if (input.extensionName) {
-        if (!upstream[input.extensionName]) {
+        if (!isScopedExtensionName(input.extensionName)) {
+          yield {
+            kind: "error",
+            error: validationFailed(
+              `Invalid extension name: "${input.extensionName}". Must match @collective/name pattern.`,
+            ),
+          };
+          return;
+        }
+        // an own key only: a name such as constructor must not read as installed
+        if (!Object.hasOwn(upstream, input.extensionName)) {
           yield { kind: "extension_not_installed", name: input.extensionName };
           yield {
             kind: "error",

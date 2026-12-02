@@ -326,6 +326,20 @@ Deno.test("LockfileRepository: in-memory constructor takes explicit cache (test 
   assertEquals(repo.getEntry("@scope/preset")?.version, "9.9.9");
 });
 
+Deno.test("LockfileRepository.getEntry: a name that is only an object property is no entry", () => {
+  const repo = new LockfileRepository("/test/repo/upstream_extensions.json", {
+    "@scope/preset": {
+      version: "9.9.9",
+      pulledAt: "2026-01-01T00:00:00.000Z",
+    },
+  });
+
+  for (const name of ["constructor", "__proto__", "toString"]) {
+    assertEquals(repo.getEntry(name), null, name);
+    assertEquals(repo.getLockedVersion(name), null, name);
+  }
+});
+
 Deno.test("LockfileRepository.refresh: observes an entry written by another instance", async () => {
   await withTempDir(async (dir) => {
     const path = join(dir, "upstream_extensions.json");
