@@ -87,6 +87,7 @@ interface Fakes {
   partBytes: Uint8Array;
   installJoinFails: boolean;
   installCopyFails: boolean;
+  refusal: string | undefined;
 }
 
 async function withPorts(
@@ -104,6 +105,7 @@ async function withPorts(
     partBytes: EMPTY_GZIP,
     installJoinFails: false,
     installCopyFails: false,
+    refusal: undefined,
   };
   const ports: JoinSnapshotPorts = {
     client: {
@@ -129,6 +131,7 @@ async function withPorts(
       basePoint: () => 0,
       feedCursor: () => 0,
       hasReadFeed: () => !(fakes.fresh && !(locked && fakes.racedAfterLock)),
+      joinRefusal: () => fakes.refusal,
       recordJoinInstalled: () => {
         fakes.calls.push("recordJoinInstalled");
       },
@@ -267,5 +270,15 @@ Deno.test("joinFromSnapshot: a marker left by a crash marks a replay before anyt
     assertFalse(outcome.installed);
     assertEquals(fakes.calls, ["markReplayPending"]);
     assert(!(await leftovers(copyDir)).includes(JOIN_INSTALL_MARKER));
+  });
+});
+
+Deno.test("joinFromSnapshot: a snapshot of another log is refused before anything is replaced, and leaves no marker", async () => {
+  await withPorts(async (ports, fakes, copyDir) => {
+    fakes.refusal = "the join snapshot follows log b, the copy follows log a";
+    const outcome = await joinFromSnapshot(ports, signal());
+    assertEquals(outcome, { installed: false, reason: fakes.refusal });
+    assertEquals(fakes.calls, []);
+    assertEquals(await leftovers(copyDir), []);
   });
 });

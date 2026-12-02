@@ -82,6 +82,8 @@ async function withTemplates(
     readonly diskBytes?: number;
     readonly maxTemplates?: number;
     readonly artifactStaleCommits?: number;
+    /** the log serve says it keeps, when not its own */
+    readonly logId?: () => string | undefined;
   } = {},
 ): Promise<void> {
   answeredOutsideServe = 0;
@@ -125,6 +127,7 @@ async function withTemplates(
               return answerAs(req, caller, recorder);
             },
             compactionPoint: () => v3.commitStore.compactionPoint(),
+            logId: limits.logId ?? (() => v3.commitStore.logId()),
           });
           return templates;
         },
@@ -207,6 +210,29 @@ Deno.test({
       assertEquals(carol.baseReads, 0, "carol installed past the fold");
       assertFalse(JSON.stringify(carol.state).includes(secretId));
     });
+  },
+});
+
+Deno.test({
+  name:
+    "join templates: once serve keeps another log, a template of the old one is never offered, and a new one is built (swamp-club#5316)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    let reset: string | undefined;
+    await withTemplates(async (server, root, templates) => {
+      await joined(server, root, "bob-first", "bob-token");
+      await waitFor(() => templates().size === 1, "bob's template", {
+        timeoutMs: 60_000,
+      });
+      const before = templates().built;
+      reset = "a-log-after-a-reset";
+      const bob = await joined(server, root, "bob-again", "bob-token");
+      assert(bob.baseReads > 0, "the old log's template was not offered");
+      await waitFor(() => templates().built > before, "a template rebuilt", {
+        timeoutMs: 60_000,
+      });
+    }, { logId: () => reset });
   },
 });
 
