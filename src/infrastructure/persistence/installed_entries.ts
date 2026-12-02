@@ -24,11 +24,15 @@ import {
   type UpstreamExtensionEntry,
 } from "./upstream_extensions.ts";
 import {
+  getManagedConfigBase,
   isBundleArtifactPath,
+  isManagedConfigBaseResolved,
   managedConfigLockfilePath,
   pulledSkillDir,
   resolvePulledExtensionsRoot,
 } from "./paths.ts";
+import { LOCKFILE_NAME } from "./extension_lockfile_paths.ts";
+import { RepoPath } from "../../domain/repo/repo_path.ts";
 import { assertContainedPath } from "./safe_path.ts";
 import {
   findClaimants,
@@ -38,7 +42,10 @@ import {
   type DatastoreEnvReader,
   isExtensionBackedDatastore,
 } from "./managed_config_lockfile.ts";
-import type { RepoMarkerData } from "./repo_marker_repository.ts";
+import {
+  type RepoMarkerData,
+  RepoMarkerRepository,
+} from "./repo_marker_repository.ts";
 
 const logger = getLogger(["swamp", "extensions", "installed-entries"]);
 
@@ -301,4 +308,69 @@ export function pathsToRemoveForReinstall(
     if (!paths.includes(path)) paths.push(path);
   }
   return paths;
+}
+
+export interface OtherLockfileNames {
+  names: string[];
+  /** the other lockfile exists but could not be read, even after a retry */
+  unreadable: boolean;
+}
+
+const NO_OTHER_NAMES: OtherLockfileNames = { names: [], unreadable: false };
+
+/** an install into either of the checkout's two lockfiles must not drop the other's nested roots */
+export async function otherLockfileNames(
+  repoDir: string,
+  lockfilePath: string,
+  options: {
+    readDatastoreEnv?: DatastoreEnvReader;
+    waitBeforeRetry?: () => Promise<void>;
+  } = {},
+): Promise<OtherLockfileNames> {
+  let marker: RepoMarkerData | null;
+  try {
+    marker = await new RepoMarkerRepository().read(RepoPath.create(repoDir));
+  } catch {
+    return NO_OTHER_NAMES;
+  }
+  if (
+    !isExtensionBackedDatastore(marker, options.readDatastoreEnv) ||
+    !isManagedConfigBaseResolved(repoDir)
+  ) {
+    return NO_OTHER_NAMES;
+  }
+  const base = getManagedConfigBase(repoDir);
+  if (base === undefined) return NO_OTHER_NAMES;
+  const team = join(base, LOCKFILE_NAME);
+  const local = transitionalLocalLockfilePath(
+    repoDir,
+    marker,
+    team,
+    options.readDatastoreEnv,
+  );
+  if (local === undefined) return NO_OTHER_NAMES;
+  const target = resolve(lockfilePath);
+  const other = target === resolve(team)
+    ? local
+    : target === resolve(local)
+    ? team
+    : undefined;
+  if (other === undefined) return NO_OTHER_NAMES;
+  const read = () => readUpstreamExtensions(other);
+  try {
+    return { names: Object.keys(await read()), unreadable: false };
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      // the team lockfile is a datastore cache file a sync pull rewrites
+      // non-atomically; one short retry rides that out
+      await (options.waitBeforeRetry ?? waitBeforeRetryDefault)();
+      try {
+        return { names: Object.keys(await read()), unreadable: false };
+      } catch {
+        // reported as unreadable below
+      }
+    }
+    logger.warn`Could not read ${other} to keep the extensions it records`;
+    return { names: [], unreadable: true };
+  }
 }

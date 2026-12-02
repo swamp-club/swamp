@@ -22,6 +22,7 @@ import { resolvePulledExtensionsRoot } from "../../infrastructure/persistence/pa
 import { LockfileRepository } from "../../infrastructure/persistence/lockfile_repository.ts";
 import { cleanupEmptyParentDirs } from "../../infrastructure/persistence/directory_cleanup.ts";
 import { installedDigestMatches } from "../../infrastructure/persistence/installed_extension_digest_reader.ts";
+import { otherLockfileNames } from "../../infrastructure/persistence/installed_entries.ts";
 import { nestedEntryRelDirs } from "../../domain/extensions/install_journal.ts";
 import {
   readManifestDependenciesAt,
@@ -144,6 +145,15 @@ export async function* extensionInstall(
       let migrated = 0;
       let upToDate = 0;
       let failed = 0;
+      // read once: the digest leaves out nested roots either lockfile records
+      const otherNames = (await otherLockfileNames(
+        deps.repoDir,
+        lockfileRepository.lockfilePath,
+      ))
+        .names;
+      const knownNames = [
+        ...new Set([...Object.keys(upstream), ...otherNames]),
+      ];
 
       for (const [name, entry] of Object.entries(upstream)) {
         const version = entry.version;
@@ -185,7 +195,7 @@ export async function* extensionInstall(
               const matches = await installedDigestMatches(
                 extRoot,
                 entry.filesChecksum,
-                nestedEntryRelDirs(name, Object.keys(upstream)),
+                nestedEntryRelDirs(name, knownNames),
               );
               if (matches !== true) {
                 needs = "install";

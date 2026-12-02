@@ -22,7 +22,6 @@ import {
   isBundleArtifactPath,
   isPulledSkillPath,
   resolvePulledExtensionsRoot,
-  SWAMP_SUBDIRS,
   swampPath,
 } from "../infrastructure/persistence/paths.ts";
 import { assertContainedPath } from "../infrastructure/persistence/safe_path.ts";
@@ -92,6 +91,10 @@ import {
   renderAutoResolveTruncated,
   renderAutoResolveUnrecorded,
 } from "../presentation/renderers/extension_auto_resolve.ts";
+import {
+  buildLocalInstallContext,
+  localSkillsDirs,
+} from "./local_install_context.ts";
 import { createDenoInfoModuleGraphReader } from "../infrastructure/runtime/deno_info_module_graph_reader.ts";
 
 const logger = getLogger(["swamp", "extensions", "auto-resolver"]);
@@ -298,33 +301,25 @@ export function createAutoResolveInstallerAdapter(
       const pinnedFiles = (pinnedEntry?.files ?? []).map((f) =>
         f.replaceAll("\\", "/")
       );
-      // a pinned entry's skills go back where it records them, so the reinstall
-      // keeps and prunes none of their paths; otherwise they go to the pulled
-      // skills dir.
-      const recordedDirs = recordedSkillsDirs(pinnedFiles);
-      const pulledSkillsDirs = [swampPath(repoDir, SWAMP_SUBDIRS.pulledSkills)];
-      const skillsDirs = recordedDirs.length > 0
-        ? recordedDirs.map((dir) => join(repoDir, dir))
-        : pulledSkillsDirs;
+      const { recordedDirs } = localSkillsDirs(repoDir, pinnedEntry);
       const isRecordedSkill = (path: string) =>
         isUnderAny(path, recordedDirs) &&
         pinnedFiles.some((f) => f === path || f.startsWith(`${path}/`));
       async function runInstall(force: boolean) {
-        const lockfileRepo = await LockfileRepository.create(lockfilePath);
-        // installExtension treats a dependency as installed only when
-        // lockfileRepo records it. A dependency the team's lockfile records
-        // is installed too: seeding it here keeps it from being reinstalled
-        // over its files, or at an unpinned version on a fresh checkout.
+        // installExtension treats a dependency as installed only when its
+        // lockfile records it. A dependency the team's lockfile records is
+        // installed too: seeding it keeps it from being reinstalled over its
+        // files, or at an unpinned version on a fresh checkout.
         const resolvedPath = separateResolvedLockfilePath();
-        const teamInstalled = resolvedPath === undefined
-          ? []
-          : Object.keys(await readUpstreamExtensions(resolvedPath))
-            .filter((name) => name !== extensionName);
-        const ref = {
+        const { ref, ctx: installCtx } = buildLocalInstallContext({
           name: extensionName,
-          version: pinnedEntry?.version ?? null,
-        };
-        const installCtx = {
+          repoDir,
+          pinnedEntry,
+          teamInstalled: resolvedPath === undefined
+            ? []
+            : Object.keys(await readUpstreamExtensions(resolvedPath)),
+          lockfileRepository: await LockfileRepository.create(lockfilePath),
+          force,
           // the resolver already looked the extension up; dependencies still ask
           getExtension: (name: string) =>
             name === extensionName
@@ -335,21 +330,8 @@ export function createAutoResolveInstallerAdapter(
           getChecksum: (name: string, version: string, channel?: string) =>
             getChecksum(name, version, channel, deadline),
           logger,
-          lockfileRepository: lockfileRepo,
-          skillsDirs,
-          // Dependencies merge into existing skill dirs without a conflict,
-          // so they stay out of the user's tool dirs.
-          dependencySkillsDirs: pulledSkillsDirs,
-          repoDir,
-          force,
-          alreadyPulled: new Set<string>(teamInstalled),
-          depth: 0,
-          ...(pinnedEntry?.checksum
-            ? { expectedChecksum: pinnedEntry.checksum }
-            : {}),
-          ...(pinnedEntry?.channel ? { channel: pinnedEntry.channel } : {}),
           ...(archiveCache ? { archiveCache } : {}),
-        };
+        });
         return repository !== undefined
           ? await new InstallExtensionService({ denoRuntime, repository })
             .execute(ref, installCtx)

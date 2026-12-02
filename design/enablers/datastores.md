@@ -12532,6 +12532,17 @@ an extension shipping datastore code, or their dependencies, and keeps
 everything when it cannot read their manifests. A leftover in-repo entry is
 harmless: the resolved entry wins on read.
 
+Every install into either lockfile also reads the other one's names
+(`otherLockfileNames`, `src/infrastructure/persistence/installed_entries.ts`)
+when it works out the nested roots inside the extension it replaces, so a
+nested extension survives a reinstall of its parent whichever lockfile records
+it; the restore's local-edits check reads them the same way. An unreadable
+other lockfile, after one retry, stops the install rather than risk dropping a
+nested extension. `doctor extensions --repair` repairs an extension only the
+in-repo lockfile records the way the auto-resolver installs it: at that
+entry's pin, into the in-repo lockfile, without reinstalling dependencies the
+team pins, and without publishing it.
+
 Loaders, the reconcile orphan rule, the missing-files check and
 `extension list` read the in-repo entries read-only alongside the resolved
 lockfile (the resolved entry wins). An auto-resolved entry whose directory and

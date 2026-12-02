@@ -98,6 +98,13 @@ import {
   transitionalInstalledNames,
   transitionalLocalLockfilePath,
 } from "../../infrastructure/persistence/installed_entries.ts";
+import {
+  readUpstreamExtensions,
+  type UpstreamExtensionEntry,
+  type UpstreamExtensionsMap,
+} from "../../infrastructure/persistence/upstream_extensions.ts";
+import { buildLocalInstallContext } from "../local_install_context.ts";
+import { InstallExtensionService } from "../../libswamp/extensions/install_extension_service.ts";
 import { resolveUniqueLocalSkillsDirs } from "../../domain/repo/skill_dirs.ts";
 import { readLocalManifestIdentity } from "../../infrastructure/persistence/local_manifest_reader.ts";
 import { promptConfirmation } from "../prompt_helpers.ts";
@@ -125,6 +132,29 @@ export function rescanSkippedFor(
     if (!(error instanceof ManagedConfigUnresolvedError)) throw error;
     return { reason: error.message, repairSkipped: repair };
   }
+}
+
+export type RepullTarget =
+  /** the team's pin, or registry latest when the team records nothing */
+  | { kind: "team"; version: string | null }
+  /** an auto-resolved extension: repaired where it lives, never published */
+  | { kind: "local"; entry: UpstreamExtensionEntry; lockfilePath: string };
+
+export function chooseRepullTarget(
+  name: string,
+  teamEntry: UpstreamExtensionEntry | null,
+  localLockfilePath: string | undefined,
+  localEntries: UpstreamExtensionsMap,
+): RepullTarget {
+  if (teamEntry !== null) return { kind: "team", version: teamEntry.version };
+  if (localLockfilePath !== undefined && Object.hasOwn(localEntries, name)) {
+    return {
+      kind: "local",
+      entry: localEntries[name],
+      lockfilePath: localLockfilePath,
+    };
+  }
+  return { kind: "team", version: null };
 }
 
 export interface RepullOutcome {
@@ -501,11 +531,59 @@ export const doctorExtensionsCommand = withRemoteOptions(
                     // latest, which would destroy the pin; extensions with no
                     // entry resolve latest.
                     await refreshManagedLockfile(pullLockfileRepo);
-                    const pinnedVersion =
-                      pullLockfileRepo.getEntry(name)?.version ?? null;
+                    const localLockfilePath = transitionalLocalLockfilePath(
+                      repoDir,
+                      marker,
+                      lockfilePath,
+                    );
+                    const target = chooseRepullTarget(
+                      name,
+                      pullLockfileRepo.getEntry(name),
+                      localLockfilePath,
+                      localLockfilePath === undefined
+                        ? {}
+                        : await readUpstreamExtensions(localLockfilePath),
+                    );
+                    if (target.kind === "local") {
+                      // no team transaction matches this lockfile, so nothing is published
+                      const localLockfile = await LockfileRepository.create(
+                        target.lockfilePath,
+                      );
+                      const { ref, ctx } = buildLocalInstallContext({
+                        name,
+                        repoDir,
+                        pinnedEntry: target.entry,
+                        teamInstalled: Object.keys(
+                          pullLockfileRepo.getAllEntries(),
+                        ),
+                        lockfileRepository: localLockfile,
+                        force: true,
+                        getExtension: deps.getExtension,
+                        downloadArchive: deps.downloadArchive,
+                        getChecksum: deps.getChecksum,
+                        logger: cliCtx.logger,
+                        ...(deps.archiveCache
+                          ? { archiveCache: deps.archiveCache }
+                          : {}),
+                      });
+                      const localRepo = new ExtensionRepository({
+                        catalog: sharedCatalog,
+                        lockfileRepository: localLockfile,
+                        repoRoot: repoDir,
+                        localManifestIdentity: readLocalManifestIdentity(
+                          repoDir,
+                        ),
+                        mountedSourceDirs,
+                      });
+                      return () =>
+                        new InstallExtensionService({
+                          denoRuntime,
+                          repository: localRepo,
+                        }).execute(ref, ctx);
+                    }
                     return () =>
                       pullExtension(
-                        { name, version: pinnedVersion },
+                        { name, version: target.version },
                         {
                           getExtension: deps.getExtension,
                           downloadArchive: deps.downloadArchive,

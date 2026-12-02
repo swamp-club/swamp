@@ -38,6 +38,8 @@ import {
   withManagedLockfileTransaction,
 } from "./managed_lockfile_transaction.ts";
 import { LockfileRepository } from "../../infrastructure/persistence/lockfile_repository.ts";
+import { registerManagedConfig } from "../../infrastructure/persistence/paths.ts";
+import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
 import { readUpstreamExtensions } from "../../infrastructure/persistence/upstream_extensions.ts";
 
 async function collectEvents(
@@ -2588,3 +2590,82 @@ Deno.test(
     }
   },
 );
+
+Deno.test("extensionInstall: a parent whose nested entry only this checkout's own lockfile records stays up_to_date", async () => {
+  const tmpDir = await Deno.makeTempDir({ prefix: "swamp_test_" });
+  try {
+    const base = join(tmpDir, "cache", "config");
+    await ensureDir(base);
+    await ensureDir(join(tmpDir, ".swamp", "config"));
+    await Deno.writeTextFile(
+      join(tmpDir, ".swamp.yaml"),
+      `swampVersion: test\ninitializedAt: "2026-01-01T00:00:00.000Z"\n` +
+        `repoId: test\ndatastore:\n  type: "@acme/s3-datastore"\n` +
+        `  managedConfig: true\n`,
+    );
+    registerManagedConfig(tmpDir, true, base);
+    const extRoot = join(
+      tmpDir,
+      ".swamp",
+      "config",
+      "pulled-extensions",
+      "@test",
+      "ext",
+    );
+    await ensureDir(join(extRoot, "models"));
+    await ensureDir(join(extRoot, "child", "models"));
+    await Deno.writeTextFile(join(extRoot, "models", "test.ts"), "// parent");
+    await Deno.writeTextFile(
+      join(extRoot, "child", "models", "c.ts"),
+      "// child",
+    );
+    const digest = await readInstalledExtensionDigest(extRoot, {
+      excludeRelDirs: ["child"],
+    });
+    const lockfilePath = join(base, "upstream_extensions.json");
+    await Deno.writeTextFile(
+      lockfilePath,
+      JSON.stringify({
+        "@test/ext": {
+          version: "1.0.0",
+          pulledAt: "2026-01-01T00:00:00Z",
+          files: [".swamp/config/pulled-extensions/@test/ext/models/test.ts"],
+          filesChecksum: digest,
+        },
+      }),
+    );
+    await Deno.writeTextFile(
+      join(tmpDir, ".swamp", "config", "upstream_extensions.json"),
+      JSON.stringify({
+        "@test/ext/child": {
+          version: "1.0.0",
+          pulledAt: "2026-01-01T00:00:00Z",
+          files: [
+            ".swamp/config/pulled-extensions/@test/ext/child/models/c.ts",
+          ],
+        },
+      }),
+    );
+
+    const events = await withMockedEnv(
+      { SWAMP_DATASTORE: undefined },
+      () =>
+        collectEvents(
+          extensionInstall(createLibSwampContext({}), {
+            lockfilePath,
+            repoDir: tmpDir,
+            createInstallContext: () =>
+              Promise.reject(new Error("should not be called for up-to-date")),
+          }),
+        ),
+    );
+    const completed = events.find((e) => e.kind === "completed");
+    assertEquals(completed?.kind, "completed");
+    if (completed?.kind === "completed") {
+      assertEquals(completed.data.upToDate, 1);
+      assertEquals(completed.data.installed, 0);
+    }
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true }).catch(() => {});
+  }
+});
