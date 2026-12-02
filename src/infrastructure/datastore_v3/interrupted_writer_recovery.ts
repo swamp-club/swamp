@@ -644,9 +644,13 @@ async function recoverLocked(
       instance: journalInstanceOf(marker),
       liveInstances: live.live.filter((token) => token !== ""),
       deadInstances: live.dead,
-      ...(pending === undefined
-        ? {}
-        : { markedInstances: live.marked, pending }),
+      ...(pending === undefined ? {} : {
+        markedInstances: live.marked,
+        markedNow: async () =>
+          (await listWriterMarkerFiles(repoDir)).map(journalInstanceOf)
+            .filter((token) => token !== ""),
+        pending,
+      }),
     });
     await restoreQueuedStepStarts(handle, repoDir);
   } catch (error) {
@@ -682,16 +686,23 @@ async function recoverLocked(
 }
 
 /**
- * undefined when an entry cannot be read: what it holds is unknown, so every
- * writer not judged gone is still waited on, as before the outbox was read
+ * undefined when the outbox or an entry cannot be read: what it holds is
+ * unknown, so every writer not judged gone is waited on
  */
 async function pendingWritesOf(
   handle: Partial<Pick<V3Datastore, "outbox">>,
 ): Promise<PendingWrites | undefined> {
   if (handle.outbox === undefined) return PendingWrites.none();
-  const { entries, unreadable } = await handle.outbox.entries();
-  if (unreadable.length > 0) return undefined;
-  return PendingWrites.of(entries);
+  let listing: Awaited<ReturnType<V3Datastore["outbox"]["entries"]>>;
+  try {
+    listing = await handle.outbox.entries();
+  } catch (error) {
+    logger
+      .debug`The outbox could not be read for recovery; writers not judged gone are waited on: ${error}`;
+    return undefined;
+  }
+  if (listing.unreadable.length > 0) return undefined;
+  return PendingWrites.of(listing.entries);
 }
 
 /** the replay swept starts still queued offline; put back, never one given up */

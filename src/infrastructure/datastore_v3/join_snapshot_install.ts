@@ -76,7 +76,7 @@ const joinsInProcess = processRuntimeSlot(() =>
 /**
  * a brand-new copy installs serve's join snapshot for its caller instead of
  * paging the base and rebuilding; anything short of a whole install leaves the
- * copy to load as before
+ * copy to page serve's base
  */
 export function joinFromSnapshot(
   ports: JoinSnapshotPorts,

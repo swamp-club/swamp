@@ -809,6 +809,8 @@ export interface V3Datastore {
       readonly deadInstances?: readonly string[];
       /** every writer a marker names; with `pending`, any other has ended */
       readonly markedInstances?: readonly string[];
+      /** lists the markers again once the journal is read */
+      readonly markedNow?: () => Promise<readonly string[]>;
       /** what the outbox has yet to land */
       readonly pending?: PendingWrites;
     },
@@ -1969,6 +1971,9 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           : {}),
         ...(recoverOptions?.markedInstances !== undefined
           ? { markedInstances: recoverOptions.markedInstances }
+          : {}),
+        ...(recoverOptions?.markedNow !== undefined
+          ? { markedNow: recoverOptions.markedNow }
           : {}),
         ...(recoverOptions?.pending !== undefined
           ? { pending: recoverOptions.pending }

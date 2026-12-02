@@ -482,7 +482,7 @@ Deno.test("recoverInterruptedWriter: puts back the step starts a dead writer que
 });
 
 Deno.test("recoverInterruptedWriter: hands the recovery what the outbox has yet to land and every marked writer, or neither when an entry cannot be read (swamp-club#5316)", async () => {
-  for (const unreadable of [[], ["entry-9"]]) {
+  for (const unreadable of [[], ["entry-9"], "throws"] as const) {
     await withTempDir(async (dir) => {
       const workflowId = crypto.randomUUID();
       const runId = crypto.randomUUID();
@@ -501,18 +501,21 @@ Deno.test("recoverInterruptedWriter: hands the recovery what the outbox has yet 
           return Promise.resolve([]);
         },
         outbox: {
-          entries: () => Promise.resolve({ entries, unreadable }),
+          entries: () =>
+            unreadable === "throws"
+              ? Promise.reject(new Error("database is locked"))
+              : Promise.resolve({ entries, unreadable }),
         },
       } as unknown as V3Datastore;
       await writeRaw(dir, "");
       await recoverInterruptedWriter(handle, dir, { holdsWriterLock: true });
       assertEquals(seen.length, 1);
-      if (unreadable.length === 0) {
+      if (unreadable !== "throws" && unreadable.length === 0) {
         assert(seen[0].pending instanceof PendingWrites);
         assert(Array.isArray(seen[0].markedInstances));
       } else {
         // an entry it cannot read may hold anything: every writer not judged
-        // gone is waited on, as before
+        // gone is waited on
         assertEquals(seen[0].pending, undefined);
         assertEquals(seen[0].markedInstances, undefined);
       }

@@ -665,6 +665,11 @@ export interface RecoverOptions {
    * of a writer named by none has ended, so it is never waited on
    */
   readonly markedInstances?: readonly string[];
+  /**
+   * lists the markers again once the journal is read: a writer marks before it
+   * journals, so one that started meanwhile is marked by then
+   */
+  readonly markedNow?: () => Promise<readonly string[]>;
   /** what the outbox has yet to land: its keys keep the bytes it will land */
   readonly pending?: PendingWrites;
 }
@@ -2269,6 +2274,9 @@ export class SqliteReadModel implements ReadModel {
         ? undefined
         : new Set(options.markedInstances);
     const seen = new Set(allRows.map((row) => row.instance));
+    if (marked !== undefined && options.markedNow !== undefined) {
+      for (const token of await options.markedNow()) marked.add(token);
+    }
     // with the outbox read, a writer no marker names has ended and its queued
     // writes are judged key by key; an unnamed or newly seen one may be live
     const keptRows = (rows: readonly TouchedScope[]) =>

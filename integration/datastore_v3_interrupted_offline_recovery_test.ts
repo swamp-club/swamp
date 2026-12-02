@@ -244,7 +244,7 @@ Deno.test("interrupted-writer recovery: a live writer where the cut writer wrote
   });
 });
 
-Deno.test("interrupted-writer recovery: a writer whose marker is there but not judged is waited on, as before (swamp-club#5316)", async () => {
+Deno.test("interrupted-writer recovery: a writer whose marker is there but not judged is waited on (swamp-club#5316)", async () => {
   await withCheckout(["a"], async (checkout) => {
     const { env, root } = checkout;
     const other = checkout.writer("unjudged", "unit-unjudged");
@@ -258,7 +258,31 @@ Deno.test("interrupted-writer recovery: a writer whose marker is there but not j
         readModel,
         recoverOptions(checkout.since, [], { marked: [CUT, "unjudged"] }),
       );
-      // overlap with a writer not known gone: as before, never targeted
+      // overlap with a writer not known gone is never targeted
+      assertEquals(run.path, "full");
+    } finally {
+      await readModel.close();
+    }
+    assertEquals(await fileText(root, `${nameDir("a")}/3/raw`), null);
+  });
+});
+
+Deno.test("interrupted-writer recovery: a writer that marks itself while recovery runs is not taken as ended (swamp-club#5316)", async () => {
+  await withCheckout(["a"], async (checkout) => {
+    const { env, root } = checkout;
+    // it marked after the markers were judged, then journaled where the cut
+    // writer wrote
+    const late = checkout.writer("late-writer", "unit-late");
+    await late.repo.save(MODEL_TYPE, ID, repoData("a"), utf8("a@2 late"));
+    const cut = checkout.writer(CUT, "unit-cut");
+    await cut.repo.save(MODEL_TYPE, ID, repoData("a"), utf8("a@3 cut"));
+
+    const readModel = env.openReadModel();
+    try {
+      const run = await recoverPath(readModel, {
+        ...recoverOptions(checkout.since, []),
+        markedNow: () => Promise.resolve([CUT, "late-writer"]),
+      });
       assertEquals(run.path, "full");
     } finally {
       await readModel.close();
