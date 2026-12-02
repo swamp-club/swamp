@@ -151,3 +151,14 @@ Deno.test("metadata: the issuer, the resource's server and the challenge name on
     'Bearer resource_metadata="https://s.test/.well-known/oauth-protected-resource/mcp", scope="mcp"',
   );
 });
+
+// ChatGPT and Codex use their fixed redirect and document only for a server
+// that identifies its issuer; the allowlist refuses their callback-ID forms
+Deno.test("metadata: the server says it sends iss on every authorization response", () => {
+  const as = authorizationServerMetadata({
+    issuer: "https://s.test",
+    resource: "https://s.test/mcp",
+  });
+  assertEquals(as.authorization_response_iss_parameter_supported, true);
+  assertEquals(as.issuer, "https://s.test");
+});

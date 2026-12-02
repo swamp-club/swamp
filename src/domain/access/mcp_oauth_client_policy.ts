@@ -76,30 +76,21 @@ const BUILT_IN_ENTRIES: readonly McpOAuthClientEntry[] = [
     name: "codex",
     displayName: "Codex",
     redirectUris: [],
-    clientIds: [
-      "https://chatgpt.com/oauth/codex/client.json",
-      "https://chatgpt.com/oauth/codex/*/client.json",
-    ],
+    clientIds: ["https://chatgpt.com/oauth/codex/client.json"],
   },
+  // the callback-ID forms serve only servers without RFC 9207 iss, which serve
+  // always sends; an operator lists those redirects one by one
   {
     name: "chatgpt",
     displayName: "ChatGPT",
-    redirectUris: [
-      "https://chatgpt.com/connector_platform_oauth_redirect",
-      "https://chatgpt.com/connector/oauth/*",
-    ],
-    clientIds: [
-      "https://chatgpt.com/oauth/client.json",
-      "https://chatgpt.com/oauth/*/client.json",
-    ],
+    redirectUris: ["https://chatgpt.com/connector_platform_oauth_redirect"],
+    clientIds: ["https://chatgpt.com/oauth/client.json"],
   },
+  // the path segment names the tenant the code goes to, so only listed ones
   {
     name: "gemini",
     displayName: "Gemini",
-    redirectUris: [
-      "https://oauth-redirect.googleusercontent.com/r/*",
-      "https://oauth-redirect.googleusercontent.com/a/*",
-    ],
+    redirectUris: [],
     clientIds: [],
   },
   {
@@ -113,6 +104,34 @@ const BUILT_IN_ENTRIES: readonly McpOAuthClientEntry[] = [
 export const BUILT_IN_MCP_OAUTH_CLIENT_NAMES = BUILT_IN_ENTRIES.map((e) =>
   e.name
 );
+
+/** a tenant's exact redirect a built-in takes from `redirect-uris` */
+interface TenantRedirects {
+  readonly host: string;
+  readonly prefixes: readonly (readonly string[])[];
+  readonly required: boolean;
+  readonly example: string;
+  /** the client ID metadata document that names this redirect, if any */
+  readonly documentFor?: (id: string) => string;
+}
+
+const TENANT_REDIRECTS: Readonly<Record<string, TenantRedirects>> = {
+  chatgpt: {
+    host: "chatgpt.com",
+    prefixes: [["connector", "oauth"]],
+    required: false,
+    example: "https://chatgpt.com/connector/oauth/<id>",
+    documentFor: (id) => `https://chatgpt.com/oauth/${id}/client.json`,
+  },
+  gemini: {
+    host: "oauth-redirect.googleusercontent.com",
+    prefixes: [["r"], ["a"]],
+    required: true,
+    example: "https://oauth-redirect.googleusercontent.com/r/<id>",
+  },
+};
+
+const TENANT_ID_PATTERN = /^[A-Za-z0-9._~-]{1,200}$/;
 
 /** the integration an allowlist entry's sign-ins are held to */
 export function mcpOAuthIntegrationId(entryName: string): string {
@@ -200,17 +219,14 @@ export class McpOAuthClientPolicy {
     readonly defaultCeiling: Ceiling,
   ) {}
 
-  static builtIn(): McpOAuthClientPolicy {
-    return new McpOAuthClientPolicy(
-      BUILT_IN_ENTRIES,
-      Ceiling.parse(DEFAULT_MCP_OAUTH_CEILING_DOCUMENT),
-    );
-  }
-
   /** the `mcp-oauth` block of serve.yaml; throws a message naming the key */
   static parse(raw: unknown): McpOAuthClientPolicy {
+    // no list allows no app: the operator names every one
     if (raw === undefined || raw === null) {
-      return McpOAuthClientPolicy.builtIn();
+      return new McpOAuthClientPolicy(
+        [],
+        Ceiling.parse(DEFAULT_MCP_OAUTH_CEILING_DOCUMENT),
+      );
     }
     if (typeof raw !== "object" || Array.isArray(raw)) {
       throw new Error("mcp-oauth: expected a mapping");
@@ -228,7 +244,7 @@ export class McpOAuthClientPolicy {
         "mcp-oauth.default-ceiling",
       );
     if (obj.clients === undefined) {
-      return new McpOAuthClientPolicy(BUILT_IN_ENTRIES, defaultCeiling);
+      return new McpOAuthClientPolicy([], defaultCeiling);
     }
     if (!Array.isArray(obj.clients)) {
       throw new Error("mcp-oauth.clients: expected a list");
@@ -304,6 +320,50 @@ export class McpOAuthClientPolicy {
   allowsRedirect(entry: McpOAuthClientEntry, redirect: string): boolean {
     return entry.redirectUris.some((p) => urlMatchesPattern(p, redirect));
   }
+
+  /**
+   * whether a sign-in made through this client and redirect is still allowed,
+   * resolving the client as sign-in does; a document's own redirects can't be
+   * re-read here, so a document client needs only its URL still listed
+   */
+  admitsSignIn(
+    integrationId: string,
+    oauth: { readonly clientId: string; readonly redirectUri: string },
+  ): boolean {
+    const pre = this.entryForPreRegistered(oauth.clientId);
+    if (pre !== undefined) {
+      return mcpOAuthIntegrationId(pre.name) === integrationId &&
+        this.allowsRedirect(pre, oauth.redirectUri);
+    }
+    if (oauth.clientId.startsWith("https://")) {
+      const entry = this.entryForMetadataDocument(oauth.clientId);
+      return entry !== undefined &&
+        mcpOAuthIntegrationId(entry.name) === integrationId;
+    }
+    const entry = this.entries.find((e) =>
+      mcpOAuthIntegrationId(e.name) === integrationId
+    );
+    return entry !== undefined && entry.preRegistered === undefined &&
+      oauth.clientId.startsWith(`${entry.name}.`) &&
+      this.allowsRedirect(entry, oauth.redirectUri);
+  }
+
+  /** an operator's pattern with * outside a loopback redirect, by entry */
+  wildcardPatterns(): readonly {
+    readonly entry: string;
+    readonly pattern: string;
+  }[] {
+    const found: { entry: string; pattern: string }[] = [];
+    for (const entry of this.entries) {
+      for (const pattern of [...entry.redirectUris, ...entry.clientIds]) {
+        if (!pattern.includes("*")) continue;
+        const url = parseAbsolute(pattern);
+        if (url !== null && isLoopbackHttp(url)) continue;
+        found.push({ entry: entry.name, pattern });
+      }
+    }
+    return found;
+  }
 }
 
 function parseWorkflowCeiling(raw: unknown, subject: string): Ceiling {
@@ -357,6 +417,53 @@ function validateRedirectPattern(pattern: string, subject: string): void {
   }
 }
 
+function withTenantRedirects(
+  builtIn: McpOAuthClientEntry,
+  tenant: TenantRedirects,
+  raw: unknown,
+  subject: string,
+): McpOAuthClientEntry {
+  const key = `${subject}.redirect-uris`;
+  const listed = stringList(raw, key);
+  if (listed.length === 0 && tenant.required) {
+    throw new Error(
+      `${subject}: builtin ${builtIn.name} needs redirect-uris, the exact redirect URLs ${builtIn.displayName} shows, such as ${tenant.example}`,
+    );
+  }
+  const documents: string[] = [];
+  for (const redirect of listed) {
+    const id = tenantIdOf(redirect, tenant);
+    if (id === null) {
+      throw new Error(
+        `${key}: "${redirect}" must be an exact URL of the form ${tenant.example}, with no *`,
+      );
+    }
+    if (tenant.documentFor !== undefined) {
+      documents.push(tenant.documentFor(id));
+    }
+  }
+  return {
+    ...builtIn,
+    redirectUris: [...builtIn.redirectUris, ...listed],
+    clientIds: [...builtIn.clientIds, ...documents],
+  };
+}
+
+function tenantIdOf(redirect: string, tenant: TenantRedirects): string | null {
+  const url = parseAbsolute(redirect);
+  if (
+    url === null || url.protocol !== "https:" || url.hostname !== tenant.host ||
+    url.port !== "" || url.search !== ""
+  ) return null;
+  const path = url.segments.slice(1);
+  const id = path.at(-1) ?? "";
+  const prefix = path.slice(0, -1);
+  const known = tenant.prefixes.some((p) =>
+    p.length === prefix.length && p.every((s, i) => s === prefix[i])
+  );
+  return known && TENANT_ID_PATTERN.test(id) ? id : null;
+}
+
 function validateClientIdUrl(pattern: string, subject: string): void {
   const url = parseAbsolute(pattern);
   if (url === null || url.protocol !== "https:") {
@@ -386,9 +493,6 @@ function parseEntry(raw: unknown, subject: string): McpOAuthClientEntry {
   }
   const obj = raw as Record<string, unknown>;
   if (obj.builtin !== undefined) {
-    if (Object.keys(obj).length !== 1) {
-      throw new Error(`${subject}: builtin takes no other keys`);
-    }
     const builtIn = BUILT_IN_ENTRIES.find((e) => e.name === obj.builtin);
     if (builtIn === undefined) {
       throw new Error(
@@ -397,7 +501,20 @@ function parseEntry(raw: unknown, subject: string): McpOAuthClientEntry {
         }`,
       );
     }
-    return builtIn;
+    const tenant = TENANT_REDIRECTS[builtIn.name];
+    const others = Object.keys(obj).filter((key) =>
+      key !== "builtin" && !(tenant !== undefined && key === "redirect-uris")
+    );
+    if (others.length > 0) {
+      throw new Error(
+        tenant === undefined
+          ? `${subject}: builtin takes no other keys`
+          : `${subject}: builtin ${builtIn.name} takes only redirect-uris`,
+      );
+    }
+    return tenant === undefined
+      ? builtIn
+      : withTenantRedirects(builtIn, tenant, obj["redirect-uris"], subject);
   }
   for (const key of Object.keys(obj)) {
     if (!ENTRY_KEYS.has(key)) {

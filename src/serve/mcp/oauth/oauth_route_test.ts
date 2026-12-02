@@ -26,7 +26,10 @@ import { createMcpOAuthRoute } from "./oauth_route.ts";
 function route(enabled: boolean, audit: AuditEvent[] = []) {
   return createMcpOAuthRoute({
     enabled: () => enabled,
-    policy: () => McpOAuthClientPolicy.builtIn(),
+    policy: () =>
+      McpOAuthClientPolicy.parse({
+        clients: [{ builtin: "claude" }, { builtin: "local" }],
+      }),
     baseUrl: () => ({
       trustProxy: false,
       tlsEnabled: false,

@@ -78,6 +78,8 @@ export interface ServeCheckConfigData {
   readonly personalCollectiveWarnings?: readonly PersonalCollective[];
   /** advisory: MCP sign-in is on but the serve trusts no public host */
   readonly mcpOAuthWarning?: string;
+  /** advisory: no app may sign in to /mcp, or an entry allows any tenant */
+  readonly mcpOAuthClientWarnings?: readonly string[];
   /** advisory: route files a serve.yaml or --webhook route shadows */
   readonly webhookWarnings?: readonly WebhookRouteWarning[];
   /**
@@ -268,6 +270,11 @@ export function renderServeCheckConfig(
   if (data.mcpOAuthWarning !== undefined) {
     lines.push("");
     lines.push(`${yellow("!")} ${esc(data.mcpOAuthWarning)}`);
+  }
+
+  for (const warning of data.mcpOAuthClientWarnings ?? []) {
+    lines.push("");
+    lines.push(`${yellow("!")} ${esc(warning)}`);
   }
 
   const adminWarnings = data.adminWarnings ?? [];

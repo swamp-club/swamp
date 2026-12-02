@@ -484,3 +484,19 @@ Deno.test("renderServeCheckConfig: log mode shows the config version only when r
   );
   assertStringIncludes(withVersion, "Config version: 2");
 });
+
+Deno.test("renderServeCheckConfig: log mode shows each MCP client allowlist warning, json carries them", () => {
+  const data: ServeCheckConfigData = {
+    ...partial,
+    mcpOAuthClientWarnings: ["No app can sign in to /mcp", "entry wide"],
+  };
+  const output = stripAnsiCode(
+    captureLogs(() => renderServeCheckConfig(data, "log")),
+  );
+  assertStringIncludes(output, "! No app can sign in to /mcp");
+  assertStringIncludes(output, "! entry wide");
+  const json = JSON.parse(
+    captureLogs(() => renderServeCheckConfig(data, "json")),
+  );
+  assertEquals(json.mcpOAuthClientWarnings, data.mcpOAuthClientWarnings);
+});

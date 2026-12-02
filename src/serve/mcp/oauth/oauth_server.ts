@@ -1137,7 +1137,8 @@ export class McpOAuthServer {
         record: DelegationRecord;
         access: string;
         accessExpiresAt: string;
-      };
+      }
+      | { kind: "not_allowed" };
     const known = this.#holdsRecord(id);
     // per known sign-in, as for codes
     const guarded = await limitFailedAttempts(
@@ -1161,6 +1162,13 @@ export class McpOAuthServer {
               current.oauth.clientId !== client.clientId ||
               current.oauth.confidential !== client.confidential
             ) return refused("mismatch");
+            // refused, not ended: listing the redirect again restores it
+            if (
+              !this.#deps.policy().admitsSignIn(
+                current.integrationId,
+                current.oauth,
+              )
+            ) return { write: null, value: { kind: "not_allowed" as const } };
             // a denial, not an end: it refreshes again once the person is admitted
             if (
               links.admission !== null && current.person !== undefined &&
@@ -1223,6 +1231,17 @@ export class McpOAuthServer {
       await this.#deps.integrations.narrowTo(client.entry, entryCeiling);
     }
     switch (outcome.kind) {
+      case "not_allowed":
+        logger.warn(
+          "MCP sign-in {id} for {entry} refused at refresh: the redirect or client it signed in with is no longer on the allowlist",
+          { id, entry: client.entry.name },
+        );
+        return oauthError(
+          401,
+          "invalid_client",
+          "The client was refused: the way this app signed in is no longer on the serve's MCP client allowlist; ask the operator to add it under mcp-oauth.clients",
+          "client_not_allowed",
+        );
       case "refused":
         return oauthError(
           400,

@@ -72,7 +72,8 @@ function rig(standing: (id: string) => IntegrationStanding) {
     onCreated: (i) => created.push(i),
     onNarrowed: (i) => narrowed.push(i),
   });
-  const entry = McpOAuthClientPolicy.builtIn().entryNamed("claude")!;
+  const entry = McpOAuthClientPolicy.parse({ clients: [{ builtin: "claude" }] })
+    .entryNamed("claude")!;
   return { store, created, narrowed, integrations, entry };
 }
 
@@ -166,6 +167,11 @@ Deno.test("McpOAuthIntegrations.applyPolicy: narrows every entry's integration t
     ceiling: [{ resource: "workflow:deploy", actions: ["read"] }],
   });
   const policy = McpOAuthClientPolicy.parse({
+    clients: [
+      { builtin: "claude" },
+      { builtin: "chatgpt" },
+      { builtin: "local" },
+    ],
     "default-ceiling": deploy.toDocument(),
   });
   store.failFor.add("mcp-chatgpt");

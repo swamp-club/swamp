@@ -581,7 +581,10 @@ import { createMcpRoute } from "../../serve/mcp/mcp_route.ts";
 import { createMcpOAuthRoute } from "../../serve/mcp/oauth/oauth_route.ts";
 import { McpOAuthClientPolicy } from "../../domain/access/mcp_oauth_client_policy.ts";
 import { IntegrationStore } from "../../serve/integration_store.ts";
-import { mcpSettingRefusal } from "../../serve/mcp/mcp_setting.ts";
+import {
+  mcpOAuthClientWarnings,
+  mcpSettingRefusal,
+} from "../../serve/mcp/mcp_setting.ts";
 import { splitWorkspaceAddress } from "../../domain/workspace/workspace_address.ts";
 import { ServeRunWriteFence } from "../../serve/run_write_fence.ts";
 import {
@@ -6813,6 +6816,7 @@ export const serveCommand = new Command()
     let mcpEnabled = merged.mcp;
     let mcpOAuthPolicy = McpOAuthClientPolicy.parse(merged.mcpOAuth);
     let applyMcpOAuthPolicy = (): Promise<void> => Promise.resolve();
+    let warnMcpOAuthClients = (): void => {};
     const serverStartedAt = Date.now();
     setTokenRefusalNodeState(() => ({
       uptimeSeconds: Math.round((Date.now() - serverStartedAt) / 1000),
@@ -7226,10 +7230,12 @@ export const serveCommand = new Command()
           const refusal = mcpSettingRefusal(merged.mcp, authConfig.mode);
           if (refusal !== null) logger.warn("{warning}", { warning: refusal });
           mcpEnabled = refusal === null && merged.mcp;
+          warnMcpOAuthClients();
         },
         mcpOAuth: ({ merged }) => {
           // serve.yaml was validated on load, so this parse does not refuse
           mcpOAuthPolicy = McpOAuthClientPolicy.parse(merged.mcpOAuth);
+          warnMcpOAuthClients();
         },
         autoResume: appliedByOverlay,
         wsIdleTimeout: ({ startup }) => {
@@ -7575,6 +7581,18 @@ export const serveCommand = new Command()
         ownerAddress !== undefined
       ? splitWorkspaceAddress(ownerAddress)
       : null;
+    // a workspace under a host's /w/ offers no OAuth, so its list is moot
+    warnMcpOAuthClients = () => {
+      if (hostedAddress !== null) return;
+      for (
+        const warning of mcpOAuthClientWarnings({
+          mcp: mcpEnabled,
+          authMode: authConfig.mode,
+          policy: mcpOAuthPolicy,
+        })
+      ) logger.warn("{warning}", { warning });
+    };
+    warnMcpOAuthClients();
     const mcpOAuthRoute = createMcpOAuthRoute({
       enabled: () => mcpEnabled && authConfig.mode === "oauth",
       policy: () => mcpOAuthPolicy,
@@ -7615,8 +7633,8 @@ export const serveCommand = new Command()
             sourceIp,
             ingress: "mcp",
             ...(audience !== undefined ? { audience } : {}),
-            oauthClientAllowed: (integrationId) =>
-              mcpOAuthPolicy.holdsIntegration(integrationId),
+            oauthClientAllowed: (integrationId, oauth) =>
+              mcpOAuthPolicy.admitsSignIn(integrationId, oauth),
             resolvedUserNames: connectionCtx.resolvedUserNames,
             onUsernamesResolved: rememberTokenUsernames,
           },

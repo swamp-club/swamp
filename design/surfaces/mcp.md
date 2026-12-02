@@ -65,6 +65,11 @@ member signs in and consents on swamp-club as themselves; see
 [OAuth for MCP clients](../enablers/access-control.md#oauth-for-mcp-clients).
 Only a serve at its own origin offers it, the root workspace of a host
 included; another workspace keeps serve tokens.
+Only the apps the operator lists under `mcp-oauth.clients` may sign in; with
+no list none may, and serve logs `No app can sign in to /mcp` with the fix at
+startup and reload. A built-in whose redirect names a tenant (Gemini, a
+ChatGPT connector) takes the operator's exact redirects, never a wildcard; see
+[what each built-in trusts](../enablers/access-control.md#oauth-for-mcp-clients).
 Narrowing or removing an app on the allowlist reaches its existing sign-ins
 at their next request; see
 [Changing an entry](../enablers/access-control.md#oauth-for-mcp-clients).

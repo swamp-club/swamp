@@ -22,6 +22,7 @@ import {
   authenticateDelegatedToken,
   delegationLookupFor,
   isDelegatedSecret,
+  type OAuthClientAllowed,
 } from "./delegated_token_auth.ts";
 import type { RepositoryContext } from "../infrastructure/persistence/repository_factory.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
@@ -92,7 +93,7 @@ export interface TokenAuthAuditContext {
   /** the resource an MCP sign-in's token is bound to; only /mcp passes one */
   readonly audience?: string;
   /** whether an MCP sign-in's app is still on this node's allowlist */
-  readonly oauthClientAllowed?: (integrationId: string) => boolean;
+  readonly oauthClientAllowed?: OAuthClientAllowed;
   readonly resolvedUserNames?: Readonly<Record<string, string>>;
   readonly onUsernamesResolved?: UsernamesResolved;
 }

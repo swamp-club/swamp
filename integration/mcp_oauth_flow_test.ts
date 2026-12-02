@@ -66,6 +66,23 @@ const VERIFIER = "z".repeat(50);
 const CLAUDE_CODE_DOC = "https://claude.ai/oauth/claude-code-client-metadata";
 const CLAUDE_AI_DOC = "https://claude.ai/oauth/mcp-oauth-client-metadata";
 const CLAUDE_AI_CALLBACK = "https://claude.ai/api/mcp/auth_callback";
+const OWN_GEMINI = "https://oauth-redirect.googleusercontent.com/r/own-partner";
+const OWN_CONNECTOR = "https://chatgpt.com/connector/oauth/own-connector";
+/** every built-in, each tenant built-in with one redirect of its own */
+const LISTED = [
+  { builtin: "claude" },
+  { builtin: "claude-code" },
+  { builtin: "codex" },
+  { builtin: "chatgpt", "redirect-uris": [OWN_CONNECTOR] },
+  { builtin: "gemini", "redirect-uris": [OWN_GEMINI] },
+  { builtin: "local" },
+];
+/** a ChatGPT callback-ID document's connector, as its redirect names it */
+const connectorOf = (doc: string) =>
+  /^https:\/\/chatgpt\.com\/oauth\/([^/]+)\/client\.json$/.exec(doc)?.[1] ??
+    null;
+const listedPolicy = (more: Record<string, unknown> = {}) =>
+  McpOAuthClientPolicy.parse({ clients: LISTED, ...more });
 
 interface Rig {
   repo: ServeRepo;
@@ -173,7 +190,7 @@ async function withRig(
       isLeader: () => true,
       audit: auditor,
     });
-    const policy = { current: McpOAuthClientPolicy.builtIn() };
+    const policy = { current: listedPolicy() };
     const fetched: string[] = [];
     const oauth = createMcpOAuthRoute({
       enabled: () => true,
@@ -199,6 +216,8 @@ async function withRig(
           client_name: "Claude Code",
           redirect_uris: url === CLAUDE_AI_DOC
             ? [CLAUDE_AI_CALLBACK]
+            : connectorOf(url) !== null
+            ? [`https://chatgpt.com/connector/oauth/${connectorOf(url)}`]
             : ["http://localhost/callback"],
           token_endpoint_auth_method: "none",
         }));
@@ -214,7 +233,8 @@ async function withRig(
           emitter: { emit: (event: AuditEvent) => audit.push(event) },
           ingress: "mcp",
           ...(audience !== undefined ? { audience } : {}),
-          oauthClientAllowed: (id) => policy.current.holdsIntegration(id),
+          oauthClientAllowed: (id, signedIn) =>
+            policy.current.admitsSignIn(id, signedIn),
         },
         {
           readToken: () => Promise.reject(new Error("no server tokens")),
@@ -1461,6 +1481,7 @@ Deno.test("mcp oauth: a narrowed allowlist ceiling applies to the next sign-in, 
   await withRig(async (rig) => {
     await signIn(rig);
     rig.policy.current = McpOAuthClientPolicy.parse({
+      clients: LISTED,
       "default-ceiling": {
         version: 1,
         ceiling: [{ resource: "workflow:deploy", actions: ["read"] }],
@@ -1483,7 +1504,7 @@ Deno.test("mcp oauth: a narrowed allowlist ceiling applies to the next sign-in, 
       createdAt: new Date().toISOString(),
       mcpOAuthEntry: "claude",
     });
-    rig.policy.current = McpOAuthClientPolicy.builtIn();
+    rig.policy.current = listedPolicy();
     const { client_id } = await (await register(rig, [CLAUDE_AI_CALLBACK]))
       .json();
     const wider = await rig.send(
@@ -1583,6 +1604,7 @@ Deno.test("mcp oauth: a narrowed allowlist reaches an existing sign-in at its ne
     );
 
     rig.policy.current = McpOAuthClientPolicy.parse({
+      clients: LISTED,
       "default-ceiling": DEPLOY_ONLY,
     });
     await rig.oauth.applyPolicy();
@@ -1625,12 +1647,13 @@ Deno.test("mcp oauth: widening the allowlist again widens neither the integratio
   await withRig(async (rig) => {
     const first = await approveAndExchange(rig, await signIn(rig));
     rig.policy.current = McpOAuthClientPolicy.parse({
+      clients: LISTED,
       "default-ceiling": DEPLOY_ONLY,
     });
     await rig.oauth.applyPolicy();
     const refreshed = await refreshOnce(rig, first.refresh);
 
-    rig.policy.current = McpOAuthClientPolicy.builtIn();
+    rig.policy.current = listedPolicy();
     await rig.oauth.applyPolicy();
     const standing = rig.integrations.standingOf("mcp-local");
     assert(
@@ -1657,6 +1680,7 @@ Deno.test("mcp oauth: a narrowing the reload never wrote is written at the sign-
   await withRig(async (rig) => {
     const wide = await approveAndExchange(rig, await signIn(rig));
     rig.policy.current = McpOAuthClientPolicy.parse({
+      clients: LISTED,
       "default-ceiling": DEPLOY_ONLY,
     });
     await refreshOnce(rig, wide.refresh);
@@ -1679,6 +1703,7 @@ Deno.test("mcp oauth: a follower's applyPolicy writes nothing, since the leader'
     await approveAndExchange(rig, await signIn(rig));
     gate.role = "follower";
     rig.policy.current = McpOAuthClientPolicy.parse({
+      clients: LISTED,
       "default-ceiling": DEPLOY_ONLY,
     });
     await rig.oauth.applyPolicy();
@@ -1711,6 +1736,7 @@ Deno.test("mcp oauth: a narrowing too large for one ceiling still lets the sign-
       ],
     };
     rig.policy.current = McpOAuthClientPolicy.parse({
+      clients: LISTED,
       "default-ceiling": entry,
     });
     await rig.oauth.applyPolicy();
@@ -1719,5 +1745,148 @@ Deno.test("mcp oauth: a narrowing too large for one ceiling still lets the sign-
       rig.delegations.recordOf(refreshed.id)?.ceiling,
       Ceiling.parse(entry).toDocument(),
     );
+  });
+});
+
+async function refreshWith(rig: Rig, clientId: string, refresh: string) {
+  return await rig.send(
+    "POST",
+    "/oauth/token",
+    form({
+      grant_type: "refresh_token",
+      refresh_token: refresh,
+      client_id: clientId,
+    }),
+  );
+}
+
+Deno.test("mcp oauth: another tenant's Gemini or ChatGPT redirect or document can't sign in as that app", async () => {
+  await withRig(async (rig) => {
+    for (
+      const redirect of [
+        "https://oauth-redirect.googleusercontent.com/r/attacker-project-123",
+        "https://oauth-redirect.googleusercontent.com/a/attacker-project-123",
+        "https://chatgpt.com/connector/oauth/attacker-connector-id",
+      ]
+    ) {
+      const refused = await register(rig, [redirect]);
+      assertEquals(refused.status, 400, redirect);
+      assertEquals((await refused.json()).error, "invalid_redirect_uri");
+    }
+    const foreign = await rig.send(
+      "GET",
+      authorizePath(
+        "https://chatgpt.com/oauth/attacker-connector-id/client.json",
+        {},
+        "https://chatgpt.com/connector/oauth/attacker-connector-id",
+        await pkceS256Challenge(VERIFIER),
+      ),
+    );
+    assertEquals(foreign.status, 400);
+    assertStringIncludes(await foreign.text(), "mcp-oauth.clients");
+
+    for (const redirect of [OWN_GEMINI, OWN_CONNECTOR]) {
+      const { client_id } = await (await register(rig, [redirect])).json();
+      const page = await rig.send(
+        "GET",
+        authorizePath(
+          client_id,
+          {},
+          redirect,
+          await pkceS256Challenge(VERIFIER),
+        ),
+      );
+      assertEquals(page.status, 200, redirect);
+      await page.body?.cancel();
+    }
+    const own = await rig.send(
+      "GET",
+      authorizePath(
+        "https://chatgpt.com/oauth/own-connector/client.json",
+        {},
+        OWN_CONNECTOR,
+        await pkceS256Challenge(VERIFIER),
+      ),
+    );
+    assertEquals(own.status, 200);
+    await own.body?.cancel();
+  });
+});
+
+Deno.test("mcp oauth: with no clients list no app can register or sign in", async () => {
+  await withRig(async (rig) => {
+    rig.policy.current = McpOAuthClientPolicy.parse(undefined);
+    const registered = await register(rig);
+    assertEquals(registered.status, 400);
+    assertStringIncludes(
+      (await registered.json()).error_description,
+      "mcp-oauth.clients",
+    );
+    const page = await rig.send(
+      "GET",
+      authorizePath(
+        CLAUDE_CODE_DOC,
+        {},
+        "http://localhost:4000/callback",
+        await pkceS256Challenge(VERIFIER),
+      ),
+    );
+    assertEquals(page.status, 400);
+    assertStringIncludes(await page.text(), "mcp-oauth.clients");
+    assertEquals(rig.club.starts, 0);
+  });
+});
+
+Deno.test("mcp oauth: a sign-in through a redirect its entry no longer lists stops at /mcp and at refresh, and listing it again restores it", async () => {
+  await withRig(async (rig) => {
+    const { client_id } = await (await register(rig, [OWN_GEMINI])).json();
+    const started = await signIn(rig, client_id, OWN_GEMINI);
+    const tokens = await approveAndExchange(rig, started, OWN_GEMINI);
+    assertEquals(await toolNames(await rig.mcp(tokens.access)), ["deploy"]);
+
+    const listed = rig.policy.current;
+    rig.policy.current = McpOAuthClientPolicy.parse({
+      clients: [{
+        builtin: "gemini",
+        "redirect-uris": [
+          "https://oauth-redirect.googleusercontent.com/r/other-partner",
+        ],
+      }],
+    });
+    const refused = await rig.mcp(tokens.access);
+    assertEquals(refused.status, 401);
+    await refused.body?.cancel();
+    const noRefresh = await refreshWith(rig, client_id, tokens.refresh);
+    assertEquals(noRefresh.status, 401);
+    assertEquals((await noRefresh.json()).reason, "client_not_allowed");
+
+    rig.policy.current = listed;
+    assertEquals(await toolNames(await rig.mcp(tokens.access)), ["deploy"]);
+    const refreshed = await refreshWith(rig, client_id, tokens.refresh);
+    assertEquals(refreshed.status, 200);
+    await refreshed.body?.cancel();
+  });
+});
+
+Deno.test("mcp oauth: a sign-in through a ChatGPT connector document stops once the connector is no longer listed", async () => {
+  await withRig(async (rig) => {
+    const doc = "https://chatgpt.com/oauth/own-connector/client.json";
+    const started = await signIn(rig, doc, OWN_CONNECTOR);
+    const tokens = await approveAndExchange(rig, started, OWN_CONNECTOR);
+    assertEquals(await toolNames(await rig.mcp(tokens.access)), ["deploy"]);
+
+    const listed = rig.policy.current;
+    rig.policy.current = McpOAuthClientPolicy.parse({
+      clients: [{ builtin: "chatgpt" }],
+    });
+    const refused = await rig.mcp(tokens.access);
+    assertEquals(refused.status, 401);
+    await refused.body?.cancel();
+    const noRefresh = await refreshWith(rig, doc, tokens.refresh);
+    assertEquals(noRefresh.status, 401);
+    assertEquals((await noRefresh.json()).reason, "client_not_allowed");
+
+    rig.policy.current = listed;
+    assertEquals(await toolNames(await rig.mcp(tokens.access)), ["deploy"]);
   });
 });
