@@ -2842,7 +2842,7 @@ Deno.test("extractContentMetadata: an imported method is listed by its key witho
   ]);
   const listing = readMethodListing(lines.join("\n"));
   assertEquals(listing?.unreadKeys, ["imported"]);
-  assertEquals(listing?.unreadSpreads, []);
+  assertEquals(listing?.unreadSources, []);
 });
 
 Deno.test("extractContentMetadata: a spread push cannot resolve adds nothing and is reported", async () => {
@@ -2857,7 +2857,7 @@ Deno.test("extractContentMetadata: a spread push cannot resolve adds nothing and
   assertEquals(methodNames(result), ["run"]);
   const listing = readMethodListing(lines.join("\n"));
   assertEquals(listing?.unreadKeys, []);
-  assertEquals(listing?.unreadSpreads, ["shared"]);
+  assertEquals(listing?.unreadSources, ["...shared"]);
 });
 
 Deno.test("extractContentMetadata: a reference cycle ends unresolved", async () => {
@@ -2966,6 +2966,121 @@ Deno.test("extractContentMetadata: a const that spreads itself is expanded once"
     '  run: { description: "Run", arguments: z.object({}) },',
     "};",
   ], ["...a,"]);
+
+  assertEquals(listed(await extractFromSource(lines)), [["run", "Run", []]]);
+});
+
+Deno.test("readMethodListing: an imported methods value lists nothing and is reported, even after a stray methods object", () => {
+  for (
+    const stray of [
+      [],
+      ["function stats(n: number) { return { methods: { total: n } }; }"],
+    ]
+  ) {
+    for (
+      const [prelude, field] of [
+        ['import { METHODS } from "./_lib/methods.ts";', "  methods: METHODS,"],
+        ['import { methods } from "./_lib/methods.ts";', "  methods,"],
+      ]
+    ) {
+      const listing = readMethodListing([
+        prelude,
+        ...stray,
+        "export const model = {",
+        '  type: "@test/imported",',
+        '  version: "2026.12.02.1",',
+        field,
+        "};",
+      ].join("\n"));
+      assertEquals(listing, {
+        methods: [],
+        unreadKeys: [],
+        unreadSources: [field.includes("METHODS") ? "METHODS" : "methods"],
+      }, `${field} with ${stray.length} stray`);
+    }
+  }
+});
+
+Deno.test("extractContentMetadata: a methods value set by a same-file factory is read", async () => {
+  const result = await extractFromSource([
+    'import { z } from "npm:zod@4";',
+    "function makeMethods() {",
+    '  return { go: { description: "Go", arguments: z.object({}) } };',
+    "}",
+    "const METHODS = makeMethods();",
+    "export const model = {",
+    '  type: "@test/factory",',
+    '  version: "2026.12.02.1",',
+    "  methods: METHODS,",
+    "};",
+  ]);
+
+  assertEquals(listed(result), [["go", "Go", []]]);
+});
+
+Deno.test("readMethodListing: methods spread in from a definition are read when same-file and reported when imported", () => {
+  const model = (prelude: string) =>
+    [
+      prelude,
+      "export const model = {",
+      "  ...definition,",
+      '  type: "@test/spread",',
+      '  version: "2026.12.02.1",',
+      "};",
+    ].join("\n");
+
+  assertEquals(
+    readMethodListing(model(
+      'const definition = { methods: { go: { description: "Go" } } };',
+    ))?.methods.map((m) => [m.name, m.description]),
+    [["go", "Go"]],
+  );
+  assertEquals(
+    readMethodListing(model('import { definition } from "./_lib/def.ts";')),
+    { methods: [], unreadKeys: [], unreadSources: ["...definition"] },
+  );
+});
+
+Deno.test("readMethodListing: the model's own methods win over a later spread that cannot be read", () => {
+  assertEquals(
+    readMethodListing([
+      'import { overrides } from "./_lib/o.ts";',
+      "export const model = {",
+      '  type: "@test/own",',
+      '  version: "2026.12.02.1",',
+      '  methods: { go: { description: "Go" } },',
+      "  ...overrides,",
+      "};",
+    ].join("\n")),
+    {
+      methods: [{ name: "go", description: "Go", arguments: [] }],
+      unreadKeys: [],
+      unreadSources: [],
+    },
+  );
+});
+
+Deno.test("readMethodListing: a same-file wrapper whose result does not read as a method is reported", () => {
+  const listing = readMethodListing(
+    modelSource([
+      "function withRetry(m: object) {",
+      "  return { ...m, retries: 3 };",
+      "}",
+    ], ['run: withRetry({ description: "Run" }),']).join("\n"),
+  );
+
+  assertEquals(listing?.unreadKeys, ["run"]);
+});
+
+Deno.test("extractContentMetadata: a const spread many times at every level is expanded once", async () => {
+  const levels = Array.from(
+    { length: 7 },
+    (_, i) => `const a${i + 1} = { ${Array(10).fill(`...a${i}`).join(", ")} };`,
+  );
+  const lines = modelSource([
+    'const a0 = { run: { description: "Run", arguments: z.object({}) } };',
+    ...levels,
+  ], ["...a7,"]);
 
   assertEquals(listed(await extractFromSource(lines)), [["run", "Run", []]]);
 });

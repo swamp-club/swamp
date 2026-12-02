@@ -20,12 +20,12 @@
 import { readMethodListing } from "./extension_content_extractor.ts";
 
 /**
- * bare: listed by name only, without description or arguments; omittedSpreads:
- * spreads whose keys push could not read, so their methods are not listed
+ * bare: listed by name only, without description or arguments; omitted: spreads
+ * (as ...x) or a whole methods value push could not read, so none of it is listed
  */
 export interface MethodListingGap {
   bare: string[];
-  omittedSpreads: string[];
+  omitted: string[];
 }
 
 /** built on the catalog's own listing, so it flags exactly what that listing could not read */
@@ -33,9 +33,9 @@ export function unlistedMethods(content: string): MethodListingGap | null {
   const listing = readMethodListing(content);
   if (
     !listing ||
-    (listing.unreadKeys.length === 0 && listing.unreadSpreads.length === 0)
+    (listing.unreadKeys.length === 0 && listing.unreadSources.length === 0)
   ) {
     return null;
   }
-  return { bare: listing.unreadKeys, omittedSpreads: listing.unreadSpreads };
+  return { bare: listing.unreadKeys, omitted: listing.unreadSources };
 }

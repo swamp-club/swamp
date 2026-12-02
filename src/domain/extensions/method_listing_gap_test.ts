@@ -54,7 +54,7 @@ Deno.test("unlistedMethods: names imported methods as bare and unread spreads as
         'run: { description: "Run" },',
       ],
     )),
-    { bare: ["remote", "aliased"], omittedSpreads: ["more"] },
+    { bare: ["remote", "aliased"], omitted: ["...more"] },
   );
 });
 
@@ -77,7 +77,7 @@ Deno.test("unlistedMethods: reads a model extension's methods array", () => {
       '  methods: [{ remote, local: { description: "Local" } }],',
       "};",
     ].join("\n")),
-    { bare: ["remote"], omittedSpreads: [] },
+    { bare: ["remote"], omitted: [] },
   );
 });
 

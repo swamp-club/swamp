@@ -80,14 +80,12 @@ Deno.test("unlistedMethods: flags exactly the keys the listing could not read an
         const bare = entries.filter((e) => e.form === "imported").map((e) =>
           e.key
         );
-        const omittedSpreads = entries.flatMap((e, i) =>
-          e.form === "importedSpread" ? [`SPREAD_${i}`] : []
+        const omitted = entries.flatMap((e, i) =>
+          e.form === "importedSpread" ? [`...SPREAD_${i}`] : []
         );
         assertEquals(
           unlistedMethods(source),
-          bare.length + omittedSpreads.length === 0
-            ? null
-            : { bare, omittedSpreads },
+          bare.length + omitted.length === 0 ? null : { bare, omitted },
         );
         assertEquals(
           listed,

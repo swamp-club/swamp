@@ -579,11 +579,14 @@ function evaluateStringExpression(expression: string): string | undefined {
   }
 }
 
-/** unreadKeys are listed by name only; unreadSpreads add nothing, their keys unknown */
+/**
+ * unreadKeys are listed by name only; unreadSources (a spread as ...x, or a
+ * whole methods value) add nothing, since their keys are unknown
+ */
 export interface MethodListing {
   methods: ExtractedMethod[];
   unreadKeys: string[];
-  unreadSpreads: string[];
+  unreadSources: string[];
 }
 
 /** chooses model or model extension exactly as extractContentMetadata does */
@@ -596,19 +599,26 @@ export function readMethodListing(content: string): MethodListing | null {
 }
 
 function modelMethodListing(content: string): MethodListing {
-  const inline = new MethodListingBuilder(content);
-  const inlineBlock = methodsObjectBody(content);
-  if (inlineBlock !== null) inline.addEntries(inlineBlock);
-  // the first methods: { anywhere may be a stray nested object, so a block
-  // with nothing read gives way to a methods: CONST reference that lists more
-  if (inline.hasReadMethods()) return inline.result();
+  const listing = new MethodListingBuilder(content);
+  const body = extractModelExportBody(content);
+  const found: MethodsLookup = body === null
+    ? { kind: "absent" }
+    : listing.addMethodsOf(body);
+  if (found.kind === "read") return listing.result();
+  if (found.kind === "unread" && found.keyed) {
+    return listing.result(found.sources);
+  }
 
-  const referenced = new MethodListingBuilder(content);
-  const refName = resolveMethodsReference(content);
-  const varBlock = refName ? findVariableObjectBody(content, refName) : null;
-  const block = varBlock ? methodsObjectBody(varBlock) : null;
-  if (block !== null) referenced.addEntries(block);
-  return referenced.isEmpty() ? inline.result() : referenced.result();
+  // methods the export reaches only through something unreadable may still be
+  // the first methods: { in the file, read as before: only what it can read
+  const block = methodsObjectBody(content);
+  if (block !== null) {
+    const anywhere = new MethodListingBuilder(content);
+    anywhere.addEntries(block);
+    const read = anywhere.readOnlyResult();
+    if (read.methods.length > 0) return read;
+  }
+  return listing.result(found.kind === "unread" ? found.sources : []);
 }
 
 function methodsObjectBody(searchContent: string): string | null {
@@ -620,51 +630,18 @@ function methodsObjectBody(searchContent: string): string | null {
   return extractBalancedBraces(searchContent, methodsStart);
 }
 
-function resolveMethodsReference(content: string): string | null {
-  // shorthand methods appears when an imported variable named methods is used
-  // in the model object literal
-  const shorthandMatch = content.match(
-    /(?:export\s+const\s+(?:model|extension)\s*=\s*\{[\s\S]*?)(?<![.\w])methods\s*[,}]/,
-  ) ?? content.match(
-    /(?:export\s+const\s+behavior\s*=\s*\{[\s\S]*?)(?<![.\w])methods\s*[,}]/,
-  );
-  if (shorthandMatch) {
-    const beforeMethods = content.slice(
-      0,
-      (shorthandMatch.index ?? 0) + shorthandMatch[0].length,
-    );
-    if (!beforeMethods.match(/methods\s*:\s*[{\w]/)) {
-      return "methods";
-    }
-  }
-
-  const refMatch = content.match(/methods:\s*(\w+)\s*[,}\n]/);
-  if (refMatch && refMatch[1] !== "{") {
-    return refMatch[1];
-  }
-
-  return null;
-}
-
-function findVariableObjectBody(
-  content: string,
-  varName: string,
-): string | null {
-  const pattern = new RegExp(
-    `(?:export\\s+)?(?:const|let)\\s+${varName}\\s*=\\s*\\{`,
-  );
-  const match = content.match(pattern);
-  if (!match || match.index === undefined) return null;
-
-  const start = match.index + match[0].length;
-  const body = extractBalancedBraces(content, start);
-  if (!body) return null;
-
-  // Wrap as `methods: { <body> }` so the method extraction regex works
-  return `methods: {${body}}`;
-}
+/**
+ * keyed: an object's own methods entry could not be read, which settles the
+ * listing; otherwise only spreads that might carry methods could not be read
+ */
+type MethodsLookup =
+  | { kind: "read" }
+  | { kind: "unread"; sources: string[]; keyed: boolean }
+  | { kind: "absent" };
 
 const MAX_REFERENCE_DEPTH = 8;
+
+const METHOD_KEYS = new Set(["description", "arguments", "execute"]);
 
 /** a repeated key keeps its first position and its last definition, as in an object literal */
 class MethodListingBuilder {
@@ -674,62 +651,109 @@ class MethodListingBuilder {
     string,
     { method: ExtractedMethod; read: boolean }
   >();
-  readonly #unreadSpreads = new Set<string>();
-  readonly #expanding = new Set<string>();
+  readonly #unreadSources = new Set<string>();
+  // a spread expanded once is skipped after, which ends cycles and keeps a
+  // spread repeated at every level from expanding exponentially
+  readonly #expanded = new Set<string>();
 
   constructor(content: string) {
     this.#content = content;
     this.#resolver = new ObjectLiteralResolver(content);
   }
 
-  addEntries(block: string, depth = 0): void {
-    for (const entry of extractTopLevelEntries(block)) {
+  /** the last definition of methods in the object wins, keyed or spread in */
+  addMethodsOf(objectBody: string, depth = 0): MethodsLookup {
+    const entries = extractTopLevelEntries(objectBody);
+    const sources: string[] = [];
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i];
       if (entry.form === "spread") {
         const spread = entry.expression ?? "";
-        // a spread of itself adds nothing new, and expanding it again would
-        // grow exponentially with each repeat
-        if (this.#expanding.has(spread)) continue;
         const body = depth < MAX_REFERENCE_DEPTH
           ? this.#resolver.resolve(spread)
           : null;
         if (body === null) {
-          this.#unreadSpreads.add(spread);
+          sources.unshift(`...${spread}`);
           continue;
         }
-        this.#expanding.add(spread);
+        const inner = this.addMethodsOf(body, depth + 1);
+        if (inner.kind === "read" || (inner.kind === "unread" && inner.keyed)) {
+          return inner;
+        }
+        if (inner.kind === "unread") sources.unshift(...inner.sources);
+        continue;
+      }
+      if (entry.key !== "methods") continue;
+      if (entry.body !== undefined) {
+        this.addEntries(entry.body);
+        return { kind: "read" };
+      }
+      if (entry.expression === undefined) continue;
+      const body = this.#resolver.resolve(entry.expression);
+      if (body === null) {
+        return { kind: "unread", sources: [entry.expression], keyed: true };
+      }
+      this.addEntries(body);
+      return { kind: "read" };
+    }
+    return sources.length > 0
+      ? { kind: "unread", sources, keyed: false }
+      : { kind: "absent" };
+  }
+
+  addEntries(block: string, depth = 0): void {
+    for (const entry of extractTopLevelEntries(block)) {
+      if (entry.form === "spread") {
+        const spread = entry.expression ?? "";
+        if (this.#expanded.has(spread)) continue;
+        const body = depth < MAX_REFERENCE_DEPTH
+          ? this.#resolver.resolve(spread)
+          : null;
+        if (body === null) {
+          this.#unreadSources.add(`...${spread}`);
+          continue;
+        }
+        this.#expanded.add(spread);
         this.addEntries(body, depth + 1);
-        this.#expanding.delete(spread);
         continue;
       }
       if (entry.body === undefined && entry.expression === undefined) continue;
       const body = entry.body ??
         this.#resolver.resolve(entry.expression ?? "");
+      // a referenced object counts as a method only when it reads like one,
+      // so a wrapper call returning { ...m, retries } is reported, not read
+      const read = body !== null &&
+        (entry.body !== undefined || hasMethodShape(body));
       this.#methods.set(
         entry.key,
-        body === null
-          ? {
-            method: { name: entry.key, description: "", arguments: [] },
-            read: false,
-          }
-          : { method: this.#readMethod(entry.key, body), read: true },
+        read ? { method: this.#readMethod(entry.key, body), read: true } : {
+          method: { name: entry.key, description: "", arguments: [] },
+          read: false,
+        },
       );
     }
   }
 
   isEmpty(): boolean {
-    return this.#methods.size === 0 && this.#unreadSpreads.size === 0;
+    return this.#methods.size === 0 && this.#unreadSources.size === 0;
   }
 
-  hasReadMethods(): boolean {
-    return [...this.#methods.values()].some((m) => m.read);
-  }
-
-  result(): MethodListing {
+  result(moreSources: string[] = []): MethodListing {
     const entries = [...this.#methods.values()];
     return {
       methods: entries.map((e) => e.method),
       unreadKeys: entries.filter((e) => !e.read).map((e) => e.method.name),
-      unreadSpreads: [...this.#unreadSpreads],
+      unreadSources: [...new Set([...this.#unreadSources, ...moreSources])],
+    };
+  }
+
+  readOnlyResult(): MethodListing {
+    return {
+      methods: [...this.#methods.values()].filter((e) => e.read).map((e) =>
+        e.method
+      ),
+      unreadKeys: [],
+      unreadSources: [],
     };
   }
 
@@ -744,6 +768,12 @@ class MethodListingBuilder {
       arguments: extractMethodArguments(body, this.#content),
     };
   }
+}
+
+function hasMethodShape(body: string): boolean {
+  return extractTopLevelEntries(body).some((e) =>
+    !e.form && METHOD_KEYS.has(e.key)
+  );
 }
 
 const IDENTIFIER = /[A-Za-z_$][\w$]*/y;
@@ -810,6 +840,7 @@ function identifierPattern(name: string): string {
 class ObjectLiteralResolver {
   readonly #content: string;
   readonly #resolved = new Map<string, string | null>();
+  #depthLimited = false;
 
   constructor(content: string) {
     this.#content = content;
@@ -819,11 +850,19 @@ class ObjectLiteralResolver {
     const key = expression.trim();
     const known = this.#resolved.get(key);
     if (known !== undefined) return known;
-    if (depth >= MAX_REFERENCE_DEPTH) return null;
+    if (depth >= MAX_REFERENCE_DEPTH) {
+      this.#depthLimited = true;
+      return null;
+    }
     // a reference met again while it is still being resolved is a cycle
     this.#resolved.set(key, null);
+    const outer = this.#depthLimited;
+    this.#depthLimited = false;
     const body = this.#resolveReference(key, depth);
-    this.#resolved.set(key, body);
+    // a failure caused by the depth cap could succeed from a shallower start
+    if (body === null && this.#depthLimited) this.#resolved.delete(key);
+    else this.#resolved.set(key, body);
+    this.#depthLimited ||= outer;
     return body;
   }
 

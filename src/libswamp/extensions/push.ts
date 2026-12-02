@@ -1927,11 +1927,8 @@ function partialMethodListingMessage(gap: MethodListingGap): string {
         "arguments",
     );
   }
-  if (gap.omittedSpreads.length > 0) {
-    parts.push(
-      "leaves out every method spread in from " +
-        gap.omittedSpreads.map((s) => `...${s}`).join(", "),
-    );
+  if (gap.omitted.length > 0) {
+    parts.push(`leaves out every method from ${gap.omitted.join(", ")}`);
   }
   return `The registry listing for this file ${parts.join(", and ")}: push ` +
     "reads method definitions from this file's text and could not resolve " +

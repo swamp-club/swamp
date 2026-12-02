@@ -2061,11 +2061,13 @@ rule-wide or file-wide acceptance of a site-scoped rule is not expressible.
   read the same version (swamp-club#2486).
 - **Partial method listings** (`unlistedMethods` in
   `src/domain/extensions/method_listing_gap.ts`): the metadata reads each
-  method from the entry point's text, resolving a same-file `const`, a member
-  of one, a shorthand property, a spread, or the object literal a same-file
-  function returns, with a capped depth and a memo per file. A method it cannot
-  resolve (an import, a wrapped call) is listed by name with no description or
-  arguments, a spread it cannot resolve adds nothing, and a repeated key keeps
+  model's `methods` from its export object, its last definition winning,
+  keyed or spread in, and each method from the entry point's text, resolving a
+  same-file `const`, a member of one, a shorthand property, a spread, or the
+  object literal a same-file function returns, with a capped depth and a memo
+  per file. A method it cannot resolve (an import, a wrapped call) is listed by
+  name with no description or arguments, a spread or `methods` value it cannot
+  resolve adds nothing, and a repeated key keeps
   its first position and last definition. `unlistedMethods` reads the same
   listing (`readMethodListing`) and `runQualityFindings` reports one
   file-scoped `partial-method-listing` warning per entry point that has either.

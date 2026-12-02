@@ -199,7 +199,7 @@ export const RULE_CATALOG: readonly RuleCatalogEntry[] = [
     scope: "file",
     acceptable: true,
     remediation:
-      "Define each named method where push can read it from this file's text: inline in methods, as a const object in this file, or as a member of an object literal a function in this file returns (const SNAPSHOTS = snapshotMethods(); snapshotVm: SNAPSHOTS.snapshot). A method imported from another file, or wrapped in a call, is listed without its description or arguments, and a spread that push cannot read adds none of its methods.",
+      "Define each named method where push can read it from this file's text: inline in methods, as a const object in this file, or as a member of an object literal a function in this file returns (const SNAPSHOTS = snapshotMethods(); snapshotVm: SNAPSHOTS.snapshot). A method imported from another file, or wrapped in a call, is listed without its description or arguments, and a spread or methods value that push cannot read adds none of its methods.",
   },
   // acceptable: an author targeting only current releases may acknowledge that
   // older clients and workers cannot load the extension
