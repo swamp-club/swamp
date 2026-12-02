@@ -36,7 +36,9 @@ import { SqliteCommitStore } from "./sqlite_commit_store.ts";
 
 async function withDir(fn: (dir: string) => Promise<void>): Promise<void> {
   // node:sqlite refuses a path through a symlink, as macOS temp dirs are
-  const dir = await Deno.realPath(await Deno.makeTempDir({ prefix: "swamp-join-copy-" }));
+  const dir = await Deno.realPath(
+    await Deno.makeTempDir({ prefix: "swamp-join-copy-" }),
+  );
   try {
     await fn(dir);
   } finally {

@@ -270,7 +270,9 @@ Deno.test("SqliteReadModel.installJoin: a refusal is a JoinInstallRefusedError, 
 
 Deno.test("ReadModelState.installJoinFrom: refuses another schema and a state that is not fresh", async () => {
   // node:sqlite refuses a path through a symlink, as macOS temp dirs are
-  const dir = await Deno.realPath(await Deno.makeTempDir({ prefix: "swamp-join-state-" }));
+  const dir = await Deno.realPath(
+    await Deno.makeTempDir({ prefix: "swamp-join-state-" }),
+  );
   try {
     const { stateDb } = source(dir, ROWS);
     const target = ReadModelState.open(join(dir, "target.sqlite"));
@@ -295,7 +297,9 @@ Deno.test("ReadModelState.installJoinFrom: refuses another schema and a state th
 
 Deno.test("CatalogStore.installJoinRowsFrom: refuses another schema and a catalog holding rows", async () => {
   // node:sqlite refuses a path through a symlink, as macOS temp dirs are
-  const dir = await Deno.realPath(await Deno.makeTempDir({ prefix: "swamp-join-catalog-" }));
+  const dir = await Deno.realPath(
+    await Deno.makeTempDir({ prefix: "swamp-join-catalog-" }),
+  );
   try {
     const { catalogDb } = source(dir, []);
     const target = new CatalogStore(join(dir, "target.sqlite"));
