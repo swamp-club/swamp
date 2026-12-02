@@ -80,6 +80,19 @@ Deno.test("behaviorSummaryFromData: reads back what behaviorSummaryToData wrote"
   assertEquals(behaviorSummaryFromData(stored), summary);
 });
 
+Deno.test("behaviorSummaryFromData: reads back a summary with empty strings, as createBehaviorSummary accepts them", () => {
+  const summary = createBehaviorSummary({
+    workspace: { name: "", folder: "" },
+    id: "",
+    name: "",
+    type: "",
+  });
+  assertEquals(
+    behaviorSummaryFromData(behaviorSummaryToData(summary)),
+    summary,
+  );
+});
+
 Deno.test("behaviorSummaryFromData: keeps an empty method list apart from a missing one", () => {
   const withEmpty = createBehaviorSummary({
     id: ID,
@@ -100,7 +113,7 @@ Deno.test("behaviorSummaryFromData: rejects malformed rows", () => {
     null,
     "summary",
     [],
-    { ...good, id: "" },
+    { ...good, id: undefined },
     { ...good, name: 3 },
     { ...good, type: undefined },
     { ...good, typeVersion: 1 },

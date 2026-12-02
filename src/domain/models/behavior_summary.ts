@@ -132,8 +132,8 @@ export function behaviorSummaryToData(
   };
 }
 
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0;
+function isString(value: unknown): value is string {
+  return typeof value === "string";
 }
 
 function isOptionalString(value: unknown): value is string | undefined {
@@ -161,7 +161,7 @@ function workspaceFromData(
   if (value === undefined) return undefined;
   if (!isRecord(value)) return null;
   const { name, folder } = value;
-  if (!isNonEmptyString(name) || !isNonEmptyString(folder)) return null;
+  if (!isString(name) || !isString(folder)) return null;
   return { name, folder };
 }
 
@@ -179,8 +179,8 @@ export function behaviorSummaryFromData(
   const tags = tagsFromData(data.tags);
   if (
     workspace === null || tags === undefined ||
-    !isNonEmptyString(id) || !isNonEmptyString(name) ||
-    !isNonEmptyString(type) || !isOptionalString(typeVersion) ||
+    !isString(id) || !isString(name) ||
+    !isString(type) || !isOptionalString(typeVersion) ||
     !isOptionalString(description) ||
     (methods !== undefined && !isStringArray(methods)) ||
     !isStringArray(methodOverrides)

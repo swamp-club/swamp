@@ -36,7 +36,6 @@ function matchesTerms(terms: readonly string[], summary: BehaviorSummary) {
   });
 }
 
-// A type filter covers the type itself and every type under it.
 function matchesType(value: string, normalizedType: string): boolean {
   const wanted = ModelType.normalize(value);
   if (wanted.length === 0) return false;

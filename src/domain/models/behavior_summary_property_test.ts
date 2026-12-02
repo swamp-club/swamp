@@ -26,7 +26,7 @@ import {
   createBehaviorSummary,
 } from "./behavior_summary.ts";
 
-const text = fc.string({ minLength: 1, maxLength: 12 });
+const text = fc.string({ maxLength: 12 });
 const tagKey = fc.oneof(
   text,
   fc.constantFrom("__proto__", "constructor", "toString"),

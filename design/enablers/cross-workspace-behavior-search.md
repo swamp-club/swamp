@@ -87,8 +87,9 @@ each result, and never reads trust from the workspace.
 ### Query syntax
 
 The query splits on whitespace into tokens. Double quotes group text that holds
-whitespace, and a backslash inside quotes escapes a quote or a backslash. A
-quote left open runs to the end of the query, so a half-typed query in the
+whitespace, and a backslash inside quotes escapes a quote or a backslash; any
+other backslash is kept, so a quoted Windows path reads as typed. A quote left
+open runs to the end of the query, so a half-typed query in the
 picker still parses. Parsing never fails.
 
 A token that starts with an unquoted `type:`, `tag:` or `workspace:` is a

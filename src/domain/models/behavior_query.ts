@@ -62,7 +62,9 @@ function scan(text: string): TokenChar[][] {
     if (inQuote) {
       if (ch === '"') {
         inQuote = false;
-      } else if (ch === "\\" && i + 1 < text.length) {
+      } else if (
+        ch === "\\" && (text[i + 1] === '"' || text[i + 1] === "\\")
+      ) {
         i++;
         current!.push({ ch: text[i], quoted: true });
       } else {

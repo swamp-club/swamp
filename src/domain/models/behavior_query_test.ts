@@ -76,6 +76,13 @@ Deno.test("parseBehaviorQuery: a backslash escapes a quote or backslash inside q
   );
 });
 
+Deno.test("parseBehaviorQuery: a backslash before any other character inside quotes is kept", () => {
+  assertEquals(
+    parseBehaviorQuery(String.raw`workspace:"C:\work\infra" "a\b"`),
+    query({ terms: ["a\\b"], workspaces: ["C:\\work\\infra"] }),
+  );
+});
+
 Deno.test("parseBehaviorQuery: a backslash outside quotes is literal", () => {
   assertEquals(parseBehaviorQuery(String.raw`a\b`), query({ terms: ["a\\b"] }));
 });
