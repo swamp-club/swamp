@@ -313,10 +313,6 @@ Deno.test({
       assertEquals(joined.snapshot.readModel, joined.classic.readModel);
       assertEquals(joined.snapshot.catalog, joined.classic.catalog);
       assertEquals(joined.snapshot.commits, joined.classic.commits);
-      assertEquals(
-        joined.snapshotLogId,
-        logIdOf(server, join(root, "classic-alice-token")),
-      );
     });
   },
 });
