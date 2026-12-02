@@ -1426,3 +1426,21 @@ Deno.test("extensionPushRenderer: JSON push carries the visibility warning as th
   assertEquals("visibilityWarning" in doc, false);
   assertEquals(doc.visibility, "private");
 });
+
+Deno.test("extensionPushRenderer: log lists an advisory review warning apart, as non-blocking", async () => {
+  const renderer = createExtensionPushRenderer("log", PATHS);
+  const logs = await capture(() => {
+    renderer.renderReviewRuleWarnings([{
+      ruleId: "partial-method-listing",
+      dimension: "Registry catalog",
+      severity: "medium",
+      file: "extensions/models/a.ts",
+      message: "lists run by name only",
+    }]);
+  });
+  const output = logs.join("\n");
+
+  assertStringIncludes(output, "Extension review warnings (non-blocking):");
+  assertStringIncludes(output, "lists run by name only");
+  assertEquals(output.includes("Extension review warnings:"), false);
+});

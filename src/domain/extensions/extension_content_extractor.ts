@@ -188,7 +188,7 @@ function extractModelFromSource(
   if (!version) return null;
 
   const globalArguments = extractGlobalArguments(content);
-  const methods = extractMethods(content);
+  const methods = modelMethodListing(content).methods;
   const resources = extractResources(content);
   const files = extractFiles(content);
 
@@ -208,6 +208,20 @@ function extractExtensionFromSource(
   filePath: string,
   modelsDir: string,
 ): ExtractedExtension | null {
+  const extension = extensionExport(content);
+  if (!extension) return null;
+
+  return {
+    fileName: contentFileName(modelsDir, filePath),
+    extendsType: extension.extendsType,
+    methods: extensionMethodListing(extension.body, content).methods,
+    resources: extractResources(extension.body),
+  };
+}
+
+function extensionExport(
+  content: string,
+): { body: string; extendsType: string } | null {
   const extensionMatch = content.match(
     /export\s+const\s+extension\s*=\s*\{/,
   );
@@ -219,40 +233,28 @@ function extractExtensionFromSource(
 
   const typeMatch = body.match(/type:\s*["']([^"']+)["']/);
   if (!typeMatch) return null;
-
-  const methods = extractExtensionMethods(body, content);
-  const resources = extractResources(body);
-
-  return {
-    fileName: contentFileName(modelsDir, filePath),
-    extendsType: typeMatch[1],
-    methods,
-    resources,
-  };
+  return { body, extendsType: typeMatch[1] };
 }
 
-function extractExtensionMethods(
+function extensionMethodListing(
   extensionBody: string,
   fullContent: string,
-): ExtractedMethod[] {
-  const methods: ExtractedMethod[] = [];
+): MethodListing {
+  const listing = new MethodListingBuilder(fullContent);
 
   const methodsBlockMatch = extensionBody.match(/methods:\s*\[/);
   if (!methodsBlockMatch || methodsBlockMatch.index === undefined) {
-    return methods;
+    return listing.result();
   }
 
   const arrayStart = methodsBlockMatch.index + methodsBlockMatch[0].length;
   const arrayBody = extractBalancedBrackets(extensionBody, arrayStart);
-  if (!arrayBody) return methods;
+  if (!arrayBody) return listing.result();
 
   for (const record of extractArrayObjectBodies(arrayBody)) {
-    for (const method of extractMethodsFromEntries(record, fullContent)) {
-      methods.push(method);
-    }
+    listing.addEntries(record);
   }
-
-  return methods;
+  return listing.result();
 }
 
 function extractBalancedBrackets(
@@ -480,6 +482,7 @@ export function extractVaultFromSource(
 function topLevelStringValues(body: string): Map<string, string> {
   const values = new Map<string, string>();
   for (const entry of extractTopLevelEntries(body)) {
+    if (entry.form) continue;
     const value = entry.raw === undefined
       ? undefined
       : evaluateStringExpression(entry.raw);
@@ -576,106 +579,554 @@ function evaluateStringExpression(expression: string): string | undefined {
   }
 }
 
-function extractMethods(content: string): ExtractedMethod[] {
-  const inlineMethods = extractMethodsFromBlock(content, content);
-  if (inlineMethods.length > 0) return inlineMethods;
-
-  const refName = resolveMethodsReference(content);
-  if (!refName) return [];
-
-  const varBlock = findVariableObjectBody(content, refName);
-  if (varBlock) {
-    return extractMethodsFromBlock(varBlock, content);
-  }
-
-  return [];
+/**
+ * unreadKeys are listed by name only; unreadSources (a spread as ...x, or a
+ * whole methods value) add nothing, since their keys are unknown
+ */
+export interface MethodListing {
+  methods: ExtractedMethod[];
+  unreadKeys: string[];
+  unreadSources: string[];
 }
 
-function extractMethodsFromBlock(
-  searchContent: string,
-  fullContent: string,
-): ExtractedMethod[] {
-  const methods: ExtractedMethod[] = [];
-
-  const methodsBlockMatch = searchContent.match(/methods:\s*\{/);
-  if (!methodsBlockMatch || methodsBlockMatch.index === undefined) {
-    return methods;
+/** chooses model or model extension exactly as extractContentMetadata does */
+export function readMethodListing(content: string): MethodListing | null {
+  if (extractModelType(content) && extractModelVersion(content)) {
+    return modelMethodListing(content);
   }
-
-  const methodsStart = methodsBlockMatch.index + methodsBlockMatch[0].length;
-  const methodsBlock = extractBalancedBraces(searchContent, methodsStart);
-  if (!methodsBlock) return methods;
-
-  // Each top-level key whose value is an inline object is a method, whether
-  // the key is a bare identifier or a quoted string ("list-subscriptions").
-  return extractMethodsFromEntries(methodsBlock, fullContent);
+  const extension = extensionExport(content);
+  return extension ? extensionMethodListing(extension.body, content) : null;
 }
 
-function resolveMethodsReference(content: string): string | null {
-  // shorthand methods appears when an imported variable named methods is used
-  // in the model object literal
-  const shorthandMatch = content.match(
-    /(?:export\s+const\s+(?:model|extension)\s*=\s*\{[\s\S]*?)(?<![.\w])methods\s*[,}]/,
-  ) ?? content.match(
-    /(?:export\s+const\s+behavior\s*=\s*\{[\s\S]*?)(?<![.\w])methods\s*[,}]/,
-  );
-  if (shorthandMatch) {
-    const beforeMethods = content.slice(
-      0,
-      (shorthandMatch.index ?? 0) + shorthandMatch[0].length,
-    );
-    if (!beforeMethods.match(/methods\s*:\s*[{\w]/)) {
-      return "methods";
+function modelMethodListing(content: string): MethodListing {
+  const listing = new MethodListingBuilder(content);
+  const body = extractModelExportBody(content);
+  const found: MethodsLookup = body === null
+    ? { kind: "absent" }
+    : listing.addMethodsOf(body);
+  if (found.kind === "read") return listing.result();
+  if (found.kind === "unread" && found.keyed) {
+    return listing.result(found.sources);
+  }
+
+  // an export whose methods cannot be read or are absent falls back to the
+  // first methods: { in the file, keeping only the methods it can read
+  const block = methodsObjectBody(content);
+  if (block !== null) {
+    const anywhere = new MethodListingBuilder(content);
+    anywhere.addEntries(block);
+    const read = anywhere.readOnlyResult();
+    if (read.methods.length > 0) {
+      return {
+        ...read,
+        unreadSources: found.kind === "unread" ? found.sources : [],
+      };
     }
   }
-
-  const refMatch = content.match(/methods:\s*(\w+)\s*[,}\n]/);
-  if (refMatch && refMatch[1] !== "{") {
-    return refMatch[1];
-  }
-
-  return null;
+  return listing.result(found.kind === "unread" ? found.sources : []);
 }
 
-function findVariableObjectBody(
-  content: string,
-  varName: string,
-): string | null {
-  const pattern = new RegExp(
-    `(?:export\\s+)?(?:const|let)\\s+${varName}\\s*=\\s*\\{`,
-  );
-  const match = content.match(pattern);
-  if (!match || match.index === undefined) return null;
-
-  const start = match.index + match[0].length;
-  const body = extractBalancedBraces(content, start);
-  if (!body) return null;
-
-  // Wrap as `methods: { <body> }` so the method extraction regex works
-  return `methods: {${body}}`;
+function methodsObjectBody(searchContent: string): string | null {
+  const methodsBlockMatch = searchContent.match(/methods:\s*\{/);
+  if (!methodsBlockMatch || methodsBlockMatch.index === undefined) {
+    return null;
+  }
+  const methodsStart = methodsBlockMatch.index + methodsBlockMatch[0].length;
+  return extractBalancedBraces(searchContent, methodsStart);
 }
 
 /**
- * description and arguments come from the entry's own body, so nested values
- * like checks: { ... } are never mistaken for the method's own
+ * keyed: an object's own methods entry could not be read, which settles the
+ * listing; otherwise only spreads that might carry methods could not be read
  */
-function extractMethodsFromEntries(
-  methodsBlock: string,
-  fullContent: string,
-): ExtractedMethod[] {
-  const methods: ExtractedMethod[] = [];
-  for (const entry of extractTopLevelEntries(methodsBlock)) {
-    if (entry.body === undefined) continue;
-    const description = extractTopLevelEntries(entry.body).find((e) =>
-      e.key === "description"
-    )?.value ?? "";
-    methods.push({
-      name: entry.key,
-      description,
-      arguments: extractMethodArguments(entry.body, fullContent),
-    });
+type MethodsLookup =
+  | { kind: "read" }
+  | { kind: "unread"; sources: string[]; keyed: boolean }
+  | { kind: "absent" };
+
+const MAX_REFERENCE_DEPTH = 8;
+
+const METHOD_KEYS = new Set(["description", "arguments", "execute"]);
+
+/** a repeated key keeps its first position and its last definition, as in an object literal */
+class MethodListingBuilder {
+  readonly #content: string;
+  readonly #resolver: ObjectLiteralResolver;
+  readonly #methods = new Map<
+    string,
+    { method: ExtractedMethod; read: boolean }
+  >();
+  readonly #unreadSources = new Set<string>();
+  // a spread expanded once is skipped after, which ends cycles and keeps a
+  // spread repeated at every level from expanding exponentially
+  readonly #expanded = new Set<string>();
+  readonly #lookedUp = new Set<string>();
+
+  constructor(content: string) {
+    this.#content = content;
+    this.#resolver = new ObjectLiteralResolver(content);
   }
-  return methods;
+
+  /** the last methods entry wins, keyed or spread in; a spread it cannot read is taken not to replace one */
+  addMethodsOf(objectBody: string, depth = 0): MethodsLookup {
+    const entries = extractTopLevelEntries(objectBody);
+    // groups in source order; reading back to front, each is put in front
+    const sources: string[][] = [];
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i];
+      if (entry.form === "spread") {
+        const spread = entry.expression ?? "";
+        if (this.#lookedUp.has(spread)) continue;
+        this.#lookedUp.add(spread);
+        const body = depth < MAX_REFERENCE_DEPTH
+          ? this.#resolver.resolve(spread)
+          : null;
+        if (body === null) {
+          sources.unshift([sourceLabel(`...${spread}`)]);
+          continue;
+        }
+        const inner = this.addMethodsOf(body, depth + 1);
+        if (inner.kind === "read" || (inner.kind === "unread" && inner.keyed)) {
+          return inner;
+        }
+        if (inner.kind === "unread") sources.unshift(inner.sources);
+        continue;
+      }
+      if (entry.key !== "methods") continue;
+      if (entry.body !== undefined) {
+        this.addEntries(entry.body);
+        return { kind: "read" };
+      }
+      if (entry.expression === undefined) continue;
+      const body = this.#resolver.resolve(entry.expression);
+      if (body === null) {
+        return {
+          kind: "unread",
+          sources: [sourceLabel(entry.expression)],
+          keyed: true,
+        };
+      }
+      this.addEntries(body);
+      return { kind: "read" };
+    }
+    return sources.length > 0
+      ? { kind: "unread", sources: sources.flat(), keyed: false }
+      : { kind: "absent" };
+  }
+
+  addEntries(block: string, depth = 0): void {
+    for (const entry of extractTopLevelEntries(block)) {
+      if (entry.form === "spread") {
+        const spread = entry.expression ?? "";
+        if (this.#expanded.has(spread)) continue;
+        const body = depth < MAX_REFERENCE_DEPTH
+          ? this.#resolver.resolve(spread)
+          : null;
+        if (body === null) {
+          this.#unreadSources.add(sourceLabel(`...${spread}`));
+          continue;
+        }
+        this.#expanded.add(spread);
+        this.addEntries(body, depth + 1);
+        continue;
+      }
+      if (entry.body === undefined && entry.expression === undefined) continue;
+      const body = entry.body ??
+        this.#resolver.resolve(entry.expression ?? "");
+      // a referenced object counts as a method only when it reads like one,
+      // so a wrapper call returning { ...m, retries } is reported, not read
+      const read = body !== null &&
+        (entry.body !== undefined || hasMethodShape(body));
+      this.#methods.set(
+        entry.key,
+        read ? { method: this.#readMethod(entry.key, body), read: true } : {
+          method: { name: entry.key, description: "", arguments: [] },
+          read: false,
+        },
+      );
+    }
+  }
+
+  result(moreSources: string[] = []): MethodListing {
+    const entries = [...this.#methods.values()];
+    return {
+      methods: entries.map((e) => e.method),
+      unreadKeys: entries.filter((e) => !e.read).map((e) => e.method.name),
+      unreadSources: [...new Set([...this.#unreadSources, ...moreSources])],
+    };
+  }
+
+  readOnlyResult(): MethodListing {
+    return {
+      methods: [...this.#methods.values()].filter((e) => e.read).map((e) =>
+        e.method
+      ),
+      unreadKeys: [],
+      unreadSources: [],
+    };
+  }
+
+  #readMethod(name: string, body: string): ExtractedMethod {
+    const description =
+      extractTopLevelEntries(body).find((e) =>
+        e.key === "description" && !e.form
+      )?.value ?? "";
+    return {
+      name,
+      description,
+      arguments: extractMethodArguments(body, this.#content),
+    };
+  }
+}
+
+/** a source is named in a one-line warning, so long or multi-line ones are shortened */
+function sourceLabel(source: string): string {
+  const line = source.replace(/\s+/g, " ");
+  return line.length > 60 ? `${line.slice(0, 59)}…` : line;
+}
+
+function hasMethodShape(body: string): boolean {
+  return extractTopLevelEntries(body).some((e) =>
+    e.form !== "spread" && METHOD_KEYS.has(e.key)
+  );
+}
+
+const IDENTIFIER = /[A-Za-z_$][\w$]*/y;
+// tested on trimmed text with comments removed, so no comment can make it backtrack
+const REFERENCE_TAIL = /^(?:(?:as|satisfies)\b[\s\S]*)?;?$/;
+const STATEMENT_END = /^[ \t]*(?:(?:as|satisfies)\b[^;\n]*)?(?:;|\r?\n|$)/;
+
+interface Reference {
+  name: string;
+  call: boolean;
+  members: string[];
+  end: number;
+}
+
+function parseReference(text: string, start: number): Reference | null {
+  let i = start;
+  const skipSpace = () => {
+    while (i < text.length && /\s/.test(text[i])) i++;
+  };
+  const identifier = (): string | null => {
+    IDENTIFIER.lastIndex = i;
+    const match = IDENTIFIER.exec(text);
+    if (!match) return null;
+    i = IDENTIFIER.lastIndex;
+    return match[0];
+  };
+
+  skipSpace();
+  const name = identifier();
+  if (name === null) return null;
+  let end = i;
+  let call = false;
+  skipSpace();
+  if (text[i] === "(") {
+    const close = findClosingParen(text, i);
+    if (close === -1) return null;
+    call = true;
+    i = close + 1;
+    end = i;
+  }
+  const members: string[] = [];
+  while (true) {
+    skipSpace();
+    if (text[i] !== "." || text[i + 1] === ".") break;
+    i++;
+    skipSpace();
+    const member = identifier();
+    if (member === null) return null;
+    members.push(member);
+    end = i;
+  }
+  return { name, call, members, end };
+}
+
+/** an identifier holds only word characters and the dollar sign */
+function identifierPattern(name: string): string {
+  return name.replaceAll("$", "\\$");
+}
+
+/**
+ * same file only, and declarations are found by name anywhere in its text, so a
+ * shadowed nested local or a commented-out declaration can be read first
+ */
+class ObjectLiteralResolver {
+  readonly #content: string;
+  readonly #resolved = new Map<string, string | null>();
+  readonly #members = new Map<string, MemberLookup>();
+  #depthLimited = false;
+
+  constructor(content: string) {
+    this.#content = content;
+  }
+
+  resolve(expression: string, depth = 0): string | null {
+    const key = expression.trim();
+    const known = this.#resolved.get(key);
+    if (known !== undefined) return known;
+    if (depth >= MAX_REFERENCE_DEPTH) {
+      this.#depthLimited = true;
+      return null;
+    }
+    // a reference met again while it is still being resolved is a cycle
+    this.#resolved.set(key, null);
+    const outer = this.#depthLimited;
+    this.#depthLimited = false;
+    const body = this.#resolveReference(key, depth);
+    // a failure caused by the depth cap could succeed from a shallower start
+    if (body === null && this.#depthLimited) this.#resolved.delete(key);
+    else this.#resolved.set(key, body);
+    this.#depthLimited ||= outer;
+    return body;
+  }
+
+  #resolveReference(expression: string, depth: number): string | null {
+    const ref = parseReference(expression, 0);
+    if (
+      !ref ||
+      !REFERENCE_TAIL.test(withoutComments(expression.slice(ref.end)).trim())
+    ) return null;
+    let body = ref.call
+      ? this.#functionResult(ref.name, depth)
+      : this.#constValue(ref.name, depth);
+    for (const member of ref.members) {
+      if (body === null) return null;
+      body = this.#member(body, member, depth);
+    }
+    return body;
+  }
+
+  #constValue(name: string, depth: number): string | null {
+    const declaration = new RegExp(
+      `(?<![\\w$.])(?:const|let|var)\\s+${
+        identifierPattern(name)
+      }\\s*(?::[^=;]*)?=(?![=>])\\s*`,
+    );
+    const match = this.#content.match(declaration);
+    if (!match || match.index === undefined) return null;
+    const content = this.#content;
+    const start = match.index + match[0].length;
+    if (content[start] === "{") {
+      return extractBalancedBraces(content, start + 1);
+    }
+    // a reference must end the statement: arithmetic or a ternary is unresolved
+    const ref = parseReference(content, start);
+    if (!ref || !STATEMENT_END.test(content.slice(ref.end))) return null;
+    return this.resolve(content.slice(start, ref.end), depth + 1);
+  }
+
+  #functionResult(name: string, depth: number): string | null {
+    const content = this.#content;
+    const pattern = identifierPattern(name);
+    const declared = content.match(
+      new RegExp(
+        `(?<![\\w$.])function\\s*\\*?\\s+${pattern}\\s*(?:<[^>(]*>)?\\s*\\(`,
+      ),
+    );
+    if (declared && declared.index !== undefined) {
+      const close = findClosingParen(
+        content,
+        declared.index + declared[0].length - 1,
+      );
+      if (close === -1) return null;
+      const head = content.slice(close + 1).match(/^\s*(?::[^{;]*)?\{/);
+      if (!head) return null;
+      const body = extractBalancedBraces(content, close + 1 + head[0].length);
+      return body === null ? null : this.#returnedObject(body, depth);
+    }
+
+    const arrow = content.match(
+      new RegExp(
+        `(?<![\\w$.])(?:const|let|var)\\s+${pattern}\\s*(?::[^=;]*)?=(?![=>])\\s*(?:async\\s+)?`,
+      ),
+    );
+    if (!arrow || arrow.index === undefined) return null;
+    let i = arrow.index + arrow[0].length;
+    if (content[i] === "(") {
+      const close = findClosingParen(content, i);
+      if (close === -1) return null;
+      i = close + 1;
+    } else {
+      IDENTIFIER.lastIndex = i;
+      if (!IDENTIFIER.exec(content)) return null;
+      i = IDENTIFIER.lastIndex;
+    }
+    const arrowHead = content.slice(i).match(/^\s*(?::[^=;{]*)?=>\s*/);
+    if (!arrowHead) return null;
+    i += arrowHead[0].length;
+    if (content[i] === "(") {
+      const inner = content.slice(i + 1).match(/^\s*\{/);
+      if (!inner) return null;
+      return extractBalancedBraces(content, i + 1 + inner[0].length);
+    }
+    if (content[i] === "{") {
+      const body = extractBalancedBraces(content, i + 1);
+      return body === null ? null : this.#returnedObject(body, depth);
+    }
+    return null;
+  }
+
+  /** only a function body with exactly one return at its own depth is read */
+  #returnedObject(body: string, depth: number): string | null {
+    const returns = topLevelReturns(body);
+    if (returns.length !== 1) return null;
+    let i = returns[0];
+    while (i < body.length && /\s/.test(body[i])) i++;
+    if (body[i] === "(") {
+      i++;
+      while (i < body.length && /\s/.test(body[i])) i++;
+      if (body[i] !== "{") return null;
+    }
+    if (body[i] === "{") return extractBalancedBraces(body, i + 1);
+    const ref = parseReference(body, i);
+    if (!ref || !/^\s*(?:;|$)/.test(body.slice(ref.end))) return null;
+    return this.resolve(body.slice(i, ref.end), depth + 1);
+  }
+
+  #member(body: string, member: string, depth: number): string | null {
+    const found = this.#lookupMember(body, member, depth);
+    return found.kind === "found" ? found.body : null;
+  }
+
+  /** the last definition of the member wins, whether keyed or spread in */
+  #lookupMember(body: string, member: string, depth: number): MemberLookup {
+    if (depth >= MAX_REFERENCE_DEPTH) {
+      this.#depthLimited = true;
+      return { kind: "unread" };
+    }
+    const entries = extractTopLevelEntries(body);
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i];
+      if (entry.form === "spread") {
+        const found = this.#lookupInSpread(
+          entry.expression ?? "",
+          member,
+          depth + 1,
+        );
+        if (found.kind === "absent") continue;
+        return found;
+      }
+      if (entry.key !== member) continue;
+      if (entry.body !== undefined) return { kind: "found", body: entry.body };
+      if (entry.expression === undefined) return { kind: "unread" };
+      const resolved = this.resolve(entry.expression, depth + 1);
+      return resolved === null
+        ? { kind: "unread" }
+        : { kind: "found", body: resolved };
+    }
+    return { kind: "absent" };
+  }
+
+  #lookupInSpread(
+    expression: string,
+    member: string,
+    depth: number,
+  ): MemberLookup {
+    const key = `${expression.trim()}\0${member}`;
+    const known = this.#members.get(key);
+    if (known) return known;
+    // memoised, and unread while in progress, so cycles end and a spread
+    // repeated at every level is searched once
+    this.#members.set(key, { kind: "unread" });
+    const outer = this.#depthLimited;
+    this.#depthLimited = false;
+    const spread = this.resolve(expression, depth);
+    const found: MemberLookup = spread === null
+      ? { kind: "unread" }
+      : this.#lookupMember(spread, member, depth);
+    if (found.kind === "unread" && this.#depthLimited) {
+      this.#members.delete(key);
+    } else this.#members.set(key, found);
+    this.#depthLimited ||= outer;
+    return found;
+  }
+}
+
+/** absent: the object certainly lacks the member; unread: something that might carry it could not be read */
+type MemberLookup =
+  | { kind: "found"; body: string }
+  | { kind: "unread" }
+  | { kind: "absent" };
+
+function topLevelReturns(body: string): number[] {
+  const positions: number[] = [];
+  const scan = newScanState();
+  let depth = 0;
+  let prev = "";
+  let i = 0;
+  while (i < body.length) {
+    const next = skipNonCode(body, i, prev, scan);
+    if (next !== i) {
+      if (!isComment(body, i)) prev = '"';
+      i = next;
+      continue;
+    }
+    const c = body[i];
+    if (c === "{") depth++;
+    else if (c === "}") depth--;
+    else if (
+      depth === 0 && body.startsWith("return", i) &&
+      !/[\w$.]/.test(body[i - 1] ?? "") && !/[\w$]/.test(body[i + 6] ?? "")
+    ) {
+      positions.push(i + 6);
+      i += 6;
+      prev = "n";
+      continue;
+    } else trackParen(body, i, scan);
+    if (!/\s/.test(c)) prev = c;
+    i++;
+  }
+  return positions;
+}
+
+/** comments become spaces; strings, templates and regexes are kept as written */
+function withoutComments(text: string): string {
+  const scan = newScanState();
+  let out = "";
+  let prev = "";
+  let i = 0;
+  while (i < text.length) {
+    const next = skipNonCode(text, i, prev, scan);
+    if (next !== i) {
+      if (isComment(text, i)) out += " ";
+      else {
+        out += text.slice(i, next);
+        prev = '"';
+      }
+      i = next;
+      continue;
+    }
+    const c = text[i];
+    trackParen(text, i, scan);
+    if (!/\s/.test(c)) prev = c;
+    out += c;
+    i++;
+  }
+  return out;
+}
+
+function findClosingParen(source: string, start: number): number {
+  const scan = newScanState();
+  let depth = 0;
+  let prev = "";
+  let i = start;
+  while (i < source.length) {
+    const next = skipNonCode(source, i, prev, scan);
+    if (next !== i) {
+      if (!isComment(source, i)) prev = '"';
+      i = next;
+      continue;
+    }
+    const c = source[i];
+    trackParen(source, i, scan);
+    if (c === "(") depth++;
+    else if (c === ")" && --depth === 0) return i;
+    if (!/\s/.test(c)) prev = c;
+    i++;
+  }
+  return -1;
 }
 
 function extractArrayObjectBodies(arrayBody: string): string[] {
@@ -700,12 +1151,17 @@ interface TopLevelEntry {
   body?: string;
   value?: string;
   raw?: string;
+  /** a value that is neither an inline object nor a string literal */
+  expression?: string;
+  /** a spread has an empty key; both forms carry what they read in expression */
+  form?: "spread" | "shorthand";
 }
 
 const TOP_LEVEL_KEY =
   /\s*(?:([A-Za-z_$][\w$]*)|"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)')\s*:/y;
 const LEADING_STRING_LITERAL =
   /\s*(?:"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|`((?:[^`\\]|\\.)*)`)/y;
+const SHORTHAND_PROPERTY = /([A-Za-z_$][\w$]*)\s*(?=,|$|\/[/*])/y;
 
 /**
  * only brace-depth-0 text is interpreted; nested bodies are skipped with the
@@ -759,6 +1215,10 @@ function extractTopLevelEntries(block: string): TopLevelEntry[] {
     }
   };
 
+  // kept for the method resolver, which reads references from it
+  const valueFrom = (start: number) =>
+    block.slice(start, i).replace(/,\s*$/, "").trim();
+
   while (i < block.length) {
     const c = block[i];
     if (c === "," || /\s/.test(c)) {
@@ -776,9 +1236,28 @@ function extractTopLevelEntries(block: string): TopLevelEntry[] {
       continue;
     }
 
+    if (block.startsWith("...", i)) {
+      i += 3;
+      const start = i;
+      skipValue();
+      entries.push({ key: "", expression: valueFrom(start), form: "spread" });
+      continue;
+    }
+
     TOP_LEVEL_KEY.lastIndex = i;
     const keyMatch = TOP_LEVEL_KEY.exec(block);
     if (!keyMatch) {
+      SHORTHAND_PROPERTY.lastIndex = i;
+      const shorthand = SHORTHAND_PROPERTY.exec(block);
+      if (shorthand) {
+        i = SHORTHAND_PROPERTY.lastIndex;
+        entries.push({
+          key: shorthand[1],
+          expression: shorthand[1],
+          form: "shorthand",
+        });
+        continue;
+      }
       skipValue();
       continue;
     }
@@ -807,8 +1286,9 @@ function extractTopLevelEntries(block: string): TopLevelEntry[] {
       });
       continue;
     }
-    entries.push({ key });
+    const start = i;
     skipValue();
+    entries.push({ key, expression: valueFrom(start) });
   }
 
   return entries;

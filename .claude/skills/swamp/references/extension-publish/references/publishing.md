@@ -425,6 +425,14 @@ examples and helper script details.
   object instead). A behavior that misses this still installs and runs, but
   `extension search --content-type models` and `extension info` do not list it;
   push and `extension quality` report it as `uncatalogued-model`.
+- The listing reads each method from the same file's text: inline in `methods`,
+  a `const` object in the file, or a member of an object literal a function in
+  the file returns (`snapshotVm: SNAPSHOTS.snapshot` after
+  `const SNAPSHOTS = snapshotMethods("qemu")`). A method imported from another
+  file or wrapped in a call is listed by name only, without description or
+  arguments, and a spread or `methods` value that push cannot read adds none of
+  its methods; push and `extension quality` report either as
+  `partial-method-listing`.
 
 ## Examples
 
@@ -785,12 +793,16 @@ swamp extension push manifest.yaml --repo-dir /path/to/repo --json
    replacement is added to the review warnings, prompting the user to confirm
    before push. It cannot be accepted. An `uncatalogued-model` warning is added
    the same way for each behavior entry point the registry catalog would leave
-   out (see "How Content Maps to Manifest"). A `registry-listing-limit` warning
-   is added for each list over a registry listing limit (more than 50 behaviors,
-   50 methods per behavior, 30 arguments per method, and so on): the registry
-   discards the whole listing on any breach, so the published page can list
-   nothing. A `behavior-spelling` warning is added once when the extension uses
-   the behavior spelling (see "Warnings (prompted)").
+   out (see "How Content Maps to Manifest"), and a `partial-method-listing`
+   warning for each one whose listing names a method without its definition or
+   leaves out a spread; that one is listed as non-blocking and never asks to
+   confirm, because the methods still install and run. A
+   `registry-listing-limit` warning is added for each list over a registry
+   listing limit (more than 50 behaviors, 50 methods per behavior, 30 arguments
+   per method, and so on): the registry discards the whole listing on any
+   breach, so the published page can list nothing. A `behavior-spelling` warning
+   is added once when the extension uses the behavior spelling (see "Warnings
+   (prompted)").
 9. **Bundle TypeScript** — compiles each entry point (behaviors, vaults,
    datastores) to standalone JS. Include files are not bundled. If a `deno.json`
    is present, the import map governs dependency resolution.
@@ -897,24 +909,29 @@ to use `swamp vault put <vault> <key>` (it prompts) and
 The review rules (`credentials-sensitive-field`, `schema-strictness`,
 `testing-completeness`), the extension-scoped `bare-specifiers` and
 `behavior-spelling` and `registry-listing-limit` findings and the file-scoped
-`uncatalogued-model` finding are warnings too. `bare-specifiers` cannot be
-accepted: the registry cannot score the extension however it is justified, and
-the fix is to write each import's `npm:`/`jsr:` target. `uncatalogued-model`
-cannot be accepted either: it names a behavior entry point the registry catalog
-would not list (a type-annotated or non-object export, or no string-literal
-`type` or `version` in it), and the fix is to write those literals in a plain
-`export const behavior = { ... }` object. `registry-listing-limit` cannot be
-accepted in source or `quality.yaml`, only waived per push with `--yes` or
-`--force`: the extension still installs and runs, but its registry page can list
-no behaviors, methods or arguments. The fix is to split the extension, for
-example one extension per API domain. `behavior-spelling` can be accepted
-(`--yes`, or a `quality.yaml` entry with no `file`): swamp clients and workers
-older than the release that added the behavior spelling cannot load the
-extension. Keep the model spelling when older clients or workers must install
-it. `testing-completeness` reports once per extension when more than one entry
-point has no sibling `_test.ts`, naming the files. The
-`adversarial-review-report` family is evidence, not a lint, and has no
-acceptance form.
+`uncatalogued-model` and `partial-method-listing` findings are warnings too.
+`bare-specifiers` cannot be accepted: the registry cannot score the extension
+however it is justified, and the fix is to write each import's `npm:`/`jsr:`
+target. `uncatalogued-model` cannot be accepted either: it names a behavior
+entry point the registry catalog would not list (a type-annotated or non-object
+export, or no string-literal `type` or `version` in it), and the fix is to write
+those literals in a plain `export const behavior = { ... }` object.
+`registry-listing-limit` cannot be accepted in source or `quality.yaml`, only
+waived per push with `--yes` or `--force`: the extension still installs and
+runs, but its registry page can list no behaviors, methods or arguments. The fix
+is to split the extension, for example one extension per API domain.
+`partial-method-listing` can be accepted with a comment anywhere in the file,
+like `testing-completeness`, when the author keeps methods shared from another
+file and a listing by name is enough. It never gates a push: push shows it under
+non-blocking warnings, needs no `--yes` for it, and leaves it out of the
+accepted-warnings record, while `extension quality` reports it as usual.
+`behavior-spelling` can be accepted (`--yes`, or a `quality.yaml` entry with no
+`file`): swamp clients and workers older than the release that added the
+behavior spelling cannot load the extension. Keep the model spelling when older
+clients or workers must install it. `testing-completeness` reports once per
+extension when more than one entry point has no sibling `_test.ts`, naming the
+files. The `adversarial-review-report` family is evidence, not a lint, and has
+no acceptance form.
 
 Error-level rule ids (`dynamic-code`, `hidden-file`, `file-type`, `symlink`,
 `file-size`, `total-size`, `file-count`, `unreadable-file`, `fmt`, `lint`,
@@ -951,8 +968,8 @@ In Markdown the comment is an HTML comment on the line above:
 Gateway: 10.0.0.1
 ```
 
-**File-scoped** `testing-completeness` takes the same comment anywhere in the
-file (the top is conventional):
+**File-scoped** `testing-completeness` and `partial-method-listing` take the
+same comment anywhere in the file (the top is conventional):
 
 ```typescript
 // swamp-quality-ignore testing-completeness: thin wrapper covered by the integration suite

@@ -26,7 +26,10 @@ import {
 } from "../../infrastructure/http/extension_api_client.ts";
 import type { ExtensionPushPrepareDeps } from "../../libswamp/extensions/push.ts";
 import type { OutputMode } from "../../presentation/output/output.ts";
-import type { WarningsWaiver } from "../../presentation/renderers/extension_push.ts";
+import {
+  acceptedWarningCount,
+  type WarningsWaiver,
+} from "../../presentation/renderers/extension_push.ts";
 import {
   buildAcceptedWarnings,
   lookupPublishedBaseline,
@@ -508,4 +511,31 @@ Deno.test("lookupPublishedBaseline: a 401 or 403 from the registry is authentica
       reason: error.message,
     });
   }
+});
+
+Deno.test("buildAcceptedWarnings: an advisory review warning neither counts toward the push gate nor is recorded", () => {
+  const record = buildAcceptedWarnings({
+    safetyWarnings: [],
+    reviewRulesResult: {
+      warnings: [{
+        ruleId: "partial-method-listing",
+        dimension: "Registry catalog",
+        severity: "medium",
+        file: "extensions/models/a.ts",
+        message: "The registry listing for this file lists run by name only",
+      }],
+    },
+    dependencyTrustResult: { warnings: [] },
+  });
+
+  assertEquals(record, { safety: [], review: [] });
+  assertEquals(
+    resolveWarningsGate({
+      warningCount: acceptedWarningCount(record),
+      waiver: undefined,
+      dryRun: false,
+      outputMode: "log",
+    }),
+    { kind: "proceed" },
+  );
 });

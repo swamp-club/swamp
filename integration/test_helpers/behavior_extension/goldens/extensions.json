@@ -871,6 +871,12 @@
         "unaudited": []
       }
     },
-    "reviewWarnings": []
+    "reviewWarnings": [
+      {
+        "ruleId": "partial-method-listing",
+        "file": "extensions/models/multi/model.ts",
+        "message": "The registry listing for this file lists none of the methods in methods: push reads method definitions from this file's text and could not resolve them. The methods still install and run."
+      }
+    ]
   }
 }

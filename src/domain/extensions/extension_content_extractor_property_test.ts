@@ -38,12 +38,70 @@ const nestedArb = fc.array(
   { maxLength: 3 },
 );
 
+// shorthand needs a bare identifier key; the others accept any key
+const methodFormArb = fc.constantFrom("inline", "const", "member", "shorthand");
+
 const methodsArb = fc.uniqueArray(
-  fc.record({ key: methodKeyArb, nested: nestedArb }),
+  fc.record({ key: methodKeyArb, nested: nestedArb, form: methodFormArb }),
   { minLength: 1, maxLength: 8, selector: (m) => m.key.name },
+).map((methods) =>
+  methods.map((m) => ({
+    ...m,
+    form: m.form === "shorthand" && m.key.source !== m.key.name
+      ? "const"
+      : m.form,
+  }))
 );
 
-Deno.test("extractContentMetadata: extracted method names are exactly the top-level keys of methods", async () => {
+function methodBody(m: { key: { name: string }; nested: string[] }) {
+  return [
+    ...m.nested,
+    `      description: "method ${m.key.name}",`,
+    "      arguments: z.object({}),",
+    "      execute: () => Promise.resolve({ dataHandles: [] }),",
+  ];
+}
+
+/** uppercase prefixes keep declarations clear of generated lowercase keys */
+function methodSource(
+  m: {
+    key: { name: string; source: string };
+    nested: string[];
+    form: string;
+  },
+  index: number,
+): { prelude: string[]; entry: string[] } {
+  switch (m.form) {
+    case "const":
+      return {
+        prelude: [`const DEF_${index} = {`, ...methodBody(m), "};"],
+        entry: [`    ${m.key.source}: DEF_${index},`],
+      };
+    case "member":
+      return {
+        prelude: [
+          `const GROUP_${index} = {`,
+          "  method: {",
+          ...methodBody(m),
+          "  },",
+          "};",
+        ],
+        entry: [`    ${m.key.source}: GROUP_${index}.method,`],
+      };
+    case "shorthand":
+      return {
+        prelude: [`const ${m.key.name} = {`, ...methodBody(m), "};"],
+        entry: [`    ${m.key.name},`],
+      };
+    default:
+      return {
+        prelude: [],
+        entry: [`    ${m.key.source}: {`, ...methodBody(m), "    },"],
+      };
+  }
+}
+
+Deno.test("extractContentMetadata: extracted method names are exactly the top-level keys of methods, inline or by same-file reference", async () => {
   const tmpDir = await Deno.makeTempDir();
   try {
     const modelsDir = join(tmpDir, "models");
@@ -52,20 +110,15 @@ Deno.test("extractContentMetadata: extracted method names are exactly the top-le
 
     await fc.assert(
       fc.asyncProperty(methodsArb, async (methods) => {
+        const parts = methods.map(methodSource);
         const source = [
           'import { z } from "npm:zod@4";',
+          ...parts.flatMap((p) => p.prelude),
           "export const model = {",
           '  type: "@test/property",',
           '  version: "2026.10.01.1",',
           "  methods: {",
-          ...methods.flatMap((m) => [
-            `    ${m.key.source}: {`,
-            ...m.nested,
-            `      description: "method ${m.key.name}",`,
-            "      arguments: z.object({}),",
-            "      execute: () => Promise.resolve({ dataHandles: [] }),",
-            "    },",
-          ]),
+          ...parts.flatMap((p) => p.entry),
           "  },",
           "};",
         ].join("\n");

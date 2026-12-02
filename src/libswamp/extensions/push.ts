@@ -624,6 +624,10 @@ import {
   modelCatalogGap,
 } from "../../domain/extensions/model_catalog_gap.ts";
 import {
+  type MethodListingGap,
+  unlistedMethods,
+} from "../../domain/extensions/method_listing_gap.ts";
+import {
   type ListingLimitBreach,
   registryListingLimitBreaches,
 } from "../../domain/extensions/registry_listing_limits.ts";
@@ -1915,6 +1919,27 @@ function uncataloguedModelMessage(
     "The extension still installs and the behavior still runs.";
 }
 
+function partialMethodListingMessage(gap: MethodListingGap): string {
+  const parts: string[] = [];
+  if (gap.bare.length > 0) {
+    parts.push(
+      `lists ${gap.bare.join(", ")} by name only, without description or ` +
+        "arguments",
+    );
+  }
+  const spreads = gap.omitted.filter((s) => s.startsWith("..."));
+  const values = gap.omitted.filter((s) => !s.startsWith("..."));
+  if (values.length > 0) {
+    parts.push(`lists none of the methods in ${values.join(", ")}`);
+  }
+  if (spreads.length > 0) {
+    parts.push(`leaves out every method spread in from ${spreads.join(", ")}`);
+  }
+  return `The registry listing for this file ${parts.join(", and ")}: push ` +
+    "reads method definitions from this file's text and could not resolve " +
+    "them. The methods still install and run.";
+}
+
 function exportNameOf(source: string): "model" | "behavior" {
   return !declaresExport(source, /export\s+const\s+model\s*[=:]/) &&
       declaresExport(source, /export\s+const\s+behavior\s*[=:]/)
@@ -2197,8 +2222,8 @@ export async function runQualityFindings(
     });
   }
 
-  // an entry point whose type or version the metadata cannot read ships in the
-  // archive but is left out of the registry catalog, so say so per file.
+  // an entry point whose type, version or methods the metadata cannot read
+  // ships in the archive but is listed partly or not at all, so say so per file.
   for (const file of input.modelEntryPoints) {
     let src: string;
     try {
@@ -2215,6 +2240,17 @@ export async function runQualityFindings(
         file,
         message: uncataloguedModelMessage(gap, exportNameOf(src)),
         remediation: remediationFor("uncatalogued-model"),
+      });
+    }
+    const listingGap = unlistedMethods(src);
+    if (listingGap) {
+      reviewRulesResult.warnings.push({
+        ruleId: "partial-method-listing",
+        dimension: "Registry catalog",
+        severity: "medium",
+        file,
+        message: partialMethodListingMessage(listingGap),
+        remediation: remediationFor("partial-method-listing"),
       });
     }
   }

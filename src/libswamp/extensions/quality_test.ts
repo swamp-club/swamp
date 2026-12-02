@@ -485,6 +485,91 @@ Deno.test("extensionQuality: a model without a literal version is reported as un
   );
 });
 
+function methodModelSource(wrapBody: string): string {
+  return `function wrap() {\n  return ${wrapBody};\n}\n` +
+    "const WRAPPED = wrap();\n" +
+    'export const model = {\n  type: "@testuser/echo",\n' +
+    '  version: "2026.09.25.1",\n  methods: {\n    wrapped: WRAPPED,\n' +
+    '    run: { description: "Run" },\n  },\n};\n';
+}
+
+Deno.test("extensionQuality: a method push cannot resolve is a partial-method-listing finding on a fresh run and on a cache hit", async () => {
+  await withQualityFixture(
+    methodModelSource('Object.assign({}, { description: "Wrapped" })'),
+    async (repoDir, cacheRoot) => {
+      const manifest = makeManifest();
+      const input = makeQualityInput(repoDir, manifest);
+      const deps = makeQualityDeps(cacheRoot);
+
+      for (const run of ["fresh", "cache hit"]) {
+        const data = completedData(
+          await collect(extensionQuality(ctx, deps, input)),
+        );
+        const findings = data.findings.reviewRulesResult.warnings.filter((
+          w,
+        ) => w.ruleId === "partial-method-listing");
+        assertEquals(findings.length, 1, run);
+        assertStringIncludes(findings[0].message, "lists wrapped by name only");
+        assertEquals(data.cacheHit, run === "cache hit", run);
+      }
+    },
+  );
+});
+
+Deno.test("extensionQuality: a partial-method-listing finding is accepted by a comment in its file", async () => {
+  await withQualityFixture(
+    "// swamp-quality-ignore partial-method-listing: shared with the CLI\n" +
+      methodModelSource('Object.assign({}, { description: "Wrapped" })'),
+    async (repoDir, cacheRoot) => {
+      const data = completedData(
+        await collect(
+          extensionQuality(
+            ctx,
+            makeQualityDeps(cacheRoot),
+            makeQualityInput(repoDir, makeManifest()),
+          ),
+        ),
+      );
+      assertEquals(
+        data.findings.reviewRulesResult.warnings.filter((w) =>
+          w.ruleId === "partial-method-listing"
+        ),
+        [],
+      );
+      assertEquals(
+        data.findings.acceptances.accepted.map((a) => [
+          a.ruleId,
+          a.reason,
+        ]),
+        [["partial-method-listing", "shared with the CLI"]],
+      );
+    },
+  );
+});
+
+Deno.test("extensionQuality: methods read from a same-file factory are not a partial-method-listing finding", async () => {
+  await withQualityFixture(
+    methodModelSource('{ description: "Wrapped" }'),
+    async (repoDir, cacheRoot) => {
+      const data = completedData(
+        await collect(
+          extensionQuality(
+            ctx,
+            makeQualityDeps(cacheRoot),
+            makeQualityInput(repoDir, makeManifest()),
+          ),
+        ),
+      );
+      assertEquals(
+        data.findings.reviewRulesResult.warnings.filter((w) =>
+          w.ruleId === "partial-method-listing"
+        ),
+        [],
+      );
+    },
+  );
+});
+
 Deno.test("extensionQuality: a listing over the registry's model limit is a registry-listing-limit finding on a fresh run and on a cache hit", async () => {
   await withQualityFixture(
     UNCATALOGUED_MODEL_SOURCE,
