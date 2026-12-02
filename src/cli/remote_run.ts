@@ -71,6 +71,7 @@ import {
 } from "../infrastructure/http/rate_limit.ts";
 import {
   recordWithheldTokenFile,
+  serverLoginHint,
   withheldTokenFileMessage,
   type WithheldTokenFileRemedy,
   type WithheldTokenVariable,
@@ -802,6 +803,63 @@ export async function resolveServerToken(
     );
   }
   return token;
+}
+
+/**
+ * why no credential here can sign in to a workspace under the host, checked
+ * before the workspace exists, by the sources resolveServerToken reads in order
+ */
+export async function workspaceSignInGap(
+  workspaceAddress: string,
+  hostAddress: string,
+  credentialRepo?: ServerCredentialRepository,
+): Promise<string | undefined> {
+  const key = parseServerFlag(workspaceAddress);
+  const envTokenFile = Deno.env.get("SWAMP_SERVER_TOKEN_FILE");
+  if (
+    envTokenFile && tokenFileBoundTo(key, [
+      hostAddress,
+      Deno.env.get("SWAMP_SERVE_URL"),
+      Deno.env.get("SWAMP_SERVER_URL"),
+    ])
+  ) return undefined;
+  if (
+    Deno.env.get("SWAMP_SERVER_TOKEN") &&
+    envServerTokenBinding(key, Deno.env.get("SWAMP_SERVER_URL"), [
+        hostAddress,
+        Deno.env.get("SWAMP_SERVE_URL"),
+      ])?.kind === "bound"
+  ) return undefined;
+  const repo = credentialRepo ?? new FileServerCredentialRepository();
+  const found = await repo.get(workspaceAddress);
+  if (found?.token && found.expiresAt === undefined) return undefined;
+  const deps = workspaceSignInDeps(repo);
+  // a host that does not answer, or whose workspaces ask no sign-in, is left to the send
+  const info = await deps.fetchJson(
+    `${parseServerFlag(hostAddress)}/auth/info`,
+    {
+      method: "GET",
+      headers: deps.headers,
+      redirect: "manual",
+      signal: AbortSignal.timeout(SIGN_IN_TIMEOUT_MS),
+    },
+  ).catch(() => undefined);
+  const mode = info?.status === 200 && typeof info.body === "object" &&
+      info.body !== null
+    ? (info.body as { mode?: unknown }).mode
+    : undefined;
+  if (mode !== "token" && mode !== "oauth") return undefined;
+  if (deps.envPairNames(hostAddress)) {
+    return serverLoginHint(workspaceAddress, {
+      hostAddress,
+      kind: "env-host-token",
+    });
+  }
+  if ((await deps.credentials.get(hostAddress))?.token) return undefined;
+  return serverLoginHint(workspaceAddress, {
+    hostAddress,
+    kind: "no-host-token",
+  });
 }
 
 /** undefined unless --server named the host this workspace address is under */

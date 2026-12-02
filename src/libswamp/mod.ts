@@ -2348,6 +2348,7 @@ export {
   typesOfRegistries,
 } from "./workspace/collect_promotion_items.ts";
 export {
+  type HostedWorkspaceStep,
   type IncomparableItem,
   type LocalCopyReport,
   type LostPauses,
@@ -2356,6 +2357,7 @@ export {
   promoteFailed,
   type PromoteOutcome,
   type PromotePlanData,
+  type PromoteQuestion,
   type StepReferencePlace,
   type VaultKeysMissing,
   workspacePromote,

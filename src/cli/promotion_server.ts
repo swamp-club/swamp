@@ -46,6 +46,8 @@ import {
   WorkflowCreateReplySchema,
   WorkflowEditReplySchema,
   WorkflowSearchReplySchema,
+  WorkspaceChangeReplySchema,
+  WorkspaceCreateReplySchema,
   WorkspaceGetReplySchema,
 } from "../serve/reply_schemas.ts";
 import type {
@@ -304,34 +306,64 @@ export function createPromotionHost(session: PromotionSession): PromotionHost {
         { type: "workspace.get", payload },
         WorkspaceGetReplySchema,
       );
-      if (data.name !== payload.name) {
-        throw new UserError(
-          `The server answered for workspace "${
-            printableText(data.name)
-          }" in place of "${payload.name}". Check that --server is the host's address.`,
-          WRONG_WORKSPACE_CODE,
-        );
-      }
-      // a root answers on any path, and its own serve on every path under it
-      if (
-        pathOf(data.address) !==
-          pathOf(hostedWorkspaceAddress(session.server, payload.name))
-      ) {
-        throw new UserError(
-          `The server has workspace "${payload.name}" at ${
-            printableText(data.address)
-          }, which is not a path under the address given. Check that --server is the host's address.`,
-          WRONG_WORKSPACE_CODE,
-        );
-      }
+      requireAnswerFor(session, payload.name, data);
       return {
         name: data.name,
         address: data.address,
         wanted: printableOrNull(data.wanted),
         state: printableOrNull(data.state),
         reason: printableOrNull(data.reason),
+        owner: data.owner === "host" || data.owner === "operator"
+          ? data.owner
+          : null,
       };
+    },
+    createWorkspace: async (name) => {
+      const payload: WorkspaceNamePayload = { name: parseWorkspaceName(name) };
+      const { data } = await sendPromotionRequest(
+        session,
+        { type: "workspace.create", payload },
+        WorkspaceCreateReplySchema,
+      );
+      requireAnswerFor(session, payload.name, data);
+    },
+    resumeWorkspace: async (name) => {
+      const payload: WorkspaceNamePayload = { name: parseWorkspaceName(name) };
+      const { data } = await sendPromotionRequest(
+        session,
+        { type: "workspace.resume", payload },
+        WorkspaceChangeReplySchema,
+      );
+      requireAnswerFor(session, payload.name, data);
     },
     close: () => session.close(),
   };
+}
+
+function requireAnswerFor(
+  session: PromotionSession,
+  name: string,
+  data: { readonly name: string; readonly address?: string },
+): void {
+  if (data.name !== name) {
+    throw new UserError(
+      `The server answered for workspace "${
+        printableText(data.name)
+      }" in place of "${name}". Check that --server is the host's address.`,
+      WRONG_WORKSPACE_CODE,
+    );
+  }
+  // a root answers on any path, and its own serve on every path under it
+  if (
+    data.address !== undefined &&
+    pathOf(data.address) !==
+      pathOf(hostedWorkspaceAddress(session.server, name))
+  ) {
+    throw new UserError(
+      `The server has workspace "${name}" at ${
+        printableText(data.address)
+      }, which is not a path under the address given. Check that --server is the host's address.`,
+      WRONG_WORKSPACE_CODE,
+    );
+  }
 }

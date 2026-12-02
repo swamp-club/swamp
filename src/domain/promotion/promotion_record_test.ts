@@ -157,3 +157,32 @@ Deno.test("PromotionRecord.carryPendingPauses: takes the pauses of a record for 
   assertEquals(elsewhere.carryPendingPauses(replaced), []);
   assertEquals(elsewhere.pendingPauses, []);
 });
+
+Deno.test("PromotionRecord.isUntouchedStart: the same server workspace and repo, nothing sent, and the pauses it started with", () => {
+  const pause = { workflow: "nightly", serverWorkflowId: "w1" };
+  const started = PromotionRecord.start(START);
+  started.addPendingPause(pause);
+  const copy = () => PromotionRecord.fromData(started.toData());
+  assertEquals(copy().isUntouchedStart(started), true);
+  const sent = copy();
+  sent.setSent(
+    { kind: "workflow", name: "nightly" },
+    ItemDigest.parse("a".repeat(64)),
+  );
+  assertEquals(sent.isUntouchedStart(started), false);
+  const settled = copy();
+  settled.settlePendingPause(pause);
+  assertEquals(settled.isUntouchedStart(started), false);
+  const replaced = copy();
+  replaced.addPendingPause({ workflow: "nightly", serverWorkflowId: "w2" });
+  assertEquals(replaced.isUntouchedStart(started), false);
+  for (
+    const other of [
+      PromotionRecord.start({ ...START, serverName: "other" }),
+      PromotionRecord.start({ ...START, repoId: "repo-2" }),
+    ]
+  ) {
+    other.addPendingPause(pause);
+    assertEquals(other.isUntouchedStart(started), false);
+  }
+});

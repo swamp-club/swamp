@@ -28,6 +28,7 @@ import type { DatastoreSyncService } from "../domain/datastore/datastore_sync_se
 import { UserError } from "../domain/errors.ts";
 import { modelRegistry } from "../domain/models/model.ts";
 import { vaultTypeRegistry } from "../domain/vaults/vault_type_registry.ts";
+import { isLoopbackHost } from "../domain/serve/loopback.ts";
 import { splitWorkspaceAddress } from "../domain/workspace/workspace_address.ts";
 import { resolveCustomProvider } from "../infrastructure/persistence/datastore_global_lock.ts";
 import { transitionalLocalLockfilePath } from "../infrastructure/persistence/installed_entries.ts";
@@ -49,7 +50,10 @@ import {
   promoteFailed,
   workspacePromote,
 } from "../libswamp/workspace/promote.ts";
-import { createWorkspacePromoteHandlers } from "../presentation/renderers/workspace_promote.ts";
+import {
+  createWorkspacePromoteHandlers,
+  promoteQuestionText,
+} from "../presentation/renderers/workspace_promote.ts";
 import type { CommandContext } from "./context.ts";
 import { extensionCodeDirs } from "./extension_code_dirs.ts";
 import { compareLocalCopy } from "./local_copy_comparison.ts";
@@ -59,7 +63,12 @@ import {
 } from "./promotion_server.ts";
 import { PromotionSession } from "./promotion_session.ts";
 import { requireReachableRemote } from "./remote_datastore_reach.ts";
-import { formatCommandTarget, resolveServerToken } from "./remote_run.ts";
+import {
+  delay,
+  formatCommandTarget,
+  resolveServerToken,
+  workspaceSignInGap,
+} from "./remote_run.ts";
 import {
   ensureManagedConfigBase,
   markerSaysV3,
@@ -86,8 +95,8 @@ export interface WorkspacePromoteOptions {
   readonly yes: boolean;
   readonly send: readonly string[];
   readonly dropPauses: readonly string[];
-  /** asked after the plan was shown */
-  readonly confirm: () => Promise<boolean>;
+  /** asked after the plan was shown, or before a suspended workspace is started */
+  readonly confirm: (question: string) => Promise<boolean>;
 }
 
 /** the one form every check, key, token lookup and message uses; a refusal never repeats a credential */
@@ -120,6 +129,29 @@ export function promotionHostAddress(server: string): string {
     );
   }
   return address;
+}
+
+// an IPv4-mapped IPv6 address, as the URL parser writes it
+const MAPPED_IPV4 = /^\[::ffff:([0-9a-f]{1,4}):[0-9a-f]{1,4}\]$/;
+
+/** a host reached by a loopback or unspecified address, or this machine's own name, is on this machine */
+export function hostOnThisMachine(
+  serverAddress: string,
+  ownName: () => string = Deno.hostname,
+): boolean {
+  const hostname = new URL(serverAddress).hostname.replace(/\.$/, "");
+  if (isLoopbackHost(hostname)) return true;
+  if (hostname === "0.0.0.0" || hostname === "[::]") return true;
+  const mapped = MAPPED_IPV4.exec(hostname);
+  if (mapped !== null && parseInt(mapped[1], 16) >> 8 === 127) return true;
+  let own: string;
+  try {
+    own = ownName();
+  } catch {
+    return false;
+  }
+  return own !== "" &&
+    hostname.toLowerCase() === own.replace(/\.$/, "").toLowerCase();
 }
 
 /** types loaded from any other folder could mark other arguments as sensitive */
@@ -173,7 +205,7 @@ export async function runWorkspacePromote(
         compareLocalCopy: localCopy,
         host,
         openServer: (address) => createPromotionServer(session(address)),
-        confirm: options.confirm,
+        confirm: (question) => options.confirm(promoteQuestionText(question)),
         localVaultKeys: async (vaultName) => {
           const deps = await createVaultListKeysDeps(repoDir, { vaultsDir });
           const { data } = await result(
@@ -181,6 +213,9 @@ export async function runWorkspacePromote(
           );
           return data.secretKeys;
         },
+        workspaceSignInGap: (address) =>
+          workspaceSignInGap(address, serverAddress),
+        clock: { now: () => Date.now(), sleep: (ms) => delay(ms) },
       }, {
         workspace,
         repoId,
@@ -189,6 +224,7 @@ export async function runWorkspacePromote(
         commandTargetOf: (server) => formatCommandTarget({ server }),
         ...(requestedName === undefined ? {} : { requestedName }),
         existing,
+        hostOnThisMachine: hostOnThisMachine(serverAddress),
         dryRun: options.dryRun,
         yes: options.yes,
         send: options.send,

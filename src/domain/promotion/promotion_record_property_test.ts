@@ -135,3 +135,47 @@ Deno.test("PromotionRecord property: a record is used by its own repo alone", ()
     }),
   );
 });
+
+Deno.test("PromotionRecord property: a record is an untouched start exactly while nothing was sent and its pauses are the ones it started with", () => {
+  fc.assert(
+    fc.property(
+      fc.array(arbPause, { maxLength: 3 }),
+      fc.array(arbCommand, { maxLength: 30 }),
+      (carried, commands) => {
+        const started = PromotionRecord.start(START);
+        for (const pause of carried) started.addPendingPause(pause);
+        const record = PromotionRecord.fromData(started.toData());
+        const pausesOf = (r: PromotionRecord) =>
+          r.pendingPauses.map((p) => `${p.workflow}=${p.serverWorkflowId}`)
+            .sort();
+        for (const command of commands) {
+          switch (command.kind) {
+            case "start":
+              break;
+            case "setSent":
+              record.setSent(command.item, ItemDigest.parse(command.digest));
+              break;
+            case "dropSent":
+              record.dropSent(command.item);
+              break;
+            case "addPause":
+              record.addPendingPause(command.pause);
+              break;
+            case "settlePause":
+              record.settlePendingPause(command.pause);
+              break;
+            case "dropPause":
+              record.dropPendingPause(command.workflow);
+              break;
+          }
+          assertEquals(
+            record.isUntouchedStart(started),
+            record.sent.size === 0 &&
+              JSON.stringify(pausesOf(record)) ===
+                JSON.stringify(pausesOf(started)),
+          );
+        }
+      },
+    ),
+  );
+});

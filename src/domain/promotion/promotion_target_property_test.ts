@@ -32,12 +32,13 @@ const name = fc.stringMatching(/^[a-z0-9][a-z0-9-]{0,10}$/);
 const record: fc.Arbitrary<PromotionRecordRead> = fc.oneof(
   fc.constant({ kind: "absent" as const }),
   fc.constant({ kind: "other_repo" as const }),
-  name.map((serverName) => {
+  fc.tuple(name, fc.boolean()).map(([serverName, createPending]) => {
     const record = PromotionRecord.start({
       workspace: "local",
       serverAddress: "https://host",
       repoId: "repo",
       serverName,
+      createPending,
     });
     record.setSent(
       { kind: "workflow", name: "w" },
@@ -60,10 +61,14 @@ Deno.test("promotionTarget property: what was sent is used only for the workspac
           assertEquals(target.serverName, requestedName);
         }
         const same = record.kind === "found" &&
-          record.record.serverName === target.serverName;
+          record.record.serverName === target.serverName &&
+          !record.record.createPending;
         assertEquals(target.needsExisting, !same);
         assertEquals(target.sent.size, same ? 1 : 0);
-        if (record.kind === "found" && requestedName === undefined) {
+        if (
+          record.kind === "found" && requestedName === undefined &&
+          !record.record.createPending
+        ) {
           assertEquals(target.needsExisting, false);
         }
       },

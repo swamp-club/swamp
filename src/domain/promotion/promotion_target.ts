@@ -43,5 +43,9 @@ export function promotionTarget(
   if (recorded === undefined || recorded.serverName !== serverName) {
     return { serverName, needsExisting: true, sent: new Map() };
   }
+  // the create was never confirmed, so a workspace of the name may be another's
+  if (recorded.createPending) {
+    return { serverName, needsExisting: true, sent: new Map() };
+  }
   return { serverName, needsExisting: false, sent: recorded.sent };
 }

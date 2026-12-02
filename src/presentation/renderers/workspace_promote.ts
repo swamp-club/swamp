@@ -34,11 +34,13 @@ import { writeOutput } from "../../infrastructure/logging/logger.ts";
 import { userErrorFromSwampError } from "../../libswamp/errors.ts";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import type {
+  HostedWorkspaceStep,
   IncomparableItem,
   LocalCopyReport,
   PromotedItem,
   PromoteOutcome,
   PromotePlanData,
+  PromoteQuestion,
   WorkspacePromoteEvent,
 } from "../../libswamp/workspace/promote.ts";
 import type {
@@ -267,6 +269,13 @@ export function workspacePromoteLines(
         ),
       ]
       : [],
+    data.creates
+      ? [
+        `The server has no workspace ${
+          shown(data.serverName)
+        }: it would be created and started, then sent to.`,
+      ]
+      : [],
     localCopyLines(data.localCopy, repoTarget),
     ["", `${key("Would be sent")} ${sent.length}`],
     sent.flatMap((item) =>
@@ -425,6 +434,35 @@ export function promoteOutcomeLines(
   ].flat();
 }
 
+const HOSTED_STEPS: Readonly<Record<HostedWorkspaceStep, string>> = {
+  created: "created",
+  resumed: "asked to start",
+  waiting: "starting; waiting until it is ready",
+  ready: "ready",
+};
+
+export function hostedWorkspaceStepLine(
+  step: HostedWorkspaceStep,
+  name: string,
+): string {
+  return `Workspace ${bold(shown(name))} ${HOSTED_STEPS[step]}`;
+}
+
+export function promoteQuestionText(question: PromoteQuestion): string {
+  switch (question.kind) {
+    case "send":
+      return "Send this?";
+    case "create":
+      return `Create workspace ${
+        shown(question.name)
+      } on the server, start it, and send this?`;
+    case "start":
+      return `Workspace ${
+        shown(question.name)
+      } on the server is suspended. Start it, so this can compare and send?`;
+  }
+}
+
 export function createWorkspacePromoteHandlers(
   mode: OutputMode,
   repoTarget: string,
@@ -434,6 +472,22 @@ export function createWorkspacePromoteHandlers(
   };
   return {
     pauses: ({ settled, dropped }) => write(pauseLines(settled, dropped)),
+    workspace: ({ step, name }) => write([hostedWorkspaceStepLine(step, name)]),
+    start_declined: ({ name, droppedPauses }) => {
+      if (mode === "json") {
+        console.log(JSON.stringify({
+          startDeclined: true,
+          serverName: name,
+          droppedPauses,
+        }));
+      } else {
+        write([
+          `Workspace ${
+            bold(shown(name))
+          } on the server was left suspended, so nothing was compared or sent.`,
+        ]);
+      }
+    },
     planned: ({ data }) => write(workspacePromoteLines(data, repoTarget)),
     pauses_lost: ({ serverWorkspace, workspaceTarget, workflows }) =>
       write([

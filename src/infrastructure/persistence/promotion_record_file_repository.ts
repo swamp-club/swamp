@@ -33,12 +33,18 @@ import { atomicWriteTextFile } from "./atomic_write.ts";
 import { FileLock, type FileLockOptions } from "./file_lock.ts";
 import { getSwampConfigDir } from "./paths.ts";
 
-const SCHEMA_VERSION = 1;
+// a file of schema 1 is read without createPending
+const SCHEMA_VERSION = 2;
+// written while no record is pending, so an older Swamp can still read the file
+const PLAIN_SCHEMA_VERSION = 1;
 const FILE_NAME = "promotions.json";
 
 // strict: a key this version does not know would be lost on the next write, so adding one needs a new schema version
 const PromotionsFileSchema = z.strictObject({
-  schemaVersion: z.literal(SCHEMA_VERSION),
+  schemaVersion: z.union([
+    z.literal(PLAIN_SCHEMA_VERSION),
+    z.literal(SCHEMA_VERSION),
+  ]),
   records: z.array(z.strictObject({
     workspace: z.string(),
     serverAddress: z.string(),
@@ -53,8 +59,13 @@ const PromotionsFileSchema = z.strictObject({
       workflow: z.string(),
       serverWorkflowId: z.string(),
     })),
+    createPending: z.literal(true).optional(),
   })),
-});
+}).refine(
+  ({ schemaVersion, records }) =>
+    schemaVersion === SCHEMA_VERSION ||
+    records.every(({ createPending }) => createPending === undefined),
+);
 
 export type PromotionRecordLockWait = Pick<
   FileLockOptions,
@@ -103,6 +114,23 @@ export class PromotionRecordFileRepository
       return {
         records: [...records.filter((r) => !r.isKeyedBy(record)), record],
         result: replaced,
+      };
+    });
+  }
+
+  async abandon(
+    started: PromotionRecord,
+    replaced: PromotionRecord | null,
+  ): Promise<boolean> {
+    return await this.#rewriting((records) => {
+      const stored = records.find((r) => r.isKeyedBy(started));
+      if (stored === undefined || !stored.isUntouchedStart(started)) {
+        return { records, result: false };
+      }
+      const others = records.filter((r) => !r.isKeyedBy(started));
+      return {
+        records: replaced === null ? others : [...others, replaced],
+        result: true,
       };
     });
   }
@@ -177,7 +205,9 @@ export class PromotionRecordFileRepository
         this.#path,
         JSON.stringify(
           {
-            schemaVersion: SCHEMA_VERSION,
+            schemaVersion: records.some(({ createPending }) => createPending)
+              ? SCHEMA_VERSION
+              : PLAIN_SCHEMA_VERSION,
             records: records.map((record) => record.toData()),
           },
           null,

@@ -30,7 +30,8 @@ type AnyOptions = any;
 export const workspacePromoteCommand = new Command()
   .name("promote")
   .description(
-    "Send a workspace's definitions to a workspace on a swamp serve host\n" +
+    "Send a workspace's definitions to a workspace on a swamp serve host,\n" +
+      "creating and starting it there when the server has none\n" +
       `(EXPERIMENTAL: shown only with ${PROMOTION_GATE_VARIABLE}=1).\n` +
       "Extensions, vaults without their secrets, behaviors and workflows are sent.\n" +
       "Data, runs and removals are not, and a schedule arrives paused.\n" +
@@ -95,7 +96,7 @@ export const workspacePromoteCommand = new Command()
     }
     if (!dryRun && !yes && (cliCtx.outputMode === "json" || !isStdinTty())) {
       throw new UserError(
-        "There is nobody to ask before this sends. Pass --yes to send, or --dry-run to see what would be sent.",
+        "There is nobody to ask before this creates, starts or sends. Pass --yes to go ahead, or --dry-run to see what would be sent.",
         "confirmation_required",
       );
     }
@@ -115,7 +116,7 @@ export const workspacePromoteCommand = new Command()
       yes,
       send: options.send ?? [],
       dropPauses,
-      confirm: () => promptConfirmation("Send this?"),
+      confirm: (question) => promptConfirmation(question),
     });
     if (failed) Deno.exitCode = 1;
   });

@@ -30,8 +30,10 @@ import type {
 import type { SettledPause } from "../../libswamp/workspace/promotion_pauses.ts";
 import {
   createWorkspacePromoteHandlers,
+  hostedWorkspaceStepLine,
   pauseLines,
   promoteOutcomeLines,
+  promoteQuestionText,
   workspacePromoteLines,
 } from "./workspace_promote.ts";
 
@@ -78,6 +80,7 @@ function data(
     replacedExtensions: [],
     refusedSends: [],
     pendingPauses: [],
+    creates: false,
     ...overrides,
   };
 }
@@ -290,6 +293,8 @@ function outcome(
     dryRun: false,
     workspaceTarget: " --server 'https://serve.example/w/my edge'",
     declined: false,
+    created: false,
+    resumed: false,
     sent: [],
     newerThere: [],
     reloadRefused: null,
@@ -508,4 +513,42 @@ Deno.test("createWorkspacePromoteHandlers: lost pauses name the server workspace
     "swamp workflow schedule list --server 'https://serve.example/w/old edge'",
   );
   assertEquals(hasControlCharacter(out.replaceAll("\n", "")), false);
+});
+
+Deno.test("workspacePromoteLines: says a workspace the server lacks would be created, and nothing of the kind otherwise", () => {
+  assertStringIncludes(
+    text(data([], { creates: true })),
+    "The server has no workspace edge: it would be created and started",
+  );
+  assertEquals(text(data([])).includes("would be created"), false);
+});
+
+Deno.test("hostedWorkspaceStepLine: one line per step, with no control character of the name", () => {
+  const lines = (["created", "resumed", "waiting", "ready"] as const).map(
+    (step) => stripAnsiCode(hostedWorkspaceStepLine(step, "ed\x1b[2Jge")),
+  );
+  assertEquals(lines.some((line) => hasControlCharacter(line)), false);
+  assertEquals(lines.every((line) => line.startsWith("Workspace ed")), true);
+  assertStringIncludes(lines[0], "created");
+  assertStringIncludes(lines[1], "asked to start");
+  assertStringIncludes(lines[2], "waiting until it is ready");
+  assertStringIncludes(lines[3], "ready");
+});
+
+Deno.test("promoteQuestionText: names the create or the start the yes covers", () => {
+  assertEquals(promoteQuestionText({ kind: "send" }), "Send this?");
+  assertStringIncludes(
+    promoteQuestionText({ kind: "create", name: "edge" }),
+    "Create workspace edge on the server, start it, and send this?",
+  );
+  assertStringIncludes(
+    promoteQuestionText({ kind: "start", name: "edge" }),
+    "edge on the server is suspended. Start it",
+  );
+  assertEquals(
+    hasControlCharacter(
+      promoteQuestionText({ kind: "start", name: "e\x1b[2Jdge" }),
+    ),
+    false,
+  );
 });

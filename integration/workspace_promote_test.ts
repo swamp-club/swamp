@@ -252,24 +252,19 @@ Deno.test("workspace promote --dry-run: --name defaults to the record's, and ano
   });
 });
 
-Deno.test("workspace promote --dry-run: a workspace that is missing or not ready stops before its serve is asked", async () => {
+Deno.test("workspace promote --dry-run: a workspace that is missing is planned as new, and one not ready stops, both before its serve is asked", async () => {
   await withPromote(async (p) => {
-    for (
-      const [hosted, code, command] of [
-        [undefined, "not_found", "swamp serve workspace create edge"],
-        [
-          { state: "stopped", wanted: "suspended" },
-          "workspace_not_ready",
-          "swamp serve workspace resume edge",
-        ],
-      ] as const
-    ) {
-      const { error, host } = await p.run({ hosted });
-      assertEquals(error?.code, code);
-      assertStringIncludes(error!.message, command);
-      assertStringIncludes(error!.message, host.address);
-      assertEquals(host.upgrades, ["/"]);
-    }
+    const missing = await p.run({ hosted: undefined });
+    assert(missing.data?.dryRun, missing.error?.message);
+    assertEquals(missing.data.creates, true);
+    assertEquals(missing.host.upgrades, ["/"]);
+    const { error, host } = await p.run({
+      hosted: { state: "stopped", wanted: "suspended" },
+    });
+    assertEquals(error?.code, "workspace_not_ready");
+    assertStringIncludes(error!.message, "swamp serve workspace resume edge");
+    assertStringIncludes(error!.message, host.address);
+    assertEquals(host.upgrades, ["/"]);
   });
 });
 
