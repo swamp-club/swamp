@@ -54,7 +54,11 @@ export interface JoinSnapshotPorts {
   >;
   readonly state: Pick<
     ServeUpstreamState,
-    "basePoint" | "feedCursor" | "hasReadFeed" | "recordJoinInstalled"
+    | "basePoint"
+    | "feedCursor"
+    | "hasReadFeed"
+    | "joinRefusal"
+    | "recordJoinInstalled"
   >;
   readonly readModel: Pick<
     SqliteReadModel,
@@ -162,6 +166,9 @@ async function joinOnce(
     try {
       const raced = await fresh(ports);
       if (raced !== undefined) return { installed: false, reason: raced };
+      // before anything is replaced: a refused join leaves the copy as it was
+      const refused = ports.state.joinRefusal(manifest.position);
+      if (refused !== undefined) return { installed: false, reason: refused };
       // durable first: a power cut must never leave a half install unmarked
       await writeFileDurably(
         marker,

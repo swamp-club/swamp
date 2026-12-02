@@ -286,6 +286,42 @@ Deno.test({
   },
 });
 
+Deno.test({
+  name:
+    "join snapshot: a template of a log serve has since reset is refused before the copy is touched, and the member joins as a classic join does (swamp-club#5316)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withMembers(async (server, root, _seeded, offered) => {
+      const artifact = await artifactAs(server, root, "alice-token");
+      const stale: ArtifactServed = {
+        ...artifact,
+        manifest: {
+          ...artifact.manifest,
+          position: { ...artifact.manifest.position, logId: "a-reset-log" },
+        },
+      };
+      const joined = await joinAndCompare(
+        server,
+        root,
+        "alice-token",
+        offered,
+        stale,
+      );
+      assert(joined.snapshotBaseReads > 0, "the stale template was refused");
+      assertEquals(joined.snapshotReplays, 0, "the copy was never replaced");
+      assertEquals(joined.snapshot.files, joined.classic.files);
+      assertEquals(joined.snapshot.readModel, joined.classic.readModel);
+      assertEquals(joined.snapshot.catalog, joined.classic.catalog);
+      assertEquals(joined.snapshot.commits, joined.classic.commits);
+      assertEquals(
+        joined.snapshotLogId,
+        logIdOf(server, join(root, "classic-alice-token")),
+      );
+    });
+  },
+});
+
 /** the files part with one entry's bytes changed, and a manifest naming it */
 async function withBadEntry(artifact: ArtifactServed): Promise<ArtifactServed> {
   const path = join(artifact.dir, "files.gz");

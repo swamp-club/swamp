@@ -106,6 +106,8 @@ export interface JoinTemplatesOptions {
     recorder: DatastoreReadRecorder,
   ) => Promise<Response>;
   readonly compactionPoint: () => Promise<number>;
+  /** the log serve keeps now; a template of another log is never offered */
+  readonly logId?: () => string | undefined;
   readonly now?: () => number;
   /** commits a template follows before its artifact is written again */
   readonly artifactStaleCommits?: number;
@@ -197,6 +199,11 @@ export class JoinTemplates implements JoinSnapshotSource {
     const version = await this.#versions.match(request);
     if (version !== undefined) {
       const template = this.#templates.get(version.templateId);
+      if (this.#ofAnotherLog(version.manifest)) {
+        if (template !== undefined) await this.#discard(template);
+        this.askFor(request.caller);
+        return undefined;
+      }
       if (template !== undefined) template.lastUsed = this.#now();
       return version.manifest;
     }
@@ -212,7 +219,11 @@ export class JoinTemplates implements JoinSnapshotSource {
     part: JoinSnapshotPart,
   ): Promise<HeldJoinPart | undefined> {
     if (!this.enabled) return Promise.resolve(undefined);
-    return this.#versions.hold(request, artifact, part);
+    return this.#versions.hold(request, artifact, part).then((held) => {
+      if (held === undefined || !this.#logMoved(artifact)) return held;
+      held.release();
+      return undefined;
+    });
   }
 
   /** queues a build as `caller`; one already queued for it is kept */
@@ -451,6 +462,23 @@ export class JoinTemplates implements JoinSnapshotSource {
     await entry.runtime.run(() => entry.template.close()).catch(() => {});
     await Deno.remove(join(this.#options.root, entry.id), { recursive: true })
       .catch(() => {});
+  }
+
+  #ofAnotherLog(manifest: JoinArtifactManifest): boolean {
+    const current = this.#options.logId?.();
+    const built = manifest.position.logId;
+    return current !== undefined && built !== undefined && built !== current;
+  }
+
+  /** a part of a version built from a log serve no longer keeps */
+  #logMoved(artifact: string): boolean {
+    for (const template of this.#templates.values()) {
+      const version = this.#versions.currentOf(template.id);
+      if (version?.manifest.artifact === artifact) {
+        return this.#ofAnotherLog(version.manifest);
+      }
+    }
+    return false;
   }
 
   #now(): number {

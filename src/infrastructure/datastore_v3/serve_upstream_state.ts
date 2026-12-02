@@ -422,6 +422,25 @@ export class ServeUpstreamState {
   }
 
   /**
+   * why a join snapshot at `position` cannot go into this copy, checked before
+   * its commits replace anything: another log, or a copy replaced meanwhile
+   */
+  joinRefusal(position: ServeJoinPosition): string | undefined {
+    this.#assertOpen();
+    if (this.#currentCopyId() !== this.#copyId) {
+      return "the copy was replaced while it joined";
+    }
+    const held = this.serveLogId();
+    if (
+      held !== undefined && position.logId !== undefined &&
+      held !== position.logId
+    ) {
+      return `the join snapshot follows log ${position.logId}, the copy follows log ${held}`;
+    }
+    return undefined;
+  }
+
+  /**
    * one transaction: the copy now holds a join template's content, built under
    * `fingerprint`, the access serve judged this caller by; a copy following
    * another log is refused

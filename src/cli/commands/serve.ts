@@ -5189,6 +5189,8 @@ export const serveCommand = new Command()
         compactionPoint: () =>
           v3DatastoreFor(resolvedRepoDir, v3Location).commitStore
             .compactionPoint(),
+        logId: () =>
+          v3DatastoreFor(resolvedRepoDir, v3Location).commitStore.logId(),
       });
     const admissionVaults = cachedUnlessRejected(() =>
       VaultService.fromRepository(resolvedRepoDir, {
