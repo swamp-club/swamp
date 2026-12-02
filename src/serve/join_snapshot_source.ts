@@ -29,6 +29,8 @@ export interface JoinSnapshotRequest {
   readonly answerer: TranscriptAnswerer;
   readonly features: readonly string[];
   readonly compactionPoint: number;
+  /** the caller's read-access fingerprint; changes whenever its grants do */
+  readonly accessKey?: string;
 }
 
 /** the templates serve keeps; only an artifact built for answers the caller gives */

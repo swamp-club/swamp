@@ -33,7 +33,10 @@ import {
   ServeDatastoreClient,
 } from "../infrastructure/datastore_v3/serve_datastore_client.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
-import { ProcessRuntime } from "../infrastructure/runtime/process_runtime.ts";
+import {
+  currentProcessRuntime,
+  ProcessRuntime,
+} from "../infrastructure/runtime/process_runtime.ts";
 import { withSpan } from "../infrastructure/tracing/tracer.ts";
 import type { HttpCaller } from "./http_caller_auth.ts";
 import type {
@@ -53,12 +56,11 @@ export const JOIN_TEMPLATES_DIR = "_join_templates";
 /** env: the disk join templates may use, in bytes; 0 builds none */
 export const JOIN_TEMPLATES_BYTES_ENV = "SWAMP_SERVE_JOIN_TEMPLATES_BYTES";
 
-/** about one template of a 585 MB store; small serve disks keep room */
+/** small serve disks keep room */
 export const DEFAULT_JOIN_TEMPLATES_BYTES = 2 * 1024 * 1024 * 1024;
 
 export const JOIN_TEMPLATES_MAX = 4;
 
-/** how often a template follows serve's feed between joins */
 export const JOIN_TEMPLATE_REFRESH_MS = 60_000;
 
 /** a template no join used for this long is dropped at the next fold */
@@ -69,6 +71,12 @@ const MAX_QUEUED_BUILDS = 8;
 
 /** an artifact this many commits behind its template is written again */
 const ARTIFACT_STALE_COMMITS = 200;
+
+/**
+ * a manifest's parts follow it within this, so they reuse its replay; keyed by
+ * the caller's read access, so a grant change is never served from it
+ */
+const MATCH_CACHE_MS = 30_000;
 
 export function joinTemplatesBytes(): number {
   const raw = Deno.env.get(JOIN_TEMPLATES_BYTES_ENV);
@@ -85,10 +93,10 @@ export function joinTemplatesBytes(): number {
 }
 
 export interface JoinTemplatesOptions {
-  /** where templates and artifacts live; cleared at start */
+  /** where templates and artifacts live; the node that builds clears it */
   readonly root: string;
   readonly namespace: string;
-  /** a name for the copy; never dialled */
+  /** names the copy; never dialled */
   readonly serverUrl: string;
   readonly diskBytes: number;
   readonly maxTemplates?: number;
@@ -130,18 +138,23 @@ interface Template {
  */
 export class JoinTemplates implements JoinSnapshotSource {
   readonly #options: JoinTemplatesOptions;
+  /** serve's own: a build's requests are answered in it, never the template's */
+  readonly #serveRuntime: ProcessRuntime;
   readonly #templates = new Map<string, Template>();
   readonly #queue = new Map<string, HttpCaller>();
+  readonly #matches = new Map<string, { id: string; until: number }>();
   readonly #stopping = new AbortController();
+  /** a build came out over budget at this point; none is tried again before it moves */
+  #overBudgetAt: number | undefined;
   #wake: (() => void) | undefined;
   #loop: Promise<void> | undefined;
   #next = 0;
 
   constructor(options: JoinTemplatesOptions) {
     this.#options = options;
+    this.#serveRuntime = currentProcessRuntime();
   }
 
-  /** templates built and kept */
   get size(): number {
     return this.#templates.size;
   }
@@ -152,7 +165,12 @@ export class JoinTemplates implements JoinSnapshotSource {
 
   async start(): Promise<void> {
     if (!this.enabled || this.#loop !== undefined) return;
-    await Deno.remove(this.#options.root, { recursive: true }).catch(() => {});
+    // a node that does not build never clears what the building node keeps
+    if (this.#options.builds()) {
+      await Deno.remove(this.#options.root, { recursive: true }).catch(
+        () => {},
+      );
+    }
     await Deno.mkdir(this.#options.root, { recursive: true });
     this.#loop = this.#run();
   }
@@ -178,7 +196,9 @@ export class JoinTemplates implements JoinSnapshotSource {
       template.lastUsed = this.#now();
       return template.artifact.manifest;
     }
-    this.#ask(request);
+    if (this.#overBudgetAt !== request.compactionPoint) {
+      this.askFor(request.caller);
+    }
     return undefined;
   }
 
@@ -200,11 +220,36 @@ export class JoinTemplates implements JoinSnapshotSource {
   async #matching(
     request: JoinSnapshotRequest,
   ): Promise<Template | undefined> {
+    const key = request.accessKey === undefined ? undefined : [
+      request.caller.principal,
+      request.accessKey,
+      request.compactionPoint,
+      [...request.features].sort().join(","),
+    ].join("\0");
+    const now = this.#now();
+    if (key !== undefined) {
+      const cached = this.#matches.get(key);
+      const template = cached === undefined
+        ? undefined
+        : this.#templates.get(cached.id);
+      if (
+        cached !== undefined && cached.until > now && template !== undefined
+      ) {
+        return template;
+      }
+      this.#matches.delete(key);
+    }
     for (const template of this.#templates.values()) {
       if (!this.#stillValid(template, request.compactionPoint)) continue;
       if (
         await template.transcript.replay(request.answerer, request.features)
       ) {
+        if (key !== undefined) {
+          this.#matches.set(key, {
+            id: template.id,
+            until: now + MATCH_CACHE_MS,
+          });
+        }
         return template;
       }
     }
@@ -218,10 +263,6 @@ export class JoinTemplates implements JoinSnapshotSource {
   #stillValid(template: Template, point: number): boolean {
     return template.artifact.manifest.position.basePoint === point ||
       !template.recorder.droppedPartial;
-  }
-
-  #ask(request: JoinSnapshotRequest): void {
-    this.askFor(request.caller);
   }
 
   /** queues a build as `caller`; one already queued for it is kept */
@@ -266,34 +307,45 @@ export class JoinTemplates implements JoinSnapshotSource {
     });
   }
 
+  #fetchAs(
+    caller: HttpCaller,
+    reads: DatastoreReadRecorder,
+  ): (input: Request | URL | string, init?: RequestInit) => Promise<Response> {
+    return (input, init) =>
+      this.#serveRuntime.run(() =>
+        this.#options.answerAs(new Request(input, init), caller, reads)
+      );
+  }
+
   async #build(caller: HttpCaller, signal: AbortSignal): Promise<void> {
     await withSpan("swamp.serve.join_templates.build", {}, async (span) => {
       const id = `t${this.#next++}-${crypto.randomUUID().slice(0, 8)}`;
       const runtime = new ProcessRuntime(`join-template-${id}`);
       const recorder = new TranscriptRecorder(READER_FEATURES);
-      const reads = recordingReads(recorder);
-      const fetch = (input: Request | URL | string, init?: RequestInit) =>
-        this.#options.answerAs(new Request(input, init), caller, reads);
+      const fetch = this.#fetchAs(caller, recordingReads(recorder));
       const repoDir = join(this.#options.root, id);
       const started = performance.now();
-      const template = await runtime.run(() =>
-        JoinTemplate.open({
-          repoDir: join(repoDir, "checkout"),
-          serverUrl: this.#options.serverUrl,
-          namespace: this.#options.namespace,
-          client: () =>
-            new ServeDatastoreClient({
-              baseUrl: this.#options.serverUrl,
-              namespace: this.#options.namespace,
-              fetch,
-            }),
-        })
-      );
+      const point = await this.#options.compactionPoint();
+      let template: JoinTemplate | undefined;
       try {
-        await runtime.run(() => template.catchUp(signal));
+        const opened = await runtime.run(() =>
+          JoinTemplate.open({
+            repoDir: join(repoDir, "checkout"),
+            serverUrl: this.#options.serverUrl,
+            namespace: this.#options.namespace,
+            client: () =>
+              new ServeDatastoreClient({
+                baseUrl: this.#options.serverUrl,
+                namespace: this.#options.namespace,
+                fetch,
+              }),
+          })
+        );
+        template = opened;
+        await runtime.run(() => opened.catchUp(signal));
         const artifact = await this.#writeArtifact(
           runtime,
-          template,
+          opened,
           repoDir,
           signal,
         );
@@ -301,7 +353,7 @@ export class JoinTemplates implements JoinSnapshotSource {
           id,
           caller,
           runtime,
-          template,
+          template: opened,
           recorder,
           transcript: recorder.finish(),
           artifact,
@@ -318,14 +370,19 @@ export class JoinTemplates implements JoinSnapshotSource {
         });
         if (entry.bytes > this.#options.diskBytes) {
           logger
-            .warn`A join template needs ${entry.bytes} bytes, more than ${JOIN_TEMPLATES_BYTES_ENV} allows (${this.#options.diskBytes}); members load serve's base instead`;
+            .warn`A join template needs ${entry.bytes} bytes, more than ${JOIN_TEMPLATES_BYTES_ENV} allows (${this.#options.diskBytes}); members load serve's base until serve folds again`;
+          this.#overBudgetAt = point;
           await this.#discard(entry);
           return;
         }
+        this.#overBudgetAt = undefined;
         this.#templates.set(id, entry);
         await this.#evict();
       } catch (error) {
-        await runtime.run(() => template.close()).catch(() => {});
+        const opened = template;
+        if (opened !== undefined) {
+          await runtime.run(() => opened.close()).catch(() => {});
+        }
         await Deno.remove(repoDir, { recursive: true }).catch(() => {});
         throw error;
       }
@@ -339,53 +396,61 @@ export class JoinTemplates implements JoinSnapshotSource {
     signal: AbortSignal,
   ): Promise<Artifact> {
     const dir = join(repoDir, `artifact-${crypto.randomUUID().slice(0, 8)}`);
-    const manifest = await runtime.run(() =>
-      template.writeArtifact(dir, signal)
-    );
-    return { manifest, dir };
+    try {
+      const manifest = await runtime.run(() =>
+        template.writeArtifact(dir, signal)
+      );
+      return { manifest, dir };
+    } catch (error) {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+      throw error;
+    }
   }
 
   async #refreshAll(signal: AbortSignal): Promise<void> {
     const point = await this.#options.compactionPoint();
     for (const entry of [...this.#templates.values()]) {
       if (signal.aborted) return;
-      const valid = this.#stillValid(entry, point);
-      if (!valid) {
+      if (!this.#stillValid(entry, point)) {
         await this.#discard(entry);
         if (this.#now() - entry.lastUsed < JOIN_TEMPLATE_KEEP_MS) {
           this.askFor(entry.caller);
         }
         continue;
       }
-      const before = entry.artifact.manifest.position.feedCursor;
       try {
-        await entry.runtime.run(() => entry.template.catchUp(signal));
-        entry.transcript = entry.recorder.finish();
+        await this.#refresh(entry, signal);
       } catch (error) {
         if (signal.aborted) return;
         // an answer that changed mid-life cannot stand for any caller
         logger.debug`A join template was dropped: ${error}`;
         await this.#discard(entry);
-        continue;
       }
-      const moved = await entry.runtime.run(() => entry.template.feedCursor()) -
-        before;
-      if (moved < ARTIFACT_STALE_COMMITS) continue;
-      const artifact = await this.#writeArtifact(
-        entry.runtime,
-        entry.template,
-        join(this.#options.root, entry.id),
-        signal,
-      );
-      // the one before stays for downloads under way; any older is dropped
-      for (const old of entry.older.splice(0)) {
-        await Deno.remove(old.dir, { recursive: true }).catch(() => {});
-      }
-      entry.older.push(entry.artifact);
-      entry.artifact = artifact;
-      entry.bytes = await sizeOf(join(this.#options.root, entry.id));
-      await this.#evict();
     }
+    await this.#evict();
+  }
+
+  async #refresh(entry: Template, signal: AbortSignal): Promise<void> {
+    const before = entry.artifact.manifest.position.feedCursor;
+    await entry.runtime.run(() => entry.template.catchUp(signal));
+    entry.transcript = entry.recorder.finish();
+    const moved = await entry.runtime.run(() => entry.template.feedCursor()) -
+      before;
+    if (moved < ARTIFACT_STALE_COMMITS) return;
+    const artifact = await this.#writeArtifact(
+      entry.runtime,
+      entry.template,
+      join(this.#options.root, entry.id),
+      signal,
+    );
+    // the one before stays for downloads under way; any older is dropped
+    for (const old of entry.older.splice(0)) {
+      await Deno.remove(old.dir, { recursive: true }).catch(() => {});
+    }
+    entry.older.push(entry.artifact);
+    entry.artifact = artifact;
+    entry.bytes = await sizeOf(join(this.#options.root, entry.id));
+    this.#matches.clear();
   }
 
   async #evict(): Promise<void> {
@@ -394,7 +459,7 @@ export class JoinTemplates implements JoinSnapshotSource {
       [...this.#templates.values()].reduce((sum, t) => sum + t.bytes, 0);
     while (
       this.#templates.size > max ||
-      (this.#templates.size > 1 && total() > this.#options.diskBytes)
+      (this.#templates.size > 0 && total() > this.#options.diskBytes)
     ) {
       const oldest = [...this.#templates.values()].sort((a, b) =>
         a.lastUsed - b.lastUsed
@@ -405,6 +470,7 @@ export class JoinTemplates implements JoinSnapshotSource {
 
   async #discard(entry: Template): Promise<void> {
     this.#templates.delete(entry.id);
+    this.#matches.clear();
     await entry.runtime.run(() => entry.template.close()).catch(() => {});
     await Deno.remove(join(this.#options.root, entry.id), { recursive: true })
       .catch(() => {});

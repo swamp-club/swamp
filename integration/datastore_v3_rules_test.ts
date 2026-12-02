@@ -328,9 +328,7 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   "src/cli/commands/serve.ts -> src/infrastructure/datastore_v3/v3_writer_lock.ts",
   "src/presentation/output/error_output.ts -> src/domain/datastore_v3/serve_leader.ts",
   "src/serve/datastore_api.ts -> src/domain/datastore_v3/serve_leader.ts",
-  // swamp-club#5316: serve's join snapshots. Serve keeps ready-built member
-  // checkouts, built by the member's own code through an in-process client,
-  // and records what its read filter asks so another caller is judged by it.
+  // serve's join templates are built by member code and read through the datastore API
   "src/serve/datastore_api.ts -> src/infrastructure/datastore_v3/join_snapshot.ts",
   "src/serve/join_snapshot_source.ts -> src/domain/datastore_v3/access_transcript.ts",
   "src/serve/join_snapshot_source.ts -> src/infrastructure/datastore_v3/join_snapshot.ts",

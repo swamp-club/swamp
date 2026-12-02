@@ -61,7 +61,9 @@ async function withMembers(
     [...writer(), ...BOB_GRANTS],
     async (server) => {
       const seeded = await seed(server, 8, 5);
-      const root = await Deno.makeTempDir({ prefix: "swamp-join-snapshot-" });
+      const root = await Deno.realPath(
+        await Deno.makeTempDir({ prefix: "swamp-join-snapshot-" }),
+      );
       try {
         await fn(server, root, seeded, offered);
       } finally {

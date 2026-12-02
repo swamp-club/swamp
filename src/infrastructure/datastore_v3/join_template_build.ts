@@ -78,8 +78,10 @@ export class JoinTemplate {
     this.#handle = handle;
   }
 
-  static async open(options: JoinTemplateOptions): Promise<JoinTemplate> {
-    await Deno.mkdir(join(options.repoDir, ".swamp"), { recursive: true });
+  static async open(given: JoinTemplateOptions): Promise<JoinTemplate> {
+    await Deno.mkdir(join(given.repoDir, ".swamp"), { recursive: true });
+    // the datastore opens on canonical paths, and finds its upstream by them
+    const options = { ...given, repoDir: await Deno.realPath(given.repoDir) };
     const root = serveUpstreamLocalRoot(
       options.repoDir,
       options.serverUrl,
@@ -101,7 +103,6 @@ export class JoinTemplate {
     return new JoinTemplate(options, root, handle);
   }
 
-  /** the member handle the template is built on */
   get datastore(): V3Datastore {
     return this.#handle;
   }
@@ -120,7 +121,6 @@ export class JoinTemplate {
     }
   }
 
-  /** where the template's copy stands */
   basePoint(): number {
     const state = this.#upstream();
     try {

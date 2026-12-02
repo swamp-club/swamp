@@ -24,6 +24,7 @@ import { waitFor } from "@swamp-club/swamp-testing";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { clearServeUnreachableLatches } from "../src/infrastructure/datastore_v3/serve_datastore_client.ts";
 import { JoinTemplates } from "../src/serve/join_templates.ts";
+import { currentProcessRuntime } from "../src/infrastructure/runtime/process_runtime.ts";
 import {
   type Server,
   withServer,
@@ -62,6 +63,9 @@ async function joined(
   }
 }
 
+// serve answers a build's requests in its own runtime, never the template's
+let answeredOutsideServe = 0;
+
 async function withTemplates(
   fn: (
     server: Server,
@@ -70,7 +74,10 @@ async function withTemplates(
     secretId: string,
   ) => Promise<void>,
 ): Promise<void> {
-  const root = await Deno.makeTempDir({ prefix: "swamp-join-templates-" });
+  answeredOutsideServe = 0;
+  const root = await Deno.realPath(
+    await Deno.makeTempDir({ prefix: "swamp-join-templates-" }),
+  );
   let templates: JoinTemplates | undefined;
   try {
     await withServer(
@@ -87,6 +94,7 @@ async function withTemplates(
       undefined,
       {
         joinSnapshotsFrom: (answerAs, v3) => {
+          const serveRuntime = currentProcessRuntime();
           templates = new JoinTemplates({
             root: join(root, "templates"),
             namespace: "",
@@ -94,7 +102,12 @@ async function withTemplates(
             diskBytes: Number.MAX_SAFE_INTEGER,
             refreshMs: 50,
             builds: () => true,
-            answerAs,
+            answerAs: (req, caller, recorder) => {
+              if (currentProcessRuntime() !== serveRuntime) {
+                answeredOutsideServe++;
+              }
+              return answerAs(req, caller, recorder);
+            },
             compactionPoint: () => v3.commitStore.compactionPoint(),
           });
           return templates;
@@ -144,6 +157,11 @@ Deno.test({
       const alice = await joined(server, root, "alice", "alice-token");
       assert(alice.baseReads > 0, "alice's join loads the base");
       assert(JSON.stringify(alice.state).includes(secretId));
+      assertEquals(
+        answeredOutsideServe,
+        0,
+        "every build request was answered in serve's runtime",
+      );
     });
   },
 });

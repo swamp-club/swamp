@@ -1102,8 +1102,8 @@ export class SqliteReadModel implements ReadModel {
 
   /**
    * a join template's state, catalog rows and files in place of this fresh
-   * read model; any refusal leaves it to replay whatever the copy holds. The
-   * state stays incomplete until a catch-up of the whole feed ends
+   * read model; its caller marks a replay on any failure. The state stays
+   * incomplete until a catch-up of the whole feed ends
    */
   installJoin(
     install: JoinInstallSource,
@@ -1129,24 +1129,18 @@ export class SqliteReadModel implements ReadModel {
                 "this host's boot cannot be named, so unsynced files cannot be checked",
               );
             }
-            try {
-              this.#state.installJoinFrom(install.stateDb);
-              installRows.call(this.#joinCatalog, install.catalogDb);
-              const files = await this.#writeJoinFiles(
-                install.files,
-                this.#boot,
-                signal,
-              );
-              span.setAttribute(
-                "swamp.datastore.v3.readmodel.install_join.files",
-                files,
-              );
-              return { files };
-            } catch (error) {
-              // whatever went in is replayed over from the copy
-              this.#state.markReplayPending();
-              throw error;
-            }
+            this.#state.installJoinFrom(install.stateDb);
+            installRows.call(this.#joinCatalog, install.catalogDb);
+            const files = await this.#writeJoinFiles(
+              install.files,
+              this.#boot,
+              signal,
+            );
+            span.setAttribute(
+              "swamp.datastore.v3.readmodel.install_join.files",
+              files,
+            );
+            return { files };
           },
         ),
       signal,

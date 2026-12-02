@@ -39,7 +39,6 @@ const logger = getSwampLogger(["datastore", "v3", "serve"]);
 /** left while an install runs; one found means a crash part way */
 export const JOIN_INSTALL_MARKER = "join-install.json";
 
-/** the largest file a join's files part may hold */
 const MAX_JOIN_FILE_BYTES = 1024 * 1024 * 1024;
 
 export interface JoinSnapshotPorts {
@@ -172,9 +171,6 @@ async function joinOnce(
         signal,
       );
       try {
-        await ports.commitStore.installJoinCopy(
-          join(staging, "commits.sqlite"),
-        );
         const files = await ports.readModel.installJoin({
           stateDb: join(staging, "readModel.sqlite"),
           catalogDb: join(staging, "catalog.sqlite"),
@@ -184,6 +180,10 @@ async function joinOnce(
             MAX_JOIN_FILE_BYTES,
           ),
         }, signal);
+        // last: until the copy holds commits, a failure leaves a fresh join
+        await ports.commitStore.installJoinCopy(
+          join(staging, "commits.sqlite"),
+        );
         ports.state.recordJoinInstalled(
           manifest.position,
           manifest.fingerprint!,
@@ -211,9 +211,12 @@ async function download(
   ports: JoinSnapshotPorts,
   manifest: JoinSnapshotManifest,
   staging: string,
-  signal: AbortSignal,
+  given: AbortSignal,
 ): Promise<void> {
-  await Promise.all(JOIN_SNAPSHOT_PARTS.map(async (part) => {
+  // the first failure stops the others, and all settle before it is thrown
+  const parts = new AbortController();
+  const signal = AbortSignal.any([given, parts.signal]);
+  const one = async (part: typeof JOIN_SNAPSHOT_PARTS[number]) => {
     const expected = manifest.parts[part];
     const gz = join(staging, `${part}.gz`);
     const got = await ports.client.downloadJoinSnapshotPart(
@@ -235,7 +238,17 @@ async function download(
     await input.readable
       .pipeThrough(new DecompressionStream("gzip"))
       .pipeTo(output.writable);
-  }));
+  };
+  const settled = await Promise.allSettled(
+    JOIN_SNAPSHOT_PARTS.map((part) =>
+      one(part).catch((error) => {
+        parts.abort(error);
+        throw error;
+      })
+    ),
+  );
+  const failed = settled.find((result) => result.status === "rejected");
+  if (failed !== undefined) throw (failed as PromiseRejectedResult).reason;
 }
 
 async function exists(path: string): Promise<boolean> {

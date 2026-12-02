@@ -2439,11 +2439,13 @@ class DatastoreApi {
       .split(",")
       .map((feature) => feature.trim())
       .filter((feature) => feature.length > 0);
+    const access = callerReadAccess(this.#caller, this.#deps.ctx);
     return {
       caller: this.#caller,
       answerer: readAnswerer(this.#caller.access, this.#deps.ctx, this.#v3),
       features,
       compactionPoint: await this.#v3.commitStore.compactionPoint(),
+      ...(access === undefined ? {} : { accessKey: access }),
     };
   }
 
