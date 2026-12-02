@@ -23,6 +23,9 @@ import {
   modelCommit,
 } from "../src/domain/datastore_v3/v3_test_helpers.ts";
 import type { QueuedOverlay } from "../src/infrastructure/datastore_v3/sqlite_read_model.ts";
+import { createIntent, modelRef } from "../src/domain/datastore_v3/intent.ts";
+import { tombstoneOp } from "../src/domain/datastore_v3/op.ts";
+import { RecordKey } from "../src/domain/datastore_v3/record_key.ts";
 import {
   catalogVersions,
   fileText,
@@ -46,7 +49,6 @@ for (const overlaid of [true, false]) {
     async () => {
       await withCheckout(["a", "b"], async (checkout) => {
         const { env, root } = checkout;
-        // one command, one writer instance: X opens first, then Q queues b v2
         const writer = checkout.writer("this-command", "unit-q");
         const xOpened = Date.now() - 2_000;
         await writer.repo.save(
@@ -71,7 +73,7 @@ for (const overlaid of [true, false]) {
           queuedOverlay: () => Promise.resolve(queued),
         });
         try {
-          // recoverDroppedWork's options as main builds them
+          // recoverDroppedWork's options, without a pending rule
           await recoverPath(readModel, {
             since: xOpened,
             admits: () => true,
@@ -90,7 +92,6 @@ for (const overlaid of [true, false]) {
           catalog: catalogVersions(env, "b"),
         };
         if (!overlaid) {
-          // what main does: the member's own queued write vanishes
           assertEquals(shown.raw, null);
           return;
         }
@@ -165,6 +166,51 @@ Deno.test("SqliteReadModel.recover: a full rebuild shows a queued version again,
       raw: "b@2 committed",
       latest: "2",
       catalog: { versions: [1, 2], latest: 2 },
+    });
+  });
+});
+
+Deno.test("SqliteReadModel.recover: a queued delete stays unseen until it lands, so the files, the catalog and latest still agree after a recovery (swamp-club#5331)", async () => {
+  await withCheckout(["b"], async (checkout) => {
+    const { env, root } = checkout;
+    const remove = (file: string) =>
+      tombstoneOp({
+        intent: createIntent(
+          {
+            kind: "data.delete",
+            name: "b",
+            version: 1,
+            model: modelRef(MODEL_TYPE, ID),
+          } as never,
+        ),
+        key: RecordKey.create(`${nameDir("b")}/1/${file}`),
+      });
+    const queued = modelCommit(101, [remove("raw"), remove("metadata.yaml")], {
+      partition: PARTITION,
+      txnId: "queued-delete",
+    });
+    const readModel = env.openReadModel({
+      queuedOverlay: () =>
+        Promise.resolve([{ commit: queued, foreignKeys: new Set<string>() }]),
+    });
+    try {
+      await recoverPath(readModel, {
+        since: 0,
+        admits: () => true,
+        signal: AbortSignal.timeout(30_000),
+        entry: "view_change",
+      });
+    } finally {
+      await readModel.close();
+    }
+    assertEquals({
+      raw: await fileText(root, `${nameDir("b")}/1/raw`),
+      latest: await fileText(root, `${nameDir("b")}/latest`),
+      catalog: catalogVersions(env, "b"),
+    }, {
+      raw: "b@1 committed",
+      latest: "1",
+      catalog: { versions: [1], latest: 1 },
     });
   });
 });

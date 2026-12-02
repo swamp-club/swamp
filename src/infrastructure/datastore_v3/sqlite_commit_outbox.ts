@@ -685,7 +685,6 @@ export class SqliteCommitOutbox implements CommitOutbox {
     return row?.high ?? 0;
   }
 
-  /** whether an entry still kept holds the version, by its queued number */
   // deno-lint-ignore require-await
   async holdsQueuedVersion(
     namespace: string,

@@ -85,6 +85,7 @@ import {
   type CommitOutbox,
   COMPACTED_TXN_RETENTION_MS,
   OUTBOX_RETRY_BOUND_MS,
+  type OutboxEntry,
 } from "../../domain/datastore_v3/commit_outbox.ts";
 import type {
   CommitStore,
@@ -817,13 +818,14 @@ export interface V3Datastore {
   droppedWork():
     | { readonly since: number; readonly openUnits: number }
     | undefined;
+  /** versions this process's flush landed under another number */
+  hasQueuedRetirements?(): boolean;
+  /** false when one could not be retired: the marker stays for the next command */
+  retireQueuedVersions?(signal?: AbortSignal): Promise<boolean>;
   /**
    * run only while this process holds a current writer lease; roots wait while
    * it runs
    */
-  /** versions this process's flush landed under another number */
-  hasQueuedRetirements?(): boolean;
-  retireQueuedVersions?(signal?: AbortSignal): Promise<void>;
   recoverDroppedWork(
     signal?: AbortSignal,
   ): Promise<"clean" | "busy" | "recovered">;
@@ -1021,7 +1023,7 @@ async function queuedOverlayOf(
   namespace: string,
 ): Promise<QueuedOverlay[]> {
   const listing = await outbox.entries();
-  const queued: QueuedOverlay[] = [];
+  const queued: OutboxEntry[] = [];
   for (const entry of listing.entries) {
     const { commit } = entry;
     if (commit.namespace !== namespace || entry.abandonedAt !== undefined) {
@@ -1034,34 +1036,61 @@ async function queuedOverlayOf(
     ) {
       continue;
     }
-    queued.push({
-      commit,
-      foreignKeys: await foreignKeysSince(
+    queued.push(entry);
+  }
+  // each partition is read once, from the oldest base its entries name
+  const oldest = new Map<string, OutboxEntry>();
+  for (const entry of queued) {
+    const key = entry.commit.partition.toString();
+    const seen = oldest.get(key);
+    if (seen === undefined || entry.base.seq < seen.base.seq) {
+      oldest.set(key, entry);
+    }
+  }
+  const histories = new Map<string, ForeignHistory | "all">();
+  for (const [key, entry] of oldest) {
+    histories.set(
+      key,
+      await foreignHistory(
         commitStore,
         outbox,
         namespace,
-        commit.partition,
+        entry.commit.partition,
         entry.base.seq,
       ),
-    });
+    );
   }
-  return queued;
+  return queued.map((entry) => {
+    const history = histories.get(entry.commit.partition.toString())!;
+    if (history === "all") return { commit: entry.commit, foreignKeys: "all" };
+    const keys = new Set<string>();
+    for (const commit of history) {
+      if (commit.seq <= entry.base.seq) continue;
+      for (const key of commit.keys) keys.add(key);
+    }
+    return { commit: entry.commit, foreignKeys: keys };
+  });
 }
 
+type ForeignHistory = readonly {
+  readonly seq: number;
+  readonly keys: readonly string[];
+}[];
+
 /** "all" when the partition's commits since the base cannot be read */
-async function foreignKeysSince(
+async function foreignHistory(
   commitStore: Pick<SqliteCommitStore, "readPartition">,
   outbox: SqliteCommitOutbox,
   namespace: string,
   partition: PartitionKey,
   baseSeq: number,
-): Promise<ReadonlySet<string> | "all"> {
+): Promise<ForeignHistory | "all"> {
   try {
     const own = await outbox.landedOfflineTxnIds(
       namespace,
       partition.toString(),
     );
-    const keys = new Set<string>();
+    const history: { seq: number; keys: string[] }[] = [];
     for (let from = baseSeq + 1;;) {
       const page = await commitStore.readPartition(
         namespace,
@@ -1069,14 +1098,17 @@ async function foreignKeysSince(
         from,
         500,
       );
-      if (page.length === 0) return keys;
+      if (page.length === 0) return history;
       for (const { commit } of page) {
         if (own.has(commit.txnId)) continue;
-        for (const op of commit.ops) {
-          if (op.kind === "put" || op.kind === "tombstone") {
-            keys.add(op.key.toString());
-          }
-        }
+        history.push({
+          seq: commit.seq,
+          keys: commit.ops.flatMap((op) =>
+            op.kind === "put" || op.kind === "tombstone"
+              ? [op.key.toString()]
+              : []
+          ),
+        });
       }
       from = page[page.length - 1].commit.seq + 1;
     }
@@ -1224,10 +1256,10 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
             ? dropRunIndexEntries(repoDir, keys)
             : Promise.resolve(),
         writerInstance: writer.instance,
+        queuedOverlay: (ns) => queuedOverlayOf(commitStore, outbox, ns),
         // a commit this process sent, met while one of its units is open; a unit
         // that drops its work forgets the commits it sent, and a recovery's replay
         // never asks
-        queuedOverlay: (ns) => queuedOverlayOf(commitStore, outbox, ns),
         holdsOwnWork: (commit) =>
           units.open > 0 && units.sent.has(commit.txnId),
         ownWorkApplied: (commit) => {
@@ -1374,7 +1406,6 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
       },
     })
     : undefined;
-  // run by the outbox recovery under the writer hold, once serve is reachable
   const retiring: {
     readonly namespace: string;
     readonly partition: PartitionKey;
@@ -1382,6 +1413,7 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     readonly version: number;
     readonly dir: string;
   }[] = [];
+  // run by the outbox recovery under the writer hold, once serve is reachable
   const offlineFlushPort: OfflineFlushPort | undefined =
     serveSink !== undefined && serveCatchUp !== undefined
       ? {
@@ -2060,6 +2092,8 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     },
     hasQueuedRetirements: () => retiring.length > 0,
     async retireQueuedVersions(signal) {
+      const stop = signal ?? lifetime.signal;
+      let all = true;
       for (const due of retiring.splice(0)) {
         try {
           if (
@@ -2076,17 +2110,16 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
             due.namespace,
             due.partition,
             due,
-            {
-              admits,
-              signal: signal ?? lifetime.signal,
-            },
+            { admits, signal: stop },
           );
         } catch (error) {
-          // the kept marker's recovery at the next command sweeps the name
+          if (stop.aborted) throw error;
+          all = false;
           logger
             .debug`Retiring ${due.dir}, renumbered when its offline write landed, failed: ${error}`;
         }
       }
+      return all;
     },
     async recoverDroppedWork(signal) {
       const since = units.droppedSince;

@@ -795,7 +795,6 @@ Deno.test("flushOfflineEntries (property): across lease releases, other holders,
           )
         );
         assertEquals(new Set(versions).size, versions.length);
-        // the checkout shows a queued version only where it landed
         for (const txnId of queuedTxnIds) {
           const queuedAt = queuedVersion.get(txnId)!;
           const landedAt = model.commits.find((commit) =>

@@ -3141,8 +3141,8 @@ export async function closeV3Datastores(
       : [{ key, handle, current: writesCurrentCopy(key, handle) }]
   );
   const retiring = entries.flatMap(([key, handle]) =>
-    handle.hasQueuedRetirements?.() === true && writesCurrentCopy(key, handle)
-      ? [handle]
+    handle.hasQueuedRetirements?.() === true
+      ? [{ key, handle, current: writesCurrentCopy(key, handle) }]
       : []
   );
   // a writer folds history the policy does not retain before it lets go of the
@@ -3236,8 +3236,14 @@ export async function closeV3Datastores(
   // After the closing sync, which serve's drain deadline is for, and before
   // the stores close.
   await withSpan("swamp.datastore.v3.close.retire_queued", {}, async () => {
-    for (const handle of unreachable ? [] : retiring) {
-      await handle.retireQueuedVersions?.();
+    for (const { key, handle, current } of retiring) {
+      // one left undone keeps the marker, whose recovery sweeps the name
+      if (
+        unreachable || !current ||
+        await handle.retireQueuedVersions?.() !== true
+      ) {
+        repoState().keptMarkers.add(key.split("\0")[0]);
+      }
     }
   });
   await withSpan("swamp.datastore.v3.close.dropped_work", {}, async () => {

@@ -44,7 +44,6 @@ interface Queued {
   readonly overlay: QueuedOverlay;
   readonly version: number;
   readonly bytes: string;
-  /** foreign commits applied when it was queued */
   readonly foreignAtBase: number;
 }
 

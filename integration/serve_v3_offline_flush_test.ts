@@ -2655,7 +2655,6 @@ Deno.test({
         proxy.up();
         await releaseLease(scratch, serve, alice, env, web);
         await releaseLease(scratch, serve, alice, env, db);
-        // B waits behind another member's lease; A lands past bob's version
         await takeLease(scratch, serve, bob, bobEnv, db);
         await writeCommand(
           scratch,
@@ -2750,7 +2749,6 @@ Deno.test({
             headers = reply.headers;
             return reply;
           }
-          // A2's reply breaks off, and serve never took it
           return new Response(
             new ReadableStream({
               start(controller) {
@@ -2823,8 +2821,6 @@ Deno.test({
         await takeLease(scratch, serve, alice, env, web);
         await takeLease(scratch, serve, alice, env, db);
         await proxy.down();
-        // one command, its own process: X opens first and is dropped after Q
-        // queues its write; the teardown keeps the marker
         await inOtherProcess(async () => {
           resetServeLeasesForTesting();
           resetLeaseRenewalsForTesting();
@@ -2877,7 +2873,6 @@ Deno.test({
         await releaseLease(scratch, serve, alice, env, web);
         await releaseLease(scratch, serve, alice, env, db);
         await takeLease(scratch, serve, bob, bobEnv, db);
-        // Q waits on bob's lease while this command recovers the checkout
         await command(scratch, alice, env, () => Promise.resolve());
         assertEquals(
           await versionBy(scratch, serve, alice, env, 2, db),
@@ -2976,7 +2971,7 @@ Deno.test({
           ),
           2,
         );
-        // a read-only command catches bob's v2 up and never flushes alice's
+        // read-only, so alice's queued write is not flushed
         assertEquals(await versionsOf(scratch, serve, alice, env), [1, 2]);
         await proxy.down();
         await rebuildReadModel(scratch, alice, env);

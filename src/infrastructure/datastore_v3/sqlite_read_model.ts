@@ -487,9 +487,8 @@ export interface SqliteReadModelOptions {
    */
   readonly holdsOwnWork?: (commit: Commit) => boolean;
   /**
-   * this checkout's writes still queued for serve, in queue order, each with
-   * the record keys a commit other than its own landed ones changed since its
-   * base ("all" when that cannot be told); shown again after every recovery
+   * this checkout's writes still queued for serve, oldest first, with the keys
+   * another writer changed since each one's base; shown after every recovery
    */
   readonly queuedOverlay?: (namespace: string) => Promise<QueuedOverlay[]>;
   /**
@@ -1270,12 +1269,8 @@ export class SqliteReadModel implements ReadModel {
   }
 
   /**
-   * A recovery reprojects the checkout from applied commits only, so this
-   * checkout's own writes still queued for serve would vanish from its reads.
-   * Each is shown again as it was queued: never over a key a commit other than
-   * this checkout's own landed ones changed since its base, and never at a
-   * version number an applied commit holds. No applied or ownership row is
-   * written, so a landing catch-up replaces it with serve's commit.
+   * never over a key another writer changed since the entry's base nor at a
+   * number an applied commit holds; no applied row, so a landing replaces it
    */
   async #overlayQueued(
     namespace: string,
@@ -1283,50 +1278,83 @@ export class SqliteReadModel implements ReadModel {
     span: Span,
   ): Promise<void> {
     if (this.#queuedOverlay === undefined) return;
-    const queued = await this.#queuedOverlay(namespace);
+    let queued: QueuedOverlay[];
+    try {
+      queued = await this.#queuedOverlay(namespace);
+    } catch (error) {
+      if (options.signal.aborted) throw error;
+      logger
+        .debug`Could not read this checkout's queued writes to show them after the recovery: ${error}`;
+      return;
+    }
     let shown = 0;
     let hidden = 0;
     let unavailable = 0;
     for (const { commit, foreignKeys } of queued) {
       options.signal.throwIfAborted();
-      const partition = commit.partition.toString();
       const identity = commit.partition.identity;
-      if (identity.kind !== "model") continue;
+      // a queued removal stays unseen until it lands, as it always was
+      if (
+        identity.kind !== "model" ||
+        commit.ops.some((op) => op.kind === "tombstone")
+      ) {
+        hidden++;
+        continue;
+      }
+      const partition = commit.partition.toString();
       const prefix = `data/${identity.type}/${identity.id}/`;
+      const nameOf = (key: string) =>
+        key.startsWith(prefix)
+          ? key.slice(prefix.length).split("/")[0]
+          : undefined;
       const foreign = (key: string) =>
         foreignKeys === "all" || foreignKeys.has(key);
+      const puts = finalKeyStates(commit).filter((change) =>
+        change.put !== null
+      );
+      const skipped = (key: string) =>
+        !options.admits(key) ||
+        (foreign(key) &&
+          this.#state.fileOwnership(namespace, key)?.present === true);
+      // a name is shown whole or not at all, so its files and rows agree
       const hiddenNames = new Set<string>();
       for (const op of commit.ops) {
         if (op.kind !== "data-version") continue;
         const { name, version } = op.metadata;
-        const taken = this.#state.liveVersionRows(namespace, partition, name)
-          .some((row) => row.version === version);
-        if (taken || foreign(`${prefix}${name}/latest`)) {
+        if (
+          this.#state.liveVersionRows(namespace, partition, name)
+            .some((row) => row.version === version) ||
+          foreign(`${prefix}${name}/latest`)
+        ) {
           hiddenNames.add(name);
         }
       }
+      for (const change of puts) {
+        const key = change.key.toString();
+        const name = nameOf(key);
+        if (name !== undefined && skipped(key)) hiddenNames.add(name);
+      }
       hidden += hiddenNames.size;
-      const ofHiddenName = (key: string) => {
-        if (!key.startsWith(prefix)) return false;
-        return hiddenNames.has(key.slice(prefix.length).split("/")[0]);
-      };
-      const ops = commit.ops.filter((op) =>
-        op.kind === "data-version"
-          ? !hiddenNames.has(op.metadata.name)
-          : !("key" in op) || !ofHiddenName(op.key.toString())
-      );
+      const writes = puts.filter((change) => {
+        const key = change.key.toString();
+        const name = nameOf(key);
+        return name === undefined ? !skipped(key) : !hiddenNames.has(name);
+      });
+      const ns = namespaceOf(namespace);
+      const written: { key: string; path: string }[] = [];
       const batch = new DurableWriteBatch();
       try {
-        for (const change of finalKeyStates(commit)) {
-          const key = change.key.toString();
+        for (const change of writes) {
+          const content = change.put!.content;
           if (
-            change.put === null || ofHiddenName(key) || !options.admits(key)
+            "blob" in content &&
+            (await this.#chunkStore.missing(ns, content.blob, options.signal))
+                .length > 0
           ) {
-            continue;
+            throw new Error(`a chunk of ${change.key} is not cached`);
           }
-          const owned =
-            this.#state.fileOwnership(namespace, key)?.present === true;
-          if (owned && foreign(key)) continue;
+        }
+        for (const change of writes) {
           const target = await this.#targetOf(
             namespace,
             change.key,
@@ -1334,7 +1362,7 @@ export class SqliteReadModel implements ReadModel {
             `queued commit ${commit.txnId}`,
           );
           if (target === undefined) continue;
-          const content = change.put.content;
+          const content = change.put!.content;
           if (
             "inline" in content && target.existing !== undefined &&
             await holdsBytes(target.path, decodeBase64(content.inline))
@@ -1342,14 +1370,12 @@ export class SqliteReadModel implements ReadModel {
             continue;
           }
           const absentDirectories = this.#paths.takeAbsent(target.path);
+          written.push({ key: change.key.toString(), path: target.path });
           await batch.write(
             target.path,
-            "inline" in content ? decodeBase64(content.inline) : this
-              .#chunkStore.read(
-                namespaceOf(namespace),
-                content.blob,
-                options.signal,
-              ),
+            "inline" in content
+              ? decodeBase64(content.inline)
+              : this.#chunkStore.read(ns, content.blob, options.signal),
             options.signal,
             absentDirectories === undefined ? {} : { absentDirectories },
           );
@@ -1360,10 +1386,33 @@ export class SqliteReadModel implements ReadModel {
         unavailable++;
         logger
           .debug`Could not show ${commit.txnId}, queued for serve, again after the recovery; it lands with the next writing command: ${error}`;
+        // a write already renamed into place is taken back: none or all show
+        const undo = new DurableWriteBatch();
+        try {
+          for (const { key, path } of written) {
+            await this.#removeRecord(
+              namespace,
+              key,
+              path,
+              undo,
+              options.signal,
+              NO_COMMIT,
+            );
+          }
+          await undo.barrier();
+        } finally {
+          undo.discard();
+        }
         continue;
       } finally {
         batch.discard();
       }
+      const ops = commit.ops.filter((op) =>
+        op.kind === "data-version"
+          ? !hiddenNames.has(op.metadata.name)
+          : !("key" in op) ||
+            !hiddenNames.has(nameOf(op.key.toString()) ?? "\0")
+      );
       const projection = projectCatalog(
         ops,
         (name, excluding) =>
@@ -1382,7 +1431,7 @@ export class SqliteReadModel implements ReadModel {
       logger
         .info`${
         hidden + unavailable
-      } change(s) this checkout queued for serve are not shown until they land: their version was taken by another member's write meanwhile, or their content is not in this checkout's cache. The next command that writes to the datastore sends them.`;
+      } change(s) this checkout queued for serve are not shown until they land: another member's write took their version meanwhile, they remove data, or their content is not in this checkout's cache. The next command that writes to the datastore sends them.`;
     }
   }
 
@@ -1456,17 +1505,7 @@ export class SqliteReadModel implements ReadModel {
     );
   }
 
-  /**
-   * repairs the partitions dropped commits wrote, or rebuilds whole when that
-   * cannot be shown equal to a rebuild; writer lock only
-   */
-  /**
-   * A version the checkout queued offline that landed under another number:
-   * its catalog row and the files in its directory no applied commit owns are
-   * removed. A version a commit holds at that number is kept whole; no name is
-   * reprojected, so a sibling still queued keeps its rows and files. Returns
-   * the files removed.
-   */
+  /** a commit holding that number keeps it whole; a queued sibling's rows and files stay */
   retireQueuedVersion(
     namespace: string,
     partition: PartitionKey,
@@ -1523,6 +1562,10 @@ export class SqliteReadModel implements ReadModel {
     });
   }
 
+  /**
+   * repairs the partitions dropped commits wrote, or rebuilds whole when that
+   * cannot be shown equal to a rebuild; writer lock only
+   */
   repairDroppedCommits(
     namespace: string,
     repair: DroppedCommitsRepair,
