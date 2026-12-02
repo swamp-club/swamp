@@ -87,6 +87,16 @@ class FakePort implements OfflineFlushPort {
   compactedSeq = 0;
   held: string | undefined;
   readonly ownTxnIds = new Set<string>();
+  readonly retired: string[] = [];
+
+  retireQueued(
+    queued: Commit,
+    renumbered: readonly { name: string; from: number; to: number }[],
+  ): void {
+    for (const { name, from, to } of renumbered) {
+      this.retired.push(`${queued.txnId} ${name} ${from}->${to}`);
+    }
+  }
 
   heldLease(): string | undefined {
     return this.held;
@@ -1158,4 +1168,22 @@ Deno.test("flushOfflineEntries: entries left by an unreachable serve or an unans
     report.waitingWrites.map((write) => [write.txnId, write.reason]),
     [["a", "outcome-unknown"], ["b", "serve-unreachable"]],
   );
+});
+
+Deno.test("flushOfflineEntries: a landed entry hands the checkout what it renumbered, one rejected does not (swamp-club#5321)", async () => {
+  const port = new FakePort();
+  port.land(fixtureCommit({
+    seq: 1,
+    txnId: "theirs",
+    ops: await saveOps({ name: "out", version: 1 }),
+  }));
+  port.answers = [
+    "land",
+    new CommitRejectedError("expect-failed", "it changed"),
+  ];
+  await flush(port, [
+    await offlineEntry(1, "moved", 1),
+    await offlineEntry(2, "refused", 2),
+  ]);
+  assertEquals(port.retired, ["moved out 1->3"]);
 });

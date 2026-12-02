@@ -9543,6 +9543,38 @@ twice.
   (swamp-club#5313). A lease serve refused is never named again. Refused
   under all of them, another holder's lease covers the behavior now: it
   stays `offline` for the first flush after that lease is released.
+- **The checkout's own queued versions follow the landing.** A queued unit
+  leaves its files as if it had landed, at the numbers it queued. When an entry
+  lands renumbered, by this flush or by another copy of the checkout whose
+  landing recovery settles, every version it moved (`from` ≠ `to`) is handed to
+  the dropped-work sweep at teardown (`retireQueued`). The sweep removes the
+  uncommitted files at the queued number and keeps any commit there, such as
+  another member's version that took the number. Before this, the queuing
+  checkout listed a version no other member had (swamp-club#5321). A teardown
+  that keeps its writer marker leaves the sweep to the next command's
+  interrupted-writer recovery, which sweeps the data names the flush journaled.
+- **A recovery shows the checkout's own queued writes again.** Every read-model
+  recovery, targeted or full, ends by re-projecting the outbox's still-queued
+  entries (offline or pending, not abandoned, not landed) in outbox order: each
+  key's queued bytes and the entry's catalog rows (`projectCatalog`, per commit,
+  no seq filter), with no applied or ownership row, so a landing catch-up
+  replaces them with serve's commit (swamp-club#5331). Without it a dropped
+  unit's sweep or a full rebuild hid the member's own write until it landed.
+  It never writes over committed data:
+  - a key an applied commit owns is overlaid only when no commit after the
+    entry's base touched it other than this checkout's own landed offline
+    writes (`outbox_landed_offline`); any doubt, such as a compacted or
+    unreadable partition, counts as touched;
+  - a version is hidden, its files and its name's `latest` with it, when an
+    applied commit holds its number or another writer's commit changed its
+    name's `latest` after the base; it renumbers when it lands;
+  - `latest` always names a version whose files are present, and the
+    catalog's latest agrees.
+  This checkout's own **online** writes after the base count as another
+  writer's: in a checkout whose queue stayed stuck while its online writes
+  landed (r8's `off-rel`), the member sees the committed `latest` and outputs
+  after a recovery, with its queued versions still listed. Entries skipped
+  for a taken number or chunks the cache lacks are named in one log line.
 - **A removal whose target changed** (its version no longer live, or its
   record's digest moved) is `rejected`, with the rest of its commit.
 - **Refused for a grant** (`403` with reason `forbidden`) is

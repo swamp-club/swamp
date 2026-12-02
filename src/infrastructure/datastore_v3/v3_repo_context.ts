@@ -3140,6 +3140,11 @@ export async function closeV3Datastores(
       ? []
       : [{ key, handle, current: writesCurrentCopy(key, handle) }]
   );
+  const retiring = entries.flatMap(([key, handle]) =>
+    handle.hasQueuedRetirements?.() === true && writesCurrentCopy(key, handle)
+      ? [handle]
+      : []
+  );
   // a writer folds history the policy does not retain before it lets go of the
   // lock: compaction is the single writer's
   await withSpan("swamp.datastore.v3.close.compact", {}, async () => {
@@ -3230,6 +3235,11 @@ export async function closeV3Datastores(
   }
   // After the closing sync, which serve's drain deadline is for, and before
   // the stores close.
+  await withSpan("swamp.datastore.v3.close.retire_queued", {}, async () => {
+    for (const handle of unreachable ? [] : retiring) {
+      await handle.retireQueuedVersions?.();
+    }
+  });
   await withSpan("swamp.datastore.v3.close.dropped_work", {}, async () => {
     for (const { key, handle, current } of dropped) {
       await recoverDroppedWork(key, handle, current, unreachable);

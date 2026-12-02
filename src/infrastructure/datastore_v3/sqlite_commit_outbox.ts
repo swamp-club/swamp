@@ -685,6 +685,25 @@ export class SqliteCommitOutbox implements CommitOutbox {
     return row?.high ?? 0;
   }
 
+  /** whether an entry still kept holds the version, by its queued number */
+  // deno-lint-ignore require-await
+  async holdsQueuedVersion(
+    namespace: string,
+    partition: string,
+    name: string,
+    version: number,
+  ): Promise<boolean> {
+    return this.#read((db) =>
+      db.prepare(
+        "SELECT 1 AS found FROM outbox_versions AS version " +
+          "JOIN outbox_entries AS entry ON entry.sequence = version.sequence " +
+          "WHERE entry.namespace = ? AND entry.partition = ? " +
+          "AND (entry.state IS NOT NULL OR entry.abandoned_at IS NULL) " +
+          "AND version.name = ? AND version.version = ? LIMIT 1",
+      ).get(namespace, partition, name, version) !== undefined
+    ) ?? false;
+  }
+
   notePendingFence(fence: number): Promise<void> {
     return this.#write((db) => {
       // A note one above the last fence, or the first note of a chain that
