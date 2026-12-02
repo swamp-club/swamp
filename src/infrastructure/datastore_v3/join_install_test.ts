@@ -301,7 +301,9 @@ Deno.test("CatalogStore.installJoinRowsFrom: refuses another schema and a catalo
       const other = join(dir, "other.sqlite");
       await Deno.copyFile(catalogDb, other);
       const db = new DatabaseSync(other);
-      db.exec("UPDATE catalog_meta SET value = '1' WHERE key = 'schema_version'");
+      db.exec(
+        "UPDATE catalog_meta SET value = '1' WHERE key = 'schema_version'",
+      );
       db.close();
       assertThrows(() => target.installJoinRowsFrom(other));
       const generation = target.generation();

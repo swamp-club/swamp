@@ -34,8 +34,26 @@ import { READER_FEATURES } from "./serve_datastore_client.ts";
 
 // a gzip of nothing: every part decompresses, and none is read
 const EMPTY_GZIP = new Uint8Array([
-  0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x03, 0x00, 0x00,
-  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x1f,
+  0x8b,
+  0x08,
+  0x00,
+  0x00,
+  0x00,
+  0x00,
+  0x00,
+  0x00,
+  0x03,
+  0x03,
+  0x00,
+  0x00,
+  0x00,
+  0x00,
+  0x00,
+  0x00,
+  0x00,
+  0x00,
+  0x00,
 ]);
 
 const sha = (bytes: Uint8Array) =>
@@ -191,7 +209,10 @@ Deno.test("joinFromSnapshot: no snapshot, another schema or a part that does not
       },
       (f: Fakes) => {
         f.manifest = manifest({
-          schemas: { ...OWN_JOIN_SCHEMAS, commits: OWN_JOIN_SCHEMAS.commits + 1 },
+          schemas: {
+            ...OWN_JOIN_SCHEMAS,
+            commits: OWN_JOIN_SCHEMAS.commits + 1,
+          },
         });
       },
       (f: Fakes) => {

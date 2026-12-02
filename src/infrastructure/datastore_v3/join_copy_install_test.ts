@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertNotEquals, assertRejects, assertThrows } from "@std/assert";
+import {
+  assertEquals,
+  assertNotEquals,
+  assertRejects,
+  assertThrows,
+} from "@std/assert";
 import { join } from "@std/path";
 import {
   dataKey,
@@ -81,7 +86,7 @@ Deno.test("SqliteCommitStore.installJoinCopy: a copy that holds commits, or is n
 });
 
 Deno.test("ServeUpstreamState.recordJoinInstalled: records the position and access, and refuses another log", async () => {
-  await withDir(async (dir) => {
+  await withDir((dir) => {
     const state = ServeUpstreamState.open(join(dir, "serve_upstream.db"));
     try {
       const position = {
@@ -103,5 +108,6 @@ Deno.test("ServeUpstreamState.recordJoinInstalled: records the position and acce
     } finally {
       state.close();
     }
+    return Promise.resolve();
   });
 });

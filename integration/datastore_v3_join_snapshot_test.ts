@@ -312,9 +312,12 @@ async function withBadEntry(artifact: ArtifactServed): Promise<ArtifactServed> {
       >,
     ),
   ).bytes();
-  await writeJoinFiles((async function* () {
-    yield* entries;
-  })(), writer);
+  await writeJoinFiles(
+    (async function* () {
+      yield* entries;
+    })(),
+    writer,
+  );
   await writer.close();
   const bytes = await gz;
   await Deno.writeFile(path, bytes);
@@ -353,4 +356,3 @@ Deno.test({
     });
   },
 });
-

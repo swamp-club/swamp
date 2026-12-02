@@ -73,8 +73,7 @@ async function withTemplates(
     templates: () => JoinTemplates,
     secretId: string,
   ) => Promise<void>,
-  limits: { readonly diskBytes?: number; readonly maxTemplates?: number } =
-    {},
+  limits: { readonly diskBytes?: number; readonly maxTemplates?: number } = {},
 ): Promise<void> {
   answeredOutsideServe = 0;
   const root = await Deno.realPath(
@@ -243,4 +242,3 @@ Deno.test({
     }, { maxTemplates: 1 });
   },
 });
-
