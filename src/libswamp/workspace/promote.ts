@@ -632,7 +632,7 @@ async function* promoteToNew(
   }
 }
 
-/** a refused create puts back the record its start replaced, except when the name is taken; one that may have landed keeps it pending */
+/** a refused create puts back the record its start replaced, unless that record names the workspace now taken; one that may have landed keeps it pending */
 async function createWorkspace(
   deps: WorkspacePromoteDeps,
   { serverAddress }: WorkspacePromoteInput,
@@ -644,8 +644,8 @@ async function createWorkspace(
     await deps.host.createWorkspace(name);
   } catch (error) {
     if (!(error instanceof PromotionRefusedError)) throw error;
-    // the name is another's now, so the replaced record must not vouch for it again
-    if (error.code === "already_exists") {
+    // the name is another's now, so a replaced record of that name must not vouch for it again
+    if (error.code === "already_exists" && replaced?.serverName === name) {
       throw createRefused(error, name, serverAddress, "");
     }
     let unrecorded = "";

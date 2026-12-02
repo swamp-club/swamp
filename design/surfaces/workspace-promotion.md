@@ -563,8 +563,9 @@ only a workspace it created or one in a usable record.
    the old record's pending pauses are carried, and settled after the send.
 4. **Create.** `workspace.create` on the root. It needs `write` on
    `workspace:<name>`. Its reply confirms the create in the record. A refusal
-   puts the replaced record back, except `already_exists`: the name is then
-   another's, so the pending start stays and the next run needs `--existing`. A create whose reply was lost keeps the record
+   puts the replaced record back, except `already_exists` when the replaced
+   record names that workspace: the name is then another's, so the pending start
+   stays and the next run needs `--existing`. A create whose reply was lost keeps the record
    pending: the next run creates the workspace if the server has none, and
    otherwise refuses it as `already_exists` without `--existing`, since another
    user may have created the name in between.

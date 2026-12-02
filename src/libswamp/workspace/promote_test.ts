@@ -1231,6 +1231,26 @@ Deno.test("workspacePromote: a create refused because the name was just taken ke
   );
 });
 
+Deno.test("workspacePromote: a create under another name refused because that name was just taken puts back the record of the first name", async () => {
+  const old = startedRecord([behavior("dns", "old")]);
+  const h = harness({
+    copies: [SAME_COPY],
+    hosted: NOT_FOUND,
+    record: { kind: "found", record: old },
+    created: new PromotionRefusedError("said already_exists", "already_exists"),
+    collected: here(behavior("dns", "a")),
+  });
+  await assertErrors(
+    workspacePromote(
+      ctx,
+      h.deps,
+      input({ dryRun: false, requestedName: "edge-2", existing: false }),
+    ),
+    "already_exists",
+  );
+  assertEquals(h.abandoned, [old]);
+});
+
 Deno.test("workspacePromote: a create whose reply was lost keeps its record, so the next run asks the server", async () => {
   const h = harness({
     copies: [SAME_COPY],
