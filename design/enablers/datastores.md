@@ -9883,10 +9883,21 @@ record. Its manifest names the format, each database's schema version, the
 namespace, the features, the copy's upstream position and each part's sha256
 and size; serve adds the caller's own read-access fingerprint per request.
 Followers forward both join routes to the leader, which keeps the templates.
-`SWAMP_SERVE_JOIN_TEMPLATES_BYTES` bounds their disk (2 GiB by default, about
-one template of a 585 MB store; 0 builds none), and at most four are kept,
-least recently used dropped first. Over budget, members load the base as
-before.
+At most four are kept, least recently used dropped first.
+`SWAMP_SERVE_JOIN_TEMPLATES_BYTES` bounds their disk; 0 builds none. Unset,
+the budget follows serve's store: room for four templates at 2.75 times the
+size of serve's `commits.db` (one measured 2.6 times its store, checkout copy
+plus artifact; a refresh holds a new artifact beside the old), never below
+2 GiB. Either way it is capped so the volume keeps free a tenth of its size,
+at least 5 GiB and at most 20 GiB, counting the templates' own bytes as theirs
+so filling the disk never shrinks it; where the free space cannot be read, no
+cap applies. A build over budget is dropped with a warning naming the bytes it
+needed, the budget and what set it, and members load the base meanwhile; it
+is tried again once serve folds or the budget grows a tenth past what it
+needed. A retired version a download still reads counts toward the budget,
+but its hold never empties the cache: the last template stays unless it alone
+is over budget. A template of a log serve no longer keeps is never offered;
+another is built.
 
 **Install.** `V3Datastore` installs before its first serve catch-up, only into
 a copy that never read serve's feed, holds no commit and no outbox entry,
@@ -9909,8 +9920,17 @@ and behind a durable marker:
 - **upstream state**: the template's feed position, base point and heads, and
   the caller's own fingerprint, so the next command keeps the copy.
 
-Any refusal, and a marker found by the next command, leave the copy to load
-serve's base as before; a serve too old to offer a snapshot answers 404.
+Before anything is replaced, the copy must still follow the manifest's log
+and be the copy it was (`joinRefusal`). The marker is judged only under the
+copy's lease, so a second first command waits out a running install and then
+finds the copy joined; one still there under the lease was left by a crash
+and marks a replay. A marker seen while the lease stays busy past the wait
+marks a replay too, and is left for its holder. A copy another writer holds
+past the wait loads the base. An install whose lease another writer took over
+never installs the copy. A refused install removes every file and directory it
+made, a file only while it is still the one it created. Any refusal, and a
+crash's marker, leave the copy to load serve's base; a serve too old to offer
+a snapshot answers 404.
 `integration/datastore_v3_join_snapshot_test.ts` holds an installed member
 equal to one that loaded the base, every table and file, for an unrestricted
 and a restricted member, and `serve_join_templates_test.ts` holds a template
