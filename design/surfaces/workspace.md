@@ -42,6 +42,11 @@ a repo the user registers is listed on that user's host.
 `swamp start` uses workspaces for its tasks and launches; see
 [start.md](./start.md).
 
+Searching behaviors across every registered workspace is planned in
+[cross-workspace behavior search](../enablers/cross-workspace-behavior-search.md).
+It reads the registry and each workspace's YAML, and never runs code from a
+workspace.
+
 ## Commands
 
 | Command                             | What it does                                                   |
