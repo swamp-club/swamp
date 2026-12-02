@@ -48,6 +48,7 @@ import {
   type VersionObservation,
 } from "../../domain/datastore_v3/latest_choice.ts";
 import {
+  carryOfLanded,
   EMPTY_REBASE_CARRY,
   type LatestOutcome,
   mergeRebaseCarry,
@@ -137,6 +138,8 @@ export interface OfflineFlushPort {
     partition: PartitionKey,
   ): Promise<ReadonlySet<string>>;
   markSentMaybe?(key: OutboxKey, at: number): Promise<void>;
+  /** the lease this checkout holds now on the partition, its own or explicit */
+  heldLease?(namespace: string, partition: PartitionKey): string | undefined;
   compactedThrough?(
     namespace: string,
     partition: PartitionKey,
@@ -171,9 +174,24 @@ export interface OfflineFlushReport {
   readonly rejected: number;
   readonly quarantined: number;
   readonly rejectedWrites: readonly RejectedWrite[];
+  readonly waitingWrites: readonly WaitingWrite[];
   readonly renumbered: readonly FlushedVersion[];
   readonly latest: readonly FlushedLatest[];
   readonly latestAtEnd: readonly FlushedLatest[];
+}
+
+export type WaitingReason =
+  | "lease-held-elsewhere"
+  | "version-refused"
+  | "queued-behind"
+  | "serve-unreachable"
+  | "outcome-unknown"
+  | "local-failure";
+
+export interface WaitingWrite {
+  readonly behavior: string;
+  readonly txnId: string;
+  readonly reason: WaitingReason;
 }
 
 export type FlushedVersion = RenumberedVersion & { readonly behavior: string };
@@ -201,8 +219,12 @@ type EntryOutcome =
     readonly latest: readonly LatestOutcome[];
     readonly carry: OfflineRebaseCarry;
   }
-  | { readonly kind: "waiting" }
-  | { readonly kind: "stop"; readonly sentMaybe?: boolean }
+  | { readonly kind: "waiting"; readonly reason: WaitingReason }
+  | {
+    readonly kind: "stop";
+    readonly sentMaybe?: boolean;
+    readonly local?: boolean;
+  }
   | {
     readonly kind: "rejected";
     readonly reason: string;
@@ -226,6 +248,15 @@ export async function flushOfflineEntries(
   let rejected = 0;
   let quarantined = 0;
   const rejectedWrites: RejectedWrite[] = [];
+  const waitingWrites: WaitingWrite[] = [];
+  const wait = (entry: OutboxEntry, reason: WaitingReason): void => {
+    waiting++;
+    waitingWrites.push({
+      behavior: behaviorOf(entry.commit.partition),
+      txnId: entry.commit.txnId,
+      reason,
+    });
+  };
   const renumbered: FlushedVersion[] = [];
   const latest: FlushedLatest[] = [];
   // A partition whose entry waits keeps its later entries waiting too:
@@ -246,6 +277,7 @@ export async function flushOfflineEntries(
     return carry;
   };
   let stopped = false;
+  let stoppedBy: WaitingReason | undefined;
   let batching = port.sendBatch !== undefined;
   // set when a block leaves its next entry to a send of its own
   let aloneNext = false;
@@ -279,12 +311,22 @@ export async function flushOfflineEntries(
         await port.settle([key]);
         break;
       case "waiting":
-        waiting++;
+        wait(entry, outcome.reason);
         held.add(partition);
         break;
       case "stop":
-        waiting++;
+        wait(
+          entry,
+          outcome.local === true
+            ? "local-failure"
+            : outcome.sentMaybe === true
+            ? "outcome-unknown"
+            : "serve-unreachable",
+        );
         stopped = true;
+        stoppedBy ??= outcome.local === true
+          ? "local-failure"
+          : "serve-unreachable";
         if (outcome.sentMaybe === true && port.markSentMaybe !== undefined) {
           await port.markSentMaybe(key, clock().getTime());
         }
@@ -322,7 +364,7 @@ export async function flushOfflineEntries(
     const entry = entries[index];
     const partition = entry.commit.partition.toString();
     if (stopped || held.has(partition)) {
-      waiting++;
+      wait(entry, held.has(partition) ? "queued-behind" : stoppedBy!);
       index++;
       continue;
     }
@@ -367,7 +409,7 @@ export async function flushOfflineEntries(
         // permission): the entry stays queued and is tried again.
         logger
           .warn`Could not send a change this checkout saved offline to ${single.commit.partition.toString()}; it stays queued and a later command tries again: ${error}`;
-        outcome = { kind: "stop" };
+        outcome = { kind: "stop", local: true };
       }
     }
     await record(single, outcome);
@@ -379,6 +421,7 @@ export async function flushOfflineEntries(
     rejected,
     quarantined,
     rejectedWrites,
+    waitingWrites,
     renumbered,
     latest,
     latestAtEnd: latestAtEndOf(latest),
@@ -631,22 +674,38 @@ async function flushEntryIn(
   const { commit } = entry;
   const namespace = commit.namespace;
   // Sent before without an answer, and serve may have pruned its txnId
-  // since: whether it landed cannot be told, so it is never sent again.
+  // since: sent again only while serve's log since its base is whole, which
+  // shows it never landed; otherwise it is never sent again.
   if (
     entry.sentMaybeAt !== undefined &&
     clock().getTime() - entry.sentMaybeAt > COMPACTED_TXN_RETENTION_MS
   ) {
-    return {
-      kind: "rejected",
-      reason:
-        `possible-duplicate: it was sent at ${
-          new Date(entry.sentMaybeAt).toISOString()
-        } without an answer, and serve no longer records whether it landed; ` +
-        `check the datastore before applying it again`,
-    };
+    const landing = await landingOf(port, entry);
+    if (landing === "unreachable") return { kind: "stop" };
+    if (typeof landing === "object") {
+      return {
+        kind: "landed",
+        renumbered: [],
+        latest: [],
+        carry: carryOfLanded(commit, landing),
+      };
+    }
+    if (landing === "unknown") {
+      return {
+        kind: "rejected",
+        reason:
+          `possible-duplicate: it was sent at ${
+            new Date(entry.sentMaybeAt).toISOString()
+          } without an answer, and serve no longer records whether it landed; ` +
+          `check the datastore before applying it again`,
+      };
+    }
   }
   // Under the lease it was queued under first; once serve says that lease
-  // has ended or been superseded, under none.
+  // has ended or been superseded, under the one this checkout holds now on
+  // the partition, then under none.
+  const refusedLeases = new Set<string>();
+  let refusedNone = false;
   let leaseId = entry.lease?.leaseId;
   // Cleared when serve will not give this checkout the content a
   // restatement re-puts: the rebased version then takes latest.
@@ -747,22 +806,33 @@ async function flushEntryIn(
           (error.reason === "version-live" ||
             error.reason === "version-reused") && sent.size > 0
         ) {
-          if (attempt >= FLUSH_SEQ_GAP_ATTEMPTS) return { kind: "waiting" };
+          if (attempt >= FLUSH_SEQ_GAP_ATTEMPTS) {
+            return { kind: "waiting", reason: "version-refused" };
+          }
           for (const [name, version] of sent) {
             floors.set(name, Math.max(floors.get(name) ?? 0, version));
           }
           continue;
         }
         // The lease it was queued under has ended or was superseded: sent
-        // again under none, rebased on what landed meanwhile.
-        if (
-          leaseId !== undefined &&
-          (error.reason === "lease-lost" || error.reason === "stale-lease")
-        ) {
-          leaseId = undefined;
-          continue;
+        // again under the checkout's lease now, then none, rebased on what
+        // landed meanwhile. A lease refused once is never named again.
+        if (error.reason === "lease-lost" || error.reason === "stale-lease") {
+          if (leaseId === undefined) refusedNone = true;
+          else refusedLeases.add(leaseId);
+          const held = port.heldLease?.(namespace, commit.partition);
+          if (held !== undefined && !refusedLeases.has(held)) {
+            leaseId = held;
+            continue;
+          }
+          if (!refusedNone) {
+            leaseId = undefined;
+            continue;
+          }
+          if (error.reason === "lease-lost") {
+            return { kind: "waiting", reason: "lease-held-elsewhere" };
+          }
         }
-        if (error.reason === "lease-lost") return { kind: "waiting" };
         return { kind: "rejected", reason: error.message, code: error.reason };
       }
       if (error instanceof ServeCommitRefusedError) {
@@ -779,6 +849,33 @@ async function flushEntryIn(
       }
       throw error;
     }
+  }
+}
+
+/**
+ * whether an entry sent without an answer landed, told from serve's log since
+ * its base; "unknown" once compaction passed that base, as its txnId may be
+ * pruned. A copy behind serve's compaction loads serve's base, so after the
+ * catch-up its own compaction point is at least serve's
+ */
+async function landingOf(
+  port: OfflineFlushPort,
+  entry: OutboxEntry,
+): Promise<Commit | "never" | "unknown" | "unreachable"> {
+  const { namespace, partition, txnId } = entry.commit;
+  if (port.compactedThrough === undefined) return "unknown";
+  try {
+    await port.catchUpPartition(namespace, partition);
+    if (await port.compactedThrough(namespace, partition) > entry.base.seq) {
+      return "unknown";
+    }
+    const landed = (await port.partitionCommits(namespace, partition)).find(
+      (commit) => commit.txnId === txnId,
+    );
+    return landed ?? "never";
+  } catch (error) {
+    if (error instanceof ServeUnreachableError) return "unreachable";
+    throw error;
   }
 }
 
@@ -1138,4 +1235,35 @@ function reportFlush(report: OfflineFlushReport): void {
     logger
       .info`${report.waiting} change(s) saved offline are still waiting in this checkout's outbox; a later command sends them`;
   }
+  for (const [behavior, writes] of heldWaits(report.waitingWrites)) {
+    const reason = writes[0].reason === "lease-held-elsewhere"
+      ? "serve refused them under this checkout's model leases and under none, so another holder's lease covers that behavior; they are sent by the first writing command in this checkout after that lease is released"
+      : "serve kept refusing the version they were renumbered to; the next writing command in this checkout tries again";
+    logger
+      .warn`${writes.length} change(s) to ${behavior} saved offline have not reached serve: ${reason}. Run swamp datastore status to see them.`;
+  }
+}
+
+/**
+ * the waiting writes of each behavior whose first entry serve refused, not
+ * left by an unreachable serve, which the command already says
+ */
+function heldWaits(
+  writes: readonly WaitingWrite[],
+): Map<string, WaitingWrite[]> {
+  const byBehavior = new Map<string, WaitingWrite[]>();
+  for (const write of writes) {
+    const listed = byBehavior.get(write.behavior);
+    if (listed !== undefined) {
+      listed.push(write);
+      continue;
+    }
+    if (
+      write.reason === "lease-held-elsewhere" ||
+      write.reason === "version-refused"
+    ) {
+      byBehavior.set(write.behavior, [write]);
+    }
+  }
+  return byBehavior;
 }

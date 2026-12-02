@@ -1369,6 +1369,8 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           }
           : {}),
         markSentMaybe: (key, at) => outbox.markSentMaybe(key, at),
+        heldLease: (_ns, partition) =>
+          heldServeLeaseOf(serve!.root, partition)?.leaseId,
         compactedThrough: async (ns, partition) => {
           try {
             await commitStore.readPartition(ns, partition, 1, 1);

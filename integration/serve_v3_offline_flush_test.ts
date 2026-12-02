@@ -47,8 +47,10 @@ import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { captureLogs } from "./remote_secrets_baseline_harness.ts";
 import {
   acquireExplicitLease,
+  releaseExplicitLease,
 } from "../src/infrastructure/datastore_v3/explicit_model_leases.ts";
 import { serveUpstreamAt } from "../src/infrastructure/datastore_v3/serve_upstream_registry.ts";
+import { offlineEntriesUnderCheckoutLease } from "../src/infrastructure/datastore_v3/offline_lease_entries.ts";
 import { resetServeLeasesForTesting } from "../src/infrastructure/datastore_v3/serve_lease_registry.ts";
 import { resetLeaseRenewalsForTesting } from "../src/infrastructure/datastore_v3/serve_upstream_binding.ts";
 import {
@@ -2088,3 +2090,302 @@ for (const inFlight of [false, true]) {
     },
   });
 }
+
+/** releases the checkout's explicit lease; how many entries were queued under it */
+async function releaseLease(
+  scratch: Scratch,
+  serve: Serve,
+  client: Client,
+  env: Record<string, string | undefined>,
+): Promise<number> {
+  return await withClientEnv(scratch, env, ["model", "unlock"], async () => {
+    try {
+      const resolution = await resolveDatastoreForRepo(client.repoDir);
+      const root = (await v3LocationOf(resolution)).path;
+      const lockKey =
+        `data/${serve.modelType.normalized}/${serve.models.web}/.lock`;
+      const queued = await offlineEntriesUnderCheckoutLease(
+        root,
+        client.repoDir,
+        lockKey,
+      );
+      const serveClient = serveUpstreamAt(root)!.client();
+      try {
+        assert(
+          await releaseExplicitLease(
+            root,
+            serveClient,
+            `data/${serve.modelType.normalized}/${serve.models.web}/.lock`,
+            new AbortController().signal,
+          ),
+        );
+        return queued;
+      } finally {
+        serveClient.close();
+      }
+    } finally {
+      await endCommand();
+    }
+  });
+}
+
+Deno.test({
+  name:
+    "serve offline: an entry queued under a lease released before the flush lands under the checkout's newer lease, and so does the one queued behind it",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve({ grants: TEAM });
+      const alice = await scratch.client("a");
+      await withProxy(serve, async (proxy) => {
+        const env = serveEnv(proxy, "alice-token");
+        await command(
+          scratch,
+          alice,
+          env,
+          (ctx) => saveOut(ctx, serve, "first"),
+        );
+        await takeLease(scratch, serve, alice, env);
+        await proxy.down();
+        assertEquals(
+          await lockedSave(scratch, serve, alice, env, "offline one"),
+          2,
+        );
+        proxy.up();
+        // the round ends: its lease goes before any command flushes
+        assertEquals(await releaseLease(scratch, serve, alice, env), 1);
+        await takeLease(scratch, serve, alice, env);
+        await proxy.down();
+        assertEquals(
+          await lockedSave(scratch, serve, alice, env, "offline two"),
+          3,
+        );
+        proxy.up();
+        const notices: ServeOfflineNotice[] = [];
+        setServeOfflineNoticeWriter((notice) => notices.push(notice));
+        try {
+          await lockedSave(scratch, serve, alice, env, "online");
+        } finally {
+          setServeOfflineNoticeWriter(undefined);
+        }
+        const flush = notices.find((notice) =>
+          notice.notice === "datastore_offline_flush"
+        );
+        assertEquals(
+          [flush?.landed, flush?.waiting],
+          [2, 0],
+          JSON.stringify(notices),
+        );
+        assertEquals(
+          await withOutbox(
+            scratch,
+            alice,
+            env,
+            async (box) => (await box.entries()).entries.length,
+          ),
+          0,
+        );
+        assertEquals((await servedVersions(serve)).slice(0, 4), [1, 2, 3, 4]);
+      });
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "serve offline: an entry another member's lease covers waits with a warning naming why, and lands on the first command after that lease is released",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve({ grants: TEAM });
+      const alice = await scratch.client("a");
+      const bob = await scratch.client("b");
+      const bobEnv = serveEnv(serve, "bob-token");
+      await withProxy(serve, async (proxy) => {
+        const env = serveEnv(proxy, "alice-token");
+        await command(
+          scratch,
+          alice,
+          env,
+          (ctx) => saveOut(ctx, serve, "first"),
+        );
+        await takeLease(scratch, serve, alice, env);
+        await proxy.down();
+        assertEquals(
+          await lockedSave(scratch, serve, alice, env, "offline"),
+          2,
+        );
+        proxy.up();
+        await releaseLease(scratch, serve, alice, env);
+        await takeLease(scratch, serve, bob, bobEnv);
+
+        const notices: ServeOfflineNotice[] = [];
+        setServeOfflineNoticeWriter((notice) => notices.push(notice));
+        try {
+          await command(scratch, alice, env, () => Promise.resolve());
+        } finally {
+          setServeOfflineNoticeWriter(undefined);
+        }
+        const waited = notices.find((notice) =>
+          notice.notice === "datastore_offline_flush"
+        );
+        assert(waited?.notice === "datastore_offline_flush");
+        assertEquals([waited.landed, waited.waiting], [0, 1]);
+        assertEquals(
+          waited.waitingWrites.map((write) => write.reason),
+          ["lease-held-elsewhere"],
+        );
+
+        await releaseLease(scratch, serve, bob, bobEnv);
+        await command(scratch, alice, env, () => Promise.resolve());
+        assertEquals(
+          await withOutbox(
+            scratch,
+            alice,
+            env,
+            async (box) => (await box.entries()).entries.length,
+          ),
+          0,
+        );
+        assertEquals(await versionBy(scratch, serve, alice, env, 2), "offline");
+      });
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "serve offline: an entry whose flush reply was cut off after it landed, its lease released since, is settled once by the next command, never landed twice",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve({ grants: TEAM });
+      const alice = await scratch.client("a");
+      await withProxy(serve, async (proxy) => {
+        const env = serveEnv(proxy, "alice-token");
+        await command(
+          scratch,
+          alice,
+          env,
+          (ctx) => saveOut(ctx, serve, "first"),
+        );
+        await takeLease(scratch, serve, alice, env);
+        await proxy.down();
+        await lockedSave(scratch, serve, alice, env, "offline");
+        proxy.up();
+        let cut = false;
+        proxy.answer = async (request, forward) => {
+          if (
+            cut || request.method !== "POST" ||
+            !new URL(request.url).pathname.endsWith("/commits")
+          ) {
+            return undefined;
+          }
+          cut = true;
+          const reply = await forward();
+          return new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.error(new Error("cut off"));
+              },
+            }),
+            { status: reply.status, headers: reply.headers },
+          );
+        };
+        await command(scratch, alice, env, () => Promise.resolve());
+        assert(cut);
+        proxy.answer = undefined;
+        await releaseLease(scratch, serve, alice, env);
+        await takeLease(scratch, serve, alice, env);
+        await command(scratch, alice, env, () => Promise.resolve());
+        assertEquals(
+          await withOutbox(
+            scratch,
+            alice,
+            env,
+            async (box) => (await box.entries()).entries.length,
+          ),
+          0,
+        );
+        assertEquals(await servedVersions(serve), [1, 2]);
+      });
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "serve offline: an entry sent under the checkout's newer lease is judged on its own base, so a version another member wrote after the old lease ended stays, and the entry lands past it",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve({ grants: TEAM });
+      const alice = await scratch.client("a");
+      const bob = await scratch.client("b");
+      const bobEnv = serveEnv(serve, "bob-token");
+      await withProxy(serve, async (proxy) => {
+        const env = serveEnv(proxy, "alice-token");
+        await command(
+          scratch,
+          alice,
+          env,
+          (ctx) => saveOut(ctx, serve, "first"),
+        );
+        await takeLease(scratch, serve, alice, env);
+        await proxy.down();
+        assertEquals(
+          await lockedSave(scratch, serve, alice, env, "alice offline"),
+          2,
+        );
+        proxy.up();
+        await releaseLease(scratch, serve, alice, env);
+        assertEquals(
+          await writeCommand(
+            scratch,
+            bob,
+            bobEnv,
+            async (repos) =>
+              (await repos.unifiedDataRepo.save(
+                serve.modelType,
+                serve.models.web,
+                dataOf("out", DATA_ID),
+                json({ by: "bob online" }),
+              )).version,
+          ),
+          2,
+        );
+        await takeLease(scratch, serve, alice, env);
+        const notices: ServeOfflineNotice[] = [];
+        setServeOfflineNoticeWriter((notice) => notices.push(notice));
+        try {
+          await command(scratch, alice, env, () => Promise.resolve());
+        } finally {
+          setServeOfflineNoticeWriter(undefined);
+        }
+        const flush = notices.find((notice) =>
+          notice.notice === "datastore_offline_flush"
+        );
+        assert(flush?.notice === "datastore_offline_flush");
+        assertEquals([flush.landed, flush.waiting], [1, 0]);
+        assertEquals(
+          await versionBy(scratch, serve, bob, bobEnv, 2),
+          "bob online",
+        );
+        const served = await servedVersions(serve);
+        assertEquals(new Set(served).size, served.length);
+        const landed = (await serve.log()).filter((entry) =>
+          entry.keys.some((key) => key.endsWith("/out/3/metadata.yaml"))
+        );
+        assertEquals(landed.length, 1);
+        assertEquals(
+          await versionBy(scratch, serve, alice, env, 3),
+          "alice offline",
+        );
+      });
+    });
+  },
+});

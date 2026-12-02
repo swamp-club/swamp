@@ -85,7 +85,12 @@ class FakePort implements OfflineFlushPort {
     { readonly metadata: DataMetadata; readonly raw?: Uint8Array }
   >();
   compactedSeq = 0;
+  held: string | undefined;
   readonly ownTxnIds = new Set<string>();
+
+  heldLease(): string | undefined {
+    return this.held;
+  }
 
   catchUpPartition(): Promise<void> {
     return Promise.resolve();
@@ -359,8 +364,9 @@ Deno.test("flushOfflineEntries: a send that may have reached serve records when,
   assertEquals(never.sentMaybe, []);
 });
 
-Deno.test("flushOfflineEntries: an entry sent without an answer longer ago than serve keeps txnIds is rejected as a possible duplicate, never sent again", async () => {
+Deno.test("flushOfflineEntries: an entry sent without an answer longer ago than serve keeps txnIds, past a compaction of its base, is rejected as a possible duplicate, never sent again", async () => {
   const port = new FakePort();
+  port.compactedSeq = 1;
   const report = await flush(port, [
     await offlineEntry(1, "old", 1, {
       sentMaybeAt: NOW - COMPACTED_TXN_RETENTION_MS - 1,
@@ -1037,4 +1043,119 @@ Deno.test("flushOfflineEntries: a batch reply that tried nothing sends the entri
   const report = await flush(port, await threeQueued());
   assertEquals(report.landed, 3);
   assertEquals(port.settled, ["q1", "q2", "q3"]);
+});
+
+Deno.test("flushOfflineEntries: an entry whose lease ended is sent under the lease the checkout holds now before none, and the entries behind it follow", async () => {
+  const port = new FakePort();
+  port.held = "l-2";
+  port.answers = [new CommitRejectedError("lease-lost", "the lease ended")];
+  const report = await flush(port, [
+    await offlineEntry(1, "a", 1, { leaseId: "l-1" }),
+    await offlineEntry(2, "b", 2, { leaseId: "l-2" }),
+  ]);
+  assertEquals(port.sends, ["a lease=l-1", "a lease=l-2", "b lease=l-2"]);
+  assertEquals([report.landed, report.waiting], [2, 0]);
+  assertEquals(port.settled, ["a", "b"]);
+});
+
+Deno.test("flushOfflineEntries: a held lease serve refused is never named again, and an unleased entry tries the held lease once none is refused", async () => {
+  const same = new FakePort();
+  same.held = "l-1";
+  same.answers = [new CommitRejectedError("lease-lost", "ended")];
+  await flush(same, [await offlineEntry(1, "a", 1, { leaseId: "l-1" })]);
+  assertEquals(same.sends, ["a lease=l-1", "a lease=none"]);
+
+  const unleased = new FakePort();
+  unleased.held = "l-2";
+  unleased.answers = [new CommitRejectedError("lease-lost", "a lease covers")];
+  const report = await flush(unleased, [await offlineEntry(1, "u", 1)]);
+  assertEquals(unleased.sends, ["u lease=none", "u lease=l-2"]);
+  assertEquals(report.landed, 1);
+});
+
+Deno.test("flushOfflineEntries: an entry refused under every lease waits, named with its reason, the entries behind it too, and the user is warned how to land them", async () => {
+  const notices: ServeOfflineNotice[] = [];
+  const captured: LogRecord[] = [];
+  setServeOfflineNoticeWriter((notice) => notices.push(notice));
+  await configure({
+    sinks: { capture: (record: LogRecord) => captured.push(record) },
+    loggers: [
+      {
+        category: ["datastore", "v3", "offline"],
+        lowestLevel: "warning",
+        sinks: ["capture"],
+      },
+      { category: ["logtape", "meta"], lowestLevel: "error", sinks: [] },
+    ],
+    reset: true,
+  });
+  try {
+    const port = new FakePort();
+    port.held = "l-2";
+    const lost = () => new CommitRejectedError("lease-lost", "another holder");
+    port.answers = [lost(), lost(), lost()];
+    const report = await flush(port, [
+      await offlineEntry(1, "a", 1, { leaseId: "l-1" }),
+      await offlineEntry(2, "b", 2, { leaseId: "l-2" }),
+    ]);
+    assertEquals(port.sends, [
+      "a lease=l-1",
+      "a lease=l-2",
+      "a lease=none",
+    ]);
+    assertEquals(
+      report.waitingWrites.map((write) => [write.txnId, write.reason]),
+      [["a", "lease-held-elsewhere"], ["b", "queued-behind"]],
+    );
+    const [notice] = notices;
+    assert(notice.notice === "datastore_offline_flush");
+    assertEquals(notice.waitingWrites, report.waitingWrites);
+    const warnings = captured.map((record) =>
+      record.message.map((part) => String(part)).join("")
+    );
+    assertEquals(warnings.length, 1);
+    for (
+      const part of ["2 change(s)", "another holder", "swamp datastore status"]
+    ) {
+      assert(warnings[0].includes(part), warnings[0]);
+    }
+  } finally {
+    setServeOfflineNoticeWriter(undefined);
+    resetServeOfflineForTesting();
+    await initializeLogging({ _reset: true });
+  }
+});
+
+Deno.test("flushOfflineEntries: an entry sent without an answer longer ago than serve keeps txnIds is sent again while serve's log since its base shows it never landed, and settled when it shows it landed", async () => {
+  const never = new FakePort();
+  const sent = await flush(never, [
+    await offlineEntry(1, "never", 1, {
+      sentMaybeAt: NOW - COMPACTED_TXN_RETENTION_MS - 1,
+    }),
+  ]);
+  assertEquals([sent.landed, sent.rejected], [1, 0]);
+  assertEquals(never.sends, ["never lease=none"]);
+
+  const landed = new FakePort();
+  const entry = await offlineEntry(1, "landed", 1, {
+    sentMaybeAt: NOW - COMPACTED_TXN_RETENTION_MS - 1,
+  });
+  landed.land(entry.commit);
+  const settled = await flush(landed, [entry]);
+  assertEquals([settled.landed, settled.rejected], [1, 0]);
+  assertEquals(landed.sends, []);
+  assertEquals(landed.settled, ["landed"]);
+});
+
+Deno.test("flushOfflineEntries: entries left by an unreachable serve or an unanswered send are named with that reason, and not warned on twice", async () => {
+  const port = new FakePort();
+  port.answers = [new ServeCommitMayLandError(4, undefined, "timeout")];
+  const report = await flush(port, [
+    await offlineEntry(1, "a", 1),
+    await offlineEntry(2, "b", 2),
+  ]);
+  assertEquals(
+    report.waitingWrites.map((write) => [write.txnId, write.reason]),
+    [["a", "outcome-unknown"], ["b", "serve-unreachable"]],
+  );
 });

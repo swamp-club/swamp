@@ -46,9 +46,12 @@ import { initializeLogging } from "../logging/logger.ts";
 import { flushOfflineEntries, type OfflineFlushPort } from "./offline_flush.ts";
 import {
   ChunkNotCachedError,
+  ServeCommitMayLandError,
   ServeCommitRefusedError,
   ServeUnreachableError,
 } from "./serve_upstream_errors.ts";
+import { CommitRejectedError } from "../../domain/datastore_v3/partition.ts";
+import { COMPACTED_TXN_RETENTION_MS } from "../../domain/datastore_v3/commit_outbox.ts";
 
 await initializeLogging({});
 
@@ -564,5 +567,228 @@ Deno.test("flushOfflineEntries (property): a batched flush lands every entry exa
       },
     ),
     { numRuns: 200 },
+  );
+});
+
+type LeaseAnswer = "land" | "unreachable" | "cut-landed" | "cut-unlanded";
+
+type LeaseStep =
+  | { readonly kind: "offline" }
+  | { readonly kind: "take" | "release" | "other-take" | "other-release" }
+  | { readonly kind: "other-write"; readonly minute: number }
+  | { readonly kind: "age" }
+  | { readonly kind: "flush"; readonly answers: readonly LeaseAnswer[] };
+
+/**
+ * serve's lease rule: a commit lands only under the live lease covering its
+ * partition, or under none while no lease covers it. A reply cut off may have
+ * landed or not; one that landed only at a leader that lost it before a
+ * takeover is the same as one that never landed
+ */
+class LeaseModel extends Model {
+  live: { readonly id: string; readonly mine: boolean } | undefined;
+  leaseAnswers: LeaseAnswer[] = [];
+  #leases = 0;
+
+  take(mine: boolean): string | undefined {
+    if (this.live !== undefined) return undefined;
+    this.live = { id: `lease-${++this.#leases}`, mine };
+    return this.live.id;
+  }
+
+  heldLease(): string | undefined {
+    return this.live?.mine === true ? this.live.id : undefined;
+  }
+
+  markSentMaybe(key: { txnId: string }, at: number): Promise<void> {
+    const entry = this.outbox.get(key.txnId);
+    if (entry !== undefined) {
+      this.outbox.set(key.txnId, { ...entry, sentMaybeAt: at });
+    }
+    return Promise.resolve();
+  }
+
+  compactedThrough(): Promise<number> {
+    return Promise.resolve(0);
+  }
+
+  override send(commit: Commit, leaseId?: string): Promise<unknown> {
+    const answer = this.leaseAnswers.shift() ?? "land";
+    if (answer === "unreachable") {
+      return Promise.reject(
+        new ServeUnreachableError("https://serve.test", "never", new Error()),
+      );
+    }
+    if (leaseId !== this.live?.id) {
+      return Promise.reject(
+        new CommitRejectedError("lease-lost", "the lease is not held"),
+      );
+    }
+    if (answer !== "cut-unlanded") this.land(commit);
+    if (answer === "land") return Promise.resolve();
+    return Promise.reject(
+      new ServeCommitMayLandError(commit.seq, undefined, "cut off"),
+    );
+  }
+}
+
+const leaseAnswer = fc.constantFrom<LeaseAnswer>(
+  "land",
+  "land",
+  "unreachable",
+  "cut-landed",
+  "cut-unlanded",
+);
+const leaseStep: fc.Arbitrary<LeaseStep> = fc.oneof(
+  fc.constant({ kind: "offline" as const }),
+  fc.constant({ kind: "take" as const }),
+  fc.constant({ kind: "release" as const }),
+  fc.constant({ kind: "other-take" as const }),
+  fc.constant({ kind: "other-release" as const }),
+  fc.record({
+    kind: fc.constant("other-write" as const),
+    minute: fc.integer({ min: 0, max: 30 }),
+  }),
+  fc.constant({ kind: "age" as const }),
+  fc.record({
+    kind: fc.constant("flush" as const),
+    answers: fc.array(leaseAnswer, { maxLength: 4 }),
+  }),
+);
+
+/** as the outbox recovery does before a flush: one serve holds is settled */
+async function settleLanded(model: Model): Promise<void> {
+  const landed = new Set(model.commits.map((commit) => commit.txnId));
+  for (const entry of model.queued()) {
+    if (landed.has(entry.commit.txnId)) {
+      await model.recordOwnLanded({ txnId: entry.commit.txnId }, 0);
+      await model.settle([{ txnId: entry.commit.txnId }]);
+    }
+  }
+}
+
+Deno.test("flushOfflineEntries (property): across lease releases, other holders, lost replies and takeovers, every queued write lands exactly once or is reported, and the queue drains once no other holder covers it", async () => {
+  await fc.assert(
+    fc.asyncProperty(
+      fc.array(leaseStep, { minLength: 1, maxLength: 16 }),
+      async (steps) => {
+        const model = new LeaseModel();
+        const queuedTxnIds: string[] = [];
+        let next = 0;
+        let now = Date.parse("2026-10-30T12:00:00.000Z");
+        const flush = async () => {
+          await settleLanded(model);
+          const entries = model.queued();
+          const report = await flushOfflineEntries(model, entries, {
+            writer: { host: "h", pid: 1, instance: "p" },
+            fence: 1,
+            clock: () => new Date(now),
+          });
+          // no entry is left pending without the notice naming it
+          const waiting = new Set(
+            report.waitingWrites.map((write) => write.txnId),
+          );
+          for (const entry of entries) {
+            const kept = model.outbox.get(entry.commit.txnId);
+            if (kept?.state === "offline") {
+              assertEquals(
+                waiting.has(entry.commit.txnId),
+                true,
+                `${entry.commit.txnId} pending without notice`,
+              );
+            }
+          }
+          assertEquals(report.waiting, report.waitingWrites.length);
+        };
+        for (const current of steps) {
+          switch (current.kind) {
+            case "offline": {
+              const txnId = `offline-${next++}`;
+              queuedTxnIds.push(txnId);
+              const base = model.history.partition.seq;
+              const lease = model.heldLease();
+              model.outbox.set(txnId, {
+                sequence: next,
+                createdAt: 0,
+                unitId: `unit-${next}`,
+                base: { seq: base, txnId: undefined },
+                state: "offline",
+                ...(lease !== undefined
+                  ? { lease: { leaseId: lease, fence: 1 } }
+                  : {}),
+                commit: fixtureCommit({
+                  seq: base + 1,
+                  txnId,
+                  ops: await saveOps({
+                    name: "out",
+                    version: model.highWater() + 1,
+                  }),
+                  executedAt: minuteAt(next % 30),
+                }),
+              });
+              break;
+            }
+            case "take":
+              model.take(true);
+              break;
+            case "other-take":
+              model.take(false);
+              break;
+            case "release":
+              if (model.live?.mine === true) model.live = undefined;
+              break;
+            case "other-release":
+              if (model.live?.mine === false) model.live = undefined;
+              break;
+            case "other-write":
+              // the other writer holds the partition, or no one does
+              if (model.live?.mine === true) break;
+              model.land(fixtureCommit({
+                seq: model.history.partition.seq + 1,
+                txnId: `online-${next++}`,
+                at: minuteAt(current.minute),
+                fence: 1,
+                ops: await saveOps({
+                  name: "out",
+                  version: model.history.partition.versions("out").at(-1)! +
+                      1 || 1,
+                  createdAt: minuteAt(current.minute),
+                }),
+              }));
+              break;
+            case "age":
+              now += COMPACTED_TXN_RETENTION_MS + 60_000;
+              break;
+            case "flush":
+              model.leaseAnswers = [...current.answers];
+              await flush();
+              break;
+          }
+        }
+        // no other holder, serve answering: one command drains the queue
+        if (model.live?.mine === false) model.live = undefined;
+        model.leaseAnswers = [];
+        await flush();
+        await settleLanded(model);
+
+        const landed = model.commits.map((commit) => commit.txnId);
+        for (const txnId of queuedTxnIds) {
+          assertEquals(
+            landed.filter((id) => id === txnId).length,
+            1,
+            `${txnId} did not land exactly once`,
+          );
+          assertEquals(model.outbox.has(txnId), false, `${txnId} kept`);
+        }
+        // never over another writer's version
+        const versions = model.commits.flatMap((commit) =>
+          commit.ops.flatMap((op) =>
+            op.kind === "data-version" ? [op.metadata.version] : []
+          )
+        );
+        assertEquals(new Set(versions).size, versions.length);
+      },
+    ),
+    { numRuns: 300 },
   );
 });

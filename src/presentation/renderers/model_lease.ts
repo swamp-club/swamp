@@ -89,6 +89,13 @@ class LogReleaseRenderer implements Renderer<ModelLeaseReleaseEvent> {
               )
             }`,
         );
+        if (data.queuedOffline !== undefined) {
+          writeOutput(
+            `${yellow("Warning:")} ${data.queuedOffline} change(s) to ${
+              escapeControlCharacters(data.behavior.name)
+            } saved offline under this lease have not reached serve. The next command in this checkout that writes to the datastore sends them, under a lease this checkout holds then or under none; if someone else takes this lock first, they wait until that lease is released. Run swamp datastore status to see them.`,
+          );
+        }
       },
       error: (e) => {
         throw new UserError(e.error.message);

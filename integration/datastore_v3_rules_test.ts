@@ -480,6 +480,7 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   "src/cli/repo_context.ts -> src/infrastructure/datastore_v3/explicit_model_leases.ts",
   "src/cli/commands/model_lease.ts -> src/infrastructure/datastore_v3/explicit_model_leases.ts",
   "src/cli/commands/model_lease.ts -> src/infrastructure/datastore_v3/serve_upstream_registry.ts",
+  "src/cli/commands/model_lease.ts -> src/infrastructure/datastore_v3/offline_lease_entries.ts",
   // swamp-club#4195: offline work. A method run or workflow step is judged
   // by the offline rules before it starts, against the explicit leases the
   // checkout recorded and serve's clock; the refusals exit 75.

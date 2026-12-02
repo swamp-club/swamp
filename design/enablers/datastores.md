@@ -9523,10 +9523,15 @@ twice.
   the restatement: the rebased version then becomes latest and the report
   says so. Keep-last-N collection does not count restatements.
 - **Under its lease** while serve still holds it. One that lapsed, was
-  released or force-released, or was superseded is sent under no lease,
-  rebased: never applied over what landed meanwhile. Refused because
-  another holder's lease covers the behavior now, it stays `offline` for a
-  later flush.
+  released or force-released, or was superseded is sent under the lease the
+  checkout holds now on the partition (its explicit lease or the command's
+  own), then under none, rebased: never applied over what landed meanwhile.
+  Serve refuses an unleased commit while any lease covers the partition,
+  the checkout's own newer lease included, so without that step an entry
+  whose lease ended before the flush waited for ever behind the newer one
+  (swamp-club#5313). A lease serve refused is never named again. Refused
+  under all of them, another holder's lease covers the behavior now: it
+  stays `offline` for the first flush after that lease is released.
 - **A removal whose target changed** (its version no longer live, or its
   record's digest moved) is `rejected`, with the rest of its commit.
 - **Refused for a grant** (`403` with reason `forbidden`) is
@@ -9545,14 +9550,30 @@ twice.
   full disk, a refused permission) stops the flush and the entry stays
   `offline`, tried again by a later command.
 - An entry that may have reached serve and is still unsettled past the
-  8-day txnId retention (`COMPACTED_TXN_RETENTION_MS`) cannot be settled
-  by txnId: it is `rejected` (possible duplicate), never resent blind.
+  8-day txnId retention (`COMPACTED_TXN_RETENTION_MS`) is judged on the
+  partition's log since its base, once caught up: landed, it settles; absent
+  while nothing past its base is compacted, it never landed and is sent as
+  any queued entry. A copy behind serve's compaction loads serve's base, so
+  its own compaction point covers serve's. Only once compaction passed its
+  base, so its txnId may be pruned, is it `rejected` (possible duplicate),
+  never resent blind.
 - Each command reports once what its flush did: versions rebased, which
   version holds each name's latest once the flush ends (`latestAtEnd`),
   entries rejected or quarantined. Each rejected write is named
   (`rejectedWrites`: behavior, data name, version, txnId, reason, whether it
   retries, what to do), with a warning per write on stderr in log mode, and
-  `datastore status` lists the same per entry.
+  `datastore status` lists the same per entry. Each entry left waiting is
+  named too (`waitingWrites`: behavior, txnId and why: another holder's
+  lease, a version serve keeps refusing, queued behind one of its
+  partition's that waits, serve unreachable, an unanswered send, a local
+  failure). A behavior whose head entry serve refused gets one warning
+  naming the count, the reason and how they land; the unreachable cases are
+  not warned twice, as the command already says it works offline.
+- **Releasing a lease** that offline entries were queued under still
+  releases it, and `model lease release` warns with their count
+  (`queuedOffline` in json): the next writing command in the checkout sends
+  them, under a lease it holds then or under none, and they wait if another
+  holder takes the lock first.
 
 **Quarantine.** A quarantined entry is deposited with serve, with its
 chunks: a revoked principal cannot `PUT chunks`, so serve keeps both in the
