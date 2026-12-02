@@ -238,19 +238,19 @@ Deno.test("compareLocalCopy: a deadline too long for a timer is not one that has
 
 Deno.test("compareLocalCopy: one deadline holds for a provider that never answers and ignores its signal", async () => {
   await withCopy(COLLECTED, async (copy) => {
-    let aborted = false;
+    // the deadline can pass before the provider is asked, so the signal is
+    // read once it is, never awaited as an abort event
+    const asked = Promise.withResolvers<AbortSignal | undefined>();
     const error = await assertRejects(
       () =>
         compareLocalCopy(copy((_path, options) => {
-          options?.signal?.addEventListener("abort", () => {
-            aborted = true;
-          });
+          asked.resolve(options?.signal);
           return new Promise(() => {});
         }, { timeoutMs: 1 })),
       UserError,
     );
     assertEquals(error.code, "datastore_unreachable");
-    assertEquals(aborted, true);
+    assertEquals((await asked.promise)?.aborted, true);
   });
 });
 
