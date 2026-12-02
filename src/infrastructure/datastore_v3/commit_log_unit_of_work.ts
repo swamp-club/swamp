@@ -766,7 +766,7 @@ export function createCommitLogUnitOfWork(
           if (outcome.status === "fulfilled") {
             pending = pending.filter((other) => other !== group);
             if (outcome.value) continue;
-            noteCommitted(group, options);
+            await noteCommitted(group, options);
             noteCommandLanded(group.partition, intentKindsOf(group.changes));
             if (!landed.some((other) => other.equals(group.partition))) {
               landed.push(group.partition);
@@ -1315,7 +1315,10 @@ function noteMayHaveLanded(groups: readonly Group[]): void {
  * a system rewrite (type upgrade, migration) leaves the base, which the user
  * never saw past
  */
-function noteCommitted(group: Group, options: CommitLogUnitOptions): void {
+async function noteCommitted(
+  group: Group,
+  options: CommitLogUnitOptions,
+): Promise<void> {
   const bases = options.configEditBases;
   if (
     bases === undefined || group.partition.kind !== "config" ||
@@ -1326,11 +1329,18 @@ function noteCommitted(group: Group, options: CommitLogUnitOptions): void {
   for (const change of group.changes) {
     const key = keyOfChange(change);
     if (key === undefined) continue;
-    bases.committed(
-      options.namespace.toString(),
-      group.partition.toString(),
-      key,
-    );
+    try {
+      await bases.committed(
+        options.namespace.toString(),
+        group.partition.toString(),
+        key,
+      );
+    } catch (error) {
+      // the commit landed; a base left behind only makes the next edit check
+      // against what the user last saw
+      logger
+        .warn`Could not clear the edit base of ${key} after its commit: ${error}`;
+    }
   }
 }
 

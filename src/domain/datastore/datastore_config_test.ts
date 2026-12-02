@@ -30,6 +30,7 @@ import {
   DEFAULT_LOCK_TIMEOUT_MS,
   DEFAULT_SYNC_TIMEOUT_MS,
   DURABLE_WRITES_ENV_VAR,
+  explicitLockTimeoutMs,
   externalFilesystemDatastoreRoot,
   type FilesystemDatastoreConfig,
   getDatastoreDirectories,
@@ -140,6 +141,19 @@ Deno.test("resolveLockTimeoutMs: non-positive override falls through", () => {
   withMockedEnv({ [LOCK_TIMEOUT_ENV_VAR]: undefined }, () => {
     assertEquals(resolveLockTimeoutMs(0), DEFAULT_LOCK_TIMEOUT_MS);
     assertEquals(resolveLockTimeoutMs(-1), DEFAULT_LOCK_TIMEOUT_MS);
+  });
+});
+
+Deno.test("explicitLockTimeoutMs: a timeout set by the caller or the environment, and none for the default", () => {
+  withMockedEnv({ [LOCK_TIMEOUT_ENV_VAR]: "90000" }, () => {
+    assertEquals(explicitLockTimeoutMs(), 90_000);
+    assertEquals(explicitLockTimeoutMs(5_000), 5_000);
+  });
+  withMockedEnv({ [LOCK_TIMEOUT_ENV_VAR]: undefined }, () => {
+    assertEquals(explicitLockTimeoutMs(), undefined);
+  });
+  withMockedEnv({ [LOCK_TIMEOUT_ENV_VAR]: "0" }, () => {
+    assertEquals(explicitLockTimeoutMs(), undefined);
   });
 });
 

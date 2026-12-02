@@ -28,6 +28,7 @@ import { bindRenewalUnanswered } from "./explicit_model_leases.ts";
 import { dirname, join, resolve } from "@std/path";
 import {
   type DatastoreConfig,
+  explicitLockTimeoutMs,
   type FilesystemDatastoreConfig,
   isCustomDatastoreConfig,
   resolveLockTimeoutMs,
@@ -1848,6 +1849,13 @@ async function takeV3WriterHold(
           maxWaitMs: claimHint === undefined && !follows
             ? resolveLockTimeoutMs()
             : 0,
+          // in line behind the checkout's other waiting commands; a timeout the
+          // user set still bounds the whole wait
+          queue: {
+            ...(explicitLockTimeoutMs() !== undefined
+              ? { capMs: explicitLockTimeoutMs() }
+              : {}),
+          },
           // records the lease's fence in commits.db, so a writer that loses the
           // lease can commit nothing; while replicating the copy opens only once
           // current and the first fence is raised then; a retake raises it here

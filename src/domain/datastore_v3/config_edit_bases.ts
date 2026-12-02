@@ -30,5 +30,9 @@ export interface ConfigEditBases {
     partition: string,
     key: string,
   ): PutExpect | undefined;
-  committed(namespace: string, partition: string, key: string): void;
+  committed(
+    namespace: string,
+    partition: string,
+    key: string,
+  ): void | Promise<void>;
 }

@@ -235,6 +235,37 @@ Deno.test("acquireV3WriterLock: a hold in another runtime is contended for, neve
   });
 });
 
+Deno.test("acquireV3WriterLock: a queued acquire waits in line with a ticket it removes, and a zero-wait one never writes one", async () => {
+  await withTempDir(async (dir) => {
+    const other = new ProcessRuntime(`other-${crypto.randomUUID()}`);
+    const tickets = () =>
+      new FileSystemControlPlaneStore(dir).list("writer-queue/");
+    const release = await acquireV3WriterLock(dir);
+    try {
+      await other.run(async () => {
+        await assertRejects(
+          () => acquireV3WriterLock(dir, { maxWaitMs: 0, queue: {} }),
+          V3WriterBusyError,
+        );
+        assertEquals(await tickets(), []);
+        const waiting = acquireV3WriterLock(dir, {
+          maxWaitMs: 1_500,
+          queue: {},
+        });
+        const refused = assertRejects(() => waiting, V3WriterBusyError);
+        await waitFor(
+          async () => (await tickets()).length === 1,
+          "the waiter queued",
+        );
+        await refused;
+        assertEquals(await tickets(), []);
+      });
+    } finally {
+      await release();
+    }
+  });
+});
+
 Deno.test("acquireV3WriterLock: another process's hold refuses with its holder named", async () => {
   await withTempDir(async (dir) => {
     await plantFence(dir, 1, `other-host-${crypto.randomUUID()}`);

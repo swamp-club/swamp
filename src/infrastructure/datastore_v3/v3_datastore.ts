@@ -1707,7 +1707,11 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     baseOf: (ns, partition, key) =>
       readModel.configBase(ns, PartitionKey.parse(partition), key),
     committed: (ns, partition, key) =>
-      readModel.clearConfigBases(ns, PartitionKey.parse(partition), key),
+      readModel.clearCommittedConfigBase(
+        ns,
+        PartitionKey.parse(partition),
+        key,
+      ),
   };
   const unitNamespace = namespace === ""
     ? SOLO_NAMESPACE

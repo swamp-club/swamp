@@ -475,13 +475,18 @@ export function resolveEnvSyncTimeoutMs(): number {
  * fallback to the default
  */
 export function resolveLockTimeoutMs(overrideMs?: number): number {
+  return explicitLockTimeoutMs(overrideMs) ?? DEFAULT_LOCK_TIMEOUT_MS;
+}
+
+/** the lock timeout the caller or the environment set, undefined for the default */
+export function explicitLockTimeoutMs(overrideMs?: number): number | undefined {
   if (overrideMs != null && overrideMs > 0) return overrideMs;
   const envValue = Deno.env.get(LOCK_TIMEOUT_ENV_VAR);
   if (envValue) {
     const parsed = Number.parseInt(envValue, 10);
     if (Number.isFinite(parsed) && parsed > 0) return parsed;
   }
-  return DEFAULT_LOCK_TIMEOUT_MS;
+  return undefined;
 }
 
 const DURABLE_ENV_TRUE = new Set(["1", "true", "yes", "on"]);

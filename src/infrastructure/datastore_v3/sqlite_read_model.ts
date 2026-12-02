@@ -3565,6 +3565,21 @@ export class SqliteReadModel implements ReadModel {
     this.#state.clearConfigBases(namespace, partition.toString(), key);
   }
 
+  /**
+   * after a commit, from outside a catch-up: waits on the read model's lock
+   * rather than in SQLite behind a catch-up page's write lock
+   */
+  clearCommittedConfigBase(
+    namespace: string,
+    partition: PartitionKey,
+    key: string,
+  ): Promise<void> {
+    return this.#exclusive(() => {
+      this.#state.clearConfigBases(namespace, partition.toString(), key);
+      return Promise.resolve();
+    });
+  }
+
   liveRecord(
     namespace: string,
     partition: PartitionKey,

@@ -4552,7 +4552,11 @@ and exclude patterns, then a fresh checkout, naming the local-only files
 (the subdirectories this checkout keeps local, and anything its exclude
 patterns keep out) that a fresh checkout will not have, since they were
 never committed, so they can be copied out first. Nothing is changed. A state with no row (a projection from
-before the fix) is stamped with the current inputs. `doctor datastores`
+before the fix) is stamped with the current inputs. The check reads the
+stamp first and writes only when there is none (swamp-club#5317): a stamp is
+never rewritten, and another command's read-model catch-up holds the state's
+write lock for a whole page, so a write at every open waited behind it and
+failed past SQLite's busy timeout as `datastore_v3_database_busy`. `doctor datastores`
 reports the refusal as a failing `v3_directories` check
 (`v3CheckoutFilterRefusal`, which reads the state read-only and stamps
 nothing) and skips the checks that would open the checkout.
@@ -7340,6 +7344,46 @@ refuses a provider that offers none or only a read-only one (swamp-club#3364;
 see "Datastore-wide writes" in the format marker section). A v3 datastore on
 a bucket binds it there (**v3 on S3 and GCS**, swamp-club#3534); the S3 and
 GCS extensions' side was part G.
+
+**Waiters queue** (swamp-club#5317). Without a queue, whoever read the free
+lease first took it, so a waiter polling every 2 s kept losing to commands
+that had just released and asked again; at three or four commands per
+checkout one waited out the 60 s lock timeout. A command's whole-command hold
+(`takeV3WriterHold`, any acquire with a wait above 0) now waits in line;
+every other acquire (commit sections, serve, follow and claim holds, the
+renewal retake, recovery) neither writes nor reads the queue, so a zero-wait
+acquire behaves as before.
+
+- A waiter that finds the lease held, or the queue not empty, writes a ticket
+  `writer-queue/<arrival ms, 16 digits>-<nonce>` with `putIfAbsent`, after
+  the read its `before` step runs beside. `writer-queue/` is apart from
+  `writer/`, so the lease's own readers never list it, and an older swamp
+  ignores it.
+- Key order is arrival order. Only the oldest live ticket (the head) may take
+  a free lease; the fence still decides who holds, so the queue orders who
+  tries and never makes two holders.
+- A ticket is live while its counter keeps changing as each reader sees it on
+  its own clock, never by comparing clocks: one unchanged for the TTL is
+  skipped, and one unchanged for three TTLs is deleted. A reader that stalled
+  past half a TTL starts its clocks again rather than judge every ticket
+  dead. A waiter whose ticket was deleted queues again at the back. A
+  waiter's ticket is deleted when it takes the lease, gives up or fails.
+- Cadence: on a filesystem datastore the head polls every 50 ms, the rest
+  every 500 ms, refreshes every 500 ms, and the TTL is 10 s (above a 5 s
+  synchronous SQLite wait). On a bucket the head polls every 500 ms, the rest
+  every 2 s with a refresh each, and the TTL is 12 s.
+- A waiter fails only when the lease has not been granted to anyone for the
+  lock timeout since it queued or since the last grant it saw, or at a 10
+  minute ceiling; a lock timeout the user set (`SWAMP_LOCK_TIMEOUT_MS`) also
+  caps the whole wait. Every 10 s it logs its place in line and who holds the
+  lease.
+- The queue orders the commands of one checkout. Across checkouts in team
+  mode, commands write through serve, which holds the lease for its life.
+
+Mixed versions: an older swamp neither writes nor reads tickets. It takes a
+free lease when it reads one between the head's polls, and while a queue
+exists it rarely does, so during an upgrade older commands may wait longer
+than before.
 
 ### v3 commit outbox (datastore rework Phase 4)
 
