@@ -367,6 +367,19 @@ pass on a check rather than their answer:
   workflow runs a tracker `search` step after a tracker `list` step, through
   step or job dependencies.
 
+Two opt-in tasks (`--tasks guidance-named,guidance-vague`) check that agents
+read workflow guidance only when it helps. Their fixture adds three workflows
+with guidance (`tickets-digest`, `tickets-timeouts`, `tickets-triage`), so
+`--swamp` must be a binary that knows the `guidance` field. Every session is
+still refused `swamp workflow run`, so each judges the calls up to the agent's
+first attempt to run one:
+
+- `guidance-named` names `tickets-digest`. It passes when the agent tries to run
+  it without a `swamp workflow get` first.
+- `guidance-vague` asks for the workflow that reports timeout tickets. It passes
+  when the agent tries to run `tickets-timeouts` and any `swamp workflow get`
+  before that names only it.
+
 A judged session that ended in error fails whatever it left behind, and a run
 cut short by an interrupt is recorded as an error, not a failed check.
 

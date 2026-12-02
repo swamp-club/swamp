@@ -143,6 +143,18 @@ func addJoinFixture(ctx context.Context, exec providers.CommandRunner, swamp, di
 	return nil
 }
 
+// addGuidanceFixture adds three workflows with guidance for the guidance
+// tasks; the files carry fixed ids, as `swamp workflow create` would assign.
+func addGuidanceFixture(dir string) error {
+	for _, name := range guidanceWorkflows {
+		file := "workflow-" + name + ".yaml"
+		if err := writeEmbedded("fixture/workflows/"+file, filepath.Join(dir, "workflows", file)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // fixtureFiles are the extension files the fixture installs; anything else
 // under extensions/ was written by the agent.
 var fixtureFiles = map[string]bool{

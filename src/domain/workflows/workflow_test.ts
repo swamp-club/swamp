@@ -1678,3 +1678,92 @@ Deno.test("Workflow.fromData: a job with fanOut and labels round-trips through t
   const again = Workflow.fromData(workflow.toData());
   assertEquals(again.jobs[0].fanOut, { offline: "fail", minWorkers: 2 });
 });
+
+const GUIDANCE = {
+  description: "Use when a member asks to roll back a release.",
+  body: "# Rollback\n\nConfirm the service with the member first.\n",
+};
+
+Deno.test("Workflow.fromData: keeps guidance through toData", () => {
+  const workflow = Workflow.fromData({
+    ...createTestWorkflowData(),
+    guidance: GUIDANCE,
+  } as WorkflowInput);
+  assertEquals(workflow.guidance, GUIDANCE);
+  assertEquals(workflow.toData().guidance, GUIDANCE);
+  assertEquals(Workflow.fromData(workflow.toData()).guidance, GUIDANCE);
+});
+
+Deno.test("Workflow.fromData: a workflow without guidance has none", () => {
+  const workflow = Workflow.fromData(createTestWorkflowData() as WorkflowInput);
+  assertEquals(workflow.guidance, undefined);
+  assertEquals(workflow.toData().guidance, undefined);
+});
+
+Deno.test("Workflow.fromData: refuses oversized guidance with a schema error", () => {
+  const error = assertThrows(
+    () =>
+      Workflow.fromData({
+        ...createTestWorkflowData(),
+        guidance: { description: "d", body: "a".repeat(32 * 1024 + 1) },
+      } as WorkflowInput),
+    WorkflowSchemaError,
+  );
+  assertStringIncludes(error.message, "guidance.body must be at most 32 KiB");
+});
+
+Deno.test("Workflow.create: refuses guidance without a description", () => {
+  assertThrows(() =>
+    Workflow.create({
+      name: "test-workflow",
+      jobs: [createTestJob("job1")],
+      guidance: { body: "text" } as unknown as typeof GUIDANCE,
+    })
+  );
+});
+
+Deno.test("Workflow.fromData: reads guidance written as YAML block scalars", () => {
+  const data = parseYaml(`
+id: 550e8400-e29b-41d4-a716-446655440000
+name: test-workflow
+guidance:
+  description: Use when a member asks to roll back a release.
+  body: |
+    # Rollback
+
+    Show \${{ inputs.service }} back to the member before you run it.
+jobs:
+  - name: job1
+    steps:
+      - name: step1
+        task:
+          type: model_method
+          modelIdOrName: test-model
+          methodName: run
+`) as WorkflowInput;
+  const workflow = Workflow.fromData(data);
+  assertStringIncludes(workflow.guidance?.body ?? "", "${{ inputs.service }}");
+});
+
+Deno.test("Workflow.withoutGuidance: drops guidance and keeps everything else", () => {
+  const workflow = Workflow.fromData({
+    ...createTestWorkflowData(),
+    description: "Rolls back",
+    tags: { team: "ops" },
+    vaults: ["ops"],
+    guidance: GUIDANCE,
+  } as unknown as WorkflowInput);
+  const stripped = workflow.withoutGuidance();
+  const { guidance: _dropped, ...rest } = workflow.toData();
+  assertEquals(stripped.guidance, undefined);
+  assertEquals({ ...stripped.toData(), guidance: undefined }, {
+    ...rest,
+    guidance: undefined,
+  });
+  assertEquals(workflow.guidance, GUIDANCE);
+});
+
+Deno.test("Workflow.withoutGuidance: returns the same workflow when it has none", () => {
+  const workflow = Workflow.fromData(createTestWorkflowData() as WorkflowInput);
+  assertEquals(workflow.withoutGuidance(), workflow);
+});

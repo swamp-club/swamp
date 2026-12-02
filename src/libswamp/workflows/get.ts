@@ -21,6 +21,7 @@ import type { InputsSchema } from "../../domain/definitions/definition.ts";
 import type { ReportSelection } from "../../domain/reports/report_selection.ts";
 import type { TriggerConditionData } from "../../domain/workflows/trigger_condition.ts";
 import type { Workflow } from "../../domain/workflows/workflow.ts";
+import type { WorkflowGuidance } from "../../domain/workflows/workflow_guidance.ts";
 import type { WorkflowId } from "../../domain/workflows/workflow_id.ts";
 import type { WorkflowRepository } from "../../domain/workflows/repositories.ts";
 import {
@@ -50,6 +51,7 @@ export interface WorkflowGetData {
   id: string;
   name: string;
   description?: string;
+  guidance?: WorkflowGuidance;
   version: number;
   inputs?: InputsSchema;
   trigger?: { schedule?: string; inputs?: Record<string, unknown> };
@@ -133,6 +135,8 @@ export async function* workflowGet(
         id: workflow.id,
         name: workflow.name,
         description: workflow.description,
+        ...(workflow.guidance !== undefined &&
+          { guidance: { ...workflow.guidance } }),
         version: workflow.version,
         inputs: workflow.inputs,
         trigger: workflow.trigger,

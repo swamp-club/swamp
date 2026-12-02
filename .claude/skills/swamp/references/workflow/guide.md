@@ -110,6 +110,18 @@ swamp workflow get <name_or_id> --json   # → "path" field has the file locatio
 This works for both naming conventions. The `path` is also returned by
 `swamp workflow create --json`.
 
+## Workflow Guidance
+
+A workflow may carry `guidance` from the people who maintain it: when it fits a
+request, what its inputs mean, what to check. `swamp workflow search --json`
+shows `guidance.description` on workflows that have it, and
+`swamp workflow get <name> --json` returns the full `guidance.body`.
+
+Read it when choosing between workflows, or when using one for the first time
+and unsure of its inputs or checks. Skip it when the task names the workflow and
+how to run it, or a skill or the prompt already covers it. Once read, follow it
+unless it conflicts with what the user asked.
+
 ## IMPORTANT: Always Get Schema First
 
 Before creating or editing a workflow file, ALWAYS get the schema first:

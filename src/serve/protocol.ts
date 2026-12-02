@@ -352,6 +352,8 @@ export interface WorkflowSearchPayload {
   query?: string;
   limit?: number;
   offset?: number;
+  /** only workflows with guidance, counted before paging */
+  hasGuidance?: boolean;
 }
 
 export interface VaultGetPayload {

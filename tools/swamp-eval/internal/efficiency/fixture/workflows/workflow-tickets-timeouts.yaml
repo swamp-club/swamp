@@ -1,0 +1,19 @@
+id: 7d4f3a52-1c0e-4b8a-9f61-2a9e5c3b7d11
+name: tickets-timeouts
+description: Searches tickets for timeouts.
+guidance:
+  description: Use when someone asks which tickets mention timeouts or slow responses.
+  body: |
+    Takes no inputs. It searches for "timeout" and keeps the first 25 matches.
+    Report the matching ticket ids and subjects; say so if there are none.
+jobs:
+  - name: report
+    steps:
+      - name: search
+        task:
+          type: model_method
+          modelIdOrName: tracker
+          methodName: search
+          inputs:
+            query: timeout
+            limit: 25

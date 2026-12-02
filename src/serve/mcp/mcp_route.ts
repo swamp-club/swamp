@@ -57,6 +57,7 @@ import {
   withMcpChallenge,
 } from "./mcp_auth.ts";
 import {
+  MCP_INSTRUCTIONS,
   MCP_TOOLS,
   MCP_WRITE_REQUEST_TYPES,
   type McpRequestType,
@@ -132,7 +133,10 @@ export function createMcpRoute(deps: McpRouteDeps): McpRoute {
       : calls.get(request.authInfo);
     const server = new McpServer(
       { name: "swamp", version: VERSION },
-      { capabilities: { tools: { listChanged: false } } },
+      {
+        capabilities: { tools: { listChanged: false } },
+        instructions: MCP_INSTRUCTIONS,
+      },
     );
     for (const tool of tools) {
       server.registerTool(

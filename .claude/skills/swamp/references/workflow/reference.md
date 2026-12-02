@@ -1656,6 +1656,27 @@ reports unlisted static `vault.get` names and sensitive-output target vaults.
 Older swamp releases reject a workflow file that sets `vaults:`, so upgrade
 every machine and serve replica first.
 
+### Guidance
+
+A top-level `guidance:` tells an agent when and how to use the workflow. It is
+returned by `workflow get` (whole) and `workflow search` (description only) to
+anyone who may read the workflow, including MCP clients of `swamp serve`.
+
+```yaml
+guidance:
+  description: Use when a member wants to roll a service back to its last good release.
+  body: |
+    Confirm the service and environment with the member before running.
+    After the run, read the `verify` step's log and report its result.
+```
+
+- `description`: required, one line, 1–1024 characters (aim for ≤250); say when
+  to use the workflow, not what it is.
+- `body`: required markdown, at most 32 KiB; self-contained, no links to other
+  files, no scripts.
+- Never evaluated: `${{ ... }}` in it stays as written.
+- Older swamp releases reject a workflow file that sets `guidance:`.
+
 ## Workflow Example
 
 End-to-end workflow creation:

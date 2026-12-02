@@ -938,13 +938,21 @@ export async function handleWorkflowSearch(
     }
 
     const data = (result ?? {}) as {
-      results?: Array<{ id: string; name: string; description?: string }>;
+      results?: Array<{
+        id: string;
+        name: string;
+        description?: string;
+        guidance?: { description: string };
+      }>;
     };
     const canonical = canonicalResources(ctx);
     // filtered before paging, so total counts matches and a page holds only them
     const { page, total } = paginate(
       await filterByResources(
-        filterWorkflowSearchItems(data.results ?? [], payload?.query),
+        filterWorkflowSearchItems(data.results ?? [], payload?.query)
+          .filter((item) =>
+            payload?.hasGuidance !== true || item.guidance !== undefined
+          ),
         (item) => canonical.workflowOwners(item.id, item.name),
         socket,
         principal,

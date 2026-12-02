@@ -1,7 +1,7 @@
 ---
 audience: operator, maintainer
 enables: [serve]
-last-verified: 2026-12-01 @ HEAD
+last-verified: 2026-12-02 @ HEAD
 ---
 
 # MCP
@@ -82,13 +82,37 @@ used over MCP still reads `direct:cli`. MCP shows in audit as the `mcp` ingress
 on `auth.token.used`; a tool call's own audit event is the handler's, with the
 token's client.
 
+## Instructions
+
+Every reply to `initialize` (2025-11-25) and `server/discover` (2026-07-28)
+carries fixed server `instructions`, `MCP_INSTRUCTIONS` in
+`src/serve/mcp/tools.ts`:
+
+> This swamp server runs workflows for the member. To help with a task, call
+> workflow_search to find the workflows they may use and offer the ones that
+> fit; a result with guidance says when to use it. The first time you use a
+> workflow, or when unsure how, call workflow_get: it returns its inputs and any
+> guidance from the people who maintain it. Follow that guidance unless it
+> conflicts with what the member asked. Start a run with workflow_run and
+> follow it with workflow_run_get.
+
+The text names no workflow, so it is the same for every caller and needs no
+grant check, and an operator cannot add to it. It stays under 512 characters,
+the part Codex weighs; Claude Code takes up to 4,096. Clients that read server
+instructions per their docs: Claude Code, Codex, ChatGPT and Gemini CLI. It asks
+for `workflow_get` on first use or when unsure, not before every run.
+
+The guidance it points at is the workflow's own `guidance` field, written by
+whoever may write the workflow and returned only to callers who may read it
+(see [Workflows § Guidance](../primitives/workflows.md#guidance)).
+
 ## Tools
 
 | Tool | Serve request | Answers |
 | --- | --- | --- |
 | `health` | `/api/v1/health`'s read (`readHealthFor`) | The health snapshot narrowed to what the token may read |
-| `workflow_search` | `workflow.search` | Readable workflows matching `query`, 50 by default, 200 at most |
-| `workflow_get` | `workflow.get` | One readable workflow's definition |
+| `workflow_search` | `workflow.search` | Readable workflows matching `query`, 50 by default, 200 at most; each with guidance carries `guidance: { description }` |
+| `workflow_get` | `workflow.get` | One readable workflow's definition, with its `guidance` when it has one |
 | `workflow_run` | `workflow.run` | The run id, once the run has started |
 | `workflow_run_get` | `workflow.history.get` (`exactRun`) | One run's status, jobs and steps |
 | `workflow_run_logs` | `workflow.history.logs` | The log's last lines: 200 by default, 1000 and 64 KiB at most |

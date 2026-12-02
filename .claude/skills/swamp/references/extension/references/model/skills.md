@@ -184,6 +184,17 @@ workflows:
 Use `dependencies` in the manifest to declare that your skills-only extension
 requires a behavior extension.
 
+## Skills or Workflow Guidance
+
+To tell agents how to use one of the extension's workflows, put a `guidance:`
+block in that workflow's YAML instead of (or beside) a skill (see "Guidance" in
+the [workflow reference](../../../workflow/reference.md)). Guidance travels
+inside the workflow, so it reaches `swamp serve` MCP clients as well as local
+agents, and only readers of the workflow see it. Skills reach only agents in a
+repository that pulled the extension. Swamp releases older than the field refuse
+a workflow that sets `guidance:`, and the manifest cannot declare a minimum
+swamp version, so say so in the extension's README.
+
 ## Example: Skills-Only Extension
 
 A minimal extension that bundles two workflow skills:

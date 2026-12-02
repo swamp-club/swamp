@@ -245,11 +245,14 @@ function makeSearchCtx(
   grants?: Grant[],
   runsPerWorkflow = 1,
   workflowCount = 5,
+  guided: readonly number[] = [],
 ): ConnectionContext {
   const workflows = Array.from({ length: workflowCount }, (_, i) => ({
     id: crypto.randomUUID(),
     name: `wf-${i}`,
     jobs: [{ steps: Array.from({ length: i + 1 }, () => ({})) }],
+    ...(guided.includes(i) &&
+      { guidance: { description: `use wf-${i}`, body: "body" } }),
   }));
   const ctx: Record<string, unknown> = {
     authConfig: { ...searchAuthBase, mode: grants ? "token" : "none" },
@@ -3838,4 +3841,31 @@ Deno.test("windingDownDecisionRuns: picks nothing for a workflow that does not r
 
     assertEquals(await select({ workflowIdOrName: "no-such-workflow" }), []);
   });
+});
+
+Deno.test("handleWorkflowSearch: hasGuidance keeps only readable workflows with guidance, before paging", async () => {
+  const { socket, frames } = makeSearchSocket();
+  const ctx = makeSearchCtx(
+    [
+      readGrant("g0", "wf-0"),
+      readGrant("g1", "wf-1"),
+      readGrant("g3", "wf-3"),
+      readGrant("g4", "wf-4"),
+    ],
+    1,
+    5,
+    [1, 2, 3, 4],
+  );
+  await handleWorkflowSearch(
+    socket,
+    ctx,
+    "req-guided",
+    new AbortController(),
+    searchPrincipal,
+    { hasGuidance: true, offset: 1, limit: 1 },
+  );
+
+  assertEquals(names(frames[0], "name"), ["wf-3"]);
+  assertEquals(names(frames[0], "guidance"), [{ description: "use wf-3" }]);
+  assertEquals(frames[0].payload?.total, 3);
 });

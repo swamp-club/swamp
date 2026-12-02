@@ -77,7 +77,11 @@ export function collectWorkflowAuthoredExpressions(
   into: Set<string> = new Set(),
 ): Set<string> {
   for (
-    const expr of extractExpressions(workflow.toData(), "", isAssertExprPath)
+    const expr of extractExpressions(
+      workflow.withoutGuidance().toData(),
+      "",
+      isAssertExprPath,
+    )
   ) {
     into.add(expr.raw);
   }
@@ -304,7 +308,7 @@ export function findForeignTaskText(workflow: Workflow): ForeignTaskText {
     unlisted: [],
     unresolvable: [],
   };
-  for (const expr of extractExpressions(workflow.toData())) {
+  for (const expr of extractExpressions(workflow.withoutGuidance().toData())) {
     const foreign = foreignTaskText(workflow, expr);
     if (!foreign) continue;
     if (NESTED_TASK_ARGUMENT.test(foreign.path)) {
@@ -361,6 +365,7 @@ export class WorkflowExpressionEvaluator {
      */
     sourceProvenance: ProvenanceMap = ProvenanceMap.authored(),
   ): Promise<WorkflowEvaluationResult> {
+    workflow = workflow.withoutGuidance();
     const workflowData = workflow.toData();
     const expressions = partitionAuthoredAt(
       extractExpressions(workflowData, "", isAssertExprPath),
