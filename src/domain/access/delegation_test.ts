@@ -637,4 +637,21 @@ Deno.test("narrowDelegationCeiling: narrows the ceiling and its digest, and retu
     await narrowDelegationCeiling(narrowed, current) === narrowed,
     "a wider ceiling never widens it",
   );
+  const prefix = Ceiling.parse({
+    version: 1,
+    ceiling: [{ actions: ["read"], resource: "workflow:a*" }],
+  });
+  const onPrefix = { ...record, ceiling: prefix.toDocument() };
+  const same = Ceiling.parse({
+    version: 1,
+    ceiling: [
+      { actions: ["read"], resource: "workflow:a*" },
+      { actions: ["read"], resource: "workflow:ab" },
+    ],
+  });
+  assert(!prefix.intersect(same).equals(prefix));
+  assert(
+    await narrowDelegationCeiling(onPrefix, same) === onPrefix,
+    "a ceiling allowing the same, written differently, changes nothing",
+  );
 });

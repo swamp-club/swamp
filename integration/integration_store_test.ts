@@ -154,6 +154,31 @@ Deno.test("IntegrationStore: narrowMcpCeiling narrows a serve-owned integration,
         (await store.read("mcp-local"))?.ceiling,
         deploy.toDocument(),
       );
+      const prefix = Ceiling.parse({
+        version: 1,
+        ceiling: [{ actions: ["read"], resource: "workflow:a*" }],
+      });
+      await store.createIfAbsent(
+        integration({
+          id: "mcp-other",
+          mcpOAuthEntry: "other",
+          ceiling: prefix.toDocument(),
+        }),
+      );
+      const redundant = Ceiling.parse({
+        version: 1,
+        ceiling: [
+          { actions: ["read"], resource: "workflow:a*" },
+          { actions: ["read"], resource: "workflow:ab" },
+        ],
+      });
+      assert(!prefix.intersect(redundant).equals(prefix));
+      assertEquals(
+        (await store.narrowMcpCeiling("mcp-other", "other", redundant)).kind,
+        "unchanged",
+        "a ceiling allowing the same, written differently, writes nothing",
+      );
+      assertEquals(narrowed, ["mcp-local"]);
       assertEquals(
         (await store.read("mcp-ops"))?.ceiling,
         integration().ceiling,

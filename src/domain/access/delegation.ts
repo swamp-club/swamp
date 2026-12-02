@@ -437,8 +437,12 @@ export async function narrowDelegationCeiling(
   ceiling: Ceiling,
 ): Promise<DelegationRecord> {
   const current = Ceiling.parse(record.ceiling);
-  const narrowed = current.intersect(ceiling);
-  if (narrowed.equals(current)) return record;
+  // by what they allow, not their bytes: an intersection can carry redundant
+  // entries, and taking the inner one whole never overflows
+  if (current.isWithin(ceiling)) return record;
+  const narrowed = ceiling.isWithin(current)
+    ? ceiling
+    : current.intersect(ceiling);
   return {
     ...record,
     ceiling: narrowed.toDocument(),

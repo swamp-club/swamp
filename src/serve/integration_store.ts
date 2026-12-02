@@ -116,27 +116,30 @@ export class IntegrationStore {
     const name = integrationDefinitionName(id);
     const modelId = await integrationDefinitionId(name);
     const lock = await deps.lock(INTEGRATION_MODEL_TYPE.normalized, modelId);
-    let updated: Integration;
+    let updated: Integration | NarrowOutcome;
     try {
       if (lock.synced) deps.repoContext.catalogStore.invalidate();
       const current = await this.read(id);
       const locked = narrowable(current, entryName, ceiling);
-      if (locked.kind !== "narrow") {
-        await lock.release();
-        return locked;
-      }
-      updated = await withCeiling(current!, locked.ceiling, at);
+      updated = locked.kind === "narrow"
+        ? await withCeiling(current!, locked.ceiling, at)
+        : locked;
     } catch (error) {
       await lock.release();
       throw error;
     }
+    if ("kind" in updated) {
+      await lock.release();
+      return updated;
+    }
+    const record = updated;
     try {
-      await this.#inRoot(lock, () => this.#write(modelId, name, updated));
+      await this.#inRoot(lock, () => this.#write(modelId, name, record));
       await deps.confirmReplicated?.();
     } finally {
       await deps.directory.reload();
     }
-    return { kind: "narrowed", integration: updated };
+    return { kind: "narrowed", integration: record };
   }
 
   async #create(integration: Integration): Promise<CreateOutcome> {
@@ -250,8 +253,9 @@ function narrowable(
     return { kind: "not_owned" };
   }
   const stored = Ceiling.parse(current.ceiling);
-  const narrowed = stored.intersect(ceiling);
-  return narrowed.equals(stored)
-    ? { kind: "unchanged" }
-    : { kind: "narrow", ceiling: narrowed };
+  if (stored.isWithin(ceiling)) return { kind: "unchanged" };
+  return {
+    kind: "narrow",
+    ceiling: ceiling.isWithin(stored) ? ceiling : stored.intersect(ceiling),
+  };
 }
