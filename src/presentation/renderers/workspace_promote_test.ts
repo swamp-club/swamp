@@ -33,6 +33,7 @@ import {
   hostedWorkspaceStepLine,
   pauseLines,
   promoteOutcomeLines,
+  promoteQuestionText,
   workspacePromoteLines,
 } from "./workspace_promote.ts";
 
@@ -527,8 +528,27 @@ Deno.test("hostedWorkspaceStepLine: one line per step, with no control character
     (step) => stripAnsiCode(hostedWorkspaceStepLine(step, "ed\x1b[2Jge")),
   );
   assertEquals(lines.some((line) => hasControlCharacter(line)), false);
-  assertStringIncludes(lines[0], "Created workspace");
-  assertStringIncludes(lines[1], "Started workspace");
-  assertStringIncludes(lines[2], "Waiting until it is ready");
-  assertStringIncludes(lines[3], "Ready");
+  assertEquals(lines.every((line) => line.startsWith("Workspace ed")), true);
+  assertStringIncludes(lines[0], "created");
+  assertStringIncludes(lines[1], "started");
+  assertStringIncludes(lines[2], "waiting until it is ready");
+  assertStringIncludes(lines[3], "ready");
+});
+
+Deno.test("promoteQuestionText: names the create or the start the yes covers", () => {
+  assertEquals(promoteQuestionText({ kind: "send" }), "Send this?");
+  assertStringIncludes(
+    promoteQuestionText({ kind: "create", name: "edge" }),
+    "Create workspace edge on the server, start it, and send this?",
+  );
+  assertStringIncludes(
+    promoteQuestionText({ kind: "start", name: "edge" }),
+    "edge on the server is suspended. Start it",
+  );
+  assertEquals(
+    hasControlCharacter(
+      promoteQuestionText({ kind: "start", name: "e\x1b[2Jdge" }),
+    ),
+    false,
+  );
 });

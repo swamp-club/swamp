@@ -40,6 +40,7 @@ import type {
   PromotedItem,
   PromoteOutcome,
   PromotePlanData,
+  PromoteQuestion,
   WorkspacePromoteEvent,
 } from "../../libswamp/workspace/promote.ts";
 import type {
@@ -434,17 +435,32 @@ export function promoteOutcomeLines(
 }
 
 const HOSTED_STEPS: Readonly<Record<HostedWorkspaceStep, string>> = {
-  created: "Created workspace",
-  resumed: "Started workspace",
-  waiting: "Waiting until it is ready:",
-  ready: "Ready:",
+  created: "created",
+  resumed: "started",
+  waiting: "starting; waiting until it is ready",
+  ready: "ready",
 };
 
 export function hostedWorkspaceStepLine(
   step: HostedWorkspaceStep,
   name: string,
 ): string {
-  return `${HOSTED_STEPS[step]} ${bold(shown(name))}`;
+  return `Workspace ${bold(shown(name))} ${HOSTED_STEPS[step]}`;
+}
+
+export function promoteQuestionText(question: PromoteQuestion): string {
+  switch (question.kind) {
+    case "send":
+      return "Send this?";
+    case "create":
+      return `Create workspace ${
+        shown(question.name)
+      } on the server, start it, and send this?`;
+    case "start":
+      return `Workspace ${
+        shown(question.name)
+      } on the server is suspended. Start it, so this can compare and send?`;
+  }
 }
 
 export function createWorkspacePromoteHandlers(
@@ -457,6 +473,17 @@ export function createWorkspacePromoteHandlers(
   return {
     pauses: ({ settled, dropped }) => write(pauseLines(settled, dropped)),
     workspace: ({ step, name }) => write([hostedWorkspaceStepLine(step, name)]),
+    start_declined: ({ name }) => {
+      if (mode === "json") {
+        console.log(JSON.stringify({ startDeclined: true, serverName: name }));
+      } else {
+        write([
+          `Workspace ${
+            bold(shown(name))
+          } on the server was left suspended, so nothing was compared or sent.`,
+        ]);
+      }
+    },
     planned: ({ data }) => write(workspacePromoteLines(data, repoTarget)),
     pauses_lost: ({ serverWorkspace, workspaceTarget, workflows }) =>
       write([

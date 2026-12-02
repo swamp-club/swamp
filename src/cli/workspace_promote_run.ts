@@ -50,7 +50,10 @@ import {
   promoteFailed,
   workspacePromote,
 } from "../libswamp/workspace/promote.ts";
-import { createWorkspacePromoteHandlers } from "../presentation/renderers/workspace_promote.ts";
+import {
+  createWorkspacePromoteHandlers,
+  promoteQuestionText,
+} from "../presentation/renderers/workspace_promote.ts";
 import type { CommandContext } from "./context.ts";
 import { extensionCodeDirs } from "./extension_code_dirs.ts";
 import { compareLocalCopy } from "./local_copy_comparison.ts";
@@ -91,8 +94,8 @@ export interface WorkspacePromoteOptions {
   readonly yes: boolean;
   readonly send: readonly string[];
   readonly dropPauses: readonly string[];
-  /** asked after the plan was shown */
-  readonly confirm: () => Promise<boolean>;
+  /** asked after the plan was shown, or before a suspended workspace is started */
+  readonly confirm: (question: string) => Promise<boolean>;
 }
 
 /** the one form every check, key, token lookup and message uses; a refusal never repeats a credential */
@@ -127,20 +130,27 @@ export function promotionHostAddress(server: string): string {
   return address;
 }
 
-/** a host on another machine reached by this machine's own name is the same as one here */
+// an IPv4-mapped IPv6 address, as the URL parser writes it
+const MAPPED_IPV4 = /^\[::ffff:([0-9a-f]{1,4}):[0-9a-f]{1,4}\]$/;
+
+/** a host reached by a loopback or unspecified address, or this machine's own name, is on this machine */
 export function hostOnThisMachine(
   serverAddress: string,
   ownName: () => string = Deno.hostname,
 ): boolean {
-  const { hostname } = new URL(serverAddress);
+  const hostname = new URL(serverAddress).hostname.replace(/\.$/, "");
   if (isLoopbackHost(hostname)) return true;
+  if (hostname === "0.0.0.0" || hostname === "[::]") return true;
+  const mapped = MAPPED_IPV4.exec(hostname);
+  if (mapped !== null && parseInt(mapped[1], 16) >> 8 === 127) return true;
   let own: string;
   try {
     own = ownName();
   } catch {
     return false;
   }
-  return own !== "" && hostname.toLowerCase() === own.toLowerCase();
+  return own !== "" &&
+    hostname.toLowerCase() === own.replace(/\.$/, "").toLowerCase();
 }
 
 /** types loaded from any other folder could mark other arguments as sensitive */
@@ -194,7 +204,7 @@ export async function runWorkspacePromote(
         compareLocalCopy: localCopy,
         host,
         openServer: (address) => createPromotionServer(session(address)),
-        confirm: options.confirm,
+        confirm: (question) => options.confirm(promoteQuestionText(question)),
         localVaultKeys: async (vaultName) => {
           const deps = await createVaultListKeysDeps(repoDir, { vaultsDir });
           const { data } = await result(

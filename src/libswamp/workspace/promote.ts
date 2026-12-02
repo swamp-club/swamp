@@ -103,8 +103,8 @@ export interface WorkspacePromoteDeps {
   readonly compareLocalCopy: () => Promise<LocalCopyReport>;
   readonly host: PromotionHost;
   readonly openServer: (workspaceAddress: string) => PromotionServer;
-  /** asked once the plan was shown, and only when something would be sent */
-  readonly confirm: () => Promise<boolean>;
+  /** asked once the plan was shown, and only when something would be written */
+  readonly confirm: (question: PromoteQuestion) => Promise<boolean>;
   /** the key names of a vault of the workspace, never a value */
   readonly localVaultKeys: (vault: string) => Promise<readonly string[]>;
   /** for the wait until a workspace started on the server is ready */
@@ -241,6 +241,11 @@ export function promoteFailed(data: WorkspacePromoteData): boolean {
 
 export type HostedWorkspaceStep = "created" | "resumed" | "waiting" | "ready";
 
+export type PromoteQuestion =
+  | { readonly kind: "send" }
+  | { readonly kind: "create"; readonly name: string }
+  | { readonly kind: "start"; readonly name: string };
+
 export type WorkspacePromoteEvent =
   /** what became of pending pauses, which happens before anything is shown */
   | {
@@ -253,6 +258,8 @@ export type WorkspacePromoteEvent =
   /** pauses that are no longer recorded anywhere, whose schedules may be running */
   | ({ kind: "pauses_lost" } & LostPauses)
   | { kind: "workspace"; step: HostedWorkspaceStep; name: string }
+  /** the person asked would not start a suspended workspace, so nothing was sent */
+  | { kind: "start_declined"; name: string }
   | { kind: "completed"; data: WorkspacePromoteData }
   | { kind: "error"; error: SwampError };
 
@@ -342,16 +349,26 @@ async function* promote(
         here.record.kind === "other_repo"
           ? " A record of an earlier repository of this workspace's name was found and not used."
           : ""
+      }${
+        createPendingFor(here)
+          ? " An earlier promote started to create it and stopped before the server confirmed the create, so this cannot tell whether that create made it."
+          : ""
       }`,
       "already_exists",
     );
   }
-  // a workspace reached only by --existing is not started by a promote
+  // a workspace reached only by --existing is not started by a promote, unless this repo began its create
+  const ours = !target.needsExisting || createPendingFor(here);
   let resumed = false;
-  if (target.needsExisting || dryRun) {
-    requireReady(hosted, serverName, input.commandTarget);
+  if (!ours || dryRun) {
+    requireReady(hosted, serverName, input.commandTarget, ours);
   } else {
-    resumed = yield* bringUp(deps, hosted, input);
+    const brought = yield* bringUp(deps, hosted, input);
+    if (brought === "declined") {
+      yield { kind: "start_declined", name: serverName };
+      return;
+    }
+    resumed = brought === "resumed";
   }
   await deps.host.close();
 
@@ -419,7 +436,7 @@ async function* promote(
       if (!input.yes) {
         // the connection could be lost, or its token lapse, while the person decides
         await server.close();
-        if (!await deps.confirm()) {
+        if (!await deps.confirm({ kind: "send" })) {
           yield ended({ declined: true });
           return;
         }
@@ -546,7 +563,7 @@ async function* promoteToNew(
   if (!input.yes) {
     // the connection could be lost, or its token lapse, while the person decides
     await deps.host.close();
-    if (!await deps.confirm()) {
+    if (!await deps.confirm({ kind: "create", name: serverName })) {
       yield ended({ declined: true });
       return;
     }
@@ -556,9 +573,15 @@ async function* promoteToNew(
     ...promotionRecordKey(workspace, serverAddress),
     repoId,
     serverName,
+    createPending: true,
   });
   const replaced = await deps.records.start(started);
   await createWorkspace(deps, input, started, replaced);
+  await deps.records.update(
+    started,
+    repoId,
+    (record) => record.confirmCreate(),
+  );
   yield { kind: "workspace", step: "created", name: serverName };
   await resume(deps.host, serverName, input);
   yield { kind: "workspace", step: "resumed", name: serverName };
@@ -609,7 +632,7 @@ async function* promoteToNew(
   }
 }
 
-/** a refused create leaves no record behind it; one that may have landed keeps it for the next run to ask about */
+/** a refused create puts back the record its start replaced; one that may have landed keeps it for the next run to ask about */
 async function createWorkspace(
   deps: WorkspacePromoteDeps,
   { serverAddress }: WorkspacePromoteInput,
@@ -621,21 +644,38 @@ async function createWorkspace(
     await deps.host.createWorkspace(name);
   } catch (error) {
     if (!(error instanceof PromotionRefusedError)) throw error;
-    await deps.records.abandon(started, replaced);
-    switch (error.code) {
-      case "already_exists":
-        throw new UserError(
-          `The server at ${serverAddress} did not create workspace "${name}": the name was taken after this promote looked, so nothing was sent. Run this again, or give another name with --name. ${error.message}`,
-          error.code,
-        );
-      case "unauthorized":
-        throw new UserError(
-          `Creating workspace "${name}" on the server at ${serverAddress} needs write on workspace:${name} there, so nothing was sent. ${error.message}`,
-          error.code,
-        );
-      default:
-        throw new UserError(error.message, error.code);
+    let unrecorded = "";
+    try {
+      await deps.records.abandon(started, replaced);
+    } catch (recordError) {
+      // the refusal is what the person must see; the record's trouble is told beside it
+      unrecorded = ` The promotion record could not be put back: ${
+        recordError instanceof Error ? recordError.message : String(recordError)
+      }`;
     }
+    throw createRefused(error, name, serverAddress, unrecorded);
+  }
+}
+
+function createRefused(
+  error: PromotionRefusedError,
+  name: string,
+  serverAddress: string,
+  unrecorded: string,
+): UserError {
+  switch (error.code) {
+    case "already_exists":
+      return new UserError(
+        `The server at ${serverAddress} did not create workspace "${name}": the name was taken after this promote looked, so nothing was sent. Run this again, or give another name with --name. ${error.message}${unrecorded}`,
+        error.code,
+      );
+    case "unauthorized":
+      return new UserError(
+        `Creating workspace "${name}" on the server at ${serverAddress} needs write on workspace:${name} there, so nothing was sent. ${error.message}${unrecorded}`,
+        error.code,
+      );
+    default:
+      return new UserError(`${error.message}${unrecorded}`, error.code);
   }
 }
 
@@ -667,23 +707,33 @@ async function resume(
   }
 }
 
-/** whether it was resumed; a workspace that is ready is left as it is */
+/** a workspace that is ready is left as it is; a suspended one is started only once the person says yes */
 async function* bringUp(
   deps: WorkspacePromoteDeps,
   hosted: PromotionHostedWorkspace,
   input: WorkspacePromoteInput,
-): AsyncGenerator<WorkspacePromoteEvent, boolean> {
+): AsyncGenerator<WorkspacePromoteEvent, "running" | "resumed" | "declined"> {
   const { name } = hosted;
-  if (isReady(hosted)) return false;
-  const resumed = hosted.wanted === "suspended";
-  if (resumed) {
+  if (isReady(hosted)) return "running";
+  const suspended = hosted.wanted === "suspended";
+  if (suspended) {
+    if (!input.yes) {
+      // the connection could be lost, or its token lapse, while the person decides
+      await deps.host.close();
+      if (!await deps.confirm({ kind: "start", name })) return "declined";
+    }
     await resume(deps.host, name, input);
     yield { kind: "workspace", step: "resumed", name };
   } else if (stopsTheWait(hosted)) {
     requireReady(hosted, name, input.commandTarget);
   }
   yield* waitUntilReady(deps, name, input);
-  return resumed;
+  return suspended ? "resumed" : "running";
+}
+
+function createPendingFor({ record, target }: HereSide): boolean {
+  return record.kind === "found" && record.record.createPending &&
+    record.record.serverName === target.serverName;
 }
 
 async function* waitUntilReady(
@@ -766,6 +816,8 @@ function requireNoPausesElsewhere(
 ): void {
   if (record.kind !== "found" || !target.needsExisting) return;
   const { serverName, pendingPauses } = record.record;
+  // the same server workspace: a start carries them
+  if (serverName === target.serverName) return;
   if (pendingPauses.length === 0) return;
   const workflows = pendingPauses.map(({ workflow }) => `"${workflow}"`)
     .join(", ");
@@ -1036,7 +1088,7 @@ async function lookAtWorkspace(
         return null;
       case "unauthorized":
         throw explained(
-          `The root at ${serverAddress} does not show you workspace "${name}", so this cannot tell whether it exists, and nothing was created. You need read on workspace:${name} there, as well as write to create it. ${error.message}`,
+          `The root at ${serverAddress} does not show you workspace "${name}", so this cannot tell whether it exists, and nothing was created. You need read on workspace:${name} there, and write as well if it does not exist yet. ${error.message}`,
         );
       case "not_a_host_root":
         throw explained(
@@ -1053,10 +1105,12 @@ async function lookAtWorkspace(
   }
 }
 
+/** ours: a promote without --dry-run would start it itself */
 function requireReady(
   { state, wanted, reason }: PromotionHostedWorkspace,
   name: string,
   commandTarget: string,
+  ours = false,
 ): void {
   const stopping = wanted === "suspended" || wanted === "deleted";
   if (state === "ready" && !stopping) return;
@@ -1071,7 +1125,11 @@ function requireReady(
     throw fail(`is being removed. See what is left with: ${look}`);
   }
   if (wanted === "suspended") {
-    throw fail(`is suspended. An admin starts it with: ${resume}`);
+    throw fail(
+      ours
+        ? `is suspended. A promote without --dry-run starts it, which needs admin on workspace:${name}, or an admin starts it with: ${resume}`
+        : `is suspended. An admin starts it with: ${resume}`,
+    );
   }
   if (state === "failed") {
     throw fail(

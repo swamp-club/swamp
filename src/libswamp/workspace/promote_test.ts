@@ -39,6 +39,7 @@ import {
   type LocalCopyReport,
   promotedWorkspaceFolder,
   promoteFailed,
+  type PromoteQuestion,
   workspacePromote,
   type WorkspacePromoteData,
   type WorkspacePromoteDeps,
@@ -114,7 +115,9 @@ interface Setup {
   /** each time the workspace is collected, the last one staying */
   collections?: readonly PromotionCollectionResult[];
   copies?: readonly LocalCopyReport[];
-  confirm?: () => boolean;
+  confirm?: (question: PromoteQuestion) => boolean;
+  /** what abandon throws */
+  abandonFails?: Error;
   localKeys?: (vault: string) => readonly string[];
 }
 
@@ -132,6 +135,7 @@ function harness(setup: Setup = {}) {
   let looked = 0;
   let now = 0;
   const abandoned: (PromotionRecord | null)[] = [];
+  const questions: PromoteQuestion[] = [];
   const deps: WorkspacePromoteDeps = {
     records: {
       find: () => {
@@ -157,6 +161,7 @@ function harness(setup: Setup = {}) {
       abandon: (_started, replaced) => {
         calls.push("abandon record");
         abandoned.push(replaced);
+        if (setup.abandonFails) return Promise.reject(setup.abandonFails);
         if (setup.untouched === false) return Promise.resolve(false);
         read = replaced === null
           ? { kind: "absent" }
@@ -209,9 +214,10 @@ function harness(setup: Setup = {}) {
       };
       return Object.assign(fake, setup.reader);
     },
-    confirm: () => {
+    confirm: (question) => {
       calls.push("confirm");
-      return Promise.resolve(setup.confirm?.() ?? true);
+      questions.push(question);
+      return Promise.resolve(setup.confirm?.(question) ?? true);
     },
     localVaultKeys: (vault) =>
       Promise.resolve().then(() => setup.localKeys?.(vault) ?? []),
@@ -223,7 +229,7 @@ function harness(setup: Setup = {}) {
       },
     },
   };
-  return { deps, calls, fake, started, abandoned };
+  return { deps, calls, fake, started, abandoned, questions };
 }
 
 function input(
@@ -497,7 +503,11 @@ Deno.test("workspacePromote: each refusal of workspace.get is explained, and one
   for (
     const [code, expected, text] of [
       ["unauthorized", "unauthorized", "cannot tell whether it exists"],
-      ["unauthorized", "unauthorized", "as well as write to create it"],
+      [
+        "unauthorized",
+        "unauthorized",
+        "write as well if it does not exist yet",
+      ],
       ["not_a_host_root", "not_a_host_root", "host's own address"],
       ["invalid_request", "unsupported_by_server", "predates them"],
       ["host_error", "host_error", "said host_error"],
@@ -1367,4 +1377,129 @@ Deno.test("workspacePromote: a recorded workspace removed from the server is cre
   );
   const kinds = events.map(({ kind }) => kind);
   assert(kinds.lastIndexOf("workspace") < kinds.indexOf("pauses"));
+});
+
+function pendingRecord(): PromotionRecordRead {
+  return {
+    kind: "found",
+    record: PromotionRecord.start({
+      workspace: "edge",
+      serverAddress: "https://serve.example",
+      repoId: "repo-1",
+      serverName: "edge",
+      createPending: true,
+    }),
+  };
+}
+
+Deno.test("workspacePromote: the first promote asks about the create, and its record is pending only until the create is confirmed", async () => {
+  const { started, questions } = await sends({
+    hosted: NOT_FOUND,
+    later: [{}],
+    collected: here(behavior("dns", "a")),
+  }, { existing: false });
+  assertEquals(questions, [{ kind: "create", name: "edge" }]);
+  assertEquals(started[0].createPending, false);
+
+  const lost = harness({
+    copies: [SAME_COPY],
+    hosted: NOT_FOUND,
+    created: new UserError("lost", "connection_lost"),
+    collected: here(behavior("dns", "a")),
+  });
+  await assertErrors(
+    workspacePromote(ctx, lost.deps, input({ dryRun: false })),
+    "connection_lost",
+  );
+  assertEquals(lost.started[0].createPending, true);
+});
+
+Deno.test("workspacePromote: a pending record does not stand for --existing when the workspace exists, and a create it never made is made again", async () => {
+  const { message, calls } = await refuses("already_exists", {
+    copies: [SAME_COPY],
+    record: pendingRecord(),
+    hosted: { state: "stopped", wanted: "suspended" },
+  }, { existing: false, dryRun: false });
+  assertStringIncludes(message, "stopped before the server confirmed");
+  assertEquals(calls.includes("resume edge"), false);
+
+  const claimed = await sends({
+    record: pendingRecord(),
+    hosted: { state: "stopped", wanted: "suspended" },
+    later: [{}],
+    collected: here(behavior("dns", "a")),
+  }, { existing: true, yes: true });
+  const data = outcomeOf(claimed.events);
+  assertEquals([data.created, data.resumed], [false, true]);
+  assertEquals(claimed.started.length, 1);
+  assertEquals(claimed.started[0].createPending, false);
+
+  const remade = await sends({
+    record: pendingRecord(),
+    hosted: NOT_FOUND,
+    later: [{}],
+    collected: here(behavior("dns", "a")),
+  }, { existing: false });
+  assertEquals(outcomeOf(remade.events).created, true);
+  assertEquals(remade.calls.includes("create edge"), true);
+});
+
+Deno.test("workspacePromote: a suspended workspace in the record is started only once the person says yes", async () => {
+  const suspended = { state: "stopped", wanted: "suspended" } as const;
+  const declined = await sends({
+    record: found(),
+    hosted: suspended,
+    collected: here(behavior("dns", "a")),
+    confirm: ({ kind }) => kind !== "start",
+  }, { existing: false });
+  assertEquals(declined.questions, [{ kind: "start", name: "edge" }]);
+  assertEquals(declined.calls.includes("resume edge"), false);
+  assertEquals(declined.events.at(-1), {
+    kind: "start_declined",
+    name: "edge",
+  });
+  assertEquals(declined.calls.some((call) => call.startsWith("open")), false);
+
+  const yes = await sends({
+    record: found(),
+    hosted: suspended,
+    later: [{}],
+    collected: here(behavior("dns", "a")),
+  }, { existing: false, yes: true });
+  assertEquals(yes.questions, []);
+  assertEquals(outcomeOf(yes.events).resumed, true);
+
+  const { message } = await refuses("workspace_not_ready", {
+    record: found(),
+    hosted: suspended,
+  }, { existing: false });
+  assertStringIncludes(message, "A promote without --dry-run starts it");
+});
+
+Deno.test("workspacePromote: a refused create stays the error when its record cannot be put back, or has moved on", async () => {
+  for (
+    const setup of [
+      { abandonFails: new UserError("disk full", "disk_full") },
+      { untouched: false },
+    ]
+  ) {
+    const h = harness({
+      copies: [SAME_COPY],
+      hosted: NOT_FOUND,
+      created: new PromotionRefusedError(
+        "said already_exists",
+        "already_exists",
+      ),
+      collected: here(behavior("dns", "a")),
+      ...setup,
+    });
+    const { message } = await assertErrors(
+      workspacePromote(ctx, h.deps, input({ dryRun: false })),
+      "already_exists",
+    );
+    assertEquals(
+      message.includes("could not be put back: disk full"),
+      "abandonFails" in setup,
+    );
+  }
 });

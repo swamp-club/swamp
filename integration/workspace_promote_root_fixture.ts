@@ -132,7 +132,11 @@ export interface HostRoot {
   /** the root as a promote host serves it, for the caller named */
   root(caller: () => Principal): PromoteRoot;
   /** a request sent to the root as the principal, outside any promote */
-  ask(type: string, name: string, principal?: Principal): Promise<unknown>;
+  ask(
+    type: "workspace.create" | "workspace.resume",
+    name: string,
+    principal?: Principal,
+  ): Promise<unknown>;
   /** a repo the host's user registered under the name */
   register(name: string): Promise<void>;
   readonly spawned: readonly string[];
@@ -218,9 +222,12 @@ export async function withHostRoot(
         root: (caller) => ({ ctx, principal: caller, before: rescan }),
         ask: async (type, name, principal = ADMIN) => {
           await rescan();
+          const id = crypto.randomUUID();
           const frames = await sendRequest(
             ctx,
-            { type, id: crypto.randomUUID(), payload: { name } } as never,
+            type === "workspace.create"
+              ? { type, id, payload: { name } }
+              : { type, id, payload: { name } },
             principal,
           );
           assertEquals(

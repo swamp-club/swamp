@@ -154,11 +154,18 @@ export function startPromoteHost(options: PromoteHostOptions): PromoteHost {
         handleConnection(socket, to, principal);
         const handle = socket.onmessage;
         // a socket's events run outside the test's env, which the serve must see
-        socket.onmessage = (event) =>
-          inTestEnv(async () => {
-            await prepare();
-            handle?.call(socket, event);
-          });
+        // one at a time and in order, as each waits on its own prepare
+        let queue = Promise.resolve();
+        socket.onmessage = (event) => {
+          queue = queue
+            .then(() =>
+              inTestEnv(async () => {
+                await prepare();
+                handle?.call(socket, event);
+              })
+            )
+            .catch(() => socket.close());
+        };
         return response;
       };
       if (pathname.startsWith("/w/")) {

@@ -47,6 +47,8 @@ export interface PromotionRecordStart extends PromotionRecordKey {
   readonly repoId: string;
   /** the workspace's name on the server */
   readonly serverName: string;
+  /** started for a create the server has not yet confirmed */
+  readonly createPending?: boolean;
 }
 
 export interface PromotionRecordData extends PromotionRecordStart {
@@ -90,13 +92,17 @@ export class PromotionRecord {
     SentItem & { readonly digest: ItemDigest }
   >();
   private readonly pauses = new Map<string, PendingPause>();
+  #createPending: boolean;
 
   private constructor(
     readonly workspace: string,
     readonly serverAddress: string,
     readonly repoId: string,
     readonly serverName: string,
-  ) {}
+    createPending: boolean,
+  ) {
+    this.#createPending = createPending;
+  }
 
   static start(fields: PromotionRecordStart): PromotionRecord {
     const key = promotionRecordKey(fields.workspace, fields.serverAddress);
@@ -105,6 +111,7 @@ export class PromotionRecord {
       key.serverAddress,
       requireText("repoId", fields.repoId),
       parseWorkspaceName(fields.serverName),
+      fields.createPending === true,
     );
   }
 
@@ -123,6 +130,15 @@ export class PromotionRecord {
       );
     }
     return record;
+  }
+
+  /** a workspace of this name on the server may be another's until its create is confirmed */
+  get createPending(): boolean {
+    return this.#createPending;
+  }
+
+  confirmCreate(): void {
+    this.#createPending = false;
   }
 
   isKeyedBy(key: PromotionRecordKey): boolean {
@@ -196,6 +212,7 @@ export class PromotionRecord {
     if (
       this.serverName !== started.serverName ||
       this.repoId !== started.repoId ||
+      this.#createPending !== started.#createPending ||
       this.sentItems.size > 0 || this.pauses.size !== started.pauses.size
     ) return false;
     return [...started.pauses.values()].every((
@@ -220,6 +237,7 @@ export class PromotionRecord {
         digest: digest.value,
       })),
       pendingPauses: this.pendingPauses,
+      ...(this.#createPending ? { createPending: true } : {}),
     };
   }
 }

@@ -2357,6 +2357,7 @@ export {
   promoteFailed,
   type PromoteOutcome,
   type PromotePlanData,
+  type PromoteQuestion,
   type StepReferencePlace,
   type VaultKeysMissing,
   workspacePromote,

@@ -69,8 +69,12 @@ async function sentNames(
 const RECORD = started().toData();
 const UNREADABLE: Readonly<Record<string, string>> = {
   "a later schema version": JSON.stringify({
-    schemaVersion: 2,
+    schemaVersion: 3,
     promotions: {},
+  }),
+  "a pending create in a file of schema 1": JSON.stringify({
+    schemaVersion: 1,
+    records: [{ ...RECORD, createPending: true }],
   }),
   "no JSON": "{nope",
   "another shape": JSON.stringify({ schemaVersion: 1, records: {} }),
@@ -258,5 +262,36 @@ Deno.test("promotion records: abandon puts back what a start replaced while the 
     assertEquals(await sentNames(repo, KEY), ["behavior:dns"]);
     assertEquals(await sentNames(repo, OTHER_KEY), []);
     assertEquals((await repo.find(OTHER_KEY, "repo-1")).kind, "found");
+  });
+});
+
+Deno.test("promotion records: a file of schema 1 is read, and a pending create survives a round trip in schema 2", async () => {
+  await withTempDir(async (dir) => {
+    await Deno.writeTextFile(
+      join(dir, "promotions.json"),
+      JSON.stringify({ schemaVersion: 1, records: [RECORD] }),
+    );
+    const repo = new PromotionRecordFileRepository(dir);
+    const old = await repo.find(KEY, "repo-1");
+    assert(old.kind === "found");
+    assertEquals(old.record.createPending, false);
+
+    await repo.start(PromotionRecord.start({
+      ...KEY,
+      repoId: "repo-1",
+      serverName: "edge",
+      createPending: true,
+    }));
+    const pending = await repo.find(KEY, "repo-1");
+    assert(pending.kind === "found" && pending.record.createPending);
+    await repo.update(KEY, "repo-1", (r) => r.confirmCreate());
+    const confirmed = await repo.find(KEY, "repo-1");
+    assert(confirmed.kind === "found");
+    assertEquals(confirmed.record.createPending, false);
+    const stored = JSON.parse(
+      await Deno.readTextFile(join(dir, "promotions.json")),
+    );
+    assertEquals(stored.schemaVersion, 2);
+    assertEquals("createPending" in stored.records[0], false);
   });
 });

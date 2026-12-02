@@ -109,6 +109,10 @@ Deno.test("hostOnThisMachine: a loopback address or this machine's own name, and
       "http://127.8.9.10",
       "http://[::1]:8080",
       "https://laptop.local",
+      "https://laptop.local.",
+      "http://0.0.0.0:8080",
+      "http://[::]:8080",
+      "http://[::ffff:127.0.0.1]:8080",
     ]
   ) assertEquals(hostOnThisMachine(address, named), true, address);
   for (
@@ -116,6 +120,7 @@ Deno.test("hostOnThisMachine: a loopback address or this machine's own name, and
       "https://serve.example",
       "http://10.0.0.5:8080",
       "http://laptop",
+      "http://[::ffff:10.0.0.5]:8080",
     ]
   ) assertEquals(hostOnThisMachine(address, named), false, address);
   const refused = () => {

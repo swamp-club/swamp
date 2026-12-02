@@ -123,8 +123,7 @@ Deno.test("workspace promote: a dry run against a server that lacks the workspac
   });
 });
 
-// each lifecycle request is dropped before or after the root handles it
-Deno.test("workspace promote: a first promote stopped at any step finishes when run again, and creates the workspace once", async () => {
+Deno.test("workspace promote: a first promote stopped at any step finishes when run again, with --existing only for a create whose reply was lost, and creates the workspace once", async () => {
   const steps = [
     ["workspace.create", 0, "before"],
     ["workspace.create", 0, "after"],
@@ -144,7 +143,14 @@ Deno.test("workspace promote: a first promote stopped at any step finishes when 
       assert(await recorded(p, host) !== null, where);
 
       seen = Number.NEGATIVE_INFINITY;
-      const again = sent(await p.promote(host, { existing: false }));
+      const unconfirmed = step === "workspace.create" && when === "after";
+      if (unconfirmed) {
+        assertStringIncludes(
+          refused(await p.promote(host, { existing: false }), "already_exists"),
+          "stopped before the server confirmed",
+        );
+      }
+      const again = sent(await p.promote(host, { existing: unconfirmed }));
       assertEquals(again.sent.map(({ key }) => key), ["behavior:dns"], where);
       assertEquals(
         host.requests.filter((type) => type === "workspace.create").length,

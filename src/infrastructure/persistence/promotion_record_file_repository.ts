@@ -33,12 +33,13 @@ import { atomicWriteTextFile } from "./atomic_write.ts";
 import { FileLock, type FileLockOptions } from "./file_lock.ts";
 import { getSwampConfigDir } from "./paths.ts";
 
-const SCHEMA_VERSION = 1;
+// 2 adds createPending; a file of 1 is read as one without it
+const SCHEMA_VERSION = 2;
 const FILE_NAME = "promotions.json";
 
 // strict: a key this version does not know would be lost on the next write, so adding one needs a new schema version
 const PromotionsFileSchema = z.strictObject({
-  schemaVersion: z.literal(SCHEMA_VERSION),
+  schemaVersion: z.union([z.literal(1), z.literal(SCHEMA_VERSION)]),
   records: z.array(z.strictObject({
     workspace: z.string(),
     serverAddress: z.string(),
@@ -53,8 +54,13 @@ const PromotionsFileSchema = z.strictObject({
       workflow: z.string(),
       serverWorkflowId: z.string(),
     })),
+    createPending: z.literal(true).optional(),
   })),
-});
+}).refine(
+  ({ schemaVersion, records }) =>
+    schemaVersion === SCHEMA_VERSION ||
+    records.every(({ createPending }) => createPending === undefined),
+);
 
 export type PromotionRecordLockWait = Pick<
   FileLockOptions,

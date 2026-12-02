@@ -498,7 +498,10 @@ A record is keyed by workspace name and server address. It holds:
 - the local repoId, since a name can be removed and used for another repo;
 - the name on the server;
 - the digest last sent, per item;
-- the pending pauses, described in [Schedules](#schedules).
+- the pending pauses, described in [Schedules](#schedules);
+- whether the server has confirmed the create of a workspace this record was
+  started for (`createPending`, schema version 2; a file of version 1 reads as
+  one without it).
 
 One workspace may be promoted to several servers, each with its own record.
 
@@ -554,20 +557,25 @@ only a workspace it created or one in a usable record.
    `already_exists` unless `--existing` says it is the user's. With
    `--existing` there is no S, so a difference is a conflict. `--existing` on a
    name that does not exist creates it.
-3. **Record.** Once the person says yes, the record is started empty. A
-   workspace that is gone from the server while a usable record names it is
-   created again under a new record; the old record's pending pauses are
-   carried, and settled after the send.
+3. **Record.** Once the person says yes to the plan and the create, the record
+   is started empty, its create pending. A workspace that is gone from the
+   server while a usable record names it is created again under a new record;
+   the old record's pending pauses are carried, and settled after the send.
 4. **Create.** `workspace.create` on the root. It needs `write` on
-   `workspace:<name>`. A refusal puts the replaced record back. A create whose
-   reply was lost keeps the record, and the next run's `workspace.get` decides.
+   `workspace:<name>`. Its reply confirms the create in the record. A refusal
+   puts the replaced record back. A create whose reply was lost keeps the record
+   pending: the next run creates the workspace if the server has none, and
+   otherwise refuses it as `already_exists` without `--existing`, since another
+   user may have created the name in between.
 5. **Resume.** `workspace.resume` on the root, which needs `admin`. A caller
    with `read` and `write` and no `admin` stops here with
    `workspace_not_started`. The message names the command an admin runs, and the
    record is kept, so the same command carries on after the admin has run it.
    Starting a workspace runs its code as the host's user, so `write` alone does
-   not start one. A workspace in the record that is suspended is resumed the
-   same way.
+   not start one. A workspace in the record that is suspended is started the
+   same way once the person says yes to starting it, since its serve must run
+   before the plan can be drawn; `--yes` answers, and a no sends nothing and
+   exits 0. A dry run starts nothing, and says that a promote would.
 6. **Wait** until `workspace.get` reports ready, polled each second within 180
    s, longer than the host's own ready timeout and rescan, so the host reports
    ready or failed first. Starting, restarting and no state yet keep waiting.
@@ -578,7 +586,8 @@ only a workspace it created or one in a usable record.
    equal the one asked about.
 
 The record is written before step 4, so a promote that stops anywhere continues
-from what the server reports. Each step asks the server first: an existing
+from what the server reports, and needs `--existing` only after a create whose
+reply it never saw. Each step asks the server first: an existing
 workspace in the record is not created again, a running one is not resumed.
 
 A host on the user's own machine shares the workspace registry, so a workspace
@@ -655,8 +664,8 @@ not promise it.
 `swamp workspace promote <workspace> --server <host address>` with `--name`,
 `--existing`, `--dry-run`, `--send <item>` and `--drop-pause <workflow>`, log
 and json output. `--dry-run` shows the diff and sends nothing. Without it the
-command shows the diff and asks before it writes, a create included, and `--yes`
-answers. Progress through create, resume and the wait is one line each in log
+command shows the diff and asks before it writes, a create included, and before
+it starts a suspended workspace in the record, and `--yes` answers. Progress through create, resume and the wait is one line each in log
 mode; the json reply carries `creates`, `created` and `resumed`.
 
 The command opens one connection to the host and one to the workspace's serve,
@@ -893,13 +902,13 @@ Each item is one lab issue and one PR. Each leaves `main` working.
 - A dependency that is not sent, such as one removed there and not named by
   `--send`, loses the version pinned here: pulling what depends on it installs
   the latest.
-- A create whose reply is lost keeps the record. If another user's create had
-  won the name in between, the next run takes that workspace as this repo's, and
-  only the server's grants stop a send to it.
+- A create whose reply is lost, and that the server did make, needs
+  `--existing` on the next run, since a pending record cannot tell this repo's
+  create from another user's.
 - Two first promotes of one workspace to one server at once start the same
-  empty record. The one whose create is refused cannot tell the other's start
-  from its own and may remove it; the other's next record write then fails, and
-  its next run asks for `--existing`.
+  pending record. The one whose create is refused cannot tell the other's start
+  from its own and may remove it; the other's confirm then fails, and its next
+  run asks for `--existing`.
 - A host on this machine reached by a LAN address is not recognised as one. Its
   workspace of the same name is still a repo its user registered and needs
   `--existing`.
