@@ -370,5 +370,29 @@
     "guide": "serve",
     "answerable_from_guide": false,
     "note": "host.yaml keys are in host.md"
+  },
+  {
+    "query": "Should I join two behaviors' data in a CEL expression or in a behavior method?",
+    "guide": "data",
+    "answerable_from_guide": true,
+    "note": "Combining data from several behaviors section"
+  },
+  {
+    "query": "For a one-off question, how do I combine two behaviors' data without writing a method?",
+    "guide": "data",
+    "answerable_from_guide": true,
+    "note": "Combining data section — data query --json piped through jq"
+  },
+  {
+    "query": "Show me the TypeScript for a behavior method that groups one behavior's records by another behavior's team data and the workflow that reads it",
+    "guide": "data",
+    "answerable_from_guide": false,
+    "note": "template lives in references/joins.md"
+  },
+  {
+    "query": "My workflow's forEach needs tickets grouped by their assignee's team from another behavior; where should that grouping happen?",
+    "guide": "workflow",
+    "answerable_from_guide": true,
+    "note": "Workflow Creation Rules — join data in a method"
   }
 ]

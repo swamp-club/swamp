@@ -138,6 +138,10 @@ so existing extensions need no change.
 
 8. Only create a new extension if nothing fits.
 
+A behavior that only combines data your repo already holds (see
+[joins.md](../data/references/joins.md)) calls no external service: skip the
+registry search and write it.
+
 Trusted collectives auto-resolve on first use. Only `@swamp/*` is trusted by
 default; trust others explicitly with `swamp extension trust add <collective>`
 (`swamp extension trust list` shows which).

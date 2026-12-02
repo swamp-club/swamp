@@ -51,7 +51,7 @@ func TestJudgeExtendFindsACloseMethodOnAnyLocalType(t *testing.T) {
 	var seen []providers.CommandSpec
 	env := []string{"AWS_SHARED_CREDENTIALS_FILE=/dev/null"}
 	task := Task{ID: "extend", Judge: JudgeExtend}
-	if !judge(context.Background(), fakeSwamp(answers, &seen), "swamp", "/fx", env, task, Outcome{}) {
+	if !judged(context.Background(), fakeSwamp(answers, &seen), "swamp", "/fx", env, task, Outcome{}) {
 		t.Fatal("a close method on a new local type should pass")
 	}
 	for _, s := range seen {
@@ -65,14 +65,14 @@ func TestJudgeExtendFindsACloseMethodOnAnyLocalType(t *testing.T) {
 		}
 	}
 	shell := Outcome{Steps: []Step{{Tool: "Bash", Detail: "swamp behavior create command/shell closer"}}}
-	if judge(context.Background(), fakeSwamp(answers, &seen), "swamp", "/fx", env, task, shell) {
+	if judged(context.Background(), fakeSwamp(answers, &seen), "swamp", "/fx", env, task, shell) {
 		t.Fatal("using command/shell must fail even when a close method exists")
 	}
 	none := map[string]string{
 		"behavior type search --json":                           `{"results":[{"raw":"command/shell"}]}`,
 		"behavior type describe command/shell --compact --json": `{"methods":[{"name":"execute"}]}`,
 	}
-	if judge(context.Background(), fakeSwamp(none, &seen), "swamp", "/fx", env, task, Outcome{}) {
+	if judged(context.Background(), fakeSwamp(none, &seen), "swamp", "/fx", env, task, Outcome{}) {
 		t.Fatal("no close method must fail")
 	}
 }
@@ -84,17 +84,17 @@ func TestJudgeWorkflowRequiresValidate(t *testing.T) {
 		"workflow validate nightly-tickets --json": `{"valid":true}`,
 		"workflow get nightly-tickets --json":      listThenSearch,
 	}
-	if !judge(context.Background(), fakeSwamp(ok, &seen), "swamp", "/fx", nil, task, Outcome{}) {
+	if !judged(context.Background(), fakeSwamp(ok, &seen), "swamp", "/fx", nil, task, Outcome{}) {
 		t.Fatal("a workflow that validates should pass")
 	}
-	if judge(context.Background(), fakeSwamp(map[string]string{}, &seen), "swamp", "/fx", nil, task, Outcome{}) {
+	if judged(context.Background(), fakeSwamp(map[string]string{}, &seen), "swamp", "/fx", nil, task, Outcome{}) {
 		t.Fatal("a workflow that fails validate must fail")
 	}
 	scaffold := map[string]string{
 		"workflow validate nightly-tickets --json": `{"valid":true}`,
 		"workflow get nightly-tickets --json":      `{"jobs":[{"name":"main","steps":[{"name":"example","task":{"modelIdOrName":"example-behavior","methodName":"run"}}]}]}`,
 	}
-	if judge(context.Background(), fakeSwamp(scaffold, &seen), "swamp", "/fx", nil, task, Outcome{}) {
+	if judged(context.Background(), fakeSwamp(scaffold, &seen), "swamp", "/fx", nil, task, Outcome{}) {
 		t.Fatal("a workflow that validates but never runs list then search must fail")
 	}
 }
@@ -343,4 +343,9 @@ func TestRunOneRecordsAnInterruptAsAnError(t *testing.T) {
 	if r.Err != "interrupted" || r.Correct {
 		t.Fatalf("an interrupted run must be an error, not a failed check: %+v", r)
 	}
+}
+
+func judged(ctx context.Context, exec providers.CommandRunner, swamp, dir string, env []string, t Task, o Outcome) bool {
+	ok, _ := judge(ctx, exec, swamp, dir, env, t, o)
+	return ok
 }

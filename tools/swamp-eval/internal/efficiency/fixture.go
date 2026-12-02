@@ -110,6 +110,48 @@ func buildSwampFixture(ctx context.Context, exec providers.CommandRunner, swamp,
 	return run("behavior", "type", "describe", "@acme/tickets", "--json")
 }
 
+// addJoinFixture adds the directory and chat behaviors and seeds the data the
+// join task combines; only that task gets them, so the read tasks' behavior
+// list is unchanged.
+func addJoinFixture(ctx context.Context, exec providers.CommandRunner, swamp, dir string) error {
+	run := func(args ...string) error {
+		res := exec(ctx, providers.CommandSpec{Name: swamp, Args: args, Dir: dir, Env: os.Environ()})
+		if res.Err != nil {
+			return fmt.Errorf("swamp %s: %v: %s", strings.Join(args, " "), res.Err, tail(res.Stderr))
+		}
+		return nil
+	}
+	for src, dst := range map[string]string{
+		"fixture/directory_behavior.ts": "extensions/models/directory.ts",
+		"fixture/chat_behavior.ts":      "extensions/models/chat.ts",
+	} {
+		if err := writeEmbedded(src, filepath.Join(dir, dst)); err != nil {
+			return err
+		}
+	}
+	for _, args := range [][]string{
+		{"behavior", "create", "@acme/directory", "people", "--json"},
+		{"behavior", "create", "@acme/chat", "chat", "--json"},
+		{"behavior", "run", "people", "sync", "--json"},
+		// every open ticket in one list record; the fixture has 179
+		{"behavior", "run", "tracker", "list", "--input", "status=open", "--input", "limit=500", "--json"},
+	} {
+		if err := run(args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// fixtureFiles are the extension files the fixture installs; anything else
+// under extensions/ was written by the agent.
+var fixtureFiles = map[string]bool{
+	"extensions/models/tickets.ts":           true,
+	"extensions/models/_lib/tickets_data.ts": true,
+	"extensions/models/directory.ts":         true,
+	"extensions/models/chat.ts":              true,
+}
+
 func buildControlFixture(dir, deno string) error {
 	for src, dst := range map[string]string{
 		"fixture/tickets_cli.ts":       "lib/tickets_cli.ts",

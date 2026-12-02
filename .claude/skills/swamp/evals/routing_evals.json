@@ -262,5 +262,20 @@
   {
     "query": "Create a workspace called edge-dns on our swamp serve host and start it",
     "expected_guide": "serve"
+  },
+  {
+    "query": "Combine the inventory behavior's instance data with the directory behavior's team data so I get a list of instances per team",
+    "expected_guide": "data",
+    "note": "joining two behaviors' data — data guide links joins.md"
+  },
+  {
+    "query": "Instead of a long CEL expression, how do I look up each ticket's team from another behavior's person records?",
+    "expected_guide": "data",
+    "note": "CEL lookup across behaviors — joins.md"
+  },
+  {
+    "query": "My data.query predicate concatenates each item's name inside a filter lambda to cross-reference two behaviors; is there a better way?",
+    "expected_guide": "data",
+    "note": "CEL join smell — joins.md"
   }
 ]

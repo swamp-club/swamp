@@ -60,12 +60,14 @@ type Config struct {
 
 // Run is one session's record in results.jsonl.
 type Run struct {
-	Arm     string  `json:"arm"`
-	Task    string  `json:"task"`
-	Rep     int     `json:"rep"`
-	Correct bool    `json:"correct"`
-	Err     string  `json:"error,omitempty"`
-	WallSec float64 `json:"wall_seconds"`
+	Arm     string `json:"arm"`
+	Task    string `json:"task"`
+	Rep     int    `json:"rep"`
+	Correct bool   `json:"correct"`
+	Err     string `json:"error,omitempty"`
+	// JudgeDetail says which of a judged task's checks held.
+	JudgeDetail string  `json:"judge_detail,omitempty"`
+	WallSec     float64 `json:"wall_seconds"`
 	Outcome
 }
 
@@ -200,6 +202,9 @@ func runOne(ctx context.Context, cfg Config, work, rendered string, j job) Run {
 		err = buildControlFixture(dir, cfg.Deno)
 	} else {
 		err = buildSwampFixture(ctx, cfg.Exec, cfg.Swamp, dir, rendered)
+		if err == nil && j.task.Judge == JudgeJoin {
+			err = addJoinFixture(ctx, cfg.Exec, cfg.Swamp, dir)
+		}
 	}
 	if err != nil {
 		r.Err = "fixture: " + err.Error()
@@ -223,7 +228,9 @@ func runOne(ctx context.Context, cfg Config, work, rendered string, j job) Run {
 	}
 	if r.Err == "" && j.task.Judge != "" {
 		// a session that ended in error fails, whatever it left behind
-		r.Correct = !r.IsError && judge(ctx, cfg.Exec, cfg.Swamp, dir, env, j.task, r.Outcome)
+		var passed bool
+		passed, r.JudgeDetail = judge(ctx, cfg.Exec, cfg.Swamp, dir, env, j.task, r.Outcome)
+		r.Correct = !r.IsError && passed
 	}
 	if ctx.Err() != nil {
 		r.Err = "interrupted"
@@ -327,6 +334,16 @@ func claudeArgs(cfg Config, j job) []string {
 		tools += ",Write,Edit"
 		allowed = append(allowed, workflowAllowed...)
 		allowed = append(allowed, writableUnder(j.dir, "workflows")...)
+	case j.task.Judge == JudgeJoin:
+		// every behavior here is a local fake, so running any of them is safe;
+		// only the judge runs the workflow
+		denied = alwaysDenied
+		tools += ",Write,Edit"
+		allowed = append(allowed, workflowAllowed...)
+		allowed = append(allowed, "Bash(swamp behavior run:*)", "Bash(swamp model method run:*)", "Bash(swamp behavior validate:*)")
+		for _, sub := range []string{"workflows", "extensions", "models"} {
+			allowed = append(allowed, writableUnder(j.dir, sub)...)
+		}
 	}
 	// User and plugin settings stay out so only the fixture's skill and
 	// instructions differ between arms.

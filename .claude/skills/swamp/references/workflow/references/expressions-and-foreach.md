@@ -196,6 +196,11 @@ through `task.inputs`. See
 [nested-workflows.md § When to Use Nested Workflows](nested-workflows.md#when-to-use-nested-workflows)
 for the full pattern.
 
+To iterate data combined from several behaviors (tickets per owning team,
+instances per VPC owner), compute the list in a behavior method and iterate its
+output; don't join inside `forEach.in` or a step input. See
+[joins.md](../../data/references/joins.md).
+
 ### forEach with Guards
 
 Guard expressions can reference `self.*`, so each forEach iteration evaluates
