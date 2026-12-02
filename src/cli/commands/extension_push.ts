@@ -259,8 +259,7 @@ export function resolveExistingVersionResponse(input: {
 /**
  * findings drop their report skeleton and remediation, which warnings.review
  * and warnings.safety already carry; repeating them would bury the summary.
- * Only dependency trust warnings with a cause, and review warnings whose rule
- * is not advisory in push, are gated.
+ * Only cause-bearing dependency trust warnings and push-gating review warnings are gated.
  */
 export function buildAcceptedWarnings(prepared: {
   safetyWarnings: SafetyIssue[];

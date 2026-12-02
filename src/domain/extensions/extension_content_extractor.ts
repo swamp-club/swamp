@@ -609,8 +609,8 @@ function modelMethodListing(content: string): MethodListing {
     return listing.result(found.sources);
   }
 
-  // an export that reaches methods only through something unreadable falls back
-  // to the first methods: { in the file, keeping only the methods it can read
+  // an export whose methods cannot be read or are absent falls back to the
+  // first methods: { in the file, keeping only the methods it can read
   const block = methodsObjectBody(content);
   if (block !== null) {
     const anywhere = new MethodListingBuilder(content);
@@ -792,7 +792,7 @@ function hasMethodShape(body: string): boolean {
 }
 
 const IDENTIFIER = /[A-Za-z_$][\w$]*/y;
-// tested on trimmed text with comments removed, so it can match only one way
+// tested on trimmed text with comments removed, so no comment can make it backtrack
 const REFERENCE_TAIL = /^(?:(?:as|satisfies)\b[\s\S]*)?;?$/;
 const STATEMENT_END = /^[ \t]*(?:(?:as|satisfies)\b[^;\n]*)?(?:;|\r?\n|$)/;
 

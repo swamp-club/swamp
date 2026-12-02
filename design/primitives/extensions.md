@@ -2074,7 +2074,8 @@ rule-wide or file-wide acceptance of a site-scoped rule is not expressible.
   It is acceptable with a file comment, since a method shared across files can
   only be listed by name, and advisory in push (`advisoryInPush` in the rule
   catalog, read by `gatesPush`): shown as non-blocking, never counted toward the
-  confirmation prompt, so a file that pushed cleanly before still does.
+  confirmation prompt. A longer listing can still newly cross a
+  `registry-listing-limit`, which does gate.
 - **Registry listing limits** (`registryListingLimitBreaches` in
   `src/domain/extensions/registry_listing_limits.ts`): the registry rejects the
   whole content metadata on the first list over one of its limits and falls
