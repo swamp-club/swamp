@@ -28,7 +28,7 @@ existing deployments get there by upgrading swamp, without editing their units,
 containers or scripts. Later stages are planned on their own once stage 1 is
 done. Each of them changes what deployments run without their owners editing
 anything, which is only safe once the swap is shown to be invisible. Stage 1
-finds the differences while trying it costs one flag.
+finds the differences while trying the host still costs only one flag.
 
 ## An experimental gate
 
@@ -123,9 +123,10 @@ Plain serve's settings split between the host and its root:
   `SERVE_ENV_MAP` variable reaches the root child as the operator set it.
 - **The root never gets the listener.** The host still starts the root with
   `--host 127.0.0.1`, `--port 0`, its own `--address` and `--trusted-hosts`, and
-  sets `SWAMP_SERVE_CERT_FILE` and `SWAMP_SERVE_KEY_FILE` empty
-  (`src/serve/host/serve_process.ts`, `src/serve/host/child_env.ts`). The host
-  terminates TLS and polls `/ready` over plain loopback HTTP.
+  `--trust-proxy`, whatever the operator set. It sets `SWAMP_SERVE_CERT_FILE`
+  and `SWAMP_SERVE_KEY_FILE` empty (`src/serve/host/serve_process.ts`,
+  `src/serve/host/child_env.ts`). The host terminates TLS and polls `/ready`
+  over plain loopback HTTP.
 - **Workspaces receive none.** A workspace child keeps today's rule.
 
 The exception covers the root of a host started by `swamp serve`, which in stage
@@ -166,9 +167,10 @@ covers systemd and launchd only.
 ## Proving parity
 
 - **A settings guarantee.** For any flags, environment and `serve.yaml`, the
-  root child's effective config equals what direct serve computes, except the
-  listener fields, which equal the host's listener. This is a property test over
-  `ServeLaunchPlan`.
+  host's listener equals the listener direct serve computes, and every other
+  field of the root child's effective config equals direct serve's. The root's
+  own listener fields are the fixed values in [Settings](#settings) and are not
+  compared. This is a property test over `ServeLaunchPlan`.
 - **A parity suite.** The same serve client checks run against a direct serve
   and a `--via-host` serve, in this repo and in `swamp-uat`. Every difference is
   fixed, or becomes a named blocker with its fix.
