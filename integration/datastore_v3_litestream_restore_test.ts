@@ -240,8 +240,9 @@ Deno.test({
       await a.send({ kind: "catchUp" });
       const zombieFiles = await a.send({ kind: "files" }) as string[];
       assertEquals(zombieFiles.length, 3);
-      const paused = a.send({ kind: "pause", ms: STALL_MS });
+      // started before the stall, which a slow Worker load could outlast
       const b = await world.machine("b");
+      const paused = a.send({ kind: "pause", ms: STALL_MS });
       await b.send({ kind: "write", commits: 1, close: true });
       assertEquals((await read(b)).commits, 3, "the takeover saw no zombie");
       await paused;

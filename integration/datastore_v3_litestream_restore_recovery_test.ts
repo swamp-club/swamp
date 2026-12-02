@@ -37,8 +37,9 @@ Deno.test({
       await a.send({ kind: "lease", ttlMs: 1_500 });
       await a.send({ kind: "write", commits: 1, close: false });
       await a.send({ kind: "catchUp" });
-      const paused = a.send({ kind: "pause", ms: STALL_MS });
+      // started before the stall, which a slow Worker load could outlast
       const b = await world.machine("b");
+      const paused = a.send({ kind: "pause", ms: STALL_MS });
       await b.send({ kind: "write", commits: 1, close: true });
       await paused;
       await assertRejects(() => a.send({ kind: "close" }));
@@ -131,8 +132,9 @@ Deno.test({
       await a.send({ kind: "write", commits: 1, close: false });
       await a.send({ kind: "catchUp" });
       const own = await a.send({ kind: "highWater" }) as number;
-      const paused = a.send({ kind: "pause", ms: STALL_MS });
+      // started before the stall, which a slow Worker load could outlast
       const b = await world.machine("b");
+      const paused = a.send({ kind: "pause", ms: STALL_MS });
       await b.send({ kind: "write", commits: 1, close: true, definition });
       await b.send({ kind: "write", commits: 1, close: true });
       await b.send({ kind: "write", commits: 1, close: true, definition });
