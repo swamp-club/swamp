@@ -2274,9 +2274,9 @@ export class SqliteReadModel implements ReadModel {
     const keptRows = (rows: readonly TouchedScope[]) =>
       rows.filter((row) =>
         marked !== undefined
-          ? live.has(row.instance) || row.instance === "" ||
-            !seen.has(row.instance) ||
-            (marked.has(row.instance) && !(dead?.has(row.instance) ?? false))
+          ? !(dead?.has(row.instance) ?? false) &&
+            (live.has(row.instance) || row.instance === "" ||
+              !seen.has(row.instance) || marked.has(row.instance))
           : dead === undefined
           ? live.has(row.instance)
           : !dead.has(row.instance)
