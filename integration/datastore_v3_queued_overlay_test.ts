@@ -19,17 +19,25 @@
 
 import { assertEquals } from "@std/assert";
 import {
+  metadata,
   MODEL_TYPE,
   modelCommit,
 } from "../src/domain/datastore_v3/v3_test_helpers.ts";
 import type { QueuedOverlay } from "../src/infrastructure/datastore_v3/sqlite_read_model.ts";
 import { createIntent, modelRef } from "../src/domain/datastore_v3/intent.ts";
-import { tombstoneOp } from "../src/domain/datastore_v3/op.ts";
+import {
+  dataVersionOp,
+  putOp,
+  tombstoneOp,
+} from "../src/domain/datastore_v3/op.ts";
+import { SOLO_NAMESPACE } from "../src/domain/data/namespace.ts";
+import type { ChunkStore } from "../src/domain/datastore_v3/chunk_store.ts";
 import { RecordKey } from "../src/domain/datastore_v3/record_key.ts";
 import {
   catalogVersions,
   fileText,
   ID,
+  intent,
   nameDir,
   PARTITION,
   pinQueued,
@@ -209,6 +217,76 @@ Deno.test("SqliteReadModel.recover: a queued delete stays unseen until it lands,
       catalog: catalogVersions(env, "b"),
     }, {
       raw: "b@1 committed",
+      latest: "1",
+      catalog: { versions: [1], latest: 1 },
+    });
+  });
+});
+
+/** a chunk the store says it holds but cannot read back, as a torn read does */
+function unreadableChunks(store: ChunkStore): ChunkStore {
+  return new Proxy(store, {
+    get(target, property, receiver) {
+      if (property === "missing") return () => Promise.resolve([]);
+      if (property === "read") {
+        return () =>
+          new ReadableStream({
+            start(controller) {
+              controller.error(new Error("chunk read failed"));
+            },
+          });
+      }
+      const value = Reflect.get(target, property, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+Deno.test("SqliteReadModel.recover: a queued entry that fails partway never leaves an existing file it would overwrite removed, and latest still names a present version (swamp-club#5331)", async () => {
+  await withCheckout(["b"], async (checkout) => {
+    const { env, root } = checkout;
+    const blob = await env.chunkStore.write(
+      SOLO_NAMESPACE,
+      utf8("b@2 queued"),
+      AbortSignal.timeout(30_000),
+    );
+    const queued = modelCommit(101, [
+      await putOp({
+        intent: intent("b", 2),
+        key: RecordKey.create(`${nameDir("b")}/latest`),
+        inline: btoa("2"),
+      }),
+      dataVersionOp({
+        key: RecordKey.create(`${nameDir("b")}/2/metadata.yaml`),
+        metadata: metadata("b", 2) as never,
+      }),
+      await putOp({
+        intent: intent("b", 2),
+        key: RecordKey.create(`${nameDir("b")}/2/raw`),
+        blob,
+      }),
+    ], { partition: PARTITION, txnId: "queued-torn" });
+    const readModel = env.openReadModel({
+      chunkStore: unreadableChunks(env.chunkStore),
+      queuedOverlay: () =>
+        Promise.resolve([{ commit: queued, foreignKeys: new Set<string>() }]),
+    });
+    try {
+      await recoverPath(readModel, {
+        since: 0,
+        admits: () => true,
+        signal: AbortSignal.timeout(30_000),
+        entry: "view_change",
+      });
+    } finally {
+      await readModel.close();
+    }
+    assertEquals({
+      raw: await fileText(root, `${nameDir("b")}/2/raw`),
+      latest: await fileText(root, `${nameDir("b")}/latest`),
+      catalog: catalogVersions(env, "b"),
+    }, {
+      raw: null,
       latest: "1",
       catalog: { versions: [1], latest: 1 },
     });

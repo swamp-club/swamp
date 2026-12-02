@@ -3237,11 +3237,18 @@ export async function closeV3Datastores(
   // the stores close.
   await withSpan("swamp.datastore.v3.close.retire_queued", {}, async () => {
     for (const { key, handle, current } of retiring) {
-      // one left undone keeps the marker, whose recovery sweeps the name
+      // one left undone keeps the marker, whose recovery sweeps the name;
+      // serve's drain may leave runs writing there, so none is swept then
       if (
-        unreachable || !current ||
+        unreachable || !current || repoState().keepMarkers ||
         await handle.retireQueuedVersions?.() !== true
       ) {
+        repoState().keptMarkers.add(key.split("\0")[0]);
+      }
+    }
+    // a landing during the closing sync queued after the list was taken
+    for (const [key, handle] of entries) {
+      if (handle.hasQueuedRetirements?.() === true) {
         repoState().keptMarkers.add(key.split("\0")[0]);
       }
     }

@@ -1293,7 +1293,7 @@ export class SqliteReadModel implements ReadModel {
     for (const { commit, foreignKeys } of queued) {
       options.signal.throwIfAborted();
       const identity = commit.partition.identity;
-      // a queued removal stays unseen until it lands, as it always was
+      // a queued removal stays unseen until it lands
       if (
         identity.kind !== "model" ||
         commit.ops.some((op) => op.kind === "tombstone")
@@ -1354,6 +1354,14 @@ export class SqliteReadModel implements ReadModel {
             throw new Error(`a chunk of ${change.key} is not cached`);
           }
         }
+        // new paths first, existing files last, so a failure before the last
+        // leaves only new files to take back
+        const targets: {
+          key: string;
+          path: string;
+          fresh: boolean;
+          content: RecordContent;
+        }[] = [];
         for (const change of writes) {
           const target = await this.#targetOf(
             namespace,
@@ -1369,16 +1377,25 @@ export class SqliteReadModel implements ReadModel {
           ) {
             continue;
           }
-          const absentDirectories = this.#paths.takeAbsent(target.path);
-          written.push({ key: change.key.toString(), path: target.path });
+          targets.push({
+            key: change.key.toString(),
+            path: target.path,
+            fresh: target.existing === undefined,
+            content,
+          });
+        }
+        targets.sort((a, b) => Number(b.fresh) - Number(a.fresh));
+        for (const { key, path, fresh, content } of targets) {
+          const absentDirectories = this.#paths.takeAbsent(path);
           await batch.write(
-            target.path,
+            path,
             "inline" in content
               ? decodeBase64(content.inline)
               : this.#chunkStore.read(ns, content.blob, options.signal),
             options.signal,
             absentDirectories === undefined ? {} : { absentDirectories },
           );
+          if (fresh) written.push({ key, path });
         }
         await batch.barrier();
       } catch (error) {
@@ -1386,7 +1403,7 @@ export class SqliteReadModel implements ReadModel {
         unavailable++;
         logger
           .debug`Could not show ${commit.txnId}, queued for serve, again after the recovery; it lands with the next writing command: ${error}`;
-        // a write already renamed into place is taken back: none or all show
+        // a new file already renamed into place is taken back
         const undo = new DurableWriteBatch();
         try {
           for (const { key, path } of written) {
