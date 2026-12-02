@@ -1289,7 +1289,10 @@ type that names a resource, and
 | `approve` | Approve or reject a workflow manual-approval gate                                                                                                                                           |
 | `signal`  | Deliver a signal to a `wait_for_signal` step of a workflow, and nothing else                                                                                                                |
 | `tag`     | Change a behavior's or workflow's tags, in addition to `write` on it                                                                                                                        |
-| `admin`   | Manage grants, groups, tokens, restricted behaviors (`--restricted-model-types`, matched in any spelling: a leading `@` is ignored; see below), and any operation on a control-plane record. Inventory reads need only `read`: see [Access resources](#access-resources) |
+| `admin`   | Manage grants, groups, tokens, restricted behaviors (`--restricted-model-types`, matched in any spelling: a leading `@` is ignored; see below), and any operation on a control-plane record |
+
+Listing token metadata and workers needs only `read`: see
+[Access resources](#access-resources).
 
 **Renaming through an edit**: `model.edit` and `workflow.edit` refuse content
 whose `name` differs from the stored one unless the request sets
@@ -1446,18 +1449,18 @@ and `authorizeRetag` in `src/serve/handlers/shared.ts`, called from the
 The `access` kind names the server's own control plane. Each name is one
 resource, so a grant can hand out one right without `access:*`:
 
-| Resource                        | `read`                                                                         | `admin`                                         |
-| ------------------------------- | ------------------------------------------------------------------------------ | ----------------------------------------------- |
-| `access:*`                      | Every `read` below                                                             | Everything, and the fallback when no grant matches |
-| `access:grant`, `access:group`  | `access.grant.list`, `access.group.list`                                        | —                                               |
-| `access:token`                  | `access.token.list`: name, principal, state, expiry and last use, never a secret | —                                               |
-| `access:worker`                 | `worker.list`, and the workers in `/api/v1/health`                              | —                                               |
-| `access:audit`                  | —                                                                              | `audit.*` requests                              |
-| `access:swamp/app-approval`     | The whole app catalog in `app.list`, read-only                                  | `app.approve`, `app.revoke`                     |
-| `access:swamp/apps/<name>`      | List and open that app                                                         | —                                               |
-| `access:swamp/federation`       | List and get members                                                           | Join tokens and member removal                  |
-| `access:swamp/extension-update` | —                                                                              | `extension.update` without `admin` on `model`   |
-| `access:swamp/<record type>`    | Decided as `admin`                                                             | That control-plane record type                  |
+| Resource                        | `read`                                                                           | `admin`                                            |
+| ------------------------------- | -------------------------------------------------------------------------------- | -------------------------------------------------- |
+| `access:*`                      | Every `read` below                                                               | Everything, and the fallback when no grant matches |
+| `access:grant`, `access:group`  | `access.grant.list`, `access.group.list`                                         | —                                                  |
+| `access:token`                  | `access.token.list`: name, principal, state, expiry and last use, never a secret | —                                                  |
+| `access:worker`                 | `worker.list`, and the workers in `/api/v1/health`                               | —                                                  |
+| `access:audit`                  | —                                                                                | `audit.*` requests                                 |
+| `access:swamp/app-approval`     | The whole app catalog in `app.list`, read-only                                   | `app.approve`, `app.revoke`                        |
+| `access:swamp/apps/<name>`      | List and open that app                                                           | —                                                  |
+| `access:swamp/federation`       | List and get members                                                             | Join tokens and member removal                     |
+| `access:swamp/extension-update` | —                                                                                | `extension.update` without `admin` on `model`      |
+| `access:swamp/<record type>`    | Decided as `admin`                                                               | That control-plane record type                     |
 
 Minting, revealing, rotating and revoking tokens, `worker.queue.list`,
 `worker.lease.list` and `worker.token.list` stay on `admin` on `access:*`:

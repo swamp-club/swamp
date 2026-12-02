@@ -246,7 +246,8 @@ approve` or the dashboard's Manage apps page. Both send `app.approve` and
 for anyone else. `read` there reviews instead of managing: `app.list` returns
 the whole catalog, approvals and problems included, with `canReview` set and
 `canManage` not, and names in `openable` the apps that viewer may open, so the
-dashboard shows Manage apps without its buttons and launches only those. The broker never
+dashboard shows Manage apps without its buttons and launches only those. The
+broker never
 exposes them. The page sends the capability key it showed, so an app that changed
 meanwhile is refused.
 

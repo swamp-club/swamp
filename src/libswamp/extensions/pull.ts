@@ -266,9 +266,9 @@ export class UnlockedDependencyRefusedError extends UserError {
     super(
       `${extension}@${version} depends on ${dependencies.join(", ")}, which ${
         dependencies.length === 1 ? "is" : "are"
-      } not installed. Updating it would add ${
+      } not installed, and this update may not add ${
         dependencies.length === 1 ? "an extension" : "extensions"
-      }, which needs admin on the model kind.`,
+      }. Pull ${extension} to install it with its dependencies.`,
     );
     this.extension = extension;
     this.dependencies = dependencies;

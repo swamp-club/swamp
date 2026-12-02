@@ -4552,7 +4552,7 @@ Deno.test(
         UnlockedDependencyRefusedError,
       );
       assertEquals(error.dependencies, [dep]);
-      assertStringIncludes(error.message, "admin on the model kind");
+      assertStringIncludes(error.message, "may not add an extension");
       assertEquals(lockfile.getEntry(parent)?.version, OLD);
       assertEquals(lockfile.getEntry(dep), null);
       assertEquals(
