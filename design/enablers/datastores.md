@@ -10769,10 +10769,16 @@ The behavior map's `model.<name>.resource` and `model.<name>.file` and
 - `analyzeExpression()` reports, as `syncDataReads`, which behaviors the
   expression reads through those readers (by name or definition id, dot or
   bracket, through `cel.bind` aliases) and which of `resource` and `file` it
-  reads. `model.<name>.execution` (run outputs) is not lazily hydrated and is
-  left out.
-- For each, the latest text resources (other content types are never read) or
-  the files of the specs read are ensured, each read once per context.
+  reads. A resource spec or instance selected by literal key
+  (`model.<name>.resource.<spec>.<instance>`) is reported as that spec or
+  instance; a computed key, or any other use of the resource map, reports the
+  whole map. `model.<name>.execution` (run outputs) is not lazily hydrated and
+  is left out.
+- For each, the latest text resources of the specs and instances read (other
+  content types are never read) or the files of the specs read are ensured,
+  each read once per context. A read of the whole map covers its specs and a
+  spec its instances; instances never ensured load from whatever is local,
+  which on a lazy datastore is no content.
 - If the behavior's maps were already loaded empty by an earlier synchronous
   read, the items whose content changed are updated in place. Records a step
   merged in during the run were written locally, so they are never changed.

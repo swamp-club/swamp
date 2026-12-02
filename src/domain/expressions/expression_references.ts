@@ -64,7 +64,12 @@ const MODEL_DEFINITION_ACCESSORS: ReadonlySet<string> = new Set([
  * hydrating datastore content must be made local before evaluation
  */
 export interface SyncDataRead {
+  /** any resource read, narrowed or not; authorization reads by behavior */
   readonly resource: boolean;
+  readonly allResources: boolean;
+  readonly resourceSpecs: ReadonlySet<string>;
+  /** spec name to the instance names read by literal key */
+  readonly resourceInstances: ReadonlyMap<string, ReadonlySet<string>>;
   readonly allFiles: boolean;
   readonly fileSpecs: ReadonlySet<string>;
 }
@@ -108,6 +113,9 @@ const GRAMMAR = new Environment({
 
 interface MutableSyncDataRead {
   resource: boolean;
+  allResources: boolean;
+  resourceSpecs: Set<string>;
+  resourceInstances: Map<string, Set<string>>;
   allFiles: boolean;
   fileSpecs: Set<string>;
 }
@@ -264,7 +272,14 @@ function addDataTarget(node: ASTNode | undefined, acc: Accumulator): void {
 function syncReadOf(name: string, acc: Accumulator): MutableSyncDataRead {
   let read = acc.syncDataReads.get(name);
   if (!read) {
-    read = { resource: false, allFiles: false, fileSpecs: new Set() };
+    read = {
+      resource: false,
+      allResources: false,
+      resourceSpecs: new Set(),
+      resourceInstances: new Map(),
+      allFiles: false,
+      fileSpecs: new Set(),
+    };
     acc.syncDataReads.set(name, read);
   }
   return read;
@@ -287,6 +302,7 @@ function addModelEntry(
   name: string | undefined,
   accessor: string | undefined,
   acc: Accumulator,
+  narrow?: (read: MutableSyncDataRead) => void,
 ): void {
   if (name === undefined) {
     acc.dataWide = true;
@@ -306,7 +322,11 @@ function addModelEntry(
   // other way in reads the resource or file maps synchronously.
   if (accessor === "execution") return;
   const read = syncReadOf(name, acc);
-  if (accessor !== "file") read.resource = true;
+  if (accessor !== "file") {
+    read.resource = true;
+    if (narrow) narrow(read);
+    else read.allResources = true;
+  }
   if (accessor !== "resource") read.allFiles = true;
 }
 
@@ -325,6 +345,68 @@ function modelEntry(
     }
   }
   return undefined;
+}
+
+function selection(
+  node: ASTNode,
+): { target: ASTNode; key: string | undefined } | undefined {
+  if (node.op === "." || node.op === ".?") {
+    const [target, field] = node.args as [ASTNode, string];
+    return { target, key: field };
+  }
+  if (node.op === "[]" || node.op === "[?]") {
+    const [target, key] = node.args as [ASTNode, ASTNode];
+    return { target, key: stringLiteral(key) };
+  }
+  return undefined;
+}
+
+/** a named behavior's resource map, model.<name>.resource in any form */
+function resourceMapOf(
+  node: ASTNode,
+  bound: ReadonlySet<string>,
+): string | undefined {
+  const sel = selection(node);
+  if (sel?.key !== "resource") return undefined;
+  return modelEntry(sel.target, bound)?.name;
+}
+
+/**
+ * Only resource.<spec> and resource.<spec>.<instance> by literal key narrow;
+ * every other use of the map reaches the whole behavior through visit, so
+ * nothing evaluation reads is left un-downloaded.
+ */
+function addNarrowResourceRead(
+  node: ASTNode,
+  bound: ReadonlySet<string>,
+  acc: Accumulator,
+): boolean {
+  const outer = selection(node);
+  if (outer?.key === undefined) return false;
+  const spec = selection(outer.target);
+  if (spec?.key !== undefined) {
+    const name = resourceMapOf(spec.target, bound);
+    if (name !== undefined) {
+      const specName = spec.key;
+      const instance = outer.key;
+      addModelEntry(name, "resource", acc, (read) => {
+        let instances = read.resourceInstances.get(specName);
+        if (!instances) {
+          instances = new Set();
+          read.resourceInstances.set(specName, instances);
+        }
+        instances.add(instance);
+      });
+      return true;
+    }
+  }
+  const name = resourceMapOf(outer.target, bound);
+  if (name === undefined) return false;
+  const specName = outer.key;
+  addModelEntry(name, "resource", acc, (read) => {
+    read.resourceSpecs.add(specName);
+  });
+  return true;
 }
 
 function visit(
@@ -355,6 +437,7 @@ function visit(
     }
     case ".":
     case ".?": {
+      if (addNarrowResourceRead(node, bound, acc)) return;
       const [target, field] = node.args as [ASTNode, string];
       if (isFree(target, "steps", bound)) {
         acc.stepTargets.add(field);
@@ -376,6 +459,7 @@ function visit(
     }
     case "[]":
     case "[?]": {
+      if (addNarrowResourceRead(node, bound, acc)) return;
       const [target, key] = node.args as [ASTNode, ASTNode];
       if (isFree(target, "steps", bound)) {
         const name = stringLiteral(key);
