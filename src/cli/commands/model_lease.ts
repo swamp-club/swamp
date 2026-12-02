@@ -52,6 +52,7 @@ import {
   releaseExplicitLease,
 } from "../../infrastructure/datastore_v3/explicit_model_leases.ts";
 import { serveUpstreamAt } from "../../infrastructure/datastore_v3/serve_upstream_registry.ts";
+import { offlineEntriesUnderCheckoutLease } from "../../infrastructure/datastore_v3/offline_lease_entries.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { modelLockKey } from "../../libswamp/datastores/lock.ts";
@@ -171,6 +172,8 @@ async function leaseDeps(
         client.close();
       }
     },
+    queuedOfflineUnder: (lockKey) =>
+      offlineEntriesUnderCheckoutLease(root, repoDir, lockKey),
     list: async () => (await readExplicitLeases(root)).map(viewOf),
   };
 }

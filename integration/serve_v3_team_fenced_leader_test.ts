@@ -81,6 +81,16 @@ import type {
   StoredCommit,
 } from "./serve_v3_team_fenced_leader_node_worker.ts";
 import { startLoadedWorker } from "./graph_worker.ts";
+import { acquireExplicitLease } from "../src/infrastructure/datastore_v3/explicit_model_leases.ts";
+import { serveUpstreamAt } from "../src/infrastructure/datastore_v3/serve_upstream_registry.ts";
+import { resetServeLeasesForTesting } from "../src/infrastructure/datastore_v3/serve_lease_registry.ts";
+import { resetLeaseRenewalsForTesting } from "../src/infrastructure/datastore_v3/serve_upstream_binding.ts";
+import { resetServeOfflineForTesting } from "../src/infrastructure/datastore_v3/serve_offline.ts";
+import {
+  resolveDatastoreForRepo,
+  v3LocationOf,
+} from "../src/cli/repo_context.ts";
+import { endCommand, withClientEnv } from "./serve_upstream_fixtures.ts";
 
 await initializeLogging({});
 
@@ -1155,5 +1165,214 @@ Deno.test({
       [],
       report,
     );
+  },
+});
+
+function jsonOf(bytes: ArrayBuffer): Record<string, unknown> {
+  try {
+    return JSON.parse(new TextDecoder().decode(bytes));
+  } catch {
+    return {};
+  }
+}
+
+function startCuttableProxy(target: () => string, aOrigin: string): {
+  readonly origin: string;
+  readonly commits: ProxiedCommit[];
+  down(): Promise<void>;
+  up(): void;
+} {
+  let server: Deno.HttpServer<Deno.NetAddr> | undefined;
+  let port = 0;
+  const commits: ProxiedCommit[] = [];
+  const proxy = {
+    origin: "",
+    commits,
+    async down() {
+      const running = server;
+      server = undefined;
+      await running?.shutdown();
+    },
+    up() {
+      server = Deno.serve(
+        { port, hostname: "127.0.0.1", onListen: () => {} },
+        async (request) => {
+          const url = new URL(request.url);
+          const origin = target();
+          const to = origin === aOrigin ? "a" : "b";
+          const body = request.body === null
+            ? undefined
+            : new Uint8Array(await request.arrayBuffer());
+          const headers = new Headers(request.headers);
+          headers.delete("host");
+          const response = await fetch(
+            `${origin}${url.pathname}${url.search}`,
+            {
+              method: request.method,
+              headers,
+              ...(body !== undefined
+                ? { body: body as Uint8Array<ArrayBuffer> }
+                : {}),
+            },
+          );
+          const bytes = await response.arrayBuffer();
+          if (request.method === "POST" && url.pathname.endsWith("/commits")) {
+            const reply = jsonOf(bytes);
+            const commit = reply.commit as { txnId?: string } | undefined;
+            const txnId = commit?.txnId;
+            commits.push({
+              to,
+              status: response.status,
+              ...(typeof reply.code === "string" ? { code: reply.code } : {}),
+              ...(txnId !== undefined ? { txnId } : {}),
+            });
+          }
+          return new Response(bytes, {
+            status: response.status,
+            headers: response.headers,
+          });
+        },
+      );
+      port = server.addr.port;
+      (proxy as { origin: string }).origin = `http://127.0.0.1:${port}`;
+    },
+  };
+  proxy.up();
+  return proxy;
+}
+
+Deno.test({
+  ...sidecar,
+  name:
+    "serve team failover (F43): an offline write the member flushes to a leader stalled past a takeover is never settled by that old leader, and the next command lands it exactly once at the new leader (swamp-club#5313)",
+  fn: async () => {
+    await withTeam(async (team) => {
+      modelRegistry.register({
+        type: team.modelType,
+        version: "2026.01.01.1",
+        methods: {
+          noop: {
+            description: "does nothing",
+            kind: "read",
+            arguments: z.object({}),
+            execute: () => Promise.resolve({}),
+          },
+        },
+      });
+      let upstream = team.aOrigin;
+      const proxy = startCuttableProxy(() => upstream, team.aOrigin);
+      try {
+        await withScratch(async (scratch: Scratch) => {
+          const client = await scratch.client("member");
+          const env = serveEnv(proxy, "alice-token");
+          const fresh = () => {
+            resetServeLeasesForTesting();
+            resetLeaseRenewalsForTesting();
+            resetServeOfflineForTesting();
+          };
+          const save = (version: number) => {
+            fresh();
+            return writeCommand(
+              scratch,
+              client,
+              env,
+              (repos) =>
+                repos.unifiedDataRepo.save(
+                  team.modelType,
+                  team.modelId,
+                  dataOf("vpc", MEMBER_DATA_ID),
+                  json({ version }),
+                ),
+            );
+          };
+          const noop = () => {
+            fresh();
+            return outcomeOf(
+              writeCommand(scratch, client, env, () => Promise.resolve()),
+            );
+          };
+          await save(1);
+          await withClientEnv(scratch, env, ["model", "lease"], async () => {
+            try {
+              const root = (await v3LocationOf(
+                await resolveDatastoreForRepo(client.repoDir),
+              ))
+                .path;
+              const serveClient = serveUpstreamAt(root)!.client();
+              try {
+                await acquireExplicitLease(
+                  root,
+                  serveClient,
+                  `data/${team.modelType.normalized}/${team.modelId.toLowerCase()}/.lock`,
+                  3_600_000,
+                  5_000,
+                  new AbortController().signal,
+                );
+              } finally {
+                serveClient.close();
+              }
+            } finally {
+              await endCommand();
+            }
+          });
+          await proxy.down();
+          await save(2);
+          const files = await memberFiles(client);
+          const queued = await outboxTxns(files);
+          assertEquals(queued.length, 1);
+          const [offlineTxn] = queued;
+
+          proxy.up();
+          const aFence = (await team.a.state()).fence!;
+          await team.a.send({ kind: "hold", stage: "confirm_replicated" });
+          const flushed = noop();
+          await waitFor(
+            async () =>
+              await team.a.send({
+                kind: "held",
+                stage: "confirm_replicated",
+              }) === true,
+            "the flushed commit to reach confirm_replicated",
+          );
+          await takeOverDuringStall(team);
+          upstream = team.bOrigin;
+          await oldLeaderSeesLoss(team);
+          await team.a.send({ kind: "release", stage: "confirm_replicated" });
+          const first = await flushed;
+          const report = () => JSON.stringify(proxy.commits, null, 2);
+          assertEquals(first, { ok: true }, report());
+          assertEquals(
+            proxy.commits.filter((commit) => commit.to === "a").at(-1)
+              ?.code,
+            "datastore_v3_writer_fenced",
+            report(),
+          );
+          // a's only 2xx was the online save before the cut
+          assertEquals(
+            proxy.commits.filter((commit) =>
+              commit.to === "a" && commit.status === 200
+            ).length,
+            1,
+            report(),
+          );
+
+          assertEquals(await noop(), { ok: true }, report());
+          assertEquals(await outboxTxns(files), [], report());
+          const bRows = await partitionRead(team.bOrigin, team);
+          assert(typeof bRows !== "string", report());
+          assertEquals(
+            bRows.filter((row) => row.txnId === offlineTxn).length,
+            1,
+            report(),
+          );
+          const landedAt = bRows.find((row) => row.txnId === offlineTxn)!;
+          const stored = await storedAt(team.b, team, landedAt.seq);
+          assert(stored!.fence! > aFence, report());
+        });
+      } finally {
+        await proxy.down();
+        modelRegistry.invalidateType(team.modelType);
+      }
+    });
   },
 });

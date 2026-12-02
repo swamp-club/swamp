@@ -80,6 +80,32 @@ Deno.test("createModelLeaseReleaseRenderer: says when the checkout held no lease
   assertStringIncludes(text, "this checkout holds none on web");
 });
 
+Deno.test("createModelLeaseReleaseRenderer: warns that changes saved offline under the released lease have not reached serve, and says how they land", () => {
+  const data = {
+    behavior,
+    lockKey: lease.lockKey,
+    released: true,
+    queuedOffline: 3,
+  };
+  const text = capture(() =>
+    createModelLeaseReleaseRenderer("log").handlers().completed({
+      kind: "completed",
+      data,
+    })
+  );
+  assertStringIncludes(text, "Lease released: web");
+  assertStringIncludes(text, "3 change(s) to web saved offline");
+  assertStringIncludes(text, "next command in this checkout that writes");
+  assertStringIncludes(text, "swamp datastore status");
+  const json = capture(() =>
+    createModelLeaseReleaseRenderer("json").handlers().completed({
+      kind: "completed",
+      data,
+    })
+  );
+  assertEquals(JSON.parse(json), data);
+});
+
 Deno.test("createModelLeaseStatusRenderer: lists each lease's state, or none", () => {
   const handlers = createModelLeaseStatusRenderer("log").handlers();
   assertStringIncludes(
