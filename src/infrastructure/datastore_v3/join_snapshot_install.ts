@@ -42,6 +42,35 @@ export const JOIN_INSTALL_MARKER = "join-install.json";
 
 const MAX_JOIN_FILE_BYTES = 1024 * 1024 * 1024;
 
+/** a part's gzip may expand this far, and never past the cap */
+const MAX_PART_EXPANSION = 64;
+const MAX_PART_BYTES = 4 * 1024 * 1024 * 1024;
+
+/** the namespaces a join may write: the default one and this copy's */
+function heldNamespaces(ports: JoinSnapshotPorts): string[] {
+  return [...new Set(["", ports.namespace])];
+}
+
+/** the manifest bounds what was sent, not what it expands to */
+function expansionCap(
+  part: string,
+  size: number,
+): TransformStream<Uint8Array, Uint8Array> {
+  const limit = Math.min(size * MAX_PART_EXPANSION, MAX_PART_BYTES);
+  let expanded = 0;
+  return new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      expanded += chunk.length;
+      if (expanded > limit) {
+        throw new Error(
+          `join snapshot part ${part} expands past ${limit} bytes`,
+        );
+      }
+      controller.enqueue(chunk);
+    },
+  });
+}
+
 export interface JoinSnapshotPorts {
   readonly client: Pick<
     ServeDatastoreClient,
@@ -195,7 +224,11 @@ async function joinOnce(
         const files = await ports.readModel.installJoin({
           stateDb: join(staging, "readModel.sqlite"),
           catalogDb: join(staging, "catalog.sqlite"),
-          files: stagedFiles(join(staging, "files.gz")),
+          files: stagedFiles(
+            join(staging, "files.gz"),
+            manifest.parts.files.size,
+          ),
+          namespaces: heldNamespaces(ports),
         }, signal);
         if (!ports.leaseCurrent()) {
           throw new Error("another writer took the copy's lease over");
@@ -203,6 +236,7 @@ async function joinOnce(
         // last: until the copy holds commits, a failure leaves a fresh join
         await ports.commitStore.installJoinCopy(
           join(staging, "commits.sqlite"),
+          heldNamespaces(ports),
         );
         ports.state.recordJoinInstalled(
           manifest.position,
@@ -290,6 +324,7 @@ async function download(
     });
     await input.readable
       .pipeThrough(new DecompressionStream("gzip"))
+      .pipeThrough(expansionCap(part, expected.size))
       .pipeTo(output.writable);
   };
   const settled = await Promise.allSettled(
@@ -305,10 +340,15 @@ async function download(
 }
 
 /** opened only once read, so an install refused before it leaves no handle */
-async function* stagedFiles(path: string): AsyncGenerator<JoinFileEntry> {
+async function* stagedFiles(
+  path: string,
+  size: number,
+): AsyncGenerator<JoinFileEntry> {
   const file = await Deno.open(path, { read: true });
   yield* readJoinFiles(
-    file.readable.pipeThrough(new DecompressionStream("gzip")),
+    file.readable
+      .pipeThrough(new DecompressionStream("gzip"))
+      .pipeThrough(expansionCap("files", size)),
     MAX_JOIN_FILE_BYTES,
   );
 }

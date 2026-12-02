@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { DatabaseSync } from "node:sqlite";
 import {
   assertEquals,
   assertNotEquals,
@@ -67,7 +68,7 @@ Deno.test("SqliteCommitStore.installJoinCopy: takes a template's commits under t
     });
     try {
       const own = copy.logId();
-      await copy.installJoinCopy(staged);
+      await copy.installJoinCopy(staged, [""]);
       assertEquals(copy.logId(), own);
       assertNotEquals(copy.logId(), templateLog);
       assertEquals(copy.lastCursor(), 2);
@@ -83,7 +84,7 @@ Deno.test("SqliteCommitStore.installJoinCopy: a copy that holds commits, or is n
     await template.append(modelCommit(1, [op(1)]));
     const staged = join(dir, "staged.sqlite");
     await copyDatabase(join(dir, "template.db"), staged, { gated: true });
-    await assertRejects(() => template.installJoinCopy(staged));
+    await assertRejects(() => template.installJoinCopy(staged, [""]));
     await template.close();
   });
 });
@@ -113,4 +114,39 @@ Deno.test("ServeUpstreamState.recordJoinInstalled: records the position and acce
     }
     return Promise.resolve();
   });
+});
+
+Deno.test("SqliteCommitStore.installJoinCopy: refuses commits of another namespace, and a schema with anything of its own", async () => {
+  for (const shape of ["namespace", "trigger"] as const) {
+    await withDir(async (dir) => {
+      const template = SqliteCommitStore.open(join(dir, "template.db"));
+      await template.append(
+        shape === "namespace"
+          ? modelCommit(1, [op(1)], { namespace: "../../elsewhere" })
+          : modelCommit(1, [op(1)]),
+      );
+      await template.close();
+      const staged = join(dir, "staged.sqlite");
+      await copyDatabase(join(dir, "template.db"), staged, { gated: true });
+      if (shape === "trigger") {
+        const db = new DatabaseSync(staged);
+        try {
+          db.exec(
+            "CREATE TRIGGER planted AFTER INSERT ON commits BEGIN SELECT 1; END",
+          );
+        } finally {
+          db.close();
+        }
+      }
+      const copy = SqliteCommitStore.open(join(dir, "copy.db"), {
+        follower: true,
+      });
+      try {
+        await assertRejects(() => copy.installJoinCopy(staged, [""]), Error);
+        assertEquals(copy.lastCursor(), 0, shape);
+      } finally {
+        await copy.close();
+      }
+    });
+  }
 });

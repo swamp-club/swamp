@@ -515,6 +515,41 @@ function copyTable(
   }
 }
 
+function assertJoinRowsBelong(
+  source: DatabaseSync,
+  namespaces: readonly string[],
+): void {
+  for (const [table, rule] of Object.entries(JOIN_INSTALL_POLICY)) {
+    if (rule !== "copy") continue;
+    const columns = new Set(
+      (source.prepare(`PRAGMA table_info("${table}")`).all() as {
+        name: string;
+      }[]).map((column) => column.name),
+    );
+    if (columns.has("namespace")) {
+      for (
+        const row of source.prepare(`SELECT DISTINCT namespace FROM "${table}"`)
+          .iterate()
+      ) {
+        const namespace = (row as { namespace: string }).namespace;
+        if (!namespaces.includes(namespace)) {
+          throw new Error(
+            `A join snapshot's read model holds namespace ${namespace}, which this checkout does not`,
+          );
+        }
+      }
+    }
+    if (columns.has("record_key")) {
+      for (
+        const row of source.prepare(`SELECT record_key FROM "${table}"`)
+          .iterate()
+      ) {
+        RecordKey.create((row as { record_key: string }).record_key);
+      }
+    }
+  }
+}
+
 export interface JoinWrite {
   readonly namespace: string;
   readonly key: string;
@@ -791,7 +826,7 @@ export class ReadModelState {
    * policy, read through a connection of its own; left incomplete under this
    * process until its files are written
    */
-  installJoinFrom(path: string): void {
+  installJoinFrom(path: string, namespaces: readonly string[]): void {
     this.#requireOpen();
     if (!this.isFresh()) {
       throw new Error(
@@ -809,6 +844,9 @@ export class ReadModelState {
         );
       }
       source.exec("BEGIN");
+      // serve's reply is untrusted: no row names another namespace or a key a
+      // commit could not, before any is copied
+      assertJoinRowsBelong(source, namespaces);
       this.#foldedKeys = undefined;
       this.#transaction(() => {
         for (const table of userTables(this.#db)) {

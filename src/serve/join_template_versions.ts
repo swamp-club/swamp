@@ -82,6 +82,14 @@ export class TemplateVersions {
     this.#now = now;
   }
 
+  /** a version still kept, current or retired, by its artifact */
+  keptOf(artifact: string): TemplateVersion | undefined {
+    for (const kept of this.#kept.values()) {
+      if (kept.version.manifest.artifact === artifact) return kept.version;
+    }
+    return undefined;
+  }
+
   currentTemplateIds(): string[] {
     return [...this.#current.keys()];
   }

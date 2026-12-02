@@ -363,3 +363,30 @@ Deno.test("joinFromSnapshot: two joins of one copy in one process, spelt apart, 
     );
   });
 });
+
+Deno.test("joinFromSnapshot: a part that expands far past what was sent is refused before anything is installed", async () => {
+  const bomb = await new Response(
+    new Blob([new Uint8Array(1024 * 1024)]).stream().pipeThrough(
+      new CompressionStream("gzip"),
+    ),
+  ).bytes();
+  await withPorts(async (ports, fakes, copyDir) => {
+    fakes.partBytes = bomb;
+    fakes.manifest = manifest({
+      parts: Object.fromEntries(
+        JOIN_SNAPSHOT_PARTS.map((part) => [
+          part,
+          { sha256: sha(bomb), size: bomb.length },
+        ]),
+      ),
+    });
+    const outcome = await joinFromSnapshot(ports, signal());
+    assertFalse(outcome.installed);
+    assert(
+      !outcome.installed && outcome.reason.includes("expands past"),
+      JSON.stringify(outcome),
+    );
+    assertEquals(fakes.calls, []);
+    assertEquals(await leftovers(copyDir), []);
+  });
+});

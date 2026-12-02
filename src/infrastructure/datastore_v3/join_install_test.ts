@@ -43,6 +43,8 @@ interface Row {
   readonly key: string;
   readonly bytes: string;
   readonly owed?: boolean;
+  /** the default namespace when absent */
+  readonly namespace?: string;
 }
 
 const OWNER = "model--command~shell--web";
@@ -54,6 +56,7 @@ const sha = (text: string) =>
 function source(dir: string, rows: readonly Row[]): {
   stateDb: string;
   catalogDb: string;
+  namespaces: readonly string[];
 } {
   const stateDb = join(dir, "source-state.sqlite");
   ReadModelState.open(stateDb).close();
@@ -62,11 +65,11 @@ function source(dir: string, rows: readonly Row[]): {
     db.exec("INSERT INTO meta (key, value) VALUES ('cursor', 7)");
     for (const row of rows) {
       db.prepare(
-        "INSERT INTO materialised_keys (namespace, record_key, owner, mark, present) VALUES ('', ?, ?, 1, 1)",
-      ).run(row.key, OWNER);
+        "INSERT INTO materialised_keys (namespace, record_key, owner, mark, present) VALUES (?, ?, ?, 1, 1)",
+      ).run(row.namespace ?? "", row.key, OWNER);
       db.prepare(
-        "INSERT INTO live_records (namespace, partition, record_key, sha256) VALUES ('', ?, ?, ?)",
-      ).run(OWNER, row.key, sha(row.bytes));
+        "INSERT INTO live_records (namespace, partition, record_key, sha256) VALUES (?, ?, ?, ?)",
+      ).run(row.namespace ?? "", OWNER, row.key, sha(row.bytes));
       if (row.owed === true) {
         db.prepare(
           "INSERT INTO owed_files (namespace, record_key, owner, mark, content) VALUES ('', ?, ?, 1, ?)",
@@ -78,15 +81,15 @@ function source(dir: string, rows: readonly Row[]): {
   }
   const catalogDb = join(dir, "source-catalog.sqlite");
   new CatalogStore(catalogDb).close();
-  return { stateDb, catalogDb };
+  return { stateDb, catalogDb, namespaces: [""] };
 }
 
 async function* entries(
-  rows: readonly { key: string; bytes: string }[],
+  rows: readonly { key: string; bytes: string; namespace?: string }[],
 ): AsyncGenerator<JoinFileEntry> {
   for (const row of rows) {
     yield {
-      namespace: "",
+      namespace: row.namespace ?? "",
       key: row.key,
       bytes: new TextEncoder().encode(row.bytes),
     };
@@ -154,7 +157,7 @@ Deno.test("SqliteReadModel.installJoin: writes the template's files as its state
 const refusals: {
   name: string;
   rows: Row[];
-  files: { key: string; bytes: string }[];
+  files: { key: string; bytes: string; namespace?: string }[];
   before?: (repoDir: string, dir: string) => Promise<void>;
 }[] = [
   {
@@ -171,6 +174,26 @@ const refusals: {
     name: "an owed file sent as a file",
     rows: [...ROWS, { key: "outputs/owed.yaml", bytes: "o", owed: true }],
     files: [...ROWS, { key: "outputs/owed.yaml", bytes: "o" }],
+  },
+  {
+    name: "a namespace that climbs out of the checkout",
+    rows: [{ key: "outputs/x.yaml", bytes: "x", namespace: "../../escape" }],
+    files: [{ key: "outputs/x.yaml", bytes: "x", namespace: "../../escape" }],
+  },
+  {
+    name: "another namespace than this checkout's",
+    rows: [{ key: "outputs/x.yaml", bytes: "x", namespace: "acme" }],
+    files: [{ key: "outputs/x.yaml", bytes: "x", namespace: "acme" }],
+  },
+  {
+    name: "a file entry in a namespace its state does not hold",
+    rows: ROWS,
+    files: [...ROWS, { key: "outputs/x.yaml", bytes: "x", namespace: "../up" }],
+  },
+  {
+    name: "an absolute key",
+    rows: [{ key: "/etc/swamp-join-escape", bytes: "x" }],
+    files: [{ key: "/etc/swamp-join-escape", bytes: "x" }],
   },
   {
     name: "a stream short of what its state shows",
@@ -233,6 +256,10 @@ for (const refusal of refusals) {
           }, signal()),
         Error,
       );
+      // nothing lands outside the checkout, whatever the snapshot named
+      for (const outside of [join(dir, "escape"), join(dir, "repo", "up")]) {
+        await assertRejects(() => Deno.lstat(outside), Deno.errors.NotFound);
+      }
     });
   });
 }
@@ -293,11 +320,11 @@ Deno.test("ReadModelState.installJoinFrom: refuses another schema and a state th
       const db = new DatabaseSync(other);
       db.exec("PRAGMA user_version = 1");
       db.close();
-      assertThrows(() => target.installJoinFrom(other));
-      target.installJoinFrom(stateDb);
+      assertThrows(() => target.installJoinFrom(other, [""]));
+      target.installJoinFrom(stateDb, [""]);
       assertEquals(target.cursor(), 7);
       assertFalse(target.isComplete());
-      assertThrows(() => target.installJoinFrom(stateDb));
+      assertThrows(() => target.installJoinFrom(stateDb, [""]));
     } finally {
       target.close();
     }

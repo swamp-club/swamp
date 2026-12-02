@@ -779,6 +779,8 @@ export interface JoinInstallSource {
   readonly stateDb: string;
   readonly catalogDb: string;
   readonly files: AsyncIterable<JoinFileEntry>;
+  /** the namespaces this checkout holds: a join writes no other */
+  readonly namespaces: readonly string[];
 }
 
 /** writes a join keeps in flight; past a few, a disk gains nothing */
@@ -1158,11 +1160,12 @@ export class SqliteReadModel implements ReadModel {
                 "this host's boot cannot be named, so unsynced files cannot be checked",
               );
             }
-            this.#state.installJoinFrom(install.stateDb);
+            this.#state.installJoinFrom(install.stateDb, install.namespaces);
             installRows.call(this.#joinCatalog, install.catalogDb);
             const files = await this.#writeJoinFiles(
               install.files,
               this.#boot,
+              install.namespaces,
               signal,
             );
             span.setAttribute(
@@ -1184,8 +1187,10 @@ export class SqliteReadModel implements ReadModel {
   async #writeJoinFiles(
     files: AsyncIterable<JoinFileEntry>,
     boot: string,
+    namespaces: readonly string[],
     signal: AbortSignal,
   ): Promise<number> {
+    const base = this.#cacheRoot("");
     const expected = new Map(
       this.#state.joinWrites().map((write) => [
         `${write.namespace}\0${write.key}`,
@@ -1243,8 +1248,14 @@ export class SqliteReadModel implements ReadModel {
           `${entry.key} does not hold its record's bytes`,
         );
       }
+      if (!namespaces.includes(entry.namespace)) {
+        throw new JoinInstallRefusedError(
+          `the join's files hold namespace ${entry.namespace}, which this checkout does not`,
+        );
+      }
       const recordKey = RecordKey.create(entry.key);
       const root = this.#cacheRoot(entry.namespace);
+      if (entry.namespace !== "") assertContainedPath(entry.namespace, base);
       const refused = refusedKeyReason(recordKey, root, this.#stateDir);
       if (
         refused !== undefined || this.#unprojected(entry.namespace, entry.key)

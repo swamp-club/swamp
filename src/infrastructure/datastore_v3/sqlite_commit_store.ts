@@ -4680,7 +4680,10 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
    * a join template's copy in place of this empty one, under this copy's own
    * log identity, writer fence and owner; a copy holding anything refuses
    */
-  installJoinCopy(temp: string): Promise<FileInstallMethod> {
+  installJoinCopy(
+    temp: string,
+    namespaces: readonly string[],
+  ): Promise<FileInstallMethod> {
     if (this.#closed) return Promise.reject(closedError());
     if (!this.#follower) {
       return Promise.reject(
@@ -4703,6 +4706,14 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
       const connection = openCommitsDatabase(temp);
       try {
         const db = connection.db;
+        // serve's reply is untrusted: exactly this store's schema, no trigger
+        // or view of its own, and no namespace this checkout does not hold
+        if (schemaOf(db) !== schemaOf(this.#db)) {
+          throw new Error(
+            "A join snapshot's commits are not in this swamp's commit store schema",
+          );
+        }
+        assertNamespacesHeld(db, namespaces);
         db.exec("BEGIN IMMEDIATE");
         try {
           db.prepare("UPDATE log_identity SET log_id = ? WHERE id = 1").run(
@@ -6684,5 +6695,39 @@ function parsedField(body: string, field: string): unknown {
       : "unreadable";
   } catch {
     return "unreadable";
+  }
+}
+
+function schemaOf(db: DatabaseSync): string {
+  return JSON.stringify(
+    db.prepare(
+      "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
+    ).all(),
+  );
+}
+
+function assertNamespacesHeld(
+  db: DatabaseSync,
+  namespaces: readonly string[],
+): void {
+  const tables = (db.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+  ).all() as { name: string }[]).map((row) => row.name);
+  for (const table of tables) {
+    const hasNamespace = (db.prepare(`PRAGMA table_info("${table}")`).all() as {
+      name: string;
+    }[]).some((column) => column.name === "namespace");
+    if (!hasNamespace) continue;
+    for (
+      const row of db.prepare(`SELECT DISTINCT namespace FROM "${table}"`)
+        .iterate()
+    ) {
+      const namespace = (row as { namespace: string }).namespace;
+      if (!namespaces.includes(namespace)) {
+        throw new Error(
+          `A join snapshot's commits hold namespace ${namespace}, which this checkout does not`,
+        );
+      }
+    }
   }
 }

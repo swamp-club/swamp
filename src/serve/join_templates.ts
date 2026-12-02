@@ -600,15 +600,10 @@ export class JoinTemplates implements JoinSnapshotSource {
     return current !== undefined && built !== undefined && built !== current;
   }
 
-  /** a part of a version built from a log serve no longer keeps */
+  /** a part of a version, current or retired, built from a log serve no longer keeps */
   #logMoved(artifact: string): boolean {
-    for (const template of this.#templates.values()) {
-      const version = this.#versions.currentOf(template.id);
-      if (version?.manifest.artifact === artifact) {
-        return this.#ofAnotherLog(version.manifest);
-      }
-    }
-    return false;
+    const version = this.#versions.keptOf(artifact);
+    return version !== undefined && this.#ofAnotherLog(version.manifest);
   }
 
   #now(): number {
