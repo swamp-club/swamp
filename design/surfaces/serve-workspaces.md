@@ -1,7 +1,7 @@
 ---
 audience: operator, maintainer
 enables: [serve]
-last-verified: 2026-11-20 @ 0323a2314
+last-verified: 2026-12-02 @ e0ddeea8c
 ---
 
 # Serve workspaces
@@ -19,6 +19,8 @@ under a workspace segment (step 17) and the switcher listing the host's
 workspaces (step 18) are built.
 It describes how one address hosts several serves, which
 [promoting a local workspace](./workspace-promotion.md) to a server assumes.
+[Serve via a host](./serve-via-host.md) plans running plain `swamp serve` as a
+host with workspaces off.
 
 ## Outcome
 
@@ -297,7 +299,9 @@ unseen by its team. Every name in `SERVE_ENV_MAP`
 it, except `SWAMP_CA_CERT`, the operator's outbound trust. The host warns at
 startup for each one it holds back. `SWAMP_SERVE_CERT_FILE` and `SWAMP_SERVE_KEY_FILE` are set empty, which
 outranks a `tls:` block in the repo's `serve.yaml`: the host terminates TLS and
-polls `/ready` over plain loopback HTTP.
+polls `/ready` over plain loopback HTTP. Planned: a host started by
+`swamp serve --via-host` passes the operator's serve settings to its root only
+([serve via a host](./serve-via-host.md#settings)).
 
 The host is one trust domain, as plain serve is: whoever starts it is trusted
 by every workspace, as plain serve's operator is trusted by its repo. Every
