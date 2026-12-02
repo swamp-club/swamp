@@ -39,10 +39,19 @@ export interface JoinSnapshotSource {
   manifestFor(
     request: JoinSnapshotRequest,
   ): Promise<JoinArtifactManifest | undefined>;
-  /** a part's file while the artifact is kept and still answers as built */
-  partFor(
+  /**
+   * a part of exactly the named artifact, kept until released; undefined when
+   * it is gone or the caller no longer answers as it was built
+   */
+  holdPart(
     request: JoinSnapshotRequest,
     artifact: string,
     part: JoinSnapshotPart,
-  ): Promise<string | undefined>;
+  ): Promise<HeldJoinPart | undefined>;
+}
+
+export interface HeldJoinPart {
+  readonly path: string;
+  /** once the part is sent or abandoned; its files may go after */
+  readonly release: () => void;
 }

@@ -216,7 +216,11 @@ export async function openMember(
   root: string,
   name: string,
   token: string,
-  options: { readonly noJoin?: boolean } = {},
+  options: {
+    readonly noJoin?: boolean;
+    /** runs once the manifest arrives, before any part is asked for */
+    readonly afterManifest?: () => Promise<void>;
+  } = {},
 ): Promise<Member> {
   const origin = new URL(server.url).origin;
   const repoDir = join(root, name);
@@ -230,7 +234,11 @@ export async function openMember(
     if (options.noJoin === true && url.pathname.includes("/join-snapshot")) {
       return Response.json({ code: "not_found" }, { status: 404 });
     }
-    return await fetch(input, init);
+    const response = await fetch(input, init);
+    if (url.pathname.endsWith("/join-snapshot") && response.ok) {
+      await options.afterManifest?.();
+    }
+    return response;
   };
   const client = () =>
     new ServeDatastoreClient({ baseUrl: origin, token, fetch: fetchFor });

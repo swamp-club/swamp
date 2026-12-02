@@ -47,7 +47,10 @@ async function joined(
   root: string,
   name: string,
   token: string,
-  options: { readonly noJoin?: boolean } = {},
+  options: {
+    readonly noJoin?: boolean;
+    readonly afterManifest?: () => Promise<void>;
+  } = {},
 ): Promise<{ state: MemberState; baseReads: number }> {
   const member: Member = await openMember(server, root, name, token, options);
   try {

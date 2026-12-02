@@ -2420,23 +2420,48 @@ class DatastoreApi {
         "artifact and part must name a join snapshot part",
       );
     }
-    const path = source === undefined ? undefined : await source.partFor(
+    const held = source === undefined ? undefined : await source.holdPart(
       await this.#joinRequest(req),
       artifact,
       part as JoinSnapshotPart,
     );
-    if (path === undefined) {
+    if (held === undefined) {
       return failure(410, "join_snapshot_gone", "That join snapshot is gone");
     }
     let file: Deno.FsFile;
     try {
-      file = await Deno.open(path, { read: true });
+      file = await Deno.open(held.path, { read: true });
     } catch (error) {
-      // evicted between the lookup and the open
+      held.release();
       if (!(error instanceof Deno.errors.NotFound)) throw error;
       return failure(410, "join_snapshot_gone", "That join snapshot is gone");
     }
-    return new Response(file.readable, {
+    // the version's files stay while this reads them, whatever ends the reply
+    const reader = file.readable.getReader();
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        try {
+          const { value, done } = await reader.read();
+          if (done) {
+            controller.close();
+            held.release();
+          } else {
+            controller.enqueue(value);
+          }
+        } catch (error) {
+          held.release();
+          controller.error(error);
+        }
+      },
+      async cancel(reason) {
+        try {
+          await reader.cancel(reason);
+        } finally {
+          held.release();
+        }
+      },
+    });
+    return new Response(body, {
       headers: { "content-type": "application/gzip" },
     });
   }
