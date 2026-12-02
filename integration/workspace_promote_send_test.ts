@@ -355,7 +355,7 @@ Deno.test("workspace promote: a pending pause of a workflow the caller may not r
       data.settledPauses.map(({ outcome, reason }) => [outcome, reason]),
       [["kept", "not_listed"]],
     );
-    assertEquals(data.pendingPauses, ["nightly"]);
+    assertEquals(data.pendingPauses, []);
     assertEquals(next.failed, false);
   });
 });

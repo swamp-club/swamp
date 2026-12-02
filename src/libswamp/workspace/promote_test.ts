@@ -836,7 +836,7 @@ Deno.test("workspacePromote: another --name starts a record, names the pauses lo
   assertEquals(fake.calls.includes("readSchedule nightly"), false);
 });
 
-Deno.test("workspacePromote: pending pauses are settled before the diff is shown, and one kept is shown with it", async () => {
+Deno.test("workspacePromote: pending pauses are settled and said before the diff is shown", async () => {
   const nightly = workflow("nightly", { schedule: "0 3 * * *" });
   for (const kept of [false, true]) {
     const fake = new FakePromotionServer([nightly]);
@@ -854,9 +854,11 @@ Deno.test("workspacePromote: pending pauses are settled before the diff is shown
       record: { kind: "found", record },
       collected: here(nightly),
     }, { existing: false });
+    const kinds = events.map(({ kind }) => kind);
+    assertEquals(kinds.indexOf("pauses") < kinds.indexOf("planned"), true);
     const planned = events.find((event) => event.kind === "planned");
     assert(planned?.kind === "planned");
-    assertEquals(planned.data.pendingPauses, kept ? ["nightly"] : []);
+    assertEquals(planned.data.pendingPauses, []);
     assertEquals(
       outcomeOf(events).settledPauses.map(({ outcome }) => outcome),
       [kept ? "kept" : "paused"],

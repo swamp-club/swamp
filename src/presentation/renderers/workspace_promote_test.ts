@@ -27,8 +27,10 @@ import type {
   PromotePlanData,
   WorkspacePromoteData,
 } from "../../libswamp/workspace/promote.ts";
+import type { SettledPause } from "../../libswamp/workspace/promotion_pauses.ts";
 import {
   createWorkspacePromoteHandlers,
+  pauseLines,
   promoteOutcomeLines,
   workspacePromoteLines,
 } from "./workspace_promote.ts";
@@ -272,6 +274,7 @@ function outcome(
   return {
     ...data([]),
     dryRun: false,
+    workspaceTarget: " --server 'https://serve.example/w/my edge'",
     declined: false,
     sent: [],
     newerThere: [],
@@ -336,7 +339,10 @@ Deno.test("promoteOutcomeLines: names what was sent, a paused schedule and what 
     newerThere: ["extension:@acme/b"],
   });
   assertStringIncludes(out, "Sent: 2\n+ workflow nightly  create");
-  assertStringIncludes(out, "its schedule is paused");
+  assertStringIncludes(
+    out,
+    "swamp workflow schedule resume nightly --server 'https://serve.example/w/my edge'",
+  );
   assertStringIncludes(out, "+ extension @acme/a  already there");
   assertStringIncludes(out, "extension:@acme/b  not sent");
   assertStringIncludes(said(), "Nothing to send.");
@@ -373,29 +379,31 @@ Deno.test("promoteOutcomeLines: a stop names the item and step, and says when th
   assertEquals(none.includes("Nothing to send"), false);
 });
 
-Deno.test("promoteOutcomeLines: says what became of each pending pause", () => {
+Deno.test("pauseLines: says what became of each pending pause", () => {
   const settled = { workflow: "nightly", reason: null, code: null } as const;
+  const lines = (s: SettledPause[], dropped: string[] = []) =>
+    stripAnsiCode(pauseLines(s, dropped).join("\n"));
   assertStringIncludes(
-    said({ settledPauses: [{ ...settled, outcome: "paused" }] }),
+    lines([{ ...settled, outcome: "paused" }]),
     "is paused now",
   );
   assertStringIncludes(
-    said({
-      settledPauses: [{
-        ...settled,
-        outcome: "kept",
-        reason: "refused",
-        code: "unauthorized",
-      }],
-    }),
+    lines([{
+      ...settled,
+      outcome: "kept",
+      reason: "refused",
+      code: "unauthorized",
+    }]),
     "not known to be paused: the server refused to show it (unauthorized)",
   );
+  assertEquals(lines([{ ...settled, outcome: "no_schedule" }]), "");
+  assertStringIncludes(lines([], ["w"]), "was dropped");
   assertEquals(
-    said({ settledPauses: [{ ...settled, outcome: "no_schedule" }] })
-      .includes("nightly"),
+    said({ settledPauses: [{ ...settled, outcome: "paused" }] }).includes(
+      "nightly",
+    ),
     false,
   );
-  assertStringIncludes(said({ droppedPauses: ["w"] }), "was dropped");
 });
 
 Deno.test("promoteOutcomeLines: names the keys the server's vaults lack, and the vaults not compared", () => {
@@ -422,17 +430,17 @@ Deno.test("promoteOutcomeLines: no text from either side reaches the terminal ra
       message: bad,
       mayHaveLanded: true,
     },
-    settledPauses: [{
-      workflow: bad,
-      outcome: "kept",
-      reason: "refused",
-      code: bad,
-    }],
-    droppedPauses: [bad],
     missingVaultKeys: [{ vault: bad, keys: [bad] }],
     uncheckedVaults: [bad],
   });
   assertEquals(hasControlCharacter(out.replaceAll("\n", "")), false);
+  const pauses = stripAnsiCode(
+    pauseLines(
+      [{ workflow: bad, outcome: "kept", reason: "refused", code: bad }],
+      [bad],
+    ).join(""),
+  );
+  assertEquals(hasControlCharacter(pauses), false);
   const planned = text(data([item({ key: bad, reason: "conflict" })], {
     refusedSends: [{ key: bad, reason: "unknown_item" }],
     pendingPauses: [bad],
@@ -446,6 +454,7 @@ Deno.test("createWorkspacePromoteHandlers: json prints the outcome once, and not
   console.log = (line: string) => lines.push(line);
   try {
     const handlers = createWorkspacePromoteHandlers("json", REPO_TARGET);
+    await handlers.pauses({ kind: "pauses", settled: [], dropped: ["w"] });
     await handlers.planned({ kind: "planned", data: data([]) });
     await handlers.pauses_lost({ kind: "pauses_lost", workflows: ["w"] });
     await handlers.completed({ kind: "completed", data: outcome() });

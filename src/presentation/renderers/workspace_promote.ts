@@ -29,6 +29,7 @@ import type {
   SendRefusalReason,
 } from "../../domain/promotion/promotion_plan.ts";
 import type { UnresolvedStepReference } from "../../domain/promotion/step_references.ts";
+import { quoteShellWord } from "../../domain/shell_word.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
 import { userErrorFromSwampError } from "../../libswamp/errors.ts";
 import type { EventHandlers } from "../../libswamp/stream.ts";
@@ -292,15 +293,25 @@ export function workspacePromoteLines(
   return lines.flat();
 }
 
-function sentLine(
+function sentLines(
   { kind, name, action, alreadyPulled, schedulePaused }: SentItem,
-): string {
+  workspaceTarget: string,
+): string[] {
   const how = alreadyPulled ? "already there" : ACTIONS[action];
-  return `${green("+")} ${kind} ${bold(shown(name))}${dim(`  ${how}`)}${
-    schedulePaused
-      ? "  its schedule is paused; resume it with swamp workflow schedule resume"
-      : ""
-  }`;
+  return [
+    `${green("+")} ${kind} ${bold(shown(name))}${dim(`  ${how}`)}${
+      schedulePaused ? "  its schedule is paused" : ""
+    }`,
+    ...(schedulePaused
+      ? [
+        dim(
+          `    resume it once the server is ready: swamp workflow schedule resume ${
+            shown(quoteShellWord(name))
+          }${shown(workspaceTarget)}`,
+        ),
+      ]
+      : []),
+  ];
 }
 
 function settledLine({ workflow, outcome, reason, code }: SettledPause) {
@@ -331,7 +342,9 @@ function stopLines(
     red(`Stopped ${STEPS[step]}${key === null ? "" : ` ${shown(key)}`}`),
     `  ${escapeControlCharactersInText(message)}`,
     ...(mayHaveLanded
-      ? ["  The server may have done it all the same; nothing is sent twice."]
+      ? [
+        "  The server may have done it all the same. This promote does not retry it, and the next one compares first.",
+      ]
       : []),
     "  What was sent stays sent. Run this again to go on.",
   ];
@@ -357,26 +370,34 @@ function vaultKeyLines(
   ];
 }
 
-/** what a promote that was not a dry run did */
-export function promoteOutcomeLines(
-  data: PromotePlanData & PromoteOutcome,
+/** what became of pending pauses, before the plan is shown */
+export function pauseLines(
+  settled: readonly SettledPause[],
+  dropped: readonly string[],
 ): string[] {
-  const key = (name: string) => bold(cyan(`${name}:`));
-  const pauses = [
-    data.settledPauses.map(settledLine)
-      .filter((line) => line !== undefined),
-    data.droppedPauses.map((workflow) =>
+  return [
+    ...settled.map(settledLine).filter((line) => line !== undefined),
+    ...dropped.map((workflow) =>
       `${yellow("!")} workflow ${
         bold(shown(workflow))
       }  its pending pause was dropped`
     ),
   ];
-  if (data.declined) return [...pauses, ["Nothing was sent."]].flat();
-  if (data.refusedSends.length > 0) return pauses.flat();
+}
+
+/** what a promote that was not a dry run did */
+export function promoteOutcomeLines(
+  data: PromotePlanData & PromoteOutcome,
+): string[] {
+  const key = (name: string) => bold(cyan(`${name}:`));
+  if (data.declined) return ["Nothing was sent."];
+  if (data.refusedSends.length > 0) return [];
   return [
-    ...pauses,
     data.sent.length > 0
-      ? [`${key("Sent")} ${data.sent.length}`, ...data.sent.map(sentLine)]
+      ? [
+        `${key("Sent")} ${data.sent.length}`,
+        ...data.sent.flatMap((item) => sentLines(item, data.workspaceTarget)),
+      ]
       : data.stopped === null
       ? ["Nothing to send."]
       : [],
@@ -405,6 +426,7 @@ export function createWorkspacePromoteHandlers(
     if (mode === "log" && lines.length > 0) writeOutput(lines.join("\n"));
   };
   return {
+    pauses: ({ settled, dropped }) => write(pauseLines(settled, dropped)),
     planned: ({ data }) => write(workspacePromoteLines(data, repoTarget)),
     pauses_lost: ({ workflows }) =>
       write([

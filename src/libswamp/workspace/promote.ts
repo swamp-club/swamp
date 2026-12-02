@@ -187,6 +187,8 @@ export interface VaultKeysMissing {
 }
 
 export interface PromoteOutcome {
+  /** what a command needs to reach the server workspace, with its leading space */
+  readonly workspaceTarget: string;
   /** the person asked said no */
   readonly declined: boolean;
   readonly sent: readonly SentItem[];
@@ -215,6 +217,12 @@ export function promoteFailed(data: WorkspacePromoteData): boolean {
 }
 
 export type WorkspacePromoteEvent =
+  /** what became of pending pauses, which happens before anything is shown */
+  | {
+    kind: "pauses";
+    settled: readonly SettledPause[];
+    dropped: readonly string[];
+  }
   /** shown before anything is sent, and before the person is asked */
   | { kind: "planned"; data: PromotePlanData }
   /** pauses that are no longer recorded anywhere */
@@ -331,16 +339,14 @@ async function* promote(
       pendingOf(here),
       pauseReason,
     );
+    if (settledPauses.length > 0 || droppedPauses.length > 0) {
+      yield { kind: "pauses", settled: settledPauses, dropped: droppedPauses };
+    }
     const first = await draw(server, here, input.send);
-    const kept = settledPauses.filter(({ outcome }) => outcome === "kept")
-      .map(({ workflow }) => workflow);
-    const planned = planData(
-      first,
-      input,
-      address,
-      pendingOf(here).filter(({ workflow }) => kept.includes(workflow)),
-    );
+    // a send has just tried each, and its outcome says why one was kept
+    const planned = planData(first, input, address, []);
     const outcome: PromoteOutcome = {
+      workspaceTarget: input.commandTargetOf(address),
       declined: false,
       sent: [],
       newerThere: [],
