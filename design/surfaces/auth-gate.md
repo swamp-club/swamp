@@ -337,7 +337,7 @@ the key, or whoami fails after a pass on one, the scopes signed into that proof
 are used instead, so a serve can start offline on its cached verification. They
 are trusted for as long as the gate trusts the proof, and never written to the
 scope cache. Without such a proof, a command that needs a scope fails with
-`scope_unverified`.
+`scope_unverified` when whoami cannot be reached.
 
 ## Telemetry
 

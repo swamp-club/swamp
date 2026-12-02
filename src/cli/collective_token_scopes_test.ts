@@ -69,7 +69,7 @@ function passOn(
   return { kind: "pass", authMode, proofScopes };
 }
 
-Deno.test("resolveCollectiveTokenScopes: an offline serve with an expired scope cache takes its scopes from the signin token it passed on", async () => {
+Deno.test("resolveCollectiveTokenScopes: an offline serve with no fresh scope cache takes its scopes from the signin token it passed on", async () => {
   const dir = await Deno.makeTempDir();
   try {
     const key = await generateTestSigningKey();
@@ -114,7 +114,8 @@ Deno.test("resolveCollectiveTokenScopes: an offline serve with an expired scope 
     assertEquals(resolved, { scopes: PROOF_SCOPES, fromLiveAnswer: false });
     assertEquals(whoami.calls, 0);
   } finally {
-    await Deno.remove(dir, { recursive: true }).catch(() => {});
+    const cleanup = Deno.remove(dir, { recursive: true });
+    await (Deno.build.os === "windows" ? cleanup.catch(() => {}) : cleanup);
   }
 });
 
