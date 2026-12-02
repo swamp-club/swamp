@@ -2408,6 +2408,12 @@ export class SqliteReadModel implements ReadModel {
             ) {
               scope.addKeyToCheck(name.namespace, key);
             }
+            // a queued file the writer removed is on no disk and in no state
+            for (const key of queued?.keysOf(name.namespace) ?? []) {
+              if (key.startsWith(`${dataNamePrefix(name)}/`)) {
+                scope.addKeyToCheck(name.namespace, key);
+              }
+            }
           }
         } else {
           // every file a commit decided where the writer wrote, whatever its
@@ -2417,6 +2423,11 @@ export class SqliteReadModel implements ReadModel {
             for (
               const key of this.#state.decidedKeysAtOrUnder(namespace, walked)
             ) {
+              scope.addKeyToCheck(namespace, key);
+            }
+          }
+          for (const key of queued?.keysOf(namespace) ?? []) {
+            if (bounded.walk.some((walked) => scopeCovers(walked, key))) {
               scope.addKeyToCheck(namespace, key);
             }
           }

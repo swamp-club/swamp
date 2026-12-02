@@ -84,6 +84,14 @@ export class PendingWrites {
     return this.#changes.get(entryKey(namespace, key));
   }
 
+  /** every key a pending entry of `namespace` changes */
+  *keysOf(namespace: string): Iterable<string> {
+    const prefix = entryKey(namespace, "");
+    for (const key of this.#changes.keys()) {
+      if (key.startsWith(prefix)) yield key.slice(prefix.length);
+    }
+  }
+
   /** whether a pending change lies under the `data/<type>/<id>/<name>` prefix */
   hasName(namespace: string, prefix: string): boolean {
     return this.#names.has(entryKey(namespace, prefix));
