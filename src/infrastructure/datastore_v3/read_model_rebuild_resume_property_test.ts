@@ -218,7 +218,8 @@ async function rebuildBoth(scenario: Scenario): Promise<{
           chunkStore,
           cacheRoot: (ns) => v3CacheRoot(repoDir, ns),
           stateDir,
-          pageSize: 3,
+          // a page applies as one batch, so it must fit under the smallest kill
+          pageSize: 1,
           clock,
           bootIdentity: () => Promise.resolve(BOOT),
           rebuildSteps: STEPS,
@@ -348,6 +349,37 @@ const commits = (min: number, max: number) =>
     maxLength: max,
   });
 
+const put = (name: string, version: number, text = "x"): Change => ({
+  put: true,
+  name,
+  version,
+  text,
+});
+const del = (name: string, version: number): Change => ({
+  put: false,
+  name,
+  version,
+});
+
+/** a tail page that once needed more counted operations than its kill allowed */
+const DENSE_TAIL_AT_SMALLEST_KILL: Scenario = {
+  head: [
+    ...Array.from({ length: 5 }, () => [put("a", 1)]),
+    [del("a", 1)],
+    [put("a", 1)],
+    [put("a", 1)],
+    [del("a", 1)],
+    ...Array.from({ length: 3 }, () => [put("a", 1)]),
+  ],
+  tail: [
+    [put("a", 3), put("a", 1)],
+    [put("a", 3, "y"), put("f", 1)],
+    [del("f", 1), put("a", 3)],
+  ],
+  stale: [],
+  kills: [12],
+};
+
 Deno.test("SqliteReadModel.recover: a full rebuild killed again and again at a short cap, with no cleanup run, finishes across the commands and leaves what one uninterrupted rebuild leaves (swamp-club#5234)", async () => {
   await fc.assert(
     fc.asyncProperty(
@@ -372,6 +404,6 @@ Deno.test("SqliteReadModel.recover: a full rebuild killed again and again at a s
         assertEquals(result.resumed, result.whole);
       },
     ),
-    { numRuns: 25 },
+    { numRuns: 25, examples: [[DENSE_TAIL_AT_SMALLEST_KILL]] },
   );
 });
