@@ -428,6 +428,28 @@ export async function exchangeAuthorizationCode(
   return { kind: "issued", record: issued.record, tokens: issued.tokens };
 }
 
+/**
+ * narrows a sign-in to what a ceiling also allows, for good: a later widening
+ * of its integration never widens it again
+ */
+export async function narrowDelegationCeiling(
+  record: DelegationRecord,
+  ceiling: Ceiling,
+): Promise<DelegationRecord> {
+  const current = Ceiling.parse(record.ceiling);
+  // by what they allow, not their bytes: an intersection can carry redundant
+  // entries, and taking the inner one whole never overflows
+  if (current.isWithin(ceiling)) return record;
+  const narrowed = ceiling.isWithin(current)
+    ? ceiling
+    : current.intersect(ceiling);
+  return {
+    ...record,
+    ceiling: narrowed.toDocument(),
+    ceilingDigest: await narrowed.digest(),
+  };
+}
+
 export type RotateOutcome =
   | {
     readonly kind: "rotated";

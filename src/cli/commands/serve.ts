@@ -6812,6 +6812,7 @@ export const serveCommand = new Command()
     let enableInternalApi = merged.enableInternalApi;
     let mcpEnabled = merged.mcp;
     let mcpOAuthPolicy = McpOAuthClientPolicy.parse(merged.mcpOAuth);
+    let applyMcpOAuthPolicy = (): Promise<void> => Promise.resolve();
     const serverStartedAt = Date.now();
     setTokenRefusalNodeState(() => ({
       uptimeSeconds: Math.round((Date.now() - serverStartedAt) / 1000),
@@ -6989,6 +6990,12 @@ export const serveCommand = new Command()
                   : undefined,
               )
               : scheduler.turnOff(),
+        });
+      }
+      if (applied.includes("mcpOAuth")) {
+        followUps.push({
+          name: "Narrowing MCP apps' integrations to the allowlist",
+          run: () => applyMcpOAuthPolicy(),
         });
       }
       const add = (followUp: ReloadFollowUp | undefined) => {
@@ -7591,6 +7598,7 @@ export const serveCommand = new Command()
         instanceId: connectionCtx.instanceId,
       },
     });
+    applyMcpOAuthPolicy = () => mcpOAuthRoute.applyPolicy();
     const mcpRoute = createMcpRoute({
       ctx: connectionCtx,
       enabled: () => mcpEnabled,
@@ -7607,6 +7615,8 @@ export const serveCommand = new Command()
             sourceIp,
             ingress: "mcp",
             ...(audience !== undefined ? { audience } : {}),
+            oauthClientAllowed: (integrationId) =>
+              mcpOAuthPolicy.holdsIntegration(integrationId),
             resolvedUserNames: connectionCtx.resolvedUserNames,
             onUsernamesResolved: rememberTokenUsernames,
           },
@@ -10052,6 +10062,8 @@ export const serveCommand = new Command()
           // a new fence: followers wait for this leader's own release
           policyReleasePublisher?.offer(policySnapshotLoader.release());
           await scheduler.atLead();
+          // this node's allowlist may be narrower than the last leader's
+          await applyMcpOAuthPolicy();
         },
         // a node that lost the lead stops as a shutdown does, leaving queued
         // webhook runs pending for the leader and exiting 75 so its supervisor
@@ -10663,6 +10675,9 @@ export const serveCommand = new Command()
           ),
       });
     }
+    // before listening, so a serve restarted with a narrower allowlist never
+    // answers an existing sign-in with the wider ceiling
+    if (!shuttingDown && !isFollowing()) await applyMcpOAuthPolicy();
     if (!shuttingDown) {
       try {
         server ??= listen();

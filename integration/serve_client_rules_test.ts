@@ -55,7 +55,7 @@ const NO_CALLER_CREDENTIAL = [
   "src/serve/device_auth_handler.ts#1",
   "src/serve/dispatch_secret_loads.ts#1",
   "src/serve/handlers/shared.ts#4",
-  "src/serve/mcp/oauth/oauth_route.ts#2",
+  "src/serve/mcp/oauth/oauth_route.ts#3",
   "src/serve/sign_in_code_redeem_handler.ts#1",
   "src/serve/trigger_audit.ts#1",
   "src/serve/trigger_audit.ts#2",

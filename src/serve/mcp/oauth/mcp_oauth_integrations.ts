@@ -20,17 +20,29 @@
 import type { Ceiling } from "../../../domain/access/ceiling.ts";
 import {
   type McpOAuthClientEntry,
+  type McpOAuthClientPolicy,
   mcpOAuthIntegrationId,
 } from "../../../domain/access/mcp_oauth_client_policy.ts";
+import { getSwampLogger } from "../../../infrastructure/logging/logger.ts";
 import { generateIntegrationCredential } from "../../../domain/access/integration_credential.ts";
 import type { Integration } from "../../../domain/models/access/integration_model.ts";
 import type { IntegrationStanding } from "../../../domain/access/integration_directory.ts";
+
+const logger = getSwampLogger(["serve", "mcp", "oauth"]);
 
 export interface McpOAuthIntegrationStore {
   read(id: string): Promise<Integration | null>;
   createIfAbsent(
     integration: Integration,
   ): Promise<{ kind: "created" | "existing"; integration: Integration }>;
+  narrowMcpCeiling(
+    id: string,
+    entryName: string,
+    ceiling: Ceiling,
+  ): Promise<
+    | { kind: "narrowed"; integration: Integration }
+    | { kind: "unchanged" | "not_owned" | "absent" }
+  >;
 }
 
 export interface McpOAuthIntegrationsDeps {
@@ -38,6 +50,7 @@ export interface McpOAuthIntegrationsDeps {
   readonly standingOf: (id: string) => IntegrationStanding;
   readonly now?: () => number;
   readonly onCreated?: (integration: Integration) => void;
+  readonly onNarrowed?: (integration: Integration) => void;
 }
 
 export type EnsuredIntegration =
@@ -60,6 +73,38 @@ export class McpOAuthIntegrations {
 
   constructor(deps: McpOAuthIntegrationsDeps) {
     this.#deps = deps;
+  }
+
+  /**
+   * narrows each entry's integration to the entry's ceiling as the allowlist
+   * has it now, which every existing sign-in meets at its next request; a
+   * failure is logged and left for the next call
+   */
+  async applyPolicy(policy: McpOAuthClientPolicy): Promise<void> {
+    for (const entry of policy.entries) {
+      await this.narrowTo(entry, policy.ceilingOf(entry));
+    }
+  }
+
+  async narrowTo(entry: McpOAuthClientEntry, ceiling: Ceiling): Promise<void> {
+    const id = mcpOAuthIntegrationId(entry.name);
+    try {
+      const out = await this.#deps.store.narrowMcpCeiling(
+        id,
+        entry.name,
+        ceiling,
+      );
+      if (out.kind === "narrowed") this.#deps.onNarrowed?.(out.integration);
+    } catch (error) {
+      logger.error(
+        "Could not narrow integration {id} to the allowlist entry {entry}, so its sign-ins keep the wider ceiling until the next reload or refresh: {error}",
+        {
+          id,
+          entry: entry.name,
+          error: error instanceof Error ? error.message : String(error),
+        },
+      );
+    }
   }
 
   async ensure(

@@ -91,6 +91,8 @@ export interface TokenAuthAuditContext {
   readonly ingress?: string;
   /** the resource an MCP sign-in's token is bound to; only /mcp passes one */
   readonly audience?: string;
+  /** whether an MCP sign-in's app is still on this node's allowlist */
+  readonly oauthClientAllowed?: (integrationId: string) => boolean;
   readonly resolvedUserNames?: Readonly<Record<string, string>>;
   readonly onUsernamesResolved?: UsernamesResolved;
 }
@@ -425,6 +427,7 @@ export async function authenticateServerToken(
       authDeps?.delegations ?? delegationLookupFor(repoContext),
       authDeps?.now?.() ?? Date.now(),
       auditContext?.audience,
+      auditContext?.oauthClientAllowed,
     );
     if (!delegated.ok) return delegated;
     if (admission !== null) {

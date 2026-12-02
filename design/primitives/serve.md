@@ -118,7 +118,7 @@ without it the default file is optional.
 | `--hot-reload` | — | `false` | Makes SIGHUP reload even when serve runs on a terminal (a serve not on a terminal reloads on SIGHUP anyway), and an extension pull, update, install or rm made through serve reloads it (swamp-club#3594); `swamp serve reload --server` works without it; not supported on Windows |
 | `--enable-internal-api` | `SWAMP_ENABLE_INTERNAL_API` | `false` | Exposes `/internal/runs` (`limit` default 100, clamped 1–10 000) |
 | `--mcp` / `mcp` | `SWAMP_MCP` | `false` | Answers MCP clients at `/mcp`; refused with `--auth-mode none`. See [mcp](../surfaces/mcp.md) |
-| `mcp-oauth` | — | built-in apps | serve.yaml only: the MCP client allowlist and default ceiling for OAuth sign-in. See [OAuth for MCP clients](../enablers/access-control.md#oauth-for-mcp-clients) |
+| `mcp-oauth` | — | built-in apps | serve.yaml only: the MCP client allowlist and default ceiling for OAuth sign-in. Changes on reload, and narrowing or removing an app reaches its existing sign-ins. See [OAuth for MCP clients](../enablers/access-control.md#oauth-for-mcp-clients) |
 | `--remote-only` | `SWAMP_REMOTE_ONLY` | `false` | User steps run only on workers |
 | `--reuse-port` | `SWAMP_REUSE_PORT` | `false` | Listens with `SO_REUSEPORT` and opens the port only once startup completes, so a new process can start beside the old one. Only Linux lets two processes share the port: elsewhere serve warns at startup, and a second serve beside the first fails before startup does any work. On Linux both processes must run as the same user, or the second fails the same way. Set at startup, not on reload (see Rolling restart) |
 | `--dashboard` | `SWAMP_DASHBOARD` | `false` | Serves `/dashboard/*` when the build embeds the SPA |

@@ -308,3 +308,12 @@ Deno.test("McpOAuthClientPolicy.parse: refuses what it cannot honour", () => {
     assertThrows(() => McpOAuthClientPolicy.parse(raw), Error, message);
   }
 });
+
+Deno.test("McpOAuthClientPolicy.holdsIntegration: names only the integrations of entries it lists", () => {
+  const policy = McpOAuthClientPolicy.parse({
+    clients: [{ builtin: "claude" }],
+  });
+  assertEquals(policy.holdsIntegration("mcp-claude"), true);
+  assertEquals(policy.holdsIntegration("mcp-codex"), false);
+  assertEquals(policy.holdsIntegration("claude"), false);
+});

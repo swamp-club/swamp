@@ -584,10 +584,30 @@ ending and audit are the delegation rules above.
   `mcp-oauth.default-ceiling` (every workflow action on `workflow:*`, which
   covers every MCP tool, read and write), marked as its own. An operator's
   integration under that ID is never taken over. Revoking the integration stops
-  the app; removing the entry refuses its refreshes (`client_not_allowed`). Each
-  sign-in asks for the entry's ceiling as the allowlist has it now, so narrowing
-  it applies at once; one wider than the integration's is refused until the
-  operator widens the integration.
+  the app. Each sign-in asks for the entry's ceiling as the allowlist has it
+  now; one wider than the integration's is refused until the operator widens
+  the integration.
+- **Changing an entry reaches existing sign-ins.** Every request is held to
+  both the sign-in's ceiling and the integration's live one. So when a reload
+  narrows an entry's `ceiling` or `default-ceiling`, serve narrows integration
+  `mcp-<entry>` to what both allow (`integration.mcp_narrowed`), and every
+  existing sign-in sees only that at its next request. Serve does the same at
+  startup, whether or not `/mcp` is on. Each refresh also narrows the sign-in's
+  own ceiling for good, and writes the integration's narrowing if a reload
+  failed to. Serve never widens: widening an entry changes neither the
+  integration nor any sign-in, and new sign-ins are refused until the operator
+  runs `swamp access integration ceiling`. Removing an entry refuses its
+  refreshes (`client_not_allowed`), and its access tokens at `/mcp` with the
+  same 401 an ended sign-in gets. The sign-ins are not ended, so listing the
+  entry again restores them. In a team only the leader writes the integration
+  (at a reload, at startup and on taking the lead), and followers take it by
+  replication. Each node checks removal against its own `serve.yaml`, so a
+  follower that still lists the entry answers that app's reads until its
+  access token expires (an hour). One limit: when what both ceilings allow
+  needs more than a ceiling's 100 entries, serve can't write it to the
+  integration. It logs an error at each attempt, and an existing sign-in is
+  narrowed to the entry's ceiling only at its next refresh, so its current
+  access token keeps the wider ceiling for up to an hour.
 - **One delegation per sign-in.** The external identity is platform `mcp`, the
   integration, and a random user, so two devices or two members never replace
   each other's sign-in.

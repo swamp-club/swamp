@@ -231,6 +231,29 @@ export class Ceiling {
     );
   }
 
+  /**
+   * exact: with a wildcard only at the end, two selectors either cover one
+   * another or match nothing in common
+   */
+  intersect(other: Ceiling): Ceiling {
+    const entries: CeilingEntry[] = [];
+    for (const mine of this.#entries) {
+      const own = this.#selectors.get(mine.resource)!;
+      for (const theirs of other.#entries) {
+        const their = other.#selectors.get(theirs.resource)!;
+        const resource = selectorCovers(own, their)
+          ? theirs.resource
+          : selectorCovers(their, own)
+          ? mine.resource
+          : undefined;
+        if (resource === undefined) continue;
+        const actions = mine.actions.filter((a) => theirs.actions.includes(a));
+        if (actions.length > 0) entries.push({ actions, resource });
+      }
+    }
+    return Ceiling.parse({ version: CEILING_FORMAT_VERSION, ceiling: entries });
+  }
+
   async digest(): Promise<string> {
     const bytes = await crypto.subtle.digest(
       "SHA-256",

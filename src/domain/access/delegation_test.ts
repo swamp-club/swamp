@@ -36,6 +36,7 @@ import {
   foldConsent,
   holdDelegation,
   issueDelegationTokens,
+  narrowDelegationCeiling,
   recordApproval,
   recordClubEnd,
   recordRetiredLinkEnd,
@@ -49,6 +50,7 @@ import {
   type DelegationRecord,
   DelegationSchema,
 } from "../models/access/delegation_model.ts";
+import { Ceiling } from "./ceiling.ts";
 import {
   consentedRecord,
   PERSON,
@@ -614,4 +616,42 @@ Deno.test("redeemFolded: a relink not redeemed within the window lapses, and dro
   const dropped = dropExpiredRedeem(folded, late);
   assertEquals(dropped.pendingRedeem, undefined);
   assertEquals(dropped.tokens, target.tokens);
+});
+
+Deno.test("narrowDelegationCeiling: narrows the ceiling and its digest, and returns the record itself when nothing narrows", async () => {
+  const record = await issuedRecord();
+  const deploy = Ceiling.parse({
+    version: 1,
+    ceiling: [{ actions: ["read"], resource: "workflow:deploy" }],
+  });
+  const current = Ceiling.parse(record.ceiling);
+  const narrowed = await narrowDelegationCeiling(record, deploy);
+  DelegationSchema.parse(narrowed);
+  const expected = current.intersect(deploy);
+  assert(!expected.equals(current), "the fixture must be wider than deploy");
+  assertEquals(narrowed.ceiling, expected.toDocument());
+  assertEquals(narrowed.ceilingDigest, await expected.digest());
+  assertEquals(narrowed.tokens, record.tokens);
+  assert(await narrowDelegationCeiling(record, current) === record);
+  assert(
+    await narrowDelegationCeiling(narrowed, current) === narrowed,
+    "a wider ceiling never widens it",
+  );
+  const prefix = Ceiling.parse({
+    version: 1,
+    ceiling: [{ actions: ["read"], resource: "workflow:a*" }],
+  });
+  const onPrefix = { ...record, ceiling: prefix.toDocument() };
+  const same = Ceiling.parse({
+    version: 1,
+    ceiling: [
+      { actions: ["read"], resource: "workflow:a*" },
+      { actions: ["read"], resource: "workflow:ab" },
+    ],
+  });
+  assert(!prefix.intersect(same).equals(prefix));
+  assert(
+    await narrowDelegationCeiling(onPrefix, same) === onPrefix,
+    "a ceiling allowing the same, written differently, changes nothing",
+  );
 });
