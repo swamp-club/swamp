@@ -19,6 +19,7 @@
 
 // a writer's marker goes last, so a failed recovery reruns
 
+import { PendingWrites } from "../../domain/datastore_v3/pending_writes.ts";
 import { basename, dirname, join } from "@std/path";
 import { ensureDir } from "@std/fs";
 import { getSwampLogger } from "../logging/logger.ts";
@@ -465,12 +466,15 @@ export async function otherLiveWriters(
 interface Peers {
   readonly live: readonly string[];
   readonly dead: readonly string[];
+  /** every writer a marker file names, whatever its judgement */
+  readonly marked: readonly string[];
 }
 
 function peersOf(judged: readonly JudgedMarker[]): Peers {
   return {
     live: liveInstancesOf(judged),
     dead: judged.filter(isDead).map(journalInstanceOf),
+    marked: judged.map(journalInstanceOf).filter((token) => token !== ""),
   };
 }
 
@@ -630,6 +634,7 @@ async function recoverLocked(
     ],
     ...(signal === undefined ? {} : { signal }),
   });
+  const pending = await pendingWritesOf(handle);
   let removed: string[];
   try {
     removed = await handle.recoverInterruptedWriter(since, signal, {
@@ -639,6 +644,9 @@ async function recoverLocked(
       instance: journalInstanceOf(marker),
       liveInstances: live.live.filter((token) => token !== ""),
       deadInstances: live.dead,
+      ...(pending === undefined
+        ? {}
+        : { markedInstances: live.marked, pending }),
     });
     await restoreQueuedStepStarts(handle, repoDir);
   } catch (error) {
@@ -671,6 +679,19 @@ async function recoverLocked(
   }
   await Deno.remove(marker.path);
   return removed;
+}
+
+/**
+ * undefined when an entry cannot be read: what it holds is unknown, so every
+ * writer not judged gone is still waited on, as before the outbox was read
+ */
+async function pendingWritesOf(
+  handle: Partial<Pick<V3Datastore, "outbox">>,
+): Promise<PendingWrites | undefined> {
+  if (handle.outbox === undefined) return PendingWrites.none();
+  const { entries, unreadable } = await handle.outbox.entries();
+  if (unreadable.length > 0) return undefined;
+  return PendingWrites.of(entries);
 }
 
 /** the replay swept starts still queued offline; put back, never one given up */

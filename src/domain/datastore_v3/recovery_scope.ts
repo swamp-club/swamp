@@ -85,6 +85,18 @@ export function dataNamePrefix(name: CatalogNameKey): string {
   return `data/${name.type}/${name.modelId}/${name.name}`;
 }
 
+/** what the outbox has yet to land, as a recovery judges keys and names */
+export interface PendingScope {
+  readonly key: (namespace: string, key: string) => boolean;
+  /** a pending change lies under the `data/<type>/<id>/<name>` prefix */
+  readonly name: (namespace: string, prefix: string) => boolean;
+}
+
+const NOTHING_PENDING: PendingScope = {
+  key: () => false,
+  name: () => false,
+};
+
 export interface ScopedPartition {
   readonly namespace: string;
   readonly partition: PartitionKey;
@@ -110,15 +122,19 @@ export class RecoveryScope {
     string,
     { namespace: string; key: string; path: string }
   >();
+  readonly #pending: PendingScope;
+  readonly #pendingKeys = new Map<string, Set<string>>();
   #unscopable: string | undefined;
   #left = false;
 
   constructor(
     kept: (namespace: string, key: string) => boolean = () => false,
     ownedByDead: (namespace: string, key: string) => boolean = () => true,
+    pending: PendingScope = NOTHING_PENDING,
   ) {
     this.#kept = kept;
     this.#ownedByDead = ownedByDead;
+    this.#pending = pending;
   }
 
   /**
@@ -134,6 +150,13 @@ export class RecoveryScope {
       ) {
         this.#left = true;
       }
+      return true;
+    }
+    // queued offline writes the dead writer never touched stay as they are
+    if (
+      this.#pending.name(name.namespace, prefix) &&
+      !this.#ownedByDead(name.namespace, prefix)
+    ) {
       return true;
     }
     let partition: PartitionKey;
@@ -168,6 +191,10 @@ export class RecoveryScope {
       if (this.#ownedByDead(namespace, key)) this.#left = true;
       return;
     }
+    if (this.#pending.key(namespace, key)) {
+      this.#addPendingKey(namespace, key);
+      return;
+    }
     let keys = this.#check.get(namespace);
     if (keys === undefined) this.#check.set(namespace, keys = new Set());
     keys.add(key);
@@ -180,11 +207,22 @@ export class RecoveryScope {
       if (this.#ownedByDead(namespace, key)) this.#left = true;
       return;
     }
+    if (this.#pending.key(namespace, key)) {
+      this.#addPendingKey(namespace, key);
+      return;
+    }
     this.#remove.set(JSON.stringify([namespace, key]), {
       namespace,
       key,
       path,
     });
+    this.#touchNameOf(namespace, key);
+  }
+
+  #addPendingKey(namespace: string, key: string): void {
+    let keys = this.#pendingKeys.get(namespace);
+    if (keys === undefined) this.#pendingKeys.set(namespace, keys = new Set());
+    keys.add(key);
     this.#touchNameOf(namespace, key);
   }
 
@@ -264,6 +302,16 @@ export class RecoveryScope {
     let count = 0;
     for (const keys of this.#check.values()) count += keys.size;
     return count;
+  }
+
+  /**
+   * keys a pending entry wrote: one the read model applied is put back to that,
+   * any other to the bytes the entry will land
+   */
+  pendingKeys(): { readonly namespace: string; readonly keys: string[] }[] {
+    return [...this.#pendingKeys]
+      .map(([namespace, keys]) => ({ namespace, keys: [...keys].sort() }))
+      .sort((a, b) => compare(a.namespace, b.namespace));
   }
 
   removals(): {
