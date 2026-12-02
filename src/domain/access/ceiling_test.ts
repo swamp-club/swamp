@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertThrows } from "@std/assert";
+import { assert, assertEquals, assertThrows } from "@std/assert";
 import { Ceiling, ceilingWithin, MAX_CEILING_ENTRIES } from "./ceiling.ts";
 
 function ceiling(
@@ -222,4 +222,42 @@ Deno.test("ceilingWithin: an exact selector does not cover a wildcard that start
     ),
     false,
   );
+});
+
+Deno.test("Ceiling.intersect: keeps the narrower selector and the shared actions, and drops what only one allows", () => {
+  const wide = Ceiling.parse({
+    version: 1,
+    ceiling: [
+      { actions: ["read", "run"], resource: "workflow:*" },
+      { actions: ["read"], resource: "workspace:*" },
+    ],
+  });
+  const narrow = Ceiling.parse({
+    version: 1,
+    ceiling: [
+      { actions: ["read", "approve"], resource: "workflow:deploy" },
+      { actions: ["run"], resource: "workflow:build*" },
+    ],
+  });
+  assertEquals(
+    wide.intersect(narrow).toDocument(),
+    {
+      version: 1,
+      ceiling: [
+        { actions: ["run"], resource: "workflow:build*" },
+        { actions: ["read"], resource: "workflow:deploy" },
+      ],
+    },
+  );
+  assertEquals(
+    narrow.intersect(wide).canonical(),
+    wide.intersect(narrow).canonical(),
+  );
+});
+
+Deno.test("Ceiling.intersect: disjoint selectors leave the empty ceiling", () => {
+  const a = ceiling({ actions: ["read"], resource: "workflow:a*" });
+  const b = ceiling({ actions: ["read"], resource: "workflow:b" });
+  assert(a.intersect(b).equals(Ceiling.empty()));
+  assert(a.intersect(Ceiling.empty()).equals(Ceiling.empty()));
 });

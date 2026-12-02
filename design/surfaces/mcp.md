@@ -65,6 +65,9 @@ member signs in and consents on swamp-club as themselves; see
 [OAuth for MCP clients](../enablers/access-control.md#oauth-for-mcp-clients).
 Only a serve at its own origin offers it, the root workspace of a host
 included; another workspace keeps serve tokens.
+Narrowing or removing an app on the allowlist reaches its existing sign-ins
+at their next request; see
+[Changing an entry](../enablers/access-control.md#oauth-for-mcp-clients).
 
 A token's client says how it was issued, not what presents it, so a CLI token
 used over MCP still reads `direct:cli`. MCP shows in audit as the `mcp` ingress

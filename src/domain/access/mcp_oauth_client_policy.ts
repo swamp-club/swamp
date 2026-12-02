@@ -263,6 +263,13 @@ export class McpOAuthClientPolicy {
     return this.entries.find((e) => e.name === name);
   }
 
+  /** whether an entry here holds an MCP sign-in's integration */
+  holdsIntegration(integrationId: string): boolean {
+    return this.entries.some((e) =>
+      mcpOAuthIntegrationId(e.name) === integrationId
+    );
+  }
+
   ceilingOf(entry: McpOAuthClientEntry): Ceiling {
     return entry.ceiling ?? this.defaultCeiling;
   }

@@ -47,18 +47,33 @@ class MemoryStore {
     this.records.set(integration.id, integration);
     return Promise.resolve({ kind: "created" as const, integration });
   }
+  narrowed: Array<{ id: string; entry: string; ceiling: Ceiling }> = [];
+  failFor = new Set<string>();
+  narrowMcpCeiling(id: string, entry: string, ceiling: Ceiling) {
+    this.narrowed.push({ id, entry, ceiling });
+    if (this.failFor.has(id)) return Promise.reject(new Error("lock lost"));
+    const record = this.records.get(id);
+    if (record === undefined) {
+      return Promise.resolve({ kind: "absent" as const });
+    }
+    const integration = { ...record, ceiling: ceiling.toDocument() };
+    this.records.set(id, integration);
+    return Promise.resolve({ kind: "narrowed" as const, integration });
+  }
 }
 
 function rig(standing: (id: string) => IntegrationStanding) {
   const store = new MemoryStore();
   const created: Integration[] = [];
+  const narrowed: Integration[] = [];
   const integrations = new McpOAuthIntegrations({
     store,
     standingOf: standing,
     onCreated: (i) => created.push(i),
+    onNarrowed: (i) => narrowed.push(i),
   });
   const entry = McpOAuthClientPolicy.builtIn().entryNamed("claude")!;
-  return { store, created, integrations, entry };
+  return { store, created, narrowed, integrations, entry };
 }
 
 const active = (): IntegrationStanding => ({
@@ -141,4 +156,24 @@ Deno.test("McpOAuthIntegrations.ensure: answers the integration's live ceiling, 
   const result = await integrations.ensure(entry, CEILING);
   assert(result.ok);
   assert(result.ceiling.equals(narrower));
+});
+
+Deno.test("McpOAuthIntegrations.applyPolicy: narrows every entry's integration to its ceiling, and one failure leaves the others narrowed", async () => {
+  const { store, narrowed, integrations, entry } = rig(active);
+  await integrations.ensure(entry, CEILING);
+  const deploy = Ceiling.parse({
+    version: 1,
+    ceiling: [{ resource: "workflow:deploy", actions: ["read"] }],
+  });
+  const policy = McpOAuthClientPolicy.parse({
+    "default-ceiling": deploy.toDocument(),
+  });
+  store.failFor.add("mcp-chatgpt");
+  await integrations.applyPolicy(policy);
+  assertEquals(
+    store.narrowed.map((n) => n.id),
+    policy.entries.map((e) => `mcp-${e.name}`),
+  );
+  assert(store.narrowed.every((n) => n.ceiling.equals(deploy)));
+  assertEquals(narrowed.map((i) => i.id), ["mcp-claude"]);
 });

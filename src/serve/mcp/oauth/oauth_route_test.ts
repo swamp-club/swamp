@@ -37,6 +37,7 @@ function route(enabled: boolean, audit: AuditEvent[] = []) {
     integrationStore: {
       read: () => Promise.resolve(null),
       createIfAbsent: () => Promise.reject(new Error("unused")),
+      narrowMcpCeiling: () => Promise.resolve({ kind: "absent" as const }),
     },
     audit: { emitter: { emit: (event) => audit.push(event) } },
   });

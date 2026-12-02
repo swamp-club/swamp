@@ -63,6 +63,8 @@ export interface McpOAuthRoute {
   ): Promise<Response | null>;
   /** what /mcp binds tokens to and names in its 401; null when sign-in is off */
   base(req: Request): ServeBase | null;
+  /** the leader narrows; a follower takes the records by replication */
+  applyPolicy(): Promise<void>;
 }
 
 export function createMcpOAuthRoute(deps: McpOAuthRouteDeps): McpOAuthRoute {
@@ -71,6 +73,7 @@ export function createMcpOAuthRoute(deps: McpOAuthRouteDeps): McpOAuthRoute {
     standingOf: (id) => deps.links.integrations.standingOf(id),
     now: deps.links.now,
     onCreated: (integration) => auditCreated(deps.audit, integration),
+    onNarrowed: (integration) => auditNarrowed(deps.audit, integration),
   });
   const server = new McpOAuthServer({
     enabled: deps.enabled,
@@ -87,7 +90,45 @@ export function createMcpOAuthRoute(deps: McpOAuthRouteDeps): McpOAuthRoute {
   return {
     handle: (req, sourceIp, context) => server.handle(req, sourceIp, context),
     base: (req) => deps.enabled() ? serveBaseOf(req, deps.baseUrl()) : null,
+    applyPolicy: async () => {
+      if (deps.links.followerGate?.role === "follower") return;
+      await integrations.applyPolicy(deps.policy());
+    },
   };
+}
+
+function auditNarrowed(
+  audit: McpOAuthRouteDeps["audit"],
+  integration: Integration,
+): void {
+  logger.warn(
+    "Narrowed integration {id} to its MCP allowlist entry {entry}; its existing sign-ins are narrowed at their next request",
+    { id: integration.id, entry: integration.mcpOAuthEntry ?? "" },
+  );
+  if (audit?.emitter === undefined) return;
+  try {
+    audit.emitter.emit(buildAuditEvent({
+      instanceId: audit.instanceId ?? "unknown",
+      category: "auth",
+      stage: "response",
+      outcome: "success",
+      action: "integration.mcp_narrowed",
+      resourceKind: "integration",
+      resourceName: integration.id,
+      principalKind: "integration",
+      principalId: integration.id,
+      initiatedBy: "serve",
+      client: integrationClient(integration.id),
+      sourceIp: "server",
+      requestId: crypto.randomUUID(),
+      detail:
+        `entry=${integration.mcpOAuthEntry} ceiling=${integration.ceilingDigest} previous=${integration.previousCeilingDigest}`,
+    }));
+  } catch (error) {
+    logger.warn("Failed to emit an integration audit event: {error}", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
 }
 
 function auditCreated(

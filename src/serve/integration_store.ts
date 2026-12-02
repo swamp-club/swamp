@@ -25,7 +25,9 @@ import {
   integrationDefinitionName,
   integrationModel,
   IntegrationSchema,
+  withCeiling,
 } from "../domain/models/access/integration_model.ts";
+import { Ceiling } from "../domain/access/ceiling.ts";
 import { Definition } from "../domain/definitions/definition.ts";
 import { createResourceWriter } from "../domain/models/data_writer.ts";
 import { createModelUpdated } from "../domain/events/types.ts";
@@ -44,6 +46,10 @@ export interface IntegrationStoreDeps {
   readonly confirmReplicated?: () => Promise<void>;
   readonly directory: { reload(): Promise<void> };
 }
+
+export type NarrowOutcome =
+  | { readonly kind: "narrowed"; readonly integration: Integration }
+  | { readonly kind: "unchanged" | "not_owned" | "absent" };
 
 export type CreateOutcome =
   | { readonly kind: "created"; readonly integration: Integration }
@@ -91,6 +97,52 @@ export class IntegrationStore {
     };
     next.then(cleanup, cleanup);
     return next;
+  }
+
+  /**
+   * narrows a serve-owned MCP integration to what both ceilings allow; never
+   * widens, and never writes an operator's integration or a revoked one
+   */
+  async narrowMcpCeiling(
+    id: string,
+    entryName: string,
+    ceiling: Ceiling,
+    at: Date = new Date(),
+  ): Promise<NarrowOutcome> {
+    const deps = this.#deps;
+    const name = integrationDefinitionName(id);
+    const modelId = await integrationDefinitionId(name);
+    const lock = await deps.lock(INTEGRATION_MODEL_TYPE.normalized, modelId);
+    let updated: Integration;
+    try {
+      if (lock.synced) deps.repoContext.catalogStore.invalidate();
+      const current = await this.read(id);
+      if (current === null) {
+        await lock.release();
+        return { kind: "absent" };
+      }
+      if (current.mcpOAuthEntry !== entryName || current.state !== "active") {
+        await lock.release();
+        return { kind: "not_owned" };
+      }
+      const stored = Ceiling.parse(current.ceiling);
+      const narrowed = stored.intersect(ceiling);
+      if (narrowed.equals(stored)) {
+        await lock.release();
+        return { kind: "unchanged" };
+      }
+      updated = await withCeiling(current, narrowed, at);
+    } catch (error) {
+      await lock.release();
+      throw error;
+    }
+    try {
+      await this.#inRoot(lock, () => this.#write(modelId, name, updated));
+      await deps.confirmReplicated?.();
+    } finally {
+      await deps.directory.reload();
+    }
+    return { kind: "narrowed", integration: updated };
   }
 
   async #create(integration: Integration): Promise<CreateOutcome> {

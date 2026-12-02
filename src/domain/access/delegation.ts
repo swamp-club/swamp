@@ -428,6 +428,24 @@ export async function exchangeAuthorizationCode(
   return { kind: "issued", record: issued.record, tokens: issued.tokens };
 }
 
+/**
+ * narrows a sign-in to what a ceiling also allows, for good: a later widening
+ * of its integration never widens it again
+ */
+export async function narrowDelegationCeiling(
+  record: DelegationRecord,
+  ceiling: Ceiling,
+): Promise<DelegationRecord> {
+  const current = Ceiling.parse(record.ceiling);
+  const narrowed = current.intersect(ceiling);
+  if (narrowed.equals(current)) return record;
+  return {
+    ...record,
+    ceiling: narrowed.toDocument(),
+    ceilingDigest: await narrowed.digest(),
+  };
+}
+
 export type RotateOutcome =
   | {
     readonly kind: "rotated";

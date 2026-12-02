@@ -26,6 +26,7 @@ import {
   assertMatch,
   assertStringIncludes,
 } from "@std/assert";
+import { Ceiling } from "../src/domain/access/ceiling.ts";
 import { DelegationDirectory } from "../src/domain/access/delegation_directory.ts";
 import { IntegrationDirectory } from "../src/domain/access/integration_directory.ts";
 import { pkceS256Challenge } from "../src/domain/access/delegation.ts";
@@ -101,6 +102,8 @@ async function withRig(
     directoryView?: (
       directory: DelegationDirectory,
     ) => DelegationRouteDeps["directory"];
+    /** the workflows the member's grant reads */
+    grantPattern?: string;
   } = {},
 ): Promise<void> {
   resetRateLimitState();
@@ -212,6 +215,7 @@ async function withRig(
           emitter: { emit: (event: AuditEvent) => audit.push(event) },
           ingress: "mcp",
           ...(audience !== undefined ? { audience } : {}),
+          oauthClientAllowed: (id) => policy.current.holdsIntegration(id),
         },
         {
           readToken: () => Promise.reject(new Error("no server tokens")),
@@ -224,7 +228,10 @@ async function withRig(
       grant({
         subject: { kind: "user", name: "person-1" },
         actions: ["read"],
-        resource: { kind: "workflow", pattern: "deploy" },
+        resource: {
+          kind: "workflow",
+          pattern: options.grantPattern ?? "deploy",
+        },
       }),
     ], { integrations, delegations, authMode: "oauth" });
     const mcpRoute = createMcpRoute({
@@ -1543,4 +1550,141 @@ Deno.test("mcp oauth: a confidential pre-registered app can't be signed in throu
     assertEquals(page.headers.get("location"), null);
     await page.body?.cancel();
   });
+});
+
+const DEPLOY_ONLY = {
+  version: 1,
+  ceiling: [{ resource: "workflow:deploy", actions: ["read"] }],
+};
+
+async function refreshOnce(rig: Rig, refresh: string) {
+  const rec = rig.delegations.all().find((r) =>
+    r.oauth !== undefined && r.phase === "issued"
+  )!;
+  const answer = await rig.send(
+    "POST",
+    "/oauth/token",
+    form({
+      grant_type: "refresh_token",
+      refresh_token: refresh,
+      client_id: rec.oauth!.clientId,
+    }),
+  );
+  const body = await answer.json();
+  assertEquals(answer.status, 200, JSON.stringify(body));
+  return { id: rec.id, access: body.access_token as string, body };
+}
+
+Deno.test("mcp oauth: a narrowed allowlist reaches an existing sign-in at its next request and refresh, and a removed app's token is refused until it is listed again", async () => {
+  await withRig(async (rig) => {
+    const wide = await approveAndExchange(rig, await signIn(rig));
+    assertEquals(
+      (await toolNames(await rig.mcp(wide.access))).sort(),
+      ["deploy", "secret"],
+    );
+
+    rig.policy.current = McpOAuthClientPolicy.parse({
+      "default-ceiling": DEPLOY_ONLY,
+    });
+    await rig.oauth.applyPolicy();
+    assertEquals(
+      await toolNames(await rig.mcp(wide.access)),
+      ["deploy"],
+      "the access token issued before the reload",
+    );
+    const narrowed = rig.audit.find((e) =>
+      e.action === "integration.mcp_narrowed"
+    );
+    assertEquals(narrowed?.resourceName, "mcp-local");
+
+    const refreshed = await refreshOnce(rig, wide.refresh);
+    assertEquals(await toolNames(await rig.mcp(refreshed.access)), ["deploy"]);
+    assertEquals(
+      rig.delegations.recordOf(refreshed.id)?.ceiling,
+      Ceiling.parse(DEPLOY_ONLY).toDocument(),
+      "the sign-in itself is narrowed for good",
+    );
+
+    const listed = rig.policy.current;
+    rig.policy.current = McpOAuthClientPolicy.parse({
+      clients: [{
+        name: "other",
+        "redirect-uris": ["https://other.example/cb"],
+      }],
+    });
+    const removed = await rig.mcp(refreshed.access);
+    assertEquals(removed.status, 401);
+    const ended = await rig.mcp(`${refreshed.access.slice(0, -4)}0000`);
+    assertEquals(await removed.text(), await ended.text());
+
+    rig.policy.current = listed;
+    assertEquals(await toolNames(await rig.mcp(refreshed.access)), ["deploy"]);
+  }, { grantPattern: "*" });
+});
+
+Deno.test("mcp oauth: widening the allowlist again widens neither the integration nor a sign-in, and a new sign-in waits for the operator", async () => {
+  await withRig(async (rig) => {
+    const first = await approveAndExchange(rig, await signIn(rig));
+    rig.policy.current = McpOAuthClientPolicy.parse({
+      "default-ceiling": DEPLOY_ONLY,
+    });
+    await rig.oauth.applyPolicy();
+    const refreshed = await refreshOnce(rig, first.refresh);
+
+    rig.policy.current = McpOAuthClientPolicy.builtIn();
+    await rig.oauth.applyPolicy();
+    const standing = rig.integrations.standingOf("mcp-local");
+    assert(
+      standing.kind === "active" &&
+        standing.ceiling.equals(Ceiling.parse(DEPLOY_ONLY)),
+    );
+    assertEquals(await toolNames(await rig.mcp(refreshed.access)), ["deploy"]);
+
+    const page = await rig.send(
+      "GET",
+      authorizePath(
+        (await (await register(rig)).json()).client_id,
+        {},
+        LOCAL_REDIRECT,
+        await pkceS256Challenge(VERIFIER),
+      ),
+    );
+    assertEquals(page.status, 403);
+    assertStringIncludes(await page.text(), "more than integration mcp-local");
+  }, { grantPattern: "*" });
+});
+
+Deno.test("mcp oauth: a narrowing the reload never wrote is written at the sign-in's next refresh", async () => {
+  await withRig(async (rig) => {
+    const wide = await approveAndExchange(rig, await signIn(rig));
+    rig.policy.current = McpOAuthClientPolicy.parse({
+      "default-ceiling": DEPLOY_ONLY,
+    });
+    await refreshOnce(rig, wide.refresh);
+    const standing = rig.integrations.standingOf("mcp-local");
+    assert(
+      standing.kind === "active" &&
+        standing.ceiling.equals(Ceiling.parse(DEPLOY_ONLY)),
+    );
+    assertEquals(await toolNames(await rig.mcp(wide.access)), ["deploy"]);
+  }, { grantPattern: "*" });
+});
+
+Deno.test("mcp oauth: a follower's applyPolicy writes nothing, since the leader's narrowing reaches it by replication", async () => {
+  const gate = {
+    role: "leader" as "leader" | "follower",
+    leader: () => undefined,
+    isStale: () => false,
+  };
+  await withRig(async (rig) => {
+    await approveAndExchange(rig, await signIn(rig));
+    gate.role = "follower";
+    rig.policy.current = McpOAuthClientPolicy.parse({
+      "default-ceiling": DEPLOY_ONLY,
+    });
+    await rig.oauth.applyPolicy();
+    const standing = rig.integrations.standingOf("mcp-local");
+    assert(standing.kind === "active");
+    assert(!standing.ceiling.equals(Ceiling.parse(DEPLOY_ONLY)));
+  }, { links: { followerGate: gate } });
 });
