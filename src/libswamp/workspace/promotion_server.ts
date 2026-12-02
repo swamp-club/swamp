@@ -98,6 +98,14 @@ export type PromotionItemRead =
     readonly unresolved: readonly UnresolvedStepReference[];
   };
 
+export type PromotionScheduleRead =
+  | {
+    readonly ok: true;
+    /** the stored one, whatever the serve has loaded; undefined for none */
+    readonly schedule: string | undefined;
+  }
+  | { readonly ok: false; readonly reason: IncomparableReason };
+
 /** the serve answered with an error; a write behind one may still have landed */
 export class PromotionRefusedError extends UserError {}
 
@@ -111,6 +119,7 @@ export interface PromotionServer {
     ref: PromotionItemRef,
     targets: ReferenceTargets,
   ): Promise<PromotionItemRead>;
+  readSchedule(ref: PromotionItemRef): Promise<PromotionScheduleRead>;
   createBehavior(type: string, name: string): Promise<void>;
   editBehavior(
     ref: PromotionItemRef,
@@ -200,4 +209,27 @@ export function readServerWorkflow(
     return incomparable("not_the_item_asked_for");
   }
   return { ok: true, id: ref.id, item: parsed.item, computed: parsed.computed };
+}
+
+/** needs no step of the workflow to resolve, unlike a read of the whole item */
+export function readServerSchedule(
+  reply: ItemReply,
+  ref: PromotionItemRef,
+): PromotionScheduleRead {
+  if (!answers(reply, ref)) {
+    return { ok: false, reason: "not_the_item_asked_for" };
+  }
+  if (!reply.definition) return { ok: false, reason: "no_definition" };
+  const { trigger } = reply.definition;
+  if (trigger === undefined || trigger === null) {
+    return { ok: true, schedule: undefined };
+  }
+  if (typeof trigger !== "object") return { ok: false, reason: "unparseable" };
+  const { schedule } = trigger as { schedule?: unknown };
+  if (schedule === undefined || schedule === null) {
+    return { ok: true, schedule: undefined };
+  }
+  return typeof schedule === "string"
+    ? { ok: true, schedule }
+    : { ok: false, reason: "unparseable" };
 }

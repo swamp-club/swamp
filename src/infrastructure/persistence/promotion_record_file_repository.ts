@@ -97,10 +97,14 @@ export class PromotionRecordFileRepository
   }
 
   async start(record: PromotionRecord): Promise<PromotionRecord | null> {
-    return await this.#rewriting((records) => ({
-      records: [...records.filter((r) => !r.isKeyedBy(record)), record],
-      result: records.find((r) => r.isKeyedBy(record)) ?? null,
-    }));
+    return await this.#rewriting((records) => {
+      const replaced = records.find((r) => r.isKeyedBy(record)) ?? null;
+      if (replaced !== null) record.carryPendingPauses(replaced);
+      return {
+        records: [...records.filter((r) => !r.isKeyedBy(record)), record],
+        result: replaced,
+      };
+    });
   }
 
   get #path(): string {

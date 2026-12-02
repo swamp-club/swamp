@@ -33,7 +33,11 @@ import { resolveCustomProvider } from "../infrastructure/persistence/datastore_g
 import { transitionalLocalLockfilePath } from "../infrastructure/persistence/installed_entries.ts";
 import { PromotionRecordFileRepository } from "../infrastructure/persistence/promotion_record_file_repository.ts";
 import { createLibSwampContext } from "../libswamp/context.ts";
-import { consumeStream } from "../libswamp/stream.ts";
+import { consumeStream, result } from "../libswamp/stream.ts";
+import {
+  createVaultListKeysDeps,
+  vaultListKeys,
+} from "../libswamp/vaults/list_keys.ts";
 import {
   collectPromotionItems,
   createPromotionCollectionDeps,
@@ -42,6 +46,7 @@ import {
 } from "../libswamp/workspace/collect_promotion_items.ts";
 import {
   type LocalCopyReport,
+  promoteFailed,
   workspacePromote,
 } from "../libswamp/workspace/promote.ts";
 import { createWorkspacePromoteHandlers } from "../presentation/renderers/workspace_promote.ts";
@@ -77,6 +82,12 @@ export interface WorkspacePromoteOptions {
   readonly server: string;
   readonly requestedName?: string;
   readonly existing: boolean;
+  readonly dryRun: boolean;
+  readonly yes: boolean;
+  readonly send: readonly string[];
+  readonly dropPauses: readonly string[];
+  /** asked after the plan was shown */
+  readonly confirm: () => Promise<boolean>;
 }
 
 /** the one form every check, key, token lookup and message uses; a refusal never repeats a credential */
@@ -127,10 +138,11 @@ export function requireStartedIn(
   );
 }
 
+/** whether a change that was to be sent is left; a failure before any send throws */
 export async function runWorkspacePromote(
   cliCtx: Pick<CommandContext, "logger" | "outputMode">,
   options: WorkspacePromoteOptions,
-): Promise<void> {
+): Promise<{ failed: boolean }> {
   const { workspace, requestedName, existing } = options;
   assertNotRedirected();
   const serverAddress = promotionHostAddress(options.server);
@@ -138,10 +150,8 @@ export async function runWorkspacePromote(
   const startup = requireStartedIn(getStartupRepo(), workspace, folder);
 
   const ctx = createLibSwampContext({ logger: cliCtx.logger });
-  const { repoId, collectionDeps, localCopy } = await openWorkspace(
-    startup,
-    ctx,
-  );
+  const { repoId, collectionDeps, localCopy, vaultsDir, repoDir } =
+    await openWorkspace(startup, ctx);
   // the host is what the user named, so a token bound to it stays with it
   const session = (server: string) =>
     new PromotionSession({
@@ -150,6 +160,11 @@ export async function runWorkspacePromote(
         resolveServerToken(server, undefined, undefined, serverAddress),
     });
   const host = createPromotionHost(session(serverAddress));
+  const handlers = createWorkspacePromoteHandlers(
+    cliCtx.outputMode,
+    formatCommandTarget({ repoDir: folder }),
+  );
+  let failed = false;
   try {
     await consumeStream(
       workspacePromote(ctx, {
@@ -158,22 +173,39 @@ export async function runWorkspacePromote(
         compareLocalCopy: localCopy,
         host,
         openServer: (address) => createPromotionServer(session(address)),
+        confirm: options.confirm,
+        localVaultKeys: async (vaultName) => {
+          const deps = await createVaultListKeysDeps(repoDir, { vaultsDir });
+          const { data } = await result(
+            vaultListKeys(ctx, deps, { vaultName }),
+          );
+          return data.secretKeys;
+        },
       }, {
         workspace,
         repoId,
         serverAddress,
         commandTarget: formatCommandTarget({ server: serverAddress }),
+        commandTargetOf: (server) => formatCommandTarget({ server }),
         ...(requestedName === undefined ? {} : { requestedName }),
         existing,
+        dryRun: options.dryRun,
+        yes: options.yes,
+        send: options.send,
+        dropPauses: options.dropPauses,
       }),
-      createWorkspacePromoteHandlers(
-        cliCtx.outputMode,
-        formatCommandTarget({ repoDir: folder }),
-      ),
+      {
+        ...handlers,
+        completed: async (event) => {
+          await handlers.completed(event);
+          failed = promoteFailed(event.data);
+        },
+      },
     );
   } finally {
     await host.close();
   }
+  return { failed };
 }
 
 async function requireReachableDatastore(
@@ -214,8 +246,10 @@ async function openWorkspace(
   repoId: string | undefined;
   collectionDeps: PromotionCollectionDeps;
   localCopy: () => Promise<LocalCopyReport>;
+  repoDir: string;
+  vaultsDir: string;
 }> {
-  const { repoDir, marker, repoContext, datastoreResolver } =
+  const { repoDir, marker, repoContext, datastoreResolver, vaultsDir } =
     await requireInitializedRepoReadOnly(
       { repoDir: startDir, outputMode: "json" },
     );
@@ -256,6 +290,8 @@ async function openWorkspace(
   return {
     repoId: await resolveRepoId(marker?.repoId, repoDir),
     localCopy,
+    repoDir,
+    vaultsDir,
     collectionDeps: createPromotionCollectionDeps({
       repoDir,
       lockfilePath,

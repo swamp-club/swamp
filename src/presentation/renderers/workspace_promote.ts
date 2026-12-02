@@ -17,13 +17,19 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { bold, cyan, dim, green, yellow } from "@std/fmt/colors";
-import { escapeControlCharacters } from "../../domain/control_characters.ts";
+import { bold, cyan, dim, green, red, yellow } from "@std/fmt/colors";
+import {
+  escapeControlCharacters,
+  escapeControlCharactersInText,
+} from "../../domain/control_characters.ts";
 import type {
   NotSentReason,
   PromotionAction,
+  SendRefusal,
+  SendRefusalReason,
 } from "../../domain/promotion/promotion_plan.ts";
 import type { UnresolvedStepReference } from "../../domain/promotion/step_references.ts";
+import { quoteShellWord } from "../../domain/shell_word.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
 import { userErrorFromSwampError } from "../../libswamp/errors.ts";
 import type { EventHandlers } from "../../libswamp/stream.ts";
@@ -31,9 +37,19 @@ import type {
   IncomparableItem,
   LocalCopyReport,
   PromotedItem,
-  WorkspacePromoteData,
+  PromoteOutcome,
+  PromotePlanData,
   WorkspacePromoteEvent,
 } from "../../libswamp/workspace/promote.ts";
+import type {
+  PauseKeptReason,
+  SettledPause,
+} from "../../libswamp/workspace/promotion_pauses.ts";
+import type {
+  PromotionStep,
+  PromotionStop,
+  SentItem,
+} from "../../libswamp/workspace/promotion_send.ts";
 import type { OutputMode } from "../output/output.ts";
 
 const shown = escapeControlCharacters;
@@ -57,10 +73,39 @@ const REASONS: Readonly<Record<NotSentReason, string>> = {
   vault_needs_config: "its type needs config, so create it on the server",
   unresolved_step_id:
     "a step names an id that does not resolve to one item here",
+  name_refused: "the server would refuse to create it under this name",
   cannot_compare: "cannot be compared with the server's",
   server_version_newer: "the server's version is newer",
   existing_vault: "the server has a vault of this name and another type",
   type_differs: "the server's is of another type",
+};
+
+const REFUSED_SENDS: Readonly<Record<SendRefusalReason, string>> = {
+  ...REASONS,
+  unknown_item: "it is not in the workspace or in what was last sent",
+  not_sendable_state:
+    "only a conflict, or an item removed on the server, is sent this way",
+};
+
+const KEPT: Readonly<Record<PauseKeptReason, string>> = {
+  not_listed:
+    "the server lists no such workflow to you: it was deleted, or you may not read it",
+  refused: "the server refused to show it",
+  no_definition: "the server did not give its definition",
+  unparseable: "the server's does not parse",
+  not_the_item_asked_for: "the server answered with another item",
+  unresolved_step_id: "a step of it names an id that does not resolve",
+};
+
+const STEPS: Readonly<Record<PromotionStep, string>> = {
+  list: "listing",
+  read: "reading",
+  pull: "pulling",
+  reload: "reloading the server",
+  create: "creating",
+  edit: "changing",
+  pause: "pausing the schedule of",
+  record: "recording",
 };
 
 const UNRESOLVED: Readonly<Record<UnresolvedStepReference["reason"], string>> =
@@ -82,8 +127,11 @@ const INCOMPARABLE: Readonly<Record<IncomparableItem["reason"], string>> = {
 };
 
 function reasonText(
-  { reason, incomparable, onServer, unloadedType }: PromotedItem,
+  { reason, incomparable, onServer, unloadedType, nameRule }: PromotedItem,
 ): string {
+  if (reason === "name_refused" && nameRule !== null) {
+    return `${REASONS.name_refused}. ${nameRule} Rename it here to send it`;
+  }
   if (reason === "conflict" && !onServer) {
     return "changed here, and removed on the server since it was last sent";
   }
@@ -163,9 +211,44 @@ function localCopyLines(
   ];
 }
 
+function heldText(item: PromotedItem): string {
+  const { reason, key } = item;
+  const sendable = reason === "conflict" || reason === "removed_there";
+  return `  ${reasonText(item)}${
+    sendable ? `; sent only with --send ${shown(key)}` : ""
+  }`;
+}
+
+function refusedSendLines(refused: readonly SendRefusal[]): string[] {
+  if (refused.length === 0) return [];
+  return [
+    "",
+    yellow("--send was refused, so nothing is sent:"),
+    ...refused.map(({ key, reason }) =>
+      `${yellow("!")} ${shown(key)}  ${REFUSED_SENDS[reason]}`
+    ),
+  ];
+}
+
+function pendingPauseLines(workflows: readonly string[]): string[] {
+  if (workflows.length === 0) return [];
+  return [
+    "",
+    yellow(
+      "An earlier promote sent a schedule for these workflows, and it is not known to be paused:",
+    ),
+    ...workflows.map((workflow) =>
+      `${yellow("!")} workflow ${bold(shown(workflow))}`
+    ),
+    dim(
+      "    A promote that sends pauses each first. --drop-pause <workflow> forgets one",
+    ),
+  ];
+}
+
 /** repoTarget is appended to a command as it is, with its leading space */
 export function workspacePromoteLines(
-  data: WorkspacePromoteData,
+  data: PromotePlanData,
   repoTarget: string,
 ): string[] {
   const inSync = data.items.filter(({ state }) => state === "in_sync");
@@ -194,9 +277,7 @@ export function workspacePromoteLines(
       )
     ),
     [`${key("Would not be sent")} ${held.length}`],
-    held.flatMap((item) =>
-      itemLines(item, yellow("!"), `  ${reasonText(item)}`)
-    ),
+    held.flatMap((item) => itemLines(item, yellow("!"), heldText(item))),
     [`${key("In sync")} ${inSync.length}`],
     inSync.filter((item) => detailLines(item).length > 0)
       .flatMap((item) => itemLines(item, dim("="), "")),
@@ -210,21 +291,172 @@ export function workspacePromoteLines(
         }`,
       ]
       : [],
-    ["", "Dry run: nothing was sent."],
+    pendingPauseLines(data.pendingPauses),
+    refusedSendLines(data.refusedSends),
   ];
   return lines.flat();
+}
+
+function sentLines(
+  { kind, name, action, alreadyPulled, schedulePaused }: SentItem,
+  workspaceTarget: string,
+): string[] {
+  const how = alreadyPulled ? "already there" : ACTIONS[action];
+  return [
+    `${green("+")} ${kind} ${bold(shown(name))}${dim(`  ${how}`)}${
+      schedulePaused ? "  its schedule is paused" : ""
+    }`,
+    ...(schedulePaused
+      ? [
+        dim(
+          `    resume it once the server is ready: swamp workflow schedule resume ${
+            shown(quoteShellWord(name))
+          }${shown(workspaceTarget)}`,
+        ),
+      ]
+      : []),
+  ];
+}
+
+function settledLine({ workflow, outcome, reason, code }: SettledPause) {
+  const name = `workflow ${bold(shown(workflow))}`;
+  switch (outcome) {
+    case "paused":
+      return `${
+        green("+")
+      } ${name}  its schedule, sent by an earlier promote, is paused now`;
+    case "already_paused":
+    case "no_schedule":
+    case "replaced":
+      return undefined;
+    case "kept":
+      return `${
+        yellow("!")
+      } ${name}  its schedule, sent by an earlier promote, is not known to be paused${
+        reason === null ? "" : `: ${KEPT[reason]}`
+      }${code === null ? "" : ` (${shown(code)})`}`;
+  }
+}
+
+function stopLines(
+  { key, step, message, mayHaveLanded }: PromotionStop,
+): string[] {
+  return [
+    "",
+    red(`Stopped ${STEPS[step]}${key === null ? "" : ` ${shown(key)}`}`),
+    `  ${escapeControlCharactersInText(message)}`,
+    ...(mayHaveLanded
+      ? [
+        "  The server may have done it all the same. This promote does not retry it, and the next one compares first.",
+      ]
+      : []),
+    "  What was sent stays sent. Run this again to go on.",
+  ];
+}
+
+function vaultKeyLines(
+  { missingVaultKeys, uncheckedVaults }: PromoteOutcome,
+): string[][] {
+  return [
+    missingVaultKeys.length === 0
+      ? []
+      : ["", yellow("The server's vaults lack these keys:")],
+    missingVaultKeys.flatMap(({ vault, keys }) => [
+      `${yellow("!")} vault ${bold(shown(vault))}`,
+      ...keys.map((name) => dim(`    ${shown(name)}`)),
+    ]),
+    uncheckedVaults.length === 0 ? [] : [
+      "",
+      `The keys of these vaults were not compared: ${
+        uncheckedVaults.map(shown).join(", ")
+      }`,
+    ],
+  ];
+}
+
+/** what became of pending pauses, before the plan is shown */
+export function pauseLines(
+  settled: readonly SettledPause[],
+  dropped: readonly string[],
+): string[] {
+  return [
+    ...settled.map(settledLine).filter((line) => line !== undefined),
+    ...dropped.map((workflow) =>
+      `${yellow("!")} workflow ${
+        bold(shown(workflow))
+      }  its pending pause was dropped`
+    ),
+  ];
+}
+
+/** what a promote that was not a dry run did */
+export function promoteOutcomeLines(
+  data: PromotePlanData & PromoteOutcome,
+): string[] {
+  const key = (name: string) => bold(cyan(`${name}:`));
+  if (data.declined) return ["Nothing was sent."];
+  if (data.refusedSends.length > 0) return [];
+  return [
+    data.sent.length > 0
+      ? [
+        `${key("Sent")} ${data.sent.length}`,
+        ...data.sent.flatMap((item) => sentLines(item, data.workspaceTarget)),
+      ]
+      : data.stopped === null
+      ? ["Nothing to send."]
+      : [],
+    data.newerThere.map((item) =>
+      `${yellow("!")} ${
+        shown(item)
+      }  not sent: what depends on it installed a newer version there`
+    ),
+    data.reloadRefused === null ? [] : [
+      yellow(
+        `An earlier promote pulled extensions, and the server did not reload for this one: ${
+          escapeControlCharactersInText(data.reloadRefused)
+        }`,
+      ),
+      dim(
+        "  Their types may not be loaded there. Each promote asks again until its reload succeeds, so a promote by someone with admin on the server workspace clears this.",
+      ),
+    ],
+    data.stopped === null ? [] : stopLines(data.stopped),
+    ...vaultKeyLines(data),
+  ].flat();
 }
 
 export function createWorkspacePromoteHandlers(
   mode: OutputMode,
   repoTarget: string,
 ): EventHandlers<WorkspacePromoteEvent> {
+  const write = (lines: readonly string[]) => {
+    if (mode === "log" && lines.length > 0) writeOutput(lines.join("\n"));
+  };
   return {
+    pauses: ({ settled, dropped }) => write(pauseLines(settled, dropped)),
+    planned: ({ data }) => write(workspacePromoteLines(data, repoTarget)),
+    pauses_lost: ({ serverWorkspace, workspaceTarget, workflows }) =>
+      write([
+        yellow(
+          `The record this replaces held a pending pause for: ${
+            workflows.map(shown).join(", ")
+          }, sent to server workspace ${
+            shown(serverWorkspace)
+          }. Their schedules may be running, and this promote cannot pause them.`,
+        ),
+        dim(`  swamp workflow schedule list${shown(workspaceTarget)}`),
+      ]),
     completed: ({ data }) => {
       if (mode === "json") {
         console.log(JSON.stringify(data, null, 2));
+      } else if (data.dryRun) {
+        write([
+          ...workspacePromoteLines(data, repoTarget),
+          "",
+          "Dry run: nothing was sent.",
+        ]);
       } else {
-        writeOutput(workspacePromoteLines(data, repoTarget).join("\n"));
+        write(promoteOutcomeLines(data));
       }
     },
     error: ({ error }) => {

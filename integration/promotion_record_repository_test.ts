@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { join } from "@std/path";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { errorPaths, UserError } from "../src/domain/errors.ts";
@@ -188,6 +193,10 @@ Deno.test("promotion records: start answers the record it replaced, pauses and a
     assertEquals(replaced?.sent.size, 1);
     assertEquals(await sentNames(repo, KEY), []);
     assertEquals(await sentNames(repo, OTHER_KEY), ["workflow:nightly"]);
+    const kept = await repo.find(KEY, "repo-1");
+    assert(kept.kind === "found");
+    // the same server workspace, so its schedules are still this record's to pause
+    assertEquals(kept.record.pendingPauses, [pause]);
   });
 });
 

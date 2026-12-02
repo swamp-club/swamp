@@ -20,6 +20,7 @@
 import { walk } from "@std/fs";
 import { join, relative, SEPARATOR } from "@std/path";
 import { SYNC_TIMEOUT_ENV_VAR } from "../domain/datastore/datastore_config.ts";
+import { markErrorPaths, UserError } from "../domain/errors.ts";
 import type { DatastoreSyncService } from "../domain/datastore/datastore_sync_service.ts";
 import {
   assertSafePath,
@@ -176,7 +177,7 @@ async function isSafe(path: string, boundary: string): Promise<boolean> {
     return true;
   } catch (error) {
     if (error instanceof PathTraversalError) return false;
-    throw error;
+    throw unreadable(path, error);
   }
 }
 
@@ -187,8 +188,20 @@ async function readIfThere(path: string): Promise<Uint8Array | undefined> {
     return await Deno.readFile(path);
   } catch (error) {
     if (error instanceof Deno.errors.NotFound) return undefined;
-    throw error;
+    throw unreadable(path, error);
   }
+}
+
+/** such as a link to itself, which the collection skips; not comparing it would hide a difference */
+function unreadable(path: string, error: unknown): unknown {
+  if (error instanceof UserError) return error;
+  return markErrorPaths(
+    new UserError(
+      `The local copy cannot be compared with its datastore, since ${path} cannot be read. Fix it or move it aside.`,
+      "local_copy_unreadable",
+    ),
+    [path],
+  );
 }
 
 function slashed(path: string): string {

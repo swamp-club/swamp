@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { ensureDir } from "@std/fs";
 import { dirname, join } from "@std/path";
 import { stringify as stringifyYaml } from "@std/yaml";
@@ -176,6 +176,7 @@ async function withWorkspaces(fn: (f: Fixture) => Promise<void>) {
         SWAMP_SIGNIN_TOKEN: undefined,
         SWAMP_CLUB_URL: "http://127.0.0.1:1",
         SWAMP_NO_TELEMETRY: "1",
+        SWAMP_EXPERIMENTAL_PROMOTION: "1",
       },
       () =>
         withServeRepo(async (repo) => {
@@ -251,13 +252,14 @@ Deno.test("workspace promote startup: a workspace that cannot be used is reporte
   });
 });
 
-Deno.test("workspace promote startup: without --dry-run it refuses before it reaches a server, and names no flag that does not exist", async () => {
+Deno.test("workspace promote startup: a send with nobody to ask is refused before it reaches a server", async () => {
   await withWorkspaces(async (f) => {
-    const error = await refusal(f.run(["edge", "--server", f.host.address]));
-    assertEquals(error.code, "not_built");
-    for (const flag of ["--send", "--yes", "--drop-pause"]) {
-      assertEquals(error.message.includes(flag), false);
-    }
+    // --json never asks, whether the suite's stdin is a terminal or not
+    const error = await refusal(
+      f.run(["edge", "--server", f.host.address, "--json"]),
+    );
+    assertEquals(error.code, "confirmation_required");
+    assertStringIncludes(error.message, "--yes");
     assertEquals(f.host.upgrades, []);
   });
 });

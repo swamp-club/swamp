@@ -181,6 +181,16 @@ export class PromotionRecord {
     return this.pauses.delete(workflow);
   }
 
+  /** another server workspace's schedules cannot be settled over this record's connection */
+  carryPendingPauses(replaced: PromotionRecord): PendingPause[] {
+    if (replaced.serverName !== this.serverName) return [];
+    const carried = replaced.pendingPauses.filter(({ workflow }) =>
+      !this.pauses.has(workflow)
+    );
+    for (const pause of carried) this.addPendingPause(pause);
+    return carried;
+  }
+
   /** by hand, whatever the id; settling a pause uses settlePendingPause */
   dropPendingPause(workflow: string): boolean {
     return this.pauses.delete(workflow);
@@ -211,6 +221,6 @@ export interface PromotionRecordRepository {
     repoId: string,
     change: (record: PromotionRecord) => T,
   ): Promise<T>;
-  /** replaces the record of the same workspace and server, and returns it */
+  /** replaces the record of the same workspace and server, carrying its pending pauses in the same write, and returns it */
   start(record: PromotionRecord): Promise<PromotionRecord | null>;
 }

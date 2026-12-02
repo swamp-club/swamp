@@ -28,7 +28,10 @@ import {
   type StartupRepoDeps,
 } from "./startup_repo.ts";
 
-const tree = await buildCommandTree();
+const tree = await withMockedEnv(
+  { SWAMP_EXPERIMENTAL_PROMOTION: "1" },
+  () => buildCommandTree(),
+);
 
 const OPTIONS: readonly (readonly string[])[] = [
   ["--server", "https://host"],

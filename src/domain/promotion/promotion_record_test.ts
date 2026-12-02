@@ -138,3 +138,22 @@ Deno.test("PromotionRecord.fromData: refuses what no record holds", () => {
     );
   }
 });
+
+Deno.test("PromotionRecord.carryPendingPauses: takes the pauses of a record for the same server workspace, keeping its own", () => {
+  const replaced = PromotionRecord.start({ ...START, repoId: "repo-0" });
+  replaced.addPendingPause({ workflow: "nightly", serverWorkflowId: "w1" });
+  replaced.addPendingPause({ workflow: "hourly", serverWorkflowId: "w2" });
+  const record = PromotionRecord.start(START);
+  record.addPendingPause({ workflow: "hourly", serverWorkflowId: "w3" });
+  assertEquals(record.carryPendingPauses(replaced), [
+    { workflow: "nightly", serverWorkflowId: "w1" },
+  ]);
+  assertEquals(record.pendingPauses, [
+    { workflow: "hourly", serverWorkflowId: "w3" },
+    { workflow: "nightly", serverWorkflowId: "w1" },
+  ]);
+
+  const elsewhere = PromotionRecord.start({ ...START, serverName: "other" });
+  assertEquals(elsewhere.carryPendingPauses(replaced), []);
+  assertEquals(elsewhere.pendingPauses, []);
+});

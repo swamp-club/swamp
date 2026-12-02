@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { serverNameViolation } from "../../domain/promotion/server_name_rule.ts";
 import { join } from "@std/path";
 import type { Definition } from "../../domain/definitions/definition.ts";
 import type { DefinitionRepository } from "../../domain/definitions/repositories.ts";
@@ -135,6 +136,8 @@ export interface PromotionCollection {
   readonly unloadedTypes: ReadonlyMap<string, string>;
   /** by item key; paths only, never a value */
   readonly refusedPaths: ReadonlyMap<string, readonly string[]>;
+  /** by item key: the naming rule a create on the server would refuse it by */
+  readonly nameRules: ReadonlyMap<string, string>;
   /** by item key */
   readonly unresolved: ReadonlyMap<string, readonly UnresolvedStepReference[]>;
   /** by item key */
@@ -291,6 +294,14 @@ export async function collectPromotionItems(
     items.push(named.item);
     if (named.computed.length > 0) computed.set(key, named.computed);
   }
+  const nameRules = new Map<string, string>();
+  for (const { key, kind, name } of items) {
+    const rule = serverNameViolation(kind, name);
+    // another hold blocks it already, and outlives a server that has the item
+    if (rule === undefined || held.has(key)) continue;
+    held.set(key, "name_refused");
+    nameRules.set(key, rule);
+  }
   return {
     ok: true,
     collection: {
@@ -298,6 +309,7 @@ export async function collectPromotionItems(
       channels: channelsOf(extensions),
       unloadedTypes,
       refusedPaths,
+      nameRules,
       unresolved,
       computed,
     },

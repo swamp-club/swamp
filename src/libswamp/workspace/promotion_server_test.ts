@@ -25,6 +25,7 @@ import {
   promotionListing,
   PromotionRefusedError,
   readServerBehavior,
+  readServerSchedule,
   readServerWorkflow,
 } from "./promotion_server.ts";
 
@@ -187,4 +188,33 @@ Deno.test("readServerWorkflow: the same checks as a behavior's", () => {
     reasonOf({ ...reply, definition: { name: "nightly", jobs: "hunter2" } }),
     "unparseable",
   );
+});
+
+Deno.test("readServerSchedule: gives the stored schedule, though a step does not resolve, and never of another workflow", () => {
+  const reply = workflowReply();
+  const read = (
+    over: Record<string, unknown>,
+    ref: { id: string; name: string } = reply,
+  ) => readServerSchedule({ ...reply, ...over }, ref);
+  const withTrigger = (trigger: unknown) =>
+    read({ definition: { ...reply.definition, trigger } });
+  assertEquals(withTrigger({ schedule: "0 3 * * *" }), {
+    ok: true,
+    schedule: "0 3 * * *",
+  });
+  for (const none of [undefined, null, {}, { schedule: null }]) {
+    assertEquals(withTrigger(none), { ok: true, schedule: undefined });
+  }
+  for (const bad of ["daily", { schedule: 3 }]) {
+    assertEquals(withTrigger(bad), { ok: false, reason: "unparseable" });
+  }
+  for (const definition of [undefined, null]) {
+    assertEquals(read({ definition }), { ok: false, reason: "no_definition" });
+  }
+  for (const other of [{ id: "x" }, { name: "x" }]) {
+    assertEquals(read(other), {
+      ok: false,
+      reason: "not_the_item_asked_for",
+    });
+  }
 });

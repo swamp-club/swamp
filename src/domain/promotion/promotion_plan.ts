@@ -47,7 +47,9 @@ export type PromotionHold =
   /** nothing shows what the behavior holds or the vault needs */
   | "type_not_loaded"
   | "vault_needs_config"
-  | "unresolved_step_id";
+  | "unresolved_step_id"
+  /** a create on the server would refuse the name */
+  | "name_refused";
 
 /** holds with or without `--send` */
 export type PromotionBlock =
@@ -176,8 +178,9 @@ function blockOf(
   },
 ): PromotionBlock | undefined {
   const exists = unreadable || server !== undefined;
-  // a vault's type and config are needed only to create it
+  // a vault's type and config, and any item's name, are checked only to create it
   const onlyToCreate = hold === "vault_needs_config" ||
+    hold === "name_refused" ||
     (hold === "type_not_loaded" && local?.kind === "vault");
   const held = onlyToCreate && exists ? undefined : hold;
   if (local === undefined || unreadable) return held ?? "cannot_compare";

@@ -21,20 +21,34 @@ import { assertEquals, assertRejects } from "@std/assert";
 import { UserError } from "../../domain/errors.ts";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 import "../../domain/models/models.ts";
-import { workspaceCommand } from "./workspace.ts";
+import { createWorkspaceCommand } from "./workspace.ts";
 import { workspacePromoteCommand } from "./workspace_promote.ts";
 
 await initializeLogging({});
 
-Deno.test("workspace promote: is hidden, and takes no token", () => {
-  const names = (hidden: boolean) =>
-    workspaceCommand.getCommands(hidden).map((command) => command.getName());
-  assertEquals(names(false).includes("promote"), false);
-  assertEquals(names(true).includes("promote"), true);
+Deno.test("workspace promote: is shown only with SWAMP_EXPERIMENTAL_PROMOTION=1, and takes no token", () => {
+  const shown = (value: string | undefined) =>
+    createWorkspaceCommand((name) =>
+      name === "SWAMP_EXPERIMENTAL_PROMOTION" ? value : undefined
+    ).getCommands(true).map((command: { getName(): string }) =>
+      command.getName()
+    ).includes("promote");
+  assertEquals(shown(undefined), false);
+  assertEquals(shown("true"), false);
+  assertEquals(shown("1"), true);
   assertEquals(
     workspacePromoteCommand.getOptions(true).map(({ name }) => name)
       .filter((name) => name !== "help" && name !== "version").sort(),
-    ["ca-cert", "dry-run", "existing", "name", "server"],
+    [
+      "ca-cert",
+      "drop-pause",
+      "dry-run",
+      "existing",
+      "name",
+      "send",
+      "server",
+      "yes",
+    ],
   );
 });
 
@@ -44,16 +58,24 @@ Deno.test("workspace promote: says what a dry run can write", () => {
   assertEquals(/caches/.test(description), true);
 });
 
-Deno.test("workspace promote: without --dry-run it refuses before anything else", async () => {
+async function refused(...args: string[]): Promise<string | undefined> {
   const error = await assertRejects(
     () =>
       workspacePromoteCommand.noExit().throwErrors().parse([
         "edge",
         "--server",
         "not an address",
+        ...args,
       ]),
     UserError,
-    "not built",
   );
-  assertEquals(error.code, "not_built");
+  return error.code;
+}
+
+Deno.test("workspace promote: --dry-run goes with neither --yes nor --drop-pause", async () => {
+  assertEquals(await refused("--dry-run", "--yes"), "invalid_options");
+  assertEquals(
+    await refused("--dry-run", "--drop-pause", "nightly"),
+    "invalid_options",
+  );
 });

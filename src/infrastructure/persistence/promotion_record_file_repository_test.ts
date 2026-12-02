@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { LockTimeoutError } from "../../domain/datastore/distributed_lock.ts";
 import { UserError } from "../../domain/errors.ts";
@@ -30,7 +30,9 @@ const KEY = { workspace: "a", serverAddress: "https://one.example" };
 const ITEM = { kind: "vault" as const, name: "v" };
 const DIGEST = ItemDigest.parse("a".repeat(64));
 
-function started(over: { serverAddress?: string; repoId?: string } = {}) {
+function started(
+  over: { serverAddress?: string; repoId?: string; serverName?: string } = {},
+) {
   return PromotionRecord.start({
     ...KEY,
     repoId: "repo-1",
@@ -171,5 +173,28 @@ Deno.test("PromotionRecordFileRepository: a bounded lock wait gives up while ano
     } finally {
       await holder.release();
     }
+  });
+});
+
+Deno.test("PromotionRecordFileRepository.start: carries the pending pauses of a replaced record only for the same server workspace", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new PromotionRecordFileRepository(dir);
+    const pause = { workflow: "nightly", serverWorkflowId: "w1" };
+    const pendingOf = async (repoId: string) => {
+      const read = await repo.find(KEY, repoId);
+      assert(read.kind === "found");
+      return read.record.pendingPauses;
+    };
+    await repo.start(started());
+    await repo.update(KEY, "repo-1", (r) => r.addPendingPause(pause));
+
+    await repo.start(started({ repoId: "repo-2" }));
+    assertEquals(await pendingOf("repo-2"), [pause]);
+
+    const replaced = await repo.start(
+      started({ repoId: "repo-3", serverName: "other" }),
+    );
+    assertEquals(replaced?.pendingPauses, [pause]);
+    assertEquals(await pendingOf("repo-3"), []);
   });
 });

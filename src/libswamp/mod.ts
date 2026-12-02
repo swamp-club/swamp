@@ -2350,15 +2350,31 @@ export {
 export {
   type IncomparableItem,
   type LocalCopyReport,
+  type LostPauses,
   type PromotedItem,
   promotedWorkspaceFolder,
+  promoteFailed,
+  type PromoteOutcome,
+  type PromotePlanData,
   type StepReferencePlace,
+  type VaultKeysMissing,
   workspacePromote,
   type WorkspacePromoteData,
   type WorkspacePromoteDeps,
   type WorkspacePromoteEvent,
   type WorkspacePromoteInput,
 } from "./workspace/promote.ts";
+export {
+  type PauseKeptReason,
+  type PauseOutcome,
+  type PromotionRecordWriter,
+  type SettledPause,
+} from "./workspace/promotion_pauses.ts";
+export {
+  type PromotionStep,
+  type PromotionStop,
+  type SentItem,
+} from "./workspace/promotion_send.ts";
 export {
   type IncomparableReason,
   type PromotionBehaviorRef,
@@ -2373,9 +2389,11 @@ export {
   PromotionRefusedError,
   type PromotionReload,
   type PromotionSchedule,
+  type PromotionScheduleRead,
   type PromotionServer,
   type PromotionVaultRef,
   readServerBehavior,
+  readServerSchedule,
   readServerWorkflow,
 } from "./workspace/promotion_server.ts";
 export {

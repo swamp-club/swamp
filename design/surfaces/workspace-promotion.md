@@ -1,7 +1,7 @@
 ---
 audience: operator, maintainer
 enables: [serve]
-last-verified: 2026-12-01 @ 08e691680
+last-verified: 2026-12-01 @ 6980ab5d9
 ---
 
 # Workspace promotion
@@ -11,11 +11,24 @@ rule and the local record are built in `src/domain/promotion/`, and the serve
 adds `definition` to a reply that asks for it. `PromotionServer` and
 `PromotionHost`, the ports to a serve, their adapter, and the collection of a
 workspace's items (`src/libswamp/workspace/collect_promotion_items.ts`) are
-built too. `swamp workspace promote --dry-run` calls them, is hidden from help,
-and refuses without `--dry-run`. The rest is designed. It builds on
+built too. `swamp workspace promote` calls them and sends to a workspace that
+exists (`src/libswamp/workspace/promotion_send.ts`,
+`src/libswamp/workspace/promotion_pauses.ts`). Creating the server workspace is
+designed. It builds on
 [serve workspaces](./serve-workspaces.md), whose host, `workspace.*` requests
 and sign-in exchange are built. [Execution plan](#execution-plan) lists the
 work.
+
+## An experimental gate
+
+`swamp workspace promote` is registered only when
+`SWAMP_EXPERIMENTAL_PROMOTION=1`. Any other value, or none, leaves it out of the
+command tree and the help schema, hidden or not. Startup finds a promote by
+walking that tree, so with the gate off it opens no workspace either.
+`isPromotionEnabled` in `src/domain/promotion/promotion_gate.ts` is the only
+reader of the variable, and `integration/workspace_promotion_gate_rules_test.ts`
+holds each of these. The gate is removed when the feature is released, as
+[serve federation](../enablers/serve-federation.md)'s was.
 
 ## Outcome
 
@@ -299,6 +312,11 @@ the workspace or the record, and for an item that is blocked:
 - an extension whose server version is newer, or whose versions cannot be
   compared;
 - a workflow with a step id that does not resolve;
+- a new item whose name the server's create would refuse, by the rules of
+  `definitionNameViolation`, `workflowNameViolation` and `isValidVaultName`
+  (`src/domain/promotion/server_name_rule.ts`). The local workspace may hold
+  such a name, and an edit of an item the server already has checks none. The
+  diff gives the rule, and another hold of the same item is shown first;
 - an item that cannot be compared with the server's.
 
 A blocked item is not sent without `--send` either, and the diff shows the block
@@ -334,7 +352,16 @@ The client sends in this order, since each kind may need the one before:
 
 Extensions are sent dependencies first, and the members of a cycle by name.
 `extension.pull` installs the latest version of a dependency the server lacks,
-so a dependency sent first keeps the version pinned here.
+so a dependency sent first keeps the version pinned here. Each pull sends the
+lockfile entry's channel. `extension.pull` refuses files that exist, even of the
+same version (`src/libswamp/extensions/pull.ts`), so the client reads
+`extension.list` before every pull and after the last one. One a pull already
+installed at the version pinned here is not pulled again, one installed older is
+upgraded, and one installed newer is left and reported, since an extension is
+never downgraded. An upgrade sends `force`, so it replaces the server's copy,
+edits and skill files in the way included, and the diff says which would be
+replaced. Until the first pull of a promote, a version on the server that is not
+the planned one stops it.
 
 An edit carries the whole definition. It keeps the id the server gave the item,
 whatever the content says (`src/libswamp/models/edit.ts`,
@@ -345,6 +372,12 @@ The arguments and the version they were written for then stay together, so the
 upgrade chain starts in the right place. A difference in `typeVersion` alone is
 not a change, since the digest leaves it out, and is not sent.
 
+Each edit lists the kind again, reads the item and stops when its digest is not
+the planned one, so a server change made after the plan is not overwritten. A
+workflow's step ids are resolved against that listing, since this promote may
+have made what a step names. An edit made between that read and the write is
+overwritten, as [Limits](#limits) says.
+
 A new behavior or workflow is created by name and then edited, since a create
 takes no definition. Between the two the client reads the item the create made
 and records its digest as last sent. A promote that stops there finds the item
@@ -352,14 +385,35 @@ unchanged on the server next time and sends the edit. One that stops after the
 create and before its digest is recorded finds an item it has no record of. That
 is a conflict, and `--send` finishes it.
 
-Without `--yes` the client shows the diff and asks. Time may pass before the
-answer, so it then reads the server's items again and stops if the diff is no
-longer the one it showed.
+The client shows the diff and, without `--yes`, asks, with the connection
+closed while it waits. With nothing to send it asks nothing. Then it compares
+the local copy with the datastore again, collects the workspace again and reads
+the server's items again, in that order, and stops if the plan is not the one it
+drew. Two equal collections around a clean comparison show that what is sent is
+what the datastore holds, and an edit made while the person decides stops the
+send. What is sent comes from the second collection. `--yes` reads again too.
 
-A refused or failed request stops the promote, and the message names the item
-and the serve's reason. Items already sent stay sent. Running the promote again
+The record is started only then: with `--existing` and no usable record, with a
+record of another repo, or with a `--name` that is not the record's. Starting
+carries the pending pauses of the record it replaces into the new one, in the
+same write, when both name the same server workspace, as a record of another
+repo does when the workspace was made again. The promote then settles them on
+its open connection. A replaced record of another server workspace hands on
+none, since this connection cannot reach its schedules. For a record of this
+repo that is refused before the plan, as [the command](#the-command) says; a
+record of another repo shows its pauses only once it is replaced. Its pending pauses are
+named at once, with that server workspace and the command that lists its
+schedules, and the promote exits 1, since a schedule may be running and nothing
+records it any more. S is set for each item in sync, and dropped for one gone on
+both sides.
+
+A refused or failed request stops the promote. A write is never retried. The
+outcome names the item, the step and the serve's reason, lists what was sent,
+and says when the write may have been done all the same: an error does not show
+that it was not. Items already sent stay sent. Running the promote again
 finishes it, apart from the conflict above: an item already written equals the
-workspace's, so the diff says in sync.
+workspace's, so the diff says in sync. The record is written after each item,
+and a record that cannot be written stops the promote as a request does.
 
 ### Schedules
 
@@ -375,17 +429,26 @@ with no schedule (`src/libswamp/workflows/schedule.ts`). So the client writes a
 pending pause, with the server's id of the workflow, to the record before the
 edit, and removes it once the pause succeeds. When the pause is refused or
 fails, the promote stops and says the schedule is running. The next promote
-settles each pending pause before anything else, even when the diff says in
-sync. It reads `workflow.get` first. When that is refused or fails, the pending
-pause is kept and reported, since a listing hides a workflow the caller may not
-read. Otherwise it compares the server's id of the workflow with the one in the
-pending pause and drops the pause when they differ, since the workflow was
-deleted and made again. Then it reads `workflow.schedule.list`, pauses the
-workflow if it has a schedule that is not paused, and drops the pending pause if
-it has none or is paused. A workflow that was deleted on the server also fails
-that read, so its pending pause stays too. `--drop-pause <workflow>` drops one
-by hand. This covers a client that dies or loses its connection between the edit
-and the pause.
+settles each pending pause before anything else, before the diff is shown and
+even when it says in sync, since it finishes a send already confirmed and only
+pauses. Only the pauses of the server workspace the record names are settled,
+and a record this promote replaces hands its pauses on as
+[the record start](#sending) describes.
+It finds the workflow in `workflow.search` by the server's id. One listed under
+the name with another id is a workflow deleted and made again, and the pause is
+dropped. One not listed is kept and reported, since a listing hides a workflow
+the caller may not read. Then it reads the stored trigger with `workflow.get`,
+which needs no step of the workflow to resolve. It decides on that and not on
+`workflow.schedule.list`, which lists the schedules the serve has loaded. Those
+lag an edit and merge in `serve.yaml` overrides
+(`src/libswamp/workflows/schedule.ts`). With no stored schedule the pause is
+dropped. Otherwise `workflow.schedule.list` says only whether it is paused, and
+the client pauses it if not. A refused read keeps the pause and reports it. A
+pause that fails stops the promote, and so does one the serve says it made on
+another workflow, since the serve looks a name up before an id. The pending
+pause stays in both cases. `--drop-pause <workflow>` drops one by hand, before
+any request. This covers a client that dies or loses its connection between the
+edit and the pause.
 
 A schedule that changes from one expression to another is not paused. The client
 does not read the server's `serve.yaml`, so a workflow that only a trigger
@@ -404,7 +467,15 @@ the repo:
 - `swamp serve reload --server` loads it, with no `hot-reload`.
 
 The reply to `extension.pull` says whether the serve reloaded. When it did not,
-the client sends `serve.reload` after its last pull. That request also applies
+the client sends `serve.reload` after its last pull. A pulled extension's digest
+is recorded only after that, so a promote that stopped between a pull and its
+reload leaves one in sync with no S. Under a record that was already there, the
+next promote takes that as a reload owed, and sends `serve.reload` before it
+creates or edits anything, even when it has nothing else to send. The extension
+is recorded only once a reload of a promote has landed. A refused owed reload
+is reported, the promote goes on with the rest, and it exits 1; the next promote
+asks again. A reload an admin ran by hand cannot be seen, so the debt clears at
+the first promote by someone who may reload. That request also applies
 an edit of `serve.yaml` that waits on the host, as the same command run by hand
 does, so a diff with an extension to pull says a reload may follow. A caller
 without the grant for it is told the command an admin runs. The promote stops
@@ -445,8 +516,9 @@ server id is the one that was read, so a pause another promote recorded since
 under a new id stays. `--drop-pause` removes it by name, whatever the id.
 
 A promote that creates the server workspace starts its record empty. Starting
-replaces the record of that workspace and server and returns it, so the client
-can report the pending pauses that went with it. A server workspace that someone
+replaces the record of that workspace and server and returns it. The new record
+takes the old one's pending pauses when both name the same server workspace, and
+the client reports those of another server workspace as lost. A server workspace that someone
 else deleted and created again holds none of the items sent, so each reads as
 removed there and is sent only with `--send`.
 
@@ -508,14 +580,14 @@ out, for a caller without `write` too.
 | Create the workspace      | `workspace.create`                                                                                                 | Root      | `write` on `workspace:<name>`                                                                                                                                                                            |
 | Start it                  | `workspace.resume`                                                                                                 | Root      | `admin` on `workspace:<name>`                                                                                                                                                                            |
 | Look at it                | `workspace.get`                                                                                                    | Root      | `read` on `workspace:<name>`                                                                                                                                                                             |
-| Read the server's items   | `model.get`, `workflow.get`, `vault.list-keys`, `extension.list`, and the `model`, `workflow` and `vault` searches | Workspace | `read` on the item, and `write` as well for a behavior's `definition`; `read` on the behavior kind for the extensions                                                                                    |
+| Read the server's items   | `model.get`, `workflow.get`, `extension.list`, and the `model`, `workflow` and `vault` searches; `vault.list-keys` after a send | Workspace | `read` on the item, and `write` as well for a behavior's `definition`; `read` on the behavior kind for the extensions                                                                                    |
 | New or changed behavior   | `model.create`, `model.edit`                                                                                       | Workspace | `write` on the behavior, `tag` where its tags change, and what `authorizeExpressionReferences` checks for every expression the edit adds. A type in `restricted-model-types` needs `admin` on `access:*` |
 | New or changed workflow   | `workflow.create`, `workflow.edit`                                                                                 | Workspace | `write` on the workflow, `tag` where its tags change, and what `authorizeWorkflowEdit` checks for every step and expression                                                                              |
 | Vault created             | `vault.create`                                                                                                     | Workspace | `write` on the vault                                                                                                                                                                                     |
 | Extension pulled          | `extension.pull`                                                                                                   | Workspace | `admin` on the behavior kind                                                                                                                                                                             |
 | Types loaded after a pull | `serve.reload`                                                                                                     | Workspace | `admin` on `access:*`                                                                                                                                                                                    |
 | Schedule paused           | `workflow.schedule.pause`                                                                                          | Workspace | `write` on the workflow                                                                                                                                                                                  |
-| Pending pause settled     | `workflow.schedule.list`                                                                                           | Workspace | `read` on the workflow                                                                                                                                                                                   |
+| Pending pause settled     | `workflow.search`, `workflow.get`, `workflow.schedule.list`, then `workflow.schedule.pause`                        | Workspace | `read` on the workflow, and `write` to pause it                                                                                                                                                          |
 
 A new item is created with no tags and then edited, so its tags are authorized
 as `tag`, and every step and expression of a new workflow is one the caller
@@ -545,13 +617,14 @@ extension code will need `admin` when it is built.
 | `write` or a new `promote` action for updates       | `write` on the definitions, as editing on the server is                                                                                                                                  |
 | Who creates and who owns                            | `write` on the root's `workspace:<name>` creates; the creator is its first admin                                                                                                         |
 | Do ids agree on the two machines                    | No. Items are matched by name, and the server gives each its own id                                                                                                                      |
-| Two people updating one server workspace            | Allowed. Each sees the other's send as a server change or a conflict at their next promote                                                                                               |
+| Two people updating one server workspace            | Allowed. Each sees the other's send as a server change or a conflict at their next promote, except for an edit between one's read of an item and its write, which is overwritten          |
 | Are removals sent                                   | No, in the first release. Removing a behavior today removes its outputs, and live data blocks it without `--force`, so a removal would take the server's data. The diff reports removals |
 | More than one server per workspace                  | Yes, one record each                                                                                                                                                                     |
 | Keeping runs apart on a shared datastore            | Not in the first release. Each workspace has its own                                                                                                                                     |
 | How a hosted serve loads a just-pulled type         | The client sends `serve.reload` when the pull did not reload                                                                                                                             |
 | May `write` alone start a workspace its holder made | No. `admin` on the root                                                                                                                                                                  |
 | May `write` without `admin` send extension code     | No. `admin`, as `extension.pull`                                                                                                                                                         |
+| A gate or a long-lived branch while it is built     | An experimental env gate. Every merge to main ships, and nobody can reach a half-built promote                                                                                           |
 
 The concept mock shows "the server keeps the old version in its history". That
 is not true by default, and no command reads an old version. This design does
@@ -605,7 +678,26 @@ kept outside the datastore has nothing to compare with.
 A file startup reads that cannot be read stops it too, with an error that quotes
 none of it.
 
-A dry run exits 0 when it completes, whatever it found, and 1 when it stops. It
+A send is refused before any request when the workspace's marker has no repoId,
+since nothing it sends could be recorded, and when a local file differs from
+its datastore or the datastore lacks it, since the send would publish it. A
+copy that could not be compared is said to be so and sent. `--json`, or a stdin
+that is not a terminal, without `--yes` or `--dry-run` is refused before any
+request, and `--dry-run` goes with neither `--yes` nor `--drop-pause`. A
+`--name` other than the record's is refused before any request while the record
+holds pending pauses (`pauses_pending_elsewhere`), since starting the new record
+would forget schedules that may be running in the server workspace it names. A
+promote with `--name` of that workspace pauses them, and `--drop-pause` drops
+them.
+
+A promote exits 1 when it stops, when a `--send` is refused, and when a change
+of the workspace is left unsent: a conflict, a block, an item not loaded, or an
+extension a pull left newer there. It exits 1 too when a replaced record held
+pending pauses for another server workspace, or when an owed reload was
+refused. It exits 0 when everything was sent or in
+sync, when only notices remain (removed here, removed there, changed on the
+server), and when the person asked said no. A dry run exits 0 when it
+completes, whatever it found, unless a `--send` is refused. It
 changes no item and no record, and pulls no v2 datastore. A v3 workspace's local
 copy catches up, as on any read. Signing in can save a workspace token, and loading types can write caches under the workspace's
 `.swamp`.
@@ -694,7 +786,7 @@ Each item is one lab issue and one PR. Each leaves `main` working.
     exists, with conflicts sent by `--send`. Done when a second promote sends
     only what changed and a promote stopped part way finishes when run again,
     with `--send` only for a create stopped before its digest is recorded. After
-    9.
+    9. Built.
 11. **The first promote** (swamp-club#5276). Create, resume, wait and continue.
     Done when a promote stopped at each step finishes when run again, and a
     caller without `admin` stops after create with the command to run. After 10.
@@ -744,8 +836,14 @@ Each item is one lab issue and one PR. Each leaves `main` working.
   commands do. It can be behind its datastore, and hold an edit that was never
   published to it. The command names such a file, but does not see one that only
   the datastore has: its item reads as removed here, which is never sent.
-- The local copy is compared after the items are read from it, so an edit between
-  the two is not seen.
+- A dry run compares the local copy after the items are read from it, so an edit
+  between the two is not seen. A send compares and collects again.
+- A server behavior swamp made itself (`.swamp/auto-definitions/`) holds its
+  name without being listed, so a create of a behavior of that name is refused,
+  and the promote stops there.
+- A new item sent to a serve older than swamp-club#5274 is created, and its
+  read gives no definition, so the promote stops before its edit and leaves it
+  as the create made it.
 - An extension whose folder holds another one's is refused as edited when the
   two are recorded in different lockfiles.
 - An argument under a key the loaded type does not declare, such as a global an
@@ -765,7 +863,9 @@ Each item is one lab issue and one PR. Each leaves `main` working.
   schedule keeps running until someone who may read it pauses it. A workflow
   deleted on the server keeps one too, until `--drop-pause`.
 - A caller who may pull extensions and may not reload the serve leaves them
-  pulled and not loaded until an admin reloads.
+  pulled and not loaded until an admin reloads. Each of that caller's promotes
+  then exits 1, even after an admin reloads by hand, until a promote by someone
+  who may reload records them.
 - A dependency that is not sent, such as one removed there and not named by
   `--send`, loses the version pinned here: pulling what depends on it installs
   the latest.

@@ -17,9 +17,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { PROMOTION_GATE_VARIABLE } from "../../domain/promotion/promotion_gate.ts";
 import { Command } from "@cliffy/command";
 import { UserError } from "../../domain/errors.ts";
-import { createContext, type GlobalOptions } from "../context.ts";
+import { createContext, type GlobalOptions, isStdinTty } from "../context.ts";
+import { promptConfirmation } from "../prompt_helpers.ts";
 import { CA_CERT_DESCRIPTION, CA_CERT_FLAG } from "../remote_run.ts";
 
 // deno-lint-ignore no-explicit-any
@@ -27,12 +29,14 @@ type AnyOptions = any;
 
 export const workspacePromoteCommand = new Command()
   .name("promote")
-  .hidden()
   .description(
-    "Show what promoting a workspace to a swamp serve host would send. Nothing is sent\n" +
-      "It changes no item on either side. Signing in to the server's workspace can\n" +
-      "save a token for it, and loading types can write caches under the\n" +
-      "workspace's .swamp folder",
+    "Send a workspace's definitions to a workspace on a swamp serve host\n" +
+      `(EXPERIMENTAL: shown only with ${PROMOTION_GATE_VARIABLE}=1).\n` +
+      "Extensions, vaults without their secrets, behaviors and workflows are sent.\n" +
+      "Data, runs and removals are not, and a schedule arrives paused.\n" +
+      "A dry run changes no item on either side. Signing in to the server's\n" +
+      "workspace can save a token for it, and loading types can write caches under\n" +
+      "the workspace's .swamp folder",
   )
   .arguments("<name:string>")
   .option(
@@ -46,30 +50,60 @@ export const workspacePromoteCommand = new Command()
   )
   .option(
     "--existing",
-    "Compare with a workspace on the server that this one is not recorded as promoted to",
+    "Use a workspace on the server that this one is not recorded as promoted to",
   )
   .option("--dry-run", "Show what would be sent, and send nothing")
+  .option("-y, --yes", "Skip confirmation prompt")
+  .option(
+    "--send <item:string>",
+    "Send an item that is a conflict or was removed on the server, such as behavior:dns (repeatable)",
+    { collect: true },
+  )
+  .option(
+    "--drop-pause <workflow:string>",
+    "Forget a schedule an earlier promote sent and is not known to have paused (repeatable)",
+    { collect: true },
+  )
   .option(CA_CERT_FLAG, CA_CERT_DESCRIPTION)
   .example(
     "Show what would be sent",
     "swamp workspace promote edge-dns --server https://serve.example --existing --dry-run",
+  )
+  .example(
+    "Send what changed",
+    "swamp workspace promote edge-dns --server https://serve.example",
+  )
+  .example(
+    "Send the workspace's version of a conflict",
+    "swamp workspace promote edge-dns --server https://serve.example --send behavior:dns",
   )
   .action(async function (options: AnyOptions, workspace: string) {
     const cliCtx = createContext(options as GlobalOptions, [
       "workspace",
       "promote",
     ]);
-    if (options.dryRun !== true) {
+    const dryRun = options.dryRun === true;
+    const yes = options.yes === true;
+    const dropPauses: string[] = options.dropPause ?? [];
+    if (dryRun && (yes || dropPauses.length > 0)) {
       throw new UserError(
-        "Sending a workspace is not built yet. Pass --dry-run to see what would be sent.",
-        "not_built",
+        `--dry-run sends nothing and changes no record, so it does not go with ${
+          yes ? "--yes" : "--drop-pause"
+        }.`,
+        "invalid_options",
+      );
+    }
+    if (!dryRun && !yes && (cliCtx.outputMode === "json" || !isStdinTty())) {
+      throw new UserError(
+        "There is nobody to ask before this sends. Pass --yes to send, or --dry-run to see what would be sent.",
+        "confirmation_required",
       );
     }
     // the other workspace commands load none of this
     const { runWorkspacePromote } = await import(
       "../workspace_promote_run.ts"
     );
-    await runWorkspacePromote({
+    const { failed } = await runWorkspacePromote({
       logger: cliCtx.logger,
       outputMode: cliCtx.outputMode,
     }, {
@@ -77,5 +111,11 @@ export const workspacePromoteCommand = new Command()
       server: options.server,
       requestedName: options.name,
       existing: options.existing === true,
+      dryRun,
+      yes,
+      send: options.send ?? [],
+      dropPauses,
+      confirm: () => promptConfirmation("Send this?"),
     });
+    if (failed) Deno.exitCode = 1;
   });
