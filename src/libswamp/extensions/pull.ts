@@ -253,10 +253,21 @@ export interface InstallContext {
   onUnoptedPrerelease?: (notice: UnoptedPrereleaseNotice) => void;
   parentName?: string;
   /**
-   * refuse, before anything is written, a dependency the lockfile does not
-   * list: the caller may update what is installed but not add to it
+   * refuse, before anything is written, an extension or dependency the
+   * lockfile does not list: the caller may update what is installed but not
+   * add to it
    */
-  refuseUnlockedDependencies?: boolean;
+  refuseUnlockedInstalls?: boolean;
+}
+
+export class UnlockedExtensionRefusedError extends UserError {
+  readonly extension: string;
+  constructor(extension: string) {
+    super(
+      `${extension} is no longer installed, and this update may not install it. Pull ${extension} to install it again.`,
+    );
+    this.extension = extension;
+  }
 }
 
 export class UnlockedDependencyRefusedError extends UserError {
@@ -1945,7 +1956,11 @@ export async function applyInstall(
   const oldFiles = oldEntry?.files ?? [];
 
   // checked before the swap: once the entry lands, a failure rolls forward
-  if (ctx.refuseUnlockedDependencies) {
+  if (ctx.refuseUnlockedInstalls) {
+    // the update chose its targets before this lock; a removal since then wins
+    if (ctx.depth === 0 && oldEntry === null) {
+      throw new UnlockedExtensionRefusedError(ref.name);
+    }
     const unlocked = manifest.dependencies
       .map((dep) => parseExtensionRef(dep).name)
       .filter((name) =>

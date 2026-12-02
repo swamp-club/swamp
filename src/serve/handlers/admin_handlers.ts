@@ -1632,7 +1632,7 @@ export async function handleExtensionUpdate(
           repository,
         }).execute(name, version, {
           ...installCtx,
-          refuseUnlockedDependencies: !modelAdmin,
+          refuseUnlockedInstalls: !modelAdmin,
         });
       },
     });

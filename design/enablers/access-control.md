@@ -1473,8 +1473,9 @@ read, and worker tokens carry where their secrets are kept. A grant of `read` on
 there first, not through `read`.
 
 `access:swamp/extension-update` updates extensions the lockfile already lists,
-then reloads as any update does. A new version that declares a dependency the
-lockfile does not list is refused before anything is written, so the grant
+then reloads as any update does. An extension the lockfile no longer lists when
+the install takes its lock, or a new version that declares a dependency the
+lockfile does not list, is refused before anything is written, so the grant
 never adds an extension; `extension.pull`, `install` and `rm` keep `admin` on
 `model`. An update still runs the publisher's new code in serve, so the grant is
 as trusted as the code it installs. It is a separate resource from `model`: a
@@ -1482,7 +1483,7 @@ deny of `admin` on `model` does not cancel it.
 
 Implementation: `TOKEN_LIST_RESOURCE` and `WORKER_INVENTORY_RESOURCE` in
 `src/domain/access/access_resources.ts`, `EXTENSION_UPDATE_RESOURCE` in
-`src/serve/handlers/admin_handlers.ts`, `refuseUnlockedDependencies` in
+`src/serve/handlers/admin_handlers.ts`, `refuseUnlockedInstalls` in
 `src/libswamp/extensions/pull.ts`. Guard:
 `integration/serve_read_only_inventory_test.ts`.
 

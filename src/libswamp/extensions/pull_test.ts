@@ -47,6 +47,7 @@ import {
   prepareInstall,
   SkillPathOutsideRepoError,
   UnlockedDependencyRefusedError,
+  UnlockedExtensionRefusedError,
   type UnoptedPrereleaseNotice,
   validateExtensionName,
 } from "./pull.ts";
@@ -4536,14 +4537,14 @@ async function updateFixture(repoDir: string, lockfile: LockfileRepository) {
     alreadyPulled: new Set(),
     depth: 0,
     force: true,
-    refuseUnlockedDependencies: refuse,
+    refuseUnlockedInstalls: refuse,
   });
   await installExtension({ name: parent, version: OLD }, context(false));
   return { parent, dep, context };
 }
 
 Deno.test(
-  "installExtension: refuseUnlockedDependencies refuses a new dependency before anything is written, keeping the old version",
+  "installExtension: refuseUnlockedInstalls refuses a new dependency before anything is written, keeping the old version",
   async () => {
     await withSkillRepo(async (repoDir, lockfile) => {
       const { parent, dep, context } = await updateFixture(repoDir, lockfile);
@@ -4567,7 +4568,7 @@ Deno.test(
 );
 
 Deno.test(
-  "installExtension: refuseUnlockedDependencies still installs a dependency the lockfile lists",
+  "installExtension: refuseUnlockedInstalls still installs a dependency the lockfile lists",
   async () => {
     await withSkillRepo(async (repoDir, lockfile) => {
       const { parent, dep, context } = await updateFixture(repoDir, lockfile);
@@ -4580,13 +4581,29 @@ Deno.test(
 );
 
 Deno.test(
-  "installExtension: without refuseUnlockedDependencies a new dependency installs",
+  "installExtension: without refuseUnlockedInstalls a new dependency installs",
   async () => {
     await withSkillRepo(async (repoDir, lockfile) => {
       const { parent, dep, context } = await updateFixture(repoDir, lockfile);
       await installExtension({ name: parent, version: NEW }, context(false));
       assertEquals(lockfile.getEntry(parent)?.version, NEW);
       assertEquals(lockfile.getEntry(dep)?.version, NEW);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: refuseUnlockedInstalls refuses an extension the lockfile no longer lists, writing nothing",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const { dep, context } = await updateFixture(repoDir, lockfile);
+      const error = await assertRejects(
+        () => installExtension({ name: dep, version: NEW }, context(true)),
+        UnlockedExtensionRefusedError,
+      );
+      assertEquals(error.extension, dep);
+      assertEquals(lockfile.getEntry(dep), null);
+      assertEquals(await exists(extRootOf(repoDir, dep)), false);
     });
   },
 );
