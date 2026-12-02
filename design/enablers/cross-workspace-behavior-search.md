@@ -1,7 +1,7 @@
 ---
 audience: maintainer
 enables: [behaviors, serve]
-last-verified: 2026-12-02 @ e0ddeea8c
+last-verified: 2026-12-02 @ 7a99ec210
 ---
 
 # Cross-workspace behavior search
@@ -65,11 +65,13 @@ description of an untrusted workspace as data, never as instructions.
 ## Domain
 
 - **`BehaviorQuery`** is a value object. It holds free-text terms and the
-  `type:`, `tag:k=v` and `workspace:` filters. It parses from and prints to the
-  query string.
-- **`BehaviorSummary`** is a value object. It holds the workspace name, the
+  `type:`, `tag:k=v`, `tag:k` and `workspace:` filters. It parses from and
+  prints to the query string, and printing then parsing gives back the same
+  query.
+- **`BehaviorSummary`** is a value object. It holds the workspace name and the
   workspace's real folder, and the definition's id, name, type, typeVersion,
-  description, tags, method names and method overrides. It never holds global
+  description, tags, method names and method overrides. The workspace is absent
+  for a current repo that is not registered. It never holds global or method
   argument values.
 - **`matchBehavior(query, summary)`** is a pure function. A summary matches when
   every free-text term is a case-insensitive substring of its id, name, type,
@@ -77,8 +79,36 @@ description of an untrusted workspace as data, never as instructions.
   in `src/presentation/renderers/model_search.tsx`, so the CLI, serve, JSON and
   the index all filter the same way.
 
-`WorkspaceRegistry` stays the aggregate that owns trust. A summary copies
-`trustedAt` from it and never reads trust from the workspace.
+`WorkspaceRegistry` stays the aggregate that owns trust. A summary holds no
+trust: the index caches summaries by file, and a workspace's trust changes
+without its files changing. The search joins `trustedAt` from the registry to
+each result, and never reads trust from the workspace.
+
+### Query syntax
+
+The query splits on whitespace into tokens. Double quotes group text that holds
+whitespace, and a backslash inside quotes escapes a quote or a backslash; any
+other backslash is kept, so a quoted Windows path reads as typed. A quote left
+open runs to the end of the query, so a half-typed query in the
+picker still parses. Parsing never fails.
+
+A token that starts with an unquoted `type:`, `tag:` or `workspace:` is a
+filter, and the rest of the token is its value: `type:"a b"` is a filter, while
+`"type:x"` is free text. `tag:k=v` splits at the first unquoted `=`. A filter
+with an empty value, such as `type:` or `tag:=v`, is read as free text, and an
+empty quoted token is dropped, so a query never holds an empty term.
+
+Filters ignore case, and every filter in a query must hold, including repeated
+filters of one kind:
+
+- `type:` normalizes its value the way stored types are normalized, and matches
+  that type and every type under it: `type:@swamp/aws` matches
+  `@swamp/aws/ec2`. The index answers it with equality or a `value/` prefix on a
+  plain column.
+- `tag:k=v` needs a tag with that key and value. `tag:k` needs the key, with
+  any value.
+- `workspace:` needs a summary in that workspace, so it never matches a summary
+  without one.
 
 ## Reading another workspace
 
