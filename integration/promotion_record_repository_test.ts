@@ -265,7 +265,7 @@ Deno.test("promotion records: abandon puts back what a start replaced while the 
   });
 });
 
-Deno.test("promotion records: a file of schema 1 is read, and a pending create survives a round trip in schema 2", async () => {
+Deno.test("promotion records: a file of schema 1 is read, a pending create is written in schema 2, and a file with none pending goes back to schema 1", async () => {
   await withTempDir(async (dir) => {
     await Deno.writeTextFile(
       join(dir, "promotions.json"),
@@ -284,6 +284,11 @@ Deno.test("promotion records: a file of schema 1 is read, and a pending create s
     }));
     const pending = await repo.find(KEY, "repo-1");
     assert(pending.kind === "found" && pending.record.createPending);
+    assertEquals(
+      JSON.parse(await Deno.readTextFile(join(dir, "promotions.json")))
+        .schemaVersion,
+      2,
+    );
     await repo.update(KEY, "repo-1", (r) => r.confirmCreate());
     const confirmed = await repo.find(KEY, "repo-1");
     assert(confirmed.kind === "found");
@@ -291,7 +296,7 @@ Deno.test("promotion records: a file of schema 1 is read, and a pending create s
     const stored = JSON.parse(
       await Deno.readTextFile(join(dir, "promotions.json")),
     );
-    assertEquals(stored.schemaVersion, 2);
+    assertEquals(stored.schemaVersion, 1);
     assertEquals("createPending" in stored.records[0], false);
   });
 });

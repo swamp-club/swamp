@@ -500,8 +500,9 @@ A record is keyed by workspace name and server address. It holds:
 - the digest last sent, per item;
 - the pending pauses, described in [Schedules](#schedules);
 - whether the server has confirmed the create of a workspace this record was
-  started for (`createPending`, schema version 2; a file of version 1 reads as
-  one without it).
+  started for (`createPending`). The file is written as schema version 2 only
+  while a record holds a pending create, and as version 1 otherwise, so an
+  older Swamp still reads it; a file of version 1 reads as one without it.
 
 One workspace may be promoted to several servers, each with its own record.
 
@@ -556,7 +557,14 @@ only a workspace it created or one in a usable record.
    creates nothing. A name that exists and is in no record is refused as
    `already_exists` unless `--existing` says it is the user's. With
    `--existing` there is no S, so a difference is a conflict. `--existing` on a
-   name that does not exist creates it.
+   name that does not exist creates it. Before it asks, a dry run included, the
+   command checks that something here can sign in to the workspace it would
+   create or start: a token for the workspace's own address, or a host sign-in
+   it can exchange. A host token from `SWAMP_SERVER_TOKEN` is never exchanged,
+   so an admin signed in only that way is refused with
+   `workspace_sign_in_required` and the sign-in to run, before the server is
+   changed. A host whose `/auth/info` names no `token` or `oauth` mode, or that
+   does not answer, is left to the send.
 3. **Record.** Once the person says yes to the plan and the create, the record
    is started empty, its create pending. A workspace that is gone from the
    server while a usable record names it is created again under a new record;
@@ -577,7 +585,9 @@ only a workspace it created or one in a usable record.
    not start one. A workspace in the record that is suspended is started the
    same way once the person says yes to starting it, since its serve must run
    before the plan can be drawn; `--yes` answers, and a no sends nothing and
-   exits 0. A dry run starts nothing, and says that a promote would.
+   exits 0. A dry run starts nothing, and says that a promote would; it waits
+   for a workspace in the record that is already starting, as a promote would,
+   since a wait only reads.
 6. **Wait** until `workspace.get` reports ready, polled each second within 180
    s, longer than the host's own ready timeout and rescan, so the host reports
    ready or failed first. Starting, restarting and no state yet keep waiting.

@@ -148,76 +148,83 @@ export async function withHostRoot(
 ): Promise<void> {
   await withServeRepo(async (repo) => {
     const hostDir = await Deno.makeTempDir({ prefix: "swamp-promote-host-" });
-    const workspacesDir = join(hostDir, "state");
-    await Deno.mkdir(workspacesDir);
-    const dataDir = join(hostDir, "data");
-    const configDir = join(hostDir, "config");
-    const store = hostWorkspaceStore({ dataDir, configDir });
-    const port = new ChildPort(options.starts ?? "ready");
-    const statusWriter = createStatusWriter({ workspacesDir, retryMs: 10 });
-    const supervisor = createServeSupervisor({
-      processPort: port,
-      onStatus: (status) => statusWriter.report(status),
-      ...(options.starts === "crash" ? { policy: FAILING_POLICY } : {}),
-    });
-    const wanted = new HostedWorkspaceFileRepository(workspacesDir);
-    const reconciler = createWorkspaceReconciler({
-      workspacesDir,
-      supervisor,
-      specOf: (name, folder) => ({
-        id: workspaceServe(name),
-        repoDir: folder,
-        address: `${HOST_ADDRESS}/w/${name}`,
-        trustedHost: "host.example",
-        env: {},
-      }),
-      repository: wanted,
-      statusWriter,
-      created: createdWorkspaceRemoval({
-        workspaceStore: store,
-        configuredParent: hostConfiguredParent(configDir),
-        stateDir: workspacesDir,
-      }),
-    });
-    const roster = createWorkspaceRoster({
-      rootRepo: null,
-      store,
-      problems: new RegistryProblemLog(),
-    });
-    const root = hostRootWorkspaces(
-      { dir: workspacesDir, address: HOST_ADDRESS },
-      {},
-      () => ROOT_ACCESS,
-      () => store,
-      () => hostWorkspacePlacement({ dataDir, configDir }),
-    )!;
-    const hostedWorkspaces = {
-      ...root,
-      services: {
-        ...root.services,
-        provisioner: {
-          provision: (dir, spec) => provisionHostedWorkspace(dir, spec),
-        },
-      },
-    } satisfies ConnectionContext["hostedWorkspaces"];
-    const ctx = createServeCtx(repo, GRANTS, {
-      authMode: "oauth",
-      resolvedUserNames: {
-        [ADMIN.id]: "alice",
-        [WRITER.id]: "bob",
-        [OTHER.id]: "carol",
-        [READER.id]: "dave",
-      },
-      hostedWorkspaces,
-    });
-    const rescan = async () => {
-      const scan = await scanWorkspaces(workspacesDir);
-      const reads = await readWantedFiles(wanted, scan);
-      reconciler.reconcile(scan, reads, await roster.read(reads));
-      await reconciler.drain();
-      await statusWriter.drain();
-    };
+    // set once the host is built, so setup that throws still removes the dir
+    let shutdown = () => Promise.resolve();
     try {
+      const workspacesDir = join(hostDir, "state");
+      await Deno.mkdir(workspacesDir);
+      const dataDir = join(hostDir, "data");
+      const configDir = join(hostDir, "config");
+      const store = hostWorkspaceStore({ dataDir, configDir });
+      const port = new ChildPort(options.starts ?? "ready");
+      const statusWriter = createStatusWriter({ workspacesDir, retryMs: 10 });
+      const supervisor = createServeSupervisor({
+        processPort: port,
+        onStatus: (status) => statusWriter.report(status),
+        ...(options.starts === "crash" ? { policy: FAILING_POLICY } : {}),
+      });
+      const wanted = new HostedWorkspaceFileRepository(workspacesDir);
+      const reconciler = createWorkspaceReconciler({
+        workspacesDir,
+        supervisor,
+        specOf: (name, folder) => ({
+          id: workspaceServe(name),
+          repoDir: folder,
+          address: `${HOST_ADDRESS}/w/${name}`,
+          trustedHost: "host.example",
+          env: {},
+        }),
+        repository: wanted,
+        statusWriter,
+        created: createdWorkspaceRemoval({
+          workspaceStore: store,
+          configuredParent: hostConfiguredParent(configDir),
+          stateDir: workspacesDir,
+        }),
+      });
+      shutdown = async () => {
+        await supervisor.shutdown();
+        await reconciler.drain();
+        await statusWriter.drain();
+      };
+      const roster = createWorkspaceRoster({
+        rootRepo: null,
+        store,
+        problems: new RegistryProblemLog(),
+      });
+      const root = hostRootWorkspaces(
+        { dir: workspacesDir, address: HOST_ADDRESS },
+        {},
+        () => ROOT_ACCESS,
+        () => store,
+        () => hostWorkspacePlacement({ dataDir, configDir }),
+      )!;
+      const hostedWorkspaces = {
+        ...root,
+        services: {
+          ...root.services,
+          provisioner: {
+            provision: (dir, spec) => provisionHostedWorkspace(dir, spec),
+          },
+        },
+      } satisfies ConnectionContext["hostedWorkspaces"];
+      const ctx = createServeCtx(repo, GRANTS, {
+        authMode: "oauth",
+        resolvedUserNames: {
+          [ADMIN.id]: "alice",
+          [WRITER.id]: "bob",
+          [OTHER.id]: "carol",
+          [READER.id]: "dave",
+        },
+        hostedWorkspaces,
+      });
+      const rescan = async () => {
+        const scan = await scanWorkspaces(workspacesDir);
+        const reads = await readWantedFiles(wanted, scan);
+        reconciler.reconcile(scan, reads, await roster.read(reads));
+        await reconciler.drain();
+        await statusWriter.drain();
+      };
       await fn({
         root: (caller) => ({ ctx, principal: caller, before: rescan }),
         ask: async (type, name, principal = ADMIN) => {
@@ -246,9 +253,7 @@ export async function withHostRoot(
         spawned: port.spawned,
       });
     } finally {
-      await supervisor.shutdown();
-      await reconciler.drain();
-      await statusWriter.drain();
+      await shutdown();
       if (Deno.build.os === "windows") {
         await Deno.remove(hostDir, { recursive: true }).catch(() => {});
       } else {

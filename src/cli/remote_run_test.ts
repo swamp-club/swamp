@@ -82,6 +82,7 @@ import {
   tokenFileBoundTo,
   toWebSocketUrl,
   withRemoteOptions,
+  workspaceSignInGap,
   writeRemoteIndicator,
 } from "./remote_run.ts";
 import { dirname, join } from "@std/path";
@@ -90,6 +91,8 @@ import { gzipSync } from "node:zlib";
 import type { ServerCredential } from "../domain/auth/server_credential.ts";
 import type { ServerCredentialRepository } from "../domain/auth/server_credential.ts";
 import { withMockedEnv } from "../infrastructure/persistence/path_test_helpers.ts";
+import { withMockedFetch } from "@swamp-club/swamp-testing";
+import { FileServerCredentialRepository } from "../infrastructure/persistence/server_credential_repository.ts";
 import { configure, type LogRecord, reset } from "@logtape/logtape";
 import {
   resetWithheldTokenFiles,
@@ -5916,4 +5919,89 @@ Deno.test("MalformedServerReplyError: a server.version reply it cannot read does
     issue,
   );
   assertStringIncludes(other.message, "swamp version --server");
+});
+
+Deno.test("workspaceSignInGap: names why no credential can sign in to a workspace not yet created, and is quiet when one can or none is asked", async () => {
+  const configDir = await Deno.makeTempDir({ prefix: "swamp-sign-in-gap-" });
+  const host = "https://host.example";
+  const workspace = "https://host.example/w/edge";
+  const unset = {
+    SWAMP_SERVER_TOKEN: undefined,
+    SWAMP_SERVER_TOKEN_FILE: undefined,
+    SWAMP_SERVER_URL: undefined,
+    SWAMP_SERVE_URL: undefined,
+  };
+  const credential = (serverUrl: string): ServerCredential => ({
+    serverUrl,
+    tokenName: "t",
+    token: "tok",
+    principalId: "p",
+    obtainedAt: new Date(0).toISOString(),
+  });
+  const freshRepo = async () =>
+    new FileServerCredentialRepository({
+      configDir: await Deno.makeTempDir({ dir: configDir }),
+    });
+  let hostMode: string | Error = "oauth";
+  try {
+    const { calls } = await withMockedFetch((req) => {
+      assertEquals(req.url, `${host}/auth/info`);
+      if (hostMode instanceof Error) throw hostMode;
+      return Response.json({ mode: hostMode });
+    }, async () => {
+      await withMockedEnv(unset, async () => {
+        const repo = await freshRepo();
+        assertStringIncludes(
+          (await workspaceSignInGap(workspace, host, repo)) ?? "",
+          "one sign-in to the host covers its workspaces",
+        );
+        await repo.save(credential(workspace));
+        assertEquals(
+          await workspaceSignInGap(workspace, host, repo),
+          undefined,
+        );
+        const signedIn = await freshRepo();
+        await signedIn.save(credential(host));
+        assertEquals(
+          await workspaceSignInGap(workspace, host, signedIn),
+          undefined,
+        );
+        for (const answer of ["none", new Error("unreachable")]) {
+          hostMode = answer;
+          assertEquals(
+            await workspaceSignInGap(workspace, host, await freshRepo()),
+            undefined,
+          );
+        }
+        hostMode = "oauth";
+      });
+      await withMockedEnv(
+        { ...unset, SWAMP_SERVER_TOKEN: "env", SWAMP_SERVER_URL: host },
+        async () => {
+          const repo = await freshRepo();
+          await repo.save(credential(host));
+          assertStringIncludes(
+            (await workspaceSignInGap(workspace, host, repo)) ?? "",
+            "a host token from SWAMP_SERVER_TOKEN is not used to sign in to workspaces",
+          );
+        },
+      );
+      await withMockedEnv(
+        { ...unset, SWAMP_SERVER_TOKEN: "env", SWAMP_SERVER_URL: workspace },
+        async () => {
+          assertEquals(
+            await workspaceSignInGap(workspace, host, await freshRepo()),
+            undefined,
+          );
+        },
+      );
+    });
+    assertEquals(calls.length, 5);
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(configDir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(configDir, { recursive: true });
+    }
+  }
 });

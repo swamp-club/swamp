@@ -107,6 +107,8 @@ export interface WorkspacePromoteDeps {
   readonly confirm: (question: PromoteQuestion) => Promise<boolean>;
   /** the key names of a vault of the workspace, never a value */
   readonly localVaultKeys: (vault: string) => Promise<readonly string[]>;
+  /** why no credential here could sign in to the workspace at the address, before it exists */
+  readonly workspaceSignInGap: (address: string) => Promise<string | undefined>;
   /** for the wait until a workspace started on the server is ready */
   readonly clock: {
     readonly now: () => number;
@@ -360,8 +362,15 @@ async function* promote(
   // a workspace reached only by --existing is not started by a promote, unless this repo began its create
   const ours = !target.needsExisting || createPendingFor(here);
   let resumed = false;
-  if (!ours || dryRun) {
-    requireReady(hosted, serverName, input.commandTarget, ours);
+  if (!ours) {
+    requireReady(hosted, serverName, input.commandTarget);
+  } else if (dryRun) {
+    // a wait only reads, so a dry run waits where a promote would
+    if (hosted.wanted === "suspended" || stopsTheWait(hosted)) {
+      requireReady(hosted, serverName, input.commandTarget, true);
+    } else if (!isReady(hosted)) {
+      yield* waitUntilReady(deps, serverName, input);
+    }
   } else {
     const brought = yield* bringUp(deps, hosted, input);
     if (brought === "declined") {
@@ -522,6 +531,7 @@ async function* promoteToNew(
     target: { serverName, needsExisting: false, sent: new Map() },
   };
   const first = drawFor(fresh, NOTHING_ON_SERVER, input.send);
+  await requireSignInTo(deps, input, serverName, "created");
   if (input.dryRun) {
     yield {
       kind: "completed",
@@ -724,6 +734,7 @@ async function* bringUp(
   const { name } = hosted;
   if (isReady(hosted)) return "running";
   const suspended = hosted.wanted === "suspended";
+  if (suspended) await requireSignInTo(deps, input, name, "started");
   if (suspended) {
     if (!input.yes) {
       // the connection could be lost, or its token lapse, while the person decides
@@ -742,6 +753,23 @@ async function* bringUp(
     suspended && hosted.state === "failed",
   );
   return suspended ? "resumed" : "running";
+}
+
+/** a workspace this cannot sign in to is never created or started, since nothing could then be sent to it */
+async function requireSignInTo(
+  deps: WorkspacePromoteDeps,
+  { serverAddress }: WorkspacePromoteInput,
+  name: string,
+  would: "created" | "started",
+): Promise<void> {
+  const gap = await deps.workspaceSignInGap(
+    hostedWorkspaceAddress(serverAddress, name),
+  );
+  if (gap === undefined) return;
+  throw new UserError(
+    `Workspace "${name}" on the server would be ${would}, but nothing here can sign in to it to send, so it was not ${would}. ${gap}`,
+    "workspace_sign_in_required",
+  );
 }
 
 function createPendingFor({ record, target }: HereSide): boolean {

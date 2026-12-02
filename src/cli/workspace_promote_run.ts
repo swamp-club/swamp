@@ -67,6 +67,7 @@ import {
   delay,
   formatCommandTarget,
   resolveServerToken,
+  workspaceSignInGap,
 } from "./remote_run.ts";
 import {
   ensureManagedConfigBase,
@@ -212,6 +213,8 @@ export async function runWorkspacePromote(
           );
           return data.secretKeys;
         },
+        workspaceSignInGap: (address) =>
+          workspaceSignInGap(address, serverAddress),
         clock: { now: () => Date.now(), sleep: (ms) => delay(ms) },
       }, {
         workspace,

@@ -118,6 +118,8 @@ interface Setup {
   confirm?: (question: PromoteQuestion) => boolean;
   /** what abandon throws */
   abandonFails?: Error;
+  /** why no credential could sign in to the workspace */
+  signInGap?: string;
   localKeys?: (vault: string) => readonly string[];
 }
 
@@ -221,6 +223,10 @@ function harness(setup: Setup = {}) {
     },
     localVaultKeys: (vault) =>
       Promise.resolve().then(() => setup.localKeys?.(vault) ?? []),
+    workspaceSignInGap: (address) => {
+      calls.push(`sign-in ${address}`);
+      return Promise.resolve(setup.signInGap);
+    },
     clock: {
       now: () => now,
       sleep: (ms) => {
@@ -1599,4 +1605,66 @@ Deno.test("workspacePromote: pauses dropped by hand are reported when the person
     { kind: "pauses", settled: [], dropped: ["nightly"] },
     { kind: "start_declined", name: "edge", droppedPauses: ["nightly"] },
   ]);
+});
+
+Deno.test("workspacePromote: a workspace nothing here can sign in to is neither created nor started, nor asked about, and a dry run says so too", async () => {
+  const gap = "Authentication failed — run: swamp auth server-login";
+  for (
+    const [setup, overrides, would] of [
+      [{ hosted: NOT_FOUND }, { dryRun: false, existing: false }, "created"],
+      [{ hosted: NOT_FOUND }, { dryRun: true, existing: false }, "created"],
+      [
+        { record: found(), hosted: { state: "stopped", wanted: "suspended" } },
+        { dryRun: false, existing: false },
+        "started",
+      ],
+    ] as const
+  ) {
+    const h = harness({
+      copies: [SAME_COPY],
+      collected: here(behavior("dns", "a")),
+      signInGap: gap,
+      ...setup,
+    });
+    const { message } = await assertErrors(
+      workspacePromote(ctx, h.deps, input(overrides)),
+      "workspace_sign_in_required",
+    );
+    assertStringIncludes(message, `would be ${would}`);
+    assertStringIncludes(message, gap);
+    assertEquals(
+      h.calls.filter((call) => /^(confirm|create|resume|open)/.test(call)),
+      [],
+    );
+    assertEquals(h.started.length, 0);
+  }
+
+  const ready = harness({
+    record: found(),
+    collected: here(behavior("dns", "a")),
+    signInGap: gap,
+  });
+  await collect(
+    workspacePromote(ctx, ready.deps, input({ existing: false })),
+  );
+  assertEquals(ready.calls.some((call) => call.startsWith("sign-in")), false);
+});
+
+Deno.test("workspacePromote: a dry run waits for a workspace in the record that is starting, as a promote would, and starts nothing", async () => {
+  const h = harness({
+    copies: [SAME_COPY],
+    record: found(),
+    hosted: { state: "starting", wanted: "active" },
+    later: [{ state: null, wanted: "active" }, {}],
+    collected: here(behavior("dns", "a")),
+  });
+  const events = await collect(
+    workspacePromote(ctx, h.deps, input({ existing: false })),
+  );
+  assertEquals(stepsOf(events), ["waiting", "ready"]);
+  assertEquals(completedOf(events).dryRun, true);
+  assertEquals(
+    h.calls.filter((call) => /^(confirm|create|resume)/.test(call)),
+    [],
+  );
 });

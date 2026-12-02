@@ -35,11 +35,16 @@ import { getSwampConfigDir } from "./paths.ts";
 
 // a file of schema 1 is read without createPending
 const SCHEMA_VERSION = 2;
+// written while no record is pending, so an older Swamp can still read the file
+const PLAIN_SCHEMA_VERSION = 1;
 const FILE_NAME = "promotions.json";
 
 // strict: a key this version does not know would be lost on the next write, so adding one needs a new schema version
 const PromotionsFileSchema = z.strictObject({
-  schemaVersion: z.union([z.literal(1), z.literal(SCHEMA_VERSION)]),
+  schemaVersion: z.union([
+    z.literal(PLAIN_SCHEMA_VERSION),
+    z.literal(SCHEMA_VERSION),
+  ]),
   records: z.array(z.strictObject({
     workspace: z.string(),
     serverAddress: z.string(),
@@ -200,7 +205,9 @@ export class PromotionRecordFileRepository
         this.#path,
         JSON.stringify(
           {
-            schemaVersion: SCHEMA_VERSION,
+            schemaVersion: records.some(({ createPending }) => createPending)
+              ? SCHEMA_VERSION
+              : PLAIN_SCHEMA_VERSION,
             records: records.map((record) => record.toData()),
           },
           null,
