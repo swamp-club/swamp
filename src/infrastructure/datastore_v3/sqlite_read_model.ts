@@ -66,9 +66,14 @@ import {
   dataNameOfKey,
   dataNamePrefix,
   keyBindsToPartition,
+  type PendingScope,
   RecoveryScope,
   type ScopedPartition,
 } from "../../domain/datastore_v3/recovery_scope.ts";
+import type {
+  PendingChange,
+  PendingWrites,
+} from "../../domain/datastore_v3/pending_writes.ts";
 import {
   MAX_INLINE_BYTES,
   type PutExpect,
@@ -664,6 +669,13 @@ export interface RecoverOptions {
    * read again before each repair, so one that starts writing meanwhile is too
    */
   readonly deadInstances?: readonly string[];
+  /**
+   * every writer a marker file names, judged or not; with `pending` set, a row
+   * of a writer named by none has ended, so it is never waited on
+   */
+  readonly markedInstances?: readonly string[];
+  /** what the outbox has yet to land: its keys keep the bytes it will land */
+  readonly pending?: PendingWrites;
 }
 
 export interface PartitionRepairScope {
@@ -737,6 +749,18 @@ export class RecoveryDeferredError extends Error {
   constructor(detail: string) {
     super(detail);
     this.name = "RecoveryDeferredError";
+  }
+}
+
+/** a queued write's content is not here yet: recovery waits, never rebuilds */
+export class PendingContentUnavailableError extends RecoveryDeferredError {
+  constructor(names: readonly string[]) {
+    super(
+      `the content queued offline for ${
+        names.join(", ")
+      } is not in this checkout`,
+    );
+    this.name = "PendingContentUnavailableError";
   }
 }
 
@@ -1231,6 +1255,7 @@ export class SqliteReadModel implements ReadModel {
               await this.#overlayQueued(namespace, options, span);
               return removed;
             } catch (error) {
+              if (error instanceof PendingContentUnavailableError) throw error;
               if (!(error instanceof TargetedRecoveryFallback)) {
                 if (options.signal.aborted) throw options.signal.reason;
                 if (!fallsBackToFull(error)) throw error;
@@ -2259,9 +2284,23 @@ export class SqliteReadModel implements ReadModel {
     const dead = options.deadInstances === undefined
       ? undefined
       : new Set(options.deadInstances);
+    const pending = options.pending;
+    const marked =
+      pending === undefined || options.markedInstances === undefined
+        ? undefined
+        : new Set(options.markedInstances);
+    const seen = new Set(allRows.map((row) => row.instance));
+    // with the outbox read, a writer no marker names has ended and its queued
+    // writes are judged key by key; an unnamed or newly seen one may be live
     const keptRows = (rows: readonly TouchedScope[]) =>
       rows.filter((row) =>
-        dead === undefined ? live.has(row.instance) : !dead.has(row.instance)
+        marked !== undefined
+          ? live.has(row.instance) || row.instance === "" ||
+            !seen.has(row.instance) ||
+            (marked.has(row.instance) && !(dead?.has(row.instance) ?? false))
+          : dead === undefined
+          ? live.has(row.instance)
+          : !dead.has(row.instance)
       );
     const covers = (
       rows: readonly TouchedScope[],
@@ -2279,11 +2318,19 @@ export class SqliteReadModel implements ReadModel {
       (options.instance === undefined || row.instance === options.instance)
     );
     const deadDirs = options.droppedDirs ?? [];
+    const queued = marked === undefined ? undefined : pending;
+    const pendingScope: PendingScope | undefined = queued === undefined
+      ? undefined
+      : {
+        key: (ns, key) => pendingChangeOf(queued, ns, key) !== undefined,
+        name: (ns, prefix) => queued.hasName(ns, prefix),
+      };
     const scope = new RecoveryScope(
       (ns, key) => covers(keptScopes, ns, key),
       (ns, key) =>
         covers(deadRows, ns, key) ||
         (ns === namespace && deadDirs.some((dir) => scopeCovers(dir, key))),
+      pendingScope,
     );
     const dirty = tracking.dirtyNames();
     this.#judgeNameShare([
@@ -2451,6 +2498,7 @@ export class SqliteReadModel implements ReadModel {
     }
     const stillOthers = (namespace: string, key: string) =>
       covers(keptRows(tracking.touchedScopes()), namespace, key);
+    const unavailable = new Set<string>();
     const removed = await withSpan(
       "swamp.datastore.v3.readmodel.recover.restore",
       {},
@@ -2502,6 +2550,38 @@ export class SqliteReadModel implements ReadModel {
               "restore_failed",
               "a file could not be put back to what the read model applied",
             );
+          }
+        }
+        for (const { namespace: ns, keys } of scope.pendingKeys()) {
+          if (slice.over) await slice.next();
+          if (keys.some((key) => stillOthers(ns, key))) {
+            throw new RecoveryDeferredError(
+              "a live writer started writing where the interrupted writer wrote",
+            );
+          }
+          // one the read model applied is put back to that, whatever is queued
+          const applied = this.#state.expectedFiles(ns, keys)
+            .filter((file) => file.expect === "present");
+          filesRead += keys.length;
+          if (
+            !await this.#restoreFiles(
+              applied,
+              { syncMatching: false, rethrowRefusals: true, counts },
+              signal,
+            )
+          ) {
+            throw new TargetedRecoveryFallback(
+              "restore_failed",
+              "a file could not be put back to what the read model applied",
+            );
+          }
+          const owned = new Set(applied.map((file) => file.record_key));
+          for (const key of keys) {
+            if (owned.has(key)) continue;
+            const change = pendingChangeOf(queued!, ns, key)!;
+            if (!await this.#restorePending(ns, key, change, counts, signal)) {
+              unavailable.add(dataNameOfKey(key)?.name ?? key);
+            }
           }
         }
         restoreSpan.setAttributes({
@@ -2563,8 +2643,90 @@ export class SqliteReadModel implements ReadModel {
       "swamp.datastore.v3.readmodel.recover.scan_ms": scanMs,
       "swamp.datastore.v3.readmodel.recover.files_listed": scanned.listed.size,
     });
-    tracking.forgetTouched(touchedRows.map((row) => row.id));
+    // the names stay as the read model applied them; the marker stays too
+    if (unavailable.size > 0) {
+      throw new PendingContentUnavailableError([...unavailable].sort());
+    }
+    // a queued unit's rows stay until its entry lands, as teardown keeps them
+    tracking.forgetTouched(
+      touchedRows
+        .filter((row) => queued === undefined || !queued.holdsUnit(row.unitId))
+        .map((row) => row.id),
+    );
     return removed;
+  }
+
+  /**
+   * a key only a queued write holds gets the bytes that write will land, never
+   * the interrupted writer's; false when those bytes are not in this checkout
+   */
+  async #restorePending(
+    namespace: string,
+    key: string,
+    change: PendingChange,
+    counts: { restored: number },
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const put = change.put;
+    const path = await this.#target(
+      namespace,
+      RecordKey.create(key),
+      put !== null,
+      "the check of a file a queued offline write holds",
+    );
+    if (path === undefined) {
+      throw new TargetedRecoveryFallback(
+        "restore_failed",
+        `${key} cannot be checked against the write queued offline for it`,
+      );
+    }
+    const expected: UnsyncedFile = put === null
+      ? { namespace, record_key: key, expect: "absent" }
+      : {
+        namespace,
+        record_key: key,
+        expect: "present",
+        sha256: put.sha256,
+        owner: "",
+        mark: 0,
+      };
+    if (await holdsExpected(path, expected)) return true;
+    counts.restored++;
+    const batch = new DurableWriteBatch();
+    try {
+      if (put === null) {
+        await this.#removeRecord(
+          namespace,
+          key,
+          path,
+          batch,
+          signal,
+          NO_COMMIT,
+        );
+      } else {
+        try {
+          await this.#writeContent(
+            namespace,
+            key,
+            path,
+            withAccess(put.content, put.access),
+            signal,
+            batch,
+            NO_COMMIT,
+          );
+        } catch (error) {
+          if (signal.aborted) throw signal.reason;
+          if (!isChunkError(error) && !isNetworkFailure(error)) throw error;
+          logger
+            .info`The content queued offline for ${key} is not in this checkout; its recovery waits for it`;
+          return false;
+        }
+      }
+      await batch.barrier();
+    } finally {
+      batch.discard();
+    }
+    return true;
   }
 
   /**
@@ -8059,4 +8221,14 @@ function closedError(): Error {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** NFC-composed too, since HFS+ lists names decomposed */
+function pendingChangeOf(
+  pending: PendingWrites,
+  namespace: string,
+  key: string,
+): PendingChange | undefined {
+  return pending.changeOf(namespace, key) ??
+    pending.changeOf(namespace, key.normalize("NFC"));
 }

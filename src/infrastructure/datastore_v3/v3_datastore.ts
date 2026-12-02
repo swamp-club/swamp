@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { PendingWrites } from "../../domain/datastore_v3/pending_writes.ts";
 import { withSpan, withSyncSpan } from "../tracing/tracer.ts";
 import {
   type FollowCompactionReport,
@@ -804,6 +805,10 @@ export interface V3Datastore {
       readonly liveInstances?: readonly string[];
       /** every writer judged gone; any other writer's scopes are kept */
       readonly deadInstances?: readonly string[];
+      /** every writer a marker names; with `pending`, any other has ended */
+      readonly markedInstances?: readonly string[];
+      /** what the outbox has yet to land */
+      readonly pending?: PendingWrites;
     },
   ): Promise<string[]>;
   /**
@@ -2073,6 +2078,12 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           : {}),
         ...(recoverOptions?.deadInstances !== undefined
           ? { deadInstances: recoverOptions.deadInstances }
+          : {}),
+        ...(recoverOptions?.markedInstances !== undefined
+          ? { markedInstances: recoverOptions.markedInstances }
+          : {}),
+        ...(recoverOptions?.pending !== undefined
+          ? { pending: recoverOptions.pending }
           : {}),
         targeted: true,
       });
