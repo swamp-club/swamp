@@ -193,7 +193,6 @@ export class JoinTemplates implements JoinSnapshotSource {
    * budget grows past what it needed
    */
   #overBudget: { readonly point: number; readonly needed: number } | undefined;
-  #lastBudget = 0;
   #wake: (() => void) | undefined;
   #loop: Promise<void> | undefined;
   #next = 0;
@@ -266,7 +265,7 @@ export class JoinTemplates implements JoinSnapshotSource {
     const refused = this.#overBudget;
     if (
       refused === undefined || refused.point !== request.compactionPoint ||
-      this.#lastBudget >= refused.needed * BUDGET_RETRY_GROWTH
+      (await this.#budget()).bytes >= refused.needed * BUDGET_RETRY_GROWTH
     ) {
       this.askFor(request.caller);
     }
@@ -535,7 +534,6 @@ export class JoinTemplates implements JoinSnapshotSource {
         how = `capped by the disk's free space`;
       }
     }
-    this.#lastBudget = bytes;
     return { bytes, how };
   }
 
