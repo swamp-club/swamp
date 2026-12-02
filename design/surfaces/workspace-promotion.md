@@ -312,6 +312,11 @@ the workspace or the record, and for an item that is blocked:
 - an extension whose server version is newer, or whose versions cannot be
   compared;
 - a workflow with a step id that does not resolve;
+- a new item whose name the server's create would refuse, by the rules of
+  `definitionNameViolation`, `workflowNameViolation` and `isValidVaultName`
+  (`src/domain/promotion/server_name_rule.ts`). The local workspace may hold
+  such a name, and an edit of an item the server already has checks none. The
+  diff gives the rule, and another hold of the same item is shown first;
 - an item that cannot be compared with the server's.
 
 A blocked item is not sent without `--send` either, and the diff shows the block
@@ -394,7 +399,9 @@ carries the pending pauses of the record it replaces into the new one, in the
 same write, when both name the same server workspace, as a record of another
 repo does when the workspace was made again. The promote then settles them on
 its open connection. A replaced record of another server workspace hands on
-none, since this connection cannot reach its schedules. Its pending pauses are
+none, since this connection cannot reach its schedules. For a record of this
+repo that is refused before the plan, as [the command](#the-command) says; a
+record of another repo shows its pauses only once it is replaced. Its pending pauses are
 named at once, with that server workspace and the command that lists its
 schedules, and the promote exits 1, since a schedule may be running and nothing
 records it any more. S is set for each item in sync, and dropped for one gone on
@@ -673,7 +680,12 @@ since nothing it sends could be recorded, and when a local file differs from
 its datastore or the datastore lacks it, since the send would publish it. A
 copy that could not be compared is said to be so and sent. `--json`, or a stdin
 that is not a terminal, without `--yes` or `--dry-run` is refused before any
-request, and `--dry-run` goes with neither `--yes` nor `--drop-pause`.
+request, and `--dry-run` goes with neither `--yes` nor `--drop-pause`. A
+`--name` other than the record's is refused before any request while the record
+holds pending pauses (`pauses_pending_elsewhere`), since starting the new record
+would forget schedules that may be running in the server workspace it names. A
+promote with `--name` of that workspace pauses them, and `--drop-pause` drops
+them.
 
 A promote exits 1 when it stops, when a `--send` is refused, and when a change
 of the workspace is left unsent: a conflict, a block, an item not loaded, or an

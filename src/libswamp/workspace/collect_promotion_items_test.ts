@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { dirname, join } from "@std/path";
 import { stringify as stringifyYaml } from "@std/yaml";
 import { z } from "zod";
@@ -352,6 +357,37 @@ for (const [shape, schema, value, path] of HELD_ARGUMENTS) {
     });
   }
 }
+
+Deno.test("collectPromotionItems: a name a create on the server refuses holds the item and names the rule, unless another hold does", async () => {
+  await withType({}, async (type) => {
+    await withWorkspace(async ({ behavior, workflow, vault, collect }) => {
+      await behavior(type, "dns.v2", { id: ID_A });
+      await behavior(
+        `@test/gone-${crypto.randomUUID().slice(0, 8)}`,
+        "Upper",
+        { id: ID_B },
+      );
+      await workflow("deploy_now");
+      await vault("Prod", "local_encryption");
+      const { local, nameRules } = collected(await collect());
+      assertEquals(Object.fromEntries(local.held), {
+        "behavior:dns.v2": "name_refused",
+        "behavior:Upper": "type_not_loaded",
+        "workflow:deploy_now": "name_refused",
+        "vault:Prod": "name_refused",
+      });
+      assertEquals([...nameRules.keys()].sort(), [
+        "behavior:dns.v2",
+        "vault:Prod",
+        "workflow:deploy_now",
+      ]);
+      assertStringIncludes(
+        nameRules.get("workflow:deploy_now")!,
+        "lowercase alphanumeric with hyphens",
+      );
+    });
+  });
+});
 
 Deno.test("collectPromotionItems: a vault reference in a sensitive argument is not held", async () => {
   const schema = z.object({ token: sensitive() });

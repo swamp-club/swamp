@@ -45,6 +45,7 @@ function item(overrides: Partial<PromotedItem> = {}): PromotedItem {
     reason: null,
     onServer: true,
     unloadedType: null,
+    nameRule: null,
     addsSchedule: false,
     unsentChange: false,
     refusedArguments: [],
@@ -256,6 +257,19 @@ Deno.test("workspacePromoteLines: a type that is not loaded is named and is not 
   assertStringIncludes(out, "its type @acme/edge/dns is not loaded here");
   assertStringIncludes(out, "swamp doctor extensions");
   assertEquals(out.includes("sensitive"), false);
+});
+
+Deno.test("workspacePromoteLines: a name the server refuses gives the rule and the way out", () => {
+  const out = text(data([
+    item({
+      action: "none",
+      reason: "name_refused",
+      nameRule: "Workflow name must be lowercase alphanumeric with hyphens.",
+    }),
+  ]));
+  assertStringIncludes(out, "the server would refuse to create it");
+  assertStringIncludes(out, "lowercase alphanumeric with hyphens");
+  assertStringIncludes(out, "Rename it here");
 });
 
 Deno.test("workspacePromoteLines: a conflict is told apart by whether the server has the item", () => {

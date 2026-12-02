@@ -310,6 +310,16 @@ const CASES: [string, Given, Expected, string?][] = [
     local: [vault("@swamp/azure-kv", "main")],
     server: [vault("azure", "main")],
   }, { state: "in_sync" }],
+  ["a new item whose name the server refuses is blocked", {
+    local: [A],
+    held: { [A.key]: "name_refused" },
+  }, { state: "new", reason: "name_refused", unsentChange: true }],
+  ["an item the server has is edited whatever its name", {
+    local: [B],
+    sent: [A],
+    server: [A],
+    held: { [A.key]: "name_refused" },
+  }, { state: "changed", action: "edit" }],
   ["a new workflow with a schedule adds one", {
     local: [workflow({ schedule: "0 3 * * *" })],
   }, { state: "new", action: "create_and_edit", addsSchedule: true }],

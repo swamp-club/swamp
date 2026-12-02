@@ -73,6 +73,7 @@ function collection(
     channels: new Map(),
     unloadedTypes: new Map(),
     refusedPaths: new Map(),
+    nameRules: new Map(),
     unresolved: new Map(),
     computed: new Map(),
     ...overrides,
@@ -823,16 +824,60 @@ Deno.test("workspacePromote: a stop is data that says what was sent, and fails",
   assertEquals(promoteFailed(data), true);
 });
 
-Deno.test("workspacePromote: another --name starts a record, names the pauses lost with the old server workspace, settles none of them, and fails", async () => {
+Deno.test("workspacePromote: another --name is refused before any request while the record's server workspace has pending pauses", async () => {
+  for (const dryRun of [false, true]) {
+    const record = startedRecord();
+    record.addPendingPause({ workflow: "nightly", serverWorkflowId: "old" });
+    const h = harness({
+      copies: [SAME_COPY],
+      record: { kind: "found", record },
+      collected: here(behavior("dns", "a")),
+    });
+    const error = await assertErrors(
+      workspacePromote(
+        ctx,
+        h.deps,
+        input({ dryRun, requestedName: "other" }),
+      ),
+      "pauses_pending_elsewhere",
+    );
+    assertStringIncludes(error.message, '"nightly"');
+    assertStringIncludes(error.message, "--name edge");
+    assertStringIncludes(error.message, "--drop-pause");
+    assertEquals(h.calls.includes("get other"), false);
+    assertEquals(h.started, []);
+  }
+});
+
+Deno.test("workspacePromote: another --name starts a record once the old pauses are dropped", async () => {
   const record = startedRecord();
   record.addPendingPause({ workflow: "nightly", serverWorkflowId: "old" });
-  const { events, started, fake } = await sends({
+  const { events, started } = await sends({
     record: { kind: "found", record },
     collected: here(behavior("dns", "a")),
-  }, { requestedName: "other" });
+  }, { requestedName: "other", dropPauses: ["nightly"] });
+  const data = outcomeOf(events);
+  assertEquals(data.droppedPauses, ["nightly"]);
+  assertEquals(data.lostPauses, null);
+  assertEquals(started[0].serverName, "other");
+});
+
+Deno.test("workspacePromote: a replaced record of another repo and another server workspace names its pauses lost, settles none of them, and fails", async () => {
+  const stored = PromotionRecord.start({
+    workspace: "edge",
+    serverAddress: "https://serve.example",
+    repoId: "an-earlier-repo",
+    serverName: "old",
+  });
+  stored.addPendingPause({ workflow: "nightly", serverWorkflowId: "w-old" });
+  const { events, started, fake } = await sends({
+    record: { kind: "other_repo" },
+    stored,
+    collected: here(behavior("dns", "a")),
+  });
   const lost = {
-    serverWorkspace: "edge",
-    workspaceTarget: " --server https://serve.example/w/edge",
+    serverWorkspace: "old",
+    workspaceTarget: " --server https://serve.example/w/old",
     workflows: ["nightly"],
   };
   assertEquals(
@@ -843,7 +888,7 @@ Deno.test("workspacePromote: another --name starts a record, names the pauses lo
   assertEquals(data.lostPauses, lost);
   assertEquals(data.settledPauses, []);
   assertEquals(promoteFailed(data), true);
-  assertEquals(started[0].serverName, "other");
+  assertEquals(started[0].serverName, "edge");
   assertEquals(started[0].pendingPauses, []);
   assertEquals(fake.calls.includes("readSchedule nightly"), false);
 });

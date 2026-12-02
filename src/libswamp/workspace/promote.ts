@@ -152,6 +152,8 @@ export interface PromotedItem {
   readonly onServer: boolean;
   /** null unless the item is held for its type */
   readonly unloadedType: string | null;
+  /** null unless the item is held for a name the server would refuse to create */
+  readonly nameRule: string | null;
   readonly addsSchedule: boolean;
   readonly unsentChange: boolean;
   /** paths of arguments that hold anything but a vault reference, never a value */
@@ -303,6 +305,7 @@ async function* promote(
   const droppedPauses = await dropRecordedPauses(deps, input, key);
 
   const here = await readHere(deps, input, workspace);
+  requireNoPausesElsewhere(here, workspace);
   if (!dryRun) requireCurrentCopy(here.localCopy, workspace);
 
   const { target } = here;
@@ -443,6 +446,22 @@ async function* promote(
   } finally {
     await server.close();
   }
+}
+
+// starting the new record would forget them, and this connection cannot reach their schedules
+function requireNoPausesElsewhere(
+  { record, target }: HereSide,
+  workspace: string,
+): void {
+  if (record.kind !== "found" || !target.needsExisting) return;
+  const { serverName, pendingPauses } = record.record;
+  if (pendingPauses.length === 0) return;
+  const workflows = pendingPauses.map(({ workflow }) => `"${workflow}"`)
+    .join(", ");
+  throw new UserError(
+    `The promotion record of workspace "${workspace}" names server workspace "${serverName}", where the schedules of ${workflows} were sent and may not be paused, so nothing was sent. Promote to it again with --name ${serverName} to pause them, or, if you know they are paused, drop them with --drop-pause.`,
+    "pauses_pending_elsewhere",
+  );
 }
 
 function requireRepoId(repoId: string | undefined, workspace: string): string {
@@ -659,6 +678,7 @@ function described(
     reason: reason ?? null,
     onServer: serverDigest !== undefined || unreadable !== undefined,
     unloadedType: collection.unloadedTypes.get(key) ?? null,
+    nameRule: collection.nameRules.get(key) ?? null,
     addsSchedule,
     unsentChange,
     refusedArguments: collection.refusedPaths.get(key) ?? [],

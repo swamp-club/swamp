@@ -73,6 +73,7 @@ const REASONS: Readonly<Record<NotSentReason, string>> = {
   vault_needs_config: "its type needs config, so create it on the server",
   unresolved_step_id:
     "a step names an id that does not resolve to one item here",
+  name_refused: "the server would refuse to create it under this name",
   cannot_compare: "cannot be compared with the server's",
   server_version_newer: "the server's version is newer",
   existing_vault: "the server has a vault of this name and another type",
@@ -126,8 +127,11 @@ const INCOMPARABLE: Readonly<Record<IncomparableItem["reason"], string>> = {
 };
 
 function reasonText(
-  { reason, incomparable, onServer, unloadedType }: PromotedItem,
+  { reason, incomparable, onServer, unloadedType, nameRule }: PromotedItem,
 ): string {
+  if (reason === "name_refused" && nameRule !== null) {
+    return `${REASONS.name_refused}. ${nameRule} Rename it here to send it`;
+  }
   if (reason === "conflict" && !onServer) {
     return "changed here, and removed on the server since it was last sent";
   }

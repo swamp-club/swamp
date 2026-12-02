@@ -383,6 +383,49 @@ Deno.test("workspace promote: a pending pause in a replaced record of another se
   });
 });
 
+Deno.test("workspace promote: another --name is refused before any request while the recorded server workspace has a pending pause", async () => {
+  await withPromote(async (p) => {
+    await p.workflow("here", "nightly", SCHEDULE);
+    let drop = true;
+    await using host = p.host({
+      drop: ({ type }) =>
+        drop && type === "workflow.schedule.pause" ? "before" : undefined,
+    });
+    assertEquals(sent(await p.promote(host)).stopped?.step, "pause");
+    drop = false;
+    const from = host.requests.length;
+    const refused = await p.promote(host, { requestedName: "other" });
+    assertEquals(refused.error?.code, "pauses_pending_elsewhere");
+    assertStringIncludes(refused.error!.message, "--name edge");
+    assertEquals(host.requests.slice(from), []);
+    assertEquals(
+      (await pendingPausesOf(host.address)).map(({ workflow }) => workflow),
+      ["nightly"],
+    );
+    assertEquals(await schedules(p.repo), [["nightly", false]]);
+  });
+});
+
+Deno.test("workspace promote: a name the server would refuse to create is held, and the rest is sent", async () => {
+  await withPromote(async (p) => {
+    await p.behavior("here", "dns.v2");
+    await p.behavior("here", "dns");
+    await p.behavior("here", "Legacy");
+    await p.behavior("there", "Legacy");
+    await using host = p.host();
+    const outcome = await p.promote(host);
+    const data = sent(outcome);
+    const of = (key: string) => data.items.find((item) => item.key === key);
+    assertEquals(of("behavior:dns.v2")?.reason, "name_refused");
+    assertStringIncludes(of("behavior:dns.v2")!.nameRule!, "lowercase");
+    assertEquals(of("behavior:Legacy")?.state, "in_sync");
+    assertEquals(of("behavior:Legacy")?.reason, null);
+    assertEquals(data.sent.map(({ key }) => key), ["behavior:dns"]);
+    assertEquals(data.stopped, null);
+    assertEquals(outcome.failed, true);
+  });
+});
+
 Deno.test("workspace promote: a pending pause of a workflow the caller may not read is kept and said", async () => {
   await withPromote(async (p) => {
     await p.workflow("here", "nightly", SCHEDULE);
