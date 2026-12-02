@@ -339,11 +339,12 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
   async findAllForModel(
     type: ModelTypeInput,
     modelId: string,
+    options?: FindAllGlobalOptions,
   ): Promise<Data[]> {
     const coerced = coerceModelType(type);
     const [ephResults, persResults] = await Promise.all([
-      this.ephemeral.findAllForModel(coerced, modelId),
-      this.persistent.findAllForModel(coerced, modelId),
+      this.ephemeral.findAllForModel(coerced, modelId, options),
+      this.persistent.findAllForModel(coerced, modelId, options),
     ]);
 
     const seen = new Set<string>();

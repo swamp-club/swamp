@@ -66,6 +66,7 @@ import { DefaultMethodExecutionService } from "../domain/models/method_execution
 import { VaultService } from "../domain/vaults/vault_service.ts";
 import { ExpressionEvaluationService } from "../domain/expressions/expression_evaluation_service.ts";
 import { DataQueryService } from "../domain/data/data_query_service.ts";
+import type { CatalogStore } from "../infrastructure/persistence/catalog_store.ts";
 import {
   getSwampLogger,
   runFileSink,
@@ -454,6 +455,31 @@ export async function createModelMethodRunDeps(
 }
 
 /**
+ * a pull scoped to its behaviors refreshes only their catalog rows; any other
+ * pull, an unpopulated catalog or a failed refresh rebuilds the whole catalog
+ * on the next query
+ */
+export async function refreshCatalogAfterLockPull(
+  result: Pick<ModelLockResult, "syncedModels">,
+  query: Pick<DataQueryService, "refreshModels">,
+  catalog: Pick<CatalogStore, "invalidate">,
+): Promise<void> {
+  if (result.syncedModels === undefined) {
+    catalog.invalidate();
+    return;
+  }
+  try {
+    if (await query.refreshModels(result.syncedModels)) return;
+  } catch (error) {
+    logger
+      .warn`Refreshing the catalog rows of the pulled behaviors failed, rebuilding the whole catalog on the next query: ${
+      error instanceof Error ? error.message : String(error)
+    }`;
+  }
+  catalog.invalidate();
+}
+
+/**
  * pull and flush push run in the sync gate's shared mode, never overlapping a
  * poller pull; a lock's last publish runs alone; syncGate is required so a new
  * caller cannot run ungated
@@ -489,7 +515,16 @@ export function createStepLockHook(
         commitBeforeRelease,
       },
     );
-    if (result.synced) repoContext.catalogStore.invalidate();
+    if (result.synced) {
+      await refreshCatalogAfterLockPull(
+        result,
+        new DataQueryService(
+          repoContext.catalogStore,
+          repoContext.unifiedDataRepo,
+        ),
+        repoContext.catalogStore,
+      );
+    }
     const lost = result.leaseLost;
     if (lost !== undefined && onLeaseLost !== undefined) {
       if (lost.aborted) onLeaseLost(lost.reason);

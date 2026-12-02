@@ -755,6 +755,18 @@ The catalog fills incrementally:
    filesystem.
 4. **Self-healing**: if `_catalog.db` is deleted or corrupted, the next query
    triggers a backfill.
+5. **Behavior refresh after a lock pull**: when a step's lock pull in serve was
+   scoped to its behavior on a datastore declaring `scopedPullConfined` (see
+   [datastores](datastores.md)) and changed files,
+   `DataQueryService.refreshModels` re-reads only that behavior from disk and
+   `CatalogStore.replaceModelRows` swaps its rows and rename forwards in one
+   transaction, keeping the `populated` flag and the generation, so the next
+   worker query does not wait for a full backfill. A pull that was not confined
+   or did not count its files, a catalog that is not populated (a backfill in
+   flight may have walked the disk before the pull, and only an invalidation's
+   generation bump rejects it), or a refresh that fails invalidates the whole
+   catalog instead. A runtime-data poll that pulled files still invalidates the
+   whole catalog, since its pull reports a count, not the paths it changed.
 
 Every backfill path — full, scoped, and the unpopulated latest-marker refresh —
 indexes what `save()` write-through indexes, so a rebuilt catalog matches a live

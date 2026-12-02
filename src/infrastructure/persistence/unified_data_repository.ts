@@ -1132,12 +1132,17 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
   async findAllForModel(
     type: ModelTypeInput,
     modelId: string,
+    options?: FindAllGlobalOptions,
   ): Promise<Data[]> {
     if (!isUuid(modelId)) {
       logger
         .debug`findAllForModel called with model name ${modelId} instead of a UUID — use context.readModelData(${modelId}) for cross-model access by name`;
     }
-    return await this.collectModelData(coerceModelType(type), modelId);
+    return await this.collectModelData(
+      coerceModelType(type),
+      modelId,
+      options?.renames,
+    );
   }
 
   async listDataNames(type: ModelType, modelId: string): Promise<string[]> {

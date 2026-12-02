@@ -503,7 +503,11 @@ typed-secrets 5.2 enrollment accepts protocol versions 5 and 6
 and refuses any other with `protocol_mismatch`. Version 7 moves `queryData` and
 the `readOutput` list reads to the data plane (`POST /data/query`,
 `POST /data/outputs`); serve accepts 5, 6 and 7 and keeps both verbs on the
-control socket for 5 and 6. A version 7 worker cannot enroll with a version 6
+control socket for 5 and 6. A data-plane read waits 60 s for serve by default;
+`SWAMP_WORKER_QUERY_TIMEOUT_MS` on the worker host changes it (a positive
+integer of milliseconds a timer can hold; anything else keeps the default), and
+the timeout error names the variable. Writes keep their own longer bound.
+A version 7 worker cannot enroll with a version 6
 serve, so serve is upgraded before its workers. A verb serve calls on the
 worker is added without a version bump: the worker declares it in the optional
 `capabilities` list of `worker.enroll` (`WorkerCapability`), the gateway keeps

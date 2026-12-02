@@ -2917,6 +2917,12 @@ export interface ModelLockResult {
    */
   synced: boolean;
   /**
+   * the behaviors whose confined scoped pulls changed the cache; undefined, so
+   * the whole catalog is rebuilt, when a changing pull was not confined to its
+   * behavior or uncounted
+   */
+  syncedModels?: ReadonlyArray<{ modelType: string; modelId: string }>;
+  /**
    * a snapshot taken at acquisition: a re-key changes the nonces, so never hand
    * this list to a child; use lentLocks
    */
@@ -3957,6 +3963,8 @@ export async function acquireModelLocks(
   const wrapSync: SyncCallWrapper = options?.wrapSync ?? ((fn) => fn());
   const lockHolderMarker = options?.lockHolderMarker ?? processLockHolderMarker;
   let synced = false;
+  let syncedModels: Array<{ modelType: string; modelId: string }> | undefined =
+    [];
 
   await ensureSupportedDatastoreFormat(repoDir ?? ".", config);
 
@@ -4167,7 +4175,12 @@ export async function acquireModelLocks(
           progressWriter,
           options,
         );
-        return { ...retried, synced: synced || retried.synced };
+        return {
+          ...retried,
+          synced: synced || retried.synced,
+          syncedModels: syncedModels && retried.syncedModels &&
+            [...syncedModels, ...retried.syncedModels],
+        };
       }
 
       if (customSyncService && options?.pull !== false) {
@@ -4183,6 +4196,14 @@ export async function acquireModelLocks(
           );
           // 0 means the local cache is unchanged; void means unknown.
           if (pulled !== 0) synced = true;
+          if (
+            caps?.scopedSync && caps.scopedPullConfined &&
+            typeof pulled === "number"
+          ) {
+            if (pulled !== 0) syncedModels?.push({ modelType, modelId });
+          } else if (pulled !== 0) {
+            syncedModels = undefined;
+          }
         } catch (error) {
           const msg = error instanceof Error ? error.message : String(error);
           write(
@@ -4659,6 +4680,7 @@ export async function acquireModelLocks(
     release,
     releasableLease,
     synced,
+    syncedModels,
     heldLockIds: lockIds(),
     lentLocks,
     lockedModels: [...heldLockModels],

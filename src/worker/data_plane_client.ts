@@ -47,6 +47,21 @@ const logger = getSwampLogger(["worker", "data-plane"]);
 
 export const DATA_PLANE_TIMEOUT_MS = 60_000;
 
+export const WORKER_QUERY_TIMEOUT_ENV_VAR = "SWAMP_WORKER_QUERY_TIMEOUT_MS";
+
+// a timer delay above this overflows and fires at once
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
+
+/** a value that is not a positive integer a timer can hold keeps the default */
+export function resolveDataPlaneTimeoutMs(): number {
+  const value = Deno.env.get(WORKER_QUERY_TIMEOUT_ENV_VAR)?.trim();
+  if (value && /^[0-9]+$/.test(value)) {
+    const parsed = Number(value);
+    if (parsed > 0 && parsed <= MAX_TIMER_DELAY_MS) return parsed;
+  }
+  return DATA_PLANE_TIMEOUT_MS;
+}
+
 /**
  * serve saves an accepted write even if the worker stops waiting and writes are
  * not idempotent, so a write cannot be retried; a short timeout would fail a
@@ -237,7 +252,11 @@ export class DataPlaneClient {
         throw new Error(
           `Serve did not answer ${method} ${path} within ` +
             `${timeoutMs! / 1000}s` +
-            (init?.write ? "; serve may still have saved this write" : ""),
+            (init?.write
+              ? "; serve may still have saved this write"
+              : init?.timeoutMs === undefined
+              ? `; set ${WORKER_QUERY_TIMEOUT_ENV_VAR} on the worker to wait longer`
+              : ""),
           { cause: error },
         );
       }

@@ -892,6 +892,67 @@ export class CatalogStore {
     }
   }
 
+  /**
+   * one behavior's rows and forwards become these in one transaction; pending
+   * rows stay, as their writes publish them, and the generation is untouched;
+   * false, writing nothing, when the catalog is not populated
+   */
+  replaceModelRows(
+    model: { namespace: string; typeNormalized: string; modelId: string },
+    rows: readonly CatalogRow[],
+    renames: readonly RenameForwardRow[],
+  ): boolean {
+    const key = [model.namespace, model.typeNormalized, model.modelId];
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (this.readMeta("populated") !== "true") {
+        this.db.exec("ROLLBACK");
+        return false;
+      }
+      this.db.prepare(
+        `DELETE FROM catalog WHERE namespace = ? AND type_normalized = ?
+           AND model_id = ? AND is_pending = 0`,
+      ).run(...key);
+      this.db.prepare(
+        `DELETE FROM catalog_renames WHERE namespace = ? AND type_normalized = ?
+           AND model_id = ?`,
+      ).run(...key);
+      this.#writeUnlessPending(rows);
+      const names = this.db.prepare(
+        `SELECT DISTINCT data_name FROM catalog WHERE namespace = ?
+           AND type_normalized = ? AND model_id = ?`,
+      ).all(...key) as { data_name: string }[];
+      for (const { data_name } of names) {
+        this.recomputeGroupFlags(
+          model.namespace,
+          model.typeNormalized,
+          model.modelId,
+          data_name,
+          () => {},
+        );
+      }
+      const insertRename = this.db.prepare(
+        `INSERT OR REPLACE INTO catalog_renames (
+           namespace, type_normalized, model_id, data_name, renamed_to
+         ) VALUES (?, ?, ?, ?, ?)`,
+      );
+      for (const rename of renames) {
+        insertRename.run(
+          rename.namespace,
+          rename.type_normalized,
+          rename.model_id,
+          rename.data_name,
+          rename.renamed_to,
+        );
+      }
+      this.db.exec("COMMIT");
+      return true;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   #writeUnlessPending(
     rows: readonly CatalogRow[],
     computeFlags?: (rows: CatalogRow[]) => void,

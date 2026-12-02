@@ -44,7 +44,11 @@ import {
   createStdioReader,
   StdioTransport,
 } from "../domain/remote/stdio_transport.ts";
-import { createDataPlaneFetch, DataPlaneClient } from "./data_plane_client.ts";
+import {
+  createDataPlaneFetch,
+  DataPlaneClient,
+  resolveDataPlaneTimeoutMs,
+} from "./data_plane_client.ts";
 import { WorkerBundleCache } from "./bundle_cache.ts";
 import { mergeExtensionMembers } from "./extension_merge.ts";
 import {
@@ -199,6 +203,7 @@ export async function runDispatchRunner(
       credential: () => params.sessionCredential,
       extraHeaders: resolveExtraHeaders(),
       fetchImpl: createDataPlaneFetch(params.caCerts),
+      timeoutMs: resolveDataPlaneTimeoutMs(),
     });
     const bundleCache = new WorkerBundleCache(params.cacheDirPath, client);
 

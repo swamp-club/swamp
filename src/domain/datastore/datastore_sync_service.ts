@@ -34,6 +34,11 @@ export interface PushPreviewSummary {
 
 export interface SyncCapabilities {
   scopedSync?: boolean;
+  /**
+   * a scoped pull changes only the named behaviors' data, never another's, so
+   * core refreshes only their catalog rows instead of rebuilding the catalog
+   */
+  scopedPullConfined?: boolean;
   lazyHydration?: boolean;
   /**
    * scopes the index walk and upload to {namespace}/; extensions without it
