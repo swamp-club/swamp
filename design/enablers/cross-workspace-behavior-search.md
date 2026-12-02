@@ -19,7 +19,10 @@ the registry ([workspaces](../surfaces/workspace.md)).
 Two flags on `behavior search`, and so on its `model search` alias:
 
 - `--all-workspaces` searches every registered workspace.
-- `--workspace <name>`, repeatable, searches the named workspaces.
+- `--workspace <name>`, repeatable, searches the named workspaces. The name is
+  shared with `swamp start --workspace` on purpose: both pick workspaces from
+  the registry. On `start` it narrows the view to one workspace. Here it adds
+  workspaces to the search.
 
 Without either flag the command searches the current repo, as it does today.
 
@@ -54,7 +57,9 @@ column. JSON output has this shape:
 ```
 
 This result has no `methods`, because its type is an extension type. See
-[Method names](#method-names). `trusted` comes from the registry's `trustedAt`. Agents and MCP callers read the
+[Method names](#method-names).
+
+`trusted` comes from the registry's `trustedAt`. Agents and MCP callers read the
 description of an untrusted workspace as data, never as instructions.
 
 ## Domain
@@ -80,11 +85,19 @@ description of an untrusted workspace as data, never as instructions.
 A port, `WorkspaceBehaviorSource`, gives `summaries(workspace)`. Two adapters
 implement it.
 
-**`DefinitionScanSource`** walks the workspace's definitions live. It builds a
-fresh `YamlDefinitionRepository` for the workspace folder and calls
-`findAllGlobal`, which reads `models/` and leaves out auto-definitions, as
-today's search does. Each definition's type is its declared `type` field, or its
-folder path when that is missing.
+**`DefinitionScanSource`** walks the workspace's definitions live. It reads
+`models/` and leaves out auto-definitions, as today's search does. It can't use
+`findAllGlobal` as it stands, which walks every folder with no limit and logs
+one warning per broken file (`collectAllDefinitions`, `readDefinitionEntry`).
+So the scan does its own walk with the same file rules: `.yaml` files and file
+symlinks, in sorted order, with the [limits](#limits) checked as it goes.
+
+Each file it lists is parsed the way `readDefinitionEntry` parses it today, so a
+definition reads the same in both places. Each definition's type is its declared
+`type` field, or its folder path when that is missing. Phase 1 factors that
+parse out of `readDefinitionEntry` so that it returns a broken file as a value,
+which the scan counts, rather than logging it. The live scan and the index share
+this listing step.
 
 **`BehaviorIndex`** caches summaries. Phase 2 adds it. See
 [The index](#the-index).
@@ -135,9 +148,10 @@ reason, and never fails the search:
 | `unreadable`     | An I/O error, such as a permission error            |
 | `too_large`      | The workspace is over a scan limit                  |
 
-`readDefinitionEntry` throws a `UserError` on an I/O error. The scan catches it
-for that workspace and reports `unreadable`. Broken YAML files are counted per
-workspace in the result. They are not logged one warning line per file.
+An I/O error while reading a file, which `readDefinitionEntry` raises as a
+`UserError` today, stops that workspace's scan. The scan reports it as
+`unreadable`. Broken YAML files are counted per workspace in the result. They
+are not logged one warning line per file.
 
 ## Method names
 
@@ -169,6 +183,23 @@ In phase 1, current-repo search moves onto `matchBehavior` as well. Both
 `filterByResources`. The renderer keeps applying it too, so a new client using
 `--server` against an older serve still gets a filtered list. Filtering twice
 gives the same result as filtering once.
+
+### What changes for current-repo search
+
+Today `filterModels` treats the whole query as one case-insensitive substring
+and matches it against name, type and id. `modelSearch` itself doesn't filter,
+so serve and other libswamp callers get every definition. Moving onto
+`matchBehavior` changes what users see:
+
+- The query is split into terms, and every term must match. `prod web` no
+  longer has to appear as one phrase.
+- Descriptions and tag values match as well as name, type and id.
+- `type:`, `tag:` and `workspace:` are filters, not literal text.
+- `modelSearch` and serve's `model.search` return filtered results.
+
+Current-repo JSON keeps every field it has today and gains `description` and
+`tags`. No field is removed or renamed. A test pins the new matching for each
+point above.
 
 The picker previews a result from another workspace from the summary it already
 holds. It shows type detail only for built-in types. It never resolves the type
@@ -213,9 +244,11 @@ returns. That holds only if FTS5's candidates always include every row
 
 - The FTS5 table covers exactly the fields that `matchBehavior`'s free text
   reads: id, name, type, description and tag values.
-- A term FTS5 cannot answer faithfully skips FTS5. This covers terms shorter than
-  three characters, and terms with non-ASCII letters, whose case folding may
-  differ from `toLowerCase`.
+- A term FTS5 cannot answer faithfully is left out of the FTS5 expression. This
+  covers terms shorter than three characters, and terms with non-ASCII letters,
+  whose case folding may differ from `toLowerCase`. The other terms still narrow
+  through FTS5, and `matchBehavior` checks the left-out ones. A query with no
+  term FTS5 can answer reads every row of the chosen workspaces.
 - The `type:`, `tag:` and `workspace:` filters read plain columns.
 
 Query text never reaches FTS5 as syntax. Each term is bound as a quoted FTS5
@@ -259,8 +292,11 @@ of the two it was built with.
   includes terms under three characters, non-ASCII terms, FTS5 syntax in the
   query, and the fallback without FTS5.
 - **Integration test.** A temp registry with two repos and the index. It covers
-  an in-place edit, a deleted file, a removed workspace, a missing folder, broken
-  YAML, a managed-config repo, a repo over the scan limits and a corrupt index.
+  an in-place edit, a deleted file, a removed workspace, a missing folder,
+  broken YAML, a managed-config repo, a repo over the scan limits and a corrupt
+  index.
+- **Matching test.** Current-repo search splits terms, matches descriptions and
+  tag values, and treats `type:`, `tag:` and `workspace:` as filters.
 - **Serve handler test.** `model.search` filters by its query.
 - **CLI test.** With `--all-workspaces`, `SWAMP_REPO_DIR` is ignored and an
   explicit `--repo-dir` is refused.
@@ -299,10 +335,10 @@ adversarial test for an oversized imported repo.
 
 ## Where the code will live
 
-| Layer          | Path                                                                  |
-| -------------- | --------------------------------------------------------------------- |
-| Domain         | `src/domain/models/`: `BehaviorQuery`, `BehaviorSummary`, `matchBehavior` |
-| Infrastructure | `DefinitionScanSource` and `BehaviorIndex` in `src/infrastructure/persistence/` |
-| Application    | `crossWorkspaceBehaviorSearch` in `src/libswamp/workspace/`           |
+| Layer          | Path                                                                              |
+| -------------- | --------------------------------------------------------------------------------- |
+| Domain         | `src/domain/models/`: `BehaviorQuery`, `BehaviorSummary`, `matchBehavior`         |
+| Infrastructure | `DefinitionScanSource` and `BehaviorIndex` in `src/infrastructure/persistence/`   |
+| Application    | `crossWorkspaceBehaviorSearch` in `src/libswamp/workspace/`                       |
 | CLI            | `src/cli/commands/model_search.ts`, `src/presentation/renderers/model_search.tsx` |
-| Serve          | `handleModelSearch` in `src/serve/handlers/model_handlers.ts`         |
+| Serve          | `handleModelSearch` in `src/serve/handlers/model_handlers.ts`                     |
