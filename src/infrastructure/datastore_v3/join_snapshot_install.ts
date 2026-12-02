@@ -195,7 +195,7 @@ async function joinOnce(
         const files = await ports.readModel.installJoin({
           stateDb: join(staging, "readModel.sqlite"),
           catalogDb: join(staging, "catalog.sqlite"),
-          files: stagedFiles(join(staging, "files.gz")),
+          files: stagedFiles(join(staging, "files")),
         }, signal);
         if (!ports.leaseCurrent()) {
           throw new Error("another writer took the copy's lease over");
@@ -282,9 +282,10 @@ async function download(
     if (got.sha256 !== expected.sha256 || got.size !== expected.size) {
       throw new Error(`join snapshot part ${part} does not match its manifest`);
     }
-    if (part === "files") return;
+    // decompressed here, beside the network, not in the install's write loop
     const input = await Deno.open(gz, { read: true });
-    const output = await Deno.open(join(staging, `${part}.sqlite`), {
+    const raw = part === "files" ? "files" : `${part}.sqlite`;
+    const output = await Deno.open(join(staging, raw), {
       write: true,
       createNew: true,
     });
@@ -307,10 +308,7 @@ async function download(
 /** opened only once read, so an install refused before it leaves no handle */
 async function* stagedFiles(path: string): AsyncGenerator<JoinFileEntry> {
   const file = await Deno.open(path, { read: true });
-  yield* readJoinFiles(
-    file.readable.pipeThrough(new DecompressionStream("gzip")),
-    MAX_JOIN_FILE_BYTES,
-  );
+  yield* readJoinFiles(file.readable, MAX_JOIN_FILE_BYTES);
 }
 
 async function exists(path: string): Promise<boolean> {

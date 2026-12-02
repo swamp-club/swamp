@@ -24,10 +24,10 @@
  */
 
 import {
-  DatabaseSync,
-  type SQLInputValue,
-  type StatementSync,
-} from "node:sqlite";
+  copyTableInBatches,
+  withCopyCache,
+} from "../persistence/sqlite_table_copy.ts";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { dirname } from "@std/path";
 import { ensureDirSync } from "@std/fs";
 import {
@@ -455,9 +455,8 @@ export const JOIN_INSTALL_POLICY: Readonly<
  * the files a join must write: keys shown present, not owed nor unreadable,
  * with the record of the partition that owns each
  */
-export function listJoinWrites(db: DatabaseSync): JoinWrite[] {
-  return (db.prepare(
-    `SELECT m.namespace AS namespace, m.record_key AS key, r.sha256 AS sha256,
+const JOIN_WRITES_SQL =
+  `SELECT m.namespace AS namespace, m.record_key AS key, r.sha256 AS sha256,
        r.blob AS blob, r.access AS access
      FROM materialised_keys AS m
      LEFT JOIN live_records AS r
@@ -469,50 +468,42 @@ export function listJoinWrites(db: DatabaseSync): JoinWrite[] {
        AND NOT EXISTS (
        SELECT 1 FROM unreadable_records AS u
        WHERE u.namespace = m.namespace AND u.record_key = m.record_key)
-     ORDER BY m.namespace, m.record_key`,
-  ).all() as {
-    namespace: string;
-    key: string;
-    sha256: string | null;
-    blob: string | null;
-    access: string | null;
-  }[]).map((row) => ({
-    namespace: row.namespace,
-    key: row.key,
-    sha256: row.sha256 ?? undefined,
-    blob: row.blob === null
-      ? undefined
-      : BlobRef.fromJSON(JSON.parse(row.blob)),
-    access: readFileAccess(row.access ?? undefined),
-  }));
+     ORDER BY m.namespace, m.record_key`;
+
+interface JoinWriteRowData {
+  namespace: string;
+  key: string;
+  sha256: string | null;
+  blob: string | null;
+  access: string | null;
+}
+
+/** a join write as read, its blob reference parsed only when asked for */
+export interface JoinWriteRow {
+  readonly namespace: string;
+  readonly key: string;
+  readonly sha256: string | undefined;
+  readonly blobJson: string | undefined;
+  readonly access: FileAccess | undefined;
+}
+
+export function listJoinWrites(db: DatabaseSync): JoinWrite[] {
+  return (db.prepare(JOIN_WRITES_SQL).all() as unknown as JoinWriteRowData[])
+    .map((row) => ({
+      namespace: row.namespace,
+      key: row.key,
+      sha256: row.sha256 ?? undefined,
+      blob: row.blob === null
+        ? undefined
+        : BlobRef.fromJSON(JSON.parse(row.blob)),
+      access: readFileAccess(row.access ?? undefined),
+    }));
 }
 
 export function userTables(db: DatabaseSync): string[] {
   return (db.prepare(
     "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name",
   ).all() as { name: string }[]).map((row) => row.name);
-}
-
-function copyTable(
-  source: DatabaseSync,
-  target: DatabaseSync,
-  table: string,
-): void {
-  const name = `"${table}"`;
-  const columns = (target.prepare(`PRAGMA table_info(${name})`).all() as {
-    name: string;
-  }[]).map((column) => `"${column.name}"`);
-  const list = columns.join(", ");
-  const insert = target.prepare(
-    `INSERT INTO ${name} (${list}) VALUES (${
-      columns.map(() => "?").join(", ")
-    })`,
-  );
-  const select = source.prepare(`SELECT ${list} FROM ${name}`);
-  select.setReadBigInts(true);
-  for (const row of select.iterate()) {
-    insert.run(...Object.values(row as Record<string, SQLInputValue>));
-  }
 }
 
 export interface JoinWrite {
@@ -810,27 +801,30 @@ export class ReadModelState {
       }
       source.exec("BEGIN");
       this.#foldedKeys = undefined;
-      this.#transaction(() => {
-        for (const table of userTables(this.#db)) {
-          const rule = JOIN_INSTALL_POLICY[table];
-          if (rule === undefined) {
-            throw new Error(
-              `Internal error: no join install rule for read model table ${table}`,
-            );
+      withCopyCache(this.#db, () =>
+        this.#transaction(() => {
+          for (const table of userTables(this.#db)) {
+            const rule = JOIN_INSTALL_POLICY[table];
+            if (rule === undefined) {
+              throw new Error(
+                `Internal error: no join install rule for read model table ${table}`,
+              );
+            }
+            if (rule === "keep" || table === "meta") continue;
+            this.#db.exec(`DELETE FROM "${table}"`);
+            if (rule === "copy") {
+              copyTableInBatches(source, this.#db, table, "primary key");
+            }
           }
-          if (rule === "keep" || table === "meta") continue;
-          this.#db.exec(`DELETE FROM "${table}"`);
-          if (rule === "copy") copyTable(source, this.#db, table);
-        }
-        const cursor = (source.prepare(
-          "SELECT value FROM meta WHERE key = 'cursor'",
-        ).get() as { value: number } | undefined)?.value ?? 0;
-        this.#db.exec(
-          "DELETE FROM meta WHERE key IN ('complete', 'recovery_rebuild', 'recovery_rebuild_since');",
-        );
-        this.#upsertMeta.run("cursor", cursor);
-        this.#upsertMeta.run("incomplete_pid", this.#pid);
-      });
+          const cursor = (source.prepare(
+            "SELECT value FROM meta WHERE key = 'cursor'",
+          ).get() as { value: number } | undefined)?.value ?? 0;
+          this.#db.exec(
+            "DELETE FROM meta WHERE key IN ('complete', 'recovery_rebuild', 'recovery_rebuild_since');",
+          );
+          this.#upsertMeta.run("cursor", cursor);
+          this.#upsertMeta.run("incomplete_pid", this.#pid);
+        }));
     } finally {
       try {
         source.exec("ROLLBACK");
@@ -844,6 +838,21 @@ export class ReadModelState {
   joinWrites(): JoinWrite[] {
     this.#requireOpen();
     return listJoinWrites(this.#db);
+  }
+
+  /** in the order a join's files part holds them */
+  *joinWriteRows(): Generator<JoinWriteRow> {
+    this.#requireOpen();
+    for (const row of this.#db.prepare(JOIN_WRITES_SQL).iterate()) {
+      const data = row as unknown as JoinWriteRowData;
+      yield {
+        namespace: data.namespace,
+        key: data.key,
+        sha256: data.sha256 ?? undefined,
+        blobJson: data.blob ?? undefined,
+        access: readFileAccess(data.access ?? undefined),
+      };
+    }
   }
 
   /** files a join wrote without a sync, in `boot` */

@@ -87,7 +87,7 @@ import {
   type NetReplayPlan,
   NetReplayPlanner,
 } from "../../domain/datastore_v3/materialisation.ts";
-import type { BlobRef } from "../../domain/datastore_v3/blob_ref.ts";
+import { BlobRef } from "../../domain/datastore_v3/blob_ref.ts";
 import { PartitionKey } from "../../domain/datastore_v3/partition_key.ts";
 import {
   type CatchUpResult,
@@ -1186,12 +1186,24 @@ export class SqliteReadModel implements ReadModel {
     boot: string,
     signal: AbortSignal,
   ): Promise<number> {
-    const expected = new Map(
-      this.#state.joinWrites().map((write) => [
-        `${write.namespace}\0${write.key}`,
-        write,
-      ]),
-    );
+    // the files part holds the state's writes in this order, so each entry is
+    // the next one expected: a missing, extra or repeated one is refused
+    const expected = this.#state.joinWriteRows();
+    const nextExpected = (entry: JoinFileEntry) => {
+      const next = expected.next();
+      if (next.done) {
+        throw new JoinInstallRefusedError(
+          `the join's files hold ${entry.key}, which its state does not show`,
+        );
+      }
+      const row = next.value;
+      if (row.namespace !== entry.namespace || row.key !== entry.key) {
+        throw new JoinInstallRefusedError(
+          `the join's files hold ${entry.key} where its state shows ${row.key}`,
+        );
+      }
+      return row;
+    };
     const folded = new Map<string, string>();
     const directories = new Set<string>();
     const written = new Map<string, string[]>();
@@ -1230,14 +1242,7 @@ export class SqliteReadModel implements ReadModel {
       }
     };
     const write = async (entry: JoinFileEntry) => {
-      const id = `${entry.namespace}\0${entry.key}`;
-      const expect = expected.get(id);
-      if (expect === undefined) {
-        throw new JoinInstallRefusedError(
-          `the join's files hold ${entry.key}, which its state does not show`,
-        );
-      }
-      expected.delete(id);
+      const expect = nextExpected(entry);
       if (sha256Of(entry.bytes) !== expect.sha256) {
         throw new JoinInstallRefusedError(
           `${entry.key} does not hold its record's bytes`,
@@ -1280,20 +1285,28 @@ export class SqliteReadModel implements ReadModel {
         const opened = await file.stat();
         created.push({ path, dev: opened.dev, ino: opened.ino });
         await writeAllBytes(file, entry.bytes);
+        // a write leaves the mode as the open made it
         if (expect.access !== undefined && Deno.build.os !== "windows") {
-          const created = (await file.stat()).mode ?? 0o666;
-          await Deno.chmod(path, modeWithAccess(created, expect.access));
+          await Deno.chmod(
+            path,
+            modeWithAccess(opened.mode ?? 0o666, expect.access),
+          );
         }
-        const info = await file.stat();
+        const blob = this.#recordsWrittenFiles && expect.blobJson !== undefined
+          ? BlobRef.fromJSON(JSON.parse(expect.blobJson))
+          : undefined;
+        // read after the chmod, so the record holds the file's last change
+        const info = blob !== undefined && blob.size > MAX_INLINE_BYTES
+          ? await file.stat()
+          : undefined;
         if (
-          this.#recordsWrittenFiles && expect.blob !== undefined &&
-          expect.blob.size > MAX_INLINE_BYTES && info.ino !== null &&
+          blob !== undefined && info !== undefined && info.ino !== null &&
           info.mtime !== null
         ) {
           recorded.push({
             namespace: entry.namespace,
             recordKey: entry.key,
-            blob: expect.blob,
+            blob,
             size: info.size,
             ino: info.ino,
             dev: info.dev,
@@ -1327,9 +1340,10 @@ export class SqliteReadModel implements ReadModel {
         await Promise.allSettled(inFlight);
       }
       if (failure !== undefined) throw failure;
-      if (expected.size > 0) {
+      const missing = expected.next();
+      if (!missing.done) {
         throw new JoinInstallRefusedError(
-          `the join's files lack ${expected.size} the state shows present`,
+          `the join's files lack ${missing.value.key}, which the state shows present`,
         );
       }
       let count = 0;

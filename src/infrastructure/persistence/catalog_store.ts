@@ -17,11 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import {
-  DatabaseSync,
-  type SQLInputValue,
-  type StatementSync,
-} from "node:sqlite";
+import { copyTableInBatches, withCopyCache } from "./sqlite_table_copy.ts";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { dirname } from "@std/path";
 import { ensureDirSync } from "@std/fs";
 import { getLogger } from "@logtape/logtape";
@@ -1754,21 +1751,11 @@ export class CatalogStore {
         this.db.prepare(
           "INSERT OR REPLACE INTO catalog_meta (key, value) VALUES (?, '1')",
         ).run(DIRTY_SUPPRESSED_KEY);
-        for (const table of DIRTY_TRACKED_TABLES) {
-          const columns = (this.db.prepare(`PRAGMA table_info(${table})`)
-            .all() as { name: string }[]).map((column) => `"${column.name}"`);
-          const list = columns.join(", ");
-          const insert = this.db.prepare(
-            `INSERT INTO ${table} (${list}) VALUES (${
-              columns.map(() => "?").join(", ")
-            })`,
-          );
-          const select = source.prepare(`SELECT ${list} FROM ${table}`);
-          select.setReadBigInts(true);
-          for (const row of select.iterate()) {
-            insert.run(...Object.values(row as Record<string, SQLInputValue>));
+        withCopyCache(this.db, () => {
+          for (const table of DIRTY_TRACKED_TABLES) {
+            copyTableInBatches(source, this.db, table, "rowid");
           }
-        }
+        });
         this.db.prepare("DELETE FROM catalog_meta WHERE key = ?").run(
           DIRTY_SUPPRESSED_KEY,
         );
