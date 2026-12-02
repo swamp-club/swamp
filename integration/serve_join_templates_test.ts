@@ -36,6 +36,7 @@ import {
   type Member,
   type MemberState,
   openMember,
+  saveVersion,
   seed,
   stateOf,
 } from "./join_snapshot_harness.ts";
@@ -76,7 +77,11 @@ async function withTemplates(
     templates: () => JoinTemplates,
     secretId: string,
   ) => Promise<void>,
-  limits: { readonly diskBytes?: number; readonly maxTemplates?: number } = {},
+  limits: {
+    readonly diskBytes?: number;
+    readonly maxTemplates?: number;
+    readonly artifactStaleCommits?: number;
+  } = {},
 ): Promise<void> {
   answeredOutsideServe = 0;
   const root = await Deno.realPath(
@@ -107,6 +112,9 @@ async function withTemplates(
             ...(limits.maxTemplates === undefined
               ? {}
               : { maxTemplates: limits.maxTemplates }),
+            ...(limits.artifactStaleCommits === undefined
+              ? {}
+              : { artifactStaleCommits: limits.artifactStaleCommits }),
             refreshMs: 50,
             builds: () => true,
             answerAs: (req, caller, recorder) => {
@@ -244,3 +252,32 @@ Deno.test({
     }, { maxTemplates: 1 });
   },
 });
+
+Deno.test({
+  name:
+    "join templates: a refresh between a member's manifest and its parts serves it nothing of another version; it loads serve's base instead",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withTemplates(async (server, root, templates, secretId) => {
+      await joined(server, root, "bob-first", "bob-token");
+      await waitFor(() => templates().size === 1, "bob's template", {
+        timeoutMs: 60_000,
+      });
+      const carol = await joined(server, root, "carol", "carol-token", {
+        afterManifest: async () => {
+          const written = templates().artifactsWritten;
+          await saveVersion(server, server.model.id, "vpc", 14);
+          await waitFor(
+            () => templates().artifactsWritten > written,
+            "a new version published between the manifest and its parts",
+            { timeoutMs: 60_000 },
+          );
+        },
+      });
+      assert(carol.baseReads > 0, "the parts were gone, so the base loaded");
+      assertFalse(JSON.stringify(carol.state).includes(secretId));
+    }, { artifactStaleCommits: 1 });
+  },
+});
+

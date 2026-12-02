@@ -74,7 +74,6 @@ const MAX_QUEUED_BUILDS = 8;
 /** an artifact this many commits behind its template is written again */
 const ARTIFACT_STALE_COMMITS = 200;
 
-
 export function joinTemplatesBytes(): number {
   const raw = Deno.env.get(JOIN_TEMPLATES_BYTES_ENV);
   if (raw === undefined || raw.trim() === "") {
@@ -295,7 +294,13 @@ export class JoinTemplates implements JoinSnapshotSource {
         );
         template = opened;
         await runtime.run(() => opened.catchUp(signal));
-        version = await this.#writeVersion(id, runtime, opened, recorder, signal);
+        version = await this.#writeVersion(
+          id,
+          runtime,
+          opened,
+          recorder,
+          signal,
+        );
         const entry: Template = {
           id,
           caller,

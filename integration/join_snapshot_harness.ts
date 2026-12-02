@@ -200,12 +200,12 @@ export function offeredSource(offered: Offered): JoinSnapshotSource {
     offered.get(request.caller.principal);
   return {
     manifestFor: (request) => Promise.resolve(of(request)?.manifest),
-    partFor: (request, artifact, part) => {
+    holdPart: (request, artifact, part) => {
       const served = of(request);
       return Promise.resolve(
-        served?.manifest.artifact === artifact
-          ? join(served.dir, `${part}.gz`)
-          : undefined,
+        served === undefined || served.manifest.artifact !== artifact
+          ? undefined
+          : { path: join(served.dir, `${part}.gz`), release: () => {} },
       );
     },
   };
