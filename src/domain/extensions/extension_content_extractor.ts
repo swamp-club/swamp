@@ -609,8 +609,8 @@ function modelMethodListing(content: string): MethodListing {
     return listing.result(found.sources);
   }
 
-  // methods the export reaches only through something unreadable may still be
-  // the first methods: { in the file, read as before: only what it can read
+  // an export that reaches methods only through something unreadable falls back
+  // to the first methods: { in the file, keeping only the methods it can read
   const block = methodsObjectBody(content);
   if (block !== null) {
     const anywhere = new MethodListingBuilder(content);
@@ -655,32 +655,36 @@ class MethodListingBuilder {
   // a spread expanded once is skipped after, which ends cycles and keeps a
   // spread repeated at every level from expanding exponentially
   readonly #expanded = new Set<string>();
+  readonly #lookedUp = new Set<string>();
 
   constructor(content: string) {
     this.#content = content;
     this.#resolver = new ObjectLiteralResolver(content);
   }
 
-  /** the last definition of methods in the object wins, keyed or spread in */
+  /** the last methods entry wins, keyed or spread in; a spread it cannot read is taken not to replace one */
   addMethodsOf(objectBody: string, depth = 0): MethodsLookup {
     const entries = extractTopLevelEntries(objectBody);
-    const sources: string[] = [];
+    // groups in source order; reading back to front, each is put in front
+    const sources: string[][] = [];
     for (let i = entries.length - 1; i >= 0; i--) {
       const entry = entries[i];
       if (entry.form === "spread") {
         const spread = entry.expression ?? "";
+        if (this.#lookedUp.has(spread)) continue;
+        this.#lookedUp.add(spread);
         const body = depth < MAX_REFERENCE_DEPTH
           ? this.#resolver.resolve(spread)
           : null;
         if (body === null) {
-          sources.unshift(`...${spread}`);
+          sources.unshift([sourceLabel(`...${spread}`)]);
           continue;
         }
         const inner = this.addMethodsOf(body, depth + 1);
         if (inner.kind === "read" || (inner.kind === "unread" && inner.keyed)) {
           return inner;
         }
-        if (inner.kind === "unread") sources.unshift(...inner.sources);
+        if (inner.kind === "unread") sources.unshift(inner.sources);
         continue;
       }
       if (entry.key !== "methods") continue;
@@ -691,13 +695,17 @@ class MethodListingBuilder {
       if (entry.expression === undefined) continue;
       const body = this.#resolver.resolve(entry.expression);
       if (body === null) {
-        return { kind: "unread", sources: [entry.expression], keyed: true };
+        return {
+          kind: "unread",
+          sources: [sourceLabel(entry.expression)],
+          keyed: true,
+        };
       }
       this.addEntries(body);
       return { kind: "read" };
     }
     return sources.length > 0
-      ? { kind: "unread", sources, keyed: false }
+      ? { kind: "unread", sources: sources.flat(), keyed: false }
       : { kind: "absent" };
   }
 
@@ -710,7 +718,7 @@ class MethodListingBuilder {
           ? this.#resolver.resolve(spread)
           : null;
         if (body === null) {
-          this.#unreadSources.add(`...${spread}`);
+          this.#unreadSources.add(sourceLabel(`...${spread}`));
           continue;
         }
         this.#expanded.add(spread);
@@ -770,6 +778,12 @@ class MethodListingBuilder {
   }
 }
 
+/** a source is named in a one-line warning, so long or multi-line ones are shortened */
+function sourceLabel(source: string): string {
+  const line = source.replace(/\s+/g, " ");
+  return line.length > 60 ? `${line.slice(0, 59)}…` : line;
+}
+
 function hasMethodShape(body: string): boolean {
   return extractTopLevelEntries(body).some((e) =>
     !e.form && METHOD_KEYS.has(e.key)
@@ -778,7 +792,7 @@ function hasMethodShape(body: string): boolean {
 
 const IDENTIFIER = /[A-Za-z_$][\w$]*/y;
 const REFERENCE_TAIL =
-  /^\s*(?:(?:as|satisfies)\b[\s\S]*)?;?(?:\s|\/\/[^\n]*|\/\*[\s\S]*?\*\/)*$/;
+  /^\s*(?:(?:as|satisfies)\b[\s\S]*)?;?(?:\s|\/\/[^\n]*|\/\*(?:[^*]|\*(?!\/))*\*\/)*$/;
 const STATEMENT_END = /^[ \t]*(?:(?:as|satisfies)\b[^;\n]*)?(?:;|\r?\n|$)/;
 
 interface Reference {
@@ -840,6 +854,7 @@ function identifierPattern(name: string): string {
 class ObjectLiteralResolver {
   readonly #content: string;
   readonly #resolved = new Map<string, string | null>();
+  readonly #members = new Map<string, MemberLookup>();
   #depthLimited = false;
 
   constructor(content: string) {
@@ -966,31 +981,62 @@ class ObjectLiteralResolver {
     return this.resolve(body.slice(i, ref.end), depth + 1);
   }
 
-  /** the last definition of the member wins, whether keyed or spread in */
   #member(body: string, member: string, depth: number): string | null {
-    if (depth >= MAX_REFERENCE_DEPTH) return null;
+    const found = this.#lookupMember(body, member, depth);
+    return found.kind === "found" ? found.body : null;
+  }
+
+  /** the last definition of the member wins, whether keyed or spread in */
+  #lookupMember(body: string, member: string, depth: number): MemberLookup {
+    if (depth >= MAX_REFERENCE_DEPTH) return { kind: "unread" };
     const entries = extractTopLevelEntries(body);
     for (let i = entries.length - 1; i >= 0; i--) {
       const entry = entries[i];
       if (entry.form === "spread") {
-        const spread = this.resolve(entry.expression ?? "", depth + 1);
-        if (spread === null) return null;
-        const found = extractTopLevelEntries(spread).some((e) =>
-          e.key === member && e.form !== "spread"
+        const found = this.#lookupInSpread(
+          entry.expression ?? "",
+          member,
+          depth + 1,
         );
-        if (found) return this.#member(spread, member, depth + 1);
-        continue;
+        if (found.kind === "absent") continue;
+        return found;
       }
       if (entry.key !== member) continue;
-      if (entry.body !== undefined) return entry.body;
-      if (entry.expression !== undefined) {
-        return this.resolve(entry.expression, depth + 1);
-      }
-      return null;
+      if (entry.body !== undefined) return { kind: "found", body: entry.body };
+      if (entry.expression === undefined) return { kind: "unread" };
+      const resolved = this.resolve(entry.expression, depth + 1);
+      return resolved === null
+        ? { kind: "unread" }
+        : { kind: "found", body: resolved };
     }
-    return null;
+    return { kind: "absent" };
+  }
+
+  #lookupInSpread(
+    expression: string,
+    member: string,
+    depth: number,
+  ): MemberLookup {
+    const key = `${expression.trim()}\0${member}`;
+    const known = this.#members.get(key);
+    if (known) return known;
+    // memoised, and unread while in progress, so cycles end and a spread
+    // repeated at every level is searched once
+    this.#members.set(key, { kind: "unread" });
+    const spread = this.resolve(expression, depth);
+    const found: MemberLookup = spread === null
+      ? { kind: "unread" }
+      : this.#lookupMember(spread, member, depth);
+    this.#members.set(key, found);
+    return found;
   }
 }
+
+/** absent: the object certainly lacks the member; unread: something that might carry it could not be read */
+type MemberLookup =
+  | { kind: "found"; body: string }
+  | { kind: "unread" }
+  | { kind: "absent" };
 
 function topLevelReturns(body: string): number[] {
   const positions: number[] = [];

@@ -191,8 +191,8 @@ export const RULE_CATALOG: readonly RuleCatalogEntry[] = [
     remediation:
       "Over any limit the registry discards the whole listing, though the extension still installs and runs. Split it into several extensions, each under the limit (for example one per API domain, @acme/thing/<domain>), or fold related methods into fewer behaviors.",
   },
-  // acceptable: methods shared from another file can only be listed by name,
-  // and the author may accept that rather than move them
+  // acceptable: methods shared from another file cannot be read from this
+  // one, and the author may accept that rather than move them
   {
     id: "partial-method-listing",
     severity: "warning",

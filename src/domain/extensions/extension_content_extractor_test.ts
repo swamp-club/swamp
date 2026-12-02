@@ -3084,3 +3084,60 @@ Deno.test("extractContentMetadata: a const spread many times at every level is e
 
   assertEquals(listed(await extractFromSource(lines)), [["run", "Run", []]]);
 });
+
+Deno.test("readMethodListing: layered spreads in the export body are searched once and their unread sources reported", () => {
+  const levels = Array.from(
+    { length: 7 },
+    (_, i) => `const a${i + 1} = { ${Array(10).fill(`...a${i}`).join(", ")} };`,
+  );
+  const listing = readMethodListing([
+    'import { a0 } from "./_lib/common.ts";',
+    ...levels,
+    "export const model = {",
+    '  type: "@test/layers",',
+    '  version: "2026.12.02.1",',
+    "  ...a7,",
+    "};",
+  ].join("\n"));
+
+  assertEquals(listing, {
+    methods: [],
+    unreadKeys: [],
+    unreadSources: ["...a0"],
+  });
+});
+
+Deno.test("extractContentMetadata: a member brought in through a nested spread wins over an earlier key", async () => {
+  const result = await extractFromSource(modelSource([
+    'const C = { go: { description: "From C", arguments: z.object({}) } };',
+    "const B = { ...C };",
+    'const A = { go: { description: "From A" }, ...B };',
+  ], ["go: A.go,"]));
+
+  assertEquals(listed(result), [["go", "From C", []]]);
+});
+
+Deno.test("readMethodListing: a long spread is named in one shortened line", () => {
+  const listing = readMethodListing(
+    modelSource([
+      'import { pick, alpha, beta } from "./_lib/pick.ts";',
+    ], [
+      "...pick(",
+      "  alphaWithAVeryLongNameIndeed,",
+      "  betaWithAnEvenLongerNameThanThat,",
+      "),",
+    ]).join("\n"),
+  );
+
+  assertEquals(listing?.unreadSources, [
+    "...pick( alphaWithAVeryLongNameIndeed, betaWithAnEvenLonger…",
+  ]);
+});
+
+Deno.test("extractContentMetadata: many block comments after a reference are read in linear time", async () => {
+  const lines = modelSource([
+    'const SHARED = { description: "Shared", arguments: z.object({}) };',
+  ], [`run: SHARED ${"/**/ ".repeat(40)}as Method,`]);
+
+  assertEquals(listed(await extractFromSource(lines)), [["run", "", []]]);
+});
