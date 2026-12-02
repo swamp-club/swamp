@@ -5174,9 +5174,7 @@ export const serveCommand = new Command()
         root: swampPath(resolvedRepoDir, JOIN_TEMPLATES_DIR),
         namespace: v3Location.namespace ?? "",
         serverUrl: "http://join-template.invalid",
-        ...(joinTemplatesBytes() === undefined
-          ? {}
-          : { diskBytes: joinTemplatesBytes() }),
+        diskBytes: joinTemplatesBytes(),
         storeBytes: () => databaseBytes(templateStore().commitsDbPath),
         diskSpace: () => diskSpaceOf(resolvedRepoDir),
         builds: () => connectionCtx.followerGate?.role !== "follower",

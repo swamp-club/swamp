@@ -317,6 +317,21 @@ Deno.test({
 
 Deno.test({
   name:
+    "join templates: a serve with no budget offers no join snapshot, and a member loads the base (swamp-club#5316)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withTemplates(async (server, root, templates) => {
+      const member = await joined(server, root, "bob-first", "bob-token");
+      assert(member.baseReads > 0, "the classic join");
+      assertEquals(templates().requested, 0);
+      assertEquals(templates().built, 0);
+    }, { diskBytes: 0 });
+  },
+});
+
+Deno.test({
+  name:
     "join templates: a build over the disk budget is not kept, nor built again before serve folds",
   sanitizeOps: false,
   sanitizeResources: false,

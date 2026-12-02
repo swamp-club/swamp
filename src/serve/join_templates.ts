@@ -88,15 +88,18 @@ const MAX_QUEUED_BUILDS = 8;
 /** an artifact this many commits behind its template is written again */
 const ARTIFACT_STALE_COMMITS = 200;
 
-/** undefined when unset: the budget then follows serve's store */
-export function joinTemplatesBytes(): number | undefined {
+/**
+ * off unless set: a build loads the leader's commits, so a serve builds
+ * templates only when its operator gives them a budget
+ */
+export function joinTemplatesBytes(): number {
   const raw = Deno.env.get(JOIN_TEMPLATES_BYTES_ENV);
-  if (raw === undefined || raw.trim() === "") return undefined;
+  if (raw === undefined || raw.trim() === "") return 0;
   const bytes = Number(raw);
   if (!Number.isSafeInteger(bytes) || bytes < 0) {
     logger
-      .warn`${JOIN_TEMPLATES_BYTES_ENV} must be a whole number of bytes; the budget follows serve's store instead`;
-    return undefined;
+      .warn`${JOIN_TEMPLATES_BYTES_ENV} must be a whole number of bytes; join templates stay off`;
+    return 0;
   }
   return bytes;
 }

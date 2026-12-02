@@ -9884,11 +9884,15 @@ namespace, the features, the copy's upstream position and each part's sha256
 and size; serve adds the caller's own read-access fingerprint per request.
 Followers forward both join routes to the leader, which keeps the templates.
 At most four are kept, least recently used dropped first.
-`SWAMP_SERVE_JOIN_TEMPLATES_BYTES` bounds their disk; 0 builds none. Unset,
-the budget follows serve's store: room for four templates at 2.75 times the
-size of serve's `commits.db` (one measured 2.6 times its store, checkout copy
-plus artifact; a refresh holds a new artifact beside the old), never below
-2 GiB. Either way it is capped so the volume keeps free a tenth of its size,
+
+**Join templates are off by default.** A template build runs on the leader,
+and in a multi-node load test a cold build raised the leader's commit p95
+several times over its idle value, so a serve builds templates only when its
+operator turns them on: set `SWAMP_SERVE_JOIN_TEMPLATES_BYTES` to the bytes
+templates may use (for example `8589934592` for 8 GiB). Unset, empty, 0 or
+not a whole number, serve builds none and offers none, and every new member
+loads serve's base. Moving the build off the leader is the next step. The set
+value is the budget, capped so the volume keeps free a tenth of its size,
 at least 5 GiB and at most 20 GiB, counting the templates' own bytes as theirs
 so filling the disk never shrinks it; where the free space cannot be read, no
 cap applies. A build over budget is dropped with a warning naming the bytes it
