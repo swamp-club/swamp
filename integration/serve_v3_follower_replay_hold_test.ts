@@ -369,6 +369,8 @@ const fresh: FollowerGate = {
 function test(name: string, fn: () => Promise<void>): void {
   Deno.test({
     name: `follower replay hold: ${name}`,
+    // v3 replication is off on Windows (LITESTREAM_WINDOWS_ENABLED)
+    ignore: Deno.build.os === "windows",
     sanitizeResources: false,
     sanitizeOps: false,
     fn,

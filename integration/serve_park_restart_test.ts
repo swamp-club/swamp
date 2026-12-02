@@ -211,7 +211,10 @@ async function storedRun(serve: Serve, workflow: Workflow, runId: string) {
 
 async function ranSteps(counter: string): Promise<string[]> {
   try {
-    return (await Deno.readTextFile(counter)).split("\n").filter(Boolean);
+    // a Windows shell step's echo writes a BOM and CRLF
+    return (await Deno.readTextFile(counter)).replace(/^\uFEFF/, "").split(
+      /\r?\n/,
+    ).filter(Boolean);
   } catch {
     return [];
   }

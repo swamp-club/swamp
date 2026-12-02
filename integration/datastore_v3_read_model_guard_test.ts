@@ -1794,7 +1794,10 @@ Deno.test("read model guard: a base load written through the pool keeps a writte
     assertEquals(await Deno.readFile(fileOf(env, K)), V1);
     assertEquals(
       stateRows(env, "SELECT record_key, size FROM written_files"),
-      [{ record_key: K.toString(), size: V1.length }],
+      // Windows keeps no written records: its guard reads the file
+      Deno.build.os === "windows"
+        ? []
+        : [{ record_key: K.toString(), size: V1.length }],
     );
   });
 });

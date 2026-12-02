@@ -39,16 +39,17 @@ jobs:
 
       # The project outgrows V8's default heap when type-checked, so types are
       # checked by the step above; a crash here exits 0, hence the summary check.
+      # pwsh, not bash: Git Bash puts GNU tar, which reads C: as a host, first.
       - name: Run deno test
-        shell: bash
         env:
           NO_COLOR: "1"
         run: |
-          deno task test --no-check 2>&1 | tee test-output.txt
-          if ! grep -Eq '^(ok|FAILED) \| [0-9]+ passed' test-output.txt; then
-            echo "::error::deno test printed no test summary, so the tests did not run to completion"
+          deno task test --no-check 2>&1 | Tee-Object -FilePath test-output.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path test-output.txt -Pattern '^(ok|FAILED) \| [0-9]+ passed' -Quiet)) {
+            Write-Output "::error::deno test printed no test summary, so the tests did not run to completion"
             exit 1
-          fi
+          }
 
       - name: Build dashboard
         working-directory: packages/dashboard

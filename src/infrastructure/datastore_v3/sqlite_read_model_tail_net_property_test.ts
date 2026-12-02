@@ -209,5 +209,6 @@ Deno.test("SqliteReadModel.catchUp: a netted tail over files already on disk lea
   );
   // the property is vacuous unless some runs skipped and pooled writes
   assertEquals(netted > 0, true);
-  assertEquals(pooled > 0, true);
+  // Windows names no boot, so every batch syncs and none pools
+  if (Deno.build.os !== "windows") assertEquals(pooled > 0, true);
 });
