@@ -5164,6 +5164,8 @@ export const serveCommand = new Command()
     const datastoreQuarantine = new ControlPlaneQuarantineStore(
       controlPlaneStore,
     );
+    const templateCommits = () =>
+      v3DatastoreFor(resolvedRepoDir, v3Location!).commitStore;
     // ready-built member checkouts a new member installs instead of serve's base
     const joinTemplates = v3Location === undefined
       ? undefined
@@ -5186,11 +5188,8 @@ export const serveCommand = new Command()
               ),
             readRecorder: recorder,
           }),
-        compactionPoint: () =>
-          v3DatastoreFor(resolvedRepoDir, v3Location).commitStore
-            .compactionPoint(),
-        logId: () =>
-          v3DatastoreFor(resolvedRepoDir, v3Location).commitStore.logId(),
+        compactionPoint: () => templateCommits().compactionPoint(),
+        logId: () => templateCommits().logId(),
       });
     const admissionVaults = cachedUnlessRejected(() =>
       VaultService.fromRepository(resolvedRepoDir, {
