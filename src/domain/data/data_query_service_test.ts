@@ -7827,7 +7827,7 @@ Deno.test("DataQueryService.refreshModels: a pulled version, a removed name and 
     ),
     ["new"],
   );
-  // a behavior the pull did not name keeps its rows as they were
+  // the puller also wrote version 2 here, but only named behaviors are re-read
   assertEquals(
     await queriedVersions(t.service, `modelId == "${otherId}"`),
     ["elsewhere@1"],

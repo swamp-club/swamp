@@ -455,14 +455,9 @@ export async function createModelMethodRunDeps(
 }
 
 /**
- * pull and flush push run in the sync gate's shared mode, never overlapping a
- * poller pull; a lock's last publish runs alone; syncGate is required so a new
- * caller cannot run ungated
- */
-/**
  * a pull scoped to its behaviors refreshes only their catalog rows; any other
  * pull, an unpopulated catalog or a failed refresh rebuilds the whole catalog
- * on the next query, as before
+ * on the next query
  */
 export async function refreshCatalogAfterLockPull(
   result: Pick<ModelLockResult, "syncedModels">,
@@ -484,6 +479,11 @@ export async function refreshCatalogAfterLockPull(
   catalog.invalidate();
 }
 
+/**
+ * pull and flush push run in the sync gate's shared mode, never overlapping a
+ * poller pull; a lock's last publish runs alone; syncGate is required so a new
+ * caller cannot run ungated
+ */
 export function createStepLockHook(
   repoDir: string,
   repoContext: RepositoryContext,

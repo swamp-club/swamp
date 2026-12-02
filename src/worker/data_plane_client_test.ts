@@ -566,6 +566,8 @@ Deno.test("resolveDataPlaneTimeoutMs: a positive integer replaces the default an
     ["1.5", DATA_PLANE_TIMEOUT_MS],
     ["90s", DATA_PLANE_TIMEOUT_MS],
     ["1e6", DATA_PLANE_TIMEOUT_MS],
+    ["2147483647", 2_147_483_647],
+    ["2147483648", DATA_PLANE_TIMEOUT_MS],
     ["99999999999999999999", DATA_PLANE_TIMEOUT_MS],
   ];
   for (const [value, expected] of cases) {

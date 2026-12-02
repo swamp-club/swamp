@@ -49,12 +49,15 @@ export const DATA_PLANE_TIMEOUT_MS = 60_000;
 
 export const WORKER_QUERY_TIMEOUT_ENV_VAR = "SWAMP_WORKER_QUERY_TIMEOUT_MS";
 
-/** a value that is not a positive integer is ignored, keeping the default */
+// a timer delay above this overflows and fires at once
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
+
+/** a value that is not a positive integer a timer can hold keeps the default */
 export function resolveDataPlaneTimeoutMs(): number {
   const value = Deno.env.get(WORKER_QUERY_TIMEOUT_ENV_VAR)?.trim();
   if (value && /^[0-9]+$/.test(value)) {
     const parsed = Number(value);
-    if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
+    if (parsed > 0 && parsed <= MAX_TIMER_DELAY_MS) return parsed;
   }
   return DATA_PLANE_TIMEOUT_MS;
 }
@@ -251,7 +254,7 @@ export class DataPlaneClient {
             `${timeoutMs! / 1000}s` +
             (init?.write
               ? "; serve may still have saved this write"
-              : timeoutMs === this.#timeoutMs
+              : init?.timeoutMs === undefined
               ? `; set ${WORKER_QUERY_TIMEOUT_ENV_VAR} on the worker to wait longer`
               : ""),
           { cause: error },

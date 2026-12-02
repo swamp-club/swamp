@@ -2919,8 +2919,8 @@ export interface ModelLockResult {
    */
   synced: boolean;
   /**
-   * the behaviors whose model-scoped pulls changed the cache; absent when a
-   * pull that changed it was not scoped to its behavior or did not say
+   * the behaviors whose model-scoped pulls changed the cache; undefined, so
+   * the whole catalog is rebuilt, when a changing pull was unscoped or uncounted
    */
   syncedModels?: ReadonlyArray<{ modelType: string; modelId: string }>;
   /**
