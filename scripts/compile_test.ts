@@ -26,7 +26,14 @@ import {
   assertStringIncludes,
   assertThrows,
 } from "@std/assert";
-import { dirname, fromFileUrl, join, relative, resolve } from "@std/path";
+import {
+  dirname,
+  fromFileUrl,
+  join,
+  relative,
+  resolve,
+  toFileUrl,
+} from "@std/path";
 import {
   type BuildChild,
   appPlatformDistProblem,
@@ -427,6 +434,29 @@ Deno.test("inlinedNpmPackages: names packages from the npm cache of any registry
       ),
     ], { bundleDir, npmCache }),
     ["@scope/pkg", "croner", "emojilib", "yaml", "zod"],
+  );
+});
+
+Deno.test("inlinedNpmPackages: reads a source written as a file URL, as Deno writes one on another drive", () => {
+  const bundleDir = join(resolve("repo"), "build", "bundle");
+  const npmCache = join(resolve("home"), ".cache", "deno", "npm");
+  const url = (...rest: string[]) =>
+    toFileUrl(join(npmCache, "registry.npmjs.org", ...rest)).href;
+  assertEquals(
+    inlinedNpmPackages([
+      url("@opentelemetry", "api", "1.9.0", "build", "index.js"),
+      url(
+        "@modelcontextprotocol",
+        "node_modules",
+        ".pnpm",
+        "ajv@8.18.0",
+        "node_modules",
+        "ajv",
+        "dist",
+        "core.js",
+      ),
+    ], { bundleDir, npmCache }),
+    ["@modelcontextprotocol/node_modules", "@opentelemetry/api"],
   );
 });
 

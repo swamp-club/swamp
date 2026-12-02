@@ -22,7 +22,14 @@
 import { parseArgs } from "@std/cli/parse-args";
 import { exists, expandGlob } from "@std/fs";
 import { parse as parseJsonc } from "@std/jsonc";
-import { isGlob, join, relative, resolve, SEPARATOR } from "@std/path";
+import {
+  fromFileUrl,
+  isGlob,
+  join,
+  relative,
+  resolve,
+  SEPARATOR,
+} from "@std/path";
 import { AUTHORING_ARCHIVE } from "../src/domain/apps/app_platform.ts";
 
 interface CompileOptions {
@@ -263,7 +270,10 @@ export function inlinedNpmPackages(
 ): string[] {
   const names = new Set<string>();
   for (const source of sources) {
-    const path = resolve(bundleDir, source);
+    // a source on another drive than the bundle is written as a file URL
+    const path = source.startsWith("file:")
+      ? fromFileUrl(source)
+      : resolve(bundleDir, source);
     const inCache = relative(npmCache, path);
     const name = !isOutside(inCache, path)
       ? packageAt(inCache.split(SEPARATOR).slice(1))
