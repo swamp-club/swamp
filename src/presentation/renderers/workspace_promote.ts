@@ -416,6 +416,9 @@ export function promoteOutcomeLines(
           escapeControlCharactersInText(data.reloadRefused)
         }`,
       ),
+      dim(
+        "  Their types may not be loaded there. Each promote asks again until its reload succeeds, so a promote by someone with admin on the server workspace clears this.",
+      ),
     ],
     data.stopped === null ? [] : stopLines(data.stopped),
     ...vaultKeyLines(data),

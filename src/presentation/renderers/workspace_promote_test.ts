@@ -429,6 +429,10 @@ Deno.test("promoteOutcomeLines: names the keys the server's vaults lack, and the
   assertStringIncludes(out, "! vault prod\n    token");
   assertStringIncludes(out, "not compared: other");
   assertStringIncludes(out, "did not reload for this one: you may not");
+  assertStringIncludes(
+    out,
+    "Each promote asks again until its reload succeeds",
+  );
 });
 
 Deno.test("promoteOutcomeLines: no text from either side reaches the terminal raw", () => {

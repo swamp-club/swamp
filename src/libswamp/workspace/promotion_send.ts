@@ -150,15 +150,16 @@ class Send {
     const pulled = await this.#pull(pulls);
     if (pulled.needsReload) {
       await this.#reload();
-    } else if (owed.length > 0 && others.length > 0 && !pulled.reloaded) {
+    } else if (owed.length > 0 && !pulled.reloaded) {
       await this.#reloadOwed();
     }
     for (const item of pulled.landed) await this.#recordSent(item);
 
     for (const item of others) await this.#sendOne(item);
-    // left unrecorded until their types were loaded or not needed
-    const loaded = pulled.needsReload || pulled.reloaded || others.length > 0;
-    if (owed.length > 0 && loaded) await this.#recordInSync(owed);
+    // a reload by hand cannot be seen, so only one of this promote's settles the debt
+    if (owed.length > 0 && this.reloadRefused === null) {
+      await this.#recordInSync(owed);
+    }
   }
 
   /** an earlier promote pulls, then reloads, then records: one in sync and not recorded may not be loaded */
@@ -297,7 +298,9 @@ class Send {
       }
       throw toStop(error, null, "reload", true);
     }
-    if (!reply.reloaded) this.reloadRefused = reply.errors.join(" ");
+    if (!reply.reloaded) {
+      this.reloadRefused = reply.errors.join(" ") || "it did not reload.";
+    }
   }
 
   async #createVault(item: PlannedItem): Promise<void> {

@@ -186,3 +186,51 @@ Deno.test({
     });
   },
 });
+
+Deno.test({
+  name:
+    "workspace promote: a reload a stopped promote owed is sent by the next one even with nothing else to send, and then recorded",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const fresh = `@t${crypto.randomUUID().slice(0, 8)}/fresh`;
+    await withPromote(async (p) => {
+      const home = join(dirname(p.config), "home");
+      await Deno.mkdir(home, { recursive: true });
+      await linkSharedSwampDenoCache(home);
+      await withMockedEnv(
+        { SWAMP_CLUB_URL: REGISTRY },
+        async () =>
+          await withMockedFetch(await registry([fresh]), async () => {
+            await pulledHere(p, [[fresh, V2]]);
+            let drop = true;
+            await using host = p.host({
+              drop: ({ type }) =>
+                drop && type === "serve.reload" ? "before" : undefined,
+            });
+            const first = await p.promote(host, { record: {} });
+            assert(first.data && !first.data.dryRun, first.error?.message);
+            assertEquals(first.data.stopped?.step, "reload");
+            assertEquals(await listed(p), { [fresh]: V2 });
+            drop = false;
+
+            const reloads = (from: number) =>
+              host.requests.slice(from).filter((type) =>
+                type === "extension.pull" || type === "serve.reload"
+              );
+            const from = host.requests.length;
+            const owed = await p.promote(host);
+            assert(owed.data && !owed.data.dryRun, owed.error?.message);
+            assertEquals(owed.data.reloadRefused, null);
+            assertEquals(owed.failed, false);
+            assertEquals(reloads(from), ["serve.reload"]);
+
+            const later = host.requests.length;
+            const settled = await p.promote(host);
+            assert(settled.data && !settled.data.dryRun);
+            assertEquals(reloads(later), []);
+          }),
+      );
+    });
+  },
+});

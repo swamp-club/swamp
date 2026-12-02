@@ -471,8 +471,11 @@ the client sends `serve.reload` after its last pull. A pulled extension's digest
 is recorded only after that, so a promote that stopped between a pull and its
 reload leaves one in sync with no S. Under a record that was already there, the
 next promote takes that as a reload owed, and sends `serve.reload` before it
-creates or edits anything. A refused owed reload is reported and the promote
-goes on, since an admin may have reloaded by hand. That request also applies
+creates or edits anything, even when it has nothing else to send. The extension
+is recorded only once a reload of a promote has landed. A refused owed reload
+is reported, the promote goes on with the rest, and it exits 1; the next promote
+asks again. A reload an admin ran by hand cannot be seen, so the debt clears at
+the first promote by someone who may reload. That request also applies
 an edit of `serve.yaml` that waits on the host, as the same command run by hand
 does, so a diff with an extension to pull says a reload may follow. A caller
 without the grant for it is told the command an admin runs. The promote stops
@@ -690,7 +693,8 @@ them.
 A promote exits 1 when it stops, when a `--send` is refused, and when a change
 of the workspace is left unsent: a conflict, a block, an item not loaded, or an
 extension a pull left newer there. It exits 1 too when a replaced record held
-pending pauses for another server workspace. It exits 0 when everything was sent or in
+pending pauses for another server workspace, or when an owed reload was
+refused. It exits 0 when everything was sent or in
 sync, when only notices remain (removed here, removed there, changed on the
 server), and when the person asked said no. A dry run exits 0 when it
 completes, whatever it found, unless a `--send` is refused. It
@@ -859,7 +863,9 @@ Each item is one lab issue and one PR. Each leaves `main` working.
   schedule keeps running until someone who may read it pauses it. A workflow
   deleted on the server keeps one too, until `--drop-pause`.
 - A caller who may pull extensions and may not reload the serve leaves them
-  pulled and not loaded until an admin reloads.
+  pulled and not loaded until an admin reloads. Each of that caller's promotes
+  then exits 1, even after an admin reloads by hand, until a promote by someone
+  who may reload records them.
 - A dependency that is not sent, such as one removed there and not named by
   `--send`, loses the version pinned here: pulling what depends on it installs
   the latest.

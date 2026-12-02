@@ -808,6 +808,21 @@ Deno.test("workspacePromote: a change that could not be sent fails, and a notice
   assertEquals(promoteFailed(outcomeOf(notice.events)), false);
 });
 
+Deno.test("workspacePromote: a refused owed reload fails the promote", async () => {
+  const ext = PromotionItem.extension("@acme/tools", "2026.01.02.1");
+  const fake = new FakePromotionServer([ext]);
+  fake.fail = (call) => call === "reload" ? "refused" : undefined;
+  const { events } = await sends({
+    fake,
+    record: found(),
+    collected: here(ext),
+  }, { existing: false });
+  const data = outcomeOf(events);
+  assert(data.reloadRefused !== null);
+  assertEquals(data.stopped, null);
+  assertEquals(promoteFailed(data), true);
+});
+
 Deno.test("workspacePromote: a stop is data that says what was sent, and fails", async () => {
   const { events } = await sends({
     collected: here(behavior("a", "a"), behavior("b", "a")),

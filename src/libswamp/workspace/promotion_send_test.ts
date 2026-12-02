@@ -391,8 +391,46 @@ Deno.test("sendPromotion: a refused reload stops with the command an admin runs,
     "create behavior:dns",
     "edit behavior:dns",
   ]);
+  // what was sent is recorded, and the debt stays until a reload of a promote lands
+  assertEquals([...record.sent.keys()], ["behavior:dns"]);
+
+  server.fail = () => undefined;
   const third = await promote(server, record, items);
-  assertEquals([third.reloadRefused, server.writes], [null, []]);
+  assertEquals([third.reloadRefused, server.writes], [null, ["reload"]]);
+  assert(record.sent.has("extension:@acme/a"));
+  const fourth = await promote(server, record, items);
+  assertEquals([fourth.reloadRefused, server.writes], [null, []]);
+});
+
+Deno.test("sendPromotion: an owed reload is sent with nothing else to send, and a refused one is asked again", async () => {
+  const there = extension("@acme/a", HERE);
+  const server = new FakePromotionServer([there]);
+  const record = startedRecord();
+  server.fail = (call) => call === "reload" ? "refused" : undefined;
+  for (let run = 0; run < 2; run++) {
+    const refused = await promote(server, record, [there]);
+    assertEquals(refused.stopped, null);
+    assert(refused.reloadRefused !== null);
+    assertEquals(server.writes, ["reload"]);
+    assertEquals(record.sent.has("extension:@acme/a"), false);
+  }
+  server.fail = () => undefined;
+  const loaded = await promote(server, record, [there]);
+  assertEquals([loaded.reloadRefused, server.writes], [null, ["reload"]]);
+  assert(record.sent.has("extension:@acme/a"));
+});
+
+Deno.test("sendPromotion: an owed reload the serve answers without reloading stays owed, with a reason", async () => {
+  const there = extension("@acme/a", HERE);
+  const server = new FakePromotionServer([there]);
+  server.reload = () => {
+    server.calls.push("reload");
+    return Promise.resolve({ reloaded: false, errors: [] });
+  };
+  const record = startedRecord();
+  const result = await promote(server, record, [there]);
+  assertEquals(result.reloadRefused, "it did not reload.");
+  assertEquals(record.sent.has("extension:@acme/a"), false);
 });
 
 Deno.test("sendPromotion: no reload is owed by a record that begins, or for extensions already recorded", async () => {

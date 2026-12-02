@@ -222,7 +222,7 @@ export function promoteFailed(data: WorkspacePromoteData): boolean {
   if (data.refusedSends.length > 0) return true;
   if (data.dryRun || data.declined) return false;
   return data.stopped !== null || data.newerThere.length > 0 ||
-    data.lostPauses !== null ||
+    data.lostPauses !== null || data.reloadRefused !== null ||
     data.items.some(({ unsentChange }) => unsentChange);
 }
 
