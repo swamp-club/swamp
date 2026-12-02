@@ -607,6 +607,8 @@ export async function writeJoinArtifact(
     const framed = new TransformStream<Uint8Array, Uint8Array>();
     const writer = framed.writable.getWriter();
     const compressed = gzipStream(framed.readable, join(dir, "files.gz"));
+    // a compressor that fails before it reads would leave the writer waiting
+    compressed.catch((error) => writer.abort(error).catch(() => {}));
     try {
       await writeJoinFiles(
         templateFiles(writes, template.cacheRoot),

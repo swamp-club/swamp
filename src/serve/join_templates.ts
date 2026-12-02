@@ -161,6 +161,8 @@ export interface JoinTemplatesOptions {
   /** the log serve keeps now; a template of another log is never offered */
   readonly logId?: () => string | undefined;
   readonly now?: () => number;
+  /** a test's seam: runs between a refresh's artifact and its publish */
+  readonly afterArtifact?: () => Promise<void>;
   /** commits a template follows before its artifact is written again */
   readonly artifactStaleCommits?: number;
 }
@@ -197,6 +199,7 @@ export class JoinTemplates implements JoinSnapshotSource {
   #loop: Promise<void> | undefined;
   #next = 0;
   #built = 0;
+  #requested = 0;
   #exported = 0;
 
   constructor(options: JoinTemplatesOptions) {
@@ -210,6 +213,17 @@ export class JoinTemplates implements JoinSnapshotSource {
 
   get size(): number {
     return this.#templates.size;
+  }
+
+  /** current versions whose template is gone, which nothing would retire */
+  get orphanedVersions(): number {
+    return this.#versions.currentTemplateIds()
+      .filter((id) => !this.#templates.has(id)).length;
+  }
+
+  /** builds asked for and queued */
+  get requested(): number {
+    return this.#requested;
   }
 
   /** builds that ran to the end, kept or not */
@@ -290,6 +304,7 @@ export class JoinTemplates implements JoinSnapshotSource {
     if (!this.enabled || !this.#options.builds()) return;
     if (this.#queue.has(caller.principal)) return;
     if (this.#queue.size >= MAX_QUEUED_BUILDS) return;
+    this.#requested++;
     this.#queue.set(caller.principal, caller);
     this.#wake?.();
   }
@@ -499,6 +514,12 @@ export class JoinTemplates implements JoinSnapshotSource {
       entry.recorder,
       signal,
     );
+    await this.#options.afterArtifact?.();
+    // discarded while it was written: nothing would ever retire it
+    if (this.#templates.get(entry.id) !== entry) {
+      await Deno.remove(version.dir, { recursive: true }).catch(() => {});
+      return;
+    }
     this.#versions.publish(version);
     entry.bytes = await sizeOf(join(this.#options.root, entry.id)) +
       await sizeOf(version.dir);

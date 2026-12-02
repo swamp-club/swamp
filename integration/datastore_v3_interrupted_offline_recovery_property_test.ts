@@ -286,7 +286,6 @@ Deno.test({
       ),
       { numRuns: 60 },
     );
-    console.log(`offline recovery coverage: ${JSON.stringify(coverage)}`);
     assert(coverage.queued > 0 && coverage.foreign > 0);
     assert(coverage.rewritten > 0, "no run put a file back");
   },

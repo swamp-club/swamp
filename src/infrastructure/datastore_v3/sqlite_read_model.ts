@@ -1281,8 +1281,8 @@ export class SqliteReadModel implements ReadModel {
         created.push({ path, dev: opened.dev, ino: opened.ino });
         await writeAllBytes(file, entry.bytes);
         if (expect.access !== undefined && Deno.build.os !== "windows") {
-          const created = (await file.stat()).mode ?? 0o666;
-          await Deno.chmod(path, modeWithAccess(created, expect.access));
+          const mode = (await file.stat()).mode ?? 0o666;
+          await Deno.chmod(path, modeWithAccess(mode, expect.access));
         }
         const info = await file.stat();
         if (

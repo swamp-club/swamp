@@ -45,7 +45,10 @@ interface Kept {
   retired: boolean;
 }
 
-/** a manifest's parts reuse its replay for this long */
+/**
+ * a manifest's parts reuse its replay for this long; a change of resolver
+ * answers within it serves a version built under answers true at build time
+ */
 const MATCH_CACHE_MS = 30_000;
 
 /**
@@ -77,6 +80,10 @@ export class TemplateVersions {
   ) {
     this.#drop = drop;
     this.#now = now;
+  }
+
+  currentTemplateIds(): string[] {
+    return [...this.#current.keys()];
   }
 
   currentOf(templateId: string): TemplateVersion | undefined {

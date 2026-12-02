@@ -86,6 +86,7 @@ async function withTemplates(
     readonly logId?: () => string | undefined;
     /** no budget set: it follows the store, capped by this disk */
     readonly diskSpace?: () => Promise<DiskSpace | undefined>;
+    readonly afterArtifact?: () => Promise<void>;
   } = {},
 ): Promise<void> {
   answeredOutsideServe = 0;
@@ -135,6 +136,9 @@ async function withTemplates(
             },
             compactionPoint: () => v3.commitStore.compactionPoint(),
             logId: limits.logId ?? (() => v3.commitStore.logId()),
+            ...(limits.afterArtifact === undefined
+              ? {}
+              : { afterArtifact: limits.afterArtifact }),
           });
           return templates;
         },
@@ -269,6 +273,43 @@ Deno.test({
 
 Deno.test({
   name:
+    "join templates: a template dropped while its refresh writes an artifact never leaves that version current (swamp-club#5316)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    let reset: string | undefined;
+    let dropDuringRefresh: (() => Promise<void>) | undefined;
+    let dropped = false;
+    await withTemplates(async (server, root, templates) => {
+      await joined(server, root, "bob-first", "bob-token");
+      await waitFor(() => templates().size === 1, "bob's template", {
+        timeoutMs: 60_000,
+      });
+      // the next refresh's artifact is written, then serve's log moves and a
+      // join drops the template before the refresh publishes
+      dropDuringRefresh = async () => {
+        dropDuringRefresh = undefined;
+        reset = "a-log-after-a-reset";
+        await joined(server, root, "bob-meanwhile", "bob-token");
+        dropped = true;
+      };
+      await waitFor(() => dropped, "the template dropped mid-refresh", {
+        timeoutMs: 60_000,
+      });
+      await waitFor(() => templates().built >= 2, "a template rebuilt", {
+        timeoutMs: 60_000,
+      });
+      assertEquals(templates().orphanedVersions, 0);
+    }, {
+      logId: () => reset,
+      artifactStaleCommits: 0,
+      afterArtifact: () => dropDuringRefresh?.() ?? Promise.resolve(),
+    });
+  },
+});
+
+Deno.test({
+  name:
     "join templates: a build over the disk budget is not kept, nor built again before serve folds",
   sanitizeOps: false,
   sanitizeResources: false,
@@ -281,8 +322,9 @@ Deno.test({
       assertEquals(templates().size, 0);
       const second = await joined(server, root, "bob-2", "bob-token");
       assert(second.baseReads > 0);
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      assertEquals(templates().built, 1, "no build again at the same point");
+      // the second join's manifest request decided, before it returned
+      assertEquals(templates().requested, 1, "no build asked again");
+      assertEquals(templates().built, 1);
     }, { diskBytes: 1 });
   },
 });
