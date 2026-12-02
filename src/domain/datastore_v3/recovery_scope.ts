@@ -204,6 +204,18 @@ export class RecoveryScope {
     this.#touchNameOf(namespace, key);
   }
 
+  /**
+   * a reprojected name's latest marker, checked whoever wrote it: the name
+   * reads as the read model applied it, its catalog rows and marker alike
+   */
+  addMarkerToCheck(namespace: string, key: string): void {
+    if (!this.#kept(namespace, key) && this.#pending.key(namespace, key)) {
+      this.#addPendingKey(namespace, key);
+      return;
+    }
+    this.addKeyToCheck(namespace, key);
+  }
+
   /** a file no commit owns; its data name, if any, is touched */
   addRemoval(namespace: string, key: string, path: string): void {
     if (this.#kept(namespace, key)) {
