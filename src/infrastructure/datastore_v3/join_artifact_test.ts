@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertRejects } from "@std/assert";
+import { assertFalse, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
@@ -68,7 +68,7 @@ Deno.test("writeJoinArtifact: a files part that cannot be written fails the arti
       );
     });
     try {
-      await assertRejects(() =>
+      const error = await assertRejects(() =>
         Promise.race([
           writeJoinArtifact({
             readModelDb,
@@ -78,6 +78,7 @@ Deno.test("writeJoinArtifact: a files part that cannot be written fails the arti
           }, artifact),
           stuck,
         ]), Error);
+      assertFalse(error.message.includes("never settled"), error.message);
     } finally {
       clearTimeout(guard);
     }
