@@ -63,9 +63,11 @@ methods: # behavior methods the app may run
 Set `platform:` to the newest minor whose API the app uses: `1` covers
 `useRequest`, `useWorkflowRun`, `useSwamp` (with `navigate`) and the kit;
 `useMethodRun` needs `"1.1"`, `useDataChanges` `"1.2"`, `toast` `"1.3"`, the d3
-interaction and format modules `"1.4"`. `swamp app init` writes the minor of the
-swamp running it and `swamp app build` warns when the line is missing; an older
-swamp than the app needs refuses it rather than failing at load.
+interaction and format modules `"1.4"`, `federation:read` `"1.6"`, the
+`microphone` capability and `useAudioRecorder` `"1.7"`. `swamp app init` writes
+the minor of the swamp running it and `swamp app build` warns when the line is
+missing; an older swamp than the app needs refuses it rather than failing at
+load.
 
 | Capability     | Allows                                                                                                    |
 | -------------- | --------------------------------------------------------------------------------------------------------- |
@@ -74,6 +76,7 @@ swamp than the app needs refuses it rather than failing at load.
 | `catalog:read` | `workflow.search`, `workflow.get`, `model.search`, `model.get`                                            |
 | `health:read`  | `useHealth()`                                                                                             |
 | `workers:read` | `worker.list`                                                                                             |
+| `microphone`   | `useAudioRecorder()`: the dashboard records for the app (platform `"1.7"`)                                |
 | `run: [names]` | `workflow.run` for exactly those workflows                                                                |
 | `methods:`     | `model.method.run` of exactly the listed methods, on those behaviors, only while each has the pinned type |
 
@@ -128,6 +131,39 @@ run.steps["build/compile"]?.status;
 - `useSwamp().app.local` is true on the local dashboard, which refuses runs and
   method runs: disable those controls there, and try write flows under
   `swamp serve --dashboard` or with `createMockHost`.
+
+## Record and play audio
+
+An app's frame cannot use the microphone itself, so the dashboard records for
+it. It needs `microphone` in `capabilities:` and platform `"1.7"`. The browser
+asks the viewer on the first recording, not before; the app draws its own
+recording UI.
+
+```tsx
+import { blobToBase64 } from "@swamp-club/app-sdk";
+import { useAudioRecorder, useMethodRun } from "@swamp-club/app-sdk/react";
+
+const recorder = useAudioRecorder(); // { supported, status, level, error, start, stop }
+const method = useMethodRun();
+
+// start() resolves when the recording ends: stop(), or the 5 min / 4 MB ceiling
+const clip = await recorder.start({ maxSeconds: 60 }); // { blob, mimeType, durationMs, ended }
+await method.run({
+  modelIdOrName: "voice-notes",
+  methodName: "transcribe",
+  inputs: { audio: await blobToBase64(clip.blob), mimeType: clip.mimeType },
+});
+
+// playback: an audio element plays blob:, data: and https: sources
+new Audio(URL.createObjectURL(clip.blob)).play();
+```
+
+- The behavior decodes the base64 and writes the bytes with
+  `context.createFileWriter()` under the clip's `mimeType` (webm/opus in
+  Chromium and Firefox, mp4 in Safari); never assume one format.
+- `start()` rejects with an `AudioRecordError` whose `status` is `denied` (no
+  capability, or the viewer refused), `unsupported` (an older dashboard, or one
+  not on HTTPS or localhost) or `error`.
 
 ## Test
 

@@ -39,6 +39,11 @@ interface BridgeFrame {
 interface HostMessage {
   readonly kind: string;
   readonly frame?: BridgeFrame;
+  readonly features?: readonly string[];
+  readonly id?: string;
+  readonly status?: string;
+  readonly audio?: ArrayBuffer;
+  readonly ended?: string;
 }
 
 export interface AppBridgePort {
@@ -53,6 +58,8 @@ export interface AppBridgeConformanceHarness {
     grant: AppBridgeGrant,
     replies: Readonly<Record<string, unknown>>,
   ): AppBridgePort;
+  /** Starts a host that offers recording, whose microphone grants at once and returns bytes on stop. */
+  startRecording?(grant: AppBridgeGrant): AppBridgePort;
 }
 
 interface Session {
@@ -211,5 +218,74 @@ export function appBridgeConformanceSuite(
       payload: { modelIdOrName: "board", methodName: "delete" },
     });
     assertEquals((await reply).error?.code, "app_capability_denied");
+  });
+
+  const startRecording = harness.startRecording;
+  if (startRecording === undefined) return;
+
+  const settle = async () => {
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+  };
+  const audioFor = (session: Session, id: string) =>
+    session.received.filter((message) =>
+      message.kind.startsWith("audio-record-") && message.id === id
+    );
+
+  test("offers recording in its init message", async () => {
+    const session = open(startRecording({ capabilities: [], run: [] }));
+    await settle();
+    assertEquals(session.received[0]?.features, ["audio-record"]);
+  });
+
+  test("refuses to record for an app without microphone", async () => {
+    const session = open(
+      startRecording({ capabilities: ["data:read"], run: [] }),
+    );
+    session.port.postMessage({ kind: "audio-record-start", id: "r1" });
+    await settle();
+    assertEquals(
+      audioFor(session, "r1").map((message) => message.status),
+      ["denied"],
+    );
+  });
+
+  test("records for an app with microphone and returns the bytes on stop", async () => {
+    const session = open(
+      startRecording({ capabilities: ["microphone"], run: [] }),
+    );
+    session.port.postMessage({ kind: "audio-record-start", id: "r1" });
+    await settle();
+    assertEquals(
+      audioFor(session, "r1").map((message) => message.status),
+      ["requesting", "recording"],
+    );
+    session.port.postMessage({ kind: "audio-record-stop", id: "r1" });
+    await settle();
+    const result = audioFor(session, "r1").find((message) =>
+      message.kind === "audio-record-result"
+    );
+    assert(result?.audio !== undefined && result.audio.byteLength > 0);
+    assertEquals(result.ended, "stopped");
+  });
+
+  test("records one at a time, until the stopped recording is delivered", async () => {
+    const session = open(
+      startRecording({ capabilities: ["microphone"], run: [] }),
+    );
+    session.port.postMessage({ kind: "audio-record-start", id: "r1" });
+    await settle();
+    session.port.postMessage({ kind: "audio-record-stop", id: "r1" });
+    session.port.postMessage({ kind: "audio-record-start", id: "r2" });
+    await settle();
+    assertEquals(
+      audioFor(session, "r2").map((message) => message.status),
+      ["error"],
+    );
+    session.port.postMessage({ kind: "audio-record-start", id: "r3" });
+    await settle();
+    assertEquals(
+      audioFor(session, "r3").map((message) => message.status),
+      ["requesting", "recording"],
+    );
   });
 }

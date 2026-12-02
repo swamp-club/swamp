@@ -77,6 +77,8 @@ export function appResponseHeaders(
       `style-src ${appBase} ${platformBase} 'unsafe-inline'`,
       `font-src ${appBase} ${platformBase}`,
       `img-src ${appBase} https: data:`,
+      // https: adds no egress beyond connect-src and img-src; blob: and data: play recordings and returned clips
+      `media-src ${appBase} ${platformBase} https: blob: data:`,
       `connect-src ${connectSources}`,
       `frame-ancestors ${dev ? DEV_FRAME_ANCESTORS : "'self'"}`,
     ].join("; "),

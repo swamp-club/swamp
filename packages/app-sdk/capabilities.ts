@@ -29,6 +29,13 @@ export const APP_READ_CAPABILITIES = [
 
 export type AppReadCapability = typeof APP_READ_CAPABILITIES[number];
 
+/** A browser device the dashboard uses for an app; none maps to a serve request. */
+export const APP_DEVICE_CAPABILITIES = ["microphone"] as const;
+
+export type AppDeviceCapability = typeof APP_DEVICE_CAPABILITIES[number];
+
+export type AppCapability = AppReadCapability | AppDeviceCapability;
+
 /**
  * @deprecated No read is gated any more; `federation:read` is in
  * `APP_READ_CAPABILITIES` from platform 1.6. Kept so the platform surface only adds.
@@ -121,6 +128,17 @@ export function isAppReadCapability(
   value: string,
 ): value is AppReadCapability {
   return (APP_READ_CAPABILITIES as readonly string[]).includes(value);
+}
+
+export function isAppDeviceCapability(
+  value: string,
+): value is AppDeviceCapability {
+  return (APP_DEVICE_CAPABILITIES as readonly string[]).includes(value);
+}
+
+/** Anything app.yaml may list under `capabilities`. */
+export function isAppCapability(value: string): value is AppCapability {
+  return isAppReadCapability(value) || isAppDeviceCapability(value);
 }
 
 /** @deprecated Always false: no read is gated. */

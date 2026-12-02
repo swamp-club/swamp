@@ -57,19 +57,42 @@ export {
   type AppInfo,
   type AppMessage,
   type AppTheme,
+  AUDIO_MAX_BYTES,
+  AUDIO_MAX_SECONDS,
+  AUDIO_RECORD_FEATURE,
+  type AudioRecordEnd,
+  type AudioRecordResult,
+  type AudioRecordStart,
+  type AudioRecordState,
+  type AudioRecordStatus,
   BRIDGE_VERSION,
+  type BridgeFeature,
   type BridgeFrame,
   type BridgePort,
   type HostMessage,
   isAppMessage,
 } from "./bridge.ts";
 export {
+  type AudioChannel,
+  AudioRecorder,
+  AudioRecordError,
+  type AudioRecording,
+  type AudioRecordOptions,
+  base64ToBlob,
+  blobToBase64,
+  recordAudio,
+  type RecordedAudio,
+} from "./audio.ts";
+export {
   type BridgeListeners,
   type BridgeSession,
   BridgeTransport,
 } from "./bridge_transport.ts";
 export {
+  APP_DEVICE_CAPABILITIES,
   APP_READ_CAPABILITIES,
+  type AppCapability,
+  type AppDeviceCapability,
   type AppGrant,
   type AppMethodGrant,
   type AppReadCapability,
@@ -80,6 +103,8 @@ export {
   GATED_APP_READ_CAPABILITIES,
   type GatedAppReadCapability,
   holdsExpression,
+  isAppCapability,
+  isAppDeviceCapability,
   METHOD_REQUEST,
   RUN_REQUEST,
 } from "./capabilities.ts";
@@ -91,6 +116,7 @@ export {
 } from "./connect.ts";
 export {
   createMockHost,
+  type MockAudio,
   type MockHostOptions,
   type MockStreamEvent,
 } from "./mock_host.ts";

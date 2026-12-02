@@ -36,6 +36,7 @@ const PACKAGES_DIR = resourcePath("packages");
 /** The SDK's source: its types, the mock host for tests, and the Vite plugin. */
 export const SDK_FILES: Readonly<Record<string, readonly string[]>> = {
   "app-sdk": [
+    "audio.ts",
     "bridge.ts",
     "bridge_transport.ts",
     "capabilities.ts",

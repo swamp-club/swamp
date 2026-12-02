@@ -35,6 +35,7 @@ import {
   probeToken,
 } from "../client/serve_socket.ts";
 import { AppBroker } from "./broker.ts";
+import { browserAudioMedia } from "./audio_media.ts";
 import {
   AppConnection,
   type AppConnectionDeps,
@@ -143,6 +144,7 @@ export function AppFrame({ name, path, health, onNavigate }: AppFrameProps) {
           theme: readAppTheme(),
           connected: connection.connected,
           path: now.path,
+          audio: { media: browserAudioMedia, timers: browserTimers },
           host: {
             sendFrame: (out, onFrame) => connection.sendFrame(out, onFrame),
             isHttpRead: (type) => HTTP_REQUEST_TYPES.has(type),

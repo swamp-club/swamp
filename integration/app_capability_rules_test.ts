@@ -22,6 +22,7 @@ import { join } from "@std/path";
 import type * as client from "../packages/client/protocol.ts";
 import type * as serve from "../src/serve/protocol.ts";
 import {
+  APP_DEVICE_CAPABILITIES,
   CAPABILITY_REQUESTS,
   exposedRequestTypes,
 } from "../packages/app-sdk/capabilities.ts";
@@ -145,6 +146,19 @@ Deno.test("app capabilities: the dashboard frame takes its sandbox from APP_SAND
     assert(direct || aliased, `sandbox={${name}} is not APP_SANDBOX`);
   }
   assert(!/allow-scripts/.test(text), "AppFrame spells out sandbox tokens");
+});
+
+Deno.test("app capabilities: a device capability reaches no serve request", () => {
+  for (const capability of APP_DEVICE_CAPABILITIES) {
+    assertEquals(Object.hasOwn(CAPABILITY_REQUESTS, capability), false);
+  }
+});
+
+Deno.test("app capabilities: the frame is delegated no browser feature; the dashboard records for it", async () => {
+  const text = await Deno.readTextFile(
+    join(ROOT, "packages/dashboard/src/apps/AppFrame.tsx"),
+  );
+  assert(!/\ballow=/.test(text), "AppFrame sets an allow attribute");
 });
 
 Deno.test("app capabilities: an app's frames never travel on the dashboard's socket", async () => {

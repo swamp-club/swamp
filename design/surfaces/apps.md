@@ -131,6 +131,10 @@ per-address limit. Every response from this route, refusals included, carries
   bundle. A frame can still navigate itself elsewhere, which is why the dashboard
   gives one port per document and disconnects a built app that loads twice.
 - `connect-src https: wss:` lets an app call external sites.
+- `media-src` allows the app's files, the platform, `https:`, `blob:` and
+  `data:`: recordings play from a `blob:` URL and clips a behavior returns from
+  `data:`. `https:` adds no egress beyond `connect-src` and `img-src`, and it
+  lets an audio element play remote sources that send no CORS headers.
 - `Access-Control-Allow-Origin: *` is required, because a frame's module scripts
   and fonts are CORS fetches from an opaque origin. Launch tokens cannot be forged, and
   no other serve route sends a CORS header.
@@ -185,6 +189,7 @@ would make the host close the first port and StrictMode mounts twice.
 - Shares the dashboard's one health stream. A token gets 10.
 - Sends only the fields an app may choose on a run, so it cannot skip checks or
   claim locks, and tags the run with `swamp.app`.
+- Records audio for an app granted `microphone` (see [Audio](#audio)).
 - Closing closes the socket, which ends what was in flight.
 
 ## Capabilities
@@ -197,6 +202,7 @@ would make the host close the first port and StrictMode mounts twice.
 | `health:read` | The shared health stream, its workers only with `workers:read` |
 | `workers:read` | `worker.list`, and the workers in the health stream |
 | `federation:read` | `federation.member.list`, `federation.member.get`; see below |
+| `microphone` | No request: the dashboard records for the app; see [Audio](#audio) |
 | `run:` list | `workflow.run` for the named workflows |
 | `methods:` list | `model.method.run` of the listed method names, on the named behaviors, of the named type |
 
@@ -237,6 +243,40 @@ Apps can reach external sites, so an app can send anything it may read to any
 server. Capabilities decide what an app can read, not where that data goes. The
 approval output says so. Calls that need an API key belong in a behavior, because
 a key in a bundle is readable.
+
+## Audio
+
+An app's frame has an opaque origin, which cannot hold a microphone grant, and
+`allow-same-origin` is never set, so the dashboard records for the app. The
+broker owns a `HostRecorder` (`packages/dashboard/src/apps/host_recorder.ts`)
+that calls `getUserMedia` and `MediaRecorder` on the dashboard's document, and
+the frame carries no `allow` attribute.
+
+- The host's `init` lists `features: ["audio-record"]`; an older dashboard sends
+  none, so the SDK reports recording unsupported at once.
+- The app sends `audio-record-start` and `audio-record-stop`; `isAppMessage`
+  bounds the id, `maxSeconds` and `mimeType` before the broker reads them. The
+  host answers with `audio-record-state` (`requesting`, `recording` with a level,
+  `denied`, `unsupported`, `error`) and one `audio-record-result` whose bytes are
+  transferred, not copied.
+- A start from an app without `microphone` is `denied`, and the microphone is
+  never asked for. The browser prompts on the first recording, never on load or
+  approval. Its grant belongs to the dashboard's origin, so it covers every app
+  granted `microphone`; the browser's own in-use indicator is the signal, and the
+  app draws its recording UI. No user gesture is needed, so an approved app can
+  record whenever it is open.
+- One recording per app, at about 32 kbps, capped at `AUDIO_MAX_SECONDS` (300)
+  and `AUDIO_MAX_BYTES` (4 MiB, checked per 250 ms chunk, so it may overshoot by
+  one chunk); `maxSeconds` may shorten, never lengthen. A ceiling, `stop`, or the
+  dashboard going hidden ends a recording and delivers it. The broker closing (a
+  frame reload, or the 60-second app list re-read after a revoke) ends it
+  without delivery. Every end releases the microphone, so the browser's
+  indicator goes off between recordings.
+- Recording needs a secure context: serve on TLS, or the loopback local
+  dashboard.
+
+A clip reaches a behavior as base64 in a method input, and the behavior writes
+it with `createFileWriter`. There is no streaming and no upload path.
 
 ## Approval
 
@@ -360,6 +400,10 @@ Platform 1.4 adds d3's interaction and format modules (`d3-selection`,
 while React keeps rendering: the gesture's transform goes into state. It leaves
 out `d3-transition` and `d3-axis`, which write to nodes React owns.
 
+Platform 1.7 adds the `microphone` capability, `useAudioRecorder()` over
+`AudioRecorder` and `recordAudio()`, and `blobToBase64` and `base64ToBlob`;
+`createMockHost` takes `audio` to play a recording host.
+
 ## The app platform
 
 Swamp serves what apps share, so it moves with the server instead of being frozen
@@ -477,6 +521,8 @@ each app's audited dependencies.
 | The mock host and the broker behave alike | `packages/testing/app_bridge_conformance.ts` |
 | The route keeps its security rules | `src/serve/app_assets_test.ts` |
 | `Origin: null` is refused | `src/serve/origin_test.ts` |
+| The recorder's grant check, ceilings and release | `packages/dashboard/src/apps/host_recorder_test.ts` |
+| A device capability reaches no request, and the frame is delegated no feature | `integration/app_capability_rules_test.ts` |
 | Approvals hold across instances | `integration/apps_test.ts` |
 
 ## Not yet

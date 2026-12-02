@@ -113,6 +113,31 @@ Deno.test("appApprovePrompt: shows the grant, pinned types and the warning befor
   assert(text.includes("send anything it reads to external sites"));
 });
 
+Deno.test("appApprovePrompt: warns that a microphone app can record whenever it is open", () => {
+  const app = {
+    name: "@acme/voice",
+    title: "Voice",
+    state: "pending" as const,
+    origin: "local" as const,
+    built: true,
+    dev: false,
+    platform: "1.7",
+    capabilities: ["microphone"],
+    run: [],
+    methods: [],
+    capabilityKey: "k",
+  };
+  const text = stripAnsiCode(appApprovePrompt(app).details.join("\n"));
+  assert(text.includes("microphone"));
+  assert(text.includes("record audio whenever it is open"));
+  const plain = stripAnsiCode(
+    appApprovePrompt({ ...app, capabilities: ["runs:read"] }).details.join(
+      "\n",
+    ),
+  );
+  assert(!plain.includes("record audio"));
+});
+
 Deno.test("renderAppApproveCancelled: json mode says nothing was approved", () => {
   const out = captured(() => renderAppApproveCancelled("json", "@acme/cost"));
   assertEquals(JSON.parse(out), { name: "@acme/cost", approved: false });

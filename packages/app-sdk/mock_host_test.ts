@@ -34,6 +34,11 @@ appBridgeConformanceSuite({
       },
       responses,
     }).port,
+  startRecording: (grant) =>
+    createMockHost({
+      app: { capabilities: grant.capabilities, run: grant.run },
+      audio: {},
+    }).port,
 });
 
 Deno.test("connectApp: a SwampClient runs over the mock host", async () => {

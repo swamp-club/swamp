@@ -198,6 +198,25 @@ Deno.test("parseAppDescriptor: refuses a bridge this swamp does not speak", () =
   );
 });
 
+Deno.test("parseAppDescriptor: accepts the microphone capability", () => {
+  const descriptor = parseAppDescriptor(
+    VALID.replace("[runs:read]", "[runs:read, microphone]"),
+    "app.yaml",
+  );
+  assertEquals(descriptor.capabilities, ["runs:read", "microphone"]);
+});
+
+Deno.test("capabilityKey: asking for the microphone sends an approved app back for review", () => {
+  assertEquals(
+    capabilityKey({ capabilities: ["runs:read"], run: [] }, "local") ===
+      capabilityKey(
+        { capabilities: ["runs:read", "microphone"], run: [] },
+        "local",
+      ),
+    false,
+  );
+});
+
 Deno.test("appCollective: drops the @ and the rest of the name", () => {
   assertEquals(appCollective("@acme/tools/cost"), "acme");
 });

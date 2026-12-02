@@ -23,6 +23,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useReducer,
   useRef,
   useState,
@@ -48,7 +49,21 @@ import {
   type RunState,
   type RunStreamEvent,
 } from "./run_state.ts";
-import type { AppInfo, AppTheme, BridgePort } from "./bridge.ts";
+import {
+  type AppInfo,
+  type AppTheme,
+  AUDIO_RECORD_FEATURE,
+  type AudioRecordResult,
+  type AudioRecordState,
+  type AudioRecordStatus,
+  type BridgePort,
+} from "./bridge.ts";
+import {
+  type AudioChannel,
+  AudioRecorder,
+  type AudioRecordOptions,
+  type RecordedAudio,
+} from "./audio.ts";
 import type { BridgeTransport } from "./bridge_transport.ts";
 import { connectApp } from "./connect.ts";
 
@@ -68,6 +83,8 @@ interface SwampAppValue {
   /** Moves the dashboard's address to this path inside the app. */
   navigate(path: string): void;
   subscribeHealth(): () => void;
+  /** Recording through the dashboard, for an app granted `microphone`. */
+  readonly audio: AudioChannel;
 }
 
 /** A request whose payload serve treats as optional may leave it out. */
@@ -111,6 +128,7 @@ export function SwampAppProvider(
       client: SwampClient;
       transport: BridgeTransport;
       app: AppInfo;
+      recordsAudio: boolean;
     } | null
   >(null);
   const [error, setError] = useState<string | null>(null);
@@ -120,6 +138,9 @@ export function SwampAppProvider(
   const [path, setPath] = useState("/");
   const [health, setHealth] = useState<unknown>(null);
   const subscribers = useRef(0);
+  const audioListeners = useRef(
+    new Set<(message: AudioRecordState | AudioRecordResult) => void>(),
+  );
 
   useEffect(() => {
     let active = true;
@@ -132,13 +153,21 @@ export function SwampAppProvider(
       onHealth: setHealth,
       onVisibility: setVisible,
       onPath: setPath,
+      onAudio: (message) => {
+        for (const listener of [...audioListeners.current]) listener(message);
+      },
     }, port).then(({ client, session, transport }) => {
       if (!active) return;
       applyTheme(session.theme);
       setTheme(session.theme);
       setConnected(session.connected);
       setPath(session.path);
-      setState({ client, transport, app: session.app });
+      setState({
+        client,
+        transport,
+        app: session.app,
+        recordsAudio: session.features.includes(AUDIO_RECORD_FEATURE),
+      });
     }).catch((reason: unknown) => {
       if (active) {
         setError(reason instanceof Error ? reason.message : String(reason));
@@ -176,6 +205,16 @@ export function SwampAppProvider(
     };
   }, [transport]);
 
+  const recordsAudio = state?.recordsAudio ?? false;
+  const audio = useMemo<AudioChannel>(() => ({
+    supported: recordsAudio,
+    post: (message) => transport?.post(message),
+    listen: (listener) => {
+      audioListeners.current.add(listener);
+      return () => audioListeners.current.delete(listener);
+    },
+  }), [transport, recordsAudio]);
+
   if (error !== null) return <p role="alert">{error}</p>;
   if (state === null) return <>{fallback}</>;
   return (
@@ -191,6 +230,7 @@ export function SwampAppProvider(
         request,
         navigate,
         subscribeHealth,
+        audio,
       }}
     >
       {children}
@@ -486,4 +526,62 @@ export function useDataChanges(
   }, [client, enabled, filter, pollMs]);
 
   return { version, mode, changes };
+}
+
+export interface UseAudioRecorder {
+  /** False when this dashboard cannot record for apps. */
+  readonly supported: boolean;
+  readonly status: "idle" | AudioRecordStatus;
+  /** Input loudness while recording, 0 to 1. */
+  readonly level: number;
+  readonly error: string | null;
+  /** Resolves when the recording ends, by `stop()` or a ceiling; rejects if it never started. */
+  start(options?: Omit<AudioRecordOptions, "onStatus">): Promise<RecordedAudio>;
+  stop(): void;
+}
+
+/** One recording at a time, held by the dashboard; a new start waits for the last to end, and unmounting stops it. */
+export function useAudioRecorder(): UseAudioRecorder {
+  const { audio } = useSwamp();
+  const recorder = useMemo(() => new AudioRecorder(audio), [audio]);
+  const [status, setStatus] = useState<"idle" | AudioRecordStatus>("idle");
+  const [level, setLevel] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+  // only the latest start() may move the hook's state
+  const latest = useRef(0);
+
+  useEffect(() => () => recorder.stop(), [recorder]);
+
+  const start = useCallback(
+    async (options: Omit<AudioRecordOptions, "onStatus"> = {}) => {
+      const mine = ++latest.current;
+      setError(null);
+      setLevel(0);
+      try {
+        return await recorder.start({
+          ...options,
+          onStatus: (next, nextLevel) => {
+            if (latest.current !== mine) return;
+            setStatus(next);
+            if (nextLevel !== undefined) setLevel(nextLevel);
+          },
+        });
+      } catch (reason) {
+        if (latest.current === mine) {
+          setError(reason instanceof Error ? reason.message : String(reason));
+        }
+        throw reason;
+      } finally {
+        if (latest.current === mine) {
+          setStatus("idle");
+          setLevel(0);
+        }
+      }
+    },
+    [recorder],
+  );
+
+  const stop = useCallback(() => recorder.stop(), [recorder]);
+
+  return { supported: audio.supported, status, level, error, start, stop };
 }

@@ -18,7 +18,10 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertStringIncludes } from "@std/assert";
-import { APP_READ_CAPABILITIES } from "@swamp-club/app-sdk/capabilities";
+import {
+  APP_DEVICE_CAPABILITIES,
+  APP_READ_CAPABILITIES,
+} from "@swamp-club/app-sdk/capabilities";
 import {
   CAPABILITY_PLATFORM,
   declaredPlatformProblem,
@@ -66,10 +69,25 @@ Deno.test("platformRefusal: a build without any platform says so instead of aski
   assertEquals(refusal.includes("Upgrade swamp"), false);
 });
 
-Deno.test("CAPABILITY_PLATFORM: names a platform for every read capability", () => {
+Deno.test("CAPABILITY_PLATFORM: names a platform for every capability", () => {
   assertEquals(
     Object.keys(CAPABILITY_PLATFORM).sort(),
-    [...APP_READ_CAPABILITIES].sort(),
+    [...APP_READ_CAPABILITIES, ...APP_DEVICE_CAPABILITIES].sort(),
+  );
+});
+
+Deno.test("declaredPlatformProblem: microphone needs platform 1.7", () => {
+  const problem = declaredPlatformProblem({
+    platform: { major: 1, minor: 6 },
+    capabilities: ["microphone"],
+  }) ?? "";
+  assertStringIncludes(problem, 'platform: "1.7"');
+  assertEquals(
+    declaredPlatformProblem({
+      platform: { major: 1, minor: 7 },
+      capabilities: ["microphone"],
+    }),
+    null,
   );
 });
 
