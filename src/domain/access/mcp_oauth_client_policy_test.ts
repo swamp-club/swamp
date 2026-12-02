@@ -479,7 +479,7 @@ Deno.test("McpOAuthClientPolicy.parse: refuses what it cannot honour", () => {
           "redirect-uris": ["https://claude.ai/api/mcp/auth_callback"],
         }],
       },
-      "builtin takes no other keys",
+      "only chatgpt and gemini take redirect-uris",
     ],
     [
       { clients: [{ builtin: "gemini" }] },

@@ -105,13 +105,11 @@ export const BUILT_IN_MCP_OAUTH_CLIENT_NAMES = BUILT_IN_ENTRIES.map((e) =>
   e.name
 );
 
-/** a tenant's exact redirect a built-in takes from `redirect-uris` */
 interface TenantRedirects {
   readonly host: string;
   readonly prefixes: readonly (readonly string[])[];
   readonly required: boolean;
   readonly example: string;
-  /** the client ID metadata document that names this redirect, if any */
   readonly documentFor?: (id: string) => string;
 }
 
@@ -511,7 +509,9 @@ function parseEntry(raw: unknown, subject: string): McpOAuthClientEntry {
     if (others.length > 0) {
       throw new Error(
         tenant === undefined
-          ? `${subject}: builtin takes no other keys`
+          ? `${subject}: builtin takes no other keys; only ${
+            Object.keys(TENANT_REDIRECTS).join(" and ")
+          } take redirect-uris`
           : `${subject}: builtin ${builtIn.name} takes only redirect-uris`,
       );
     }

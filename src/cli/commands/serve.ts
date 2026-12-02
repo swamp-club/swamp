@@ -7583,10 +7583,10 @@ export const serveCommand = new Command()
         ownerAddress !== undefined
       ? splitWorkspaceAddress(ownerAddress)
       : null;
-    // a workspace under a host's /w/ offers no OAuth, so its list is moot
     // both reload appliers pass the same merged settings; warn once per reload
     let warnedFor: object | undefined;
     warnMcpOAuthClients = (settings) => {
+      // a workspace under a host's /w/ offers no OAuth, so its list is moot
       if (hostedAddress !== null || settings === warnedFor) return;
       warnedFor = settings;
       for (

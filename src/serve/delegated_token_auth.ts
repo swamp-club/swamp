@@ -85,7 +85,7 @@ export function isDelegatedSecret(presented: string): boolean {
   return delegatedSecretKindOf(presented) !== null;
 }
 
-/** whether an MCP sign-in's app, and the way it signed in, are still listed */
+/** the redirect or document a sign-in used counts, not only its app */
 export type OAuthClientAllowed = (
   integrationId: string,
   oauth: { readonly clientId: string; readonly redirectUri: string },

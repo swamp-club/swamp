@@ -68,7 +68,6 @@ const CLAUDE_AI_DOC = "https://claude.ai/oauth/mcp-oauth-client-metadata";
 const CLAUDE_AI_CALLBACK = "https://claude.ai/api/mcp/auth_callback";
 const OWN_GEMINI = "https://oauth-redirect.googleusercontent.com/r/own-partner";
 const OWN_CONNECTOR = "https://chatgpt.com/connector/oauth/own-connector";
-/** every built-in, each tenant built-in with one redirect of its own */
 const LISTED = [
   { builtin: "claude" },
   { builtin: "claude-code" },
@@ -77,7 +76,6 @@ const LISTED = [
   { builtin: "gemini", "redirect-uris": [OWN_GEMINI] },
   { builtin: "local" },
 ];
-/** a ChatGPT callback-ID document's connector, as its redirect names it */
 const connectorOf = (doc: string) =>
   /^https:\/\/chatgpt\.com\/oauth\/([^/]+)\/client\.json$/.exec(doc)?.[1] ??
     null;

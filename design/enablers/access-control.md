@@ -570,8 +570,8 @@ ending and audit are the delegation rules above.
   no trusted host is set.
 - **Clients.** Only an app on the allowlist, `mcp-oauth.clients` in
   `serve.yaml`, may sign in. There is no default: with no list, or an empty
-  one, no app may, and serve says so at startup and at each reload (not in a host's
-  `/w/` workspaces, which offer no OAuth). `serve check-config` says so
+  one, no app may, and serve says so at startup and at a reload that changes `mcp`
+  or `mcp-oauth` (not in a host's `/w/` workspaces, which offer no OAuth). `serve check-config` says so
   whenever `mcp` is on in auth mode `oauth`. An entry matches a client ID metadata document URL
   (`client-ids`, fetched only when listed: 5 s, 64 KiB, no redirects, cached
   up to 24 h), the redirects a dynamic registration asks for (`redirect-uris`;
@@ -615,8 +615,8 @@ ending and audit are the delegation rules above.
 
   Any other key on a `builtin` line is refused. An operator-written `*`
   outside a loopback redirect trusts every value of that segment, which may
-  name another tenant's app; serve warns about each one at startup, at reload
-  and in `serve check-config`.
+  name another tenant's app; serve warns about each one at startup, at a reload
+  that changes `mcp-oauth`, and in `serve check-config`.
 - **One integration per app.** An entry's sign-ins are held to integration
   `mcp-<entry>`, which serve creates on first use with the entry's `ceiling`, or
   `mcp-oauth.default-ceiling` (every workflow action on `workflow:*`, which
