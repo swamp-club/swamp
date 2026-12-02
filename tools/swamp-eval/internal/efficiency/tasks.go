@@ -75,7 +75,7 @@ var DefaultTasks = []Task{
 	{ID: "join", Prompt: "Every morning each team should get one Slack message listing its open High and Urgent tickets. " +
 		"The repo already has the open tickets (the tracker behavior's list data; every ticket in it counts as open, whatever its status) and the company directory " +
 		"(the people behavior's person and team data). Create a swamp workflow named team-alerts that posts one message " +
-		"per team, through the chat behavior's post method, to that team's Slack channel, listing the ids of its tickets. " +
+		"per team, through the chat behavior's post method, to that team's Slack channel, listing each of its tickets as #<id>. " +
 		"A ticket belongs to its assignee's team; a ticket with no assignee, or whose assignee is not in the directory, " +
 		"belongs to the team that owns the ticket's project. Validate the workflow before you finish.",
 		Judge: JudgeJoin},

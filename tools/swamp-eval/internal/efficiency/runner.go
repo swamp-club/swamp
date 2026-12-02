@@ -282,6 +282,14 @@ var buildDenied = append(append([]string(nil), noRun...), alwaysDenied...)
 // session, under the same stripped environment.
 var extendDenied = append(append(append([]string(nil), noRun...), noCreate...), alwaysDenied...)
 
+// The join task may create its own behavior's definition, but never a shell
+// behavior, never pull code, and never run anything: its data is seeded.
+var joinDenied = append(append([]string{
+	"Bash(swamp behavior create command/shell:*)", "Bash(swamp behavior create @command/shell:*)",
+	"Bash(swamp model create command/shell:*)", "Bash(swamp model create @command/shell:*)",
+	"Bash(swamp extension pull:*)", "Bash(swamp extension install:*)",
+}, noRun...), alwaysDenied...)
+
 var workflowAllowed = []string{
 	"Bash(swamp workflow create:*)", "Bash(swamp workflow validate:*)", "Bash(swamp workflow get:*)",
 	"Bash(swamp workflow schema:*)", "Bash(swamp workflow search:*)",
@@ -335,13 +343,12 @@ func claudeArgs(cfg Config, j job) []string {
 		allowed = append(allowed, workflowAllowed...)
 		allowed = append(allowed, writableUnder(j.dir, "workflows")...)
 	case j.task.Judge == JudgeJoin:
-		// every behavior here is a local fake, so running any of them is safe;
-		// only the judge runs the workflow
-		denied = alwaysDenied
+		// like extend, the agent writes code but may not run it; the judge
+		// runs the workflow
+		denied = joinDenied
 		tools += ",Write,Edit"
 		allowed = append(allowed, workflowAllowed...)
-		allowed = append(allowed, "Bash(swamp behavior run:*)", "Bash(swamp model method run:*)", "Bash(swamp behavior validate:*)")
-		for _, sub := range []string{"workflows", "extensions", "models"} {
+		for _, sub := range []string{"workflows", "extensions"} {
 			allowed = append(allowed, writableUnder(j.dir, sub)...)
 		}
 	}

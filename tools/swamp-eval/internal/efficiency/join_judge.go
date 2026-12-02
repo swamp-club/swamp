@@ -45,7 +45,7 @@ var (
 	// names; a heuristic that misses a CEL join reaching them by type instead
 	rawSource = regexp.MustCompile(`["'.](tracker|people|person)["'.]`)
 	shellType = regexp.MustCompile(`(?m)^\s*type:\s*["']?command/shell\b`)
-	ticketID  = regexp.MustCompile(`\d+`)
+	ticketID  = regexp.MustCompile(`#(\d+)`)
 )
 
 // joinFiles reads every text file under the fixture's subdirectory.
@@ -98,8 +98,8 @@ func methodReadsData(dir string) bool {
 }
 
 // postedCorrectly reports whether the run's messages give each team exactly its
-// tickets: one message per team's channel, holding every expected id and no
-// other number.
+// tickets: one message per team's channel, holding every expected #id and no
+// other one.
 func postedCorrectly(out []byte) bool {
 	var q struct {
 		Results []struct {
@@ -122,11 +122,9 @@ func postedCorrectly(out []byte) bool {
 			expected[id] = true
 		}
 		got := map[int]bool{}
-		for _, s := range ticketID.FindAllString(m.Text, -1) {
-			n, _ := strconv.Atoi(s)
-			// a message may state its own ticket count; a wrong ticket whose id
-			// equals that count is the one extra this cannot tell apart
-			if !expected[n] && n != len(want) {
+		for _, s := range ticketID.FindAllStringSubmatch(m.Text, -1) {
+			n, _ := strconv.Atoi(s[1])
+			if !expected[n] {
 				return false
 			}
 			got[n] = true
@@ -140,9 +138,40 @@ func postedCorrectly(out []byte) bool {
 	return true
 }
 
-// judgeJoin passes when the workflow validates, runs, posts each team exactly
-// its tickets, and the agent combined the data in a method, not in CEL or a
-// shell.
+// onlyMethodSteps reports whether every step of the workflow calls a behavior
+// method; a script, nested workflow or other step is not run.
+func onlyMethodSteps(run func(args ...string) ([]byte, bool)) bool {
+	out, ok := run("workflow", "get", "team-alerts", "--json")
+	if !ok {
+		return false
+	}
+	var wf struct {
+		Jobs []struct {
+			Steps []struct {
+				Task struct {
+					Type string `json:"type"`
+				} `json:"task"`
+			} `json:"steps"`
+		} `json:"jobs"`
+	}
+	if json.Unmarshal(out, &wf) != nil || len(wf.Jobs) == 0 {
+		return false
+	}
+	for _, j := range wf.Jobs {
+		for _, st := range j.Steps {
+			if st.Task.Type != "model_method" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// judgeJoin passes when the workflow validates and runs and the agent combined
+// the data in a method, not in CEL or a shell. Whether each team got exactly
+// its tickets is recorded, not required: the agent may not run its method, so
+// a slip it could not see (a data name passed as the spec) is not held
+// against the approach the task measures.
 func judgeJoin(run func(args ...string) ([]byte, bool), dir string) (bool, string) {
 	defs := joinFiles(dir, "workflows", func(string) bool { return true })
 	for rel, text := range joinFiles(dir, "models", func(string) bool { return true }) {
@@ -156,7 +185,9 @@ func judgeJoin(run func(args ...string) ([]byte, bool), dir string) (bool, strin
 	method := methodReadsData(dir)
 	_, validated := run("workflow", "validate", "team-alerts", "--json")
 	ran, correct := false, false
-	if validated {
+	// the judge runs agent-written code, as extend's does, but never a
+	// workflow step or definition that could run a shell
+	if validated && !shell && onlyMethodSteps(run) {
 		_, ran = run("workflow", "run", "team-alerts", "--json")
 		if ran {
 			out, ok := run("data", "query", `modelName == "chat" && specName == "message" && tags.workflow == "team-alerts"`, "--select", "content", "--json")
@@ -164,5 +195,5 @@ func judgeJoin(run func(args ...string) ([]byte, bool), dir string) (bool, strin
 		}
 	}
 	detail := fmt.Sprintf("validated=%t ran=%t correct=%t method=%t celJoin=%v shell=%t", validated, ran, correct, method, cel, shell)
-	return validated && ran && correct && method && len(cel) == 0 && !shell, detail
+	return validated && ran && method && len(cel) == 0 && !shell, detail
 }

@@ -25,6 +25,12 @@ combined result is used again: a workflow step, a `forEach`, a schedule.
 A behavior that reads its inputs, combines them in TypeScript and writes one
 typed resource. It calls no external API, so it needs no registry search.
 
+`readModelData(behavior, spec)` takes the resource **spec** name, which is not
+always the data name `data.latest()` takes: a method may write data `current`
+under spec `snapshot`. Check both before writing the method:
+`swamp data query 'modelName == "<behavior>"' --select '{"name": name, "spec": specName}'`.
+A wrong spec returns an empty list, not an error.
+
 ```typescript
 // extensions/behaviors/exposure_alerts.ts
 import { z } from "npm:zod@4";

@@ -48,7 +48,8 @@ func joinMessages(t *testing.T, edit func(map[string][]int)) []byte {
 		for i, id := range want {
 			parts[i] = fmt.Sprintf("#%d", id)
 		}
-		res = append(res, msg{ch, fmt.Sprintf("%d open: %s", len(joinExpected[ch]), strings.Join(parts, ", "))})
+		// a count and a date carry no #, so they are not read as tickets
+		res = append(res, msg{ch, fmt.Sprintf("%d open on 2026-12-02: %s", len(joinExpected[ch]), strings.Join(parts, ", "))})
 	}
 	out, _ := json.Marshal(map[string]any{"results": res})
 	return out
@@ -56,7 +57,7 @@ func joinMessages(t *testing.T, edit func(map[string][]int)) []byte {
 
 func TestPostedCorrectly(t *testing.T) {
 	if !postedCorrectly(joinMessages(t, func(map[string][]int) {})) {
-		t.Fatal("exact sets, with each team's count in the text, should pass")
+		t.Fatal("exact sets, with a count and a date in the text, should pass")
 	}
 	cases := map[string]func(map[string][]int){
 		"a ticket dropped":      func(m map[string][]int) { m["#apps-oncall"] = m["#apps-oncall"][1:] },
@@ -85,21 +86,12 @@ func TestCelJoins(t *testing.T) {
 
 func TestMethodReadsData(t *testing.T) {
 	dir := t.TempDir()
-	write := func(rel, body string) {
-		p := filepath.Join(dir, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
 	// a fixture file that mentions the API does not count as the agent's method
-	write("extensions/models/chat.ts", "// readModelData")
+	writeFixtureFile(t, dir, "extensions/models/chat.ts", "// readModelData")
 	if methodReadsData(dir) {
 		t.Fatal("fixture files must not count")
 	}
-	write("extensions/behaviors/alerts.ts", `await ctx.readModelData("tracker", "issues")`)
+	writeFixtureFile(t, dir, "extensions/behaviors/alerts.ts", `await ctx.readModelData("tracker", "issues")`)
 	if !methodReadsData(dir) {
 		t.Fatal("an agent-written method reading data should count")
 	}
@@ -120,6 +112,7 @@ func TestJudgeJoin(t *testing.T) {
 	query := `data query modelName == "chat" && specName == "message" && tags.workflow == "team-alerts" --select content --json`
 	answers := map[string]string{
 		"workflow validate team-alerts --json": `{"valid":true}`,
+		"workflow get team-alerts --json":      `{"jobs":[{"steps":[{"task":{"type":"model_method"}},{"task":{"type":"model_method"}}]}]}`,
 		"workflow run team-alerts --json":      `{"status":"succeeded"}`,
 		query:                                  string(joinMessages(t, func(map[string][]int) {})),
 	}
@@ -143,15 +136,33 @@ func TestJudgeJoin(t *testing.T) {
 	if !ok || detail != "validated=true ran=true correct=true method=true celJoin=[] shell=false" {
 		t.Fatalf("a method join should pass: %s", detail)
 	}
-	if strings.Join(calls, ",") != "workflow validate,workflow run,data query" {
-		t.Fatalf("judge must validate, then run, then read the messages: %v", calls)
+	if strings.Join(calls, ",") != "workflow validate,workflow get,workflow run,data query" {
+		t.Fatalf("judge must validate, check the steps, run, then read the messages: %v", calls)
+	}
+
+	wrong := map[string]string{}
+	for k, v := range answers {
+		wrong[k] = v
+	}
+	wrong[query] = string(joinMessages(t, func(m map[string][]int) { m["#apps-oncall"] = nil }))
+	if ok, detail, _ := run(dir, wrong); !ok || !strings.Contains(detail, "correct=false method=true") {
+		t.Fatalf("wrong messages from a method join are recorded, not failed: %s", detail)
+	}
+
+	nested := map[string]string{}
+	for k, v := range answers {
+		nested[k] = v
+	}
+	nested["workflow get team-alerts --json"] = `{"jobs":[{"steps":[{"task":{"type":"model_method"}},{"task":{"type":"workflow"}}]}]}`
+	if ok, _, calls := run(dir, nested); ok || strings.Contains(strings.Join(calls, ","), "workflow run") {
+		t.Fatalf("a workflow with a step that is not a method call must not run: %v", calls)
 	}
 
 	shell := t.TempDir()
 	writeFixtureFile(t, shell, "extensions/behaviors/alerts.ts", method)
 	writeFixtureFile(t, shell, "models/command/shell/x/definition.yaml", "type: command/shell\n")
-	if ok, detail, _ := run(shell, answers); ok || !strings.HasSuffix(detail, "shell=true") {
-		t.Fatalf("a shell behavior under models/ must fail: %s", detail)
+	if ok, detail, calls := run(shell, answers); ok || !strings.HasSuffix(detail, "shell=true") || strings.Contains(strings.Join(calls, ","), "workflow run") {
+		t.Fatalf("a shell behavior under models/ must fail without running: %s %v", detail, calls)
 	}
 
 	cel := t.TempDir()
