@@ -280,4 +280,3 @@ Deno.test({
     }, { artifactStaleCommits: 1 });
   },
 });
-
