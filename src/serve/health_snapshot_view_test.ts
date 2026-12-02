@@ -174,9 +174,17 @@ const RESOLVER: HealthResourceResolver = {
 Deno.test("healthSnapshotFor: an admin gets the snapshot unchanged", async () => {
   const original = snapshot();
   assertStrictEquals(
-    await healthSnapshotFor(original, reader(true), RESOLVER),
+    await healthSnapshotFor(original, reader(true, () => true), RESOLVER),
     original,
   );
+});
+
+Deno.test("healthSnapshotFor: an admin denied read on access:worker sees everything but workers", async () => {
+  const original = snapshot();
+  const view = await healthSnapshotFor(original, reader(true), RESOLVER);
+  assertEquals(view.workers, []);
+  assertEquals(view.components, original.components);
+  assertEquals(view.activeRuns, original.activeRuns);
 });
 
 Deno.test("healthSnapshotFor: a reader with no grants sees no names, routes, principals or deployment detail", async () => {

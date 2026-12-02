@@ -159,7 +159,12 @@ export async function healthSnapshotFor(
   reader: ReadAuthorizer,
   resolver: HealthResourceResolver,
 ): Promise<HealthSnapshot> {
-  if (reader.isAdmin()) return snapshot;
+  if (reader.isAdmin()) {
+    // an admin's deny on access:worker hides workers here, as from worker.list
+    return reader.canRead(WORKER_INVENTORY_RESOURCE)
+      ? snapshot
+      : { ...snapshot, workers: [] };
+  }
 
   const decided = new Map<string, Promise<boolean>>();
   const reads = (kind: "workflow" | "model", idOrName: string) => {

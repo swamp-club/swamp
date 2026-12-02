@@ -1466,7 +1466,9 @@ Minting, revealing, rotating and revoking tokens, `worker.queue.list`,
 `worker.lease.list` and `worker.token.list` stay on `admin` on `access:*`:
 queued dispatches and leases name workflows and behaviors the reader may not
 read, and worker tokens carry where their secrets are kept. A grant of `read` on
-`access:*` reaches token metadata and workers as well as grants and groups.
+`access:*` reaches token metadata and workers as well as grants and groups. A
+deny of `read` on `access:worker` hides workers from an `access:*` admin in
+`/api/v1/health` too, as it does from `worker.list`.
 
 `admin` does not imply `read` on the same resource. A manager on
 `access:swamp/app-approval` sees the catalog because `app.list` checks `admin`
