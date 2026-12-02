@@ -43,12 +43,19 @@ const args = parseArgs(Deno.args, {
     runs: "3",
   },
 });
-const SPECS = Number(args.specs);
-const INSTANCES = Number(args.instances);
-const KIB = Number(args.kib);
+function count(flag: string, min: number): number {
+  const value = Number(args[flag as keyof typeof args]);
+  if (!Number.isInteger(value) || value < min) {
+    throw new Error(`--${flag} must be an integer of at least ${min}`);
+  }
+  return value;
+}
+const SPECS = count("specs", 1);
+const INSTANCES = count("instances", 1);
+const KIB = count("kib", 0);
 // stands in for an object store round trip per downloaded file
-const LATENCY_MS = Number(args["latency-ms"]);
-const RUNS = Number(args.runs);
+const LATENCY_MS = count("latency-ms", 0);
+const RUNS = count("runs", 1);
 
 await initializeLogging({ logLevel: "error" });
 
@@ -59,33 +66,39 @@ const dir = await Deno.makeTempDir({ prefix: "swamp-read-set-bench-" });
 const writerDir = join(dir, "writer");
 const writerData = join(writerDir, ".swamp", "data");
 const big = Definition.create({ name: "big" });
-await ensureDir(writerDir);
-await new YamlDefinitionRepository(writerDir).save(modelType, big);
-const writerCatalog = new CatalogStore(join(dir, "writer-catalog.db"));
-const writer = new FileSystemUnifiedDataRepository(
-  writerDir,
-  undefined,
-  writerCatalog,
-);
-const filler = "x".repeat(KIB * 1024);
-for (let s = 0; s < SPECS; s++) {
-  for (let i = 0; i < INSTANCES; i++) {
-    await writer.save(
-      modelType,
-      big.id,
-      Data.create({
-        name: `spec${s}-inst${i}`,
-        contentType: "application/json",
-        lifetime: "infinite",
-        garbageCollection: 10,
-        tags: { type: "resource", specName: `spec${s}`, modelName: "big" },
-        ownerDefinition: owner,
-      }),
-      new TextEncoder().encode(JSON.stringify({ i, filler })),
+
+async function seed(): Promise<void> {
+  await ensureDir(writerDir);
+  await new YamlDefinitionRepository(writerDir).save(modelType, big);
+  const writerCatalog = new CatalogStore(join(dir, "writer-catalog.db"));
+  try {
+    const writer = new FileSystemUnifiedDataRepository(
+      writerDir,
+      undefined,
+      writerCatalog,
     );
+    const filler = "x".repeat(KIB * 1024);
+    for (let s = 0; s < SPECS; s++) {
+      for (let i = 0; i < INSTANCES; i++) {
+        await writer.save(
+          modelType,
+          big.id,
+          Data.create({
+            name: `spec${s}-inst${i}`,
+            contentType: "application/json",
+            lifetime: "infinite",
+            garbageCollection: 10,
+            tags: { type: "resource", specName: `spec${s}`, modelName: "big" },
+            ownerDefinition: owner,
+          }),
+          new TextEncoder().encode(JSON.stringify({ i, filler })),
+        );
+      }
+    }
+  } finally {
+    writerCatalog.close();
   }
 }
-writerCatalog.close();
 
 interface Sample {
   files: number;
@@ -93,12 +106,12 @@ interface Sample {
   ms: number;
 }
 
-/** a reader whose raw files a metadata-only pull left out, as a lazy datastore */
 async function measure(cel: string): Promise<Sample> {
   const readerDir = join(dir, `reader-${crypto.randomUUID()}`);
   const readerData = join(readerDir, ".swamp", "data");
   await ensureDir(readerDir);
   await new YamlDefinitionRepository(readerDir).save(modelType, big);
+  // a metadata-only pull, as a lazy datastore leaves the reader
   for await (const entry of walk(writerData, { includeDirs: false })) {
     if (entry.name === "raw") continue;
     const target = join(readerData, relative(writerData, entry.path));
@@ -160,15 +173,16 @@ const CASES: [string, string][] = [
 const median = (values: number[]) =>
   [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
 
-console.log(
-  `${SPECS} specs x ${INSTANCES} instances x ${KIB} KiB, ` +
-    `${LATENCY_MS} ms per download, median of ${RUNS} runs`,
-);
-console.log(
-  "case".padEnd(14) + "files".padStart(8) + "MiB".padStart(10) +
-    "ms".padStart(10),
-);
 try {
+  await seed();
+  console.log(
+    `${SPECS} specs x ${INSTANCES} instances x ${KIB} KiB, ` +
+      `${LATENCY_MS} ms per download, median of ${RUNS} runs`,
+  );
+  console.log(
+    "case".padEnd(14) + "files".padStart(8) + "MiB".padStart(10) +
+      "ms".padStart(10),
+  );
   for (const [label, cel] of CASES) {
     const samples: Sample[] = [];
     for (let r = 0; r < RUNS; r++) samples.push(await measure(cel));

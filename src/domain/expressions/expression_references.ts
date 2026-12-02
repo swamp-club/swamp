@@ -372,9 +372,9 @@ function resourceMapOf(
 }
 
 /**
- * Only resource.<spec> and resource.<spec>.<instance> by literal key narrow;
- * every other use of the map reaches the whole behavior through visit, so
- * nothing evaluation reads is left un-downloaded.
+ * Only a literal resource.<spec>[.<instance>] narrows; a use naming no
+ * literal spec reads the whole resource map, so nothing evaluated is left
+ * un-downloaded.
  */
 function addNarrowResourceRead(
   node: ASTNode,

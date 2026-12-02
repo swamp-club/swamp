@@ -926,9 +926,7 @@ export class ModelResolver {
           state.ensured.has(key) ||
           (key.includes("/file:") &&
             state.ensured.has(key.replace(/\/file:.*$/, "/file")));
-        // JSON-encoded so a spec or instance name holding a separator cannot
-        // collide with another key; the whole map covers a spec, a spec its
-        // instances
+        // JSON-encoded so a name holding a separator cannot collide
         const resourceKeys: { key: string; coveredBy: string[] }[] = [];
         if (!read.allResources) {
           const whole = `${base}/resource`;
