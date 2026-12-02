@@ -151,7 +151,6 @@ function installedExtensionHint(
     types.map((type) => `  ${type}`).join("\n");
 }
 
-/** the first candidate extension of the type that is installed and provides types */
 function installedProvider(
   normalized: string,
   deps: TypeDescribeDeps,
@@ -176,7 +175,7 @@ async function registryProvider(
   }
 }
 
-/** names an extension only when the registry confirmed it provides the type */
+/** names an extension only when the registry lookup returned one */
 function registryHint(normalized: string, installName: string | null): string {
   const search = `This type may be available as an extension:\n` +
     `  Search:  swamp extension search ${deriveSearchTerm(normalized)}`;

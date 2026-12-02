@@ -81,7 +81,7 @@ export interface LocalRecordInfo {
   name: string;
   version: string;
   reason: LocalRecordReason;
-  /** false while the managed config base is unresolved: nothing can be shared yet */
+  /** false while there is no separate team lockfile to share into */
   shareable: boolean;
 }
 
@@ -181,7 +181,6 @@ export interface AutoResolveOutputPort {
    * extension pull to accept the migration
    */
   legacyInstallation(extension: string, paths: string[]): void;
-  /** the install was recorded only in this checkout's own lockfile */
   recordedLocally(record: LocalRecordInfo): void;
   /** shares: the forced pull that replaces the files also publishes the extension */
   unrecorded(

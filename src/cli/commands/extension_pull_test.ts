@@ -206,6 +206,7 @@ function stubResult(): InstallResult {
 
 async function pullWithConflict(answer: boolean): Promise<{
   out: string;
+  result: InstallResult | undefined;
   installs: boolean[];
   asked: { question: string; details: string[] }[];
 }> {
@@ -219,8 +220,9 @@ async function pullWithConflict(answer: boolean): Promise<{
   console.log = capture;
   console.info = capture;
   console.warn = capture;
+  let result: InstallResult | undefined;
   try {
-    await pullExtension({ name: "@test/ext", version: null }, {
+    result = await pullExtension({ name: "@test/ext", version: null }, {
       getExtension: () => Promise.resolve(null),
       downloadArchive: () => Promise.reject(new Error("unused")),
       getChecksum: () => Promise.resolve(null),
@@ -265,12 +267,13 @@ async function pullWithConflict(answer: boolean): Promise<{
       await Deno.remove(dir, { recursive: true });
     }
   }
-  return { out: lines.join("\n"), installs, asked };
+  return { out: lines.join("\n"), result, installs, asked };
 }
 
 Deno.test("pullExtension: the overwrite prompt states the replacement once, then what y and N do", async () => {
-  const { out, installs, asked } = await pullWithConflict(true);
+  const { out, result, installs, asked } = await pullWithConflict(true);
   assertEquals(installs, [false, true]);
+  assertEquals(result, stubResult());
   assertEquals(out.split(HEADLINE).length - 1, 1);
   assertEquals(asked, [{
     question: "Overwrite existing files?",
@@ -286,8 +289,9 @@ Deno.test("pullExtension: the overwrite prompt states the replacement once, then
 });
 
 Deno.test("pullExtension: answering N cancels without installing", async () => {
-  const { out, installs } = await pullWithConflict(false);
+  const { out, result, installs } = await pullWithConflict(false);
   assertEquals(installs, [false]);
+  assertEquals(result, undefined);
   assertStringIncludes(out, HEADLINE);
   assertStringIncludes(out, "Pull cancelled.");
 });

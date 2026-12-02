@@ -377,7 +377,7 @@ export function renderAutoResolveUnrecorded(
         event: "auto_resolve",
         status: "failed",
         extension,
-        version,
+        ...(version.length > 0 ? { version } : {}),
         reason: "unrecorded_on_disk",
         paths,
         command,

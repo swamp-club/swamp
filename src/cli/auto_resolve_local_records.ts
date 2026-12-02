@@ -26,9 +26,8 @@ import { readUpstreamExtensions } from "../infrastructure/persistence/upstream_e
 import type { LocalRecordPolicy } from "./auto_resolver_adapters.ts";
 
 export interface LocalRecordPolicyDeps {
-  /** the team's lockfile, or undefined while the managed config base is unresolved */
+  /** undefined while there is no separate team lockfile to share into */
   sharedLockfilePath: () => string | undefined;
-  /** read per call: serve can change the repository's trust list while running */
   repoTrustedCollectives: () => readonly string[];
 }
 

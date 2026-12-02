@@ -340,8 +340,7 @@ export const extensionSearchCommand = withRemoteOptions(
       createManagedLockfileTransaction(repoDir, marker, lockfileWrite),
       () => pullExtension({ name: selected.name, version: null }, pullCtx),
     );
-    // reached only when the transaction returned, so the shared entries are
-    // published; a failure here leaves duplicates that the shared entry wins
+    // a failed clear leaves duplicates the shared entry wins on read
     try {
       renderClearedLocalEntries(
         await clearAfterPull({ repoDir, marker, result, lockfileWrite }),

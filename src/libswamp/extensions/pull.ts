@@ -193,7 +193,6 @@ export interface InstallResult {
   channelChanged?: boolean;
 }
 
-/** this install and every dependency it installed, depth first */
 export function flattenInstallResults(result: InstallResult): InstallResult[] {
   const out: InstallResult[] = [result];
   for (const dep of result.dependencyResults) {

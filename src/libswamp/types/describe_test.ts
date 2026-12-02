@@ -189,7 +189,7 @@ Deno.test("typeDescribe error includes extension search hint", async () => {
   assertEquals(last.error.message.includes("swamp extension pull"), false);
 });
 
-Deno.test("typeDescribe: the install hint names the extension the registry matched, not the type (swamp-club#5322)", async () => {
+Deno.test("typeDescribe: the install hint names the extension the registry matched, not the type", async () => {
   const asked: string[] = [];
   const deps = makeDeps({
     resolveModelType: () => Promise.resolve(undefined),
@@ -245,7 +245,7 @@ Deno.test("typeDescribe: an unmatched or failing registry lookup leaves only the
   }
 });
 
-Deno.test("typeDescribe: the installed lookup finds the extension among the type's candidates (swamp-club#5322)", async () => {
+Deno.test("typeDescribe: the installed lookup finds the extension among the type's candidates", async () => {
   const deps = makeDeps({
     resolveModelType: () => Promise.resolve(undefined),
     typesProvidedByExtension: (name) =>
