@@ -103,7 +103,10 @@ import {
   restoreNamespace,
   SOLO_NAMESPACE,
 } from "../../domain/data/namespace.ts";
-import { cleanupEmptyParentDirs } from "../persistence/directory_cleanup.ts";
+import {
+  cleanupEmptyDirsTogether,
+  cleanupEmptyParentDirs,
+} from "../persistence/directory_cleanup.ts";
 import {
   assertContainedPath,
   PathTraversalError,
@@ -311,6 +314,11 @@ interface PooledWrite {
   done: Promise<void>;
   /** set as done resolves, so a full pool drops what has landed */
   settled: boolean;
+}
+
+interface PendingCleanup {
+  readonly root: string;
+  readonly exact: boolean;
 }
 
 function pruneSettled(pool: PooledWrite[]): void {
@@ -853,6 +861,11 @@ export class SqliteReadModel implements ReadModel {
   #pool: PooledWrite[] | undefined;
   /** the first pooled write that failed: the page then rolls back whole */
   #poolFailure: { readonly error: unknown } | undefined;
+  /**
+   * directories a pooled removal emptied, cleaned before the page's next put,
+   * at its barrier and on its error path
+   */
+  readonly #pendingCleanup = new Map<string, PendingCleanup>();
   /** the page's chunk prefetch, which a write that reads a chunk waits for */
   #prefetched: Promise<unknown> | undefined;
   /**
@@ -4570,12 +4583,14 @@ export class SqliteReadModel implements ReadModel {
           await this.#awaitPrefetched();
           await this.#drainPool();
         });
+        await this.#time("cleanup", () => this.#flushCleanup());
       } catch (error) {
         await prefetched;
         // with a pooled write lost, which commits' files landed is unknown:
         // the page rolls back, as after a crash, and is applied again
         if (await this.#settlePool() !== undefined) throw error;
         try {
+          await this.#flushCleanup();
           await batch.barrier();
           this.#catalog.commitBatch();
           this.#state.commitBatch();
@@ -4612,6 +4627,8 @@ export class SqliteReadModel implements ReadModel {
     } finally {
       await this.#settlePool();
       this.#pool = undefined;
+      // a page that rolls back is applied again, which collects them again
+      this.#pendingCleanup.clear();
       this.#prefetched = undefined;
       this.#pageChanges = undefined;
       batch.discard();
@@ -4620,6 +4637,53 @@ export class SqliteReadModel implements ReadModel {
       this.#pageInFlight = undefined;
       settled.resolve();
     }
+  }
+
+  /** waits for room in the pool; a write lost meanwhile fails the page */
+  async #poolSlot(pool: PooledWrite[]): Promise<void> {
+    pruneSettled(pool);
+    if (pool.length >= this.#pooledWrites) {
+      await this.#time("pool_wait", async () => {
+        while (pool.length >= this.#pooledWrites) {
+          await Promise.race(pool.map((write) => write.done));
+          pruneSettled(pool);
+        }
+      });
+    }
+    if (this.#poolFailure !== undefined) throw this.#poolFailure.error;
+  }
+
+  #notePendingCleanup(file: string, root: string, exact: boolean): void {
+    const dir = dirname(file);
+    if (!this.#pendingCleanup.has(dir)) {
+      this.#pendingCleanup.set(dir, { root, exact });
+    }
+  }
+
+  /** after the pool has landed, ending as each removal's own cleanup would */
+  async #flushCleanup(): Promise<void> {
+    if (this.#pendingCleanup.size === 0) return;
+    await this.#drainPool();
+    const byRoot = new Map<string, { dirs: string[]; exact: boolean }>();
+    for (const [dir, { root, exact }] of this.#pendingCleanup) {
+      const group = byRoot.get(root) ?? { dirs: [], exact };
+      group.dirs.push(dir);
+      byRoot.set(root, group);
+    }
+    this.#pendingCleanup.clear();
+    const removed: string[] = [];
+    let clear = false;
+    for (const [root, { dirs, exact }] of byRoot) {
+      const cleaned = await cleanupEmptyDirsTogether(
+        dirs,
+        root,
+        this.#pooledWrites,
+      );
+      for (const dir of cleaned.removed) removed.push(dir);
+      if (cleaned.linked || !exact) clear = true;
+    }
+    if (clear) this.#paths.clear();
+    else this.#paths.forgetDirectories(removed, true);
   }
 
   async #settlePool(): Promise<{ readonly error: unknown } | undefined> {
@@ -4909,6 +4973,14 @@ export class SqliteReadModel implements ReadModel {
   ): Promise<FileOwnership | undefined> {
     const key = change.key.toString();
     const from = `commit ${commit.seq} of ${commit.partition.toString()}`;
+    // removals before writes: a directory a removal emptied goes first; once a
+    // link is seen any path may reach one
+    if (
+      this.#pendingCleanup.size > 0 &&
+      (change.put !== null || this.#paths.linked)
+    ) {
+      await this.#time("cleanup", () => this.#flushCleanup());
+    }
     const target = await this.#time(
       "target",
       () =>
@@ -4975,6 +5047,7 @@ export class SqliteReadModel implements ReadModel {
         batch,
         signal,
         source,
+        this.#pool !== undefined,
       );
       return decision.kind === "remove" ? decision.next : undefined;
     }
@@ -5257,6 +5330,9 @@ export class SqliteReadModel implements ReadModel {
       const path = join(this.#cacheRoot(namespace), ...key.split("/"));
       this.#paths.takeAbsent(path);
       this.#paths.takeExisting(path);
+      // and, for a removal (never resolved ahead), with no cleanup pending,
+      // whose directories the link may reach
+      if (!isPut) await this.#flushCleanup();
       outcome = await attempt();
     }
     if ("error" in outcome) throw outcome.error;
@@ -5971,8 +6047,7 @@ export class SqliteReadModel implements ReadModel {
 
   /**
    * has batch sync the deepest directory still standing, since syncing the
-   * file's own directory would do nothing once cleanup removed it; the file is
-   * guarded first
+   * file's own directory does nothing once cleanup removed it; guarded first
    */
   #removeRecord(
     namespace: string,
@@ -5981,10 +6056,20 @@ export class SqliteReadModel implements ReadModel {
     batch: DurableWriteBatch,
     signal: AbortSignal,
     source: ChangeSource,
+    pooled = false,
   ): Promise<void> {
     return this.#time(
       "remove",
-      () => this.#removeRecordNow(namespace, key, path, batch, signal, source),
+      () =>
+        this.#removeRecordNow(
+          namespace,
+          key,
+          path,
+          batch,
+          signal,
+          source,
+          pooled,
+        ),
     );
   }
 
@@ -5995,10 +6080,24 @@ export class SqliteReadModel implements ReadModel {
     batch: DurableWriteBatch,
     signal: AbortSignal,
     source: ChangeSource,
+    pooled: boolean,
   ): Promise<void> {
+    const root = this.#cacheRoot(namespace);
+    const exact = await this.#foldingOf(root) === "off";
+    // a link makes a directory's cleanup depend on when its target emptied,
+    // and a folding root's alias checks read listings: both clean up in turn,
+    // as one removal at a time would
+    const pool = pooled && exact && !batch.syncs && !this.#paths.linked
+      ? this.#pool
+      : undefined;
     // a removal can take emptied directories with it
     await this.#targets?.settle();
-    await this.#drainPool();
+    if (pool === undefined) {
+      await this.#flushCleanup();
+      await this.#drainPool();
+    } else {
+      await this.#drainOverlapping(path);
+    }
     await this.#noteRewriting(key, path);
     await this.#guardExisting(
       namespace,
@@ -6009,13 +6108,48 @@ export class SqliteReadModel implements ReadModel {
       source,
       true,
     );
-    const root = this.#cacheRoot(namespace);
-    await removeRecordFile(path, batch);
+    if (pool !== undefined) {
+      // before the unlink lands: a failed pooled removal rolls the page back
+      this.#paths.forgetFile(path, exact);
+      this.#state.forgetWrittenFile(namespace, key);
+      this.#stats?.noteRemoved(namespace, key);
+      this.#notePageChange(namespace, key);
+      this.#notePendingCleanup(path, root, exact);
+      await this.#poolSlot(pool);
+      this.#stats?.bump("removals_pooled");
+      const entry: PooledWrite = {
+        folded: foldPath(path),
+        creates: [],
+        settled: false,
+        done: Promise.resolve(),
+      };
+      pool.push(entry);
+      entry.done = removeRecordFile(path, batch).then((removed) => {
+        if (removed === "directory") {
+          this.#paths.forgetDirectories([path], exact);
+        }
+      }).catch((error: unknown) => {
+        this.#poolFailure ??= { error };
+        this.#paths.clear();
+      }).finally(() => {
+        entry.settled = true;
+      });
+      return;
+    }
+    const removed = await removeRecordFile(path, batch);
     this.#state.forgetWrittenFile(namespace, key);
     this.#stats?.noteRemoved(namespace, key);
     this.#notePageChange(namespace, key);
-    await cleanupEmptyParentDirs(path, root);
-    this.#paths.clear();
+    const cleaned = await cleanupEmptyParentDirs(path, root);
+    if (cleaned.linked) {
+      this.#paths.clear();
+    } else {
+      this.#paths.forgetFile(path, exact);
+      this.#paths.forgetDirectories(
+        removed === "directory" ? [path, ...cleaned.removed] : cleaned.removed,
+        exact,
+      );
+    }
     if (!batch.syncs) return;
     for (let dir = dirname(path);; dir = dirname(dir)) {
       if (dir === root || !dir.startsWith(root + SEPARATOR)) {
@@ -7226,19 +7360,20 @@ function withAccess<T extends object>(
 async function removeRecordFile(
   path: string,
   batch: DurableWriteBatch,
-): Promise<void> {
+): Promise<"file" | "directory" | undefined> {
   await batch.release(path);
   let info: Deno.FileInfo;
   try {
     info = await Deno.lstat(path);
   } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return;
+    if (error instanceof Deno.errors.NotFound) return undefined;
     throw error;
   }
   if (info.isDirectory) {
-    for await (const _ of Deno.readDir(path)) return;
+    for await (const _ of Deno.readDir(path)) return undefined;
   }
   await Deno.remove(path);
+  return info.isDirectory ? "directory" : "file";
 }
 
 interface PathConflict {
@@ -7407,6 +7542,16 @@ function within(path: string, dir: string): boolean {
   return path === dir || path.startsWith(dir + SEPARATOR);
 }
 
+/** path or one of its ancestors is in dirs: one lookup per separator */
+function atOrUnder(path: string, dirs: ReadonlySet<string>): boolean {
+  if (dirs.has(path)) return true;
+  for (let at = path.lastIndexOf(SEPARATOR); at > 0;) {
+    if (dirs.has(path.slice(0, at))) return true;
+    at = path.lastIndexOf(SEPARATOR, at - 1);
+  }
+  return false;
+}
+
 interface ListedNames {
   readonly exact: ReadonlySet<string>;
   readonly folded: ReadonlyMap<string, string>;
@@ -7458,9 +7603,9 @@ class FoldedKeys {
 }
 
 /**
- * cleared on any removal, moveAside, failed pooled write and section start; a
- * missing-directory fact is also dropped when the section creates anything;
- * no other process writes into the tree within one section
+ * a removal forgets the facts it falsified; moveAside, a failed pooled write
+ * and section start clear it; creating anything drops missing facts; no other
+ * process writes into the tree within one section
  */
 class PathCache {
   readonly #kinds = new Map<string, PathKind>();
@@ -7727,7 +7872,62 @@ class PathCache {
     this.#generation++;
   }
 
-  /** a removal clears the cache mid-section, but a link seen stays seen */
+  /**
+   * a removed file; exact only where the root folds no spelling, since an
+   * alias's facts are keyed by another spelling
+   */
+  forgetFile(path: string, exact: boolean): void {
+    if (this.#linked || !exact) {
+      this.clear();
+      return;
+    }
+    this.#kinds.delete(path);
+    this.#existing.delete(path);
+    this.#nothingAt.delete(path);
+    this.#absent.delete(path);
+    this.#listings.delete(dirname(path));
+    this.#generation++;
+  }
+
+  /**
+   * removed directories: every fact at or under one goes, in one pass over
+   * each map; a missing fact stays, since a removal cannot make one false
+   */
+  forgetDirectories(dirs: readonly string[], exact: boolean): void {
+    if (dirs.length === 0) return;
+    if (this.#linked || !exact) {
+      this.clear();
+      return;
+    }
+    const gone = new Set(dirs);
+    for (const dir of dirs) {
+      const real = this.#resolved.get(dir);
+      if (real !== undefined) gone.add(real);
+      this.#listings.delete(dirname(dir));
+    }
+    const under = (path: string) => atOrUnder(path, gone);
+    for (const key of [...this.#kinds.keys()]) {
+      if (under(key)) this.#kinds.delete(key);
+    }
+    for (const [key, real] of [...this.#resolved]) {
+      if (under(key) || under(real)) this.#resolved.delete(key);
+    }
+    for (const key of [...this.#created.keys()]) {
+      if (under(key)) this.#created.delete(key);
+    }
+    for (const key of [...this.#absent.keys()]) {
+      if (under(key)) this.#absent.delete(key);
+    }
+    for (const key of [...this.#listings.keys()]) {
+      if (under(key)) this.#listings.delete(key);
+    }
+    for (const set of [this.#existing, this.#nothingAt]) {
+      for (const key of [...set]) if (under(key)) set.delete(key);
+    }
+    this.#generation++;
+  }
+
+  /** a link seen stays seen until the section ends */
   startSection(): void {
     this.clear();
     this.#linked = false;

@@ -89,6 +89,20 @@ export function setLockCatchUpMaxCommitsForTesting(max?: number): void {
 }
 /** bounded rounds before the rest is caught up under the lock, with a warning */
 export const LOCK_CATCH_UP_ROUNDS = 3;
+
+/**
+ * when to send a renewal ahead of the interval, given the time left before the
+ * local deadline; undefined when the first interval tick and a renewal's
+ * round trip still land before it
+ */
+export function earlyRenewalDelayMs(
+  leftMs: number,
+  intervalMs: number,
+  roundTripMs: number,
+): number | undefined {
+  if (leftMs >= intervalMs + roundTripMs) return undefined;
+  return Math.max(0, Math.min(leftMs / 2, leftMs - roundTripMs));
+}
 const RETRY_INTERVAL_MS = 100;
 const MAX_BACKOFF_MS = 1_000;
 
@@ -193,9 +207,15 @@ export class ServeLock implements DistributedLock {
   #lease: LockLease | undefined;
   #acquiredAt: number | undefined;
   #heartbeat: ReturnType<typeof setInterval> | undefined;
+  /** one renewal ahead of the interval, for a lease granted late in its window */
+  #earlyRenewal: ReturnType<typeof setTimeout> | undefined;
+  /** moves on every stop, so a renewal scheduled before it never runs */
+  #heartbeatGeneration = 0;
   #renewing: Promise<void> | undefined;
   #hold: AbortController | undefined;
   #deadline: ReturnType<typeof setTimeout> | undefined;
+  /** the local deadline on the monotonic clock, while one is armed */
+  #deadlineAt: number | undefined;
   #lost = false;
   #adopted = false;
   #local: DistributedLock | undefined;
@@ -858,18 +878,46 @@ export class ServeLock implements DistributedLock {
 
   #startHeartbeat(): void {
     const interval = this.#renewIntervalMs();
-    this.#heartbeat = setInterval(() => {
-      if (this.#renewing !== undefined) return;
-      this.#renewing = this.#renew().finally(() => {
-        this.#renewing = undefined;
-      });
-    }, interval);
+    this.#heartbeat = setInterval(() => this.#tick(), interval);
+    this.#scheduleEarlyRenewal();
+  }
+
+  #tick(): void {
+    if (this.#renewing !== undefined) return;
+    this.#renewing = this.#renew().finally(() => {
+      this.#renewing = undefined;
+    });
+  }
+
+  /**
+   * a late grant leaves under an interval plus a round trip before the local
+   * deadline: renew once, early; a failure is not retried early
+   */
+  #scheduleEarlyRenewal(): void {
+    const client = this.#client;
+    if (this.#deadlineAt === undefined || client === undefined) return;
+    const delay = earlyRenewalDelayMs(
+      this.#deadlineAt - this.#monotonic(),
+      this.#renewIntervalMs(),
+      this.#renewDeadlineMs(client),
+    );
+    if (delay === undefined) return;
+    const generation = this.#heartbeatGeneration;
+    this.#earlyRenewal = setTimeout(() => {
+      this.#earlyRenewal = undefined;
+      if (generation === this.#heartbeatGeneration) this.#tick();
+    }, delay);
   }
 
   #stopHeartbeat(): void {
+    this.#heartbeatGeneration++;
     if (this.#heartbeat !== undefined) {
       clearInterval(this.#heartbeat);
       this.#heartbeat = undefined;
+    }
+    if (this.#earlyRenewal !== undefined) {
+      clearTimeout(this.#earlyRenewal);
+      this.#earlyRenewal = undefined;
     }
   }
 
@@ -881,7 +929,13 @@ export class ServeLock implements DistributedLock {
       return;
     }
     const asked = this.#monotonic();
-    const deadline = AbortSignal.timeout(this.#renewDeadlineMs(client));
+    // a reply after the local deadline comes too late to keep the lease
+    const left = this.#deadlineAt === undefined
+      ? Infinity
+      : this.#deadlineAt - asked;
+    const deadline = AbortSignal.timeout(
+      Math.max(1, Math.min(this.#renewDeadlineMs(client), left)),
+    );
     try {
       const renewed = await settledBy(
         client.renewLock(
@@ -929,9 +983,11 @@ export class ServeLock implements DistributedLock {
     const from = Math.min(asked, this.#monotonic());
     const ttlMs = this.#holdTtlMs();
     const margin = Math.min(MAX_DEADLINE_MARGIN_MS, Math.floor(ttlMs / 10));
-    const due = Math.max(0, from + ttlMs - margin - this.#monotonic());
+    this.#deadlineAt = from + ttlMs - margin;
+    const due = Math.max(0, this.#deadlineAt - this.#monotonic());
     this.#deadline = setTimeout(() => {
       this.#deadline = undefined;
+      this.#deadlineAt = undefined;
       this.#stopHeartbeat();
       logger
         .warn`Could not renew the lock ${this.#displayKey()} at serve before its lease ran out`;
@@ -949,6 +1005,7 @@ export class ServeLock implements DistributedLock {
   }
 
   #clearDeadline(): void {
+    this.#deadlineAt = undefined;
     if (this.#deadline !== undefined) {
       clearTimeout(this.#deadline);
       this.#deadline = undefined;

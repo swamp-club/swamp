@@ -4122,8 +4122,9 @@ the same partition. Across partitions it does not: see "Keys two partitions
 write" below. A commit's
 ops see each other's effects, so only each key's last put or tombstone is
 materialised, removals before writes, so a removal can clear the path a write
-needs (a put of `data/x` beside a tombstone of `data/x/y`). Effects come in a
-fixed order:
+needs (a put of `data/x` beside a tombstone of `data/x/y`); a pooled removal's
+empty directories are cleaned before the page's next put for that reason.
+Effects come in a fixed order:
 
 1. **Files.** A put is written under the namespace's cache root: inline
    bytes, or streamed from `ChunkStore.read`. The content goes to a temp file
@@ -4134,8 +4135,12 @@ fixed order:
    removed only when empty. Every path passes `assertContainedPath` and the
    symlink check `assertSafePath` makes; within one exclusive section a
    directory's real path and whether it is a directory are looked up once
-   (`PathCache`), and forgotten whenever the read model removes anything,
-   moves a file aside or loses a pooled write. `PathCache` also keeps
+   (`PathCache`). A removal forgets only what it falsified: the removed file's
+   facts, and every fact at or under a directory the cleanup removed, in one
+   pass over the cache per cleanup. On a root that may fold spellings, or
+   once a link is seen, a removal forgets everything, since another spelling's
+   facts would be keyed differently. Moving a file aside or losing a pooled
+   write forgets everything too. `PathCache` also keeps
    existence facts, so an absent path costs no probe: a directory an
    `lstat` found missing holds nothing until the section next creates
    something, and a directory the section created holds only the names it
@@ -4223,10 +4228,19 @@ catch-up still reads only its new commit): it leaves off disk a write a later wr
 the key in the tail replaces, under the same path-prefix rule, but never skips
 a removal, and only for a key the read model owns a file for or whose path
 holds nothing, since its files are already on disk. A catch-up's page runs up to
-`POOLED_WRITES` (16) inline writes at once when its batch does not sync; any
-other change to the disk that could meet one (a removal, a write at, above or
-below its path, or under a directory it makes) waits for it first, and a page
-with a failed pooled write rolls back whole, as after a crash.
+`POOLED_WRITES` (16) inline writes and removals at once when its batch does not
+sync; any other change to the disk that could meet one (a removal, a write at,
+above or below its path, or under a directory it makes) waits for it first, and
+a page with a failed pooled write or removal rolls back whole, as after a crash.
+A pooled removal leaves its emptied directories pending: they are cleaned, a
+level at a time with the deepest first (`cleanupEmptyDirsTogether`), before
+the page's next put, at its barrier and on its apply-error path, so the end
+state is that of each removal cleaning up after itself. Removals outside a
+page's apply (recovery, the sweeps, the base load) and any batch that syncs
+remove and clean one at a time, as before. A page that rolls back replays its
+commits over removals that already landed, so where keys meet as file and
+directory a put refused the first time can land on the replay; that holds for
+pooled writes and removals alike.
 
 **Fetching chunks for a page (swamp-club#4457).** Before a page applies, the
 read model fetches together every chunk the page's writes will read: puts of
@@ -8697,7 +8711,11 @@ below describes them.
 - **The client.** `ServeLock` asks with `waitMs` up to the time left (at most
   half the request timeout) until the lock timeout, then throws
   `LockTimeoutError`. It renews at a third of the TTL; a renewal serve
-  answers `404` stops the heartbeat and logs that the lease expired. Release
+  answers `404` stops the heartbeat and logs that the lease expired. A lease
+  granted late in its local window (serve held the request) gets one renewal
+  ahead of the first tick (`earlyRenewalDelayMs`), early enough for its reply
+  to land before the local deadline; it is never re-armed by a failed
+  renewal, and any stop of the heartbeat cancels it. Release
   is idempotent, and a release serve cannot be told of is left to the TTL.
   `inspect` reports only this process's own hold, and `forceRelease` is
   always false: serve's locks are never broken from a checkout. Serve

@@ -22,14 +22,20 @@ import { join, relative } from "@std/path";
 import { walk } from "@std/fs";
 import fc from "fast-check";
 import { ChunkStore } from "../../domain/datastore_v3/chunk_store.ts";
-import type { Op } from "../../domain/datastore_v3/op.ts";
+import { type Op, putOp, tombstoneOp } from "../../domain/datastore_v3/op.ts";
+import { RecordKey } from "../../domain/datastore_v3/record_key.ts";
 import {
+  base64,
   deleteVersion,
   MemoryStorage,
+  MODEL_ID,
+  MODEL_TYPE,
   modelCommit,
+  modelIntent,
   savePut,
   versionOp,
 } from "../../domain/datastore_v3/v3_test_helpers.ts";
+import { DurableWriteBatch } from "./atomic_stream_write.ts";
 import { findSpan, withCapturedSpans } from "../tracing/span_test_helpers.ts";
 import { readModelStateDir } from "./record_path_guard.ts";
 import { SqliteCommitStore } from "./sqlite_commit_store.ts";
@@ -210,4 +216,233 @@ Deno.test("SqliteReadModel.catchUp: a netted tail over files already on disk lea
   // the property is vacuous unless some runs skipped and pooled writes
   assertEquals(netted > 0, true);
   assertEquals(pooled > 0, true);
+});
+
+/** a file-level change: keys nest, so one key's file can be another's directory */
+interface KeyChange {
+  readonly path: string;
+  readonly text: string | undefined;
+}
+
+const KEY_PREFIX = `data/${MODEL_TYPE.normalized}/${MODEL_ID}`;
+/** nested keys meet as file and directory; flat ones only share directories */
+const keyCommits = (depths: { min: number; max: number }) =>
+  fc.array(
+    fc.uniqueArray(
+      fc.record({
+        path: fc.array(fc.constantFrom("a", "b"), {
+          minLength: depths.min,
+          maxLength: depths.max,
+        }).map((segments) => segments.join("/")),
+        text: fc.option(fc.constantFrom("x", "y"), { nil: undefined }),
+      }),
+      { minLength: 1, maxLength: 5, selector: (c) => c.path },
+    ),
+    { minLength: 1, maxLength: 10 },
+  );
+
+async function keyOps(changes: readonly KeyChange[]): Promise<Op[]> {
+  const ops: Op[] = [];
+  for (const c of changes) {
+    const key = RecordKey.create(`${KEY_PREFIX}/${c.path}`);
+    ops.push(
+      c.text === undefined
+        ? tombstoneOp({
+          intent: modelIntent({ kind: "data.delete", name: "n", version: 1 }),
+          key,
+        })
+        : await putOp({
+          intent: modelIntent({ kind: "data.save", name: "n", version: 1 }),
+          key,
+          inline: base64(`${c.path}:${c.text}`),
+        }),
+    );
+  }
+  return ops;
+}
+
+/** every file with its content and every directory, the read model's own state left out */
+async function treeUnder(
+  root: string,
+  stateDir: string,
+): Promise<Record<string, string>> {
+  const tree: Record<string, string> = {};
+  try {
+    for await (const entry of walk(root, { includeDirs: true })) {
+      // the state directory, and the directories above it, are not records
+      if (!relative(stateDir, entry.path).startsWith("..")) continue;
+      if (!relative(entry.path, stateDir).startsWith("..")) continue;
+      const at = relative(root, entry.path);
+      tree[at] = entry.isDirectory
+        ? "<dir>"
+        : await Deno.readTextFile(entry.path);
+    }
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  }
+  return tree;
+}
+
+/** a batch that refuses to let go of one path once, failing the removal that asks */
+class FailingReleaseBatch extends DurableWriteBatch {
+  armed: string | undefined;
+  failed = 0;
+
+  constructor() {
+    super({ sync: false });
+  }
+
+  override async release(path: string): Promise<void> {
+    if (this.armed !== undefined && path.endsWith(this.armed)) {
+      this.armed = undefined;
+      this.failed++;
+      throw new Error(`refused to release ${path}`);
+    }
+    return await super.release(path);
+  }
+}
+
+/**
+ * appends `head`, catches up, then appends `tail` a piece at a time and
+ * catches up after each; a failed catch-up is run again
+ */
+async function projectKeys(
+  head: readonly (readonly KeyChange[])[],
+  tail: readonly (readonly KeyChange[])[],
+  options: {
+    readonly cuts: readonly number[];
+    readonly pooledWrites: number;
+    readonly pageSize: number;
+    readonly failRemovalOf?: string;
+  },
+): Promise<{ tree: Record<string, string>; pooled: number; failed: number }> {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-tail-apply-" });
+  const repoDir = join(dir, "repo");
+  const store = SqliteCommitStore.open(join(dir, "commits.db"));
+  const batch = new FailingReleaseBatch();
+  const readModel = SqliteReadModel.open({
+    commitStore: store,
+    chunkStore: new ChunkStore(new MemoryStorage()),
+    cacheRoot: (ns) => v3CacheRoot(repoDir, ns),
+    stateDir: readModelStateDir(repoDir),
+    netReplay: false,
+    pooledWrites: options.pooledWrites,
+    pageSize: options.pageSize,
+    writeBatch: () => batch,
+    // the keys are lower case alone, so no spelling meets another
+    spellingFolding: "off",
+  });
+  let pooled = 0;
+  const catchUp = async () => {
+    await withCapturedSpans(async (spans) => {
+      try {
+        await readModel.catchUp(new AbortController().signal);
+      } catch {
+        await readModel.catchUp(new AbortController().signal);
+      }
+      for (const span of spans) {
+        if (span.name !== "swamp.datastore.v3.readmodel.catchup") continue;
+        pooled += Number(
+          span.attributes["swamp.datastore.v3.removals_pooled"] ?? 0,
+        );
+      }
+    });
+  };
+  try {
+    let seq = 0;
+    for (const changes of head) {
+      await store.append(modelCommit(++seq, await keyOps(changes)));
+    }
+    await catchUp();
+    batch.armed = options.failRemovalOf;
+    let from = 0;
+    for (const cut of [...options.cuts, tail.length]) {
+      const to = Math.min(Math.max(cut, from), tail.length);
+      for (const changes of tail.slice(from, to)) {
+        await store.append(modelCommit(++seq, await keyOps(changes)));
+      }
+      from = to;
+      await catchUp();
+    }
+    return {
+      tree: await treeUnder(
+        v3CacheRoot(repoDir, ""),
+        readModelStateDir(repoDir),
+      ),
+      pooled,
+      failed: batch.failed,
+    };
+  } finally {
+    await readModel.close();
+    await store.close();
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+}
+
+Deno.test("SqliteReadModel.catchUp: a tail caught up in pieces with pooled removals leaves the files and directories one serial catch-up does", async () => {
+  let pooled = 0;
+  await fc.assert(
+    fc.asyncProperty(
+      keyCommits({ min: 1, max: 3 }),
+      keyCommits({ min: 1, max: 3 }),
+      fc.array(fc.nat({ max: 10 }), { maxLength: 3 }),
+      fc.integer({ min: 1, max: 3 }),
+      async (head, tail, cuts, pageSize) => {
+        const serial = await projectKeys(head, tail, {
+          cuts: [],
+          pooledWrites: 1,
+          pageSize: 500,
+        });
+        const pieces = await projectKeys(head, tail, {
+          cuts: [...cuts].sort((a, b) => a - b),
+          pooledWrites: POOLED_WRITES,
+          pageSize,
+        });
+        assertEquals(pieces.tree, serial.tree);
+        assertEquals(serial.pooled, 0);
+        pooled += pieces.pooled;
+      },
+    ),
+    { numRuns: 150 },
+  );
+  // vacuous unless removals were pooled
+  assertEquals(pooled > 0, true);
+});
+
+// Flat keys: a page that rolls back replays its commits over removals that
+// already landed, and with keys that meet as file and directory a put refused
+// the first time can land the second, pooled or not.
+Deno.test("SqliteReadModel.catchUp: a page whose pooled removal fails rolls back, and its catch-up run again ends as one serial catch-up does", async () => {
+  let failed = 0;
+  await fc.assert(
+    fc.asyncProperty(
+      keyCommits({ min: 2, max: 2 }),
+      keyCommits({ min: 2, max: 2 }),
+      fc.array(fc.nat({ max: 10 }), { maxLength: 3 }),
+      fc.integer({ min: 1, max: 3 }),
+      fc.constantFrom("a/a", "a/b", "b/a"),
+      async (head, tail, cuts, pageSize, failRemovalOf) => {
+        const serial = await projectKeys(head, tail, {
+          cuts: [],
+          pooledWrites: 1,
+          pageSize: 500,
+        });
+        const pieces = await projectKeys(head, tail, {
+          cuts: [...cuts].sort((a, b) => a - b),
+          pooledWrites: POOLED_WRITES,
+          pageSize,
+          failRemovalOf,
+        });
+        assertEquals(pieces.tree, serial.tree);
+        failed += pieces.failed;
+      },
+    ),
+    { numRuns: 150 },
+  );
+  // vacuous unless some pooled removal failed
+  assertEquals(failed > 0, true);
 });
