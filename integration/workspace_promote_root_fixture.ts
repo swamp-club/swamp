@@ -222,12 +222,9 @@ export async function withHostRoot(
         root: (caller) => ({ ctx, principal: caller, before: rescan }),
         ask: async (type, name, principal = ADMIN) => {
           await rescan();
-          const id = crypto.randomUUID();
           const frames = await sendRequest(
             ctx,
-            type === "workspace.create"
-              ? { type, id, payload: { name } }
-              : { type, id, payload: { name } },
+            { type, id: crypto.randomUUID(), payload: { name } },
             principal,
           );
           assertEquals(

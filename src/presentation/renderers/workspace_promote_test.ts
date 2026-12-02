@@ -530,7 +530,7 @@ Deno.test("hostedWorkspaceStepLine: one line per step, with no control character
   assertEquals(lines.some((line) => hasControlCharacter(line)), false);
   assertEquals(lines.every((line) => line.startsWith("Workspace ed")), true);
   assertStringIncludes(lines[0], "created");
-  assertStringIncludes(lines[1], "started");
+  assertStringIncludes(lines[1], "asked to start");
   assertStringIncludes(lines[2], "waiting until it is ready");
   assertStringIncludes(lines[3], "ready");
 });

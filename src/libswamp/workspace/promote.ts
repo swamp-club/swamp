@@ -103,7 +103,7 @@ export interface WorkspacePromoteDeps {
   readonly compareLocalCopy: () => Promise<LocalCopyReport>;
   readonly host: PromotionHost;
   readonly openServer: (workspaceAddress: string) => PromotionServer;
-  /** asked once the plan was shown, and only when something would be written */
+  /** asked before a suspended workspace is started, or after the plan was shown when something would be written */
   readonly confirm: (question: PromoteQuestion) => Promise<boolean>;
   /** the key names of a vault of the workspace, never a value */
   readonly localVaultKeys: (vault: string) => Promise<readonly string[]>;
@@ -126,7 +126,7 @@ export interface WorkspacePromoteInput {
   readonly commandTargetOf: (address: string) => string;
   readonly requestedName?: string;
   readonly existing: boolean;
-  /** the host is reached at a loopback address or this machine's own name */
+  /** the host is reached at a loopback or unspecified address, or this machine's own name */
   readonly hostOnThisMachine: boolean;
   readonly dryRun: boolean;
   /** answers for the person asked */

@@ -436,7 +436,7 @@ export function promoteOutcomeLines(
 
 const HOSTED_STEPS: Readonly<Record<HostedWorkspaceStep, string>> = {
   created: "created",
-  resumed: "started",
+  resumed: "asked to start",
   waiting: "starting; waiting until it is ready",
   ready: "ready",
 };

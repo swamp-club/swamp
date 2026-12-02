@@ -96,7 +96,7 @@ export const workspacePromoteCommand = new Command()
     }
     if (!dryRun && !yes && (cliCtx.outputMode === "json" || !isStdinTty())) {
       throw new UserError(
-        "There is nobody to ask before this sends. Pass --yes to send, or --dry-run to see what would be sent.",
+        "There is nobody to ask before this creates, starts or sends. Pass --yes to go ahead, or --dry-run to see what would be sent.",
         "confirmation_required",
       );
     }

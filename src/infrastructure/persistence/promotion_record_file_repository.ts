@@ -33,7 +33,7 @@ import { atomicWriteTextFile } from "./atomic_write.ts";
 import { FileLock, type FileLockOptions } from "./file_lock.ts";
 import { getSwampConfigDir } from "./paths.ts";
 
-// 2 adds createPending; a file of 1 is read as one without it
+// a file of schema 1 is read without createPending
 const SCHEMA_VERSION = 2;
 const FILE_NAME = "promotions.json";
 
