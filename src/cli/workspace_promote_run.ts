@@ -28,6 +28,7 @@ import type { DatastoreSyncService } from "../domain/datastore/datastore_sync_se
 import { UserError } from "../domain/errors.ts";
 import { modelRegistry } from "../domain/models/model.ts";
 import { vaultTypeRegistry } from "../domain/vaults/vault_type_registry.ts";
+import { isLoopbackHost } from "../domain/serve/loopback.ts";
 import { splitWorkspaceAddress } from "../domain/workspace/workspace_address.ts";
 import { resolveCustomProvider } from "../infrastructure/persistence/datastore_global_lock.ts";
 import { transitionalLocalLockfilePath } from "../infrastructure/persistence/installed_entries.ts";
@@ -59,7 +60,11 @@ import {
 } from "./promotion_server.ts";
 import { PromotionSession } from "./promotion_session.ts";
 import { requireReachableRemote } from "./remote_datastore_reach.ts";
-import { formatCommandTarget, resolveServerToken } from "./remote_run.ts";
+import {
+  delay,
+  formatCommandTarget,
+  resolveServerToken,
+} from "./remote_run.ts";
 import {
   ensureManagedConfigBase,
   markerSaysV3,
@@ -122,6 +127,22 @@ export function promotionHostAddress(server: string): string {
   return address;
 }
 
+/** a host on another machine reached by this machine's own name is the same as one here */
+export function hostOnThisMachine(
+  serverAddress: string,
+  ownName: () => string = Deno.hostname,
+): boolean {
+  const { hostname } = new URL(serverAddress);
+  if (isLoopbackHost(hostname)) return true;
+  let own: string;
+  try {
+    own = ownName();
+  } catch {
+    return false;
+  }
+  return own !== "" && hostname.toLowerCase() === own.toLowerCase();
+}
+
 /** types loaded from any other folder could mark other arguments as sensitive */
 export function requireStartedIn(
   startup: StartupRepo | undefined,
@@ -181,6 +202,7 @@ export async function runWorkspacePromote(
           );
           return data.secretKeys;
         },
+        clock: { now: () => Date.now(), sleep: (ms) => delay(ms) },
       }, {
         workspace,
         repoId,
@@ -189,6 +211,7 @@ export async function runWorkspacePromote(
         commandTargetOf: (server) => formatCommandTarget({ server }),
         ...(requestedName === undefined ? {} : { requestedName }),
         existing,
+        hostOnThisMachine: hostOnThisMachine(serverAddress),
         dryRun: options.dryRun,
         yes: options.yes,
         send: options.send,

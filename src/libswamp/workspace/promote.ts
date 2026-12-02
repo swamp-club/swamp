@@ -107,6 +107,11 @@ export interface WorkspacePromoteDeps {
   readonly confirm: () => Promise<boolean>;
   /** the key names of a vault of the workspace, never a value */
   readonly localVaultKeys: (vault: string) => Promise<readonly string[]>;
+  /** for the wait until a workspace started on the server is ready */
+  readonly clock: {
+    readonly now: () => number;
+    readonly sleep: (ms: number) => Promise<void>;
+  };
 }
 
 export interface WorkspacePromoteInput {
@@ -121,6 +126,8 @@ export interface WorkspacePromoteInput {
   readonly commandTargetOf: (address: string) => string;
   readonly requestedName?: string;
   readonly existing: boolean;
+  /** the host is reached at a loopback address or this machine's own name */
+  readonly hostOnThisMachine: boolean;
   readonly dryRun: boolean;
   /** answers for the person asked */
   readonly yes: boolean;
@@ -180,6 +187,8 @@ export interface PromotePlanData {
   readonly refusedSends: readonly SendRefusal[];
   /** workflows whose schedule an earlier promote sent and is not known to have paused */
   readonly pendingPauses: readonly string[];
+  /** the server has no workspace of the name, so the promote creates it */
+  readonly creates: boolean;
 }
 
 export interface VaultKeysMissing {
@@ -200,6 +209,10 @@ export interface PromoteOutcome {
   readonly workspaceTarget: string;
   /** the person asked said no */
   readonly declined: boolean;
+  /** this promote created the server workspace */
+  readonly created: boolean;
+  /** this promote started the server workspace */
+  readonly resumed: boolean;
   readonly sent: readonly SentItem[];
   readonly newerThere: readonly string[];
   readonly reloadRefused: string | null;
@@ -226,6 +239,8 @@ export function promoteFailed(data: WorkspacePromoteData): boolean {
     data.items.some(({ unsentChange }) => unsentChange);
 }
 
+export type HostedWorkspaceStep = "created" | "resumed" | "waiting" | "ready";
+
 export type WorkspacePromoteEvent =
   /** what became of pending pauses, which happens before anything is shown */
   | {
@@ -237,6 +252,7 @@ export type WorkspacePromoteEvent =
   | { kind: "planned"; data: PromotePlanData }
   /** pauses that are no longer recorded anywhere, whose schedules may be running */
   | ({ kind: "pauses_lost" } & LostPauses)
+  | { kind: "workspace"; step: HostedWorkspaceStep; name: string }
   | { kind: "completed"; data: WorkspacePromoteData }
   | { kind: "error"; error: SwampError };
 
@@ -311,6 +327,15 @@ async function* promote(
   const { target } = here;
   const { serverName } = target;
   const hosted = await lookAtWorkspace(deps.host, serverName, input);
+  if (hosted === null) {
+    yield* promoteToNew(deps, input, here, {
+      workspace,
+      repoId,
+      droppedPauses,
+    });
+    return;
+  }
+  requireNotThisWorkspace(hosted, workspace, input);
   if (target.needsExisting && !input.existing) {
     throw new UserError(
       `The server already has a workspace "${serverName}", and nothing records that this one was promoted to it. If it is yours, pass --existing; otherwise give another name with --name.${
@@ -321,7 +346,13 @@ async function* promote(
       "already_exists",
     );
   }
-  requireReady(hosted, serverName, input.commandTarget);
+  // a workspace reached only by --existing is not started by a promote
+  let resumed = false;
+  if (target.needsExisting || dryRun) {
+    requireReady(hosted, serverName, input.commandTarget);
+  } else {
+    resumed = yield* bringUp(deps, hosted, input);
+  }
   await deps.host.close();
 
   const address = hostedWorkspaceAddress(serverAddress, serverName);
@@ -333,7 +364,7 @@ async function* promote(
         kind: "completed",
         data: {
           dryRun,
-          ...planData(drawn, input, address, pendingOf(here)),
+          ...planData(drawn, input, address, pendingOf(here), false),
         },
       };
       return;
@@ -355,10 +386,12 @@ async function* promote(
     }
     const first = await draw(server, here, input.send);
     // settling has just tried each pending pause, and its outcome says why one was kept
-    const planned = planData(first, input, address, []);
+    const planned = planData(first, input, address, [], false);
     const outcome: PromoteOutcome = {
       workspaceTarget: input.commandTargetOf(address),
       declined: false,
+      created: false,
+      resumed,
       sent: [],
       newerThere: [],
       reloadRefused: null,
@@ -410,19 +443,8 @@ async function* promote(
         );
         yield { kind: "pauses", settled: carriedPauses, dropped: [] };
       }
-      const lost = replaced === null || replaced.serverName === serverName
-        ? []
-        : replaced.pendingPauses;
-      if (lost.length > 0 && replaced !== null) {
-        lostPauses = {
-          serverWorkspace: replaced.serverName,
-          workspaceTarget: input.commandTargetOf(
-            hostedWorkspaceAddress(serverAddress, replaced.serverName),
-          ),
-          workflows: lost.map(({ workflow }) => workflow),
-        };
-        yield { kind: "pauses_lost", ...lostPauses };
-      }
+      lostPauses = lostPausesOf(replaced, serverName, input);
+      if (lostPauses !== null) yield { kind: "pauses_lost", ...lostPauses };
     }
     const { collection } = drawn.here;
     const result: PromotionSendResult = await sendPromotion({
@@ -446,6 +468,295 @@ async function* promote(
   } finally {
     await server.close();
   }
+}
+
+interface PromoteStart {
+  readonly workspace: string;
+  readonly repoId: string | undefined;
+  readonly droppedPauses: readonly string[];
+}
+
+/** longer than the host's own ready timeout and rescan, so the host says ready or failed first */
+const READY_WAIT_MS = 180_000;
+const READY_POLL_MS = 1_000;
+
+const NOTHING_ON_SERVER: PromotionServerItems = {
+  items: [],
+  unreadable: new Map(),
+  computed: new Map(),
+};
+
+// the record starts before the create, so a run stopped after it finds the workspace recorded and carries on
+async function* promoteToNew(
+  deps: WorkspacePromoteDeps,
+  input: WorkspacePromoteInput,
+  here: HereSide,
+  { workspace, repoId, droppedPauses }: PromoteStart,
+): AsyncGenerator<WorkspacePromoteEvent> {
+  const { serverAddress } = input;
+  const { serverName } = here.target;
+  const address = hostedWorkspaceAddress(serverAddress, serverName);
+  // drawn as the record this promote starts reads, so the draw after the wait compares with it
+  const fresh: HereSide = {
+    ...here,
+    target: { serverName, needsExisting: false, sent: new Map() },
+  };
+  const first = drawFor(fresh, NOTHING_ON_SERVER, input.send);
+  if (input.dryRun) {
+    yield {
+      kind: "completed",
+      data: {
+        dryRun: true,
+        ...planData(first, input, address, pendingOf(here), true),
+      },
+    };
+    return;
+  }
+  if (repoId === undefined) throw new Error("A send has a repoId");
+  if (droppedPauses.length > 0) {
+    yield { kind: "pauses", settled: [], dropped: droppedPauses };
+  }
+  const planned = planData(first, input, address, [], true);
+  const outcome: PromoteOutcome = {
+    workspaceTarget: input.commandTargetOf(address),
+    declined: false,
+    created: false,
+    resumed: false,
+    sent: [],
+    newerThere: [],
+    reloadRefused: null,
+    stopped: null,
+    settledPauses: [],
+    droppedPauses,
+    lostPauses: null,
+    missingVaultKeys: [],
+    uncheckedVaults: [],
+  };
+  yield { kind: "planned", data: planned };
+  const ended = (
+    changes: Partial<PromoteOutcome>,
+  ): WorkspacePromoteEvent => ({
+    kind: "completed",
+    data: { dryRun: false, ...planned, ...outcome, ...changes },
+  });
+  if (planned.refusedSends.length > 0) {
+    yield ended({});
+    return;
+  }
+  if (!input.yes) {
+    // the connection could be lost, or its token lapse, while the person decides
+    await deps.host.close();
+    if (!await deps.confirm()) {
+      yield ended({ declined: true });
+      return;
+    }
+  }
+
+  const started = PromotionRecord.start({
+    ...promotionRecordKey(workspace, serverAddress),
+    repoId,
+    serverName,
+  });
+  const replaced = await deps.records.start(started);
+  await createWorkspace(deps, input, started, replaced);
+  yield { kind: "workspace", step: "created", name: serverName };
+  await resume(deps.host, serverName, input);
+  yield { kind: "workspace", step: "resumed", name: serverName };
+  yield* waitUntilReady(deps, serverName, input);
+  await deps.host.close();
+
+  const server = deps.openServer(address);
+  try {
+    const drawn = await drawAgain(deps, input, server, first, workspace);
+    const writer: PromotionRecordWriter = {
+      update: (change) => deps.records.update(started, repoId, change),
+    };
+    const pauseReason =
+      `sent by 'swamp workspace promote ${workspace}' with a schedule the server did not have`;
+    const { collection } = drawn.here;
+    const result = await sendPromotion({
+      server,
+      record: writer,
+      plan: drawn.plan,
+      items: collection.local.items,
+      channels: collection.channels,
+      sentBefore: undefined,
+      pauseReason,
+      reloadCommand: `swamp serve reload${input.commandTargetOf(address)}`,
+    });
+    // carried from a gone server workspace of this name; a send's own pause of the workflow replaced its entry
+    const carried = started.pendingPauses;
+    const settledPauses = carried.length === 0
+      ? []
+      : await settlePendingPauses(server, writer, carried, pauseReason);
+    if (settledPauses.length > 0) {
+      yield { kind: "pauses", settled: settledPauses, dropped: [] };
+    }
+    const lostPauses = lostPausesOf(replaced, serverName, input);
+    if (lostPauses !== null) yield { kind: "pauses_lost", ...lostPauses };
+    yield ended({
+      ...result,
+      created: true,
+      resumed: true,
+      settledPauses,
+      lostPauses,
+      ...(result.stopped === null
+        ? await compareVaultKeys(deps, server, drawn, result)
+        : {}),
+    });
+  } finally {
+    await server.close();
+  }
+}
+
+/** a refused create leaves no record behind it; one that may have landed keeps it for the next run to ask about */
+async function createWorkspace(
+  deps: WorkspacePromoteDeps,
+  { serverAddress }: WorkspacePromoteInput,
+  started: PromotionRecord,
+  replaced: PromotionRecord | null,
+): Promise<void> {
+  const name = started.serverName;
+  try {
+    await deps.host.createWorkspace(name);
+  } catch (error) {
+    if (!(error instanceof PromotionRefusedError)) throw error;
+    await deps.records.abandon(started, replaced);
+    switch (error.code) {
+      case "already_exists":
+        throw new UserError(
+          `The server at ${serverAddress} did not create workspace "${name}": the name was taken after this promote looked, so nothing was sent. Run this again, or give another name with --name. ${error.message}`,
+          error.code,
+        );
+      case "unauthorized":
+        throw new UserError(
+          `Creating workspace "${name}" on the server at ${serverAddress} needs write on workspace:${name} there, so nothing was sent. ${error.message}`,
+          error.code,
+        );
+      default:
+        throw new UserError(error.message, error.code);
+    }
+  }
+}
+
+// operator_workspace: a resume of a repo the host's user registered, by one who is not a root admin
+const STOPS_AFTER_CREATE: ReadonlySet<string> = new Set([
+  "unauthorized",
+  "operator_workspace",
+]);
+
+async function resume(
+  host: PromotionHost,
+  name: string,
+  { serverAddress, commandTarget }: WorkspacePromoteInput,
+): Promise<void> {
+  try {
+    await host.resumeWorkspace(name);
+  } catch (error) {
+    if (
+      !(error instanceof PromotionRefusedError) ||
+      !STOPS_AFTER_CREATE.has(error.code ?? "")
+    ) throw error;
+    const who = error.code === "operator_workspace"
+      ? "one of the root's admins, since the host's user registered it"
+      : `admin on workspace:${name}`;
+    throw new UserError(
+      `Workspace "${name}" on the server at ${serverAddress} is not started, and starting it needs ${who}: a started workspace runs its code as the host's user. Have an admin run: swamp serve workspace resume ${name}${commandTarget}\nThen run this same command again: it carries on from there.`,
+      "workspace_not_started",
+    );
+  }
+}
+
+/** whether it was resumed; a workspace that is ready is left as it is */
+async function* bringUp(
+  deps: WorkspacePromoteDeps,
+  hosted: PromotionHostedWorkspace,
+  input: WorkspacePromoteInput,
+): AsyncGenerator<WorkspacePromoteEvent, boolean> {
+  const { name } = hosted;
+  if (isReady(hosted)) return false;
+  const resumed = hosted.wanted === "suspended";
+  if (resumed) {
+    await resume(deps.host, name, input);
+    yield { kind: "workspace", step: "resumed", name };
+  } else if (stopsTheWait(hosted)) {
+    requireReady(hosted, name, input.commandTarget);
+  }
+  yield* waitUntilReady(deps, name, input);
+  return resumed;
+}
+
+async function* waitUntilReady(
+  deps: WorkspacePromoteDeps,
+  name: string,
+  input: WorkspacePromoteInput,
+): AsyncGenerator<WorkspacePromoteEvent> {
+  yield { kind: "workspace", step: "waiting", name };
+  const deadline = deps.clock.now() + READY_WAIT_MS;
+  for (;;) {
+    await deps.clock.sleep(READY_POLL_MS);
+    const hosted = await lookAtWorkspace(deps.host, name, input);
+    if (hosted === null) {
+      throw new UserError(
+        `Workspace "${name}" was removed from the server at ${input.serverAddress} while this waited for it to start, so nothing was sent.`,
+        "workspace_not_ready",
+      );
+    }
+    if (isReady(hosted)) {
+      yield { kind: "workspace", step: "ready", name };
+      return;
+    }
+    if (stopsTheWait(hosted)) requireReady(hosted, name, input.commandTarget);
+    if (deps.clock.now() >= deadline) {
+      throw new UserError(
+        `Workspace "${name}" on the server was not ready within ${
+          READY_WAIT_MS / 1_000
+        } seconds (${
+          hosted.state ?? "no state yet"
+        }), so nothing was sent. Run this again to keep waiting. See its state with: swamp serve workspace get ${name}${input.commandTarget}`,
+        "workspace_not_ready",
+      );
+    }
+  }
+}
+
+// as requireReady reads it: a wanted file that cannot be read does not stop a ready workspace
+function isReady({ state, wanted }: PromotionHostedWorkspace): boolean {
+  return state === "ready" && wanted !== "suspended" && wanted !== "deleted";
+}
+
+function stopsTheWait({ state, wanted }: PromotionHostedWorkspace): boolean {
+  return wanted === "suspended" || wanted === "deleted" || state === "failed";
+}
+
+// the host shares this machine's registry, so the name is this workspace's own entry there
+function requireNotThisWorkspace(
+  { owner, name }: PromotionHostedWorkspace,
+  workspace: string,
+  { hostOnThisMachine, serverAddress }: WorkspacePromoteInput,
+): void {
+  if (!hostOnThisMachine || owner !== "operator" || name !== workspace) return;
+  throw new UserError(
+    `The host at ${serverAddress} runs on this machine and serves the workspaces of its registry in place, so its workspace "${name}" is this one. Promote it under another name with --name.`,
+    "same_machine_host",
+  );
+}
+
+function lostPausesOf(
+  replaced: PromotionRecord | null,
+  serverName: string,
+  { serverAddress, commandTargetOf }: WorkspacePromoteInput,
+): LostPauses | null {
+  if (replaced === null || replaced.serverName === serverName) return null;
+  const lost = replaced.pendingPauses;
+  if (lost.length === 0) return null;
+  return {
+    serverWorkspace: replaced.serverName,
+    workspaceTarget: commandTargetOf(
+      hostedWorkspaceAddress(serverAddress, replaced.serverName),
+    ),
+    workflows: lost.map(({ workflow }) => workflow),
+  };
 }
 
 // starting the new record would forget them, and this connection cannot reach their schedules
@@ -533,6 +844,15 @@ async function draw(
       ...target.sent.keys(),
     ]),
   );
+  return drawFor(here, onServer, send);
+}
+
+function drawFor(
+  here: HereSide,
+  onServer: PromotionServerItems,
+  send: readonly string[],
+): Drawn {
+  const { collection, target } = here;
   const plan = drawPromotionPlan({
     local: collection.local,
     sent: target.sent,
@@ -630,6 +950,7 @@ function planData(
   { workspace, serverAddress }: WorkspacePromoteInput,
   address: string,
   pending: readonly PendingPause[],
+  creates: boolean,
 ): PromotePlanData {
   const pulls = plan.items.filter(({ action }) => action === "pull");
   return {
@@ -646,6 +967,7 @@ function planData(
       .map(({ name }) => name),
     refusedSends: plan.refusedSends,
     pendingPauses: pending.map(({ workflow }) => workflow),
+    creates,
   };
 }
 
@@ -701,8 +1023,8 @@ function uniquePlaces(
 async function lookAtWorkspace(
   host: PromotionHost,
   name: string,
-  { serverAddress, commandTarget }: WorkspacePromoteInput,
-): Promise<PromotionHostedWorkspace> {
+  { serverAddress }: WorkspacePromoteInput,
+): Promise<PromotionHostedWorkspace | null> {
   try {
     return await host.getWorkspace(name);
   } catch (error) {
@@ -711,12 +1033,10 @@ async function lookAtWorkspace(
       new UserError(message, code);
     switch (error.code) {
       case "not_found":
-        throw explained(
-          `The server at ${serverAddress} has no workspace "${name}". Create it with: swamp serve workspace create ${name}${commandTarget}, have an admin start it with: swamp serve workspace resume ${name}${commandTarget}, and run this again with --existing.`,
-        );
+        return null;
       case "unauthorized":
         throw explained(
-          `The root at ${serverAddress} does not show you workspace "${name}", so this cannot tell whether it exists. You need read on workspace:${name} there. ${error.message}`,
+          `The root at ${serverAddress} does not show you workspace "${name}", so this cannot tell whether it exists, and nothing was created. You need read on workspace:${name} there, as well as write to create it. ${error.message}`,
         );
       case "not_a_host_root":
         throw explained(
@@ -734,7 +1054,7 @@ async function lookAtWorkspace(
 }
 
 function requireReady(
-  { state, wanted }: PromotionHostedWorkspace,
+  { state, wanted, reason }: PromotionHostedWorkspace,
   name: string,
   commandTarget: string,
 ): void {
@@ -755,7 +1075,9 @@ function requireReady(
   }
   if (state === "failed") {
     throw fail(
-      `has failed. See why with: ${look}. An admin starts it again with: ${resume}`,
+      `has failed${
+        reason === null ? "" : ` (${reason})`
+      }. See why with: ${look}. An admin starts it again with: ${resume}`,
     );
   }
   throw fail(

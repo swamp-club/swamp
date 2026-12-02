@@ -191,6 +191,18 @@ export class PromotionRecord {
     return carried;
   }
 
+  /** still as a start left it: nothing sent and the same pending pauses */
+  isUntouchedStart(started: PromotionRecord): boolean {
+    if (
+      this.serverName !== started.serverName ||
+      this.repoId !== started.repoId ||
+      this.sentItems.size > 0 || this.pauses.size !== started.pauses.size
+    ) return false;
+    return [...started.pauses.values()].every((
+      { workflow, serverWorkflowId },
+    ) => this.pauses.get(workflow)?.serverWorkflowId === serverWorkflowId);
+  }
+
   /** by hand, whatever the id; settling a pause uses settlePendingPause */
   dropPendingPause(workflow: string): boolean {
     return this.pauses.delete(workflow);
@@ -223,4 +235,9 @@ export interface PromotionRecordRepository {
   ): Promise<T>;
   /** replaces the record of the same workspace and server, carrying its pending pauses in the same write, and returns it */
   start(record: PromotionRecord): Promise<PromotionRecord | null>;
+  /** puts back what a start replaced, or removes the record, while the stored one is still that start untouched */
+  abandon(
+    started: PromotionRecord,
+    replaced: PromotionRecord | null,
+  ): Promise<boolean>;
 }

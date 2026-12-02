@@ -30,6 +30,7 @@ import type {
 import type { SettledPause } from "../../libswamp/workspace/promotion_pauses.ts";
 import {
   createWorkspacePromoteHandlers,
+  hostedWorkspaceStepLine,
   pauseLines,
   promoteOutcomeLines,
   workspacePromoteLines,
@@ -78,6 +79,7 @@ function data(
     replacedExtensions: [],
     refusedSends: [],
     pendingPauses: [],
+    creates: false,
     ...overrides,
   };
 }
@@ -290,6 +292,8 @@ function outcome(
     dryRun: false,
     workspaceTarget: " --server 'https://serve.example/w/my edge'",
     declined: false,
+    created: false,
+    resumed: false,
     sent: [],
     newerThere: [],
     reloadRefused: null,
@@ -508,4 +512,23 @@ Deno.test("createWorkspacePromoteHandlers: lost pauses name the server workspace
     "swamp workflow schedule list --server 'https://serve.example/w/old edge'",
   );
   assertEquals(hasControlCharacter(out.replaceAll("\n", "")), false);
+});
+
+Deno.test("workspacePromoteLines: says a workspace the server lacks would be created, and nothing of the kind otherwise", () => {
+  assertStringIncludes(
+    text(data([], { creates: true })),
+    "The server has no workspace edge: it would be created and started",
+  );
+  assertEquals(text(data([])).includes("would be created"), false);
+});
+
+Deno.test("hostedWorkspaceStepLine: one line per step, with no control character of the name", () => {
+  const lines = (["created", "resumed", "waiting", "ready"] as const).map(
+    (step) => stripAnsiCode(hostedWorkspaceStepLine(step, "ed\x1b[2Jge")),
+  );
+  assertEquals(lines.some((line) => hasControlCharacter(line)), false);
+  assertStringIncludes(lines[0], "Created workspace");
+  assertStringIncludes(lines[1], "Started workspace");
+  assertStringIncludes(lines[2], "Waiting until it is ready");
+  assertStringIncludes(lines[3], "Ready");
 });

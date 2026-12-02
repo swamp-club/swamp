@@ -20,6 +20,7 @@
 import { assertEquals, assertThrows } from "@std/assert";
 import { UserError } from "../domain/errors.ts";
 import {
+  hostOnThisMachine,
   promotionHostAddress,
   requireStartedIn,
 } from "./workspace_promote_run.ts";
@@ -97,4 +98,30 @@ Deno.test("requireStartedIn: only the workspace and the folder the process start
     );
     assertEquals(error.code, "workspace_changed");
   }
+});
+
+Deno.test("hostOnThisMachine: a loopback address or this machine's own name, and nothing else", () => {
+  const named = () => "Laptop.local";
+  for (
+    const address of [
+      "http://localhost:8080",
+      "http://127.0.0.1:8080",
+      "http://127.8.9.10",
+      "http://[::1]:8080",
+      "https://laptop.local",
+    ]
+  ) assertEquals(hostOnThisMachine(address, named), true, address);
+  for (
+    const address of [
+      "https://serve.example",
+      "http://10.0.0.5:8080",
+      "http://laptop",
+    ]
+  ) assertEquals(hostOnThisMachine(address, named), false, address);
+  const refused = () => {
+    throw new Error("no sys permission");
+  };
+  assertEquals(hostOnThisMachine("https://laptop.local", refused), false);
+  assertEquals(hostOnThisMachine("http://localhost", refused), true);
+  assertEquals(hostOnThisMachine("https://serve.example", () => ""), false);
 });

@@ -107,6 +107,23 @@ export class PromotionRecordFileRepository
     });
   }
 
+  async abandon(
+    started: PromotionRecord,
+    replaced: PromotionRecord | null,
+  ): Promise<boolean> {
+    return await this.#rewriting((records) => {
+      const stored = records.find((r) => r.isKeyedBy(started));
+      if (stored === undefined || !stored.isUntouchedStart(started)) {
+        return { records, result: false };
+      }
+      const others = records.filter((r) => !r.isKeyedBy(started));
+      return {
+        records: replaced === null ? others : [...others, replaced],
+        result: true,
+      };
+    });
+  }
+
   get #path(): string {
     return join(this.configDir, FILE_NAME);
   }

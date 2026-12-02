@@ -77,6 +77,8 @@ export interface PromotionHostedWorkspace {
   readonly wanted: string | null;
   readonly state: string | null;
   readonly reason: string | null;
+  /** operator: a repo the host's user registered; null from a root that predates it */
+  readonly owner: "host" | "operator" | null;
 }
 
 export type IncomparableReason =
@@ -142,6 +144,8 @@ export interface PromotionServer {
 
 export interface PromotionHost {
   getWorkspace(name: string): Promise<PromotionHostedWorkspace>;
+  createWorkspace(name: string): Promise<void>;
+  resumeWorkspace(name: string): Promise<void>;
   close(): Promise<void>;
 }
 

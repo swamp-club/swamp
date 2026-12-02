@@ -363,8 +363,67 @@ Deno.test("createPromotionHost: asks for the workspace and prints no control cha
     wanted: "running",
     state: "fai led",
     reason: "crashed",
+    owner: null,
   });
   assertEquals(sent, [{ type: "workspace.get", payload: { name: "edge" } }]);
+});
+
+Deno.test("createPromotionHost: says whose a workspace is only for the two owners a root names", async () => {
+  for (
+    const [owner, expected] of [
+      ["host", "host"],
+      ["operator", "operator"],
+      ["someone", null],
+      [undefined, null],
+    ] as const
+  ) {
+    const { session } = fakeSession({ data: { ...HOSTED, owner } });
+    assertEquals(
+      (await createPromotionHost(session).getWorkspace("edge")).owner,
+      expected,
+    );
+  }
+});
+
+Deno.test("createPromotionHost: creates and resumes on the root, and refuses an answer for another workspace or at another path", async () => {
+  const created = { data: { name: "edge", address: "https://h/w/edge" } };
+  const { session, sent } = fakeSession(created);
+  const host = createPromotionHost({
+    ...session,
+    server: "https://h",
+  } as PromotionSession);
+  await host.createWorkspace("edge");
+  await host.resumeWorkspace("edge");
+  assertEquals(sent.map(({ type, payload }) => ({ type, payload })), [
+    { type: "workspace.create", payload: { name: "edge" } },
+    { type: "workspace.resume", payload: { name: "edge" } },
+  ]);
+  await assertRejects(() => host.createWorkspace("../edge"), UserError);
+  for (
+    const reply of [
+      { data: { name: "other", address: "https://h/w/other" } },
+      { data: { name: "edge", address: "https://h/elsewhere/w/edge" } },
+    ]
+  ) {
+    const { session: other } = fakeSession(reply);
+    const error = await assertRejects(
+      () =>
+        createPromotionHost(
+          { ...other, server: "https://h" } as PromotionSession,
+        )
+          .createWorkspace("edge"),
+      UserError,
+    );
+    assertEquals(error.code, WRONG_WORKSPACE_CODE);
+  }
+  const { session: renamed } = fakeSession({
+    data: { name: "other", wanted: "active", changedAt: null },
+  });
+  const error = await assertRejects(
+    () => createPromotionHost(renamed).resumeWorkspace("edge"),
+    UserError,
+  );
+  assertEquals(error.code, WRONG_WORKSPACE_CODE);
 });
 
 Deno.test("createPromotionHost: refuses a malformed name before sending and an answer for another workspace", async () => {

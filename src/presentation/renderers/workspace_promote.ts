@@ -34,6 +34,7 @@ import { writeOutput } from "../../infrastructure/logging/logger.ts";
 import { userErrorFromSwampError } from "../../libswamp/errors.ts";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import type {
+  HostedWorkspaceStep,
   IncomparableItem,
   LocalCopyReport,
   PromotedItem,
@@ -267,6 +268,13 @@ export function workspacePromoteLines(
         ),
       ]
       : [],
+    data.creates
+      ? [
+        `The server has no workspace ${
+          shown(data.serverName)
+        }: it would be created and started, then sent to.`,
+      ]
+      : [],
     localCopyLines(data.localCopy, repoTarget),
     ["", `${key("Would be sent")} ${sent.length}`],
     sent.flatMap((item) =>
@@ -425,6 +433,20 @@ export function promoteOutcomeLines(
   ].flat();
 }
 
+const HOSTED_STEPS: Readonly<Record<HostedWorkspaceStep, string>> = {
+  created: "Created workspace",
+  resumed: "Started workspace",
+  waiting: "Waiting until it is ready:",
+  ready: "Ready:",
+};
+
+export function hostedWorkspaceStepLine(
+  step: HostedWorkspaceStep,
+  name: string,
+): string {
+  return `${HOSTED_STEPS[step]} ${bold(shown(name))}`;
+}
+
 export function createWorkspacePromoteHandlers(
   mode: OutputMode,
   repoTarget: string,
@@ -434,6 +456,7 @@ export function createWorkspacePromoteHandlers(
   };
   return {
     pauses: ({ settled, dropped }) => write(pauseLines(settled, dropped)),
+    workspace: ({ step, name }) => write([hostedWorkspaceStepLine(step, name)]),
     planned: ({ data }) => write(workspacePromoteLines(data, repoTarget)),
     pauses_lost: ({ serverWorkspace, workspaceTarget, workflows }) =>
       write([

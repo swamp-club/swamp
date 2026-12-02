@@ -228,3 +228,35 @@ Deno.test("promotion records: survive a swamp rewriting workspaces.json, which d
     assertEquals(await sentNames(repo, KEY), ["vault:v"]);
   });
 });
+
+Deno.test("promotion records: abandon puts back what a start replaced while the start is untouched, and leaves a record that moved on", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new PromotionRecordFileRepository(dir);
+    await repo.start(started(OTHER_KEY));
+    assertEquals(await repo.abandon(started(), null), false);
+
+    const first = started();
+    assertEquals(await repo.start(first), null);
+    assertEquals(await repo.abandon(first, null), true);
+    assertEquals((await repo.find(KEY, "repo-1")).kind, "absent");
+
+    await repo.start(started());
+    await repo.update(KEY, "repo-1", (r) => {
+      r.setSent({ kind: "workflow", name: "nightly" }, DIGEST);
+    });
+    const again = started();
+    const replaced = await repo.start(again);
+    assertEquals(await repo.abandon(again, replaced), true);
+    assertEquals(await sentNames(repo, KEY), ["workflow:nightly"]);
+
+    const moved = started();
+    const before = await repo.start(moved);
+    await repo.update(KEY, "repo-1", (r) => {
+      r.setSent({ kind: "behavior", name: "dns" }, DIGEST);
+    });
+    assertEquals(await repo.abandon(moved, before), false);
+    assertEquals(await sentNames(repo, KEY), ["behavior:dns"]);
+    assertEquals(await sentNames(repo, OTHER_KEY), []);
+    assertEquals((await repo.find(OTHER_KEY, "repo-1")).kind, "found");
+  });
+});

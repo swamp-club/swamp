@@ -48,6 +48,7 @@ import { handleConnection } from "../src/serve/connection.ts";
 import { FileSystemControlPlaneStore } from "../src/infrastructure/persistence/fs_control_plane_store.ts";
 import type { ConnectionContext } from "../src/serve/handlers/shared.ts";
 import type { Grant } from "../src/domain/models/access/grant_model.ts";
+import type { Principal } from "../src/domain/access/principal.ts";
 import {
   CALLER,
   createServeCtx,
@@ -77,6 +78,15 @@ export interface PromoteHostOptions {
   readonly before?: (request: PromoteRequest) => void;
   /** drops the connection before the serve handles the request, or in place of its reply */
   readonly drop?: (request: PromoteRequest) => "before" | "after" | undefined;
+  /** a host's real root in place of the played one */
+  readonly root?: PromoteRoot;
+}
+
+export interface PromoteRoot {
+  readonly ctx: ConnectionContext;
+  readonly principal: () => Principal;
+  /** runs before the root handles each request, as a host's rescan would have */
+  readonly before: () => Promise<void>;
 }
 
 export interface PromoteRequest {
@@ -120,7 +130,11 @@ export function startPromoteHost(options: PromoteHostOptions): PromoteHost {
         requests.push(request.type);
         return request;
       };
-      if (pathname.startsWith("/w/")) {
+      const dispatch = (
+        to: ConnectionContext,
+        principal: Principal | null,
+        prepare: () => Promise<void> = () => Promise.resolve(),
+      ) => {
         const dropped = new Set<string>();
         const send = socket.send.bind(socket);
         socket.send = (data) => {
@@ -137,12 +151,22 @@ export function startPromoteHost(options: PromoteHostOptions): PromoteHost {
           event.stopImmediatePropagation();
           socket.close();
         });
-        handleConnection(socket, ctx, options.grants ? CALLER : null);
+        handleConnection(socket, to, principal);
         const handle = socket.onmessage;
         // a socket's events run outside the test's env, which the serve must see
         socket.onmessage = (event) =>
-          inTestEnv(() => handle?.call(socket, event));
+          inTestEnv(async () => {
+            await prepare();
+            handle?.call(socket, event);
+          });
         return response;
+      };
+      if (pathname.startsWith("/w/")) {
+        return dispatch(ctx, options.grants ? CALLER : null);
+      }
+      if (options.root !== undefined) {
+        const { root } = options;
+        return dispatch(root.ctx, root.principal(), root.before);
       }
       socket.onmessage = (event) => {
         const { type, id, payload } = note(event.data);
