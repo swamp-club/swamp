@@ -172,6 +172,18 @@ export interface ServeFeedAnchor {
   readonly txnId: string;
 }
 
+export interface ServeJoinPosition {
+  readonly feedCursor: number;
+  readonly anchor?: ServeFeedAnchor;
+  readonly basePoint: number;
+  readonly heads: readonly {
+    readonly namespace: string;
+    readonly partition: string;
+    readonly seq: number;
+  }[];
+  readonly logId?: string;
+}
+
 export interface ServeCopyCaller {
   readonly fingerprint: string;
   readonly resetting: boolean;
@@ -382,6 +394,81 @@ export class ServeUpstreamState {
       );
       for (const head of heads) {
         upsert.run(head.namespace, head.partition, head.seq);
+      }
+    });
+  }
+
+  /** where a join template's copy stands, for a member to install */
+  joinPosition(): ServeJoinPosition {
+    this.#assertOpen();
+    const heads = (this.#db.prepare(
+      "SELECT namespace, partition, seq FROM serve_heads ORDER BY namespace, partition",
+    ).all() as { namespace: string; partition: string; seq: number }[]).map((
+      row,
+    ) => ({
+      namespace: row.namespace,
+      partition: row.partition,
+      seq: row.seq,
+    }));
+    const anchor = this.feedAnchor();
+    const logId = this.serveLogId();
+    return {
+      feedCursor: this.feedCursor(),
+      ...(anchor === undefined ? {} : { anchor }),
+      basePoint: this.basePoint(),
+      heads,
+      ...(logId === undefined ? {} : { logId }),
+    };
+  }
+
+  /**
+   * one transaction: the copy now holds a join template's content, built under
+   * `fingerprint`, the access serve judged this caller by; a copy following
+   * another log is refused
+   */
+  recordJoinInstalled(position: ServeJoinPosition, fingerprint: string): void {
+    this.#assertOpen();
+    assertSeqLike(position.feedCursor, "feed cursor");
+    assertSeqLike(position.basePoint, "compaction point");
+    for (const head of position.heads) assertSeqLike(head.seq, "serve head");
+    this.#transaction(() => {
+      this.#assertSameCopy();
+      const held = this.serveLogId();
+      if (
+        held !== undefined && position.logId !== undefined &&
+        held !== position.logId
+      ) {
+        throw new Error(
+          `A join snapshot of log ${position.logId} cannot go into a copy of log ${held}`,
+        );
+      }
+      const anchor = position.anchor;
+      this.#db.prepare(
+        `INSERT OR REPLACE INTO feed (id, cursor, anchor_namespace,
+           anchor_partition, anchor_seq, anchor_txn_id)
+         VALUES (1, ?, ?, ?, ?, ?)`,
+      ).run(
+        position.feedCursor,
+        anchor?.namespace ?? null,
+        anchor?.partition ?? null,
+        anchor?.seq ?? null,
+        anchor?.txnId ?? null,
+      );
+      this.#db.prepare(
+        `UPDATE copy SET base_point = ?, access_built = ?, access_seen = ?,
+           log_id = COALESCE(log_id, ?) WHERE id = 1`,
+      ).run(
+        position.basePoint,
+        fingerprint,
+        fingerprint,
+        position.logId ?? null,
+      );
+      this.#db.exec("DELETE FROM serve_heads");
+      const insert = this.#db.prepare(
+        "INSERT INTO serve_heads (namespace, partition, seq) VALUES (?, ?, ?)",
+      );
+      for (const head of position.heads) {
+        insert.run(head.namespace, head.partition, head.seq);
       }
     });
   }

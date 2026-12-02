@@ -4676,6 +4676,52 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     }).finally(() => this.#notifyHeadMoved(true));
   }
 
+  /**
+   * a join template's copy in place of this empty one, under this copy's own
+   * log identity, writer fence and owner; a copy holding anything refuses
+   */
+  installJoinCopy(temp: string): Promise<FileInstallMethod> {
+    if (this.#closed) return Promise.reject(closedError());
+    if (!this.#follower) {
+      return Promise.reject(
+        new Error(
+          "Internal error: only a serve-mode copy of a v3 datastore installs a join snapshot",
+        ),
+      );
+    }
+    return this.#enqueue(() => {
+      if (this.lastCursor() !== 0 || this.#point() !== 0) {
+        throw new Error(
+          "Internal error: a join snapshot goes only into an empty copy",
+        );
+      }
+      const own = {
+        logId: this.logId(),
+        fence: this.#db.prepare("SELECT * FROM writer_fence").all(),
+        owner: this.#db.prepare("SELECT * FROM datastore_owner").all(),
+      };
+      const connection = openCommitsDatabase(temp);
+      try {
+        const db = connection.db;
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          db.prepare("UPDATE log_identity SET log_id = ? WHERE id = 1").run(
+            own.logId,
+          );
+          copyRows(db, "writer_fence", own.fence);
+          copyRows(db, "datastore_owner", own.owner);
+          db.exec("COMMIT");
+        } catch (error) {
+          rollbackQuietly(db);
+          throw error;
+        }
+      } finally {
+        connection.close();
+      }
+      return this.#installFile(temp, undefined);
+    }).finally(() => this.#notifyHeadMoved(true));
+  }
+
   #replaceContent(path: string, writerFence?: number): void {
     // Opened as open() opens a store: migrated, or refused when newer.
     const connection = openCommitsDatabase(path);

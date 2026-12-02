@@ -112,6 +112,7 @@ import {
 import { DurableWriteBatch, syncDirectory } from "./atomic_stream_write.ts";
 import {
   type FileAccess,
+  modeWithAccess,
   satisfiesAccess,
 } from "../../domain/datastore_v3/file_access.ts";
 import { currentBootIdentity } from "./boot_identity.ts";
@@ -730,6 +731,44 @@ export class RecoveryDeferredError extends Error {
   }
 }
 
+/** a join snapshot the read model will not take; the copy is replayed instead */
+export class JoinInstallRefusedError extends Error {
+  constructor(reason: string) {
+    super(`A join snapshot cannot be installed: ${reason}`);
+    this.name = "JoinInstallRefusedError";
+  }
+}
+
+export interface JoinFileEntry {
+  readonly namespace: string;
+  readonly key: string;
+  readonly bytes: Uint8Array;
+}
+
+export interface JoinInstallSource {
+  /** a join template's read model database, at this swamp's schema */
+  readonly stateDb: string;
+  readonly catalogDb: string;
+  readonly files: AsyncIterable<JoinFileEntry>;
+}
+
+/** writes a join keeps in flight; past a few, a disk gains nothing */
+const JOIN_WRITE_POOL = 16;
+
+function sha256Of(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+async function writeAllBytes(
+  file: Deno.FsFile,
+  bytes: Uint8Array,
+): Promise<void> {
+  let written = 0;
+  while (written < bytes.length) {
+    written += await file.write(bytes.subarray(written));
+  }
+}
+
 function othersWrite(options: RecoverOptions): boolean {
   const own = writerInstance();
   return (options.liveInstances ?? []).some((token) => token !== own);
@@ -755,6 +794,8 @@ export class SqliteReadModel implements ReadModel {
   readonly #commitStore: CommitStore;
   readonly #chunkStore: ChunkStore;
   readonly #cacheRoot: (namespace: string) => string;
+  /** unwrapped: a join copies rows a template already projected */
+  readonly #joinCatalog: ReadModelCatalog;
   readonly #stateDir: string;
   readonly #pageSize: number;
   readonly #recoverySliceMs: number;
@@ -896,6 +937,7 @@ export class SqliteReadModel implements ReadModel {
     this.#checkout = checkout;
     // one filter for every catalog action, from commits and the compacted base
     // alike
+    this.#joinCatalog = catalog;
     this.#catalog = new ProjectedCatalog(
       catalog,
       (namespace, key) =>
@@ -1051,6 +1093,203 @@ export class SqliteReadModel implements ReadModel {
    */
   markReplayPending(): void {
     this.#state.markReplayPending();
+  }
+
+  /** never applied a commit nor materialised a key */
+  isFresh(): boolean {
+    return this.#state.isFresh();
+  }
+
+  /**
+   * a join template's state, catalog rows and files in place of this fresh
+   * read model; any refusal leaves it to replay whatever the copy holds. The
+   * state stays incomplete until a catch-up of the whole feed ends
+   */
+  installJoin(
+    install: JoinInstallSource,
+    signal: AbortSignal,
+  ): Promise<{ files: number }> {
+    return this.#exclusive(
+      () =>
+        withSpan(
+          "swamp.datastore.v3.readmodel.install_join",
+          {},
+          async (span) => {
+            const installRows = this.#joinCatalog.installJoinRowsFrom;
+            if (installRows === undefined) {
+              throw new JoinInstallRefusedError(
+                "the catalog cannot take a join's rows",
+              );
+            }
+            if (!this.#state.isFresh()) {
+              throw new JoinInstallRefusedError("the read model is not fresh");
+            }
+            if (this.#boot === undefined) {
+              throw new JoinInstallRefusedError(
+                "this host's boot cannot be named, so unsynced files cannot be checked",
+              );
+            }
+            try {
+              this.#state.installJoinFrom(install.stateDb);
+              installRows.call(this.#joinCatalog, install.catalogDb);
+              const files = await this.#writeJoinFiles(
+                install.files,
+                this.#boot,
+                signal,
+              );
+              span.setAttribute(
+                "swamp.datastore.v3.readmodel.install_join.files",
+                files,
+              );
+              return { files };
+            } catch (error) {
+              // whatever went in is replayed over from the copy
+              this.#state.markReplayPending();
+              throw error;
+            }
+          },
+        ),
+      signal,
+    );
+  }
+
+  /**
+   * every file must be one the installed state shows present and not owed,
+   * holding its record's bytes, created new where nothing was; one folding onto
+   * another, or any path that is not plain directories, refuses the join
+   */
+  async #writeJoinFiles(
+    files: AsyncIterable<JoinFileEntry>,
+    boot: string,
+    signal: AbortSignal,
+  ): Promise<number> {
+    const expected = new Map(
+      this.#state.joinWrites().map((write) => [
+        `${write.namespace}\0${write.key}`,
+        write,
+      ]),
+    );
+    const folded = new Map<string, string>();
+    const directories = new Set<string>();
+    const written = new Map<string, string[]>();
+    const recorded: WrittenFile[] = [];
+    const claim = (path: string) => {
+      const key = foldSpelling(path);
+      const held = folded.get(key);
+      if (held !== undefined && held !== path) {
+        throw new JoinInstallRefusedError(
+          `${path} and ${held} fold to one name`,
+        );
+      }
+      folded.set(key, path);
+    };
+    const ensureDirectories = async (root: string, segments: string[]) => {
+      let dir = root;
+      for (const segment of segments) {
+        dir = join(dir, segment);
+        if (directories.has(dir)) continue;
+        claim(dir);
+        try {
+          await Deno.mkdir(dir);
+        } catch (error) {
+          if (!(error instanceof Deno.errors.AlreadyExists)) throw error;
+          const info = await Deno.lstat(dir);
+          if (!info.isDirectory || info.isSymlink) {
+            throw new JoinInstallRefusedError(`${dir} is not a directory`);
+          }
+        }
+        directories.add(dir);
+      }
+    };
+    const write = async (entry: JoinFileEntry) => {
+      const id = `${entry.namespace}\0${entry.key}`;
+      const expect = expected.get(id);
+      if (expect === undefined) {
+        throw new JoinInstallRefusedError(
+          `the join's files hold ${entry.key}, which its state does not show`,
+        );
+      }
+      expected.delete(id);
+      if (sha256Of(entry.bytes) !== expect.sha256) {
+        throw new JoinInstallRefusedError(
+          `${entry.key} does not hold its record's bytes`,
+        );
+      }
+      const recordKey = RecordKey.create(entry.key);
+      const root = this.#cacheRoot(entry.namespace);
+      const refused = refusedKeyReason(recordKey, root, this.#stateDir);
+      if (
+        refused !== undefined || this.#unprojected(entry.namespace, entry.key)
+      ) {
+        throw new JoinInstallRefusedError(
+          `${entry.key} is not materialised here${
+            refused === undefined ? "" : `: ${refused}`
+          }`,
+        );
+      }
+      assertContainedPath(entry.key, root);
+      await Deno.mkdir(root, { recursive: true });
+      const segments = entry.key.split("/");
+      await ensureDirectories(root, segments.slice(0, -1));
+      const path = join(root, ...segments);
+      claim(path);
+      const file = await Deno.open(path, { write: true, createNew: true });
+      try {
+        await writeAllBytes(file, entry.bytes);
+        if (expect.access !== undefined && Deno.build.os !== "windows") {
+          const created = (await file.stat()).mode ?? 0o666;
+          await Deno.chmod(path, modeWithAccess(created, expect.access));
+        }
+        const info = await file.stat();
+        if (
+          this.#recordsWrittenFiles && expect.blob !== undefined &&
+          expect.blob.size > MAX_INLINE_BYTES && info.ino !== null &&
+          info.mtime !== null
+        ) {
+          recorded.push({
+            namespace: entry.namespace,
+            recordKey: entry.key,
+            blob: expect.blob,
+            size: info.size,
+            ino: info.ino,
+            dev: info.dev,
+            mtime: info.mtime.getTime(),
+            ...(info.ctime === null ? {} : { ctime: info.ctime.getTime() }),
+          });
+        }
+      } finally {
+        file.close();
+      }
+      const keys = written.get(entry.namespace) ?? [];
+      keys.push(entry.key);
+      written.set(entry.namespace, keys);
+    };
+    const inFlight = new Set<Promise<void>>();
+    let failure: unknown;
+    for await (const entry of files) {
+      signal.throwIfAborted();
+      if (failure !== undefined) break;
+      // a directory a pooled write is still making is made once, by it
+      const settle = write(entry).catch((error) => {
+        failure ??= error;
+      }).finally(() => inFlight.delete(settle));
+      inFlight.add(settle);
+      if (inFlight.size >= JOIN_WRITE_POOL) await Promise.race(inFlight);
+    }
+    await Promise.all(inFlight);
+    if (failure !== undefined) throw failure;
+    if (expected.size > 0) {
+      throw new JoinInstallRefusedError(
+        `the join's files lack ${expected.size} the state shows present`,
+      );
+    }
+    let count = 0;
+    for (const [namespace, keys] of written) {
+      this.#state.recordJoinFilesWritten(namespace, keys, boot);
+      count += keys.length;
+    }
+    if (recorded.length > 0) this.#state.recordWrittenFiles(recorded);
+    return count;
   }
 
   /** read before a replay, for removeNoLongerShown after it */

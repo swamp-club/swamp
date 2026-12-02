@@ -103,6 +103,12 @@ const GUARDED_PINNED = [
   "src/infrastructure/datastore_v3/serve_upstream_binding.ts:resetCopyForCaller",
   "src/infrastructure/datastore_v3/checkout_view.ts:leaseUnlessAligned",
   "src/infrastructure/datastore_v3/serve_catch_up.ts:ServeCatchUp",
+  // a join snapshot installs into the serve copy of a handle the command
+  // opened behind the guard
+  "src/infrastructure/datastore_v3/v3_datastore.ts:openV3Datastore",
+  // a join template's own serve copy, which it creates under serve's
+  // .swamp; never a datastore a user configured
+  "src/infrastructure/datastore_v3/join_template_build.ts:JoinTemplate",
   // runs only on a handle the command opened behind the guard
   "src/infrastructure/datastore_v3/serve_compaction_follow.ts:ServeCompactionFollower",
   "src/infrastructure/datastore_v3/v3_repo_context.ts:ensureV3CopyCurrentNow",
@@ -129,7 +135,7 @@ const GUARDED_PINNED = [
   "src/cli/commands/doctor_datastores.ts:createDoctorDatastoresDeps (x2)",
   "src/cli/commands/doctor_datastores.ts:createRepairDeps",
   "src/cli/commands/doctor_datastores.ts:createUnpushedRepairSetup",
-  "src/cli/commands/serve.ts:serveCommand (x8)",
+  "src/cli/commands/serve.ts:serveCommand (x10)",
   // its config comes from resolveDatastoreForRepo; it reads capabilities and
   // never locks, pulls or pushes
   "src/cli/commands/serve_fingerprint.ts:fingerprintDatastoreFacts",

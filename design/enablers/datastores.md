@@ -9712,7 +9712,8 @@ an admin": kept, never sent again.
 
 ### Team mode: lazy model files
 
-A serve-mode checkout's first command loads serve's compacted base. Writing
+A serve-mode checkout's first command loads serve's compacted base, unless it
+installs a join snapshot ("Team mode: join snapshots"). Writing
 every model's data and output files then costs the first command minutes on a
 large datastore, though a command touches a few partitions. So the base load,
 and every page applied after it, writes as before except a model partition's
@@ -9792,6 +9793,90 @@ never reads as absent.
   (`SERVE_UPSTREAM_COMMANDS`) so `--hydrate` reaches the copy that owes the
   files; without the flag it refuses a format 3 datastore as before, now
   without binding its storage.
+
+### Team mode: join snapshots (swamp-club#5316)
+
+A new member's first command used to page serve's compacted base as JSON
+(about 564k entries for a 585 MB store) and rebuild its read model from it
+entry by entry: 146 s near and 257 s far on the r8 harness. Most of the cost
+was the member's own rebuild, not the download. Serve now keeps ready-built
+member checkouts, **join templates**, and a brand-new member installs one.
+
+**Templates.** A template is a lazy serve-mode member checkout under serve's
+`.swamp/_join_templates/`, built and followed by the member's own code
+(`JoinTemplate`: copy commits.db, upstream state, `ServeCatchUp`, lazy
+`SqliteReadModel`). Its client's fetch answers in-process, through the
+datastore API, as the caller whose join asked for it
+(`answerDatastoreRequestAs`), so everything in it is exactly what that
+caller's grants produce; serve never trims a shared copy. Each build runs in
+a `ProcessRuntime` of its own, so its writer holds, upstream binding and
+handles never meet serve's own; the read model's time slices and the
+artifact copy's yield keep the event loop free.
+
+**Who a template serves.** While it builds, a recorder in the datastore API
+(`recordingReads`) notes every question the read filter asks, each answer of
+the per-action decider and every `AggregateResourceResolver` call, into an
+`AccessTranscript`, with the reader features of its client. A filter's output
+is a function of those answers asked in order, so a caller whose decider and
+the current resolver give every recorded answer is filtered the same way,
+whatever the policy reads (principal, groups, CEL). `GET join-snapshot`
+replays each template's transcript for the caller and offers the first that
+matches. A recorder that hears a second, different answer to a question
+drops the template. The read routes a build reaches see the caller only
+through the decider (`join_template_read_filter_rules_test.ts`); the upload
+ledger's vouch by principal is skipped for a build.
+
+**Across a fold.** The feed drops a commit unless every op is readable, while
+the base keeps each readable key. A template followed across a fold equals a
+fresh join at the new point only if its feed never dropped a commit some of
+whose ops the caller may read; the recorder notes such a commit
+(`droppedPartial`), and such a template serves only at the compaction point
+it was built at. When serve folds past it, a template used within 24 h is
+built again, and any other is dropped.
+
+**Artifact.** Between joins a template follows the feed every 60 s and
+writes a new artifact once it moved 200 commits. An artifact has four gzip
+parts, each copied through a second connection (`ATTACH`, and so `VACUUM
+INTO`, is refused under granular permissions): the copy's commits.db (read
+under its gate), the read model, the catalog, and `files`, a framed stream of
+the files the read model shows present and not owed, each checked against its
+record. Its manifest names the format, each database's schema version, the
+namespace, the features, the copy's upstream position and each part's sha256
+and size; serve adds the caller's own read-access fingerprint per request.
+Followers forward both join routes to the leader, which keeps the templates.
+`SWAMP_SERVE_JOIN_TEMPLATES_BYTES` bounds their disk (2 GiB by default, about
+one template of a 585 MB store; 0 builds none), and at most four are kept,
+least recently used dropped first. Over budget, members load the base as
+before.
+
+**Install.** `V3Datastore` installs before its first serve catch-up, only into
+a copy that never read serve's feed, holds no commit and no outbox entry,
+with a fresh read model, lazy model files and a filter keeping every key. The
+manifest must match this binary's features and schema versions. The parts are
+downloaded in parallel before any lock is taken and checked against the
+manifest; then, under the copy's writer lease and the read model's section,
+and behind a durable marker:
+
+- **commits.db**: `installJoinCopy`, by `installFileFrom`'s rename or row copy,
+  keeping the copy's own log identity, writer fence and owner;
+- **read model**: `installJoinFrom`, by `JOIN_INSTALL_POLICY`: derived tables
+  copied, this checkout's bookkeeping cleared, its filter kept; the catalog
+  generation stays this checkout's own, so no reset follows;
+- **catalog**: the rows and forwards, marking no name dirty;
+- **files**: each entry must be a regular file the installed state shows
+  present and not owed, at a contained path, holding its owner partition's
+  record bytes; created new, with the record's access; written without a
+  sync and recorded unsynced for this boot, as a catch-up records them;
+- **upstream state**: the template's feed position, base point and heads, and
+  the caller's own fingerprint, so the next command keeps the copy.
+
+Any refusal, and a marker found by the next command, leave the copy to load
+serve's base as before; a serve too old to offer a snapshot answers 404.
+`integration/datastore_v3_join_snapshot_test.ts` holds an installed member
+equal to one that loaded the base, every table and file, for an unrestricted
+and a restricted member, and `serve_join_templates_test.ts` holds a template
+built for one caller serving another whose grants answer the same, and never
+one with wider grants.
 
 ### Team mode: leader election and followers (datastore rework Phase 5)
 

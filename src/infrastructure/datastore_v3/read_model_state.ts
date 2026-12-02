@@ -23,7 +23,11 @@
  * versions, applied seq and cursor land in one transaction
  */
 
-import { DatabaseSync, type StatementSync } from "node:sqlite";
+import {
+  DatabaseSync,
+  type SQLInputValue,
+  type StatementSync,
+} from "node:sqlite";
 import { dirname } from "@std/path";
 import { ensureDirSync } from "@std/fs";
 import {
@@ -412,6 +416,114 @@ export interface OwedFile {
 
 export const READ_MODEL_STATE_SCHEMA_VERSION = MIGRATIONS.length;
 
+/**
+ * what a join install does with each table: derived state is copied, this
+ * checkout's own bookkeeping cleared, and its filter kept; meta is handled by
+ * key (the cursor copied, the catalog generation this checkout's own)
+ */
+export const JOIN_INSTALL_POLICY: Readonly<
+  Record<string, "copy" | "clear" | "keep">
+> = {
+  meta: "keep",
+  partition_progress: "copy",
+  live_records: "copy",
+  data_versions: "copy",
+  materialised_keys: "copy",
+  owed_files: "copy",
+  unreadable_records: "copy",
+  config_edit_bases: "copy",
+  checkout_filter: "keep",
+  unsynced_keys: "clear",
+  unsynced_boot: "clear",
+  written_files: "clear",
+  at_risk_copies: "clear",
+  load_records: "clear",
+  load_versions: "clear",
+  load_catalog: "clear",
+  load_forwards: "clear",
+  load_files: "clear",
+  load_progress: "clear",
+  load_touched_keys: "clear",
+  load_touched_names: "clear",
+  load_done: "clear",
+  load_stage: "clear",
+  load_removed: "clear",
+  rebuild_progress: "clear",
+};
+
+/**
+ * the files a join must write: keys shown present, not owed nor unreadable,
+ * with the record of the partition that owns each
+ */
+export function listJoinWrites(db: DatabaseSync): JoinWrite[] {
+  return (db.prepare(
+    `SELECT m.namespace AS namespace, m.record_key AS key, r.sha256 AS sha256,
+       r.blob AS blob, r.access AS access
+     FROM materialised_keys AS m
+     LEFT JOIN live_records AS r
+       ON r.namespace = m.namespace AND r.partition = m.owner
+         AND r.record_key = m.record_key
+     WHERE m.present = 1 AND NOT EXISTS (
+       SELECT 1 FROM owed_files AS o
+       WHERE o.namespace = m.namespace AND o.record_key = m.record_key)
+       AND NOT EXISTS (
+       SELECT 1 FROM unreadable_records AS u
+       WHERE u.namespace = m.namespace AND u.record_key = m.record_key)
+     ORDER BY m.namespace, m.record_key`,
+  ).all() as {
+    namespace: string;
+    key: string;
+    sha256: string | null;
+    blob: string | null;
+    access: string | null;
+  }[]).map((row) => ({
+    namespace: row.namespace,
+    key: row.key,
+    sha256: row.sha256 ?? undefined,
+    blob: row.blob === null
+      ? undefined
+      : BlobRef.fromJSON(JSON.parse(row.blob)),
+    access: readFileAccess(row.access ?? undefined),
+  }));
+}
+
+export function userTables(db: DatabaseSync): string[] {
+  return (db.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name",
+  ).all() as { name: string }[]).map((row) => row.name);
+}
+
+function copyTable(
+  source: DatabaseSync,
+  target: DatabaseSync,
+  table: string,
+): void {
+  const name = `"${table}"`;
+  const columns = (target.prepare(`PRAGMA table_info(${name})`).all() as {
+    name: string;
+  }[]).map((column) => `"${column.name}"`);
+  const list = columns.join(", ");
+  const insert = target.prepare(
+    `INSERT INTO ${name} (${list}) VALUES (${
+      columns.map(() => "?").join(", ")
+    })`,
+  );
+  const select = source.prepare(`SELECT ${list} FROM ${name}`);
+  select.setReadBigInts(true);
+  for (const row of select.iterate()) {
+    insert.run(...Object.values(row as Record<string, SQLInputValue>));
+  }
+}
+
+export interface JoinWrite {
+  readonly namespace: string;
+  readonly key: string;
+  /** undefined when no live record of the owning partition stands */
+  readonly sha256: string | undefined;
+  readonly blob: BlobRef | undefined;
+  readonly access: FileAccess | undefined;
+}
+
 export interface AppliedRecord {
   readonly sha256: string;
   readonly blob?: BlobRef;
@@ -662,6 +774,85 @@ export class ReadModelState {
   incompletePid(): number | undefined {
     if (this.isComplete()) return undefined;
     return this.#meta("incomplete_pid");
+  }
+
+  /** a state that never applied a commit nor materialised a key */
+  isFresh(): boolean {
+    this.#requireOpen();
+    return this.cursor() === 0 &&
+      this.#db.prepare("SELECT 1 FROM materialised_keys LIMIT 1").get() ===
+        undefined &&
+      this.#db.prepare("SELECT 1 FROM partition_progress LIMIT 1").get() ===
+        undefined;
+  }
+
+  /**
+   * a join template's derived state in place of this fresh one, by its table
+   * policy, read through a connection of its own; left incomplete under this
+   * process until its files are written
+   */
+  installJoinFrom(path: string): void {
+    this.#requireOpen();
+    if (!this.isFresh()) {
+      throw new Error(
+        "Internal error: a join snapshot goes only into a fresh read model",
+      );
+    }
+    const source = new DatabaseSync(path, { readOnly: true });
+    try {
+      const version = (source.prepare("PRAGMA user_version").get() as {
+        user_version: number;
+      }).user_version;
+      if (version !== READ_MODEL_STATE_SCHEMA_VERSION) {
+        throw new Error(
+          `A join snapshot's read model is at schema ${version}, not this swamp's ${READ_MODEL_STATE_SCHEMA_VERSION}`,
+        );
+      }
+      source.exec("BEGIN");
+      this.#foldedKeys = undefined;
+      this.#transaction(() => {
+        for (const table of userTables(this.#db)) {
+          const rule = JOIN_INSTALL_POLICY[table];
+          if (rule === undefined) {
+            throw new Error(
+              `Internal error: no join install rule for read model table ${table}`,
+            );
+          }
+          if (rule === "keep" || table === "meta") continue;
+          this.#db.exec(`DELETE FROM "${table}"`);
+          if (rule === "copy") copyTable(source, this.#db, table);
+        }
+        const cursor = (source.prepare(
+          "SELECT value FROM meta WHERE key = 'cursor'",
+        ).get() as { value: number } | undefined)?.value ?? 0;
+        this.#db.exec(
+          "DELETE FROM meta WHERE key IN ('complete', 'recovery_rebuild', 'recovery_rebuild_since');",
+        );
+        this.#upsertMeta.run("cursor", cursor);
+        this.#upsertMeta.run("incomplete_pid", this.#pid);
+      });
+    } finally {
+      try {
+        source.exec("ROLLBACK");
+      } catch {
+        // Nothing open to roll back.
+      }
+      source.close();
+    }
+  }
+
+  joinWrites(): JoinWrite[] {
+    this.#requireOpen();
+    return listJoinWrites(this.#db);
+  }
+
+  /** files a join wrote without a sync, in `boot` */
+  recordJoinFilesWritten(
+    namespace: string,
+    keys: readonly string[],
+    boot: string,
+  ): void {
+    this.#transaction(() => this.#markUnsynced(namespace, keys, boot));
   }
 
   /**

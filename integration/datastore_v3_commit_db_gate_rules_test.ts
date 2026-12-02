@@ -37,11 +37,16 @@ import {
 const PINNED = [
   // the helper itself
   "src/infrastructure/datastore_v3/commits_db_gate.ts :: openGatedDatabase",
+  // a join artifact's new files, and a source that is not a commits.db: a
+  // commits.db source opens under the gate
+  "src/infrastructure/datastore_v3/join_snapshot.ts :: copyDatabase (x2)",
+  // a join artifact's own read model copy
+  "src/infrastructure/datastore_v3/join_snapshot.ts :: writeJoinArtifact",
   // a restore's or a verify's temp file, never a copy in place
   "src/infrastructure/datastore_v3/litestream/litestream_restorer.ts :: checkDatabase",
   // not commits.db: the read model's state, the outbox, the touched-scope
   // journal and serve's upstream state
-  "src/infrastructure/datastore_v3/read_model_state.ts :: ReadModelState",
+  "src/infrastructure/datastore_v3/read_model_state.ts :: ReadModelState (x2)",
   "src/infrastructure/datastore_v3/serve_upstream_state.ts :: openStateDatabase",
   "src/infrastructure/datastore_v3/sqlite_commit_outbox.ts :: countPendingOutboxEntries",
   "src/infrastructure/datastore_v3/sqlite_commit_outbox.ts :: openOutboxDatabase",

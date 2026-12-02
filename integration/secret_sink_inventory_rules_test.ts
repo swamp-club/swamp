@@ -275,6 +275,10 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       READ_ONLY_DB,
     "src/infrastructure/datastore_v3/v3_datastore.ts: v3CheckoutFilterRefusal":
       READ_ONLY_DB,
+    "src/infrastructure/datastore_v3/join_snapshot.ts: copyDatabase":
+      "Copies rows a store already holds, byte for byte, into a new file for a join artifact; it derives nothing from an expression.",
+    "src/infrastructure/datastore_v3/join_snapshot.ts: writeJoinArtifact":
+      READ_ONLY_DB,
     "src/infrastructure/persistence/extension_catalog_store.ts: ExtensionCatalogStore":
       "Indexes installed extension metadata; no expression is evaluated into it.",
   },

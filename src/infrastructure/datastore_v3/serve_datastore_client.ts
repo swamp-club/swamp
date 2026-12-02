@@ -23,6 +23,7 @@
  * ServeUnreachableError, saying whether the request may have reached serve
  */
 
+import { createHash } from "node:crypto";
 import { processRuntimeSlot } from "../runtime/process_runtime.ts";
 import type {
   ServeInitiatorMode,
@@ -312,6 +313,12 @@ export const LEASE_OPS_FEATURE = "lease-ops";
 
 /** without it in serve's replies, a member commits each start as the whole record */
 export const STEP_STARTS_FEATURE = "step-starts";
+
+/** what this binary's copy understands, as its client names it to serve */
+export const READER_FEATURES: readonly string[] = [
+  LEASE_OPS_FEATURE,
+  STEP_STARTS_FEATURE,
+];
 
 /** a feed subscriber that names it is told when the leader starts shutting down */
 export const LEADER_STEPPING_DOWN_FEATURE = "leader-stepping-down";
@@ -1251,6 +1258,80 @@ export class ServeDatastoreClient {
       entries,
       next: body.next as string | undefined,
     };
+  }
+
+  /**
+   * serve's join snapshot manifest for this caller, unparsed; undefined when
+   * serve has none for it or predates join snapshots
+   */
+  async joinSnapshot(signal: AbortSignal): Promise<unknown> {
+    try {
+      return await this.#json({ method: "GET", path: "join-snapshot" }, signal);
+    } catch (error) {
+      if (
+        error instanceof ServeUpstreamError &&
+        (error.status === 404 || error.status === 410)
+      ) {
+        return undefined;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * streams one part of an artifact into `path` as served, answering what
+   * arrived; a reply longer than `size` is cut off
+   */
+  async downloadJoinSnapshotPart(
+    artifact: string,
+    part: string,
+    size: number,
+    path: string,
+    signal: AbortSignal,
+  ): Promise<{ sha256: string; size: number }> {
+    return await this.#exchange(
+      {
+        method: "GET",
+        path: "join-snapshot/part",
+        query: { artifact, part },
+        replyBytes: size,
+      },
+      signal,
+      async (response) => {
+        if (!response.ok) {
+          throw await this.#refusal(response, "join-snapshot/part");
+        }
+        const hash = createHash("sha256");
+        let received = 0;
+        const file = await Deno.open(path, {
+          write: true,
+          create: true,
+          truncate: true,
+        });
+        try {
+          if (response.body !== null) {
+            for await (const chunk of response.body) {
+              received += chunk.length;
+              if (received > size) {
+                throw new ServeUpstreamError(
+                  200,
+                  "invalid_response",
+                  `Serve sent more of join snapshot part ${part} than its manifest names`,
+                );
+              }
+              hash.update(chunk);
+              let written = 0;
+              while (written < chunk.length) {
+                written += await file.write(chunk.subarray(written));
+              }
+            }
+          }
+        } finally {
+          file.close();
+        }
+        return { sha256: hash.digest("hex"), size: received };
+      },
+    );
   }
 
   /**
@@ -2194,10 +2275,7 @@ export class ServeDatastoreClient {
 
   #headers(spec: RequestSpec): Headers {
     const headers = new Headers(this.#extraHeaders);
-    headers.set(
-      SERVE_DATASTORE_FEATURES_HEADER,
-      `${LEASE_OPS_FEATURE},${STEP_STARTS_FEATURE}`,
-    );
+    headers.set(SERVE_DATASTORE_FEATURES_HEADER, READER_FEATURES.join(","));
     for (const [name, value] of Object.entries(spec.headers ?? {})) {
       headers.set(name, value);
     }

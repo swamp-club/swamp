@@ -364,9 +364,15 @@ import {
   matchSignalRoute,
 } from "../../serve/signal_http.ts";
 import {
+  answerDatastoreRequestAs,
   handleDatastoreRequest,
   leaseBaseOf,
 } from "../../serve/datastore_api.ts";
+import {
+  JOIN_TEMPLATES_DIR,
+  JoinTemplates,
+  joinTemplatesBytes,
+} from "../../serve/join_templates.ts";
 import { matchDatastoreRoute } from "../../serve/datastore_routes.ts";
 import { asTryLock, DatastoreLockLeases } from "../../serve/datastore_locks.ts";
 import { setOwnLockGate } from "../../infrastructure/datastore_v3/own_lock_gate.ts";
@@ -5158,6 +5164,32 @@ export const serveCommand = new Command()
     const datastoreQuarantine = new ControlPlaneQuarantineStore(
       controlPlaneStore,
     );
+    // ready-built member checkouts a new member installs instead of serve's base
+    const joinTemplates = v3Location === undefined
+      ? undefined
+      : new JoinTemplates({
+        root: swampPath(resolvedRepoDir, JOIN_TEMPLATES_DIR),
+        namespace: v3Location.namespace ?? "",
+        serverUrl: "http://join-template.invalid",
+        diskBytes: joinTemplatesBytes(),
+        builds: () => connectionCtx.followerGate?.role !== "follower",
+        answerAs: (req, caller, recorder) =>
+          answerDatastoreRequestAs(req, caller, {
+            ctx: connectionCtx,
+            v3: v3DatastoreFor(resolvedRepoDir, v3Location),
+            ledger: datastoreApiLedger,
+            locks: datastoreApiLocks,
+            quarantine: datastoreQuarantine,
+            authenticate: () =>
+              Promise.reject(
+                new Error("A join template build is never authenticated"),
+              ),
+            readRecorder: recorder,
+          }),
+        compactionPoint: () =>
+          v3DatastoreFor(resolvedRepoDir, v3Location).commitStore
+            .compactionPoint(),
+      });
     const admissionVaults = cachedUnlessRejected(() =>
       VaultService.fromRepository(resolvedRepoDir, {
         defaultVaultName: repoMarker?.defaultVault,
@@ -8126,6 +8158,9 @@ export const serveCommand = new Command()
               ...(v3Location !== undefined
                 ? { quarantine: datastoreQuarantine }
                 : {}),
+              ...(joinTemplates !== undefined
+                ? { joinSnapshots: joinTemplates }
+                : {}),
               authenticate: (token, sourceIp) =>
                 authenticateServerToken(
                   token,
@@ -9196,6 +9231,10 @@ export const serveCommand = new Command()
       await stages.run("run index warm-up", () => runIndexWarmup.finished());
       // The locks callers of the datastore API hold, once no request can
       // take another: released, and acquires still waiting given up.
+      if (joinTemplates !== undefined) {
+        const templates = joinTemplates;
+        await stages.run("join templates", () => templates.stop());
+      }
       await stages.run(
         "datastore API locks",
         () => datastoreApiLocks.dispose(),
@@ -10699,6 +10738,14 @@ export const serveCommand = new Command()
 
     runIndexWarmup.start();
     eventLoopLag.start();
+    try {
+      await joinTemplates?.start();
+    } catch (error) {
+      logger.warn(
+        "Join templates could not start; members load serve's base: {error}",
+        { error },
+      );
+    }
 
     await server?.finished;
     // a failed shutdown exits the process, so it never returns here

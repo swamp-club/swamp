@@ -81,6 +81,7 @@ import {
   definitionRecordReadAccessOf,
   partitionReadAccessOf,
   partitionWriteAccessOf,
+  readAccessOf,
   type RequiredAccess,
   RUN_INITIATOR_MISMATCH_REASON,
 } from "../domain/datastore_v3/commit_authorization.ts";
@@ -217,6 +218,19 @@ import {
   serveResolver,
 } from "./commit_read_filter.ts";
 import {
+  type DatastoreReadRecorder,
+  readAnswerer,
+  UnrecordableReadError,
+} from "./read_transcript.ts";
+import type {
+  JoinSnapshotRequest,
+  JoinSnapshotSource,
+} from "./join_snapshot_source.ts";
+import {
+  JOIN_SNAPSHOT_PARTS,
+  type JoinSnapshotPart,
+} from "../infrastructure/datastore_v3/join_snapshot.ts";
+import {
   authenticateHttpCaller,
   type HttpCaller,
   httpFailure,
@@ -224,7 +238,10 @@ import {
 } from "./http_caller_auth.ts";
 import type { ServerTokenAuthResult } from "./token_auth.ts";
 import { readBodyWithLimit } from "./webhook.ts";
-import type { DatastoreRoute } from "./datastore_routes.ts";
+import {
+  type DatastoreRoute,
+  matchDatastoreRoute,
+} from "./datastore_routes.ts";
 import { ForwardedContentAuthority } from "./forwarded_content_authorization.ts";
 import {
   type DatastoreLockLeases,
@@ -433,6 +450,13 @@ export interface DatastoreApiDeps {
     readonly partitions: number;
     readonly commits: number;
   };
+  /**
+   * set only by a join template build, which must answer from recorded
+   * decisions alone, so no upload-ledger vouch
+   */
+  readonly readRecorder?: DatastoreReadRecorder;
+  /** the join templates serve keeps; absent, it has none to offer */
+  readonly joinSnapshots?: JoinSnapshotSource;
 }
 
 type ApiCaller = HttpCaller;
@@ -537,6 +561,22 @@ export async function handleDatastoreRequest(
         : adoptAuthenticatedParent(req.headers),
     },
   );
+}
+
+/**
+ * answers a request as `caller` without authenticating it: only a join
+ * template build calls it, in-process, as the caller whose request asked for it
+ */
+export async function answerDatastoreRequestAs(
+  req: Request,
+  caller: HttpCaller,
+  deps: DatastoreApiDeps,
+): Promise<Response> {
+  const route = matchDatastoreRoute(new URL(req.url).pathname);
+  if (route === undefined) {
+    return failure(404, "not_found", "No such datastore route");
+  }
+  return await answerAuthenticated(req, route, "127.0.0.1", deps, caller);
 }
 
 function integrationRefusedResponse(): Response {
@@ -737,6 +777,13 @@ function followerDatastoreRefusal(
       )
       : undefined;
   }
+  // the manifest and its parts come from the leader, which keeps the templates
+  if (
+    (route.kind === "join-snapshot" || route.kind === "join-snapshot-part") &&
+    ctx.leaderLink !== undefined
+  ) {
+    return ctx.leaderLink.forward(req, { clientIp: sourceIp });
+  }
   if (reads && !gate.isStale()) return undefined;
   if (!reads && ctx.leaderLink !== undefined) {
     return ctx.leaderLink.forward(req, { clientIp: sourceIp });
@@ -884,6 +931,14 @@ async function answerDatastoreRequest(
         return req.method === "GET"
           ? await api.basePartition(req)
           : methodNotAllowed("GET");
+      case "join-snapshot":
+        return req.method === "GET"
+          ? await api.joinSnapshot(req)
+          : methodNotAllowed("GET");
+      case "join-snapshot-part":
+        return req.method === "GET"
+          ? await api.joinSnapshotPart(req)
+          : methodNotAllowed("GET");
       case "locks":
         return req.method === "POST"
           ? await api.acquireLock(req)
@@ -961,7 +1016,8 @@ class DatastoreApi {
     this.#deps = deps;
     this.#namespace = v3.namespace;
     this.#storageNamespace = storageNamespaceOf(namespaceOf(v3));
-    this.#resolver = memoized(serveResolver(deps.ctx, v3));
+    const resolver = memoized(serveResolver(deps.ctx, v3));
+    this.#resolver = deps.readRecorder?.resolver(resolver) ?? resolver;
   }
 
   /**
@@ -2328,6 +2384,67 @@ class DatastoreApi {
       entries,
       ...(next === undefined ? {} : { next }),
     });
+  }
+
+  /**
+   * `GET join-snapshot`: the manifest of the newest join template built for
+   * answers this caller gives, with this caller's own read access; 404 when
+   * there is none, which asks for one to be built
+   */
+  async joinSnapshot(req: Request): Promise<Response> {
+    const source = this.#deps.joinSnapshots;
+    const fingerprint = callerReadAccess(this.#caller, this.#deps.ctx);
+    if (source === undefined || fingerprint === undefined) {
+      return failure(404, "join_snapshot_unavailable", "No join snapshot");
+    }
+    const manifest = await source.manifestFor(await this.#joinRequest(req));
+    if (manifest === undefined) {
+      return failure(404, "join_snapshot_unavailable", "No join snapshot yet");
+    }
+    return Response.json({ ...manifest, fingerprint });
+  }
+
+  /** `GET join-snapshot/part?artifact=&part=`: one part, as its manifest digests it */
+  async joinSnapshotPart(req: Request): Promise<Response> {
+    const source = this.#deps.joinSnapshots;
+    const params = new URL(req.url).searchParams;
+    const artifact = params.get("artifact") ?? "";
+    const part = params.get("part") ?? "";
+    if (
+      !/^[0-9a-f]{16,64}$/.test(artifact) ||
+      !(JOIN_SNAPSHOT_PARTS as readonly string[]).includes(part)
+    ) {
+      return failure(
+        400,
+        "invalid_request",
+        "artifact and part must name a join snapshot part",
+      );
+    }
+    const path = source === undefined ? undefined : await source.partFor(
+      await this.#joinRequest(req),
+      artifact,
+      part as JoinSnapshotPart,
+    );
+    if (path === undefined) {
+      return failure(410, "join_snapshot_gone", "That join snapshot is gone");
+    }
+    const file = await Deno.open(path, { read: true });
+    return new Response(file.readable, {
+      headers: { "content-type": "application/gzip" },
+    });
+  }
+
+  async #joinRequest(req: Request): Promise<JoinSnapshotRequest> {
+    const features = (req.headers.get(SERVE_DATASTORE_FEATURES_HEADER) ?? "")
+      .split(",")
+      .map((feature) => feature.trim())
+      .filter((feature) => feature.length > 0);
+    return {
+      caller: this.#caller,
+      answerer: readAnswerer(this.#caller.access, this.#deps.ctx, this.#v3),
+      features,
+      compactionPoint: await this.#v3.commitStore.compactionPoint(),
+    };
   }
 
   /**
@@ -3967,6 +4084,7 @@ class DatastoreApi {
     as?: AccessCaller,
   ): Promise<Vouch> {
     if (
+      this.#deps.readRecorder === undefined &&
       this.#deps.ledger.holds(
         as === undefined ? this.#caller.principal : principalLabelOf(as) ?? "",
         this.#storageNamespace,
@@ -4159,9 +4277,21 @@ class DatastoreApi {
     partition: PartitionKey,
     ops: readonly Op[],
   ): Promise<boolean> {
-    return this.#mayRead(
+    const readable = this.#mayRead(
       await commitReadAccessOf(partition, ops, this.#resolver),
     );
+    const recorder = this.#deps.readRecorder;
+    if (readable || recorder === undefined) return readable;
+    // a commit dropped whole though some op is readable: a later base keeps
+    // that op, so a template that saw it differs from a join past the fold
+    for (const op of ops) {
+      const access = await readAccessOf(op, this.#resolver);
+      if (access !== undefined && this.#mayRead([access])) {
+        recorder.droppedPartial();
+        break;
+      }
+    }
+    return readable;
   }
 
   /**
@@ -4170,6 +4300,9 @@ class DatastoreApi {
    */
   #mayRead(required: readonly RequiredAccess[], as?: AccessCaller): boolean {
     if (as !== undefined) {
+      if (this.#deps.readRecorder !== undefined) {
+        throw new UnrecordableReadError("a decision for another caller");
+      }
       return required.every(({ action, resource }) =>
         callerResourceDecider(as, action, this.#deps.ctx)(resource)
       );
@@ -4182,6 +4315,7 @@ class DatastoreApi {
           action,
           this.#deps.ctx,
         );
+        decide = this.#deps.readRecorder?.decider(action, decide) ?? decide;
         this.#readers.set(action, decide);
       }
       return decide(resource);

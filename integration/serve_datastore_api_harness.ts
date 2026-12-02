@@ -35,10 +35,14 @@ import type { CommitStore } from "../src/domain/datastore_v3/commit_store.ts";
 import type { ModelType } from "../src/domain/models/model_type.ts";
 import type { ConnectionContext } from "../src/serve/handlers/shared.ts";
 import {
+  answerDatastoreRequestAs,
   handleDatastoreRequest,
   type VouchBudget,
 } from "../src/serve/datastore_api.ts";
+import type { HttpCaller } from "../src/serve/http_caller_auth.ts";
+import type { DatastoreReadRecorder } from "../src/serve/read_transcript.ts";
 import { matchDatastoreRoute } from "../src/serve/datastore_routes.ts";
+import type { JoinSnapshotSource } from "../src/serve/join_snapshot_source.ts";
 import { handleMessage } from "../src/serve/connection.ts";
 import {
   asTryLock,
@@ -121,6 +125,17 @@ export async function withServer(
     dataPlaneRate?: RateCheck;
     /** serve's clock, in place of Date.now */
     now?: () => number;
+    /** the join templates serve offers */
+    joinSnapshots?: JoinSnapshotSource;
+    /** builds the join templates from serve's own answer as a caller */
+    joinSnapshotsFrom?: (
+      answerAs: (
+        req: Request,
+        caller: HttpCaller,
+        recorder: DatastoreReadRecorder,
+      ) => Promise<Response>,
+      v3: V3Datastore,
+    ) => JoinSnapshotSource;
   } = {},
 ): Promise<void> {
   resetRateLimitState();
@@ -184,6 +199,24 @@ export async function withServer(
         },
       ),
     } as ConnectionContext;
+    let joinSnapshots = options.joinSnapshots;
+    const answerAs = (
+      req: Request,
+      caller: HttpCaller,
+      recorder: DatastoreReadRecorder,
+    ) =>
+      answerDatastoreRequestAs(req, caller, {
+        ctx,
+        v3,
+        ledger,
+        locks,
+        quarantine,
+        authenticate: () => Promise.reject(new Error("never authenticated")),
+        readRecorder: recorder,
+      });
+    if (options.joinSnapshotsFrom !== undefined) {
+      joinSnapshots = options.joinSnapshotsFrom(answerAs, v3);
+    }
     const handle = async (req: Request): Promise<Response> => {
       if ((req.headers.get("upgrade") ?? "").toLowerCase() === "websocket") {
         return requestSocket(req, ctx);
@@ -200,6 +233,7 @@ export async function withServer(
         vouchLimits: options.vouchLimits,
         dataPlaneRate: options.dataPlaneRate,
         ...(options.now === undefined ? {} : { now: options.now }),
+        ...(joinSnapshots === undefined ? {} : { joinSnapshots }),
         authenticate: (token) => {
           const principalId = TOKENS[token];
           return Promise.resolve(

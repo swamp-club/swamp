@@ -17,7 +17,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { DatabaseSync, type StatementSync } from "node:sqlite";
+import {
+  DatabaseSync,
+  type SQLInputValue,
+  type StatementSync,
+} from "node:sqlite";
 import { dirname } from "@std/path";
 import { ensureDirSync } from "@std/fs";
 import { getLogger } from "@logtape/logtape";
@@ -1716,6 +1720,71 @@ export class CatalogStore {
          (SELECT value FROM catalog_meta WHERE key = 'generation'), '0'
        ) AS INTEGER) = ?`,
     ).run(ifGeneration);
+  }
+
+  /**
+   * a join template's rows and forwards into this empty catalog, read through
+   * a connection of its own and marking no name dirty, as the read model's own
+   * writes mark none; the generation and populated mark stay this catalog's
+   */
+  installJoinRowsFrom(path: string): void {
+    const source = new DatabaseSync(path, { readOnly: true });
+    try {
+      const version = (source.prepare(
+        "SELECT value FROM catalog_meta WHERE key = 'schema_version'",
+      ).get() as { value: string } | undefined)?.value;
+      if (version !== CATALOG_SCHEMA_VERSION) {
+        throw new Error(
+          `A join snapshot's catalog is at schema ${version}, not this swamp's ${CATALOG_SCHEMA_VERSION}`,
+        );
+      }
+      source.exec("BEGIN");
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        if (
+          this.db.prepare("SELECT 1 FROM catalog LIMIT 1").get() !==
+            undefined ||
+          this.db.prepare("SELECT 1 FROM catalog_renames LIMIT 1").get() !==
+            undefined
+        ) {
+          throw new Error(
+            "Internal error: a join snapshot's catalog goes only into an empty one",
+          );
+        }
+        this.db.prepare(
+          "INSERT OR REPLACE INTO catalog_meta (key, value) VALUES (?, '1')",
+        ).run(DIRTY_SUPPRESSED_KEY);
+        for (const table of DIRTY_TRACKED_TABLES) {
+          const columns = (this.db.prepare(`PRAGMA table_info(${table})`)
+            .all() as { name: string }[]).map((column) => `"${column.name}"`);
+          const list = columns.join(", ");
+          const insert = this.db.prepare(
+            `INSERT INTO ${table} (${list}) VALUES (${
+              columns.map(() => "?").join(", ")
+            })`,
+          );
+          const select = source.prepare(`SELECT ${list} FROM ${table}`);
+          select.setReadBigInts(true);
+          for (const row of select.iterate()) {
+            insert.run(...Object.values(row as Record<string, SQLInputValue>));
+          }
+        }
+        this.db.prepare("DELETE FROM catalog_meta WHERE key = ?").run(
+          DIRTY_SUPPRESSED_KEY,
+        );
+        this.db.exec("COMMIT");
+      } catch (error) {
+        this.db.exec("ROLLBACK");
+        throw error;
+      }
+    } finally {
+      try {
+        source.exec("ROLLBACK");
+      } catch {
+        // Nothing open to roll back.
+      }
+      source.close();
+    }
   }
 
   invalidate(): void {

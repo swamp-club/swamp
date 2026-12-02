@@ -328,6 +328,21 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   "src/cli/commands/serve.ts -> src/infrastructure/datastore_v3/v3_writer_lock.ts",
   "src/presentation/output/error_output.ts -> src/domain/datastore_v3/serve_leader.ts",
   "src/serve/datastore_api.ts -> src/domain/datastore_v3/serve_leader.ts",
+  // swamp-club#5316: serve's join snapshots. Serve keeps ready-built member
+  // checkouts, built by the member's own code through an in-process client,
+  // and records what its read filter asks so another caller is judged by it.
+  "src/serve/datastore_api.ts -> src/infrastructure/datastore_v3/join_snapshot.ts",
+  "src/serve/join_snapshot_source.ts -> src/domain/datastore_v3/access_transcript.ts",
+  "src/serve/join_snapshot_source.ts -> src/infrastructure/datastore_v3/join_snapshot.ts",
+  "src/serve/join_snapshot_source.ts -> src/infrastructure/datastore_v3/join_template_build.ts",
+  "src/serve/join_templates.ts -> src/domain/datastore_v3/access_transcript.ts",
+  "src/serve/join_templates.ts -> src/infrastructure/datastore_v3/join_snapshot.ts",
+  "src/serve/join_templates.ts -> src/infrastructure/datastore_v3/join_template_build.ts",
+  "src/serve/join_templates.ts -> src/infrastructure/datastore_v3/serve_datastore_client.ts",
+  "src/serve/read_transcript.ts -> src/domain/datastore_v3/access_transcript.ts",
+  "src/serve/read_transcript.ts -> src/domain/datastore_v3/commit_authorization.ts",
+  "src/serve/read_transcript.ts -> src/domain/datastore_v3/partition_key.ts",
+  "src/serve/read_transcript.ts -> src/infrastructure/datastore_v3/v3_datastore.ts",
   "src/serve/follower_requests.ts -> src/domain/datastore_v3/serve_leader.ts",
   "src/serve/handlers/shared.ts -> src/domain/datastore_v3/serve_leader.ts",
   "src/serve/boot_reconciliation.ts -> src/domain/datastore_v3/serve_leader.ts",
@@ -592,9 +607,9 @@ const PINNED_V3_CHECKPOINTS: readonly string[] = [
   "src/infrastructure/datastore_v3/sqlite_commit_store.ts:4534",
   // Off on every open connection before this node's sidecar starts on a copy
   // a serve follower opened with the default.
-  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:4778",
+  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:4824",
   // Auto-checkpoint off on a copy Litestream replicates (swamp-club#3935).
-  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:4813",
+  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:4859",
 ];
 
 Deno.test("datastore v3: no v3 code forces or tunes a WAL checkpoint", async () => {

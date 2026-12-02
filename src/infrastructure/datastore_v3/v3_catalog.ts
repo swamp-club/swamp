@@ -101,6 +101,8 @@ export interface ReadModelCatalog {
    */
   isPopulated(): boolean;
   markPopulated(generation: number): void;
+  /** a join template's rows into this empty catalog; absent, no join installs */
+  installJoinRowsFrom?(path: string): void;
   /**
    * deletes the rows of data whose keys admits admits (commits carry them, a
    * replay rebuilds them) and advances the generation, keeping the populated
@@ -196,6 +198,10 @@ export class V3Catalog implements ReadModelCatalog, CatalogDirtyTracking {
 
   markPopulated(generation: number): void {
     this.#store.markPopulated(generation);
+  }
+
+  installJoinRowsFrom(path: string): void {
+    this.#store.installJoinRowsFrom(path);
   }
 
   clear(admits: (key: string) => boolean): number {

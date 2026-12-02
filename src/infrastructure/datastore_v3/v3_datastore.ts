@@ -57,6 +57,7 @@ import {
   DEFAULT_DATASTORE_SUBDIRS,
   getDatastoreDirectories,
   isAlwaysLocal,
+  resolveLockTimeoutMs,
 } from "../../domain/datastore/datastore_config.ts";
 import {
   DATASTORE_FORMAT_MARKER_FILE,
@@ -111,7 +112,7 @@ import {
   ServeCatchUp,
   serveLogCheck,
 } from "./serve_catch_up.ts";
-import { v3WriterFence } from "./v3_writer_lock.ts";
+import { acquireV3WriterLock, v3WriterFence } from "./v3_writer_lock.ts";
 import {
   createServeCommitSink,
   type ServeUpstreamCommitStore,
@@ -205,6 +206,10 @@ import {
   type OutboxCommitSink,
 } from "./outbox_commit_sink.ts";
 import { SqliteCommitOutbox } from "./sqlite_commit_outbox.ts";
+import {
+  joinFromSnapshot,
+  type JoinSnapshotPorts,
+} from "./join_snapshot_install.ts";
 import {
   recoverCommitOutbox,
   registerOwnCommitWriter,
@@ -1507,6 +1512,29 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     );
     return true;
   };
+  // a brand-new lazy copy whose filter keeps every key may install serve's
+  // ready-built join snapshot instead of loading the base
+  const joinPorts: JoinSnapshotPorts | undefined = serveClient !== undefined &&
+      serveState !== undefined && options.lazyModelFiles === true &&
+      options.directories === undefined && options.exclude === undefined
+    ? {
+      client: serveClient,
+      copyDir: dirname(commitsDbPath),
+      namespace,
+      commitStore,
+      state: serveState,
+      readModel,
+      outboxEmpty: async () => {
+        const listing = await outbox.entries();
+        return listing.entries.length === 0 && listing.unreadable.length === 0;
+      },
+      lockCopy: () =>
+        acquireV3WriterLock(dirname(commitsDbPath), {
+          maxWaitMs: resolveLockTimeoutMs(),
+        }),
+    }
+    : undefined;
+  let joinTried = false;
   const catchUpFromServe = async (
     signal: AbortSignal,
     mode: "read" | "write",
@@ -1518,6 +1546,16 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     // offline for the rest of the command: the copy is read as it is, and
     // nothing waits on a serve it could not reach
     if (serveOfflineAt(options.datastorePath) !== undefined) return;
+    if (joinPorts !== undefined && !joinTried) {
+      joinTried = true;
+      try {
+        await joinFromSnapshot(joinPorts, signal);
+      } catch (error) {
+        if (signal.aborted) throw error;
+        logger
+          .warn`Could not install serve's join snapshot, so this checkout loads serve's base instead: ${error}`;
+      }
+    }
     try {
       await serveCatchUp.catchUp(signal, delivered, maxCommits);
       reachedServe = true;
