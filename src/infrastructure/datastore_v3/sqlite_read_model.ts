@@ -402,6 +402,11 @@ export type ReadModelSettlingCause =
   | "incomplete"
   | "closed";
 
+export interface QueuedOverlay {
+  readonly commit: Commit;
+  readonly foreignKeys: ReadonlySet<string> | "all";
+}
+
 export interface SqliteReadModelOptions {
   readonly commitStore: CommitStore;
   readonly chunkStore: ChunkStore;
@@ -481,6 +486,11 @@ export interface SqliteReadModelOptions {
    * write; state and catalog still apply; never asked in recover
    */
   readonly holdsOwnWork?: (commit: Commit) => boolean;
+  /**
+   * this checkout's writes still queued for serve, oldest first, with the keys
+   * another writer changed since each one's base; shown after every recovery
+   */
+  readonly queuedOverlay?: (namespace: string) => Promise<QueuedOverlay[]>;
   /**
    * told once a commit is applied or found applied, which the read model never
    * replays but in a recovery; the caller of holdsOwnWork forgets it then
@@ -790,6 +800,9 @@ export class SqliteReadModel implements ReadModel {
   readonly #follower: boolean;
   readonly #writerInstance: string | undefined;
   readonly #holdsOwnWork: ((commit: Commit) => boolean) | undefined;
+  readonly #queuedOverlay:
+    | ((namespace: string) => Promise<QueuedOverlay[]>)
+    | undefined;
   readonly #ownWorkApplied: ((commit: Commit) => void) | undefined;
   readonly #liveWriters:
     | (() => Promise<ReadonlyMap<string, string>>)
@@ -926,6 +939,7 @@ export class SqliteReadModel implements ReadModel {
     this.#recordsChanged = options.recordsChanged;
     this.#writerInstance = options.writerInstance;
     this.#holdsOwnWork = options.holdsOwnWork;
+    this.#queuedOverlay = options.queuedOverlay;
     this.#ownWorkApplied = options.ownWorkApplied;
     this.#liveWriters = options.liveWriters;
     this.#forcedFolding = options.spellingFolding;
@@ -1214,6 +1228,7 @@ export class SqliteReadModel implements ReadModel {
               span.setAttributes({
                 "swamp.datastore.v3.readmodel.recover.path": "targeted",
               });
+              await this.#overlayQueued(namespace, options, span);
               return removed;
             } catch (error) {
               if (!(error instanceof TargetedRecoveryFallback)) {
@@ -1237,7 +1252,7 @@ export class SqliteReadModel implements ReadModel {
               })`,
             );
           }
-          return await this.#recoverFull(
+          const removed = await this.#recoverFull(
             namespace,
             options,
             span,
@@ -1246,9 +1261,195 @@ export class SqliteReadModel implements ReadModel {
             fallback,
             fallbackDetail,
           );
+          await this.#overlayQueued(namespace, options, span);
+          return removed;
         }),
       options.signal,
     );
+  }
+
+  /**
+   * never over a key another writer changed since the entry's base nor at a
+   * number an applied commit holds; no applied row, so a landing replaces it
+   */
+  async #overlayQueued(
+    namespace: string,
+    options: Pick<RecoverOptions, "admits" | "signal">,
+    span: Span,
+  ): Promise<void> {
+    if (this.#queuedOverlay === undefined) return;
+    let queued: QueuedOverlay[];
+    try {
+      queued = await this.#queuedOverlay(namespace);
+    } catch (error) {
+      if (options.signal.aborted) throw error;
+      logger
+        .debug`Could not read this checkout's queued writes to show them after the recovery: ${error}`;
+      return;
+    }
+    let shown = 0;
+    let hidden = 0;
+    let unavailable = 0;
+    for (const { commit, foreignKeys } of queued) {
+      options.signal.throwIfAborted();
+      const identity = commit.partition.identity;
+      // a queued removal stays unseen until it lands
+      if (
+        identity.kind !== "model" ||
+        commit.ops.some((op) => op.kind === "tombstone")
+      ) {
+        hidden++;
+        continue;
+      }
+      const partition = commit.partition.toString();
+      const prefix = `data/${identity.type}/${identity.id}/`;
+      const nameOf = (key: string) =>
+        key.startsWith(prefix)
+          ? key.slice(prefix.length).split("/")[0]
+          : undefined;
+      const foreign = (key: string) =>
+        foreignKeys === "all" || foreignKeys.has(key);
+      const puts = finalKeyStates(commit).filter((change) =>
+        change.put !== null
+      );
+      const skipped = (key: string) =>
+        !options.admits(key) ||
+        (foreign(key) &&
+          this.#state.fileOwnership(namespace, key)?.present === true);
+      // a name is shown whole or not at all, so its files and rows agree
+      const hiddenNames = new Set<string>();
+      for (const op of commit.ops) {
+        if (op.kind !== "data-version") continue;
+        const { name, version } = op.metadata;
+        if (
+          this.#state.liveVersionRows(namespace, partition, name)
+            .some((row) => row.version === version) ||
+          foreign(`${prefix}${name}/latest`)
+        ) {
+          hiddenNames.add(name);
+        }
+      }
+      for (const change of puts) {
+        const key = change.key.toString();
+        const name = nameOf(key);
+        if (name !== undefined && skipped(key)) hiddenNames.add(name);
+      }
+      hidden += hiddenNames.size;
+      const writes = puts.filter((change) => {
+        const key = change.key.toString();
+        const name = nameOf(key);
+        return name === undefined ? !skipped(key) : !hiddenNames.has(name);
+      });
+      const ns = namespaceOf(namespace);
+      const written: { key: string; path: string }[] = [];
+      const batch = new DurableWriteBatch();
+      try {
+        for (const change of writes) {
+          const content = change.put!.content;
+          if (
+            "blob" in content &&
+            (await this.#chunkStore.missing(ns, content.blob, options.signal))
+                .length > 0
+          ) {
+            throw new Error(`a chunk of ${change.key} is not cached`);
+          }
+        }
+        // new paths first, existing files last, so a failure before the last
+        // leaves only new files to take back
+        const targets: {
+          key: string;
+          path: string;
+          fresh: boolean;
+          content: RecordContent;
+        }[] = [];
+        for (const change of writes) {
+          const target = await this.#targetOf(
+            namespace,
+            change.key,
+            true,
+            `queued commit ${commit.txnId}`,
+          );
+          if (target === undefined) continue;
+          const content = change.put!.content;
+          if (
+            "inline" in content && target.existing !== undefined &&
+            await holdsBytes(target.path, decodeBase64(content.inline))
+          ) {
+            continue;
+          }
+          targets.push({
+            key: change.key.toString(),
+            path: target.path,
+            fresh: target.existing === undefined,
+            content,
+          });
+        }
+        targets.sort((a, b) => Number(b.fresh) - Number(a.fresh));
+        for (const { key, path, fresh, content } of targets) {
+          const absentDirectories = this.#paths.takeAbsent(path);
+          await batch.write(
+            path,
+            "inline" in content
+              ? decodeBase64(content.inline)
+              : this.#chunkStore.read(ns, content.blob, options.signal),
+            options.signal,
+            absentDirectories === undefined ? {} : { absentDirectories },
+          );
+          if (fresh) written.push({ key, path });
+        }
+        await batch.barrier();
+      } catch (error) {
+        if (options.signal.aborted) throw error;
+        unavailable++;
+        logger
+          .debug`Could not show ${commit.txnId}, queued for serve, again after the recovery; it lands with the next writing command: ${error}`;
+        // a new file already renamed into place is taken back
+        const undo = new DurableWriteBatch();
+        try {
+          for (const { key, path } of written) {
+            await this.#removeRecord(
+              namespace,
+              key,
+              path,
+              undo,
+              options.signal,
+              NO_COMMIT,
+            );
+          }
+          await undo.barrier();
+        } finally {
+          undo.discard();
+        }
+        continue;
+      } finally {
+        batch.discard();
+      }
+      const ops = commit.ops.filter((op) =>
+        op.kind === "data-version"
+          ? !hiddenNames.has(op.metadata.name)
+          : !("key" in op) ||
+            !hiddenNames.has(nameOf(op.key.toString()) ?? "\0")
+      );
+      const projection = projectCatalog(
+        ops,
+        (name, excluding) =>
+          this.#state.greatestLiveVersion(namespace, partition, name, excluding)
+            .found,
+      );
+      this.#catalog.apply(namespace, commit.partition, projection.actions);
+      shown++;
+    }
+    span.setAttributes({
+      "swamp.datastore.v3.readmodel.recover.queued_shown": shown,
+      "swamp.datastore.v3.readmodel.recover.queued_hidden": hidden,
+      "swamp.datastore.v3.readmodel.recover.queued_unavailable": unavailable,
+    });
+    if (hidden + unavailable > 0) {
+      logger
+        .info`${
+        hidden + unavailable
+      } change(s) this checkout queued for serve are not shown until they land: another member's write took their version meanwhile, they remove data, or their content is not in this checkout's cache. The next command that writes to the datastore sends them.`;
+    }
   }
 
   // a full rebuild whenever the rollback cannot be shown equal to a replay;
@@ -1319,6 +1520,63 @@ export class SqliteReadModel implements ReadModel {
         ),
       options.signal,
     );
+  }
+
+  /** a commit holding that number keeps it whole; a queued sibling's rows and files stay */
+  retireQueuedVersion(
+    namespace: string,
+    partition: PartitionKey,
+    retired: {
+      readonly name: string;
+      readonly version: number;
+      readonly dir: string;
+    },
+    options: {
+      readonly admits: (key: string) => boolean;
+      readonly signal: AbortSignal;
+    },
+  ): Promise<number> {
+    return this.#exclusive(async () => {
+      const { name, version, dir } = retired;
+      if (
+        this.#state.liveVersionRows(namespace, partition.toString(), name)
+          .some((row) => row.version === version)
+      ) {
+        return 0;
+      }
+      // the row first: a cut between leaves files nothing lists, never a
+      // listed version without its files
+      this.#catalog.apply(namespace, partition, [{
+        kind: "remove-version",
+        name,
+        version,
+      }]);
+      const scan = await this.#scanSince(namespace, {
+        since: Number.MAX_SAFE_INTEGER,
+        admits: options.admits,
+        signal: options.signal,
+        droppedDirs: [dir],
+        owned: false,
+        scopes: [dir],
+      });
+      const batch = new DurableWriteBatch();
+      try {
+        for (const { key, path } of scan.unowned) {
+          await this.#removeRecord(
+            namespace,
+            key,
+            path,
+            batch,
+            options.signal,
+            NO_COMMIT,
+          );
+        }
+        await batch.barrier();
+      } finally {
+        batch.discard();
+      }
+      return scan.unowned.length;
+    });
   }
 
   /**

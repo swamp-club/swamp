@@ -24,7 +24,7 @@ import {
 } from "../src/infrastructure/datastore_v3/command_landed.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { waitFor } from "@swamp-club/swamp-testing";
-import { walk } from "@std/fs";
+import { copy, walk } from "@std/fs";
 import { createHash } from "node:crypto";
 import { join, SEPARATOR } from "@std/path";
 import { localProcess } from "../src/infrastructure/datastore_v3/process_identity.ts";
@@ -83,6 +83,12 @@ import {
   writeCommand,
 } from "./serve_upstream_fixtures.ts";
 import type { GrantSpec } from "./serve_upstream_server.ts";
+import { startProcessHost } from "./process_host.ts";
+import { keepV3WriterMarkers } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
+import { listWriterMarkerFiles } from "../src/infrastructure/datastore_v3/interrupted_writer_recovery.ts";
+import { endWriterInstanceForTesting } from "../src/infrastructure/datastore_v3/writer_instance.ts";
+
+const GONE_PID = 99_999_999;
 
 await initializeLogging({});
 
@@ -218,10 +224,11 @@ async function saveOut(
   ctx: CommandContext,
   serve: Serve,
   by: string,
+  model: string = serve.models.web,
 ): Promise<number> {
   return (await ctx.repoContext.unifiedDataRepo.save(
     serve.modelType,
-    serve.models.web,
+    model,
     dataOf("out", DATA_ID),
     json({ by }),
   )).version;
@@ -252,8 +259,13 @@ async function lockedSave(
   client: Client,
   env: Record<string, string | undefined>,
   by: string,
-  options: { readonly deferred?: boolean; readonly read?: boolean } = {},
+  options: {
+    readonly deferred?: boolean;
+    readonly read?: boolean;
+    readonly model?: string;
+  } = {},
 ): Promise<number> {
+  const model = options.model ?? serve.models.web;
   resetServeLeasesForTesting();
   resetLeaseRenewalsForTesting();
   resetServeOfflineForTesting();
@@ -266,7 +278,7 @@ async function lockedSave(
       });
       const run = {
         modelType: serve.modelType.normalized,
-        modelId: serve.models.web,
+        modelId: model,
         behaviorName: "web",
         methodName: options.read === true ? "describe" : "update",
         methodKind: options.read === true ? "read" : "update",
@@ -274,7 +286,7 @@ async function lockedSave(
       await assertOfflineRunAllowed(ctx.datastoreConfig, run);
       const locks = await acquireModelLocks(
         ctx.datastoreConfig,
-        [{ modelType: serve.modelType.normalized, modelId: serve.models.web }],
+        [{ modelType: serve.modelType.normalized, modelId: model }],
         client.repoDir,
         ctx.syncService,
         ctx.repoContext.catalogStore,
@@ -294,7 +306,7 @@ async function lockedSave(
         // the lock's own push, as a behavior run passes it: offline work that
         // queues must still resolve
         { push: () => locks.pushWritten([]), release: locks.release },
-        () => saveOut(ctx, serve, by),
+        () => saveOut(ctx, serve, by, model),
       );
     } finally {
       await endCommand();
@@ -307,6 +319,7 @@ async function takeLease(
   serve: Serve,
   client: Client,
   env: Record<string, string | undefined>,
+  model: string = serve.models.web,
 ): Promise<{ leaseId: string; fence: number }> {
   return await withClientEnv(scratch, env, ["model", "lease"], async () => {
     try {
@@ -317,7 +330,7 @@ async function takeLease(
         const taken = await acquireExplicitLease(
           root,
           serveClient,
-          `data/${serve.modelType.normalized}/${serve.models.web}/.lock`,
+          `data/${serve.modelType.normalized}/${model}/.lock`,
           3_600_000,
           5_000,
           new AbortController().signal,
@@ -349,13 +362,14 @@ async function latestBy(
   serve: Serve,
   client: Client,
   env: Record<string, string | undefined>,
+  model: string = serve.models.web,
 ): Promise<{ version: number; by: string } | null> {
   resetServeOfflineForTesting();
   const latest = await readCommand(
     scratch,
     client,
     env,
-    (repos) => latestOf(repos, serve.modelType, serve.models.web, "out"),
+    (repos) => latestOf(repos, serve.modelType, model, "out"),
   );
   if (latest === null) return null;
   return {
@@ -370,6 +384,7 @@ async function versionBy(
   client: Client,
   env: Record<string, string | undefined>,
   version: number,
+  model: string = serve.models.web,
 ): Promise<string | null> {
   resetServeOfflineForTesting();
   const content = await readCommand(
@@ -379,7 +394,7 @@ async function versionBy(
     (repos) =>
       repos.unifiedDataRepo.getContent(
         serve.modelType,
-        serve.models.web,
+        model,
         "out",
         version,
       ),
@@ -2096,13 +2111,13 @@ async function releaseLease(
   serve: Serve,
   client: Client,
   env: Record<string, string | undefined>,
+  model: string = serve.models.web,
 ): Promise<number> {
   return await withClientEnv(scratch, env, ["model", "unlock"], async () => {
     try {
       const resolution = await resolveDatastoreForRepo(client.repoDir);
       const root = (await v3LocationOf(resolution)).path;
-      const lockKey =
-        `data/${serve.modelType.normalized}/${serve.models.web}/.lock`;
+      const lockKey = `data/${serve.modelType.normalized}/${model}/.lock`;
       const queued = await offlineEntriesUnderCheckoutLease(
         root,
         client.repoDir,
@@ -2114,7 +2129,7 @@ async function releaseLease(
           await releaseExplicitLease(
             root,
             serveClient,
-            `data/${serve.modelType.normalized}/${serve.models.web}/.lock`,
+            `data/${serve.modelType.normalized}/${model}/.lock`,
             new AbortController().signal,
           ),
         );
@@ -2383,6 +2398,588 @@ Deno.test({
           await versionBy(scratch, serve, alice, env, 3),
           "alice offline",
         );
+      });
+    });
+  },
+});
+
+async function versionsOf(
+  scratch: Scratch,
+  serve: Serve,
+  client: Client,
+  env: Record<string, string | undefined>,
+): Promise<number[]> {
+  resetServeOfflineForTesting();
+  return await readCommand(
+    scratch,
+    client,
+    env,
+    (repos) =>
+      repos.unifiedDataRepo.listVersions(
+        serve.modelType,
+        serve.models.web,
+        "out",
+      ),
+  );
+}
+
+/** as a separate swamp process: its writer instance and journal rows are its own */
+async function inOtherProcess(fn: () => Promise<unknown>): Promise<void> {
+  const replies: string[] = [];
+  const host = startProcessHost<"go", string>(
+    "offline-writer",
+    (post) => () => {
+      // once its work is done the process has ended, as a CLI command's has
+      fn().then(() => {
+        endWriterInstanceForTesting();
+        post("done");
+      }, (error) => post(`failed: ${error}`));
+    },
+    (message) => void replies.push(message),
+  );
+  try {
+    host.postMessage("go");
+    await waitFor(() => replies.length > 0, "the other process to finish", {
+      timeoutMs: 60_000,
+    });
+  } finally {
+    host.terminate();
+  }
+  assertEquals(replies, ["done"]);
+}
+
+interface OrphanRun {
+  readonly queuedAs: number[];
+  readonly alice: number[];
+  readonly bob: number[];
+  readonly served: number[];
+}
+
+/**
+ * alice queues offline under a lease, which ends; bob writes meanwhile; the
+ * flush renumbers alice's versions past bob's, leaving some queued numbers free
+ */
+async function renumberedFlush(
+  queued: number,
+  bobWrites: number,
+  options: {
+    readonly offlineElsewhere?: boolean;
+    readonly landFrom?: "copy";
+    readonly keepMarker?: boolean;
+  } = {},
+): Promise<OrphanRun & { readonly aliceAt: (string | null)[] }> {
+  let result: (OrphanRun & { aliceAt: (string | null)[] }) | undefined;
+  await withScratch(async (scratch) => {
+    const serve = await scratch.serve({ grants: TEAM });
+    const alice = await scratch.client("a");
+    const bob = await scratch.client("b");
+    const bobEnv = serveEnv(serve, "bob-token");
+    await withProxy(serve, async (proxy) => {
+      const env = serveEnv(proxy, "alice-token");
+      await command(scratch, alice, env, (ctx) => saveOut(ctx, serve, "first"));
+      await takeLease(scratch, serve, alice, env);
+      await proxy.down();
+      const queuedAs: number[] = [];
+      const queue = async () => {
+        for (let i = 0; i < queued; i++) {
+          queuedAs.push(
+            await lockedSave(scratch, serve, alice, env, `alice offline ${i}`),
+          );
+        }
+      };
+      if (options.offlineElsewhere === true) await inOtherProcess(queue);
+      else await queue();
+      proxy.up();
+      await releaseLease(scratch, serve, alice, env);
+      for (let i = 0; i < bobWrites; i++) {
+        await writeCommand(
+          scratch,
+          bob,
+          bobEnv,
+          async (repos) =>
+            (await repos.unifiedDataRepo.save(
+              serve.modelType,
+              serve.models.web,
+              dataOf("out", DATA_ID),
+              json({ by: `bob ${i}` }),
+            )).version,
+        );
+      }
+      if (options.landFrom === "copy") {
+        // another copy of the checkout lands the entries; this one settles them
+        const elsewhere = { ...alice, repoDir: `${alice.repoDir}-copy` };
+        await copy(alice.repoDir, elsewhere.repoDir);
+        await command(scratch, elsewhere, env, () => Promise.resolve());
+      }
+      const flush = () =>
+        command(scratch, alice, env, () => {
+          if (options.keepMarker === true) keepV3WriterMarkers();
+          return Promise.resolve();
+        });
+      // a kept marker is recovered by the next swamp process, not its own
+      if (options.keepMarker === true) await inOtherProcess(flush);
+      else await flush();
+      if (options.keepMarker === true) {
+        // the kept marker's process has ended, as a CLI command's has by the
+        // next one; that command recovers what the teardown left
+        const markers = await listWriterMarkerFiles(alice.repoDir);
+        assert(markers.length > 0, "the teardown kept its marker");
+        for (const { path, file } of markers) {
+          if (file.kind !== "marker") continue;
+          await Deno.writeTextFile(
+            path,
+            JSON.stringify({
+              ...file.marker,
+              pid: GONE_PID,
+              ...(file.marker.process === undefined ? {} : {
+                process: { ...file.marker.process, startTime: "gone:0" },
+              }),
+            }),
+          );
+        }
+        await command(scratch, alice, env, () => Promise.resolve());
+      }
+      const aliceAt: (string | null)[] = [];
+      for (const version of queuedAs) {
+        aliceAt.push(await versionBy(scratch, serve, alice, env, version));
+      }
+      result = {
+        queuedAs,
+        alice: await versionsOf(scratch, serve, alice, env),
+        bob: await versionsOf(scratch, serve, bob, bobEnv),
+        served: [...new Set(await servedVersions(serve))].sort((a, b) => a - b),
+        aliceAt,
+      };
+    });
+  });
+  return result!;
+}
+
+for (
+  const shape of [
+    { queued: 2, bobWrites: 1, freed: [3] },
+    { queued: 3, bobWrites: 2, freed: [4] },
+    { queued: 1, bobWrites: 1, freed: [] },
+  ]
+) {
+  Deno.test({
+    name:
+      `serve offline: ${shape.queued} write(s) queued offline that land renumbered past ${shape.bobWrites} written meanwhile leave the queuing checkout's versions equal to serve's, and a version another member wrote at a queued number stays (swamp-club#5321)`,
+    sanitizeOps: false,
+    sanitizeResources: false,
+    fn: async () => {
+      const run = await renumberedFlush(shape.queued, shape.bobWrites);
+      const report = JSON.stringify(run);
+      assertEquals(run.alice, run.bob, report);
+      assertEquals(run.bob, run.served, report);
+      for (const [index, version] of run.queuedAs.entries()) {
+        if (shape.freed.includes(version)) {
+          assertEquals(run.aliceAt[index], null, report);
+        } else if (version <= shape.bobWrites + 1) {
+          assertEquals(run.aliceAt[index], `bob ${version - 2}`, report);
+        }
+      }
+    },
+  });
+}
+
+Deno.test({
+  name:
+    "serve offline: writes another swamp process queued offline, flushed renumbered by this one, leave no version at their queued numbers (swamp-club#5321)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const run = await renumberedFlush(2, 1, { offlineElsewhere: true });
+    assertEquals(run.alice, run.bob, JSON.stringify(run));
+  },
+});
+
+Deno.test({
+  name:
+    "serve offline: writes another copy of the checkout landed renumbered are settled here with no version at their queued numbers (swamp-club#5321)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const run = await renumberedFlush(2, 1, { landFrom: "copy" });
+    assertEquals(run.alice, run.bob, JSON.stringify(run));
+  },
+});
+
+Deno.test({
+  name:
+    "serve offline: a flush whose teardown kept its writer marker leaves the renumbered queued versions to the next command's recovery, which removes them (swamp-club#5321)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const run = await renumberedFlush(2, 1, {
+      keepMarker: true,
+      offlineElsewhere: true,
+    });
+    assertEquals(run.alice, run.bob, JSON.stringify(run));
+  },
+});
+
+Deno.test({
+  name:
+    "serve offline: retiring the versions an entry landed renumbered leaves a sibling entry that still waits untouched, its version and latest as queued (swamp-club#5321)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve({ grants: TEAM, models: ["db"] });
+      const alice = await scratch.client("a");
+      const bob = await scratch.client("b");
+      const bobEnv = serveEnv(serve, "bob-token");
+      const web = serve.models.web;
+      const db = serve.models.db;
+      await withProxy(serve, async (proxy) => {
+        const env = serveEnv(proxy, "alice-token");
+        await command(scratch, alice, env, async (ctx) => {
+          await saveOut(ctx, serve, "first web", web);
+          await saveOut(ctx, serve, "first db", db);
+        });
+        await takeLease(scratch, serve, alice, env, web);
+        await takeLease(scratch, serve, alice, env, db);
+        await proxy.down();
+        // queued by an earlier command, a process that has ended since
+        await inOtherProcess(async () => {
+          assertEquals(
+            await lockedSave(scratch, serve, alice, env, "A", { model: web }),
+            2,
+          );
+          assertEquals(
+            await lockedSave(scratch, serve, alice, env, "B", { model: db }),
+            2,
+          );
+        });
+        proxy.up();
+        await releaseLease(scratch, serve, alice, env, web);
+        await releaseLease(scratch, serve, alice, env, db);
+        await takeLease(scratch, serve, bob, bobEnv, db);
+        await writeCommand(
+          scratch,
+          bob,
+          bobEnv,
+          async (repos) =>
+            (await repos.unifiedDataRepo.save(
+              serve.modelType,
+              web,
+              dataOf("out", DATA_ID),
+              json({ by: "bob web" }),
+            )).version,
+        );
+        const notices: ServeOfflineNotice[] = [];
+        setServeOfflineNoticeWriter((notice) => notices.push(notice));
+        try {
+          await command(scratch, alice, env, () => Promise.resolve());
+        } finally {
+          setServeOfflineNoticeWriter(undefined);
+        }
+        const flush = notices.find((notice) =>
+          notice.notice === "datastore_offline_flush"
+        );
+        assert(flush?.notice === "datastore_offline_flush");
+        assertEquals([flush.landed, flush.waiting], [1, 1]);
+        assertEquals(await versionBy(scratch, serve, alice, env, 2, db), "B");
+        assertEquals(await latestBy(scratch, serve, alice, env, db), {
+          version: 2,
+          by: "B",
+        });
+        assertEquals(
+          await versionsOf(scratch, serve, alice, env),
+          await versionsOf(scratch, serve, bob, bobEnv),
+        );
+      });
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "serve offline: retiring a version freed by a renumbered landing leaves a later queued version of the same name, its send cut off, listed with its queued bytes (swamp-club#5321)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve({ grants: TEAM });
+      const alice = await scratch.client("a");
+      const bob = await scratch.client("b");
+      const bobEnv = serveEnv(serve, "bob-token");
+      await withProxy(serve, async (proxy) => {
+        const env = serveEnv(proxy, "alice-token");
+        await command(
+          scratch,
+          alice,
+          env,
+          (ctx) => saveOut(ctx, serve, "first"),
+        );
+        // one lease each, so each entry is sent alone
+        for (const by of ["A0", "A1", "A2"]) {
+          await takeLease(scratch, serve, alice, env);
+          await proxy.down();
+          await lockedSave(scratch, serve, alice, env, by);
+          proxy.up();
+          await releaseLease(scratch, serve, alice, env);
+        }
+        await writeCommand(
+          scratch,
+          bob,
+          bobEnv,
+          async (repos) =>
+            (await repos.unifiedDataRepo.save(
+              serve.modelType,
+              serve.models.web,
+              dataOf("out", DATA_ID),
+              json({ by: "bob" }),
+            )).version,
+        );
+        let posts = 0;
+        let headers: Headers | undefined;
+        proxy.answer = async (request, forward) => {
+          if (
+            request.method !== "POST" ||
+            !new URL(request.url).pathname.endsWith("/commits")
+          ) {
+            return undefined;
+          }
+          posts++;
+          // a lease-lost entry costs two sends: its own lease, then none
+          if (posts <= 4) {
+            const reply = await forward();
+            headers = reply.headers;
+            return reply;
+          }
+          return new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.error(new Error("cut off"));
+              },
+            }),
+            { status: 200, ...(headers === undefined ? {} : { headers }) },
+          );
+        };
+        await command(scratch, alice, env, () => Promise.resolve());
+        proxy.answer = undefined;
+        // read-only commands, which never flush what is still queued
+        const mine = await versionsOf(scratch, serve, alice, env);
+        assert(mine.includes(4), JSON.stringify(mine));
+        assert(!mine.includes(3), JSON.stringify(mine));
+        assertEquals(await versionBy(scratch, serve, alice, env, 4), "A2");
+        assertEquals(await versionBy(scratch, serve, alice, env, 2), "bob");
+      });
+    });
+  },
+});
+
+/** a recovery of alice's read model as a full rebuild runs it */
+async function rebuildReadModel(
+  scratch: Scratch,
+  client: Client,
+  env: Record<string, string | undefined>,
+): Promise<void> {
+  await withClientEnv(scratch, env, ["datastore", "status"], async () => {
+    try {
+      await requireInitializedRepoUnlocked({
+        repoDir: client.repoDir,
+        outputMode: "json",
+      });
+      const location = await v3LocationOf(
+        await resolveDatastoreForRepo(client.repoDir),
+      );
+      const handle = v3DatastoreFor(client.repoDir, location);
+      await handle.readModel.recover(location.namespace ?? "", {
+        since: 0,
+        admits: () => true,
+        signal: AbortSignal.timeout(60_000),
+        entry: "view_change",
+      });
+    } finally {
+      await endCommand();
+    }
+  });
+}
+
+Deno.test({
+  name:
+    "serve offline: a write queued offline stays readable, latest included, when the next command recovers the checkout a dropped unit left while the write still waits, and lands as queued (swamp-club#5331)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve({ grants: TEAM, models: ["db"] });
+      const alice = await scratch.client("a");
+      const bob = await scratch.client("b");
+      const bobEnv = serveEnv(serve, "bob-token");
+      const web = serve.models.web;
+      const db = serve.models.db;
+      await withProxy(serve, async (proxy) => {
+        const env = serveEnv(proxy, "alice-token");
+        await command(scratch, alice, env, async (ctx) => {
+          await saveOut(ctx, serve, "first web", web);
+          await saveOut(ctx, serve, "first db", db);
+        });
+        await takeLease(scratch, serve, alice, env, web);
+        await takeLease(scratch, serve, alice, env, db);
+        await proxy.down();
+        await inOtherProcess(async () => {
+          resetServeLeasesForTesting();
+          resetLeaseRenewalsForTesting();
+          resetServeOfflineForTesting();
+          await withClientEnv(scratch, env, ["model", "method"], async () => {
+            try {
+              const ctx = await requireInitializedRepoUnlocked({
+                repoDir: alice.repoDir,
+                outputMode: "json",
+              });
+              let release!: () => void;
+              const gate = new Promise<void>((resolve) => release = resolve);
+              const x = runInRootUnitOfWork(
+                ctx.repoContext,
+                { flush: undefined },
+                async () => {
+                  await gate;
+                  await saveOut(ctx, serve, "X dropped", web);
+                  throw new Error("X fails");
+                },
+              );
+              await runInRootUnitOfWork(
+                ctx.repoContext,
+                { flush: undefined },
+                () => saveOut(ctx, serve, "Q queued", db),
+              );
+              release();
+              await assertRejects(() => x);
+            } finally {
+              await endCommand();
+            }
+          });
+        });
+        for (
+          const { path, file } of await listWriterMarkerFiles(alice.repoDir)
+        ) {
+          if (file.kind !== "marker") continue;
+          await Deno.writeTextFile(
+            path,
+            JSON.stringify({
+              ...file.marker,
+              pid: GONE_PID,
+              ...(file.marker.process === undefined ? {} : {
+                process: { ...file.marker.process, startTime: "gone:0" },
+              }),
+            }),
+          );
+        }
+        proxy.up();
+        await releaseLease(scratch, serve, alice, env, web);
+        await releaseLease(scratch, serve, alice, env, db);
+        await takeLease(scratch, serve, bob, bobEnv, db);
+        await command(scratch, alice, env, () => Promise.resolve());
+        assertEquals(
+          await versionBy(scratch, serve, alice, env, 2, db),
+          "Q queued",
+        );
+        assertEquals(await latestBy(scratch, serve, alice, env, db), {
+          version: 2,
+          by: "Q queued",
+        });
+        await releaseLease(scratch, serve, bob, bobEnv, db);
+        await command(scratch, alice, env, () => Promise.resolve());
+        assertEquals(
+          await versionBy(scratch, serve, alice, env, 2, db),
+          "Q queued",
+        );
+        assertEquals(await latestBy(scratch, serve, alice, env, db), {
+          version: 2,
+          by: "Q queued",
+        });
+      });
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "serve offline: a write queued offline stays readable, latest included, through a full rebuild of the read model (swamp-club#5331)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve({ grants: TEAM });
+      const alice = await scratch.client("a");
+      await withProxy(serve, async (proxy) => {
+        const env = serveEnv(proxy, "alice-token");
+        await command(
+          scratch,
+          alice,
+          env,
+          (ctx) => saveOut(ctx, serve, "first"),
+        );
+        await takeLease(scratch, serve, alice, env);
+        await proxy.down();
+        assertEquals(
+          await lockedSave(scratch, serve, alice, env, "queued"),
+          2,
+        );
+        await rebuildReadModel(scratch, alice, env);
+        assertEquals(await versionBy(scratch, serve, alice, env, 2), "queued");
+        assertEquals(await latestBy(scratch, serve, alice, env), {
+          version: 2,
+          by: "queued",
+        });
+        assertEquals(await versionsOf(scratch, serve, alice, env), [1, 2]);
+      });
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "serve offline: a rebuild never shows a queued write at a version number another member's applied commit holds, and keeps that commit's bytes (swamp-club#5331)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve({ grants: TEAM });
+      const alice = await scratch.client("a");
+      const bob = await scratch.client("b");
+      const bobEnv = serveEnv(serve, "bob-token");
+      await withProxy(serve, async (proxy) => {
+        const env = serveEnv(proxy, "alice-token");
+        await command(
+          scratch,
+          alice,
+          env,
+          (ctx) => saveOut(ctx, serve, "first"),
+        );
+        await takeLease(scratch, serve, alice, env);
+        await proxy.down();
+        assertEquals(await lockedSave(scratch, serve, alice, env, "alice"), 2);
+        proxy.up();
+        await releaseLease(scratch, serve, alice, env);
+        assertEquals(
+          await writeCommand(
+            scratch,
+            bob,
+            bobEnv,
+            async (repos) =>
+              (await repos.unifiedDataRepo.save(
+                serve.modelType,
+                serve.models.web,
+                dataOf("out", DATA_ID),
+                json({ by: "bob" }),
+              )).version,
+          ),
+          2,
+        );
+        // read-only, so alice's queued write is not flushed
+        assertEquals(await versionsOf(scratch, serve, alice, env), [1, 2]);
+        await proxy.down();
+        await rebuildReadModel(scratch, alice, env);
+        assertEquals(await versionBy(scratch, serve, alice, env, 2), "bob");
+        assertEquals(await latestBy(scratch, serve, alice, env), {
+          version: 2,
+          by: "bob",
+        });
       });
     });
   },

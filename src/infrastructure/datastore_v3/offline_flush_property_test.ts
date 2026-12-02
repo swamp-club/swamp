@@ -36,6 +36,7 @@ import {
   toOps,
 } from "../../domain/datastore_v3/offline_rebase_test_helpers.ts";
 import {
+  carryOfLanded,
   EMPTY_REBASE_CARRY,
   mergeRebaseCarry,
   type OfflineRebaseCarry,
@@ -583,6 +584,16 @@ type LeaseStep =
 class LeaseModel extends Model {
   live: { readonly id: string; readonly mine: boolean } | undefined;
   leaseAnswers: LeaseAnswer[] = [];
+  readonly retired = new Set<string>();
+
+  retireQueued(
+    queued: Commit,
+    renumbered: readonly { name: string; from: number; to: number }[],
+  ): void {
+    for (const { from, to } of renumbered) {
+      if (from !== to) this.retired.add(`${queued.txnId}:${from}`);
+    }
+  }
   #leases = 0;
 
   take(mine: boolean): string | undefined {
@@ -652,13 +663,16 @@ const leaseStep: fc.Arbitrary<LeaseStep> = fc.oneof(
 );
 
 /** as the outbox recovery does before a flush: one serve holds is settled */
-async function settleLanded(model: Model): Promise<void> {
-  const landed = new Set(model.commits.map((commit) => commit.txnId));
+async function settleLanded(model: LeaseModel): Promise<void> {
   for (const entry of model.queued()) {
-    if (landed.has(entry.commit.txnId)) {
-      await model.recordOwnLanded({ txnId: entry.commit.txnId }, 0);
-      await model.settle([{ txnId: entry.commit.txnId }]);
-    }
+    const landed = model.commits.find((commit) =>
+      commit.txnId === entry.commit.txnId
+    );
+    if (landed === undefined) continue;
+    const carry = carryOfLanded(entry.commit, landed);
+    await model.recordOwnLanded({ txnId: entry.commit.txnId }, 0, carry);
+    await model.settle([{ txnId: entry.commit.txnId }]);
+    model.retireQueued(entry.commit, carry.versions);
   }
 }
 
@@ -669,6 +683,7 @@ Deno.test("flushOfflineEntries (property): across lease releases, other holders,
       async (steps) => {
         const model = new LeaseModel();
         const queuedTxnIds: string[] = [];
+        const queuedVersion = new Map<string, number>();
         let next = 0;
         let now = Date.parse("2026-10-30T12:00:00.000Z");
         const flush = async () => {
@@ -701,6 +716,7 @@ Deno.test("flushOfflineEntries (property): across lease releases, other holders,
               queuedTxnIds.push(txnId);
               const base = model.history.partition.seq;
               const lease = model.heldLease();
+              queuedVersion.set(txnId, model.highWater() + 1);
               model.outbox.set(txnId, {
                 sequence: next,
                 createdAt: 0,
@@ -779,6 +795,20 @@ Deno.test("flushOfflineEntries (property): across lease releases, other holders,
           )
         );
         assertEquals(new Set(versions).size, versions.length);
+        for (const txnId of queuedTxnIds) {
+          const queuedAt = queuedVersion.get(txnId)!;
+          const landedAt = model.commits.find((commit) =>
+            commit.txnId === txnId
+          )!.ops.find((op) => op.kind === "data-version");
+          const at = landedAt?.kind === "data-version"
+            ? landedAt.metadata.version
+            : undefined;
+          assertEquals(
+            model.retired.has(`${txnId}:${queuedAt}`),
+            at !== queuedAt,
+            `${txnId} queued at ${queuedAt}, landed at ${at}`,
+          );
+        }
       },
     ),
     { numRuns: 300 },

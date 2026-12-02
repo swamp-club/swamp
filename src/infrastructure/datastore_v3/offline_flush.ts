@@ -139,6 +139,14 @@ export interface OfflineFlushPort {
   ): Promise<ReadonlySet<string>>;
   markSentMaybe?(key: OutboxKey, at: number): Promise<void>;
   heldLease?(namespace: string, partition: PartitionKey): string | undefined;
+  /**
+   * the checkout still shows a landed entry's versions at the numbers it queued
+   * them under; one renumbered away is retired, any commit there kept
+   */
+  retireQueued?(
+    queued: Commit,
+    renumbered: readonly RenumberedVersion[],
+  ): void;
   compactedThrough?(
     namespace: string,
     partition: PartitionKey,
@@ -308,6 +316,7 @@ export async function flushOfflineEntries(
         );
         await port.recordOwnLanded?.(key, clock().getTime(), outcome.carry);
         await port.settle([key]);
+        port.retireQueued?.(entry.commit, outcome.renumbered);
         break;
       case "waiting":
         wait(entry, outcome.reason);

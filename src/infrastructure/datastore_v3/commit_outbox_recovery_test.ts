@@ -862,7 +862,13 @@ Deno.test("recoverCommitOutbox: an offline entry a cut-off flush landed is recor
       }),
     }));
     const recorded: { txnId: string; carry?: OfflineRebaseCarry }[] = [];
+    const retired: string[] = [];
     const port = {
+      retireQueued: (commit, versions) => {
+        for (const { name, from, to } of versions) {
+          retired.push(`${commit.txnId} ${name} ${from}->${to}`);
+        }
+      },
       partitionCommits: async (namespace, partition) =>
         await commitsOf(store, partition).then((commits) =>
           commits.filter((commit) => commit.namespace === namespace)
@@ -871,7 +877,10 @@ Deno.test("recoverCommitOutbox: an offline entry a cut-off flush landed is recor
         recorded.push({ txnId: key.txnId, carry });
         return Promise.resolve();
       },
-    } as Pick<OfflineFlushPort, "partitionCommits" | "recordOwnLanded">;
+    } as Pick<
+      OfflineFlushPort,
+      "partitionCommits" | "recordOwnLanded" | "retireQueued"
+    >;
     await store.raiseWriterFence(2);
     await outbox.recordFence(2);
     await recoverCommitOutbox(
@@ -898,6 +907,7 @@ Deno.test("recoverCommitOutbox: an offline entry a cut-off flush landed is recor
       version: 5,
       createdAt: "2026-10-15T09:00:00.000Z",
     }]);
+    assertEquals(retired, ["t-offline out 3->5"]);
   });
 });
 

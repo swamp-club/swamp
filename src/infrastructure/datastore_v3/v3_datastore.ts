@@ -32,6 +32,7 @@ import {
 import { ensureDirSync } from "@std/fs";
 import { createHash } from "node:crypto";
 import { basename, dirname, join, resolve } from "@std/path";
+import { dirname as posixDirname } from "@std/path/posix";
 import {
   CheckoutCopyAtRiskError,
   ReadModelApplyError,
@@ -84,6 +85,7 @@ import {
   type CommitOutbox,
   COMPACTED_TXN_RETENTION_MS,
   OUTBOX_RETRY_BOUND_MS,
+  type OutboxEntry,
 } from "../../domain/datastore_v3/commit_outbox.ts";
 import type {
   CommitStore,
@@ -235,6 +237,7 @@ import {
 import {
   type DroppedCommitsRepair,
   NOT_RELEASED,
+  type QueuedOverlay,
   READ_MODEL_STATE_FILE,
   type RecoveryEntry,
   SqliteReadModel,
@@ -815,6 +818,10 @@ export interface V3Datastore {
   droppedWork():
     | { readonly since: number; readonly openUnits: number }
     | undefined;
+  /** versions this process's flush landed under another number */
+  hasQueuedRetirements?(): boolean;
+  /** false when one could not be retired: the marker stays for the next command */
+  retireQueuedVersions?(signal?: AbortSignal): Promise<boolean>;
   /**
    * run only while this process holds a current writer lease; roots wait while
    * it runs
@@ -1006,6 +1013,124 @@ function offlineRefusalFor(partition: PartitionKey): Error {
   return new OfflineConfigEditError(offlineSubjectOf(partition));
 }
 
+/**
+ * the entries still queued for serve, oldest first, each with the keys a commit
+ * other than this checkout's own landed offline ones changed after its base
+ */
+async function queuedOverlayOf(
+  commitStore: Pick<SqliteCommitStore, "landedSeq" | "readPartition">,
+  outbox: SqliteCommitOutbox,
+  namespace: string,
+): Promise<QueuedOverlay[]> {
+  const listing = await outbox.entries();
+  const queued: OutboxEntry[] = [];
+  for (const entry of listing.entries) {
+    const { commit } = entry;
+    if (commit.namespace !== namespace || entry.abandonedAt !== undefined) {
+      continue;
+    }
+    if (entry.state !== undefined && entry.state !== "offline") continue;
+    if (
+      await commitStore.landedSeq(namespace, commit.partition, commit.txnId) !==
+        undefined
+    ) {
+      continue;
+    }
+    queued.push(entry);
+  }
+  // each partition is read once, from the oldest base its entries name
+  const oldest = new Map<string, OutboxEntry>();
+  for (const entry of queued) {
+    const key = entry.commit.partition.toString();
+    const seen = oldest.get(key);
+    if (seen === undefined || entry.base.seq < seen.base.seq) {
+      oldest.set(key, entry);
+    }
+  }
+  const histories = new Map<string, ForeignHistory | "all">();
+  for (const [key, entry] of oldest) {
+    histories.set(
+      key,
+      await foreignHistory(
+        commitStore,
+        outbox,
+        namespace,
+        entry.commit.partition,
+        entry.base.seq,
+      ),
+    );
+  }
+  return queued.map((entry) => {
+    const history = histories.get(entry.commit.partition.toString())!;
+    if (history === "all") return { commit: entry.commit, foreignKeys: "all" };
+    const keys = new Set<string>();
+    for (const commit of history) {
+      if (commit.seq <= entry.base.seq) continue;
+      for (const key of commit.keys) keys.add(key);
+    }
+    return { commit: entry.commit, foreignKeys: keys };
+  });
+}
+
+type ForeignHistory = readonly {
+  readonly seq: number;
+  readonly keys: readonly string[];
+}[];
+
+/** "all" when the partition's commits since the base cannot be read */
+async function foreignHistory(
+  commitStore: Pick<SqliteCommitStore, "readPartition">,
+  outbox: SqliteCommitOutbox,
+  namespace: string,
+  partition: PartitionKey,
+  baseSeq: number,
+): Promise<ForeignHistory | "all"> {
+  try {
+    const own = await outbox.landedOfflineTxnIds(
+      namespace,
+      partition.toString(),
+    );
+    const history: { seq: number; keys: string[] }[] = [];
+    for (let from = baseSeq + 1;;) {
+      const page = await commitStore.readPartition(
+        namespace,
+        partition,
+        from,
+        500,
+      );
+      if (page.length === 0) return history;
+      for (const { commit } of page) {
+        if (own.has(commit.txnId)) continue;
+        history.push({
+          seq: commit.seq,
+          keys: commit.ops.flatMap((op) =>
+            op.kind === "put" || op.kind === "tombstone"
+              ? [op.key.toString()]
+              : []
+          ),
+        });
+      }
+      from = page[page.length - 1].commit.seq + 1;
+    }
+  } catch {
+    return "all";
+  }
+}
+
+/** the version directory a model partition's data version is kept under */
+function queuedVersionDir(
+  partition: PartitionKey,
+  name: string,
+  version: number,
+): string | undefined {
+  const identity = partition.identity;
+  if (identity.kind !== "model") return undefined;
+  return posixDirname(
+    new ModelChanges(ModelType.create(identity.type), identity.id)
+      .dataKey(name, version, "raw").toString(),
+  );
+}
+
 export function offlineSubjectOf(partition: PartitionKey): string {
   const identity = partition.identity;
   switch (identity.kind) {
@@ -1131,6 +1256,7 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
             ? dropRunIndexEntries(repoDir, keys)
             : Promise.resolve(),
         writerInstance: writer.instance,
+        queuedOverlay: (ns) => queuedOverlayOf(commitStore, outbox, ns),
         // a commit this process sent, met while one of its units is open; a unit
         // that drops its work forgets the commits it sent, and a recovery's replay
         // never asks
@@ -1280,6 +1406,13 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
       },
     })
     : undefined;
+  const retiring: {
+    readonly namespace: string;
+    readonly partition: PartitionKey;
+    readonly name: string;
+    readonly version: number;
+    readonly dir: string;
+  }[] = [];
   // run by the outbox recovery under the writer hold, once serve is reachable
   const offlineFlushPort: OfflineFlushPort | undefined =
     serveSink !== undefined && serveCatchUp !== undefined
@@ -1371,6 +1504,21 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         markSentMaybe: (key, at) => outbox.markSentMaybe(key, at),
         heldLease: (_ns, partition) =>
           heldServeLeaseOf(serve!.root, partition)?.leaseId,
+        // retired at teardown, once the landing is applied
+        retireQueued: (queued, renumbered) => {
+          for (const { name, from, to } of renumbered) {
+            if (from === to) continue;
+            const dir = queuedVersionDir(queued.partition, name, from);
+            if (dir === undefined) continue;
+            retiring.push({
+              namespace: queued.namespace,
+              partition: queued.partition,
+              name,
+              version: from,
+              dir,
+            });
+          }
+        },
         compactedThrough: async (ns, partition) => {
           try {
             await commitStore.readPartition(ns, partition, 1, 1);
@@ -1941,6 +2089,37 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
       return units.droppedSince === undefined
         ? undefined
         : { since: units.droppedSince, openUnits: units.open };
+    },
+    hasQueuedRetirements: () => retiring.length > 0,
+    async retireQueuedVersions(signal) {
+      const stop = signal ?? lifetime.signal;
+      let all = true;
+      for (const due of retiring.splice(0)) {
+        try {
+          if (
+            await outbox.holdsQueuedVersion(
+              due.namespace,
+              due.partition.toString(),
+              due.name,
+              due.version,
+            )
+          ) {
+            continue;
+          }
+          await readModel.retireQueuedVersion(
+            due.namespace,
+            due.partition,
+            due,
+            { admits, signal: stop },
+          );
+        } catch (error) {
+          if (stop.aborted) throw error;
+          all = false;
+          logger
+            .debug`Retiring ${due.dir}, renumbered when its offline write landed, failed: ${error}`;
+        }
+      }
+      return all;
     },
     async recoverDroppedWork(signal) {
       const since = units.droppedSince;

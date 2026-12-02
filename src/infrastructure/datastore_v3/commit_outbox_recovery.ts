@@ -680,11 +680,11 @@ async function recordLandedOffline(
     commit.namespace,
     commit.partition,
   )).find((candidate) => candidate.txnId === commit.txnId);
-  await port.recordOwnLanded(
-    outboxKeyOf(commit),
-    at,
-    landed === undefined ? undefined : carryOfLanded(commit, landed),
-  );
+  const carry = landed === undefined
+    ? undefined
+    : carryOfLanded(commit, landed);
+  await port.recordOwnLanded(outboxKeyOf(commit), at, carry);
+  if (carry !== undefined) port.retireQueued?.(commit, carry.versions);
 }
 
 async function settleDiscarded(
