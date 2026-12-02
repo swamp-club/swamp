@@ -903,7 +903,10 @@ export class ModelResolver {
       const wanted = (data: Data): boolean => {
         const kind = data.tags["type"];
         if (kind === "resource") {
-          return read.resource && isTextContentType(data.contentType);
+          if (!isTextContentType(data.contentType)) return false;
+          const spec = data.tags["specName"] ?? data.name;
+          return read.allResources || read.resourceSpecs.has(spec) ||
+            (read.resourceInstances.get(spec)?.has(data.name) ?? false);
         }
         if (kind === "file") {
           return read.allFiles ||
@@ -913,16 +916,44 @@ export class ModelResolver {
       };
       const changed: ChangedItem[] = [];
       for (const { modelType, modelId } of coords) {
+        const base = `${modelType.normalized}/${modelId}`;
         const keys = [
-          ...(read.resource ? ["resource"] : []),
+          ...(read.allResources ? ["resource"] : []),
           ...(read.allFiles ? ["file"] : []),
           ...[...read.fileSpecs].map((spec) => `file:${spec}`),
-        ].map((k) => `${modelType.normalized}/${modelId}/${k}`);
+        ].map((k) => `${base}/${k}`);
         const covered = (key: string) =>
           state.ensured.has(key) ||
           (key.includes("/file:") &&
             state.ensured.has(key.replace(/\/file:.*$/, "/file")));
-        if (keys.every(covered)) continue;
+        // JSON-encoded so a name holding a separator cannot collide
+        const resourceKeys: { key: string; coveredBy: string[] }[] = [];
+        if (!read.allResources) {
+          const whole = `${base}/resource`;
+          for (const spec of read.resourceSpecs) {
+            resourceKeys.push({
+              key: `${whole}:${JSON.stringify([spec])}`,
+              coveredBy: [whole],
+            });
+          }
+          for (const [spec, instances] of read.resourceInstances) {
+            const specKey = `${whole}:${JSON.stringify([spec])}`;
+            for (const instance of instances) {
+              resourceKeys.push({
+                key: `${whole}:${JSON.stringify([spec, instance])}`,
+                coveredBy: [whole, specKey],
+              });
+            }
+          }
+        }
+        const resourceCovered = ({ key, coveredBy }: {
+          key: string;
+          coveredBy: string[];
+        }) =>
+          state.ensured.has(key) || coveredBy.some((k) => state.ensured.has(k));
+        if (keys.every(covered) && resourceKeys.every(resourceCovered)) {
+          continue;
+        }
         for (const data of await dataRepo.findAllForModel(modelType, modelId)) {
           if (data.isRenamed || !wanted(data)) continue;
           const contentPath = dataRepo.getContentPath(
@@ -968,6 +999,7 @@ export class ModelResolver {
           }
         }
         for (const key of keys) state.ensured.add(key);
+        for (const { key } of resourceKeys) state.ensured.add(key);
       }
       if (changed.length > 0) state.refreshers.get(ref)?.(changed);
     }

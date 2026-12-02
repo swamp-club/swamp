@@ -19,9 +19,11 @@
 
 import { assertEquals } from "@std/assert";
 import fc from "fast-check";
+import { CelEvaluator } from "../../infrastructure/cel/cel_evaluator.ts";
 import {
   analyzeExpression,
   MODEL_SCOPED_DATA_ACCESSORS,
+  type SyncDataRead,
 } from "./expression_references.ts";
 
 const modelName = fc.stringMatching(/^[a-z][a-z0-9]{0,6}(-[a-z0-9]{1,4})?$/);
@@ -86,5 +88,103 @@ Deno.test("analyzeExpression: hyphenated dot access and bracket access agree", (
       assertEquals([...dot.dataTargets], [name]);
       assertEquals([...bracket.dataTargets], [name]);
     }),
+  );
+});
+
+type ResourceMap = Record<
+  string,
+  Record<string, { attributes: { v: number } }>
+>;
+
+const specKey = fc.constantFrom("a", "b", "c");
+const instanceKey = fc.constantFrom("x", "y", "z");
+const resourceMap: fc.Arbitrary<ResourceMap> = fc.dictionary(
+  specKey,
+  fc.dictionary(
+    instanceKey,
+    fc.integer({ min: 0, max: 99 }).map((v) => ({ attributes: { v } })),
+  ),
+);
+
+const R = "model.big.resource";
+const selectionExpression: fc.Arbitrary<string> = fc.oneof(
+  fc.tuple(specKey, instanceKey).map(([s, i]) => `${R}.${s}.${i}.attributes.v`),
+  fc.tuple(specKey, instanceKey).map(([s, i]) =>
+    `${R}["${s}"]["${i}"].attributes.v`
+  ),
+  fc.tuple(specKey, instanceKey).map(([s, i]) =>
+    `${R}[?"${s}"][?"${i}"].?attributes.?v.orValue(-1)`
+  ),
+  fc.tuple(specKey, instanceKey).map(([s, i]) =>
+    `${R}["${s}"][["${i}"][0]].attributes.v`
+  ),
+  fc.tuple(specKey, instanceKey).map(([s, i]) =>
+    `${R}[["${s}"][0]]["${i}"].attributes.v`
+  ),
+  specKey.map((s) => `${R}["${s}"].map(k, ${R}["${s}"][k].attributes.v)`),
+  specKey.map((s) => `${R}.${s}.map(k, ${R}.${s}[k].attributes.v)`),
+  fc.constant(`${R}.map(s, ${R}[s].map(k, ${R}[s][k].attributes.v))`),
+  fc.tuple(specKey, instanceKey).map(([s, i]) =>
+    `cel.bind(r, ${R}["${s}"], r["${i}"].attributes.v)`
+  ),
+  specKey.map((s) => `cel.bind(r, ${R}, r["${s}"].x.attributes.v)`),
+  fc.tuple(specKey, instanceKey).map(([s, i]) => `"${i}" in ${R}["${s}"]`),
+  specKey.map((s) => `has(${R}.${s})`),
+  fc.constant(`${R}.size()`),
+  fc.tuple(specKey, instanceKey).map(([s, i]) =>
+    `[${R}["${s}"]["${i}"]][0].attributes.v`
+  ),
+);
+const expression = fc.array(selectionExpression, {
+  minLength: 1,
+  maxLength: 3,
+}).map((parts) => `[${parts.join(", ")}]`);
+
+/** what a lazy datastore holds when only the read set was downloaded */
+function downloadedOnly(
+  map: ResourceMap,
+  read: SyncDataRead | undefined,
+): ResourceMap {
+  const pruned: ResourceMap = {};
+  for (const [spec, instances] of Object.entries(map)) {
+    pruned[spec] = {};
+    for (const [instance, record] of Object.entries(instances)) {
+      const kept = read !== undefined && (read.allResources ||
+        read.resourceSpecs.has(spec) ||
+        (read.resourceInstances.get(spec)?.has(instance) ?? false));
+      pruned[spec][instance] = kept
+        ? record
+        : { attributes: {} as { v: number } };
+    }
+  }
+  return pruned;
+}
+
+async function outcome(
+  evaluator: CelEvaluator,
+  cel: string,
+  resource: ResourceMap,
+): Promise<unknown> {
+  try {
+    return await evaluator.evaluateAsync(cel, {
+      model: { big: { resource } },
+    });
+  } catch (error) {
+    return { failed: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+Deno.test("analyzeExpression: an expression reads the same with only its resource read set downloaded", async () => {
+  const evaluator = new CelEvaluator();
+  await fc.assert(
+    fc.asyncProperty(resourceMap, expression, async (map, cel) => {
+      const read = analyzeExpression(cel).syncDataReads.get("big");
+      assertEquals(
+        await outcome(evaluator, cel, downloadedOnly(map, read)),
+        await outcome(evaluator, cel, map),
+        cel,
+      );
+    }),
+    { numRuns: 300 },
   );
 });
