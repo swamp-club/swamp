@@ -2446,7 +2446,7 @@ export class SqliteReadModel implements ReadModel {
         // a reprojected name's marker must name a version its files still hold
         if (queued !== undefined) {
           for (const name of scope.names()) {
-            scope.addKeyToCheck(
+            scope.addMarkerToCheck(
               name.namespace,
               `${dataNamePrefix(name)}/latest`,
             );
