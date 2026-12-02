@@ -57,14 +57,14 @@ export interface MintedProof {
 export async function mintTestProof(
   key: TestSigningKey,
   apiKey: string,
-  options: { iat: number; exp?: number; sub?: string },
+  options: { iat: number; exp?: number; sub?: string; scopes?: string[] },
 ): Promise<MintedProof> {
   const payload: Record<string, unknown> = {
     fpr: await computeProofFingerprint(apiKey),
     iat: options.iat,
     kid: key.publicKey.kid,
     org: [],
-    scopes: [],
+    scopes: options.scopes ?? [],
     sub: options.sub ?? "test-user",
   };
   if (options.exp !== undefined) payload.exp = options.exp;

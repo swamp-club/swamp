@@ -218,6 +218,7 @@ import {
   createAuthGateDeps,
   runAuthGate,
 } from "./auth_gate.ts";
+import { resolveCollectiveTokenScopes } from "./collective_token_scopes.ts";
 import {
   beginAuthGateSession,
   endAuthGateSession,
@@ -2550,24 +2551,17 @@ async function runInvocation(
         if (creds.apiKey) setCollectiveToken(creds.apiKey);
         if (isCollectiveToken()) {
           const scopeFingerprint = await keyFingerprint(creds.apiKey);
-          const cachedScopes = await authRepo.loadScopeCache(scopeFingerprint);
-          if (cachedScopes) {
-            setAuthScopes(cachedScopes);
-          } else {
-            const response = await gateWhoamiOr(
-              gateOutcome,
-              creds.serverUrl,
-              creds.apiKey,
-            );
-            if (response.authenticated) {
-              setAuthScopes(response.scopes);
-              if (response.scopes && configDirOwned) {
-                await authRepo.saveScopeCache(
-                  scopeFingerprint,
-                  response.scopes,
-                );
-              }
-            }
+          const { scopes, fromLiveAnswer } = await resolveCollectiveTokenScopes(
+            {
+              loadScopeCache: () => authRepo.loadScopeCache(scopeFingerprint),
+              whoami: () =>
+                gateWhoamiOr(gateOutcome, creds.serverUrl, creds.apiKey),
+              gate: gateOutcome,
+            },
+          );
+          setAuthScopes(scopes);
+          if (fromLiveAnswer && scopes && configDirOwned) {
+            await authRepo.saveScopeCache(scopeFingerprint, scopes);
           }
         } else if (!creds.username) {
           const response = await gateWhoamiOr(

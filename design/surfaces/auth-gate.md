@@ -329,6 +329,16 @@ every run can make: such a process does not save the scope or identity cache,
 does not create `identity.json`, and does not update the autoupdate
 preferences.
 
+## Collective token scopes
+
+A collective token's scopes come from `scope_cache.json` while it is under an
+hour old, else from whoami. When the gate passed offline on a valid proof for
+the key, or whoami fails after a pass on one, the scopes signed into that proof
+are used instead, so a serve can start offline on its cached verification. They
+are trusted for as long as the gate trusts the proof, and never written to the
+scope cache. Without such a proof, a command that needs a scope fails with
+`scope_unverified` when whoami cannot be reached.
+
 ## Telemetry
 
 `invocationContext.authMode` records how a run got through:
