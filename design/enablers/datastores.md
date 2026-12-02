@@ -9834,8 +9834,22 @@ whose ops the caller may read; the recorder notes such a commit
 it was built at. When serve folds past it, a template used within 24 h is
 built again, and any other is dropped.
 
+**Versions.** A template is served only as an immutable version: one artifact
+with the transcript recorded up to when it was written, which covers all it
+holds, never changed once made. A refresh writes a new version and makes it
+the template's current one; matching, the match cache, the manifest and each
+part request all work on one version, so a caller judged by a transcript is
+sent exactly that version's files. A part names its artifact, and serve answers
+it from that version or with 410, never another version's files. A retired
+version's files go once no part download holds them. On Windows a file a
+download still reads cannot be removed, so a retired version's files may stay
+until serve next starts and clears the templates; they are not counted against
+the budget meanwhile.
+
 **Artifact.** Between joins a template follows the feed every 60 s and
-writes a new artifact once it moved 200 commits. An artifact has four gzip
+writes a new artifact once it moved 200 commits, or whenever serve folded past
+the artifact's cursor: a member reads on from that cursor, so a version is
+offered only while serve still holds it. An artifact has four gzip
 parts, each copied through a second connection (`ATTACH`, and so `VACUUM
 INTO`, is refused under granular permissions): the copy's commits.db (read
 under its gate), the read model, the catalog, and `files`, a framed stream of
