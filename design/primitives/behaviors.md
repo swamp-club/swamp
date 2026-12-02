@@ -587,7 +587,8 @@ fail this way rather than hang. The lock comes from the `nestedRunLock` the
 run's `ModelInvocationService` is built with;
 `integration/model_lock_scope_rules_test.ts` pins the sites that supply it. In a
 child `swamp` process the call chain does not reach the parent's, so a nested
-run on a behavior the parent run holds is refused (see "Per-behavior acquires in
+run on a behavior the parent run holds is refused when that run waits for the
+child (see "Per-behavior acquires in
 a child" in [datastores](../enablers/datastores.md)).
 
 **Depth and cycle limits:** At most 10 levels deep, matching workflow nesting.

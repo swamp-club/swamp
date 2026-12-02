@@ -26,6 +26,7 @@ import {
   LockHolderMarker,
   MAX_FORWARDED_LOCK_TOKENS_LENGTH,
   SWAMP_LOCK_ANCESTOR_PIDS,
+  SWAMP_LOCK_AWAITED_NONCES,
   SWAMP_LOCK_HOLDER_TOKENS,
   withRemoteLockHolder,
 } from "./lock_holder_marker.ts";
@@ -40,6 +41,7 @@ function envStore(env: Record<string, string>): LockHolderEnvStore {
     set: (key: string, value: string) => {
       values.set(key, value);
     },
+    delete: (key: string) => void values.delete(key),
   };
 }
 
@@ -216,6 +218,7 @@ function envWith(tokens?: string): LockHolderEnvStore {
   return {
     get: (key: string) => key === SWAMP_LOCK_HOLDER_TOKENS ? tokens : undefined,
     set: () => {},
+    delete: () => {},
   };
 }
 
@@ -356,42 +359,32 @@ Deno.test("LockHolderMarker property: a scope reclaims exactly when its live han
   );
 });
 
-Deno.test("LockHolderMarker.heldForStartingRun property: only a handed-down nonce, or a marked lock of an ancestor on this host, is proof", () => {
+Deno.test("LockHolderMarker.awaitedLockIds property: a nonce is awaited exactly when handed down as such, whatever pids and tokens say", () => {
   fc.assert(
     fc.property(
-      fc.uniqueArray(pidArb, { minLength: 1, maxLength: 6 }),
+      fc.uniqueArray(pidArb, { maxLength: 6 }),
       fc.array(
         fc.tuple(pidArb, fc.array(nonceArb, { maxLength: 4 })),
         { maxLength: 4 },
       ),
-      fc.nat(),
-      fc.option(fc.constantFrom(HOST, "host-b"), { nil: undefined }),
-      fc.option(nonceArb, { nil: undefined }),
-      fc.option(fc.boolean(), { nil: undefined }),
-      (chain, entries, pick, lockHost, freshNonce, heldForProcess) => {
-        const handedDown = entries.flatMap(([, nonces]) => nonces);
-        const nonces = [freshNonce, ...handedDown];
-        const lock = {
-          pid: chain[pick % chain.length],
-          hostname: lockHost,
-          nonce: nonces[pick % nonces.length],
-          heldForProcess,
-        };
+      fc.uniqueArray(nonceArb, { maxLength: 8 }),
+      nonceArb,
+      (chain, entries, awaited, nonce) => {
         const marker = new LockHolderMarker(
           envStore({
             [SWAMP_LOCK_ANCESTOR_PIDS]: chain.join(","),
             [SWAMP_LOCK_HOLDER_TOKENS]: entries
               .map(([pid, listed]) => `${pid}:${listed.join("+")}`).join(","),
+            [SWAMP_LOCK_AWAITED_NONCES]: awaited.join("+"),
           }),
           CHILD_PID,
           () => HOST,
         );
-
-        const byNonce = lock.nonce !== undefined &&
-          handedDown.includes(lock.nonce);
-        const byMark = heldForProcess === true && lockHost === HOST &&
-          marker.lockRelation()(lock) === "ancestor";
-        assertEquals(marker.heldForStartingRun()(lock), byNonce || byMark);
+        assertEquals(
+          marker.awaitedLockIds().has(nonce),
+          awaited.includes(nonce),
+        );
+        assertEquals(marker.awaitedLockIds(), new Set(awaited));
       },
     ),
   );

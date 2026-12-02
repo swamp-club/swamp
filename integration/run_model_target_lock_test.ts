@@ -462,7 +462,7 @@ Deno.test("runModel: in a child swamp, a target the parent run holds fails with 
     const events = await withMockedEnv(
       {
         SWAMP_LOCK_ANCESTOR_PIDS: String(Deno.ppid),
-        SWAMP_LOCK_HOLDER_TOKENS: `${Deno.ppid}:handed-down`,
+        SWAMP_LOCK_AWAITED_NONCES: "handed-down",
       },
       () => runLocked(fx, callerType, caller, "go"),
     );

@@ -24,11 +24,13 @@
  */
 
 import { assertEquals } from "@std/assert";
+import { join } from "@std/path";
 import {
   assertPinnedSet,
   isCommentLine,
   productionSourceFiles,
   repoRelative,
+  ROOT,
   SRC_DIR,
 } from "./arch_fitness_helpers.ts";
 
@@ -243,26 +245,73 @@ Deno.test("every site that starts a method run hands its nested runs a target lo
   assertEquals(unlocked, [], "these sites must pass nestedRunLock");
 });
 
+function replacesDenoCommand(source: string): boolean {
+  const code = source.split("\n").filter((line) => !isCommentLine(line))
+    .join("\n");
+  const member = String.raw`(?:\.\s*Command|\[\s*["']Command["']\s*\])`;
+  return [
+    String.raw`\bDeno(?:\s+as\s+[^;=]*?\))?\s*${member}\s*=(?![=>])`,
+    String.raw`\bdefineProperty\(\s*Deno\s*,\s*["']Command["']`,
+    String.raw`\bObject\.assign\(\s*Deno\b[^;]*\bCommand\b`,
+  ].some((pattern) => new RegExp(pattern).test(code));
+}
+
+Deno.test("replacesDenoCommand: finds each way to replace it, and no plain use", () => {
+  for (
+    const source of [
+      "Deno.Command = X;",
+      'Deno["Command"] = X;',
+      "(Deno as { Command: unknown }).Command = X;",
+      'Object.defineProperty(Deno, "Command", {});',
+      "Object.assign(Deno, { Command: X });",
+    ]
+  ) {
+    assertEquals(replacesDenoCommand(source), true, source);
+  }
+  for (
+    const source of [
+      'const command = new Deno.Command("git");',
+      "const make = (c: typeof Deno.Command) => c;",
+      "if (Deno.Command === X) {}",
+      "// Deno.Command = X;",
+      'Object.defineProperty(Deno, "env", {});',
+    ]
+  ) {
+    assertEquals(replacesDenoCommand(source), false, source);
+  }
+});
+
 /**
- * a process that runs several things at once would refuse a child on a lock a
- * sibling run is about to release
+ * a child told that a run waits for it is refused on that run's locks, so only
+ * a start that waits may tell it
  */
-Deno.test("only swamp behavior run marks its lock as held for its process", async () => {
-  const sites: string[] = [];
+Deno.test("only the awaited Command and the marker tell a child its run waits for it", async () => {
+  const callers: string[] = [];
+  const replacers: string[] = [];
+  const files = [join(ROOT, "main.ts")];
   for await (const filePath of productionSourceFiles(SRC_DIR)) {
-    const site = repoRelative(filePath);
-    const code = (await Deno.readTextFile(filePath)).split("\n")
-      .filter((line) => !isCommentLine(line)).join("\n");
-    for (const [, value] of code.matchAll(/\bheldForProcess:\s*([^,;\n}]+)/g)) {
-      if (value !== "boolean" && value !== "options?.heldForProcess") {
-        sites.push(`${site}: ${value}`.trim());
-      }
+    files.push(filePath);
+  }
+  for (const filePath of files) {
+    const source = await Deno.readTextFile(filePath);
+    if (callCount(source, "awaitedChildEnv") > 0) {
+      callers.push(repoRelative(filePath));
     }
+    if (replacesDenoCommand(source)) replacers.push(repoRelative(filePath));
   }
   assertPinnedSet(
-    sites.sort(),
-    ["src/cli/commands/model_method_run.ts: true"],
-    "sites that take a lock with heldForProcess",
-    "Only a process whose one run holds the lock until it exits may set it.",
+    callers.sort(),
+    [
+      "src/domain/datastore/lock_holder_marker.ts",
+      "src/infrastructure/process/awaited_command.ts",
+    ],
+    "files that call awaitedChildEnv",
+    "Only a start whose caller waits for the child may use it.",
+  );
+  assertPinnedSet(
+    replacers.sort(),
+    ["main.ts"],
+    "files that replace Deno.Command",
+    "Tests run runCli in process, so only the entry point may replace it.",
   );
 });

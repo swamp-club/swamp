@@ -1395,7 +1395,8 @@ credential.
 - `SWAMP_LOCK_HOLDER_PID`, `SWAMP_LOCK_ANCESTOR_PIDS` and
   `SWAMP_LOCK_HOLDER_TOKENS` tell the nested swamp which per-behavior locks its
   parent and every swamp above it hold for the run that started it: a structural
-  command skips them, and a per-behavior acquire is refused rather than left
+  command skips them. A shell step also sets `SWAMP_LOCK_AWAITED_NONCES` for its
+  command, so a per-behavior acquire under it is refused rather than left
   waiting ([datastores](datastores.md), "Parent-Process Lock Awareness").
 
 `SWAMP_API_KEY`, `SWAMP_API_KEY_FILE`, `SWAMP_SIGNIN_TOKEN` and every other

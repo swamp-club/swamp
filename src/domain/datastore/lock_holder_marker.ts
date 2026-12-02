@@ -40,6 +40,13 @@ export const SWAMP_LOCK_ANCESTOR_PIDS = "SWAMP_LOCK_ANCESTOR_PIDS";
  */
 export const SWAMP_LOCK_HOLDER_TOKENS = "SWAMP_LOCK_HOLDER_TOKENS";
 
+/**
+ * nonces of locks whose run is waiting for the child, as <nonce>+<nonce>: proof
+ * the child would wait on a run that waits on it. Set per spawn and removed on
+ * capture, so neither a child nobody waits for nor a copied env carries it
+ */
+export const SWAMP_LOCK_AWAITED_NONCES = "SWAMP_LOCK_AWAITED_NONCES";
+
 export const MAX_LOCK_ANCESTORS = 64;
 
 export const MAX_LOCK_NONCE_LENGTH = 128;
@@ -64,13 +71,15 @@ export const MAX_REMOTE_LOCK_IDS = 256;
 
 export const MAX_FORWARDED_LOCK_TOKENS_LENGTH = 16_384;
 
-export type LockHolderEnvStore = Pick<typeof Deno.env, "get" | "set">;
+export type LockHolderEnvStore = Pick<
+  typeof Deno.env,
+  "get" | "set" | "delete"
+>;
 
 export interface LockOwner {
   readonly pid?: number;
   readonly hostname?: string;
   readonly nonce?: string;
-  readonly heldForProcess?: boolean;
 }
 
 /**
@@ -138,6 +147,7 @@ interface Inherited {
   readonly holder: string | undefined;
   readonly ancestors: string | undefined;
   readonly tokens: string | undefined;
+  readonly awaited: string | undefined;
 }
 
 /**
@@ -172,6 +182,9 @@ export class LockHolderMarker {
     const chain = [...inheritedChain(inherited, this.pid), this.pid]
       .slice(-MAX_LOCK_ANCESTORS);
     this.env.set(SWAMP_LOCK_ANCESTOR_PIDS, chain.join(","));
+    if (inherited.awaited !== undefined) {
+      this.env.delete(SWAMP_LOCK_AWAITED_NONCES);
+    }
   }
 
   /**
@@ -229,7 +242,10 @@ export class LockHolderMarker {
   async beginChildHandOff(): Promise<LockHandOff<Record<string, string>>> {
     const scope = this.#held.getStore();
     const end = await this.#begin(scope);
-    return { lent: this.#childLockEnv(scope), end };
+    return {
+      lent: { ...this.#childLockEnv(scope), ...this.#awaitedChildEnv(scope) },
+      end,
+    };
   }
 
   remoteHandOff(): RemoteHandOffSource {
@@ -333,6 +349,18 @@ export class LockHolderMarker {
     return this.#childLockEnv(this.#held.getStore());
   }
 
+  /** only for a child the method waits for; a fire-and-forget one gets none */
+  awaitedChildEnv(): Record<string, string> {
+    return this.#awaitedChildEnv(this.#held.getStore());
+  }
+
+  #awaitedChildEnv(scope: HeldScope | undefined): Record<string, string> {
+    const nonces = new Set([...this.awaitedLockIds(), ...heldIn(scope)]);
+    return nonces.size === 0
+      ? {}
+      : { [SWAMP_LOCK_AWAITED_NONCES]: formatNonces(nonces) };
+  }
+
   #childLockEnv(scope: HeldScope | undefined): Record<string, string> {
     const entries = parseTokens(this.#inheritedOrLive().tokens);
     if (scope !== undefined) {
@@ -400,22 +428,11 @@ export class LockHolderMarker {
   }
 
   /**
-   * ancestor alone is no proof: on the pid it also matches a lock a sibling run
-   * of that process holds and will release while this process still runs
+   * the locks whose run waits for this process; the ancestor pids and the tokens
+   * cannot say, since they also reach a child its method never waits for
    */
-  heldForStartingRun(): (lock: LockOwner) => boolean {
-    const relationTo = this.lockRelation();
-    const handedDown = this.inheritedLockIds();
-    const host = this.host();
-    return (lock) =>
-      relationTo(lock) === "ancestor" &&
-      ((lock.nonce !== undefined && handedDown.has(lock.nonce)) ||
-        (lock.heldForProcess === true && lock.hostname === host));
-  }
-
-  /** false for a swamp no other swamp started, which can skip any lock check */
-  hasInheritedLocks(): boolean {
-    return this.ancestorPids().size > 0 || this.inheritedLockIds().size > 0;
+  awaitedLockIds(): ReadonlySet<string> {
+    return parseNonces(this.#inheritedOrLive().awaited);
   }
 
   /**
@@ -435,6 +452,7 @@ export class LockHolderMarker {
       holder: this.env.get(SWAMP_LOCK_HOLDER_PID),
       ancestors: this.env.get(SWAMP_LOCK_ANCESTOR_PIDS),
       tokens: this.env.get(SWAMP_LOCK_HOLDER_TOKENS),
+      awaited: this.env.get(SWAMP_LOCK_AWAITED_NONCES),
     };
   }
 }
@@ -466,17 +484,20 @@ export function withRemoteLockHolder(
   // drops this pid no later than the tokens do, and the lock is then waited on
   tokens.delete(pid);
   tokens.set(pid, listed);
-  if (holder.hostname !== host) {
-    return { ...env, [SWAMP_LOCK_HOLDER_TOKENS]: formatTokens(tokens) };
-  }
+  // the step waits for its runner on whichever host it runs
+  const lent = {
+    ...env,
+    [SWAMP_LOCK_HOLDER_TOKENS]: formatTokens(tokens),
+    [SWAMP_LOCK_AWAITED_NONCES]: formatNonces(nonces),
+  };
+  if (holder.hostname !== host) return lent;
   const chain = (env[SWAMP_LOCK_ANCESTOR_PIDS] ?? "").split(",")
     .map(parsePid)
     .filter((entry): entry is number => entry !== undefined && entry !== pid);
   return {
-    ...env,
+    ...lent,
     [SWAMP_LOCK_ANCESTOR_PIDS]: [pid, ...chain.slice(-(MAX_LOCK_ANCESTORS - 1))]
       .join(","),
-    [SWAMP_LOCK_HOLDER_TOKENS]: formatTokens(tokens),
   };
 }
 
@@ -532,6 +553,17 @@ function formatTokens(entries: Map<number, Set<string>>): string {
   return [...entries].slice(-MAX_LOCK_ANCESTORS)
     .map(([pid, nonces]) => `${pid}:${[...nonces].join("+")}`)
     .join(",");
+}
+
+function parseNonces(value: string | undefined): Set<string> {
+  return new Set(
+    (value ?? "").split("+").filter((nonce) => LOCK_NONCE_PATTERN.test(nonce))
+      .slice(-MAX_REMOTE_LOCK_IDS),
+  );
+}
+
+function formatNonces(nonces: Iterable<string>): string {
+  return [...nonces].slice(-MAX_REMOTE_LOCK_IDS).join("+");
 }
 
 function parsePid(value: string): number | undefined {

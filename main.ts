@@ -23,6 +23,8 @@
 // before main()'s body runs. See tls_trust_bootstrap.ts for the full rationale.
 import "./src/infrastructure/runtime/tls_trust_bootstrap.ts";
 import { runCli } from "./src/cli/mod.ts";
+import { awaitedCommand } from "./src/infrastructure/process/awaited_command.ts";
+import { processLockHolderMarker } from "./src/domain/datastore/lock_holder_marker.ts";
 import { initializeLogging } from "./src/infrastructure/logging/logger.ts";
 import {
   exitCodeForError,
@@ -78,6 +80,7 @@ if (import.meta.main) {
   // The dispatch runner's stdout is an RPC frame stream; nothing, including
   // a console span exporter, may print there.
   if (isDispatchRunnerInvocation(Deno.args)) redirectConsoleToStderr();
+  Deno.Command = awaitedCommand(Deno.Command, processLockHolderMarker);
   const parentCtx = await initTracing();
   await initExecutionMetrics();
   // Set on the error path; the exit waits until telemetry has drained, so a

@@ -108,6 +108,9 @@ function childRelations(
     set: (key, value) => {
       values.set(key, value);
     },
+    delete: (key) => {
+      values.delete(key);
+    },
   };
   const child = childHost === undefined
     ? new LockHolderMarker(store, 1)
@@ -218,6 +221,9 @@ function nestedEnvOnWorker(
     get: (key) => runnerEnv.get(key),
     set: (key, value) => {
       runnerEnv.set(key, value);
+    },
+    delete: (key) => {
+      runnerEnv.delete(key);
     },
   }, workerPid + 1);
   runner.publish();
@@ -430,6 +436,9 @@ Deno.test("nested lock holder tokens: a child of a run requested through --serve
           get: (key) => clientValues.get(key),
           set: (key, value) => {
             clientValues.set(key, value);
+          },
+          delete: (key) => {
+            clientValues.delete(key);
           },
         }, 1);
         client.publish();

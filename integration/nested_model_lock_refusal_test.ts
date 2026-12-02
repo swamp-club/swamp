@@ -33,6 +33,7 @@ import {
   datastoreGlobalLockOptions,
   explainLockTimeout,
   type LockProgressWriter,
+  type ModelLockResult,
   refuseLocksOfStartingRun,
   resolveDatastoreForRepo,
   runUnderModelLocks,
@@ -54,6 +55,7 @@ import {
   LockHolderMarker,
   processLockHolderMarker,
   SWAMP_LOCK_ANCESTOR_PIDS,
+  SWAMP_LOCK_AWAITED_NONCES,
   SWAMP_LOCK_HOLDER_PID,
   SWAMP_LOCK_HOLDER_TOKENS,
 } from "../src/domain/datastore/lock_holder_marker.ts";
@@ -79,7 +81,6 @@ interface Fixture {
 
 async function withFixture(
   fn: (fixture: Fixture) => Promise<void>,
-  lockTimeoutMs = 60_000,
 ): Promise<void> {
   const dir = await Deno.makeTempDir({ prefix: "swamp-nested-refusal-" });
   try {
@@ -92,7 +93,8 @@ async function withFixture(
       [SWAMP_LOCK_ANCESTOR_PIDS]: undefined,
       [SWAMP_LOCK_HOLDER_PID]: undefined,
       [SWAMP_LOCK_HOLDER_TOKENS]: undefined,
-      [LOCK_TIMEOUT_ENV_VAR]: String(lockTimeoutMs),
+      [SWAMP_LOCK_AWAITED_NONCES]: undefined,
+      [LOCK_TIMEOUT_ENV_VAR]: undefined,
     }, async () => {
       const { datastoreConfig } = await resolveDatastoreForRepo(dir);
       if (isCustomDatastoreConfig(datastoreConfig)) {
@@ -118,19 +120,28 @@ function childMarker(env: Record<string, string>): LockHolderMarker {
     set: (key, value) => {
       values.set(key, value);
     },
+    delete: (key) => {
+      values.delete(key);
+    },
   }, CHILD_PID);
   marker.publish();
   return marker;
 }
 
-/** the env a child gets from an extension's own Deno.Command */
 const rawChildEnv = { [SWAMP_LOCK_ANCESTOR_PIDS]: String(Deno.pid) };
+
+async function awaitedEnv(held: ModelLockResult) {
+  const awaited = await runUnderModelLocks(
+    held,
+    () => Promise.resolve(processLockHolderMarker.awaitedChildEnv()),
+  );
+  return { ...rawChildEnv, ...awaited };
+}
 
 function acquireAsChild(
   fx: Fixture,
   models: Array<{ modelType: string; modelId: string; name?: string }>,
-  lockHolderMarker: LockHolderMarker,
-  signal?: AbortSignal,
+  lockHolderMarker: Pick<LockHolderMarker, "awaitedLockIds" | "lockRelation">,
 ) {
   return acquireModelLocks(
     fx.config,
@@ -139,15 +150,11 @@ function acquireAsChild(
     undefined,
     undefined,
     quiet,
-    { lockHolderMarker, signal },
+    { lockHolderMarker },
   );
 }
 
-function hold(
-  fx: Fixture,
-  modelId: string,
-  options: { heldForProcess?: boolean } = {},
-) {
+function hold(fx: Fixture, modelId: string) {
   return acquireModelLocks(
     fx.config,
     [{ modelType: TYPE, modelId }],
@@ -155,17 +162,24 @@ function hold(
     undefined,
     undefined,
     quiet,
-    options,
   );
 }
 
-async function assertWaits(
+/** only around the wait under test: setup takes locks that must not time out */
+function withShortWait<T>(fn: () => Promise<T>): Promise<T> {
+  return withMockedEnv({ [LOCK_TIMEOUT_ENV_VAR]: "50" }, fn);
+}
+
+function assertWaits(
   fx: Fixture,
   modelId: string,
   marker: LockHolderMarker,
-): Promise<void> {
-  await assertRejects(
-    () => acquireAsChild(fx, [{ modelType: TYPE, modelId }], marker),
+): Promise<LockTimeoutError> {
+  return assertRejects(
+    () =>
+      withShortWait(() =>
+        acquireAsChild(fx, [{ modelType: TYPE, modelId }], marker)
+      ),
     LockTimeoutError,
   );
 }
@@ -184,7 +198,7 @@ Deno.test("nested model lock refusal: a shell step's child is refused on the loc
     try {
       const lent = await runUnderModelLocks(
         held,
-        () => Promise.resolve(processLockHolderMarker.childLockEnv()),
+        async () => (await processLockHolderMarker.beginChildHandOff()).lent,
       );
       const error = await assertRejects(
         () =>
@@ -203,18 +217,14 @@ Deno.test("nested model lock refusal: a shell step's child is refused on the loc
   });
 });
 
-Deno.test("nested model lock refusal: a Deno.Command child is refused on a lock held for its parent's process", async () => {
+Deno.test("nested model lock refusal: a child the method waits for is refused on its run's lock", async () => {
   await withFixture(async (fx) => {
     const modelId = crypto.randomUUID();
-    const held = await hold(fx, modelId, { heldForProcess: true });
+    const held = await hold(fx, modelId);
+    const marker = childMarker(await awaitedEnv(held));
     try {
       await assertRejects(
-        () =>
-          acquireAsChild(
-            fx,
-            [{ modelType: TYPE, modelId }],
-            childMarker(rawChildEnv),
-          ),
+        () => acquireAsChild(fx, [{ modelType: TYPE, modelId }], marker),
         LockHeldByParentRunError,
       );
     } finally {
@@ -227,14 +237,15 @@ Deno.test("nested model lock refusal: one refused behavior leaves none of the ot
   await withFixture(async (fx) => {
     const free = `a-${crypto.randomUUID()}`;
     const taken = `b-${crypto.randomUUID()}`;
-    const held = await hold(fx, taken, { heldForProcess: true });
+    const held = await hold(fx, taken);
+    const marker = childMarker(await awaitedEnv(held));
     try {
       await assertRejects(
         () =>
           acquireAsChild(fx, [
             { modelType: TYPE, modelId: free },
             { modelType: TYPE, modelId: taken },
-          ], childMarker(rawChildEnv)),
+          ], marker),
         LockHeldByParentRunError,
       );
       assertEquals(await inspect(fx, free), null);
@@ -247,7 +258,8 @@ Deno.test("nested model lock refusal: one refused behavior leaves none of the ot
 Deno.test("nested model lock refusal: refuses before waiting on a structural command that waits on the parent", async () => {
   await withFixture(async (fx) => {
     const modelId = crypto.randomUUID();
-    const held = await hold(fx, modelId, { heldForProcess: true });
+    const held = await hold(fx, modelId);
+    const marker = childMarker(await awaitedEnv(held));
     const structural = new FileLock(fx.config.path, {
       ...datastoreGlobalLockOptions(fx.config),
       ttlMs: 60_000,
@@ -264,7 +276,7 @@ Deno.test("nested model lock refusal: refuses before waiting on a structural com
             undefined,
             undefined,
             (line) => lines.push(line),
-            { lockHolderMarker: childMarker(rawChildEnv) },
+            { lockHolderMarker: marker },
           ),
         LockHeldByParentRunError,
       );
@@ -276,36 +288,75 @@ Deno.test("nested model lock refusal: refuses before waiting on a structural com
   });
 });
 
-Deno.test("nested model lock refusal: a Deno.Command child waits for a sibling run's lock and takes it", async () => {
+Deno.test("nested model lock refusal: a child waits for a sibling run's lock and takes it", async () => {
   await withFixture(async (fx) => {
-    const modelId = crypto.randomUUID();
-    const sibling = await hold(fx, modelId);
-    const marker = childMarker(rawChildEnv);
-    assert(marker.lockRelation()((await inspect(fx, modelId))!) === "ancestor");
+    const siblingId = crypto.randomUUID();
+    const own = await hold(fx, crypto.randomUUID());
+    const sibling = await hold(fx, siblingId);
+    const marker = childMarker(await awaitedEnv(own));
+    assert(
+      marker.lockRelation()((await inspect(fx, siblingId))!) === "ancestor",
+    );
 
-    let inspected = 0;
+    let judged = 0;
     const child = acquireAsChild(
       fx,
-      [{ modelType: TYPE, modelId }],
-      Object.assign(Object.create(marker), {
-        hasInheritedLocks: () => marker.hasInheritedLocks(),
+      [{ modelType: TYPE, modelId: siblingId }],
+      {
         lockRelation: () => marker.lockRelation(),
-        heldForStartingRun: () => {
-          const held = marker.heldForStartingRun();
-          return (lock: LockInfo) => {
-            inspected++;
-            return held(lock);
+        awaitedLockIds: () => {
+          const ids = new Set(marker.awaitedLockIds());
+          const has = ids.has.bind(ids);
+          ids.has = (id) => {
+            judged++;
+            return has(id);
           };
+          return ids;
         },
-      }),
+      },
     );
     try {
-      await waitFor(
-        () => inspected > 0,
-        "the child to judge the sibling's lock",
-      );
+      await Promise.race([
+        waitFor(() => judged > 0, "the child to judge the sibling's lock"),
+        child,
+      ]);
     } finally {
       await sibling.release();
+      await (await child).release();
+      await own.release();
+    }
+  });
+});
+
+Deno.test("nested model lock refusal: a child nobody waits for is not refused its run's lock, and takes it when the run ends", async () => {
+  await withFixture(async (fx) => {
+    const modelId = crypto.randomUUID();
+    const held = await hold(fx, modelId);
+    let waiting = false;
+    const child = acquireModelLocks(
+      fx.config,
+      [{ modelType: TYPE, modelId }],
+      fx.dir,
+      undefined,
+      undefined,
+      quiet,
+      {
+        lockHolderMarker: {
+          lockRelation: () => childMarker(rawChildEnv).lockRelation(),
+          awaitedLockIds: () => {
+            waiting = true;
+            return childMarker(rawChildEnv).awaitedLockIds();
+          },
+        },
+      },
+    );
+    try {
+      await Promise.race([
+        waitFor(() => waiting, "the child to ask for the lock"),
+        child,
+      ]);
+    } finally {
+      await held.release();
       await (await child).release();
     }
   });
@@ -314,7 +365,7 @@ Deno.test("nested model lock refusal: a Deno.Command child waits for a sibling r
 Deno.test("nested model lock refusal: a child left over from an ended hop waits on the re-keyed lock", async () => {
   await withFixture(async (fx) => {
     const modelId = crypto.randomUUID();
-    const held = await hold(fx, modelId, { heldForProcess: true });
+    const held = await hold(fx, modelId);
     try {
       const lent = await runUnderModelLocks(held, async () => {
         const handOff = await processLockHolderMarker.beginChildHandOff();
@@ -325,24 +376,25 @@ Deno.test("nested model lock refusal: a child left over from an ended hop waits 
     } finally {
       await held.release();
     }
-  }, 50);
+  });
 });
 
 Deno.test("nested model lock refusal: the process's own lock never refuses it", async () => {
   await withFixture(async (fx) => {
     const modelId = crypto.randomUUID();
-    const held = await hold(fx, modelId, { heldForProcess: true });
+    const held = await hold(fx, modelId);
     try {
       const own = new LockHolderMarker({
         get: (key) =>
           key === SWAMP_LOCK_ANCESTOR_PIDS ? `1,${Deno.pid}` : undefined,
         set: () => {},
+        delete: () => {},
       });
       await assertWaits(fx, modelId, own);
     } finally {
       await held.release();
     }
-  }, 50);
+  });
 });
 
 async function writeLock(
@@ -361,31 +413,38 @@ async function writeLock(
       acquiredAt: new Date().toISOString(),
       ttlMs: 60_000,
       nonce: crypto.randomUUID(),
-      heldForProcess: true,
       ...info,
     }),
   );
 }
 
-Deno.test("nested model lock refusal: a marked lock of the same pid on another host is waited on", async () => {
+Deno.test("nested model lock refusal: an ancestor's lock whose nonce nobody awaits is waited on, whatever the tokens say", async () => {
   await withFixture(async (fx) => {
     const modelId = crypto.randomUUID();
-    await writeLock(fx, modelId, { hostname: "elsewhere.invalid" });
-    assert(await inspect(fx, modelId) !== null);
-    await assertWaits(fx, modelId, childMarker(rawChildEnv));
-  }, 50);
+    await writeLock(fx, modelId, { nonce: "theirs" });
+    await assertWaits(
+      fx,
+      modelId,
+      childMarker({
+        ...rawChildEnv,
+        [SWAMP_LOCK_HOLDER_TOKENS]: `${Deno.pid}:theirs`,
+        [SWAMP_LOCK_AWAITED_NONCES]: "mine",
+      }),
+    );
+  });
 });
 
 Deno.test("nested model lock refusal: an expired parent lock is reclaimed, not refused", async () => {
   await withFixture(async (fx) => {
     const modelId = crypto.randomUUID();
     await writeLock(fx, modelId, {
+      nonce: "n",
       acquiredAt: new Date(Date.now() - 120_000).toISOString(),
     });
     const taken = await acquireAsChild(
       fx,
       [{ modelType: TYPE, modelId }],
-      childMarker(rawChildEnv),
+      childMarker({ ...rawChildEnv, [SWAMP_LOCK_AWAITED_NONCES]: "n" }),
     );
     await taken.release();
   });
@@ -396,34 +455,16 @@ Deno.test("nested model lock refusal: a dead parent's lock is reclaimed, not ref
     const modelId = crypto.randomUUID();
     // above every platform's pid limit, so no process can have it
     const gone = 2 ** 31 - 2;
-    await writeLock(fx, modelId, { pid: gone });
+    await writeLock(fx, modelId, { pid: gone, nonce: "n" });
     const taken = await acquireAsChild(
       fx,
       [{ modelType: TYPE, modelId }],
-      childMarker({ [SWAMP_LOCK_ANCESTOR_PIDS]: String(gone) }),
-    );
-    await taken.release();
-  });
-});
-
-Deno.test("nested model lock refusal: a swamp with no swamp above it makes no check", async () => {
-  await withFixture(async (fx) => {
-    let judged = false;
-    const marker = childMarker({});
-    const taken = await acquireAsChild(
-      fx,
-      [{ modelType: TYPE, modelId: crypto.randomUUID() }],
-      Object.assign(Object.create(marker), {
-        hasInheritedLocks: () => marker.hasInheritedLocks(),
-        lockRelation: () => marker.lockRelation(),
-        heldForStartingRun: () => {
-          judged = true;
-          return marker.heldForStartingRun();
-        },
+      childMarker({
+        [SWAMP_LOCK_ANCESTOR_PIDS]: String(gone),
+        [SWAMP_LOCK_AWAITED_NONCES]: "n",
       }),
     );
     await taken.release();
-    assertEquals(judged, false);
   });
 });
 
@@ -432,15 +473,7 @@ Deno.test("nested model lock refusal: a timeout on a lock matched on the pid alo
     const modelId = crypto.randomUUID();
     const held = await hold(fx, modelId);
     try {
-      const error = await assertRejects(
-        () =>
-          acquireAsChild(
-            fx,
-            [{ modelType: TYPE, modelId }],
-            childMarker(rawChildEnv),
-          ),
-        LockTimeoutError,
-      );
+      const error = await assertWaits(fx, modelId, childMarker(rawChildEnv));
       assertEquals(error.code, "lock_timeout");
       assertStringIncludes(error.message, `swamp pid ${Deno.pid}, is above`);
       assertStringIncludes(error.message, "context.runModel");
@@ -454,21 +487,13 @@ Deno.test("nested model lock refusal: a timeout on a lock matched on the pid alo
           },
         ]
       ) {
-        const plain = await assertRejects(
-          () =>
-            acquireAsChild(
-              fx,
-              [{ modelType: TYPE, modelId }],
-              childMarker(env),
-            ),
-          LockTimeoutError,
-        );
+        const plain = await assertWaits(fx, modelId, childMarker(env));
         assert(!plain.message.includes("is above"), plain.message);
       }
     } finally {
       await held.release();
     }
-  }, 50);
+  });
 });
 
 Deno.test("nested model lock refusal: a custom datastore's timeout names an ancestor holder that handed down no nonce", async () => {
@@ -574,6 +599,7 @@ Deno.test("nested model lock refusal: a v3 bucket datastore locks locally, so it
     const env = {
       ...rawChildEnv,
       [SWAMP_LOCK_HOLDER_TOKENS]: `${Deno.pid}:own`,
+      [SWAMP_LOCK_AWAITED_NONCES]: "own",
     };
     await write({ nonce: "own" });
     await assertRejects(() => run(env), LockHeldByParentRunError);
@@ -618,9 +644,12 @@ Deno.test("nested model lock refusal: a step lock hook names the step's behavior
   await withFixture(async (fx) => {
     const modelId = crypto.randomUUID();
     const parent = Deno.ppid;
-    await writeLock(fx, modelId, { pid: parent });
+    await writeLock(fx, modelId, { pid: parent, nonce: "n" });
     await withMockedEnv(
-      { [SWAMP_LOCK_ANCESTOR_PIDS]: String(parent) },
+      {
+        [SWAMP_LOCK_ANCESTOR_PIDS]: String(parent),
+        [SWAMP_LOCK_AWAITED_NONCES]: "n",
+      },
       async () => {
         const repo = createRepositoryContext({
           repoDir: fx.dir,
@@ -654,9 +683,12 @@ Deno.test("nested model lock refusal: a step lock hook names the step's behavior
 Deno.test("nested model lock refusal: a read run's publish still defers on the parent's lock", async () => {
   await withFixture(async (fx) => {
     const modelId = crypto.randomUUID();
-    await writeLock(fx, modelId, { pid: Deno.ppid });
+    await writeLock(fx, modelId, { pid: Deno.ppid, nonce: "n" });
     await withMockedEnv(
-      { [SWAMP_LOCK_ANCESTOR_PIDS]: String(Deno.ppid) },
+      {
+        [SWAMP_LOCK_ANCESTOR_PIDS]: String(Deno.ppid),
+        [SWAMP_LOCK_AWAITED_NONCES]: "n",
+      },
       async () => {
         await assertRejects(
           () => hold(fx, modelId),
@@ -664,19 +696,21 @@ Deno.test("nested model lock refusal: a read run's publish still defers on the p
         );
         const error = await assertRejects(
           () =>
-            acquirePublishLocksOrDefer(
-              fx.config,
-              { modelType: TYPE, modelId },
-              [],
-              fx.dir,
-              undefined,
-              undefined,
-              {},
+            withShortWait(() =>
+              acquirePublishLocksOrDefer(
+                fx.config,
+                { modelType: TYPE, modelId },
+                [],
+                fx.dir,
+                undefined,
+                undefined,
+                {},
+              )
             ),
           Error,
         );
         assertEquals(error.name, "ModelLocksBusyError");
       },
     );
-  }, 50);
+  });
 });

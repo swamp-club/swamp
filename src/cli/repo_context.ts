@@ -105,7 +105,6 @@ import { summarizeSyncError } from "../infrastructure/persistence/sync_error_dia
 import {
   DEFAULT_LOCK_TTL_MS,
   FileLock,
-  type FileLockOptions,
   readLockFileState,
 } from "../infrastructure/persistence/file_lock.ts";
 import type { ControlPlaneStore } from "../domain/datastore/control_plane_store.ts";
@@ -2091,7 +2090,7 @@ export async function createModelLock(
   datastoreConfig: DatastoreConfig,
   modelType: string,
   modelId: string,
-  options?: ServeLockHoldOptions & Pick<FileLockOptions, "heldForProcess">,
+  options?: ServeLockHoldOptions,
 ): Promise<DistributedLock> {
   const config = lockingConfigOf(datastoreConfig);
   const lockKey = modelLockKey(config.namespace, modelType, modelId);
@@ -2116,7 +2115,6 @@ export async function createModelLock(
     maxBackoffMs: MODEL_LOCK_MAX_BACKOFF_MS,
     syncCreatedDirectories: resolveDurableWrites(datastoreConfig) &&
       (config.format !== 3 || mayKeepDataLocal(config)),
-    heldForProcess: options?.heldForProcess,
     ...(config.format === 3
       ? { fairQueue: true, headMaxBackoffMs: MODEL_LOCK_HEAD_MAX_BACKOFF_MS }
       : {}),
@@ -3112,12 +3110,7 @@ export interface AcquireModelLocksOptions {
    * only committed versions: a step staged under one commits before release
    */
   commitBeforeRelease?: boolean;
-  /** only for a process whose single run holds these locks until it exits */
-  heldForProcess?: boolean;
-  lockHolderMarker?: Pick<
-    LockHolderMarker,
-    "hasInheritedLocks" | "heldForStartingRun" | "lockRelation"
-  >;
+  lockHolderMarker?: Pick<LockHolderMarker, "awaitedLockIds" | "lockRelation">;
 }
 
 /**
@@ -3884,25 +3877,25 @@ export interface LockedModel {
 /**
  * fails before any wait, so a structural command draining on the parent's lock
  * does not hold this one at the global lock; a custom datastore's own lock and
- * a lease at serve carry neither proof and are left to the wait
+ * a lease at serve lend no nonces and are left to the wait
  */
 export async function refuseLocksOfStartingRun(
   config: DatastoreConfig,
   models: readonly LockedModel[],
-  marker: Pick<LockHolderMarker, "hasInheritedLocks" | "heldForStartingRun">,
+  marker: Pick<LockHolderMarker, "awaitedLockIds">,
 ): Promise<void> {
+  const awaited = marker.awaitedLockIds();
   if (
-    !marker.hasInheritedLocks() ||
+    awaited.size === 0 ||
     isCustomDatastoreConfig(lockingConfigOf(config)) ||
     writesThroughServe(config)
   ) {
     return;
   }
-  const heldForStartingRun = marker.heldForStartingRun();
   for (const { modelType, modelId, name } of models) {
     const info = await (await createModelLock(config, modelType, modelId))
       .inspect();
-    if (info === null || !heldForStartingRun(info)) continue;
+    if (info?.nonce === undefined || !awaited.has(info.nonce)) continue;
     // a crashed holder's lock is the acquire's to reclaim
     if (
       Date.now() - new Date(info.acquiredAt).getTime() > info.ttlMs ||
@@ -4075,7 +4068,6 @@ export async function acquireModelLocks(
             createModelLock(config, modelType, modelId, {
               onLost: (error) => leaseLost.abort(error),
               ...(options?.ignoresStop === true ? { ignoresStop: true } : {}),
-              heldForProcess: options?.heldForProcess,
             }),
         );
       // unique coordinator key so parallel steps on the same model do not
