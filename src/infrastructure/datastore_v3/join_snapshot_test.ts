@@ -209,7 +209,8 @@ Deno.test("joinManifestMismatch: refuses another namespace, other features or sc
 });
 
 Deno.test("JOIN_INSTALL_POLICY: names every table of the read model's state", async () => {
-  const dir = await Deno.makeTempDir({ prefix: "swamp-join-policy-" });
+  // node:sqlite refuses a path through a symlink, as macOS temp dirs are
+  const dir = await Deno.realPath(await Deno.makeTempDir({ prefix: "swamp-join-policy-" }));
   try {
     const path = join(dir, "state.db");
     ReadModelState.open(path).close();
