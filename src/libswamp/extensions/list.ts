@@ -30,6 +30,8 @@ import { resolvePulledExtensionsRoot } from "../../infrastructure/persistence/pa
 import { readManifestIdentityAt } from "../../infrastructure/persistence/local_manifest_reader.ts";
 import { readPublishedChannel } from "../../infrastructure/persistence/upstream_extensions.ts";
 import { isVersionConstraint } from "./pull.ts";
+import { detectLocalEditsForExtension } from "./local_edits.ts";
+import { typeCollective } from "../../domain/extensions/extension_auto_resolver.ts";
 import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
 
@@ -52,6 +54,10 @@ export interface ExtensionListEntry {
    * auto-resolve lockfile, not the team's lockfile
    */
   autoResolved?: true;
+  /** set on auto-resolved rows when the caller passed the repository's trust */
+  trust?: "repo" | "login";
+  /** an auto-resolved row whose files differ from what was recorded */
+  localEdits?: true;
   removeToReinstall?: string[];
   /** present when tracked source files are not on disk */
   missing?: MissingPulledExtensionState;
@@ -73,6 +79,8 @@ export interface ExtensionListDeps {
   lockfileRepository: LockfileRepository;
   readOnDiskVersion?: (name: string) => string | null;
   autoResolvedNames?: ReadonlySet<string>;
+  trustOf?: (name: string) => "repo" | "login";
+  locallyEdited?: ReadonlySet<string>;
   removeToReinstall?: (name: string) => string[];
   missingOnDisk?: ReadonlyMap<
     string,
@@ -94,6 +102,8 @@ export async function createExtensionListDeps(
   localLockfilePath?: string,
   options?: {
     waitBeforeRetry?: () => Promise<void>;
+    /** the repository's own trusted collectives; omit to report no trust */
+    repoTrustedCollectives?: readonly string[];
   },
 ): Promise<ExtensionListDeps> {
   const installed = await readInstalledEntriesWithRetry(
@@ -116,7 +126,32 @@ export async function createExtensionListDeps(
     localLockfilePath,
   );
   const pulledRoot = resolvePulledExtensionsRoot(repoDir);
+  const trusted = options?.repoTrustedCollectives;
+  const locallyEdited = new Set<string>();
+  if (trusted !== undefined && localLockfilePath !== undefined) {
+    const allNames = Object.keys(entries);
+    for (const name of localOnly) {
+      const status = await detectLocalEditsForExtension(
+        repoDir,
+        name,
+        localLockfilePath,
+        pulledRoot,
+        allNames,
+      );
+      if (status === "mismatch") locallyEdited.add(name);
+    }
+  }
   return {
+    ...(trusted === undefined ? {} : {
+      trustOf: (name: string) => {
+        const bare = name.startsWith("@") ? name.slice(1) : name;
+        const collective = typeCollective(bare);
+        return collective !== undefined && trusted.includes(collective)
+          ? "repo"
+          : "login";
+      },
+      locallyEdited,
+    }),
     lockfileRepository: new LockfileRepository(lockfilePath, listed),
     readOnDiskVersion: (name) =>
       readManifestIdentityAt(join(pulledRoot, name, "manifest.yaml"))
@@ -167,6 +202,10 @@ export async function* extensionList(
             ...(deps.autoResolvedNames?.has(name)
               ? {
                 autoResolved: true as const,
+                ...(deps.trustOf ? { trust: deps.trustOf(name) } : {}),
+                ...(deps.locallyEdited?.has(name)
+                  ? { localEdits: true as const }
+                  : {}),
                 ...(deps.removeToReinstall
                   ? { removeToReinstall: deps.removeToReinstall(name) }
                   : {}),

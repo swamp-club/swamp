@@ -417,3 +417,68 @@ export function renderExtensionPullCancelled(mode: OutputMode): void {
     logger.info("Pull cancelled.");
   }
 }
+
+export interface ClearedLocalEntriesView {
+  cleared: string[];
+  versionChanges: Array<
+    { name: string; localVersion: string; sharedVersion: string }
+  >;
+  swept: string[];
+  warnings: string[];
+}
+
+/** this checkout's own lockfile entries the pull superseded */
+export function renderClearedLocalEntries(
+  view: ClearedLocalEntriesView,
+  mode: OutputMode,
+): void {
+  if (view.cleared.length === 0 && view.warnings.length === 0) return;
+  if (mode === "json") {
+    console.log(JSON.stringify(
+      {
+        status: "local_entries_cleared",
+        cleared: view.cleared,
+        versionChanges: view.versionChanges,
+        removedPaths: view.swept,
+        warnings: view.warnings,
+      },
+      null,
+      2,
+    ));
+    return;
+  }
+  const logger = getSwampLogger(["extension", "pull"]);
+  if (view.cleared.length > 0) {
+    logger
+      .info`Now shared with the team, removed from this checkout's own lockfile: ${
+      view.cleared.join(", ")
+    }`;
+  }
+  for (const change of view.versionChanges) {
+    logger
+      .warn`${change.name} is shared at ${change.sharedVersion}; this checkout had ${change.localVersion}`;
+  }
+  for (const warning of view.warnings) {
+    logger.warn`${warning}`;
+  }
+}
+
+/** auto-resolved files with local edits that the pull is about to overwrite */
+export function renderLocalEditsOverwriteWarning(
+  names: string[],
+  mode: OutputMode,
+): void {
+  if (names.length === 0) return;
+  if (mode === "json") {
+    console.log(JSON.stringify(
+      { status: "local_edits_overwritten", names },
+      null,
+      2,
+    ));
+    return;
+  }
+  getSwampLogger(["extension", "pull"])
+    .warn`Local edits to ${
+    names.join(", ")
+  } will be overwritten: the team's lockfile has no record of these files to keep them.`;
+}

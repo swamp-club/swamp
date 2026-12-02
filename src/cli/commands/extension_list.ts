@@ -44,6 +44,7 @@ import {
   RepoMarkerRepository,
 } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
+import { resolveTrustedCollectives } from "../../libswamp/extensions/trust.ts";
 import { resolvePrimaryTool } from "../../domain/repo/primary_tool.ts";
 import { resolveSkillsDir } from "../../domain/repo/skill_dirs.ts";
 import {
@@ -170,6 +171,7 @@ export const extensionListCommand = withRemoteOptions(
     repoDir,
     lockfilePath,
     transitionalLocalLockfilePath(repoDir, marker, lockfilePath),
+    { repoTrustedCollectives: resolveTrustedCollectives(marker, undefined) },
   );
 
   // Warn (don't block) if any extensions are still in a legacy layout.

@@ -34,6 +34,13 @@ import {
 import { createTypeDescribeRenderer } from "../../presentation/renderers/type_describe.ts";
 import { createContext, type GlobalOptions } from "../context.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
+import {
+  findExtensionForType,
+  typeCollective,
+} from "../../domain/extensions/extension_auto_resolver.ts";
+import { resolveServerUrl } from "../../libswamp/extensions/pull.ts";
+import { loadIdentity } from "../load_identity.ts";
+import { createExtensionRegistryLookup } from "../extension_registry_lookup.ts";
 import { modelRegistry } from "../../domain/models/model.ts";
 import {
   requestServerResponse,
@@ -120,7 +127,9 @@ export function createTypeDescribeCommand(syntax: CommandSyntax) {
       await modelRegistry.ensureLoaded();
 
       const ctx = createLibSwampContext({ logger: cliCtx.logger });
-      const deps = createTypeDescribeDeps();
+      const deps = createTypeDescribeDeps({
+        findExtensionForType: registryExtensionForType,
+      });
 
       const compact = !!(options as Record<string, unknown>).compact;
       const renderer = createTypeDescribeRenderer(cliCtx.outputMode, compact);
@@ -138,3 +147,23 @@ export function createTypeDescribeCommand(syntax: CommandSyntax) {
 export const typeDescribeCommand = createTypeDescribeCommand(
   MODEL_TYPE_DESCRIBE_SYNTAX,
 );
+
+/** one deadline for every registry call the hint makes */
+const REGISTRY_HINT_DEADLINE_MS = 10_000;
+
+async function registryExtensionForType(
+  normalizedType: string,
+): Promise<string | null> {
+  const type = normalizedType.startsWith("@")
+    ? normalizedType.slice(1)
+    : normalizedType;
+  const collective = typeCollective(type);
+  if (collective === undefined) return null;
+  const lookup = createExtensionRegistryLookup(
+    resolveServerUrl(),
+    await loadIdentity(),
+    AbortSignal.timeout(REGISTRY_HINT_DEADLINE_MS),
+  );
+  const match = await findExtensionForType(normalizedType, collective, lookup);
+  return match?.name ?? null;
+}

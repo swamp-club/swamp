@@ -60,6 +60,8 @@ function recordingOutput(): AutoResolveOutputPort & {
     installedWithoutType: record("installedWithoutType"),
     alreadyInstalledTruncated: record("alreadyInstalledTruncated"),
     legacyInstallation: record("legacyInstallation"),
+    recordedLocally: record("recordedLocally"),
+    unrecorded: record("unrecorded"),
     collectiveNotTrusted: record("collectiveNotTrusted"),
     localSourceFailed: record("localSourceFailed"),
     noStableVersion: record("noStableVersion"),

@@ -70,9 +70,26 @@ export interface ExtensionLookupPort {
   ): Promise<{ contentMetadata: ExtensionContentMetadata | null } | null>;
 }
 
-export interface ExtensionInstallResultInfo {
+/** why an auto-installed entry is recorded in this checkout's own lockfile only */
+export type LocalRecordReason =
+  | "repo_trusted"
+  | "login_trusted"
+  | "dependency"
+  | "already_pinned";
+
+export interface LocalRecordInfo {
+  name: string;
   version: string;
+  reason: LocalRecordReason;
+  /** false while the managed config base is unresolved: nothing can be shared yet */
+  shareable: boolean;
 }
+
+export type ExtensionInstallOutcome =
+  | { kind: "installed"; version: string; localRecords: LocalRecordInfo[] }
+  /** real files are in the way; only an explicit forced pull replaces them */
+  | { kind: "conflict"; version: string; paths: string[]; shares: boolean }
+  | { kind: "none" };
 
 /**
  * missing may carry lockedVersion so progress shows the pinned version;
@@ -104,7 +121,7 @@ export interface ExtensionInstallerPort {
   install(
     extensionName: string,
     extInfo: ExtensionLookupInfo,
-  ): Promise<ExtensionInstallResultInfo | null>;
+  ): Promise<ExtensionInstallOutcome>;
   hotLoadModels(): Promise<number>;
   hotLoadVaults(): Promise<void>;
   hotLoadDatastores(): Promise<void>;
@@ -164,6 +181,15 @@ export interface AutoResolveOutputPort {
    * extension pull to accept the migration
    */
   legacyInstallation(extension: string, paths: string[]): void;
+  /** the install was recorded only in this checkout's own lockfile */
+  recordedLocally(record: LocalRecordInfo): void;
+  /** shares: the forced pull that replaces the files also publishes the extension */
+  unrecorded(
+    extension: string,
+    version: string,
+    paths: string[],
+    shares: boolean,
+  ): void;
   /**
    * membership collectives are not trusted by default; this surfaces the swamp
    * extension trust add opt-in instead of an opaque unknown type error
@@ -475,7 +501,7 @@ export class ExtensionAutoResolver {
 
     output.installing(extensionName, versionToInstall, extInfo.description);
 
-    let installResult: ExtensionInstallResultInfo | null;
+    let installResult: ExtensionInstallOutcome;
     try {
       installResult = await extensionInstaller.install(extensionName, extInfo);
     } catch (error) {
@@ -484,7 +510,19 @@ export class ExtensionAutoResolver {
       return false;
     }
 
-    if (!installResult) return false;
+    if (installResult.kind === "conflict") {
+      output.unrecorded(
+        extensionName,
+        installResult.version,
+        installResult.paths,
+        installResult.shares,
+      );
+      return false;
+    }
+    if (installResult.kind === "none") return false;
+    for (const record of installResult.localRecords) {
+      output.recordedLocally(record);
+    }
 
     const newModelsCount = await this.hotLoadAll();
 

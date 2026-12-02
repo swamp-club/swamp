@@ -26,6 +26,7 @@ import {
 } from "@std/path";
 import {
   type ExtensionRef,
+  flattenInstallResults,
   type InstallContext,
   installExtension,
   type InstallExtensionFn,
@@ -474,14 +475,6 @@ function bundleRefusalError(
     ),
     refusal.errors.map((e) => e.file),
   );
-}
-
-function flattenInstallResults(result: InstallResult): InstallResult[] {
-  const out: InstallResult[] = [result];
-  for (const dep of result.dependencyResults) {
-    out.push(...flattenInstallResults(dep));
-  }
-  return out;
 }
 
 async function collectTsFiles(dir: string): Promise<string[]> {

@@ -141,6 +141,7 @@ import { RepoPath } from "../domain/repo/repo_path.ts";
 import { detectSupersededSkills } from "../domain/repo/repo_service.ts";
 import { resolveSupersededSkillDirs } from "../domain/repo/superseded_skills.ts";
 import { ExtensionAutoResolver } from "../domain/extensions/extension_auto_resolver.ts";
+import { createLocalRecordPolicy } from "./auto_resolve_local_records.ts";
 import { ExtensionApiClient } from "../infrastructure/http/extension_api_client.ts";
 import type { ClientIdentity } from "../infrastructure/http/client_identity.ts";
 import { loadIdentity } from "./load_identity.ts";
@@ -1077,6 +1078,22 @@ export function configureExtensionAutoResolver(
           repoRoot: repoDir,
           mountedSourceDirs,
         }),
+        ...(isExtensionBackedDatastore(marker)
+          ? {
+            localRecordPolicy: createLocalRecordPolicy({
+              sharedLockfilePath: () => {
+                if (!isManagedConfigBaseResolved(repoDir)) return undefined;
+                const shared =
+                  resolveManagedConfigPaths(repoDir, marker).lockfilePath;
+                return resolve(shared) === resolve(effectiveLockfilePath)
+                  ? undefined
+                  : shared;
+              },
+              repoTrustedCollectives: () =>
+                resolveTrustedCollectives(marker, undefined),
+            }),
+          }
+          : {}),
       }),
       output: createAutoResolveOutputAdapter(outputMode),
     }),

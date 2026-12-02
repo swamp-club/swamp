@@ -292,7 +292,9 @@ Deno.test("LogExtensionListRenderer - an auto-resolved skew remedy deletes what 
   );
   assertEquals(remedy.includes("extension pull"), false, remedy);
   assertEquals(
-    lines.filter((l) => l.includes("Auto-resolved extensions are not managed"))
+    lines.filter((l) =>
+      l.includes("Auto-resolved extensions are recorded in this checkout only")
+    )
       .length,
     1,
     lines.join("\n"),
@@ -558,5 +560,72 @@ Deno.test("LogExtensionListRenderer - pads the version and latest columns to the
     ),
     true,
     row("@ns/longer"),
+  );
+});
+
+Deno.test("LogExtensionListRenderer - a repo-trusted auto-resolved row names the share pull, warning about local edits", async () => {
+  const { initializeLogging } = await import(
+    "../../infrastructure/logging/logger.ts"
+  );
+  await initializeLogging({
+    _reset: true,
+    logLevel: "info",
+    _logsConfig: { exporterKind: "none" },
+  });
+  const lines: string[] = [];
+  const original = {
+    log: console.log,
+    info: console.info,
+    warn: console.warn,
+  };
+  const capture = (...args: unknown[]) => lines.push(args.join(" "));
+  console.log = capture;
+  console.info = capture;
+  console.warn = capture;
+  try {
+    const renderer = createExtensionListRenderer("log");
+    await consumeStream(
+      toStream([
+        { kind: "resolving" },
+        {
+          kind: "completed",
+          data: {
+            extensions: [
+              {
+                name: "@swamp/aws",
+                version: "2026.08.27.1",
+                pulledAt: "2026-01-01",
+                files: [],
+                autoResolved: true,
+                trust: "repo",
+                localEdits: true,
+              },
+              {
+                name: "@acme/tool",
+                version: "1",
+                pulledAt: "2026-01-01",
+                files: [],
+                autoResolved: true,
+                trust: "login",
+              },
+            ],
+          },
+        },
+      ]),
+      renderer.handlers(),
+    );
+  } finally {
+    console.log = original.log;
+    console.info = original.info;
+    console.warn = original.warn;
+  }
+  const share = lines.filter((l) => l.includes("To share"));
+  assertEquals(share.length, 1, lines.join("\n"));
+  assertEquals(
+    share[0].includes(
+      "swamp extension pull @swamp/aws@2026.08.27.1 --force (this overwrites local edits to its files)",
+    ),
+    true,
+    share[0],
   );
 });

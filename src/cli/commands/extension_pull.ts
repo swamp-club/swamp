@@ -60,8 +60,14 @@ import { warnLegacyExtensionLayout } from "../../libswamp/extensions/layout.ts";
 import { withManagedLockfileTransaction } from "../../libswamp/extensions/managed_lockfile_transaction.ts";
 import {
   createExtensionPullRenderer,
+  renderClearedLocalEntries,
   renderExtensionPullCancelled,
+  renderLocalEditsOverwriteWarning,
 } from "../../presentation/renderers/extension_pull.ts";
+import {
+  clearAfterPull,
+  findLocalEditsBeforePull,
+} from "../../libswamp/extensions/clear_superseded_local_entries.ts";
 import { ReleaseChannel } from "../../domain/extensions/release_channel.ts";
 import {
   requestServerResponse,
@@ -133,10 +139,11 @@ export interface PullContext {
   archiveCache?: ExtensionPullDeps["archiveCache"];
 }
 
+/** undefined when the user cancelled the overwrite */
 export async function pullExtension(
   ref: { name: string; version: string | null },
   ctx: PullContext,
-): Promise<void> {
+): Promise<InstallResult | undefined> {
   const { outputMode } = ctx;
   const libCtx = createLibSwampContext({ logger: ctx.logger });
   const deps: ExtensionPullDeps = {
@@ -172,6 +179,17 @@ export async function pullExtension(
     renderer.renderUnoptedPrerelease(n);
   };
   const pulledBefore = new Set(deps.alreadyPulled);
+  let installed: InstallResult | undefined;
+  const handlers = () => {
+    const base = renderer.handlers();
+    return {
+      ...base,
+      completed: (event: { kind: "completed"; data: InstallResult }) => {
+        installed = event.data;
+        return base.completed(event);
+      },
+    };
+  };
 
   try {
     await consumeStream(
@@ -180,8 +198,9 @@ export async function pullExtension(
         force: ctx.force,
         channel: ctx.channel,
       }),
-      renderer.handlers(),
+      handlers(),
     );
+    return installed;
   } catch (error) {
     if (error instanceof ConflictError) {
       if (error.replacement) replacementsShown.add(error.replacement.name);
@@ -205,7 +224,7 @@ export async function pullExtension(
       );
       if (!confirmed) {
         renderExtensionPullCancelled(outputMode);
-        return;
+        return undefined;
       }
       // the first attempt marked every extension it reached, dependencies
       // included; the conflict may be a dependency's, so the retry starts from
@@ -218,8 +237,9 @@ export async function pullExtension(
           force: true,
           channel: ctx.channel,
         }),
-        renderer.handlers(),
+        handlers(),
       );
+      return installed;
     } else {
       throw error;
     }
@@ -354,9 +374,19 @@ export const extensionPullCommand = withRemoteOptions(
       mountedSourceDirs: await resolveMountedSourceDirs(repoDir),
     });
 
+    renderLocalEditsOverwriteWarning(
+      await findLocalEditsBeforePull({
+        repoDir,
+        marker,
+        target: ref.name,
+        lockfileWrite,
+      }),
+      ctx.outputMode,
+    );
+
     // the lockfile change is made against the datastore's copy and published as
     // it lands.
-    await withManagedLockfileTransaction(
+    const result = await withManagedLockfileTransaction(
       createManagedLockfileTransaction(repoDir, marker, lockfileWrite),
       () =>
         pullExtension(ref, {
@@ -379,6 +409,18 @@ export const extensionPullCommand = withRemoteOptions(
           archiveCache: deps.archiveCache,
         }),
     );
+    // reached only when the transaction returned, so the shared entries are
+    // published; a failure here leaves duplicates that the shared entry wins
+    try {
+      renderClearedLocalEntries(
+        await clearAfterPull({ repoDir, marker, result, lockfileWrite }),
+        ctx.outputMode,
+      );
+    } catch (error) {
+      ctx.logger.warn`Could not tidy this checkout's own lockfile: ${
+        error instanceof Error ? error.message : String(error)
+      }`;
+    }
   } finally {
     catalog.close();
   }

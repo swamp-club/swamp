@@ -598,10 +598,12 @@ Two more optional fields appear whether or not enrichment ran
   `(auto-resolved)` on the row. `update`, `rm` and `install` act on the team's
   lockfile only, so they do not see such an entry. It is never checked for
   updates (no `latestVersion` or `updateStatus`), and log mode ends with a
-  footer saying `update` and `rm` do not manage it. Until swamp-club#2495, it is
-  repaired by deleting what it installed so the auto-resolver reinstalls it;
-  `extension pull` would pin it in the team's lockfile. Once its directory and
-  source files are all gone it is not listed, since it awaits that reinstall.
+  footer saying it is recorded in this checkout only. A row whose collective
+  the repo trusts (`trust: "repo"`) names the share command,
+  `swamp extension pull <name>@<version> --force`, and says when that
+  overwrites local edits (`localEdits`); a `trust: "login"` row stays local.
+  Once its directory and source files are all gone it is not listed, since it
+  awaits reinstall on next use.
 - `removeToReinstall` accompanies `autoResolved`: the repo-relative paths to
   delete for that reinstall, namely the extension's directory and any pulled
   skill dirs it tracks. A skill dir another extension also claims is shared,
@@ -2894,11 +2896,12 @@ datastore, the cache's `config/` for S3 or GCS, with the namespace in front of
 `config/` when one is set (`<path>/<namespace>/config`;
 `resolveManagedConfigPaths`, `src/cli/repo_context.ts`). On managed config,
 pulled sources stay in the repo's `.swamp/config/pulled-extensions` whatever
-the datastore; otherwise they live in `.swamp/pulled-extensions`. Until
-swamp-club#2495, the auto-resolver in an S3/GCS managed repo records installs
-in the in-repo `.swamp/config/upstream_extensions.json` instead, and readers
-merge it in read-only (see datastores "Extension commands and the
-chicken-and-egg", swamp-club#2483). The file supports clean removal, conflict
+the datastore; otherwise they live in `.swamp/pulled-extensions`. The
+auto-resolver in an S3/GCS managed repo records installs in the in-repo
+`.swamp/config/upstream_extensions.json` instead and never publishes them;
+readers merge it in read-only, and an explicit `extension pull` shares an entry
+and clears the in-repo copy (see datastores "Extension commands and the
+chicken-and-egg"). The file supports clean removal, conflict
 detection and **integrity-anchored restore** (see the `checksum` field below).
 
 ### Structure

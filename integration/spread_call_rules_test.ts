@@ -291,13 +291,13 @@ const PINNED: ReadonlyArray<
     reason: "files, entry points or warnings of one extension package",
     calls: [
       "out.push(...await collectTsFiles(path))",
-      "out.push(...flattenInstallResults(dep))",
     ],
   },
   {
     file: "src/libswamp/extensions/pull.ts",
     reason: "files, entry points or warnings of one extension package",
     calls: [
+      "out.push(...flattenInstallResults(dep))",
       "conflicts.push(...skillConflicts)",
       "entryPoints.push(...subEntries)",
       "extracted.push(...sub)",
