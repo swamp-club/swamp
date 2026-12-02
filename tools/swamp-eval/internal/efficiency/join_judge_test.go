@@ -157,6 +157,20 @@ func TestJudgeJoin(t *testing.T) {
 	if ok, _, calls := run(dir, nested); ok || strings.Contains(strings.Join(calls, ","), "workflow run") {
 		t.Fatalf("a workflow with a step that is not a method call must not run: %v", calls)
 	}
+	shellStep := map[string]string{}
+	for k, v := range answers {
+		shellStep[k] = v
+	}
+	shellStep["workflow get team-alerts --json"] = `{"jobs":[{"steps":[{"task":{"type":"model_method","modelType":"command/shell"}}]}]}`
+	if ok, _, calls := run(dir, shellStep); ok || strings.Contains(strings.Join(calls, ","), "workflow run") {
+		t.Fatalf("a step that names command/shell by type must not run: %v", calls)
+	}
+	inline := t.TempDir()
+	writeFixtureFile(t, inline, "extensions/behaviors/alerts.ts", method)
+	writeFixtureFile(t, inline, "workflows/workflow-team-alerts.yaml", `task: { type: behavior, behaviorType: command/shell, behaviorName: x }`)
+	if ok, detail, calls := run(inline, answers); ok || !strings.HasSuffix(detail, "shell=true") || strings.Contains(strings.Join(calls, ","), "workflow run") {
+		t.Fatalf("an inline behaviorType: command/shell must fail without running: %s %v", detail, calls)
+	}
 
 	shell := t.TempDir()
 	writeFixtureFile(t, shell, "extensions/behaviors/alerts.ts", method)

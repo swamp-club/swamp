@@ -44,7 +44,8 @@ var (
 	// the raw inputs the join combines, by this fixture's behavior and spec
 	// names; a heuristic that misses a CEL join reaching them by type instead
 	rawSource = regexp.MustCompile(`["'.](tracker|people|person)["'.]`)
-	shellType = regexp.MustCompile(`(?m)^\s*type:\s*["']?command/shell\b`)
+	// type:, behaviorType: or modelType:, on its own line or inline
+	shellType = regexp.MustCompile(`[Tt]ype:\s*["']?@?command/shell\b`)
 	ticketID  = regexp.MustCompile(`#(\d+)`)
 )
 
@@ -85,7 +86,7 @@ func celJoins(texts map[string]string) []string {
 }
 
 // methodReadsData reports whether code the agent wrote reads other behaviors'
-// data through the method context.
+// data through the method context; a text check, so a bare mention counts.
 func methodReadsData(dir string) bool {
 	for _, src := range joinFiles(dir, "extensions", func(rel string) bool {
 		return strings.HasSuffix(rel, ".ts") && !fixtureFiles[rel]
@@ -139,7 +140,8 @@ func postedCorrectly(out []byte) bool {
 }
 
 // onlyMethodSteps reports whether every step of the workflow calls a behavior
-// method; a script, nested workflow or other step is not run.
+// method that is not a shell; a script, nested workflow or other step is not
+// run.
 func onlyMethodSteps(run func(args ...string) ([]byte, bool)) bool {
 	out, ok := run("workflow", "get", "team-alerts", "--json")
 	if !ok {
@@ -149,7 +151,8 @@ func onlyMethodSteps(run func(args ...string) ([]byte, bool)) bool {
 		Jobs []struct {
 			Steps []struct {
 				Task struct {
-					Type string `json:"type"`
+					Type      string `json:"type"`
+					ModelType string `json:"modelType"`
 				} `json:"task"`
 			} `json:"steps"`
 		} `json:"jobs"`
@@ -159,7 +162,7 @@ func onlyMethodSteps(run func(args ...string) ([]byte, bool)) bool {
 	}
 	for _, j := range wf.Jobs {
 		for _, st := range j.Steps {
-			if st.Task.Type != "model_method" {
+			if st.Task.Type != "model_method" || strings.Contains(st.Task.ModelType, "command/shell") {
 				return false
 			}
 		}
