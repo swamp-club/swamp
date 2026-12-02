@@ -223,7 +223,6 @@ export class RecoveryScope {
       return;
     }
     if (this.#pending.key(namespace, key)) {
-      // one the dead writer never wrote holds what its queued write left
       if (this.#ownedByDead(namespace, key)) {
         this.#addPendingKey(namespace, key);
       }

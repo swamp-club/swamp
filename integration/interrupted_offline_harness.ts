@@ -133,7 +133,6 @@ export async function fileText(
   }
 }
 
-/** the files a command wrote under these keys, as the outbox holds them */
 export async function queuedEntry(
   root: string,
   keys: readonly { name: string; version: number }[],
@@ -196,7 +195,6 @@ export interface Checkout {
   };
 }
 
-/** names committed at v1, caught up, then left older than the cut writer */
 export async function withCheckout(
   committed: readonly string[],
   fn: (checkout: Checkout) => Promise<void>,

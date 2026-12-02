@@ -6735,7 +6735,8 @@ leave every checkout with the same records.
   command left it. Recovery never writes a byte a commit or a queued entry
   does not hold. A queued file whose chunks are not in this checkout waits
   (`PendingContentUnavailableError`): every other name is recovered, the
-  marker stays, and the next command tries again. An outbox entry that
+  marker stays, and the next command tries again. Until then the queued
+  overlay does not run, so other queued names show their applied view. An outbox entry that
   cannot be read leaves every writer not judged gone waited on, as before.
 - *An older swamp cannot open a newer checkout.* The read-model state's
   schema version (`_read_model_v3.db`) is raised with the per-writer

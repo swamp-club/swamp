@@ -40,6 +40,7 @@ import { isWriterInstanceLiveHere, writerInstance } from "./writer_instance.ts";
 import { readModelStateDir, v3CatalogPath } from "./record_path_guard.ts";
 import { prewarmForRecovery } from "./recovery_prewarm.ts";
 import {
+  PendingContentUnavailableError,
   READ_MODEL_STATE_FILE,
   RecoveryDeferredError,
 } from "./sqlite_read_model.ts";
@@ -466,7 +467,6 @@ export async function otherLiveWriters(
 interface Peers {
   readonly live: readonly string[];
   readonly dead: readonly string[];
-  /** every writer a marker file names, whatever its judgement */
   readonly marked: readonly string[];
 }
 
@@ -655,10 +655,17 @@ async function recoverLocked(
     await restoreQueuedStepStarts(handle, repoDir);
   } catch (error) {
     if (!(error instanceof RecoveryDeferredError)) throw error;
-    logger
-      .info`Not recovering ${repoDir} yet: ${
-      describeMarker(file)
-    }, and another writer is still writing this checkout: ${error.message}`;
+    if (error instanceof PendingContentUnavailableError) {
+      logger
+        .info`Not recovering ${repoDir} yet: ${
+        describeMarker(file)
+      }, waiting for content queued offline: ${error.message}`;
+    } else {
+      logger
+        .info`Not recovering ${repoDir} yet: ${
+        describeMarker(file)
+      }, and another writer is still writing this checkout: ${error.message}`;
+    }
     return undefined;
   } finally {
     // The replay may have rewritten run records before any failure.

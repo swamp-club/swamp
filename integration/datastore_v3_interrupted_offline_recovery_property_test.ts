@@ -65,7 +65,6 @@ const arbCut = fc.record({
 
 const coverage = { runs: 0, queued: 0, foreign: 0, landed: 0, rewritten: 0 };
 
-/** the version number a name's next save takes, as the repository allocates */
 async function nextVersion(root: string, name: string): Promise<number> {
   let top = 0;
   try {

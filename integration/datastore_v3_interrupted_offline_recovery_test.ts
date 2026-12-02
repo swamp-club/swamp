@@ -60,7 +60,6 @@ import {
 Deno.test("interrupted-writer recovery: a command that ended with writes queued offline is never waited on, and its writes stay (swamp-club#5316)", async () => {
   await withCheckout(["a", "b", "c"], async (checkout) => {
     const { env, root } = checkout;
-    // the ended command queued v2 of a and b, as an offline member does
     const ended = checkout.writer(ENDED, "unit-ended");
     await ended.repo.save(MODEL_TYPE, ID, repoData("a"), utf8("a@2 queued"));
     await ended.repo.save(MODEL_TYPE, ID, repoData("b"), utf8("b@2 queued"));
@@ -72,7 +71,6 @@ Deno.test("interrupted-writer recovery: a command that ended with writes queued 
     );
     await pinQueued(env, ["a", "b"], "unit-ended");
     await backdate(root, new Date(Date.now() - 300_000));
-    // then a writer that is cut wrote a and c
     const cut = checkout.writer(CUT, "unit-cut");
     await cut.repo.save(MODEL_TYPE, ID, repoData("a"), utf8("a@3 cut"));
     await cut.repo.save(MODEL_TYPE, ID, repoData("c"), utf8("c@2 cut"));
@@ -87,19 +85,15 @@ Deno.test("interrupted-writer recovery: a command that ended with writes queued 
     } finally {
       await readModel.close();
     }
-    // the cut writer's versions are gone
     assertEquals(await fileText(root, `${nameDir("a")}/3/raw`), null);
     assertEquals(await fileText(root, `${nameDir("c")}/2/raw`), null);
     assertEquals(await fileText(root, `${nameDir("c")}/latest`), "1");
-    // a name both wrote shows its queued version again until the flush lands it
     assertEquals(await fileText(root, `${nameDir("a")}/latest`), "2");
     assertEquals(await fileText(root, `${nameDir("a")}/2/raw`), "a@2 queued");
     assertEquals(catalogVersions(env, "a"), { versions: [1, 2], latest: 2 });
-    // a queued name the cut writer never touched keeps its queued view
     assertEquals(await fileText(root, `${nameDir("b")}/latest`), "2");
     assertEquals(await fileText(root, `${nameDir("b")}/2/raw`), "b@2 queued");
     assertEquals(catalogVersions(env, "b"), { versions: [1, 2], latest: 2 });
-    // the queued unit's rows stay until its entry lands
     const rows = checkout.catalog.touchedScopes();
     assert(rows.some((row) => row.unit_id === "unit-ended"));
     assert(!rows.some((row) => row.unit_id === "unit-cut"));
@@ -119,7 +113,6 @@ Deno.test("interrupted-writer recovery: a queued file the cut writer rewrote get
     );
     await pinQueued(env, ["a"], "unit-ended");
     await backdate(root, new Date(Date.now() - 300_000));
-    // the cut writer appended to the queued version before it was cut
     const cut = checkout.writer(CUT, "unit-cut");
     const raw = join(root, ...nameDir("a").split("/"), "2", "raw");
     cut.journal.record("unit-cut", "", touchedScopeOf(root, raw)!);
@@ -137,7 +130,6 @@ Deno.test("interrupted-writer recovery: a queued file the cut writer rewrote get
       await readModel.close();
     }
     assertEquals(await fileText(root, `${nameDir("a")}/2/raw`), "a@2 queued");
-    // the name both wrote shows its queued version again until its entry lands
     assertEquals(await fileText(root, `${nameDir("a")}/latest`), "2");
     assertEquals(await fileText(root, `${nameDir("c")}/2/raw`), null);
   });
@@ -340,7 +332,6 @@ Deno.test("interrupted-writer recovery: a rejected or abandoned entry is not que
 Deno.test("interrupted-writer recovery: the cut writer's prepared entry is neither kept nor shown again, so if it later drops no version it held stays (swamp-club#5316)", async () => {
   await withCheckout(["a"], async (checkout) => {
     const { env, root } = checkout;
-    // the cut writer saved a v2 and prepared its commit, then was cut mid-send
     const cut = checkout.writer(CUT, "unit-cut");
     await cut.repo.save(MODEL_TYPE, ID, repoData("a"), utf8("a@2 in flight"));
     const prepared = await queuedEntry(
@@ -378,7 +369,6 @@ Deno.test("interrupted-writer recovery: the cut writer's prepared entry is neith
       assertEquals(await fileText(root, `${nameDir("a")}/latest`), "1");
       assertEquals(catalogVersions(env, "a"), { versions: [1], latest: 1 });
 
-      // the send never landed: the entry drops, and nothing it held is left
       await outbox.discard([outboxKeyOf(prepared.commit)]);
       assertEquals((await outbox.entries()).entries, []);
       assertEquals(await fileText(root, `${nameDir("a")}/2/raw`), null);

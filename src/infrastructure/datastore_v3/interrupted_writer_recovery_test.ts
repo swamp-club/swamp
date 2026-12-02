@@ -502,8 +502,7 @@ Deno.test("recoverInterruptedWriter: hands the recovery what the outbox has yet 
           return Promise.resolve([]);
         },
         outbox: {
-          // the first read fails, as a busy database does, the step starts'
-          // read after the recovery does not
+          // only the read before recovery fails, as a locked database does
           entries: () =>
             unreadable === "throws" && reads++ === 0
               ? Promise.reject(new Error("database is locked"))

@@ -79,12 +79,10 @@ export class PendingWrites {
     return this.#changes.size;
   }
 
-  /** the change the flush will land last on `key`, if any */
   changeOf(namespace: string, key: string): PendingChange | undefined {
     return this.#changes.get(entryKey(namespace, key));
   }
 
-  /** every key a pending entry of `namespace` changes */
   *keysOf(namespace: string): Iterable<string> {
     const prefix = entryKey(namespace, "");
     for (const key of this.#changes.keys()) {
@@ -92,7 +90,6 @@ export class PendingWrites {
     }
   }
 
-  /** whether a pending change lies under the `data/<type>/<id>/<name>` prefix */
   hasName(namespace: string, prefix: string): boolean {
     return this.#names.has(entryKey(namespace, prefix));
   }

@@ -809,7 +809,6 @@ export interface V3Datastore {
       readonly markedInstances?: readonly string[];
       /** lists the markers again once the journal is read */
       readonly markedNow?: () => Promise<readonly string[]>;
-      /** what the outbox has yet to land */
       readonly pending?: PendingWrites;
     },
   ): Promise<string[]>;
