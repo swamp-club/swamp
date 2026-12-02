@@ -616,7 +616,12 @@ function modelMethodListing(content: string): MethodListing {
     const anywhere = new MethodListingBuilder(content);
     anywhere.addEntries(block);
     const read = anywhere.readOnlyResult();
-    if (read.methods.length > 0) return read;
+    if (read.methods.length > 0) {
+      return {
+        ...read,
+        unreadSources: found.kind === "unread" ? found.sources : [],
+      };
+    }
   }
   return listing.result(found.kind === "unread" ? found.sources : []);
 }
@@ -742,10 +747,6 @@ class MethodListingBuilder {
     }
   }
 
-  isEmpty(): boolean {
-    return this.#methods.size === 0 && this.#unreadSources.size === 0;
-  }
-
   result(moreSources: string[] = []): MethodListing {
     const entries = [...this.#methods.values()];
     return {
@@ -786,13 +787,13 @@ function sourceLabel(source: string): string {
 
 function hasMethodShape(body: string): boolean {
   return extractTopLevelEntries(body).some((e) =>
-    !e.form && METHOD_KEYS.has(e.key)
+    e.form !== "spread" && METHOD_KEYS.has(e.key)
   );
 }
 
 const IDENTIFIER = /[A-Za-z_$][\w$]*/y;
-const REFERENCE_TAIL =
-  /^\s*(?:(?:as|satisfies)\b[\s\S]*)?;?(?:\s|\/\/[^\n]*|\/\*(?:[^*]|\*(?!\/))*\*\/)*$/;
+// tested on trimmed text with comments removed, so it can match only one way
+const REFERENCE_TAIL = /^(?:(?:as|satisfies)\b[\s\S]*)?;?$/;
 const STATEMENT_END = /^[ \t]*(?:(?:as|satisfies)\b[^;\n]*)?(?:;|\r?\n|$)/;
 
 interface Reference {
@@ -848,8 +849,8 @@ function identifierPattern(name: string): string {
 }
 
 /**
- * same file only, and declarations are found by name anywhere in it, so a
- * nested local can be read in place of the top-level one it shadows
+ * same file only, and declarations are found by name anywhere in its text, so a
+ * shadowed nested local or a commented-out declaration can be read first
  */
 class ObjectLiteralResolver {
   readonly #content: string;
@@ -883,7 +884,10 @@ class ObjectLiteralResolver {
 
   #resolveReference(expression: string, depth: number): string | null {
     const ref = parseReference(expression, 0);
-    if (!ref || !REFERENCE_TAIL.test(expression.slice(ref.end))) return null;
+    if (
+      !ref ||
+      !REFERENCE_TAIL.test(withoutComments(expression.slice(ref.end)).trim())
+    ) return null;
     let body = ref.call
       ? this.#functionResult(ref.name, depth)
       : this.#constValue(ref.name, depth);
@@ -988,7 +992,10 @@ class ObjectLiteralResolver {
 
   /** the last definition of the member wins, whether keyed or spread in */
   #lookupMember(body: string, member: string, depth: number): MemberLookup {
-    if (depth >= MAX_REFERENCE_DEPTH) return { kind: "unread" };
+    if (depth >= MAX_REFERENCE_DEPTH) {
+      this.#depthLimited = true;
+      return { kind: "unread" };
+    }
     const entries = extractTopLevelEntries(body);
     for (let i = entries.length - 1; i >= 0; i--) {
       const entry = entries[i];
@@ -1023,11 +1030,16 @@ class ObjectLiteralResolver {
     // memoised, and unread while in progress, so cycles end and a spread
     // repeated at every level is searched once
     this.#members.set(key, { kind: "unread" });
+    const outer = this.#depthLimited;
+    this.#depthLimited = false;
     const spread = this.resolve(expression, depth);
     const found: MemberLookup = spread === null
       ? { kind: "unread" }
       : this.#lookupMember(spread, member, depth);
-    this.#members.set(key, found);
+    if (found.kind === "unread" && this.#depthLimited) {
+      this.#members.delete(key);
+    } else this.#members.set(key, found);
+    this.#depthLimited ||= outer;
     return found;
   }
 }
@@ -1067,6 +1079,32 @@ function topLevelReturns(body: string): number[] {
     i++;
   }
   return positions;
+}
+
+/** comments become spaces; strings, templates and regexes are kept as written */
+function withoutComments(text: string): string {
+  const scan = newScanState();
+  let out = "";
+  let prev = "";
+  let i = 0;
+  while (i < text.length) {
+    const next = skipNonCode(text, i, prev, scan);
+    if (next !== i) {
+      if (isComment(text, i)) out += " ";
+      else {
+        out += text.slice(i, next);
+        prev = '"';
+      }
+      i = next;
+      continue;
+    }
+    const c = text[i];
+    trackParen(text, i, scan);
+    if (!/\s/.test(c)) prev = c;
+    out += c;
+    i++;
+  }
+  return out;
 }
 
 function findClosingParen(source: string, start: number): number {

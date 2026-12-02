@@ -3139,5 +3139,46 @@ Deno.test("extractContentMetadata: many block comments after a reference are rea
     'const SHARED = { description: "Shared", arguments: z.object({}) };',
   ], [`run: SHARED ${"/**/ ".repeat(40)}as Method,`]);
 
-  assertEquals(listed(await extractFromSource(lines)), [["run", "", []]]);
+  assertEquals(listed(await extractFromSource(lines)), [["run", "Shared", []]]);
+});
+
+Deno.test("extractContentMetadata: a slash banner after a reference is read in linear time", async () => {
+  const lines = modelSource([
+    'const SHARED = { description: "Shared", arguments: z.object({}) };',
+  ], [
+    `run: SHARED // ${"/".repeat(80)}`,
+    `  ${"// \n  ".repeat(30)}as Method,`,
+    "kept: SHARED // a note",
+  ]);
+
+  assertEquals(listed(await extractFromSource(lines)), [
+    ["run", "Shared", []],
+    ["kept", "Shared", []],
+  ]);
+});
+
+Deno.test("readMethodListing: shorthand execute and arguments make a referenced object a method", () => {
+  const listing = readMethodListing(
+    modelSource([
+      "const execute = () => Promise.resolve({});",
+      "const RUN = { arguments, execute };",
+    ], ["run: RUN,"]).join("\n"),
+  );
+
+  assertEquals(listing?.unreadKeys, []);
+});
+
+Deno.test("readMethodListing: methods read from a stray block still report the export's unread spread", () => {
+  const listing = readMethodListing([
+    'import { base } from "./_lib/base.ts";',
+    'function stats() { return { methods: { total: { description: "T" } } }; }',
+    "export const model = {",
+    "  ...base,",
+    '  type: "@test/stray-spread",',
+    '  version: "2026.12.02.1",',
+    "};",
+  ].join("\n"));
+
+  assertEquals(listing?.methods.map((m) => m.name), ["total"]);
+  assertEquals(listing?.unreadSources, ["...base"]);
 });
