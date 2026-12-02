@@ -2422,6 +2422,15 @@ export class SqliteReadModel implements ReadModel {
           }
         }
         boundedWalk = bounded?.walk;
+        // a reprojected name's marker must name a version its files still hold
+        if (queued !== undefined) {
+          for (const name of scope.names()) {
+            scope.addKeyToCheck(
+              name.namespace,
+              `${dataNamePrefix(name)}/latest`,
+            );
+          }
+        }
         this.#judgeNameShare(scope.names());
         scanSpan.setAttributes({
           "swamp.datastore.v3.readmodel.recover.files_listed": scan.listed.size,
