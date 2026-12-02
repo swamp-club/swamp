@@ -26,9 +26,9 @@ import {
 import { join } from "@std/path";
 import { UserError } from "../../domain/errors.ts";
 import { PromotionItem } from "../../domain/promotion/promotion_item.ts";
-import type {
+import {
   PromotionRecord,
-  PromotionRecordRead,
+  type PromotionRecordRead,
 } from "../../domain/promotion/promotion_record.ts";
 import { assertErrors, collect } from "../testing.ts";
 import type {
@@ -96,6 +96,8 @@ const READY: PromotionHostedWorkspace = {
 
 interface Setup {
   record?: PromotionRecordRead;
+  /** what start replaces when the record read is of another repo */
+  stored?: PromotionRecord;
   collected?: PromotionCollectionResult;
   hosted?: Partial<PromotionHostedWorkspace> | Error;
   server?: readonly PromotionItem[];
@@ -134,7 +136,10 @@ function harness(setup: Setup = {}) {
       start: (record) => {
         calls.push("start record");
         started.push(record);
-        const replaced = read.kind === "found" ? read.record : null;
+        const replaced = read.kind === "found"
+          ? read.record
+          : setup.stored ?? null;
+        if (replaced !== null) record.carryPendingPauses(replaced);
         read = { kind: "found", record };
         return Promise.resolve(replaced);
       },
@@ -818,22 +823,86 @@ Deno.test("workspacePromote: a stop is data that says what was sent, and fails",
   assertEquals(promoteFailed(data), true);
 });
 
-Deno.test("workspacePromote: another --name starts a record, names the pauses lost with the old one and settles none of them", async () => {
+Deno.test("workspacePromote: another --name starts a record, names the pauses lost with the old server workspace, settles none of them, and fails", async () => {
   const record = startedRecord();
   record.addPendingPause({ workflow: "nightly", serverWorkflowId: "old" });
   const { events, started, fake } = await sends({
     record: { kind: "found", record },
     collected: here(behavior("dns", "a")),
   }, { requestedName: "other" });
+  const lost = {
+    serverWorkspace: "edge",
+    workspaceTarget: " --server https://serve.example/w/edge",
+    workflows: ["nightly"],
+  };
   assertEquals(
     events.filter(({ kind }) => kind === "pauses_lost"),
-    [{ kind: "pauses_lost", workflows: ["nightly"] }],
+    [{ kind: "pauses_lost", ...lost }],
   );
   const data = outcomeOf(events);
-  assertEquals(data.lostPauses, ["nightly"]);
+  assertEquals(data.lostPauses, lost);
   assertEquals(data.settledPauses, []);
+  assertEquals(promoteFailed(data), true);
   assertEquals(started[0].serverName, "other");
+  assertEquals(started[0].pendingPauses, []);
   assertEquals(fake.calls.includes("readSchedule nightly"), false);
+});
+
+function otherRepoRecord(serverWorkflowId: string): PromotionRecord {
+  const stored = PromotionRecord.start({
+    workspace: "edge",
+    serverAddress: "https://serve.example",
+    repoId: "an-earlier-repo",
+    serverName: "edge",
+  });
+  stored.addPendingPause({ workflow: "nightly", serverWorkflowId });
+  return stored;
+}
+
+Deno.test("workspacePromote: a record of another repo for the same server workspace hands on its pending pause, which is settled once the record starts", async () => {
+  const nightly = workflow("nightly", { schedule: "0 3 * * *" });
+  const fake = new FakePromotionServer([nightly]);
+  const { events, started } = await sends({
+    fake,
+    record: { kind: "other_repo" },
+    stored: otherRepoRecord(fake.idOf("workflow:nightly")),
+    collected: here(nightly),
+  });
+  assertEquals(events.some(({ kind }) => kind === "pauses_lost"), false);
+  const kinds = events.map(({ kind }) => kind);
+  assertEquals(kinds.indexOf("planned") < kinds.indexOf("pauses"), true);
+  const data = outcomeOf(events);
+  assertEquals(data.lostPauses, null);
+  assertEquals(data.settledPauses.map(({ outcome }) => outcome), ["paused"]);
+  assertEquals(fake.writes.includes("pause nightly"), true);
+  assertEquals(started[0].pendingPauses, []);
+  assertEquals(promoteFailed(data), false);
+});
+
+Deno.test("workspacePromote: a handed-on pause that cannot be paused stops before anything is sent, and stays recorded", async () => {
+  const nightly = workflow("nightly", { schedule: "0 3 * * *" });
+  const fake = new FakePromotionServer([nightly]);
+  fake.fail = (call) => call === "pause nightly" ? "lost_before" : undefined;
+  const id = fake.idOf("workflow:nightly");
+  const h = harness({
+    copies: [SAME_COPY],
+    fake,
+    record: { kind: "other_repo" },
+    stored: otherRepoRecord(id),
+    collected: here(nightly, behavior("dns", "a")),
+  });
+  const error = await assertErrors(
+    workspacePromote(ctx, h.deps, input({ dryRun: false })),
+    "lost",
+  );
+  assertStringIncludes(error.message, "may be running");
+  assertEquals(h.started[0].pendingPauses, [
+    { workflow: "nightly", serverWorkflowId: id },
+  ]);
+  assertEquals(
+    fake.writes.filter((write) => !write.startsWith("pause")),
+    [],
+  );
 });
 
 Deno.test("workspacePromote: pending pauses are settled and said before the diff is shown", async () => {

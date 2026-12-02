@@ -35,7 +35,10 @@ import { modelRegistry } from "../src/domain/models/model.ts";
 import { ModelType } from "../src/domain/models/model_type.ts";
 import { ItemDigest } from "../src/domain/promotion/item_digest.ts";
 import { PromotionItem } from "../src/domain/promotion/promotion_item.ts";
-import { PromotionRecord } from "../src/domain/promotion/promotion_record.ts";
+import {
+  type PendingPause,
+  PromotionRecord,
+} from "../src/domain/promotion/promotion_record.ts";
 import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
 import { PromotionRecordFileRepository } from "../src/infrastructure/persistence/promotion_record_file_repository.ts";
 import type { WorkspacePromoteData } from "../src/libswamp/workspace/promote.ts";
@@ -259,6 +262,7 @@ export interface Recorded {
   readonly repoId?: string;
   readonly serverName?: string;
   readonly sent?: readonly PromotionItem[];
+  readonly pendingPauses?: readonly PendingPause[];
 }
 
 async function contents(dir: string): Promise<Map<string, string>> {
@@ -489,7 +493,8 @@ export async function withPromote(
 
 export async function startRecord(
   address: string,
-  { repoId = REPO_ID, serverName = "edge", sent = [] }: Recorded,
+  { repoId = REPO_ID, serverName = "edge", sent = [], pendingPauses = [] }:
+    Recorded,
 ): Promise<void> {
   const record = PromotionRecord.start({
     workspace: "edge",
@@ -498,6 +503,7 @@ export async function startRecord(
     serverName,
   });
   for (const item of sent) record.setSent(item, ItemDigest.of(item));
+  for (const pause of pendingPauses) record.addPendingPause(pause);
   await new PromotionRecordFileRepository().start(record);
 }
 

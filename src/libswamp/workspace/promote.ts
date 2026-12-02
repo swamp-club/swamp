@@ -186,6 +186,13 @@ export interface VaultKeysMissing {
   readonly keys: readonly string[];
 }
 
+export interface LostPauses {
+  readonly serverWorkspace: string;
+  /** what a command needs to reach that server workspace, with its leading space */
+  readonly workspaceTarget: string;
+  readonly workflows: readonly string[];
+}
+
 export interface PromoteOutcome {
   /** what a command needs to reach the server workspace, with its leading space */
   readonly workspaceTarget: string;
@@ -197,8 +204,8 @@ export interface PromoteOutcome {
   readonly stopped: PromotionStop | null;
   readonly settledPauses: readonly SettledPause[];
   readonly droppedPauses: readonly string[];
-  /** workflows whose pending pause went with a record this promote replaced */
-  readonly lostPauses: readonly string[];
+  /** pending pauses a replaced record held for another server workspace */
+  readonly lostPauses: LostPauses | null;
   readonly missingVaultKeys: readonly VaultKeysMissing[];
   /** vaults whose keys one side could not list */
   readonly uncheckedVaults: readonly string[];
@@ -213,6 +220,7 @@ export function promoteFailed(data: WorkspacePromoteData): boolean {
   if (data.refusedSends.length > 0) return true;
   if (data.dryRun || data.declined) return false;
   return data.stopped !== null || data.newerThere.length > 0 ||
+    data.lostPauses !== null ||
     data.items.some(({ unsentChange }) => unsentChange);
 }
 
@@ -225,8 +233,8 @@ export type WorkspacePromoteEvent =
   }
   /** shown before anything is sent, and before the person is asked */
   | { kind: "planned"; data: PromotePlanData }
-  /** pauses that are no longer recorded anywhere */
-  | { kind: "pauses_lost"; workflows: readonly string[] }
+  /** pauses that are no longer recorded anywhere, whose schedules may be running */
+  | ({ kind: "pauses_lost" } & LostPauses)
   | { kind: "completed"; data: WorkspacePromoteData }
   | { kind: "error"; error: SwampError };
 
@@ -343,7 +351,7 @@ async function* promote(
       yield { kind: "pauses", settled: settledPauses, dropped: droppedPauses };
     }
     const first = await draw(server, here, input.send);
-    // a send has just tried each, and its outcome says why one was kept
+    // settling has just tried each pending pause, and its outcome says why one was kept
     const planned = planData(first, input, address, []);
     const outcome: PromoteOutcome = {
       workspaceTarget: input.commandTargetOf(address),
@@ -354,7 +362,7 @@ async function* promote(
       stopped: null,
       settledPauses,
       droppedPauses,
-      lostPauses: [],
+      lostPauses: null,
       missingVaultKeys: [],
       uncheckedVaults: [],
     };
@@ -384,16 +392,33 @@ async function* promote(
     }
 
     const begins = target.needsExisting;
-    let lostPauses: readonly string[] = [];
+    let lostPauses: LostPauses | null = null;
+    let carriedPauses: readonly SettledPause[] = [];
     if (begins) {
-      const replaced = await deps.records.start(
-        PromotionRecord.start({ ...key, repoId, serverName }),
-      );
-      lostPauses = (replaced?.pendingPauses ?? []).map(({ workflow }) =>
-        workflow
-      );
-      if (lostPauses.length > 0) {
-        yield { kind: "pauses_lost", workflows: lostPauses };
+      const started = PromotionRecord.start({ ...key, repoId, serverName });
+      const replaced = await deps.records.start(started);
+      const carried = started.pendingPauses;
+      if (carried.length > 0) {
+        carriedPauses = await settlePendingPauses(
+          server,
+          writer,
+          carried,
+          pauseReason,
+        );
+        yield { kind: "pauses", settled: carriedPauses, dropped: [] };
+      }
+      const lost = replaced === null || replaced.serverName === serverName
+        ? []
+        : replaced.pendingPauses;
+      if (lost.length > 0 && replaced !== null) {
+        lostPauses = {
+          serverWorkspace: replaced.serverName,
+          workspaceTarget: input.commandTargetOf(
+            hostedWorkspaceAddress(serverAddress, replaced.serverName),
+          ),
+          workflows: lost.map(({ workflow }) => workflow),
+        };
+        yield { kind: "pauses_lost", ...lostPauses };
       }
     }
     const { collection } = drawn.here;
@@ -409,6 +434,7 @@ async function* promote(
     });
     yield ended({
       ...result,
+      settledPauses: [...settledPauses, ...carriedPauses],
       lostPauses,
       ...(result.stopped === null
         ? await compareVaultKeys(deps, server, drawn, result)
@@ -533,7 +559,7 @@ async function drawAgain(
 }
 
 function pendingOf({ record, target }: HereSide): readonly PendingPause[] {
-  // those of another server workspace are not this one's to settle
+  // a record this promote replaces has its pauses settled once the new one starts, or told as lost
   return record.kind === "found" && !target.needsExisting
     ? record.record.pendingPauses
     : [];

@@ -20,6 +20,8 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { join } from "@std/path";
 import { PromotionItem } from "../src/domain/promotion/promotion_item.ts";
+import { promotionRecordKey } from "../src/domain/promotion/promotion_record.ts";
+import { PromotionRecordFileRepository } from "../src/infrastructure/persistence/promotion_record_file_repository.ts";
 import type { ConnectionContext } from "../src/serve/handlers/shared.ts";
 import { FileSystemControlPlaneStore } from "../src/infrastructure/persistence/fs_control_plane_store.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
@@ -34,7 +36,9 @@ import {
   type Outcome,
   type Promote,
   type PromoteHost,
+  REPO_ID,
   sentBehavior,
+  startRecord,
   withPromote,
   zone,
 } from "./workspace_promote_fixture.ts";
@@ -320,6 +324,62 @@ Deno.test("workspace promote: a schedule left unpaused by a stop is paused first
     assertEquals(writes(host, from), ["workflow.schedule.pause"]);
     assertEquals(await schedules(p.repo), [["nightly", true]]);
     await inSync(p, host);
+  });
+});
+
+async function pendingPausesOf(address: string) {
+  const read = await new PromotionRecordFileRepository().find(
+    promotionRecordKey("edge", address),
+    REPO_ID,
+  );
+  assert(read.kind === "found");
+  return read.record.pendingPauses;
+}
+
+Deno.test("workspace promote: a pending pause in the record of an earlier repo of the workspace is paused once the record is replaced", async () => {
+  await withPromote(async (p) => {
+    await p.workflow("here", "nightly", SCHEDULE);
+    let drop = true;
+    await using host = p.host({
+      drop: ({ type }) =>
+        drop && type === "workflow.schedule.pause" ? "before" : undefined,
+    });
+    assertEquals(sent(await p.promote(host)).stopped?.step, "pause");
+    drop = false;
+    // the workspace was made again, so the record is of another repo
+    await startRecord(host.address, {
+      repoId: "an-earlier-repo",
+      pendingPauses: await pendingPausesOf(host.address),
+    });
+    const from = host.requests.length;
+    const next = await p.promote(host);
+    const data = sent(next);
+    assertEquals(data.lostPauses, null);
+    assertEquals(data.settledPauses.map(({ outcome }) => outcome), ["paused"]);
+    assertEquals(writes(host, from), ["workflow.schedule.pause"]);
+    assertEquals(await schedules(p.repo), [["nightly", true]]);
+    assertEquals(await pendingPausesOf(host.address), []);
+    assertEquals(next.failed, false);
+  });
+});
+
+Deno.test("workspace promote: a pending pause in a replaced record of another server workspace is told as lost, and fails", async () => {
+  await withPromote(async (p) => {
+    await p.workflow("here", "nightly", SCHEDULE);
+    await using host = p.host();
+    await startRecord(host.address, {
+      repoId: "an-earlier-repo",
+      serverName: "old",
+      pendingPauses: [{ workflow: "nightly", serverWorkflowId: "w-old" }],
+    });
+    const next = await p.promote(host);
+    const data = sent(next);
+    assertEquals(data.lostPauses?.serverWorkspace, "old");
+    assertEquals(data.lostPauses?.workflows, ["nightly"]);
+    assertStringIncludes(data.lostPauses!.workspaceTarget, "/w/old");
+    assertEquals(data.settledPauses, []);
+    assertEquals(await pendingPausesOf(host.address), []);
+    assertEquals(next.failed, true);
   });
 });
 

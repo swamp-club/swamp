@@ -428,13 +428,16 @@ export function createWorkspacePromoteHandlers(
   return {
     pauses: ({ settled, dropped }) => write(pauseLines(settled, dropped)),
     planned: ({ data }) => write(workspacePromoteLines(data, repoTarget)),
-    pauses_lost: ({ workflows }) =>
+    pauses_lost: ({ serverWorkspace, workspaceTarget, workflows }) =>
       write([
         yellow(
           `The record this replaces held a pending pause for: ${
             workflows.map(shown).join(", ")
-          }. Check that their schedules are paused where it was sent.`,
+          }, sent to server workspace ${
+            shown(serverWorkspace)
+          }. Their schedules may be running, and this promote cannot pause them.`,
         ),
+        dim(`  swamp workflow schedule list${shown(workspaceTarget)}`),
       ]),
     completed: ({ data }) => {
       if (mode === "json") {

@@ -2350,6 +2350,7 @@ export {
 export {
   type IncomparableItem,
   type LocalCopyReport,
+  type LostPauses,
   type PromotedItem,
   promotedWorkspaceFolder,
   promoteFailed,

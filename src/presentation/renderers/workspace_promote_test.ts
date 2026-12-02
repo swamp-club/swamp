@@ -282,7 +282,7 @@ function outcome(
     stopped: null,
     settledPauses: [],
     droppedPauses: [],
-    lostPauses: [],
+    lostPauses: null,
     missingVaultKeys: [],
     uncheckedVaults: [],
     ...overrides,
@@ -456,7 +456,7 @@ Deno.test("createWorkspacePromoteHandlers: json prints the outcome once, and not
     const handlers = createWorkspacePromoteHandlers("json", REPO_TARGET);
     await handlers.pauses({ kind: "pauses", settled: [], dropped: ["w"] });
     await handlers.planned({ kind: "planned", data: data([]) });
-    await handlers.pauses_lost({ kind: "pauses_lost", workflows: ["w"] });
+    await handlers.pauses_lost({ kind: "pauses_lost", ...LOST });
     await handlers.completed({ kind: "completed", data: outcome() });
   } finally {
     console.log = original;
@@ -464,4 +464,30 @@ Deno.test("createWorkspacePromoteHandlers: json prints the outcome once, and not
   assertEquals(lines.length, 1);
   const printed: WorkspacePromoteData = JSON.parse(lines[0]);
   assertEquals(printed.dryRun, false);
+});
+
+const LOST = {
+  serverWorkspace: "old\u001b[2Jedge",
+  workspaceTarget: " --server 'https://serve.example/w/old edge'",
+  workflows: ["nightly"],
+};
+
+Deno.test("createWorkspacePromoteHandlers: lost pauses name the server workspace they were sent to and how to list its schedules", async () => {
+  const lines: string[] = [];
+  const original = console.log;
+  console.log = (line: string) => lines.push(line);
+  try {
+    const handlers = createWorkspacePromoteHandlers("log", REPO_TARGET);
+    await handlers.pauses_lost({ kind: "pauses_lost", ...LOST });
+  } finally {
+    console.log = original;
+  }
+  const out = stripAnsiCode(lines.join("\n"));
+  assertStringIncludes(out, "nightly");
+  assertStringIncludes(out, "may be running");
+  assertStringIncludes(
+    out,
+    "swamp workflow schedule list --server 'https://serve.example/w/old edge'",
+  );
+  assertEquals(hasControlCharacter(out.replaceAll("\n", "")), false);
 });

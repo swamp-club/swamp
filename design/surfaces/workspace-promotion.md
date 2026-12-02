@@ -390,9 +390,15 @@ send. What is sent comes from the second collection. `--yes` reads again too.
 
 The record is started only then: with `--existing` and no usable record, with a
 record of another repo, or with a `--name` that is not the record's. Starting
-returns the record it replaced, and its pending pauses are named at once, since
-they are then recorded nowhere. S is set for each item in sync, and dropped for
-one gone on both sides.
+carries the pending pauses of the record it replaces into the new one, in the
+same write, when both name the same server workspace, as a record of another
+repo does when the workspace was made again. The promote then settles them on
+its open connection. A replaced record of another server workspace hands on
+none, since this connection cannot reach its schedules. Its pending pauses are
+named at once, with that server workspace and the command that lists its
+schedules, and the promote exits 1, since a schedule may be running and nothing
+records it any more. S is set for each item in sync, and dropped for one gone on
+both sides.
 
 A refused or failed request stops the promote. A write is never retried. The
 outcome names the item, the step and the serve's reason, lists what was sent,
@@ -418,7 +424,9 @@ edit, and removes it once the pause succeeds. When the pause is refused or
 fails, the promote stops and says the schedule is running. The next promote
 settles each pending pause before anything else, before the diff is shown and
 even when it says in sync, since it finishes a send already confirmed and only
-pauses. Only the pauses of the server workspace the record names are settled.
+pauses. Only the pauses of the server workspace the record names are settled,
+and a record this promote replaces hands its pauses on as
+[the record start](#sending) describes.
 It finds the workflow in `workflow.search` by the server's id. One listed under
 the name with another id is a workflow deleted and made again, and the pause is
 dropped. One not listed is kept and reported, since a listing hides a workflow
@@ -498,8 +506,9 @@ server id is the one that was read, so a pause another promote recorded since
 under a new id stays. `--drop-pause` removes it by name, whatever the id.
 
 A promote that creates the server workspace starts its record empty. Starting
-replaces the record of that workspace and server and returns it, so the client
-can report the pending pauses that went with it. A server workspace that someone
+replaces the record of that workspace and server and returns it. The new record
+takes the old one's pending pauses when both name the same server workspace, and
+the client reports those of another server workspace as lost. A server workspace that someone
 else deleted and created again holds none of the items sent, so each reads as
 removed there and is sent only with `--send`.
 
@@ -668,7 +677,8 @@ request, and `--dry-run` goes with neither `--yes` nor `--drop-pause`.
 
 A promote exits 1 when it stops, when a `--send` is refused, and when a change
 of the workspace is left unsent: a conflict, a block, an item not loaded, or an
-extension a pull left newer there. It exits 0 when everything was sent or in
+extension a pull left newer there. It exits 1 too when a replaced record held
+pending pauses for another server workspace. It exits 0 when everything was sent or in
 sync, when only notices remain (removed here, removed there, changed on the
 server), and when the person asked said no. A dry run exits 0 when it
 completes, whatever it found, unless a `--send` is refused. It

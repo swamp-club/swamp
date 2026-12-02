@@ -149,7 +149,7 @@ const workspaceRemoveCommand = new Command()
     );
   });
 
-// each call re-parents the shared subcommand instances, so a process builds one tree
+// each call re-parents the shared subcommand instances, so only the last tree built is usable
 export function createWorkspaceCommand(
   env: (name: string) => string | undefined,
 ): AnyCommand {
