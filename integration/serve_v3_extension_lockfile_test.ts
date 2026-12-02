@@ -38,6 +38,7 @@ import {
   registryHandler,
 } from "./extension_registry_fixture.ts";
 import { datastoreRecords, withV3RowRepos } from "./usecase_v3_fixtures.ts";
+import { grant, sendRequest } from "./serve_request_harness.ts";
 import { openV3Datastore } from "../src/infrastructure/datastore_v3/v3_datastore.ts";
 
 await initializeLogging({});
@@ -245,6 +246,116 @@ Deno.test({
         "doctor repair",
         `${EXTENSION}@${V1}`,
       );
+    });
+  },
+});
+
+const DEPENDENCY = "@test/lockpub-v3-dep";
+
+const UPDATE_ONLY = grant({
+  actions: ["admin"],
+  resource: { kind: "access", pattern: "swamp/extension-update" },
+});
+
+const MODEL_ADMIN = grant({
+  actions: ["admin"],
+  resource: { kind: "model", pattern: "*" },
+});
+
+/** V2 of the extension declares a dependency the lockfile does not list */
+async function withDependencyRegistry(
+  fn: (repos: RowRepos) => Promise<void>,
+): Promise<void> {
+  const latest = { version: V1 };
+  const extension = registryHandler({
+    name: EXTENSION,
+    archives: new Map([
+      [V1, await buildArchive(V1)],
+      [V2, await buildExtensionArchive(EXTENSION, V2, [DEPENDENCY])],
+    ]),
+    latest,
+    registry: REGISTRY,
+    archiveHost: ARCHIVE_HOST,
+  });
+  const dependency = registryHandler({
+    name: DEPENDENCY,
+    archives: new Map([[V1, await buildExtensionArchive(DEPENDENCY, V1)]]),
+    latest: { version: V1 },
+    registry: REGISTRY,
+    archiveHost: ARCHIVE_HOST,
+  });
+  const home = await Deno.makeTempDir({ prefix: "swamp_5330_home_" });
+  try {
+    await linkSharedSwampDenoCache(home);
+    await withMockedEnv(
+      {
+        ...UNSET_ENV,
+        SWAMP_CLUB_URL: REGISTRY,
+        HOME: home,
+        SWAMP_HOME: home,
+        SWAMP_CONFIG_DIR: join(home, ".config", "swamp"),
+      },
+      () =>
+        withMockedFetch(
+          (request) => {
+            const path = decodeURIComponent(new URL(request.url).pathname);
+            return path.includes(DEPENDENCY)
+              ? dependency(request)
+              : extension(request);
+          },
+          () =>
+            withV3RowRepos({ managedConfig: true }, async (repos) => {
+              await runCli({
+                args: cli(repos, "extension", "pull", `${EXTENSION}@${V1}`),
+              });
+              latest.version = V2;
+              await fn(repos);
+            }),
+        ),
+    );
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(home, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(home, { recursive: true });
+    }
+  }
+}
+
+async function updateAs(repos: RowRepos, grants: ReturnType<typeof grant>[]) {
+  return await sendRequest(serveCtx(repos, { grants }), {
+    type: "extension.update",
+    id: crypto.randomUUID(),
+    payload: { extensionName: EXTENSION },
+  });
+}
+
+Deno.test({
+  name:
+    "extension update grant: serve refuses an update that would add a dependency, and keeps the old version",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withDependencyRegistry(async (repos) => {
+      const frames = await updateAs(repos, [UPDATE_ONLY]);
+      assertStringIncludes(JSON.stringify(frames), "may not add an extension");
+      assertEquals(await lockfileEntries(repos.repoA), [`${EXTENSION}@${V1}`]);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "extension update grant: a model-kind admin's update installs the new dependency",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withDependencyRegistry(async (repos) => {
+      await updateAs(repos, [MODEL_ADMIN]);
+      assertEquals(await lockfileEntries(repos.repoA), [
+        `${DEPENDENCY}@${V1}`,
+        `${EXTENSION}@${V2}`,
+      ]);
     });
   },
 });
