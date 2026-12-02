@@ -285,12 +285,19 @@ Deno.test({
       await waitFor(() => templates().size === 1, "bob's template", {
         timeoutMs: 60_000,
       });
+      const ids = [...Deno.readDirSync(join(root, "templates"))]
+        .filter((entry) => entry.isDirectory && entry.name !== "artifacts")
+        .map((entry) => entry.name);
       // the next refresh's artifact is written, then serve's log moves and a
       // join drops the template before the refresh publishes
       dropDuringRefresh = async () => {
         dropDuringRefresh = undefined;
         reset = "a-log-after-a-reset";
         await joined(server, root, "bob-meanwhile", "bob-token");
+        // as a drop still closing the template leaves its directory a while
+        for (const id of ids) {
+          await Deno.mkdir(join(root, "templates", id), { recursive: true });
+        }
         dropped = true;
       };
       await waitFor(() => dropped, "the template dropped mid-refresh", {

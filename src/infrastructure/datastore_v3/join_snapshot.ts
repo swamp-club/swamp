@@ -518,11 +518,18 @@ async function gzipStream(
 ): Promise<JoinPartDigest> {
   const hash = createHash("sha256");
   let size = 0;
-  const output = await Deno.open(target, {
-    write: true,
-    create: true,
-    truncate: true,
-  });
+  let output: Deno.FsFile;
+  try {
+    output = await Deno.open(target, {
+      write: true,
+      create: true,
+      truncate: true,
+    });
+  } catch (error) {
+    // unread, the stream would hold its writer at its first write forever
+    await readable.cancel(error).catch(() => {});
+    throw error;
+  }
   await readable
     .pipeThrough(gzip())
     .pipeThrough(
@@ -607,8 +614,8 @@ export async function writeJoinArtifact(
     const framed = new TransformStream<Uint8Array, Uint8Array>();
     const writer = framed.writable.getWriter();
     const compressed = gzipStream(framed.readable, join(dir, "files.gz"));
-    // a compressor that fails before it reads would leave the writer waiting
-    compressed.catch((error) => writer.abort(error).catch(() => {}));
+    // awaited below; handled now, as it can fail before the writes end
+    compressed.catch(() => {});
     try {
       await writeJoinFiles(
         templateFiles(writes, template.cacheRoot),
