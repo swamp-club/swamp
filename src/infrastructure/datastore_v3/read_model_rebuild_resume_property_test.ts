@@ -361,7 +361,7 @@ const del = (name: string, version: number): Change => ({
   version,
 });
 
-/** a tail page that once needed more counted operations than its kill allowed */
+// three dense tail commits that outrun the smallest kill if applied as one page
 const DENSE_TAIL_AT_SMALLEST_KILL: Scenario = {
   head: [
     ...Array.from({ length: 5 }, () => [put("a", 1)]),
