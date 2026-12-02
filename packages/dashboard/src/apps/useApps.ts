@@ -34,6 +34,8 @@ export interface AppsState {
   loaded: boolean;
   launchable: readonly AppEntry[];
   canManage: boolean;
+  /** True when this viewer may see the whole catalog, read-only or managing. */
+  canReview: boolean;
   pendingCount: number;
   /** True once a loaded listing no longer offers this app. */
   revoked(name: string): boolean;
@@ -60,7 +62,7 @@ export function useApps(appOpen: boolean): AppsState {
   }, [refresh, appOpen]);
 
   const launchable = useMemo(
-    () => launchableApps(loaded?.data.apps ?? []),
+    () => launchableApps(loaded?.data.apps ?? [], loaded?.openable),
     [loaded],
   );
   const revoked = useCallback(
@@ -72,6 +74,7 @@ export function useApps(appOpen: boolean): AppsState {
     loaded: loaded !== null,
     launchable,
     canManage: loaded?.canManage ?? false,
+    canReview: loaded?.canReview ?? false,
     pendingCount: (loaded?.data.apps ?? [])
       .filter((app) => app.state !== "enabled").length,
     revoked,

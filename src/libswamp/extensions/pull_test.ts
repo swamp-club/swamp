@@ -46,6 +46,7 @@ import {
   type PreparedInstall,
   prepareInstall,
   SkillPathOutsideRepoError,
+  UnlockedDependencyRefusedError,
   type UnoptedPrereleaseNotice,
   validateExtensionName,
 } from "./pull.ts";
@@ -4502,6 +4503,90 @@ Deno.test(
         ),
         "<html>v2",
       );
+    });
+  },
+);
+
+async function updateFixture(repoDir: string, lockfile: LockfileRepository) {
+  const parent = uniqueExtName();
+  const dep = uniqueExtName();
+  const archives: Record<string, Uint8Array> = {
+    [`${parent}@${OLD}`]: await buildSkillArchive({
+      ...swapSpec(parent, { "models/p.ts": "// old\n" }),
+      version: OLD,
+    }),
+    [`${parent}@${NEW}`]: await buildSkillArchive({
+      ...swapSpec(parent, { "models/p.ts": "// new\n" }, [dep]),
+      version: NEW,
+    }),
+    [`${dep}@${NEW}`]: await buildSkillArchive({
+      ...swapSpec(dep, { "models/d.ts": "// dep\n" }),
+      version: NEW,
+    }),
+  };
+  const context = (refuse: boolean): InstallContext => ({
+    getExtension: (name) =>
+      Promise.resolve({ name, description: "", latestVersion: NEW }),
+    downloadArchive: (name, version) =>
+      Promise.resolve(archives[`${name}@${version}`]),
+    getChecksum: () => Promise.resolve(null),
+    lockfileRepository: lockfile,
+    skillsDirs: [join(repoDir, ".claude", "skills")],
+    repoDir,
+    alreadyPulled: new Set(),
+    depth: 0,
+    force: true,
+    refuseUnlockedDependencies: refuse,
+  });
+  await installExtension({ name: parent, version: OLD }, context(false));
+  return { parent, dep, context };
+}
+
+Deno.test(
+  "installExtension: refuseUnlockedDependencies refuses a new dependency before anything is written, keeping the old version",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const { parent, dep, context } = await updateFixture(repoDir, lockfile);
+      const error = await assertRejects(
+        () => installExtension({ name: parent, version: NEW }, context(true)),
+        UnlockedDependencyRefusedError,
+      );
+      assertEquals(error.dependencies, [dep]);
+      assertStringIncludes(error.message, "admin on the model kind");
+      assertEquals(lockfile.getEntry(parent)?.version, OLD);
+      assertEquals(lockfile.getEntry(dep), null);
+      assertEquals(
+        await Deno.readTextFile(
+          join(extRootOf(repoDir, parent), "models", "p.ts"),
+        ),
+        "// old\n",
+      );
+      assertEquals(await exists(extRootOf(repoDir, dep)), false);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: refuseUnlockedDependencies still installs a dependency the lockfile lists",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const { parent, dep, context } = await updateFixture(repoDir, lockfile);
+      await installExtension({ name: dep, version: NEW }, context(false));
+      await installExtension({ name: parent, version: NEW }, context(true));
+      assertEquals(lockfile.getEntry(parent)?.version, NEW);
+      assertEquals(lockfile.getEntry(dep)?.version, NEW);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: without refuseUnlockedDependencies a new dependency installs",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const { parent, dep, context } = await updateFixture(repoDir, lockfile);
+      await installExtension({ name: parent, version: NEW }, context(false));
+      assertEquals(lockfile.getEntry(parent)?.version, NEW);
+      assertEquals(lockfile.getEntry(dep)?.version, NEW);
     });
   },
 );

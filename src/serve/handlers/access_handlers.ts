@@ -92,7 +92,10 @@ import {
   ACTION_LIST,
   ActionSchema,
 } from "../../domain/access/action.ts";
-import { explainedForAction } from "../../domain/access/access_resources.ts";
+import {
+  explainedForAction,
+  TOKEN_LIST_RESOURCE,
+} from "../../domain/access/access_resources.ts";
 import type { GrantBasedAccessDecisionService } from "../../domain/access/grant_based_access_decision_service.ts";
 import { decideRunVaultAccess } from "../run_vault_access_policy.ts";
 import {
@@ -1208,11 +1211,14 @@ export async function handleAccessTokenList(
   principal: Principal | null,
 ): Promise<void> {
   if (
-    !authorizeOrReject(socket, requestId, principal, "admin", {
-      kind: "access",
-      name: "*",
-      fields: {},
-    }, ctx).allowed
+    !authorizeOrReject(
+      socket,
+      requestId,
+      principal,
+      "read",
+      TOKEN_LIST_RESOURCE,
+      ctx,
+    ).allowed
   ) return;
 
   try {

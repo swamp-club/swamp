@@ -39,6 +39,8 @@ import {
   handleAccessDelegationList,
   handleAccessGrantList,
   handleAccessReload,
+  handleAccessTokenList,
+  handleAccessTokenReveal,
   handleAccessTokenRevoke,
   handleAccessTokenRotate,
   withServerTokenWriteLock,
@@ -1878,4 +1880,81 @@ Deno.test("handleAccessDelegationEnd: an unknown id, and a node with no delegati
     ADMIN,
   );
   assertEquals(JSON.parse(missing.sent[0]).error.code, "delegation_not_found");
+});
+
+function tokenListCtx(grants: Grant[]): ConnectionContext {
+  const ctx = createPolicyCtx(grants, true);
+  return {
+    ...ctx,
+    repoContext: {
+      dataQueryService: { query: () => Promise.resolve([]) },
+    } as unknown as ConnectionContext["repoContext"],
+  };
+}
+
+async function tokenListReply(
+  grants: Grant[],
+  principal: Principal,
+): Promise<{ type?: string; error?: { code: string; message: string } }> {
+  const socket = createMockSocket();
+  await handleAccessTokenList(
+    socket,
+    tokenListCtx(grants),
+    "req-1",
+    new AbortController(),
+    principal,
+  );
+  return JSON.parse(socket.sent[0]);
+}
+
+const MONITOR: Principal = { kind: "user", id: "monitor" };
+const readTokens = makeGrant({
+  subject: { kind: "user", name: "monitor" },
+  actions: ["read"],
+  resource: { kind: "access", pattern: "token" },
+});
+const adminAll = makeGrant({
+  subject: { kind: "user", name: "admin" },
+  actions: ["admin"],
+  resource: { kind: "access", pattern: "*" },
+});
+
+Deno.test("handleAccessTokenList: read on access:token lists token metadata without admin", async () => {
+  const reply = await tokenListReply([readTokens], MONITOR);
+  assertEquals(reply.type, "access.token.list");
+});
+
+Deno.test("handleAccessTokenList: an access:* admin still lists tokens", async () => {
+  const reply = await tokenListReply([adminAll], ADMIN);
+  assertEquals(reply.type, "access.token.list");
+});
+
+Deno.test("handleAccessTokenList: a caller with no grant is refused, naming read on access:token", async () => {
+  const reply = await tokenListReply([adminAll], MONITOR);
+  assertEquals(reply.error?.code, "unauthorized");
+  assertStringIncludes(reply.error?.message ?? "", "access:token");
+});
+
+Deno.test("handleAccessTokenList: an explicit deny on access:token beats an access:* admin", async () => {
+  const deny = makeGrant({
+    subject: { kind: "user", name: "admin" },
+    effect: "deny",
+    actions: ["read"],
+    resource: { kind: "access", pattern: "token" },
+  });
+  const reply = await tokenListReply([adminAll, deny], ADMIN);
+  assertEquals(reply.error?.code, "unauthorized");
+});
+
+Deno.test("handleAccessTokenReveal: read on access:token does not reveal a token", async () => {
+  const socket = createMockSocket();
+  await handleAccessTokenReveal(
+    socket,
+    tokenListCtx([readTokens]),
+    "req-1",
+    { name: "ci" },
+    new AbortController(),
+    MONITOR,
+  );
+  assertEquals(JSON.parse(socket.sent[0]).error.code, "unauthorized");
 });

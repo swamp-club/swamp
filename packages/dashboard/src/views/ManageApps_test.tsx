@@ -37,11 +37,11 @@ const APP: AppEntry = {
   platform: "1.4",
 };
 
-function render(app: AppEntry): string {
+function render(app: AppEntry, canManage = true): string {
   return renderToStaticMarkup(
     <AppRow
       app={app}
-      canManage
+      canManage={canManage}
       busy={false}
       onApprove={() => {}}
       onRevoke={() => {}}
@@ -81,4 +81,11 @@ Deno.test("AppRow: notes an app.yaml that claims too old a platform, without the
   });
   assertStringIncludes(html, "added in app platform 1.6");
   assert(!html.includes("cannot open"));
+});
+
+Deno.test("AppRow: a reviewer who cannot manage sees the app without Enable or Disable", () => {
+  const pending = render({ ...APP, state: "pending" }, false);
+  assertStringIncludes(pending, "@acme/cost");
+  assert(!pending.includes(">Enable<"));
+  assert(!render(APP, false).includes(">Disable<"));
 });

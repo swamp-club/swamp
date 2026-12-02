@@ -178,6 +178,58 @@ Deno.test("handleAppList: a viewer without a grant sees no apps", async () => {
   assertEquals(await viewerSees([]), []);
 });
 
+const REVIEW = viewerGrant("swamp/app-approval");
+
+async function listFor(grants: Grant[]) {
+  const ws = socket();
+  await handleAppList(ws, context(grants).ctx, "r", VIEWER);
+  return JSON.parse(ws.sent[0]).payload;
+}
+
+Deno.test("handleAppList: read on access:swamp/app-approval shows the whole catalog read-only", async () => {
+  const payload = await listFor([REVIEW]);
+  assertEquals(payload.canManage, false);
+  assertEquals(payload.canReview, true);
+  assertEquals(payload.data.apps.length, 3);
+  assertEquals(payload.data.apps[0].approvedBy, "user:a");
+  assertEquals(payload.data.problems.length, 1);
+  assertEquals(payload.openable, []);
+});
+
+Deno.test("handleAppList: a reviewer is told which listed apps they may open", async () => {
+  const payload = await listFor([REVIEW, viewerGrant("swamp/apps/@acme/also")]);
+  assertEquals(payload.data.apps.length, 3);
+  assertEquals(payload.openable, ["@acme/also"]);
+});
+
+Deno.test("handleAppList: a manager reviews too, with no openable list", async () => {
+  const ws = socket();
+  await handleAppList(ws, context(null).ctx, "r", null);
+  const { payload } = JSON.parse(ws.sent[0]);
+  assertEquals(payload.canReview, true);
+  assertEquals("openable" in payload, false);
+});
+
+Deno.test("handleAppList: a viewer is neither manager nor reviewer, with no openable list", async () => {
+  const payload = await listFor([EVERY_APP]);
+  assertEquals(payload.canReview, false);
+  assertEquals("openable" in payload, false);
+});
+
+Deno.test("handleAppApprove, handleAppRevoke and handleAppLaunch: read on access:swamp/app-approval approves, revokes and opens nothing", async () => {
+  const { ctx, approvals } = context([REVIEW]);
+  const approve = socket();
+  await handleAppApprove(approve, ctx, "r", { name: "@acme/waiting" }, VIEWER);
+  assertEquals(JSON.parse(approve.sent[0]).error.code, "unauthorized");
+  const revoke = socket();
+  await handleAppRevoke(revoke, ctx, "r", { name: "@acme/on" }, VIEWER);
+  assertEquals(JSON.parse(revoke.sent[0]).error.code, "unauthorized");
+  assertEquals(approvals.has("@acme/on"), true);
+  const launch = socket();
+  await handleAppLaunch(launch, ctx, "r", { name: "@acme/on" }, VIEWER);
+  assertEquals(JSON.parse(launch.sent[0]).error.code, "unauthorized");
+});
+
 Deno.test("handleAppLaunch: refuses a viewer granted only another app", async () => {
   const ws = socket();
   await handleAppLaunch(

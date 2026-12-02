@@ -252,6 +252,27 @@ export interface InstallContext {
   onReplacing?: (replacement: ExtensionReplacement) => void;
   onUnoptedPrerelease?: (notice: UnoptedPrereleaseNotice) => void;
   parentName?: string;
+  /**
+   * refuse, before anything is written, a dependency the lockfile does not
+   * list: the caller may update what is installed but not add to it
+   */
+  refuseUnlockedDependencies?: boolean;
+}
+
+export class UnlockedDependencyRefusedError extends UserError {
+  readonly extension: string;
+  readonly dependencies: string[];
+  constructor(extension: string, version: string, dependencies: string[]) {
+    super(
+      `${extension}@${version} depends on ${dependencies.join(", ")}, which ${
+        dependencies.length === 1 ? "is" : "are"
+      } not installed. Updating it would add ${
+        dependencies.length === 1 ? "an extension" : "extensions"
+      }, which needs admin on the model kind.`,
+    );
+    this.extension = extension;
+    this.dependencies = dependencies;
+  }
 }
 
 export class ConflictError extends UserError {
@@ -1922,6 +1943,19 @@ export async function applyInstall(
 
   const oldEntry = ctx.lockfileRepository.getEntry(ref.name);
   const oldFiles = oldEntry?.files ?? [];
+
+  // checked before the swap: once the entry lands, a failure rolls forward
+  if (ctx.refuseUnlockedDependencies) {
+    const unlocked = manifest.dependencies
+      .map((dep) => parseExtensionRef(dep).name)
+      .filter((name) =>
+        !ctx.alreadyPulled.has(name) &&
+        ctx.lockfileRepository.getEntry(name) === null
+      );
+    if (unlocked.length > 0) {
+      throw new UnlockedDependencyRefusedError(ref.name, version, unlocked);
+    }
+  }
 
   // each extension owns a subtree under .swamp/pulled-extensions/<name>/, which
   // prevents cross-extension filename collisions; skills fan out to

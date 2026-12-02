@@ -1289,7 +1289,7 @@ type that names a resource, and
 | `approve` | Approve or reject a workflow manual-approval gate                                                                                                                                           |
 | `signal`  | Deliver a signal to a `wait_for_signal` step of a workflow, and nothing else                                                                                                                |
 | `tag`     | Change a behavior's or workflow's tags, in addition to `write` on it                                                                                                                        |
-| `admin`   | Manage grants, groups, tokens, restricted behaviors (`--restricted-model-types`, matched in any spelling: a leading `@` is ignored; see below), and any operation on a control-plane record |
+| `admin`   | Manage grants, groups, tokens, restricted behaviors (`--restricted-model-types`, matched in any spelling: a leading `@` is ignored; see below), and any operation on a control-plane record. Inventory reads need only `read`: see [Access resources](#access-resources) |
 
 **Renaming through an edit**: `model.edit` and `workflow.edit` refuse content
 whose `name` differs from the stored one unless the request sets
@@ -1440,6 +1440,48 @@ Implementation: `src/domain/access/action.ts`,
 `actionsCoveredBy`), `tagsChanged` in `src/domain/access/access_resources.ts`,
 and `authorizeRetag` in `src/serve/handlers/shared.ts`, called from the
 `model.edit` and `workflow.edit` handlers.
+
+### Access resources
+
+The `access` kind names the server's own control plane. Each name is one
+resource, so a grant can hand out one right without `access:*`:
+
+| Resource                        | `read`                                                                         | `admin`                                         |
+| ------------------------------- | ------------------------------------------------------------------------------ | ----------------------------------------------- |
+| `access:*`                      | Every `read` below                                                             | Everything, and the fallback when no grant matches |
+| `access:grant`, `access:group`  | `access.grant.list`, `access.group.list`                                        | —                                               |
+| `access:token`                  | `access.token.list`: name, principal, state, expiry and last use, never a secret | —                                               |
+| `access:worker`                 | `worker.list`, and the workers in `/api/v1/health`                              | —                                               |
+| `access:audit`                  | —                                                                              | `audit.*` requests                              |
+| `access:swamp/app-approval`     | The whole app catalog in `app.list`, read-only                                  | `app.approve`, `app.revoke`                     |
+| `access:swamp/apps/<name>`      | List and open that app                                                         | —                                               |
+| `access:swamp/federation`       | List and get members                                                           | Join tokens and member removal                  |
+| `access:swamp/extension-update` | —                                                                              | `extension.update` without `admin` on `model`   |
+| `access:swamp/<record type>`    | Decided as `admin`                                                             | That control-plane record type                  |
+
+Minting, revealing, rotating and revoking tokens, `worker.queue.list`,
+`worker.lease.list` and `worker.token.list` stay on `admin` on `access:*`:
+queued dispatches and leases name workflows and behaviors the reader may not
+read, and worker tokens carry where their secrets are kept. A grant of `read` on
+`access:*` reaches token metadata and workers as well as grants and groups.
+
+`admin` does not imply `read` on the same resource. A manager on
+`access:swamp/app-approval` sees the catalog because `app.list` checks `admin`
+there first, not through `read`.
+
+`access:swamp/extension-update` updates extensions the lockfile already lists,
+then reloads as any update does. A new version that declares a dependency the
+lockfile does not list is refused before anything is written, so the grant
+never adds an extension; `extension.pull`, `install` and `rm` keep `admin` on
+`model`. An update still runs the publisher's new code in serve, so the grant is
+as trusted as the code it installs. It is a separate resource from `model`: a
+deny of `admin` on `model` does not cancel it.
+
+Implementation: `TOKEN_LIST_RESOURCE` and `WORKER_INVENTORY_RESOURCE` in
+`src/domain/access/access_resources.ts`, `EXTENSION_UPDATE_RESOURCE` in
+`src/serve/handlers/admin_handlers.ts`, `refuseUnlockedDependencies` in
+`src/libswamp/extensions/pull.ts`. Guard:
+`integration/serve_read_only_inventory_test.ts`.
 
 ## Grant evaluation model
 

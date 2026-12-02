@@ -261,12 +261,17 @@ import {
   authorizeVaultOrReject,
   type ConnectionContext,
   handlerLibSwampContext,
+  isAllowed,
   pushChangedToRemote,
   sanitizeErrorForClient,
   send,
   sendError,
 } from "./shared.ts";
-import { kindResource } from "../../domain/access/access_decision_service.ts";
+import {
+  type AccessResource,
+  kindResource,
+} from "../../domain/access/access_decision_service.ts";
+import { WORKER_INVENTORY_RESOURCE } from "../../domain/access/access_resources.ts";
 import {
   performServeReload,
   resolveLockfilePath,
@@ -426,11 +431,14 @@ export async function handleWorkerList(
   payload?: WorkerListPayload,
 ): Promise<void> {
   if (
-    !authorizeOrReject(socket, requestId, principal, "admin", {
-      kind: "access",
-      name: "*",
-      fields: {},
-    }, ctx).allowed
+    !authorizeOrReject(
+      socket,
+      requestId,
+      principal,
+      "read",
+      WORKER_INVENTORY_RESOURCE,
+      ctx,
+    ).allowed
   ) return;
 
   try {
@@ -1536,6 +1544,16 @@ export async function handleExtensionOutdated(
   }
 }
 
+/**
+ * one resource, so a grant can name who applies updates to installed
+ * extensions without admin on the model kind
+ */
+export const EXTENSION_UPDATE_RESOURCE: AccessResource = {
+  kind: "access",
+  name: "swamp/extension-update",
+  fields: {},
+};
+
 export async function handleExtensionUpdate(
   socket: WebSocket,
   ctx: ConnectionContext,
@@ -1544,7 +1562,16 @@ export async function handleExtensionUpdate(
   controller: AbortController,
   principal: Principal | null,
 ): Promise<void> {
+  const modelAdmin = isAllowed(
+    socket,
+    principal,
+    "admin",
+    kindResource("model"),
+    ctx,
+  );
   if (
+    !modelAdmin &&
+    !isAllowed(socket, principal, "admin", EXTENSION_UPDATE_RESOURCE, ctx) &&
     !authorizeOrReject(
       socket,
       requestId,
@@ -1603,7 +1630,10 @@ export async function handleExtensionUpdate(
         return await new UpgradeExtensionService({
           denoRuntime,
           repository,
-        }).execute(name, version, installCtx);
+        }).execute(name, version, {
+          ...installCtx,
+          refuseUnlockedDependencies: !modelAdmin,
+        });
       },
     });
 

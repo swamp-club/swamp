@@ -36,7 +36,7 @@ function render(
     agentSessionsVisible?: boolean;
     swampifyVisible?: boolean;
     appCount?: number;
-    canManageApps?: boolean;
+    canReviewApps?: boolean;
   } = {},
 ): string {
   return renderToStaticMarkup(
@@ -48,7 +48,7 @@ function render(
       agentSessionsVisible={options.agentSessionsVisible}
       swampifyVisible={options.swampifyVisible}
       appCount={options.appCount}
-      canManageApps={options.canManageApps}
+      canReviewApps={options.canReviewApps}
       local={options.local}
       onLogout={() => {}}
       collapsed
@@ -124,13 +124,13 @@ Deno.test("Sidebar: Swampify uses the shared Swampify icon", () => {
   assertStringIncludes(html, NAV_ICONS.swampify);
 });
 
-Deno.test("Sidebar: apps open under /apps; only a manager sees Manage apps", () => {
+Deno.test("Sidebar: apps open under /apps; only a manager or reviewer sees Manage apps", () => {
   const viewer = render({ appCount: 2 });
   assert(viewer.includes('href="/apps"'));
   assert(!viewer.includes("Manage apps"));
-  const manager = render({ canManageApps: true });
-  assert(manager.includes("Manage apps"));
-  assert(!manager.includes('href="/apps"'));
+  const reviewer = render({ canReviewApps: true });
+  assert(reviewer.includes("Manage apps"));
+  assert(!reviewer.includes('href="/apps"'));
   assert(!render().includes('href="/apps"'));
 });
 

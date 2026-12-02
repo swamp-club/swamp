@@ -919,7 +919,8 @@ worker state is ordinary data:
   read-only projection of these same records — worker state through
   `worker.list`, and the step leases on each worker's slots through
   `worker.lease.list`, which looks leases up by name (`lease-<dispatchId>`,
-  since a lease id is its dispatch id). Disconnected workers stay on the map
+  since a lease id is its dispatch id). `worker.list` needs `read` on
+  `access:worker`; `worker.lease.list` needs `admin` on `access:*`. Disconnected workers stay on the map
   for a viewer-chosen TTL, bounded by the worker GC's default 24 h grace
   period below.
 
