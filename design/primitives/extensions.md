@@ -2573,11 +2573,12 @@ span, beside the relative and bare-import rewrites above
   archive, push checks every `npm:`/`jsr:` import its source writes with the
   shared `canonicalShippedSpecifierIssue`; a failure there is a bug in push.
 - No `deno.json`, `deno.jsonc`, `deno.lock`, `package.json`,
-  `package-lock.json`, `.npmrc` or anything under `node_modules/` ships, from
-  a kind directory, an include or `additionalFiles`. Push leaves each out
-  before any gate runs, drops it from the manifest's `additionalFiles`, and
-  warns with `archive-project-file` naming it. Pull refuses such files, and
-  the pinned source needs none.
+  `package-lock.json`, `.npmrc` or anything under `node_modules/` ships. One
+  listed in `additionalFiles` or reached through an include is left out before
+  any gate runs, dropped from the manifest's `additionalFiles`, and named in an
+  `archive-project-file` warning. A kind directory packages only the modules
+  its entry points import, so a config there that no module imports is never
+  packaged. Pull refuses such files, and the pinned source needs none.
 - A consumer rebuild of pulled source (the loader's rebundle and recovery of
   a missing bundle, serve hot-reload, a worker's self-contained bundle) runs
   `deno bundle` with `--no-config` and never looks a config up, so a

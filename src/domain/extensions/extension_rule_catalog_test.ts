@@ -41,6 +41,14 @@ Deno.test("RULE_CATALOG: ids are unique", () => {
   assertEquals(new Set(ids).size, ids.length);
 });
 
+Deno.test("remediationFor: archive-project-file names only the lists push filters", () => {
+  const remediation = remediationFor("archive-project-file") ?? "";
+  assert(
+    remediation.startsWith("Remove the file from additionalFiles or include."),
+  );
+  assertEquals(remediation.includes("kind directory"), false);
+});
+
 Deno.test("RULE_CATALOG: no error-level rule is acceptable", () => {
   for (const rule of RULE_CATALOG) {
     if (rule.severity === "error") {

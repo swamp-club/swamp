@@ -55,6 +55,41 @@ export function qualityCheckLabel(check: QualityIssue["check"]): string {
   }
 }
 
+const FMT_REMEDIATION = "Run 'swamp extension fmt <manifest-path>' to fix.";
+const STATIC_IMPORT_REMEDIATION =
+  "Replace each dynamic import() with a static top-level import.";
+
+function qualityIssueKinds(
+  issues: readonly QualityIssue[],
+): { dynamicImport: boolean; fixable: boolean } {
+  return {
+    dynamicImport: issues.some((i) => i.check === "dynamic-import"),
+    fixable: issues.some((i) => i.check !== "dynamic-import"),
+  };
+}
+
+/** fmt cannot remove a dynamic import, so only issues it can fix name it */
+export function qualityRemediation(issues: readonly QualityIssue[]): string {
+  const { dynamicImport, fixable } = qualityIssueKinds(issues);
+  if (dynamicImport && !fixable) return STATIC_IMPORT_REMEDIATION;
+  if (dynamicImport) {
+    return "Run 'swamp extension fmt <manifest-path>' to fix the formatting " +
+      "and lint issues, and replace each dynamic import() with a static " +
+      "top-level import.";
+  }
+  return FMT_REMEDIATION;
+}
+
+export function qualityFailureMessage(issues: readonly QualityIssue[]): string {
+  const { dynamicImport, fixable } = qualityIssueKinds(issues);
+  const headline = !fixable && dynamicImport
+    ? "Extension uses dynamic import(), which extensions do not support."
+    : dynamicImport
+    ? "Extension has formatting or lint issues and uses dynamic import()."
+    : "Extension has formatting or lint issues.";
+  return `${headline} ${qualityRemediation(issues)}`;
+}
+
 export interface QualityCheckResult {
   passed: boolean;
   issues: QualityIssue[];

@@ -587,6 +587,7 @@ import {
 import {
   checkExtensionQuality,
   checkUpgradeChainConsistency,
+  qualityFailureMessage,
 } from "../../domain/extensions/extension_quality_checker.ts";
 import {
   extractDependencySpecifiers,
@@ -1467,7 +1468,7 @@ export async function extensionPushPrepare(
       failGate(
         "fmt-lint",
         validationFailed(
-          "Extension has formatting or lint issues. Run 'swamp extension fmt <manifest-path>' to fix.",
+          qualityFailureMessage(qualityResult.issues),
           { qualityErrors: qualityResult.issues },
         ),
       );
