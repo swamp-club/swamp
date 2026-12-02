@@ -192,7 +192,10 @@ export class RecoveryScope {
       return;
     }
     if (this.#pending.key(namespace, key)) {
-      this.#addPendingKey(namespace, key);
+      // one the dead writer never wrote holds what its queued write left
+      if (this.#ownedByDead(namespace, key)) {
+        this.#addPendingKey(namespace, key);
+      }
       return;
     }
     let keys = this.#check.get(namespace);
@@ -208,7 +211,10 @@ export class RecoveryScope {
       return;
     }
     if (this.#pending.key(namespace, key)) {
-      this.#addPendingKey(namespace, key);
+      // one the dead writer never wrote holds what its queued write left
+      if (this.#ownedByDead(namespace, key)) {
+        this.#addPendingKey(namespace, key);
+      }
       return;
     }
     this.#remove.set(JSON.stringify([namespace, key]), {
