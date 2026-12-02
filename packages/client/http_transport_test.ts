@@ -199,7 +199,8 @@ Deno.test("HttpTransport.post: a closed port reads as connection_refused, which 
   const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
   const port = (listener.addr as Deno.NetAddr).port;
   listener.close();
-  const reply = await new HttpTransport(`http://127.0.0.1:${port}`, 1000)
+  // Windows retries a refused SYN for about 2 s before it reports the refusal
+  const reply = await new HttpTransport(`http://127.0.0.1:${port}`, 10_000)
     .post("/x", "t", {}, { route: "x", retry: never });
   assertEquals([reply.status, reply.code], [0, "connection_refused"]);
   assert(!outcomeUnknown(reply));

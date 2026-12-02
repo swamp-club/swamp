@@ -106,7 +106,9 @@ Deno.test("serve boot: a restarted serve settles the run its killed instance lef
     const runRepo = repoContext.workflowRunRepo;
 
     const killed = runOf(workflow, DEAD_PID, "killed-instance");
-    const peer = runOf(workflow, Deno.pid, "peer-instance");
+    // another live process: a row under this pid is a predecessor where
+    // start times are unknown (Windows)
+    const peer = runOf(workflow, Deno.ppid, "peer-instance");
     await runRepo.save(workflow.id, killed);
     await runRepo.save(workflow.id, peer);
 

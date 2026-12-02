@@ -1575,7 +1575,9 @@ async function withDoctorTracker(
 
 Deno.test("handleRunDoctor: without recorded heartbeats, a run a live process on this host owns is not orphaned (swamp-club#3059)", async () => {
   await withDoctorTracker(async (tracker) => {
-    const run = runningRecord(Deno.pid, "peer");
+    // another live process: a row under this pid is a predecessor where
+    // start times are unknown (Windows)
+    const run = runningRecord(Deno.ppid, "peer");
     registerLocalRow(tracker, run);
 
     const report = await doctorScan(tracker, [run], [], false);

@@ -894,21 +894,27 @@ Deno.test("RunTrackerStore: reapDeadProcessRuns with instanceId reaps a dead row
   }
 });
 
-Deno.test("RunTrackerStore: reapDeadProcessRuns with instanceId keeps a live row of another instance in this pid namespace", () => {
-  using tempDb = makeTempDb();
-  const store = new RunTrackerStore(tempDb.path);
-  try {
-    const live = ActiveRun.fromData({
-      ...deadWorkflowRow("peer-1", "instance-A").toData(),
-      pid: Deno.pid,
-    });
-    store.register(live);
+Deno.test({
+  name:
+    "RunTrackerStore: reapDeadProcessRuns with instanceId keeps a live row of another instance in this pid namespace",
+  // no pid namespaces or start times: a row under this pid is its predecessor
+  ignore: Deno.build.os === "windows",
+  fn: () => {
+    using tempDb = makeTempDb();
+    const store = new RunTrackerStore(tempDb.path);
+    try {
+      const live = ActiveRun.fromData({
+        ...deadWorkflowRow("peer-1", "instance-A").toData(),
+        pid: Deno.pid,
+      });
+      store.register(live);
 
-    assertEquals(store.reapDeadProcessRuns("instance-B"), []);
-    assertEquals(store.findById("peer-1")?.status, "running");
-  } finally {
-    store.close();
-  }
+      assertEquals(store.reapDeadProcessRuns("instance-B"), []);
+      assertEquals(store.findById("peer-1")?.status, "running");
+    } finally {
+      store.close();
+    }
+  },
 });
 
 Deno.test("RunTrackerStore: reapStaleRuns still reaps a stale row of another instance in this pid namespace on age alone", () => {

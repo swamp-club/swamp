@@ -2411,6 +2411,14 @@ locally, against 17–30 ms on Linux and macOS arm64.
 when v3 is requested. Team mode doesn't depend on Windows clients, because the
 serve leader runs on Linux or macOS.
 
+**Before Windows is enabled**, the replication directory checks need a Windows
+rule. `ensurePrivateDir` and `ensureSharedDir` decide that a directory belongs
+to this user and is closed to others from its POSIX owner and mode bits. Deno
+reports no owner and mode `40666` for every Windows directory, so both refuse
+every directory there. Windows needs an ownership and ACL check in their place,
+as `checkWindowsAcl` does for a local-encryption vault key file. The tests that
+run a v3 copy's replication are skipped on Windows until then.
+
 ## Risks
 
 - **Upstream dependency.** swamp would pin a binary whose Windows support

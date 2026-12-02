@@ -60,13 +60,15 @@ function firstSeq(db: DatabaseSync): number {
   return (db.prepare("SELECT seq FROM commits").get() as { seq: number }).seq;
 }
 
+// a handle of its own: Windows cannot upgrade a handle's shared lock
 function freeForExclusive(path: string): boolean {
-  const probe = CommitsDbGate.holdShared(path, false);
-  assert(probe !== undefined);
+  const probe = Deno.openSync(commitsDbGatePath(path), { read: true });
   try {
-    return probe.tryExclusive();
+    const free = probe.tryLockSync(true);
+    if (free) probe.unlockSync();
+    return free;
   } finally {
-    probe.release();
+    probe.close();
   }
 }
 
