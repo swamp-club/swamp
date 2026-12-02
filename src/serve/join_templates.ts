@@ -63,8 +63,8 @@ export const JOIN_TEMPLATES_BYTES_ENV = "SWAMP_SERVE_JOIN_TEMPLATES_BYTES";
 export const DEFAULT_JOIN_TEMPLATES_BYTES = 2 * 1024 * 1024 * 1024;
 
 /**
- * one template measured 2.6 times its store (checkout copy plus artifact); a
- * refresh holds a new artifact beside the old one
+ * a template is a checkout copy plus its artifact, and a refresh holds a second
+ * artifact beside the old one, so it takes more than the store's size
  */
 const TEMPLATE_STORE_RATIO = 2.75;
 
