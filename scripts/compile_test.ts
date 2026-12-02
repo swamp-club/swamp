@@ -26,7 +26,14 @@ import {
   assertStringIncludes,
   assertThrows,
 } from "@std/assert";
-import { dirname, fromFileUrl, join, relative, resolve } from "@std/path";
+import {
+  dirname,
+  fromFileUrl,
+  join,
+  relative,
+  resolve,
+  toFileUrl,
+} from "@std/path";
 import {
   type BuildChild,
   appPlatformDistProblem,
@@ -430,6 +437,29 @@ Deno.test("inlinedNpmPackages: names packages from the npm cache of any registry
   );
 });
 
+Deno.test("inlinedNpmPackages: reads a source written as a file URL, as Deno writes one on another drive", () => {
+  const bundleDir = join(resolve("repo"), "build", "bundle");
+  const npmCache = join(resolve("home"), ".cache", "deno", "npm");
+  const url = (...rest: string[]) =>
+    toFileUrl(join(npmCache, "registry.npmjs.org", ...rest)).href;
+  assertEquals(
+    inlinedNpmPackages([
+      url("@opentelemetry", "api", "1.9.0", "build", "index.js"),
+      url(
+        "@modelcontextprotocol",
+        "node_modules",
+        ".pnpm",
+        "ajv@8.18.0",
+        "node_modules",
+        "ajv",
+        "dist",
+        "core.js",
+      ),
+    ], { bundleDir, npmCache }),
+    ["@modelcontextprotocol/node_modules", "@opentelemetry/api"],
+  );
+});
+
 Deno.test("requireRepoSources: accepts maps whose sources resolve inside the repo", () => {
   const root = resolve("repo");
   const bundleDir = join(root, "build", "bundle");
@@ -630,7 +660,7 @@ Deno.test("bundleArgs: bundles main.ts with code splitting, kept names and linke
   ]);
 });
 
-Deno.test("sourceMapIncludes: includes only the map files, in sorted order", () => {
+Deno.test("sourceMapIncludes: includes the bundle dir once when it holds maps", () => {
   assertEquals(
     sourceMapIncludes("out", [
       "main.js",
@@ -639,15 +669,17 @@ Deno.test("sourceMapIncludes: includes only the map files, in sorted order", () 
       "chunk-B.js",
       "chunk-A.js.map",
     ]),
-    [
-      "--include",
-      join("out", "chunk-A.js.map"),
-      "--include",
-      join("out", "chunk-B.js.map"),
-      "--include",
-      join("out", "main.js.map"),
-    ],
+    ["--include", "out"],
   );
+  assertEquals(sourceMapIncludes("out", ["main.js", "chunk-A.js"]), []);
+});
+
+Deno.test("sourceMapIncludes: the include stays the same length however many maps the bundle holds", () => {
+  const maps = Array.from({ length: 5000 }, (_, i) => `chunk-${i}.js.map`);
+  assertEquals(sourceMapIncludes(join("build", "bundle"), maps), [
+    "--include",
+    join("build", "bundle"),
+  ]);
 });
 
 const UNBUNDLED_ARGS = [
