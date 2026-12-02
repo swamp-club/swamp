@@ -49,6 +49,7 @@ import {
   onlyOutagesNotAudited,
 } from "@swamp-club/extension-scoring/dependency-audit";
 import type { ReviewFinding } from "../../domain/extensions/extension_review_rules.ts";
+import { gatesPush } from "../../domain/extensions/extension_rule_catalog.ts";
 import type { ManifestLicenseWarning } from "@swamp-club/extension-scoring/licensing";
 import type { CollectiveMismatch } from "../../domain/extensions/extension_collective_validator.ts";
 import type { CompilationError } from "../../libswamp/extensions/push.ts";
@@ -429,16 +430,26 @@ class LogExtensionPushRenderer implements ExtensionPushRenderer {
   }
 
   renderReviewRuleWarnings(warnings: ReviewFinding[]): void {
-    // No "(non-blocking)" qualifier — these warnings do trigger the push
+    // No "(non-blocking)" qualifier on gated warnings — they trigger the push
     // confirmation prompt, matching the `Safety warnings:` style.
-    this.logger.warn`Extension review warnings:`;
-    for (const w of warnings) {
-      // Render the first line only; multi-line detail (e.g. the report
-      // skeleton) stays in the JSON output.
-      const summary = w.message.split("\n")[0];
-      this.logger
-        .warn`  [${w.severity}] ${w.dimension} — ${this.where(w)}: ${summary}`;
+    const gated = warnings.filter((w) => gatesPush(w.ruleId));
+    const advisory = warnings.filter((w) => !gatesPush(w.ruleId));
+    if (gated.length > 0) {
+      this.logger.warn`Extension review warnings:`;
+      for (const w of gated) this.#renderReviewWarning(w);
     }
+    if (advisory.length > 0) {
+      this.logger.warn`Extension review warnings (non-blocking):`;
+      for (const w of advisory) this.#renderReviewWarning(w);
+    }
+  }
+
+  #renderReviewWarning(w: ReviewFinding): void {
+    // Render the first line only; multi-line detail (e.g. the report
+    // skeleton) stays in the JSON output.
+    const summary = w.message.split("\n")[0];
+    this.logger
+      .warn`  [${w.severity}] ${w.dimension} — ${this.where(w)}: ${summary}`;
   }
 
   renderReviewRuleErrors(errors: ReviewFinding[]): void {

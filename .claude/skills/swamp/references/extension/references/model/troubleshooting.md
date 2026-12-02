@@ -108,7 +108,8 @@ export const behavior = {
 import { snapshot } from "./_lib/snapshots.ts";
 ```
 
-If the methods must stay shared, accept the finding with
+The warning is non-blocking: push lists it but never asks to confirm. If the
+methods must stay shared, accept the finding with
 `// swamp-quality-ignore partial-method-listing: <reason>` anywhere in the file.
 
 ### "Content uses collectives that don't match"

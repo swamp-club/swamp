@@ -795,12 +795,14 @@ swamp extension push manifest.yaml --repo-dir /path/to/repo --json
    the same way for each behavior entry point the registry catalog would leave
    out (see "How Content Maps to Manifest"), and a `partial-method-listing`
    warning for each one whose listing names a method without its definition or
-   leaves out a spread. A `registry-listing-limit` warning is added for each
-   list over a registry listing limit (more than 50 behaviors, 50 methods per
-   behavior, 30 arguments per method, and so on): the registry discards the
-   whole listing on any breach, so the published page can list nothing. A
-   `behavior-spelling` warning is added once when the extension uses the
-   behavior spelling (see "Warnings (prompted)").
+   leaves out a spread; that one is listed as non-blocking and never asks to
+   confirm, because the methods still install and run. A
+   `registry-listing-limit` warning is added for each list over a registry
+   listing limit (more than 50 behaviors, 50 methods per behavior, 30 arguments
+   per method, and so on): the registry discards the whole listing on any
+   breach, so the published page can list nothing. A `behavior-spelling` warning
+   is added once when the extension uses the behavior spelling (see "Warnings
+   (prompted)").
 9. **Bundle TypeScript** — compiles each entry point (behaviors, vaults,
    datastores) to standalone JS. Include files are not bundled. If a `deno.json`
    is present, the import map governs dependency resolution.
@@ -920,14 +922,16 @@ runs, but its registry page can list no behaviors, methods or arguments. The fix
 is to split the extension, for example one extension per API domain.
 `partial-method-listing` can be accepted with a comment anywhere in the file,
 like `testing-completeness`, when the author keeps methods shared from another
-file and a listing by name is enough. `behavior-spelling` can be accepted
-(`--yes`, or a `quality.yaml` entry with no `file`): swamp clients and workers
-older than the release that added the behavior spelling cannot load the
-extension. Keep the model spelling when older clients or workers must install
-it. `testing-completeness` reports once per extension when more than one entry
-point has no sibling `_test.ts`, naming the files. The
-`adversarial-review-report` family is evidence, not a lint, and has no
-acceptance form.
+file and a listing by name is enough. It never gates a push: push shows it under
+non-blocking warnings, needs no `--yes` for it, and leaves it out of the
+accepted-warnings record, while `extension quality` reports it as usual.
+`behavior-spelling` can be accepted (`--yes`, or a `quality.yaml` entry with no
+`file`): swamp clients and workers older than the release that added the
+behavior spelling cannot load the extension. Keep the model spelling when older
+clients or workers must install it. `testing-completeness` reports once per
+extension when more than one entry point has no sibling `_test.ts`, naming the
+files. The `adversarial-review-report` family is evidence, not a lint, and has
+no acceptance form.
 
 Error-level rule ids (`dynamic-code`, `hidden-file`, `file-type`, `symlink`,
 `file-size`, `total-size`, `file-count`, `unreadable-file`, `fmt`, `lint`,

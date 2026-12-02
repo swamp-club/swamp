@@ -20,6 +20,7 @@
 import { assert, assertEquals } from "@std/assert";
 import {
   findRule,
+  gatesPush,
   isAcceptableRule,
   isKnownRule,
   remediationFor,
@@ -147,6 +148,12 @@ Deno.test("isAcceptableRule: partial-method-listing is a known file-scoped warni
   assertEquals(entry?.severity, "warning");
   assertEquals(entry?.scope, "file");
   assertEquals(isAcceptableRule("partial-method-listing"), true);
+});
+
+Deno.test("gatesPush: partial-method-listing is advisory in push while other review rules gate it", () => {
+  assertEquals(gatesPush("partial-method-listing"), false);
+  assertEquals(gatesPush("uncatalogued-model"), true);
+  assertEquals(gatesPush("not-a-rule"), true);
 });
 
 Deno.test("isAcceptableRule: secret-unsafe-docs is a site-scoped warning an author may accept", () => {

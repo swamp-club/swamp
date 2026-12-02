@@ -92,6 +92,7 @@ import type {
   DependencyTrustIssue,
 } from "@swamp-club/extension-scoring/dependency-audit";
 import type { ReviewFinding } from "../../domain/extensions/extension_review_rules.ts";
+import { gatesPush } from "../../domain/extensions/extension_rule_catalog.ts";
 import type {
   CollectiveMismatch,
 } from "../../domain/extensions/extension_collective_validator.ts";
@@ -258,7 +259,8 @@ export function resolveExistingVersionResponse(input: {
 /**
  * findings drop their report skeleton and remediation, which warnings.review
  * and warnings.safety already carry; repeating them would bury the summary.
- * Only dependency trust warnings with a cause are gated.
+ * Only dependency trust warnings with a cause, and review warnings whose rule
+ * is not advisory in push, are gated.
  */
 export function buildAcceptedWarnings(prepared: {
   safetyWarnings: SafetyIssue[];
@@ -275,7 +277,9 @@ export function buildAcceptedWarnings(prepared: {
       ...(w.line !== undefined ? { line: w.line } : {}),
       message: w.message,
     })),
-    review: prepared.reviewRulesResult.warnings.map((w) => ({
+    review: prepared.reviewRulesResult.warnings.filter((w) =>
+      gatesPush(w.ruleId)
+    ).map((w) => ({
       ruleId: w.ruleId,
       dimension: w.dimension,
       severity: w.severity,
