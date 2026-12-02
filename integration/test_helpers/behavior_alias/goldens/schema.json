@@ -15,6 +15,22 @@
       "description": {
         "type": "string"
       },
+      "guidance": {
+        "type": "object",
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "description",
+          "body"
+        ],
+        "additionalProperties": false
+      },
       "trigger": {
         "type": "object",
         "properties": {

@@ -84,6 +84,7 @@ const BEHAVIOR_CHANGES: Fields = {
 const WORKFLOW_CHANGES: Fields = {
   name: "release-two",
   description: "d",
+  guidance: { description: "Use for releases.", body: "Ask first." },
   trigger: { schedule: "0 * * * *" },
   tags: { a: "1" },
   inputs: { properties: { a: { type: "string" } } },
