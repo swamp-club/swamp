@@ -77,6 +77,12 @@ export interface SyncContext {
 /** Capabilities a sync service advertises to swamp core. */
 export interface SyncCapabilities {
   scopedSync?: boolean;
+  /**
+   * A scoped pull (`context.models`) changes only those behaviors' files under
+   * `data/`, whatever its own index holds; core then refreshes only their
+   * catalog rows. Checked by the `scoped-pull-confined` round-trip case.
+   */
+  scopedPullConfined?: boolean;
   lazyHydration?: boolean;
   /** Supports namespace-scoped sync via `DatastoreSyncOptions.namespace`. */
   namespacedSync?: boolean;

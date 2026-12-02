@@ -1031,9 +1031,9 @@ capabilities(): SyncCapabilities {
 ```
 
 `SyncCapabilities` (`src/domain/datastore/datastore_sync_service.ts`) has
-`scopedSync`, `lazyHydration`, `namespacedSync`, `twoPhaseSync`, `previewPush`
-(makes `sync --push` preview first unless `--yes`/`--confirm`), `controlPlane`
-and `configRefresh`.
+`scopedSync`, `scopedPullConfined`, `lazyHydration`, `namespacedSync`,
+`twoPhaseSync`, `previewPush` (makes `sync --push` preview first unless
+`--yes`/`--confirm`), `controlPlane` and `configRefresh`.
 
 **`controlPlane`**: when `true`, the sync service exposes `controlPlaneStore()`
 for small records read and written in the datastore directly. A workflow that
@@ -1080,7 +1080,18 @@ the global lock) and `commitPush` (under it); see "Two-Phase Sync" below.
 succeeds on both scoped and full paths, unless it resolved to `0`. It is
 returned in `{ flush, synced }` and checked at every call site in `src/cli` and
 `src/serve` (21 at last count) to trigger `catalogStore.invalidate()`. It must
-never be skipped or moved.
+never be skipped or moved. The one narrowing is serve's step lock hook: when
+every pull that changed files was scoped on a datastore declaring
+`scopedPullConfined`, it refreshes only those behaviors' catalog rows, and it
+still invalidates when the catalog is unpopulated or the refresh fails.
+
+**`scopedPullConfined`**: when `true` beside `scopedSync`, the extension
+promises that a scoped pull changes only the named behaviors' files under
+`data/`, whatever part of its index it read, and core names those behaviors in
+the lock result (`syncedModels`). A pull resolving to `void` still invalidates.
+No released extension declares it: the S3 and GCS extensions read and pull the
+whole index for a behavior with no data shard. The `scoped-pull-confined` case
+of `assertSyncServiceRoundTripConformance` checks the promise.
 
 This is a v2 mechanism. On a v3 datastore an invalidate makes the read model
 replay every commit (see "Rebuilds"), so a v3 path never invalidates: the read

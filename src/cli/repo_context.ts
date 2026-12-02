@@ -2919,8 +2919,9 @@ export interface ModelLockResult {
    */
   synced: boolean;
   /**
-   * the behaviors whose model-scoped pulls changed the cache; undefined, so
-   * the whole catalog is rebuilt, when a changing pull was unscoped or uncounted
+   * the behaviors whose confined scoped pulls changed the cache; undefined, so
+   * the whole catalog is rebuilt, when a changing pull was not confined to its
+   * behavior or uncounted
    */
   syncedModels?: ReadonlyArray<{ modelType: string; modelId: string }>;
   /**
@@ -4203,7 +4204,10 @@ export async function acquireModelLocks(
           );
           // 0 means the local cache is unchanged; void means unknown.
           if (pulled !== 0) synced = true;
-          if (caps?.scopedSync && typeof pulled === "number") {
+          if (
+            caps?.scopedSync && caps.scopedPullConfined &&
+            typeof pulled === "number"
+          ) {
             if (pulled !== 0) syncedModels?.push({ modelType, modelId });
           } else if (pulled !== 0) {
             syncedModels = undefined;

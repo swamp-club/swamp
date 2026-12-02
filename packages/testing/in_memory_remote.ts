@@ -236,6 +236,14 @@ export interface InMemoryRemoteSemantics {
    * extensions follow directory order.
    */
   vanishedEntryDeletesDir: boolean;
+  /**
+   * A pull given `context.models` downloads, removes and reconciles only
+   * files under those behaviors' `data/<type>/<id>/` directories, as a
+   * service declaring `scopedPullConfined` must. No released extension does
+   * this: theirs read and pull the whole index for a behavior with no data
+   * shard. Default false, which pulls everything whatever the scope.
+   */
+  confinesScopedPulls?: boolean;
 }
 
 /**
@@ -1517,7 +1525,15 @@ export function createInMemoryRemote(
       bindNamespace(options?.namespace);
       checkReachable("pull", instance);
       const subdirs = options?.subdirs ?? [];
-      const scoped = subdirs.length > 0;
+      const models = semantics.confinesScopedPulls
+        ? options?.context?.models ?? []
+        : [];
+      const inModels = (rel: string) =>
+        models.length === 0 ||
+        models.some((m) => rel.startsWith(`data/${m.modelType}/${m.modelId}/`));
+      const scoped = subdirs.length > 0 || models.length > 0;
+      const inScope = (rel: string) =>
+        (subdirs.length === 0 || isInSubdirs(rel, subdirs)) && inModels(rel);
       const sidecar = loadSidecar();
       if (sidecar?.commitSeq !== undefined && sidecar.commitSeq === commitSeq) {
         record({ instance, op: "pull", paths: [], deleted: [] });
@@ -1530,14 +1546,14 @@ export function createInMemoryRemote(
       const peerRemoved = semantics.removesPeerDeletes && !semantics.pullDeletes
         ? await removePeerDeleted(
           syncedIndexes.get(key),
-          () => true,
+          inModels,
           state.dirtyPaths,
         )
         : [];
 
       const downloaded: string[] = [];
       for (const [rel, bytes] of committed) {
-        if (scoped && !isInSubdirs(rel, subdirs)) continue;
+        if (scoped && !inScope(rel)) continue;
         const local = await readLocal(cacheDir, rel);
         if (sameBytes(bytes, local)) continue;
         const path = join(cacheDir, ...rel.split("/"));
@@ -1550,7 +1566,7 @@ export function createInMemoryRemote(
       if (semantics.pullDeletes) {
         for (const rel of state.pulledKeys) {
           if (committed.has(rel)) continue;
-          if (scoped && !isInSubdirs(rel, subdirs)) continue;
+          if (scoped && !inScope(rel)) continue;
           if (state.dirtyPaths.has(rel)) continue;
           try {
             await Deno.remove(join(cacheDir, ...rel.split("/")));
@@ -1562,14 +1578,23 @@ export function createInMemoryRemote(
       }
 
       for (const rel of [...state.pulledKeys]) {
-        if (!scoped || isInSubdirs(rel, subdirs)) state.pulledKeys.delete(rel);
+        if (!scoped || inScope(rel)) state.pulledKeys.delete(rel);
       }
       for (const rel of committed.keys()) {
-        if (!scoped || isInSubdirs(rel, subdirs)) state.pulledKeys.add(rel);
+        if (!scoped || inScope(rel)) state.pulledKeys.add(rel);
       }
       // A subdir-scoped pull saves the whole index too. One snapshot feeds
       // both, so a peer's delete during the record's awaits is not lost.
       const next = new Map(committed);
+      // A confined pull read only its behaviors' part of the index.
+      for (const [rel, bytes] of syncedIndexes.get(key) ?? []) {
+        if (!inModels(rel)) next.set(rel, bytes);
+      }
+      for (const rel of [...next.keys()]) {
+        if (!inModels(rel) && !syncedIndexes.get(key)?.has(rel)) {
+          next.delete(rel);
+        }
+      }
       await recordPeerDeleted(next);
       syncedIndexes.set(key, next);
       if (!scoped) {

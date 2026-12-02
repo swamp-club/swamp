@@ -277,7 +277,21 @@ const ALL_ROUND_TRIP_CASES = [
   "repair-unpushed-classifies",
   "repair-unpushed-peer-deleted",
   "repair-unpushed-already-present",
+  "scoped-pull-confined",
 ];
+
+/** Skipped for a service that does not declare confined scoped pulls. */
+const UNDECLARED = ["scoped-pull-confined"];
+
+/** Capabilities and semantics of a remote whose scoped pulls are confined. */
+const CONFINED = {
+  capabilities: {
+    twoPhaseSync: true,
+    scopedSync: true,
+    scopedPullConfined: true,
+  },
+  semantics: { confinesScopedPulls: true },
+} as const;
 
 /** Cases that skip on this OS whatever the fixture. */
 const OS_SKIPPED = Deno.build.os === "windows" ? ["vanish-during-walk"] : [];
@@ -291,11 +305,13 @@ Deno.test("assertSyncServiceRoundTripConformance: the default in-memory remote p
   assertEquals(result.skipped.map((s) => s.name), [
     "pull-deletes",
     ...OS_SKIPPED,
+    ...UNDECLARED,
   ]);
   assertEquals(
     result.passed,
     ALL_ROUND_TRIP_CASES.filter((name) =>
-      name !== "pull-deletes" && !OS_SKIPPED.includes(name)
+      name !== "pull-deletes" && !OS_SKIPPED.includes(name) &&
+      !UNDECLARED.includes(name)
     ),
   );
 });
@@ -309,12 +325,16 @@ Deno.test("assertSyncServiceRoundTripConformance: skips failed-push-retry withou
     "failed-push-retry",
     "fetch-content-error",
     ...OS_SKIPPED,
+    ...UNDECLARED,
   ]);
 });
 
-Deno.test("assertSyncServiceRoundTripConformance: a remote whose pulls delete passes every case", async () => {
+Deno.test("assertSyncServiceRoundTripConformance: a remote whose pulls delete and stay confined passes every case", async () => {
   const result = await assertSyncServiceRoundTripConformance(
-    inMemoryRemoteFactory({ semantics: { pullDeletes: true } }),
+    inMemoryRemoteFactory({
+      capabilities: CONFINED.capabilities,
+      semantics: { pullDeletes: true, ...CONFINED.semantics },
+    }),
     { expectPullDeletes: true },
   );
   assertEquals(result.skipped.map((s) => s.name), OS_SKIPPED);
@@ -379,6 +399,7 @@ Deno.test("assertSyncServiceRoundTripConformance: a fetchContent that returns a 
   assertEquals(result.skipped.map((s) => s.name), [
     "pull-deletes",
     ...OS_SKIPPED,
+    ...UNDECLARED,
   ]);
   assertEquals(result.passed.includes("fetch-content"), true);
   assertEquals(result.passed.includes("fetch-content-error"), true);
@@ -396,6 +417,7 @@ Deno.test("assertSyncServiceRoundTripConformance: skips fetch-content-namespace 
     "pull-deletes",
     "fetch-content-namespace",
     ...OS_SKIPPED,
+    ...UNDECLARED,
   ]);
   assertEquals(result.passed.includes("fetch-content"), true);
 });
@@ -1017,6 +1039,13 @@ const BROKEN_IMPLEMENTATIONS: BrokenImplementation[] = [
       });
     },
   },
+  {
+    caseName: "scoped-pull-confined",
+    bug:
+      "a service declares confined scoped pulls but pulls every behavior, as the S3 and GCS fallback for a behavior with no data shard does",
+    remoteOptions: { capabilities: CONFINED.capabilities },
+    breakFixture: (fixture) => fixture,
+  },
 ];
 
 Deno.test("assertSyncServiceRoundTripConformance: the broken implementations cover every case", () => {
@@ -1062,8 +1091,8 @@ Deno.test("assertSyncServiceRoundTripConformance: an option-skipped case never c
   assertEquals(
     result.skipped.map((s) => s.name),
     Deno.build.os === "windows"
-      ? ["pull-deletes", "vanish-during-walk"]
-      : ["pull-deletes"],
+      ? ["pull-deletes", "vanish-during-walk", ...UNDECLARED]
+      : ["pull-deletes", ...UNDECLARED],
   );
   assertEquals(calls, ALL_ROUND_TRIP_CASES.length - 1);
 });

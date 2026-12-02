@@ -551,6 +551,14 @@ export async function assertSyncServiceConformance(
       );
     }
 
+    if (caps.scopedPullConfined !== undefined) {
+      assertEquals(
+        typeof caps.scopedPullConfined,
+        "boolean",
+        "capabilities().scopedPullConfined must be a boolean when present",
+      );
+    }
+
     if (options?.expectScopedSync) {
       assertEquals(
         caps.scopedSync,
@@ -823,6 +831,11 @@ interface RoundTripCase {
   /** Whether the case passes the fixture's namespace to every sync call. */
   namespaced?: boolean;
   run: (fixture: SyncServiceRoundTripFixture) => Promise<void>;
+}
+
+function scopedPullConfined(fixture: SyncServiceRoundTripFixture): boolean {
+  const caps = fixture.second.service.capabilities?.();
+  return caps?.scopedSync === true && caps.scopedPullConfined === true;
 }
 
 const ROUND_TRIP_CASES: readonly RoundTripCase[] = [
@@ -1641,6 +1654,60 @@ const ROUND_TRIP_CASES: readonly RoundTripCase[] = [
         rel,
         theirs,
         "repairUnpushedFiles must never overwrite a key the remote holds",
+      );
+    },
+  },
+  {
+    // A scoped pull may read more of the remote index than its behaviors'
+    // part, notably for a behavior with no data of its own yet; whatever it
+    // reads, it must change no other behavior's files.
+    name: "scoped-pull-confined",
+    skip: (fixture) =>
+      scopedPullConfined(fixture)
+        ? undefined
+        : "capabilities() does not declare scopedSync and scopedPullConfined",
+    run: async (fixture) => {
+      const { first, second } = fixture;
+      await warmUp(fixture, undefined);
+      const named = crypto.randomUUID();
+      const other = crypto.randomUUID();
+      const scope = {
+        context: { models: [{ modelType: "conformance", modelId: named }] },
+      };
+
+      const otherFirst = `${ROOT}/${other}/record/1/raw`;
+      await markAndWrite(first, otherFirst, sampleBytes("other-first"));
+      assertChanged(await first.service.pushChanged(), "first pushChanged()");
+      assertCount(
+        await second.service.pullChanged(scope),
+        "second pullChanged() scoped to a behavior with no data",
+      );
+      await assertAbsent(
+        second,
+        otherFirst,
+        "a scoped pull for a behavior with no data changed another behavior",
+      );
+
+      const namedRel = `${ROOT}/${named}/record/1/raw`;
+      const namedBytes = sampleBytes("named");
+      const otherSecond = `${ROOT}/${other}/record/2/raw`;
+      await markAndWrite(first, namedRel, namedBytes);
+      await markAndWrite(first, otherSecond, sampleBytes("other-second"));
+      assertChanged(await first.service.pushChanged(), "first pushChanged()");
+      assertChanged(
+        await second.service.pullChanged(scope),
+        "second pullChanged() scoped to a behavior with new data",
+      );
+      await assertHasBytes(
+        second,
+        namedRel,
+        namedBytes,
+        "a scoped pull did not bring its own behavior's data",
+      );
+      await assertAbsent(
+        second,
+        otherSecond,
+        "a scoped pull changed another behavior",
       );
     },
   },

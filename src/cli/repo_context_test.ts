@@ -6674,13 +6674,14 @@ Deno.test("tryAcquireWithin: returns the lock it took, and rethrows other failur
   );
 });
 
-Deno.test("acquireModelLocks: syncedModels names the behaviors whose scoped pulls changed the cache, and is absent when a changing pull was unscoped or uncounted", async () => {
+Deno.test("acquireModelLocks: syncedModels names the behaviors whose confined scoped pulls changed the cache, and is absent when a changing pull was unconfined, unscoped or uncounted", async () => {
   const { datastoreTypeRegistry } = await import(
     "../domain/datastore/datastore_type_registry.ts"
   );
   const cases: Array<{
     label: string;
     scopedSync: boolean;
+    confined: boolean;
     pulled: Record<string, number | undefined>;
     synced: boolean;
     syncedModels: string[] | undefined;
@@ -6688,6 +6689,7 @@ Deno.test("acquireModelLocks: syncedModels names the behaviors whose scoped pull
     {
       label: "scoped, one changed",
       scopedSync: true,
+      confined: true,
       pulled: { "server-1": 2, "server-2": 0 },
       synced: true,
       syncedModels: ["aws-ec2/server-1"],
@@ -6695,6 +6697,7 @@ Deno.test("acquireModelLocks: syncedModels names the behaviors whose scoped pull
     {
       label: "scoped, none changed",
       scopedSync: true,
+      confined: true,
       pulled: { "server-1": 0, "server-2": 0 },
       synced: false,
       syncedModels: [],
@@ -6702,13 +6705,31 @@ Deno.test("acquireModelLocks: syncedModels names the behaviors whose scoped pull
     {
       label: "scoped, a pull that did not count",
       scopedSync: true,
+      confined: true,
       pulled: { "server-1": 1, "server-2": undefined },
       synced: true,
       syncedModels: undefined,
     },
     {
+      label: "scoped but not confined, one changed",
+      scopedSync: true,
+      confined: false,
+      pulled: { "server-1": 2, "server-2": 0 },
+      synced: true,
+      syncedModels: undefined,
+    },
+    {
+      label: "scoped but not confined, none changed",
+      scopedSync: true,
+      confined: false,
+      pulled: { "server-1": 0, "server-2": 0 },
+      synced: false,
+      syncedModels: [],
+    },
+    {
       label: "unscoped, one changed",
       scopedSync: false,
+      confined: false,
       pulled: { "server-1": 0, "server-2": 3 },
       synced: true,
       syncedModels: undefined,
@@ -6716,6 +6737,7 @@ Deno.test("acquireModelLocks: syncedModels names the behaviors whose scoped pull
     {
       label: "unscoped, none changed",
       scopedSync: false,
+      confined: false,
       pulled: { "server-1": 0, "server-2": 0 },
       synced: false,
       syncedModels: [],
@@ -6759,7 +6781,10 @@ Deno.test("acquireModelLocks: syncedModels names the behaviors whose scoped pull
           },
           pushChanged: () => Promise.resolve(0),
           markDirty: () => Promise.resolve(),
-          capabilities: () => ({ scopedSync: c.scopedSync }),
+          capabilities: () => ({
+            scopedSync: c.scopedSync,
+            scopedPullConfined: c.confined,
+          }),
         }),
       }),
     });
