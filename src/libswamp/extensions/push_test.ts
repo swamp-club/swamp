@@ -3327,6 +3327,27 @@ Deno.test("extensionPushPrepare: enforce mode (the default) still throws the fir
   });
 });
 
+Deno.test("extensionPushPrepare: a dynamic import alone fails the fmt-lint gate naming static imports, not fmt", async () => {
+  await withCollectFixture({}, async (_dir, input) => {
+    const deps = makePrepareDeps({
+      checkExtensionQuality: () =>
+        Promise.resolve({
+          passed: false,
+          issues: [{
+            check: "dynamic-import",
+            output: "m.ts:1: Dynamic import() is not supported in extensions.",
+          }],
+        }),
+    });
+    const error = await assertRejects(
+      () =>
+        extensionPushPrepare(ctx, deps, { ...input, localGates: undefined }),
+    ) as SwampError;
+    assertStringIncludes(error.message, "static top-level import");
+    assertEquals(error.message.includes("swamp extension fmt"), false);
+  });
+});
+
 Deno.test("extensionPushPrepare: an unaudited dependency fails no gate and reaches the prepared result", async () => {
   await withCollectFixture({}, async (_dir, input) => {
     const notAudited = {

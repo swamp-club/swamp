@@ -42,6 +42,7 @@ import type { SafetyIssue } from "../../domain/extensions/extension_safety_analy
 import {
   qualityCheckLabel,
   type QualityIssue,
+  qualityRemediation,
 } from "../../domain/extensions/extension_quality_checker.ts";
 import {
   type DependencyTrustIssue,
@@ -494,8 +495,7 @@ class LogExtensionPushRenderer implements ExtensionPushRenderer {
       this.logger.error`  ${label} issues:`;
       this.textBlock("error", issue.output, "    ");
     }
-    this.logger
-      .error`Run 'swamp extension fmt <manifest-path>' to fix these issues.`;
+    this.logger.error(escapeLogTemplate(qualityRemediation(issues)));
   }
 
   renderUpgradeChainErrors(issues: QualityIssue[]): void {

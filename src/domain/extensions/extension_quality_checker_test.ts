@@ -27,6 +27,9 @@ import {
   denoToolConfigArgs,
   extensionLintArgs,
   type PublishedExtensionState,
+  qualityFailureMessage,
+  type QualityIssue,
+  qualityRemediation,
   stripCommentsAndStrings,
 } from "./extension_quality_checker.ts";
 
@@ -118,6 +121,40 @@ Deno.test("checkExtensionQuality passes when file list is empty", async () => {
   const result = await checkExtensionQuality([], DENO_PATH);
   assertEquals(result.passed, true);
   assertEquals(result.issues, []);
+});
+
+const DYNAMIC_IMPORT: QualityIssue = {
+  check: "dynamic-import",
+  output: "m.ts:1: Dynamic import() is not supported in extensions.",
+};
+const LINT: QualityIssue = { check: "lint", output: "lint" };
+
+Deno.test("qualityFailureMessage: fmt and lint issues keep the fmt remediation", () => {
+  assertEquals(
+    qualityFailureMessage([LINT, { check: "fmt", output: "fmt" }]),
+    "Extension has formatting or lint issues. Run 'swamp extension fmt <manifest-path>' to fix.",
+  );
+  assertEquals(
+    qualityRemediation([LINT]),
+    "Run 'swamp extension fmt <manifest-path>' to fix.",
+  );
+});
+
+Deno.test("qualityFailureMessage: dynamic imports alone name static imports, not fmt", () => {
+  const message = qualityFailureMessage([DYNAMIC_IMPORT, DYNAMIC_IMPORT]);
+  assertEquals(
+    message,
+    "Extension uses dynamic import(), which extensions do not support. Replace each dynamic import() with a static top-level import.",
+  );
+  assertEquals(message.includes("swamp extension fmt"), false);
+  assertEquals(qualityRemediation([DYNAMIC_IMPORT]).includes("fmt"), false);
+});
+
+Deno.test("qualityFailureMessage: dynamic imports beside lint issues name both fixes", () => {
+  const message = qualityFailureMessage([DYNAMIC_IMPORT, LINT]);
+  assertStringIncludes(message, "Extension has formatting or lint issues");
+  assertStringIncludes(message, "swamp extension fmt <manifest-path>");
+  assertStringIncludes(message, "static top-level import");
 });
 
 Deno.test("checkExtensionQuality rejects await import()", async () => {

@@ -143,7 +143,7 @@ export const RULE_CATALOG: readonly RuleCatalogEntry[] = [
     scope: "extension",
     acceptable: false,
     remediation:
-      "Remove the file from additionalFiles, include or the kind directory. The archive's source ships every npm: and jsr: import pinned to the exact version its bundle holds, so consumers need no deno.json, lock or package.json.",
+      "Remove the file from additionalFiles or include. The archive's source ships every npm: and jsr: import pinned to the exact version its bundle holds, so consumers need no deno.json, lock or package.json.",
   },
   // not acceptable: Deno never reads the member's lock
   {

@@ -854,6 +854,8 @@ swamp extension fmt manifest.yaml --repo-dir /path/to/repo --json
 `swamp extension push` automatically runs the equivalent of `--check` before
 uploading. If formatting or lint issues are detected, the push is blocked with a
 message directing you to run `swamp extension fmt <manifest-path>` to fix them.
+A dynamic `import()` blocks it too, but `fmt` cannot fix that: the message says
+to replace each one with a static top-level import.
 
 ## Safety Rules
 

@@ -18,6 +18,7 @@
   - [No such key in CEL expressions](#no-such-key-specname-in-cel-expressions)
   - [Property not found in expression path validation](#property-not-found-in-expression-path-validation)
   - [Extension has formatting or lint issues](#extension-has-formatting-or-lint-issues)
+  - [Extension uses dynamic import()](#extension-uses-dynamic-import)
   - [Syntax errors on load](#syntax-errors-on-load)
 - [Configuration](#configuration)
 - [Verification Commands](#verification-commands)
@@ -316,6 +317,23 @@ types, or patterns that `deno lint --fix` cannot auto-correct.
 
 You can also run `swamp extension fmt <manifest-path> --check` to preview issues
 without modifying files.
+
+### "Extension uses dynamic import()"
+
+Push blocks any `.ts` module that calls `import()`, because a dynamic import
+breaks CJS/ESM interop once bundled. `swamp extension fmt` cannot fix it.
+Replace each call with a static top-level import:
+
+```typescript
+// Wrong — blocked by push
+const { S3Client } = await import("npm:@aws-sdk/client-s3@3.700.0");
+
+// Correct
+import { S3Client } from "npm:@aws-sdk/client-s3@3.700.0";
+```
+
+When formatting or lint issues come with it, the message names both fixes: run
+`fmt` for those, and still replace the dynamic import by hand.
 
 ### Syntax errors on load
 

@@ -23,6 +23,7 @@ import type { Renderer } from "../renderer.ts";
 import type { OutputMode } from "../output/output.ts";
 import {
   qualityCheckLabel,
+  qualityRemediation,
 } from "../../domain/extensions/extension_quality_checker.ts";
 import { UserError } from "../../domain/errors.ts";
 import {
@@ -80,8 +81,9 @@ class LogExtensionFmtRenderer implements ExtensionFmtRenderer {
             logger.info("All quality checks passed.");
           } else {
             this._passed = false;
-            this._failureMessage =
-              "Quality checks failed. Run 'swamp extension fmt <manifest-path>' to fix.";
+            this._failureMessage = `Quality checks failed. ${
+              qualityRemediation(data.issues)
+            }`;
             logger.error`Quality checks failed:`;
             for (const issue of data.issues) {
               const label = qualityCheckLabel(issue.check);
@@ -139,8 +141,9 @@ class JsonExtensionFmtRenderer implements ExtensionFmtRenderer {
         if (data.mode === "check") {
           if (!data.passed) {
             this._passed = false;
-            this._failureMessage =
-              "Quality checks failed. Run 'swamp extension fmt <manifest-path>' to fix.";
+            this._failureMessage = `Quality checks failed. ${
+              qualityRemediation(data.issues)
+            }`;
           }
           console.log(JSON.stringify(
             {

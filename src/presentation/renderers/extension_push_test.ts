@@ -1039,6 +1039,36 @@ Deno.test("extensionPushRenderer: log prints quality output one plain line per l
   assertStringIncludes(output, "    Found 1 problem");
 });
 
+Deno.test("extensionPushRenderer: log names static imports, not fmt, when only dynamic imports failed", async () => {
+  const renderer = createExtensionPushRenderer("log", PATHS);
+  const logs = await capture(() =>
+    renderer.renderQualityErrors([{
+      check: "dynamic-import",
+      output: "a.ts:1: Dynamic import() is not supported in extensions.",
+    }])
+  );
+  const output = logs.join("\n");
+  assertStringIncludes(
+    output,
+    "Replace each dynamic import() with a static top-level import.",
+  );
+  assertEquals(output.includes("swamp extension fmt"), false);
+});
+
+Deno.test("extensionPushRenderer: JSON carries a dynamic-import failure only under errors.quality", async () => {
+  const issues = [{
+    check: "dynamic-import" as const,
+    output: "a.ts:1: Dynamic import() is not supported in extensions.",
+  }];
+  const renderer = createExtensionPushRenderer("json", PATHS);
+  const logs = await capture(() => renderer.renderQualityErrors(issues));
+  assertEquals(logs.length, 1);
+  assertEquals(JSON.parse(logs[0]), {
+    status: "blocked",
+    errors: { quality: issues },
+  });
+});
+
 Deno.test("extensionPushRenderer: log prints file paths relative to cwd, absolute when only the root is shared", async () => {
   const renderer = createExtensionPushRenderer("log", PATHS);
   const logs = await capture(() => {
