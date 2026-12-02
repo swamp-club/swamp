@@ -138,7 +138,6 @@ export interface OfflineFlushPort {
     partition: PartitionKey,
   ): Promise<ReadonlySet<string>>;
   markSentMaybe?(key: OutboxKey, at: number): Promise<void>;
-  /** the lease this checkout holds now on the partition, its own or explicit */
   heldLease?(namespace: string, partition: PartitionKey): string | undefined;
   compactedThrough?(
     namespace: string,
@@ -853,10 +852,9 @@ async function flushEntryIn(
 }
 
 /**
- * whether an entry sent without an answer landed, told from serve's log since
- * its base; "unknown" once compaction passed that base, as its txnId may be
- * pruned. A copy behind serve's compaction loads serve's base, so after the
- * catch-up its own compaction point is at least serve's
+ * "unknown" once compaction passed the base, as the txnId may be pruned; a copy
+ * behind serve's compaction loads serve's base, so after the catch-up its own
+ * compaction point is at least serve's
  */
 async function landingOf(
   port: OfflineFlushPort,

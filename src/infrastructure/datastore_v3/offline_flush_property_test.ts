@@ -579,12 +579,7 @@ type LeaseStep =
   | { readonly kind: "age" }
   | { readonly kind: "flush"; readonly answers: readonly LeaseAnswer[] };
 
-/**
- * serve's lease rule: a commit lands only under the live lease covering its
- * partition, or under none while no lease covers it. A reply cut off may have
- * landed or not; one that landed only at a leader that lost it before a
- * takeover is the same as one that never landed
- */
+/** a commit lands only under the live lease covering its partition, or under none while no lease covers it */
 class LeaseModel extends Model {
   live: { readonly id: string; readonly mine: boolean } | undefined;
   leaseAnswers: LeaseAnswer[] = [];
@@ -684,7 +679,6 @@ Deno.test("flushOfflineEntries (property): across lease releases, other holders,
             fence: 1,
             clock: () => new Date(now),
           });
-          // no entry is left pending without the notice naming it
           const waiting = new Set(
             report.waitingWrites.map((write) => write.txnId),
           );
@@ -765,7 +759,6 @@ Deno.test("flushOfflineEntries (property): across lease releases, other holders,
               break;
           }
         }
-        // no other holder, serve answering: one command drains the queue
         if (model.live?.mine === false) model.live = undefined;
         model.leaseAnswers = [];
         await flush();
@@ -780,7 +773,6 @@ Deno.test("flushOfflineEntries (property): across lease releases, other holders,
           );
           assertEquals(model.outbox.has(txnId), false, `${txnId} kept`);
         }
-        // never over another writer's version
         const versions = model.commits.flatMap((commit) =>
           commit.ops.flatMap((op) =>
             op.kind === "data-version" ? [op.metadata.version] : []

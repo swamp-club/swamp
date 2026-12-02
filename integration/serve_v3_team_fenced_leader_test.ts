@@ -1168,7 +1168,6 @@ Deno.test({
   },
 });
 
-/** a proxy to the current leader that can go down, as a cut link does */
 function jsonOf(bytes: ArrayBuffer): Record<string, unknown> {
   try {
     return JSON.parse(new TextDecoder().decode(bytes));
@@ -1342,8 +1341,6 @@ Deno.test({
           const first = await flushed;
           const report = () => JSON.stringify(proxy.commits, null, 2);
           assertEquals(first, { ok: true }, report());
-          // the held commit was the flush's: a refused it as fenced, and
-          // only b answered it 2xx, in this command or the next
           assertEquals(
             proxy.commits.filter((commit) => commit.to === "a").at(-1)
               ?.code,

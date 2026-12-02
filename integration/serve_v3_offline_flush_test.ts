@@ -2091,7 +2091,6 @@ for (const inFlight of [false, true]) {
   });
 }
 
-/** releases the checkout's explicit lease; how many entries were queued under it */
 async function releaseLease(
   scratch: Scratch,
   serve: Serve,
@@ -2153,7 +2152,6 @@ Deno.test({
           2,
         );
         proxy.up();
-        // the round ends: its lease goes before any command flushes
         assertEquals(await releaseLease(scratch, serve, alice, env), 1);
         await takeLease(scratch, serve, alice, env);
         await proxy.down();

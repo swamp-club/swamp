@@ -53,7 +53,6 @@ export interface ModelLeaseReleaseData {
   readonly behavior: LeaseBehavior;
   readonly lockKey: string;
   readonly released: boolean;
-  /** changes saved offline under the released lease, not yet at serve */
   readonly queuedOffline?: number;
 }
 
