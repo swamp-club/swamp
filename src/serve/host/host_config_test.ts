@@ -108,6 +108,10 @@ Deno.test("HostConfig.parse: names the field that is wrong", () => {
     ["address: https://a/?x=1\n", "query or fragment"],
     ["address: http://a\nlisten:\n  cert-file: c.pem\n", "given together"],
     ["address: [\n", "not valid YAML"],
+    ["version: 0\naddress: http://a\n", "version"],
+    ["version: 1.5\naddress: http://a\n", "version"],
+    ["version: one\naddress: http://a\n", "version"],
+    ["version:\naddress: http://a\n", "version"],
     ["address: http://a\noauth-client:\n  id: c\n", "oauth-client.secret-file"],
     [
       "address: http://a\noauth-client:\n  secret-file: s\n",
@@ -276,6 +280,30 @@ Deno.test("HostConfig.parse: relative paths are taken from the config dir and th
     config.oauthClient!.secretFile,
     join(CONFIG_DIR, "secrets", "oauth"),
   );
+});
+
+Deno.test("HostConfig.parse: version 1 reads as a file without a version", () => {
+  const without = parse("address: http://127.0.0.1:8080\n");
+  const withVersion = parse("version: 1\naddress: http://127.0.0.1:8080\n");
+  assertEquals(withVersion.listen, without.listen);
+  assertEquals(withVersion.address, without.address);
+  assertEquals(withVersion.root, without.root);
+  assertEquals(withVersion.oauthClient, without.oauthClient);
+});
+
+Deno.test("HostConfig.parse: a later version is refused, naming it and saying to upgrade swamp", () => {
+  for (
+    const yaml of [
+      "version: 2\naddress: http://a\n",
+      "version: 2\naddress: http://a\nworkspaces: here\n",
+      "version: 2\n",
+    ]
+  ) {
+    const message = refusal(yaml);
+    assertStringIncludes(message, "Invalid host.yaml", yaml);
+    assertStringIncludes(message, "version 2 needs a newer swamp", yaml);
+    assertStringIncludes(message, "upgrade swamp", yaml);
+  }
 });
 
 Deno.test("HostConfig.parse: host.yaml still refuses unknown keys", () => {

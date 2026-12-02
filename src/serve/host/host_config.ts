@@ -32,7 +32,10 @@ const LOOPBACK_HOSTS: ReadonlySet<string> = new Set([
   "::1",
 ]);
 
+const HOST_YAML_VERSION = 1;
+
 const HostYamlSchema = z.object({
+  version: z.literal(HOST_YAML_VERSION).optional(),
   listen: z.object({
     host: z.string().min(1).optional(),
     port: z.number().int().min(0).max(65_535).optional(),
@@ -80,6 +83,11 @@ export class HostConfig {
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       throw invalid(`it is not valid YAML: ${reason}`);
+    }
+    // before the schema, so a newer file's new keys are not refused as unknown
+    const newer = newerVersion(raw);
+    if (newer !== null) {
+      throw invalid(`version ${newer} needs a newer swamp; upgrade swamp`);
     }
     const parsed = HostYamlSchema.safeParse(raw ?? {});
     if (!parsed.success) {
@@ -260,6 +268,17 @@ function rootPlacementRefusal(
     return `${named} contains ${stateName}, so its repo would hold the host's wanted and status files`;
   }
   return null;
+}
+
+function newerVersion(raw: unknown): number | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return null;
+  }
+  const version = (raw as Record<string, unknown>).version;
+  return typeof version === "number" && Number.isInteger(version) &&
+      version > HOST_YAML_VERSION
+    ? version
+    : null;
 }
 
 function parseAddress(raw: string): string {

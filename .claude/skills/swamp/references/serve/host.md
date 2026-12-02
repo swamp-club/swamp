@@ -25,8 +25,12 @@ The host takes no flags of its own. It reads `host.yaml` from the swamp config
 dir: `SWAMP_CONFIG_DIR`, else `$SWAMP_HOME/config`, else
 `$XDG_CONFIG_HOME/swamp`, else `~/.config/swamp`. The host logs the file it
 read. The first run creates it, listening on `127.0.0.1:8080` with `address` set
-to match and every other key as a comment. An existing file is never replaced,
-and unknown keys are refused. Restart the host after editing it.
+to match and every other key but `version` as a comment. An existing file is
+never replaced, and unknown keys are refused. Restart the host after editing it.
+
+`version` is optional: a file without it reads as `version: 1`, and a later
+version is refused with a message to upgrade swamp. Older swamps refuse the key
+itself, which is why the first run leaves it out.
 
 ```yaml
 listen:

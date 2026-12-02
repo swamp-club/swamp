@@ -17,9 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
 import fc from "fast-check";
 import { resolve } from "@std/path";
+import { UserError } from "../../domain/errors.ts";
 import { HostConfig } from "./host_config.ts";
 import { hostLayout } from "./host_layout.ts";
 import { matchWorkspacePath } from "./workspace_path.ts";
@@ -58,5 +59,34 @@ Deno.test("HostConfig.childAddress: a proxy's prefix is kept before /w/<name>", 
         `https://serve.example${prefix}/w/${name}`,
       );
     }),
+  );
+});
+
+Deno.test("HostConfig.parse: any later version is refused by name, even beside keys this swamp does not know", () => {
+  fc.assert(
+    fc.property(
+      fc.integer({ min: 2 }),
+      fc.uniqueArray(fc.stringMatching(/^x-[a-z]{1,8}$/), {
+        maxLength: 3,
+      }),
+      (version, unknownKeys) => {
+        const yaml = [
+          `version: ${version}`,
+          ...unknownKeys.map((key) => `${key}: true`),
+        ].join("\n");
+        const message = assertThrows(
+          () =>
+            HostConfig.parse(
+              yaml,
+              hostLayout({
+                configDir: resolve("config-dir"),
+                dataDir: resolve("data-dir"),
+              }),
+            ),
+          UserError,
+        ).message;
+        assertStringIncludes(message, `version ${version} needs a newer swamp`);
+      },
+    ),
   );
 });

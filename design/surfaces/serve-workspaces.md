@@ -570,6 +570,7 @@ the field that is wrong:
 
 | Key                                  | Default                       | Meaning                                                                                  |
 | ------------------------------------ | ----------------------------- | ---------------------------------------------------------------------------------------- |
+| `version`                            | `1`                           | The format version; a later one is refused with a message to upgrade swamp. An older swamp refuses the key itself, so the file a first run creates leaves it out |
 | `address`                            | required                      | The public address; may carry a path when a proxy serves the host under one             |
 | `listen.host`                        | `127.0.0.1`                   | Off loopback needs TLS, as for serve                                                     |
 | `listen.port`                        | `443` with TLS, `8080` without |                                                                                          |
@@ -580,8 +581,8 @@ the field that is wrong:
 | `oauth-client.id`, `oauth-client.secret-file` | none                 | Given together; every child is started with them. The file is relative to the config dir, never inside the state folder nor the root, and a missing, unreadable or empty one is refused at startup; a workspace whose folder holds it is not started, and its status says why |
 
 The `host.yaml` a first run creates sets `listen.host`, `listen.port` and
-`address` to the loopback defaults above and lists every other key as a
-comment.
+`address` to the loopback defaults above and lists every other key but
+`version` as a comment.
 
 The host binds its listener before it starts any child, so a listener that
 cannot bind starts nothing. SIGTERM and SIGINT stop the watcher, drain every
