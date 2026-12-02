@@ -112,6 +112,16 @@ Deno.test("extensionUpdate: specific extension not installed yields error", asyn
   assertEquals(events[1].kind, "error");
 });
 
+Deno.test("extensionUpdate: a name that is only an object property is not installed", async () => {
+  const deps = makeDeps({ upstream: { "@ns/other": "2026.01.01.1" } });
+  for (const extensionName of ["constructor", "__proto__", "toString"]) {
+    const events = await collect<ExtensionUpdateEvent>(
+      extensionUpdate(makeCtx(), deps, { extensionName, checkOnly: false }),
+    );
+    assertEquals(events.map((event) => event.kind), ["error"], extensionName);
+  }
+});
+
 Deno.test("extensionUpdate: check mode with updates available", async () => {
   const deps = makeDeps({
     upstream: {

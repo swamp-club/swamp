@@ -194,8 +194,8 @@ would make the host close the first port and StrictMode mounts twice.
 | `runs:read` | `workflow.run.search`, `workflow.run.summary`, `model.usage.summary`, history reads, `run.attach` |
 | `data:read` | `data.get`, `data.query`, `data.search`, `data.versions`, `model.output.search` |
 | `catalog:read` | `workflow.search`, `workflow.get`, `model.search`, `model.get` |
-| `health:read` | The shared health stream |
-| `workers:read` | `worker.list` |
+| `health:read` | The shared health stream, its workers only with `workers:read` |
+| `workers:read` | `worker.list`, and the workers in the health stream |
 | `federation:read` | `federation.member.list`, `federation.member.get`; see below |
 | `run:` list | `workflow.run` for the named workflows |
 | `methods:` list | `model.method.run` of the listed method names, on the named behaviors, of the named type |
@@ -243,7 +243,11 @@ a key in a bundle is readable.
 An installed or built app stays off until an operator enables it, with `swamp app
 approve` or the dashboard's Manage apps page. Both send `app.approve` and
 `app.revoke`, which need `admin` on `access:swamp/app-approval`. They are refused
-for anyone else. The broker never
+for anyone else. `read` there reviews instead of managing: `app.list` returns
+the whole catalog, approvals and problems included, with `canReview` set and
+`canManage` not, and names in `openable` the apps that viewer may open, so the
+dashboard shows Manage apps without its buttons and launches only those. The
+broker never
 exposes them. The page sends the capability key it showed, so an app that changed
 meanwhile is refused.
 

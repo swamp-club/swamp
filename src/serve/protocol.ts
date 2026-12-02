@@ -190,6 +190,10 @@ export interface AppListResponse {
   data: AppListData;
   /** Whether this viewer may approve and revoke apps. */
   canManage: boolean;
+  /** Whether this viewer sees every app, its approval and its problems. */
+  canReview: boolean;
+  /** For a reviewer who cannot manage: the listed apps this viewer may open. */
+  openable?: string[];
 }
 
 export interface AppLaunchResponse {

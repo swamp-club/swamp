@@ -167,8 +167,9 @@ interface SidebarProps {
   auditEnabled?: boolean;
   /** How many apps the viewer can open, under `/apps`. */
   appCount?: number;
-  canManageApps?: boolean;
-  /** Apps waiting for approval; only a manager is told. */
+  /** True for a manager, or a reviewer who sees the catalog read-only. */
+  canReviewApps?: boolean;
+  /** Apps waiting for approval; only a manager or reviewer is told. */
   pendingAppCount?: number;
   /**
    * True on the local dashboard: no serve behind it, so schedules and
@@ -213,7 +214,7 @@ export function workspaceSwitcherKind(
 export function Sidebar({
   activeView,
   appCount = 0,
-  canManageApps = false,
+  canReviewApps = false,
   pendingAppCount = 0,
   onNavigate,
   health,
@@ -460,7 +461,7 @@ export function Sidebar({
         )}
       </div>
 
-      {(appCount > 0 || canManageApps) && (
+      {(appCount > 0 || canReviewApps) && (
         <div className="sidebar-section">
           <SectionLabel text="Apps" />
           {appCount > 0 && (
@@ -468,7 +469,7 @@ export function Sidebar({
               <span className="nav-label">Open apps</span>
             </a>
           )}
-          {canManageApps && (
+          {canReviewApps && (
             <NavItem
               label="Manage apps"
               view="apps"

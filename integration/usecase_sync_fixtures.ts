@@ -74,6 +74,7 @@ import {
 import { ReadWriteLock } from "../src/infrastructure/stream/read_write_lock.ts";
 import { ActiveRunRegistry } from "../src/serve/active_run_registry.ts";
 import type { ConnectionContext } from "../src/serve/handlers/shared.ts";
+import type { Grant } from "../src/domain/models/access/grant_model.ts";
 import {
   createServeCtx,
   errorFrame,
@@ -549,10 +550,10 @@ export interface ServeInvocation {
 
 export function serveCtx(
   repos: RowRepos,
-  options: { activeRunRegistry?: ActiveRunRegistry } = {},
+  options: { activeRunRegistry?: ActiveRunRegistry; grants?: Grant[] } = {},
 ): ConnectionContext {
   const managed = repos.a.marker?.datastore?.managedConfig === true;
-  return createServeCtx(repos.serveRepo, undefined, {
+  return createServeCtx(repos.serveRepo, options.grants, {
     syncService: repos.a.syncService,
     syncGate: new ObservedSyncGate(repos),
     activeRunRegistry: options.activeRunRegistry ?? new ActiveRunRegistry(),

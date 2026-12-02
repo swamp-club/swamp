@@ -4888,7 +4888,7 @@ Deno.test("validateServerRequest accepts datastore.namespace.list", () => {
   );
 });
 
-Deno.test("authorizeOrReject: access.token.list requires admin on access:*", () => {
+Deno.test("authorizeOrReject: access.token.list requires read on access:token", () => {
   const mock = createMockSocket();
   const active = new Map<string, AbortController>();
   using ctx = makeCtx(modeTokenConfig, []);
@@ -4907,7 +4907,7 @@ Deno.test("authorizeOrReject: access.token.list requires admin on access:*", () 
   assertEquals((msg.error as Record<string, unknown>).code, "unauthorized");
   assertStringIncludes(
     String((msg.error as Record<string, unknown>).message),
-    "admin",
+    "'read' on access:token",
   );
 });
 

@@ -174,9 +174,17 @@ const RESOLVER: HealthResourceResolver = {
 Deno.test("healthSnapshotFor: an admin gets the snapshot unchanged", async () => {
   const original = snapshot();
   assertStrictEquals(
-    await healthSnapshotFor(original, reader(true), RESOLVER),
+    await healthSnapshotFor(original, reader(true, () => true), RESOLVER),
     original,
   );
+});
+
+Deno.test("healthSnapshotFor: an admin denied read on access:worker sees everything but workers", async () => {
+  const original = snapshot();
+  const view = await healthSnapshotFor(original, reader(true), RESOLVER);
+  assertEquals(view.workers, []);
+  assertEquals(view.components, original.components);
+  assertEquals(view.activeRuns, original.activeRuns);
 });
 
 Deno.test("healthSnapshotFor: a reader with no grants sees no names, routes, principals or deployment detail", async () => {
@@ -190,6 +198,22 @@ Deno.test("healthSnapshotFor: a reader with no grants sees no names, routes, pri
   assertEquals(view.instanceId, "instance-1");
   assertEquals(view.ready, true);
   assertEquals(view.metrics.completions, 4);
+});
+
+Deno.test("healthSnapshotFor: read on access:worker shows workers, and nothing else deployment-wide", async () => {
+  const original = snapshot();
+  const view = await healthSnapshotFor(
+    original,
+    reader(
+      false,
+      (resource) => resource.kind === "access" && resource.name === "worker",
+    ),
+    RESOLVER,
+  );
+  assertEquals(view.workers, original.workers);
+  assertEquals(view.components, []);
+  assertEquals(view.activeRuns, []);
+  assertEquals("retention" in view, false);
 });
 
 Deno.test("healthSnapshotFor: keeps what the reader may read, without run principals", async () => {

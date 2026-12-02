@@ -25,6 +25,7 @@ import { createTarGz } from "../src/infrastructure/archive/tar_archive.ts";
 export async function buildExtensionArchive(
   name: string,
   version: string,
+  dependencies: readonly string[] = [],
 ): Promise<Uint8Array> {
   const dir = await Deno.makeTempDir({ prefix: "swamp_ext_arc_" });
   try {
@@ -33,7 +34,12 @@ export async function buildExtensionArchive(
     await Deno.writeTextFile(
       join(extDir, "manifest.yaml"),
       `manifestVersion: 1\nname: "${name}"\nversion: "${version}"\n` +
-        `models:\n  - m.ts\n`,
+        `models:\n  - m.ts\n` +
+        (dependencies.length > 0
+          ? `dependencies:\n${
+            dependencies.map((dep) => `  - "${dep}"\n`).join("")
+          }`
+          : ""),
     );
     await Deno.writeTextFile(
       join(extDir, "models", "m.ts"),

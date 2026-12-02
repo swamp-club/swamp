@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { AccessResource } from "../domain/access/mod.ts";
+import { WORKER_INVENTORY_RESOURCE } from "../domain/access/access_resources.ts";
 import type { DefinitionRepository } from "../domain/definitions/repositories.ts";
 import { findDefinitionByIdOrName } from "../domain/models/model_lookup.ts";
 import type { WorkflowRepository } from "../domain/workflows/repositories.ts";
@@ -150,15 +151,20 @@ export async function readHealthFor(
 
 /**
  * non-admins see only entries for workflows and models they may read, without
- * who started each run and without worker or component detail; unresolvable
- * entries are hidden
+ * who started each run or component detail, and workers only with read on
+ * access:worker; unresolvable entries are hidden
  */
 export async function healthSnapshotFor(
   snapshot: HealthSnapshot,
   reader: ReadAuthorizer,
   resolver: HealthResourceResolver,
 ): Promise<HealthSnapshot> {
-  if (reader.isAdmin()) return snapshot;
+  if (reader.isAdmin()) {
+    // an admin's deny on access:worker hides workers here, as from worker.list
+    return reader.canRead(WORKER_INVENTORY_RESOURCE)
+      ? snapshot
+      : { ...snapshot, workers: [] };
+  }
 
   const decided = new Map<string, Promise<boolean>>();
   const reads = (kind: "workflow" | "model", idOrName: string) => {
@@ -206,7 +212,7 @@ export async function healthSnapshotFor(
   return {
     ...shared,
     activeRuns: activeRuns.map((run) => ({ ...run, principalId: null })),
-    workers: [],
+    workers: reader.canRead(WORKER_INVENTORY_RESOURCE) ? snapshot.workers : [],
     // The scheduler's time zone is a deployment detail: only a reader who
     // sees a schedule gets it, to read that schedule's fire times.
     scheduling: schedules.length > 0

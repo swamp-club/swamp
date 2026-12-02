@@ -28,6 +28,23 @@ import type { Workflow } from "../workflows/workflow.ts";
 
 export type ModelResourceKind = "model" | "data";
 
+/**
+ * read lists token metadata, never a secret; named apart from the
+ * swamp/server-token record type, where every action is admin
+ */
+export const TOKEN_LIST_RESOURCE: AccessResource = {
+  kind: "access",
+  name: "token",
+  fields: {},
+};
+
+/** read lists workers and their health; named apart from the swamp/worker record type */
+export const WORKER_INVENTORY_RESOURCE: AccessResource = {
+  kind: "access",
+  name: "worker",
+  fields: {},
+};
+
 export const RUN_CONDITION_FIELD = "run";
 
 export interface RunConditionValue {

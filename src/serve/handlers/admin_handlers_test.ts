@@ -73,6 +73,9 @@ import {
   handleServeReload,
   handleVaultMigrate,
   handleWorkerLeaseList,
+  handleWorkerList,
+  handleWorkerQueueList,
+  handleWorkerTokenList,
   redactServeOptions,
   serveDatastoreSetupDeps,
 } from "./admin_handlers.ts";
@@ -1964,4 +1967,184 @@ Deno.test("handleServeReload: uses the serve's shared reload options, tagged wit
       cleanup();
     }
   });
+});
+
+const readWorkers = leaseGrant({
+  actions: ["read"],
+  resource: { kind: "access", pattern: "worker" },
+});
+
+async function firstFrame(
+  run: (socket: WebSocket & { sent: string[] }) => Promise<void>,
+): Promise<{ type: string; error?: { code: string; message: string } }> {
+  const socket = createMockSocket();
+  await run(socket);
+  return JSON.parse(socket.sent[0]);
+}
+
+Deno.test("handleWorkerList: read on access:worker lists workers without admin", async () => {
+  const frame = await firstFrame((socket) =>
+    handleWorkerList(
+      socket,
+      leaseListCtx([readWorkers], []),
+      "req-workers",
+      new AbortController(),
+      LEASE_VIEWER,
+    )
+  );
+  assertEquals(frame.type, "worker.list");
+});
+
+Deno.test("handleWorkerList: an access:* admin still lists workers", async () => {
+  const frame = await firstFrame((socket) =>
+    handleWorkerList(
+      socket,
+      leaseListCtx([
+        leaseGrant({
+          actions: ["admin"],
+          resource: { kind: "access", pattern: "*" },
+        }),
+      ], []),
+      "req-workers",
+      new AbortController(),
+      LEASE_VIEWER,
+    )
+  );
+  assertEquals(frame.type, "worker.list");
+});
+
+Deno.test("handleWorkerList: a caller with no grant is refused, naming read on access:worker", async () => {
+  const frame = await firstFrame((socket) =>
+    handleWorkerList(
+      socket,
+      leaseListCtx([leaseGrant({})], []),
+      "req-workers",
+      new AbortController(),
+      LEASE_VIEWER,
+    )
+  );
+  assertEquals(frame.error?.code, "unauthorized");
+  assertStringIncludes(frame.error?.message ?? "", "access:worker");
+});
+
+Deno.test("handleWorkerQueueList, handleWorkerLeaseList and handleWorkerTokenList: read on access:worker is not enough", async () => {
+  const ctx = leaseListCtx([readWorkers], []);
+  const frames = await Promise.all([
+    firstFrame((socket) =>
+      handleWorkerQueueList(
+        socket,
+        ctx,
+        "req-queue",
+        new AbortController(),
+        LEASE_VIEWER,
+      )
+    ),
+    firstFrame((socket) =>
+      handleWorkerLeaseList(
+        socket,
+        ctx,
+        "req-leases",
+        new AbortController(),
+        LEASE_VIEWER,
+        { dispatchIds: ["d-1"] },
+      )
+    ),
+    firstFrame((socket) =>
+      handleWorkerTokenList(
+        socket,
+        ctx,
+        "req-tokens",
+        new AbortController(),
+        LEASE_VIEWER,
+      )
+    ),
+  ]);
+  assertEquals(frames.map((frame) => frame.error?.code), [
+    "unauthorized",
+    "unauthorized",
+    "unauthorized",
+  ]);
+});
+
+const UPDATER: Principal = { kind: "user", id: "viewer" };
+const narrowUpdate = leaseGrant({
+  actions: ["admin"],
+  resource: { kind: "access", pattern: "swamp/extension-update" },
+});
+
+function withGrants(
+  ctx: ConnectionContext,
+  grants: Grant[],
+): ConnectionContext {
+  return {
+    ...ctx,
+    authConfig: { ...ctx.authConfig!, mode: "token" },
+    policySnapshotLoader: {
+      decisionService: new GrantBasedAccessDecisionService(
+        new PolicySnapshot(grants, [], createConditionEvaluator()),
+      ),
+    } as unknown as PolicySnapshotLoader,
+  };
+}
+
+Deno.test("handleExtensionUpdate: admin on access:swamp/extension-update updates without admin on the model kind", async () => {
+  await withTempDir(async (dir) => {
+    const { repoDir, ctx, cleanup } = await createSyncRepo(dir, false);
+    try {
+      await writeLocalLockfile(repoDir, {});
+      const frame = await firstFrame((socket) =>
+        handleExtensionUpdate(
+          socket,
+          withGrants(ctx, [narrowUpdate]),
+          "req-update",
+          { checkOnly: true },
+          new AbortController(),
+          UPDATER,
+        )
+      );
+      assertEquals(frame.type, "extension.update");
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+Deno.test("handleExtensionUpdate: a caller with neither grant is refused", async () => {
+  const frame = await firstFrame((socket) =>
+    handleExtensionUpdate(
+      socket,
+      leaseListCtx([leaseGrant({})], []),
+      "req-update",
+      { checkOnly: true },
+      new AbortController(),
+      UPDATER,
+    )
+  );
+  assertEquals(frame.error?.code, "unauthorized");
+  assertStringIncludes(frame.error?.message ?? "", "admin");
+});
+
+Deno.test("handleExtensionPull and handleExtensionInstall: admin on access:swamp/extension-update adds no extension", async () => {
+  const ctx = leaseListCtx([narrowUpdate], []);
+  const pull = await firstFrame((socket) =>
+    handleExtensionPull(
+      socket,
+      ctx,
+      "req-pull",
+      { extensionName: "@test/ext" },
+      new AbortController(),
+      UPDATER,
+    )
+  );
+  assertEquals(pull.error?.code, "unauthorized");
+  const install = await firstFrame((socket) =>
+    handleExtensionInstall(
+      socket,
+      ctx,
+      "req-install",
+      new AbortController(),
+      UPDATER,
+    )
+  );
+  assertEquals(install.error?.code, "unauthorized");
 });

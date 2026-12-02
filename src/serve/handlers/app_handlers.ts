@@ -50,7 +50,10 @@ import {
   sendError,
 } from "./shared.ts";
 
-/** one record type, so a grant can name who manages apps without `access:*` */
+/**
+ * one record type, so a grant can name who manages apps without `access:*`;
+ * admin approves and revokes, read reviews the whole catalog
+ */
 const APP_APPROVAL_RESOURCE: AccessResource = {
   kind: "access",
   name: "swamp/app-approval",
@@ -75,6 +78,17 @@ function canManageApps(
   return isAllowed(socket, principal, "admin", APP_APPROVAL_RESOURCE, ctx);
 }
 
+/** admin does not imply read in the matcher, so a manager is checked first */
+function canReviewApps(
+  socket: WebSocket,
+  principal: Principal | null,
+  ctx: ConnectionContext,
+  canManage: boolean,
+): boolean {
+  return canManage ||
+    isAllowed(socket, principal, "read", APP_APPROVAL_RESOURCE, ctx);
+}
+
 function appsUnavailable(
   socket: WebSocket,
   requestId: string,
@@ -85,7 +99,7 @@ function appsUnavailable(
 
 /**
  * a viewer sees the enabled apps they may read, and nothing else; only a
- * manager sees every app and what is waiting for approval
+ * manager or reviewer sees every app and what is waiting for approval
  */
 export async function handleAppList(
   socket: WebSocket,
@@ -94,6 +108,7 @@ export async function handleAppList(
   principal: Principal | null,
 ): Promise<void> {
   const canManage = canManageApps(socket, principal, ctx);
+  const canReview = canReviewApps(socket, principal, ctx, canManage);
   const deps = ctx.appDeps;
   if (!deps) {
     appsUnavailable(socket, requestId, "app_list_failed");
@@ -110,26 +125,27 @@ export async function handleAppList(
       },
     });
     if (!data) throw new Error("App list did not complete");
+    // a manager opens every app, so only other viewers are decided per app
+    const openable = canManage ? [] : data.apps
+      .filter((app) =>
+        app.state === "enabled" &&
+        isAllowed(socket, principal, "read", appAccessResource(app.name), ctx)
+      )
+      .map((app) => app.name);
+    const opens = new Set(openable);
     send(socket, {
       type: "app.list",
       id: requestId,
       payload: {
-        data: canManage ? data : {
+        data: canReview ? data : {
           apps: data.apps
-            .filter((app) =>
-              app.state === "enabled" &&
-              isAllowed(
-                socket,
-                principal,
-                "read",
-                appAccessResource(app.name),
-                ctx,
-              )
-            )
+            .filter((app) => opens.has(app.name))
             .map(({ approvedBy: _by, approvedAt: _at, ...app }) => app),
           problems: [],
         },
+        ...(canReview && !canManage ? { openable } : {}),
         canManage,
+        canReview,
       },
     });
   } catch (error) {

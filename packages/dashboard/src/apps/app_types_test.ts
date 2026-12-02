@@ -53,6 +53,16 @@ Deno.test("launchableApps: only enabled, built apps this swamp can serve open", 
   );
 });
 
+Deno.test("launchableApps: a reviewer's catalog offers only the apps the viewer may open", () => {
+  assertEquals(
+    launchableApps(
+      [entry({ name: "@a/mine" }), entry({ name: "@a/theirs" })],
+      ["@a/mine"],
+    ).map((app) => app.name),
+    ["@a/mine"],
+  );
+});
+
 Deno.test("capabilityLabels: names what a run may start", () => {
   assertEquals(
     capabilityLabels({

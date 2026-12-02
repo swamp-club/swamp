@@ -58,6 +58,10 @@ export interface AppListReply {
     problems: { path: string; message: string }[];
   };
   canManage: boolean;
+  /** Whether this viewer sees every app, its approval and its problems. */
+  canReview: boolean;
+  /** For a reviewer who cannot manage: the listed apps this viewer may open. */
+  openable?: string[];
 }
 
 /** The capabilities an entry asks for, one label each. */
@@ -76,8 +80,13 @@ export function capabilityLabels(
 }
 
 /** Launchable entries, for the sidebar. */
-export function launchableApps(apps: readonly AppEntry[]): AppEntry[] {
+export function launchableApps(
+  apps: readonly AppEntry[],
+  openable?: readonly string[],
+): AppEntry[] {
   return apps.filter((app) =>
-    app.state === "enabled" && app.built && app.platformProblem === undefined
+    app.state === "enabled" && app.built &&
+    app.platformProblem === undefined &&
+    (openable === undefined || openable.includes(app.name))
   );
 }

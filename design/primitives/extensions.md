@@ -3217,7 +3217,14 @@ with force for the extension's own files but still refuses a skill dir
 conflict for the upgraded extension: `UpgradeExtensionService` sets
 `refuseSkillConflicts`, and the update reports that extension as not updated,
 naming the dir and the `extension pull` of that version, which asks first.
-A dependency the upgrade installs still merges, as it does on pull. The
+A dependency the upgrade installs still merges, as it does on pull. Through
+serve, `extension.update` also accepts `admin` on
+`access:swamp/extension-update`; under that grant alone the install context
+sets `refuseUnlockedInstalls`, and `applyInstall` refuses, before the swap, a
+dependency the lockfile does not list (`UnlockedDependencyRefusedError`), so the
+extension stays at its old version, or an extension removed since the update
+chose it (`UnlockedExtensionRefusedError`). See
+[Access resources](../enablers/access-control.md#access-resources). The
 auto-resolver retries conflicts on pulled skill dirs, and
 on skill dirs the pinned entry records, with force, as it does for stale bundle
 output.
