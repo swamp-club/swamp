@@ -23,6 +23,7 @@ import {
   findMissingPulledExtensions,
   isAbsentFromDisk,
   MISSING_FILES_SAMPLE_SIZE,
+  otherLockfileNames,
   pathsToRemoveForReinstall,
   readInstalledEntries,
   readInstalledEntriesWithRetry,
@@ -30,8 +31,8 @@ import {
   transitionalLocalLockfilePath,
 } from "./installed_entries.ts";
 import type { RepoMarkerData } from "./repo_marker_repository.ts";
-import { assertPathEquals } from "./path_test_helpers.ts";
-import { resolvePulledExtensionsRoot } from "./paths.ts";
+import { assertPathEquals, withMockedEnv } from "./path_test_helpers.ts";
+import { registerManagedConfig, resolvePulledExtensionsRoot } from "./paths.ts";
 
 const unset = () => undefined;
 
@@ -582,4 +583,111 @@ Deno.test("readInstalledEntriesWithRetry: retries a torn read once, then gives u
   } finally {
     await removeTempDir(repo);
   }
+});
+
+async function withManagedCheckout(
+  datastoreType: string,
+  fn: (
+    paths: { repoDir: string; team: string; local: string },
+  ) => Promise<void>,
+): Promise<void> {
+  const repoDir = await Deno.makeTempDir({ prefix: "swamp_other_lock_" });
+  try {
+    const base = join(repoDir, "cache", "config");
+    await Deno.mkdir(base, { recursive: true });
+    await Deno.mkdir(join(repoDir, ".swamp", "config"), { recursive: true });
+    await Deno.writeTextFile(
+      join(repoDir, ".swamp.yaml"),
+      `swampVersion: test\ninitializedAt: "2026-01-01T00:00:00.000Z"\n` +
+        `repoId: test\ndatastore:\n  type: "${datastoreType}"\n` +
+        `  managedConfig: true\n`,
+    );
+    registerManagedConfig(repoDir, true, base);
+    await withMockedEnv({ SWAMP_DATASTORE: undefined }, () =>
+      fn({
+        repoDir,
+        team: join(base, "upstream_extensions.json"),
+        local: join(repoDir, ".swamp", "config", "upstream_extensions.json"),
+      }));
+  } finally {
+    await Deno.remove(repoDir, { recursive: true }).catch(() => {});
+  }
+}
+
+const entryJson = JSON.stringify({ version: "1", pulledAt: "x", files: [] });
+
+Deno.test("otherLockfileNames: an install into either lockfile sees the other's names", async () => {
+  await withManagedCheckout(
+    "@acme/s3-datastore",
+    async ({ repoDir, team, local }) => {
+      await Deno.writeTextFile(team, `{"@acme/team": ${entryJson}}`);
+      await Deno.writeTextFile(local, `{"@acme/local": ${entryJson}}`);
+      assertEquals(await otherLockfileNames(repoDir, team), {
+        names: ["@acme/local"],
+        unreadable: false,
+      });
+      assertEquals(await otherLockfileNames(repoDir, local), {
+        names: ["@acme/team"],
+        unreadable: false,
+      });
+      assertEquals(
+        await otherLockfileNames(repoDir, join(repoDir, "elsewhere.json")),
+        { names: [], unreadable: false },
+      );
+    },
+  );
+});
+
+Deno.test("otherLockfileNames: a filesystem datastore has no other lockfile", async () => {
+  await withManagedCheckout("filesystem", async ({ repoDir, team, local }) => {
+    await Deno.writeTextFile(local, `{"@acme/local": ${entryJson}}`);
+    assertEquals(await otherLockfileNames(repoDir, team), {
+      names: [],
+      unreadable: false,
+    });
+  });
+});
+
+Deno.test("otherLockfileNames: no marker means no other lockfile", async () => {
+  const repoDir = await Deno.makeTempDir({ prefix: "swamp_other_lock_" });
+  try {
+    assertEquals(
+      await otherLockfileNames(
+        repoDir,
+        join(repoDir, "upstream_extensions.json"),
+      ),
+      { names: [], unreadable: false },
+    );
+  } finally {
+    await Deno.remove(repoDir, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("otherLockfileNames: a torn other lockfile is retried once, then reported unreadable", async () => {
+  await withManagedCheckout(
+    "@acme/s3-datastore",
+    async ({ repoDir, team, local }) => {
+      await Deno.writeTextFile(local, `{"@acme/local": ${entryJson}}`);
+      await Deno.writeTextFile(team, "{ torn");
+      let waits = 0;
+      assertEquals(
+        await otherLockfileNames(repoDir, local, {
+          waitBeforeRetry: async () => {
+            waits++;
+            await Deno.writeTextFile(team, `{"@acme/team": ${entryJson}}`);
+          },
+        }),
+        { names: ["@acme/team"], unreadable: false },
+      );
+      assertEquals(waits, 1);
+
+      await Deno.writeTextFile(team, "{ torn");
+      assertEquals(
+        await otherLockfileNames(repoDir, local, {
+          waitBeforeRetry: () => Promise.resolve(),
+        }),
+        { names: [], unreadable: true },
+      );
+    },
+  );
 });

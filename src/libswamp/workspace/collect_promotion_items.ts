@@ -19,6 +19,7 @@
 
 import { serverNameViolation } from "../../domain/promotion/server_name_rule.ts";
 import { join } from "@std/path";
+import { otherLockfileNames } from "../../infrastructure/persistence/installed_entries.ts";
 import type { Definition } from "../../domain/definitions/definition.ts";
 import type { DefinitionRepository } from "../../domain/definitions/repositories.ts";
 import { UserError } from "../../domain/errors.ts";
@@ -200,10 +201,15 @@ export function createPromotionCollectionDeps(options: {
       } catch {
         return "no-anchor";
       }
+      const ownLockfile = autoResolved
+        ? localLockfilePath ?? lockfilePath
+        : lockfilePath;
       return await detectLocalEditsForExtension(
         repoDir,
         name,
-        autoResolved ? localLockfilePath ?? lockfilePath : lockfilePath,
+        ownLockfile,
+        undefined,
+        (await otherLockfileNames(repoDir, ownLockfile)).names,
       );
     },
     extensionDependencies: (name) =>

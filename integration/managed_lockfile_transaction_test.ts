@@ -30,6 +30,7 @@ import {
   managedConfigLockfilePath,
   registerManagedConfig,
   resetManagedConfigRegistry,
+  resolvePulledExtensionsRoot,
   swampPath,
 } from "../src/infrastructure/persistence/paths.ts";
 import {
@@ -52,6 +53,8 @@ import {
   installExtension,
 } from "../src/libswamp/extensions/pull.ts";
 import { clearAfterPull } from "../src/libswamp/extensions/clear_superseded_local_entries.ts";
+import { buildLocalInstallContext } from "../src/cli/local_install_context.ts";
+import { getLogger } from "@logtape/logtape";
 import type { RepoMarkerData } from "../src/infrastructure/persistence/repo_marker_repository.ts";
 import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
 import { RemoveExtensionService } from "../src/libswamp/extensions/remove_extension_service.ts";
@@ -102,6 +105,8 @@ interface Checkout {
   autoInstall(name: string): Promise<void>;
   /** as extension pull does: forced install, published, then the local clear */
   share(name: string): Promise<string[]>;
+  /** as doctor --repair does for an auto-resolved extension, inside the team transaction */
+  localRepair(name: string): Promise<void>;
   localEntries(): Promise<string[]>;
   remove(name: string): Promise<void>;
   refresh(): Promise<void>;
@@ -111,6 +116,8 @@ interface Checkout {
 interface World {
   remoteDir: string;
   archives: Map<string, Uint8Array>;
+  /** every archive name downloaded, in order */
+  downloads: string[];
   checkout(label: string): Promise<Checkout>;
   remoteEntries(): Promise<string[]>;
 }
@@ -120,6 +127,7 @@ async function withWorld(fn: (w: World) => Promise<void>): Promise<void> {
   const remoteDir = join(root, "bucket");
   await ensureDir(join(remoteDir, "config"));
   const archives = new Map<string, Uint8Array>();
+  const downloads: string[] = [];
   const catalogs: ExtensionCatalogStore[] = [];
 
   const checkout = async (label: string): Promise<Checkout> => {
@@ -128,6 +136,12 @@ async function withWorld(fn: (w: World) => Promise<void>): Promise<void> {
     const lockfilePath = join(configBase, LOCKFILE);
     await ensureDir(swampPath(repoDir));
     await ensureDir(configBase);
+    await Deno.writeTextFile(
+      join(repoDir, ".swamp.yaml"),
+      `swampVersion: test\ninitializedAt: "2026-01-01T00:00:00.000Z"\n` +
+        `repoId: test\ndatastore:\n  type: "@acme/s3-datastore"\n` +
+        `  managedConfig: true\n`,
+    );
     registerManagedConfig(repoDir, true, configBase);
     const failPublish = { value: false };
     const catalog = new ExtensionCatalogStore(
@@ -169,7 +183,10 @@ async function withWorld(fn: (w: World) => Promise<void>): Promise<void> {
     const context = async (): Promise<InstallContext> => ({
       getExtension: (name) =>
         Promise.resolve({ name, description: "", latestVersion: VERSION }),
-      downloadArchive: (name) => Promise.resolve(archives.get(name)!),
+      downloadArchive: (name) => {
+        downloads.push(name);
+        return Promise.resolve(archives.get(name)!);
+      },
       getChecksum: () => Promise.resolve(null),
       lockfileRepository: await LockfileRepository.create(lockfilePath),
       skillsDirs: [join(repoDir, ".claude", "skills")],
@@ -192,8 +209,13 @@ async function withWorld(fn: (w: World) => Promise<void>): Promise<void> {
       },
       autoInstall: async (name) => {
         const ctx = await context();
+        // as the auto-resolver does: dependencies the team records are not reinstalled
+        const team = await LockfileRepository.create(lockfilePath);
         await installExtension({ name, version: VERSION }, {
           ...ctx,
+          alreadyPulled: new Set(
+            Object.keys(team.getAllEntries()).filter((n) => n !== name),
+          ),
           lockfileRepository: await LockfileRepository.create(
             managedConfigLockfilePath(repoDir),
           ),
@@ -213,6 +235,29 @@ async function withWorld(fn: (w: World) => Promise<void>): Promise<void> {
           lockfileWrite: { lockfilePath, publish: true },
         });
         return cleared.cleared;
+      },
+      localRepair: async (name) => {
+        const base = await context();
+        const local = await LockfileRepository.create(
+          managedConfigLockfilePath(repoDir),
+        );
+        const team = await LockfileRepository.create(lockfilePath);
+        const { ref, ctx } = buildLocalInstallContext({
+          name,
+          repoDir,
+          pinnedEntry: local.getEntry(name),
+          teamInstalled: Object.keys(team.getAllEntries()),
+          lockfileRepository: local,
+          force: true,
+          getExtension: base.getExtension,
+          downloadArchive: base.downloadArchive,
+          getChecksum: base.getChecksum,
+          logger: getLogger(["test"]),
+        });
+        await withManagedLockfileTransaction(
+          transaction(),
+          () => installExtension(ref, ctx),
+        );
       },
       localEntries: async () =>
         Object.keys(
@@ -247,6 +292,7 @@ async function withWorld(fn: (w: World) => Promise<void>): Promise<void> {
     await fn({
       remoteDir,
       archives,
+      downloads,
       checkout,
       remoteEntries: async () =>
         Object.keys(
@@ -539,6 +585,80 @@ Deno.test("managed lockfile: a share whose publish fails keeps this checkout's o
         );
         assertEquals(await a.localEntries(), ["@acme/widget"]);
         assertEquals(await w.remoteEntries(), []);
+      }),
+  );
+});
+
+Deno.test("managed lockfile: a forced team install keeps a nested extension only this checkout's own lockfile records", async () => {
+  await withMockedEnv(
+    { SWAMP_DATASTORE: undefined },
+    () =>
+      withWorld(async (w) => {
+        w.archives.set("@acme/foo", await buildArchive("@acme/foo"));
+        w.archives.set("@acme/foo/bar", await buildArchive("@acme/foo/bar"));
+        const a = await w.checkout("a");
+        await a.autoInstall("@acme/foo/bar");
+        const child = join(
+          resolvePulledExtensionsRoot(a.repoDir),
+          "@acme/foo/bar",
+          "manifest.yaml",
+        );
+        assert(await exists(child));
+
+        await a.install("@acme/foo");
+
+        assert(await exists(child), "the nested extension's files survive");
+        assertEquals(await a.localEntries(), ["@acme/foo/bar"]);
+      }),
+  );
+});
+
+Deno.test("managed lockfile: an install into this checkout's own lockfile keeps a nested extension the team records", async () => {
+  await withMockedEnv(
+    { SWAMP_DATASTORE: undefined },
+    () =>
+      withWorld(async (w) => {
+        w.archives.set("@acme/foo", await buildArchive("@acme/foo"));
+        w.archives.set("@acme/foo/bar", await buildArchive("@acme/foo/bar"));
+        const a = await w.checkout("a");
+        await a.install("@acme/foo/bar");
+        const child = join(
+          resolvePulledExtensionsRoot(a.repoDir),
+          "@acme/foo/bar",
+          "manifest.yaml",
+        );
+
+        await a.autoInstall("@acme/foo");
+
+        assert(await exists(child), "the team's nested extension survives");
+        assertEquals(await a.entries(), ["@acme/foo/bar"]);
+      }),
+  );
+});
+
+Deno.test("managed lockfile: repairing an auto-resolved extension stays in this checkout and leaves team-pinned dependencies alone", async () => {
+  await withMockedEnv(
+    { SWAMP_DATASTORE: undefined },
+    () =>
+      withWorld(async (w) => {
+        w.archives.set("@acme/dep", await buildArchive("@acme/dep"));
+        w.archives.set(
+          "@acme/tool",
+          await buildArchive("@acme/tool", ["@acme/dep"]),
+        );
+        const a = await w.checkout("a");
+        await a.install("@acme/dep");
+        await a.autoInstall("@acme/tool");
+        const remoteBefore = await w.remoteEntries();
+        const teamBefore = await Deno.readTextFile(a.lockfilePath);
+        w.downloads.length = 0;
+
+        await a.localRepair("@acme/tool");
+
+        assertEquals(w.downloads, ["@acme/tool"]);
+        assertEquals(await w.remoteEntries(), remoteBefore);
+        assertEquals(await Deno.readTextFile(a.lockfilePath), teamBefore);
+        assertEquals(await a.localEntries(), ["@acme/tool"]);
       }),
   );
 });

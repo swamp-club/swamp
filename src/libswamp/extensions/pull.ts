@@ -83,6 +83,7 @@ import {
   MAX_EXTENSION_ARCHIVE_DECOMPRESSED_BYTES,
 } from "../../domain/extensions/extension_archive_limits.ts";
 import { readInstalledExtensionDigest } from "../../infrastructure/persistence/installed_extension_digest_reader.ts";
+import { otherLockfileNames } from "../../infrastructure/persistence/installed_entries.ts";
 import {
   readManifestAppsAt,
   readManifestIdentityAt,
@@ -2101,6 +2102,34 @@ export async function applyInstall(
     ref.name,
     Object.keys(ctx.lockfileRepository.getAllEntries()),
   );
+  const other = await otherLockfileNames(
+    repoDir,
+    ctx.lockfileRepository.lockfilePath,
+  );
+  if (other.unreadable) {
+    throw new UserError(
+      `Cannot install ${ref.name}: this checkout's other extension lockfile ` +
+        `could not be read, so extensions nested under it might be lost. ` +
+        `Retry once the datastore sync has finished.`,
+    );
+  }
+  // the other lockfile's entries count only where they are on disk, and only
+  // with a path the install journal accepts
+  for (const relDir of nestedEntryRelDirs(ref.name, other.names)) {
+    if (
+      nestedRelDirs.includes(relDir) ||
+      relDir.split("/").some((s) => !/^[a-z0-9_-]+$/.test(s))
+    ) continue;
+    try {
+      assertContainedPath(relDir, absoluteExtRoot);
+    } catch {
+      continue;
+    }
+    if (await isPlainDir(join(absoluteExtRoot, relDir))) {
+      nestedRelDirs.push(relDir);
+    }
+  }
+  nestedRelDirs.sort();
   const nestedToCopy: string[] = [];
   // The other direction: installed under an extension whose root it
   // lives in, this one must not land on that extension's kind dir, or
