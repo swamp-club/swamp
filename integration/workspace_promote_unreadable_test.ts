@@ -19,7 +19,7 @@
 
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { walk } from "@std/fs";
-import { dirname, join, relative } from "@std/path";
+import { dirname, join, normalize, relative } from "@std/path";
 import { stringify as stringifyYaml } from "@std/yaml";
 import {
   createInMemoryRemote,
@@ -258,7 +258,8 @@ Deno.test("workspace promote: an edit that was not published is kept when the re
     });
     assertEquals(await tree(cache), before);
     assertStringIncludes(
-      before.get(WORKFLOW_PATH)!,
+      // tree keys use the platform separator
+      before.get(normalize(WORKFLOW_PATH))!,
       "mine, unpublished",
     );
     assertEquals(
