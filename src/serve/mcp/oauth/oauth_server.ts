@@ -33,6 +33,7 @@ import {
   rotateOAuthRefresh,
   type RotateOutcome,
 } from "../../../domain/access/delegation.ts";
+import type { Ceiling } from "../../../domain/access/ceiling.ts";
 import {
   delegatedSecretHash,
   delegatedSecretMatches,
@@ -1109,14 +1110,26 @@ export class McpOAuthServer {
     const id = parsed.delegationId;
     const now = this.#now();
     const links = this.#deps.links;
-    // the entry's ceiling as the allowlist has it now, and the integration's
+    // a refresh is held to the entry's ceiling and the integration's live one
     const entryCeiling = this.#deps.policy().ceilingOf(client.entry);
     const live = links.integrations.standingOf(
       mcpOAuthIntegrationId(client.entry.name),
     );
+    // the integration's ceiling still caps every request when this overflows
     const limit = live.kind === "active"
-      ? entryCeiling.intersect(live.ceiling)
+      ? intersectOr(entryCeiling, live.ceiling, entryCeiling)
       : entryCeiling;
+    const narrowed = async (record: DelegationRecord) => {
+      try {
+        return await narrowDelegationCeiling(record, limit);
+      } catch (error) {
+        logger.error(
+          "MCP sign-in {id} can't be narrowed to its allowlist entry, so its refresh is refused: {error}",
+          { id, error: error instanceof Error ? error.message : String(error) },
+        );
+        return null;
+      }
+    };
     type Out =
       | RotateOutcome
       | {
@@ -1166,7 +1179,8 @@ export class McpOAuthServer {
                 standing,
               );
               if (out.kind === "refused") return { write: null, value: out };
-              const record = await narrowDelegationCeiling(out.record, limit);
+              const record = await narrowed(out.record);
+              if (record === null) return refused("unreadable");
               return {
                 write: record,
                 value: {
@@ -1185,7 +1199,8 @@ export class McpOAuthServer {
             );
             if (out.kind === "refused") return { write: null, value: out };
             if (out.kind === "reused") return { write: out.record, value: out };
-            const record = await narrowDelegationCeiling(out.record, limit);
+            const record = await narrowed(out.record);
+            if (record === null) return refused("unreadable");
             return { write: record, value: { ...out, record } };
           },
         );
@@ -1200,7 +1215,7 @@ export class McpOAuthServer {
       return oauthError(429, "slow_down", "Too many refused refresh tokens");
     }
     const outcome = guarded.result.outcome;
-    // a reload whose narrowing write failed heals here, on the leader
+    // a reload whose narrowing write failed heals here; refreshes run on the leader
     if (
       (outcome.kind === "rotated" || outcome.kind === "refreshed") &&
       live.kind === "active" && !live.ceiling.isWithin(entryCeiling)
@@ -1374,4 +1389,12 @@ function cookieValue(req: Request, name: string): string | undefined {
     if (part.slice(0, eq).trim() === name) return part.slice(eq + 1).trim();
   }
   return undefined;
+}
+
+function intersectOr(a: Ceiling, b: Ceiling, fallback: Ceiling): Ceiling {
+  try {
+    return a.intersect(b);
+  } catch {
+    return fallback;
+  }
 }

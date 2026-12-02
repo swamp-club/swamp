@@ -109,6 +109,9 @@ export class IntegrationStore {
     ceiling: Ceiling,
     at: Date = new Date(),
   ): Promise<NarrowOutcome> {
+    // most entries have nothing to narrow: decide that before taking the lock
+    const unlocked = narrowable(await this.read(id), entryName, ceiling);
+    if (unlocked.kind !== "narrow") return unlocked;
     const deps = this.#deps;
     const name = integrationDefinitionName(id);
     const modelId = await integrationDefinitionId(name);
@@ -117,21 +120,12 @@ export class IntegrationStore {
     try {
       if (lock.synced) deps.repoContext.catalogStore.invalidate();
       const current = await this.read(id);
-      if (current === null) {
+      const locked = narrowable(current, entryName, ceiling);
+      if (locked.kind !== "narrow") {
         await lock.release();
-        return { kind: "absent" };
+        return locked;
       }
-      if (current.mcpOAuthEntry !== entryName || current.state !== "active") {
-        await lock.release();
-        return { kind: "not_owned" };
-      }
-      const stored = Ceiling.parse(current.ceiling);
-      const narrowed = stored.intersect(ceiling);
-      if (narrowed.equals(stored)) {
-        await lock.release();
-        return { kind: "unchanged" };
-      }
-      updated = await withCeiling(current, narrowed, at);
+      updated = await withCeiling(current!, locked.ceiling, at);
     } catch (error) {
       await lock.release();
       throw error;
@@ -242,4 +236,22 @@ export class IntegrationStore {
       ]),
     );
   }
+}
+
+function narrowable(
+  current: Integration | null,
+  entryName: string,
+  ceiling: Ceiling,
+):
+  | { readonly kind: "narrow"; readonly ceiling: Ceiling }
+  | { readonly kind: "unchanged" | "not_owned" | "absent" } {
+  if (current === null) return { kind: "absent" };
+  if (current.mcpOAuthEntry !== entryName || current.state !== "active") {
+    return { kind: "not_owned" };
+  }
+  const stored = Ceiling.parse(current.ceiling);
+  const narrowed = stored.intersect(ceiling);
+  return narrowed.equals(stored)
+    ? { kind: "unchanged" }
+    : { kind: "narrow", ceiling: narrowed };
 }

@@ -102,7 +102,6 @@ async function withRig(
     directoryView?: (
       directory: DelegationDirectory,
     ) => DelegationRouteDeps["directory"];
-    /** the workflows the member's grant reads */
     grantPattern?: string;
   } = {},
 ): Promise<void> {
@@ -1687,4 +1686,38 @@ Deno.test("mcp oauth: a follower's applyPolicy writes nothing, since the leader'
     assert(standing.kind === "active");
     assert(!standing.ceiling.equals(Ceiling.parse(DEPLOY_ONLY)));
   }, { links: { followerGate: gate } });
+});
+
+Deno.test("mcp oauth: a narrowing too large for one ceiling still lets the sign-in refresh, held to the entry's ceiling", async () => {
+  await withRig(async (rig) => {
+    const wide = await approveAndExchange(rig, await signIn(rig));
+    const hundred = Ceiling.parse({
+      version: 1,
+      ceiling: [
+        ...Array.from({ length: 99 }, (_, i) => ({
+          resource: `workflow:x${i}`,
+          actions: ["read"],
+        })),
+        { resource: "workflow:y*", actions: ["read"] },
+      ],
+    });
+    await rig.integrationStore.narrowMcpCeiling("mcp-local", "local", hundred);
+    const entry = {
+      version: 1,
+      ceiling: [
+        { resource: "workflow:x*", actions: ["read"] },
+        { resource: "workflow:y1", actions: ["read"] },
+        { resource: "workflow:y2", actions: ["read"] },
+      ],
+    };
+    rig.policy.current = McpOAuthClientPolicy.parse({
+      "default-ceiling": entry,
+    });
+    await rig.oauth.applyPolicy();
+    const refreshed = await refreshOnce(rig, wide.refresh);
+    assertEquals(
+      rig.delegations.recordOf(refreshed.id)?.ceiling,
+      Ceiling.parse(entry).toDocument(),
+    );
+  });
 });
