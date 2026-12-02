@@ -31,6 +31,7 @@ import { LockfileRepository } from "../../infrastructure/persistence/lockfile_re
 import { resolvePulledExtensionsRoot } from "../../infrastructure/persistence/paths.ts";
 import { assertPathEquals } from "../../infrastructure/persistence/path_test_helpers.ts";
 import type { UpstreamExtensionsMap } from "../../infrastructure/persistence/upstream_extensions.ts";
+import { readInstalledExtensionDigest } from "../../infrastructure/persistence/installed_extension_digest_reader.ts";
 
 function makeDeps(upstream?: UpstreamExtensionsMap): ExtensionListDeps {
   const cache: UpstreamExtensionsMap = upstream ?? {
@@ -338,5 +339,80 @@ Deno.test("createExtensionListDeps marks a shared entry gone from disk as instal
     );
     assertEquals(withoutLocal.missing, "absent");
     assertEquals("installsOnNextUse" in withoutLocal, false);
+  });
+});
+
+async function writeAutoResolved(
+  dir: string,
+  names: string[],
+  checksums: Record<string, string> = {},
+): Promise<{ managed: string; local: string }> {
+  const managed = join(dir, "cache", "upstream_extensions.json");
+  const local = join(dir, ".swamp", "config", "upstream_extensions.json");
+  await Deno.mkdir(join(dir, "cache"), { recursive: true });
+  await Deno.mkdir(join(dir, ".swamp", "config"), { recursive: true });
+  await Deno.writeTextFile(managed, "{}");
+  const entries: Record<string, unknown> = {};
+  for (const name of names) {
+    await Deno.mkdir(join(resolvePulledExtensionsRoot(dir), name), {
+      recursive: true,
+    });
+    entries[name] = {
+      version: "1",
+      pulledAt: "x",
+      files: [],
+      ...(checksums[name] ? { filesChecksum: checksums[name] } : {}),
+    };
+  }
+  await Deno.writeTextFile(local, JSON.stringify(entries));
+  return { managed, local };
+}
+
+Deno.test("createExtensionListDeps classifies auto-resolved rows by the repository's trusted collectives", async () => {
+  await withTempDir(async (dir) => {
+    const { managed, local } = await writeAutoResolved(dir, [
+      "@swamp/aws",
+      "@acme/tool",
+    ]);
+    const exts = await listed(
+      await createExtensionListDeps(dir, managed, local, {
+        repoTrustedCollectives: ["swamp"],
+      }),
+    );
+    assertEquals(exts.map((e) => [e.name, e.trust]), [
+      ["@acme/tool", "login"],
+      ["@swamp/aws", "repo"],
+    ]);
+  });
+});
+
+Deno.test("createExtensionListDeps reports no trust when the caller passes none", async () => {
+  await withTempDir(async (dir) => {
+    const { managed, local } = await writeAutoResolved(dir, ["@swamp/aws"]);
+    const exts = await listed(
+      await createExtensionListDeps(dir, managed, local),
+    );
+    assertEquals("trust" in exts[0], false);
+    assertEquals("localEdits" in exts[0], false);
+  });
+});
+
+Deno.test("createExtensionListDeps flags an auto-resolved row whose files differ from what was recorded", async () => {
+  await withTempDir(async (dir) => {
+    const root = join(resolvePulledExtensionsRoot(dir), "@swamp/aws");
+    await Deno.mkdir(root, { recursive: true });
+    await Deno.writeTextFile(join(root, "m.ts"), "original");
+    const checksum = await readInstalledExtensionDigest(root) ?? "";
+    const { managed, local } = await writeAutoResolved(dir, ["@swamp/aws"], {
+      "@swamp/aws": checksum,
+    });
+    const deps = () =>
+      createExtensionListDeps(dir, managed, local, {
+        repoTrustedCollectives: ["swamp"],
+      });
+
+    assertEquals("localEdits" in (await listed(await deps()))[0], false);
+    await Deno.writeTextFile(join(root, "m.ts"), "edited");
+    assertEquals((await listed(await deps()))[0].localEdits, true);
   });
 });

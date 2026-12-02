@@ -449,7 +449,7 @@ Deno.test("configureStartupExtensions: a failed datastore resolution is remember
         },
         extensionInstaller: {
           inspectInstallation: () => Promise.resolve({ state: "missing" }),
-          install: () => Promise.resolve(null),
+          install: () => Promise.resolve({ kind: "none" as const }),
           hotLoadModels: () => Promise.resolve(0),
           hotLoadVaults: () => Promise.resolve(),
           hotLoadDatastores: () => Promise.resolve(),

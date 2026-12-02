@@ -129,7 +129,10 @@ opt into trusting every membership collective at once. Once a collective is
 trusted, its extensions auto-resolve but are pinned to the version recorded in
 the committed `upstream_extensions.json` lockfile, so a trusted collective
 cannot silently push an updated version — moving versions requires an explicit
-`swamp extension pull` / `swamp extension update`.
+`swamp extension pull` / `swamp extension update`. In a managed-config repo on
+an S3 or GCS datastore, an auto-installed extension is recorded in this checkout
+only; the auto-resolve output names the command that shares it with the team,
+`swamp extension pull <name>@<version> --force`.
 
 Manage trusted collectives via the CLI:
 

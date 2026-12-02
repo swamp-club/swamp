@@ -48,6 +48,14 @@ import {
 } from "../../libswamp/extensions/search.ts";
 import { warnLegacyExtensionLayout } from "../../libswamp/extensions/layout.ts";
 import { withManagedLockfileTransaction } from "../../libswamp/extensions/managed_lockfile_transaction.ts";
+import {
+  clearAfterPull,
+  findLocalEditsBeforePull,
+} from "../../libswamp/extensions/clear_superseded_local_entries.ts";
+import {
+  renderClearedLocalEntries,
+  renderLocalEditsOverwriteWarning,
+} from "../../presentation/renderers/extension_pull.ts";
 import { createExtensionSearchRenderer } from "../../presentation/renderers/extension_search.tsx";
 import { resolveUniqueLocalSkillsDirs } from "../../domain/repo/skill_dirs.ts";
 import { canonicalExtensionKinds } from "../../domain/repo/swamp_sources.ts";
@@ -318,10 +326,30 @@ export const extensionSearchCommand = withRemoteOptions(
       archiveCache: createDefaultExtensionArchiveCache(),
     };
 
+    renderLocalEditsOverwriteWarning(
+      await findLocalEditsBeforePull({
+        repoDir,
+        marker,
+        target: selected.name,
+        lockfileWrite,
+      }),
+      ctx.outputMode,
+    );
     // made against the datastore's lockfile and published as it lands.
-    await withManagedLockfileTransaction(
+    const result = await withManagedLockfileTransaction(
       createManagedLockfileTransaction(repoDir, marker, lockfileWrite),
       () => pullExtension({ name: selected.name, version: null }, pullCtx),
     );
+    // a failed clear leaves duplicates the shared entry wins on read
+    try {
+      renderClearedLocalEntries(
+        await clearAfterPull({ repoDir, marker, result, lockfileWrite }),
+        ctx.outputMode,
+      );
+    } catch (error) {
+      ctx.logger.warn`Could not tidy this checkout's own lockfile: ${
+        error instanceof Error ? error.message : String(error)
+      }`;
+    }
   }
 });

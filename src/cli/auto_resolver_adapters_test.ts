@@ -46,6 +46,13 @@ import { modelRegistry } from "../domain/models/model.ts";
 import { ModelType } from "../domain/models/model_type.ts";
 import type { ModelDefinition } from "../domain/models/model.ts";
 import { z } from "zod";
+import type { ExtensionInstallOutcome } from "../domain/extensions/extension_auto_resolver.ts";
+
+function installedVersion(
+  outcome: ExtensionInstallOutcome,
+): string | undefined {
+  return outcome.kind === "installed" ? outcome.version : undefined;
+}
 
 // import the models barrel so command/shell is registered and does not collide
 // with user-fixture registrations
@@ -906,7 +913,7 @@ Deno.test("auto_resolver_adapters: install treats a dependency in the resolved l
       registryRecord(parent, version),
     );
 
-    assertEquals(result?.version, version);
+    assertEquals(installedVersion(result), version);
     // the root's record comes from the resolver
     assertEquals(fetched, []);
     const recorded = await LockfileRepository.create(lockfilePath);
@@ -992,7 +999,7 @@ Deno.test("auto_resolver_adapters: install shares one registry deadline across a
       registryRecord(parent, version),
     );
 
-    assertEquals(result?.version, version);
+    assertEquals(installedVersion(result), version);
     assertEquals(new Set(calls.map((c) => c.name)), new Set([parent, dep]));
     assertEquals(
       new Set(calls.map((c) => c.call)),
@@ -1049,7 +1056,7 @@ Deno.test("auto_resolver_adapters: a forced re-run after a skill conflict keeps 
     });
     const result = await adapter.install(name, registryRecord(name, version));
 
-    assertEquals(result?.version, version);
+    assertEquals(installedVersion(result), version);
     assertEquals(signals.length, 4);
     assertEquals(signals.every((s) => s === signals[0]), true);
   } finally {
@@ -1433,7 +1440,7 @@ Deno.test("auto_resolver_adapters: install retries past a skill dir another exte
     });
     const result = await adapter.install(name, registryRecord(name, version));
 
-    assertEquals(result?.version, version);
+    assertEquals(installedVersion(result), version);
     assertEquals(await Deno.readTextFile(join(skillDir, "SKILL.md")), "x");
     assertEquals(await Deno.readTextFile(join(skillDir, "other.md")), "other");
   } finally {
@@ -1506,7 +1513,7 @@ Deno.test("auto_resolver_adapters: install re-installs a pinned beta entry on it
       latestBeta: version,
     });
 
-    assertEquals(result?.version, version);
+    assertEquals(installedVersion(result), version);
     assertEquals(channels, ["beta", "beta"]);
     const recorded = await LockfileRepository.create(lockfilePath);
     assertEquals(recorded.getEntry(name)?.channel, "beta");
@@ -1670,7 +1677,7 @@ for (const skillSurvives of [true, false]) {
           registryRecord(name, version),
         );
 
-        assertEquals(result?.version, version);
+        assertEquals(installedVersion(result), version);
         assertEquals(
           await Deno.readTextFile(join(repoDir, skillPath, "SKILL.md")),
           "x",
@@ -1731,7 +1738,7 @@ Deno.test("auto_resolver_adapters: install merges into a skill dir the resolved 
     });
     const result = await adapter.install(name, registryRecord(name, version));
 
-    assertEquals(result?.version, version);
+    assertEquals(installedVersion(result), version);
     assertEquals(
       await Deno.readTextFile(join(repoDir, skillPath, "SKILL.md")),
       "x",
@@ -1771,7 +1778,7 @@ Deno.test("auto_resolver_adapters: install puts a pinned entry without a recorde
     });
     const result = await adapter.install(name, registryRecord(name, version));
 
-    assertEquals(result?.version, version);
+    assertEquals(installedVersion(result), version);
     assertEquals(
       await Deno.readTextFile(
         swampPath(repoDir, SWAMP_SUBDIRS.pulledSkills, "foo", "SKILL.md"),
@@ -1827,10 +1834,8 @@ Deno.test("auto_resolver_adapters: install refuses a skill conflict the pinned e
       resolvedLockfilePath: () => resolvedPath,
     });
 
-    assertEquals(
-      await adapter.install(name, registryRecord(name, version)),
-      null,
-    );
+    const outcome = await adapter.install(name, registryRecord(name, version));
+    assertEquals(outcome.kind, "conflict");
     assertEquals(
       await Deno.readTextFile(
         join(repoDir, ".claude", "skills", "bar", "SKILL.md"),
@@ -1880,7 +1885,7 @@ Deno.test("auto_resolver_adapters: install keeps a new dependency's skill out of
       registryRecord(parent, version),
     );
 
-    assertEquals(result?.version, version);
+    assertEquals(installedVersion(result), version);
     assertEquals(await Deno.readTextFile(userSkill), "mine");
     assertEquals(
       await Deno.readTextFile(
@@ -2036,7 +2041,7 @@ Deno.test("auto_resolver_adapters: install reads and fills the archive cache", a
 
     const result = await adapter.install(name, registryRecord(name, version));
 
-    assertEquals(result?.version, version);
+    assertEquals(installedVersion(result), version);
     assertEquals(gets, [checksum]);
     assertEquals(puts, [checksum]);
   } finally {

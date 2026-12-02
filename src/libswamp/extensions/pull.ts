@@ -193,6 +193,14 @@ export interface InstallResult {
   channelChanged?: boolean;
 }
 
+export function flattenInstallResults(result: InstallResult): InstallResult[] {
+  const out: InstallResult[] = [result];
+  for (const dep of result.dependencyResults) {
+    out.push(...flattenInstallResults(dep));
+  }
+  return out;
+}
+
 export interface UnoptedPrereleaseNotice {
   name: string;
   version: string;

@@ -49,6 +49,8 @@ function recordingOutput(): AutoResolveOutputPort & { events: string[] } {
     installedWithoutType: record("installedWithoutType"),
     alreadyInstalledTruncated: record("alreadyInstalledTruncated"),
     legacyInstallation: record("legacyInstallation"),
+    recordedLocally: record("recordedLocally"),
+    unrecorded: record("unrecorded"),
     collectiveNotTrusted: record("collectiveNotTrusted"),
     localSourceFailed: record("localSourceFailed"),
     noStableVersion: record("noStableVersion"),
@@ -63,7 +65,11 @@ function recordingInstaller(): ExtensionInstallerPort & { installs: string[] } {
     inspectInstallation: () => Promise.resolve({ state: "missing" }),
     install: (name) => {
       installs.push(name);
-      return Promise.resolve({ version: VERSION });
+      return Promise.resolve({
+        kind: "installed" as const,
+        version: VERSION,
+        localRecords: [],
+      });
     },
     hotLoadModels: () => Promise.resolve(1),
     hotLoadVaults: () => Promise.resolve(),

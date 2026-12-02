@@ -1366,6 +1366,7 @@ export {
   type ExtensionRef,
   type ExtensionRegistryInfo,
   type ExtensionSafetyWarning,
+  flattenInstallResults,
   type InstallContext,
   installExtension,
   type InstallResult,
@@ -1378,6 +1379,11 @@ export {
   type UnoptedPrereleaseNotice,
   validateExtensionName,
 } from "./extensions/pull.ts";
+export {
+  clearAfterPull,
+  type ClearAfterPullResult,
+  findLocalEditsBeforePull,
+} from "./extensions/clear_superseded_local_entries.ts";
 export {
   createExtensionRmDeps,
   extensionRm,

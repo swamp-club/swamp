@@ -12500,19 +12500,46 @@ swamp-club#2483):
    update --check` reads the in-repo fallback and marks its result
    `lockfileSource: "fallback"`.
 
-Until swamp-club#2495, the auto-resolver records installs in the in-repo
-`.swamp/config/upstream_extensions.json` rather than the datastore's lockfile,
-which pulls would overwrite. It still reads pinned versions and checksums from
-the datastore's lockfile once the base resolves (the resolved entry wins), so a
-fresh checkout auto-installs the team's pin (#465). Loaders, the reconcile
-orphan rule, the missing-files check and `extension list` read those entries
-read-only alongside the resolved lockfile (the resolved entry wins). An
-auto-resolved entry whose directory and source files are all gone awaits
-reinstall on next use, so neither the missing-files check nor `extension list`
-reports it (`isAbsentFromDisk`, mirroring the auto-resolver's `missing`
-inspection). `update`,
-`rm` and `install` act on the resolved lockfile only, and workflows from
-auto-resolved extensions stay invisible to the workflow loaders, as before.
+The auto-resolver records installs in the in-repo
+`.swamp/config/upstream_extensions.json`, never the datastore's lockfile, which
+pulls would overwrite, and it never publishes. It reads pinned versions and
+checksums from the datastore's lockfile once the base resolves (the resolved
+entry wins), so a fresh checkout auto-installs the team's pin (#465). After an
+install it reports each entry it recorded in this checkout only, with a reason
+(`recorded_locally` in JSON): an extension from a collective the repo's marker
+trusts can be shared with `swamp extension pull <name>@<version> --force`;
+one trusted only through the user's login stays local; a dependency is shared
+with the extension that depends on it, at the version that pull resolves; and a
+name the team's lockfile already pins needs nothing. `--force` is needed
+because pull reads the auto-resolved files as conflicts when the shared
+lockfile has no entry for them. When files that no lockfile records block an
+install, it reports `unrecorded_on_disk` with that forced pull rather than
+failing silently.
+
+Sharing is that explicit pull (or search's install), which records the entry in
+the datastore's lockfile through the managed lockfile transaction. Before a
+pull over an extension recorded only in the in-repo lockfile, the command warns
+when its files or its dependencies' files carry local edits, since with no
+shared entry the pull keeps none of them. After the transaction returns,
+`clearAfterPull` (`src/libswamp/extensions/clear_superseded_local_entries.ts`)
+removes the names the datastore's lockfile now holds from the in-repo lockfile
+and deletes the paths only those entries recorded (an old
+`.swamp/pulled-extensions/skills` dir), under the pulled-extensions lock. It
+skips any path another entry in either lockfile claims, any path outside the
+entry's own pulled root, bundle dirs or the pulled skills dir, and any path
+reached through a link. It never removes the repository's datastore extension,
+an extension shipping datastore code, or their dependencies, and keeps
+everything when it cannot read their manifests. A leftover in-repo entry is
+harmless: the resolved entry wins on read.
+
+Loaders, the reconcile orphan rule, the missing-files check and
+`extension list` read the in-repo entries read-only alongside the resolved
+lockfile (the resolved entry wins). An auto-resolved entry whose directory and
+source files are all gone awaits reinstall on next use, so neither the
+missing-files check nor `extension list` reports it (`isAbsentFromDisk`,
+mirroring the auto-resolver's `missing` inspection). `update`, `rm` and
+`install` act on the resolved lockfile only, and workflows from auto-resolved
+extensions stay invisible to the workflow loaders, as before.
 
 The resolved lockfile is a cache file, and the datastore stores each file
 last-writer-wins, so publishing it from a stale cache would erase entries

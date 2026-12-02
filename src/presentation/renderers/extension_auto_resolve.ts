@@ -21,6 +21,7 @@ import type { OutputMode } from "../output/output.ts";
 import type {
   FailedLocalSource,
   InstallLockHolder,
+  LocalRecordInfo,
 } from "../../domain/extensions/extension_auto_resolver.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
 import {
@@ -306,6 +307,99 @@ export function renderAutoResolveLegacyInstallation(
       }`,
     );
   }
+}
+
+/** the exact form that works over files an auto-install left on disk */
+export function sharePullCommand(extension: string, version: string): string {
+  return version.length > 0
+    ? `swamp extension pull ${extension}@${version} --force`
+    : `swamp extension pull ${extension} --force`;
+}
+
+export function renderAutoResolveRecordedLocally(
+  record: LocalRecordInfo,
+  mode: OutputMode,
+): void {
+  const command = record.reason === "repo_trusted" && record.shareable
+    ? sharePullCommand(record.name, record.version)
+    : undefined;
+  if (mode === "json") {
+    console.log(
+      JSON.stringify({
+        event: "auto_resolve",
+        status: "recorded_locally",
+        extension: record.name,
+        version: record.version,
+        reason: record.reason,
+        ...(command === undefined ? {} : { command }),
+      }),
+    );
+    return;
+  }
+  const subject = `${esc(record.name)}@${esc(record.version)}`;
+  switch (record.reason) {
+    case "already_pinned":
+      writeContentLine(`${subject} is already pinned in the team's lockfile`);
+      return;
+    case "dependency":
+      writeContentLine(
+        `${subject} is recorded in this checkout only; it is shared with the extension that depends on it, at the version that pull resolves`,
+      );
+      return;
+    case "login_trusted":
+      writeContentLine(
+        `${subject} is recorded in this checkout only: its collective is trusted through your login, not by the repository`,
+      );
+      return;
+    case "repo_trusted":
+      writeContentLine(
+        command === undefined
+          ? `${subject} is recorded in this checkout only`
+          : `${subject} is recorded in this checkout only. To share it with the team: ${
+            esc(command)
+          }`,
+      );
+      return;
+  }
+}
+
+export function renderAutoResolveUnrecorded(
+  extension: string,
+  version: string,
+  paths: string[],
+  shares: boolean,
+  mode: OutputMode,
+): void {
+  const command = sharePullCommand(extension, version);
+  if (mode === "json") {
+    console.log(
+      JSON.stringify({
+        event: "auto_resolve",
+        status: "failed",
+        extension,
+        ...(version.length > 0 ? { version } : {}),
+        reason: "unrecorded_on_disk",
+        paths,
+        command,
+        shares,
+      }),
+    );
+    return;
+  }
+  writeOutput(
+    gutterLine(
+      "Error",
+      STATUS_COLORS.error,
+      `${
+        esc(extension)
+      } has ${paths.length} file(s) on disk that no lockfile records`,
+    ),
+  );
+  writeContentLine(
+    shares
+      ? `To replace them and share the extension with the team: ${esc(command)}`
+      : `To replace them: ${esc(command)}`,
+  );
 }
 
 export function renderAutoResolveCollectiveNotTrusted(

@@ -333,6 +333,7 @@ export class ExtensionApiClient {
   async getLatestVersionDetail(
     name: string,
     apiKey?: string,
+    signal?: AbortSignal,
   ): Promise<LatestVersionDetail | null> {
     const encodedName = encodeURIComponent(name);
     const headers = apiKey ? this.authHeaders(apiKey) : {};
@@ -341,6 +342,7 @@ export class ExtensionApiClient {
       {
         method: "GET",
         headers,
+        ...(signal ? { signal } : {}),
       },
     );
 
@@ -464,6 +466,7 @@ export class ExtensionApiClient {
   async searchExtensions(
     params: ExtensionSearchParams,
     apiKey?: string,
+    signal?: AbortSignal,
   ): Promise<ExtensionSearchResponse> {
     const qs = new URLSearchParams();
     if (params.q) qs.set("q", params.q);
@@ -483,7 +486,11 @@ export class ExtensionApiClient {
     const path = `/api/v1/extensions/search${query ? `?${query}` : ""}`;
     const headers = apiKey ? this.authHeaders(apiKey) : {};
 
-    const res = await this.fetch(path, { method: "GET", headers });
+    const res = await this.fetch(path, {
+      method: "GET",
+      headers,
+      ...(signal ? { signal } : {}),
+    });
     await this.checkResponse(res);
     return await res.json();
   }

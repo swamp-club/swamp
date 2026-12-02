@@ -32,8 +32,10 @@ import {
   renderAutoResolveNetworkError,
   renderAutoResolveNoStableVersion,
   renderAutoResolveNotFound,
+  renderAutoResolveRecordedLocally,
   renderAutoResolveSearching,
   renderAutoResolveTruncated,
+  renderAutoResolveUnrecorded,
 } from "./extension_auto_resolve.ts";
 
 function captureOutput(fn: () => void): string[] {
@@ -511,4 +513,106 @@ Deno.test("renderAutoResolveLocalSourceFailed: json mode emits local_source_fail
   } finally {
     console.log = origLog;
   }
+});
+
+Deno.test("renderAutoResolveRecordedLocally: log mode names the versioned forced pull for a repo-trusted install", () => {
+  const output = captureOutput(() => {
+    renderAutoResolveRecordedLocally({
+      name: "@acme/widget",
+      version: "1.2.0",
+      reason: "repo_trusted",
+      shareable: true,
+    }, "log");
+  }).join("\n");
+  assertStringIncludes(output, "recorded in this checkout only");
+  assertStringIncludes(
+    output,
+    "swamp extension pull @acme/widget@1.2.0 --force",
+  );
+});
+
+Deno.test("renderAutoResolveRecordedLocally: json mode carries reason and command", () => {
+  const [line] = captureOutput(() => {
+    renderAutoResolveRecordedLocally({
+      name: "@acme/widget",
+      version: "1.2.0",
+      reason: "repo_trusted",
+      shareable: true,
+    }, "json");
+  });
+  assertEquals(JSON.parse(line), {
+    event: "auto_resolve",
+    status: "recorded_locally",
+    extension: "@acme/widget",
+    version: "1.2.0",
+    reason: "repo_trusted",
+    command: "swamp extension pull @acme/widget@1.2.0 --force",
+  });
+});
+
+Deno.test("renderAutoResolveRecordedLocally: no share command for a login-trusted install or an unresolved base", () => {
+  for (
+    const record of [
+      {
+        name: "@acme/widget",
+        version: "1.2.0",
+        reason: "login_trusted" as const,
+        shareable: true,
+      },
+      {
+        name: "@acme/widget",
+        version: "1.2.0",
+        reason: "repo_trusted" as const,
+        shareable: false,
+      },
+    ]
+  ) {
+    const [line] = captureOutput(() => {
+      renderAutoResolveRecordedLocally(record, "json");
+    });
+    assertEquals(JSON.parse(line).command, undefined);
+  }
+});
+
+Deno.test("renderAutoResolveUnrecorded: json mode reports the files and the forced pull", () => {
+  const [line] = captureOutput(() => {
+    renderAutoResolveUnrecorded(
+      "@acme/widget",
+      "1.2.0",
+      ["models/widget.ts"],
+      true,
+      "json",
+    );
+  });
+  assertEquals(JSON.parse(line), {
+    event: "auto_resolve",
+    status: "failed",
+    extension: "@acme/widget",
+    version: "1.2.0",
+    reason: "unrecorded_on_disk",
+    paths: ["models/widget.ts"],
+    command: "swamp extension pull @acme/widget@1.2.0 --force",
+    shares: true,
+  });
+});
+
+Deno.test("renderAutoResolveUnrecorded: log mode says the pull also shares it only when it does", () => {
+  const sharing = captureOutput(() => {
+    renderAutoResolveUnrecorded("@acme/widget", "1.2.0", ["a.ts"], true, "log");
+  }).join("\n");
+  assertStringIncludes(sharing, "share the extension with the team");
+  const local = captureOutput(() => {
+    renderAutoResolveUnrecorded(
+      "@acme/widget",
+      "1.2.0",
+      ["a.ts"],
+      false,
+      "log",
+    );
+  }).join("\n");
+  assertEquals(local.includes("share"), false);
+  assertStringIncludes(
+    local,
+    "swamp extension pull @acme/widget@1.2.0 --force",
+  );
 });

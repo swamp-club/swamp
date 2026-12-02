@@ -41,16 +41,20 @@ import {
 import type {
   AutoResolveOutputPort,
   ExtensionInstallerPort,
+  ExtensionInstallOutcome,
   ExtensionLookupInfo,
   FailedLocalSource,
   InstallationInspection,
   InstallLockHolder,
+  LocalRecordInfo,
 } from "../domain/extensions/extension_auto_resolver.ts";
 import type { ExtensionArchiveCache } from "../domain/extensions/extension_archive_cache.ts";
 import {
   ConflictError,
   type ExtensionRegistryInfo,
+  flattenInstallResults,
   installExtension,
+  type InstallResult,
 } from "../libswamp/extensions/pull.ts";
 import {
   enumeratePulledDatastoreExtensionsOnDisk,
@@ -83,8 +87,10 @@ import {
   renderAutoResolveNetworkError,
   renderAutoResolveNoStableVersion,
   renderAutoResolveNotFound,
+  renderAutoResolveRecordedLocally,
   renderAutoResolveSearching,
   renderAutoResolveTruncated,
+  renderAutoResolveUnrecorded,
 } from "../presentation/renderers/extension_auto_resolve.ts";
 import { createDenoInfoModuleGraphReader } from "../infrastructure/runtime/deno_info_module_graph_reader.ts";
 
@@ -143,6 +149,18 @@ interface InstallerAdapterConfig {
    */
   repository?: ExtensionRepository;
   archiveCache?: ExtensionArchiveCache;
+  /** absent where the lockfile the auto-resolver writes is the team's own */
+  localRecordPolicy?: LocalRecordPolicy;
+}
+
+/** the CLI's trust policy for entries recorded only in this checkout */
+export interface LocalRecordPolicy {
+  classify(
+    records: ReadonlyArray<{ name: string; version: string }>,
+    target: string,
+  ): Promise<LocalRecordInfo[]>;
+  /** whether a forced pull here would publish to the shared lockfile */
+  pullShares(): boolean;
 }
 
 /**
@@ -338,13 +356,24 @@ export function createAutoResolveInstallerAdapter(
           : await installExtension(ref, installCtx);
       }
 
+      const installed = async (
+        result: InstallResult | undefined,
+      ): Promise<ExtensionInstallOutcome> => {
+        if (!result) return { kind: "none" };
+        const records = flattenInstallResults(result).map((r) => ({
+          name: r.name,
+          version: r.version,
+        }));
+        const localRecords = config.localRecordPolicy === undefined
+          ? []
+          : await config.localRecordPolicy.classify(records, extensionName);
+        return { kind: "installed", version: result.version, localRecords };
+      };
       // Force false so installExtension raises ConflictError rather than
       // overwrite files; the catch below guards races between inspect and
       // install.
       try {
-        const result = await runInstall(false);
-        if (!result) return null;
-        return { version: result.version };
+        return await installed(await runInstall(false));
       } catch (error) {
         if (error instanceof ConflictError) {
           // stale bundle output is regenerable, and a shared or pinned-entry
@@ -368,13 +397,16 @@ export function createAutoResolveInstallerAdapter(
                 skillConflicts.join(", ")
               }`;
             }
-            const retryResult = await runInstall(true);
-            if (!retryResult) return null;
-            return { version: retryResult.version };
+            return await installed(await runInstall(true));
           }
-          logger
-            .warn`Auto-install of ${extensionName} failed: files already exist on disk and the type was not registered. To resolve: swamp extension pull ${extensionName} --force`;
-          return null;
+          return {
+            kind: "conflict",
+            version: error.replacement?.incoming.version ??
+              pinnedEntry?.version ??
+              extInfo.latestVersion ?? "",
+            paths: conflicts,
+            shares: config.localRecordPolicy?.pullShares() ?? false,
+          };
         }
         throw error;
       }
@@ -663,6 +695,17 @@ export function createAutoResolveOutputAdapter(
     },
     legacyInstallation(extension: string, paths: string[]) {
       renderAutoResolveLegacyInstallation(extension, paths, mode);
+    },
+    recordedLocally(record: LocalRecordInfo) {
+      renderAutoResolveRecordedLocally(record, mode);
+    },
+    unrecorded(
+      extension: string,
+      version: string,
+      paths: string[],
+      shares: boolean,
+    ) {
+      renderAutoResolveUnrecorded(extension, version, paths, shares, mode);
     },
     collectiveNotTrusted(collective: string, type: string) {
       renderAutoResolveCollectiveNotTrusted(collective, type, mode);

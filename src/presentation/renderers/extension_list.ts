@@ -26,6 +26,7 @@ import type { Renderer } from "../renderer.ts";
 import type { OutputMode } from "../output/output.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import { UserError } from "../../domain/errors.ts";
+import { sharePullCommand } from "./extension_auto_resolve.ts";
 import { getTerminalColumns } from "../output/terminal_size.ts";
 
 const logger = getSwampLogger(["extension", "list"]);
@@ -167,9 +168,20 @@ class LogExtensionListRenderer implements Renderer<EnrichedExtensionListEvent> {
           // update, rm and install act on the team's lockfile only, so the
           // auto-resolved rows carry no update check.
           logger.info("{line}", {
-            line: "Auto-resolved extensions are not managed by 'swamp " +
-              "extension update' or 'rm'. To reinstall one, delete the paths " +
-              "in its removeToReinstall (swamp extension list --json).",
+            line: "Auto-resolved extensions are recorded in this checkout " +
+              "only and are not managed by 'swamp extension update' or 'rm'.",
+          });
+        }
+        for (const ext of exts) {
+          if (!ext.autoResolved || ext.trust !== "repo") continue;
+          logger.info("{line}", {
+            line:
+              `  To share ${ext.name} with the team: ${
+                sharePullCommand(ext.name, ext.version)
+              }` +
+              (ext.localEdits
+                ? " (this overwrites local edits to its files)"
+                : ""),
           });
         }
       },

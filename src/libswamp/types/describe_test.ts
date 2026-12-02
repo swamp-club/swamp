@@ -185,9 +185,85 @@ Deno.test("typeDescribe error includes extension search hint", async () => {
 
   const last = events[1] as Extract<TypeDescribeEvent, { kind: "error" }>;
   assertStringIncludes(last.error.message, "swamp extension search gcp/oauth2");
+  // with no registry lookup the extension is unknown, so no pull is guessed
+  assertEquals(last.error.message.includes("swamp extension pull"), false);
+});
+
+Deno.test("typeDescribe: the install hint names the extension the registry matched, not the type", async () => {
+  const asked: string[] = [];
+  const deps = makeDeps({
+    resolveModelType: () => Promise.resolve(undefined),
+    findExtensionForType: (type) => {
+      asked.push(type);
+      return Promise.resolve("@swamp/cloudflare/queues");
+    },
+  });
+  const events = await collect<TypeDescribeEvent>(
+    typeDescribe(
+      createLibSwampContext(),
+      deps,
+      ModelType.create("@swamp/cloudflare/queues/queues"),
+    ),
+  );
+
+  const last = events[1] as Extract<TypeDescribeEvent, { kind: "error" }>;
+  assertEquals(asked, ["@swamp/cloudflare/queues/queues"]);
   assertStringIncludes(
     last.error.message,
-    "swamp extension pull @swamp/gcp/oauth2",
+    "  Install: swamp extension pull @swamp/cloudflare/queues",
+  );
+  assertEquals(
+    last.error.message.includes("pull @swamp/cloudflare/queues/queues"),
+    false,
+  );
+});
+
+Deno.test("typeDescribe: an unmatched or failing registry lookup leaves only the search line", async () => {
+  for (
+    const findExtensionForType of [
+      () => Promise.resolve(null),
+      () => Promise.reject(new Error("offline")),
+    ]
+  ) {
+    const deps = makeDeps({
+      resolveModelType: () => Promise.resolve(undefined),
+      findExtensionForType,
+    });
+    const events = await collect<TypeDescribeEvent>(
+      typeDescribe(
+        createLibSwampContext(),
+        deps,
+        ModelType.create("@swamp/gcp/oauth2"),
+      ),
+    );
+    const last = events[1] as Extract<TypeDescribeEvent, { kind: "error" }>;
+    assertStringIncludes(
+      last.error.message,
+      "swamp extension search gcp/oauth2",
+    );
+    assertEquals(last.error.message.includes("Install:"), false);
+  }
+});
+
+Deno.test("typeDescribe: the installed lookup finds the extension among the type's candidates", async () => {
+  const deps = makeDeps({
+    resolveModelType: () => Promise.resolve(undefined),
+    typesProvidedByExtension: (name) =>
+      name === "@swamp/cloudflare/queues"
+        ? ["@swamp/cloudflare/queues/queue"]
+        : [],
+  });
+  const events = await collect<TypeDescribeEvent>(
+    typeDescribe(
+      createLibSwampContext(),
+      deps,
+      ModelType.create("@swamp/cloudflare/queues/queues"),
+    ),
+  );
+  const last = events[1] as Extract<TypeDescribeEvent, { kind: "error" }>;
+  assertStringIncludes(
+    last.error.message,
+    "provided by installed extension @swamp/cloudflare/queues",
   );
 });
 
@@ -202,7 +278,6 @@ Deno.test("typeDescribe error derives correct search term for non-namespaced typ
 
   const last = events[1] as Extract<TypeDescribeEvent, { kind: "error" }>;
   assertStringIncludes(last.error.message, "swamp extension search run");
-  assertStringIncludes(last.error.message, "swamp extension pull @docker/run");
 });
 
 Deno.test("typeDescribe: dataOutputSpecs are at type level, not per-method", async () => {

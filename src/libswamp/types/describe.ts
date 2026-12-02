@@ -22,7 +22,10 @@ import {
   modelRegistry,
 } from "../../domain/models/model.ts";
 import type { ModelType } from "../../domain/models/model_type.ts";
-import { resolveModelType } from "../../domain/extensions/extension_auto_resolver.ts";
+import {
+  extensionCandidateNames,
+  resolveModelType,
+} from "../../domain/extensions/extension_auto_resolver.ts";
 import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
 import { behaviorTypeNotFound } from "../errors.ts";
@@ -56,10 +59,19 @@ export interface TypeDescribeDeps {
     type: ModelType,
   ) => Promise<ModelDefinition | undefined>;
   typesProvidedByExtension?: (extensionName: string) => string[];
+  /** absent where no outbound registry lookup is wanted */
+  findExtensionForType?: (normalizedType: string) => Promise<string | null>;
 }
 
-export function createTypeDescribeDeps(): TypeDescribeDeps {
+export function createTypeDescribeDeps(
+  options: {
+    findExtensionForType?: (normalizedType: string) => Promise<string | null>;
+  } = {},
+): TypeDescribeDeps {
   return {
+    ...(options.findExtensionForType
+      ? { findExtensionForType: options.findExtensionForType }
+      : {}),
     resolveModelType: (type) => resolveModelType(type, null),
     typesProvidedByExtension: (extensionName) =>
       modelRegistry.typesProvidedByExtension(extensionName).map((t) =>
@@ -81,16 +93,16 @@ export async function* typeDescribe(
 
       const definition = await deps.resolveModelType(modelType);
       if (!definition) {
-        const installName = deriveInstallName(modelType.normalized);
-        const provided = deps.typesProvidedByExtension?.(installName) ?? [];
+        const installed = installedProvider(modelType.normalized, deps);
+        const hint = installed !== null
+          ? installedExtensionHint(installed.name, installed.types)
+          : registryHint(
+            modelType.normalized,
+            await registryProvider(modelType.normalized, deps),
+          );
         yield {
           kind: "error",
-          error: behaviorTypeNotFound(
-            `${modelType.raw}\n\n` +
-              (provided.length > 0
-                ? installedExtensionHint(installName, provided)
-                : registryHint(modelType.normalized, installName)),
-          ),
+          error: behaviorTypeNotFound(`${modelType.raw}\n\n${hint}`),
         };
         return;
       }
@@ -139,10 +151,37 @@ function installedExtensionHint(
     types.map((type) => `  ${type}`).join("\n");
 }
 
-function registryHint(normalized: string, installName: string): string {
-  return `This type may be available as an extension:\n` +
-    `  Search:  swamp extension search ${deriveSearchTerm(normalized)}\n` +
-    `  Install: swamp extension pull ${installName}`;
+function installedProvider(
+  normalized: string,
+  deps: TypeDescribeDeps,
+): { name: string; types: string[] } | null {
+  if (!deps.typesProvidedByExtension) return null;
+  for (const name of extensionCandidateNames(normalized)) {
+    const types = deps.typesProvidedByExtension(name);
+    if (types.length > 0) return { name, types };
+  }
+  return null;
+}
+
+async function registryProvider(
+  normalized: string,
+  deps: TypeDescribeDeps,
+): Promise<string | null> {
+  if (!deps.findExtensionForType) return null;
+  try {
+    return await deps.findExtensionForType(normalized);
+  } catch {
+    return null;
+  }
+}
+
+/** names an extension only when the registry lookup returned one */
+function registryHint(normalized: string, installName: string | null): string {
+  const search = `This type may be available as an extension:\n` +
+    `  Search:  swamp extension search ${deriveSearchTerm(normalized)}`;
+  return installName === null
+    ? search
+    : `${search}\n  Install: swamp extension pull ${installName}`;
 }
 
 function deriveSearchTerm(normalized: string): string {
@@ -155,8 +194,4 @@ function deriveSearchTerm(normalized: string): string {
     return stripped.slice(firstSlash + 1);
   }
   return stripped;
-}
-
-function deriveInstallName(normalized: string): string {
-  return normalized.startsWith("@") ? normalized : `@${normalized}`;
 }

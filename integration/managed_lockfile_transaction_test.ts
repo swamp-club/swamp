@@ -27,6 +27,7 @@ import { ExtensionRepository } from "../src/infrastructure/persistence/extension
 import { FileLock } from "../src/infrastructure/persistence/file_lock.ts";
 import { LockfileRepository } from "../src/infrastructure/persistence/lockfile_repository.ts";
 import {
+  managedConfigLockfilePath,
   registerManagedConfig,
   resetManagedConfigRegistry,
   swampPath,
@@ -50,6 +51,9 @@ import {
   type InstallContext,
   installExtension,
 } from "../src/libswamp/extensions/pull.ts";
+import { clearAfterPull } from "../src/libswamp/extensions/clear_superseded_local_entries.ts";
+import type { RepoMarkerData } from "../src/infrastructure/persistence/repo_marker_repository.ts";
+import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
 import { RemoveExtensionService } from "../src/libswamp/extensions/remove_extension_service.ts";
 
 // two checkouts share one datastore's config tier; a directory stands in for
@@ -58,6 +62,9 @@ import { RemoveExtensionService } from "../src/libswamp/extensions/remove_extens
 
 const VERSION = "2026.01.01.1";
 const LOCKFILE = "upstream_extensions.json";
+const EXTENSION_BACKED_MARKER = {
+  datastore: { type: "@acme/s3-datastore", managedConfig: true },
+} as unknown as RepoMarkerData;
 
 async function buildArchive(
   name: string,
@@ -91,6 +98,11 @@ interface Checkout {
   lockfilePath: string;
   failPublish: { value: boolean };
   install(name: string): Promise<void>;
+  /** as the auto-resolver records: this checkout's own lockfile, no publish */
+  autoInstall(name: string): Promise<void>;
+  /** as extension pull does: forced install, published, then the local clear */
+  share(name: string): Promise<string[]>;
+  localEntries(): Promise<string[]>;
   remove(name: string): Promise<void>;
   refresh(): Promise<void>;
   entries(): Promise<string[]>;
@@ -178,6 +190,34 @@ async function withWorld(fn: (w: World) => Promise<void>): Promise<void> {
           () => installExtension({ name, version: VERSION }, ctx),
         );
       },
+      autoInstall: async (name) => {
+        const ctx = await context();
+        await installExtension({ name, version: VERSION }, {
+          ...ctx,
+          lockfileRepository: await LockfileRepository.create(
+            managedConfigLockfilePath(repoDir),
+          ),
+          skillsDirs: [swampPath(repoDir, "pulled-extensions", "skills")],
+        });
+      },
+      share: async (name) => {
+        const ctx = await context();
+        const result = await withManagedLockfileTransaction(
+          transaction(),
+          () => installExtension({ name, version: VERSION }, ctx),
+        );
+        const cleared = await clearAfterPull({
+          repoDir,
+          marker: EXTENSION_BACKED_MARKER,
+          result,
+          lockfileWrite: { lockfilePath, publish: true },
+        });
+        return cleared.cleared;
+      },
+      localEntries: async () =>
+        Object.keys(
+          await readUpstreamExtensions(managedConfigLockfilePath(repoDir)),
+        ).sort(),
       remove: async (name) => {
         const lockfileRepository = await LockfileRepository.create(
           lockfilePath,
@@ -458,4 +498,47 @@ Deno.test("managed lockfile: a change whose push sends nothing after an unscoped
     assertEquals(await w.remoteEntries(), ["@test/v", "@test/w"]);
     assertEquals((await readLockfilePublishPending(repoDir)).kind, "none");
   });
+});
+
+Deno.test("managed lockfile: an auto-resolved install stays local until shared, then reaches the other checkout and leaves this checkout's own lockfile", async () => {
+  await withMockedEnv(
+    { SWAMP_DATASTORE: undefined },
+    () =>
+      withWorld(async (w) => {
+        w.archives.set("@acme/widget", await buildArchive("@acme/widget"));
+        const a = await w.checkout("a");
+        const b = await w.checkout("b");
+
+        await a.autoInstall("@acme/widget");
+        assertEquals(await a.localEntries(), ["@acme/widget"]);
+        assertEquals(await w.remoteEntries(), []);
+
+        assertEquals(await a.share("@acme/widget"), ["@acme/widget"]);
+        assertEquals(await w.remoteEntries(), ["@acme/widget"]);
+        assertEquals(await a.localEntries(), []);
+
+        await b.refresh();
+        assertEquals(await b.entries(), ["@acme/widget"]);
+      }),
+  );
+});
+
+Deno.test("managed lockfile: a share whose publish fails keeps this checkout's own record", async () => {
+  await withMockedEnv(
+    { SWAMP_DATASTORE: undefined },
+    () =>
+      withWorld(async (w) => {
+        w.archives.set("@acme/widget", await buildArchive("@acme/widget"));
+        const a = await w.checkout("a");
+        await a.autoInstall("@acme/widget");
+
+        a.failPublish.value = true;
+        await assertRejects(
+          () => a.share("@acme/widget"),
+          ManagedLockfileUnpublishedError,
+        );
+        assertEquals(await a.localEntries(), ["@acme/widget"]);
+        assertEquals(await w.remoteEntries(), []);
+      }),
+  );
 });

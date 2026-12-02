@@ -949,6 +949,8 @@ const silentOutput: AutoResolveOutputPort = {
   alreadyInstalledButFailed: () => {},
   alreadyInstalledTruncated: () => {},
   legacyInstallation: () => {},
+  recordedLocally: () => {},
+  unrecorded: () => {},
   collectiveNotTrusted: () => {},
   localSourceFailed: () => {},
   noStableVersion: () => {},
@@ -974,7 +976,7 @@ async function withRecordingAutoResolver(
       },
       extensionInstaller: {
         inspectInstallation: () => Promise.resolve({ state: "missing" }),
-        install: () => Promise.resolve(null),
+        install: () => Promise.resolve({ kind: "none" as const }),
         hotLoadModels: () => Promise.resolve(0),
         hotLoadVaults: () => Promise.resolve(),
         hotLoadDatastores: () => Promise.resolve(),
