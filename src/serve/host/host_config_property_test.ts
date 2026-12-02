@@ -66,7 +66,9 @@ Deno.test("HostConfig.parse: any later version is refused by name, even beside k
   fc.assert(
     fc.property(
       fc.integer({ min: 2 }),
-      fc.array(fc.stringMatching(/^x-[a-z]{1,8}$/), { maxLength: 3 }),
+      fc.uniqueArray(fc.stringMatching(/^x-[a-z]{1,8}$/), {
+        maxLength: 3,
+      }),
       (version, unknownKeys) => {
         const yaml = [
           `version: ${version}`,

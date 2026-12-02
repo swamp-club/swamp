@@ -111,6 +111,7 @@ Deno.test("HostConfig.parse: names the field that is wrong", () => {
     ["version: 0\naddress: http://a\n", "version"],
     ["version: 1.5\naddress: http://a\n", "version"],
     ["version: one\naddress: http://a\n", "version"],
+    ["version:\naddress: http://a\n", "version"],
     ["address: http://a\noauth-client:\n  id: c\n", "oauth-client.secret-file"],
     [
       "address: http://a\noauth-client:\n  secret-file: s\n",
