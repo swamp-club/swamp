@@ -89,7 +89,7 @@ Republish after the fix; the new version is catalogued.
 
 The listing reads each method's definition from the behavior file's own text. A
 method imported from another file, or wrapped in a call, is listed by name with
-no description or arguments; a spread push cannot read lists none of its
+no description or arguments; a spread that push cannot read adds none of its
 methods. Define the method where the file shows it:
 
 ```typescript

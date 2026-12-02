@@ -2926,3 +2926,46 @@ Deno.test("readMethodListing: a file the catalog would not list as a model or ex
     null,
   );
 });
+
+Deno.test("extractContentMetadata: a stray methods object before a methods const reference does not replace it", async () => {
+  const result = await extractFromSource([
+    'import { z } from "npm:zod@4";',
+    "const METHODS = {",
+    "  stats: {",
+    '    description: "Stats",',
+    "    arguments: z.object({}),",
+    "    execute: () => Promise.resolve({ methods: { total: count, ...rest } }),",
+    "  },",
+    "};",
+    "export const model = {",
+    '  type: "@test/stray",',
+    '  version: "2026.12.02.1",',
+    "  methods: METHODS,",
+    "};",
+  ]);
+
+  assertEquals(listed(result), [["stats", "Stats", []]]);
+});
+
+Deno.test("extractContentMetadata: a trailing comment after a reference does not stop it resolving", async () => {
+  const lines = modelSource([
+    'const SHARED = { description: "Shared", arguments: z.object({}) };',
+  ], ["first: SHARED /* shared */,", "last: SHARED // the last entry"]);
+
+  assertEquals(listed(await extractFromSource(lines)), [
+    ["first", "Shared", []],
+    ["last", "Shared", []],
+  ]);
+  assertEquals(readMethodListing(lines.join("\n"))?.unreadKeys, []);
+});
+
+Deno.test("extractContentMetadata: a const that spreads itself is expanded once", async () => {
+  const lines = modelSource([
+    "const a = {",
+    "  ...a, ...a, ...a, ...a, ...a, ...a, ...a, ...a, ...a, ...a,",
+    '  run: { description: "Run", arguments: z.object({}) },',
+    "};",
+  ], ["...a,"]);
+
+  assertEquals(listed(await extractFromSource(lines)), [["run", "Run", []]]);
+});

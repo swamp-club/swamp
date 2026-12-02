@@ -599,14 +599,16 @@ function modelMethodListing(content: string): MethodListing {
   const inline = new MethodListingBuilder(content);
   const inlineBlock = methodsObjectBody(content);
   if (inlineBlock !== null) inline.addEntries(inlineBlock);
-  if (!inline.isEmpty()) return inline.result();
+  // the first methods: { anywhere may be a stray nested object, so a block
+  // with nothing read gives way to a methods: CONST reference that lists more
+  if (inline.hasReadMethods()) return inline.result();
 
-  const listing = new MethodListingBuilder(content);
+  const referenced = new MethodListingBuilder(content);
   const refName = resolveMethodsReference(content);
   const varBlock = refName ? findVariableObjectBody(content, refName) : null;
   const block = varBlock ? methodsObjectBody(varBlock) : null;
-  if (block !== null) listing.addEntries(block);
-  return listing.result();
+  if (block !== null) referenced.addEntries(block);
+  return referenced.isEmpty() ? inline.result() : referenced.result();
 }
 
 function methodsObjectBody(searchContent: string): string | null {
@@ -673,6 +675,7 @@ class MethodListingBuilder {
     { method: ExtractedMethod; read: boolean }
   >();
   readonly #unreadSpreads = new Set<string>();
+  readonly #expanding = new Set<string>();
 
   constructor(content: string) {
     this.#content = content;
@@ -683,11 +686,19 @@ class MethodListingBuilder {
     for (const entry of extractTopLevelEntries(block)) {
       if (entry.form === "spread") {
         const spread = entry.expression ?? "";
+        // a spread of itself adds nothing new, and expanding it again would
+        // grow exponentially with each repeat
+        if (this.#expanding.has(spread)) continue;
         const body = depth < MAX_REFERENCE_DEPTH
           ? this.#resolver.resolve(spread)
           : null;
-        if (body === null) this.#unreadSpreads.add(spread);
-        else this.addEntries(body, depth + 1);
+        if (body === null) {
+          this.#unreadSpreads.add(spread);
+          continue;
+        }
+        this.#expanding.add(spread);
+        this.addEntries(body, depth + 1);
+        this.#expanding.delete(spread);
         continue;
       }
       if (entry.body === undefined && entry.expression === undefined) continue;
@@ -707,6 +718,10 @@ class MethodListingBuilder {
 
   isEmpty(): boolean {
     return this.#methods.size === 0 && this.#unreadSpreads.size === 0;
+  }
+
+  hasReadMethods(): boolean {
+    return [...this.#methods.values()].some((m) => m.read);
   }
 
   result(): MethodListing {
@@ -732,7 +747,8 @@ class MethodListingBuilder {
 }
 
 const IDENTIFIER = /[A-Za-z_$][\w$]*/y;
-const REFERENCE_TAIL = /^\s*(?:(?:as|satisfies)\b[\s\S]*)?;?\s*$/;
+const REFERENCE_TAIL =
+  /^\s*(?:(?:as|satisfies)\b[\s\S]*)?;?(?:\s|\/\/[^\n]*|\/\*[\s\S]*?\*\/)*$/;
 const STATEMENT_END = /^[ \t]*(?:(?:as|satisfies)\b[^;\n]*)?(?:;|\r?\n|$)/;
 
 interface Reference {

@@ -430,8 +430,8 @@ examples and helper script details.
   the file returns (`snapshotVm: SNAPSHOTS.snapshot` after
   `const SNAPSHOTS = snapshotMethods("qemu")`). A method imported from another
   file or wrapped in a call is listed by name only, without description or
-  arguments, and a spread push cannot read lists none of its methods; push and
-  `extension quality` report either as `partial-method-listing`.
+  arguments, and a spread that push cannot read adds none of its methods; push
+  and `extension quality` report either as `partial-method-listing`.
 
 ## Examples
 
