@@ -427,7 +427,6 @@ export interface ClearedLocalEntriesView {
   warnings: string[];
 }
 
-/** this checkout's own lockfile entries the pull superseded */
 export function renderClearedLocalEntries(
   view: ClearedLocalEntriesView,
   mode: OutputMode,
@@ -463,7 +462,6 @@ export function renderClearedLocalEntries(
   }
 }
 
-/** auto-resolved files with local edits that the pull is about to overwrite */
 export function renderLocalEditsOverwriteWarning(
   names: string[],
   mode: OutputMode,

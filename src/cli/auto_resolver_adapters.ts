@@ -356,9 +356,6 @@ export function createAutoResolveInstallerAdapter(
           : await installExtension(ref, installCtx);
       }
 
-      // Force false so installExtension raises ConflictError rather than
-      // overwrite files; the catch below guards races between inspect and
-      // install.
       const installed = async (
         result: InstallResult | undefined,
       ): Promise<ExtensionInstallOutcome> => {
@@ -372,6 +369,9 @@ export function createAutoResolveInstallerAdapter(
           : await config.localRecordPolicy.classify(records, extensionName);
         return { kind: "installed", version: result.version, localRecords };
       };
+      // Force false so installExtension raises ConflictError rather than
+      // overwrite files; the catch below guards races between inspect and
+      // install.
       try {
         return await installed(await runInstall(false));
       } catch (error) {
