@@ -8703,6 +8703,26 @@ below describes them.
   always false: serve's locks are never broken from a checkout. Serve
   unreachable while acquiring is `ServeUnreachableError` (exit 75), before
   the command's action runs.
+- **Its connections (swamp-club#5317).** A process keeps one HTTP connection
+  per serve and CA (`sharedServeHttpFor`, a process-runtime slot), which every
+  `ServeDatastoreClient` built without `ownConnection` shares: the datastore
+  handle, short-lived probes and the lock's acquire and release, the
+  requests a command waits on. A client's `close` leaves it open; the
+  datastore teardown closes it last, after the dropped-work replay and the
+  releases. Heartbeat renewals keep a connection of their own, opened by the
+  first renewal, so a renewal never waits behind another request's upload;
+  an explicit lease's adoption renews on it too, bounded by its own response
+  deadline. A connection is retired after a transport failure or a 503 from
+  a node not serving; a 503 naming a landed, unconfirmed commit's seq keeps
+  it for the re-send. Binding a checkout to serve starts an unread
+  `GET /health` on the shared connection while the copy opens, unless the
+  checkout is offline; it is never awaited ahead of a real request, and the
+  teardown aborts and awaits it. A far member then pays one handshake per
+  command instead of one per client. Lock acquisition reports its local work
+  as spans: `lock.adopt`, `lock.release_dead`, `lock.record_lease` and
+  `lock.settle` (with `lock.catch_up` and `lock.hydrate`, the latter
+  counting owed and hydrated files and a budget that ran out), and the
+  acquire's asks, backoff and catch-up rounds as attributes.
 - **A dead command's lease.** Each command lease is recorded under the
   datastore root (`command_leases/`: lease id, key, serve, caller fingerprint
   and the process identity the writer marker uses) until its release. Before
@@ -10013,6 +10033,22 @@ may-land is re-sent under its txnId up to twice before the commit fails
 (swamp-club#5089); one still unconfirmed is never counted landed from a read
 of serve's partition in that command, and its failure is not retried under a
 new txnId.
+
+Serve stops waiting for a landed commit's replication in time for that 503 to
+reach whoever is waiting (swamp-club#5317). The confirm's deadline is anchored
+to the request's arrival as a follower's forward deadline is to its send:
+`commitConfirmDeadlineAt` gives min(now + `CONFIRM_BOUND_MS`, arrival +
+`FORWARD_COMMIT_RESPONSE_BASE_MS` − 1 s + the upload allowance for the request's
+content length), and never less than now + 500 ms, so at least one sync round
+runs. A commit whose stages before the confirm ran long is then answered a
+may-land 503 the member rides out, rather than the member's reply-start
+deadline running out into `COMMIT_MAY_LAND` exit 1. The shared sync keeps its
+own 10 s; only each waiter's deadline moves. A member with a shorter
+`SWAMP_SERVE_TIMEOUT_MS` can still time out first. The cost: on a serve that
+stays slow, the command now fails with the same `COMMIT_MAY_LAND` after up to
+the 60 s takeover ride-out instead of at 15 s. A ride-out past 5 s
+(`RIDE_OUT_NOTICE_MS`) warns once in log mode why the command waits; json mode
+keeps its one-document contract, as the lock-wait notice does.
 
 Once serve has answered a commit may-land, from the single route or as an item
 of `POST commits`, the member's sink keeps its outcome unknown until serve

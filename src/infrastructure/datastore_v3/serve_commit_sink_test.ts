@@ -1801,6 +1801,39 @@ Deno.test("createServeCommitSink: a commit refused as not the leader during a ta
   }, clock.rideOut);
 });
 
+Deno.test("createServeCommitSink: a ride-out past five seconds tells the user once why the command waits, and a shorter one says nothing", async () => {
+  for (const [faults, told] of [[2, 0], [5, 1]] as const) {
+    const clock = rideOutClock();
+    const records: LogRecord[] = [];
+    await configure({
+      sinks: { capture: (record: LogRecord) => records.push(record) },
+      loggers: [
+        {
+          category: ["datastore", "v3", "serve"],
+          lowestLevel: "warning",
+          sinks: ["capture"],
+        },
+        { category: ["logtape", "meta"], lowestLevel: "error", sinks: [] },
+      ],
+      reset: true,
+    });
+    try {
+      await withRideOut(async ({ serve, sink }) => {
+        const commit = modelCommit(1, [await savePut("a", 1)]);
+        for (let i = 0; i < faults; i++) {
+          serve.postFaults.push({ kind: "not-leader", inFlight: false });
+        }
+        assertEquals(await sink.append(commit), { kind: "appended", seq: 1 });
+      }, clock.rideOut);
+    } finally {
+      await reset();
+    }
+    const warnings = records.map((r) => r.message.map(String).join(""))
+      .filter((message) => message.includes("has not taken"));
+    assertEquals(warnings.length, told, warnings.join("\n"));
+  }
+});
+
 Deno.test("createServeCommitSink: a commit a follower forwarded before losing its leader is sent again and answered as the commit already landed, never appended twice", async () => {
   const clock = rideOutClock();
   await withRideOut(async ({ serve, sink }) => {
