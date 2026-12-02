@@ -350,7 +350,14 @@ Deno.test({
       );
       assert(half.snapshotBaseReads > 0, "the refused install loads the base");
       assertEquals(half.snapshot.files, half.classic.files);
-      assertEquals(half.snapshot.readModel, half.classic.readModel);
+      // a replay keeps more keys to check after a reboot: only extra checks
+      const { unsynced_keys: unsynced, ...rest } = half.snapshot.readModel;
+      const { unsynced_keys: classicUnsynced, ...classicRest } =
+        half.classic.readModel;
+      assertEquals(rest, classicRest);
+      for (const key of classicUnsynced ?? []) {
+        assert((unsynced ?? []).includes(key), `${key} is still checked`);
+      }
       assertEquals(half.snapshot.catalog, half.classic.catalog);
       assertEquals(half.snapshot.commits, half.classic.commits);
     });

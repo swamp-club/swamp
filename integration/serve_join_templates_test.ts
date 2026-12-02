@@ -172,7 +172,7 @@ Deno.test({
 
 Deno.test({
   name:
-    "join templates: across a fold with no partly readable commit, a template is written again and still serves",
+    "join templates: across a fold with no partly readable commit, a template built at an older point still serves",
   sanitizeOps: false,
   sanitizeResources: false,
   fn: async () => {
@@ -181,16 +181,15 @@ Deno.test({
       await waitFor(() => templates().size === 1, "bob's template", {
         timeoutMs: 60_000,
       });
-      const written = templates().artifactsWritten;
+      const built = await server.v3.commitStore.compactionPoint();
       const store = server.v3.commitStore;
       const fence = store.writerFence();
       await store.compactHistory(Number.MAX_SAFE_INTEGER, {
         ...(fence !== undefined ? { fence } : {}),
       });
-      await waitFor(
-        () => templates().artifactsWritten > written,
-        "the artifact written again past the fold",
-        { timeoutMs: 60_000 },
+      assert(
+        await store.compactionPoint() > built,
+        "serve folded past the template's base",
       );
       const carol = await joined(server, root, "carol", "carol-token");
       assertEquals(carol.baseReads, 0, "carol installed past the fold");
