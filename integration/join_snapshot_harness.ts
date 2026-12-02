@@ -141,6 +141,8 @@ export interface Member {
   readonly template: JoinTemplate;
   readonly client: () => ServeDatastoreClient;
   readonly baseReads: () => number;
+  /** what serve answered each join snapshot part request with */
+  readonly partStatuses: () => number[];
 }
 
 export interface ArtifactServed {
@@ -225,6 +227,7 @@ export async function openMember(
   const origin = new URL(server.url).origin;
   const repoDir = join(root, name);
   let baseReads = 0;
+  const partStatuses: number[] = [];
   const fetchFor = async (
     input: Request | URL | string,
     init?: RequestInit,
@@ -235,6 +238,9 @@ export async function openMember(
       return Response.json({ code: "not_found" }, { status: 404 });
     }
     const response = await fetch(input, init);
+    if (url.pathname.endsWith("/join-snapshot/part")) {
+      partStatuses.push(response.status);
+    }
     if (url.pathname.endsWith("/join-snapshot") && response.ok) {
       await options.afterManifest?.();
     }
@@ -248,7 +254,13 @@ export async function openMember(
     namespace: "",
     client,
   });
-  return { repoDir, template, client, baseReads: () => baseReads };
+  return {
+    repoDir,
+    template,
+    client,
+    baseReads: () => baseReads,
+    partStatuses: () => [...partStatuses],
+  };
 }
 
 export function copyDirOf(server: Server, repoDir: string): string {

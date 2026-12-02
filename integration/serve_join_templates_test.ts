@@ -52,7 +52,7 @@ async function joined(
     readonly noJoin?: boolean;
     readonly afterManifest?: () => Promise<void>;
   } = {},
-): Promise<{ state: MemberState; baseReads: number }> {
+): Promise<{ state: MemberState; baseReads: number; partStatuses: number[] }> {
   const member: Member = await openMember(server, root, name, token, options);
   try {
     const signal = new AbortController().signal;
@@ -61,6 +61,7 @@ async function joined(
     return {
       state: await stateOf(server, member),
       baseReads: member.baseReads(),
+      partStatuses: member.partStatuses(),
     };
   } finally {
     await member.template.close();
@@ -276,6 +277,13 @@ Deno.test({
         },
       });
       assert(carol.baseReads > 0, "the parts were gone, so the base loaded");
+      // serve itself refuses: the member's digest check is never what stops it
+      assert(carol.partStatuses.length > 0);
+      assertEquals(
+        carol.partStatuses.filter((status) => status !== 410),
+        [],
+        "every part of the retired version was answered gone",
+      );
       assertFalse(JSON.stringify(carol.state).includes(secretId));
     }, { artifactStaleCommits: 1 });
   },
