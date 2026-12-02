@@ -21,6 +21,7 @@ import {
   type AppGrant,
   CANCEL_REQUEST,
   decideAppRequest,
+  healthForGrant,
   METHOD_REQUEST,
   RUN_REQUEST,
 } from "../../../app-sdk/capabilities.ts";
@@ -175,7 +176,11 @@ export class AppBroker {
           this.#grant.capabilities.includes("health:read")
         ) {
           this.#unsubscribeHealth = this.#options.host.subscribeHealth(
-            (snapshot) => this.#post({ kind: "health", snapshot }),
+            (snapshot) =>
+              this.#post({
+                kind: "health",
+                snapshot: healthForGrant(this.#grant, snapshot),
+              }),
           );
         }
         return;

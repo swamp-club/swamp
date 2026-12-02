@@ -601,6 +601,32 @@ Deno.test("AppBroker: subscribes to health once and stops on close", async () =>
   assertEquals(open, 0);
 });
 
+Deno.test("AppBroker: health carries workers only with workers:read", async () => {
+  const snapshotFor = async (capabilities: string[]) => {
+    let push: (snapshot: unknown) => void = () => {};
+    const { app, received } = setup({ capabilities, run: [] }, {
+      subscribeHealth: (onSnapshot) => {
+        push = onSnapshot;
+        return () => {};
+      },
+    });
+    app.postMessage({ kind: "health-subscribe" });
+    await drain();
+    push({ ready: true, workers: [{ name: "gpu-1" }] });
+    await drain();
+    const message = received.find((m) => m.kind === "health");
+    return message?.kind === "health" ? message.snapshot : undefined;
+  };
+  assertEquals(await snapshotFor(["health:read"]), {
+    ready: true,
+    workers: [],
+  });
+  assertEquals(await snapshotFor(["health:read", "workers:read"]), {
+    ready: true,
+    workers: [{ name: "gpu-1" }],
+  });
+});
+
 Deno.test("AppBroker: a method's inputs always stay data", async () => {
   const { sent, post } = setup({
     capabilities: [],

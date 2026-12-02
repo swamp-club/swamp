@@ -21,6 +21,7 @@ import { assertEquals } from "@std/assert";
 import {
   decideAppRequest,
   exposedRequestTypes,
+  healthForGrant,
   holdsExpression,
   isAppReadCapability,
   isGatedAppReadCapability,
@@ -190,4 +191,20 @@ Deno.test("isAppReadCapability: federation:read is an ordinary read, and nothing
   assertEquals(isAppReadCapability("federation:read"), true);
   assertEquals(isGatedAppReadCapability("federation:read"), false);
   assertEquals(isGatedAppReadCapability("workers:read"), false);
+});
+
+Deno.test("healthForGrant: workers reach an app only with workers:read", () => {
+  const snapshot = { ready: true, workers: [{ name: "gpu-1" }] };
+  assertEquals(healthForGrant({ capabilities: ["health:read"] }, snapshot), {
+    ready: true,
+    workers: [],
+  });
+  assertEquals(
+    healthForGrant({ capabilities: ["health:read", "workers:read"] }, snapshot),
+    snapshot,
+  );
+  assertEquals(
+    healthForGrant({ capabilities: ["health:read"] }, { ready: true }),
+    { ready: true },
+  );
 });

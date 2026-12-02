@@ -25,7 +25,11 @@ import type {
   HostMessage,
 } from "./bridge.ts";
 import { BRIDGE_VERSION, isAppMessage } from "./bridge.ts";
-import { CANCEL_REQUEST, decideAppRequest } from "./capabilities.ts";
+import {
+  CANCEL_REQUEST,
+  decideAppRequest,
+  healthForGrant,
+} from "./capabilities.ts";
 
 export interface MockHostOptions {
   readonly app?: Partial<AppInfo>;
@@ -152,7 +156,10 @@ export function createMockHost(options: MockHostOptions = {}): {
     if (!isAppMessage(message)) return;
     if (message.kind === "health-subscribe") {
       if (app.capabilities.includes("health:read")) {
-        post({ kind: "health", snapshot: options.health ?? {} });
+        post({
+          kind: "health",
+          snapshot: healthForGrant(app, options.health ?? {}),
+        });
       }
       return;
     }
@@ -212,6 +219,7 @@ export function createMockHost(options: MockHostOptions = {}): {
   return {
     port: appPort,
     sendTheme: (theme) => post({ kind: "theme", theme }),
-    sendHealth: (snapshot) => post({ kind: "health", snapshot }),
+    sendHealth: (snapshot) =>
+      post({ kind: "health", snapshot: healthForGrant(app, snapshot) }),
   };
 }

@@ -194,8 +194,8 @@ would make the host close the first port and StrictMode mounts twice.
 | `runs:read` | `workflow.run.search`, `workflow.run.summary`, `model.usage.summary`, history reads, `run.attach` |
 | `data:read` | `data.get`, `data.query`, `data.search`, `data.versions`, `model.output.search` |
 | `catalog:read` | `workflow.search`, `workflow.get`, `model.search`, `model.get` |
-| `health:read` | The shared health stream |
-| `workers:read` | `worker.list` |
+| `health:read` | The shared health stream, its workers only with `workers:read` |
+| `workers:read` | `worker.list`, and the workers in the health stream |
 | `federation:read` | `federation.member.list`, `federation.member.get`; see below |
 | `run:` list | `workflow.run` for the named workflows |
 | `methods:` list | `model.method.run` of the listed method names, on the named behaviors, of the named type |

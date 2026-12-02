@@ -97,6 +97,22 @@ export interface AppGrant {
   readonly methods: readonly AppMethodGrant[];
 }
 
+/**
+ * the viewer's health snapshot as this app may see it: workers only with
+ * workers:read, since the viewer's own grant may now carry them
+ */
+export function healthForGrant(
+  grant: Pick<AppGrant, "capabilities">,
+  snapshot: unknown,
+): unknown {
+  if (
+    grant.capabilities.includes("workers:read") ||
+    typeof snapshot !== "object" || snapshot === null ||
+    !("workers" in snapshot)
+  ) return snapshot;
+  return { ...snapshot, workers: [] };
+}
+
 export type RequestDecision =
   | { readonly allowed: true }
   | { readonly allowed: false; readonly reason: string };
