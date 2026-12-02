@@ -34,7 +34,7 @@ function route(enabled: boolean, audit: AuditEvent[] = []) {
       trustProxy: false,
       tlsEnabled: false,
       bindHost: "0.0.0.0",
-      trustedHosts: ["serve.test"],
+      trustedHosts: ["serve.test", "other.test"],
     }),
     links: {} as DelegationRouteDeps,
     integrationStore: {
@@ -70,6 +70,39 @@ Deno.test("createMcpOAuthRoute: on, it answers its own paths and leaves others a
     200,
   );
   assertEquals(await on.handle(req("/api/v1/health"), "1.2.3.4"), null);
+});
+
+Deno.test("createMcpOAuthRoute: each host gets its own metadata documents, private and varying on the host", async () => {
+  const on = route(true);
+  const documents = [
+    ["/.well-known/oauth-authorization-server", "issuer"],
+    ["/.well-known/oauth-protected-resource/mcp", "resource"],
+  ] as const;
+  for (const host of ["serve.test", "other.test"]) {
+    for (const [path, field] of documents) {
+      const response = await on.handle(
+        new Request(`http://${host}${path}`, { headers: { host } }),
+        "1.2.3.4",
+      );
+      assertEquals(response?.status, 200, path);
+      assertEquals(
+        response?.headers.get("cache-control"),
+        "private, max-age=300",
+        path,
+      );
+      assertEquals(
+        response?.headers.get("vary")?.split(", ").includes("host"),
+        true,
+        path,
+      );
+      const body = await response?.json();
+      assertEquals(
+        body[field],
+        field === "issuer" ? `http://${host}` : `http://${host}/mcp`,
+        path,
+      );
+    }
+  }
 });
 
 Deno.test("createMcpOAuthRoute: a refused authorize encodes caller text, so it can't add pairs to the audit detail", async () => {

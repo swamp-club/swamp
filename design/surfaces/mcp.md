@@ -73,6 +73,9 @@ ChatGPT connector) takes the operator's exact redirects, never a wildcard; see
 Narrowing or removing an app on the allowlist reaches its existing sign-ins
 at their next request; see
 [Changing an entry](../enablers/access-control.md#oauth-for-mcp-clients).
+The two metadata documents name the issuer from the request's host, so they
+are `private, max-age=300` and `Vary` on `Host`, the `X-Forwarded-*` headers
+and `x-swamp-oauth-issuer`: no shared cache hands one host's issuer to another.
 
 A token's client says how it was issued, not what presents it, so a CLI token
 used over MCP still reads `direct:cli`. MCP shows in audit as the `mcp` ingress

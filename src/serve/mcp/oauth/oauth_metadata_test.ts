@@ -20,6 +20,7 @@
 import { assertEquals } from "@std/assert";
 import {
   authorizationServerMetadata,
+  metadataResponse,
   protectedResourceMetadata,
   resourceMetadataChallenge,
   serveBaseOf,
@@ -161,4 +162,19 @@ Deno.test("metadata: the server says it sends iss on every authorization respons
   });
   assertEquals(as.authorization_response_iss_parameter_supported, true);
   assertEquals(as.issuer, "https://s.test");
+});
+
+Deno.test("metadataResponse: private to one client, and varies on every header the issuer comes from", () => {
+  const response = metadataResponse({});
+  assertEquals(response.headers.get("cache-control"), "private, max-age=300");
+  assertEquals(
+    response.headers.get("vary")?.split(",").map((name) => name.trim()),
+    [
+      "host",
+      "x-forwarded-host",
+      "x-forwarded-proto",
+      "x-forwarded-prefix",
+      "x-swamp-oauth-issuer",
+    ],
+  );
 });

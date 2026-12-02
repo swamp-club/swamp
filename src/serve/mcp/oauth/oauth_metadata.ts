@@ -154,8 +154,22 @@ export function resourceMetadataChallenge(base: ServeBase): string {
   return `Bearer resource_metadata="${base.issuer}${PROTECTED_RESOURCE_METADATA_PATH}${MCP_PATH}", scope="${MCP_OAUTH_SCOPE}"`;
 }
 
+/** every request header serveBaseOf and forwardedServeBase read */
+const METADATA_VARY = [
+  "host",
+  "x-forwarded-host",
+  "x-forwarded-proto",
+  "x-forwarded-prefix",
+  OAUTH_ISSUER_HEADER,
+].join(", ");
+
 export function metadataResponse(body: unknown): Response {
+  // the issuer comes from the request's host, so no shared cache may hand one
+  // host's document to another; private holds even where Vary is ignored
   return Response.json(body, {
-    headers: { "cache-control": "public, max-age=300" },
+    headers: {
+      "cache-control": "private, max-age=300",
+      vary: METADATA_VARY,
+    },
   });
 }
