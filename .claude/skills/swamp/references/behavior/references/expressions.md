@@ -41,6 +41,10 @@ a global argument the method then fails with
 `Unresolved expression in globalArguments.<field>`. Put such text in a method
 argument instead, where `literal()` passes it through unchanged.
 
+> **Combining two behaviors' data?** An expression that calls `data.*` inside a
+> `map`/`filter`/`exists` lambda, or looks records up with `filter(...)[0]`,
+> belongs in a behavior method — see [joins.md](../../data/references/joins.md).
+
 ## Data Versioning Functions
 
 Access specific versions of behavior data using the `data` namespace:

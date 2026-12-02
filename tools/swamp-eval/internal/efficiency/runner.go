@@ -60,12 +60,14 @@ type Config struct {
 
 // Run is one session's record in results.jsonl.
 type Run struct {
-	Arm     string  `json:"arm"`
-	Task    string  `json:"task"`
-	Rep     int     `json:"rep"`
-	Correct bool    `json:"correct"`
-	Err     string  `json:"error,omitempty"`
-	WallSec float64 `json:"wall_seconds"`
+	Arm     string `json:"arm"`
+	Task    string `json:"task"`
+	Rep     int    `json:"rep"`
+	Correct bool   `json:"correct"`
+	Err     string `json:"error,omitempty"`
+	// JudgeDetail says which of a judged task's checks held.
+	JudgeDetail string  `json:"judge_detail,omitempty"`
+	WallSec     float64 `json:"wall_seconds"`
 	Outcome
 }
 
@@ -200,6 +202,9 @@ func runOne(ctx context.Context, cfg Config, work, rendered string, j job) Run {
 		err = buildControlFixture(dir, cfg.Deno)
 	} else {
 		err = buildSwampFixture(ctx, cfg.Exec, cfg.Swamp, dir, rendered)
+		if err == nil && j.task.Judge == JudgeJoin {
+			err = addJoinFixture(ctx, cfg.Exec, cfg.Swamp, dir)
+		}
 	}
 	if err != nil {
 		r.Err = "fixture: " + err.Error()
@@ -223,7 +228,9 @@ func runOne(ctx context.Context, cfg Config, work, rendered string, j job) Run {
 	}
 	if r.Err == "" && j.task.Judge != "" {
 		// a session that ended in error fails, whatever it left behind
-		r.Correct = !r.IsError && judge(ctx, cfg.Exec, cfg.Swamp, dir, env, j.task, r.Outcome)
+		var passed bool
+		passed, r.JudgeDetail = judge(ctx, cfg.Exec, cfg.Swamp, dir, env, j.task, r.Outcome)
+		r.Correct = !r.IsError && passed
 	}
 	if ctx.Err() != nil {
 		r.Err = "interrupted"
@@ -274,6 +281,14 @@ var buildDenied = append(append([]string(nil), noRun...), alwaysDenied...)
 // The extend task writes code but may not run it: the judge loads it after the
 // session, under the same stripped environment.
 var extendDenied = append(append(append([]string(nil), noRun...), noCreate...), alwaysDenied...)
+
+// The join task may create its own behavior's definition, but never a shell
+// behavior, never pull code, and never run anything: its data is seeded.
+var joinDenied = append(append([]string{
+	"Bash(swamp behavior create command/shell:*)", "Bash(swamp behavior create @command/shell:*)",
+	"Bash(swamp model create command/shell:*)", "Bash(swamp model create @command/shell:*)",
+	"Bash(swamp extension pull:*)", "Bash(swamp extension install:*)",
+}, noRun...), alwaysDenied...)
 
 var workflowAllowed = []string{
 	"Bash(swamp workflow create:*)", "Bash(swamp workflow validate:*)", "Bash(swamp workflow get:*)",
@@ -327,6 +342,15 @@ func claudeArgs(cfg Config, j job) []string {
 		tools += ",Write,Edit"
 		allowed = append(allowed, workflowAllowed...)
 		allowed = append(allowed, writableUnder(j.dir, "workflows")...)
+	case j.task.Judge == JudgeJoin:
+		// like extend, the agent writes code but may not run it; the judge
+		// runs the workflow
+		denied = joinDenied
+		tools += ",Write,Edit"
+		allowed = append(allowed, workflowAllowed...)
+		for _, sub := range []string{"workflows", "extensions"} {
+			allowed = append(allowed, writableUnder(j.dir, sub)...)
+		}
 	}
 	// User and plugin settings stay out so only the fixture's skill and
 	// instructions differ between arms.

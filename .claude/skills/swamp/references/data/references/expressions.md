@@ -22,6 +22,10 @@ size: ${{ data.latest("my-model", "primary").size }}
 body: ${{ file.contents("my-model", "content") }}
 ```
 
+> **Combining two behaviors' data?** An expression that calls `data.*` inside a
+> `map`/`filter`/`exists` lambda, or looks records up with `filter(...)[0]`,
+> belongs in a behavior method — see [joins.md](joins.md).
+
 ## Data Namespace Functions
 
 `data.query('<predicate>', '<select>?')` is the general primitive. The functions

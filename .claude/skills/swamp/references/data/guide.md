@@ -160,6 +160,18 @@ method outputs). Use both to reclaim full `.swamp/` storage.
 See [references/concepts.md](references/concepts.md) for lifetime types, tags,
 and version GC policies.
 
+## Combining data from several behaviors
+
+To match, look up or group one behavior's data by another's (tickets by their
+assignee's team, instances by their VPC's owner) for a workflow step or
+`forEach`, write a behavior method that reads both with `context.readModelData`,
+combines them in TypeScript and writes one resource; the workflow then reads
+that resource. Don't do it in CEL: swamp's CEL has no sort, distinct or
+group-by, re-reads data inside every lambda, and fails the whole step on one
+unmatched record. For a one-off answer, `swamp data query --json` piped through
+`jq` is enough. Template and warning signs:
+[references/joins.md](references/joins.md).
+
 ## Common Mistakes
 
 | Don't do this                                | Do this instead                                       |
@@ -168,6 +180,7 @@ and version GC policies.
 | `cat .swamp/data/.../raw \| jq`              | `swamp data query '<predicate>' --select content`     |
 | `ls .swamp/data/` to list artifacts          | `swamp data list <model>`                             |
 | Re-fetching data a behavior already produced | Use CEL: `data.latest("<name>", "<data>").attributes` |
+| `data.*` inside a CEL `map`/`filter` lambda  | Combine in a behavior method: references/joins.md     |
 
 Composing with swamp's `--json` output (e.g. piping through `jq` to reshape for
 `--stdin`) is fine — the anti-pattern is bypassing swamp's data layer entirely.

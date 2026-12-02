@@ -13,6 +13,10 @@ machine-readable output.
 - **Never modify the `id` field** in an existing workflow file.
 - **Verify CLI syntax**: Always run `swamp help workflow` to confirm exact flags
   before executing — the output is structured JSON.
+- **Join data in a method, not in an expression** — when a step or `forEach.in`
+  needs data from two behaviors matched, looked up or grouped, add a step that
+  runs a behavior method doing it in code, and read its output (see
+  [joins.md](../data/references/joins.md)).
 
 Correct flow: `swamp workflow create <name> --json` → edit the YAML → validate →
 run.

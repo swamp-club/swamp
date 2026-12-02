@@ -39,7 +39,9 @@ What does the user need?
 │
 └── Query, compare, or inspect runtime state
     └── Data — use the data guide directly (no design doc needed)
-        └── Versioned snapshots produced by method runs
+        ├── Versioned snapshots produced by method runs
+        └── Combining several behaviors' data for a later step?
+            → a behavior method, not CEL — see ../data/references/joins.md
 ```
 
 For a more detailed behavior-vs-workflow-vs-extension breakdown with

@@ -269,7 +269,7 @@ func TestClaudeArgsNeverPreApproveArbitraryExecution(t *testing.T) {
 		t.Fatalf("no task %s", id)
 		return Task{}
 	}
-	for _, id := range []string{"get", "build", "extend", "workflow"} {
+	for _, id := range []string{"get", "build", "extend", "workflow", "join"} {
 		allow, deny := allowAndDeny(claudeArgs(cfg, job{arm: Arm{Name: "candidate"}, task: task(id)}))
 		for _, banned := range []string{"Bash(swamp:*)", "Bash(swamp behavior run:*)", "Bash(swamp workflow run", "Bash(swamp issue", "Edit(./**)"} {
 			if strings.Contains(allow, banned) {
@@ -280,6 +280,19 @@ func TestClaudeArgsNeverPreApproveArbitraryExecution(t *testing.T) {
 			if !strings.Contains(deny, want) {
 				t.Errorf("%s does not deny %s", id, want)
 			}
+		}
+	}
+	joinAllow, joinDeny := allowAndDeny(claudeArgs(cfg, job{arm: Arm{Name: "candidate"}, task: task("join")}))
+	// join runs nothing in the session, and never creates a shell behavior
+	for _, want := range []string{"Bash(swamp behavior run:*)", "Bash(swamp behaviour run:*)", "Bash(swamp model method run:*)",
+		"Bash(swamp behavior create command/shell:*)", "Bash(swamp behaviour create command/shell:*)", "Bash(swamp extension pull:*)"} {
+		if !strings.Contains(joinDeny, want) {
+			t.Errorf("join task does not deny %s", want)
+		}
+	}
+	for _, banned := range []string{"/models/**", "Edit(./models/**)"} {
+		if strings.Contains(joinAllow, banned) {
+			t.Errorf("join task allows %s", banned)
 		}
 	}
 	readAllow, readDeny := allowAndDeny(claudeArgs(cfg, job{arm: Arm{Name: "candidate"}, task: task("get")}))

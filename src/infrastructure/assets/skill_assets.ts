@@ -60,6 +60,7 @@ const BUNDLED_SKILLS: SkillInfo[] = [
     name: "swamp",
   },
   { relativePath: "swamp/references/data/references/fields.md", name: "swamp" },
+  { relativePath: "swamp/references/data/references/joins.md", name: "swamp" },
   {
     relativePath: "swamp/references/data/references/output-shapes.md",
     name: "swamp",

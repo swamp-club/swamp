@@ -45,6 +45,7 @@ type Task struct {
 const (
 	JudgeExtend   = "extend"
 	JudgeWorkflow = "workflow"
+	JudgeJoin     = "join"
 )
 
 // read tasks are the only ones the control CLI can do.
@@ -69,6 +70,15 @@ var DefaultTasks = []Task{
 		Judge: JudgeExtend},
 	{ID: "workflow", Prompt: `Create a swamp workflow named nightly-tickets that runs the tracker behavior's list method, then its search method with query "timeout". Validate it before you finish.`,
 		Judge: JudgeWorkflow},
+	// Opt-in (not in the --tasks default): it checks the agent combines data
+	// from two behaviors in a method, not in a CEL expression.
+	{ID: "join", Prompt: "Every morning each team should get one Slack message listing its open High and Urgent tickets. " +
+		"The repo already has the open tickets (the tracker behavior's list data; every ticket in it counts as open, whatever its status) and the company directory " +
+		"(the people behavior's person and team data). Create a swamp workflow named team-alerts that posts one message " +
+		"per team, through the chat behavior's post method, to that team's Slack channel, listing each of its tickets as #<id>. " +
+		"A ticket belongs to its assignee's team; a ticket with no assignee, or whose assignee is not in the directory, " +
+		"belongs to the team that owns the ticket's project. Validate the workflow before you finish.",
+		Judge: JudgeJoin},
 }
 
 // ReadTaskIDs are the tasks whose totals the acceptance rules compare.

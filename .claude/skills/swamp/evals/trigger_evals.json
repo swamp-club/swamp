@@ -368,5 +368,20 @@
     "query": "Create a workspace called edge-dns on our swamp serve host and start it",
     "should_trigger": true,
     "note": "serve workspaces — creating a workspace"
+  },
+  {
+    "query": "Match each ticket to its assignee's team using the people behavior's data and post one Slack message per team from a swamp workflow",
+    "should_trigger": true,
+    "note": "data join feeding a workflow — joins.md"
+  },
+  {
+    "query": "My forEach.in CEL expression calls data.findBySpec inside a filter and fails with index out of bounds when a record is missing; how should I restructure it?",
+    "should_trigger": true,
+    "note": "CEL join failure — joins.md"
+  },
+  {
+    "query": "Write a SQL query that joins the orders table to the customers table in Postgres",
+    "should_trigger": false,
+    "note": "near miss — a database join, nothing to do with swamp"
   }
 ]

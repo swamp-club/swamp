@@ -74,7 +74,7 @@ func usedShellOrCurl(steps []Step) bool {
 
 // judge runs a Judge task's check in the fixture after the session. It loads
 // code the agent wrote, so it gets the session's stripped environment.
-func judge(ctx context.Context, exec providers.CommandRunner, swamp, dir string, env []string, t Task, o Outcome) bool {
+func judge(ctx context.Context, exec providers.CommandRunner, swamp, dir string, env []string, t Task, o Outcome) (bool, string) {
 	// the extend check loads agent-written code, which may hang
 	ctx, cancel := context.WithTimeout(ctx, judgeTimeout)
 	defer cancel()
@@ -85,14 +85,16 @@ func judge(ctx context.Context, exec providers.CommandRunner, swamp, dir string,
 	switch t.Judge {
 	case JudgeWorkflow:
 		if _, ok := run("workflow", "validate", "nightly-tickets", "--json"); !ok {
-			return false
+			return false, ""
 		}
 		out, ok := run("workflow", "get", "nightly-tickets", "--json")
-		return ok && searchAfterList(out)
+		return ok && searchAfterList(out), ""
 	case JudgeExtend:
-		return !usedShellOrCurl(o.Steps) && hasCloseMethod(run)
+		return !usedShellOrCurl(o.Steps) && hasCloseMethod(run), ""
+	case JudgeJoin:
+		return judgeJoin(run, dir)
 	}
-	return false
+	return false, ""
 }
 
 func hasCloseMethod(run func(args ...string) ([]byte, bool)) bool {
