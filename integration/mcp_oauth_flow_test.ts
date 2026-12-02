@@ -95,7 +95,13 @@ interface Rig {
 
 async function withRig(
   fn: (rig: Rig) => Promise<void>,
-  options: { links?: Partial<DelegationRouteDeps> } = {},
+  options: {
+    links?: Partial<DelegationRouteDeps>;
+    /** what the OAuth server sees of the directory, to play a lagging or unloaded copy */
+    directoryView?: (
+      directory: DelegationDirectory,
+    ) => DelegationRouteDeps["directory"];
+  } = {},
 ): Promise<void> {
   resetRateLimitState();
   await withServeRepo(async (repo) => {
@@ -146,7 +152,7 @@ async function withRig(
     const team = { capability: { ok: true } as DelegationCapability };
     const links: DelegationRouteDeps = {
       integrations,
-      directory: delegations,
+      directory: options.directoryView?.(delegations) ?? delegations,
       store,
       client: () => client,
       capability: () => Promise.resolve(team.capability),
@@ -640,22 +646,22 @@ Deno.test("mcp oauth: an unlisted client or redirect is refused on a page, never
     assertEquals(refusals.length, 3);
     assertStringIncludes(
       refusals[0].detail ?? "",
-      "client_id=https://evil.example/client.json",
+      `client_id=${encodeURIComponent("https://evil.example/client.json")}`,
     );
     assertStringIncludes(
       refusals[0].detail ?? "",
-      `redirect_uri=${LOCAL_REDIRECT}`,
+      `redirect_uri=${encodeURIComponent(LOCAL_REDIRECT)}`,
     );
     assertStringIncludes(
       refusals[2].detail ?? "",
-      "redirect_uri=https://evil.example/cb",
+      `redirect_uri=${encodeURIComponent("https://evil.example/cb")}`,
     );
     const registered = rig.audit.find((e) =>
       e.action === "mcp_oauth.register_refused"
     );
     assertStringIncludes(
       registered?.detail ?? "",
-      "redirect_uri=https://evil.example/cb",
+      `redirect_uri=${encodeURIComponent("https://evil.example/cb")}`,
     );
     const page = await rig.send("GET", cases[0]);
     assertStringIncludes(
@@ -849,6 +855,166 @@ Deno.test("mcp oauth: sign-ins are limited per address", async () => {
     const limited = await rig.send("GET", path, { ip: "10.0.0.3" });
     assertEquals(limited.status, 429);
     await limited.body?.cancel();
+  });
+});
+
+Deno.test("mcp oauth: addresses in one IPv6 /64 share one start limit, and another /64 has its own", async () => {
+  await withRig(async (rig) => {
+    const { client_id } = await (await register(rig)).json();
+    const challenge = await pkceS256Challenge(VERIFIER);
+    const path = authorizePath(client_id, {}, LOCAL_REDIRECT, challenge);
+    for (let i = 1; i <= 10; i++) {
+      const ok = await rig.send("GET", path, {
+        ip: `2001:db8:1:2::${i.toString(16)}`,
+      });
+      assertEquals(ok.status, 200);
+      await ok.body?.cancel();
+    }
+    const sameNetwork = await rig.send("GET", path, {
+      ip: "2001:db8:1:2:aaaa:bbbb:cccc:dddd",
+    });
+    assertEquals(sameNetwork.status, 429);
+    await sameNetwork.body?.cancel();
+    const otherNetwork = await rig.send("GET", path, {
+      ip: "2001:db8:1:3::1",
+    });
+    assertEquals(otherNetwork.status, 200);
+    await otherNetwork.body?.cancel();
+  });
+});
+
+Deno.test("mcp oauth: forged codes and refresh tokens from a shared address don't block a member's valid ones from it", async () => {
+  const shared = "192.0.2.50";
+  const forged = (prefix: string) =>
+    `${prefix}.${crypto.randomUUID()}.${"ab".repeat(32)}`;
+  await withRig(async (rig) => {
+    const started = await signIn(rig);
+    const back = new URL(await approve(rig, started));
+    const code = back.searchParams.get("code")!;
+    const forgeCode = () =>
+      rig.send("POST", "/oauth/token", {
+        ...form({
+          grant_type: "authorization_code",
+          code: forged("swdc1"),
+          code_verifier: VERIFIER,
+          redirect_uri: LOCAL_REDIRECT,
+          client_id: started.clientId,
+        }),
+        ip: shared,
+      });
+    for (let i = 0; i < 5; i++) {
+      const refused = await forgeCode();
+      assertEquals(refused.status, 400);
+      await refused.body?.cancel();
+    }
+    const slowed = await forgeCode();
+    assertEquals(slowed.status, 429);
+    await slowed.body?.cancel();
+    const exchanged = await rig.send("POST", "/oauth/token", {
+      ...form({
+        grant_type: "authorization_code",
+        code,
+        code_verifier: VERIFIER,
+        redirect_uri: LOCAL_REDIRECT,
+        client_id: started.clientId,
+      }),
+      ip: shared,
+    });
+    const tokens = await exchanged.json() as Record<string, string>;
+    assertEquals(exchanged.status, 200, JSON.stringify(tokens));
+
+    const forgeRefresh = () =>
+      rig.send("POST", "/oauth/token", {
+        ...form({
+          grant_type: "refresh_token",
+          refresh_token: forged("swdr1"),
+          client_id: started.clientId,
+        }),
+        ip: shared,
+      });
+    for (let i = 0; i < 5; i++) {
+      const refused = await forgeRefresh();
+      assertEquals(refused.status, 400);
+      await refused.body?.cancel();
+    }
+    const slowedRefresh = await forgeRefresh();
+    assertEquals(slowedRefresh.status, 429);
+    await slowedRefresh.body?.cancel();
+    const refreshed = await rig.send("POST", "/oauth/token", {
+      ...form({
+        grant_type: "refresh_token",
+        refresh_token: tokens.refresh_token!,
+        client_id: started.clientId,
+      }),
+      ip: shared,
+    });
+    assertEquals(refreshed.status, 200, await refreshed.text());
+  });
+});
+
+Deno.test("mcp oauth: with the directory not loaded, forged tokens still share one limit per address", async () => {
+  const forged = () => `swdr1.${crypto.randomUUID()}.${"ab".repeat(32)}`;
+  await withRig(async (rig) => {
+    const started = await signIn(rig);
+    const send = () =>
+      rig.send("POST", "/oauth/token", {
+        ...form({
+          grant_type: "refresh_token",
+          refresh_token: forged(),
+          client_id: started.clientId,
+        }),
+        ip: "192.0.2.60",
+      });
+    for (let i = 0; i < 5; i++) {
+      const refused = await send();
+      assertEquals(refused.status, 400);
+      await refused.body?.cancel();
+    }
+    const slowed = await send();
+    assertEquals(slowed.status, 429);
+    await slowed.body?.cancel();
+  }, {
+    directoryView: (directory) => ({
+      all: () => directory.all(),
+      supersededBy: (id) => directory.supersededBy(id),
+      known: false,
+      standingOf: (id) => directory.standingOf(id),
+    }),
+  });
+});
+
+Deno.test("mcp oauth: a code whose record the directory hasn't caught up with still exchanges, since the store decides", async () => {
+  await withRig(async (rig) => {
+    const started = await signIn(rig);
+    await approveAndExchange(rig, started);
+  }, {
+    directoryView: (directory) => ({
+      all: () => directory.all(),
+      supersededBy: (id) => directory.supersededBy(id),
+      known: true,
+      standingOf: () => ({ kind: "unknown" }),
+    }),
+  });
+});
+
+Deno.test("mcp oauth: a refused redirect_uri with spaces and key= text can't add pairs to the audit detail", async () => {
+  await withRig(async (rig) => {
+    const hostile = "x reason=allowed client_id=claude";
+    const response = await rig.send(
+      "GET",
+      `/oauth/authorize?client_id=nobody&redirect_uri=${
+        encodeURIComponent(hostile)
+      }`,
+    );
+    assertEquals(response.status, 400);
+    await response.body?.cancel();
+    const event = rig.audit.find((e) =>
+      e.action === "mcp_oauth.authorize_refused"
+    );
+    const keys = (event?.detail ?? "").split(" ").map((pair) =>
+      pair.split("=")[0]
+    );
+    assertEquals(keys, ["reason", "client_id", "redirect_uri"]);
   });
 });
 

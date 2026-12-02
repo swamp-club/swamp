@@ -111,6 +111,71 @@ export function failedAttemptKey(
     .join("|");
 }
 
+/**
+ * one key per IPv4 address or IPv6 /64, since one host holds a whole /64;
+ * text that is neither is its own key, so it never shares another's budget
+ */
+export function networkOf(address: string): string {
+  const groups = ipv6Groups(address);
+  if (groups === null) return address;
+  // IPv4-mapped (::ffff:0:0/96) and NAT64 (64:ff9b::/96) carry the client's IPv4
+  const mapped = groups.slice(0, 5).every((g) => g === 0) &&
+    groups[5] === 0xffff;
+  const nat64 = groups[0] === 0x64 && groups[1] === 0xff9b &&
+    groups.slice(2, 6).every((g) => g === 0);
+  if (mapped || nat64) {
+    return [
+      groups[6]! >> 8,
+      groups[6]! & 255,
+      groups[7]! >> 8,
+      groups[7]! & 255,
+    ]
+      .join(".");
+  }
+  return `${groups.slice(0, 4).map((g) => g.toString(16)).join(":")}::/64`;
+}
+
+const HEXTET = /^[0-9a-fA-F]{1,4}$/;
+const DOTTED_QUAD = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+
+function ipv6Groups(address: string): number[] | null {
+  let text = address.startsWith("[") && address.endsWith("]")
+    ? address.slice(1, -1)
+    : address;
+  const zone = text.indexOf("%");
+  if (zone >= 0) text = text.slice(0, zone);
+  if (!text.includes(":")) return null;
+  const halves = text.split("::");
+  if (halves.length > 2) return null;
+  const parse = (half: string, last: boolean): number[] | null => {
+    if (half === "") return [];
+    const out: number[] = [];
+    const parts = half.split(":");
+    for (const [i, part] of parts.entries()) {
+      const quad = last && i === parts.length - 1
+        ? DOTTED_QUAD.exec(part)
+        : null;
+      if (quad !== null) {
+        const bytes = quad.slice(1).map(Number);
+        if (bytes.some((b) => b > 255)) return null;
+        out.push((bytes[0]! << 8) | bytes[1]!, (bytes[2]! << 8) | bytes[3]!);
+      } else if (HEXTET.test(part)) {
+        out.push(parseInt(part, 16));
+      } else {
+        return null;
+      }
+    }
+    return out;
+  };
+  const head = parse(halves[0]!, halves.length === 1);
+  const tail = halves.length === 2 ? parse(halves[1]!, true) : [];
+  if (head === null || tail === null) return null;
+  if (halves.length === 1) return head.length === 8 ? head : null;
+  const fill = 8 - head.length - tail.length;
+  if (fill < 1) return null;
+  return [...head, ...new Array<number>(fill).fill(0), ...tail];
+}
+
 function claimedPrincipal(credential: string): string | undefined {
   const delegated = parseDelegatedSecret(credential);
   if (delegated !== null) return `delegation:${delegated.delegationId}`;

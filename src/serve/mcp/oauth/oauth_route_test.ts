@@ -18,11 +18,12 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
+import type { AuditEvent } from "../../../domain/serve_audit/audit_event.ts";
 import { McpOAuthClientPolicy } from "../../../domain/access/mcp_oauth_client_policy.ts";
 import type { DelegationRouteDeps } from "../../delegation_routes.ts";
 import { createMcpOAuthRoute } from "./oauth_route.ts";
 
-function route(enabled: boolean) {
+function route(enabled: boolean, audit: AuditEvent[] = []) {
   return createMcpOAuthRoute({
     enabled: () => enabled,
     policy: () => McpOAuthClientPolicy.builtIn(),
@@ -37,6 +38,7 @@ function route(enabled: boolean) {
       read: () => Promise.resolve(null),
       createIfAbsent: () => Promise.reject(new Error("unused")),
     },
+    audit: { emitter: { emit: (event) => audit.push(event) } },
   });
 }
 
@@ -64,4 +66,52 @@ Deno.test("createMcpOAuthRoute: on, it answers its own paths and leaves others a
     200,
   );
   assertEquals(await on.handle(req("/api/v1/health"), "1.2.3.4"), null);
+});
+
+Deno.test("createMcpOAuthRoute: a refused authorize encodes caller text, so it can't add pairs to the audit detail", async () => {
+  const audit: AuditEvent[] = [];
+  const on = route(true, audit);
+  const hostile = "x reason=allowed client_id=claude";
+  const response = await on.handle(
+    req(
+      `/oauth/authorize?client_id=${
+        encodeURIComponent("nobody client_id=claude")
+      }&redirect_uri=${encodeURIComponent(hostile)}`,
+    ),
+    "198.51.100.9",
+  );
+  await response?.body?.cancel();
+  const event = audit.find((e) => e.action === "mcp_oauth.authorize_refused");
+  const pairs = (event?.detail ?? "").split(" ").map((pair) => pair.split("="));
+  assertEquals(pairs.map(([key]) => key), [
+    "reason",
+    "client_id",
+    "redirect_uri",
+  ]);
+  assertEquals(
+    pairs.map(([, value]) => decodeURIComponent(value ?? "")).slice(1),
+    ["nobody client_id=claude", hostile],
+  );
+});
+
+Deno.test("createMcpOAuthRoute: a lone surrogate in caller text still writes the refusal event", async () => {
+  const audit: AuditEvent[] = [];
+  const on = route(true, audit);
+  const response = await on.handle(
+    new Request("http://serve.test/oauth/register", {
+      method: "POST",
+      headers: { host: "serve.test", "content-type": "application/json" },
+      body: '{"redirect_uris":["https://evil.example/\\ud800"]}',
+    }),
+    "198.51.100.10",
+  );
+  await response?.body?.cancel();
+  const event = audit.find((e) => e.action === "mcp_oauth.register_refused");
+  assertEquals(
+    event?.detail?.endsWith(
+      `redirect_uri=${encodeURIComponent("https://evil.example/\uFFFD")}`,
+    ),
+    true,
+    event?.detail,
+  );
 });

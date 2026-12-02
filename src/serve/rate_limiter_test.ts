@@ -37,6 +37,7 @@ import {
   limitFailedAttempts,
   MAX_PENDING_ATTEMPTS,
   MAX_PRINCIPAL_RATE_BUCKETS,
+  networkOf,
   pendingAttemptCount,
   PRINCIPAL_RATE_BURST,
   PRINCIPAL_RATE_PER_MINUTE,
@@ -688,4 +689,39 @@ Deno.test("PrincipalRateLimiter: holds at most maxBuckets principals, dropping t
   limiter.check("a", now);
   // "a" came back fresh: it had been dropped as least recently used
   assertEquals(limiter.check("a", now).allowed, false);
+});
+
+Deno.test("networkOf: keys IPv6 by its /64 and IPv4, mapped or plain, by the address", () => {
+  assertEquals(networkOf("192.0.2.7"), "192.0.2.7");
+  assertEquals(networkOf("::ffff:192.0.2.7"), "192.0.2.7");
+  assertEquals(networkOf("::ffff:c000:207"), "192.0.2.7");
+  assertEquals(networkOf("2001:db8:1:2::5"), "2001:db8:1:2::/64");
+  assertEquals(
+    networkOf("2001:0DB8:0001:0002:aaaa:bbbb:cccc:dddd"),
+    "2001:db8:1:2::/64",
+  );
+  assertEquals(networkOf("[2001:db8:1:2::9]"), "2001:db8:1:2::/64");
+  assertEquals(networkOf("fe80::1%eth0"), "fe80:0:0:0::/64");
+  assertEquals(networkOf("::1"), "0:0:0:0::/64");
+  assertEquals(networkOf("64:ff9b::192.0.2.7"), "192.0.2.7");
+  assertEquals(networkOf("64:ff9b:1::192.0.2.7"), "64:ff9b:1:0::/64");
+  assertNotEquals(networkOf("2001:db8:1:2::1"), networkOf("2001:db8:1:3::1"));
+});
+
+Deno.test("networkOf: leaves text that is no address as its own key", () => {
+  for (
+    const text of [
+      "",
+      "unknown",
+      "1:2:3",
+      "1::2::3",
+      "1:2:3:4:5:6:7:8:9",
+      "1:2:3:4:5:6:7::8",
+      "::ffff:1.2.3.256",
+      "1.2.3.4::1",
+      "2001:db8::zzzz",
+    ]
+  ) {
+    assertEquals(networkOf(text), text);
+  }
 });

@@ -116,7 +116,10 @@ export interface DelegationRouteDeps {
     IntegrationDirectory,
     "credentialOf" | "standingOf"
   >;
-  readonly directory: Pick<DelegationDirectory, "all" | "supersededBy">;
+  readonly directory:
+    & Pick<DelegationDirectory, "all" | "supersededBy">
+    // lets the token endpoint count a known sign-in's failures against it alone
+    & Partial<Pick<DelegationDirectory, "known" | "standingOf">>;
   readonly store: DelegationStore;
   readonly client: () => ServeLinkClient | undefined;
   /** a named capability every live node must advertise; the links baseline when omitted */
