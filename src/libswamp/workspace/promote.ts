@@ -644,6 +644,10 @@ async function createWorkspace(
     await deps.host.createWorkspace(name);
   } catch (error) {
     if (!(error instanceof PromotionRefusedError)) throw error;
+    // the name is another's now, so the replaced record must not vouch for it again
+    if (error.code === "already_exists") {
+      throw createRefused(error, name, serverAddress, "");
+    }
     let unrecorded = "";
     try {
       await deps.records.abandon(started, replaced);
@@ -666,7 +670,7 @@ function createRefused(
   switch (error.code) {
     case "already_exists":
       return new UserError(
-        `The server at ${serverAddress} did not create workspace "${name}": the name was taken after this promote looked, so nothing was sent. Run this again, or give another name with --name. ${error.message}${unrecorded}`,
+        `The server at ${serverAddress} did not create workspace "${name}": the name was taken after this promote looked, so nothing was sent. If that workspace is yours, run this again with --existing; otherwise give another name with --name. ${error.message}${unrecorded}`,
         error.code,
       );
     case "unauthorized":
@@ -679,7 +683,7 @@ function createRefused(
   }
 }
 
-// operator_workspace: a resume of a repo the host's user registered, by one who is not a root admin
+// operator_workspace: a resume, by one who is not a root admin, of a repo the host's user registered or whose owner it cannot read
 const STOPS_AFTER_CREATE: ReadonlySet<string> = new Set([
   "unauthorized",
   "operator_workspace",
@@ -698,10 +702,10 @@ async function resume(
       !STOPS_AFTER_CREATE.has(error.code ?? "")
     ) throw error;
     const who = error.code === "operator_workspace"
-      ? "one of the root's admins, since the host's user registered it"
+      ? "one of the root's admins"
       : `admin on workspace:${name}`;
     throw new UserError(
-      `Workspace "${name}" on the server at ${serverAddress} is not started, and starting it needs ${who}: a started workspace runs its code as the host's user. Have an admin run: swamp serve workspace resume ${name}${commandTarget}\nThen run this same command again: it carries on from there.`,
+      `Workspace "${name}" on the server at ${serverAddress} is not started, and starting it needs ${who}: a started workspace runs its code as the host's user. ${error.message}\nHave an admin run: swamp serve workspace resume ${name}${commandTarget}\nThen run this same command again: it carries on from there.`,
       "workspace_not_started",
     );
   }

@@ -1184,7 +1184,7 @@ Deno.test("workspacePromote: a first promote the person declines creates nothing
 });
 
 Deno.test("workspacePromote: a create the server refuses puts back the record it replaced, and nothing more is asked", async () => {
-  for (const code of ["already_exists", "unauthorized", "host_error"]) {
+  for (const code of ["unauthorized", "host_error"]) {
     const old = startedRecord([behavior("dns", "old")]);
     const h = harness({
       copies: [SAME_COPY],
@@ -1204,6 +1204,31 @@ Deno.test("workspacePromote: a create the server refuses puts back the record it
       [],
     );
   }
+});
+
+Deno.test("workspacePromote: a create refused because the name was just taken keeps its pending start, so the record never vouches for the other workspace", async () => {
+  const old = startedRecord([behavior("dns", "old")]);
+  const h = harness({
+    copies: [SAME_COPY],
+    hosted: NOT_FOUND,
+    record: { kind: "found", record: old },
+    created: new PromotionRefusedError("said already_exists", "already_exists"),
+    collected: here(behavior("dns", "a")),
+  });
+  const { message } = await assertErrors(
+    workspacePromote(ctx, h.deps, input({ dryRun: false })),
+    "already_exists",
+  );
+  assertStringIncludes(
+    message,
+    "If that workspace is yours, run this again with --existing",
+  );
+  assertEquals(h.calls.includes("abandon record"), false);
+  assertEquals(h.started.map((record) => record.createPending), [true]);
+  assertEquals(
+    h.calls.filter((call) => /^(resume|open)/.test(call)),
+    [],
+  );
 });
 
 Deno.test("workspacePromote: a create whose reply was lost keeps its record, so the next run asks the server", async () => {
@@ -1241,6 +1266,7 @@ Deno.test("workspacePromote: a caller who may create and not start stops after t
     assert(last.kind === "error");
     assertEquals(last.error.code, "workspace_not_started");
     assertStringIncludes(last.error.message, who);
+    assertStringIncludes(last.error.message, `said ${code}`);
     assertStringIncludes(
       last.error.message,
       "swamp serve workspace resume edge --server https://serve.example",
@@ -1486,16 +1512,13 @@ Deno.test("workspacePromote: a refused create stays the error when its record ca
     const h = harness({
       copies: [SAME_COPY],
       hosted: NOT_FOUND,
-      created: new PromotionRefusedError(
-        "said already_exists",
-        "already_exists",
-      ),
+      created: new PromotionRefusedError("said unauthorized", "unauthorized"),
       collected: here(behavior("dns", "a")),
       ...setup,
     });
     const { message } = await assertErrors(
       workspacePromote(ctx, h.deps, input({ dryRun: false })),
-      "already_exists",
+      "unauthorized",
     );
     assertEquals(
       message.includes("could not be put back: disk full"),
