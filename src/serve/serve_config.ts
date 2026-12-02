@@ -46,6 +46,7 @@ import { FILTER_KEYS, validateSinkFilter } from "../domain/serve_audit/mod.ts";
 import { MemberName } from "../domain/serve/member_name.ts";
 import { isLoopbackHost } from "../domain/serve/loopback.ts";
 import { findClosestMatch } from "../domain/string_distance.ts";
+import { DEFAULT_TRUSTED_PROXY_HOPS } from "./client_address.ts";
 
 /** the path is marked so telemetry removes it exactly */
 function configError(path: string, message: string): UserError {
@@ -156,6 +157,7 @@ export interface ServeConfigFile {
   "hot-reload"?: boolean;
   "detach-runs"?: boolean;
   "trust-proxy"?: boolean;
+  "trusted-proxy-hops"?: number;
   "trusted-hosts"?: string[];
   "dispatch-env-allow"?: string[];
   "reserved-worker-labels"?: string[];
@@ -290,6 +292,7 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
   "hot-reload",
   "detach-runs",
   "trust-proxy",
+  "trusted-proxy-hops",
   "trusted-hosts",
   "dispatch-env-allow",
   "reserved-worker-labels",
@@ -845,6 +848,20 @@ function validateConfigValues(
       `Invalid trust-proxy in ${path}: expected boolean, got ${typeof raw[
         "trust-proxy"
       ]}`,
+    );
+  }
+
+  const trustedProxyHops = raw["trusted-proxy-hops"];
+  if (
+    trustedProxyHops !== undefined &&
+    (typeof trustedProxyHops !== "number" ||
+      !Number.isInteger(trustedProxyHops) || trustedProxyHops < 1)
+  ) {
+    throw configError(
+      path,
+      `Invalid trusted-proxy-hops in ${path}: expected an integer of at least 1, got ${
+        JSON.stringify(trustedProxyHops)
+      }`,
     );
   }
 
@@ -1445,6 +1462,7 @@ export interface MergedServeOptions {
   stepsRequireExplicitGrant: boolean;
   keepOauthClientInVault: boolean;
   trustProxy: boolean;
+  trustedProxyHops: number;
   wsIdleTimeout?: string;
   queueTimeout?: string;
   verifyOnEnroll: boolean;
@@ -1778,6 +1796,13 @@ export function mergeServeOptions(
     false,
   );
 
+  const trustedProxyHops = resolveNumber(
+    "trusted-proxy-hops",
+    cliOptions.trustedProxyHops as number,
+    config?.["trusted-proxy-hops"],
+    DEFAULT_TRUSTED_PROXY_HOPS,
+  );
+
   const wsIdleTimeout = resolveString(
     "ws-idle-timeout",
     cliOptions.wsIdleTimeout as string | undefined,
@@ -2071,6 +2096,7 @@ export function mergeServeOptions(
     stepsRequireExplicitGrant,
     keepOauthClientInVault,
     trustProxy,
+    trustedProxyHops,
     wsIdleTimeout,
     queueTimeout,
     verifyOnEnroll,

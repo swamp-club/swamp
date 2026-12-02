@@ -29,6 +29,7 @@ import {
   serveLeaderProofText,
 } from "../domain/datastore_v3/serve_leader.ts";
 import type { VaultProvider } from "../domain/vaults/vault_provider.ts";
+import { forwardedClientAddress } from "./client_address.ts";
 
 export const PEER_TOKEN_PREFIX = "swamp-peer.";
 
@@ -259,21 +260,24 @@ async function hmacHex(key: string, text: string): Promise<string> {
 }
 
 /**
- * behind a trusted proxy the first X-Forwarded-For entry; for a verified
- * follower forward the last entry, the caller's address as the follower set it;
- * otherwise the socket peer's
+ * for a verified follower forward the last X-Forwarded-For entry, the caller's
+ * address as the follower set it; behind trusted proxies the entry the nearest
+ * `trustedHops` of them vouch for; otherwise the socket peer's
  */
 export function requestClientAddress(
   headers: Headers,
   socketPeer: string,
   trustProxy: boolean,
+  trustedHops: number,
   verifyPeer: (header: string) => boolean,
 ): string {
   const forwarded = headers.get("x-forwarded-for");
-  if (trustProxy) return forwarded?.split(",")[0]?.trim() || socketPeer;
   const peer = headers.get(TEAM_PEER_HEADER);
   if (peer !== null && verifyPeer(peer)) {
-    return forwarded?.split(",").at(-1)?.trim() || socketPeer;
+    return forwardedClientAddress(forwarded, socketPeer, 1);
+  }
+  if (trustProxy) {
+    return forwardedClientAddress(forwarded, socketPeer, trustedHops);
   }
   return socketPeer;
 }

@@ -116,14 +116,15 @@ working because the host passes it through.
 Plain serve's settings split between the host and its root:
 
 - **The listener goes to the host.** `--host`, `--port`, `--cert-file`,
-  `--key-file`, `--address`, `--trust-proxy` and `--trusted-hosts` become the
-  host's listener, from wherever the operator set them: a flag, an environment
+  `--key-file`, `--address`, `--trust-proxy`, `--trusted-proxy-hops` and
+  `--trusted-hosts` become the host's listener, from wherever the operator set them: a flag, an environment
   variable or `serve.yaml`.
 - **Everything else goes to the root.** Every other serve flag and every
   `SERVE_ENV_MAP` variable reaches the root child as the operator set it.
 - **The root never gets the listener.** The host still starts the root with
   `--host 127.0.0.1`, `--port 0`, its own `--address` and `--trusted-hosts`, and
-  `--trust-proxy`, whatever the operator set. It sets `SWAMP_SERVE_CERT_FILE`
+  `--trust-proxy` with one hop, whatever the operator set: the host hands it
+  the one caller address it resolved. It sets `SWAMP_SERVE_CERT_FILE`
   and `SWAMP_SERVE_KEY_FILE` empty (`src/serve/host/serve_process.ts`,
   `src/serve/host/child_env.ts`). The host terminates TLS and polls `/ready`
   over plain loopback HTTP.

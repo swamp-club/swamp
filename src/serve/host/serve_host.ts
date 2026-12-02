@@ -215,6 +215,7 @@ async function startLocked(
     directory: hostDirectory(root, supervisor),
     protocol: config.protocol,
     trustProxy: config.trustProxy,
+    trustedProxyHops: config.trustedProxyHops,
     sessionCookieName: (name) =>
       DashboardSessionCookie.forAddress(config.childAddress(name)).name,
     signal: routerAbort.signal,

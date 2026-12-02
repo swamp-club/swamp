@@ -196,9 +196,13 @@ untouched: each serve authenticates its own callers and the router adds no
 credential. To a workspace it forwards only that workspace's own dashboard
 session cookie and removes every other, since the root's cookie is scoped to a
 prefix of every workspace's path and a browser sends it under `/w/` too; the
-root's requests keep every cookie. It overwrites `X-Forwarded-For` with the caller's address,
-`X-Forwarded-Host` with the caller's `Host` and `X-Forwarded-Proto` with the
-listener's protocol, so a caller cannot supply its own. Serve reads the
+root's requests keep every cookie. It overwrites `X-Forwarded-For` with the
+one caller address it resolved (its socket peer, or with `trust-proxy` the
+rightmost entry after `trusted-proxy-hops` proxies), so each child, which runs
+with `--trust-proxy` and one hop, reads exactly that address and never a chain
+a caller started. It overwrites `X-Forwarded-Host` with the caller's `Host` and
+`X-Forwarded-Proto` with the listener's protocol, so a caller cannot supply its
+own. Serve reads the
 protocol for its dashboard session cookie's `Secure` flag and expected origin,
 so the router, which terminates TLS, must send it. It sets
 `X-Forwarded-Prefix` to `/w/<name>` for a workspace and removes it for the
@@ -577,6 +581,7 @@ the field that is wrong:
 | `listen.cert-file`, `listen.key-file` | none                          | Given together; relative to the config dir                                               |
 | `root`                               | the root workspace `host-root` | The root workspace's repo; relative to the config dir, never inside the state folder nor containing it; a folder without `.swamp.yaml` is refused at startup. Unset, the host makes and uses its root workspace (see The root workspace), held to the same rules |
 | `trust-proxy`                        | `false`                       | The host is behind a proxy, whose forwarding headers it passes on                        |
+| `trusted-proxy-hops`                 | `1`                           | With `trust-proxy`, how many proxies in front append to `X-Forwarded-For`; refused above 1 without it |
 | `allow-unauthenticated-behind-proxy` | `false`                       | Admits a child in auth mode `none` behind a proxy; only on a loopback listener with `trust-proxy` or a public `address` |
 | `oauth-client.id`, `oauth-client.secret-file` | none                 | Given together; every child is started with them. The file is relative to the config dir, never inside the state folder nor the root, and a missing, unreadable or empty one is refused at startup; a workspace whose folder holds it is not started, and its status says why |
 

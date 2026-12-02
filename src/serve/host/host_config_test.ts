@@ -50,6 +50,7 @@ Deno.test("HostConfig.parse: a minimal file listens on loopback over http", () =
   assertEquals(config.offLoopback, false);
   assertEquals(config.root, null);
   assertEquals(config.trustProxy, false);
+  assertEquals(config.trustedProxyHops, 1);
   assertEquals(config.oauthClient, null);
   assertPathEquals(config.stateDir, join(DATA_DIR, "host"));
 });
@@ -127,6 +128,23 @@ Deno.test("HostConfig.parse: names the field that is wrong", () => {
     assertStringIncludes(message, "Invalid host.yaml", yaml);
     assertStringIncludes(message, expected, yaml);
   }
+});
+
+Deno.test("HostConfig.parse: trusted-proxy-hops counts the proxies trust-proxy trusts", () => {
+  const address = "address: https://serve.acme.internal\n";
+  assertEquals(
+    parse(`${address}trust-proxy: true\ntrusted-proxy-hops: 2\n`)
+      .trustedProxyHops,
+    2,
+  );
+  assertStringIncludes(
+    refusal(`${address}trusted-proxy-hops: 2\n`),
+    "set trust-proxy: true as well",
+  );
+  assertStringIncludes(
+    refusal(`${address}trust-proxy: true\ntrusted-proxy-hops: 0\n`),
+    "trusted-proxy-hops",
+  );
 });
 
 Deno.test("HostConfig.parse: refuses an off-loopback listener without TLS, as serve does", () => {

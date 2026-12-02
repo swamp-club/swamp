@@ -55,6 +55,7 @@ import {
   getSwampDataDir,
 } from "../../infrastructure/persistence/paths.ts";
 import { SHUTDOWN_AFTER_DRAIN_MAX_MS } from "../../serve/shutdown_deadline.ts";
+import { DEFAULT_TRUSTED_PROXY_HOPS } from "../../serve/client_address.ts";
 import { LAUNCHD_MAX_EXIT_TIMEOUT_SECONDS } from "../../infrastructure/daemon/launchd_job.ts";
 import { DEFAULT_CONTINUATION_SWEEP_INTERVAL_MS } from "../../serve/continuation_sweep_service.ts";
 import { normalizeAdvertiseAddress } from "../../domain/datastore_v3/serve_leader.ts";
@@ -232,6 +233,12 @@ export function collectServeExtraArgs(options: AnyOptions): string[] {
   }
   if (options.trustProxy) {
     args.push("--trust-proxy");
+  }
+  if (
+    options.trustedProxyHops !== undefined &&
+    options.trustedProxyHops !== DEFAULT_TRUSTED_PROXY_HOPS
+  ) {
+    args.push("--trusted-proxy-hops", String(options.trustedProxyHops));
   }
   if (options.wsIdleTimeout) {
     args.push("--ws-idle-timeout", options.wsIdleTimeout as string);
@@ -634,6 +641,18 @@ export function resolveServeStartupSettings(
     );
   }
   const tlsEnabled = Boolean(certFile && keyFile);
+  if (
+    !Number.isInteger(merged.trustedProxyHops) || merged.trustedProxyHops < 1
+  ) {
+    throw new UserError(
+      `--trusted-proxy-hops must be an integer of at least 1, got ${merged.trustedProxyHops}`,
+    );
+  }
+  if (merged.trustedProxyHops > 1 && !merged.trustProxy) {
+    throw new UserError(
+      "--trusted-proxy-hops counts the proxies --trust-proxy trusts; set trust-proxy as well, or remove trusted-proxy-hops",
+    );
+  }
   const ownerAddress = merged.address === undefined
     ? undefined
     : normalizeOwnerAddress(merged.address);

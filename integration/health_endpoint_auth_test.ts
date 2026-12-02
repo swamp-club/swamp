@@ -116,7 +116,6 @@ Deno.test("health endpoint auth: a valid token without grants reads health with 
       repoDir,
       repoContext,
       policySnapshotLoader: denyAll(),
-      trustProxy: false,
     };
     const request = (path: string) =>
       new Request(`http://localhost${path}`, {

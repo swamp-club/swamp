@@ -21,6 +21,7 @@ import { isAbsolute, relative, resolve, SEPARATOR } from "@std/path";
 import { parse as parseYaml } from "@std/yaml";
 import { z } from "zod";
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
+import { DEFAULT_TRUSTED_PROXY_HOPS } from "../client_address.ts";
 import type { ListenerProtocol } from "./forwarding_headers.ts";
 import { HOST_CONFIG_FILE, type HostLayout } from "./host_layout.ts";
 import { hostedWorkspaceAddress } from "./workspace_path.ts";
@@ -45,6 +46,7 @@ const HostYamlSchema = z.object({
   address: z.string().min(1),
   root: z.string().min(1).optional(),
   "trust-proxy": z.boolean().optional(),
+  "trusted-proxy-hops": z.number().int().min(1).optional(),
   "allow-unauthenticated-behind-proxy": z.boolean().optional(),
   "oauth-client": z.object({
     id: z.string().min(1),
@@ -72,6 +74,7 @@ export class HostConfig {
     readonly address: string,
     readonly root: string | null,
     readonly trustProxy: boolean,
+    readonly trustedProxyHops: number,
     readonly allowUnauthenticatedBehindProxy: boolean,
     readonly oauthClient: HostOAuthClient | null,
   ) {}
@@ -140,6 +143,13 @@ export class HostConfig {
     }
 
     const trustProxy = yaml["trust-proxy"] ?? false;
+    const trustedProxyHops = yaml["trusted-proxy-hops"] ??
+      DEFAULT_TRUSTED_PROXY_HOPS;
+    if (trustedProxyHops > 1 && !trustProxy) {
+      throw invalid(
+        "trusted-proxy-hops counts the proxies trust-proxy trusts; set trust-proxy: true as well, or remove trusted-proxy-hops",
+      );
+    }
     const allowBehindProxy = yaml["allow-unauthenticated-behind-proxy"] ??
       false;
     if (
@@ -164,6 +174,7 @@ export class HostConfig {
       address,
       root,
       trustProxy,
+      trustedProxyHops,
       allowBehindProxy,
       oauthClient,
     );

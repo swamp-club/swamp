@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { getLogger } from "@logtape/logtape";
+import { DEFAULT_TRUSTED_PROXY_HOPS } from "../client_address.ts";
 import { CHILD_HOSTNAME, childHttpClient } from "./child_client.ts";
 import { createHttpForwarder } from "./forward_http.ts";
 import { hostReply } from "./host_reply.ts";
@@ -52,6 +53,7 @@ export interface WorkspaceRouterOptions {
   readonly directory: WorkspaceDirectory;
   readonly protocol: ListenerProtocol;
   readonly trustProxy: boolean;
+  readonly trustedProxyHops?: number;
   /** the dashboard session cookie a workspace's serve reads, from its address */
   readonly sessionCookieName: (workspace: string) => string;
   /** aborting it ends every forwarded stream and relayed socket */
@@ -249,6 +251,8 @@ export function createWorkspaceRouter(
         peer: info.remoteAddr.hostname,
         protocol: options.protocol,
         trustProxy: options.trustProxy,
+        trustedProxyHops: options.trustedProxyHops ??
+          DEFAULT_TRUSTED_PROXY_HOPS,
         removedPrefix: match.kind === "workspace"
           ? `/w/${match.name}`
           : undefined,

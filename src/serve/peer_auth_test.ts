@@ -331,16 +331,20 @@ Deno.test("TeamPeerKey.current: never answers from a throttled read (swamp-club#
   await assertRejects(() => key.current());
 });
 
-Deno.test("requestClientAddress: the socket peer, the first entry behind a trusted proxy, the follower's entry for a verified team forward", () => {
+Deno.test("requestClientAddress: the socket peer, the rightmost entry behind a trusted proxy, the follower's entry for a verified team forward", () => {
   const headers = (extra: Record<string, string> = {}) =>
     new Headers({ "x-forwarded-for": "198.51.100.9, 10.0.0.5", ...extra });
   const verify = (header: string) => header === "swamp-peer.good";
   assertEquals(
-    requestClientAddress(headers(), "10.0.0.2", false, verify),
+    requestClientAddress(headers(), "10.0.0.2", false, 1, verify),
     "10.0.0.2",
   );
   assertEquals(
-    requestClientAddress(headers(), "10.0.0.2", true, verify),
+    requestClientAddress(headers(), "10.0.0.2", true, 1, verify),
+    "10.0.0.5",
+  );
+  assertEquals(
+    requestClientAddress(headers(), "10.0.0.2", true, 2, verify),
     "198.51.100.9",
   );
   assertEquals(
@@ -348,6 +352,7 @@ Deno.test("requestClientAddress: the socket peer, the first entry behind a trust
       headers({ [TEAM_PEER_HEADER]: "swamp-peer.good" }),
       "10.0.0.2",
       false,
+      1,
       verify,
     ),
     "10.0.0.5",
@@ -358,10 +363,39 @@ Deno.test("requestClientAddress: the socket peer, the first entry behind a trust
       headers({ [TEAM_PEER_HEADER]: "swamp-peer.forged" }),
       "10.0.0.2",
       false,
+      1,
       verify,
     ),
     "10.0.0.2",
   );
+});
+
+Deno.test("requestClientAddress: a verified team forward reads the follower's entry even when this node trusts its proxy", () => {
+  const verify = (header: string) => header === "swamp-peer.good";
+  const forwarded = new Headers({
+    "x-forwarded-for": "203.0.113.66, 192.0.2.10, 198.51.100.4",
+    [TEAM_PEER_HEADER]: "swamp-peer.good",
+  });
+  assertEquals(
+    requestClientAddress(forwarded, "10.0.0.2", true, 2, verify),
+    "198.51.100.4",
+  );
+});
+
+Deno.test("requestClientAddress: behind a trusted proxy a client's own entries never choose the address", () => {
+  const verify = () => false;
+  for (const sent of ["203.0.113.66", "203.0.113.67", "a, b, c"]) {
+    assertEquals(
+      requestClientAddress(
+        new Headers({ "x-forwarded-for": `${sent}, 192.0.2.10` }),
+        "10.0.0.2",
+        true,
+        1,
+        verify,
+      ),
+      "192.0.2.10",
+    );
+  }
 });
 
 Deno.test("withoutTeamPeerHeader: drops the team's peer token and keeps the rest of the request (swamp-club#4148)", async () => {
