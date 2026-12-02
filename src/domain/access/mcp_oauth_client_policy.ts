@@ -279,12 +279,6 @@ export class McpOAuthClientPolicy {
     return this.entries.find((e) => e.name === name);
   }
 
-  holdsIntegration(integrationId: string): boolean {
-    return this.entries.some((e) =>
-      mcpOAuthIntegrationId(e.name) === integrationId
-    );
-  }
-
   ceilingOf(entry: McpOAuthClientEntry): Ceiling {
     return entry.ceiling ?? this.defaultCeiling;
   }
@@ -439,7 +433,16 @@ function withTenantRedirects(
       );
     }
     if (tenant.documentFor !== undefined) {
-      documents.push(tenant.documentFor(id));
+      const document = tenant.documentFor(id);
+      const owner = BUILT_IN_ENTRIES.find((e) =>
+        e.clientIds.includes(document)
+      );
+      if (owner !== undefined) {
+        throw new Error(
+          `${key}: "${redirect}" would claim ${owner.displayName}'s document ${document}`,
+        );
+      }
+      documents.push(document);
     }
   }
   return {

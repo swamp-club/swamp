@@ -44,7 +44,7 @@ export function mcpOAuthHostWarning(options: {
 }
 
 export const MCP_OAUTH_NO_CLIENTS_WARNING =
-  'No app can sign in to /mcp: mcp-oauth.clients in .swamp/serve.yaml lists none. Add each app members use, such as "- builtin: claude", then run swamp serve reload';
+  'No app can sign in to /mcp: mcp-oauth.clients in serve.yaml lists none. Add each app members use, such as "- builtin: claude", then run swamp serve reload';
 
 /** what the MCP client allowlist lets in that the operator should know */
 export function mcpOAuthClientWarnings(options: {
@@ -57,6 +57,6 @@ export function mcpOAuthClientWarnings(options: {
     return [MCP_OAUTH_NO_CLIENTS_WARNING];
   }
   return options.policy.wildcardPatterns().map(({ entry, pattern }) =>
-    `mcp-oauth.clients entry "${entry}" allows "${pattern}": its * stands for any value of that path segment, which can name another tenant's app; list the exact URLs instead`
+    `mcp-oauth.clients entry "${entry}" allows "${pattern}": its * stands for any value there, which can name another tenant's app; list the exact URLs instead`
   );
 }

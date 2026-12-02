@@ -6816,7 +6816,9 @@ export const serveCommand = new Command()
     let mcpEnabled = merged.mcp;
     let mcpOAuthPolicy = McpOAuthClientPolicy.parse(merged.mcpOAuth);
     let applyMcpOAuthPolicy = (): Promise<void> => Promise.resolve();
-    let warnMcpOAuthClients = (): void => {};
+    let warnMcpOAuthClients = (
+      _settings: { readonly mcp: boolean; readonly mcpOAuth?: unknown },
+    ): void => {};
     const serverStartedAt = Date.now();
     setTokenRefusalNodeState(() => ({
       uptimeSeconds: Math.round((Date.now() - serverStartedAt) / 1000),
@@ -7230,12 +7232,12 @@ export const serveCommand = new Command()
           const refusal = mcpSettingRefusal(merged.mcp, authConfig.mode);
           if (refusal !== null) logger.warn("{warning}", { warning: refusal });
           mcpEnabled = refusal === null && merged.mcp;
-          warnMcpOAuthClients();
+          warnMcpOAuthClients(merged);
         },
         mcpOAuth: ({ merged }) => {
           // serve.yaml was validated on load, so this parse does not refuse
           mcpOAuthPolicy = McpOAuthClientPolicy.parse(merged.mcpOAuth);
-          warnMcpOAuthClients();
+          warnMcpOAuthClients(merged);
         },
         autoResume: appliedByOverlay,
         wsIdleTimeout: ({ startup }) => {
@@ -7582,17 +7584,20 @@ export const serveCommand = new Command()
       ? splitWorkspaceAddress(ownerAddress)
       : null;
     // a workspace under a host's /w/ offers no OAuth, so its list is moot
-    warnMcpOAuthClients = () => {
-      if (hostedAddress !== null) return;
+    // both reload appliers pass the same merged settings; warn once per reload
+    let warnedFor: object | undefined;
+    warnMcpOAuthClients = (settings) => {
+      if (hostedAddress !== null || settings === warnedFor) return;
+      warnedFor = settings;
       for (
         const warning of mcpOAuthClientWarnings({
-          mcp: mcpEnabled,
+          mcp: settings.mcp,
           authMode: authConfig.mode,
-          policy: mcpOAuthPolicy,
+          policy: McpOAuthClientPolicy.parse(settings.mcpOAuth),
         })
       ) logger.warn("{warning}", { warning });
     };
-    warnMcpOAuthClients();
+    warnMcpOAuthClients(merged);
     const mcpOAuthRoute = createMcpOAuthRoute({
       enabled: () => mcpEnabled && authConfig.mode === "oauth",
       policy: () => mcpOAuthPolicy,

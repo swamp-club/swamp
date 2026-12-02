@@ -570,9 +570,9 @@ ending and audit are the delegation rules above.
   no trusted host is set.
 - **Clients.** Only an app on the allowlist, `mcp-oauth.clients` in
   `serve.yaml`, may sign in. There is no default: with no list, or an empty
-  one, no app may, and serve says so at startup, at each reload and in
-  `serve check-config` (only where it offers OAuth: a host's `/w/` workspaces
-  offer none). An entry matches a client ID metadata document URL
+  one, no app may, and serve says so at startup and at each reload (not in a host's
+  `/w/` workspaces, which offer no OAuth). `serve check-config` says so
+  whenever `mcp` is on in auth mode `oauth`. An entry matches a client ID metadata document URL
   (`client-ids`, fetched only when listed: 5 s, 64 KiB, no redirects, cached
   up to 24 h), the redirects a dynamic registration asks for (`redirect-uris`;
   `*` is one path segment, a final `**` any number, a loopback `http` redirect
@@ -598,7 +598,8 @@ ending and audit are the delegation rules above.
     `https://chatgpt.com/oauth/<id>/client.json`) name the connector that gets
     the code, so they are trusted only as listed: `redirect-uris` on the
     `builtin: chatgpt` line takes exact connector redirects, copied from the
-    MCP server's page in ChatGPT, and each admits its matching document.
+    MCP server's page in ChatGPT, and each admits its matching document
+    (refused if that document is another built-in's, as `codex` would be).
   - `gemini`: only the redirects listed in `redirect-uris` on its line, which
     it requires. Each is an exact
     `https://oauth-redirect.googleusercontent.com/r/<id>` or `/a/<id>` URL as
