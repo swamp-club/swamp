@@ -603,7 +603,11 @@ ending and audit are the delegation rules above.
   (at a reload, at startup and on taking the lead), and followers take it by
   replication. Each node checks removal against its own `serve.yaml`, so a
   follower that still lists the entry answers that app's reads until its
-  access token expires (an hour).
+  access token expires (an hour). One limit: when what both ceilings allow
+  needs more than a ceiling's 100 entries, serve can't write it to the
+  integration. It logs an error at each attempt, and an existing sign-in is
+  narrowed to the entry's ceiling only at its next refresh, so its current
+  access token keeps the wider ceiling for up to an hour.
 - **One delegation per sign-in.** The external identity is platform `mcp`, the
   integration, and a random user, so two devices or two members never replace
   each other's sign-in.
