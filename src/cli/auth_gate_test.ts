@@ -1200,3 +1200,125 @@ Deno.test("createGatePassKeeper: stop clears the timer and waits for a check in 
     assertEquals(keeper.current()?.proof, fresh.proof);
   });
 });
+
+const PROOF_SCOPES = ["serve:*", "datastore:*"];
+
+Deno.test("runAuthGate: a file proof pass with no network call carries the proof's scopes", async () => {
+  await withHarness(async (h) => {
+    await saveProof(
+      h,
+      await mintTestProof(h.key, API_KEY, {
+        iat: NOW - DAY,
+        exp: NOW + DAY,
+        scopes: PROOF_SCOPES,
+      }),
+    );
+    const outcome = await runAuthGate(h.deps());
+    assert(outcome.kind === "pass");
+    assertEquals(h.calls.length, 0);
+    assertEquals(outcome.proofScopes, PROOF_SCOPES);
+  });
+});
+
+Deno.test("runAuthGate: a signin token pass inside its hour carries the token's scopes", async () => {
+  await withHarness(
+    async (h) => {
+      await cacheTestKey(h);
+      await runAuthGate(h.deps({ answer: verifiedWith() }));
+      const outcome = await runAuthGate(h.deps({ now: NOW + 60 * 59 }));
+      assert(outcome.kind === "pass");
+      assertEquals(h.calls.length, 1);
+      assertEquals(outcome.proofScopes, PROOF_SCOPES);
+    },
+    async (key) =>
+      toSigninToken(
+        await mintTestProof(key, API_KEY, {
+          iat: NOW - 90 * DAY,
+          scopes: PROOF_SCOPES,
+        }),
+      ),
+  );
+});
+
+Deno.test("runAuthGate: an offline pass on a valid proof carries the proof's scopes", async () => {
+  await withHarness(
+    async (h) => {
+      await cacheTestKey(h);
+      const outcome = await runAuthGate(
+        h.deps({ answer: { outcome: { kind: "unreachable", reason: "dns" } } }),
+      );
+      assert(outcome.kind === "pass");
+      assertEquals(outcome.authMode, "offline");
+      assertEquals(outcome.proofScopes, PROOF_SCOPES);
+    },
+    async (key) =>
+      toSigninToken(
+        await mintTestProof(key, API_KEY, {
+          iat: NOW - 90 * DAY,
+          scopes: PROOF_SCOPES,
+        }),
+      ),
+  );
+});
+
+Deno.test("runAuthGate: a verified pass carries the proof's scopes beside the live answer", async () => {
+  await withHarness(
+    async (h) => {
+      await cacheTestKey(h);
+      const outcome = await runAuthGate(h.deps({ answer: verifiedWith() }));
+      assert(outcome.kind === "pass");
+      assertEquals(outcome.liveResponse?.username, "u");
+      assertEquals(outcome.proofScopes, PROOF_SCOPES);
+    },
+    async (key) =>
+      toSigninToken(
+        await mintTestProof(key, API_KEY, {
+          iat: NOW - 90 * DAY,
+          scopes: PROOF_SCOPES,
+        }),
+      ),
+  );
+});
+
+Deno.test("runAuthGate: a fail-open pass with no proof carries no scopes", async () => {
+  await withHarness(async (h) => {
+    const outcome = await runAuthGate(
+      h.deps({ answer: { outcome: { kind: "server_error", status: 503 } } }),
+    );
+    assert(outcome.kind === "pass");
+    assertEquals(outcome.authMode, "offline");
+    assertEquals(outcome.proofScopes, undefined);
+  });
+});
+
+Deno.test("runAuthGate: a nested pass carries no scopes", async () => {
+  await withHarness(async (h) => {
+    await cacheTestKey(h);
+    const parentProof = await mintTestProof(h.key, "parent_key", {
+      iat: NOW - DAY,
+      exp: NOW + 13 * DAY,
+      scopes: PROOF_SCOPES,
+    });
+    const outcome = await runAuthGate(
+      h.deps({ credential: null, nested: nestedFrom(parentProof) }),
+    );
+    assert(outcome.kind === "pass");
+    assertEquals(outcome.proofScopes, undefined);
+  });
+});
+
+Deno.test("runAuthGate: a proof for another key lends no scopes", async () => {
+  await withHarness(async (h) => {
+    await saveProof(
+      h,
+      await mintTestProof(h.key, "swamp_some_other_key", {
+        iat: NOW - DAY,
+        exp: NOW + DAY,
+        scopes: PROOF_SCOPES,
+      }),
+    );
+    const outcome = await runAuthGate(h.deps({ answer: verifiedWith() }));
+    assert(outcome.kind === "pass");
+    assertEquals(outcome.proofScopes, undefined);
+  });
+});

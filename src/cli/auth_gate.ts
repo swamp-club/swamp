@@ -144,6 +144,8 @@ export type AuthGateOutcome =
      * proof, else the one this run inherited; never a signin-token proof.
      */
     readonly handoff?: GateHandoff;
+    /** the scopes signed into the valid proof this key passed on */
+    readonly proofScopes?: readonly string[];
   }
   | { readonly kind: "block"; readonly reason: BlockReason };
 
@@ -156,6 +158,7 @@ interface ProofAssessment {
    */
   readonly handoffProof?: GateHandoff;
   readonly fileProofIsActiveKeys: boolean;
+  readonly scopes?: readonly string[];
 }
 
 /**
@@ -195,6 +198,7 @@ async function assessProofs(
         fileProofIsActiveKeys: source === "file"
           ? true
           : fileMatches(candidates, activeFpr),
+        scopes: payload.scopes,
       };
     }
     if (
@@ -356,6 +360,7 @@ export async function runAuthGate(
       authMode: before.authMode,
       refresh,
       handoff: assessment.handoffProof,
+      proofScopes: assessment.scopes,
     };
   }
 
@@ -390,6 +395,7 @@ export async function runAuthGate(
     authMode: decision.authMode,
     liveResponse,
     handoff: liveProof(liveResponse) ?? assessment.handoffProof,
+    proofScopes: assessment.scopes,
     warning: decision.authMode === "offline"
       ? offlineWarning(
         result.outcome.kind,
