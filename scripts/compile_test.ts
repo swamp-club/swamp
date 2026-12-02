@@ -660,7 +660,7 @@ Deno.test("bundleArgs: bundles main.ts with code splitting, kept names and linke
   ]);
 });
 
-Deno.test("sourceMapIncludes: includes only the map files, in sorted order", () => {
+Deno.test("sourceMapIncludes: includes the bundle dir once when it holds maps", () => {
   assertEquals(
     sourceMapIncludes("out", [
       "main.js",
@@ -669,15 +669,17 @@ Deno.test("sourceMapIncludes: includes only the map files, in sorted order", () 
       "chunk-B.js",
       "chunk-A.js.map",
     ]),
-    [
-      "--include",
-      join("out", "chunk-A.js.map"),
-      "--include",
-      join("out", "chunk-B.js.map"),
-      "--include",
-      join("out", "main.js.map"),
-    ],
+    ["--include", "out"],
   );
+  assertEquals(sourceMapIncludes("out", ["main.js", "chunk-A.js"]), []);
+});
+
+Deno.test("sourceMapIncludes: the include stays the same length however many maps the bundle holds", () => {
+  const maps = Array.from({ length: 5000 }, (_, i) => `chunk-${i}.js.map`);
+  assertEquals(sourceMapIncludes(join("build", "bundle"), maps), [
+    "--include",
+    join("build", "bundle"),
+  ]);
 });
 
 const UNBUNDLED_ARGS = [

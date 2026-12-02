@@ -401,15 +401,15 @@ export function bundleArgs(
   ];
 }
 
-// Deno applies a linked map only when it is included
+// Deno applies a linked map only when it is included; one flag per map
+// outgrows Windows' 32767-character command line
 export function sourceMapIncludes(
   outDir: string,
   fileNames: readonly string[],
 ): string[] {
-  return fileNames
-    .filter((name) => name.endsWith(".map"))
-    .sort()
-    .flatMap((name) => ["--include", join(outDir, name)]);
+  return fileNames.some((name) => name.endsWith(".map"))
+    ? ["--include", outDir]
+    : [];
 }
 
 export interface StampedBuildSteps {
