@@ -22,16 +22,24 @@ import type {
   NotSentReason,
   PlannedItem,
   PromotionAction,
+  PromotionPlan,
+  SendRefusal,
 } from "../../domain/promotion/promotion_plan.ts";
 import { drawPromotionPlan } from "../../domain/promotion/promotion_plan.ts";
 import type { PromotionItemKind } from "../../domain/promotion/promotion_item.ts";
 import type { PromotionState } from "../../domain/promotion/promotion_diff.ts";
 import {
+  type PendingPause,
+  PromotionRecord,
+  type PromotionRecordKey,
   promotionRecordKey,
   type PromotionRecordRead,
   type PromotionRecordRepository,
 } from "../../domain/promotion/promotion_record.ts";
-import { promotionTarget } from "../../domain/promotion/promotion_target.ts";
+import {
+  type PromotionTarget,
+  promotionTarget,
+} from "../../domain/promotion/promotion_target.ts";
 import type {
   StepReference,
   UnresolvedStepReference,
@@ -53,13 +61,25 @@ import {
   workspaceNotFound,
 } from "./deps.ts";
 import {
+  dropPauses,
+  type PromotionRecordWriter,
+  type SettledPause,
+  settlePendingPauses,
+} from "./promotion_pauses.ts";
+import {
+  type PromotionSendResult,
+  type PromotionStop,
+  sendPromotion,
+  type SentItem,
+} from "./promotion_send.ts";
+import {
   type PromotionHost,
   type PromotionHostedWorkspace,
   PromotionRefusedError,
+  type PromotionServer,
 } from "./promotion_server.ts";
 import {
   type PromotionServerItems,
-  type PromotionServerReader,
   readPromotionServer,
   type UnreadableServerItem,
 } from "./read_promotion_server.ts";
@@ -78,13 +98,15 @@ export interface LocalCopyReport {
 }
 
 export interface WorkspacePromoteDeps {
-  readonly records: Pick<PromotionRecordRepository, "find">;
+  readonly records: PromotionRecordRepository;
   readonly collect: () => Promise<PromotionCollectionResult>;
   readonly compareLocalCopy: () => Promise<LocalCopyReport>;
   readonly host: PromotionHost;
-  readonly openServer: (
-    workspaceAddress: string,
-  ) => PromotionServerReader & { close(): Promise<void> };
+  readonly openServer: (workspaceAddress: string) => PromotionServer;
+  /** asked once the plan was shown, and only when something would be sent */
+  readonly confirm: () => Promise<boolean>;
+  /** the key names of a vault of the workspace, never a value */
+  readonly localVaultKeys: (vault: string) => Promise<readonly string[]>;
 }
 
 export interface WorkspacePromoteInput {
@@ -95,8 +117,17 @@ export interface WorkspacePromoteInput {
   readonly serverAddress: string;
   /** the flags the commands it names need to reach the host */
   readonly commandTarget: string;
+  /** the same for a server of another address */
+  readonly commandTargetOf: (address: string) => string;
   readonly requestedName?: string;
   readonly existing: boolean;
+  readonly dryRun: boolean;
+  /** answers for the person asked */
+  readonly yes: boolean;
+  /** item keys */
+  readonly send: readonly string[];
+  /** names of workflows */
+  readonly dropPauses: readonly string[];
 }
 
 /** where a reference is, without its text, which an expression can fill with anything */
@@ -131,8 +162,7 @@ export interface PromotedItem {
   readonly incomparable: IncomparableItem | null;
 }
 
-export interface WorkspacePromoteData {
-  readonly dryRun: true;
+export interface PromotePlanData {
   readonly workspace: string;
   readonly server: string;
   readonly serverName: string;
@@ -144,9 +174,51 @@ export interface WorkspacePromoteData {
   readonly reloadMayFollow: boolean;
   /** names of extensions whose copy on the server would be replaced */
   readonly replacedExtensions: readonly string[];
+  /** when there is one, nothing is sent */
+  readonly refusedSends: readonly SendRefusal[];
+  /** workflows whose schedule an earlier promote sent and is not known to have paused */
+  readonly pendingPauses: readonly string[];
+}
+
+export interface VaultKeysMissing {
+  readonly vault: string;
+  /** names the workspace's vault has and the server's lacks */
+  readonly keys: readonly string[];
+}
+
+export interface PromoteOutcome {
+  /** the person asked said no */
+  readonly declined: boolean;
+  readonly sent: readonly SentItem[];
+  readonly newerThere: readonly string[];
+  readonly reloadRefused: string | null;
+  readonly stopped: PromotionStop | null;
+  readonly settledPauses: readonly SettledPause[];
+  readonly droppedPauses: readonly string[];
+  /** workflows whose pending pause went with a record this promote replaced */
+  readonly lostPauses: readonly string[];
+  readonly missingVaultKeys: readonly VaultKeysMissing[];
+  /** vaults whose keys one side could not list */
+  readonly uncheckedVaults: readonly string[];
+}
+
+export type WorkspacePromoteData =
+  & PromotePlanData
+  & ({ readonly dryRun: true } | ({ readonly dryRun: false } & PromoteOutcome));
+
+/** whether a change of the workspace is left that a promote was to send */
+export function promoteFailed(data: WorkspacePromoteData): boolean {
+  if (data.refusedSends.length > 0) return true;
+  if (data.dryRun || data.declined) return false;
+  return data.stopped !== null || data.newerThere.length > 0 ||
+    data.items.some(({ unsentChange }) => unsentChange);
 }
 
 export type WorkspacePromoteEvent =
+  /** shown before anything is sent, and before the person is asked */
+  | { kind: "planned"; data: PromotePlanData }
+  /** pauses that are no longer recorded anywhere */
+  | { kind: "pauses_lost"; workflows: readonly string[] }
   | { kind: "completed"; data: WorkspacePromoteData }
   | { kind: "error"; error: SwampError };
 
@@ -169,7 +241,7 @@ export async function promotedWorkspaceFolder(
   );
 }
 
-/** draws the plan of a promote and sends nothing that writes */
+/** draws the plan of a promote, and sends it unless it is a dry run */
 export async function* workspacePromote(
   ctx: LibSwampContext,
   deps: WorkspacePromoteDeps,
@@ -182,10 +254,7 @@ export async function* workspacePromote(
       try {
         ctx.logger
           .debug`Planning the promotion of workspace ${input.workspace}`;
-        yield {
-          kind: "completed" as const,
-          data: await planPromotion(deps, input),
-        };
+        yield* promote(deps, input);
       } catch (error) {
         yield workspaceErrorEvent(error);
       }
@@ -193,35 +262,40 @@ export async function* workspacePromote(
   );
 }
 
-async function planPromotion(
+/** what the workspace's own machine says, before any request */
+interface HereSide {
+  readonly record: PromotionRecordRead;
+  readonly target: PromotionTarget;
+  readonly collection: PromotionCollection;
+  readonly localCopy: LocalCopyReport;
+}
+
+interface Drawn {
+  readonly here: HereSide;
+  readonly onServer: PromotionServerItems;
+  readonly plan: PromotionPlan;
+}
+
+async function* promote(
   deps: WorkspacePromoteDeps,
   input: WorkspacePromoteInput,
-): Promise<WorkspacePromoteData> {
+): AsyncGenerator<WorkspacePromoteEvent> {
   const workspace = parseWorkspaceNameWithCode(input.workspace);
-  const { serverAddress, repoId, requestedName } = input;
-  const record: PromotionRecordRead = repoId === undefined
-    ? { kind: "absent" }
-    : await deps.records.find(
-      promotionRecordKey(workspace, serverAddress),
-      repoId,
-    );
-  const target = promotionTarget({
-    workspace,
-    record,
-    ...(requestedName === undefined ? {} : { requestedName }),
-  });
+  const { serverAddress, dryRun } = input;
+  const repoId = dryRun ? input.repoId : requireRepoId(input.repoId, workspace);
+  const key = promotionRecordKey(workspace, serverAddress);
+  const droppedPauses = await dropRecordedPauses(deps, input, key);
 
-  const collected = await deps.collect();
-  if (!collected.ok) throw workspaceRefused(workspace, collected.refusals);
-  const { collection } = collected;
-  const localCopy = await deps.compareLocalCopy();
+  const here = await readHere(deps, input, workspace);
+  if (!dryRun) requireCurrentCopy(here.localCopy, workspace);
 
+  const { target } = here;
   const { serverName } = target;
   const hosted = await lookAtWorkspace(deps.host, serverName, input);
   if (target.needsExisting && !input.existing) {
     throw new UserError(
       `The server already has a workspace "${serverName}", and nothing records that this one was promoted to it. If it is yours, pass --existing; otherwise give another name with --name.${
-        record.kind === "other_repo"
+        here.record.kind === "other_repo"
           ? " A record of an earlier repository of this workspace's name was found and not used."
           : ""
       }`,
@@ -233,20 +307,181 @@ async function planPromotion(
 
   const address = hostedWorkspaceAddress(serverAddress, serverName);
   const server = deps.openServer(address);
-  let onServer: PromotionServerItems;
   try {
-    onServer = await readPromotionServer(
+    if (dryRun) {
+      const drawn = await draw(server, here, input.send);
+      yield {
+        kind: "completed",
+        data: {
+          dryRun,
+          ...planData(drawn, input, address, pendingOf(here)),
+        },
+      };
+      return;
+    }
+    if (repoId === undefined) throw new Error("A send has a repoId");
+    const writer: PromotionRecordWriter = {
+      update: (change) => deps.records.update(key, repoId, change),
+    };
+    const pauseReason =
+      `sent by 'swamp workspace promote ${workspace}' with a schedule the server did not have`;
+    const settledPauses = await settlePendingPauses(
       server,
-      new Set([
-        ...collection.local.items.map(({ key }) => key),
-        ...collection.local.held.keys(),
-        ...target.sent.keys(),
-      ]),
+      writer,
+      pendingOf(here),
+      pauseReason,
     );
+    const first = await draw(server, here, input.send);
+    const kept = settledPauses.filter(({ outcome }) => outcome === "kept")
+      .map(({ workflow }) => workflow);
+    const planned = planData(
+      first,
+      input,
+      address,
+      pendingOf(here).filter(({ workflow }) => kept.includes(workflow)),
+    );
+    const outcome: PromoteOutcome = {
+      declined: false,
+      sent: [],
+      newerThere: [],
+      reloadRefused: null,
+      stopped: null,
+      settledPauses,
+      droppedPauses,
+      lostPauses: [],
+      missingVaultKeys: [],
+      uncheckedVaults: [],
+    };
+    yield { kind: "planned", data: planned };
+    const ended = (
+      changes: Partial<PromoteOutcome>,
+    ): WorkspacePromoteEvent => ({
+      kind: "completed",
+      data: { dryRun: false, ...planned, ...outcome, ...changes },
+    });
+    if (planned.refusedSends.length > 0) {
+      yield ended({});
+      return;
+    }
+
+    let drawn = first;
+    if (first.plan.items.some(({ action }) => action !== "none")) {
+      if (!input.yes) {
+        // the connection could be lost, or its token lapse, while the person decides
+        await server.close();
+        if (!await deps.confirm()) {
+          yield ended({ declined: true });
+          return;
+        }
+      }
+      drawn = await drawAgain(deps, input, server, first, workspace);
+    }
+
+    const begins = target.needsExisting;
+    let lostPauses: readonly string[] = [];
+    if (begins) {
+      const replaced = await deps.records.start(
+        PromotionRecord.start({ ...key, repoId, serverName }),
+      );
+      lostPauses = (replaced?.pendingPauses ?? []).map(({ workflow }) =>
+        workflow
+      );
+      if (lostPauses.length > 0) {
+        yield { kind: "pauses_lost", workflows: lostPauses };
+      }
+    }
+    const { collection } = drawn.here;
+    const result: PromotionSendResult = await sendPromotion({
+      server,
+      record: writer,
+      plan: drawn.plan,
+      items: collection.local.items,
+      channels: collection.channels,
+      sentBefore: begins ? undefined : target.sent,
+      pauseReason,
+      reloadCommand: `swamp serve reload${input.commandTargetOf(address)}`,
+    });
+    yield ended({
+      ...result,
+      lostPauses,
+      ...(result.stopped === null
+        ? await compareVaultKeys(deps, server, drawn, result)
+        : {}),
+    });
   } finally {
     await server.close();
   }
+}
 
+function requireRepoId(repoId: string | undefined, workspace: string): string {
+  if (repoId !== undefined && repoId !== "") return repoId;
+  throw new UserError(
+    `Workspace "${workspace}" has no repoId in its .swamp.yaml, so what is sent could not be recorded, and nothing was sent.`,
+    "no_repo_id",
+  );
+}
+
+const FILES_NAMED = 10;
+
+function requireCurrentCopy(
+  { differing, missing }: LocalCopyReport,
+  workspace: string,
+): void {
+  const files = [...differing, ...missing];
+  if (files.length === 0) return;
+  const named = files.slice(0, FILES_NAMED).map((file) => `  ${file}`);
+  if (files.length > named.length) {
+    named.push(`  and ${files.length - named.length} more`);
+  }
+  throw new UserError(
+    `The local copy of workspace "${workspace}" differs from its datastore, so nothing was sent:\n${
+      named.join("\n")
+    }\nEach is behind the datastore, or was never published there. Run this with --dry-run to see the ways out.`,
+    "local_copy_differs",
+  );
+}
+
+async function readHere(
+  deps: WorkspacePromoteDeps,
+  input: WorkspacePromoteInput,
+  workspace: string,
+): Promise<HereSide> {
+  const { repoId, requestedName, serverAddress } = input;
+  const record: PromotionRecordRead = repoId === undefined
+    ? { kind: "absent" }
+    : await deps.records.find(
+      promotionRecordKey(workspace, serverAddress),
+      repoId,
+    );
+  const target = promotionTarget({
+    workspace,
+    record,
+    ...(requestedName === undefined ? {} : { requestedName }),
+  });
+  const collected = await deps.collect();
+  if (!collected.ok) throw workspaceRefused(workspace, collected.refusals);
+  return {
+    record,
+    target,
+    collection: collected.collection,
+    localCopy: await deps.compareLocalCopy(),
+  };
+}
+
+async function draw(
+  server: PromotionServer,
+  here: HereSide,
+  send: readonly string[],
+): Promise<Drawn> {
+  const { collection, target } = here;
+  const onServer = await readPromotionServer(
+    server,
+    new Set([
+      ...collection.local.items.map(({ key }) => key),
+      ...collection.local.held.keys(),
+      ...target.sent.keys(),
+    ]),
+  );
   const plan = drawPromotionPlan({
     local: collection.local,
     sent: target.sent,
@@ -254,22 +489,112 @@ async function planPromotion(
       items: onServer.items,
       unreadable: new Set(onServer.unreadable.keys()),
     },
-    send: new Set(),
+    send: new Set(send),
   });
+  return { here, onServer, plan };
+}
+
+/**
+ * a clean comparison between two equal collections shows that what is sent is
+ * what the datastore holds, so the comparison comes before the collection
+ */
+async function drawAgain(
+  deps: WorkspacePromoteDeps,
+  input: WorkspacePromoteInput,
+  server: PromotionServer,
+  first: Drawn,
+  workspace: string,
+): Promise<Drawn> {
+  requireCurrentCopy(await deps.compareLocalCopy(), workspace);
+  const here = await readHere(
+    { ...deps, compareLocalCopy: () => Promise.resolve(first.here.localCopy) },
+    input,
+    workspace,
+  );
+  const again = await draw(server, here, input.send);
+  const { target } = first.here;
+  if (
+    here.target.serverName !== target.serverName ||
+    here.target.needsExisting !== target.needsExisting ||
+    !again.plan.equals(first.plan)
+  ) {
+    throw new UserError(
+      "The workspace or the server changed after the plan was drawn, so nothing was sent. Run this again to see the plan.",
+      "plan_changed",
+    );
+  }
+  return again;
+}
+
+function pendingOf({ record, target }: HereSide): readonly PendingPause[] {
+  // those of another server workspace are not this one's to settle
+  return record.kind === "found" && !target.needsExisting
+    ? record.record.pendingPauses
+    : [];
+}
+
+async function dropRecordedPauses(
+  { records }: WorkspacePromoteDeps,
+  { repoId, dropPauses: names }: WorkspacePromoteInput,
+  key: PromotionRecordKey,
+): Promise<readonly string[]> {
+  if (names.length === 0 || repoId === undefined) return [];
+  const unique = [...new Set(names)];
+  await records.update(key, repoId, (record) => dropPauses(record, unique));
+  return unique;
+}
+
+async function compareVaultKeys(
+  { localVaultKeys }: WorkspacePromoteDeps,
+  server: PromotionServer,
+  { here, plan, onServer }: Drawn,
+  { sent }: PromotionSendResult,
+): Promise<Pick<PromoteOutcome, "missingVaultKeys" | "uncheckedVaults">> {
+  const missingVaultKeys: VaultKeysMissing[] = [];
+  const uncheckedVaults: string[] = [];
+  const there = new Set([
+    ...sent.map(({ key }) => key),
+    ...onServer.items.map(({ key }) => key),
+    ...onServer.unreadable.keys(),
+  ]);
+  const vaults = plan.items.filter(({ key, kind, localDigest }) =>
+    kind === "vault" && there.has(key) &&
+    (localDigest !== undefined || here.collection.local.held.has(key))
+  );
+  for (const { name } of vaults) {
+    try {
+      const held = new Set(await server.listVaultKeys(name));
+      const keys = (await localVaultKeys(name)).filter((key) => !held.has(key));
+      if (keys.length > 0) missingVaultKeys.push({ vault: name, keys });
+    } catch {
+      // a provider's error can name anything, and everything was already sent
+      uncheckedVaults.push(name);
+    }
+  }
+  return { missingVaultKeys, uncheckedVaults };
+}
+
+function planData(
+  { here, onServer, plan }: Drawn,
+  { workspace, serverAddress }: WorkspacePromoteInput,
+  address: string,
+  pending: readonly PendingPause[],
+): PromotePlanData {
   const pulls = plan.items.filter(({ action }) => action === "pull");
   return {
-    dryRun: true,
     workspace,
     server: serverAddress,
-    serverName,
+    serverName: here.target.serverName,
     address,
-    record: record.kind,
-    localCopy,
-    items: plan.items.map((item) => described(item, collection, onServer)),
+    record: here.record.kind,
+    localCopy: here.localCopy,
+    items: plan.items.map((item) => described(item, here.collection, onServer)),
     reloadMayFollow: pulls.length > 0,
     replacedExtensions: pulls
       .filter(({ serverDigest }) => serverDigest !== undefined)
       .map(({ name }) => name),
+    refusedSends: plan.refusedSends,
+    pendingPauses: pending.map(({ workflow }) => workflow),
   };
 }
 

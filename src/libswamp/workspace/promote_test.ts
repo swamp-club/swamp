@@ -17,14 +17,18 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { join } from "@std/path";
 import { UserError } from "../../domain/errors.ts";
-import { ItemDigest } from "../../domain/promotion/item_digest.ts";
 import { PromotionItem } from "../../domain/promotion/promotion_item.ts";
-import {
+import type {
   PromotionRecord,
-  type PromotionRecordRead,
+  PromotionRecordRead,
 } from "../../domain/promotion/promotion_record.ts";
 import { assertErrors, collect } from "../testing.ts";
 import type {
@@ -34,33 +38,31 @@ import type {
 import {
   type LocalCopyReport,
   promotedWorkspaceFolder,
+  promoteFailed,
   workspacePromote,
   type WorkspacePromoteData,
   type WorkspacePromoteDeps,
+  type WorkspacePromoteEvent,
   type WorkspacePromoteInput,
 } from "./promote.ts";
 import {
   type PromotionHostedWorkspace,
-  promotionListing,
   PromotionRefusedError,
+  type PromotionServer,
 } from "./promotion_server.ts";
-import type { PromotionServerReader } from "./read_promotion_server.ts";
+import {
+  behavior,
+  FakePromotionServer,
+  startedRecord,
+  vault,
+  workflow,
+} from "./promotion_test_helpers.ts";
 import { workspaceCreate } from "./create.ts";
 import {
   completed,
   ctx,
   withWorkspaceFixture,
 } from "./workspace_test_helpers.ts";
-
-function behavior(name: string, zone: string): PromotionItem {
-  return PromotionItem.behavior("test/dns", {
-    id: crypto.randomUUID(),
-    name,
-    version: 1,
-    tags: {},
-    globalArguments: { zone },
-  });
-}
 
 function collection(
   items: readonly PromotionItem[],
@@ -97,29 +99,55 @@ interface Setup {
   collected?: PromotionCollectionResult;
   hosted?: Partial<PromotionHostedWorkspace> | Error;
   server?: readonly PromotionItem[];
-  reader?: Partial<PromotionServerReader>;
+  reader?: Partial<PromotionServer>;
+  fake?: FakePromotionServer;
+  /** each time the workspace is collected, the last one staying */
+  collections?: readonly PromotionCollectionResult[];
+  copies?: readonly LocalCopyReport[];
+  confirm?: () => boolean;
+  localKeys?: (vault: string) => readonly string[];
+}
+
+function nth<T>(values: readonly T[], i: number): T {
+  return values[Math.min(i, values.length - 1)];
 }
 
 function harness(setup: Setup = {}) {
   const calls: string[] = [];
-  const onServer = setup.server ?? [];
-  const named = (kind: string) => onServer.filter((item) => item.kind === kind);
+  const fake = setup.fake ?? new FakePromotionServer(setup.server);
+  let read: PromotionRecordRead = setup.record ?? { kind: "absent" };
+  const started: PromotionRecord[] = [];
+  let collected = 0;
+  let compared = 0;
   const deps: WorkspacePromoteDeps = {
     records: {
       find: () => {
         calls.push("record");
-        return Promise.resolve(setup.record ?? { kind: "absent" });
+        return Promise.resolve(read);
+      },
+      update: (_key, _repoId, change) => {
+        if (read.kind !== "found") {
+          throw new UserError("no record", "promotion_record_missing");
+        }
+        return Promise.resolve(change(read.record));
+      },
+      start: (record) => {
+        calls.push("start record");
+        started.push(record);
+        const replaced = read.kind === "found" ? read.record : null;
+        read = { kind: "found", record };
+        return Promise.resolve(replaced);
       },
     },
     collect: () => {
       calls.push("collect");
-      return Promise.resolve(
-        setup.collected ?? { ok: true, collection: collection([]) },
-      );
+      const all = setup.collections ??
+        [setup.collected ?? { ok: true, collection: collection([]) }];
+      return Promise.resolve(nth(all, collected++));
     },
     compareLocalCopy: () => {
       calls.push("compare");
-      return Promise.resolve(LOCAL_COPY);
+      return Promise.resolve(nth(setup.copies ?? [LOCAL_COPY], compared++));
     },
     host: {
       getWorkspace: (name) => {
@@ -135,45 +163,20 @@ function harness(setup: Setup = {}) {
     },
     openServer: (address) => {
       calls.push(`open ${address}`);
-      return {
-        listBehaviors: () =>
-          Promise.resolve(
-            promotionListing(
-              named("behavior").map(({ name }) => ({
-                id: name,
-                name,
-                type: "test/dns",
-              })),
-            ),
-          ),
-        listWorkflows: () => Promise.resolve(promotionListing([])),
-        listVaults: () => Promise.resolve(promotionListing([])),
-        listExtensions: () =>
-          Promise.resolve(
-            promotionListing(
-              named("extension").map(({ name, content }) => ({
-                name,
-                version: content.version as string,
-              })),
-            ),
-          ),
-        readBehavior: ({ id, name }) =>
-          Promise.resolve({
-            ok: true,
-            id,
-            item: named("behavior").find((item) => item.name === name)!,
-            computed: [],
-          }),
-        readWorkflow: () => Promise.reject(new Error("none listed")),
-        ...setup.reader,
-        close: () => {
-          calls.push("close server");
-          return Promise.resolve();
-        },
+      fake.close = () => {
+        calls.push("close server");
+        return Promise.resolve();
       };
+      return Object.assign(fake, setup.reader);
     },
+    confirm: () => {
+      calls.push("confirm");
+      return Promise.resolve(setup.confirm?.() ?? true);
+    },
+    localVaultKeys: (vault) =>
+      Promise.resolve().then(() => setup.localKeys?.(vault) ?? []),
   };
-  return { deps, calls };
+  return { deps, calls, fake, started };
 }
 
 function input(
@@ -184,9 +187,23 @@ function input(
     repoId: "repo-1",
     serverAddress: "https://serve.example",
     commandTarget: " --server https://serve.example",
+    commandTargetOf: (address) => ` --server ${address}`,
     existing: true,
+    dryRun: true,
+    yes: false,
+    send: [],
+    dropPauses: [],
     ...overrides,
   };
+}
+
+function completedOf(
+  events: readonly WorkspacePromoteEvent[],
+): WorkspacePromoteData {
+  const last = events.at(-1)!;
+  if (last.kind === "error") throw last.error;
+  if (last.kind !== "completed") throw new Error(`ended with ${last.kind}`);
+  return last.data;
 }
 
 async function completes(
@@ -195,9 +212,7 @@ async function completes(
 ): Promise<WorkspacePromoteData> {
   const { deps } = harness(setup);
   const events = await collect(workspacePromote(ctx, deps, input(overrides)));
-  const last = events.at(-1)!;
-  if (last.kind === "error") throw last.error;
-  return last.data;
+  return completedOf(events);
 }
 
 function refuses(
@@ -211,14 +226,7 @@ function refuses(
 }
 
 function found(sent: readonly PromotionItem[] = []): PromotionRecordRead {
-  const record = PromotionRecord.start({
-    workspace: "edge",
-    serverAddress: "https://serve.example",
-    repoId: "repo-1",
-    serverName: "edge",
-  });
-  for (const item of sent) record.setSent(item, ItemDigest.of(item));
-  return { kind: "found", record };
+  return { kind: "found", record: startedRecord(sent) };
 }
 
 Deno.test("workspacePromote: checks here before it asks the host, and closes the host before the workspace", async () => {
@@ -495,17 +503,6 @@ Deno.test("workspacePromote: a failed listing stops and the server is closed", a
   assertEquals(calls.at(-1), "close server");
 });
 
-Deno.test("workspacePromote: no message names a flag that does not exist yet", async () => {
-  const { message } = await refuses(
-    "already_exists",
-    {},
-    { existing: false },
-  );
-  for (const flag of ["--send", "--yes", "--drop-pause"]) {
-    assertEquals(message.includes(flag), false);
-  }
-});
-
 Deno.test("promotedWorkspaceFolder: the registered folder, while it holds a repo", async () => {
   await withWorkspaceFixture(async (f) => {
     const { path } = await completed(
@@ -568,4 +565,365 @@ Deno.test("workspacePromote: an item held for its type names the type", async ()
   assertEquals(data.items[0].reason, "type_not_loaded");
   assertEquals(data.items[0].unloadedType, "test/dns");
   assertEquals(data.items[0].refusedArguments, []);
+});
+
+const SAME_COPY: LocalCopyReport = {
+  status: "compared",
+  directory: "/cache/config",
+  differing: [],
+  missing: [],
+};
+
+async function sends(
+  setup: Setup,
+  overrides: Partial<WorkspacePromoteInput> = {},
+) {
+  const h = harness({ copies: [SAME_COPY], ...setup });
+  const events = await collect(
+    workspacePromote(ctx, h.deps, input({ dryRun: false, ...overrides })),
+  );
+  return { ...h, events, kinds: events.map(({ kind }) => kind) };
+}
+
+function outcomeOf(events: readonly WorkspacePromoteEvent[]) {
+  const data = completedOf(events);
+  assert(!data.dryRun);
+  return data;
+}
+
+const here = (...items: PromotionItem[]): PromotionCollectionResult => ({
+  ok: true,
+  collection: collection(items),
+});
+
+Deno.test("workspacePromote: a send shows the plan, closes the connection, asks, then reads both sides again in order", async () => {
+  const { calls, kinds, events, fake, started } = await sends({
+    collected: here(behavior("dns", "a")),
+  });
+  assertEquals(calls, [
+    "record",
+    "collect",
+    "compare",
+    "get edge",
+    "close host",
+    "open https://serve.example/w/edge",
+    "close server",
+    "confirm",
+    "compare",
+    "record",
+    "collect",
+    "start record",
+    "close server",
+  ]);
+  assertEquals(kinds, ["planned", "completed"]);
+  const data = outcomeOf(events);
+  assertEquals(data.sent.map(({ key }) => key), ["behavior:dns"]);
+  assertEquals(promoteFailed(data), false);
+  assertEquals(fake.writes, ["create behavior:dns", "edit behavior:dns"]);
+  assertEquals(started[0].sent.size, 1);
+});
+
+Deno.test("workspacePromote: --yes reads again all the same, and is not asked", async () => {
+  const { calls } = await sends(
+    { collected: here(behavior("dns", "a")) },
+    { yes: true },
+  );
+  assertEquals(calls.includes("confirm"), false);
+  assertEquals(calls.filter((call) => call === "compare").length, 2);
+  assertEquals(calls.filter((call) => call === "collect").length, 2);
+});
+
+Deno.test("workspacePromote: a no sends nothing and starts no record", async () => {
+  const { events, fake, started } = await sends({
+    collected: here(behavior("dns", "a")),
+    confirm: () => false,
+  });
+  const data = outcomeOf(events);
+  assertEquals([data.declined, data.sent], [true, []]);
+  assertEquals(promoteFailed(data), false);
+  assertEquals([fake.writes, started], [[], []]);
+});
+
+Deno.test("workspacePromote: a change on either side while the person decides sends nothing", async () => {
+  const dns = behavior("dns", "a");
+  const cases: [string, Setup][] = [
+    ["plan_changed", {
+      collections: [here(dns), here(behavior("dns", "b"))],
+    }],
+    ["plan_changed", {
+      collections: [here(dns), here(dns, behavior("more", "a"))],
+    }],
+    ["local_copy_differs", {
+      collected: here(dns),
+      copies: [SAME_COPY, LOCAL_COPY],
+    }],
+    ["workspace_refused", {
+      collections: [here(dns), {
+        ok: false,
+        refusals: {
+          extensions: [],
+          localCode: { files: ["extensions/models/x.ts"], mounts: [] },
+          duplicated: [],
+        },
+      }],
+    }],
+  ];
+  for (const [code, setup] of cases) {
+    const { events, fake, started } = await sends(setup);
+    const last = events.at(-1)!;
+    assertEquals(last.kind === "error" && last.error.code, code);
+    assertEquals([fake.writes, started], [[], []]);
+  }
+  const fake = new FakePromotionServer();
+  const { events } = await sends({
+    fake,
+    collected: here(dns),
+    confirm: () => {
+      fake.put(behavior("dns", "theirs"));
+      return true;
+    },
+  });
+  const last = events.at(-1)!;
+  assertEquals(last.kind === "error" && last.error.code, "plan_changed");
+  assertEquals(fake.writes, []);
+});
+
+Deno.test("workspacePromote: a server item the workspace does not have may change meanwhile", async () => {
+  const fake = new FakePromotionServer();
+  const { events } = await sends({
+    fake,
+    collected: here(behavior("dns", "a")),
+    confirm: () => {
+      fake.put(behavior("own", "theirs"));
+      return true;
+    },
+  });
+  assertEquals(outcomeOf(events).sent.length, 1);
+});
+
+Deno.test("workspacePromote: a send without a repoId or with a copy that differs is refused before any request", async () => {
+  for (
+    const [code, setup, overrides] of [
+      ["no_repo_id", {}, { repoId: undefined }],
+      ["no_repo_id", {}, { repoId: "" }],
+      ["local_copy_differs", { copies: [LOCAL_COPY] }, {}],
+    ] as const
+  ) {
+    const { calls, events } = await sends(setup, overrides);
+    const last = events.at(-1)!;
+    assert(last.kind === "error");
+    assertEquals(last.error.code, code);
+    assertEquals(calls.some((call) => /^(get|open)/.test(call)), false);
+    if (code === "local_copy_differs") {
+      assertStringIncludes(last.error.message, "workflows/workflow-a.yaml");
+      assertStringIncludes(last.error.message, "--dry-run");
+    }
+  }
+});
+
+Deno.test("workspacePromote: a copy with many differing files names only the first", async () => {
+  const differing = Array.from({ length: 14 }, (_, i) => `models/${i}.yaml`);
+  const { events } = await sends({ copies: [{ ...SAME_COPY, differing }] });
+  const last = events.at(-1)!;
+  assert(last.kind === "error");
+  assertStringIncludes(last.error.message, "and 4 more");
+});
+
+Deno.test("workspacePromote: a copy that could not be compared is sent", async () => {
+  const { events } = await sends({
+    collected: here(behavior("dns", "a")),
+    copies: [{
+      status: "unchecked",
+      directory: null,
+      differing: [],
+      missing: [],
+    }],
+  });
+  assertEquals(outcomeOf(events).sent.length, 1);
+});
+
+Deno.test("workspacePromote: with nothing to send nobody is asked, and what is in sync is recorded", async () => {
+  const same = behavior("same", "a");
+  const { calls, events, started } = await sends({
+    collected: here(same),
+    server: [same],
+  });
+  assertEquals(calls.includes("confirm"), false);
+  assertEquals(outcomeOf(events).sent, []);
+  assertEquals([...started[0].sent.keys()], ["behavior:same"]);
+});
+
+Deno.test("workspacePromote: a refused --send sends nothing and fails, in a dry run too", async () => {
+  for (const dryRun of [true, false]) {
+    const { events, fake, calls } = await sends({
+      collected: here(behavior("dns", "a"), behavior("fine", "a")),
+      server: [behavior("dns", "b")],
+    }, { dryRun, send: ["behavior:fine", "behavior:none"] });
+    const data = completedOf(events);
+    assertEquals(data.refusedSends, [
+      { key: "behavior:fine", reason: "not_sendable_state" },
+      { key: "behavior:none", reason: "unknown_item" },
+    ]);
+    assertEquals(promoteFailed(data), true);
+    assertEquals(fake.writes, []);
+    assertEquals(calls.includes("start record"), false);
+  }
+});
+
+Deno.test("workspacePromote: a change that could not be sent fails, and a notice does not", async () => {
+  const conflict = await sends({
+    collected: here(behavior("dns", "a"), behavior("fine", "a")),
+    server: [behavior("dns", "b")],
+  });
+  const data = outcomeOf(conflict.events);
+  assertEquals(data.sent.map(({ key }) => key), ["behavior:fine"]);
+  assertEquals(promoteFailed(data), true);
+
+  const unloaded = await sends({
+    collected: {
+      ok: true,
+      collection: collection([behavior("dns", "a")], {
+        local: {
+          items: [behavior("dns", "a")],
+          held: new Map([["behavior:dns", "type_not_loaded"]]),
+          dependencies: new Map(),
+        },
+      }),
+    },
+  });
+  assertEquals(promoteFailed(outcomeOf(unloaded.events)), true);
+
+  const old = behavior("dns", "old");
+  const notice = await sends({
+    record: found([old]),
+    collected: here(old),
+    server: [behavior("dns", "theirs")],
+  }, { existing: false });
+  assertEquals(promoteFailed(outcomeOf(notice.events)), false);
+});
+
+Deno.test("workspacePromote: a stop is data that says what was sent, and fails", async () => {
+  const { events } = await sends({
+    collected: here(behavior("a", "a"), behavior("b", "a")),
+    reader: {
+      editBehavior: ({ name }) =>
+        name === "b"
+          ? Promise.reject(new PromotionRefusedError("no", "unauthorized"))
+          : Promise.resolve(),
+    },
+  });
+  const data = outcomeOf(events);
+  assertEquals(data.sent.map(({ key }) => key), ["behavior:a"]);
+  assertEquals(data.stopped?.key, "behavior:b");
+  assertEquals(promoteFailed(data), true);
+});
+
+Deno.test("workspacePromote: another --name starts a record, names the pauses lost with the old one and settles none of them", async () => {
+  const record = startedRecord();
+  record.addPendingPause({ workflow: "nightly", serverWorkflowId: "old" });
+  const { events, started, fake } = await sends({
+    record: { kind: "found", record },
+    collected: here(behavior("dns", "a")),
+  }, { requestedName: "other" });
+  assertEquals(
+    events.filter(({ kind }) => kind === "pauses_lost"),
+    [{ kind: "pauses_lost", workflows: ["nightly"] }],
+  );
+  const data = outcomeOf(events);
+  assertEquals(data.lostPauses, ["nightly"]);
+  assertEquals(data.settledPauses, []);
+  assertEquals(started[0].serverName, "other");
+  assertEquals(fake.calls.includes("readSchedule nightly"), false);
+});
+
+Deno.test("workspacePromote: pending pauses are settled before the diff is shown, and one kept is shown with it", async () => {
+  const nightly = workflow("nightly", { schedule: "0 3 * * *" });
+  for (const kept of [false, true]) {
+    const fake = new FakePromotionServer([nightly]);
+    if (kept) {
+      fake.fail = (call) =>
+        call === "readSchedule nightly" ? "refused" : undefined;
+    }
+    const record = startedRecord([nightly]);
+    record.addPendingPause({
+      workflow: "nightly",
+      serverWorkflowId: fake.idOf("workflow:nightly"),
+    });
+    const { events } = await sends({
+      fake,
+      record: { kind: "found", record },
+      collected: here(nightly),
+    }, { existing: false });
+    const planned = events.find((event) => event.kind === "planned");
+    assert(planned?.kind === "planned");
+    assertEquals(planned.data.pendingPauses, kept ? ["nightly"] : []);
+    assertEquals(
+      outcomeOf(events).settledPauses.map(({ outcome }) => outcome),
+      [kept ? "kept" : "paused"],
+    );
+    assertEquals(
+      fake.calls.indexOf("listSchedules") <
+        fake.calls.indexOf("listExtensions"),
+      true,
+    );
+  }
+});
+
+Deno.test("workspacePromote: a dry run shows pending pauses and settles none", async () => {
+  const record = startedRecord();
+  record.addPendingPause({ workflow: "nightly", serverWorkflowId: "x" });
+  const { events, fake } = await sends(
+    { record: { kind: "found", record } },
+    { dryRun: true, existing: false },
+  );
+  assertEquals(completedOf(events).pendingPauses, ["nightly"]);
+  assertEquals(record.pendingPauses.length, 1);
+  assertEquals(fake.writes, []);
+});
+
+Deno.test("workspacePromote: --drop-pause drops before any request, and refuses one that is not pending", async () => {
+  const record = startedRecord();
+  record.addPendingPause({ workflow: "nightly", serverWorkflowId: "x" });
+  const unknown = await sends(
+    { record: { kind: "found", record } },
+    { dropPauses: ["other"] },
+  );
+  const last = unknown.events.at(-1)!;
+  assertEquals(last.kind === "error" && last.error.code, "pause_not_pending");
+  assertEquals(unknown.calls, []);
+
+  const dropped = await sends(
+    { record: { kind: "found", record } },
+    { dropPauses: ["nightly", "nightly"], existing: false },
+  );
+  assertEquals(outcomeOf(dropped.events).droppedPauses, ["nightly"]);
+  assertEquals(record.pendingPauses, []);
+  assertEquals(dropped.fake.calls.includes("readSchedule nightly"), false);
+});
+
+Deno.test("workspacePromote: names the vault keys the server lacks, and the vaults it could not compare", async () => {
+  const fake = new FakePromotionServer([vault("there")]);
+  fake.vaultKeys.set("there", ["token"]);
+  fake.fail = (call) => call === "listVaultKeys denied" ? "refused" : undefined;
+  const { events } = await sends({
+    fake,
+    collected: here(
+      vault("there"),
+      vault("new"),
+      vault("denied"),
+      vault("bad"),
+    ),
+    localKeys: (name) => {
+      if (name === "bad") throw new Error("hunter2");
+      return ["token", "cert"];
+    },
+  });
+  const data = outcomeOf(events);
+  assertEquals(data.missingVaultKeys, [
+    { vault: "new", keys: ["token", "cert"] },
+    { vault: "there", keys: ["cert"] },
+  ]);
+  assertEquals(data.uncheckedVaults, ["bad", "denied"]);
+  assertEquals(JSON.stringify(data).includes("hunter2"), false);
+  assertEquals(promoteFailed(data), false);
 });

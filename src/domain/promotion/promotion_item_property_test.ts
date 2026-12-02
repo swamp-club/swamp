@@ -19,6 +19,7 @@
 
 import { assert, assertEquals, assertThrows } from "@std/assert";
 import fc from "fast-check";
+import { parse as parseYaml } from "@std/yaml";
 import {
   PROMOTION_ITEM_KINDS,
   PromotionItem,
@@ -142,4 +143,67 @@ Deno.test("PromotionItem property: refuses a blank name, type or version", () =>
       })
     );
   }));
+});
+
+// an edit sends the content as JSON text, which the serve parses as YAML
+const sentAndParsed = (item: PromotionItem): PromotionItem => {
+  const parsed = parseYaml(JSON.stringify(item.content));
+  if (item.kind === "behavior") {
+    return PromotionItem.behavior(item.content.type as string, parsed);
+  }
+  const result = PromotionItem.workflow(parsed, NO_TARGETS);
+  assert(result.ok);
+  return result.item;
+};
+
+const arbText = fc.oneof(
+  fc.string({ unit: "binary" }),
+  fc.constantFrom("yes", "no", "~", "null", "0x1F", "1e3", "-.inf", "\u0085"),
+);
+
+const arbSentValue = fc.letrec((tie) => ({
+  value: fc.oneof(
+    { depthSize: "small" },
+    fc.jsonValue(),
+    arbText,
+    fc.array(tie("value")),
+    fc.dictionary(arbText, tie("value")),
+  ),
+})).value;
+
+Deno.test("PromotionItem property: the content an edit sends parses back as the same item", () => {
+  fc.assert(
+    fc.property(
+      fc.record({ name: arbName, description: arbText, value: arbSentValue }),
+      ({ name, description, value }) => {
+        const behavior = PromotionItem.behavior("command/shell", {
+          id: crypto.randomUUID(),
+          name,
+          version: 1,
+          description,
+          globalArguments: { value },
+        });
+        assert(sentAndParsed(behavior).equals(behavior));
+        const workflow = PromotionItem.workflow({
+          id: crypto.randomUUID(),
+          name,
+          description,
+          jobs: [{
+            name: "j",
+            steps: [{
+              name: "s",
+              task: {
+                type: "model_method",
+                modelIdOrName: "dns",
+                methodName: "run",
+                inputs: { value },
+              },
+            }],
+          }],
+        }, NO_TARGETS);
+        assert(workflow.ok);
+        assert(sentAndParsed(workflow.item).equals(workflow.item));
+      },
+    ),
+  );
 });

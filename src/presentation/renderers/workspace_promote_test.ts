@@ -23,10 +23,13 @@ import { hasControlCharacter } from "../../domain/control_characters.ts";
 import { UserError } from "../../domain/errors.ts";
 import type {
   PromotedItem,
+  PromoteOutcome,
+  PromotePlanData,
   WorkspacePromoteData,
 } from "../../libswamp/workspace/promote.ts";
 import {
   createWorkspacePromoteHandlers,
+  promoteOutcomeLines,
   workspacePromoteLines,
 } from "./workspace_promote.ts";
 
@@ -52,8 +55,8 @@ function item(overrides: Partial<PromotedItem> = {}): PromotedItem {
 
 function data(
   items: readonly PromotedItem[],
-  overrides: Partial<WorkspacePromoteData> = {},
-): WorkspacePromoteData {
+  overrides: Partial<PromotePlanData> = {},
+): PromotePlanData & { dryRun: true } {
   return {
     dryRun: true,
     workspace: "edge",
@@ -70,6 +73,8 @@ function data(
     items,
     reloadMayFollow: false,
     replacedExtensions: [],
+    refusedSends: [],
+    pendingPauses: [],
     ...overrides,
   };
 }
@@ -125,7 +130,6 @@ Deno.test("workspacePromoteLines: groups what would be sent, what would not and 
   assertStringIncludes(out, "Would be sent: 1\n+ behavior dns  create");
   assertStringIncludes(out, "Would not be sent: 1\n! behavior c  differs");
   assertStringIncludes(out, "In sync: 1");
-  assertStringIncludes(out, "Dry run: nothing was sent.");
 });
 
 Deno.test("workspacePromoteLines: names the arguments, steps and codes behind an item", () => {
@@ -260,4 +264,195 @@ Deno.test("workspacePromoteLines: a conflict is told apart by whether the server
   assertStringIncludes(conflict(true), "differs from the server's");
   assertEquals(conflict(false).includes("the server's"), false);
   assertStringIncludes(conflict(false), "removed on the server");
+});
+
+function outcome(
+  overrides: Partial<PromotePlanData & PromoteOutcome> = {},
+): PromotePlanData & PromoteOutcome & { dryRun: false } {
+  return {
+    ...data([]),
+    dryRun: false,
+    declined: false,
+    sent: [],
+    newerThere: [],
+    reloadRefused: null,
+    stopped: null,
+    settledPauses: [],
+    droppedPauses: [],
+    lostPauses: [],
+    missingVaultKeys: [],
+    uncheckedVaults: [],
+    ...overrides,
+  };
+}
+
+const said = (o: Partial<PromotePlanData & PromoteOutcome> = {}) =>
+  stripAnsiCode(promoteOutcomeLines(outcome(o)).join("\n"));
+
+const SENT = {
+  key: "workflow:nightly",
+  kind: "workflow",
+  name: "nightly",
+  action: "create_and_edit",
+  alreadyPulled: false,
+  schedulePaused: true,
+} as const;
+
+Deno.test("workspacePromoteLines: an item --send can send says how, and a blocked one does not", () => {
+  for (const reason of ["conflict", "removed_there"] as const) {
+    assertStringIncludes(
+      text(data([item({ action: "none", reason })])),
+      "sent only with --send behavior:dns",
+    );
+  }
+  assertEquals(
+    text(data([item({ action: "none", reason: "vault_rule" })]))
+      .includes("--send"),
+    false,
+  );
+});
+
+Deno.test("workspacePromoteLines: names a refused --send and a pending pause", () => {
+  const out = text(data([], {
+    refusedSends: [{ key: "behavior:x", reason: "unknown_item" }],
+    pendingPauses: ["nightly"],
+  }));
+  assertStringIncludes(out, "behavior:x  it is not in the workspace");
+  assertStringIncludes(out, "nothing is sent");
+  assertStringIncludes(out, "! workflow nightly");
+  assertStringIncludes(out, "--drop-pause");
+});
+
+Deno.test("promoteOutcomeLines: names what was sent, a paused schedule and what was not", () => {
+  const out = said({
+    sent: [SENT, {
+      ...SENT,
+      kind: "extension",
+      name: "@acme/a",
+      action: "pull",
+      alreadyPulled: true,
+      schedulePaused: false,
+    }],
+    newerThere: ["extension:@acme/b"],
+  });
+  assertStringIncludes(out, "Sent: 2\n+ workflow nightly  create");
+  assertStringIncludes(out, "its schedule is paused");
+  assertStringIncludes(out, "+ extension @acme/a  already there");
+  assertStringIncludes(out, "extension:@acme/b  not sent");
+  assertStringIncludes(said(), "Nothing to send.");
+  assertStringIncludes(said({ declined: true }), "Nothing was sent.");
+});
+
+Deno.test("promoteOutcomeLines: a stop names the item and step, and says when the write may have been done", () => {
+  for (const mayHaveLanded of [true, false]) {
+    const out = said({
+      sent: [SENT],
+      stopped: {
+        key: "behavior:dns",
+        step: "edit",
+        code: "unauthorized",
+        message: "the serve said no",
+        mayHaveLanded,
+      },
+    });
+    assertStringIncludes(out, "Sent: 1");
+    assertStringIncludes(out, "Stopped changing behavior:dns");
+    assertStringIncludes(out, "the serve said no");
+    assertEquals(out.includes("may have done it"), mayHaveLanded);
+    assertStringIncludes(out, "Run this again");
+  }
+  const none = said({
+    stopped: {
+      key: null,
+      step: "reload",
+      code: null,
+      message: "m",
+      mayHaveLanded: false,
+    },
+  });
+  assertEquals(none.includes("Nothing to send"), false);
+});
+
+Deno.test("promoteOutcomeLines: says what became of each pending pause", () => {
+  const settled = { workflow: "nightly", reason: null, code: null } as const;
+  assertStringIncludes(
+    said({ settledPauses: [{ ...settled, outcome: "paused" }] }),
+    "is paused now",
+  );
+  assertStringIncludes(
+    said({
+      settledPauses: [{
+        ...settled,
+        outcome: "kept",
+        reason: "refused",
+        code: "unauthorized",
+      }],
+    }),
+    "not known to be paused: the server refused to show it (unauthorized)",
+  );
+  assertEquals(
+    said({ settledPauses: [{ ...settled, outcome: "no_schedule" }] })
+      .includes("nightly"),
+    false,
+  );
+  assertStringIncludes(said({ droppedPauses: ["w"] }), "was dropped");
+});
+
+Deno.test("promoteOutcomeLines: names the keys the server's vaults lack, and the vaults not compared", () => {
+  const out = said({
+    missingVaultKeys: [{ vault: "prod", keys: ["token"] }],
+    uncheckedVaults: ["other"],
+    reloadRefused: "you may not",
+  });
+  assertStringIncludes(out, "! vault prod\n    token");
+  assertStringIncludes(out, "not compared: other");
+  assertStringIncludes(out, "did not reload for this one: you may not");
+});
+
+Deno.test("promoteOutcomeLines: no text from either side reaches the terminal raw", () => {
+  const bad = "x\x1b[31m\x07";
+  const out = said({
+    sent: [{ ...SENT, name: bad }],
+    newerThere: [bad],
+    reloadRefused: bad,
+    stopped: {
+      key: bad,
+      step: "edit",
+      code: null,
+      message: bad,
+      mayHaveLanded: true,
+    },
+    settledPauses: [{
+      workflow: bad,
+      outcome: "kept",
+      reason: "refused",
+      code: bad,
+    }],
+    droppedPauses: [bad],
+    missingVaultKeys: [{ vault: bad, keys: [bad] }],
+    uncheckedVaults: [bad],
+  });
+  assertEquals(hasControlCharacter(out.replaceAll("\n", "")), false);
+  const planned = text(data([item({ key: bad, reason: "conflict" })], {
+    refusedSends: [{ key: bad, reason: "unknown_item" }],
+    pendingPauses: [bad],
+  }));
+  assertEquals(hasControlCharacter(planned.replaceAll("\n", "")), false);
+});
+
+Deno.test("createWorkspacePromoteHandlers: json prints the outcome once, and nothing for the plan", async () => {
+  const lines: string[] = [];
+  const original = console.log;
+  console.log = (line: string) => lines.push(line);
+  try {
+    const handlers = createWorkspacePromoteHandlers("json", REPO_TARGET);
+    await handlers.planned({ kind: "planned", data: data([]) });
+    await handlers.pauses_lost({ kind: "pauses_lost", workflows: ["w"] });
+    await handlers.completed({ kind: "completed", data: outcome() });
+  } finally {
+    console.log = original;
+  }
+  assertEquals(lines.length, 1);
+  const printed: WorkspacePromoteData = JSON.parse(lines[0]);
+  assertEquals(printed.dryRun, false);
 });

@@ -40,7 +40,10 @@ import type { WorkspacePromoteData } from "../src/libswamp/workspace/promote.ts"
 import { withServeRepo } from "./serve_request_harness.ts";
 import { endCommand, withScratch } from "./serve_upstream_fixtures.ts";
 import { UNSET_ENV } from "./usecase_sync_fixtures.ts";
-import { startPromoteHost } from "./workspace_promote_fixture.ts";
+import {
+  READ_REQUESTS,
+  startPromoteHost,
+} from "./workspace_promote_fixture.ts";
 
 await initializeLogging({});
 
@@ -49,8 +52,14 @@ interface Fixture {
   readonly edge: string;
   readonly config: string;
   marker(datastore?: Record<string, unknown>): Promise<void>;
-  promote(): Promise<
-    { data?: WorkspacePromoteData; error?: unknown; asked: number }
+  /** a dry run unless told to send */
+  promote(options?: { send?: boolean }): Promise<
+    {
+      data?: WorkspacePromoteData;
+      error?: unknown;
+      asked: number;
+      writes: readonly string[];
+    }
   >;
 }
 
@@ -89,7 +98,7 @@ async function withEdge(fn: (f: Fixture) => Promise<void>): Promise<void> {
       },
       () =>
         withServeRepo(async (repo) => {
-          const promote: Fixture["promote"] = async () => {
+          const promote: Fixture["promote"] = async ({ send = false } = {}) => {
             await using host = startPromoteHost({
               name: "edge",
               repo,
@@ -105,13 +114,22 @@ async function withEdge(fn: (f: Fixture) => Promise<void>): Promise<void> {
                 workspace: "edge",
                 server: host.address,
                 existing: true,
+                dryRun: !send,
+                yes: send,
+                send: [],
+                dropPauses: [],
+                confirm: () => Promise.reject(new Error("a dry run asks")),
               });
+              const writes = host.requests.filter((type) =>
+                !READ_REQUESTS.has(type)
+              );
               return {
                 data: JSON.parse(logs.join("\n")),
                 asked: host.requests.length,
+                writes,
               };
             } catch (error) {
-              return { error, asked: host.requests.length };
+              return { error, asked: host.requests.length, writes: [] };
             } finally {
               console.log = original;
               setStartupRepo(undefined);
@@ -454,5 +472,46 @@ Deno.test("workspace promote: a registry or promotions file that cannot be opene
 Deno.test("workspaceFolder: gives the folder of a workspace that reads whole", async () => {
   await withEdge(async (f) => {
     assertEquals(await workspaceFolder("edge"), f.edge);
+  });
+});
+
+Deno.test("workspace promote: a send from a copy that differs from its datastore is refused before any request, and one that agrees is sent without a pull", async () => {
+  await withManagedRemote(async ({ f, cache, remote }) => {
+    const here = remote.connect(cache, { instance: "A" });
+    await write(join(cache, WORKFLOW_PATH), workflow("published"));
+    await here.markDirty({ relPath: WORKFLOW_PATH });
+    await here.pushChanged();
+    await write(join(cache, WORKFLOW_PATH), workflow("mine, unpublished"));
+
+    const before = await tree(cache);
+    const ops = remote.ops().length;
+    const message = refused(
+      await f.promote({ send: true }),
+      "local_copy_differs",
+    );
+    assertStringIncludes(message, `workflows/workflow-${WORKFLOW_ID}.yaml`);
+    assertEquals(await tree(cache), before);
+
+    await write(join(cache, WORKFLOW_PATH), workflow("published"));
+    const sent = await f.promote({ send: true });
+    assert(sent.data && !sent.data.dryRun, String(sent.error));
+    assertEquals(sent.data.sent.map(({ key }) => key), ["workflow:nightly"]);
+    assertEquals(sent.writes, ["workflow.create", "workflow.edit"]);
+    assertEquals(
+      remote.ops().slice(ops).filter(({ op }) => op !== "fetch"),
+      [],
+      "the remote is only asked for files",
+    );
+  });
+});
+
+Deno.test("workspace promote: a link to itself in the config cache is a plain error that names it", async () => {
+  await withManagedRemote(async ({ f, cache }) => {
+    await write(join(cache, WORKFLOW_PATH), workflow("here"));
+    const loop = join(cache, "config", "models", "test", "loop.yaml");
+    await Deno.mkdir(dirname(loop), { recursive: true });
+    await Deno.symlink(loop, loop, { type: "file" });
+    const message = refused(await f.promote(), "local_copy_unreadable");
+    assertStringIncludes(message, "loop.yaml");
   });
 });

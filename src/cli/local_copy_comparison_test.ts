@@ -278,3 +278,18 @@ Deno.test("compareLocalCopy: nothing is compared without fetchContent, a cache, 
     );
   });
 });
+
+Deno.test("compareLocalCopy: a link to itself is a plain error that names it", async () => {
+  for (const dir of ["models", "vaults"]) {
+    await withCopy({ [`${dir}/x/a.yaml`]: "a" }, async (copy, cache) => {
+      const path = join(cache, "config", dir, "x", "loop.yaml");
+      await Deno.symlink(path, path, { type: "file" });
+      const error = await assertRejects(
+        () => compareLocalCopy(copy(() => Promise.resolve(encode("a")))),
+        UserError,
+        "loop.yaml",
+      );
+      assertEquals(error.code, "local_copy_unreadable");
+    });
+  }
+});

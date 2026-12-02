@@ -26,6 +26,7 @@ import {
   promotionListing,
   type PromotionServer,
   readServerBehavior,
+  readServerSchedule,
   readServerWorkflow,
 } from "../libswamp/workspace/promotion_server.ts";
 import {
@@ -159,6 +160,18 @@ export function createPromotionServer(
         PromotionWorkflowGetReplySchema,
       );
       return readServerWorkflow(data, ref, targets);
+    },
+    readSchedule: async (ref) => {
+      const payload: WorkflowGetPayload = {
+        workflowIdOrName: ref.id,
+        withDefinition: true,
+      };
+      const { data } = await sendPromotionRequest(
+        session,
+        { type: "workflow.get", payload },
+        PromotionWorkflowGetReplySchema,
+      );
+      return readServerSchedule(data, ref);
     },
     createBehavior: async (type, name) => {
       const payload: ModelCreatePayload = { typeArg: type, name };
