@@ -46,8 +46,8 @@ Today's host is not a stand-in for a serve. Moving a deployment onto
 - **Config is rewritten.** Every serve flag and `SWAMP_SERVE_*` variable moves
   into `serve.yaml`, and the listener settings move into `host.yaml`. The host
   passes its children no serve flags and holds back every name in
-  `SERVE_ENV_MAP`, which `src/serve/serve_env_map.ts` defines and
-  `src/serve/host/child_env.ts` applies.
+  `SERVE_ENV_MAP` except `SWAMP_CA_CERT`. `src/serve/serve_env_map.ts` defines
+  the map and `src/serve/host/child_env.ts` applies it.
 - **Behavior changes.** The root takes the `workspace.*` requests, lists every
   repo in the user's registry, and loses any route under `/w/`.
 - **The service changes.** The `swamp-serve` unit becomes `swamp-serve-host`,
@@ -81,9 +81,10 @@ Stage 1 adds a host mode that behaves like one plain serve. A host started by
   `<root>/.swamp/host/`, as a `HostLayout` rooted there
   (`src/serve/host/host_layout.ts`). Several of these hosts can run under one
   user, each at its own address.
-- **Plain serve's auth rule.** Auth mode `none` is refused off loopback and
-  allowed on loopback, behind a proxy or not, as `assertOffLoopbackSecurity` has
-  it (`src/cli/commands/serve_startup_settings.ts`). The host's stricter rule,
+- **Plain serve's auth rule.** Off loopback, a listener needs TLS and an auth
+  mode other than `none`. On loopback, any auth mode is allowed, behind a proxy
+  or not. That is `assertOffLoopbackSecurity`
+  (`src/cli/commands/serve_startup_settings.ts`). The host's stricter rule,
   `noAuthRefusal` in `src/serve/host/host_config.ts`, guards a root that can
   create workspaces and run code in them. This mode cannot.
 - **Serve's output.** The host prints serve's banner and listening line in log
@@ -162,13 +163,13 @@ plain serve prints, in both modes. The exact contract is settled in
 
 ## Decisions
 
-| Decision                                                   | Choice                                                                         | Why                                                                                                                                                                           |
-| ---------------------------------------------------------- | ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Who inherits the operator's flags and `SWAMP_SERVE_*` env? | The root only. Workspace children keep receiving none.                         | The root is the operator's own repo, so no other team's `serve.yaml` is overridden. This narrows a rule in [serve workspaces](./serve-workspaces.md#the-host), which says so. |
-| Where does a host with workspaces off keep its state?      | `<root>/.swamp/host/`                                                          | One host per `SWAMP_HOME` would stop a user who runs several serves from moving each one without changing addresses.                                                          |
-| Which auth `none` rule applies with workspaces off?        | Plain serve's: refused off loopback, allowed on loopback behind a proxy.       | The host's stricter rule guards against creating workspaces and running code in them, which this mode cannot do.                                                              |
-| When the root exits 75, does the outer process exit 75?    | Yes, by [one exit rule](#one-exit-rule).                                       | It matches direct serve, so orchestrators that restart on 75 keep working.                                                                                                    |
-| What gates the work?                                       | `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, read in one place, with a fitness test. | The same pattern as `SWAMP_EXPERIMENTAL_PROMOTION`.                                                                                                                           |
+| Decision                                                   | Choice                                                                           | Why                                                                                                                                                                           |
+| ---------------------------------------------------------- | -------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Who inherits the operator's flags and `SWAMP_SERVE_*` env? | The root only. Workspace children keep receiving none.                           | The root is the operator's own repo, so no other team's `serve.yaml` is overridden. This narrows a rule in [serve workspaces](./serve-workspaces.md#the-host), which says so. |
+| Where does a host with workspaces off keep its state?      | `<root>/.swamp/host/`                                                            | One host per `SWAMP_HOME` would stop a user who runs several serves from moving each one without changing addresses.                                                          |
+| Which auth `none` rule applies with workspaces off?        | Plain serve's: refused off loopback, allowed on loopback, behind a proxy or not. | The host's stricter rule guards against creating workspaces and running code in them, which this mode cannot do.                                                              |
+| When the root exits 75, does the outer process exit 75?    | Yes, by [one exit rule](#one-exit-rule).                                         | It matches direct serve, so orchestrators that restart on 75 keep working.                                                                                                    |
+| What gates the work?                                       | `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, read in one place, with a fitness test.   | The same pattern as `SWAMP_EXPERIMENTAL_PROMOTION`.                                                                                                                           |
 
 ## Execution plan
 
