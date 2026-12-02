@@ -259,7 +259,7 @@ export type WorkspacePromoteEvent =
   | ({ kind: "pauses_lost" } & LostPauses)
   | { kind: "workspace"; step: HostedWorkspaceStep; name: string }
   /** the person asked would not start a suspended workspace, so nothing was sent */
-  | { kind: "start_declined"; name: string }
+  | { kind: "start_declined"; name: string; droppedPauses: readonly string[] }
   | { kind: "completed"; data: WorkspacePromoteData }
   | { kind: "error"; error: SwampError };
 
@@ -365,7 +365,10 @@ async function* promote(
   } else {
     const brought = yield* bringUp(deps, hosted, input);
     if (brought === "declined") {
-      yield { kind: "start_declined", name: serverName };
+      if (droppedPauses.length > 0) {
+        yield { kind: "pauses", settled: [], dropped: droppedPauses };
+      }
+      yield { kind: "start_declined", name: serverName, droppedPauses };
       return;
     }
     resumed = brought === "resumed";
@@ -644,13 +647,14 @@ async function createWorkspace(
     await deps.host.createWorkspace(name);
   } catch (error) {
     if (!(error instanceof PromotionRefusedError)) throw error;
-    // the name is another's now, so a replaced record of that name must not vouch for it again
-    if (error.code === "already_exists" && replaced?.serverName === name) {
-      throw createRefused(error, name, serverAddress, "");
-    }
+    // the name is another's now, so no record of this repo may vouch for it, nor count it as begun here
+    const putBack = error.code === "already_exists" &&
+        replaced?.serverName === name
+      ? null
+      : replaced;
     let unrecorded = "";
     try {
-      await deps.records.abandon(started, replaced);
+      await deps.records.abandon(started, putBack);
     } catch (recordError) {
       // the refusal is what the person must see; the record's trouble is told beside it
       unrecorded = ` The promotion record could not be put back: ${

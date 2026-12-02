@@ -473,9 +473,13 @@ export function createWorkspacePromoteHandlers(
   return {
     pauses: ({ settled, dropped }) => write(pauseLines(settled, dropped)),
     workspace: ({ step, name }) => write([hostedWorkspaceStepLine(step, name)]),
-    start_declined: ({ name }) => {
+    start_declined: ({ name, droppedPauses }) => {
       if (mode === "json") {
-        console.log(JSON.stringify({ startDeclined: true, serverName: name }));
+        console.log(JSON.stringify({
+          startDeclined: true,
+          serverName: name,
+          droppedPauses,
+        }));
       } else {
         write([
           `Workspace ${

@@ -1206,7 +1206,7 @@ Deno.test("workspacePromote: a create the server refuses puts back the record it
   }
 });
 
-Deno.test("workspacePromote: a create refused because the name was just taken keeps its pending start, so the record never vouches for the other workspace", async () => {
+Deno.test("workspacePromote: a create refused because the name was just taken removes the record, so it neither vouches for the other workspace nor lets --existing start it", async () => {
   const old = startedRecord([behavior("dns", "old")]);
   const h = harness({
     copies: [SAME_COPY],
@@ -1223,8 +1223,7 @@ Deno.test("workspacePromote: a create refused because the name was just taken ke
     message,
     "If that workspace is yours, run this again with --existing",
   );
-  assertEquals(h.calls.includes("abandon record"), false);
-  assertEquals(h.started.map((record) => record.createPending), [true]);
+  assertEquals(h.abandoned, [null]);
   assertEquals(
     h.calls.filter((call) => /^(resume|open)/.test(call)),
     [],
@@ -1503,6 +1502,7 @@ Deno.test("workspacePromote: a suspended workspace in the record is started only
   assertEquals(declined.events.at(-1), {
     kind: "start_declined",
     name: "edge",
+    droppedPauses: [],
   });
   assertEquals(declined.calls.some((call) => call.startsWith("open")), false);
 
@@ -1584,4 +1584,19 @@ Deno.test("workspacePromote: after its own resume of a failed workspace, the wai
     }, { existing: false, yes: true, dryRun: false });
     assertStringIncludes(message, text);
   }
+});
+
+Deno.test("workspacePromote: pauses dropped by hand are reported when the person declines to start the workspace", async () => {
+  const record = startedRecord([]);
+  record.addPendingPause({ workflow: "nightly", serverWorkflowId: "wf-1" });
+  const declined = await sends({
+    record: { kind: "found", record },
+    hosted: { state: "stopped", wanted: "suspended" },
+    collected: here(behavior("dns", "a")),
+    confirm: ({ kind }) => kind !== "start",
+  }, { existing: false, dropPauses: ["nightly"] });
+  assertEquals(declined.events.slice(-2), [
+    { kind: "pauses", settled: [], dropped: ["nightly"] },
+    { kind: "start_declined", name: "edge", droppedPauses: ["nightly"] },
+  ]);
 });
