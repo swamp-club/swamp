@@ -569,16 +569,54 @@ ending and audit are the delegation rules above.
   offered and `/mcp`'s 401 stays a bare `Bearer`. `serve check-config` warns when
   no trusted host is set.
 - **Clients.** Only an app on the allowlist, `mcp-oauth.clients` in
-  `serve.yaml`, may sign in. Built in: `claude`, `claude-code`, `codex`,
-  `chatgpt`, `gemini` and `local` (loopback redirects); a `clients` list replaces
-  them, and `- builtin: <name>` keeps one. An entry matches a client ID
-  metadata document URL (`client-ids`, fetched only when listed: 5 s, 64 KiB, no
-  redirects, cached up to 24 h), the redirects a dynamic registration asks for
-  (`redirect-uris`; `*` is one path segment, a final `**` any number, a loopback
-  `http` redirect any port), or a pre-registered `client-id`, confidential when
-  it has a `client-secret-hash`; its client ID is its only way in, so it takes
-  no dynamic registrations. Registration stores nothing: the client ID names its
+  `serve.yaml`, may sign in. There is no default: with no list, or an empty
+  one, no app may, and serve says so at startup and at a reload that changes `mcp`
+  or `mcp-oauth` (not in a host's `/w/` workspaces, which offer no OAuth). `serve check-config` says so
+  whenever `mcp` is on in auth mode `oauth`. An entry matches a client ID metadata document URL
+  (`client-ids`, fetched only when listed: 5 s, 64 KiB, no redirects, cached
+  up to 24 h), the redirects a dynamic registration asks for (`redirect-uris`;
+  `*` is one path segment, a final `**` any number, a loopback `http` redirect
+  any port), or a pre-registered `client-id`, confidential when it has a
+  `client-secret-hash`; its client ID is its only way in, so it takes no
+  dynamic registrations. Registration stores nothing: the client ID names its
   entry.
+- **Built-in entries, and what each trusts.** `- builtin: <name>` lists one.
+  - `claude`: Claude's callback `https://claude.ai/api/mcp/auth_callback` (and
+    `claude.com`) and its metadata document. Every Claude account shares them,
+    so listing Claude trusts any Claude user's sign-in; the member's consent
+    and grants are the only further control.
+  - `claude-code` and `codex`: their metadata documents
+    (`https://claude.ai/oauth/claude-code-client-metadata`,
+    `https://chatgpt.com/oauth/codex/client.json`), each naming loopback
+    redirects and shared by every install.
+  - `chatgpt`: the fixed redirect
+    `https://chatgpt.com/connector_platform_oauth_redirect` and document
+    `https://chatgpt.com/oauth/client.json`, shared by every ChatGPT
+    workspace. ChatGPT uses these for any server that identifies its issuer
+    (RFC 9207), which serve always does. Its per-connector forms
+    (`https://chatgpt.com/connector/oauth/<id>` and
+    `https://chatgpt.com/oauth/<id>/client.json`) name the connector that gets
+    the code, so they are trusted only as listed: `redirect-uris` on the
+    `builtin: chatgpt` line takes exact connector redirects, copied from the
+    MCP server's page in ChatGPT, and each admits its matching document
+    (refused if that document is another built-in's, as `codex` would be).
+  - `gemini`: only the redirects listed in `redirect-uris` on its line, which
+    it requires. Each is an exact
+    `https://oauth-redirect.googleusercontent.com/r/<id>` or `/a/<id>` URL as
+    Gemini shows it; the segment names whose Gemini gets the code, so there is
+    no wildcard form. Gemini registers by DCR. Gemini's consumer custom
+    connectors instead take a client ID and secret entered by hand and a
+    redirect per member; list those as an operator entry with `client-id`,
+    `client-secret-hash` and each member's exact redirect (20 at most).
+    Gemini Enterprise is an operator entry too, redirecting to
+    `https://vertexaisearch.cloud.google.com/oauth-redirect`.
+  - `local`: any loopback redirect on any port, for the MCP Inspector, Gemini
+    CLI, VS Code and other clients on the member's own computer.
+
+  Any other key on a `builtin` line is refused. An operator-written `*`
+  outside a loopback redirect trusts every value of that segment, which may
+  name another tenant's app; serve warns about each one at startup, at a reload
+  that changes `mcp-oauth`, and in `serve check-config`.
 - **One integration per app.** An entry's sign-ins are held to integration
   `mcp-<entry>`, which serve creates on first use with the entry's `ceiling`, or
   `mcp-oauth.default-ceiling` (every workflow action on `workflow:*`, which
@@ -598,7 +636,10 @@ ending and audit are the delegation rules above.
   integration nor any sign-in, and new sign-ins are refused until the operator
   runs `swamp access integration ceiling`. Removing an entry refuses its
   refreshes (`client_not_allowed`), and its access tokens at `/mcp` with the
-  same 401 an ended sign-in gets. The sign-ins are not ended, so listing the
+  same 401 an ended sign-in gets. The same holds when the entry stays but no
+  longer admits how a sign-in was made: the redirect a registered or
+  pre-registered client signed in with, or the document URL of a metadata
+  document client. The sign-ins are not ended, so listing the
   entry again restores them. In a team only the leader writes the integration
   (at a reload, at startup and on taking the lead), and followers take it by
   replication. Each node checks removal against its own `serve.yaml`, so a

@@ -17,7 +17,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { mcpOAuthHostWarning } from "../../serve/mcp/mcp_setting.ts";
+import {
+  mcpOAuthClientWarnings,
+  mcpOAuthHostWarning,
+} from "../../serve/mcp/mcp_setting.ts";
+import { McpOAuthClientPolicy } from "../../domain/access/mcp_oauth_client_policy.ts";
 import { Command } from "@cliffy/command";
 import {
   createContext,
@@ -607,6 +611,12 @@ export const checkConfigCommand = new Command()
       authMode: authConfig.mode,
       trustedHosts: merged.trustedHosts,
     });
+    // serve.yaml was validated when the config loaded, so this parse does not refuse
+    const mcpOAuthClientWarningList = mcpOAuthClientWarnings({
+      mcp: merged.mcp,
+      authMode: authConfig.mode,
+      policy: McpOAuthClientPolicy.parse(merged.mcpOAuth),
+    });
     const clientSecretRefusal = checkOAuthClientSecret(
       options.oauthClientSecretFile as string | undefined,
       authConfig.oauthClientId,
@@ -627,6 +637,9 @@ export const checkConfigCommand = new Command()
         ? { personalCollectiveWarnings: personalCollectives }
         : {}),
       ...(mcpOAuthWarning !== null ? { mcpOAuthWarning } : {}),
+      ...(mcpOAuthClientWarningList.length > 0
+        ? { mcpOAuthClientWarnings: mcpOAuthClientWarningList }
+        : {}),
       ...(check.refusal !== undefined
         ? { refusal: check.refusal }
         : clientSecretRefusal !== undefined

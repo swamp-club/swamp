@@ -126,8 +126,36 @@ Deno.test("redirectMatchesRegistered: exact, except a loopback port", () => {
   );
 });
 
-Deno.test("McpOAuthClientPolicy.builtIn: lists the hosted apps and local clients", () => {
-  const policy = McpOAuthClientPolicy.builtIn();
+const EVERY_BUILT_IN = {
+  clients: BUILT_IN_MCP_OAUTH_CLIENT_NAMES.map((name) =>
+    name === "gemini"
+      ? {
+        builtin: name,
+        "redirect-uris": ["https://oauth-redirect.googleusercontent.com/r/own"],
+      }
+      : { builtin: name }
+  ),
+};
+
+Deno.test("McpOAuthClientPolicy.parse: no clients list allows no app", () => {
+  for (const raw of [undefined, null, {}, { clients: [] }]) {
+    const policy = McpOAuthClientPolicy.parse(raw);
+    assertEquals(policy.entries, []);
+    assertEquals(
+      policy.entryForRedirects(["http://127.0.0.1:6274/oauth/callback"]),
+      undefined,
+    );
+    assertEquals(
+      policy.entryForMetadataDocument(
+        "https://chatgpt.com/oauth/codex/client.json",
+      ),
+      undefined,
+    );
+  }
+});
+
+Deno.test("McpOAuthClientPolicy.parse: every built-in, by name", () => {
+  const policy = McpOAuthClientPolicy.parse(EVERY_BUILT_IN);
   assertEquals(
     policy.entries.map((e) => e.name),
     BUILT_IN_MCP_OAUTH_CLIENT_NAMES,
@@ -150,8 +178,37 @@ Deno.test("McpOAuthClientPolicy.builtIn: lists the hosted apps and local clients
   assertEquals(policy.entryForRedirects([]), undefined);
 });
 
-Deno.test("McpOAuthClientPolicy.entryForMetadataDocument: an exact URL outranks a pattern", () => {
-  const policy = McpOAuthClientPolicy.builtIn();
+Deno.test("McpOAuthClientPolicy.parse: no built-in trusts every tenant of its platform", () => {
+  const policy = McpOAuthClientPolicy.parse(EVERY_BUILT_IN);
+  for (
+    const redirect of [
+      "https://chatgpt.com/connector/oauth/attacker-connector-id",
+      "https://oauth-redirect.googleusercontent.com/r/attacker-project-123",
+      "https://oauth-redirect.googleusercontent.com/a/attacker-project-123",
+    ]
+  ) {
+    assertEquals(policy.entryForRedirects([redirect]), undefined, redirect);
+  }
+  for (
+    const doc of [
+      "https://chatgpt.com/oauth/attacker-connector-id/client.json",
+      "https://chatgpt.com/oauth/codex/attacker/client.json",
+    ]
+  ) {
+    assertEquals(policy.entryForMetadataDocument(doc), undefined, doc);
+  }
+  assertEquals(policy.wildcardPatterns(), []);
+  assertEquals(
+    policy.entryForRedirects([
+      "https://chatgpt.com/connector_platform_oauth_redirect",
+    ])?.name,
+    "chatgpt",
+  );
+  assertEquals(
+    policy.entryForMetadataDocument("https://chatgpt.com/oauth/client.json")
+      ?.name,
+    "chatgpt",
+  );
   assertEquals(
     policy.entryForMetadataDocument(
       "https://chatgpt.com/oauth/codex/client.json",
@@ -159,21 +216,94 @@ Deno.test("McpOAuthClientPolicy.entryForMetadataDocument: an exact URL outranks 
     "codex",
   );
   assertEquals(
-    policy.entryForMetadataDocument("https://chatgpt.com/oauth/abc/client.json")
-      ?.name,
-    "chatgpt",
-  );
-  assertEquals(
     policy.entryForMetadataDocument(
       "https://claude.ai/oauth/claude-code-client-metadata",
     )?.name,
     "claude-code",
   );
+});
+
+Deno.test("McpOAuthClientPolicy.parse: builtin gemini takes only the listed redirects", () => {
+  const policy = McpOAuthClientPolicy.parse({
+    clients: [{
+      builtin: "gemini",
+      "redirect-uris": [
+        "https://oauth-redirect.googleusercontent.com/r/own-partner",
+        "https://oauth-redirect.googleusercontent.com/a/own-app",
+      ],
+    }],
+  });
+  const gemini = policy.entryNamed("gemini")!;
+  assertEquals(gemini.displayName, "Gemini");
+  for (
+    const own of [
+      "https://oauth-redirect.googleusercontent.com/r/own-partner",
+      "https://oauth-redirect.googleusercontent.com/a/own-app",
+    ]
+  ) {
+    assertEquals(policy.entryForRedirects([own])?.name, "gemini");
+  }
+  assertEquals(
+    policy.entryForRedirects([
+      "https://oauth-redirect.googleusercontent.com/r/other-partner",
+    ]),
+    undefined,
+  );
+});
+
+Deno.test("McpOAuthClientPolicy.parse: builtin chatgpt adds listed connector redirects and their documents", () => {
+  const policy = McpOAuthClientPolicy.parse({
+    clients: [{
+      builtin: "chatgpt",
+      "redirect-uris": ["https://chatgpt.com/connector/oauth/own-connector"],
+    }],
+  });
+  assertEquals(
+    policy.entryForRedirects([
+      "https://chatgpt.com/connector/oauth/own-connector",
+    ])?.name,
+    "chatgpt",
+  );
+  assertEquals(
+    policy.entryForRedirects([
+      "https://chatgpt.com/connector_platform_oauth_redirect",
+    ])?.name,
+    "chatgpt",
+  );
   assertEquals(
     policy.entryForMetadataDocument(
-      "https://claude.ai/oauth/mcp-oauth-client-metadata",
+      "https://chatgpt.com/oauth/own-connector/client.json",
     )?.name,
-    "claude",
+    "chatgpt",
+  );
+  assertEquals(
+    policy.entryForRedirects([
+      "https://chatgpt.com/connector/oauth/other-connector",
+    ]),
+    undefined,
+  );
+  assertEquals(
+    policy.entryForMetadataDocument(
+      "https://chatgpt.com/oauth/other-connector/client.json",
+    ),
+    undefined,
+  );
+});
+
+Deno.test("McpOAuthClientPolicy.entryForMetadataDocument: an exact URL outranks a pattern", () => {
+  const policy = McpOAuthClientPolicy.parse({
+    clients: [
+      { name: "any-doc", "client-ids": ["https://docs.example/*/client.json"] },
+      { name: "one-doc", "client-ids": ["https://docs.example/a/client.json"] },
+    ],
+  });
+  assertEquals(
+    policy.entryForMetadataDocument("https://docs.example/a/client.json")?.name,
+    "one-doc",
+  );
+  assertEquals(
+    policy.entryForMetadataDocument("https://docs.example/b/client.json")?.name,
+    "any-doc",
   );
   assertEquals(
     policy.entryForMetadataDocument("https://evil.example/client.json"),
@@ -181,14 +311,111 @@ Deno.test("McpOAuthClientPolicy.entryForMetadataDocument: an exact URL outranks 
   );
 });
 
-Deno.test("McpOAuthClientPolicy: the default ceiling is every workflow action", () => {
-  assertEquals(McpOAuthClientPolicy.builtIn().defaultCeiling.toDocument(), {
-    version: 1,
-    ceiling: [{
-      actions: ["approve", "read", "run", "signal"],
-      resource: "workflow:*",
-    }],
+Deno.test("McpOAuthClientPolicy.wildcardPatterns: names an operator's * outside loopback", () => {
+  const policy = McpOAuthClientPolicy.parse({
+    clients: [
+      { builtin: "local" },
+      {
+        name: "wide",
+        "redirect-uris": ["https://app.example/cb/*", "https://app.example/x"],
+        "client-ids": ["https://docs.example/*/client.json"],
+      },
+      { name: "loop", "redirect-uris": ["http://localhost/*/cb"] },
+    ],
   });
+  assertEquals(policy.wildcardPatterns(), [
+    { entry: "wide", pattern: "https://app.example/cb/*" },
+    { entry: "wide", pattern: "https://docs.example/*/client.json" },
+  ]);
+});
+
+Deno.test("McpOAuthClientPolicy.admitsSignIn: a sign-in stays allowed only while its entry admits how it signed in", () => {
+  const policy = McpOAuthClientPolicy.parse({
+    clients: [
+      {
+        builtin: "gemini",
+        "redirect-uris": ["https://oauth-redirect.googleusercontent.com/r/own"],
+      },
+      { builtin: "claude-code" },
+      {
+        name: "pre",
+        "client-id": "pre-1",
+        "redirect-uris": ["https://pre.example/cb"],
+      },
+    ],
+  });
+  const own = "https://oauth-redirect.googleusercontent.com/r/own";
+  const other = "https://oauth-redirect.googleusercontent.com/r/other";
+  assertEquals(
+    policy.admitsSignIn("mcp-gemini", {
+      clientId: "gemini.abcdefghijklmnopqrstuv",
+      redirectUri: own,
+    }),
+    true,
+  );
+  assertEquals(
+    policy.admitsSignIn("mcp-gemini", {
+      clientId: "gemini.abcdefghijklmnopqrstuv",
+      redirectUri: other,
+    }),
+    false,
+  );
+  // a registered id names its entry; another entry's id never passes
+  assertEquals(
+    policy.admitsSignIn("mcp-gemini", {
+      clientId: "claude.abcdefghijklmnopqrstuv",
+      redirectUri: own,
+    }),
+    false,
+  );
+  assertEquals(
+    policy.admitsSignIn("mcp-claude-code", {
+      clientId: "https://claude.ai/oauth/claude-code-client-metadata",
+      redirectUri: "http://localhost:4000/callback",
+    }),
+    true,
+  );
+  assertEquals(
+    policy.admitsSignIn("mcp-claude-code", {
+      clientId: "https://chatgpt.com/oauth/codex/client.json",
+      redirectUri: "http://localhost:4000/callback",
+    }),
+    false,
+  );
+  assertEquals(
+    policy.admitsSignIn("mcp-pre", {
+      clientId: "pre-1",
+      redirectUri: "https://pre.example/cb",
+    }),
+    true,
+  );
+  assertEquals(
+    policy.admitsSignIn("mcp-pre", {
+      clientId: "pre.abcdefghijklmnopqrstuv",
+      redirectUri: "https://pre.example/cb",
+    }),
+    false,
+  );
+  assertEquals(
+    policy.admitsSignIn("mcp-codex", {
+      clientId: "https://chatgpt.com/oauth/codex/client.json",
+      redirectUri: "http://localhost:4000/callback",
+    }),
+    false,
+  );
+});
+
+Deno.test("McpOAuthClientPolicy: the default ceiling is every workflow action", () => {
+  assertEquals(
+    McpOAuthClientPolicy.parse(undefined).defaultCeiling.toDocument(),
+    {
+      version: 1,
+      ceiling: [{
+        actions: ["approve", "read", "run", "signal"],
+        resource: "workflow:*",
+      }],
+    },
+  );
 });
 
 Deno.test("McpOAuthClientPolicy.parse: clients replace the built-ins, builtin keeps one", () => {
@@ -244,6 +471,79 @@ Deno.test("McpOAuthClientPolicy.parse: refuses what it cannot honour", () => {
     [
       { clients: [{ builtin: "claude", name: "x" }] },
       "builtin takes no other keys",
+    ],
+    [
+      {
+        clients: [{
+          builtin: "claude",
+          "redirect-uris": ["https://claude.ai/api/mcp/auth_callback"],
+        }],
+      },
+      "only chatgpt and gemini take redirect-uris",
+    ],
+    [
+      { clients: [{ builtin: "gemini" }] },
+      "builtin gemini needs redirect-uris",
+    ],
+    [
+      { clients: [{ builtin: "gemini", name: "g" }] },
+      "builtin gemini takes only redirect-uris",
+    ],
+    [
+      {
+        clients: [{
+          builtin: "gemini",
+          "redirect-uris": ["https://oauth-redirect.googleusercontent.com/r/*"],
+        }],
+      },
+      "must be an exact URL",
+    ],
+    [
+      {
+        clients: [{
+          builtin: "gemini",
+          "redirect-uris": ["https://evil.example/r/own"],
+        }],
+      },
+      "must be an exact URL",
+    ],
+    [
+      {
+        clients: [{
+          builtin: "gemini",
+          "redirect-uris": [
+            "https://oauth-redirect.googleusercontent.com/x/own",
+          ],
+        }],
+      },
+      "must be an exact URL",
+    ],
+    [
+      {
+        clients: [{
+          builtin: "chatgpt",
+          "redirect-uris": ["https://chatgpt.com/connector/oauth/*"],
+        }],
+      },
+      "must be an exact URL",
+    ],
+    [
+      {
+        clients: [{
+          builtin: "chatgpt",
+          "redirect-uris": ["https://chatgpt.com/connector/oauth/a?b=c"],
+        }],
+      },
+      "must be an exact URL",
+    ],
+    [
+      {
+        clients: [{
+          builtin: "chatgpt",
+          "redirect-uris": ["https://chatgpt.com/connector/oauth/codex"],
+        }],
+      },
+      "would claim Codex's document",
     ],
     [
       {
@@ -307,13 +607,4 @@ Deno.test("McpOAuthClientPolicy.parse: refuses what it cannot honour", () => {
   for (const [raw, message] of cases) {
     assertThrows(() => McpOAuthClientPolicy.parse(raw), Error, message);
   }
-});
-
-Deno.test("McpOAuthClientPolicy.holdsIntegration: names only the integrations of entries it lists", () => {
-  const policy = McpOAuthClientPolicy.parse({
-    clients: [{ builtin: "claude" }],
-  });
-  assertEquals(policy.holdsIntegration("mcp-claude"), true);
-  assertEquals(policy.holdsIntegration("mcp-codex"), false);
-  assertEquals(policy.holdsIntegration("claude"), false);
 });

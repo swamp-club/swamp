@@ -17,10 +17,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertStringIncludes } from "@std/assert";
+import { McpOAuthClientPolicy } from "../../domain/access/mcp_oauth_client_policy.ts";
 import {
   MCP_OAUTH_HOST_WARNING,
+  MCP_OAUTH_NO_CLIENTS_WARNING,
   MCP_REFUSED_WITHOUT_AUTH,
+  mcpOAuthClientWarnings,
   mcpOAuthHostWarning,
   mcpSettingRefusal,
 } from "./mcp_setting.ts";
@@ -44,4 +47,30 @@ Deno.test("mcpOAuthHostWarning: warns only for mcp in oauth mode with no trusted
   );
   assertEquals(mcpOAuthHostWarning({ ...base, mcp: false }), null);
   assertEquals(mcpOAuthHostWarning({ ...base, authMode: "token" }), null);
+});
+
+Deno.test("mcpOAuthClientWarnings: an empty list in oauth mode, and each * outside loopback", () => {
+  const none = McpOAuthClientPolicy.parse(undefined);
+  const base = { mcp: true, authMode: "oauth" };
+  assertEquals(mcpOAuthClientWarnings({ ...base, policy: none }), [
+    MCP_OAUTH_NO_CLIENTS_WARNING,
+  ]);
+  assertEquals(
+    mcpOAuthClientWarnings({ ...base, mcp: false, policy: none }),
+    [],
+  );
+  assertEquals(
+    mcpOAuthClientWarnings({ ...base, authMode: "token", policy: none }),
+    [],
+  );
+  const listed = McpOAuthClientPolicy.parse({
+    clients: [{ builtin: "claude" }, { builtin: "local" }],
+  });
+  assertEquals(mcpOAuthClientWarnings({ ...base, policy: listed }), []);
+  const wide = McpOAuthClientPolicy.parse({
+    clients: [{ name: "wide", "redirect-uris": ["https://app.example/*"] }],
+  });
+  const [warning, ...rest] = mcpOAuthClientWarnings({ ...base, policy: wide });
+  assertEquals(rest, []);
+  assertStringIncludes(warning!, '"wide" allows "https://app.example/*"');
 });

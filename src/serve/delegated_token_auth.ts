@@ -85,6 +85,12 @@ export function isDelegatedSecret(presented: string): boolean {
   return delegatedSecretKindOf(presented) !== null;
 }
 
+/** the redirect or document a sign-in used counts, not only its app */
+export type OAuthClientAllowed = (
+  integrationId: string,
+  oauth: { readonly clientId: string; readonly redirectUri: string },
+) => boolean;
+
 /**
  * only an access token authenticates a request; a refresh or redeem secret is
  * refused before any lookup, and every refusal reads the same to the caller
@@ -94,7 +100,7 @@ export async function authenticateDelegatedToken(
   lookup: DelegationLookup | undefined,
   nowMs: number = Date.now(),
   audience?: string,
-  oauthClientAllowed?: (integrationId: string) => boolean,
+  oauthClientAllowed?: OAuthClientAllowed,
 ): Promise<DelegatedAuthResult> {
   const parsed = parseDelegatedSecret(presented);
   if (parsed === null || parsed.kind !== "access") {
@@ -125,11 +131,12 @@ export async function authenticateDelegatedToken(
   // refused, not ended: putting the app back on the allowlist restores it
   if (
     record.oauth !== undefined && oauthClientAllowed !== undefined &&
-    !oauthClientAllowed(record.integrationId)
+    !oauthClientAllowed(record.integrationId, record.oauth)
   ) {
-    logger.info("Delegated token for {id} refused (client_not_allowed)", {
-      id,
-    });
+    logger.info(
+      "Delegated token for {id} refused (client_not_allowed): its app, or the redirect it signed in with, is not on the allowlist",
+      { id },
+    );
     return { ok: false, error: "Authentication failed", reason: "revoked" };
   }
   if (!await accessTokenMatches(record, presented, nowMs)) {
