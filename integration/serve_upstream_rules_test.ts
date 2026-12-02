@@ -23,10 +23,16 @@ import { Command } from "@cliffy/command";
 import type { AnyCommand } from "../src/cli/cli_schema.ts";
 import { registerCommands } from "../src/cli/mod.ts";
 import { SERVE_UPSTREAM_COMMANDS } from "../src/cli/serve_upstream.ts";
+import { PROMOTION_GATE_VARIABLE } from "../src/domain/promotion/promotion_gate.ts";
+import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
 
+// gated commands are on, so each needs its row before the gate is removed
 async function buildRoot(): Promise<AnyCommand> {
   const root = new Command().name("swamp");
-  await registerCommands(root);
+  await withMockedEnv(
+    { [PROMOTION_GATE_VARIABLE]: "1" },
+    () => registerCommands(root),
+  );
   return root;
 }
 

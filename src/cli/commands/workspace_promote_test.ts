@@ -21,17 +21,21 @@ import { assertEquals, assertRejects } from "@std/assert";
 import { UserError } from "../../domain/errors.ts";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 import "../../domain/models/models.ts";
-import { workspaceCommand } from "./workspace.ts";
+import { createWorkspaceCommand } from "./workspace.ts";
 import { workspacePromoteCommand } from "./workspace_promote.ts";
 
 await initializeLogging({});
 
-Deno.test("workspace promote: is shown, and takes no token", () => {
-  assertEquals(
-    workspaceCommand.getCommands(false).map((command) => command.getName())
-      .includes("promote"),
-    true,
-  );
+Deno.test("workspace promote: is shown only with SWAMP_EXPERIMENTAL_PROMOTION=1, and takes no token", () => {
+  const shown = (value: string | undefined) =>
+    createWorkspaceCommand((name) =>
+      name === "SWAMP_EXPERIMENTAL_PROMOTION" ? value : undefined
+    ).getCommands(true).map((command: { getName(): string }) =>
+      command.getName()
+    ).includes("promote");
+  assertEquals(shown(undefined), false);
+  assertEquals(shown("true"), false);
+  assertEquals(shown("1"), true);
   assertEquals(
     workspacePromoteCommand.getOptions(true).map(({ name }) => name)
       .filter((name) => name !== "help" && name !== "version").sort(),

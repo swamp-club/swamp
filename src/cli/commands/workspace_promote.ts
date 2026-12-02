@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { PROMOTION_GATE_VARIABLE } from "../../domain/promotion/promotion_gate.ts";
 import { Command } from "@cliffy/command";
 import { UserError } from "../../domain/errors.ts";
 import { createContext, type GlobalOptions, isStdinTty } from "../context.ts";
@@ -29,7 +30,8 @@ type AnyOptions = any;
 export const workspacePromoteCommand = new Command()
   .name("promote")
   .description(
-    "Send a workspace's definitions to a workspace on a swamp serve host.\n" +
+    "Send a workspace's definitions to a workspace on a swamp serve host\n" +
+      `(EXPERIMENTAL: shown only with ${PROMOTION_GATE_VARIABLE}=1).\n` +
       "Extensions, vaults without their secrets, behaviors and workflows are sent.\n" +
       "Data, runs and removals are not, and a schedule arrives paused.\n" +
       "A dry run changes no item on either side. Signing in to the server's\n" +

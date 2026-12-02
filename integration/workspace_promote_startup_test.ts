@@ -176,6 +176,7 @@ async function withWorkspaces(fn: (f: Fixture) => Promise<void>) {
         SWAMP_SIGNIN_TOKEN: undefined,
         SWAMP_CLUB_URL: "http://127.0.0.1:1",
         SWAMP_NO_TELEMETRY: "1",
+        SWAMP_EXPERIMENTAL_PROMOTION: "1",
       },
       () =>
         withServeRepo(async (repo) => {

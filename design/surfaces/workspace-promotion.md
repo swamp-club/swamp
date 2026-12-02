@@ -19,6 +19,17 @@ designed. It builds on
 and sign-in exchange are built. [Execution plan](#execution-plan) lists the
 work.
 
+## An experimental gate
+
+`swamp workspace promote` is registered only when
+`SWAMP_EXPERIMENTAL_PROMOTION=1`. Any other value, or none, leaves it out of the
+command tree and the help schema, hidden or not. Startup finds a promote by
+walking that tree, so with the gate off it opens no workspace either.
+`isPromotionEnabled` in `src/domain/promotion/promotion_gate.ts` is the only
+reader of the variable, and `integration/workspace_promotion_gate_rules_test.ts`
+holds each of these. The gate is removed when the feature is released, as
+[serve federation](../enablers/serve-federation.md)'s was.
+
 ## Outcome
 
 A person builds a workspace on their own machine, then sends its definitions to
@@ -594,6 +605,7 @@ extension code will need `admin` when it is built.
 | How a hosted serve loads a just-pulled type         | The client sends `serve.reload` when the pull did not reload                                                                                                                             |
 | May `write` alone start a workspace its holder made | No. `admin` on the root                                                                                                                                                                  |
 | May `write` without `admin` send extension code     | No. `admin`, as `extension.pull`                                                                                                                                                         |
+| A gate or a long-lived branch while it is built     | An experimental env gate. Every merge to main ships, and nobody can reach a half-built promote                                                                                           |
 
 The concept mock shows "the server keeps the old version in its history". That
 is not true by default, and no command reads an old version. This design does

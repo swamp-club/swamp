@@ -369,6 +369,8 @@ export const ROOT_ROUTES: readonly RootRoute[] = [
     module: "src/cli/commands/workspace.ts",
     needsFullTree: false,
     load: async () =>
-      (await import("./commands/workspace.ts")).workspaceCommand,
+      (await import("./commands/workspace.ts")).createWorkspaceCommand((
+        name,
+      ) => Deno.env.get(name)),
   },
 ];

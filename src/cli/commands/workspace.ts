@@ -20,8 +20,10 @@
 import { Command } from "@cliffy/command";
 import { createContext, type GlobalOptions } from "../context.ts";
 import { groupCommandAction } from "../group_action.ts";
+import type { AnyCommand } from "../cli_schema.ts";
 import { unknownCommandErrorHandler } from "../unknown_command_handler.ts";
 import { workspacePromoteCommand } from "./workspace_promote.ts";
+import { isPromotionEnabled } from "../../domain/promotion/promotion_gate.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { createWorkspaceDeps } from "../../libswamp/workspace/deps.ts";
@@ -147,16 +149,23 @@ const workspaceRemoveCommand = new Command()
     );
   });
 
-export const workspaceCommand = new Command()
-  .name("workspace")
-  .description(
-    "Manage workspaces: swamp repos Swamp keeps track of, wherever they are",
-  )
-  .error(unknownCommandErrorHandler)
-  .action(groupCommandAction)
-  .command("create", workspaceCreateCommand)
-  .command("import", workspaceImportCommand)
-  .command("list", workspaceListCommand)
-  .command("get", workspaceGetCommand)
-  .command("remove", workspaceRemoveCommand)
-  .command("promote", workspacePromoteCommand);
+// each call re-parents the shared subcommand instances, so a process builds one tree
+export function createWorkspaceCommand(
+  env: (name: string) => string | undefined,
+): AnyCommand {
+  const group: AnyCommand = new Command()
+    .name("workspace")
+    .description(
+      "Manage workspaces: swamp repos Swamp keeps track of, wherever they are",
+    )
+    .error(unknownCommandErrorHandler)
+    .action(groupCommandAction)
+    .command("create", workspaceCreateCommand)
+    .command("import", workspaceImportCommand)
+    .command("list", workspaceListCommand)
+    .command("get", workspaceGetCommand)
+    .command("remove", workspaceRemoveCommand);
+  return isPromotionEnabled(env)
+    ? group.command("promote", workspacePromoteCommand)
+    : group;
+}
