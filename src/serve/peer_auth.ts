@@ -260,9 +260,8 @@ async function hmacHex(key: string, text: string): Promise<string> {
 }
 
 /**
- * for a verified follower forward the last X-Forwarded-For entry, the caller's
- * address as the follower set it; behind trusted proxies the entry the nearest
- * `trustedHops` of them vouch for; otherwise the socket peer's
+ * a verified follower forward outranks trustProxy: its last X-Forwarded-For
+ * entry is the address the follower set for the caller
  */
 export function requestClientAddress(
   headers: Headers,

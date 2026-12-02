@@ -177,6 +177,7 @@ Deno.test("authenticateAdmin: requests that differ only in X-Forwarded-For share
   assertEquals(statuses[0], 401);
   assertEquals(statuses.at(-1), 429);
 });
+
 Deno.test("authenticateToken: returns 401 without a bearer token", async () => {
   const deps = makeDeps();
   const req = new Request("http://localhost/api/v1/health/stream");

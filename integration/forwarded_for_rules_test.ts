@@ -27,7 +27,7 @@ import {
   ROOT,
 } from "./arch_fitness_helpers.ts";
 
-// Headers.get ignores case, so any spelling of the name in quotes is a read
+// Headers ignores case, so match the quoted name in any case
 const HEADER_NAME = /["'`]x-forwarded-for["'`]/i;
 
 function namesHeader(source: string): boolean {

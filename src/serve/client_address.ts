@@ -17,14 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-/** the fewest proxies `--trusted-proxy-hops` accepts, and its default */
 export const DEFAULT_TRUSTED_PROXY_HOPS = 1;
 
 /**
- * The client address behind `trustedHops` proxies that each append the address
- * they received from: the entries a client sent sit left of those the proxies
- * wrote, so it can never pick the one read here. With more than one hop that
- * holds only while the inner proxies are reachable solely through the outer.
+ * Each trusted proxy appends its peer, so a client's own entries sit to the left
+ * and it cannot pick the one read; above one hop this holds only while the inner
+ * proxies are reachable solely through the outer.
  */
 export function forwardedClientAddress(
   header: string | null | undefined,
