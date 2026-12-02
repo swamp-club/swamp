@@ -191,6 +191,16 @@ export const RULE_CATALOG: readonly RuleCatalogEntry[] = [
     remediation:
       "Over any limit the registry discards the whole listing, though the extension still installs and runs. Split it into several extensions, each under the limit (for example one per API domain, @acme/thing/<domain>), or fold related methods into fewer behaviors.",
   },
+  // acceptable: methods shared from another file can only be listed by name,
+  // and the author may accept that rather than move them
+  {
+    id: "partial-method-listing",
+    severity: "warning",
+    scope: "file",
+    acceptable: true,
+    remediation:
+      "Define each named method where push can read it from this file's text: inline in methods, as a const object in this file, or as a member of an object literal a function in this file returns (const SNAPSHOTS = snapshotMethods(); snapshotVm: SNAPSHOTS.snapshot). A method imported from another file, or wrapped in a call, is listed without its description or arguments, and a spread push cannot read lists none of its methods.",
+  },
   // acceptable: an author targeting only current releases may acknowledge that
   // older clients and workers cannot load the extension
   {

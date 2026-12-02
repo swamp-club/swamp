@@ -112,9 +112,9 @@ so existing extensions need no change.
    its methods and arguments, plus workflows, vaults, and other content. If the
    type you need isn't listed, don't pull — move to step 5. Method lists are
    read from source at push time and can be incomplete (versions pushed by older
-   CLIs, methods merged in by spread), so if the type matches but a method seems
-   missing, pull and confirm with `swamp behavior type describe <type> --json`
-   before ruling it out.
+   CLIs, methods imported from another file or spread in from one), so if the
+   type matches but a method seems missing, pull and confirm with
+   `swamp behavior type describe <type> --json` before ruling it out.
 
 3. **Pull and use.** If the extension has the right type and method, install it:
    `swamp extension pull <package>`. Stop.

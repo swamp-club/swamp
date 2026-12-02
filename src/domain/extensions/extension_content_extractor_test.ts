@@ -24,6 +24,7 @@ import {
   extractContentMetadata,
   extractDatastoreFromSource,
   extractVaultFromSource,
+  readMethodListing,
 } from "./extension_content_extractor.ts";
 
 Deno.test("extractContentMetadata returns empty for no inputs", async () => {
@@ -1830,7 +1831,7 @@ Deno.test("extractContentMetadata: keeps the first literal of a concatenated des
   assertEquals(methods[1].description, "Push an image");
 });
 
-Deno.test("extractContentMetadata: skips spreads, computed keys, shorthand, factory calls and comments", async () => {
+Deno.test("extractContentMetadata: skips computed keys and comments, and lists shorthand and factory-call keys by name", async () => {
   const result = await extractFromSource([
     'import { z } from "npm:zod@4";',
     'const KEY = "computed";',
@@ -1860,7 +1861,7 @@ Deno.test("extractContentMetadata: skips spreads, computed keys, shorthand, fact
     "};",
   ]);
 
-  assertEquals(methodNames(result), ["run"]);
+  assertEquals(methodNames(result), ["helper", "made", "run"]);
 });
 
 Deno.test("extractContentMetadata: regex literals and apostrophes in method bodies do not drop later methods", async () => {
@@ -2151,7 +2152,7 @@ Deno.test("extractContentMetadata: a brace in an expression-bodied entry value d
 
   assertEquals(
     result.models[0].methods.map((m) => [m.name, m.description]),
-    [["clean", "Clean"], ["after", "After"]],
+    [["helper", ""], ["clean", "Clean"], ["after", "After"]],
   );
 });
 
@@ -2696,4 +2697,232 @@ Deno.test("extractContentMetadata reads vault configSchema descriptions set thro
   } finally {
     await Deno.remove(tmpDir, { recursive: true });
   }
+});
+
+function modelSource(prelude: string[], methods: string[]): string[] {
+  return [
+    'import { z } from "npm:zod@4";',
+    ...prelude,
+    "export const model = {",
+    '  type: "@test/references",',
+    '  version: "2026.12.02.1",',
+    "  methods: {",
+    ...methods.map((line) => `    ${line}`),
+    "  },",
+    "};",
+  ];
+}
+
+function listed(result: Awaited<ReturnType<typeof extractFromSource>>) {
+  return result.models[0].methods.map((m) => [
+    m.name,
+    m.description,
+    m.arguments.map((a) => a.name),
+  ]);
+}
+
+Deno.test("extractContentMetadata: a method held in a same-file const is read from it", async () => {
+  const result = await extractFromSource(modelSource([
+    "const SHARED = {",
+    '  description: "Shared",',
+    "  arguments: z.object({ id: z.string() }),",
+    "  execute: () => Promise.resolve({}),",
+    "};",
+  ], ["shared: SHARED,"]));
+
+  assertEquals(listed(result), [["shared", "Shared", ["id"]]]);
+});
+
+Deno.test("extractContentMetadata: a member of a same-file const object is read from that member", async () => {
+  const result = await extractFromSource(modelSource([
+    "const GROUP = {",
+    '  first: { description: "First", arguments: z.object({}) },',
+    '  second: { description: "Second", arguments: z.object({ n: z.number() }) },',
+    "};",
+  ], ["alpha: GROUP.first,", "beta: GROUP.second,"]));
+
+  assertEquals(listed(result), [
+    ["alpha", "First", []],
+    ["beta", "Second", ["n"]],
+  ]);
+});
+
+Deno.test("extractContentMetadata: members of a const set by a same-file factory are read from its returned object", async () => {
+  const result = await extractFromSource(modelSource([
+    "function snapshotMethods(type: string) {",
+    "  const start = async (vmid: number) => {",
+    "    return { type, vmid };",
+    "  };",
+    "  return {",
+    "    snapshot: {",
+    '      description: "Snapshot a guest",',
+    "      arguments: z.object({ name: z.string() }),",
+    "      execute: async () => { await start(1); return {}; },",
+    "    },",
+    "    rollback: {",
+    '      description: "Roll a guest back",',
+    "      arguments: z.object({}),",
+    "    },",
+    "  };",
+    "}",
+    'const VM_SNAPSHOTS = snapshotMethods("qemu");',
+  ], [
+    'status: { description: "Status", arguments: z.object({}) },',
+    "snapshotVm: VM_SNAPSHOTS.snapshot,",
+    "rollbackVm: VM_SNAPSHOTS.rollback,",
+  ]));
+
+  assertEquals(listed(result), [
+    ["status", "Status", []],
+    ["snapshotVm", "Snapshot a guest", ["name"]],
+    ["rollbackVm", "Roll a guest back", []],
+  ]);
+});
+
+Deno.test("extractContentMetadata: an arrow factory's parenthesised object is read, called directly or through a const", async () => {
+  const result = await extractFromSource(modelSource([
+    "const make = (kind: string): Methods => ({",
+    '  go: { description: "Go", arguments: z.object({}) },',
+    "});",
+    'const MADE = make("x");',
+  ], ['direct: make("y").go,', "viaConst: MADE.go,"]));
+
+  assertEquals(listed(result), [
+    ["direct", "Go", []],
+    ["viaConst", "Go", []],
+  ]);
+});
+
+Deno.test("extractContentMetadata: a shorthand method property is read from the same-file const it names", async () => {
+  const result = await extractFromSource(modelSource([
+    'const snap = { description: "Snap", arguments: z.object({}) };',
+  ], ["snap,"]));
+
+  assertEquals(listed(result), [["snap", "Snap", []]]);
+});
+
+Deno.test("extractContentMetadata: spreads of a same-file const and of a factory call contribute their methods", async () => {
+  const result = await extractFromSource(modelSource([
+    "const extra = {",
+    '  fromConst: { description: "From const", arguments: z.object({}) },',
+    "};",
+    "function more() {",
+    "  return {",
+    '    fromCall: { description: "From call", arguments: z.object({}) },',
+    "  };",
+    "}",
+  ], ["...extra,", "...more(),"]));
+
+  assertEquals(listed(result), [
+    ["fromConst", "From const", []],
+    ["fromCall", "From call", []],
+  ]);
+});
+
+Deno.test("extractContentMetadata: an identifier containing a dollar sign resolves", async () => {
+  const result = await extractFromSource(modelSource([
+    'const $shared = { description: "Dollar", arguments: z.object({}) };',
+  ], ["dollar: $shared,"]));
+
+  assertEquals(listed(result), [["dollar", "Dollar", []]]);
+});
+
+Deno.test("extractContentMetadata: an imported method is listed by its key without description or arguments", async () => {
+  const lines = modelSource([
+    'import { sharedMethod } from "./_lib/shared.ts";',
+  ], [
+    "imported: sharedMethod,",
+    'local: { description: "Local", arguments: z.object({}) },',
+  ]);
+  const result = await extractFromSource(lines);
+
+  assertEquals(listed(result), [
+    ["imported", "", []],
+    ["local", "Local", []],
+  ]);
+  const listing = readMethodListing(lines.join("\n"));
+  assertEquals(listing?.unreadKeys, ["imported"]);
+  assertEquals(listing?.unreadSpreads, []);
+});
+
+Deno.test("extractContentMetadata: a spread push cannot resolve adds nothing and is reported", async () => {
+  const lines = modelSource([
+    'import { shared } from "./_lib/shared.ts";',
+  ], [
+    "...shared,",
+    'run: { description: "Run", arguments: z.object({}) },',
+  ]);
+  const result = await extractFromSource(lines);
+
+  assertEquals(methodNames(result), ["run"]);
+  const listing = readMethodListing(lines.join("\n"));
+  assertEquals(listing?.unreadKeys, []);
+  assertEquals(listing?.unreadSpreads, ["shared"]);
+});
+
+Deno.test("extractContentMetadata: a reference cycle ends unresolved", async () => {
+  const lines = modelSource(["const A = B;", "const B = A;"], ["looped: A,"]);
+  const result = await extractFromSource(lines);
+
+  assertEquals(listed(result), [["looped", "", []]]);
+  assertEquals(readMethodListing(lines.join("\n"))?.unreadKeys, ["looped"]);
+});
+
+Deno.test("extractContentMetadata: a factory with more than one return at its own depth is not read", async () => {
+  const lines = modelSource([
+    "function pick(flag: boolean) {",
+    '  if (flag) return { go: { description: "A" } };',
+    '  return { go: { description: "B" } };',
+    "}",
+  ], ["chosen: pick(true).go,"]);
+
+  assertEquals(listed(await extractFromSource(lines)), [["chosen", "", []]]);
+});
+
+Deno.test("extractContentMetadata: a key repeated after a spread is listed once, at the spread's position, with the later definition", async () => {
+  const result = await extractFromSource(modelSource([
+    "const base = {",
+    '  start: { description: "Start", arguments: z.object({}) },',
+    '  status: { description: "Base status", arguments: z.object({}) },',
+    "};",
+  ], [
+    "...base,",
+    'status: { description: "Override", arguments: z.object({}) },',
+    'run: { description: "Run", arguments: z.object({}) },',
+  ]));
+
+  assertEquals(listed(result), [
+    ["start", "Start", []],
+    ["status", "Override", []],
+    ["run", "Run", []],
+  ]);
+});
+
+Deno.test("extractContentMetadata: references inside a model extension's methods array are read the same way", async () => {
+  const lines = [
+    'import { z } from "npm:zod@4";',
+    'import { remote } from "./_lib/remote.ts";',
+    'const SHARED = { description: "Shared", arguments: z.object({}) };',
+    "export const extension = {",
+    '  type: "@test/base",',
+    "  methods: [{",
+    "    shared: SHARED,",
+    "    remote,",
+    "  }],",
+    "};",
+  ];
+  const result = await extractFromSource(lines);
+
+  assertEquals(
+    result.extensions[0].methods.map((m) => [m.name, m.description]),
+    [["shared", "Shared"], ["remote", ""]],
+  );
+  assertEquals(readMethodListing(lines.join("\n"))?.unreadKeys, ["remote"]);
+});
+
+Deno.test("readMethodListing: a file the catalog would not list as a model or extension has no listing", () => {
+  assertEquals(
+    readMethodListing("export const helper = { methods: { a: b } };"),
+    null,
+  );
 });

@@ -7,6 +7,7 @@
   - [Module exports both model and behavior](#module-exports-both-model-and-behavior)
   - [Type defined in both extensions/models/ and extensions/behaviors/](#type-defined-in-both-extensionsmodels-and-extensionsbehaviors)
   - [Behavior missing from the registry catalog (uncatalogued-model)](#behavior-missing-from-the-registry-catalog-uncatalogued-model)
+  - [Method missing from the registry listing (partial-method-listing)](#method-missing-from-the-registry-listing-partial-method-listing)
   - [Content uses collectives that don't match](#content-uses-collectives-that-dont-match)
   - [Unknown resource spec / Unknown file spec](#unknown-resource-spec-or-unknown-file-spec)
   - [Model type already registered](#model-type-already-registered)
@@ -83,6 +84,32 @@ export const behavior = {
 ```
 
 Republish after the fix; the new version is catalogued.
+
+### Method missing from the registry listing (`partial-method-listing`)
+
+The listing reads each method's definition from the behavior file's own text. A
+method imported from another file, or wrapped in a call, is listed by name with
+no description or arguments; a spread push cannot read lists none of its
+methods. Define the method where the file shows it:
+
+```typescript
+// Read — a member of an object literal a function in this file returns
+function snapshotMethods(type: string) {
+  return { snapshot: { description: "...", arguments: z.object({}), execute } };
+}
+const VM_SNAPSHOTS = snapshotMethods("qemu");
+
+export const behavior = {
+  // ...
+  methods: { snapshotVm: VM_SNAPSHOTS.snapshot },
+};
+
+// Listed by name only — the definition lives in another file
+import { snapshot } from "./_lib/snapshots.ts";
+```
+
+If the methods must stay shared, accept the finding with
+`// swamp-quality-ignore partial-method-listing: <reason>` anywhere in the file.
 
 ### "Content uses collectives that don't match"
 

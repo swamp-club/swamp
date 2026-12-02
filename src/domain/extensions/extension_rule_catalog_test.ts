@@ -142,6 +142,13 @@ Deno.test("isAcceptableRule: registry-listing-limit is a known extension-scoped 
   assertEquals(isAcceptableRule("registry-listing-limit"), false);
 });
 
+Deno.test("isAcceptableRule: partial-method-listing is a known file-scoped warning an author may accept", () => {
+  const entry = findRule("partial-method-listing");
+  assertEquals(entry?.severity, "warning");
+  assertEquals(entry?.scope, "file");
+  assertEquals(isAcceptableRule("partial-method-listing"), true);
+});
+
 Deno.test("isAcceptableRule: secret-unsafe-docs is a site-scoped warning an author may accept", () => {
   const entry = findRule("secret-unsafe-docs");
   assertEquals(entry?.severity, "warning");
