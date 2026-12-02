@@ -29,6 +29,7 @@ import {
   createStepLockHook,
   createWorkflowRunDeps,
   executeWorkflowWithLocks,
+  refreshCatalogAfterLockPull,
 } from "./deps.ts";
 import { walk } from "@std/fs";
 import { join } from "@std/path";
@@ -465,5 +466,71 @@ Deno.test("createStepLockHook: asks progressWriter for each step's writer by its
     } else {
       await Deno.remove(repoDir, { recursive: true });
     }
+  }
+});
+
+function recordingCatalogRefresh(answer: boolean | Error) {
+  const calls: string[] = [];
+  return {
+    calls,
+    query: {
+      refreshModels: (
+        models: ReadonlyArray<{ modelType: string; modelId: string }>,
+      ) => {
+        calls.push(
+          `refresh ${
+            models.map((m) => `${m.modelType}/${m.modelId}`).join(",")
+          }`,
+        );
+        return answer instanceof Error
+          ? Promise.reject(answer)
+          : Promise.resolve(answer);
+      },
+    },
+    catalog: { invalidate: () => calls.push("invalidate") },
+  };
+}
+
+Deno.test("refreshCatalogAfterLockPull: a scoped pull refreshes only its behaviors, anything else rebuilds the whole catalog", async () => {
+  const pulled = [{ modelType: "aws-ec2", modelId: "server-1" }];
+  const cases: Array<{
+    label: string;
+    syncedModels: typeof pulled | undefined;
+    answer: boolean | Error;
+    calls: string[];
+  }> = [
+    {
+      label: "scoped, populated",
+      syncedModels: pulled,
+      answer: true,
+      calls: ["refresh aws-ec2/server-1"],
+    },
+    {
+      label: "scoped, not populated",
+      syncedModels: pulled,
+      answer: false,
+      calls: ["refresh aws-ec2/server-1", "invalidate"],
+    },
+    {
+      label: "scoped, refresh failed",
+      syncedModels: pulled,
+      answer: new Error("disk read failed"),
+      calls: ["refresh aws-ec2/server-1", "invalidate"],
+    },
+    {
+      label: "unscoped",
+      syncedModels: undefined,
+      answer: true,
+      calls: ["invalidate"],
+    },
+  ];
+  for (const c of cases) {
+    const fake = recordingCatalogRefresh(c.answer);
+    await refreshCatalogAfterLockPull(
+      { syncedModels: c.syncedModels },
+      fake.query,
+      fake.catalog,
+    );
+    assertEquals(fake.calls, c.calls, c.label);
   }
 });

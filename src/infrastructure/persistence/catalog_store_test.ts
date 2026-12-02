@@ -3406,3 +3406,84 @@ Deno.test("CatalogStore: keeps its temporary storage in memory (swamp-club#5122)
     store.close();
   }
 });
+
+Deno.test("CatalogStore.replaceModelRows: one behavior's rows and forwards become the given ones, flagged, leaving other behaviors, pending rows and the generation alone", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    store.upsertNewVersion(makeRow({ data_name: "kept", version: 1 }));
+    store.upsertNewVersion(makeRow({ data_name: "removed", version: 1 }));
+    store.upsert(
+      makeRow({ data_name: "kept", version: 3, is_latest: 0, is_pending: 1 }),
+    );
+    store.upsertNewVersion(
+      makeRow({ model_id: "model-002", data_name: "other", version: 1 }),
+    );
+    store.recordRename(makeForward({ data_name: "gone", renamed_to: "x" }));
+    store.recordRename(
+      makeForward({ model_id: "model-002", data_name: "o", renamed_to: "p" }),
+    );
+    store.markPopulated();
+    const generation = store.generation();
+
+    const replaced = store.replaceModelRows(
+      { namespace: "", typeNormalized: "test-model", modelId: "model-001" },
+      [
+        makeRow({ data_name: "kept", version: 1, is_latest: 1 }),
+        makeRow({ data_name: "kept", version: 2, is_latest: 1 }),
+        makeRow({ data_name: "kept", version: 3, is_latest: 1 }),
+        makeRow({ data_name: "added", version: 1 }),
+      ],
+      [makeForward({ data_name: "old", renamed_to: "kept" })],
+    );
+
+    assertEquals(replaced, true);
+    assertEquals(
+      storedRows(store).map((r) =>
+        `${r.model_id}/${r.data_name}@${r.version}:${r.is_latest}:${r.is_pending}`
+      ),
+      [
+        "model-001/added@1:1:0",
+        "model-001/kept@1:0:0",
+        "model-001/kept@2:1:0",
+        "model-001/kept@3:0:1",
+        "model-002/other@1:1:0",
+      ],
+    );
+    assertEquals(
+      store.findRenameTarget("", "test-model", "model-001", "old"),
+      "kept",
+    );
+    assertEquals(
+      store.findRenameTarget("", "test-model", "model-001", "gone"),
+      null,
+    );
+    assertEquals(
+      store.findRenameTarget("", "test-model", "model-002", "o"),
+      "p",
+    );
+    assertEquals(store.generation(), generation);
+    assertEquals(store.isPopulated(), true);
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.replaceModelRows: writes nothing and answers false on a catalog that is not populated", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    store.upsertNewVersion(makeRow({ data_name: "kept", version: 1 }));
+
+    const replaced = store.replaceModelRows(
+      { namespace: "", typeNormalized: "test-model", modelId: "model-001" },
+      [makeRow({ data_name: "added", version: 1 })],
+      [],
+    );
+
+    assertEquals(replaced, false);
+    assertEquals(storedRows(store).map((r) => r.data_name), ["kept"]);
+  } finally {
+    store.close();
+  }
+});

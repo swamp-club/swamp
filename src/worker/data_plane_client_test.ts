@@ -28,10 +28,14 @@ import {
 } from "../infrastructure/tracing/execution_observer.ts";
 import {
   createDataPlaneFetch,
+  DATA_PLANE_TIMEOUT_MS,
   DataPlaneClient,
   dataPlaneUrlFromConnectUrl,
   DispatchSecretLoadError,
+  resolveDataPlaneTimeoutMs,
+  WORKER_QUERY_TIMEOUT_ENV_VAR,
 } from "./data_plane_client.ts";
+import { withMockedEnv } from "../infrastructure/persistence/path_test_helpers.ts";
 import {
   DISPATCH_SECRETS_PATH,
   DispatchSecretLoadRequestSchema,
@@ -531,8 +535,49 @@ Deno.test("DataPlaneClient: a read past the read timeout fails at the read bound
   );
   assertEquals(
     error.message,
-    "Serve did not answer GET /data/t/m/result/1 within 0.005s",
+    "Serve did not answer GET /data/t/m/result/1 within 0.005s; set SWAMP_WORKER_QUERY_TIMEOUT_MS on the worker to wait longer",
   );
+});
+
+Deno.test("DataPlaneClient: a data query past the read timeout names the variable that raises it", async () => {
+  const client = slowClient({
+    answerAfterMs: 60_000,
+    timeoutMs: 5,
+    writeTimeoutMs: 60_000,
+  });
+  const error = await assertRejects(
+    () => client.queryData({ predicate: 'modelName == "m"' }),
+    Error,
+  );
+  assertEquals(
+    error.message,
+    "Serve did not answer POST /data/query within 0.005s; set SWAMP_WORKER_QUERY_TIMEOUT_MS on the worker to wait longer",
+  );
+});
+
+Deno.test("resolveDataPlaneTimeoutMs: a positive integer replaces the default and anything else keeps it", () => {
+  const cases: Array<[string | undefined, number]> = [
+    [undefined, DATA_PLANE_TIMEOUT_MS],
+    ["", DATA_PLANE_TIMEOUT_MS],
+    ["180000", 180_000],
+    [" 90000 ", 90_000],
+    ["0", DATA_PLANE_TIMEOUT_MS],
+    ["-5", DATA_PLANE_TIMEOUT_MS],
+    ["1.5", DATA_PLANE_TIMEOUT_MS],
+    ["90s", DATA_PLANE_TIMEOUT_MS],
+    ["1e6", DATA_PLANE_TIMEOUT_MS],
+    ["99999999999999999999", DATA_PLANE_TIMEOUT_MS],
+  ];
+  for (const [value, expected] of cases) {
+    assertEquals(
+      withMockedEnv(
+        { [WORKER_QUERY_TIMEOUT_ENV_VAR]: value },
+        resolveDataPlaneTimeoutMs,
+      ),
+      expected,
+      `value ${JSON.stringify(value)}`,
+    );
+  }
 });
 
 Deno.test("DataPlaneClient: a cancelled write keeps the caller's abort reason", async () => {

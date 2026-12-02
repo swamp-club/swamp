@@ -2166,6 +2166,40 @@ export class DataQueryService {
     this.catalogStore.upsertNamesRecomputingFlags(rows);
   }
 
+  /**
+   * re-reads these behaviors from disk, rows and rename forwards, without a
+   * global walk; false when the catalog is not populated, and the caller must
+   * invalidate, since a backfill in flight may have walked before the change
+   */
+  async refreshModels(
+    models: ReadonlyArray<{ modelType: string; modelId: string }>,
+  ): Promise<boolean> {
+    if (!this.backfill || !this.catalogStore.isPopulated()) return false;
+    const namespace = this.dataRepo.namespace;
+    for (const { modelType, modelId } of models) {
+      const type = ModelType.create(modelType);
+      const renames: RenameForward[] = [];
+      const items = (await this.dataRepo.findAllForModel(type, modelId, {
+        renames,
+      })).map((data) => ({ data, modelType: type, modelId }));
+      const rows: CatalogRow[] = [];
+      await this.collectRows(items, rows);
+      const replaced = this.catalogStore.replaceModelRows(
+        { namespace, typeNormalized: type.normalized, modelId },
+        rows,
+        renames.map((rename) => ({
+          namespace,
+          type_normalized: rename.modelType.normalized,
+          model_id: rename.modelId,
+          data_name: rename.dataName,
+          renamed_to: rename.renamedTo,
+        })),
+      );
+      if (!replaced) return false;
+    }
+    return true;
+  }
+
   private async collectRows(
     items: readonly { data: Data; modelType: ModelType; modelId: string }[],
     rows: CatalogRow[],

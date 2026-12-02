@@ -42,7 +42,7 @@ const PINNED = [
   "src/serve/delegation_store.ts :: DelegationStore (x3)",
   "src/serve/integration_store.ts :: IntegrationStore",
   "src/serve/policy_release_publisher.ts :: createPolicyReleaseWriter",
-  "src/serve/deps.ts :: createStepLockHook",
+  "src/serve/deps.ts :: refreshCatalogAfterLockPull (x2)",
   // Inside the sync-service branch of the mint.
   "src/serve/device_auth_handler.ts :: mintServerTokenImpl",
   // Inside the sync-service branch, after a pull that changed files.

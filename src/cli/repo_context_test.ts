@@ -6673,3 +6673,118 @@ Deno.test("tryAcquireWithin: returns the lock it took, and rethrows other failur
     "disk full",
   );
 });
+
+Deno.test("acquireModelLocks: syncedModels names the behaviors whose scoped pulls changed the cache, and is absent when a changing pull was unscoped or uncounted", async () => {
+  const { datastoreTypeRegistry } = await import(
+    "../domain/datastore/datastore_type_registry.ts"
+  );
+  const cases: Array<{
+    label: string;
+    scopedSync: boolean;
+    pulled: Record<string, number | undefined>;
+    synced: boolean;
+    syncedModels: string[] | undefined;
+  }> = [
+    {
+      label: "scoped, one changed",
+      scopedSync: true,
+      pulled: { "server-1": 2, "server-2": 0 },
+      synced: true,
+      syncedModels: ["aws-ec2/server-1"],
+    },
+    {
+      label: "scoped, none changed",
+      scopedSync: true,
+      pulled: { "server-1": 0, "server-2": 0 },
+      synced: false,
+      syncedModels: [],
+    },
+    {
+      label: "scoped, a pull that did not count",
+      scopedSync: true,
+      pulled: { "server-1": 1, "server-2": undefined },
+      synced: true,
+      syncedModels: undefined,
+    },
+    {
+      label: "unscoped, one changed",
+      scopedSync: false,
+      pulled: { "server-1": 0, "server-2": 3 },
+      synced: true,
+      syncedModels: undefined,
+    },
+    {
+      label: "unscoped, none changed",
+      scopedSync: false,
+      pulled: { "server-1": 0, "server-2": 0 },
+      synced: false,
+      syncedModels: [],
+    },
+  ];
+  for (const c of cases) {
+    const typeName = `test-synced-models-${crypto.randomUUID()}`;
+    const order = ["server-1", "server-2"];
+    let calls = 0;
+    datastoreTypeRegistry.register({
+      type: typeName,
+      name: "Test synced models",
+      description: "Reports a set pull count per behavior",
+      isBuiltIn: false,
+      createProvider: () => ({
+        createLock: () => ({
+          acquire: () => Promise.resolve(),
+          release: () => Promise.resolve(),
+          withLock: <T>(fn: () => Promise<T>) => fn(),
+          inspect: () => Promise.resolve(null),
+          forceRelease: () => Promise.resolve(true),
+        }),
+        createVerifier: () => ({
+          verify: () =>
+            Promise.resolve({
+              healthy: true,
+              message: "ok",
+              latencyMs: 1,
+              datastoreType: typeName,
+            }),
+        }),
+        resolveDatastorePath: (repoDir: string) => `${repoDir}/.test-store`,
+        resolveCachePath: (repoDir: string) => `${repoDir}/.test-cache`,
+        createSyncService: () => ({
+          pullChanged: (options?: DatastoreSyncOptions) => {
+            // an unscoped pull names no behavior; answer in lock order
+            const modelId = options?.context?.models?.[0]?.modelId ??
+              order[calls];
+            calls++;
+            return Promise.resolve(c.pulled[modelId]);
+          },
+          pushChanged: () => Promise.resolve(0),
+          markDirty: () => Promise.resolve(),
+          capabilities: () => ({ scopedSync: c.scopedSync }),
+        }),
+      }),
+    });
+    try {
+      await withTempDir(async (dir) => {
+        await initializeRepo(dir);
+        await configureExtensionDatastore(dir, typeName);
+        const { datastoreConfig } = await resolveDatastoreForRepo(dir);
+        const lockResult = await acquireModelLocks(datastoreConfig, [
+          { modelType: "aws-ec2", modelId: "server-2" },
+          { modelType: "aws-ec2", modelId: "server-1" },
+        ], dir);
+        try {
+          assertEquals(lockResult.synced, c.synced, c.label);
+          assertEquals(
+            lockResult.syncedModels?.map((m) => `${m.modelType}/${m.modelId}`),
+            c.syncedModels,
+            c.label,
+          );
+        } finally {
+          await lockResult.release();
+        }
+      });
+    } finally {
+      datastoreTypeRegistry.invalidateType(typeName);
+    }
+  }
+});

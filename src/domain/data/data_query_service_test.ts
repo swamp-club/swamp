@@ -7725,3 +7725,127 @@ Deno.test("DataQueryService: a synchronous query keeps a row whose file the data
   ).querySync('modelName == "owed-model"');
   assertEquals(dropped, []);
 });
+
+/**
+ * a populated catalog over a real repository, and a second repository over the
+ * same files with a catalog of its own: what it writes reaches the disk as a
+ * datastore pull does, unseen by the first catalog
+ */
+function setupPulledModelTest() {
+  const dir = Deno.makeTempDirSync({ prefix: "swamp-query-refresh-" });
+  const catalog = new CatalogStore(join(dir, ".swamp", "data", "_catalog.db"));
+  const dataRepo = new FileSystemUnifiedDataRepository(dir, undefined, catalog);
+  const service = new DataQueryService(catalog, dataRepo);
+  const pullerCatalog = new CatalogStore(join(dir, "puller.db"));
+  const puller = new FileSystemUnifiedDataRepository(
+    dir,
+    undefined,
+    pullerCatalog,
+  );
+  const type = ModelType.create("test/model");
+  const save = async (
+    repo: FileSystemUnifiedDataRepository,
+    modelId: string,
+    name: string,
+  ) => {
+    await repo.save(
+      type,
+      modelId,
+      Data.create({
+        name,
+        contentType: "text/plain",
+        lifetime: "infinite",
+        garbageCollection: 10,
+        tags: { type: "resource", modelName: "ingest" },
+        ownerDefinition: { ownerType: "model-method", ownerRef: "test" },
+      }),
+      new TextEncoder().encode(name),
+    );
+  };
+  const work = { globalWalks: 0 };
+  const walk = dataRepo.findAllGlobal.bind(dataRepo);
+  dataRepo.findAllGlobal = (...args) => {
+    work.globalWalks++;
+    return walk(...args);
+  };
+  const cleanup = cleanupOnDispose(catalog, dir);
+  return {
+    catalog,
+    service,
+    dataRepo,
+    puller,
+    type,
+    save,
+    work,
+    [Symbol.dispose]() {
+      pullerCatalog.close();
+      cleanup[Symbol.dispose]();
+    },
+  };
+}
+
+const queriedVersions = async (service: DataQueryService, predicate: string) =>
+  ((await service.query(predicate)) as DataRecord[])
+    .map((r) => `${r.name}@${r.version}`)
+    .sort();
+
+Deno.test("DataQueryService.refreshModels: a pulled version, a removed name and a rename reach the catalog without a global walk", async () => {
+  using t = setupPulledModelTest();
+  const modelId = crypto.randomUUID();
+  const otherId = crypto.randomUUID();
+  await t.save(t.dataRepo, modelId, "a");
+  await t.save(t.dataRepo, modelId, "gone");
+  await t.save(t.dataRepo, modelId, "old");
+  await t.save(t.dataRepo, otherId, "elsewhere");
+  await t.service.query("true");
+  const walks = t.work.globalWalks;
+
+  await t.save(t.puller, modelId, "a");
+  await t.puller.rename(t.type, modelId, "old", "new");
+  await Deno.remove(
+    dirname(t.dataRepo.getPath(t.type, modelId, "gone", 1)),
+    { recursive: true },
+  );
+  await t.save(t.puller, otherId, "elsewhere");
+
+  assertEquals(
+    await t.service.refreshModels([
+      { modelType: t.type.normalized, modelId },
+    ]),
+    true,
+  );
+
+  assertEquals(
+    await queriedVersions(t.service, `modelId == "${modelId}"`),
+    ["a@2", "new@1"],
+  );
+  assertEquals(
+    names(
+      await t.service.query(
+        `modelName == "ingest" && name == "old" && modelId == "${modelId}"`,
+      ),
+    ),
+    ["new"],
+  );
+  // a behavior the pull did not name keeps its rows as they were
+  assertEquals(
+    await queriedVersions(t.service, `modelId == "${otherId}"`),
+    ["elsewhere@1"],
+  );
+  assertEquals(t.work.globalWalks, walks);
+});
+
+Deno.test("DataQueryService.refreshModels: answers false and writes nothing on a catalog that is not populated", async () => {
+  using t = setupPulledModelTest();
+  const modelId = crypto.randomUUID();
+  await t.save(t.puller, modelId, "a");
+
+  assertEquals(
+    await t.service.refreshModels([
+      { modelType: t.type.normalized, modelId },
+    ]),
+    false,
+  );
+  assertEquals(t.catalog.count(), 0);
+  assertEquals(t.work.globalWalks, 0);
+});

@@ -233,7 +233,11 @@ export interface UnifiedDataRepository {
     dataName: string,
   ): Promise<number[]>;
 
-  findAllForModel(type: ModelTypeInput, modelId: string): Promise<Data[]>;
+  findAllForModel(
+    type: ModelTypeInput,
+    modelId: string,
+    options?: FindAllGlobalOptions,
+  ): Promise<Data[]>;
 
   /**
    * every data name stored under the model, including one renamed away;
