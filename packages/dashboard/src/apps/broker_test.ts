@@ -31,6 +31,11 @@ import {
   isAppPath,
   MIN_NAVIGATION_GAP_MS,
 } from "./broker.ts";
+import {
+  type FakeAudioMedia,
+  fakeAudioMedia,
+  fakeTimers,
+} from "./audio_media_test_helpers.ts";
 
 interface Sent {
   frame: BridgeFrame;
@@ -124,6 +129,32 @@ appBridgeConformanceSuite({
             id: frame.id,
             payload: replies[frame.type],
           }),
+        isHttpRead: () => false,
+        request: () => Promise.resolve({}),
+        subscribeHealth: () => () => {},
+        navigate: () => {},
+        close: () => {},
+      },
+    });
+    return app;
+  },
+  startRecording: (grant) => {
+    const { app, host } = fakePair();
+    new AppBroker(host, {
+      app: {
+        name: "@acme/voice",
+        title: "Voice",
+        local: false,
+        capabilities: grant.capabilities,
+        run: grant.run,
+        methods: [],
+      },
+      theme: { mode: "light", tokens: {} },
+      connected: true,
+      path: "/",
+      audio: { media: fakeAudioMedia(), timers: fakeTimers() },
+      host: {
+        sendFrame: () => {},
         isHttpRead: () => false,
         request: () => Promise.resolve({}),
         subscribeHealth: () => () => {},
@@ -675,4 +706,106 @@ Deno.test("AppBroker: an app never asks for a stored definition, by either path"
     await http.post({ type, id: "a", payload });
     assertEquals(asked, [{ modelIdOrName: "edge" }]);
   }
+});
+
+function setupAudio(capabilities: string[], media?: FakeAudioMedia) {
+  const { app, host } = fakePair();
+  const received: HostMessage[] = [];
+  app.onmessage = (event) => received.push(event.data as HostMessage);
+  const broker = new AppBroker(host, {
+    app: {
+      name: "@acme/voice",
+      title: "Voice",
+      local: false,
+      capabilities,
+      run: [],
+      methods: [],
+    },
+    theme: { mode: "light", tokens: {} },
+    connected: true,
+    path: "/",
+    ...(media === undefined ? {} : { audio: { media, timers: fakeTimers() } }),
+    host: {
+      sendFrame: () => {},
+      isHttpRead: () => false,
+      request: () => Promise.resolve({}),
+      subscribeHealth: () => () => {},
+      navigate: () => {},
+      close: () => {},
+    },
+  });
+  const send = (message: unknown) => {
+    app.postMessage(message);
+    return drain();
+  };
+  const audio = () =>
+    received.filter((message) => message.kind.startsWith("audio-record-"));
+  return { broker, received, send, audio };
+}
+
+Deno.test("AppBroker: init offers recording only when the dashboard can record", async () => {
+  const withMedia = setupAudio([], fakeAudioMedia());
+  const without = setupAudio([]);
+  await drain();
+  const features = (received: HostMessage[]) =>
+    received[0]?.kind === "init" ? received[0].features : undefined;
+  assertEquals(features(withMedia.received), ["audio-record"]);
+  assertEquals(features(without.received), []);
+});
+
+Deno.test("AppBroker: an app without microphone is denied and the microphone is never asked for", async () => {
+  const media = fakeAudioMedia();
+  const { send, audio } = setupAudio(["data:read"], media);
+  await send({ kind: "audio-record-start", id: "r1" });
+  assertEquals(media.opened, 0);
+  assertEquals(
+    audio().map((m) => m.kind === "audio-record-state" && m.status),
+    [
+      "denied",
+    ],
+  );
+});
+
+Deno.test("AppBroker: an app with microphone records and receives the bytes", async () => {
+  const media = fakeAudioMedia();
+  const { send, audio } = setupAudio(["microphone"], media);
+  await send({ kind: "audio-record-start", id: "r1" });
+  await send({ kind: "audio-record-stop", id: "r1" });
+  const result = audio().find((m) => m.kind === "audio-record-result");
+  assertEquals(
+    result?.kind === "audio-record-result" &&
+      [...new Uint8Array(result.audio)],
+    [1, 2, 3],
+  );
+  assertEquals(media.live, 0);
+});
+
+Deno.test("AppBroker: a malformed start is ignored", async () => {
+  const media = fakeAudioMedia();
+  const { send, audio } = setupAudio(["microphone"], media);
+  await send({ kind: "audio-record-start", id: "x".repeat(200) });
+  await send({ kind: "audio-record-start", id: "r1", maxSeconds: -1 });
+  await send({ kind: "audio-record-start", id: "r1", mimeType: 7 });
+  assertEquals(media.opened, 0);
+  assertEquals(audio(), []);
+});
+
+Deno.test("AppBroker: hiding the dashboard ends the recording; closing releases it", async () => {
+  const media = fakeAudioMedia();
+  const hidden = setupAudio(["microphone"], media);
+  await hidden.send({ kind: "audio-record-start", id: "r1" });
+  hidden.broker.setVisible(false);
+  await drain();
+  const result = hidden.audio().find((m) => m.kind === "audio-record-result");
+  assertEquals(
+    result?.kind === "audio-record-result" && result.ended,
+    "hidden",
+  );
+
+  const other = fakeAudioMedia();
+  const closed = setupAudio(["microphone"], other);
+  await closed.send({ kind: "audio-record-start", id: "r1" });
+  assertEquals(other.live, 1);
+  closed.broker.close();
+  assertEquals(other.live, 0);
 });

@@ -10,11 +10,11 @@
 
 ## Imports
 
-| Specifier                   | Holds                                                                                                                                                                 |
-| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `@swamp-club/app-sdk/react` | `SwampAppProvider`, `useSwamp`, `useRequest`, `useWorkflowRun`, `useMethodRun`, `useDataChanges`, `useHealth`, `useTheme`, and their result types (`UseWorkflowRun`…) |
-| `@swamp-club/app-sdk`       | every protocol type (`DataRecord`, `WorkflowRunSearchItem`…), `createMockHost`, `connectApp`, `runClock`, `runReducer`, `methodRunReducer`, `SwampClientError`        |
-| `@swamp-club/ui`            | the shadcn kit (`Button`, `Card`, `Table`, `Tabs`, `Dialog`, `Select`, `Sidebar`…), `Toaster` and `toast` (platform `"1.3"`), `cn`, `useIsMobile`                     |
+| Specifier                   | Holds                                                                                                                                                                                     |
+| --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@swamp-club/app-sdk/react` | `SwampAppProvider`, `useSwamp`, `useRequest`, `useWorkflowRun`, `useMethodRun`, `useDataChanges`, `useAudioRecorder`, `useHealth`, `useTheme`, and their result types (`UseWorkflowRun`…) |
+| `@swamp-club/app-sdk`       | every protocol type (`DataRecord`, `WorkflowRunSearchItem`…), `createMockHost`, `connectApp`, `runClock`, `runReducer`, `methodRunReducer`, `SwampClientError`                            |
+| `@swamp-club/ui`            | the shadcn kit (`Button`, `Card`, `Table`, `Tabs`, `Dialog`, `Select`, `Sidebar`…), `Toaster` and `toast` (platform `"1.3"`), `cn`, `useIsMobile`                                         |
 
 Types resolve from `.swamp-platform/` through the scaffold's `tsconfig.json`
 paths; run `bunx tsc --noEmit` to type-check. Import platform types with
@@ -81,6 +81,25 @@ useDataChanges({ behaviors, types, pollMs, enabled }); // { version, mode, chang
 
 `version` rises on each change or poll; refetch when it moves. `mode` is
 `connecting`, `live` or `polling`. Needs `data:read`.
+
+```ts
+useAudioRecorder(); // { supported, status, level, error, start(options?), stop() } — platform "1.7"
+```
+
+The dashboard records for the app; needs `microphone`.
+`start({ maxSeconds?, mimeType? })` resolves with
+`{ blob, mimeType, durationMs, ended }` when the recording ends (`ended` is
+`stopped`, `time_limit`, `byte_limit`, `hidden` or `closed`). The host caps a
+recording at 5 minutes and 4 MB, and a hidden dashboard ends it. One recording
+runs at a time: a `start()` during a recording ends that one and records once it
+has been delivered. `start()` rejects with an `AudioRecordError` (`status`:
+`denied`, `unsupported`, `error`) when nothing was recorded, including a
+`stop()` before the viewer answered the browser's prompt (`error`). `status` is
+`idle`, `requesting`, `recording`; `level` is 0 to 1 while recording.
+`supported` is false on a dashboard that cannot record for apps. Outside React,
+`new AudioRecorder(channel)` does the same. `blobToBase64(blob)` and
+`base64ToBlob(text, mimeType)` (from `@swamp-club/app-sdk`) carry clips through
+method inputs and data.
 
 ```ts
 useHealth<T>(); // the shared health snapshot (untyped), needs health:read
@@ -178,6 +197,11 @@ misspelt kind fails silently: assert on the folded `RunState`, e.g.
 For `run.attach` the mock sends `run.attached` first, then the scripted events.
 For `data.subscribe`, each entry is a page
 `{ kind: "changes", changes, cursor, head }`.
+
+`audio: { bytes?, mimeType?, durationMs?, outcome? }` makes the mock host offer
+recording: an app with `microphone` gets `bytes` back on stop, and `outcome`
+(`denied`, `unsupported`, `error`) fails every recording instead. Without
+`audio` it plays a dashboard that cannot record.
 
 Render tests of kit components are not supported (the kit is types only under
 `bun test`); test logic modules and reducers (`runReducer`, `methodRunReducer`)

@@ -56,6 +56,17 @@ function grantLine(
   return parts.length > 0 ? parts.join(", ") : dim("none");
 }
 
+function grantWarnings(app: Pick<AppSummary, "capabilities">): string[] {
+  return [
+    "This app can send anything it reads to external sites.",
+    ...(app.capabilities.includes("microphone")
+      ? [
+        "It can record audio whenever it is open, and approval covers later versions with the same capabilities.",
+      ]
+      : []),
+  ];
+}
+
 export function renderAppList(mode: OutputMode, data: AppListData): void {
   if (mode === "json") {
     console.log(JSON.stringify(data, null, 2));
@@ -115,7 +126,7 @@ export function appApprovePrompt(app: AppSummary): {
     question: `Enable ${safe(app.name)}?`,
     details: [
       `${cyan("Asks for:")} ${grantLine(app)}`,
-      yellow("This app can send anything it reads to external sites."),
+      ...grantWarnings(app).map((line) => yellow(line)),
     ],
   };
 }
@@ -143,7 +154,7 @@ export function renderAppApprove(
     [
       `${green("Enabled:")} ${bold(safe(data.name))}`,
       `  ${cyan("Asks for:")} ${grantLine(data)}`,
-      yellow("  This app can send anything it reads to external sites."),
+      ...grantWarnings(data).map((line) => yellow(`  ${line}`)),
     ].join("\n"),
   );
 }

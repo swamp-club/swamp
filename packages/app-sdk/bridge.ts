@@ -64,23 +64,84 @@ export type HostMessage =
     readonly theme: AppTheme;
     readonly connected: boolean;
     readonly path: string;
+    /** What this host offers beyond serve frames; absent on older hosts. */
+    readonly features?: readonly BridgeFeature[];
   }
   | { readonly kind: "frame"; readonly frame: BridgeFrame }
   | { readonly kind: "theme"; readonly theme: AppTheme }
   | { readonly kind: "connection"; readonly connected: boolean }
   | { readonly kind: "health"; readonly snapshot: unknown }
   | { readonly kind: "visibility"; readonly visible: boolean }
-  | { readonly kind: "path"; readonly path: string };
+  | { readonly kind: "path"; readonly path: string }
+  | AudioRecordState
+  | AudioRecordResult;
 
 export type AppMessage =
   | { readonly kind: "frame"; readonly frame: BridgeFrame }
   | { readonly kind: "health-subscribe" }
   | { readonly kind: "health-unsubscribe" }
-  | { readonly kind: "navigate"; readonly path: string };
+  | { readonly kind: "navigate"; readonly path: string }
+  | AudioRecordStart
+  | { readonly kind: "audio-record-stop"; readonly id: string };
+
+/** The host records from the microphone for an app granted `microphone`. */
+export const AUDIO_RECORD_FEATURE = "audio-record";
+
+export type BridgeFeature = typeof AUDIO_RECORD_FEATURE;
+
+/** The host's ceilings on one recording; an app may ask for less time, never more. */
+export const AUDIO_MAX_SECONDS = 300;
+export const AUDIO_MAX_BYTES = 4 * 1024 * 1024;
+
+const MAX_ID_LENGTH = 128;
+const MAX_MIME_TYPE_LENGTH = 100;
+
+export interface AudioRecordStart {
+  readonly kind: "audio-record-start";
+  readonly id: string;
+  /** Clamped to `AUDIO_MAX_SECONDS`. */
+  readonly maxSeconds?: number;
+  /** Used only if the browser can record it. */
+  readonly mimeType?: string;
+}
+
+export type AudioRecordStatus =
+  | "requesting"
+  | "recording"
+  | "denied"
+  | "unsupported"
+  | "error";
+
+export interface AudioRecordState {
+  readonly kind: "audio-record-state";
+  readonly id: string;
+  readonly status: AudioRecordStatus;
+  /** 0 to 1, while recording. */
+  readonly level?: number;
+  readonly reason?: string;
+}
+
+/** Why a recording ended. */
+export type AudioRecordEnd =
+  | "stopped"
+  | "time_limit"
+  | "byte_limit"
+  | "hidden"
+  | "closed";
+
+export interface AudioRecordResult {
+  readonly kind: "audio-record-result";
+  readonly id: string;
+  /** Transferred, not copied. */
+  readonly audio: ArrayBuffer;
+  readonly mimeType: string;
+  readonly durationMs: number;
+  readonly ended: AudioRecordEnd;
+}
 
 /** The part of a `MessagePort` the bridge uses, so tests can fake one. */
 export interface BridgePort {
-  postMessage(message: unknown): void;
+  postMessage(message: unknown, transfer?: Transferable[]): void;
   onmessage: ((event: { data: unknown }) => void) | null;
   close(): void;
 }
@@ -92,10 +153,30 @@ export function isAppMessage(value: unknown): value is AppMessage {
   if (kind === "navigate") {
     return typeof (value as { path?: unknown }).path === "string";
   }
+  if (kind === "audio-record-stop") {
+    return isMessageId((value as { id?: unknown }).id);
+  }
+  if (kind === "audio-record-start") {
+    const { id, maxSeconds, mimeType } = value as {
+      id?: unknown;
+      maxSeconds?: unknown;
+      mimeType?: unknown;
+    };
+    return isMessageId(id) &&
+      (maxSeconds === undefined ||
+        (typeof maxSeconds === "number" && Number.isFinite(maxSeconds) &&
+          maxSeconds > 0)) &&
+      (mimeType === undefined ||
+        (typeof mimeType === "string" &&
+          mimeType.length <= MAX_MIME_TYPE_LENGTH));
+  }
   if (kind !== "frame") return false;
   const frame = (value as { frame?: unknown }).frame;
   if (frame === null || typeof frame !== "object") return false;
   const { type, id } = frame as { type?: unknown; id?: unknown };
-  return typeof type === "string" && typeof id === "string" &&
-    id.length > 0 && id.length <= 128;
+  return typeof type === "string" && isMessageId(id);
+}
+
+function isMessageId(id: unknown): id is string {
+  return typeof id === "string" && id.length > 0 && id.length <= MAX_ID_LENGTH;
 }

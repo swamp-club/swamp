@@ -28,6 +28,7 @@ import {
 import {
   type AppInfo,
   type AppTheme,
+  AUDIO_RECORD_FEATURE,
   BRIDGE_VERSION,
   type BridgeFrame,
   type BridgePort,
@@ -35,6 +36,8 @@ import {
   isAppMessage,
 } from "../../../app-sdk/bridge.ts";
 import { endsRequest } from "../../../client/stream.ts";
+import type { Timers } from "../client/connection.ts";
+import { type AudioMedia, HostRecorder } from "./host_recorder.ts";
 
 export const APP_RUN_TAG = "swamp.app";
 
@@ -74,6 +77,8 @@ export interface BrokerOptions {
   readonly connected: boolean;
   readonly path: string;
   readonly host: BrokerHost;
+  /** The dashboard's microphone; without it the host offers no recording. */
+  readonly audio?: { readonly media: AudioMedia; readonly timers: Timers };
 }
 
 /** Runs in the dashboard's realm, out of the app's reach, so what it refuses stays refused. */
@@ -86,6 +91,7 @@ export class AppBroker {
   /** Reads on the HTTP route; serve knows no id for these, so they run out. */
   readonly #httpReads = new Set<string>();
   #unsubscribeHealth: (() => void) | null = null;
+  readonly #recorder: HostRecorder | null;
   #closed = false;
   #sequence = 0;
   #lastNavigation = 0;
@@ -98,6 +104,12 @@ export class AppBroker {
       run: options.app.run,
       methods: options.app.methods,
     };
+    this.#recorder = options.audio === undefined ? null : new HostRecorder(
+      options.audio.media,
+      (message, transfer) => this.#post(message, transfer),
+      options.audio.timers,
+      () => options.host.now?.() ?? Date.now(),
+    );
     port.onmessage = (event) => this.#receive(event.data);
     this.#post({
       kind: "init",
@@ -106,6 +118,7 @@ export class AppBroker {
       theme: options.theme,
       connected: options.connected,
       path: options.path,
+      features: this.#recorder === null ? [] : [AUDIO_RECORD_FEATURE],
     });
   }
 
@@ -115,6 +128,7 @@ export class AppBroker {
 
   setVisible(visible: boolean): void {
     this.#post({ kind: "visibility", visible });
+    if (!visible) this.#recorder?.hide();
   }
 
   setPath(path: string): void {
@@ -138,6 +152,7 @@ export class AppBroker {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.#recorder?.close();
     this.#unsubscribeHealth?.();
     this.#unsubscribeHealth = null;
     this.#inFlight.clear();
@@ -147,8 +162,10 @@ export class AppBroker {
     this.#options.host.close();
   }
 
-  #post(message: HostMessage): void {
-    if (!this.#closed) this.#port.postMessage(message);
+  #post(message: HostMessage, transfer?: Transferable[]): void {
+    if (this.#closed) return;
+    if (transfer === undefined) this.#port.postMessage(message);
+    else this.#port.postMessage(message, transfer);
   }
 
   #reply(frame: BridgeFrame): void {
@@ -192,6 +209,22 @@ export class AppBroker {
         if (isAppPath(message.path) && this.#mayNavigate()) {
           this.#options.host.navigate(message.path);
         }
+        return;
+      case "audio-record-start":
+        if (this.#recorder === null) return;
+        if (!this.#grant.capabilities.includes("microphone")) {
+          this.#post({
+            kind: "audio-record-state",
+            id: message.id,
+            status: "denied",
+            reason: "This app was not approved to use the microphone.",
+          });
+          return;
+        }
+        this.#recorder.start(message);
+        return;
+      case "audio-record-stop":
+        this.#recorder?.stop(message.id);
         return;
     }
   }

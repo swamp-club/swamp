@@ -101,6 +101,12 @@ export function AppRow(
           if you trust its author with this data.
         </p>
       )}
+      {needsApproval && app.capabilities.includes("microphone") && (
+        <p className="app-warning">
+          It can record audio whenever it is open, and approval covers later
+          versions with the same capabilities.
+        </p>
+      )}
     </div>
   );
 }

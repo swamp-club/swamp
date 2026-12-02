@@ -89,3 +89,12 @@ Deno.test("AppRow: a reviewer who cannot manage sees the app without Enable or D
   assert(!pending.includes(">Enable<"));
   assert(!render(APP, false).includes(">Disable<"));
 });
+
+Deno.test("AppRow: warns before enabling an app that can record", () => {
+  const pending = { ...APP, state: "pending" as const };
+  assertStringIncludes(
+    render({ ...pending, capabilities: ["microphone"] }),
+    "record audio whenever it is open",
+  );
+  assert(!render(pending).includes("record audio"));
+});
