@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { Command } from "@cliffy/command";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
@@ -238,4 +238,21 @@ Deno.test("checkConfigCommand --upgrade: a version 2 file is left as it is, and 
   } finally {
     await removeDir(missing.dir);
   }
+});
+
+Deno.test("checkConfigCommand: accepts builtin antigravity, and refuses a misspelled one naming it among the built-ins", async () => {
+  const listed = await checkConfigJson(
+    "mcp: true\nmcp-oauth:\n  clients:\n    - builtin: antigravity\n",
+  );
+  assertEquals(listed.passed, true, JSON.stringify(listed));
+  assertEquals(listed.wouldStart, true);
+  assertEquals(listed.mcpOAuthClientWarnings, undefined);
+  await assertRejects(
+    () =>
+      checkConfigJson(
+        "mcp: true\nmcp-oauth:\n  clients:\n    - builtin: antigravty\n",
+      ),
+    Error,
+    "builtin must be one of claude, claude-code, codex, antigravity,",
+  );
 });
