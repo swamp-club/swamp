@@ -336,6 +336,7 @@ export {
   type ModelSearchItem,
 } from "./models/search.ts";
 export {
+  builtInModelTypeDetail,
   createModelTypeDetailLookup,
   type ModelTypeDetail,
 } from "./models/type_detail.ts";

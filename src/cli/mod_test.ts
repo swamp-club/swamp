@@ -526,6 +526,30 @@ Deno.test("commandNeedsLoaderSetup returns false for empty args (bare swamp)", (
   assertEquals(commandNeedsLoaderSetup([]), false);
 });
 
+Deno.test("commandNeedsLoaderSetup returns false for a cross-workspace behavior search", () => {
+  for (
+    const args of [
+      ["behavior", "search", "--all-workspaces"],
+      ["behavior", "search", "aws", "--workspace", "infra"],
+      ["behavior", "search", "--workspace=infra"],
+      ["behavior", "list", "--all-workspaces"],
+      ["model", "search", "--workspace", "infra", "--json"],
+      ["model", "list", "--workspace=infra"],
+    ]
+  ) {
+    assertEquals(commandNeedsLoaderSetup(args), false, args.join(" "));
+  }
+});
+
+Deno.test("commandNeedsLoaderSetup still sets up loaders for a current-repo search", () => {
+  assertEquals(commandNeedsLoaderSetup(["behavior", "search", "aws"]), true);
+  assertEquals(commandNeedsLoaderSetup(["model", "search", "--all"]), true);
+  assertEquals(
+    commandNeedsLoaderSetup(["behavior", "get", "x", "--workspace", "infra"]),
+    true,
+  );
+});
+
 Deno.test("commandNeedsLoaderSetup returns false for help", () => {
   assertEquals(commandNeedsLoaderSetup(["help"]), false);
 });

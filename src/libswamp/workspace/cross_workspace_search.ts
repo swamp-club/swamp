@@ -97,6 +97,7 @@ export type CrossWorkspaceSearchEvent =
 export interface CrossWorkspaceSearchInput {
   readonly query: BehaviorQuery;
   readonly workspaces: "all" | readonly string[];
+  readonly includeInternal?: boolean;
 }
 
 export interface CrossWorkspaceSearchDeps {
@@ -104,6 +105,8 @@ export interface CrossWorkspaceSearchDeps {
   readonly source: WorkspaceBehaviorSource;
   readonly concurrency: number;
   readonly scanTimeoutMs: number;
+  /** knows only this process's types, so another workspace's internal extension type is shown */
+  readonly isInternalType?: (type: string) => boolean;
 }
 
 export function createCrossWorkspaceSearchDeps(
@@ -111,6 +114,7 @@ export function createCrossWorkspaceSearchDeps(
     configDir?: string;
     dataDir?: string;
     limits?: DefinitionScanLimits;
+    isInternalType?: (type: string) => boolean;
   } = {},
 ): CrossWorkspaceSearchDeps {
   return {
@@ -133,6 +137,9 @@ export function createCrossWorkspaceSearchDeps(
     ),
     concurrency: DEFAULT_CROSS_WORKSPACE_SCAN_CONCURRENCY,
     scanTimeoutMs: DEFAULT_CROSS_WORKSPACE_SCAN_TIMEOUT_MS,
+    ...(options.isInternalType !== undefined
+      ? { isInternalType: options.isInternalType }
+      : {}),
   };
 }
 
@@ -254,6 +261,9 @@ export async function* crossWorkspaceBehaviorSearch(
         namedByEveryWorkspaceFilter(input.query, entry)
       );
       ctx.logger.debug`Searching ${chosen.length} workspaces`;
+      const isInternalType = input.includeInternal
+        ? undefined
+        : deps.isInternalType;
 
       const concurrency = Math.max(1, Math.floor(deps.concurrency));
       let nextIndex = 0;
@@ -300,6 +310,7 @@ export async function* crossWorkspaceBehaviorSearch(
             const trusted = registry.isTrusted(entry.path);
             let matched = 0;
             for (const summary of outcome.summaries) {
+              if (isInternalType?.(summary.type)) continue;
               const result = { ...summary, workspace, trusted };
               if (!matchBehavior(input.query, result)) continue;
               results.push(result);

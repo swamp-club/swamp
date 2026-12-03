@@ -21,9 +21,17 @@
 import React from "react";
 import { Box, Text } from "ink";
 import { Fzf, type FzfResultItem } from "fzf";
+import { dim, yellow } from "@std/fmt/colors";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import type { ModelGetData } from "../../libswamp/models/get.ts";
 import type { ModelTypeDetail } from "../../libswamp/models/type_detail.ts";
+import type {
+  CrossWorkspaceBehaviorResult,
+  CrossWorkspaceSearchData,
+  CrossWorkspaceSearchEvent,
+  CrossWorkspaceSkipped,
+} from "../../libswamp/workspace/cross_workspace_search.ts";
+import { writeOutput } from "../../infrastructure/logging/logger.ts";
 import {
   filterModelSearchItems,
   type ModelSearchEvent,
@@ -42,6 +50,7 @@ import {
   parseBehaviorQuery,
   printBehaviorQuery,
 } from "../../domain/models/behavior_query.ts";
+import { matchBehavior } from "../../domain/models/behavior_match.ts";
 import {
   type PickerResult,
   renderInteractivePicker,
@@ -395,6 +404,315 @@ function renderModelScrollback(
   }
 
   return lines.join("\n");
+}
+
+/** synchronous, so a result is never resolved through the current repo's extensions */
+export type BuiltInTypeDetailFetcher = (
+  type: string,
+) => ModelTypeDetail | undefined;
+
+export interface CrossWorkspaceSearchFetchers {
+  builtInTypeDetail?: BuiltInTypeDetailFetcher;
+}
+
+export type CrossWorkspaceSearchRenderer = SearchRenderer<
+  CrossWorkspaceSearchEvent,
+  CrossWorkspaceBehaviorResult
+>;
+
+// two checkouts of one repo share definition ids
+export function crossWorkspaceResultKey(
+  item: CrossWorkspaceBehaviorResult,
+): string {
+  return `${item.workspace.name}\u0000${item.id}`;
+}
+
+function crossWorkspacePickerLabel(item: CrossWorkspaceBehaviorResult): string {
+  return `${item.workspace.name} ${item.name} ${item.type} ${item.id}`;
+}
+
+/**
+ * Word matches keep the results' workspace grouping; fuzzy matches follow,
+ * and filters hold for both.
+ */
+export function matchCrossWorkspacePickerItems(
+  items: readonly CrossWorkspaceBehaviorResult[],
+  queryText: string,
+): CrossWorkspaceBehaviorResult[] {
+  const query = parseBehaviorQuery(queryText);
+  const filtersOnly = { ...query, terms: [] };
+  const candidates = items.filter((item) => matchBehavior(filtersOnly, item));
+  if (query.terms.length === 0) return candidates;
+  const words = candidates.filter((item) => matchBehavior(query, item));
+  const matched = new Set(words);
+  const fuzzy = new FzfOf(
+    candidates.filter((item) => !matched.has(item)),
+    { selector: crossWorkspacePickerLabel },
+  ).find(query.terms.join(" ")).map((r) => r.item);
+  return [...words, ...fuzzy];
+}
+
+export function crossWorkspaceSearchJson(
+  data: CrossWorkspaceSearchData,
+  builtInTypeDetail?: BuiltInTypeDetailFetcher,
+): Record<string, unknown> {
+  return {
+    query: data.query,
+    results: data.results.map((r) => {
+      const detail = builtInTypeDetail?.(r.type);
+      return {
+        workspace: r.workspace.name,
+        folder: r.workspace.folder,
+        trusted: r.trusted,
+        id: r.id,
+        name: r.name,
+        type: r.type,
+        ...(r.typeVersion !== undefined ? { typeVersion: r.typeVersion } : {}),
+        ...(r.description !== undefined ? { description: r.description } : {}),
+        tags: Object.fromEntries(Object.entries(r.tags)),
+        methodOverrides: [...r.methodOverrides],
+        ...(detail?.methods !== undefined ? { methods: detail.methods } : {}),
+        ...(detail?.globalArgumentsSchema !== undefined
+          ? { globalArgumentsSchema: detail.globalArgumentsSchema }
+          : {}),
+      };
+    }),
+    scanned: data.scanned.map((s) => ({
+      workspace: s.workspace,
+      brokenFiles: s.brokenFiles,
+      matched: s.matched,
+    })),
+    skipped: data.skipped.map((s) => ({
+      workspace: s.workspace,
+      reason: s.reason,
+      ...(s.limit !== undefined
+        ? { limit: { name: s.limit.name, value: s.limit.value } }
+        : {}),
+    })),
+  };
+}
+
+function skipReasonText(skip: CrossWorkspaceSkipped): string {
+  return skip.limit !== undefined
+    ? `${skip.reason} (${skip.limit.name} limit ${skip.limit.value})`
+    : skip.reason;
+}
+
+/** what the picker cannot show: workspaces left out and files it could not read */
+export function crossWorkspaceSearchFooter(
+  data: CrossWorkspaceSearchData,
+): string[] {
+  const lines: string[] = [];
+  if (data.skipped.length > 0) {
+    lines.push(yellow("Skipped workspaces:"));
+    for (const skip of data.skipped) {
+      lines.push(`${INDENT_2}${esc(skip.workspace)}: ${skipReasonText(skip)}`);
+    }
+  }
+  const broken = data.scanned.filter((s) => s.brokenFiles > 0);
+  if (broken.length > 0) {
+    lines.push(yellow("Unreadable definition files:"));
+    for (const s of broken) {
+      lines.push(`${INDENT_2}${esc(s.workspace)}: ${s.brokenFiles}`);
+    }
+  }
+  return lines;
+}
+
+function formatTags(tags: Readonly<Record<string, string>>): string {
+  return Object.entries(tags).map(([k, v]) => `${esc(k)}=${esc(v)}`).join(
+    ", ",
+  );
+}
+
+export function renderCrossWorkspaceResultLine(
+  item: CrossWorkspaceBehaviorResult,
+  workspaceWidth: number,
+): React.ReactElement {
+  return (
+    <Text>
+      <Text dimColor>{esc(item.workspace.name).padEnd(workspaceWidth)}</Text>
+      {" "}
+      {esc(item.name)} <Text dimColor>({esc(item.type)})</Text>
+    </Text>
+  );
+}
+
+export function renderCrossWorkspacePreview(
+  item: CrossWorkspaceBehaviorResult,
+  builtInTypeDetail: BuiltInTypeDetailFetcher | undefined,
+  width: number,
+): React.ReactElement {
+  const innerWidth = Math.max(10, width - 1);
+  const tags = formatTags(item.tags);
+  const methods = builtInTypeDetail?.(item.type)?.methods ?? [];
+  return (
+    <Box flexDirection="column" marginLeft={1} width={innerWidth}>
+      <Text bold wrap="truncate-end">{esc(item.name)}</Text>
+      <Text dimColor wrap="truncate-end">
+        workspace: {esc(item.workspace.name)}
+        {item.trusted ? "" : " (untrusted)"}
+      </Text>
+      <Text dimColor wrap="truncate-end">
+        folder: {esc(item.workspace.folder)}
+      </Text>
+      <Text dimColor wrap="truncate-end">type: {esc(item.type)}</Text>
+      {item.typeVersion !== undefined
+        ? (
+          <Text dimColor wrap="truncate-end">
+            version: {esc(item.typeVersion)}
+          </Text>
+        )
+        : null}
+      {item.description !== undefined
+        ? <Text wrap="wrap">{esc(item.description)}</Text>
+        : null}
+      {tags ? <Text dimColor wrap="truncate-end">tags: {tags}</Text> : null}
+      {item.methodOverrides.length > 0
+        ? (
+          <Text dimColor wrap="truncate-end">
+            overrides: {item.methodOverrides.map(esc).join(", ")}
+          </Text>
+        )
+        : null}
+      {methods.length > 0 ? <Text /> : null}
+      {methods.length > 0
+        ? <Text color="cyan" bold wrap="truncate-end">Methods:</Text>
+        : null}
+      {methods.map((method) => (
+        <Text key={`m-${method.name}`} wrap="truncate-end">
+          {INDENT_2}
+          <Text color="cyan" bold>{esc(method.name)}</Text>
+          <Text dimColor>- {esc(method.description)}</Text>
+        </Text>
+      ))}
+    </Box>
+  );
+}
+
+export function renderCrossWorkspaceScrollback(
+  item: CrossWorkspaceBehaviorResult,
+): string {
+  const lines = [
+    `${esc(item.name)} (${esc(item.type)})`,
+    `${INDENT_2}workspace: ${esc(item.workspace.name)}${
+      item.trusted ? "" : " (untrusted)"
+    }`,
+    `${INDENT_2}folder: ${esc(item.workspace.folder)}`,
+  ];
+  if (item.description !== undefined) {
+    lines.push(`${INDENT_2}${esc(item.description)}`);
+  }
+  const tags = formatTags(item.tags);
+  if (tags) lines.push(`${INDENT_2}tags: ${tags}`);
+  return lines.join("\n");
+}
+
+class JsonCrossWorkspaceSearchRenderer implements CrossWorkspaceSearchRenderer {
+  constructor(
+    private readonly builtInTypeDetail: BuiltInTypeDetailFetcher | undefined,
+  ) {}
+
+  selectedItem(): CrossWorkspaceBehaviorResult | undefined {
+    return undefined;
+  }
+
+  handlers(): EventHandlers<CrossWorkspaceSearchEvent> {
+    return {
+      workspace_scanned: () => {},
+      workspace_skipped: () => {},
+      completed: (e) => {
+        console.log(
+          JSON.stringify(
+            crossWorkspaceSearchJson(e.data, this.builtInTypeDetail),
+            null,
+            2,
+          ),
+        );
+      },
+      error: (e) => {
+        throw carryModelWording(e.error, new UserError(e.error.message));
+      },
+    };
+  }
+}
+
+class InkCrossWorkspaceSearchRenderer implements CrossWorkspaceSearchRenderer {
+  private _selected: CrossWorkspaceBehaviorResult | undefined;
+
+  constructor(
+    private readonly builtInTypeDetail: BuiltInTypeDetailFetcher | undefined,
+    private readonly surface: CommandSurface,
+    private readonly pickerQuery: string | undefined,
+  ) {}
+
+  selectedItem(): CrossWorkspaceBehaviorResult | undefined {
+    return this._selected;
+  }
+
+  handlers(): EventHandlers<CrossWorkspaceSearchEvent> {
+    return {
+      workspace_scanned: () => {},
+      workspace_skipped: () => {},
+      completed: async (e) => {
+        const labels = modelSearchPickerLabels(this.surface);
+        const workspaceWidth = e.data.results.reduce(
+          (width, r) => Math.max(width, esc(r.workspace.name).length),
+          0,
+        );
+        if (e.data.scanned.length === 0 && e.data.skipped.length === 0) {
+          writeOutput(yellow(`No workspace was searched`));
+          writeOutput(
+            dim("Run 'swamp workspace list' to see the registered workspaces."),
+          );
+          return;
+        }
+        const result = await renderInteractivePicker<
+          CrossWorkspaceBehaviorResult,
+          undefined
+        >(
+          [...e.data.results],
+          this.pickerQuery ?? e.data.query,
+          crossWorkspacePickerLabel,
+          (item) => renderCrossWorkspaceResultLine(item, workspaceWidth),
+          (item, _detail, width) =>
+            renderCrossWorkspacePreview(item, this.builtInTypeDetail, width),
+          (item) => renderCrossWorkspaceScrollback(item),
+          labels.itemLabel,
+          {
+            previewKeyFn: crossWorkspaceResultKey,
+            commandName: labels.commandName,
+            match: matchCrossWorkspacePickerItems,
+          },
+        );
+        if (result) this._selected = result.item;
+        for (const line of crossWorkspaceSearchFooter(e.data)) {
+          writeOutput(line);
+        }
+      },
+      error: (e) => {
+        throw carryModelWording(e.error, new UserError(e.error.message));
+      },
+    };
+  }
+}
+
+export function createCrossWorkspaceSearchRenderer(
+  mode: OutputMode,
+  fetchers: CrossWorkspaceSearchFetchers = {},
+  surface: CommandSurface = DEFAULT_COMMAND_SURFACE,
+  options: { pickerQuery?: string } = {},
+): CrossWorkspaceSearchRenderer {
+  switch (mode) {
+    case "json":
+      return new JsonCrossWorkspaceSearchRenderer(fetchers.builtInTypeDetail);
+    case "log":
+      return new InkCrossWorkspaceSearchRenderer(
+        fetchers.builtInTypeDetail,
+        surface,
+        options.pickerQuery,
+      );
+  }
 }
 
 export type { PickerResult };
