@@ -536,10 +536,8 @@ function delimiterRanges(
 }
 
 /**
- * only opening delimiters outside a vouched occurrence are data, so the text
- * around them keeps its standing while nothing built on them can evaluate;
- * keys are never scanned for expressions, and subtrees already wholly data in
- * within are skipped unread, as their values may be lazy loaders
+ * marks only unvouched openers, so surrounding text keeps its standing; subtrees
+ * wholly data in `within` are skipped unread, as their values may be lazy loaders
  */
 export function delimiterDataMap(
   value: unknown,

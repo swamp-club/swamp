@@ -206,21 +206,15 @@ function literalOutputRaws(celExpression: string): Set<string> {
 const EVERY_OCCURRENCE = () => true;
 
 /**
- * a direct binding read carries that binding's map, with any lone delimiter
- * data; a computed result's opening delimiters are data unless they begin an
- * occurrence authored in a binding it read (whole roots). Its own text and
- * literal() output never vouch, and only delimiter spans are marked unless it
- * read data.
+ * a value may add data but only binding reads vouch: never the expression's own
+ * text or literal() output, so no `${{` it builds can evaluate
  */
 export function spliceOrigin(
   celExpression: string,
   context: object | undefined,
   value: unknown,
 ): SpliceOrigin {
-  // What a value holds can add data but never vouch for it: a fragment of
-  // expression syntax from data (`${{ env.X` here, ` }}` in the next splice)
-  // must stay data so the pieces cannot join into an expression that reads as
-  // authored.
+  // data fragments stay data, or two splices could join into an authored one
   const access = staticAccessPath(celExpression);
   if (access) {
     const bound = bindingMapAt(context, access.root, access.segments);
