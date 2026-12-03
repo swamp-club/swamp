@@ -252,3 +252,176 @@ Deno.test("CatalogStore.recomputeGroupFlags: the SQL recompute sets the flags th
   }
   console.error(`recompute property coverage: ${JSON.stringify(coverage)}`);
 });
+
+// the recompute as it stood before it read only maxima and flagged rows
+const OLD_GROUP =
+  "g.namespace = ? AND g.type_normalized = ? AND g.model_id = ? AND g.data_name = ? AND g.is_pending = 0";
+const OLD_RECOMPUTE_SQL = `
+  WITH top AS (
+    SELECT
+      (SELECT MAX(version) FROM catalog g WHERE ${OLD_GROUP}) AS overall,
+      (SELECT MAX(version) FROM catalog g WHERE ${OLD_GROUP} AND g.step_name = '') AS method
+  ),
+  flags AS (
+    SELECT c.rowid AS id,
+      CASE WHEN c.version = top.overall THEN 1 ELSE 0 END AS latest,
+      CASE
+        WHEN c.step_name = '' THEN CASE WHEN c.version = top.overall THEN 1 ELSE 0 END
+        WHEN top.method IS NOT NULL AND c.version < top.method THEN 0
+        WHEN c.version = (
+          SELECT MAX(s.version) FROM catalog s
+          WHERE s.namespace = c.namespace AND s.type_normalized = c.type_normalized
+            AND s.model_id = c.model_id AND s.data_name = c.data_name
+            AND s.step_name = c.step_name AND s.is_pending = 0
+        ) THEN 1
+        ELSE 0
+      END AS step
+    FROM catalog c, top WHERE ${OLD_GROUP.replaceAll("g.", "c.")}
+  )
+  UPDATE catalog SET is_latest = flags.latest, is_step_latest = flags.step
+  FROM flags
+  WHERE catalog.rowid = flags.id
+    AND (catalog.is_latest IS NOT flags.latest OR catalog.is_step_latest IS NOT flags.step)
+`;
+
+const FLAG_VALUES = [0, 1, 2, -1, "x", ""] as const;
+
+interface Seeded {
+  readonly name: number;
+  readonly version: number;
+  readonly step: number;
+  readonly pending: boolean;
+  readonly latest: number;
+  readonly stepLatest: number;
+}
+
+const arbSeeded: fc.Arbitrary<Seeded> = fc.record({
+  name: fc.integer({ min: 0, max: GROUPS.length - 1 }),
+  version: arbVersion,
+  step: fc.integer({ min: 0, max: STEPS.length - 1 }),
+  pending: fc.boolean(),
+  latest: fc.integer({ min: 0, max: FLAG_VALUES.length - 1 }),
+  stepLatest: fc.integer({ min: 0, max: FLAG_VALUES.length - 1 }),
+});
+
+function dbOf(store: CatalogStore): DatabaseSync {
+  return (store as unknown as { db: DatabaseSync }).db;
+}
+
+// seeded through SQL so a flag can be anything a pulled export can store
+function seed(store: CatalogStore, rows: readonly Seeded[]): void {
+  const db = dbOf(store);
+  const columns = Object.keys(rowOf("one", 1, "", false));
+  const insert = db.prepare(
+    `INSERT OR REPLACE INTO catalog (${columns.join(", ")}) VALUES (${
+      columns.map(() => "?").join(", ")
+    })`,
+  );
+  for (const row of rows) {
+    const values = {
+      ...rowOf(GROUPS[row.name], row.version, STEPS[row.step], row.pending),
+      is_latest: FLAG_VALUES[row.latest],
+      is_step_latest: FLAG_VALUES[row.stepLatest],
+    } as Record<string, string | number>;
+    insert.run(...columns.map((column) => values[column]));
+  }
+  db.exec("DELETE FROM catalog_dirty");
+}
+
+function snapshot(store: CatalogStore): unknown {
+  const db = dbOf(store);
+  return {
+    rows: db.prepare(
+      "SELECT data_name, version, step_name, is_pending, is_latest, is_step_latest FROM catalog ORDER BY data_name, version",
+    ).all(),
+    dirty: db.prepare(
+      "SELECT namespace, type_normalized, model_id, data_name FROM catalog_dirty ORDER BY data_name",
+    ).all(),
+  };
+}
+
+function recomputeOn(
+  store: CatalogStore,
+  how: "old" | "new",
+  name: string,
+  suppressed: boolean,
+): void {
+  const db = dbOf(store);
+  if (suppressed) {
+    db.exec(
+      "INSERT OR REPLACE INTO catalog_meta (key, value) VALUES ('dirty_suppressed', '1')",
+    );
+  }
+  const group = ["", "test-model", "model-001", name];
+  if (how === "old") {
+    db.prepare(OLD_RECOMPUTE_SQL).run(...group, ...group, ...group);
+  } else {
+    (store as unknown as {
+      recomputeGroupFlags(
+        namespace: string,
+        type: string,
+        modelId: string,
+        dataName: string,
+        computeFlags: (rows: CatalogRow[]) => void,
+      ): void;
+    }).recomputeGroupFlags(
+      "",
+      "test-model",
+      "model-001",
+      name,
+      computeLatestFlags,
+    );
+  }
+  if (suppressed) {
+    db.exec("DELETE FROM catalog_meta WHERE key = 'dirty_suppressed'");
+  }
+}
+
+Deno.test("CatalogStore.recomputeGroupFlags: leaves every row and every dirty mark as the full-table recompute did, from any stored flags (swamp-club#5359)", () => {
+  const dir = Deno.makeTempDirSync({ prefix: "swamp-catalog-recompute-" });
+  const coverage = { changed: 0, unchanged: 0, odd: 0, pendingOnly: 0 };
+  try {
+    let run = 0;
+    fc.assert(
+      fc.property(
+        fc.array(arbSeeded, { maxLength: 24 }),
+        fc.integer({ min: 0, max: GROUPS.length }),
+        fc.boolean(),
+        (rows, target, suppressed) => {
+          run++;
+          // the extra index names a data name that holds no rows at all
+          const name = target < GROUPS.length ? GROUPS[target] : "absent";
+          const old = new CatalogStore(join(dir, `old-${run}.db`));
+          const now = new CatalogStore(join(dir, `new-${run}.db`));
+          try {
+            old.ensureDirtyTracking(1);
+            now.ensureDirtyTracking(1);
+            seed(old, rows);
+            seed(now, rows);
+            const before = JSON.stringify(snapshot(old));
+            recomputeOn(old, "old", name, suppressed);
+            recomputeOn(now, "new", name, suppressed);
+            assertEquals(snapshot(now), snapshot(old));
+            if (JSON.stringify(snapshot(old)) === before) {
+              coverage.unchanged++;
+            } else coverage.changed++;
+            if (rows.some((r) => r.latest > 1 || r.stepLatest > 1)) {
+              coverage.odd++;
+            }
+            const mine = rows.filter((r) => GROUPS[r.name] === name);
+            if (mine.length > 0 && mine.every((r) => r.pending)) {
+              coverage.pendingOnly++;
+            }
+          } finally {
+            old.close();
+            now.close();
+          }
+        },
+      ),
+      { numRuns: 1000 },
+    );
+  } finally {
+    Deno.removeSync(dir, { recursive: true });
+  }
+  console.error(`recompute equivalence coverage: ${JSON.stringify(coverage)}`);
+});
