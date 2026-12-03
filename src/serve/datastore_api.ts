@@ -242,6 +242,7 @@ import {
 import { LEASE_RECORD_NOT_REMOVED_CODE } from "../domain/datastore_v3/persisted_lease.ts";
 import { ServeNotLeaderError } from "../domain/datastore_v3/serve_leader.ts";
 import { holdsCurrentV3WriterLease } from "../infrastructure/datastore_v3/v3_writer_lock.ts";
+import { commitConfirmDeadlineAt } from "../infrastructure/datastore_v3/serve_request_deadlines.ts";
 import { followerBehindResponse, notLeaderResponse } from "./leader_link.ts";
 
 const logger = getSwampLogger(["serve", "datastore-api"]);
@@ -1269,10 +1270,18 @@ class DatastoreApi {
 
   /** `POST partitions/{p}/commits`. */
   commit(req: Request, partitionSegment: string): Promise<Response> {
-    return this.#admitCommit(req, () => this.#commit(req, partitionSegment));
+    const arrivedAt = Date.now();
+    return this.#admitCommit(
+      req,
+      () => this.#commit(req, partitionSegment, arrivedAt),
+    );
   }
 
-  async #commit(req: Request, partitionSegment: string): Promise<Response> {
+  async #commit(
+    req: Request,
+    partitionSegment: string,
+    arrivedAt: number,
+  ): Promise<Response> {
     const partition = parsePartition(partitionSegment);
     if (partition === undefined) {
       return failure(400, "invalid_request", "Not a partition key");
@@ -1282,7 +1291,12 @@ class DatastoreApi {
     });
     const landed = await this.#commitOne(reader, partition, req.signal, true);
     if (landed instanceof Response) return landed;
-    const unconfirmed = await this.#confirmLanded([landed]);
+    const unconfirmed = await this.#confirmLanded(
+      [landed],
+      req,
+      arrivedAt,
+      reader.consumed,
+    );
     if (unconfirmed !== undefined) {
       return Response.json({ ...unconfirmed, seq: landed.result.seq }, {
         status: 503,
@@ -1298,10 +1312,11 @@ class DatastoreApi {
    * does not land, and confirmed as replicated once for all of them
    */
   commitBatch(req: Request): Promise<Response> {
-    return this.#admitCommit(req, () => this.#commitBatch(req));
+    const arrivedAt = Date.now();
+    return this.#admitCommit(req, () => this.#commitBatch(req, arrivedAt));
   }
 
-  async #commitBatch(req: Request): Promise<Response> {
+  async #commitBatch(req: Request, arrivedAt: number): Promise<Response> {
     const reader = new FramedReader(req.body ?? ReadableStream.from([]), {
       maxBytes: MAX_COMMIT_BODY_BYTES,
     });
@@ -1376,7 +1391,7 @@ class DatastoreApi {
     }
     const unconfirmed = landed.length === 0
       ? undefined
-      : await this.#confirmLanded(landed);
+      : await this.#confirmLanded(landed, req, arrivedAt, reader.consumed);
     if (unconfirmed === undefined) this.#noteLanded(landed);
     const results: BatchItemReply[] = [];
     for (const commit of landed) {
@@ -1471,6 +1486,9 @@ class DatastoreApi {
   /** undefined once every commit is replicated; the client's error otherwise */
   async #confirmLanded(
     landed: readonly LandedCommit[],
+    req: Request,
+    arrivedAt: number,
+    bodyRead: number,
   ): Promise<{ code: string; message: string } | undefined> {
     const ctx = this.#deps.ctx;
     const confirmReplicated = ctx.confirmReplicated?.bind(ctx);
@@ -1478,8 +1496,19 @@ class DatastoreApi {
     if (commitStageBarrier !== undefined) {
       await commitStageBarrier("confirm_replicated");
     }
-    // the upload and the locked stages before it are not the confirmation's
-    const deadlineAt = Date.now() + CONFIRM_BOUND_MS;
+    // answered before the forwarder's and the member's deadlines, which run
+    // from the send, as this runs from the arrival; a forward carries no
+    // content-length, so the bytes read count too
+    const declared = Number(req.headers.get("content-length") ?? 0);
+    const deadlineAt = commitConfirmDeadlineAt(
+      arrivedAt,
+      Date.now(),
+      CONFIRM_BOUND_MS,
+      Math.max(
+        Number.isSafeInteger(declared) && declared > 0 ? declared : 0,
+        bodyRead,
+      ),
+    );
     try {
       await withSpan(
         "swamp.serve.datastore.confirm_replicated",

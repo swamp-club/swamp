@@ -120,6 +120,8 @@ export const MAY_LAND_RESENDS = 2;
 
 const FIRST_RIDE_OUT_WAIT_MS = 1_000;
 const MAX_RIDE_OUT_WAIT_MS = 8_000;
+/** a ride-out this long tells the user why the command is waiting */
+export const RIDE_OUT_NOTICE_MS = 5_000;
 
 const rideOutState = processRuntimeSlot<{
   budgetMsForTesting: number | undefined;
@@ -539,6 +541,7 @@ export function createServeCommitSink(
     let startedAt: number | undefined;
     let wait = FIRST_RIDE_OUT_WAIT_MS;
     let mayHaveRunBefore: { readonly error: unknown } | undefined;
+    let told = false;
     return {
       /** a send of this ride-out may have run, though the last did not */
       mayHaveRunBefore: (last: unknown): unknown =>
@@ -548,8 +551,18 @@ export function createServeCommitSink(
       async again(error: unknown): Promise<boolean> {
         if (!mayRideOut(error, signal)) return false;
         startedAt ??= rideOutNow();
-        const left = rideOutBudgetMs() - (rideOutNow() - startedAt);
+        const waited = rideOutNow() - startedAt;
+        const left = rideOutBudgetMs() - waited;
         if (left <= 0) return false;
+        if (!told && waited >= RIDE_OUT_NOTICE_MS) {
+          told = true;
+          logger
+            .warn`Serve has not taken this command's change for ${
+            Math.round(waited / 1000)
+          }s (${
+            error instanceof Error ? error.message : String(error)
+          }); sending it again for up to ${Math.round(left / 1000)}s more`;
+        }
         if (mayHaveRun(error)) mayHaveRunBefore ??= { error };
         try {
           await rideOutDelay(Math.min(wait, left), signal);

@@ -34,7 +34,7 @@ import {
   answersWithoutConfirm,
   serveRequestDeadlineMs,
 } from "../infrastructure/datastore_v3/serve_datastore_client.ts";
-import { SERVE_REQUEST_SYNC_DEADLINE_MS } from "../infrastructure/datastore_v3/serve_request_deadlines.ts";
+import { FORWARD_COMMIT_RESPONSE_BASE_MS } from "../infrastructure/datastore_v3/serve_request_deadlines.ts";
 import { endOnAbort } from "./stream_abort.ts";
 import { TEAM_PEER_HEADER } from "./peer_auth.ts";
 import { MAX_LOCK_WAIT_MS } from "./datastore_locks.ts";
@@ -48,12 +48,7 @@ const logger = getSwampLogger(["serve", "leader-link"]);
  */
 export const FORWARD_RESPONSE_BASE_MS = 7_000;
 
-/**
- * a forward that may wait for the leader to confirm a replicated write: past
- * that deadline and a margin, under the member's own for it
- */
-export const FORWARD_COMMIT_RESPONSE_BASE_MS = SERVE_REQUEST_SYNC_DEADLINE_MS +
-  3_000;
+export { FORWARD_COMMIT_RESPONSE_BASE_MS };
 
 /**
  * timeouts in a row that mark a leader frozen, where a never-sent forward marks

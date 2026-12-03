@@ -768,6 +768,10 @@ export class ReadModelState {
    * reset never clears them
    */
   stampFilterInputs(inputs: string): string {
+    // a stamp is never rewritten, so one already there is read without the
+    // write lock a catch-up page holds for the length of the page
+    const stamped = this.filterInputs();
+    if (stamped !== undefined) return stamped;
     let stored = inputs;
     this.#transaction(() => {
       this.#db.prepare(

@@ -21,9 +21,14 @@
 import { join } from "@std/path";
 import { ChunkStore } from "../src/domain/datastore_v3/chunk_store.ts";
 import type { Commit } from "../src/domain/datastore_v3/commit.ts";
-import type { Op } from "../src/domain/datastore_v3/op.ts";
+import { type Op, tombstoneOp } from "../src/domain/datastore_v3/op.ts";
+import { RecordKey } from "../src/domain/datastore_v3/record_key.ts";
 import {
+  dataKey,
+  MODEL_ID,
+  MODEL_TYPE,
   modelCommit,
+  modelIntent,
   savePut,
   versionOp,
 } from "../src/domain/datastore_v3/v3_test_helpers.ts";
@@ -196,6 +201,71 @@ for (const items of RECOVERY_ITEMS) {
       await recover(b, storePath, repoDir, { spellingFolding: "list" }),
   );
 }
+
+// A GC of one version of each name, its content and metadata files both
+// tombstoned, each name keeping a newer version.
+const GC_NAMES = 5_000;
+const GC_PER_COMMIT = 2_500;
+const gcSaves: Commit[] = [];
+const gcTail: Commit[] = [];
+for (let from = 0; from < GC_NAMES; from += GC_PER_COMMIT) {
+  const names = Array.from(
+    { length: GC_PER_COMMIT },
+    (_, i) => `gc-${from + i}`,
+  );
+  const saves: Op[] = [];
+  for (const name of names) {
+    saves.push(
+      await savePut(name, 1),
+      versionOp(name, 1),
+      await savePut(name, 2),
+      versionOp(name, 2),
+    );
+  }
+  gcSaves.push(modelCommit(gcSaves.length + 1, saves, { fence: 1 }));
+}
+for (let from = 0; from < GC_NAMES; from += GC_PER_COMMIT) {
+  const removals: Op[] = [];
+  for (let i = from; i < from + GC_PER_COMMIT; i++) {
+    const name = `gc-${i}`;
+    const intent = modelIntent({ kind: "data.gc", name, version: 1 });
+    removals.push(
+      tombstoneOp({ intent, key: dataKey(name, 1) }),
+      tombstoneOp({
+        intent,
+        key: RecordKey.create(
+          `data/${MODEL_TYPE.normalized}/${MODEL_ID}/${name}/1/metadata.yaml`,
+        ),
+      }),
+    );
+  }
+  gcTail.push(
+    modelCommit(gcSaves.length + gcTail.length + 1, removals, { fence: 1 }),
+  );
+}
+const gcSaved = await storeOf("gc-saved", gcSaves);
+const gcCollected = await storeOf("gc-collected", [...gcSaves, ...gcTail]);
+
+Deno.bench(
+  `catch up a tail that garbage-collects ${GC_NAMES} versions (${
+    GC_NAMES * 2
+  } files)`,
+  { n: 3, warmup: 0 },
+  async (b) => {
+    const repoDir = await populated(gcSaved);
+    const store = SqliteCommitStore.open(gcCollected);
+    const readModel = openReadModel(store, repoDir, readModelStateDir(repoDir));
+    try {
+      b.start();
+      await readModel.catchUp(AbortSignal.timeout(600_000));
+      b.end();
+    } finally {
+      await readModel.close();
+      await store.close();
+      await Deno.remove(repoDir, { recursive: true });
+    }
+  },
+);
 
 globalThis.addEventListener("unload", () => {
   Deno.removeSync(dir, { recursive: true });

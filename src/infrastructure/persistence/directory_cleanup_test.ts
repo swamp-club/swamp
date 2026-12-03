@@ -21,6 +21,7 @@ import { assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { ensureDir, exists } from "@std/fs";
 import {
+  cleanupEmptyDirsTogether,
   cleanupEmptyParentDirs,
   type DirectoryCleanupFs,
   pruneOrphanFiles,
@@ -217,6 +218,107 @@ Deno.test("cleanupEmptyParentDirs: a symlinked directory whose target is empty i
     assertEquals(await exists(link), false);
     assertEquals(await exists(join(dataDir, "type")), false);
     assertEquals(await exists(target), true);
+  });
+});
+
+Deno.test("cleanupEmptyParentDirs: reports the directories it removed, deepest first", async () => {
+  await withTempDir(async (tempDir) => {
+    const dataDir = join(tempDir, "data");
+    await ensureDir(join(dataDir, "aws", "ec2", "vpc"));
+    await ensureDir(join(dataDir, "aws", "s3"));
+
+    const cleaned = await cleanupEmptyParentDirs(
+      join(dataDir, "aws", "ec2", "vpc", "gone.yaml"),
+      dataDir,
+    );
+
+    assertEquals(cleaned, {
+      removed: [
+        join(dataDir, "aws", "ec2", "vpc"),
+        join(dataDir, "aws", "ec2"),
+      ],
+      linked: false,
+    });
+  });
+});
+
+Deno.test("cleanupEmptyParentDirs: a directory already gone is not reported", async () => {
+  await withTempDir(async (tempDir) => {
+    const dataDir = join(tempDir, "data");
+    await ensureDir(dataDir);
+
+    const cleaned = await cleanupEmptyParentDirs(
+      join(dataDir, "aws", "gone.yaml"),
+      dataDir,
+    );
+
+    assertEquals(cleaned, { removed: [], linked: false });
+  });
+});
+
+Deno.test("cleanupEmptyParentDirs: a symlinked directory it removed is reported", async () => {
+  await withTempDir(async (tempDir) => {
+    const dataDir = join(tempDir, "data");
+    const target = join(tempDir, "elsewhere");
+    await ensureDir(join(dataDir, "type", "kept"));
+    await ensureDir(target);
+    const link = join(dataDir, "type", "linked");
+    await Deno.symlink(target, link, { type: "dir" });
+
+    const cleaned = await cleanupEmptyParentDirs(
+      join(link, "deleted.yaml"),
+      dataDir,
+    );
+
+    assertEquals(cleaned, { removed: [link], linked: true });
+  });
+});
+
+Deno.test("cleanupEmptyDirsTogether: a parent goes once every directory below it is gone", async () => {
+  await withTempDir(async (tempDir) => {
+    const dataDir = join(tempDir, "data");
+    await ensureDir(join(dataDir, "m", "x", "1"));
+    await ensureDir(join(dataDir, "m", "y", "1"));
+    await ensureDir(join(dataDir, "m", "y", "2"));
+    await ensureDir(join(dataDir, "n", "kept"));
+
+    const cleaned = await cleanupEmptyDirsTogether(
+      [
+        join(dataDir, "m", "x", "1"),
+        join(dataDir, "m", "y", "1"),
+        join(dataDir, "m", "y", "2"),
+        join(dataDir, "n"),
+      ],
+      dataDir,
+      4,
+    );
+
+    assertEquals(await exists(join(dataDir, "m")), false);
+    assertEquals(await exists(join(dataDir, "n", "kept")), true);
+    assertEquals(cleaned.linked, false);
+    assertEquals(
+      [...cleaned.removed].sort(),
+      [
+        join(dataDir, "m"),
+        join(dataDir, "m", "x"),
+        join(dataDir, "m", "x", "1"),
+        join(dataDir, "m", "y"),
+        join(dataDir, "m", "y", "1"),
+        join(dataDir, "m", "y", "2"),
+      ].sort(),
+    );
+  });
+});
+
+Deno.test("cleanupEmptyDirsTogether: never removes the stop directory or above it", async () => {
+  await withTempDir(async (tempDir) => {
+    const dataDir = join(tempDir, "data");
+    await ensureDir(join(dataDir, "a"));
+
+    await cleanupEmptyDirsTogether([join(dataDir, "a"), dataDir], dataDir, 2);
+
+    assertEquals(await exists(join(dataDir, "a")), false);
+    assertEquals(await exists(dataDir), true);
   });
 });
 

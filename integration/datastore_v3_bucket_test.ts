@@ -1073,9 +1073,10 @@ Deno.test({
         assertEquals(await asCommand(() => restoredCommits(first)), 3);
         const read = requestsOf(requests, readFrom);
         assertEquals(write, [
-          // the marker is read alongside the lease
+          // the marker and the waiter queue are read alongside the lease
           "get datastore-format",
           "list writer/",
+          "list writer-queue/",
           "get writer/fence-000000000002",
           "get writer/released-000000000002",
           "putIfAbsent writer/fence-000000000003",

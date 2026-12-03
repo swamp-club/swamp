@@ -350,6 +350,8 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   "src/serve/datastore_api.ts -> src/infrastructure/datastore_v3/forwarded_commit.ts",
   // The log id header serve sends and the client checks (swamp-club#4049).
   "src/serve/datastore_api.ts -> src/infrastructure/datastore_v3/serve_datastore_client.ts",
+  // the confirm's deadline is anchored as the forwarder's and member's are
+  "src/serve/datastore_api.ts -> src/infrastructure/datastore_v3/serve_request_deadlines.ts",
   "src/serve/datastore_api.ts -> src/infrastructure/datastore_v3/upload_ledger.ts",
   "src/serve/datastore_api.ts -> src/infrastructure/datastore_v3/v3_datastore.ts",
   "src/serve/datastore_api.ts -> src/infrastructure/datastore_v3/v3_writer_lock.ts",
