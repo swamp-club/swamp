@@ -37,6 +37,9 @@ import {
 import { SqliteCommitStore } from "../sqlite_commit_store.ts";
 import { readModelStateDir } from "../record_path_guard.ts";
 import { walkV2Datastore } from "./v2_filesystem_source.ts";
+import { verifyMigration } from "./migration_verify.ts";
+import { ChunkStore } from "../../../domain/datastore_v3/chunk_store.ts";
+import { FileSystemStorage } from "../../persistence/fs_datastore_storage.ts";
 import { buildV3Target } from "./v3_target_builder.ts";
 import {
   describeProcesses,
@@ -89,6 +92,9 @@ export interface MigrationRunRecord {
 
 /** the verifier, given by the caller; a mismatch list empty means equal */
 export type MigrationVerify = (input: {
+  readonly repoDir: string;
+  /** a rehearsal also materialises the built log and compares the trees */
+  readonly materialise: boolean;
   readonly manifest: V2Manifest;
   readonly v2Root: string;
   readonly commitsDbPath: string;
@@ -235,11 +241,51 @@ async function selfCheck(
   return mismatches;
 }
 
+/** the independent verifier: v2 through its own repositories, v3 by its log */
+export const defaultMigrationVerify: MigrationVerify = async (input) => {
+  const commitStore = SqliteCommitStore.open(input.commitsDbPath);
+  const scratchDir = input.materialise
+    ? await Deno.makeTempDir({
+      dir: dirname(input.stagingDir),
+      prefix: ".migrate-v3-verify-",
+    })
+    : undefined;
+  try {
+    const verdict = await verifyMigration({
+      v2: {
+        repoDir: input.repoDir,
+        datastoreRoot: input.v2Root,
+        namespace: "",
+      },
+      manifest: input.manifest,
+      v3: {
+        commitStore,
+        chunkStore: new ChunkStore(new FileSystemStorage(input.stagingDir)),
+        namespace: "",
+      },
+      ...(scratchDir !== undefined ? { materialise: { scratchDir } } : {}),
+      signal: input.signal,
+    });
+    return {
+      ok: verdict.ok,
+      mismatches: verdict.mismatches.map((m) =>
+        `${m.check}: ${m.detail}${m.path ? ` ${m.path}` : ""}`
+      ),
+    };
+  } finally {
+    await commitStore.close();
+    if (scratchDir !== undefined) {
+      await Deno.remove(scratchDir, { recursive: true }).catch(() => {});
+    }
+  }
+};
+
 async function buildAndVerify(
   setup: MigrationSetup,
   manifest: V2Manifest,
   stagingDir: string,
-  verify: MigrationVerify | undefined,
+  verify: MigrationVerify,
+  materialise: boolean,
   signal: AbortSignal,
 ) {
   let built: Awaited<ReturnType<typeof buildV3Target>> | undefined;
@@ -255,8 +301,10 @@ async function buildAndVerify(
   const buildMs = performance.now() - buildStarted;
   const verifyStarted = performance.now();
   const mismatches = await selfCheck(manifest, built!.commitsDbPath);
-  if (verify !== undefined) {
+  {
     const verdict = await verify({
+      repoDir: setup.repoDir,
+      materialise,
       manifest,
       v2Root: setup.v2Root,
       commitsDbPath: built!.commitsDbPath,
@@ -348,7 +396,8 @@ export async function rehearseMigration(
     setup,
     walk.manifest,
     stagingDir,
-    options.verify,
+    options.verify ?? defaultMigrationVerify,
+    true,
     options.signal,
   );
   return {
@@ -536,7 +585,8 @@ export async function cutOverMigration(
       setup,
       freeze,
       stagingDir,
-      options.verify,
+      options.verify ?? defaultMigrationVerify,
+      false,
       options.signal,
     );
     options.signal.throwIfAborted();
