@@ -153,23 +153,41 @@ function chooseWorkspaces(
   return names.flatMap((name) => registry.get(name) ?? []);
 }
 
+// matchBehavior needs every workspace: filter to name the result's workspace,
+// so a workspace no filter names can contribute nothing and is not scanned.
+function namedByEveryWorkspaceFilter(
+  query: BehaviorQuery,
+  entry: WorkspaceEntry,
+): boolean {
+  const name = entry.name.toLowerCase();
+  return query.workspaces.every((w) => w.toLowerCase() === name);
+}
+
 type ScanOutcome =
   | WorkspaceBehaviors
-  | { readonly kind: "timed_out" };
+  | { readonly kind: "timed_out" }
+  | { readonly kind: "stopped" };
 
 async function scanWithTimeout(
   ctx: LibSwampContext,
   source: WorkspaceBehaviorSource,
   workspace: BehaviorWorkspace,
   timeoutMs: number,
+  stop: AbortSignal,
 ): Promise<ScanOutcome> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timedOut = new Promise<ScanOutcome>((resolve) => {
     timer = setTimeout(() => resolve({ kind: "timed_out" }), timeoutMs);
   });
+  let onStop: (() => void) | undefined;
+  const stopped = new Promise<ScanOutcome>((resolve) => {
+    onStop = () => resolve({ kind: "stopped" });
+    if (stop.aborted) onStop();
+    else stop.addEventListener("abort", onStop, { once: true });
+  });
   const scan = Promise.resolve().then(() => source.summaries(workspace));
   try {
-    return await Promise.race([scan, timedOut]);
+    return await Promise.race([scan, timedOut, stopped]);
   } catch (error) {
     ctx.logger.debug`Scan of workspace ${workspace.name} failed: ${
       String(error)
@@ -181,8 +199,10 @@ async function scanWithTimeout(
     };
   } finally {
     clearTimeout(timer);
-    // Deno cannot cancel a blocked open, so an overrun scan is left to settle
-    // on its own; its outcome is already decided and must not reject unhandled.
+    if (onStop) stop.removeEventListener("abort", onStop);
+    // Deno cannot cancel a blocked open: an abandoned scan keeps its blocking
+    // thread, outside the concurrency bound, until the open returns. It must
+    // never reject unhandled.
     scan.catch(() => {});
   }
 }
@@ -230,6 +250,9 @@ export async function* crossWorkspaceBehaviorSearch(
         yield workspaceErrorEvent(error);
         return;
       }
+      chosen = chosen.filter((entry) =>
+        namedByEveryWorkspaceFilter(input.query, entry)
+      );
       ctx.logger.debug`Searching ${chosen.length} workspaces`;
 
       const concurrency = Math.max(1, Math.floor(deps.concurrency));
@@ -239,6 +262,8 @@ export async function* crossWorkspaceBehaviorSearch(
       const results: CrossWorkspaceBehaviorResult[] = [];
       const scanned: CrossWorkspaceScanned[] = [];
       const skipped: CrossWorkspaceSkipped[] = [];
+      const done = new AbortController();
+      const stop = AbortSignal.any([ctx.signal, done.signal]);
 
       try {
         while (nextIndex < chosen.length || inFlight.size > 0) {
@@ -251,8 +276,13 @@ export async function* crossWorkspaceBehaviorSearch(
             const workspace = { name: entry.name, folder: entry.path };
             inFlight.set(
               slot,
-              scanWithTimeout(ctx, deps.source, workspace, deps.scanTimeoutMs)
-                .then((outcome) => ({ slot, entry, outcome })),
+              scanWithTimeout(
+                ctx,
+                deps.source,
+                workspace,
+                deps.scanTimeoutMs,
+                stop,
+              ).then((outcome) => ({ slot, entry, outcome })),
             );
           }
           if (inFlight.size === 0) break;
@@ -260,6 +290,7 @@ export async function* crossWorkspaceBehaviorSearch(
             inFlight.values(),
           );
           inFlight.delete(slot);
+          if (outcome.kind === "stopped" || ctx.signal.aborted) break;
 
           if (outcome.kind === "scanned") {
             const workspace = {
@@ -297,8 +328,8 @@ export async function* crossWorkspaceBehaviorSearch(
           }
         }
       } finally {
-        // a consumer that stops early still waits out scans already started;
-        // each is bounded by its timeout
+        // stopping settles every started scan at once, so this never waits
+        done.abort();
         await Promise.allSettled(inFlight.values());
       }
 

@@ -479,7 +479,7 @@ Deno.test("crossWorkspaceBehaviorSearch: never runs more scans at once than its 
   assertEquals(peak, 2);
 });
 
-Deno.test("crossWorkspaceBehaviorSearch: an aborted search starts no more scans and yields cancelled, not a partial list", async () => {
+Deno.test("crossWorkspaceBehaviorSearch: an aborted search starts no more scans, emits nothing more and yields cancelled, not a partial list", async () => {
   const controller = new AbortController();
   const source = new FakeSource((w) => {
     controller.abort();
@@ -493,8 +493,92 @@ Deno.test("crossWorkspaceBehaviorSearch: an aborted search starts no more scans 
     createLibSwampContext({ signal: controller.signal }),
   );
   assertEquals(source.calls, ["a"]);
-  assertEquals(events.map((e) => e.kind), ["workspace_scanned", "error"]);
+  assertEquals(events.map((e) => e.kind), ["error"]);
   const last = events.at(-1);
   assert(last?.kind === "error");
   assertEquals(last.error.code, "cancelled");
+});
+
+const HOUR_MS = 60 * 60 * 1000;
+
+Deno.test("crossWorkspaceBehaviorSearch: aborting settles scans already running without waiting for their timeout", async () => {
+  const controller = new AbortController();
+  const source = new FakeSource(() =>
+    new Promise<WorkspaceBehaviors>(() => {})
+  );
+  const run = search(
+    deps(new FakeRegistry([entry("a"), entry("b")]), source, {
+      scanTimeoutMs: HOUR_MS,
+    }),
+    {},
+    createLibSwampContext({ signal: controller.signal }),
+  );
+  await waitFor(() => source.calls.length === 2, "both scans started");
+  controller.abort();
+  const events = await run;
+  assertEquals(events.map((e) => e.kind), ["error"]);
+  const [event] = events;
+  assert(event.kind === "error");
+  assertEquals(event.error.code, "cancelled");
+});
+
+Deno.test("crossWorkspaceBehaviorSearch: a consumer that stops early does not wait for running scans' timeouts", async () => {
+  const source = new FakeSource((w) =>
+    w.name === "fast"
+      ? Promise.resolve(scanned(w, ["web"]))
+      : new Promise<WorkspaceBehaviors>(() => {})
+  );
+  const events = crossWorkspaceBehaviorSearch(
+    ctx,
+    deps(new FakeRegistry([entry("fast"), entry("stuck")]), source, {
+      scanTimeoutMs: HOUR_MS,
+    }),
+    { query: emptyBehaviorQuery, workspaces: "all" },
+  );
+  const seen: string[] = [];
+  for await (const event of events) {
+    seen.push(event.kind);
+    break;
+  }
+  assertEquals(seen, ["workspace_scanned"]);
+  assertEquals(source.calls.sort(), ["fast", "stuck"]);
+});
+
+Deno.test("crossWorkspaceBehaviorSearch: workspace: filters narrow which workspaces are scanned", async () => {
+  const names = ["a", "b", "c"];
+  const run = async (text: string) => {
+    const source = immediate(["web"]);
+    const data = completedOf(
+      await search(deps(new FakeRegistry(names.map((n) => entry(n))), source), {
+        query: parseBehaviorQuery(text),
+      }),
+    );
+    return {
+      calls: source.calls.sort(),
+      results: data.results.map((r) => r.workspace.name),
+    };
+  };
+  assertEquals(await run("workspace:b"), { calls: ["b"], results: ["b"] });
+  assertEquals(await run("workspace:B web"), { calls: ["b"], results: ["b"] });
+  assertEquals(await run("workspace:a workspace:b"), {
+    calls: [],
+    results: [],
+  });
+  assertEquals(await run("workspace:nope"), { calls: [], results: [] });
+  assertEquals(await run("web"), {
+    calls: ["a", "b", "c"],
+    results: ["a", "b", "c"],
+  });
+});
+
+Deno.test("crossWorkspaceBehaviorSearch: a listed workspace no workspace: filter names is not scanned", async () => {
+  const source = immediate(["web"]);
+  const data = completedOf(
+    await search(
+      deps(new FakeRegistry([entry("a"), entry("b")]), source),
+      { workspaces: ["a", "b"], query: parseBehaviorQuery("workspace:a") },
+    ),
+  );
+  assertEquals(source.calls, ["a"]);
+  assertEquals(data.scanned.map((s) => s.workspace), ["a"]);
 });

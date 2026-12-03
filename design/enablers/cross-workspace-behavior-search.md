@@ -243,15 +243,31 @@ or not registered fails the search before any scan runs.
 It scans the chosen workspaces with bounded parallelism and puts a timeout
 around each scan, which covers the window between a file's stat and its open
 that Deno cannot close. A scan that times out is skipped as `timed_out`. The
-port has no such reason, because only the service imposes the timeout. Deno
-cannot cancel the blocked open, so the scan is abandoned, not awaited.
+port has no such reason, because only the service imposes the timeout.
+
+Deno cannot cancel the blocked open, so the scan is abandoned, not awaited. That
+has a cost. A scan stuck opening a FIFO holds one of Deno's blocking threads
+until something opens the FIFO for writing, and an abandoned scan no longer
+counts against the concurrency bound. So anyone who can write to a registered
+workspace can cost a thread per search. The CLI is unaffected, because it exits
+when the command ends. A long-lived process such as serve keeps those threads,
+and a test that leaves one stuck never exits. That has to be settled before
+serve uses this service.
+
+A workspace whose name cannot satisfy every `workspace:` filter in the query is
+not scanned, because `matchBehavior` would reject all its summaries.
+Results are the same as scanning it. A `workspace:` filter stays a filter, not a
+selection: a name no workspace has matches nothing and is not an error. Two
+different `workspace:` filters match nothing, because every filter must hold.
 
 It emits `workspace_scanned` with the workspace's broken-file count,
 `workspace_skipped` with the reason, and `completed`. `completed` also lists the
 scanned and skipped workspaces, so JSON output reports skips. Results are sorted
 by workspace, then name, then id, so their order does not depend on which scan
 finished first. A cancelled search yields `cancelled` rather than a partial
-list.
+list. It does so at once, without waiting for running scans to time out, and
+emits nothing after the abort. A consumer that stops early doesn't wait for
+them either.
 
 Each result carries `trusted`, read from the registry's `trustedAt` at search
 time. `BehaviorSummary` carries no trust, because a workspace's trust changes
