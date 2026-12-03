@@ -163,8 +163,8 @@ async function readBoundedText(
 }
 
 /**
- * a file that cannot be read as a regular file within the size limit is
- * broken, as is one that fails to parse; an I/O error is raised
+ * a file that cannot be read as a regular file within the size limit, holds a
+ * YAML alias, or fails to parse is broken; an I/O error is raised
  */
 export async function readListedDefinition(
   file: DefinitionFileListing,
@@ -184,7 +184,12 @@ export async function readListedDefinition(
   const text = new TextDecoder().decode(bytes);
   if (holdsYamlAlias(text)) {
     return {
-      parse: { kind: "broken", error: new Error("holds a YAML alias") },
+      parse: {
+        kind: "broken",
+        error: new Error(
+          "holds a YAML alias, or YAML the alias check cannot read",
+        ),
+      },
       bytes: bytes.length,
     };
   }
@@ -196,17 +201,24 @@ export async function readListedDefinition(
 
 /**
  * zod revalidates each shared object an alias makes, so aliases nested under
- * a recursive schema such as inputs cost exponential time in a small file
+ * a recursive schema such as inputs cost exponential time in a small file;
+ * a document this check cannot read fails closed
  */
 function holdsYamlAlias(text: string): boolean {
-  let found = false;
-  visit(parseDocument(text), {
-    Alias() {
-      found = true;
-      return visit.BREAK;
-    },
-  });
-  return found;
+  try {
+    const document = parseDocument(text);
+    if (document.errors.length > 0) return true;
+    let found = false;
+    visit(document, {
+      Alias() {
+        found = true;
+        return visit.BREAK;
+      },
+    });
+    return found;
+  } catch {
+    return true;
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

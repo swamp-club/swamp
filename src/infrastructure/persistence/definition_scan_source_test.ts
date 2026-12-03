@@ -227,6 +227,24 @@ Deno.test("DefinitionScanSource: a file holding a YAML alias is counted broken, 
   });
 });
 
+Deno.test("DefinitionScanSource: a file nested past the parsers' stacks is one broken file, not an unreadable workspace", async () => {
+  await withTempDir(async (dir) => {
+    await makeRepo(dir);
+    await write(join(dir, "models", "t", "a.yaml"), definitionYaml("a"));
+    const depth = 100_000;
+    await write(
+      join(dir, "models", "t", "deep.yaml"),
+      definitionYaml(
+        "deep",
+        `globalArguments:\n  deep: ${"[".repeat(depth)}${"]".repeat(depth)}\n`,
+      ),
+    );
+    const result = scanned(await scan(dir));
+    assertEquals(result.summaries.map((s) => s.name), ["a"]);
+    assertEquals(result.brokenFiles, 1);
+  });
+});
+
 Deno.test("DefinitionScanSource: a file over the size limit is counted broken", async () => {
   await withTempDir(async (dir) => {
     await makeRepo(dir);
@@ -527,6 +545,16 @@ Deno.test("readListedDefinition: a folder swapped for a link leaving the workspa
 
     const read = await readListedDefinition(file, repo, 1024 * 1024);
     assertEquals(read.parse.kind, "broken");
+  });
+});
+
+Deno.test("DefinitionScanSource: a models entry that is a plain file is skipped as unreadable", async () => {
+  await withTempDir(async (dir) => {
+    await makeRepo(dir);
+    await write(join(dir, "models"), "not a folder");
+    const result = await scan(dir);
+    assert(result.kind === "skipped");
+    assertEquals(result.reason, "unreadable");
   });
 });
 

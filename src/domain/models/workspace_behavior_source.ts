@@ -39,7 +39,7 @@ export type WorkspaceBehaviors =
     /** the folder is the workspace's real path */
     readonly workspace: BehaviorWorkspace;
     readonly summaries: readonly BehaviorSummary[];
-    /** unparseable, oversized, non-regular or escaping files, never logged one by one */
+    /** files the scan could not read as a definition, never logged one by one */
     readonly brokenFiles: number;
   }
   | {
