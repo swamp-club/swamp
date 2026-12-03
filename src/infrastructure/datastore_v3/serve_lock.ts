@@ -28,6 +28,7 @@ import { UserError } from "../../domain/errors.ts";
 import { LEASE_LAPSED_CODE } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
 import { ServeNotLeaderError } from "../../domain/datastore_v3/serve_leader.ts";
 import { WRITER_LEASE_CLOCK_SKEW_MS } from "../../domain/datastore_v3/writer_lease.ts";
+import { SWAMP_COMMAND_LEASE_TTL_MS } from "../../domain/datastore_v3/takeover_grace.ts";
 import {
   type DistributedLock,
   type LockInfo,
@@ -74,6 +75,11 @@ import {
 const logger = getSwampLogger(["datastore", "lock", "serve"]);
 
 export const SERVE_LOCK_TTL_MS = 30_000;
+/**
+ * asked beside SERVE_LOCK_TTL_MS: only a serve a team can take over grants
+ * it, as there it shortens the grace a takeover waits
+ */
+export const SERVE_LOCK_TEAM_TTL_MS = SWAMP_COMMAND_LEASE_TTL_MS;
 export const SERVE_LOCK_REQUEST_WAIT_MS = 10_000;
 /**
  * commits a catch-up under a lock may still have to apply; further behind,
@@ -123,6 +129,8 @@ export interface ServeLockOptions {
   readonly lockKey: string;
   readonly displayKey?: string;
   readonly ttlMs?: number;
+  /** asked beside ttlMs; a serve a team can take over grants it instead */
+  readonly teamTtlMs?: number;
   readonly maxWaitMs: number;
   readonly requestWaitMs?: number;
   readonly retryIntervalMs?: number;
@@ -187,6 +195,7 @@ export interface ServeLockOptions {
 export class ServeLock implements DistributedLock {
   readonly #options: ServeLockOptions;
   readonly #ttlMs: number;
+  readonly #teamTtlMs: number | undefined;
   readonly #now: () => number;
   readonly #monotonic: () => number;
   #client: ServeLockClient | undefined;
@@ -214,6 +223,8 @@ export class ServeLock implements DistributedLock {
   constructor(options: ServeLockOptions) {
     this.#options = options;
     this.#ttlMs = options.ttlMs ?? SERVE_LOCK_TTL_MS;
+    this.#teamTtlMs = options.teamTtlMs ??
+      (options.ttlMs === undefined ? SERVE_LOCK_TEAM_TTL_MS : undefined);
     this.#now = options.now ?? Date.now;
     this.#monotonic = options.monotonic ?? (() => performance.now());
   }
@@ -395,6 +406,9 @@ export class ServeLock implements DistributedLock {
           {
             budgetMs: remaining,
             ...(catchUp === undefined ? {} : { catchUp }),
+            ...(this.#teamTtlMs === undefined
+              ? {}
+              : { teamTtlMs: this.#teamTtlMs }),
           },
         );
         if (reply.acquired) {
@@ -405,13 +419,12 @@ export class ServeLock implements DistributedLock {
           this.#acquiredAt = this.#now();
           this.#lost = false;
           this.#lapsedWhileReleasing = undefined;
-          // Measured from when the granted request was sent, which a ride-out
-          // or a re-acquire may make later than this ask: serve's TTL started
-          // no earlier.
+          // the granted send plus serve's hold, capped at now: its TTL started no earlier
           this.#armDeadline(
-            reply.sentElapsedMs === undefined
+            (reply.sentElapsedMs === undefined
               ? askedMonotonic
-              : this.#monotonic() - reply.sentElapsedMs,
+              : this.#monotonic() - reply.sentElapsedMs) +
+              Math.max(0, reply.waitedMs ?? 0),
           );
           this.#startHeartbeat();
           break;
@@ -839,7 +852,9 @@ export class ServeLock implements DistributedLock {
   }
 
   #holdTtlMs(): number {
-    return this.#lease?.holdMs ?? this.#ttlMs;
+    // the TTL serve granted, which may be the shorter team one
+    return this.#lease?.holdMs ??
+      Math.min(this.#lease?.ttlMs ?? this.#ttlMs, this.#ttlMs);
   }
 
   #renewIntervalMs(): number {

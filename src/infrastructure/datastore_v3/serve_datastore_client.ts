@@ -283,6 +283,15 @@ export const SERVE_DATASTORE_LOG_HEADER = "x-swamp-datastore-log";
 
 export const SERVE_DATASTORE_ACCESS_HEADER = "x-swamp-datastore-access";
 
+/**
+ * sent only on a lock request a new leader's takeover grace refused: how long
+ * the grace has left, which the caller waits out at once
+ */
+export const SERVE_DATASTORE_LOCK_GRACE_HEADER =
+  "x-swamp-datastore-lock-grace-ms";
+
+const MAX_LOCK_GRACE_WAIT_MS = 120_000;
+
 export interface ServeBaseIndex {
   readonly point: number;
   readonly partitions: readonly BaseIndexEntry[];
@@ -549,6 +558,8 @@ export type LockAcquireReply =
     readonly catchUp?: DeliveredCatchUp;
     /** how long ago, by this client's clock, the granted request was sent */
     readonly sentElapsedMs?: number;
+    /** how long serve held the request before its grant, by serve's clock */
+    readonly waitedMs?: number;
   }
   | {
     readonly acquired: false;
@@ -1266,6 +1277,8 @@ export class ServeDatastoreClient {
       readonly holdMs?: number;
       readonly budgetMs?: number;
       readonly catchUp?: CatchUpRequest;
+      /** a shorter TTL a serve a team can take over may grant instead */
+      readonly teamTtlMs?: number;
     } = {},
   ): Promise<LockAcquireReply> {
     const started = this.#now();
@@ -1288,6 +1301,9 @@ export class ServeDatastoreClient {
           }
           : {}),
         ...(options.catchUp !== undefined ? { catchUp: options.catchUp } : {}),
+        ...(options.teamTtlMs !== undefined && options.holdMs === undefined
+          ? { teamTtlMs: options.teamTtlMs }
+          : {}),
         requestId: crypto.randomUUID(),
       };
       try {
@@ -1455,6 +1471,7 @@ export class ServeDatastoreClient {
           acquired: true,
           lease: leaseOf(body),
           sentElapsedMs: this.#now() - sentAt,
+          ...waitedOf(body),
           ...(catchUp === undefined ? {} : { catchUp }),
         };
       },
@@ -2093,7 +2110,12 @@ export class ServeDatastoreClient {
           );
           if (spec.noRefusalRetry === true || left <= 0) throw refusal;
           const hinted = retryAfterMs(response.headers.get("retry-after"));
-          const wait = Math.max(
+          const grace = isLockAcquire(spec)
+            ? lockGraceMs(
+              response.headers.get(SERVE_DATASTORE_LOCK_GRACE_HEADER),
+            )
+            : undefined;
+          const wait = grace !== undefined ? Math.min(grace, left) : Math.max(
             Math.min(refusalWaitMs, hinted ?? Infinity, left),
             Math.min(FIRST_REFUSAL_RETRY_MS, left),
           );
@@ -2528,6 +2550,20 @@ async function sha256Hex(bytes: Uint8Array): Promise<string> {
 function retryAfterSeconds(header: string | null): number | undefined {
   if (header === null || !/^\s*\d{1,9}\s*$/.test(header)) return undefined;
   return Number(header.trim());
+}
+
+function waitedOf(body: unknown): { waitedMs?: number } {
+  const waitedMs = (body as { waitedMs?: unknown } | null)?.waitedMs;
+  return typeof waitedMs === "number" && Number.isSafeInteger(waitedMs) &&
+      waitedMs >= 0
+    ? { waitedMs }
+    : {};
+}
+
+function lockGraceMs(header: string | null): number | undefined {
+  if (header === null || !/^\s*\d{1,9}\s*$/.test(header)) return undefined;
+  const ms = Number(header.trim());
+  return ms > 0 ? Math.min(ms, MAX_LOCK_GRACE_WAIT_MS) : undefined;
 }
 
 function retryAfterMs(header: string | null): number | undefined {

@@ -19,9 +19,15 @@
 
 export const COMMAND_LEASE_TTLS_PREFIX = "command-lease-ttls/";
 
+/**
+ * a successor's grace after a term of swamp's own leases; a record is never
+ * lowered below it, so a term's ordinary leases cost no rewrites
+ */
+export const SWAMP_COMMAND_LEASE_TTL_MS = 10_000;
+
 export interface CommandLeaseTtlRecord {
   readonly leaderFence: number;
-  /** no command lease of the term was granted a longer TTL */
+  /** no command lease of the term that may still be live has a longer TTL */
   readonly ttlMs: number;
   /** when the grace its leader applied ended, by that leader's clock */
   readonly graceUntil?: string;

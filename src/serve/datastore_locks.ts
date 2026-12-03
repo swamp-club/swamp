@@ -33,6 +33,7 @@ import {
 import {
   type CommandLeaseTtlStore,
   type EarlierTerms,
+  SWAMP_COMMAND_LEASE_TTL_MS,
   takeoverGraceEndsAt,
 } from "../domain/datastore_v3/takeover_grace.ts";
 import { WRITER_LEASE_CLOCK_SKEW_MS } from "../domain/datastore_v3/writer_lease.ts";
@@ -207,6 +208,11 @@ export interface LeaseBase {
 
 export interface AcquiredLease extends LeaseView {
   readonly floor?: readonly DataNameMarks[];
+  /**
+   * from receivedAt to the grant, read before the lease's TTL started, so a
+   * holder counting its deadline from its send plus this never outlasts it
+   */
+  readonly waitedMs?: number;
 }
 
 export interface LiveLease {
@@ -460,6 +466,11 @@ export class DatastoreLockLeases {
     }
   }
 
+  /** a team can take it over, so a shorter command lease shortens the grace */
+  get takesOverWithGrace(): boolean {
+    return this.#grace !== undefined;
+  }
+
   get ttlBounds(): { readonly min: number; readonly max: number } {
     return { min: this.#minTtlMs, max: this.#maxTtlMs };
   }
@@ -486,6 +497,8 @@ export class DatastoreLockLeases {
     readonly holdMs?: number;
     readonly budgetMs?: number;
     readonly requestId?: string;
+    /** performance.now() when the request arrived */
+    readonly receivedAt?: number;
   }): Promise<AcquireOutcome> {
     if (this.#disposed) return { kind: "held", heldBy: "serve" };
     const attempt = this.#acquire(request);
@@ -507,6 +520,8 @@ export class DatastoreLockLeases {
     readonly holdMs?: number;
     readonly budgetMs?: number;
     readonly requestId?: string;
+    /** performance.now() when the request arrived */
+    readonly receivedAt?: number;
   }): Promise<AcquireOutcome> {
     const { principal, target, ttlMs } = request;
     const cancelled = () =>
@@ -609,6 +624,9 @@ export class DatastoreLockLeases {
       await this.#releaseTaken(key, lock);
       return { kind: "held", heldBy: "serve" };
     }
+    const waitedMs = request.receivedAt === undefined
+      ? undefined
+      : Math.max(0, Math.floor(performance.now() - request.receivedAt));
     const lease: Lease = {
       id: crypto.randomUUID(),
       principal,
@@ -651,6 +669,7 @@ export class DatastoreLockLeases {
       lease: {
         ...view(lease),
         ...(floor === undefined ? {} : { floor }),
+        ...(waitedMs === undefined ? {} : { waitedMs }),
       },
     };
   }
@@ -721,7 +740,11 @@ export class DatastoreLockLeases {
     }
     if (holdMs !== undefined) lease.holdMs = holdMs;
     lease.ttlMs = ttlMs;
-    lease.expiresAt = this.#now() + ttlMs;
+    // a command lease renewed to a shorter TTL keeps its later expiry: a
+    // holder whose reply was lost still counts on it
+    lease.expiresAt = lease.holdMs === undefined
+      ? Math.max(lease.expiresAt, this.#now() + ttlMs)
+      : this.#now() + ttlMs;
     this.#schedule(lease);
     // A renewal the leader could not record keeps the lease here; the
     // record keeps its older expiry until the next renewal records it. One
@@ -920,10 +943,17 @@ export class DatastoreLockLeases {
     }
   }
 
+  /**
+   * a renewal to a shorter TTL leaves the lease its time left, so that counts
+   * too: a successor leads no earlier than now
+   */
   #liveCommandTtlMs(): number {
+    const now = this.#now();
     let longest = 0;
     for (const lease of this.#leases.values()) {
-      if (lease.holdMs === undefined) longest = Math.max(longest, lease.ttlMs);
+      if (lease.holdMs === undefined) {
+        longest = Math.max(longest, lease.ttlMs, lease.expiresAt - now);
+      }
     }
     return longest;
   }
@@ -967,6 +997,50 @@ export class DatastoreLockLeases {
     });
     this.#ttlWrites = write.then(() => {}, () => {});
     return await write;
+  }
+
+  /**
+   * the record follows the command leases that may still be live, so one long
+   * lease costs a successor its grace only while it could be held; coverage
+   * drops before the write, so a longer grant meanwhile raises the record first
+   */
+  #lowerCommandTtl(): void {
+    const written = this.#written;
+    if (this.#grace === undefined || this.#disposed || written === undefined) {
+      return;
+    }
+    const target = Math.max(
+      this.#liveCommandTtlMs(),
+      SWAMP_COMMAND_LEASE_TTL_MS,
+    );
+    if (written.ttlMs <= target) return;
+    const lowered = { ...written, ttlMs: target };
+    this.#written = lowered;
+    const grace = this.#grace;
+    const write = this.#ttlWrites.then(async () => {
+      if (
+        this.#written !== lowered ||
+        this.#persistence?.leaderFence() !== lowered.leaderFence
+      ) {
+        return;
+      }
+      try {
+        await grace.store.record({
+          leaderFence: lowered.leaderFence,
+          ttlMs: target,
+          address: grace.address,
+          ...(lowered.graceUntil !== undefined
+            ? { graceUntil: lowered.graceUntil }
+            : {}),
+        });
+      } catch (error) {
+        // the stored record stays higher than coverage here, which only
+        // lengthens a successor's grace
+        logger
+          .warn`Lowering the recorded command lease TTL to ${target}ms failed: ${error}`;
+      }
+    });
+    this.#ttlWrites = write;
   }
 
   async #tryAdopt(
@@ -1132,6 +1206,7 @@ export class DatastoreLockLeases {
       ),
     );
     await Promise.allSettled([...this.#releasing]);
+    await this.#ttlWrites;
   }
 
   /**
@@ -1261,18 +1336,36 @@ export class DatastoreLockLeases {
 
   #schedule(lease: Lease): void {
     if (lease.timer !== undefined) clearTimeout(lease.timer);
-    lease.timer = setTimeout(() => {
-      lease.timer = undefined;
-      if (this.#leases.get(lease.id) !== lease) return;
-      logger
-        .info`Lease on ${lease.key} held for ${lease.principal} expired without a renewal; releasing it`;
-      const ending: Promise<void> = this.#end(lease, { forget: true })
-        .then(() => {})
-        .finally(() => {
-          this.#releasing.delete(ending);
-        });
-      this.#releasing.add(ending);
-    }, Math.max(0, lease.expiresAt - this.#now()));
+    lease.timer = setTimeout(
+      () => this.#expire(lease),
+      Math.max(0, lease.expiresAt - this.#now()),
+    );
+  }
+
+  #expire(lease: Lease): Promise<void> {
+    lease.timer = undefined;
+    if (this.#leases.get(lease.id) !== lease) return Promise.resolve();
+    logger
+      .info`Lease on ${lease.key} held for ${lease.principal} expired without a renewal; releasing it`;
+    const ending: Promise<void> = this.#end(lease, { forget: true })
+      .then(() => {})
+      .finally(() => {
+        this.#releasing.delete(ending);
+      });
+    this.#releasing.add(ending);
+    return ending;
+  }
+
+  /** ends every lease past its expiry by the injected clock, as its timer would */
+  async expireDueForTesting(): Promise<void> {
+    const now = this.#now();
+    const due = [...this.#leases.values()].filter((lease) =>
+      lease.expiresAt <= now
+    );
+    for (const lease of due) {
+      if (lease.timer !== undefined) clearTimeout(lease.timer);
+      await this.#expire(lease);
+    }
   }
 
   /**
@@ -1299,6 +1392,8 @@ export class DatastoreLockLeases {
       logger.warn`Releasing the lock on ${lease.key} failed: ${error}`;
     }
     this.#waiters.get(lease.key)?.[0]?.wake();
+    // coverage drops at once; the release does not wait on the write
+    if (lease.holdMs === undefined) this.#lowerCommandTtl();
     return failure;
   }
 

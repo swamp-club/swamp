@@ -8914,7 +8914,9 @@ which behaves as above.
     its lead time plus the longest TTL another
     node's term recorded (or a predecessor's own grace, carried in its
     record as `graceUntil`, plus `WRITER_LEASE_CLOCK_SKEW_MS`) it answers
-    `POST locks` with `503 serve_not_leader` and a `Retry-After`, and
+    `POST locks` with `503 serve_not_leader`, a `Retry-After` and
+    `x-swamp-datastore-lock-grace-ms` (the grace left, which a member's
+    lock request waits out at once; no other refusal carries it), and
     serve's own runs wait at the own-lock gate. Commits, renewals, releases
     and the lease listing are not held. A term that granted no command
     lease records 0, and a node's own earlier terms (a restart) count for
@@ -8923,8 +8925,26 @@ which behaves as above.
     (`leases/<fence>/complete` with no TTL record: the first takeover after
     an upgrade) or records that cannot be read cost the longest TTL,
     120 s; serve's own runs whose lock wait is shorter fail with a lock
-    timeout then, as during a slow adoption. With swamp's own 30 s command
-    leases the grace is 30 s, inside a member's 60 s lock ride-out.
+    timeout then, as during a slow adoption. A record carries the longest
+    TTL a command lease that may still be live has: when a longer lease
+    ends, the leader lowers it to that, never below swamp's own command
+    lease TTL (`SWAMP_COMMAND_LEASE_TTL_MS`, 10 s), lowering what it
+    counts as recorded before it writes, so a longer grant meanwhile
+    raises the record first (swamp-club#5332). One long lease, an older
+    member's 30 s or an API caller's 120 s, so costs a successor its grace
+    only while it could be held, and a command lease renewed to a shorter
+    TTL keeps its later expiry, which the record goes on covering. A member
+    asks 30 s with `teamTtlMs` 10 s beside it; only a serve that takes part
+    in the grace grants the 10 s, so a serve running alone keeps 30 s
+    leases, and an older serve ignores the field. With the 10 s leases the
+    grace is 10 s. The trade: a member renews every 3.3 s and lapses its
+    lease about 9 s after its last granted renewal, so a leader stalled,
+    or refusing renewals while its writer lease is unconfirmed, for longer
+    than that ends the member's command retryably. A grant names
+    `waitedMs`, how long serve held the request before the lease started
+    (its own monotonic clock), and the member counts its deadline from its
+    send plus that, never more than has passed locally, so a contended lock
+    granted late in a long-polled request is not lapsed on arrival.
 - **Forced release** (swamp-club#4195). Without `--behavior`, `swamp
   datastore lock release --force` on a serve-mode checkout releases nothing
   (`released: false`, `no lock held`): serve's writer lease is serve's, and a

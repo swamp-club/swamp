@@ -25,9 +25,10 @@ import {
   type LockTarget,
   type TryLock,
 } from "./datastore_locks.ts";
-import type {
-  CommandLeaseTtlRecord,
-  CommandLeaseTtlStore,
+import {
+  type CommandLeaseTtlRecord,
+  type CommandLeaseTtlStore,
+  SWAMP_COMMAND_LEASE_TTL_MS,
 } from "../domain/datastore_v3/takeover_grace.ts";
 
 const MIN_TTL_MS = 5_000;
@@ -57,7 +58,12 @@ interface Request {
   readonly key: number;
   readonly ttlMs: number;
   readonly renew: boolean;
+  /** its holder ends it, which may lower its leader's record */
+  readonly release: boolean;
   readonly writeMs: number;
+  readonly writeFails: boolean;
+  /** a renewal whose reply never reached its holder */
+  readonly replyLost: boolean;
   /** its node's lease was retaken in place first: the fence moves, no adopt */
   readonly retake: boolean;
 }
@@ -84,8 +90,14 @@ const scenarioArb = fc.array(termArb, { minLength: 2, maxLength: 4 }).chain((
         term: fc.integer({ min: 0, max: terms.length - 1 }),
         afterLeadMs: fc.integer({ min: 0, max: 70_000 }),
         key: fc.integer({ min: 0, max: TARGETS.length - 1 }),
-        ttlMs: fc.integer({ min: MIN_TTL_MS, max: MAX_TTL_MS }),
+        ttlMs: fc.oneof(
+          fc.constantFrom(SWAMP_COMMAND_LEASE_TTL_MS, 30_000),
+          fc.integer({ min: MIN_TTL_MS, max: MAX_TTL_MS }),
+        ),
         renew: fc.boolean(),
+        release: fc.integer({ min: 0, max: 2 }).map((n) => n === 0),
+        writeFails: fc.integer({ min: 0, max: 5 }).map((n) => n === 0),
+        replyLost: fc.integer({ min: 0, max: 3 }).map((n) => n === 0),
         retake: fc.integer({ min: 0, max: 4 }).map((n) => n === 0),
         writeMs: fc.oneof(
           fc.constant(0),
@@ -107,9 +119,9 @@ class SharedRecords implements CommandLeaseTtlStore {
     landedAt: number;
   }[] = [];
   readonly #served = new Map<number, number>();
-  readonly #clock: { now: number; writeMs: number };
+  readonly #clock: { now: number; writeMs: number; writeFails: boolean };
 
-  constructor(clock: { now: number; writeMs: number }) {
+  constructor(clock: { now: number; writeMs: number; writeFails: boolean }) {
     this.#clock = clock;
   }
 
@@ -136,6 +148,9 @@ class SharedRecords implements CommandLeaseTtlStore {
 
   record(record: CommandLeaseTtlRecord): Promise<void> {
     this.#clock.now += this.#clock.writeMs;
+    if (this.#clock.writeFails) {
+      return Promise.reject(new Error("control plane unreachable"));
+    }
     this.#writes.push({ record, landedAt: this.#clock.now });
     return Promise.resolve();
   }
@@ -151,6 +166,75 @@ class SharedRecords implements CommandLeaseTtlStore {
     return Promise.resolve();
   }
 }
+
+const ask = (
+  term: number,
+  afterLeadMs: number,
+  key: number,
+  ttlMs: number,
+  release = false,
+  renew = false,
+): Request => ({
+  term,
+  afterLeadMs,
+  key,
+  ttlMs,
+  renew,
+  release,
+  writeMs: 0,
+  writeFails: false,
+  retake: false,
+  replyLost: false,
+});
+
+// a 60 s lease renewed to 10 s whose holder never saw the reply, while
+// another lease ends: the record must still cover the 60 s the holder counts on
+const SHORTENED_REPLY_LOST = {
+  terms: [
+    { gapMs: 0, lengthMs: 5_000, unrecording: false },
+    { gapMs: 0, lengthMs: 60_000, unrecording: false },
+  ],
+  requests: [
+    ask(0, 0, 0, 60_000),
+    {
+      ...ask(0, 100, 0, SWAMP_COMMAND_LEASE_TTL_MS, false, true),
+      replyLost: true,
+    },
+    ask(0, 200, 1, SWAMP_COMMAND_LEASE_TTL_MS),
+    ask(0, 300, 1, SWAMP_COMMAND_LEASE_TTL_MS, true),
+    ask(1, 15_000, 0, SWAMP_COMMAND_LEASE_TTL_MS),
+  ],
+};
+
+// a 30 s lease expires unrenewed while another is live: its expiry lowers the
+// record no further than the live one
+const EXPIRED_BESIDE_A_LIVE_LEASE = {
+  terms: [
+    { gapMs: 0, lengthMs: 40_000, unrecording: false },
+    { gapMs: 0, lengthMs: 60_000, unrecording: false },
+  ],
+  requests: [
+    ask(0, 0, 0, 30_000),
+    ask(0, 15_000, 1, 60_000),
+    ask(0, 35_000, 0, SWAMP_COMMAND_LEASE_TTL_MS),
+    ask(1, 15_000, 1, SWAMP_COMMAND_LEASE_TTL_MS),
+  ],
+};
+
+// a 30 s lease outlives the takeover while another lease ends: the record
+// must not drop below the live one, or the successor grants over it
+const LOWERED_UNDER_A_LIVE_LEASE = {
+  terms: [
+    { gapMs: 0, lengthMs: 5_000, unrecording: false },
+    { gapMs: 0, lengthMs: 60_000, unrecording: false },
+  ],
+  requests: [
+    ask(0, 0, 0, 30_000),
+    ask(0, 100, 1, SWAMP_COMMAND_LEASE_TTL_MS),
+    ask(0, 200, 1, SWAMP_COMMAND_LEASE_TTL_MS, true),
+    ask(1, 15_000, 0, SWAMP_COMMAND_LEASE_TTL_MS),
+  ],
+};
 
 /** each node's own locks: nothing across nodes stops two granting one key */
 function nodeLocks(): (target: LockTarget) => Promise<TryLock> {
@@ -182,10 +266,10 @@ interface Granted {
   until: number;
 }
 
-Deno.test("takeover grace: no leader grants a key while a lease an earlier leader granted on it could be held", async () => {
+Deno.test("takeover grace: no leader grants a key while a lease an earlier leader granted on it could be held, its record lowered or not", async () => {
   await fc.assert(
     fc.asyncProperty(scenarioArb, async ({ terms, requests }) => {
-      const clock = { now: 0, writeMs: 0 };
+      const clock = { now: 0, writeMs: 0, writeFails: false };
       const shared = new SharedRecords(clock);
       const leadAt: number[] = [];
       const leaseEnd: number[] = [];
@@ -241,6 +325,7 @@ Deno.test("takeover grace: no leader grants a key while a lease an earlier leade
       try {
         for (const event of events) {
           clock.writeMs = 0;
+          clock.writeFails = false;
           if ("lead" in event) {
             clock.now = event.at;
             await nodes[event.lead].adopt({ takeover: event.lead > 0 });
@@ -249,6 +334,25 @@ Deno.test("takeover grace: no leader grants a key while a lease an earlier leade
           const { request } = event;
           const node = nodes[request.term];
           clock.now = Math.max(event.at, busyUntil[request.term]);
+          clock.writeMs = request.writeMs;
+          clock.writeFails = request.writeFails;
+          // leases end at their expiry on every node, deposed ones too, as
+          // their timers would
+          for (const each of nodes) await each.expireDueForTesting();
+          // a release reaches a deposed leader too, and its lowering may land
+          // after a successor read the record
+          if (request.release && clock.now >= leadAt[request.term]) {
+            const lease = granted.findLast((g) =>
+              g.term === request.term && g.key === request.key
+            );
+            if (lease === undefined || clock.now >= lease.until) continue;
+            const releasedAt = clock.now;
+            if (await node.release(PRINCIPAL, lease.leaseId)) {
+              lease.until = releasedAt;
+            }
+            busyUntil[request.term] = clock.now;
+            continue;
+          }
           // a follower forwards, and a leader whose lease lapsed refuses
           if (
             clock.now < leadAt[request.term] ||
@@ -257,7 +361,6 @@ Deno.test("takeover grace: no leader grants a key while a lease an earlier leade
           if (request.retake && fenceOf[request.term] % 10 < 9) {
             fenceOf[request.term]++;
           }
-          clock.writeMs = request.writeMs;
           if (request.renew) {
             const lease = granted.findLast((g) =>
               g.term === request.term && g.key === request.key
@@ -269,7 +372,7 @@ Deno.test("takeover grace: no leader grants a key while a lease an earlier leade
               request.ttlMs,
             );
             busyUntil[request.term] = clock.now;
-            if (typeof view === "object") {
+            if (typeof view === "object" && !request.replyLost) {
               lease.until = Date.parse(view.expiresAt);
             }
             continue;
@@ -308,6 +411,13 @@ Deno.test("takeover grace: no leader grants a key while a lease an earlier leade
         }
       }
     }),
-    { numRuns: 1_000 },
+    {
+      numRuns: 1_000,
+      examples: [
+        [LOWERED_UNDER_A_LIVE_LEASE],
+        [SHORTENED_REPLY_LOST],
+        [EXPIRED_BESIDE_A_LIVE_LEASE],
+      ],
+    },
   );
 });
