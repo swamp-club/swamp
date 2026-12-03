@@ -3143,8 +3143,7 @@ export async function closeV3Datastores(
       ? []
       : [{ key, handle, current: writesCurrentCopy(key, handle) }]
   );
-  // only a writer's teardown, whose copy is current, sweeps what earlier
-  // builds left at queued numbers
+  // only a writer's teardown, whose copy is current, sweeps leftovers
   for (const [key, handle] of entries) {
     if (workedOffline || !writesCurrentCopy(key, handle)) continue;
     try {

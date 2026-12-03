@@ -91,6 +91,8 @@ import type { GrantSpec } from "./serve_upstream_server.ts";
 import { startProcessHost } from "./process_host.ts";
 import { keepV3WriterMarkers } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
 import { setV3DatastoreFaultsForTesting } from "../src/infrastructure/datastore_v3/v3_datastore.ts";
+import { DatabaseSync } from "node:sqlite";
+import { swampPath } from "../src/infrastructure/persistence/paths.ts";
 import type { SqliteCommitOutbox } from "../src/infrastructure/datastore_v3/sqlite_commit_outbox.ts";
 import { listWriterMarkerFiles } from "../src/infrastructure/datastore_v3/interrupted_writer_recovery.ts";
 import { endWriterInstanceForTesting } from "../src/infrastructure/datastore_v3/writer_instance.ts";
@@ -2462,10 +2464,6 @@ interface OrphanRun {
   readonly served: number[];
 }
 
-/**
- * alice queues offline under a lease, which ends; bob writes meanwhile; the
- * flush renumbers alice's versions past bob's, leaving some queued numbers free
- */
 interface LeftoverRun {
   before?: (string | null)[];
   held?: (string | null)[];
@@ -2474,6 +2472,10 @@ interface LeftoverRun {
   catalog?: number[];
 }
 
+/**
+ * alice queues offline under a lease, which ends; bob writes meanwhile; the
+ * flush renumbers alice's versions past bob's, leaving some queued numbers free
+ */
 async function renumberedFlush(
   queued: number,
   bobWrites: number,
@@ -2484,11 +2486,7 @@ async function renumberedFlush(
     /** the outbox still holds every queued number when the teardown retires */
     readonly outboxHolds?: boolean;
     readonly abortRetire?: boolean;
-    /**
-     * the landing retires nothing, as builds before the retire did, and a
-     * later command's one-time sweep meets the leftovers: unhindered, with
-     * the outbox holding every number, or with serve unreachable
-     */
+    /** the landing skips the retire; the sweep then runs as named */
     readonly leftovers?: "sweep" | "held" | "unreachable";
   } = {},
 ): Promise<OrphanRun & LeftoverRun & { readonly aliceAt: (string | null)[] }> {
@@ -2620,6 +2618,17 @@ async function renumberedFlush(
       const leftover: LeftoverRun = { swept: [], sweptAgain: 0 };
       if (options.leftovers !== undefined) {
         leftover.before = await at();
+        // a read model an earlier build kept carries no sweep marker
+        const state = new DatabaseSync(
+          join(swampPath(alice.repoDir), "_read_model_v3", "_read_model_v3.db"),
+        );
+        try {
+          state.prepare("DELETE FROM meta WHERE key = ?").run(
+            "queued_leftovers_swept",
+          );
+        } finally {
+          state.close();
+        }
         const sweep = () =>
           command(scratch, alice, env, () => Promise.resolve());
         if (options.leftovers === "held") {
@@ -3238,10 +3247,47 @@ for (const mode of ["sweep", "held", "unreachable"] as const) {
       if (mode !== "sweep") assertNotEquals(run.held?.[free], null, report);
       assertEquals(run.swept[free], null, report);
       assertEquals(run.swept[run.queuedAs.indexOf(2)], "bob 0", report);
-      // the catalog keeps the version serve holds at a swept number
       assertEquals(run.catalog, run.bob, report);
       assertEquals(run.alice, run.bob, report);
       assertEquals(run.sweptAgain, 0, report);
     },
   });
 }
+
+Deno.test({
+  name:
+    "serve offline: a checkout that never landed an offline write marks the one-time sweep done at its first writing command and never looks again (swamp-club#5370)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve({ grants: TEAM });
+      const alice = await scratch.client("a");
+      const env = serveEnv(serve, "alice-token");
+      let looked = 0;
+      setV3DatastoreFaultsForTesting({
+        wrapOutbox: (outbox) =>
+          new Proxy(outbox, {
+            get(target, property) {
+              if (property === "renumberedAway") looked++;
+              const value = Reflect.get(target, property);
+              return typeof value === "function" ? value.bind(target) : value;
+            },
+          }) as SqliteCommitOutbox,
+      });
+      try {
+        await command(scratch, alice, env, (ctx) => saveOut(ctx, serve, "one"));
+        await command(scratch, alice, env, (ctx) => saveOut(ctx, serve, "two"));
+        await command(
+          scratch,
+          alice,
+          env,
+          (ctx) => saveOut(ctx, serve, "three"),
+        );
+      } finally {
+        setV3DatastoreFaultsForTesting(undefined);
+      }
+      assertEquals(looked, 1);
+    });
+  },
+});

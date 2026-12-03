@@ -599,7 +599,6 @@ export class SqliteCommitOutbox implements CommitOutbox {
     return merged;
   }
 
-  /** each version this checkout's landed offline entries moved to another number */
   // deno-lint-ignore require-await
   async renumberedAway(
     namespace: string,

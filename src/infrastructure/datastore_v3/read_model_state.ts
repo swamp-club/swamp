@@ -57,13 +57,12 @@ import {
 } from "./sqlite_migration.ts";
 import { useWalJournal } from "./sqlite_wal.ts";
 
+const LEFTOVERS_SWEPT = "queued_leftovers_swept";
+
 /**
  * migration i takes user_version i to i + 1; append new ones and never edit one
  * that has shipped
  */
-/** set once the one-time sweep of versions left at queued numbers completed */
-const LEFTOVERS_SWEPT = "queued_leftovers_swept";
-
 const MIGRATIONS: readonly SqliteMigration[] = [
   `
   CREATE TABLE meta (
