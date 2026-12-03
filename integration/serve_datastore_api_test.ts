@@ -34,6 +34,7 @@ import {
   MAX_QUEUED_COMMIT_INGESTS,
   setCommitStageBarrierForTesting,
 } from "../src/serve/datastore_api.ts";
+import { CONFIRM_FLOOR_MS } from "../src/infrastructure/datastore_v3/serve_request_deadlines.ts";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { join } from "@std/path";
 import { stringify as stringifyYaml } from "@std/yaml";
@@ -2390,6 +2391,104 @@ Deno.test({
       `the bound started ${
         confirmStarted + CONFIRM_BOUND_MS - deadline
       } ms before the confirmation`,
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "datastore API: a commit whose stages before the confirmation ran long is confirmed only until a forwarder's deadline, never below the floor",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    let confirmStarted = 0;
+    let deadline: number | undefined;
+    setCommitStageBarrierForTesting(async (stage) => {
+      // the locked stages are slow: a queue, a catch-up
+      if (stage === "append") {
+        await new Promise((resolve) => setTimeout(resolve, 4_000));
+      }
+      if (stage === "confirm_replicated") confirmStarted = Date.now();
+    });
+    try {
+      await withServer(writer(), async (server) => {
+        server.ctx.confirmReplicated = (deadlineAt?: number) => {
+          deadline = deadlineAt;
+          return Promise.resolve();
+        };
+        const content = new TextEncoder().encode("0123456789abcdef");
+        const sha = await sha256Hex(content);
+        const committed = await post(
+          partitionPath(server),
+          "alice-token",
+          commitBody({
+            expectedSeq: 0,
+            txnId: crypto.randomUUID(),
+            ops: await blobSaveOps(server, "vpc", 1, content),
+            chunks: [{ sha256: sha, size: content.length }],
+          }, [content]),
+        );
+        assertEquals(committed.status, 200, JSON.stringify(committed.json));
+      });
+    } finally {
+      setCommitStageBarrierForTesting(undefined);
+    }
+    assert(deadline !== undefined, "the confirmation had no deadline");
+    // anchored to the arrival, 4 s before the confirmation started
+    assert(
+      deadline <= confirmStarted + CONFIRM_BOUND_MS - 1_500,
+      `the bound ran ${deadline - confirmStarted} ms from the confirmation`,
+    );
+    assert(deadline >= confirmStarted + CONFIRM_FLOOR_MS);
+  },
+});
+
+Deno.test({
+  name:
+    "datastore API: a commit sent without a content length, as a follower forwards one, is allowed its upload from the bytes serve read",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    let confirmStarted = 0;
+    let deadline: number | undefined;
+    setCommitStageBarrierForTesting(async (stage) => {
+      if (stage === "append") {
+        await new Promise((resolve) => setTimeout(resolve, 4_000));
+      }
+      if (stage === "confirm_replicated") confirmStarted = Date.now();
+    });
+    try {
+      await withServer(writer(), async (server) => {
+        server.ctx.confirmReplicated = (deadlineAt?: number) => {
+          deadline = deadlineAt;
+          return Promise.resolve();
+        };
+        // a large body earns an upload allowance past the whole bound
+        const content = new Uint8Array(4 * 1024 * 1024).fill(7);
+        const sha = await sha256Hex(content);
+        const body = commitBody({
+          expectedSeq: 0,
+          txnId: crypto.randomUUID(),
+          ops: await blobSaveOps(server, "vpc", 1, content),
+          chunks: [{ sha256: sha, size: content.length }],
+        }, [content]);
+        const response = await fetch(partitionPath(server), {
+          method: "POST",
+          headers: {
+            authorization: "Bearer alice-token",
+            "content-type": "application/vnd.swamp.commit+v1",
+          },
+          body: ReadableStream.from([body]),
+        });
+        assertEquals(response.status, 200, await response.text());
+      });
+    } finally {
+      setCommitStageBarrierForTesting(undefined);
+    }
+    assert(deadline !== undefined, "the confirmation had no deadline");
+    assert(
+      deadline >= confirmStarted + CONFIRM_BOUND_MS - 200,
+      `the bound ran ${deadline - confirmStarted} ms from the confirmation`,
     );
   },
 });

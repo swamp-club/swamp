@@ -349,7 +349,70 @@ export interface AcquireWriterLeaseOptions {
    * read of the lease; its failure is thrown in preference to the read's
    */
   readonly before?: Promise<void>;
+  /**
+   * waits in arrival order behind the other queued waiters, and gives up only
+   * when the queue stops moving rather than after maxWaitMs
+   */
+  readonly queue?: WriterLeaseQueue;
 }
+
+/** waiter tickets live apart from writer/, which the lease's readers list */
+export const WRITER_LEASE_QUEUE_PREFIX = "writer-queue/";
+
+export interface WriterLeaseQueueCadence {
+  /** how often the head looks for a free lease */
+  readonly headPollMs: number;
+  /** how often a waiter behind the head looks at the queue */
+  readonly pollMs: number;
+  /** how often a waiter shows it is alive by changing its ticket */
+  readonly refreshMs: number;
+  /** a ticket unchanged this long, across a reader's own polls, is skipped */
+  readonly ticketTtlMs: number;
+  /** how often a waiter behind the head reads the lease for grants */
+  readonly leaseReadMs: number;
+}
+
+/** a local store's ops cost little, so the head can poll often */
+export const LOCAL_QUEUE_CADENCE: WriterLeaseQueueCadence = {
+  headPollMs: 50,
+  pollMs: 500,
+  refreshMs: 500,
+  ticketTtlMs: 10_000,
+  leaseReadMs: 500,
+};
+
+/** a bucket object takes about one update a second, and each op is a request */
+export const BUCKET_QUEUE_CADENCE: WriterLeaseQueueCadence = {
+  headPollMs: 500,
+  pollMs: 2_000,
+  refreshMs: 2_000,
+  ticketTtlMs: 12_000,
+  leaseReadMs: 10_000,
+};
+
+export interface WriterLeaseWaiting {
+  /** 1 for the head */
+  readonly position: number;
+  readonly queued: number;
+  readonly waitedMs: number;
+  readonly holder?: string;
+  readonly heldForMs?: number;
+}
+
+export interface WriterLeaseQueue {
+  readonly cadence: WriterLeaseQueueCadence;
+  /** no grant for this long, since queueing or the last grant, gives up */
+  readonly stallMs: number;
+  /** a safety net far above a realistic queue */
+  readonly ceilingMs: number;
+  /** a limit the caller set, which bounds the whole wait */
+  readonly capMs?: number;
+  readonly onWaiting?: (waiting: WriterLeaseWaiting) => void;
+  /** how often onWaiting is told */
+  readonly noticeMs?: number;
+}
+
+const WAITING_NOTICE_MS = 10_000;
 
 export class WriterLease {
   readonly #options: WriterLeaseOptions;
@@ -359,6 +422,9 @@ export class WriterLease {
   }
 
   async acquire(options: AcquireWriterLeaseOptions): Promise<WriterLeaseHold> {
+    if (options.queue !== undefined) {
+      return await this.#acquireQueued(options, options.queue);
+    }
     const o = this.#options;
     const started = o.now();
     let retry = o.retryMs ?? 250;
@@ -385,6 +451,155 @@ export class WriterLease {
       }
       await o.delay(Math.min(retry, options.maxWaitMs - waited));
       retry = Math.min(retry * 2, o.maxRetryMs ?? 2_000);
+    }
+  }
+
+  /**
+   * a free lease goes to the oldest live ticket only; the fence still decides
+   * who holds, so the queue orders who tries and never makes two holders
+   */
+  async #acquireQueued(
+    options: AcquireWriterLeaseOptions,
+    queue: WriterLeaseQueue,
+  ): Promise<WriterLeaseHold> {
+    const o = this.#options;
+    const store = o.store;
+    const cadence = queue.cadence;
+    const started = o.now();
+    // tickets are written only once the first read, and so `before`, is done;
+    // the queue is listed beside that read, so a free lease costs no extra trip
+    const reading = options.before !== undefined
+      ? this.#readAlongside(options.before)
+      : this.#read();
+    const listing = store.list(WRITER_LEASE_QUEUE_PREFIX);
+    const [read, listed] = await Promise.allSettled([reading, listing]);
+    if (read.status === "rejected") throw read.reason;
+    if (listed.status === "rejected") throw listed.reason;
+    let records = read.value;
+    const takeIfFree = async (): Promise<WriterLeaseHold | undefined> => {
+      if (this.#judge(records).kind === "held") return undefined;
+      const next = Math.max(records.fence ?? 0, options.floor ?? 0) + 1;
+      return await this.#take(next, records.releasedClean === true);
+    };
+    // a queued acquire always looks at the queue, even with the lease free
+    if (listed.value.length === 0) {
+      const hold = await takeIfFree();
+      if (hold !== undefined) return hold;
+      records = await this.#read();
+    }
+    const enqueue = async (): Promise<string> => {
+      const key = `${WRITER_LEASE_QUEUE_PREFIX}${
+        String(Math.max(0, Math.floor(o.now()))).padStart(16, "0")
+      }-${o.nonce()}`;
+      await store.putIfAbsent(key, encode({ ...o.holder, n: 0 }));
+      return key;
+    };
+    let mine = await enqueue();
+    let counter = 0;
+    let refreshedAt = o.now();
+    let lastGrant = started;
+    let seenHolder = holderOf(records);
+    let leaseReadAt = o.now();
+    let noticeAt = started;
+    let paused = false;
+    const seen = new Map<string, { value: string; since: number }>();
+    try {
+      for (;;) {
+        const now = o.now();
+        const waited = now - started;
+        if (
+          now - lastGrant >= queue.stallMs || waited >= queue.ceilingMs ||
+          (queue.capMs !== undefined && waited >= queue.capMs)
+        ) {
+          throw new WriterLeaseBusyError(
+            records.fence === undefined
+              ? { fence: 0, state: "held" }
+              : inspectionOf(records, "held"),
+            waited,
+          );
+        }
+        const keys = await store.list(WRITER_LEASE_QUEUE_PREFIX);
+        if (!keys.includes(mine)) {
+          // another reader took this ticket for dead: queue again at the back
+          mine = await enqueue();
+          continue;
+        }
+        let ahead = 0;
+        for (const key of keys.filter((key) => key < mine).sort()) {
+          const data = await store.get(key);
+          if (data === null || data === undefined) continue;
+          const value = new TextDecoder().decode(data);
+          // a waiter killed in line leaves its ticket: one whose process is
+          // known gone goes at once, so a later lone command never waits on it
+          if (this.#ticketGone(data)) {
+            await store.delete(key).catch(() => {});
+            seen.delete(key);
+            continue;
+          }
+          const at = o.now();
+          const known = seen.get(key);
+          if (known === undefined || known.value !== value || paused) {
+            seen.set(key, { value, since: at });
+            ahead++;
+          } else if (at - known.since <= cadence.ticketTtlMs) {
+            ahead++;
+          } else {
+            // deleted, not skipped, so the next lone command never waits a
+            // TTL on it again; a live waiter this slow queues again at the back
+            await store.delete(key).catch(() => {});
+            seen.delete(key);
+          }
+        }
+        paused = false;
+        const head = ahead === 0;
+        if (head || o.now() - leaseReadAt >= cadence.leaseReadMs) {
+          records = await this.#read();
+          leaseReadAt = o.now();
+          // a holder retaking its own lease raises the fence but grants nobody
+          const holder = holderOf(records);
+          if (holder !== undefined && holder !== seenHolder) {
+            seenHolder = holder;
+            lastGrant = o.now();
+          }
+        }
+        if (head) {
+          const hold = await takeIfFree();
+          if (hold !== undefined) return hold;
+        }
+        if (o.now() - refreshedAt >= cadence.refreshMs) {
+          counter++;
+          await store.put(mine, encode({ ...o.holder, n: counter }));
+          refreshedAt = o.now();
+        }
+        if (
+          queue.onWaiting !== undefined &&
+          o.now() - noticeAt >= (queue.noticeMs ?? WAITING_NOTICE_MS)
+        ) {
+          noticeAt = o.now();
+          const renewed = records.record === undefined
+            ? undefined
+            : Date.parse(records.record.acquiredAt);
+          queue.onWaiting({
+            position: ahead + 1,
+            queued: keys.length,
+            waitedMs: o.now() - started,
+            ...(records.record !== undefined
+              ? { holder: records.record.holder }
+              : {}),
+            ...(renewed !== undefined && Number.isFinite(renewed)
+              ? { heldForMs: o.now() - renewed }
+              : {}),
+          });
+        }
+        const pollMs = head ? cadence.headPollMs : cadence.pollMs;
+        const sleeping = o.now();
+        await o.delay(pollMs);
+        // a sleep that overran by half a TTL means this process was paused and
+        // watched no ticket meanwhile: their clocks start again, none judged dead
+        paused = o.now() - sleeping - pollMs > cadence.ticketTtlMs / 2;
+      }
+    } finally {
+      await store.delete(mine).catch(() => {});
     }
   }
 
@@ -506,6 +721,29 @@ export class WriterLease {
     if (ready.status === "rejected") throw ready.reason;
     if (read.status === "rejected") throw read.reason;
     return read.value;
+  }
+
+  #ticketGone(data: Uint8Array): boolean {
+    const ticket = decode(data);
+    if (ticket === undefined) return false;
+    const process = parseProcessIdentity(ticket.process);
+    const { holder, hostname, pid } = ticket;
+    if (
+      process === undefined || typeof holder !== "string" ||
+      typeof hostname !== "string" || typeof pid !== "number"
+    ) {
+      return false;
+    }
+    return this.#options.judgeHolder({
+      holder,
+      hostname,
+      pid,
+      process,
+      fence: 0,
+      nonce: "",
+      ttlMs: 0,
+      acquiredAt: "",
+    }) === "gone";
   }
 
   #judge(records: WriterLeaseRecords): WriterLeaseVerdict {
@@ -677,6 +915,13 @@ function parseReleasedClean(bytes: Uint8Array | null | undefined): boolean {
   } catch {
     return false;
   }
+}
+
+function holderOf(records: WriterLeaseRecords): string | undefined {
+  const record = records.record;
+  return record === undefined
+    ? undefined
+    : `${record.holder}\u0000${record.hostname}\u0000${record.pid}`;
 }
 
 function inspectionOf(

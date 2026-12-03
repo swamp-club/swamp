@@ -77,6 +77,11 @@ import {
 } from "./v3_datastore.ts";
 import { acquireV3WriterLock, V3WriterBusyError } from "./v3_writer_lock.ts";
 import { SqliteCommitOutbox } from "./sqlite_commit_outbox.ts";
+import { serveHealthUrl, sharedServeHttpFor } from "./serve_shared_http.ts";
+import { serveOfflineAt } from "./serve_offline.ts";
+
+/** a warm-up serve has not answered by then has warmed nothing worth waiting on */
+const SERVE_WARM_UP_TIMEOUT_MS = 10_000;
 
 const logger = getSwampLogger(["datastore", "v3", "serve"]);
 
@@ -107,6 +112,20 @@ export async function bindV3ServeUpstream(
     namespace,
     client: () => serveDatastoreClientFor(target, namespace),
   });
+  // the handshake goes on while the copy is opened and reset below
+  if (serveOfflineAt(root) === undefined) {
+    // as every request to this serve, it carries the target's token
+    sharedServeHttpFor(target.serverUrl, target.caCerts).warm(
+      serveHealthUrl(target.serverUrl),
+      {
+        ...target.extraHeaders,
+        ...(target.token === undefined
+          ? {}
+          : { authorization: `Bearer ${target.token}` }),
+      },
+      SERVE_WARM_UP_TIMEOUT_MS,
+    );
+  }
   // Registered first: the copy it creates is then never a replicated one.
   const markerSeen = await v3MarkerState(root);
   if (markerSeen !== "v3") {

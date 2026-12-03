@@ -28,6 +28,7 @@ import { bindRenewalUnanswered } from "./explicit_model_leases.ts";
 import { dirname, join, resolve } from "@std/path";
 import {
   type DatastoreConfig,
+  explicitLockTimeoutMs,
   type FilesystemDatastoreConfig,
   isCustomDatastoreConfig,
   resolveLockTimeoutMs,
@@ -195,7 +196,11 @@ import {
 import type { RepositoryFactoryConfig } from "../persistence/repository_factory.ts";
 import { getSwampLogger } from "../logging/logger.ts";
 import { commandStopSignal } from "../process/shutdown_handlers.ts";
-import { getTracer, withSpan } from "../tracing/tracer.ts";
+import {
+  activeSpanAttributeSetter,
+  getTracer,
+  withSpan,
+} from "../tracing/tracer.ts";
 import { unreadableContentLookup } from "./unreadable_content_lookup.ts";
 import {
   drainAllOwed,
@@ -211,6 +216,7 @@ import { isChunkQuarantine } from "../../domain/datastore/datastore_storage.ts";
 import { serveUpstreamAt } from "./serve_upstream_registry.ts";
 import { ServeUnreachableError } from "./serve_upstream_errors.ts";
 import { LockCatchUpBehindError } from "./serve_catch_up.ts";
+import { closeSharedServeHttp } from "./serve_shared_http.ts";
 import {
   FOLLOW_COMPACTION_BUDGET_MS,
   followEachWithin,
@@ -968,14 +974,29 @@ async function hydrateBestEffort(
   partitions: readonly string[],
   budgetMs: number,
 ): Promise<void> {
+  const note = activeSpanAttributeSetter();
+  let owed: number | undefined;
   try {
-    await hydrateOwedPartitions(
+    owed = lazy.owedCount();
+    const hydrated = await hydrateOwedPartitions(
       lazy,
       namespace,
       partitions,
       AbortSignal.timeout(budgetMs),
     );
+    note({
+      "swamp.datastore.v3.hydrate.owed": owed,
+      "swamp.datastore.v3.hydrate.hydrated": hydrated,
+    });
   } catch (error) {
+    note({
+      ...(owed === undefined
+        ? {}
+        : { "swamp.datastore.v3.hydrate.owed": owed }),
+      "swamp.datastore.v3.hydrate.failed": true,
+      "swamp.datastore.v3.hydrate.timed_out": error instanceof DOMException &&
+        error.name === "TimeoutError",
+    });
     logger
       .debug`Hydrating the locked partition's owed files ahead of the work failed; reads hydrate on demand: ${error}`;
   }
@@ -1849,6 +1870,13 @@ async function takeV3WriterHold(
           maxWaitMs: claimHint === undefined && !follows
             ? resolveLockTimeoutMs()
             : 0,
+          // in line behind the checkout's other waiting commands; a timeout the
+          // user set still bounds the whole wait
+          queue: {
+            ...(explicitLockTimeoutMs() !== undefined
+              ? { capMs: explicitLockTimeoutMs() }
+              : {}),
+          },
           // records the lease's fence in commits.db, so a writer that loses the
           // lease can commit nothing; while replicating the copy opens only once
           // current and the first fence is raised then; a retake raises it here
@@ -3340,6 +3368,8 @@ export async function closeV3Datastores(
   );
   repoState().keepMarkers = false;
   repoState().keptMarkers.clear();
+  // last: the dropped-work replay and the releases above still send on it
+  await closeSharedServeHttp();
   clearServeUnreachableLatches();
   // A replication failure comes first: it is what the command reports.
   const failed = [...closing, ...closed, ...unheld, ...released].find((

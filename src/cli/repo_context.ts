@@ -1870,14 +1870,23 @@ function serveLockOf(
     displayKey,
     maxWaitMs,
     onAcquired: async (delivered, maxCommits) => {
-      await catchUpV3HandlesAt(
-        root,
-        options?.ignoresStop === true ? { ignoresStop: true } : undefined,
-        delivered,
-        maxCommits,
+      await withSpan(
+        "swamp.datastore.v3.lock.catch_up",
+        {},
+        () =>
+          catchUpV3HandlesAt(
+            root,
+            options?.ignoresStop === true ? { ignoresStop: true } : undefined,
+            delivered,
+            maxCommits,
+          ),
       );
       // the work under the lock reads its partition's files synchronously
-      await hydrateHeld(root);
+      await withSpan(
+        "swamp.datastore.v3.lock.hydrate",
+        {},
+        () => hydrateHeld(root),
+      );
       nameLockHolder(root);
     },
     catchUpOutside: () =>
