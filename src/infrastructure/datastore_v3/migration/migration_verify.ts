@@ -33,6 +33,7 @@ import {
   v2PendingVersions,
 } from "./v2_repository_enumerator.ts";
 import { v3PartitionsOf } from "./v3_target_inspector.ts";
+import { v2RecordsFromRepositories } from "./v2_records_enumerator.ts";
 import { compareMaterialised } from "./materialised_compare.ts";
 
 export interface MigrationVerifyInput {
@@ -81,6 +82,12 @@ export async function verifyMigration(
         ),
       v3Partitions: (signal) =>
         v3PartitionsOf(input.v3.commitStore, input.v3.namespace, signal),
+      v2Records: (signal) =>
+        v2RecordsFromRepositories(
+          input.v2.repoDir,
+          input.v2.datastoreRoot,
+          signal,
+        ),
     }, input.signal);
     if (input.materialise === undefined) return verdict;
     const started = performance.now();

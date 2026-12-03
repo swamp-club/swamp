@@ -51,6 +51,22 @@ export interface V2NameView {
   readonly versions: readonly V2VersionView[];
 }
 
+/**
+ * one non-data v2 record as its repository lists it: a file by path and bytes,
+ * or, where the repository names no file, a directory's count
+ */
+export type V2RecordView =
+  | {
+    readonly kind: string;
+    readonly path: string;
+    readonly sha256: string | undefined;
+  }
+  | {
+    readonly kind: string;
+    readonly directory: string;
+    readonly count: number;
+  };
+
 /** one v3 partition as the built commit log holds it */
 export interface V3PartitionView {
   readonly partition: string;
@@ -71,6 +87,8 @@ export interface MigrationVerifierPorts {
   readonly manifest: Pick<V2Manifest, "entries">;
   v2Names(signal: AbortSignal): AsyncIterable<V2NameView>;
   v3Partitions(signal: AbortSignal): AsyncIterable<V3PartitionView>;
+  /** non-data records through their own repositories, if checked */
+  v2Records?(signal: AbortSignal): AsyncIterable<V2RecordView>;
 }
 
 export type MigrationCheck =
@@ -418,6 +436,99 @@ export async function compareMigration(
     }
   }
   durationsMs.v2_enumeration = Math.round(now() - started);
+
+  // check 1 for every other kind, through each kind's own repository
+  if (ports.v2Records !== undefined) {
+    started = now();
+    const counted = new Map<string, number>();
+    const countKey = (kind: string, directory: string) =>
+      `${kind}\0${directory}`;
+    for await (const record of ports.v2Records(signal)) {
+      signal.throwIfAborted();
+      bump(`v2.records.${record.kind}`);
+      if ("count" in record) {
+        counted.set(countKey(record.kind, record.directory), record.count);
+        continue;
+      }
+      seen.add(record.path);
+      const entry = byPath.get(record.path);
+      if (entry === undefined) {
+        findings.add({
+          check: "v2_enumeration",
+          path: record.path,
+          actual: record.sha256,
+          detail:
+            `the v2 repositories hold this ${record.kind}, which the manifest does not account for`,
+        });
+        continue;
+      }
+      if (entry.excluded?.reason === "excluded_by_operator") continue;
+      if (entry.moved?.kind !== record.kind) {
+        findings.add({
+          check: "v2_enumeration",
+          path: record.path,
+          expected: record.kind,
+          actual: entry.moved?.kind ?? entry.excluded?.reason,
+          detail: "the manifest does not move this record as its kind",
+        });
+        continue;
+      }
+      if (entry.sha256 !== record.sha256) {
+        findings.add({
+          check: "v2_enumeration",
+          path: record.path,
+          expected: record.sha256,
+          actual: entry.sha256,
+          detail: "the manifest's hash of this record is not v2's bytes",
+        });
+      }
+    }
+    // kinds a repository only counts: the manifest moves as many per directory
+    const movedCounts = new Map<string, number>();
+    for (const [path, entry] of byPath) {
+      const kind = entry.moved?.kind;
+      if (kind === undefined || DATA_KINDS.has(kind)) continue;
+      if (kind === "run_start") {
+        const key = countKey(kind, path.slice(0, path.lastIndexOf("/")));
+        movedCounts.set(key, (movedCounts.get(key) ?? 0) + 1);
+        seen.add(path);
+      } else if (kind === "auto_definition") {
+        const key = countKey(kind, "auto-definitions");
+        movedCounts.set(key, (movedCounts.get(key) ?? 0) + 1);
+        seen.add(path);
+      }
+    }
+    for (const key of new Set([...counted.keys(), ...movedCounts.keys()])) {
+      if ((counted.get(key) ?? 0) !== (movedCounts.get(key) ?? 0)) {
+        const [kind, directory] = key.split("\0");
+        findings.add({
+          check: "v2_enumeration",
+          path: directory,
+          expected: String(counted.get(key) ?? 0),
+          actual: String(movedCounts.get(key) ?? 0),
+          detail: `the v2 repository lists ${
+            counted.get(key) ?? 0
+          } ${kind} records here, the manifest moves ${
+            movedCounts.get(key) ?? 0
+          }`,
+        });
+      }
+    }
+    for (const [path, entry] of byPath) {
+      const kind = entry.moved?.kind;
+      if (kind === undefined || DATA_KINDS.has(kind) || seen.has(path)) {
+        continue;
+      }
+      findings.add({
+        check: "v2_enumeration",
+        path,
+        partition: entry.moved!.partition,
+        key: entry.moved!.key,
+        detail: `the manifest moves a ${kind} no v2 repository holds`,
+      });
+    }
+    durationsMs.v2_records = Math.round(now() - started);
+  }
 
   return {
     ok: findings.count === 0,
