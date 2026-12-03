@@ -18,7 +18,12 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
+import {
+  PINNED_PUBLIC_KEYS,
+  type SigningAlgorithm,
+} from "./pinned_public_keys.ts";
 import { verifyProof, verifyProofSignature } from "./proof_verifier.ts";
+import { TrustedSigningKeys } from "./trusted_signing_keys.ts";
 import {
   base64urlEncode,
   canonicalJson,
@@ -40,7 +45,7 @@ async function generateTestKeyPair(): Promise<{
   return {
     privateKey: keyPair.privateKey,
     publicKeyB64: base64urlEncode(new Uint8Array(rawPublic)),
-    kid: "test-kid-1",
+    kid: `test-${crypto.randomUUID()}`,
   };
 }
 
@@ -61,6 +66,18 @@ async function signTestProof(
 
 const TEST_API_KEY = "swamp_test_key_for_verification";
 
+function trust(
+  ...keys: { publicKeyB64: string; kid: string }[]
+): TrustedSigningKeys {
+  return TrustedSigningKeys.of(
+    keys.map((k) => ({
+      kid: k.kid,
+      alg: "Ed25519" as const,
+      key: k.publicKeyB64,
+    })),
+  );
+}
+
 Deno.test("verifyProof: accepts valid proof", async () => {
   const keys = await generateTestKeyPair();
   const fpr = await computeProofFingerprint(TEST_API_KEY);
@@ -80,7 +97,7 @@ Deno.test("verifyProof: accepts valid proof", async () => {
   const result = await verifyProof(
     proofJson,
     signatureB64,
-    [{ kid: keys.kid, key: keys.publicKeyB64 }],
+    trust(keys),
     TEST_API_KEY,
   );
   assertEquals(result.valid, true);
@@ -111,7 +128,7 @@ Deno.test("verifyProof: rejects expired proof", async () => {
   const result = await verifyProof(
     proofJson,
     signatureB64,
-    [{ kid: keys.kid, key: keys.publicKeyB64 }],
+    trust(keys),
     TEST_API_KEY,
   );
   assertEquals(result.valid, false);
@@ -137,7 +154,7 @@ Deno.test("verifyProof: rejects fingerprint mismatch", async () => {
   const result = await verifyProof(
     proofJson,
     signatureB64,
-    [{ kid: keys.kid, key: keys.publicKeyB64 }],
+    trust(keys),
     "different_api_key",
   );
   assertEquals(result.valid, false);
@@ -165,7 +182,7 @@ Deno.test("verifyProof: rejects wrong signature", async () => {
   const result = await verifyProof(
     proofJson,
     wrongSig,
-    [{ kid: keys.kid, key: keys.publicKeyB64 }],
+    trust(keys),
     TEST_API_KEY,
   );
   assertEquals(result.valid, false);
@@ -174,7 +191,7 @@ Deno.test("verifyProof: rejects wrong signature", async () => {
   }
 });
 
-Deno.test("verifyProof: rejects missing kid", async () => {
+Deno.test("verifyProof: refuses a kid no trusted key carries, even when a trusted key signed it", async () => {
   const keys = await generateTestKeyPair();
   const fpr = await computeProofFingerprint(TEST_API_KEY);
   const payload: ProofPayload = {
@@ -193,10 +210,10 @@ Deno.test("verifyProof: rejects missing kid", async () => {
   const result = await verifyProof(
     proofJson,
     signatureB64,
-    [{ kid: keys.kid, key: keys.publicKeyB64 }],
+    trust(keys),
     TEST_API_KEY,
   );
-  assertEquals(result.valid, false);
+  assertEquals(result, { valid: false, reason: "no pinned key for kid" });
 });
 
 Deno.test("verifyProof: accepts proof without exp (CI signin token)", async () => {
@@ -218,7 +235,7 @@ Deno.test("verifyProof: accepts proof without exp (CI signin token)", async () =
   const result = await verifyProof(
     proofJson,
     signatureB64,
-    [{ kid: keys.kid, key: keys.publicKeyB64 }],
+    trust(keys),
     TEST_API_KEY,
   );
   assertEquals(result.valid, true);
@@ -244,10 +261,7 @@ Deno.test("verifyProof: supports key rotation with multiple keys", async () => {
   const result = await verifyProof(
     proofJson,
     signatureB64,
-    [
-      { kid: oldKeys.kid, key: oldKeys.publicKeyB64 },
-      { kid: "new-kid", key: newKeys.publicKeyB64 },
-    ],
+    trust(oldKeys, newKeys),
     TEST_API_KEY,
   );
   assertEquals(result.valid, true);
@@ -257,36 +271,115 @@ Deno.test("verifyProof: rejects malformed proof JSON", async () => {
   const result = await verifyProof(
     "not valid json",
     "AAAA",
-    [],
+    TrustedSigningKeys.pinned(),
     TEST_API_KEY,
   );
   assertEquals(result.valid, false);
   if (!result.valid) assertEquals(result.reason, "malformed proof payload");
 });
 
-Deno.test("verifyProof: a signin token with no cached keys is checked against the embedded key", async () => {
-  // A signin token carries no public key, so verification falls back to the
-  // embedded production key. A proof signed by any other key must fail on
-  // the signature, not pass and not stop at "no matching public key".
+Deno.test("verifyProof: a proof signed by its own key is refused against the pinned keys", async () => {
   const keys = await generateTestKeyPair();
-  const fpr = await computeProofFingerprint(TEST_API_KEY);
-  const { proofJson, signatureB64 } = await signTestProof(
+  const now = Math.floor(Date.now() / 1000);
+  for (
+    const [kid, reason] of [
+      [keys.kid, "no pinned key for kid"],
+      [PINNED_PUBLIC_KEYS[0].kid, "signature verification failed"],
+    ]
+  ) {
+    const { proofJson, signatureB64 } = await signTestProof(
+      {
+        exp: now + 365 * 86_400,
+        fpr: await computeProofFingerprint(TEST_API_KEY),
+        iat: now,
+        kid,
+        org: ["any-collective"],
+        scopes: ["vault:*"],
+        sub: "forged",
+      },
+      keys.privateKey,
+    );
+
+    const result = await verifyProof(
+      proofJson,
+      signatureB64,
+      TrustedSigningKeys.pinned(),
+      TEST_API_KEY,
+    );
+    assertEquals(result, { valid: false, reason }, kid);
+  }
+});
+
+async function signedProof(keys: { privateKey: CryptoKey; kid: string }) {
+  return await signTestProof(
     {
-      fpr,
+      fpr: await computeProofFingerprint(TEST_API_KEY),
       iat: Math.floor(Date.now() / 1000),
-      kid: "6aab0d1b1c656c22adc781d5",
+      kid: keys.kid,
       org: [],
       scopes: [],
-      sub: "collective-1",
+      sub: "user-1",
     },
     keys.privateKey,
   );
+}
 
-  const result = await verifyProof(proofJson, signatureB64, [], TEST_API_KEY);
-  assertEquals(result, {
-    valid: false,
-    reason: "signature verification failed",
-  });
+Deno.test("verifyProof: during a rotation overlap a proof signed by either trusted key passes", async () => {
+  const oldKeys = await generateTestKeyPair();
+  const newKeys = await generateTestKeyPair();
+  const overlap = trust(oldKeys, newKeys);
+
+  for (const signer of [oldKeys, newKeys]) {
+    const { proofJson, signatureB64 } = await signedProof(signer);
+    const result = await verifyProof(
+      proofJson,
+      signatureB64,
+      overlap,
+      TEST_API_KEY,
+    );
+    assertEquals(result.valid, true);
+  }
+});
+
+Deno.test("verifyProof: once a key is removed its proofs are refused", async () => {
+  const oldKeys = await generateTestKeyPair();
+  const newKeys = await generateTestKeyPair();
+  const { proofJson, signatureB64 } = await signedProof(oldKeys);
+
+  const result = await verifyProof(
+    proofJson,
+    signatureB64,
+    trust(newKeys),
+    TEST_API_KEY,
+  );
+  assertEquals(result, { valid: false, reason: "no pinned key for kid" });
+});
+
+Deno.test("verifyProof: a trusted key of an unknown algorithm never matches, and leaves other pinned keys usable", async () => {
+  const keys = await generateTestKeyPair();
+  const { proofJson, signatureB64 } = await signedProof(keys);
+  // as a binary older than a new algorithm would see a key using it
+  const unknownAlg = "ML-DSA-65" as unknown as SigningAlgorithm;
+
+  assertEquals(
+    await verifyProof(
+      proofJson,
+      signatureB64,
+      TrustedSigningKeys.of([
+        { kid: keys.kid, alg: unknownAlg, key: keys.publicKeyB64 },
+      ]),
+      TEST_API_KEY,
+    ),
+    { valid: false, reason: "signature verification failed" },
+  );
+  const mixed = TrustedSigningKeys.of([
+    { kid: "pq-1", alg: unknownAlg, key: "unparsed" },
+    { kid: keys.kid, alg: "Ed25519", key: keys.publicKeyB64 },
+  ]);
+  assertEquals(
+    (await verifyProof(proofJson, signatureB64, mixed, TEST_API_KEY)).valid,
+    true,
+  );
 });
 
 Deno.test("verifyProofSignature: accepts a signed proof without its API key", async () => {
@@ -304,9 +397,11 @@ Deno.test("verifyProofSignature: accepts a signed proof without its API key", as
     keys.privateKey,
   );
 
-  const result = await verifyProofSignature(proofJson, signatureB64, [
-    { kid: keys.kid, key: keys.publicKeyB64 },
-  ]);
+  const result = await verifyProofSignature(
+    proofJson,
+    signatureB64,
+    trust(keys),
+  );
   assertEquals(result, { valid: true, payload });
 });
 
@@ -327,9 +422,7 @@ Deno.test("verifyProofSignature: rejects a signature from another key", async ()
     otherKeys.privateKey,
   );
 
-  const result = await verifyProofSignature(proofJson, wrongSig, [
-    { kid: keys.kid, key: keys.publicKeyB64 },
-  ]);
+  const result = await verifyProofSignature(proofJson, wrongSig, trust(keys));
   assertEquals(result, {
     valid: false,
     reason: "signature verification failed",
@@ -352,14 +445,14 @@ Deno.test("verifyProofSignature: rejects an expired proof unless ignoreExpiry is
     payload,
     keys.privateKey,
   );
-  const publicKeys = [{ kid: keys.kid, key: keys.publicKeyB64 }];
+  const trustedKeys = trust(keys);
 
   assertEquals(
-    await verifyProofSignature(proofJson, signatureB64, publicKeys, { now }),
+    await verifyProofSignature(proofJson, signatureB64, trustedKeys, { now }),
     { valid: false, reason: "proof expired" },
   );
   assertEquals(
-    await verifyProofSignature(proofJson, signatureB64, publicKeys, {
+    await verifyProofSignature(proofJson, signatureB64, trustedKeys, {
       now,
       ignoreExpiry: true,
     }),
@@ -368,6 +461,10 @@ Deno.test("verifyProofSignature: rejects an expired proof unless ignoreExpiry is
 });
 
 Deno.test("verifyProofSignature: rejects malformed proof JSON", async () => {
-  const result = await verifyProofSignature("not json", "sig", []);
+  const result = await verifyProofSignature(
+    "not json",
+    "sig",
+    TrustedSigningKeys.pinned(),
+  );
   assertEquals(result, { valid: false, reason: "malformed proof payload" });
 });

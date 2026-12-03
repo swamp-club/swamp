@@ -89,7 +89,7 @@ export function deferredWorkerAdmission(
   if (!current?.deferred) return undefined;
   return async (passValue, serveRefused) => {
     const admission = await admitOrchestratorPass(
-      current.deps.verificationRepo,
+      current.deps.trustedKeys,
       passValue,
       current.gateTime,
       serveRefused,

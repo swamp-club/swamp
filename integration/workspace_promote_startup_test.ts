@@ -162,7 +162,7 @@ async function withWorkspaces(fn: (f: Fixture) => Promise<void>) {
         }],
       }),
     );
-    await writeGateCredential(config);
+    await using _credential = await writeGateCredential(config);
     await ensureDir(home);
     await linkSharedSwampDenoCache(home);
     await withMockedEnv(

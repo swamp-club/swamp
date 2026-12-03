@@ -17,23 +17,26 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals } from "@std/assert";
-import { EMBEDDED_PUBLIC_KEY } from "./embedded_public_key.ts";
-import { base64urlDecode } from "./verification_proof.ts";
+export type SigningAlgorithm = "Ed25519";
 
-Deno.test("EMBEDDED_PUBLIC_KEY: is a raw 32-byte Ed25519 public key", async () => {
-  assert(
-    EMBEDDED_PUBLIC_KEY,
-    "a signin token cannot verify offline without it",
-  );
-  const bytes = base64urlDecode(EMBEDDED_PUBLIC_KEY);
-  assertEquals(bytes.length, 32);
-  const key = await crypto.subtle.importKey(
-    "raw",
-    bytes.buffer as ArrayBuffer,
-    "Ed25519",
-    false,
-    ["verify"],
-  );
-  assertEquals(key.algorithm.name, "Ed25519");
-});
+export const SUPPORTED_SIGNING_ALGORITHMS: readonly SigningAlgorithm[] = [
+  "Ed25519",
+];
+
+export interface PinnedPublicKey {
+  /** the kid swamp-club names in the proofs this key signs */
+  readonly kid: string;
+  readonly alg: SigningAlgorithm;
+  /** raw public key, base64url */
+  readonly key: string;
+}
+
+// the only keys a proof may be signed by; pin a new key in a release before
+// swamp-club signs with it
+export const PINNED_PUBLIC_KEYS: readonly PinnedPublicKey[] = [
+  {
+    kid: "6aab0d1b1c656c22adc781d5",
+    alg: "Ed25519",
+    key: "rIXC70V_y64Se9pDjifRLMBWMhOmsa5z3mMCyCZXKns",
+  },
+];

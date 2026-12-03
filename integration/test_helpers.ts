@@ -161,6 +161,8 @@ export const CLI_ARGS = [
   "--allow-env",
   "--allow-run",
   "--allow-sys",
+  // loopback only, for the gate fixture's whoami
+  "--allow-net=127.0.0.1",
   join(PROJECT_ROOT, "main.ts"),
 ];
 

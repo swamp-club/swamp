@@ -17,10 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-// the gate trusts the public keys cached alongside a proof, so a proof minted
-// with a throwaway key verifies through the normal code path with no product
-// switch
-
+import { TrustedSigningKeys } from "./trusted_signing_keys.ts";
 import {
   base64urlEncode,
   canonicalJson,
@@ -46,6 +43,18 @@ export async function generateTestSigningKey(
     privateKey: pair.privateKey,
     publicKey: { kid, key: base64urlEncode(new Uint8Array(raw)) },
   };
+}
+
+export function trustedKeysFor(
+  ...keys: readonly TestSigningKey[]
+): TrustedSigningKeys {
+  return TrustedSigningKeys.of(
+    keys.map((k) => ({
+      kid: k.publicKey.kid,
+      alg: "Ed25519" as const,
+      key: k.publicKey.key,
+    })),
+  );
 }
 
 export interface MintedProof {

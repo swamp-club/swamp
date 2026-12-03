@@ -41,6 +41,7 @@ export interface VerificationProof {
 export interface CachedVerification {
   proof: string;
   signature: string;
+  // kept as whoami sent them; never consulted to decide trust
   publicKeys: PublicKeyEntry[];
   cachedAt: string;
 }

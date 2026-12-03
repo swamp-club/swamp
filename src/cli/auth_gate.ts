@@ -37,6 +37,7 @@ import {
   verifyProof,
   verifyProofSignature,
 } from "../domain/auth/proof_verifier.ts";
+import { TrustedSigningKeys } from "../domain/auth/trusted_signing_keys.ts";
 import {
   admitsNestedRun,
   formatNestedGatePass,
@@ -117,6 +118,8 @@ export function nestedGatePassValue(
 export interface AuthGateDeps {
   loadCredential(): Promise<AuthGateCredential | null>;
   readonly verificationRepo: AuthVerificationRepository;
+  /** the only keys a proof or pass may be signed by */
+  readonly trustedKeys: TrustedSigningKeys;
   verifyIdentity(
     credential: AuthGateCredential,
     signal: AbortSignal,
@@ -170,6 +173,7 @@ async function assessProofs(
   candidates: readonly ProofCandidate[],
   apiKey: string,
   now: number,
+  trustedKeys: TrustedSigningKeys,
 ): Promise<ProofAssessment> {
   const activeFpr = await computeProofFingerprint(apiKey);
   let expired: LocalProofVerdict | undefined;
@@ -184,7 +188,7 @@ async function assessProofs(
     const result = await verifyProof(
       verification.proof,
       verification.signature,
-      verification.publicKeys,
+      trustedKeys,
       apiKey,
       now,
     );
@@ -194,7 +198,7 @@ async function assessProofs(
         tokenFpr: source === "signin_token" ? payload.fpr : undefined,
         handoffProof: source === "file"
           ? { proof: verification.proof, signature: verification.signature }
-          : await validFileProof(candidates, apiKey, now),
+          : await validFileProof(candidates, apiKey, now, trustedKeys),
         fileProofIsActiveKeys: source === "file"
           ? true
           : fileMatches(candidates, activeFpr),
@@ -227,11 +231,12 @@ async function validFileProof(
   candidates: readonly ProofCandidate[],
   apiKey: string,
   now: number,
+  trustedKeys: TrustedSigningKeys,
 ): Promise<GateHandoff | undefined> {
   const file = candidates.find((c) => c.source === "file");
   if (!file) return undefined;
-  const { proof, signature, publicKeys } = file.verification;
-  const result = await verifyProof(proof, signature, publicKeys, apiKey, now);
+  const { proof, signature } = file.verification;
+  const result = await verifyProof(proof, signature, trustedKeys, apiKey, now);
   return result.valid ? { proof, signature } : undefined;
 }
 
@@ -333,6 +338,7 @@ export async function runAuthGate(
     await repo.loadCandidates(),
     apiKey,
     now,
+    deps.trustedKeys,
   );
   const { verdict } = assessment;
   const lastTokenCheckAt = assessment.tokenFpr
@@ -432,11 +438,7 @@ async function assessNestedPass(
   const pass = deps.nested?.loadPass();
   if (!deps.nested || !pass) return { verdict: { kind: "absent" } };
 
-  const signature = await verifyWithTrustedKeys(
-    deps.verificationRepo,
-    pass,
-    now,
-  );
+  const signature = await verifyWithTrustedKeys(deps.trustedKeys, pass, now);
   if (!signature.valid) {
     return { verdict: { kind: "invalid", reason: signature.reason } };
   }
@@ -463,20 +465,14 @@ async function assessNestedPass(
   };
 }
 
-/**
- * Check a handed-over proof's signature against the keys the gate already
- * trusts: those cached with the file proof, then the embedded key. Never a
- * key the pass supplies. Expiry is the caller's rule, so it is ignored here.
- */
+// pinned keys only, never one the pass or a cache supplies; expiry is the
+// caller's rule
 async function verifyWithTrustedKeys(
-  repo: AuthVerificationRepository,
+  trustedKeys: TrustedSigningKeys,
   pass: OrchestratorGatePass,
   now: number,
 ): ReturnType<typeof verifyProofSignature> {
-  const candidates = await repo.loadCandidates();
-  const cachedKeys =
-    candidates.find((c) => c.source === "file")?.verification.publicKeys ?? [];
-  return await verifyProofSignature(pass.proof, pass.signature, cachedKeys, {
+  return await verifyProofSignature(pass.proof, pass.signature, trustedKeys, {
     now,
     ignoreExpiry: true,
   });
@@ -505,7 +501,7 @@ export type OrchestratorAdmission =
  * has no issuer pid, so the worker names itself
  */
 export async function admitOrchestratorPass(
-  repo: AuthVerificationRepository,
+  trustedKeys: TrustedSigningKeys,
   passValue: string | undefined,
   gateTime: number,
   serveRefused = false,
@@ -532,7 +528,7 @@ export async function admitOrchestratorPass(
       detail: "the orchestrator's pass is malformed",
     };
   }
-  const signature = await verifyWithTrustedKeys(repo, pass, gateTime);
+  const signature = await verifyWithTrustedKeys(trustedKeys, pass, gateTime);
   if (!signature.valid) {
     return {
       kind: "block",
@@ -679,6 +675,7 @@ export async function runProofRefresh(
     await deps.verificationRepo.loadCandidates(),
     credential.apiKey,
     now,
+    deps.trustedKeys,
   );
   // Recorded before the call, so a refresh that never answers still waits an
   // hour before the next attempt.
@@ -737,6 +734,7 @@ export function createAuthGateDeps(
         : null;
     },
     verificationRepo: new AuthVerificationRepository(),
+    trustedKeys: TrustedSigningKeys.pinned(),
     verifyIdentity: async (credential, signal) => {
       if (!options.liveChecks) {
         return { outcome: { kind: "unreachable", reason: "hook mode" } };

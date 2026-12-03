@@ -17,13 +17,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { EMBEDDED_PUBLIC_KEY } from "./embedded_public_key.ts";
+import type { PinnedPublicKey } from "./pinned_public_keys.ts";
+import type { TrustedSigningKeys } from "./trusted_signing_keys.ts";
 import {
   base64urlDecode,
   computeProofFingerprint,
   parseProofPayload,
   type ProofPayload,
-  type PublicKeyEntry,
 } from "./verification_proof.ts";
 
 export type ProofVerificationResult =
@@ -33,7 +33,7 @@ export type ProofVerificationResult =
 export async function verifyProof(
   proofJson: string,
   signatureB64: string,
-  publicKeys: PublicKeyEntry[],
+  trustedKeys: TrustedSigningKeys,
   apiKey: string,
   now: number = Math.floor(Date.now() / 1000),
 ): Promise<ProofVerificationResult> {
@@ -51,7 +51,7 @@ export async function verifyProof(
     return { valid: false, reason: "fingerprint mismatch" };
   }
 
-  return await verifySignature(payload, proofJson, signatureB64, publicKeys);
+  return await verifySignature(payload, proofJson, signatureB64, trustedKeys);
 }
 
 export interface ProofSignatureOptions {
@@ -71,7 +71,7 @@ export type ProofSignatureResult =
 export async function verifyProofSignature(
   proofJson: string,
   signatureB64: string,
-  publicKeys: PublicKeyEntry[],
+  trustedKeys: TrustedSigningKeys,
   options: ProofSignatureOptions = {},
 ): Promise<ProofSignatureResult> {
   const payload = parseProofPayload(proofJson);
@@ -90,69 +90,60 @@ export async function verifyProofSignature(
     payload,
     proofJson,
     signatureB64,
-    publicKeys,
+    trustedKeys,
   );
   return result.valid ? { valid: true, payload } : result;
 }
 
+// the proof's kid only picks among trusted keys, so naming a key that is not
+// pinned gets a forger nothing
 async function verifySignature(
   payload: ProofPayload,
   proofJson: string,
   signatureB64: string,
-  publicKeys: PublicKeyEntry[],
+  trustedKeys: TrustedSigningKeys,
 ): Promise<ProofVerificationResult> {
-  const keysToTry = resolvePublicKeys(payload.kid, publicKeys);
-  if (keysToTry.length === 0) {
-    return { valid: false, reason: "no matching public key for kid" };
+  const candidates = trustedKeys.keys.filter((k) => k.kid === payload.kid);
+  if (candidates.length === 0) {
+    return { valid: false, reason: "no pinned key for kid" };
   }
-
-  for (const keyB64 of keysToTry) {
-    try {
-      const keyBytes = base64urlDecode(keyB64);
-      const cryptoKey = await crypto.subtle.importKey(
-        "raw",
-        keyBytes.buffer as ArrayBuffer,
-        "Ed25519",
-        false,
-        ["verify"],
-      );
-      const data = new TextEncoder().encode(proofJson);
-      const signature = base64urlDecode(signatureB64);
-      const ok = await crypto.subtle.verify(
-        "Ed25519",
-        cryptoKey,
-        signature.buffer as ArrayBuffer,
-        data.buffer as ArrayBuffer,
-      );
-      if (ok) {
-        return {
-          valid: true,
-          sub: payload.sub,
-          org: payload.org,
-          scopes: payload.scopes,
-        };
-      }
-    } catch {
-      continue;
+  const data = new TextEncoder().encode(proofJson);
+  for (const trusted of candidates) {
+    if (await signatureMatches(trusted, data, signatureB64)) {
+      return {
+        valid: true,
+        sub: payload.sub,
+        org: payload.org,
+        scopes: payload.scopes,
+      };
     }
   }
-
   return { valid: false, reason: "signature verification failed" };
 }
 
-function resolvePublicKeys(
-  kid: string,
-  publicKeys: PublicKeyEntry[],
-): string[] {
-  const matched = publicKeys
-    .filter((k) => k.kid === kid)
-    .map((k) => k.key);
-
-  if (matched.length > 0) return matched;
-
-  if (EMBEDDED_PUBLIC_KEY) {
-    return [EMBEDDED_PUBLIC_KEY];
+async function signatureMatches(
+  trusted: PinnedPublicKey,
+  data: Uint8Array,
+  signatureB64: string,
+): Promise<boolean> {
+  // an algorithm this build cannot verify never matches
+  if (trusted.alg !== "Ed25519") return false;
+  try {
+    const cryptoKey = await crypto.subtle.importKey(
+      "raw",
+      base64urlDecode(trusted.key).buffer as ArrayBuffer,
+      "Ed25519",
+      false,
+      ["verify"],
+    );
+    const signature = base64urlDecode(signatureB64);
+    return await crypto.subtle.verify(
+      "Ed25519",
+      cryptoKey,
+      signature.buffer as ArrayBuffer,
+      data.buffer as ArrayBuffer,
+    );
+  } catch {
+    return false;
   }
-
-  return [];
 }

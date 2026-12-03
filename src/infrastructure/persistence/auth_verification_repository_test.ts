@@ -225,7 +225,7 @@ Deno.test("AuthVerificationRepository: stamp files are written owner-only", asyn
   });
 });
 
-Deno.test("AuthVerificationRepository: a signin token borrows the public keys cached with the file proof", async () => {
+Deno.test("AuthVerificationRepository: a signin token never borrows the public keys cached with the file proof", async () => {
   await withTempDir(async (dir) => {
     const proofB64 = btoa(
       '{"sub":"t","fpr":"x","iat":1,"kid":"k2","org":[],"scopes":[]}',
@@ -240,10 +240,10 @@ Deno.test("AuthVerificationRepository: a signin token borrows the public keys ca
       [],
     );
     await repo.save("{}", "s", [{ kid: "k2", key: "pk2" }]);
-    assertEquals(
-      (await repo.loadCandidates())[0].verification.publicKeys,
-      [{ kid: "k2", key: "pk2" }],
-    );
+    const [token, file] = await repo.loadCandidates();
+    assertEquals(token.source, "signin_token");
+    assertEquals(token.verification.publicKeys, []);
+    assertEquals(file.verification.publicKeys, [{ kid: "k2", key: "pk2" }]);
   });
 });
 
