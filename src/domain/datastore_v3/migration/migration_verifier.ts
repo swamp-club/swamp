@@ -17,24 +17,19 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-/** one manifest entry, as the migration's walk recorded it */
-export interface VerifiedManifestEntry {
-  readonly path: string;
-  readonly moved?: {
-    readonly kind: string;
-    readonly partition: string;
-    readonly key: string;
-  };
-  readonly excluded?: { readonly reason: string; readonly detail?: string };
-  readonly sha256?: string;
-}
+import {
+  REFUSING_EXCLUSIONS,
+  type V2ExclusionReason,
+  type V2Manifest,
+  type V2ManifestEntry,
+} from "./v2_manifest.ts";
 
-export interface VerifiedManifest {
-  entries(): readonly VerifiedManifestEntry[];
-}
+type VerifiedManifestEntry = V2ManifestEntry;
 
 /** one v2 data version, read through the v2 repositories */
 export interface V2VersionView {
+  /** what the v2 repositories show it must be excluded for, if anything */
+  readonly exclusion?: V2ExclusionReason;
   readonly rawPath: string;
   readonly metadataPath: string;
   readonly rawSha256: string | undefined;
@@ -71,7 +66,7 @@ export interface V3PartitionView {
 }
 
 export interface MigrationVerifierPorts {
-  readonly manifest: VerifiedManifest;
+  readonly manifest: Pick<V2Manifest, "entries">;
   v2Names(signal: AbortSignal): AsyncIterable<V2NameView>;
   v3Partitions(signal: AbortSignal): AsyncIterable<V3PartitionView>;
 }
@@ -151,9 +146,27 @@ export async function compareMigration(
     }
     if (entry.moved === undefined) {
       bump(`excluded.${entry.excluded!.reason}`);
+      if (REFUSING_EXCLUSIONS.has(entry.excluded!.reason)) {
+        findings.add({
+          check: "v2_enumeration",
+          path: entry.path,
+          detail: `excluded as ${
+            entry.excluded!.reason
+          }, which no migration may leave behind`,
+        });
+      }
       continue;
     }
     bump(`moved.${entry.moved.kind}`);
+    if (entry.moved.partition === undefined) {
+      findings.add({
+        check: "commit",
+        path: entry.path,
+        key: entry.moved.key,
+        detail: "a moved entry the migration never placed in a partition",
+      });
+      continue;
+    }
     let keys = expected.get(entry.moved.partition);
     if (keys === undefined) {
       keys = new Map();
@@ -224,6 +237,7 @@ export async function compareMigration(
     path: string,
     sha256: string | undefined,
     kind: string,
+    derived: V2ExclusionReason | undefined,
   ): VerifiedManifestEntry | undefined => {
     seen.add(path);
     const entry = byPath.get(path);
@@ -239,6 +253,30 @@ export async function compareMigration(
     }
     if (entry.excluded !== undefined) {
       bump(`v2.excluded.${entry.excluded.reason}`);
+      // an operator may exclude anything; any other reason is v2's to show
+      if (
+        entry.excluded.reason !== "excluded_by_operator" &&
+        entry.excluded.reason !== derived
+      ) {
+        findings.add({
+          check: "v2_enumeration",
+          path,
+          expected: derived ?? "moved",
+          actual: entry.excluded.reason,
+          detail:
+            `the manifest excludes this ${kind} for a reason v2 does not show`,
+        });
+      }
+      return undefined;
+    }
+    if (derived !== undefined) {
+      findings.add({
+        check: "v2_enumeration",
+        path,
+        expected: derived,
+        actual: entry.moved?.kind,
+        detail: `the manifest moves this ${kind}, which v2 shows as ${derived}`,
+      });
       return undefined;
     }
     if (entry.moved !== undefined && !DATA_KINDS.has(entry.moved.kind)) {
@@ -272,14 +310,17 @@ export async function compareMigration(
         version.rawPath,
         version.rawSha256,
         "version's raw",
+        version.exclusion,
       );
       const metadata = accounted(
         version.metadataPath,
         version.metadataSha256,
         "version's metadata",
+        version.exclusion,
       );
       if (raw === undefined || metadata === undefined) continue;
       partition = raw.moved!.partition;
+      if (partition === undefined) continue;
       moved.push(version.version);
       // check 3, catalog: the version's metadata as v3 projects it
       const projected = catalogOf.get(partition)?.get(

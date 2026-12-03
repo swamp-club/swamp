@@ -19,7 +19,9 @@
 
 import { createHash } from "node:crypto";
 import { relative, SEPARATOR } from "@std/path";
+import { DatabaseSync } from "node:sqlite";
 import type { V2NameView } from "../../../domain/datastore_v3/migration/migration_verifier.ts";
+import type { V2ExclusionReason } from "../../../domain/datastore_v3/migration/v2_manifest.ts";
 import type { FileSystemUnifiedDataRepository } from "../../persistence/unified_data_repository.ts";
 
 /** a file's bytes hashed, or undefined when the repository's path holds none */
@@ -34,19 +36,77 @@ async function sha256Of(path: string): Promise<string | undefined> {
   }
 }
 
+async function exists(path: string): Promise<boolean> {
+  try {
+    await Deno.lstat(path);
+    return true;
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw error;
+  }
+}
+
 function isoOf(date: Date | string | undefined): string | undefined {
   if (date === undefined) return undefined;
   const parsed = new Date(date);
   return Number.isNaN(parsed.getTime()) ? String(date) : parsed.toISOString();
 }
 
+const SHA256 = /^[0-9a-f]{64}$/;
+
+/** the versions v2's own catalog marks pending, keyed type, model, name, version */
+export function v2PendingVersions(catalogPath: string): Set<string> {
+  let db: DatabaseSync;
+  try {
+    db = new DatabaseSync(catalogPath, { readOnly: true });
+  } catch (error) {
+    if (error instanceof Error && /unable to open/i.test(error.message)) {
+      return new Set();
+    }
+    throw error;
+  }
+  try {
+    const rows = db.prepare(
+      "SELECT type_normalized, model_id, data_name, version FROM catalog WHERE is_pending = 1",
+    ).all() as {
+      type_normalized: string;
+      model_id: string;
+      data_name: string;
+      version: number;
+    }[];
+    return new Set(
+      rows.map((row) =>
+        pendingKey(
+          row.type_normalized,
+          row.model_id,
+          row.data_name,
+          row.version,
+        )
+      ),
+    );
+  } finally {
+    db.close();
+  }
+}
+
+export function pendingKey(
+  type: string,
+  modelId: string,
+  name: string,
+  version: number,
+): string {
+  return [type, modelId, name, String(version)].join("\0");
+}
+
 /**
  * every v2 data name, its versions, latest, bytes and catalog fields, read
- * through the v2 repository rather than the migration's own walk
+ * through the v2 repository rather than the migration's own walk, with the
+ * exclusion each version shows
  */
 export async function* v2NamesFromRepository(
   repository: FileSystemUnifiedDataRepository,
   datastoreRoot: string,
+  pending: ReadonlySet<string>,
   signal: AbortSignal,
 ): AsyncIterable<V2NameView> {
   const relativeOf = (path: string) =>
@@ -74,14 +134,31 @@ export async function* v2NamesFromRepository(
       );
       const data = await repository.findByName(type, modelId, dataName, version)
         .catch(() => null);
+      const metadataSha256 = await sha256Of(metadataPath);
+      // the metadata's own checksum names the raw's bytes; hash only without one
+      const rawSha256 =
+        data?.checksum !== undefined && SHA256.test(data.checksum)
+          ? (await exists(rawPath) ? data.checksum : undefined)
+          : await sha256Of(rawPath);
+      let exclusion: V2ExclusionReason | undefined;
+      if (
+        pending.has(pendingKey(type.normalized, modelId, dataName, version))
+      ) {
+        exclusion = "pending_version";
+      } else if (rawSha256 === undefined || metadataSha256 === undefined) {
+        exclusion = "incomplete_version";
+      } else if (data === null) {
+        exclusion = "legacy_metadata";
+      }
       versions.push({
         rawPath: relativeOf(rawPath),
         metadataPath: relativeOf(metadataPath),
-        rawSha256: await sha256Of(rawPath),
-        metadataSha256: await sha256Of(metadataPath),
+        rawSha256,
+        metadataSha256,
         createdAt: isoOf(data?.createdAt),
         tags: data?.tags ?? {},
         version,
+        ...(exclusion === undefined ? {} : { exclusion }),
       });
     }
     yield {

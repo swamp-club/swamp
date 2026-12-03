@@ -23,8 +23,11 @@ import {
   type MigrationVerifierPorts,
   type V2NameView,
   type V3PartitionView,
-  type VerifiedManifestEntry,
 } from "./migration_verifier.ts";
+import type { V2ManifestEntry } from "./v2_manifest.ts";
+
+type VerifiedManifestEntry = V2ManifestEntry;
+const FINGERPRINT = { size: 1, mtimeMs: 0 };
 
 const PARTITION = "model--t--m1";
 
@@ -55,6 +58,7 @@ function migrated(): Store {
           key: path,
         },
         sha256,
+        fingerprint: FINGERPRINT,
       });
       records.set(path, sha256);
     }
@@ -76,9 +80,14 @@ function migrated(): Store {
     path: `${dir}/latest`,
     moved: { kind: "data_latest", partition: PARTITION, key: `${dir}/latest` },
     sha256: "latest",
+    fingerprint: FINGERPRINT,
   });
   records.set(`${dir}/latest`, "latest");
-  manifest.push({ path: "data/_catalog.db", excluded: { reason: "catalog" } });
+  manifest.push({
+    path: "data/_catalog.db",
+    excluded: { reason: "catalog" },
+    fingerprint: FINGERPRINT,
+  });
   return {
     manifest,
     v2: [{
@@ -189,6 +198,13 @@ Deno.test("compareMigration: an excluded version is counted by its reason, not r
       delete (entry as { moved?: unknown }).moved;
     }
   }
+  store.v2[0] = {
+    ...store.v2[0],
+    versions: [
+      store.v2[0].versions[0],
+      { ...store.v2[0].versions[1], exclusion: "pending_version" },
+    ],
+  };
   const records = store.v3[0].records as Map<string, string>;
   records.delete("data/t/m1/a/2/raw");
   records.delete("data/t/m1/a/2/metadata.yaml");
@@ -212,5 +228,64 @@ Deno.test("compareMigration: refuses data the manifest moved that the v2 reposit
       m.detail === "the manifest moves data the v2 repositories do not hold" &&
       m.path === "data/t/m1/a/2/raw"
     ),
+  );
+});
+
+Deno.test("compareMigration: refuses an exclusion v2 does not show, and a move of a version v2 shows as excluded", async () => {
+  const pending = migrated();
+  for (const entry of pending.manifest) {
+    if (entry.path.startsWith("data/t/m1/a/2/")) {
+      Object.assign(entry, { excluded: { reason: "pending_version" } });
+      delete (entry as { moved?: unknown }).moved;
+    }
+  }
+  const unshown = await verify(pending);
+  assert(!unshown.ok);
+  assert(
+    unshown.mismatches.some((m) =>
+      m.check === "v2_enumeration" && m.actual === "pending_version" &&
+      m.expected === "moved"
+    ),
+  );
+
+  const incomplete = migrated();
+  incomplete.v2[0] = {
+    ...incomplete.v2[0],
+    versions: [
+      incomplete.v2[0].versions[0],
+      { ...incomplete.v2[0].versions[1], exclusion: "incomplete_version" },
+    ],
+  };
+  const moved = await verify(incomplete);
+  assert(!moved.ok);
+  assert(
+    moved.mismatches.some((m) =>
+      m.check === "v2_enumeration" && m.expected === "incomplete_version"
+    ),
+  );
+});
+
+Deno.test("compareMigration: refuses a refusing exclusion and a moved entry with no partition", async () => {
+  const store = migrated();
+  store.manifest.push({
+    path: "data/t/m1/b/1/metadata.yaml",
+    excluded: { reason: "unrecognised" },
+    fingerprint: FINGERPRINT,
+  });
+  store.manifest.push({
+    path: "definitions-evaluated/x.yaml",
+    moved: {
+      kind: "definition_evaluated",
+      key: "definitions-evaluated/x.yaml",
+    },
+    sha256: "x",
+    fingerprint: FINGERPRINT,
+  });
+  const verdict = await verify(store);
+  assert(!verdict.ok);
+  const details = verdict.mismatches.map((m) => m.detail);
+  assert(details.some((d) => d.includes("unrecognised")));
+  assert(
+    details.includes("a moved entry the migration never placed in a partition"),
   );
 });
