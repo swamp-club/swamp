@@ -95,7 +95,7 @@ async function withEdge(fn: (f: Fixture) => Promise<void>): Promise<void> {
         }],
       }),
     );
-    await writeGateCredential(scratch.configDir);
+    await using _credential = await writeGateCredential(scratch.configDir);
     const swamp = async (args: readonly string[]) => {
       const logs: string[] = [];
       const original = console.log;

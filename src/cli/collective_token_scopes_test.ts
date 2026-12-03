@@ -26,6 +26,7 @@ import {
   generateTestSigningKey,
   mintTestProof,
   toSigninToken,
+  trustedKeysFor,
 } from "../domain/auth/proof_test_helpers.ts";
 
 const NOW = 1_800_000_000;
@@ -98,6 +99,7 @@ Deno.test("resolveCollectiveTokenScopes: an offline serve with no fresh scope ca
           serverUrl: "https://swamp-club.test",
         }),
       verificationRepo,
+      trustedKeys: trustedKeysFor(key),
       verifyIdentity: () =>
         Promise.resolve({ outcome: { kind: "unreachable", reason: "dns" } }),
       now: () => NOW,

@@ -21,6 +21,7 @@ import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import {
   type AncestorCheck,
+  type AuthGateDeps,
   type AuthGateOutcome,
   createAuthGateDeps,
   createGatePassKeeper,
@@ -50,6 +51,7 @@ import {
   mintTestProof,
   type TestSigningKey,
   toSigninToken,
+  trustedKeysFor,
 } from "../src/domain/auth/proof_test_helpers.ts";
 
 const API_KEY = "swamp_integration_gate_key";
@@ -73,6 +75,15 @@ interface World {
     env: Record<string, string | undefined>,
     check: (pid: number) => AncestorCheck,
   ): Promise<AuthGateOutcome>;
+}
+
+// the real wiring with the test key in place of the pinned keys, which test
+// proofs can never be signed by
+function gateDeps(trusted: TestSigningKey): AuthGateDeps {
+  return {
+    ...createAuthGateDeps({ liveChecks: true, canWrite: true }),
+    trustedKeys: trustedKeysFor(trusted),
+  };
 }
 
 function now(): number {
@@ -134,10 +145,7 @@ async function withWorld(fn: (w: World) => Promise<void>): Promise<void> {
           SWAMP_CLUB_URL: undefined,
           [NESTED_GATE_PASS_ENV]: undefined,
           ...env,
-        }, () =>
-          runAuthGate(
-            createAuthGateDeps({ liveChecks: true, canWrite: true }),
-          )),
+        }, () => runAuthGate(gateDeps(key))),
       gateNested: (env, check) =>
         withMockedEnv({
           SWAMP_CONFIG_DIR: configDir,
@@ -149,7 +157,7 @@ async function withWorld(fn: (w: World) => Promise<void>): Promise<void> {
           [NESTED_GATE_PASS_ENV]: undefined,
           ...env,
         }, () => {
-          const deps = createAuthGateDeps({ liveChecks: true, canWrite: true });
+          const deps = gateDeps(key);
           return runAuthGate({
             ...deps,
             nested: { ...deps.nested!, checkAncestor: check },
@@ -641,30 +649,18 @@ async function serveKeeper(w: World): Promise<GatePassKeeper> {
   assert(outcome.kind === "pass");
   const deps = await withMockedEnv(
     { SWAMP_CONFIG_DIR: w.configDir },
-    () =>
-      Promise.resolve(createAuthGateDeps({ liveChecks: true, canWrite: true })),
+    () => Promise.resolve(gateDeps(w.key)),
   );
   return createGatePassKeeper(deps, outcome.handoff);
 }
 
-/**
- * the worker config dir caches trusted's public key as an earlier whoami would,
- * since the binary does not embed test keys
- */
+/** the worker trusts only trusted's key, standing in for the pinned keys */
 async function keylessWorker(
   fleet: Fleet,
   trusted: TestSigningKey,
 ): Promise<{ published: GateHandoff[]; enrolled: boolean }> {
   const workerDir = await Deno.makeTempDir({ prefix: "swamp-worker-it-" });
   try {
-    const cached = await mintTestProof(trusted, "another_key", {
-      iat: now(),
-    });
-    await new AuthVerificationRepository({ configDir: workerDir }).save(
-      cached.proof,
-      cached.signature,
-      cached.publicKeys,
-    );
     return await withMockedEnv({
       SWAMP_CONFIG_DIR: workerDir,
       SWAMP_HOME: undefined,
@@ -674,7 +670,7 @@ async function keylessWorker(
       SWAMP_CLUB_URL: undefined,
       [NESTED_GATE_PASS_ENV]: undefined,
     }, async () => {
-      const deps = createAuthGateDeps({ liveChecks: true, canWrite: true });
+      const deps = gateDeps(trusted);
       const gateTime = deps.now();
       const outcome = await runAuthGate(deps);
       assertEquals(outcome, {

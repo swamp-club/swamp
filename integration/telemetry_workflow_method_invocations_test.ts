@@ -172,7 +172,9 @@ Deno.test({
       // config dir so the test never touches the developer's real ~/.config.
       const configDir = join(repoDir, "xdg");
       // The auth gate needs a swamp-club credential in that config dir.
-      await writeGateCredential(join(configDir, "swamp"));
+      await using _credential = await writeGateCredential(
+        join(configDir, "swamp"),
+      );
       const childEnvWith = (extra: Record<string, string> = {}) => ({
         ...baseChildEnv(),
         // `repo init --tool claude` installs bundled skills into the child's
