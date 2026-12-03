@@ -1303,7 +1303,11 @@ of the object at that path are data while the values under them are described on
 their own. A pass that runs after substitution evaluates an expression
 occurrence only if the raw-text rule allows it **and** the occurrence does not
 overlap a data range. Partial overlap counts as data, so text spliced next to
-authored text can never complete an expression across the boundary. Paths spell
+authored text can never complete an expression across the boundary. An opening
+delimiter that straddles a splice boundary is data too, whatever either side's
+standing: one completed by the text beside a splice, such as
+`${{ literal('$') }}{{ inputs.version }}`, or by two adjacent splices, was
+written by neither side (`replaceExpressionsTracked`). Paths spell
 an object key that is not a plain segment (one containing `.`, `[`, `]` or `"`,
 or empty) as `["…"]`, JSON-quoted, exactly as expression extraction reports it,
 so a caller-chosen key can never collide with a nested path or an array index.
@@ -1341,14 +1345,33 @@ Data provenance travels with values the same way. The splicing expression
 decides the provenance of what it splices:
 
 - A direct read of a binding copies that binding's map to the destination
-  offset. A whole-field splice copies it to the destination path.
-- Any other result, such as computed CEL or an object embedded as JSON, follows
-  the read-set rule. An expression occurrence inside it is authored only if its
+  offset. A whole-field splice copies it to the destination path. A lone
+  opening delimiter in the value, one that begins no whole occurrence, is data
+  whatever the binding's standing, so an input defaulting to `${{` cannot join
+  the authored text after it into an expression.
+- A computed result that reads only authored bindings is authored except its
+  opening delimiters: each `${{` is data unless it begins an occurrence whose
   raw text appears in the authored parts of the bindings that expression read.
-  Everything else in the result is data: the text around such an occurrence,
-  every other value, and the own keys of every object holding one; a subtree
-  holding none is data whole. The read set comes from the CEL AST and widens
-  to the whole binding root on dynamic access.
+  Only the delimiter is marked, so the rest of a constant keeps its standing,
+  and a result holding no delimiter is authored whole (`delimiterDataMap`).
+- Any other result, such as computed CEL that reads data or an object embedded
+  as JSON, follows the read-set rule. An expression occurrence inside it is
+  authored only if its raw text appears in the authored parts of the bindings
+  that expression read. Everything else in the result is data: the text around
+  such an occurrence, every other value, and the own keys of every object
+  holding one; a subtree holding none is data whole. The read set comes from
+  the CEL AST and widens to the whole binding root on dynamic access.
+
+In both computed cases the expression's own text never vouches, and neither
+does an occurrence `literal()` output contains, so
+`${{ '${{ inputs.version }}' }}`, `${{ literal('${{') }} inputs.version }}` and
+`${{ '$' + '{{ inputs.version }}' }}` all splice expression text that is data
+(swamp-club#3477). Vouching is by raw text over whole binding roots: a constant
+or `literal()` fragment that rebuilds the exact text of an occurrence held in
+an authored part of a root the same expression reads is vouched by that root.
+It admits only text the author wrote there. An evaluated cache replays the maps
+it stored, so `--last-evaluated` on a cache written by an earlier version keeps
+that version's maps until the next evaluation rewrites it.
 
 The model namespace map is built in bulk from its data paths. Each computed
 splice builds a root's map once and reuses it for that splice's authored-text
@@ -1387,9 +1410,10 @@ Authored namespaces are an allow-list:
 
 Every other namespace is data: `data.*`, behavior resources and files, step
 outputs, forEach items, `run.tags`, `workers`, execution errors, and file
-contents. So is expression text a `literal()` call produces: `spliceOrigin`
-marks it data where it lands, even when the workflow also writes the same
-expression as one, so the raw-text rule never vouches for it. Every stored
+contents. So is expression text a constant produces, through `literal()` or a
+plain CEL string: `spliceOrigin` marks its delimiters data where they land, even
+when the workflow also writes the same expression as one, so the raw-text rule
+never vouches for it. Every stored
 definition, from any swamp version, is authored. That is
 sound because direct execution never persists a global argument's expression
 occurrence that lies in a data range as it is, whatever the authored set says:

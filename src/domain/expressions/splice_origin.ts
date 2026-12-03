@@ -24,9 +24,11 @@ import {
 } from "./cel_grammar.ts";
 import {
   AUTHORED_ORIGIN,
+  delimiterDataMap,
   extractExpressions,
   readSetMap,
   type SpliceOrigin,
+  valueHoldsDelimiter,
 } from "./expression_parser.ts";
 import { scanExpressions } from "./expression_scanner.ts";
 import {
@@ -201,23 +203,31 @@ function literalOutputRaws(celExpression: string): Set<string> {
   return raws;
 }
 
+const EVERY_OCCURRENCE = () => true;
+
 /**
- * a direct binding read carries that binding's map; any computation is data
- * except occurrences authored in the bindings it read (whole roots) or its own
- * text. literal() output is always data.
+ * a direct binding read carries that binding's map, with any lone delimiter
+ * data; a computed result's opening delimiters are data unless they begin an
+ * occurrence authored in a binding it read (whole roots). Its own text and
+ * literal() output never vouch, and only delimiter spans are marked unless it
+ * read data.
  */
 export function spliceOrigin(
   celExpression: string,
   context: object | undefined,
   value: unknown,
 ): SpliceOrigin {
-  // Decided from where the value came from, never from what it holds: a
-  // fragment of expression syntax from data (`${{ env.X` here, ` }}` in the
-  // next splice) must stay data so the pieces cannot join into an expression
-  // that reads as authored.
+  // What a value holds can add data but never vouch for it: a fragment of
+  // expression syntax from data (`${{ env.X` here, ` }}` in the next splice)
+  // must stay data so the pieces cannot join into an expression that reads as
+  // authored.
   const access = staticAccessPath(celExpression);
   if (access) {
-    const map = bindingMapAt(context, access.root, access.segments);
+    const bound = bindingMapAt(context, access.root, access.segments);
+    if (bound.isAuthored && !valueHoldsDelimiter(value)) return AUTHORED_ORIGIN;
+    const map = bound.isWholeData
+      ? bound
+      : bound.union(delimiterDataMap(value, EVERY_OCCURRENCE, bound));
     if (map.isAuthored) return AUTHORED_ORIGIN;
     const authoredRaws = new Set<string>();
     authoredRawsIn(value, map, authoredRaws);
@@ -239,15 +249,16 @@ export function spliceOrigin(
     rootMaps.set(root, map);
     if (!map.isAuthored) readsData = true;
   }
-  const produced = literalOutputRaws(celExpression);
-  if (!readsData && produced.size === 0) return AUTHORED_ORIGIN;
-  const authoredRaws = new Set<string>(
-    extractExpressions(celExpression).map((e) => e.raw),
-  );
+  if (!readsData && !valueHoldsDelimiter(value)) return AUTHORED_ORIGIN;
+  const authoredRaws = new Set<string>();
   const ctx = context as Record<string, unknown> | undefined;
   for (const [root, map] of rootMaps) {
     authoredRawsIn(ctx?.[root], map, authoredRaws);
   }
-  for (const raw of produced) authoredRaws.delete(raw);
+  for (const raw of literalOutputRaws(celExpression)) authoredRaws.delete(raw);
+  if (!readsData) {
+    const map = delimiterDataMap(value, (raw) => authoredRaws.has(raw));
+    return map.isAuthored ? AUTHORED_ORIGIN : { map, authoredRaws };
+  }
   return { map: readSetMap(value, authoredRaws), authoredRaws };
 }

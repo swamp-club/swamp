@@ -33,7 +33,9 @@ Behavior inputs support CEL expressions using `${{ <expression> }}` syntax.
   `${{ inputs.env }} alert, crashed on ${{ literal('{{host.name}}') }}` →
   `prod alert, crashed on {{host.name}}`. Also for shell text
   (`${{ literal('${HOME}') }}`) and a literal `${{` (`${{ literal('${{') }}`).
-  Its string argument is never read as a reference.
+  Its string argument is never read as a reference, and a `${{` that it or any
+  CEL string produces is never joined with the text beside it into an
+  expression.
 
 `literal()` cannot pass through `${{ ... }}` text that names a swamp namespace,
 such as GitHub Actions `${{ inputs.version }}` or `${{ steps.x.outputs.y }}`: in

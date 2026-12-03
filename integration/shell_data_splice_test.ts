@@ -341,6 +341,27 @@ Deno.test(
 );
 
 Deno.test(
+  "shell data splice: expression text a constant builds in a quoted here-document is refused like literal() output",
+  posix,
+  async () => {
+    await withRepo(async (repoDir) => {
+      for (
+        const [name, text] of [
+          ["whole", "${{ literal('${{ github.sha }}') }}"],
+          ["fragment", "${{ literal('${{') }} github.sha }}"],
+          ["constant", "${{ '${{ github.sha }}' }}"],
+        ]
+      ) {
+        await saveShell(repoDir, name, `cat <<'EOF'\n${text}\nEOF`);
+        const errors = await runDirect(repoDir, name, {});
+        assertStringIncludes(errors, "shell_data_placement_refused", name);
+      }
+      assertEquals(await shellResults(repoDir), []);
+    });
+  },
+);
+
+Deno.test(
   "shell data splice: a run that is nothing but data is refused with the env workaround",
   posix,
   async () => {

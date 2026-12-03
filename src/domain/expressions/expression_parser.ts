@@ -41,6 +41,8 @@ export { transformHyphenatedModelRefs } from "./cel_grammar.ts";
  */
 const HAS_EXPRESSION_PATTERN = /\$\{\{.+?\}\}/s;
 
+const OPENING_DELIMITER = "${{";
+
 /**
  * the callable surface only: invalidateLatest is absent as it is never
  * registered with cel-js; the validator and data-function detection derive from
@@ -358,6 +360,7 @@ function replaceTracked(
     }
     const inRanges = state.provenance.rangesAt(path);
     const outRanges: DataRange[] = [];
+    const boundaries: number[] = [];
     let out = "";
     let last = 0;
     const copy = (from: number, to: number) => {
@@ -380,7 +383,10 @@ function replaceTracked(
         continue;
       }
       const value = state.values.get(span.raw);
-      if (value === null || value === undefined) continue;
+      if (value === null || value === undefined) {
+        boundaries.push(out.length);
+        continue;
+      }
       let rendered: string;
       let text: string;
       try {
@@ -408,9 +414,14 @@ function replaceTracked(
       ) {
         outRanges.push([s + out.length, e + out.length]);
       }
+      boundaries.push(out.length);
       out += text;
+      boundaries.push(out.length);
     }
     copy(last, data.length);
+    for (const range of straddlingDelimiters(out, boundaries)) {
+      outRanges.push(range);
+    }
     update(path, ProvenanceMap.authored().withRanges("", outRanges));
     return out;
   } else if (Array.isArray(data)) {
@@ -431,6 +442,26 @@ function replaceTracked(
     return result;
   }
   return data;
+}
+
+/**
+ * a delimiter completed by the text beside a splice is written by neither side,
+ * so it is data whatever either side's standing
+ */
+function straddlingDelimiters(
+  text: string,
+  boundaries: readonly number[],
+): DataRange[] {
+  const ranges: DataRange[] = [];
+  const width = OPENING_DELIMITER.length;
+  for (const boundary of boundaries) {
+    for (let i = boundary - width + 1; i < boundary; i++) {
+      if (i >= 0 && text.startsWith(OPENING_DELIMITER, i)) {
+        ranges.push([i, i + width]);
+      }
+    }
+  }
+  return ranges;
 }
 
 /**
@@ -469,6 +500,75 @@ function embeddedRanges(
   // An object rendered as JSON: positions do not survive, so the read-set
   // rule decides, over the text as it is spliced.
   return readSetRanges(text, origin.authoredRaws);
+}
+
+export function valueHoldsDelimiter(value: unknown): boolean {
+  const pending: unknown[] = [value];
+  while (pending.length > 0) {
+    const next = pending.pop();
+    if (typeof next === "string") {
+      if (next.includes(OPENING_DELIMITER)) return true;
+    } else if (Array.isArray(next)) {
+      for (const item of next) pending.push(item);
+    } else if (next !== null && typeof next === "object") {
+      for (const item of Object.values(next)) pending.push(item);
+    }
+  }
+  return false;
+}
+
+function delimiterRanges(
+  text: string,
+  vouches: (raw: string) => boolean,
+): DataRange[] {
+  const ranges: DataRange[] = [];
+  let spans: { start: number; end: number }[] | undefined;
+  let at = text.indexOf(OPENING_DELIMITER);
+  while (at !== -1) {
+    spans ??= scanExpressions(text).filter((span) => vouches(span.raw));
+    const i = at;
+    if (!spans.some((span) => span.start <= i && i < span.end)) {
+      ranges.push([i, i + OPENING_DELIMITER.length]);
+    }
+    at = text.indexOf(OPENING_DELIMITER, at + 1);
+  }
+  return ranges;
+}
+
+/**
+ * only opening delimiters outside a vouched occurrence are data, so the text
+ * around them keeps its standing while nothing built on them can evaluate;
+ * keys are never scanned for expressions, and subtrees already wholly data in
+ * within are skipped unread, as their values may be lazy loaders
+ */
+export function delimiterDataMap(
+  value: unknown,
+  vouches: (raw: string) => boolean,
+  within: ProvenanceMap = ProvenanceMap.authored(),
+): ProvenanceMap {
+  const ranges: [string, DataRange[]][] = [];
+  const visit = (node: unknown, path: string) => {
+    if (typeof node === "string") {
+      const found = delimiterRanges(node, vouches);
+      if (found.length > 0) ranges.push([path, found]);
+    } else if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i++) {
+        const itemPath = `${path}[${i}]`;
+        if (!within.isWholeDataAt(itemPath)) visit(node[i], itemPath);
+      }
+    } else if (node !== null && typeof node === "object") {
+      for (const key of Object.keys(node)) {
+        const childPath = keyPath(path, key);
+        if (!within.isWholeDataAt(childPath)) {
+          visit((node as Record<string, unknown>)[key], childPath);
+        }
+      }
+    }
+  };
+  if (!within.isWholeData) visit(value, "");
+  return ranges.length === 0
+    ? ProvenanceMap.authored()
+    : ProvenanceMap.fromEntries([], ranges);
 }
 
 /**
