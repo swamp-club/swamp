@@ -152,19 +152,23 @@ nothing else from it:
 - It never calls the datastore resolver for another workspace, because the
   datastore type may itself be an extension.
 - It follows the existing symlink rule, checked for every file when it is read
-  rather than trusted from the listing. A file whose path leaves the repo,
-  through a link on the file or on a folder above it, fails `assertSafePath` and
-  is counted with the broken files, with no warning per file. A swap between
-  that check and the open is still possible, because Deno cannot open a file
-  without following links. A `models/` link that leaves the repo skips the
-  workspace as `unreadable`. Symlinked folders are not descended.
+  rather than trusted from the listing. Each file is resolved once, and a
+  resolved path that leaves the repo, through a link on the file or on a folder
+  above it, fails `assertSafePath` and is counted with the broken files, with no
+  warning per file. The resolved path is opened with `O_NOFOLLOW`, so a link
+  swapped in as its last component after the check fails the open and is
+  counted broken too. A `models/` link that leaves the repo skips the workspace
+  as `unreadable`. Symlinked folders are not descended.
 - It sorts I/O errors by their `code` alone (`hasIoErrorCode`), never by the
   message, which carries a path that may name an error code.
 - It counts a file holding any YAML alias with the broken files. Zod revalidates
   every shared object an alias makes, so aliases nested under a recursive schema
   such as `inputs` cost exponential time in a small file.
-- It stats every file it reads, `.swamp.yaml` included, and opens it only when
-  it is a regular file within the size limit, because opening a FIFO blocks.
+- It opens every file it reads, `.swamp.yaml` included, non-blocking through
+  `node:fs`, and takes the regular-file and size checks from the open
+  descriptor, reading from that same descriptor. A FIFO swapped in at any point
+  opens at once and is refused, so no open can hold a thread waiting for a
+  writer.
 - It escapes control characters (`escapeControlCharacters`) in every name,
   description and tag it prints in log and picker output.
 
@@ -414,6 +418,13 @@ adversarial test for an oversized imported repo.
   the same port.
 - Extension types have no method list. See [Method names](#method-names).
 - The scan limits hold placeholder values until phase 1 measures them.
+- `O_NOFOLLOW` guards only the last component, so a folder above a file swapped
+  for a link between the resolve and the open is still followed. Closing it
+  would need an open that refuses links in every component, which Deno does not
+  offer.
+- Windows keeps the stat-then-open sequence, because its `fs.constants` has no
+  `O_NOFOLLOW`. That is safe from the FIFO stall only because Windows has no
+  FIFOs.
 
 ## Where the code will live
 

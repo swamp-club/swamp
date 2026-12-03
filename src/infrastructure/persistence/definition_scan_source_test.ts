@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { closeSync, constants as fsConstants, openSync } from "node:fs";
 import { assert, assertEquals } from "@std/assert";
 import { dirname, join } from "@std/path";
 import {
@@ -79,6 +80,46 @@ function scanned(result: WorkspaceBehaviors) {
 
 function names(result: WorkspaceBehaviors): string[] {
   return scanned(result).summaries.map((s) => s.name);
+}
+
+function mkfifo(path: string): void {
+  const lib = Deno.dlopen(
+    Deno.build.os === "darwin" ? "libSystem.B.dylib" : "libc.so.6",
+    { mkfifo: { parameters: ["buffer", "u32"], result: "i32" } },
+  );
+  try {
+    const status = lib.symbols.mkfifo(
+      new TextEncoder().encode(`${path}\0`),
+      0o600,
+    );
+    assertEquals(status, 0, `mkfifo ${path}`);
+  } finally {
+    lib.close();
+  }
+}
+
+// a fail-safe, not a timing assertion: without it a reader blocked in its
+// open would hang the suite, so the watchdog wakes it by opening a writer
+async function settlesWithoutAWriter<T>(
+  fifo: string,
+  work: () => Promise<T>,
+): Promise<T> {
+  let writer: number | undefined;
+  const watchdog = setTimeout(() => {
+    writer = openSync(fifo, fsConstants.O_RDWR | fsConstants.O_NONBLOCK);
+  }, 30_000);
+  try {
+    const result = await work();
+    assertEquals(
+      writer,
+      undefined,
+      "the read blocked until a writer opened the FIFO",
+    );
+    return result;
+  } finally {
+    clearTimeout(watchdog);
+    if (writer !== undefined) closeSync(writer);
+  }
 }
 
 Deno.test("DefinitionScanSource: a definition becomes a summary of its workspace", async () => {
@@ -292,7 +333,7 @@ Deno.test("DefinitionScanSource: a file link leaving the workspace is counted br
   });
 });
 
-Deno.test("DefinitionScanSource: a .yaml link to a folder is counted broken before any open", async () => {
+Deno.test("DefinitionScanSource: a .yaml link to a folder is counted broken, not read", async () => {
   await withTempDir(async (dir) => {
     await makeRepo(dir);
     await Deno.mkdir(join(dir, "elsewhere"), { recursive: true });
@@ -546,6 +587,99 @@ Deno.test("readListedDefinition: a folder swapped for a link leaving the workspa
     const read = await readListedDefinition(file, repo, 1024 * 1024);
     assertEquals(read.parse.kind, "broken");
   });
+});
+
+Deno.test({
+  name:
+    "readListedDefinition: a file swapped for a FIFO after listing is broken, and its open does not block",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withTempDir(async (dir) => {
+      const repo = join(dir, "repo");
+      await write(join(repo, "models", "t", "a.yaml"), definitionYaml("a"));
+      const listing = await listDefinitionFiles(
+        join(repo, "models"),
+        DEFAULT_DEFINITION_SCAN_LIMITS,
+      );
+      assert(listing.kind === "listed");
+      const [file] = listing.files;
+
+      await Deno.remove(file.path);
+      mkfifo(file.path);
+
+      const read = await settlesWithoutAWriter(
+        file.path,
+        () => readListedDefinition(file, repo, 1024 * 1024),
+      );
+      assertEquals(read.parse.kind, "broken");
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "readListedDefinition: a file swapped for a link to a FIFO in the workspace after listing is broken, and its open does not block",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withTempDir(async (dir) => {
+      const repo = join(dir, "repo");
+      await write(join(repo, "models", "t", "a.yaml"), definitionYaml("a"));
+      const fifo = join(repo, "pipe");
+      mkfifo(fifo);
+      const listing = await listDefinitionFiles(
+        join(repo, "models"),
+        DEFAULT_DEFINITION_SCAN_LIMITS,
+      );
+      assert(listing.kind === "listed");
+      const [file] = listing.files;
+
+      await Deno.remove(file.path);
+      await Deno.symlink(fifo, file.path, { type: "file" });
+
+      const read = await settlesWithoutAWriter(
+        fifo,
+        () => readListedDefinition(file, repo, 1024 * 1024),
+      );
+      assertEquals(read.parse.kind, "broken");
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "DefinitionScanSource: a .yaml link to a FIFO in the workspace is one broken file",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withTempDir(async (dir) => {
+      await makeRepo(dir);
+      await write(join(dir, "models", "t", "a.yaml"), definitionYaml("a"));
+      const fifo = join(dir, "pipe");
+      mkfifo(fifo);
+      await Deno.symlink(fifo, join(dir, "models", "t", "b.yaml"), {
+        type: "file",
+      });
+      const result = scanned(
+        await settlesWithoutAWriter(fifo, () => scan(dir)),
+      );
+      assertEquals(result.summaries.map((s) => s.name), ["a"]);
+      assertEquals(result.brokenFiles, 1);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "DefinitionScanSource: a .swamp.yaml that is a FIFO is skipped as not_a_repo",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withTempDir(async (dir) => {
+      const marker = join(dir, ".swamp.yaml");
+      mkfifo(marker);
+      const result = await settlesWithoutAWriter(marker, () => scan(dir));
+      assert(result.kind === "skipped");
+      assertEquals(result.reason, "not_a_repo");
+    });
+  },
 });
 
 Deno.test("DefinitionScanSource: a models entry that is a plain file is skipped as unreadable", async () => {

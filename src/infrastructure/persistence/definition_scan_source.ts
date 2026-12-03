@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { constants as fsConstants, promises as fsPromises } from "node:fs";
 import { join, resolve } from "@std/path";
 import { parse as parseYaml } from "@std/yaml";
 import { parseDocument, visit } from "yaml";
@@ -127,39 +128,74 @@ export async function listDefinitionFiles(
   };
 }
 
-/**
- * undefined for a file the scan counts as broken; an I/O error is raised. A
- * FIFO blocks its open, so the path must stat as a regular file before it.
- */
+// a FIFO opens at once and is refused by the fstat; a link as the last
+// component fails with ELOOP
+const SCAN_OPEN_FLAGS = fsConstants.O_RDONLY | fsConstants.O_NONBLOCK |
+  fsConstants.O_NOFOLLOW | fsConstants.O_NOCTTY;
+
+/** undefined when the file grew past size since it was checked */
+async function readExactly(
+  size: number,
+  read: (into: Uint8Array) => Promise<number>,
+): Promise<Uint8Array | undefined> {
+  const buffer = new Uint8Array(size + 1);
+  let filled = 0;
+  while (filled < buffer.length) {
+    const count = await read(buffer.subarray(filled));
+    if (count === 0) break;
+    filled += count;
+  }
+  return filled > size ? undefined : buffer.subarray(0, filled);
+}
+
+/** undefined for a file the scan counts as broken; an I/O error is raised */
 async function readBoundedText(
   path: string,
   boundary: string,
   maxBytes: number,
 ): Promise<Uint8Array | undefined> {
   try {
-    // checked at read time, so a link leaving the workspace swapped in after
-    // the listing is refused; one swapped in between this check and the open
-    // is not, since Deno cannot open without following links
-    await assertSafePath(path, boundary);
-    const info = await Deno.stat(path);
-    if (!info.isFile || info.size > maxBytes) return undefined;
-    using file = await Deno.open(path, { read: true });
-    const opened = await file.stat();
-    if (!opened.isFile || opened.size > maxBytes) return undefined;
-    const buffer = new Uint8Array(opened.size + 1);
-    let filled = 0;
-    while (filled < buffer.length) {
-      const read = await file.read(buffer.subarray(filled));
-      if (read === null) break;
-      filled += read;
+    if (Deno.build.os === "windows") {
+      return await readBoundedTextWithoutOpenFlags(path, boundary, maxBytes);
     }
-    // grown since the stat: the size check no longer holds
-    if (filled > opened.size) return undefined;
-    return buffer.subarray(0, filled);
+    // resolved once so an in-repo link is read; a folder above the file
+    // swapped for a link after this is still followed by the open
+    const real = await Deno.realPath(path);
+    await assertSafePath(real, boundary);
+    const handle = await fsPromises.open(real, SCAN_OPEN_FLAGS);
+    try {
+      const opened = await handle.stat();
+      if (!opened.isFile() || opened.size > maxBytes) return undefined;
+      return await readExactly(
+        opened.size,
+        async (into) =>
+          (await handle.read(into, 0, into.length, null)).bytesRead,
+      );
+    } finally {
+      await handle.close();
+    }
   } catch (error) {
     if (hasIoErrorCode(error)) throw error;
     return undefined;
   }
+}
+
+/** Windows has no FIFOs, and its fs.constants has no O_NOFOLLOW */
+async function readBoundedTextWithoutOpenFlags(
+  path: string,
+  boundary: string,
+  maxBytes: number,
+): Promise<Uint8Array | undefined> {
+  await assertSafePath(path, boundary);
+  const info = await Deno.stat(path);
+  if (!info.isFile || info.size > maxBytes) return undefined;
+  using file = await Deno.open(path, { read: true });
+  const opened = await file.stat();
+  if (!opened.isFile || opened.size > maxBytes) return undefined;
+  return await readExactly(
+    opened.size,
+    async (into) => (await file.read(into)) ?? 0,
+  );
 }
 
 /**
