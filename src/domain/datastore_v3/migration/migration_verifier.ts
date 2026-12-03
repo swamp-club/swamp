@@ -1,0 +1,555 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import {
+  REFUSING_EXCLUSIONS,
+  type V2ExclusionReason,
+  type V2Manifest,
+  type V2ManifestEntry,
+} from "./v2_manifest.ts";
+
+type VerifiedManifestEntry = V2ManifestEntry;
+
+/** one v2 data version, read through the v2 repositories */
+export interface V2VersionView {
+  /** what the v2 repositories show it must be excluded for, if anything */
+  readonly exclusion?: V2ExclusionReason;
+  /** why the repository could not read a version it lists, if it could not */
+  readonly unreadable?: string;
+  readonly rawPath: string;
+  readonly metadataPath: string;
+  readonly rawSha256: string | undefined;
+  readonly metadataSha256: string | undefined;
+  readonly createdAt: string | undefined;
+  readonly tags: Readonly<Record<string, string>>;
+  readonly version: number;
+}
+
+/** one v2 data name, read through the v2 repositories */
+export interface V2NameView {
+  readonly type: string;
+  readonly modelId: string;
+  readonly name: string;
+  readonly latest: number | undefined;
+  readonly latestPath: string;
+  readonly versions: readonly V2VersionView[];
+}
+
+/**
+ * one non-data v2 record as its repository lists it: a file by path and bytes,
+ * or, where the repository names no file, a directory's count
+ */
+export type V2RecordView =
+  | {
+    readonly kind: string;
+    readonly path: string;
+    readonly sha256: string | undefined;
+  }
+  | {
+    readonly kind: string;
+    readonly directory: string;
+    readonly count: number;
+  }
+  | { readonly kind: string; readonly failure: string };
+
+/** one v3 partition as the built commit log holds it */
+export interface V3PartitionView {
+  readonly partition: string;
+  readonly records: ReadonlyMap<string, string>;
+  readonly versions: ReadonlyMap<string, readonly number[]>;
+  readonly latest: ReadonlyMap<string, number | undefined>;
+  /** a data-version op's metadata, keyed by `${name}\0${version}` */
+  readonly catalog: ReadonlyMap<
+    string,
+    {
+      readonly createdAt: string | undefined;
+      readonly tags: Readonly<Record<string, string>>;
+    }
+  >;
+}
+
+export interface MigrationVerifierPorts {
+  readonly manifest: Pick<V2Manifest, "entries">;
+  v2Names(signal: AbortSignal): AsyncIterable<V2NameView>;
+  v3Partitions(signal: AbortSignal): AsyncIterable<V3PartitionView>;
+  /** non-data records through their own repositories, if checked */
+  v2Records?(signal: AbortSignal): AsyncIterable<V2RecordView>;
+}
+
+export type MigrationCheck =
+  | "v2_enumeration"
+  | "commit"
+  | "catalog"
+  | "materialised";
+
+export interface MigrationMismatch {
+  readonly check: MigrationCheck;
+  readonly path?: string;
+  readonly partition?: string;
+  readonly key?: string;
+  readonly expected?: string;
+  readonly actual?: string;
+  readonly detail: string;
+}
+
+export interface MigrationVerdict {
+  readonly ok: boolean;
+  readonly mismatches: MigrationMismatch[];
+  /** mismatches past the cap, counted but not listed */
+  readonly unlisted: number;
+  readonly checked: Record<string, number>;
+  readonly durationsMs: Record<string, number>;
+}
+
+/** a verdict names this many mismatches and counts the rest */
+export const MISMATCH_LIST_CAP = 10_000;
+
+const DATA_KINDS = new Set(["data_raw", "data_metadata", "data_latest"]);
+
+class Findings {
+  readonly listed: MigrationMismatch[] = [];
+  unlisted = 0;
+  add(mismatch: MigrationMismatch): void {
+    if (this.listed.length < MISMATCH_LIST_CAP) this.listed.push(mismatch);
+    else this.unlisted++;
+  }
+  get count(): number {
+    return this.listed.length + this.unlisted;
+  }
+}
+
+/**
+ * refuses unless v2, the manifest and the v3 commit log agree: every v2 data
+ * version read through the v2 repositories is moved or excluded with a reason,
+ * every moved entry is a v3 record with the same bytes and every v3 record is a
+ * moved entry, and every moved version's catalog metadata is v2's
+ */
+export async function compareMigration(
+  ports: MigrationVerifierPorts,
+  signal: AbortSignal,
+  now: () => number = () => performance.now(),
+): Promise<MigrationVerdict> {
+  const findings = new Findings();
+  const checked: Record<string, number> = {};
+  const durationsMs: Record<string, number> = {};
+  const bump = (name: string, by = 1) => {
+    checked[name] = (checked[name] ?? 0) + by;
+  };
+
+  const byPath = new Map<string, VerifiedManifestEntry>();
+  // moved keys still to be found in v3, per partition
+  const expected = new Map<string, Map<string, VerifiedManifestEntry>>();
+  for (const entry of ports.manifest.entries()) {
+    byPath.set(entry.path, entry);
+    if ((entry.moved === undefined) === (entry.excluded === undefined)) {
+      findings.add({
+        check: "commit",
+        path: entry.path,
+        detail: "a manifest entry must be exactly one of moved and excluded",
+      });
+      continue;
+    }
+    if (entry.moved === undefined) {
+      bump(`excluded.${entry.excluded!.reason}`);
+      if (REFUSING_EXCLUSIONS.has(entry.excluded!.reason)) {
+        findings.add({
+          check: "v2_enumeration",
+          path: entry.path,
+          detail: `excluded as ${
+            entry.excluded!.reason
+          }, which no migration may leave behind`,
+        });
+      }
+      continue;
+    }
+    bump(`moved.${entry.moved.kind}`);
+    if (entry.moved.partition === undefined) {
+      findings.add({
+        check: "commit",
+        path: entry.path,
+        key: entry.moved.key,
+        detail: "a moved entry the migration never placed in a partition",
+      });
+      continue;
+    }
+    let keys = expected.get(entry.moved.partition);
+    if (keys === undefined) {
+      keys = new Map();
+      expected.set(entry.moved.partition, keys);
+    }
+    keys.set(entry.moved.key, entry);
+  }
+
+  // check 2, commit level: v3 records against the moved entries, both ways
+  const catalogOf = new Map<string, V3PartitionView["catalog"]>();
+  const versionsOf = new Map<string, V3PartitionView["versions"]>();
+  const latestOf = new Map<string, V3PartitionView["latest"]>();
+  let started = now();
+  for await (const partition of ports.v3Partitions(signal)) {
+    signal.throwIfAborted();
+    bump("v3.partitions");
+    const keys = expected.get(partition.partition);
+    for (const [key, sha256] of partition.records) {
+      bump("v3.records");
+      const entry = keys?.get(key);
+      if (entry === undefined) {
+        findings.add({
+          check: "commit",
+          partition: partition.partition,
+          key,
+          actual: sha256,
+          detail: "a v3 record no manifest entry moved",
+        });
+        continue;
+      }
+      keys!.delete(key);
+      if (entry.sha256 !== sha256) {
+        findings.add({
+          check: "commit",
+          path: entry.path,
+          partition: partition.partition,
+          key,
+          expected: entry.sha256,
+          actual: sha256,
+          detail: "the v3 record's bytes are not the moved file's",
+        });
+      }
+    }
+    if (partition.catalog.size > 0) {
+      catalogOf.set(partition.partition, partition.catalog);
+      versionsOf.set(partition.partition, partition.versions);
+      latestOf.set(partition.partition, partition.latest);
+    }
+  }
+  for (const [partition, keys] of expected) {
+    for (const [key, entry] of keys) {
+      findings.add({
+        check: "commit",
+        path: entry.path,
+        partition,
+        key,
+        expected: entry.sha256,
+        detail: "a moved entry with no v3 record",
+      });
+    }
+  }
+  durationsMs.commit = Math.round(now() - started);
+
+  // check 1, v2 through its repositories: every version moved or excluded
+  started = now();
+  const seen = new Set<string>();
+  const accounted = (
+    path: string,
+    sha256: string | undefined,
+    kind: string,
+    derived: V2ExclusionReason | undefined,
+  ): VerifiedManifestEntry | undefined => {
+    seen.add(path);
+    const entry = byPath.get(path);
+    if (entry === undefined) {
+      findings.add({
+        check: "v2_enumeration",
+        path,
+        actual: sha256,
+        detail:
+          `the v2 repositories hold this ${kind}, which the manifest does not account for`,
+      });
+      return undefined;
+    }
+    if (entry.excluded !== undefined) {
+      bump(`v2.excluded.${entry.excluded.reason}`);
+      // an operator may exclude anything; any other reason is v2's to show
+      if (
+        entry.excluded.reason !== "excluded_by_operator" &&
+        entry.excluded.reason !== derived
+      ) {
+        findings.add({
+          check: "v2_enumeration",
+          path,
+          expected: derived ?? "moved",
+          actual: entry.excluded.reason,
+          detail:
+            `the manifest excludes this ${kind} for a reason v2 does not show`,
+        });
+      }
+      return undefined;
+    }
+    if (derived !== undefined) {
+      findings.add({
+        check: "v2_enumeration",
+        path,
+        expected: derived,
+        actual: entry.moved?.kind,
+        detail: `the manifest moves this ${kind}, which v2 shows as ${derived}`,
+      });
+      return undefined;
+    }
+    if (entry.moved !== undefined && !DATA_KINDS.has(entry.moved.kind)) {
+      findings.add({
+        check: "v2_enumeration",
+        path,
+        detail:
+          `the manifest moves this ${kind} as ${entry.moved.kind}, not as data`,
+      });
+      return undefined;
+    }
+    if (sha256 !== undefined && entry.sha256 !== sha256) {
+      findings.add({
+        check: "v2_enumeration",
+        path,
+        expected: sha256,
+        actual: entry.sha256,
+        detail: `the manifest's hash of this ${kind} is not v2's bytes`,
+      });
+    }
+    return entry;
+  };
+  for await (const name of ports.v2Names(signal)) {
+    signal.throwIfAborted();
+    bump("v2.names");
+    let partition: string | undefined;
+    const moved: number[] = [];
+    for (const version of name.versions) {
+      bump("v2.versions");
+      if (version.unreadable !== undefined) {
+        seen.add(version.rawPath);
+        seen.add(version.metadataPath);
+        findings.add({
+          check: "v2_enumeration",
+          path: version.metadataPath,
+          detail:
+            `the v2 repository lists this version but cannot read it: ${version.unreadable}`,
+        });
+        continue;
+      }
+      const raw = accounted(
+        version.rawPath,
+        version.rawSha256,
+        "version's raw",
+        version.exclusion,
+      );
+      const metadata = accounted(
+        version.metadataPath,
+        version.metadataSha256,
+        "version's metadata",
+        version.exclusion,
+      );
+      if (raw === undefined || metadata === undefined) continue;
+      partition = raw.moved!.partition;
+      if (partition === undefined) continue;
+      moved.push(version.version);
+      // check 3, catalog: the version's metadata as v3 projects it
+      const projected = catalogOf.get(partition)?.get(
+        `${name.name}\0${version.version}`,
+      );
+      bump("catalog.versions");
+      if (projected === undefined) {
+        findings.add({
+          check: "catalog",
+          path: version.metadataPath,
+          partition,
+          detail:
+            `v3 has no catalog version ${version.version} of ${name.name}`,
+        });
+        continue;
+      }
+      if (projected.createdAt !== version.createdAt) {
+        findings.add({
+          check: "catalog",
+          path: version.metadataPath,
+          partition,
+          expected: version.createdAt,
+          actual: projected.createdAt,
+          detail: "createdAt differs",
+        });
+      }
+      if (canonicalTags(projected.tags) !== canonicalTags(version.tags)) {
+        findings.add({
+          check: "catalog",
+          path: version.metadataPath,
+          partition,
+          expected: canonicalTags(version.tags),
+          actual: canonicalTags(projected.tags),
+          detail: "tags differ",
+        });
+      }
+    }
+    if (partition === undefined) continue;
+    const v3Versions = [...(versionsOf.get(partition)?.get(name.name) ?? [])]
+      .sort((a, b) => a - b);
+    const v2Versions = [...moved].sort((a, b) => a - b);
+    if (v3Versions.join(",") !== v2Versions.join(",")) {
+      findings.add({
+        check: "commit",
+        partition,
+        key: name.name,
+        expected: v2Versions.join(","),
+        actual: v3Versions.join(","),
+        detail: "the live versions differ from the moved ones",
+      });
+    }
+    seen.add(name.latestPath);
+    const latestEntry = byPath.get(name.latestPath);
+    if (latestEntry?.moved !== undefined) {
+      const v3Latest = latestOf.get(partition)?.get(name.name);
+      if (v3Latest !== name.latest) {
+        findings.add({
+          check: "commit",
+          path: name.latestPath,
+          partition,
+          key: name.name,
+          expected: String(name.latest),
+          actual: String(v3Latest),
+          detail: "the latest version differs",
+        });
+      }
+    }
+  }
+  // the reverse: data the manifest moved that the v2 repositories never showed
+  for (const [path, entry] of byPath) {
+    if (
+      entry.moved !== undefined && DATA_KINDS.has(entry.moved.kind) &&
+      !seen.has(path)
+    ) {
+      findings.add({
+        check: "v2_enumeration",
+        path,
+        partition: entry.moved.partition,
+        key: entry.moved.key,
+        detail: "the manifest moves data the v2 repositories do not hold",
+      });
+    }
+  }
+  durationsMs.v2_enumeration = Math.round(now() - started);
+
+  // check 1 for every other kind, through each kind's own repository
+  if (ports.v2Records !== undefined) {
+    started = now();
+    const counted = new Map<string, number>();
+    const countKey = (kind: string, directory: string) =>
+      `${kind}\0${directory}`;
+    for await (const record of ports.v2Records(signal)) {
+      signal.throwIfAborted();
+      bump(`v2.records.${record.kind}`);
+      if ("failure" in record) {
+        findings.add({
+          check: "v2_enumeration",
+          detail:
+            `the v2 ${record.kind} repository could not list its records: ${record.failure}`,
+        });
+        continue;
+      }
+      if ("count" in record) {
+        counted.set(countKey(record.kind, record.directory), record.count);
+        continue;
+      }
+      seen.add(record.path);
+      const entry = byPath.get(record.path);
+      if (entry === undefined) {
+        findings.add({
+          check: "v2_enumeration",
+          path: record.path,
+          actual: record.sha256,
+          detail:
+            `the v2 repositories hold this ${record.kind}, which the manifest does not account for`,
+        });
+        continue;
+      }
+      if (entry.excluded?.reason === "excluded_by_operator") continue;
+      if (entry.moved?.kind !== record.kind) {
+        findings.add({
+          check: "v2_enumeration",
+          path: record.path,
+          expected: record.kind,
+          actual: entry.moved?.kind ?? entry.excluded?.reason,
+          detail: "the manifest does not move this record as its kind",
+        });
+        continue;
+      }
+      if (entry.sha256 !== record.sha256) {
+        findings.add({
+          check: "v2_enumeration",
+          path: record.path,
+          expected: record.sha256,
+          actual: entry.sha256,
+          detail: "the manifest's hash of this record is not v2's bytes",
+        });
+      }
+    }
+    // kinds a repository only counts: the manifest moves as many per directory
+    const movedCounts = new Map<string, number>();
+    for (const [path, entry] of byPath) {
+      const kind = entry.moved?.kind;
+      if (kind === undefined || DATA_KINDS.has(kind)) continue;
+      if (kind === "run_start") {
+        const key = countKey(kind, path.slice(0, path.lastIndexOf("/")));
+        movedCounts.set(key, (movedCounts.get(key) ?? 0) + 1);
+        seen.add(path);
+      } else if (kind === "auto_definition") {
+        const key = countKey(kind, "auto-definitions");
+        movedCounts.set(key, (movedCounts.get(key) ?? 0) + 1);
+        seen.add(path);
+      }
+    }
+    for (const key of new Set([...counted.keys(), ...movedCounts.keys()])) {
+      if ((counted.get(key) ?? 0) !== (movedCounts.get(key) ?? 0)) {
+        const [kind, directory] = key.split("\0");
+        findings.add({
+          check: "v2_enumeration",
+          path: directory,
+          expected: String(counted.get(key) ?? 0),
+          actual: String(movedCounts.get(key) ?? 0),
+          detail: `the v2 repository lists ${
+            counted.get(key) ?? 0
+          } ${kind} records here, the manifest moves ${
+            movedCounts.get(key) ?? 0
+          }`,
+        });
+      }
+    }
+    for (const [path, entry] of byPath) {
+      const kind = entry.moved?.kind;
+      if (kind === undefined || DATA_KINDS.has(kind) || seen.has(path)) {
+        continue;
+      }
+      findings.add({
+        check: "v2_enumeration",
+        path,
+        partition: entry.moved!.partition,
+        key: entry.moved!.key,
+        detail: `the manifest moves a ${kind} no v2 repository holds`,
+      });
+    }
+    durationsMs.v2_records = Math.round(now() - started);
+  }
+
+  return {
+    ok: findings.count === 0,
+    mismatches: findings.listed,
+    unlisted: findings.unlisted,
+    checked,
+    durationsMs,
+  };
+}
+
+function canonicalTags(tags: Readonly<Record<string, string>>): string {
+  return JSON.stringify(
+    Object.keys(tags).sort().map((key) => [key, tags[key]]),
+  );
+}

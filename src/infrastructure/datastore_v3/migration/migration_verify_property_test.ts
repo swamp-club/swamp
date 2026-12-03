@@ -1,0 +1,266 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { assert, assertEquals } from "@std/assert";
+import { join } from "@std/path";
+import { walk as walkFs } from "@std/fs";
+import fc from "fast-check";
+import { ChunkStore } from "../../../domain/datastore_v3/chunk_store.ts";
+import {
+  V2Manifest,
+  type V2ManifestEntry,
+} from "../../../domain/datastore_v3/migration/v2_manifest.ts";
+import { FileSystemStorage } from "../../persistence/fs_datastore_storage.ts";
+import { swampPath } from "../../persistence/paths.ts";
+import { SqliteCommitStore } from "../sqlite_commit_store.ts";
+import { verifyMigration } from "./migration_verify.ts";
+import { walkV2Datastore } from "./v2_filesystem_source.ts";
+import {
+  V2_RECORD_STEP_KINDS,
+  v2StoreFixture,
+  type V2StoreStep,
+} from "./v2_store_fixture.ts";
+import { buildV3Target } from "./v3_target_builder.ts";
+
+const arbStep: fc.Arbitrary<V2StoreStep> = fc.oneof(
+  {
+    weight: 6,
+    arbitrary: fc.record({
+      kind: fc.constant("save" as const),
+      model: fc.integer({ min: 0, max: 2 }),
+      name: fc.integer({ min: 0, max: 3 }),
+      bytes: fc.integer({ min: 1, max: 9000 }),
+      keep: fc.integer({ min: 1, max: 5 }),
+    }),
+  },
+  fc.record({
+    kind: fc.constant("append" as const),
+    model: fc.integer({ min: 0, max: 2 }),
+    name: fc.integer({ min: 0, max: 3 }),
+  }),
+  fc.record({
+    kind: fc.constant("delete_version" as const),
+    model: fc.integer({ min: 0, max: 2 }),
+    name: fc.integer({ min: 0, max: 3 }),
+    back: fc.integer({ min: 0, max: 2 }),
+  }),
+  fc.record({
+    kind: fc.constant("delete_name" as const),
+    model: fc.integer({ min: 0, max: 2 }),
+    name: fc.integer({ min: 0, max: 3 }),
+  }),
+  fc.record({
+    kind: fc.constant("gc" as const),
+    model: fc.integer({ min: 0, max: 2 }),
+  }),
+  {
+    weight: 4,
+    arbitrary: fc.oneof(
+      ...V2_RECORD_STEP_KINDS.map((kind) =>
+        fc.integer({ min: 0, max: 3 }).map((n) =>
+          ({
+            kind,
+            model: n,
+            workflow: n,
+            vault: n,
+            extension: n,
+          }) as unknown as V2StoreStep
+        )
+      ),
+    ),
+  },
+);
+
+type Mutation = "flip_raw_byte" | "delete_v2_version" | "drop_manifest_entry";
+
+async function migrateAndVerify(
+  steps: readonly V2StoreStep[],
+  mutation: Mutation | undefined,
+  pick: number,
+): Promise<{ ok: boolean; files: number; moved: number; detail: string }> {
+  await using store = await v2StoreFixture(steps);
+  const signal = AbortSignal.timeout(120_000);
+  const walk = await walkV2Datastore(store.datastoreRoot, {
+    catalogPath: swampPath(store.repoDir, "data", "_catalog.db"),
+    signal,
+  });
+  const staging = await Deno.makeTempDir({ prefix: "swamp-migrate-test-" });
+  await Deno.remove(staging);
+  try {
+    const built = await buildV3Target({
+      v2Root: store.datastoreRoot,
+      manifest: walk.manifest,
+      stagingDir: staging,
+      signal,
+    });
+    // a mutation targets a data raw where there is one, any moved record else
+    const dataRaws = walk.manifest.moved().filter((e) =>
+      e.moved!.kind === "data_raw"
+    );
+    const raws = dataRaws.length > 0 ? dataRaws : walk.manifest.moved();
+    let manifest = walk.manifest;
+    if (mutation !== undefined && raws.length > 0) {
+      const target = raws[pick % raws.length];
+      const path = join(store.datastoreRoot, ...target.path.split("/"));
+      if (mutation === "flip_raw_byte") {
+        const bytes = await Deno.readFile(path);
+        bytes[bytes.length - 1] ^= 0x01;
+        await Deno.writeFile(path, bytes);
+      } else if (mutation === "delete_v2_version") {
+        // a data version's directory, or a record's own file
+        await Deno.remove(
+          target.moved!.kind === "data_raw" ? join(path, "..") : path,
+          { recursive: true },
+        );
+      } else {
+        manifest = V2Manifest.fromEntries(
+          walk.manifest.entries().filter((e: V2ManifestEntry) =>
+            e.path !== target.path
+          ),
+        );
+      }
+    }
+    const commitStore = SqliteCommitStore.open(built.commitsDbPath);
+    try {
+      const verdict = await verifyMigration({
+        v2: {
+          repoDir: store.repoDir,
+          datastoreRoot: store.datastoreRoot,
+          namespace: "",
+        },
+        manifest,
+        v3: {
+          commitStore,
+          chunkStore: new ChunkStore(new FileSystemStorage(staging)),
+          namespace: "",
+        },
+        materialise: { scratchDir: join(staging, "materialised") },
+        signal,
+      });
+      return {
+        ok: verdict.ok,
+        files: verdict.checked["materialised.files"] ?? 0,
+        moved: raws.length,
+        detail: JSON.stringify(verdict.mismatches.slice(0, 3)),
+      };
+    } finally {
+      await commitStore.close();
+    }
+  } finally {
+    await Deno.remove(staging, { recursive: true }).catch(() => {});
+  }
+}
+
+Deno.test("verifyMigration (property): a migrated v2 store verifies, and a flipped byte, a deleted version or a dropped manifest entry is refused (swamp-club#5378)", async () => {
+  const coverage = {
+    passes: 0,
+    refusals: 0,
+    empty: 0,
+    materialised: 0,
+    records: 0,
+  };
+  await fc.assert(
+    fc.asyncProperty(
+      fc.array(arbStep, { minLength: 1, maxLength: 20 }),
+      fc.constantFrom<Mutation>(
+        "flip_raw_byte",
+        "delete_v2_version",
+        "drop_manifest_entry",
+      ),
+      fc.nat(),
+      async (steps, mutation, pick) => {
+        const clean = await migrateAndVerify(steps, undefined, pick);
+        assert(clean.ok, `a faithful migration refused: ${clean.detail}`);
+        coverage.passes++;
+        if (steps.some((s) => V2_RECORD_STEP_KINDS.includes(s.kind as never))) {
+          coverage.records++;
+        }
+        if (clean.files > 0) coverage.materialised++;
+        if (clean.moved === 0) {
+          coverage.empty++;
+          return;
+        }
+        const mutated = await migrateAndVerify(steps, mutation, pick);
+        assertEquals(mutated.ok, false, `${mutation} was not refused`);
+        coverage.refusals++;
+      },
+    ),
+    { numRuns: 30 },
+  );
+  console.error(`migration verify coverage: ${JSON.stringify(coverage)}`);
+});
+
+Deno.test("verifyMigration: a corrupted chunk behind a moved record is refused only by the materialised compare (swamp-club#5378)", async () => {
+  await using store = await v2StoreFixture([
+    { kind: "save", model: 0, name: 0, bytes: 9000, keep: 5 },
+  ]);
+  const signal = AbortSignal.timeout(120_000);
+  const walk = await walkV2Datastore(store.datastoreRoot, {
+    catalogPath: swampPath(store.repoDir, "data", "_catalog.db"),
+    signal,
+  });
+  const staging = await Deno.makeTempDir({ prefix: "swamp-migrate-test-" });
+  await Deno.remove(staging);
+  try {
+    const built = await buildV3Target({
+      v2Root: store.datastoreRoot,
+      manifest: walk.manifest,
+      stagingDir: staging,
+      signal,
+    });
+    let chunks = 0;
+    for await (
+      const entry of walkFs(join(staging, "_blobs"), { includeDirs: false })
+    ) {
+      const path = entry.path;
+      const bytes = await Deno.readFile(path);
+      bytes[0] ^= 0x01;
+      await Deno.writeFile(path, bytes);
+      chunks++;
+    }
+    assert(chunks > 0, "the 9000-byte version was stored as chunks");
+    const commitStore = SqliteCommitStore.open(built.commitsDbPath);
+    try {
+      const input = {
+        v2: {
+          repoDir: store.repoDir,
+          datastoreRoot: store.datastoreRoot,
+          namespace: "",
+        },
+        manifest: walk.manifest,
+        v3: {
+          commitStore,
+          chunkStore: new ChunkStore(new FileSystemStorage(staging)),
+          namespace: "",
+        },
+        signal,
+      };
+      assert((await verifyMigration(input)).ok, "the log itself is unchanged");
+      const verdict = await verifyMigration({
+        ...input,
+        materialise: { scratchDir: join(staging, "materialised") },
+      }).catch((error) => ({ ok: false, error }));
+      assertEquals(verdict.ok, false);
+    } finally {
+      await commitStore.close();
+    }
+  } finally {
+    await Deno.remove(staging, { recursive: true }).catch(() => {});
+  }
+});
