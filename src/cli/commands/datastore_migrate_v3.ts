@@ -41,10 +41,12 @@ import { swampPath } from "../../infrastructure/persistence/paths.ts";
 import { resolveDatastoreConfig } from "../resolve_datastore.ts";
 import {
   cutOverMigration,
+  MigrationRefusedError,
   type MigrationSetup,
   rehearseMigration,
   revertMigration,
 } from "../../infrastructure/datastore_v3/migration/migration_runner.ts";
+import { verifySwitchedMigration } from "../../infrastructure/datastore_v3/migration/migration_post_verify.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -121,6 +123,8 @@ function migrateCommand(action: MigrateV3Action) {
       "Freeze v2, copy what changed since the rehearsal, verify, and switch the repository to v3",
     revert:
       "Switch the repository back to the v2 datastore it was cut over from",
+    verify:
+      "Check the live v3 datastore against v2 as it was frozen at the cut-over",
   }[action];
   let command = new Command()
     .name(action)
@@ -134,7 +138,7 @@ function migrateCommand(action: MigrateV3Action) {
       "--repo-dir <dir:string>",
       "Repository directory (env: SWAMP_REPO_DIR)",
     );
-  if (action !== "revert") {
+  if (action !== "revert" && action !== "verify") {
     command = command.option(
       "--target <dir:string>",
       "New, empty directory for the v3 datastore, on the same filesystem as its staging copy",
@@ -144,8 +148,8 @@ function migrateCommand(action: MigrateV3Action) {
   return command
     .example(
       `${action[0].toUpperCase()}${action.slice(1)} the migration`,
-      action === "revert"
-        ? "swamp datastore migrate-v3 revert --run main"
+      action === "revert" || action === "verify"
+        ? `swamp datastore migrate-v3 ${action} --run main`
         : `swamp datastore migrate-v3 ${action} --target ../datastore-v3`,
     )
     .action(async function (options: AnyOptions) {
@@ -156,15 +160,41 @@ function migrateCommand(action: MigrateV3Action) {
       ]);
       const repoDir = resolve(resolveRepoDir(options.repoDir) ?? Deno.cwd());
       const runId = String(options.run);
-      const setup = action === "revert"
+      const setup = action === "revert" || action === "verify"
         ? undefined
         : await migrationSetup(repoDir, runId, options.target);
+      let verdict: { ok: boolean; refusal: string[] } | undefined;
       const deps: MigrateV3Deps = {
         rehearse: async (signal) => {
           const report = await rehearseMigration(setup!, { signal });
           return { ...report, targetPath: setup!.targetPath };
         },
         cutover: (signal) => cutOverMigration(setup!, { signal }),
+        verify: async (signal) => {
+          const result = await verifySwitchedMigration(repoDir, runId, signal);
+          verdict = {
+            ok: result.ok,
+            refusal: result.mismatches.map((m) =>
+              `${m.check}: ${m.detail}${
+                m.path ?? m.key ? ` (${m.path ?? m.key})` : ""
+              }`
+            ),
+          };
+          return {
+            runId,
+            targetPath: result.targetPath,
+            ok: result.ok,
+            mismatches: result.mismatches,
+            unlisted: result.unlisted,
+            notes: result.notes,
+            checked: result.checked,
+            durationsMs: result.durationsMs,
+            ...(result.switchCursor === undefined
+              ? {}
+              : { switchCursor: result.switchCursor }),
+            commitsAfterSwitch: result.commitsAfterSwitch,
+          };
+        },
         revert: async () => {
           const report = await revertMigration(repoDir, runId);
           return {
@@ -186,6 +216,12 @@ function migrateCommand(action: MigrateV3Action) {
         }),
         createDatastoreMigrateV3Renderer(cliCtx.outputMode).handlers(),
       );
+      if (verdict !== undefined && !verdict.ok) {
+        throw new MigrationRefusedError(
+          `The live v3 datastore does not hold what v2 held at the freeze (${verdict.refusal.length} mismatches).`,
+          verdict.refusal,
+        );
+      }
     });
 }
 
@@ -199,4 +235,5 @@ export const datastoreMigrateV3Command = new Command()
   })
   .command("rehearse", migrateCommand("rehearse"))
   .command("cutover", migrateCommand("cutover"))
-  .command("revert", migrateCommand("revert"));
+  .command("revert", migrateCommand("revert"))
+  .command("verify", migrateCommand("verify"));

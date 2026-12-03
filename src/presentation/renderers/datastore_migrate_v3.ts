@@ -43,6 +43,10 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
           case "revert":
             logger.info`Switching migration ${e.runId} back to v2`;
             break;
+          case "verify":
+            logger
+              .info`Verifying migration ${e.runId}: the live v3 datastore against v2 as it was frozen`;
+            break;
         }
       },
       completed: (e) => {
@@ -84,6 +88,34 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
                 .info`Records written in the checkout after the switch were set aside in ${data.v3SetAside}`;
             }
             break;
+          case "verify": {
+            const total = Object.values(data.durationsMs).reduce(
+              (sum, ms) => sum + ms,
+              0,
+            );
+            for (const mismatch of data.mismatches.slice(0, 20)) {
+              logger.error`${mismatch.check}: ${mismatch.detail} ${
+                mismatch.path ?? mismatch.key ?? ""
+              }`;
+            }
+            const more = data.mismatches.length - 20 + data.unlisted;
+            if (more > 0) logger.error`… and ${more} more mismatches`;
+            if (data.switchCursor === undefined) {
+              logger
+                .warn`The run recorded no switch point, so only what later writes can add or move is treated as theirs`;
+            }
+            if (data.notes.length > 0) {
+              logger
+                .info`${data.notes.length} differences come from ${data.commitsAfterSwitch} commits made after the switch`;
+            }
+            if (data.ok) {
+              logger
+                .info`v3 at ${data.targetPath} holds everything v2 held at the freeze; verified in ${
+                seconds(total)
+              }s`;
+            }
+            break;
+          }
         }
       },
       error: (e) => {

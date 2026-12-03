@@ -289,3 +289,67 @@ Deno.test("compareMigration: refuses a refusing exclusion and a moved entry with
     details.includes("a moved entry the migration never placed in a partition"),
   );
 });
+
+Deno.test("compareMigration after the switch: a change to a key a later commit touched is a note, any other refuses (swamp-club#5378)", async () => {
+  const touchedKeys = new Set([`${PARTITION}\0data/t/m1/a/latest`]);
+  const after = {
+    touchedKey: (partition: string, key: string) =>
+      touchedKeys.has(`${partition}\0${key}`),
+    touchedName: () => false,
+  };
+  const later = migrated();
+  (later.v3[0].records as Map<string, string>).set(
+    "data/t/m1/a/latest",
+    "latest-after-a-new-save",
+  );
+  const noted = await compareMigration(
+    portsOf(later),
+    AbortSignal.timeout(10_000),
+    undefined,
+    after,
+  );
+  assert(noted.ok, JSON.stringify(noted.mismatches));
+  assertEquals(noted.notes.length, 1);
+
+  const damaged = migrated();
+  (damaged.v3[0].records as Map<string, string>).set(
+    "data/t/m1/a/1/raw",
+    "changed",
+  );
+  const refused = await compareMigration(
+    portsOf(damaged),
+    AbortSignal.timeout(10_000),
+    undefined,
+    after,
+  );
+  assert(!refused.ok);
+});
+
+Deno.test("compareMigration after a switch with no recorded cursor: a new v3 record is a note, a changed moved record refuses (swamp-club#5378)", async () => {
+  const added = migrated();
+  (added.v3[0].records as Map<string, string>).set(
+    "data/t/m1/b/1/raw",
+    "written-after",
+  );
+  const noted = await compareMigration(
+    portsOf(added),
+    AbortSignal.timeout(10_000),
+    undefined,
+    "unknown",
+  );
+  assert(noted.ok, JSON.stringify(noted.mismatches));
+  assertEquals(noted.notes.length, 1);
+
+  const changed = migrated();
+  (changed.v3[0].records as Map<string, string>).set(
+    "data/t/m1/a/2/raw",
+    "changed",
+  );
+  const refused = await compareMigration(
+    portsOf(changed),
+    AbortSignal.timeout(10_000),
+    undefined,
+    "unknown",
+  );
+  assert(!refused.ok);
+});

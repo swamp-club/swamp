@@ -2197,9 +2197,11 @@ export {
   type MigrateV3Data,
   type MigrateV3Deps,
   type MigrateV3Event,
+  type MigrateV3Finding,
   type MigrateV3Input,
   type MigrateV3RehearseData,
   type MigrateV3RevertData,
+  type MigrateV3VerifyData,
 } from "./datastores/migrate_v3.ts";
 export {
   datastoreNamespaceSet,

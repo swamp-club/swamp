@@ -21,7 +21,7 @@ import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 
-export type MigrateV3Action = "rehearse" | "cutover" | "revert";
+export type MigrateV3Action = "rehearse" | "cutover" | "revert" | "verify";
 
 export interface MigrateV3Counts {
   readonly moved: Readonly<Record<string, number>>;
@@ -61,10 +61,37 @@ export interface MigrateV3RevertData {
   readonly v3SetAside?: string;
 }
 
+export interface MigrateV3Finding {
+  readonly check: string;
+  readonly detail: string;
+  readonly path?: string;
+  readonly partition?: string;
+  readonly key?: string;
+  readonly expected?: string;
+  readonly actual?: string;
+}
+
+export interface MigrateV3VerifyData {
+  readonly action: "verify";
+  readonly runId: string;
+  readonly targetPath: string;
+  readonly ok: boolean;
+  readonly mismatches: readonly MigrateV3Finding[];
+  /** mismatches past the list cap, counted only */
+  readonly unlisted: number;
+  /** differences writes made after the switch explain */
+  readonly notes: readonly MigrateV3Finding[];
+  readonly checked: Readonly<Record<string, number>>;
+  readonly durationsMs: Readonly<Record<string, number>>;
+  readonly switchCursor?: number;
+  readonly commitsAfterSwitch: number;
+}
+
 export type MigrateV3Data =
   | MigrateV3RehearseData
   | MigrateV3CutoverData
-  | MigrateV3RevertData;
+  | MigrateV3RevertData
+  | MigrateV3VerifyData;
 
 export type MigrateV3Event =
   | {
@@ -92,6 +119,9 @@ export interface MigrateV3Deps {
     signal: AbortSignal,
   ) => Promise<Omit<MigrateV3CutoverData, "action">>;
   readonly revert: () => Promise<Omit<MigrateV3RevertData, "action">>;
+  readonly verify: (
+    signal: AbortSignal,
+  ) => Promise<Omit<MigrateV3VerifyData, "action">>;
 }
 
 export async function* datastoreMigrateV3(
@@ -135,6 +165,15 @@ export async function* datastoreMigrateV3(
           yield {
             kind: "completed" as const,
             data: { action: "revert" as const, ...(await deps.revert()) },
+          };
+          return;
+        case "verify":
+          yield {
+            kind: "completed" as const,
+            data: {
+              action: "verify" as const,
+              ...(await deps.verify(ctx.signal)),
+            },
           };
           return;
       }

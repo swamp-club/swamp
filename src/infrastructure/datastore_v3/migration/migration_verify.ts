@@ -19,6 +19,7 @@
 
 import { join } from "@std/path";
 import {
+  type AfterSwitch,
   compareMigration,
   type MigrationVerdict,
 } from "../../../domain/datastore_v3/migration/migration_verifier.ts";
@@ -52,6 +53,8 @@ export interface MigrationVerifyInput {
   /** set in a rehearsal: catch up into this directory and compare trees */
   readonly materialise?: { readonly scratchDir: string };
   readonly signal: AbortSignal;
+  /** set after the switch: what later commits touched only shows as notes */
+  readonly afterSwitch?: AfterSwitch;
 }
 
 /** the migration's verdict on v2, its manifest and the v3 log it built */
@@ -70,25 +73,30 @@ export async function verifyMigration(
     const pending = v2PendingVersions(
       swampPath(input.v2.repoDir, "data", "_catalog.db"),
     );
-    const verdict = await compareMigration({
-      manifest: input.manifest,
-      v2Names: (signal) =>
-        v2NamesFromRepository(
-          repository,
-          input.v2.datastoreRoot,
-          pending,
-          signal,
-          (path) => input.manifest.get(path)?.fingerprint,
-        ),
-      v3Partitions: (signal) =>
-        v3PartitionsOf(input.v3.commitStore, input.v3.namespace, signal),
-      v2Records: (signal) =>
-        v2RecordsFromRepositories(
-          input.v2.repoDir,
-          input.v2.datastoreRoot,
-          signal,
-        ),
-    }, input.signal);
+    const verdict = await compareMigration(
+      {
+        manifest: input.manifest,
+        v2Names: (signal) =>
+          v2NamesFromRepository(
+            repository,
+            input.v2.datastoreRoot,
+            pending,
+            signal,
+            (path) => input.manifest.get(path)?.fingerprint,
+          ),
+        v3Partitions: (signal) =>
+          v3PartitionsOf(input.v3.commitStore, input.v3.namespace, signal),
+        v2Records: (signal) =>
+          v2RecordsFromRepositories(
+            input.v2.repoDir,
+            input.v2.datastoreRoot,
+            signal,
+          ),
+      },
+      input.signal,
+      undefined,
+      input.afterSwitch,
+    );
     if (input.materialise === undefined) return verdict;
     const started = performance.now();
     const materialised = await compareMaterialised(

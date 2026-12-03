@@ -111,6 +111,8 @@ export interface MigrationMismatch {
 export interface MigrationVerdict {
   readonly ok: boolean;
   readonly mismatches: MigrationMismatch[];
+  /** differences writes made after the switch explain; they never refuse */
+  readonly notes: MigrationMismatch[];
   /** mismatches past the cap, counted but not listed */
   readonly unlisted: number;
   readonly checked: Record<string, number>;
@@ -122,10 +124,61 @@ export const MISMATCH_LIST_CAP = 10_000;
 
 const DATA_KINDS = new Set(["data_raw", "data_metadata", "data_latest"]);
 
+/**
+ * what v3 commits made after the switch touched, for a verify of a switched
+ * datastore; "unknown" when the switch point was not recorded
+ */
+export type AfterSwitch =
+  | {
+    touchedKey(partition: string, key: string): boolean;
+    touchedName(partition: string, name: string): boolean;
+  }
+  | "unknown";
+
+/** a difference later writes would explain, and so only a note */
+function explainedAfterSwitch(
+  mismatch: MigrationMismatch,
+  after: AfterSwitch,
+): boolean {
+  if (mismatch.check !== "commit" && mismatch.check !== "catalog") {
+    return false;
+  }
+  const partition = mismatch.partition;
+  if (partition === undefined) return false;
+  if (after === "unknown") {
+    // without the switch point only what a later write can add or move is
+    // forgiven; a moved record missing or changed still refuses
+    return mismatch.detail === "a v3 record no manifest entry moved" ||
+      mismatch.detail === "the live versions differ from the moved ones" ||
+      mismatch.detail === "the latest version differs";
+  }
+  const key = mismatch.key ?? mismatch.path;
+  if (key !== undefined && after.touchedKey(partition, key)) return true;
+  const name = mismatch.check === "catalog"
+    ? nameOfDataKey(mismatch.path)
+    : mismatch.key;
+  return name !== undefined && after.touchedName(partition, name);
+}
+
+/** the data name in a data/<type...>/<model>/<name>/<version>/<leaf> key */
+function nameOfDataKey(key: string | undefined): string | undefined {
+  if (key === undefined) return undefined;
+  const segments = key.split("/");
+  return segments.length >= 5 ? segments[segments.length - 3] : undefined;
+}
+
 class Findings {
   readonly listed: MigrationMismatch[] = [];
+  readonly notes: MigrationMismatch[] = [];
   unlisted = 0;
+  constructor(private readonly after?: AfterSwitch) {}
   add(mismatch: MigrationMismatch): void {
+    if (
+      this.after !== undefined && explainedAfterSwitch(mismatch, this.after)
+    ) {
+      if (this.notes.length < MISMATCH_LIST_CAP) this.notes.push(mismatch);
+      return;
+    }
     if (this.listed.length < MISMATCH_LIST_CAP) this.listed.push(mismatch);
     else this.unlisted++;
   }
@@ -144,8 +197,9 @@ export async function compareMigration(
   ports: MigrationVerifierPorts,
   signal: AbortSignal,
   now: () => number = () => performance.now(),
+  afterSwitch?: AfterSwitch,
 ): Promise<MigrationVerdict> {
-  const findings = new Findings();
+  const findings = new Findings(afterSwitch);
   const checked: Record<string, number> = {};
   const durationsMs: Record<string, number> = {};
   const bump = (name: string, by = 1) => {
@@ -542,6 +596,7 @@ export async function compareMigration(
   return {
     ok: findings.count === 0,
     mismatches: findings.listed,
+    notes: findings.notes,
     unlisted: findings.unlisted,
     checked,
     durationsMs,
