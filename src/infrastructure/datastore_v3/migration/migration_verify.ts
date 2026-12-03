@@ -33,6 +33,7 @@ import {
   v2PendingVersions,
 } from "./v2_repository_enumerator.ts";
 import { v3PartitionsOf } from "./v3_target_inspector.ts";
+import { compareMaterialised } from "./materialised_compare.ts";
 
 export interface MigrationVerifyInput {
   /** read only through the v2 repositories */
@@ -82,13 +83,24 @@ export async function verifyMigration(
         v3PartitionsOf(input.v3.commitStore, input.v3.namespace, signal),
     }, input.signal);
     if (input.materialise === undefined) return verdict;
+    const started = performance.now();
+    const materialised = await compareMaterialised(
+      input.v3.commitStore,
+      input.v3.chunkStore,
+      input.v3.namespace,
+      input.manifest,
+      input.materialise.scratchDir,
+      input.signal,
+    );
     return {
       ...verdict,
-      ok: false,
-      mismatches: [...verdict.mismatches, {
-        check: "materialised",
-        detail: "the materialised compare is not built yet",
-      }],
+      ok: verdict.ok && materialised.mismatches.length === 0,
+      mismatches: [...verdict.mismatches, ...materialised.mismatches],
+      checked: { ...verdict.checked, "materialised.files": materialised.files },
+      durationsMs: {
+        ...verdict.durationsMs,
+        materialised: Math.round(performance.now() - started),
+      },
     };
   } finally {
     catalog.close();

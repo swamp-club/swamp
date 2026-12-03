@@ -19,6 +19,7 @@
 
 import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
+import { walk as walkFs } from "@std/fs";
 import fc from "fast-check";
 import { ChunkStore } from "../../../domain/datastore_v3/chunk_store.ts";
 import {
@@ -72,7 +73,7 @@ async function migrateAndVerify(
   steps: readonly V2StoreStep[],
   mutation: Mutation | undefined,
   pick: number,
-): Promise<{ ok: boolean; moved: number; detail: string }> {
+): Promise<{ ok: boolean; files: number; moved: number; detail: string }> {
   await using store = await v2StoreFixture(steps);
   const signal = AbortSignal.timeout(120_000);
   const walk = await walkV2Datastore(store.datastoreRoot, {
@@ -123,10 +124,12 @@ async function migrateAndVerify(
           chunkStore: new ChunkStore(new FileSystemStorage(staging)),
           namespace: "",
         },
+        materialise: { scratchDir: join(staging, "materialised") },
         signal,
       });
       return {
         ok: verdict.ok,
+        files: verdict.checked["materialised.files"] ?? 0,
         moved: raws.length,
         detail: JSON.stringify(verdict.mismatches.slice(0, 3)),
       };
@@ -139,7 +142,7 @@ async function migrateAndVerify(
 }
 
 Deno.test("verifyMigration (property): a migrated v2 store verifies, and a flipped byte, a deleted version or a dropped manifest entry is refused (swamp-club#5378)", async () => {
-  const coverage = { passes: 0, refusals: 0, empty: 0 };
+  const coverage = { passes: 0, refusals: 0, empty: 0, materialised: 0 };
   await fc.assert(
     fc.asyncProperty(
       fc.array(arbStep, { minLength: 1, maxLength: 20 }),
@@ -153,6 +156,7 @@ Deno.test("verifyMigration (property): a migrated v2 store verifies, and a flipp
         const clean = await migrateAndVerify(steps, undefined, pick);
         assert(clean.ok, `a faithful migration refused: ${clean.detail}`);
         coverage.passes++;
+        if (clean.files > 0) coverage.materialised++;
         if (clean.moved === 0) {
           coverage.empty++;
           return;
@@ -165,4 +169,63 @@ Deno.test("verifyMigration (property): a migrated v2 store verifies, and a flipp
     { numRuns: 30 },
   );
   console.error(`migration verify coverage: ${JSON.stringify(coverage)}`);
+});
+
+Deno.test("verifyMigration: a corrupted chunk behind a moved record is refused only by the materialised compare (swamp-club#5378)", async () => {
+  await using store = await v2StoreFixture([
+    { kind: "save", model: 0, name: 0, bytes: 9000, keep: 5 },
+  ]);
+  const signal = AbortSignal.timeout(120_000);
+  const walk = await walkV2Datastore(store.datastoreRoot, {
+    catalogPath: swampPath(store.repoDir, "data", "_catalog.db"),
+    signal,
+  });
+  const staging = await Deno.makeTempDir({ prefix: "swamp-migrate-test-" });
+  await Deno.remove(staging);
+  try {
+    const built = await buildV3Target({
+      v2Root: store.datastoreRoot,
+      manifest: walk.manifest,
+      stagingDir: staging,
+      signal,
+    });
+    let chunks = 0;
+    for await (
+      const entry of walkFs(join(staging, "_blobs"), { includeDirs: false })
+    ) {
+      const path = entry.path;
+      const bytes = await Deno.readFile(path);
+      bytes[0] ^= 0x01;
+      await Deno.writeFile(path, bytes);
+      chunks++;
+    }
+    assert(chunks > 0, "the 9000-byte version was stored as chunks");
+    const commitStore = SqliteCommitStore.open(built.commitsDbPath);
+    try {
+      const input = {
+        v2: {
+          repoDir: store.repoDir,
+          datastoreRoot: store.datastoreRoot,
+          namespace: "",
+        },
+        manifest: walk.manifest,
+        v3: {
+          commitStore,
+          chunkStore: new ChunkStore(new FileSystemStorage(staging)),
+          namespace: "",
+        },
+        signal,
+      };
+      assert((await verifyMigration(input)).ok, "the log itself is unchanged");
+      const verdict = await verifyMigration({
+        ...input,
+        materialise: { scratchDir: join(staging, "materialised") },
+      }).catch((error) => ({ ok: false, error }));
+      assertEquals(verdict.ok, false);
+    } finally {
+      await commitStore.close();
+    }
+  } finally {
+    await Deno.remove(staging, { recursive: true }).catch(() => {});
+  }
 });
