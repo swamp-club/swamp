@@ -209,6 +209,7 @@ reason, and never fails the search:
 | `managed_config` | Definitions live in the datastore's config folder   |
 | `unreadable`     | An I/O error, such as a permission error            |
 | `too_large`      | The workspace is over a scan limit                  |
+| `timed_out`      | The scan ran past the search's per-scan timeout     |
 
 An I/O error while reading a file, which `readDefinitionEntry` raises as a
 `UserError` today, stops that workspace's scan. The scan reports it as
@@ -235,10 +236,26 @@ this binary defines. Extension types have no `methods` in a result:
 ## Application service
 
 `crossWorkspaceBehaviorSearch` lives in `src/libswamp/workspace/`. It loads the
-registry read-only, so a first read adopts nothing and writes nothing. It scans
-the chosen workspaces with bounded parallelism. It emits `workspace_scanned`,
-`workspace_skipped` and `completed`. Results are sorted by workspace, then name,
-so their order does not depend on which scan finished first.
+registry read-only, so a first read adopts nothing and writes nothing. It
+searches every registered workspace or a list of names. A name that is invalid
+or not registered fails the search before any scan runs.
+
+It scans the chosen workspaces with bounded parallelism and puts a timeout
+around each scan, which covers the window between a file's stat and its open
+that Deno cannot close. A scan that times out is skipped as `timed_out`. The
+port has no such reason, because only the service imposes the timeout. Deno
+cannot cancel the blocked open, so the scan is abandoned, not awaited.
+
+It emits `workspace_scanned` with the workspace's broken-file count,
+`workspace_skipped` with the reason, and `completed`. `completed` also lists the
+scanned and skipped workspaces, so JSON output reports skips. Results are sorted
+by workspace, then name, then id, so their order does not depend on which scan
+finished first. A cancelled search yields `cancelled` rather than a partial
+list.
+
+Each result carries `trusted`, read from the registry's `trustedAt` at search
+time. `BehaviorSummary` carries no trust, because a workspace's trust changes
+without its files changing.
 
 In phase 1, current-repo search moves onto `matchBehavior` as well. Both
 `modelSearch` and serve's `handleModelSearch` apply it, serve after
