@@ -20,7 +20,6 @@
 import { ensureDir } from "@std/fs";
 import { join } from "@std/path";
 import { UserError } from "../../domain/errors.ts";
-import type { SwampError } from "../errors.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
 import { RepoService } from "../../domain/repo/repo_service.ts";
 import { FileLock } from "../../infrastructure/persistence/file_lock.ts";
@@ -36,6 +35,8 @@ import {
   workspacesRoot,
   type WorkspaceStoreDeps,
 } from "./workspace_store.ts";
+
+export { workspaceErrorEvent } from "./workspace_error_event.ts";
 
 export interface WorkspaceDeps extends WorkspaceStoreDeps {
   readonly enrolledTools: (path: string) => Promise<string[]>;
@@ -132,22 +133,6 @@ export async function summarizeWorkspace(
     imported: isImportedWorkspace(deps.dataDir, entry),
     folder,
   };
-}
-
-export function workspaceErrorEvent(
-  error: unknown,
-): { kind: "error"; error: SwampError } {
-  if (error instanceof UserError) {
-    return {
-      kind: "error",
-      error: {
-        code: error.code ?? "user_error",
-        message: error.message,
-        cause: error,
-      },
-    };
-  }
-  throw error;
 }
 
 export function workspaceNotFound(name: string): UserError {

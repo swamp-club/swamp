@@ -42,8 +42,17 @@ const FORBIDDEN = [
   "src/cli/repo_context.ts",
 ];
 
-async function forbiddenReached(entry: string): Promise<string[]> {
-  const closure = await staticImportClosure(entry);
+// Only what loads counts here: every libswamp generator names LibSwampContext
+// and SwampError, whose type-only imports reach these modules and load nothing.
+const SERVICE_MODULES = [
+  "src/libswamp/workspace/cross_workspace_search.ts",
+];
+
+async function forbiddenReached(
+  entry: string,
+  options: { runtimeOnly?: boolean } = {},
+): Promise<string[]> {
+  const closure = await staticImportClosure(entry, options);
   return FORBIDDEN.filter((module) => closure.has(module))
     .map((module) => `${entry} -> ${module}`);
 }
@@ -74,5 +83,34 @@ Deno.test("cross-workspace scan: the rule sees every module and catches one that
       `${entry} -> src/domain/extensions/extension_auto_resolver.ts`,
     ),
     "yaml_definition_repository.ts reaches the auto-resolver, so the check must report it",
+  );
+});
+
+Deno.test("cross-workspace search: the service never loads the extension loader, the datastore resolver or repo context", async () => {
+  const reaching: string[] = [];
+  for (const entry of SERVICE_MODULES) {
+    reaching.push(...await forbiddenReached(entry, { runtimeOnly: true }));
+  }
+  assertPinnedSet(
+    reaching,
+    [],
+    "cross-workspace search modules whose runtime import closure reaches an extension loader, registry, datastore resolver or repo context",
+    "The search reaches another workspace only through WorkspaceBehaviorSource;\n" +
+      "loading that workspace's extensions, datastore or repo context would run\n" +
+      "its code. Move what the service needs out of the module that pulls these in.",
+  );
+});
+
+Deno.test("cross-workspace search: the runtime rule sees the service and catches a module that loads the auto-resolver", async () => {
+  for (const module of SERVICE_MODULES) {
+    const stat = await Deno.stat(join(ROOT, module));
+    assert(stat.isFile, `${module} exists`);
+  }
+  const entry = "src/cli/direct_type_resolver.ts";
+  assert(
+    (await forbiddenReached(entry, { runtimeOnly: true })).includes(
+      `${entry} -> src/domain/extensions/extension_auto_resolver.ts`,
+    ),
+    "direct_type_resolver.ts loads the auto-resolver, so the runtime check must report it",
   );
 });

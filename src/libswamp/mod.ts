@@ -2335,6 +2335,20 @@ export {
 } from "./workspace/deps.ts";
 export { createCurrentWorkspaceLookup } from "./workspace/current_workspace.ts";
 export {
+  createCrossWorkspaceSearchDeps,
+  type CrossWorkspaceBehaviorResult,
+  crossWorkspaceBehaviorSearch,
+  type CrossWorkspaceScanned,
+  type CrossWorkspaceSearchData,
+  type CrossWorkspaceSearchDeps,
+  type CrossWorkspaceSearchEvent,
+  type CrossWorkspaceSearchInput,
+  type CrossWorkspaceSkipped,
+  type CrossWorkspaceSkipReason,
+  DEFAULT_CROSS_WORKSPACE_SCAN_CONCURRENCY,
+  DEFAULT_CROSS_WORKSPACE_SCAN_TIMEOUT_MS,
+} from "./workspace/cross_workspace_search.ts";
+export {
   workspaceGet,
   type WorkspaceGetData,
   type WorkspaceGetEvent,
