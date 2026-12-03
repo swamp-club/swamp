@@ -35,9 +35,18 @@ export class FreezeRefusedError extends UserError {
   }
 }
 
-const SWAMP_ARGS =
-  /(^|[\/\s])swamp(\s|$)|[\/\s]main\.ts(\s|$)|swamp_serve|serve_workspace/;
 const NOT_A_WRITER = /telemetry_sender/;
+
+/**
+ * by the executable, not the text of its arguments: a shell whose script
+ * mentions swamp is not a writer, and the swamp it starts is its own row
+ */
+function isSwampProcess(args: string): boolean {
+  const argv0 = args.split(/\s+/)[0] ?? "";
+  const name = argv0.slice(argv0.lastIndexOf("/") + 1);
+  if (name.startsWith("swamp")) return true;
+  return name === "deno" && /\s\S*main\.ts(\s|$)/.test(args);
+}
 
 export function parseProcessTable(output: string): ProcessRow[] {
   const rows: ProcessRow[] = [];
@@ -82,7 +91,7 @@ export function otherSwampProcesses(
     }
   }
   return rows.filter((row) =>
-    !mine.has(row.pid) && SWAMP_ARGS.test(row.args) &&
+    !mine.has(row.pid) && isSwampProcess(row.args) &&
     !NOT_A_WRITER.test(row.args)
   );
 }
