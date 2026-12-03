@@ -962,6 +962,7 @@ Deno.test("runAuthGate: a signin token signed by a key cached in auth_verified.j
   let forger: TestSigningKey | undefined;
   await withHarness(
     async (h) => {
+      // the file proof is only there to cache the forger's key
       const minted = await mintTestProof(forger!, "some_other_key", {
         iat: NOW - DAY,
       });

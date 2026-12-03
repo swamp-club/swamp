@@ -31,9 +31,8 @@ export interface PinnedPublicKey {
   readonly key: string;
 }
 
-// the only keys a proof may be signed by. Rotate by adding the new key in one
-// release and removing the old one in a later release, after swamp-club has
-// switched to the new key and the overlap period has passed
+// the only keys a proof may be signed by; pin a new key in a release before
+// swamp-club signs with it
 export const PINNED_PUBLIC_KEYS: readonly PinnedPublicKey[] = [
   {
     kid: "6aab0d1b1c656c22adc781d5",

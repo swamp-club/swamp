@@ -355,7 +355,8 @@ carries is refused. Keys whoami returns in `publicKeys` are cached in
 `auth_verified.json` but never decide trust: a key read from a file the user
 can write would let anyone with that file mint a proof. `alg` leaves room for a
 post-quantum key. A pinned key whose `alg` this build cannot verify never
-matches, and the other pinned keys are still tried.
+matches, so a proof naming its `kid` is refused; proofs naming another pinned
+key are unaffected.
 
 Because trust ships in the binary, a new key reaches users only through a
 release, and it must be pinned before swamp-club signs with it.

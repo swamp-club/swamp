@@ -355,7 +355,7 @@ Deno.test("verifyProof: once a key is removed its proofs are refused", async () 
   assertEquals(result, { valid: false, reason: "no pinned key for kid" });
 });
 
-Deno.test("verifyProof: a trusted key of an unknown algorithm never matches, and the others still verify", async () => {
+Deno.test("verifyProof: a trusted key of an unknown algorithm never matches, and leaves other pinned keys usable", async () => {
   const keys = await generateTestKeyPair();
   const { proofJson, signatureB64 } = await signedProof(keys);
   // as a binary older than a new algorithm would see a key using it

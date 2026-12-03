@@ -126,8 +126,7 @@ async function signatureMatches(
   data: Uint8Array,
   signatureB64: string,
 ): Promise<boolean> {
-  // a key whose algorithm this build cannot verify never matches, and the
-  // other trusted keys are still tried
+  // an algorithm this build cannot verify never matches
   if (trusted.alg !== "Ed25519") return false;
   try {
     const cryptoKey = await crypto.subtle.importKey(
