@@ -91,18 +91,31 @@ try {
       console.log(`PLAN ${plan}`);
     }
     const started = performance.now();
+    // in one transaction per 500 removals, as a catch-up page applies them
+    let pending: [number, number][] = [];
+    const flush = () => {
+      const batch = pending;
+      pending = [];
+      store.applyInTransaction((writer) => {
+        for (const [n, v] of batch) {
+          writer.removeVersion(
+            "",
+            "bench-model",
+            "model-001",
+            `name-${n}`,
+            v,
+            computeLatestFlags,
+          );
+        }
+      });
+    };
     for (let v = 1; v <= REMOVED; v++) {
       for (let n = 0; n < NAMES; n++) {
-        store.removeVersion(
-          "",
-          "bench-model",
-          "model-001",
-          `name-${n}`,
-          v,
-          computeLatestFlags,
-        );
+        pending.push([n, v]);
+        if (pending.length >= 500) flush();
       }
     }
+    if (pending.length > 0) flush();
     const ms = performance.now() - started;
     console.log(
       `REMOVALS names=${NAMES} versions=${VERSIONS} removed=${
