@@ -65,7 +65,8 @@ export type V2RecordView =
     readonly kind: string;
     readonly directory: string;
     readonly count: number;
-  };
+  }
+  | { readonly kind: string; readonly failure: string };
 
 /** one v3 partition as the built commit log holds it */
 export interface V3PartitionView {
@@ -446,6 +447,14 @@ export async function compareMigration(
     for await (const record of ports.v2Records(signal)) {
       signal.throwIfAborted();
       bump(`v2.records.${record.kind}`);
+      if ("failure" in record) {
+        findings.add({
+          check: "v2_enumeration",
+          detail:
+            `the v2 ${record.kind} repository could not list its records: ${record.failure}`,
+        });
+        continue;
+      }
       if ("count" in record) {
         counted.set(countKey(record.kind, record.directory), record.count);
         continue;

@@ -31,7 +31,11 @@ import { swampPath } from "../../persistence/paths.ts";
 import { SqliteCommitStore } from "../sqlite_commit_store.ts";
 import { verifyMigration } from "./migration_verify.ts";
 import { walkV2Datastore } from "./v2_filesystem_source.ts";
-import { v2StoreFixture, type V2StoreStep } from "./v2_store_fixture.ts";
+import {
+  V2_RECORD_STEP_KINDS,
+  v2StoreFixture,
+  type V2StoreStep,
+} from "./v2_store_fixture.ts";
 import { buildV3Target } from "./v3_target_builder.ts";
 
 const arbStep: fc.Arbitrary<V2StoreStep> = fc.oneof(
@@ -65,6 +69,22 @@ const arbStep: fc.Arbitrary<V2StoreStep> = fc.oneof(
     kind: fc.constant("gc" as const),
     model: fc.integer({ min: 0, max: 2 }),
   }),
+  {
+    weight: 4,
+    arbitrary: fc.oneof(
+      ...V2_RECORD_STEP_KINDS.map((kind) =>
+        fc.integer({ min: 0, max: 3 }).map((n) =>
+          ({
+            kind,
+            model: n,
+            workflow: n,
+            vault: n,
+            extension: n,
+          }) as unknown as V2StoreStep
+        )
+      ),
+    ),
+  },
 );
 
 type Mutation = "flip_raw_byte" | "delete_v2_version" | "drop_manifest_entry";
@@ -89,9 +109,11 @@ async function migrateAndVerify(
       stagingDir: staging,
       signal,
     });
-    const raws = walk.manifest.moved().filter((e) =>
+    // a mutation targets a data raw where there is one, any moved record else
+    const dataRaws = walk.manifest.moved().filter((e) =>
       e.moved!.kind === "data_raw"
     );
+    const raws = dataRaws.length > 0 ? dataRaws : walk.manifest.moved();
     let manifest = walk.manifest;
     if (mutation !== undefined && raws.length > 0) {
       const target = raws[pick % raws.length];
@@ -101,7 +123,11 @@ async function migrateAndVerify(
         bytes[bytes.length - 1] ^= 0x01;
         await Deno.writeFile(path, bytes);
       } else if (mutation === "delete_v2_version") {
-        await Deno.remove(join(path, ".."), { recursive: true });
+        // a data version's directory, or a record's own file
+        await Deno.remove(
+          target.moved!.kind === "data_raw" ? join(path, "..") : path,
+          { recursive: true },
+        );
       } else {
         manifest = V2Manifest.fromEntries(
           walk.manifest.entries().filter((e: V2ManifestEntry) =>
@@ -142,7 +168,13 @@ async function migrateAndVerify(
 }
 
 Deno.test("verifyMigration (property): a migrated v2 store verifies, and a flipped byte, a deleted version or a dropped manifest entry is refused (swamp-club#5378)", async () => {
-  const coverage = { passes: 0, refusals: 0, empty: 0, materialised: 0 };
+  const coverage = {
+    passes: 0,
+    refusals: 0,
+    empty: 0,
+    materialised: 0,
+    records: 0,
+  };
   await fc.assert(
     fc.asyncProperty(
       fc.array(arbStep, { minLength: 1, maxLength: 20 }),
@@ -156,6 +188,9 @@ Deno.test("verifyMigration (property): a migrated v2 store verifies, and a flipp
         const clean = await migrateAndVerify(steps, undefined, pick);
         assert(clean.ok, `a faithful migration refused: ${clean.detail}`);
         coverage.passes++;
+        if (steps.some((s) => V2_RECORD_STEP_KINDS.includes(s.kind as never))) {
+          coverage.records++;
+        }
         if (clean.files > 0) coverage.materialised++;
         if (clean.moved === 0) {
           coverage.empty++;

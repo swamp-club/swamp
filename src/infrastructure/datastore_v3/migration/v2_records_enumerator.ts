@@ -18,6 +18,8 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { createHash } from "node:crypto";
+import { walk } from "@std/fs";
+import { ModelType } from "../../../domain/models/model_type.ts";
 import { join, relative, SEPARATOR } from "@std/path";
 import type { V2RecordView } from "../../../domain/datastore_v3/migration/migration_verifier.ts";
 import { YamlDefinitionRepository } from "../../persistence/yaml_definition_repository.ts";
@@ -43,7 +45,32 @@ async function sha256Of(path: string): Promise<string | undefined> {
  * every non-data record v2 holds, as its own repository lists it: by path and
  * bytes where the repository names the file, by count where it only lists
  */
+/**
+ * every non-data record v2 holds, as its own repository lists it: by path and
+ * bytes where the repository names the file, by count where it only lists; a
+ * repository that cannot read its records is reported, never skipped
+ */
 export async function* v2RecordsFromRepositories(
+  repoDir: string,
+  datastoreRoot: string,
+  signal: AbortSignal,
+): AsyncIterable<V2RecordView> {
+  let kind = "output";
+  try {
+    for await (const record of recordsOf(repoDir, datastoreRoot, signal)) {
+      kind = record.kind;
+      yield record;
+    }
+  } catch (error) {
+    if (signal.aborted) throw error;
+    yield {
+      kind,
+      failure: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+async function* recordsOf(
   repoDir: string,
   datastoreRoot: string,
   signal: AbortSignal,
@@ -63,8 +90,36 @@ export async function* v2RecordsFromRepositories(
     repoDir,
     join(datastoreRoot, "outputs"),
   );
-  for (const { output, type, method } of await outputs.findAllGlobal(signal)) {
-    yield await record("output", outputs.getPath(type, method, output));
+  // findAllGlobal lists only the types the model registry has loaded, so an
+  // uninstalled extension's outputs would drop out: list every type directory
+  const outputsRoot = join(datastoreRoot, "outputs");
+  const outputTypes = new Set<string>();
+  try {
+    for await (
+      const file of walk(outputsRoot, { includeDirs: false, exts: [".yaml"] })
+    ) {
+      const segments = relative(outputsRoot, file.path).split(SEPARATOR);
+      if (segments.length >= 3) {
+        outputTypes.add(segments.slice(0, -2).join("/"));
+      }
+    }
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  }
+  for (const name of [...outputTypes].sort()) {
+    signal.throwIfAborted();
+    let type: ModelType;
+    try {
+      type = ModelType.create(name);
+    } catch {
+      continue;
+    }
+    for (const output of await outputs.findAll(type)) {
+      yield await record(
+        "output",
+        outputs.getPath(type, output.methodName, output),
+      );
+    }
   }
 
   const runs = new YamlWorkflowRunRepository(
