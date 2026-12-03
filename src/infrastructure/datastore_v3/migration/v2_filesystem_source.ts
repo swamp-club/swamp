@@ -1,0 +1,339 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { join } from "@std/path";
+import { parse as parseYaml } from "@std/yaml";
+import { DatabaseSync } from "node:sqlite";
+import { DataMetadataSchema } from "../../../domain/data/data_metadata.ts";
+import { sha256Hex } from "../../persistence/config_staging.ts";
+import { ModelType } from "../../../domain/models/model_type.ts";
+import { partitionOf } from "../../../domain/datastore_v3/partition_key.ts";
+import {
+  classifyV2Path,
+  type V2DataCoordinates,
+  type V2ExclusionReason,
+  V2Manifest,
+  type V2ManifestEntry,
+  type V2MovedKind,
+} from "../../../domain/datastore_v3/migration/v2_manifest.ts";
+
+/** small files are always re-read: hashing them costs less than trusting a stat */
+const ALWAYS_REHASH_BYTES = 64 * 1024;
+/** coarse-timestamp filesystems (FAT, SMB) can hide a same-size rewrite this long */
+const MTIME_GRANULARITY_MS = 2_000;
+const HASH_CONCURRENCY = 16;
+
+export interface WalkV2Options {
+  /** the last walk of the same store, whose hashes are reused when unchanged */
+  readonly previous?: {
+    readonly manifest: V2Manifest;
+    readonly takenAtMs: number;
+  };
+  /** the v2 catalog, read for versions a deferred write has not promoted */
+  readonly catalogPath?: string;
+  /** data names an operator chose not to move, as type/modelId/name */
+  readonly excludeNames?: ReadonlySet<string>;
+  readonly signal?: AbortSignal;
+}
+
+export interface V2Walk {
+  readonly manifest: V2Manifest;
+  readonly takenAtMs: number;
+  readonly filesRead: number;
+  readonly bytesRead: number;
+}
+
+interface Listed {
+  readonly path: string;
+  readonly info: Deno.FileInfo;
+}
+
+async function* list(
+  root: string,
+  dir: string,
+  signal?: AbortSignal,
+): AsyncGenerator<Listed> {
+  let entries: Deno.DirEntry[];
+  try {
+    entries = await Array.fromAsync(Deno.readDir(join(root, dir)));
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return;
+    throw error;
+  }
+  for (const entry of entries) {
+    signal?.throwIfAborted();
+    const path = dir === "" ? entry.name : `${dir}/${entry.name}`;
+    if (entry.isDirectory) {
+      yield* list(root, path, signal);
+      continue;
+    }
+    yield { path, info: await Deno.lstat(join(root, path)) };
+  }
+}
+
+function fingerprintOf(info: Deno.FileInfo) {
+  return {
+    size: info.size,
+    mtimeMs: info.mtime?.getTime() ?? 0,
+    ...(info.ctime ? { ctimeMs: info.ctime.getTime() } : {}),
+    ...(info.ino !== null ? { ino: info.ino } : {}),
+  };
+}
+
+function nameKey(data: V2DataCoordinates): string {
+  return `${data.type}/${data.modelId}/${data.name}`;
+}
+
+function versionKey(data: V2DataCoordinates): string {
+  return `${nameKey(data)}/${data.version}`;
+}
+
+function pendingVersions(catalogPath: string | undefined): Set<string> {
+  const pending = new Set<string>();
+  if (catalogPath === undefined) return pending;
+  let db: DatabaseSync;
+  try {
+    db = new DatabaseSync(catalogPath, { readOnly: true });
+  } catch {
+    return pending;
+  }
+  try {
+    const rows = db.prepare(
+      "SELECT type_normalized, model_id, data_name, version FROM catalog WHERE is_pending = 1",
+    ).all() as {
+      type_normalized: string;
+      model_id: string;
+      data_name: string;
+      version: number;
+    }[];
+    for (const row of rows) {
+      pending.add(
+        `${row.type_normalized}/${row.model_id.toLowerCase()}/${row.data_name}/${row.version}`,
+      );
+    }
+  } catch {
+    // a catalog that predates is_pending holds no pending versions
+  } finally {
+    db.close();
+  }
+  return pending;
+}
+
+function partitionFor(
+  kind: V2MovedKind,
+  path: string,
+  data: V2DataCoordinates | undefined,
+): string | undefined {
+  try {
+    if (data !== undefined) {
+      return partitionOf({
+        kind: "model",
+        type: ModelType.create(data.type),
+        id: data.modelId,
+      }).toString();
+    }
+    const segments = path.split("/");
+    if (kind === "output") {
+      const file = segments[segments.length - 1];
+      const modelId = file.slice(0, 36);
+      const type = segments.slice(1, -2).join("/");
+      return partitionOf({
+        kind: "model",
+        type: ModelType.create(type),
+        id: modelId,
+      }).toString();
+    }
+    if (kind === "run_record" || kind === "run_start") {
+      const workflowId = segments[1];
+      const runId = kind === "run_record"
+        ? segments[2].slice("workflow-run-".length, -".yaml".length)
+        : segments[3];
+      return partitionOf({ kind: "run", workflowId, runId }).toString();
+    }
+  } catch {
+    // a path whose ids do not parse is left for the mapping to refuse
+  }
+  return undefined;
+}
+
+async function sha256Of(
+  path: string,
+): Promise<{ sha256: string; bytes: number }> {
+  const bytes = await Deno.readFile(path);
+  return { sha256: await sha256Hex(bytes), bytes: bytes.length };
+}
+
+async function linkOrText(
+  path: string,
+  info: Deno.FileInfo,
+): Promise<Uint8Array> {
+  if (info.isSymlink) {
+    return new TextEncoder().encode(await Deno.readLink(path));
+  }
+  return await Deno.readFile(path);
+}
+
+function legacyMetadataReason(bytes: Uint8Array): string | undefined {
+  try {
+    const parsed = parseYaml(new TextDecoder().decode(bytes));
+    const result = DataMetadataSchema.safeParse(parsed);
+    return result.success ? undefined : result.error.issues
+      .map((issue) => `${issue.path.join(".")}: ${issue.message}`)
+      .join("; ");
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
+/**
+ * lists the v2 datastore by lstat, classifies every file, and reads only what
+ * is new, changed, small or too recent to trust a stat for
+ */
+export async function walkV2Datastore(
+  root: string,
+  options: WalkV2Options = {},
+): Promise<V2Walk> {
+  const takenAtMs = Date.now();
+  const previous = options.previous;
+  const pending = pendingVersions(options.catalogPath);
+  const listed: Listed[] = [];
+  for await (const item of list(root, "", options.signal)) listed.push(item);
+
+  const versions = new Map<string, Set<"raw" | "metadata.yaml">>();
+  const classified = listed.map(({ path, info }) => {
+    const c = classifyV2Path(path);
+    if ("moved" in c && c.data?.version !== undefined) {
+      const files = versions.get(versionKey(c.data)) ?? new Set();
+      files.add(c.moved.kind === "data_raw" ? "raw" : "metadata.yaml");
+      versions.set(versionKey(c.data), files);
+    }
+    return { path, info, c };
+  });
+
+  let filesRead = 0;
+  let bytesRead = 0;
+  const entries: V2ManifestEntry[] = new Array(classified.length);
+  const legacyNames = new Map<string, string>();
+  let next = 0;
+  const work = async () => {
+    while (next < classified.length) {
+      const at = next++;
+      const { path, info, c } = classified[at];
+      options.signal?.throwIfAborted();
+      const fingerprint = fingerprintOf(info);
+      const data = c.data;
+      const exclude = (reason: V2ExclusionReason, detail?: string) => {
+        entries[at] = {
+          path,
+          excluded: detail === undefined ? { reason } : { reason, detail },
+          fingerprint,
+          ...(data !== undefined ? { data } : {}),
+        };
+      };
+      if ("excluded" in c) {
+        exclude(c.excluded.reason, c.excluded.detail);
+        continue;
+      }
+      if (data !== undefined && options.excludeNames?.has(nameKey(data))) {
+        exclude("excluded_by_operator");
+        continue;
+      }
+      if (data?.version !== undefined) {
+        if (pending.has(versionKey(data))) {
+          exclude("pending_version");
+          continue;
+        }
+        if ((versions.get(versionKey(data))?.size ?? 0) < 2) {
+          exclude("incomplete_version");
+          continue;
+        }
+      }
+      const before = previous?.manifest.get(path);
+      const trusted = before?.sha256 !== undefined &&
+        before.moved !== undefined &&
+        info.size > ALWAYS_REHASH_BYTES &&
+        JSON.stringify(before.fingerprint) === JSON.stringify(fingerprint) &&
+        previous !== undefined &&
+        Math.abs(fingerprint.mtimeMs - previous.takenAtMs) >
+          MTIME_GRANULARITY_MS;
+      let sha256: string;
+      if (trusted) {
+        sha256 = before!.sha256!;
+      } else {
+        const full = join(root, path);
+        if (
+          c.moved.kind === "data_latest" || c.moved.kind === "data_metadata"
+        ) {
+          const bytes = await linkOrText(full, info);
+          sha256 = await sha256Hex(bytes);
+          bytesRead += bytes.length;
+          if (c.moved.kind === "data_metadata") {
+            const reason = legacyMetadataReason(bytes);
+            if (reason !== undefined && data !== undefined) {
+              legacyNames.set(versionKey(data), reason);
+            }
+          }
+        } else {
+          const read = await sha256Of(full);
+          sha256 = read.sha256;
+          bytesRead += read.bytes;
+        }
+        filesRead++;
+      }
+      const partition = partitionFor(c.moved.kind, path, data);
+      entries[at] = {
+        path,
+        moved: {
+          kind: c.moved.kind,
+          key: path,
+          ...(partition !== undefined ? { partition } : {}),
+        },
+        fingerprint,
+        sha256,
+        ...(data !== undefined ? { data } : {}),
+      };
+    }
+  };
+  await Promise.all(Array.from({ length: HASH_CONCURRENCY }, work));
+
+  // a version whose metadata the schema refuses is excluded whole, raw too
+  const result = entries.map((entry) => {
+    if (
+      entry.data?.version !== undefined && entry.moved !== undefined &&
+      legacyNames.has(versionKey(entry.data))
+    ) {
+      return {
+        path: entry.path,
+        excluded: {
+          reason: "legacy_metadata" as const,
+          detail: legacyNames.get(versionKey(entry.data)),
+        },
+        fingerprint: entry.fingerprint,
+        data: entry.data,
+      };
+    }
+    return entry;
+  });
+  return {
+    manifest: V2Manifest.fromEntries(result),
+    takenAtMs,
+    filesRead,
+    bytesRead,
+  };
+}
