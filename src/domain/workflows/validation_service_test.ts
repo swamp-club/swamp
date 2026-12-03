@@ -1957,6 +1957,89 @@ Deno.test("validateStepInputs: direct-execution step with globalArgs satisfying 
   assertEquals(inputResult?.passed, true);
 });
 
+function directStepWorkflow(
+  modelName: string,
+  inputs: Record<string, unknown>,
+  workflowInputs?: Workflow["inputs"],
+): Workflow {
+  return Workflow.create({
+    name: "test",
+    inputs: workflowInputs,
+    jobs: [Job.create({
+      name: "job1",
+      steps: [Step.create({
+        name: "step1",
+        task: StepTask.directExecution(
+          "@swamp/test/model",
+          modelName,
+          "create",
+          inputs,
+        ),
+      })],
+    })],
+  });
+}
+
+Deno.test("validateStepInputs: a direct-execution step counts what its adopted instance supplies", async () => {
+  const svc = new DefaultWorkflowValidationService(mockResolverWithType({
+    "type:@swamp/test/model.create": {
+      status: "resolved",
+      requiredArgs: ["name", "clientId"],
+      instanceProvidedArgs: ["clientId"],
+    },
+  }));
+  const results = await svc.validate(
+    directStepWorkflow("my-instance", { name: "n" }),
+  );
+  const inputResult = results.find((r) => r.name.includes("Step inputs"));
+  assertEquals(inputResult?.passed, true, inputResult?.error);
+});
+
+Deno.test("validateStepInputs: a direct-execution step naming an instance of another type fails", async () => {
+  const svc = new DefaultWorkflowValidationService(mockResolverWithType({
+    "type:@swamp/test/model.create": {
+      status: "type_mismatch",
+      modelType: "@swamp/test/model",
+      message: "Definition 'my-instance' exists with type 'x/y'",
+    },
+  }));
+  const results = await svc.validate(directStepWorkflow("my-instance", {}));
+  const inputResult = results.find((r) => r.name.includes("Step inputs"));
+  assertEquals(inputResult?.passed, false);
+  assertEquals(
+    inputResult?.error,
+    "Definition 'my-instance' exists with type 'x/y'. " +
+      "Delete the existing definition or use a different name",
+  );
+});
+
+Deno.test("validateStepInputs: a direct-execution step named by an input resolves at its default, else by the expression", async () => {
+  const asked: string[] = [];
+  const svc = new DefaultWorkflowValidationService({
+    resolve(modelIdOrName, _methodName, _modelType, step) {
+      asked.push(`${modelIdOrName}:${JSON.stringify(step?.inputs)}`);
+      return Promise.resolve({
+        status: "resolved" as const,
+        requiredArgs: [],
+      });
+    },
+  });
+  await svc.validate(directStepWorkflow(
+    "${{ inputs.target }}",
+    { name: "n" },
+    { properties: { target: { type: "string", default: "yt" } } },
+  ));
+  await svc.validate(directStepWorkflow(
+    "${{ inputs.target }}",
+    { name: "n" },
+    { properties: { target: { type: "string" } } },
+  ));
+  assertEquals(asked, [
+    'yt:{"name":"n"}',
+    '${{ inputs.target }}:{"name":"n"}',
+  ]);
+});
+
 Deno.test("validateStepInputs: direct-execution step with CEL expression in globalArgs passes", async () => {
   const resolver = mockResolverWithType({
     "type:@swamp/test/model.create": {

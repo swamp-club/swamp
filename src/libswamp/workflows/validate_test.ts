@@ -959,58 +959,302 @@ Deno.test("createWorkflowValidateDeps: a step may omit a preprocess argument tha
 });
 
 Deno.test("createWorkflowValidateDeps: a type-referenced step's global arguments are required by what they fail to parse without (swamp-club#3873)", async () => {
-  const modelType = ModelType.create(
-    `@test-3873/globals-${crypto.randomUUID().slice(0, 8)}`,
-  );
-  modelRegistry.register({
-    type: modelType,
-    version: "2026.10.23.1",
-    globalArguments: z.object({
-      region: z.string(),
-      verbose: z.preprocess((v) => v === true, z.boolean()),
-    }),
-    resources: {},
-    methods: {
-      run: {
-        description: "Takes nothing of its own",
-        arguments: z.object({}),
-        execute: () => Promise.resolve({}),
+  const dir = await Deno.makeTempDir({ prefix: "swamp-test-" });
+  try {
+    const modelType = ModelType.create(
+      `@test-3873/globals-${crypto.randomUUID().slice(0, 8)}`,
+    );
+    modelRegistry.register({
+      type: modelType,
+      version: "2026.10.23.1",
+      globalArguments: z.object({
+        region: z.string(),
+        verbose: z.preprocess((v) => v === true, z.boolean()),
+      }),
+      resources: {},
+      methods: {
+        run: {
+          description: "Takes nothing of its own",
+          arguments: z.object({}),
+          execute: () => Promise.resolve({}),
+        },
       },
-    },
-  });
-  const deps = createWorkflowValidateDeps(
-    {} as WorkflowRepository,
-    {} as YamlDefinitionRepository,
-  );
-  const stepInputs = async (globalArgs: Record<string, unknown>) => {
-    const results = await deps.validate(Workflow.create({
-      name: "wf",
-      jobs: [
-        Job.create({
-          name: "job1",
-          steps: [
-            Step.create({
-              name: "step1",
-              task: StepTask.directExecution(
-                modelType.normalized,
-                "inline",
-                "run",
-                {},
-                globalArgs,
-              ),
-            }),
-          ],
-        }),
-      ],
-    }));
-    return results.find((r) => r.name.includes("Step inputs"));
-  };
+    });
+    const deps = createWorkflowValidateDeps(
+      {} as WorkflowRepository,
+      new YamlDefinitionRepository(dir),
+    );
+    const stepInputs = async (globalArgs: Record<string, unknown>) => {
+      const results = await deps.validate(Workflow.create({
+        name: "wf",
+        jobs: [
+          Job.create({
+            name: "job1",
+            steps: [
+              Step.create({
+                name: "step1",
+                task: StepTask.directExecution(
+                  modelType.normalized,
+                  "inline",
+                  "run",
+                  {},
+                  globalArgs,
+                ),
+              }),
+            ],
+          }),
+        ],
+      }));
+      return results.find((r) => r.name.includes("Step inputs"));
+    };
 
-  const withoutVerbose = await stepInputs({ region: "us-east-1" });
-  assertEquals(withoutVerbose?.passed, true, withoutVerbose?.error);
-  const withoutRegion = await stepInputs({ verbose: true });
-  assertEquals(withoutRegion?.passed, false);
-  assertEquals(withoutRegion?.error, "Missing required inputs: region");
+    const withoutVerbose = await stepInputs({ region: "us-east-1" });
+    assertEquals(withoutVerbose?.passed, true, withoutVerbose?.error);
+    const withoutRegion = await stepInputs({ verbose: true });
+    assertEquals(withoutRegion?.passed, false);
+    assertEquals(withoutRegion?.error, "Missing required inputs: region");
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+});
+
+async function withCredentialType(
+  fn: (ctx: {
+    modelType: ModelType;
+    repo: YamlDefinitionRepository;
+    stepInputs: (
+      task: StepTask,
+      inputs?: Workflow["inputs"],
+    ) => Promise<WorkflowValidationResult | undefined>;
+  }) => Promise<void>,
+): Promise<void> {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-test-" });
+  try {
+    const modelType = ModelType.create(
+      `@test-5384/creds-${crypto.randomUUID().slice(0, 8)}`,
+    );
+    modelRegistry.register({
+      type: modelType,
+      version: "2026.12.03.1",
+      globalArguments: z.object({
+        clientId: z.string(),
+        clientSecret: z.string(),
+      }),
+      resources: {},
+      methods: {
+        publish: {
+          description: "Publish",
+          arguments: z.object({ videoId: z.string(), slug: z.string() }),
+          execute: () => Promise.resolve({}),
+        },
+      },
+    });
+    const repo = new YamlDefinitionRepository(dir);
+    const deps = createWorkflowValidateDeps(
+      { getPath: () => "workflows/wf.yaml" } as unknown as WorkflowRepository,
+      repo,
+    );
+    await fn({
+      modelType,
+      repo,
+      stepInputs: async (task, inputs) => {
+        const results = await deps.validate(Workflow.create({
+          name: "wf",
+          inputs,
+          jobs: [Job.create({
+            name: "job1",
+            steps: [Step.create({ name: "step1", task })],
+          })],
+        }));
+        return results.find((r) => r.name.startsWith("Step inputs"));
+      },
+    });
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+}
+
+async function saveInstance(
+  repo: YamlDefinitionRepository,
+  modelType: ModelType,
+  name: string,
+  globalArguments: Record<string, unknown>,
+  methods?: Record<string, { arguments: Record<string, unknown> }>,
+): Promise<void> {
+  await repo.save(
+    modelType,
+    Definition.create({
+      name,
+      type: modelType.normalized,
+      globalArguments,
+      methods,
+    }),
+  );
+}
+
+Deno.test("createWorkflowValidateDeps: a type step naming an existing instance takes its global and method arguments from the instance", async () => {
+  await withCredentialType(async ({ modelType, repo, stepInputs }) => {
+    await saveInstance(repo, modelType, "yt", {
+      clientId: "abc",
+      clientSecret: "${{ vault.get('v', 'secret') }}",
+    }, { publish: { arguments: { slug: "s1" } } });
+
+    const literal = await stepInputs(
+      StepTask.directExecution(modelType.normalized, "yt", "publish", {
+        videoId: "v1",
+      }),
+    );
+    assertEquals(literal?.passed, true, literal?.error);
+
+    const fromDefault = await stepInputs(
+      StepTask.directExecution(
+        modelType.normalized,
+        "${{ inputs.target }}",
+        "publish",
+        { videoId: "v1" },
+      ),
+      { properties: { target: { type: "string", default: "yt" } } },
+    );
+    assertEquals(fromDefault?.passed, true, fromDefault?.error);
+
+    const sameValue = await stepInputs(
+      StepTask.directExecution(modelType.normalized, "yt", "publish", {
+        videoId: "v1",
+        clientId: "abc",
+      }),
+    );
+    assertEquals(sameValue?.passed, true, sameValue?.error);
+  });
+});
+
+Deno.test("createWorkflowValidateDeps: a type step that may replace the instance's global arguments must supply the required ones", async () => {
+  await withCredentialType(async ({ modelType, repo, stepInputs }) => {
+    await saveInstance(repo, modelType, "yt", {
+      clientId: "abc",
+      clientSecret: "def",
+    });
+    const missingSecret = "Missing required inputs: clientSecret";
+
+    const differing = await stepInputs(
+      StepTask.directExecution(modelType.normalized, "yt", "publish", {
+        videoId: "v1",
+        slug: "s1",
+        clientId: "other",
+      }),
+    );
+    assertEquals(differing?.error, missingSecret);
+
+    const expression = await stepInputs(
+      StepTask.directExecution(
+        modelType.normalized,
+        "yt",
+        "publish",
+        { videoId: "v1", slug: "s1" },
+        { clientId: "${{ inputs.id }}" },
+      ),
+    );
+    assertEquals(expression?.error, missingSecret);
+
+    const wholeField = await stepInputs(
+      StepTask.fromData({
+        type: "model_method",
+        modelType: modelType.normalized,
+        modelName: "yt",
+        methodName: "publish",
+        inputs: { videoId: "v1", slug: "s1" },
+        globalArgs: "${{ inputs.creds }}",
+      }),
+    );
+    assertEquals(
+      wholeField?.error,
+      "Missing required inputs: clientId, clientSecret",
+    );
+  });
+});
+
+Deno.test("createWorkflowValidateDeps: a type step whose instance does not exist, or cannot be known, is checked as before", async () => {
+  await withCredentialType(async ({ modelType, stepInputs }) => {
+    const absent = await stepInputs(
+      StepTask.directExecution(modelType.normalized, "yt", "publish", {
+        videoId: "v1",
+        slug: "s1",
+      }),
+    );
+    assertEquals(
+      absent?.error,
+      "Missing required inputs: clientId, clientSecret",
+    );
+
+    const noDefault = await stepInputs(
+      StepTask.directExecution(
+        modelType.normalized,
+        "${{ inputs.target }}",
+        "publish",
+        { videoId: "v1" },
+      ),
+      { properties: { target: { type: "string" } } },
+    );
+    assertEquals(noDefault?.error, "Missing required inputs: slug");
+  });
+});
+
+Deno.test("createWorkflowValidateDeps: a type step naming an instance of another type fails as its run does", async () => {
+  await withCredentialType(async ({ modelType, repo, stepInputs }) => {
+    const otherType = ModelType.create(
+      `@test-5384/other-${crypto.randomUUID().slice(0, 8)}`,
+    );
+    modelRegistry.register({
+      type: otherType,
+      version: "2026.12.03.1",
+      resources: {},
+      methods: {},
+    });
+    await saveInstance(repo, otherType, "yt", {});
+
+    const result = await stepInputs(
+      StepTask.directExecution(modelType.normalized, "yt", "publish", {
+        videoId: "v1",
+        slug: "s1",
+      }),
+    );
+    assertEquals(result?.passed, false);
+    assertStringIncludes(
+      result?.error ?? "",
+      `Definition 'yt' exists with type '${otherType.normalized}'`,
+    );
+  });
+});
+
+Deno.test("createWorkflowValidateDeps: a type step written with an @ for a type registered without one resolves as its run does", async () => {
+  await withCredentialType(async ({ stepInputs }) => {
+    const bareType = ModelType.create(
+      `test-5384/bare-${crypto.randomUUID().slice(0, 8)}`,
+    );
+    modelRegistry.register({
+      type: bareType,
+      version: "2026.12.03.1",
+      resources: {},
+      methods: {
+        run: {
+          description: "Run",
+          arguments: z.object({}),
+          execute: () => Promise.resolve({}),
+        },
+      },
+    });
+    const result = await stepInputs(
+      StepTask.directExecution(`@${bareType.normalized}`, "inline", "run"),
+    );
+    assertEquals(result?.passed, true, result?.error);
+  });
 });
 
 Deno.test("createWorkflowValidateDeps: description prose that documents the expression syntax is not diagnosed as secret usage", async () => {
