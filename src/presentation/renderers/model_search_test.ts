@@ -25,6 +25,7 @@ import type {
 } from "../../libswamp/models/search.ts";
 import {
   createModelSearchRenderer,
+  matchModelPickerItems,
   type ModelPreviewFetcher,
   type ModelSearchFetchers,
   modelSearchPickerLabels,
@@ -295,4 +296,46 @@ Deno.test("createModelSearchRenderer: non-interactive log applies type: and tag:
     })
   );
   assertEquals(lines, ["web (@swamp/aws/ec2)", "", "behaviors: 1"]);
+});
+
+const PICKER_ITEMS: ModelSearchItem[] = [
+  { id: "id-1", name: "web-prod", type: "@swamp/aws/ec2", tags: {} },
+  { id: "id-2", name: "db-prod", type: "@swamp/aws/rds", tags: {} },
+  {
+    id: "id-3",
+    name: "storefront",
+    type: "command/shell",
+    description: "Serves prod traffic",
+    tags: {},
+  },
+  { id: "id-4", name: "web-staging", type: "@swamp/aws/ec2", tags: {} },
+];
+
+function pickerNames(query: string): string[] {
+  return matchModelPickerItems(PICKER_ITEMS, query).map((item) => item.name);
+}
+
+Deno.test("matchModelPickerItems: an empty query keeps every item in order", () => {
+  assertEquals(pickerNames(""), [
+    "web-prod",
+    "db-prod",
+    "storefront",
+    "web-staging",
+  ]);
+});
+
+Deno.test("matchModelPickerItems: a typo still finds its behavior by fuzzy match", () => {
+  assertEquals(pickerNames("webprd"), ["web-prod"]);
+});
+
+Deno.test("matchModelPickerItems: word matches, including descriptions, come before fuzzy ones", () => {
+  assertEquals(pickerNames("prod"), ["web-prod", "db-prod", "storefront"]);
+  // only db-prod has rds as a word; the other two match it fuzzily
+  assertEquals(pickerNames("rds"), ["db-prod", "web-prod", "storefront"]);
+});
+
+Deno.test("matchModelPickerItems: filters hold for fuzzy matches too", () => {
+  assertEquals(pickerNames("type:@swamp/aws/rds webprd"), []);
+  assertEquals(pickerNames("type:@swamp/aws prd"), ["web-prod", "db-prod"]);
+  assertEquals(pickerNames("type:command/shell"), ["storefront"]);
 });

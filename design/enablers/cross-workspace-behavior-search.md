@@ -244,9 +244,12 @@ second pass changes nothing, because each result carries every field
 filter against one returns nothing. A test pins the new matching for each point
 above.
 
-The interactive picker opens on results already filtered by the query, with an
-empty input. Text typed there narrows them with the picker's fuzzy match over
-name, type and id, not with `matchBehavior`.
+The interactive picker gets every definition and opens with the query in its
+input, so backspacing widens the list. It matches what is typed in two passes:
+`type:`, `tag:` and `workspace:` filters always hold, terms that `matchBehavior`
+accepts come first, then fuzzy matches over name, type and id, so a typo such as
+`webprd` still finds `web-prod`. Only the picker matches fuzzily; JSON, the
+plain list and serve keep `matchBehavior` alone.
 
 The picker previews a result from another workspace from the summary it already
 holds. It shows type detail only for built-in types. It never resolves the type

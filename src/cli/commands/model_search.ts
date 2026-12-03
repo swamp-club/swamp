@@ -156,13 +156,20 @@ export async function modelSearchAction(
     currentWorkspace: createCurrentWorkspaceLookup(repoDir),
   };
 
+  // The picker filters as the user types, so it gets every definition and
+  // starts with the query in its input, where backspacing widens it again.
+  const picker = effectiveMode === "log";
   const renderer = createModelSearchRenderer(
     effectiveMode,
     await createModelSearchFetchers(repoContext.definitionRepo, surface),
     surface,
+    picker ? { pickerQuery: query ?? "" } : {},
   );
   await consumeStream(
-    modelSearch(libCtx, deps, { query, includeInternal }),
+    modelSearch(libCtx, deps, {
+      query: picker ? undefined : query,
+      includeInternal,
+    }),
     renderer.handlers(),
   );
 
