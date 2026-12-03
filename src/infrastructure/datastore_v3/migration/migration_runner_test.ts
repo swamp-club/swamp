@@ -263,3 +263,54 @@ Deno.test("migration runner: a verifier mismatch refuses before anything changes
     assertEquals(await datastoreBlock(store.repoDir), undefined);
   });
 });
+
+Deno.test({
+  name:
+    "migration runner: the control plane is copied no wider than its source, keys at 0600 and directories at 0700 at most (swamp-club#5378)",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withRepo(async (store, setupFor) => {
+      const source = join(store.datastoreRoot, "_control");
+      // a v2 store's writes take the umask, so its secrets may be readable
+      await Deno.chmod(source, 0o755);
+      await Deno.chmod(join(source, "token-secrets"), 0o750);
+      await Deno.chmod(join(source, "token-secrets", "encryption-key"), 0o644);
+      await Deno.chmod(join(source, "token-secrets", "tok-1"), 0o600);
+      await Deno.chmod(join(source, "parked", "run-1.json"), 0o400);
+      const signal = AbortSignal.timeout(120_000);
+      const setup = setupFor("run-modes", "v3-modes");
+      await rehearseMigration(setup, { signal });
+      await cutOverMigration(setup, { signal, scan: noOthers });
+
+      const target = join(setup.targetPath, "_control");
+      const modeOf = async (path: string) =>
+        ((await Deno.stat(path)).mode ?? 0) & 0o777;
+      let files = 0;
+      for await (const entry of walk(target)) {
+        const relative = entry.path.slice(target.length);
+        const from = join(source, relative);
+        const mode = await modeOf(entry.path);
+        const sourceMode = await modeOf(from);
+        const cap = entry.isDirectory ? 0o700 : 0o600;
+        assertEquals(
+          mode & ~sourceMode,
+          0,
+          `${relative} wider than its source`,
+        );
+        assertEquals(
+          mode & ~cap,
+          0,
+          `${relative} wider than ${cap.toString(8)}`,
+        );
+        if (entry.isFile) files++;
+      }
+      assertEquals(files > 0, true);
+      assertEquals(
+        await modeOf(join(target, "token-secrets", "encryption-key")),
+        0o600,
+      );
+      assertEquals(await modeOf(join(target, "parked", "run-1.json")), 0o400);
+      assertEquals(await modeOf(join(target, "token-secrets")), 0o700 & 0o750);
+    });
+  },
+});

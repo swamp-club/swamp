@@ -350,12 +350,35 @@ async function assertTargetFree(targetPath: string) {
  * serve's control plane, copied whole into the target: the target is new, so
  * its token secrets key is the one copied, as v3's own import would claim it
  */
+/** a copied key is never readable wider than its source, nor than 0600 */
+const CONTROL_FILE_MODE_CAP = 0o600;
+/** a copied directory is never wider than its source, nor than 0700 */
+const CONTROL_DIR_MODE_CAP = 0o700;
+
 async function copyControlPlane(
   sources: readonly string[],
   stagingDir: string,
 ): Promise<{ files: number; bytes: number }> {
   const dest = join(stagingDir, CONTROL_PLANE_DIR);
   const written = new Map<string, string>();
+  // modes do not apply on Windows, where the target inherits its ACLs
+  const keepModes = Deno.build.os !== "windows";
+  const moded = new Set<string>();
+  // each directory from _control down takes its source's mode, capped
+  const modeDirsOf = async (source: string, key: string) => {
+    if (!keepModes) return;
+    const segments = key.split("/").slice(0, -1);
+    for (let depth = 0; depth <= segments.length; depth++) {
+      const relative = segments.slice(0, depth);
+      const to = join(dest, ...relative);
+      if (moded.has(to)) continue;
+      const from = join(source, ...relative);
+      const mode = ((await Deno.stat(from)).mode ?? CONTROL_DIR_MODE_CAP) &
+        CONTROL_DIR_MODE_CAP;
+      await Deno.chmod(to, mode);
+      moded.add(to);
+    }
+  };
   let bytes = 0;
   for (const source of sources) {
     if (!(await exists(source))) continue;
@@ -377,7 +400,16 @@ async function copyControlPlane(
       }
       const to = join(dest, key);
       await Deno.mkdir(dirname(to), { recursive: true });
-      await Deno.writeFile(to, content, { createNew: true });
+      await modeDirsOf(source, key);
+      if (keepModes) {
+        const mode = ((await Deno.lstat(file)).mode ?? CONTROL_FILE_MODE_CAP) &
+          CONTROL_FILE_MODE_CAP;
+        await Deno.writeFile(to, content, { createNew: true, mode });
+        // a mode given at create is filtered by the umask; this one is not
+        await Deno.chmod(to, mode);
+      } else {
+        await Deno.writeFile(to, content, { createNew: true });
+      }
       if (await sha256Hex(await Deno.readFile(to)) !== sha) {
         throw new MigrationRefusedError(
           `The copy of control plane key ${key} does not match its source. Nothing was changed.`,
