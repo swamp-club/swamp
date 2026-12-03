@@ -477,6 +477,19 @@ export function commitIngestsForTesting(principal: string): number {
 const catchUps = new WeakMap<V3Datastore, CatchUpCoalescer>();
 
 /**
+ * serve's read model caught up as a commit reply does, sharing its run: work
+ * that commits outside a reply (retention) pays for its own replay this way
+ */
+export function catchUpServeReadModel(v3: V3Datastore): Promise<void> {
+  let coalescer = catchUps.get(v3);
+  if (coalescer === undefined) {
+    coalescer = new CatchUpCoalescer(() => v3.catchUp());
+    catchUps.set(v3, coalescer);
+  }
+  return coalescer.catchUp();
+}
+
+/**
  * Answers a request {@link matchDatastoreRoute} matched. The caller is
  * authenticated and rate-limited before anything else, and a body is read
  * only once the request is authorised. Every reply to an authenticated
@@ -3981,13 +3994,7 @@ class DatastoreApi {
   }
 
   #catchUp(): Promise<void> {
-    let coalescer = catchUps.get(this.#v3);
-    if (coalescer === undefined) {
-      const v3 = this.#v3;
-      coalescer = new CatchUpCoalescer(() => v3.catchUp());
-      catchUps.set(v3, coalescer);
-    }
-    return coalescer.catchUp();
+    return catchUpServeReadModel(this.#v3);
   }
 
   /**

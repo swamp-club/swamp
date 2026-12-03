@@ -74,6 +74,7 @@ import {
 import {
   type ChunkCollectionReport,
   ChunkCollector,
+  type SweepBatchStats,
 } from "../../domain/datastore_v3/chunk_collector.ts";
 import {
   type ChunkReadRetryPolicy,
@@ -113,7 +114,7 @@ import {
   ServeCatchUp,
   serveLogCheck,
 } from "./serve_catch_up.ts";
-import { v3WriterFence } from "./v3_writer_lock.ts";
+import { COMMIT_SECTION_LEASE_POLL, v3WriterFence } from "./v3_writer_lock.ts";
 import {
   createServeCommitSink,
   type ServeUpstreamCommitStore,
@@ -2508,6 +2509,7 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
       // a staged name past the longest a unit retries names no chunk still to land
       const stagedSince = clock().getTime() - OUTBOX_RETRY_BOUND_MS;
       await outbox.pruneStagedChunks(stagedSince);
+      let lastBatch: SweepBatchStats | undefined;
       return await new ChunkCollector({
         // a chunk an outbox entry names is about to be committed, or was by a
         // writer that died before its check; a staged one, by a writer in
@@ -2541,22 +2543,50 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           // writers in this process that may overlap a batch wait for it; a
           // local writer's batch runs in a lease section, which a writer in
           // another process waits for to prepare
-          async batch(run) {
-            const section = options.commitSection?.();
-            const done = section === undefined ? run() : section(run);
-            const settled = done.then(() => {}, () => {});
-            datastoreProcessState().sweepBatches.set(outbox.path, settled);
-            try {
-              return await done;
-            } finally {
-              if (
-                datastoreProcessState().sweepBatches.get(outbox.path) ===
-                  settled
-              ) {
-                datastoreProcessState().sweepBatches.delete(outbox.path);
-              }
-            }
+          batch(run) {
+            return withSpan(
+              "swamp.datastore.v3.chunks.sweep_batch",
+              {},
+              async (span) => {
+                const section = options.commitSection?.();
+                const done = section === undefined ? run() : section(run);
+                const settled = done.then(() => {}, () => {});
+                datastoreProcessState().sweepBatches.set(outbox.path, settled);
+                try {
+                  return await done;
+                } finally {
+                  if (
+                    datastoreProcessState().sweepBatches.get(outbox.path) ===
+                      settled
+                  ) {
+                    datastoreProcessState().sweepBatches.delete(outbox.path);
+                  }
+                  if (lastBatch !== undefined) {
+                    span.setAttributes({
+                      "swamp.datastore.v3.chunks.storage_calls":
+                        lastBatch.storageCalls,
+                      "swamp.datastore.v3.chunks.deleted": lastBatch.deleted,
+                      "swamp.datastore.v3.chunks.duration_ms":
+                        lastBatch.durationMs,
+                      "swamp.datastore.v3.chunks.carried": lastBatch.carried,
+                    });
+                    lastBatch = undefined;
+                  }
+                }
+              },
+            );
           },
+          batchDone: (stats) => {
+            lastBatch = stats;
+          },
+          // a writer in another process polls for the section: the pause
+          // outlasts its longest backoff, so it takes the section first
+          betweenBatches: () =>
+            options.commitSection?.() === undefined
+              ? Promise.resolve()
+              : new Promise<void>((resolve) =>
+                setTimeout(resolve, COMMIT_SECTION_LEASE_POLL.maxRetryMs + 25)
+              ),
         },
         ...(options.assertCopyCurrent !== undefined
           ? { assertMayDelete: options.assertCopyCurrent }

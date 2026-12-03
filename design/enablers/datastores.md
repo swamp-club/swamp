@@ -5126,6 +5126,16 @@ is a domain service over the `CommitStore` and `storage/1` ports:
    batch, read which are referenced. Read the rest, delete them, check their
    references again, and put back any a commit landed on (see "Races with a
    concurrent write").
+   A batch runs where an overlapping writer waits (the commit section, or on
+   serve the in-flight batch's promise), so it is bounded in time: its reads
+   stop at half of `SWEEP_BATCH_BUDGET_MS` (1 s), as each delete costs about
+   what its read did, and the candidates it did not take go to the next
+   batch, which checks their references again. A writer that arrives
+   mid-sweep waits for one batch at most, about a second, never for the 256
+   (swamp-club#5374). Where the section is a polled lease, the sweep pauses
+   past the section's longest backoff between batches, so the waiting writer
+   takes it first. Each batch is a `swamp.datastore.v3.chunks.sweep_batch`
+   span with its storage calls, deletions, duration and carried candidates.
 5. Remove the storage's stale temp files, when it has a `TempFileSweeper`.
 
 The report counts what was scanned, kept as referenced, deleted, restored,
@@ -7151,6 +7161,16 @@ leader election and followers").
   bookkeeping (data versions, lease ops) keeps exit 75. A lease-lost refusal
   keeps its own code.
 - `--format 3` through `--server` is refused.
+
+**Serve's retention pays for its own replay.** Serve answers a commit only
+once its read model has caught up, so a commit's reply waits for whatever its
+own work committed meanwhile. Each batch of serve's retention pass
+(`serveRetentionBatch`) catches serve's read model up after its root unit,
+inside the sync gate and through the same coalescer a reply uses, so the next
+reply pays for at most what landed since (swamp-club#5374). Before, a pass of
+about 100 versionLimits batches left the read model dozens of commits behind,
+and the first member commit after it replayed them all past the client's
+15 s.
 
 **Retention and sweeps.** The end-of-command retention pass confirms the
 command's own commits first (`confirmV3CommandReplicated`), after the

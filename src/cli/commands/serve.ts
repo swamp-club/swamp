@@ -883,6 +883,7 @@ import { runRepoRetention } from "../../libswamp/retention/run.ts";
 import type { DeclaredLimitScan } from "../../domain/data/data_lifecycle_service.ts";
 import { serveAutoDefinitionRetentionSources } from "../../serve/deps.ts";
 import { withSharedSyncGate, withSyncGate } from "../../serve/sync_gate.ts";
+import { serveRetentionBatch } from "../../serve/retention_batch.ts";
 import { GcMutex } from "../../serve/gc_mutex.ts";
 import { takeRetentionCandidate } from "../retention_candidate.ts";
 import {
@@ -10455,16 +10456,19 @@ export const serveCommand = new Command()
             ),
             // The gate is taken per batch, never for the whole pass, so
             // handler mutations and worker writes wait one batch at most.
-            runBatch: (fn) =>
-              withSyncGate(
-                syncGate,
-                () =>
-                  runInRootUnitOfWork(
-                    repoContext,
-                    { flush: () => pushChangedToRemote(connectionCtx) },
-                    fn,
-                  ),
-              ),
+            runBatch: serveRetentionBatch({
+              gated: (fn) => withSyncGate(syncGate, fn),
+              unit: (fn) =>
+                runInRootUnitOfWork(
+                  repoContext,
+                  { flush: () => pushChangedToRemote(connectionCtx) },
+                  fn,
+                ),
+              v3: () =>
+                v3Location === undefined
+                  ? undefined
+                  : v3DatastoreFor(resolvedRepoDir, v3Location),
+            }),
             afterPass: async () => {
               repoContext.catalogStore.checkpoint();
               if (

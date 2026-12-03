@@ -129,7 +129,7 @@ const GUARDED_PINNED = [
   "src/cli/commands/doctor_datastores.ts:createDoctorDatastoresDeps (x2)",
   "src/cli/commands/doctor_datastores.ts:createRepairDeps",
   "src/cli/commands/doctor_datastores.ts:createUnpushedRepairSetup",
-  "src/cli/commands/serve.ts:serveCommand (x8)",
+  "src/cli/commands/serve.ts:serveCommand (x9)",
   // its config comes from resolveDatastoreForRepo; it reads capabilities and
   // never locks, pulls or pushes
   "src/cli/commands/serve_fingerprint.ts:fingerprintDatastoreFacts",
