@@ -120,9 +120,8 @@ export function workflowStepTargets(workflow: Workflow): StepTarget[] {
   return targets;
 }
 
-// a name given by expression resolves only as its step runs, so it is left
-// out; a direct step's name is often one its run creates, and a name no file
-// holds makes the priming walk read every definition, so those are opt-in
+// expression names are skipped; direct names are opt-in, as a missing one
+// makes the priming walk read every definition
 export function stepBehaviorNames(
   workflows: readonly Workflow[],
   options: { direct?: boolean } = {},

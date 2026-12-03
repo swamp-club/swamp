@@ -314,8 +314,8 @@ async function resolveByType(
   };
 }
 
-// mirrors adoptDefinition in direct_execution.ts: stored global arguments are
-// kept unless the step routes one whose value differs, which replaces them all
+// follows adoptDefinition's keep-or-replace rule on authored values, not its
+// persisted forms, so a value it could match counts as replacing, never kept
 function adoptedInstanceArgs(
   definition: Definition,
   methodName: string,

@@ -1358,9 +1358,8 @@ export class DefaultWorkflowValidationService
       ),
     ];
 
-    // dynamic CEL references cannot be resolved statically; for modelType steps
-    // only the type matters, and a single input target with a literal default
-    // is checked at that default
+    // dynamic CEL references cannot be resolved statically; a single input
+    // target with a literal default is checked at that default
     let target = modelIdOrName;
     let atDefault = "";
     if (modelType?.includes("${{")) return notChecked;
@@ -1378,8 +1377,6 @@ export class DefaultWorkflowValidationService
       } else if (!modelType) {
         return notChecked;
       }
-      // a type step's instance stays unknown and the resolver checks its
-      // method arguments only
     }
 
     const resolution = await this.methodResolver!.resolve(
