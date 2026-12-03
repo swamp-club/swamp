@@ -69,10 +69,8 @@ export function isSafePathSegment(segment: string): boolean {
 }
 
 /**
- * an export speaks only for its namespace, so a row naming any other (the
- * reader's, the solo one, a third) is dropped rather than stored under the
- * namespace it claims; so is one whose names would leave that namespace's data
- * tree, since the other namespace writes them
+ * the other namespace writes these rows, so one naming another namespace or a
+ * path outside its own data tree is dropped rather than stored
  */
 export function acceptForeignExportRows(
   namespace: Namespace,
