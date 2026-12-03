@@ -44,7 +44,7 @@ import {
 } from "../src/domain/extensions/extension_dependency_trust_checker.ts";
 import { bundleExtension } from "../src/domain/models/bundle.ts";
 import { emptyArchiveIndex } from "../src/libswamp/extensions/extension_tree_index_test_helpers.ts";
-import { SHARED_SWAMP_DENO_CACHE } from "./test_helpers.ts";
+import { SHARED_SWAMP_DENO_CACHE, warmSharedEsbuild } from "./test_helpers.ts";
 
 const ENV = {
   DENO_DIR: SHARED_SWAMP_DENO_CACHE,
@@ -173,6 +173,7 @@ async function withAuthor(
   layout: (project: string) => Promise<void>,
   fn: (author: string) => Promise<void>,
 ): Promise<void> {
+  await warmSharedEsbuild();
   const author = await Deno.realPath(
     await Deno.makeTempDir({ prefix: "swamp-package-json-push-" }),
   );

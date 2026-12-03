@@ -196,6 +196,10 @@ generators, tests in `src/libswamp/`) may import names `mod.ts` does not list.
   `integration/test_helpers.ts` first. The bundler's `DENO_DIR` lives under
   `SWAMP_HOME`, so an empty one makes `deno bundle` download esbuild from npm on
   every run — a network dependency `withMockedFetch` cannot stub.
+- A test that bundles with `NPM_CONFIG_REGISTRY` pointed at a dead address calls
+  `warmSharedEsbuild()` from `integration/test_helpers.ts` first. Test files run
+  sharded, so no other file can be relied on to have put esbuild in the shared
+  cache.
 - **Integration tests** (`integration/`): wire real components together
   in-process — repositories on a real temp filesystem, services + event buses,
   port-0 mock servers. Must NOT spawn the CLI as a subprocess.

@@ -42,7 +42,7 @@ import {
   type ExtensionProject,
   readOnlyLockFor,
 } from "../src/infrastructure/runtime/deno_lockfile_reader.ts";
-import { SHARED_SWAMP_DENO_CACHE } from "./test_helpers.ts";
+import { SHARED_SWAMP_DENO_CACHE, warmSharedEsbuild } from "./test_helpers.ts";
 import { ExtensionLoader } from "../src/domain/extensions/extension_loader.ts";
 import { findStaleFiles } from "../src/domain/extensions/bundle_freshness.ts";
 import { modelKindAdapter } from "../src/domain/extensions/model_kind_adapter.ts";
@@ -83,6 +83,7 @@ async function withProject(
   files: Record<string, string>,
   fn: (dir: string) => Promise<void>,
 ): Promise<void> {
+  await warmSharedEsbuild();
   const dir = await Deno.realPath(
     await Deno.makeTempDir({ prefix: "swamp-lock-read-only-" }),
   );
