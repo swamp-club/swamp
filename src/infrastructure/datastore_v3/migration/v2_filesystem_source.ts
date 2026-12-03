@@ -21,6 +21,7 @@ import { join } from "@std/path";
 import { parse as parseYaml } from "@std/yaml";
 import { DatabaseSync } from "node:sqlite";
 import { DataMetadataSchema } from "../../../domain/data/data_metadata.ts";
+import { DEFAULT_DATASTORE_SUBDIRS } from "../../../domain/datastore/datastore_config.ts";
 import { sha256Hex } from "../../persistence/config_staging.ts";
 import { ModelType } from "../../../domain/models/model_type.ts";
 import { partitionOf } from "../../../domain/datastore_v3/partition_key.ts";
@@ -54,6 +55,11 @@ export interface WalkV2Options {
   readonly catalogPath?: string;
   /** data names an operator chose not to move, as type/modelId/name */
   readonly excludeNames?: ReadonlySet<string>;
+  /**
+   * the datastore's subdirectories; a default-layout datastore is the
+   * checkout's own .swamp, whose other directories are no records
+   */
+  readonly directories?: readonly string[];
   readonly signal?: AbortSignal;
 }
 
@@ -218,7 +224,19 @@ export async function walkV2Datastore(
   const previous = options.previous;
   const pending = pendingVersions(options.catalogPath);
   const listed: Listed[] = [];
-  for await (const item of list(root, "", options.signal)) listed.push(item);
+  for (const dir of options.directories ?? DEFAULT_DATASTORE_SUBDIRS) {
+    for await (const item of list(root, dir, options.signal)) listed.push(item);
+  }
+  for (const lockName of [".datastore.lock"]) {
+    try {
+      listed.push({
+        path: lockName,
+        info: await Deno.lstat(join(root, lockName)),
+      });
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
+  }
 
   const versions = new Map<string, Set<"raw" | "metadata.yaml">>();
   const classified = listed.map(({ path, info }) => {
