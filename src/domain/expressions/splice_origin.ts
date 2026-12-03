@@ -206,17 +206,17 @@ function literalOutputRaws(celExpression: string): Set<string> {
 const EVERY_OCCURRENCE = () => true;
 
 /**
- * a value may add data but only binding reads vouch: never the expression's own
- * text or literal() output, so no `${{` it builds can evaluate
+ * a value only adds data: a built `${{` stays authored only if a binding the
+ * expression reads holds that raw text, never via its own text or literal()
  */
 export function spliceOrigin(
   celExpression: string,
   context: object | undefined,
   value: unknown,
 ): SpliceOrigin {
-  // data fragments stay data, or two splices could join into an authored one
   const access = staticAccessPath(celExpression);
   if (access) {
+    // data fragments stay data, or two splices could join into an authored one
     const bound = bindingMapAt(context, access.root, access.segments);
     if (bound.isAuthored && !valueHoldsDelimiter(value)) return AUTHORED_ORIGIN;
     const map = bound.isWholeData

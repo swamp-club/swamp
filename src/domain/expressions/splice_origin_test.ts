@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
+import { replaceExpressionsTracked } from "./expression_parser.ts";
 import { keyPath, keySegment, ProvenanceMap } from "./provenance_map.ts";
 import {
   attachBindingProvenance,
@@ -186,6 +187,23 @@ Deno.test("spliceOrigin: an authored binding read beside literal() keeps its who
     value,
   );
   assertEquals(origin.map.isAuthored, true);
+});
+
+Deno.test("spliceOrigin: a constant record whose key holds a delimiter stays data when rendered as JSON", () => {
+  const raw = "${{ X }}";
+  const cel = "{literal('${{ inputs.version }}'): 'v'}";
+  const value = { "${{ inputs.version }}": "v" };
+  const origin = spliceOrigin(cel, ctx({}, {}), value);
+  assertEquals(origin.map.hasDataKeysAt(""), true);
+  const result = replaceExpressionsTracked(
+    { v: `x ${raw}` },
+    new Map([[raw, value]]),
+    ProvenanceMap.authored(),
+    () => origin,
+  );
+  const out = (result.data as { v: string }).v;
+  const at = out.indexOf("${{ inputs.version }}");
+  assertEquals(result.provenance.overlapsData("v", at, at + 3), true);
 });
 
 Deno.test("attachBindingProvenance: replaces the namespaces it names and keeps the others", () => {

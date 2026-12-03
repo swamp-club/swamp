@@ -511,10 +511,15 @@ export function valueHoldsDelimiter(value: unknown): boolean {
     } else if (Array.isArray(next)) {
       for (const item of next) pending.push(item);
     } else if (next !== null && typeof next === "object") {
+      if (keyHoldsDelimiter(next)) return true;
       for (const item of Object.values(next)) pending.push(item);
     }
   }
   return false;
+}
+
+function keyHoldsDelimiter(node: object): boolean {
+  return Object.keys(node).some((key) => key.includes(OPENING_DELIMITER));
 }
 
 function delimiterRanges(
@@ -536,8 +541,9 @@ function delimiterRanges(
 }
 
 /**
- * marks only unvouched openers, so surrounding text keeps its standing; subtrees
- * wholly data in `within` are skipped unread, as their values may be lazy loaders
+ * marks only unvouched openers, so surrounding text keeps its standing; a key
+ * holding one marks its object's keys, and subtrees wholly data in `within` are
+ * skipped unread, as their values may be lazy loaders
  */
 export function delimiterDataMap(
   value: unknown,
@@ -545,6 +551,7 @@ export function delimiterDataMap(
   within: ProvenanceMap = ProvenanceMap.authored(),
 ): ProvenanceMap {
   const ranges: [string, DataRange[]][] = [];
+  const keys: string[] = [];
   const visit = (node: unknown, path: string) => {
     if (typeof node === "string") {
       const found = delimiterRanges(node, vouches);
@@ -555,6 +562,7 @@ export function delimiterDataMap(
         if (!within.isWholeDataAt(itemPath)) visit(node[i], itemPath);
       }
     } else if (node !== null && typeof node === "object") {
+      if (keyHoldsDelimiter(node)) keys.push(path);
       for (const key of Object.keys(node)) {
         const childPath = keyPath(path, key);
         if (!within.isWholeDataAt(childPath)) {
@@ -564,9 +572,9 @@ export function delimiterDataMap(
     }
   };
   if (!within.isWholeData) visit(value, "");
-  return ranges.length === 0
+  return ranges.length === 0 && keys.length === 0
     ? ProvenanceMap.authored()
-    : ProvenanceMap.fromEntries([], ranges);
+    : ProvenanceMap.fromEntries([], ranges, keys);
 }
 
 /**

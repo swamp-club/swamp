@@ -67,7 +67,7 @@ import {
 } from "../expressions/expression_parser.ts";
 import type { ExpressionLocation } from "../expressions/expression.ts";
 import { evaluateConstant } from "../expressions/expression_evaluation_service.ts";
-import { ProvenanceMap } from "../expressions/provenance_map.ts";
+import { isAtOrUnder, ProvenanceMap } from "../expressions/provenance_map.ts";
 import { spliceOrigin } from "../expressions/splice_origin.ts";
 import type { SecretMisuseFinding } from "../models/validation_service.ts";
 import { freeRoots, literalCallTexts } from "../expressions/cel_grammar.ts";
@@ -79,10 +79,7 @@ import {
 
 const STORED_DATA_ROOTS = ["data", "model", "file"];
 
-/**
- * splices every constant the way a run does and returns the occurrences that
- * land on data, which a run would persist only as another system's text
- */
+/** splices as a run does; data-range text is saved only as foreign text */
 function constantSpliceOccurrences(
   globalArgs: Record<string, unknown>,
 ): ExpressionLocation[] {
@@ -443,14 +440,14 @@ export class DefaultWorkflowValidationService
           taskData?.type !== "model_method" || !taskData.modelType ||
           typeof taskData.globalArgs !== "object"
         ) continue;
-        const reported = new Set<string>();
+        const reported: [string, string][] = [];
         const refuse = (
           path: string,
           raw: string,
           reason: string,
           by: string,
         ) => {
-          reported.add(`${path}\0${raw}`);
+          reported.push([path, raw]);
           results.push(WorkflowValidationResult.fail(
             `Task expressions in job '${job.name}' step '${step.name}'`,
             `globalArgs.${path} holds ${by} that a run refuses to save in the step's definition:\n${
@@ -468,7 +465,11 @@ export class DefaultWorkflowValidationService
           }
         }
         for (const expr of constantSpliceOccurrences(taskData.globalArgs)) {
-          if (reported.has(`${expr.path}\0${expr.raw}`)) continue;
+          if (
+            reported.some(([path, raw]) =>
+              raw === expr.raw && isAtOrUnder(expr.path, path)
+            )
+          ) continue;
           const reason = storedTextRefusal(expr.celExpression);
           if (reason === undefined) continue;
           refuse(

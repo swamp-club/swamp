@@ -3658,6 +3658,15 @@ Deno.test("fails swamp expression text a constant builds in a direct step's glob
   }
 });
 
+Deno.test("reports literal() output in a whole-field record of a direct step's globalArgs once", async () => {
+  const results = await service.validate(foreignTextWorkflow(
+    StepTask.directExecution("command/shell", "emit-model", "execute", {}, {
+      env: "${{ {'V': literal('${{ inputs.version }}')} }}",
+    }),
+  ));
+  assertEquals(results.filter((r) => !r.passed).length, 1);
+});
+
 Deno.test("passes another system's expression text a constant builds in a direct step's globalArgs", async () => {
   for (
     const value of [

@@ -325,3 +325,22 @@ Deno.test("spliceOrigin: no opening delimiter a constant-only expression produce
     ),
   );
 });
+
+Deno.test("spliceOrigin: a constant-only record whose key holds a delimiter marks its keys data", () => {
+  const piece = fc.constantFrom("$", "{{", "${{", " env.X }}", "x");
+  fc.assert(
+    fc.property(
+      fc.array(piece, { minLength: 1, maxLength: 4 }),
+      (parts) => {
+        const key = parts.join("");
+        const cel = `{${parts.map((p) => `'${p}'`).join(" + ")}: 'v'}`;
+        const origin = spliceOrigin(cel, { inputs: {} }, { [key]: "v" });
+        assertEquals(
+          origin.map.hasDataKeysAt(""),
+          key.includes("${{"),
+          cel,
+        );
+      },
+    ),
+  );
+});
