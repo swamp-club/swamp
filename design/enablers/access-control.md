@@ -589,6 +589,11 @@ ending and audit are the delegation rules above.
     (`https://claude.ai/oauth/claude-code-client-metadata`,
     `https://chatgpt.com/oauth/codex/client.json`), each naming loopback
     redirects and shared by every install.
+  - `antigravity`: Antigravity's metadata document
+    (`https://antigravity.google/oauth/client-metadata.json`), which names the
+    redirect `https://antigravity.google/oauth-callback`. Every install shares
+    it, so listing Antigravity trusts any Antigravity user's sign-in; the
+    member's consent and grants are the only further control.
   - `chatgpt`: the fixed redirect
     `https://chatgpt.com/connector_platform_oauth_redirect` and document
     `https://chatgpt.com/oauth/client.json`, shared by every ChatGPT
@@ -610,8 +615,8 @@ ending and audit are the delegation rules above.
     `client-secret-hash` and each member's exact redirect (20 at most).
     Gemini Enterprise is an operator entry too, redirecting to
     `https://vertexaisearch.cloud.google.com/oauth-redirect`.
-  - `local`: any loopback redirect on any port, for the MCP Inspector, Gemini
-    CLI, VS Code and other clients on the member's own computer.
+  - `local`: any loopback redirect on any port, for the MCP Inspector, VS Code
+    and other clients on the member's own computer.
 
   Any other key on a `builtin` line is refused. An operator-written `*`
   outside a loopback redirect trusts every value of that segment, which may

@@ -608,3 +608,78 @@ Deno.test("McpOAuthClientPolicy.parse: refuses what it cannot honour", () => {
     assertThrows(() => McpOAuthClientPolicy.parse(raw), Error, message);
   }
 });
+
+const ANTIGRAVITY_DOC = "https://antigravity.google/oauth/client-metadata.json";
+const ANTIGRAVITY_CALLBACK = "https://antigravity.google/oauth-callback";
+
+Deno.test("McpOAuthClientPolicy.parse: builtin antigravity admits exactly its document, and only while listed", () => {
+  const listed = McpOAuthClientPolicy.parse({
+    clients: [{ builtin: "antigravity" }],
+  });
+  const entry = listed.entryNamed("antigravity")!;
+  assertEquals(entry.displayName, "Google Antigravity");
+  assertEquals(entry.clientIds, [ANTIGRAVITY_DOC]);
+  assertEquals(entry.redirectUris, []);
+  assertEquals(listed.entryForMetadataDocument(ANTIGRAVITY_DOC), entry);
+  assertEquals(
+    listed.admitsSignIn("mcp-antigravity", {
+      clientId: ANTIGRAVITY_DOC,
+      redirectUri: ANTIGRAVITY_CALLBACK,
+    }),
+    true,
+  );
+  assertEquals(
+    listed.admitsSignIn("mcp-claude-code", {
+      clientId: ANTIGRAVITY_DOC,
+      redirectUri: ANTIGRAVITY_CALLBACK,
+    }),
+    false,
+  );
+  for (
+    const nearMiss of [
+      "https://antigravity.google/oauth/other.json",
+      "https://antigravity.google/oauth/client-metadata.json?x=1",
+      "http://antigravity.google/oauth/client-metadata.json",
+      "https://evil.antigravity.google/oauth/client-metadata.json",
+    ]
+  ) {
+    assertEquals(
+      listed.entryForMetadataDocument(nearMiss),
+      undefined,
+      nearMiss,
+    );
+  }
+  // its redirect comes only from the document, never from a registration
+  assertEquals(listed.entryForRedirects([ANTIGRAVITY_CALLBACK]), undefined);
+
+  const unlisted = McpOAuthClientPolicy.parse({
+    clients: [{ builtin: "claude-code" }, { builtin: "local" }],
+  });
+  assertEquals(unlisted.entryForMetadataDocument(ANTIGRAVITY_DOC), undefined);
+  assertEquals(
+    unlisted.admitsSignIn("mcp-antigravity", {
+      clientId: ANTIGRAVITY_DOC,
+      redirectUri: ANTIGRAVITY_CALLBACK,
+    }),
+    false,
+  );
+});
+
+Deno.test("McpOAuthClientPolicy.parse: builtin antigravity takes no other keys", () => {
+  for (
+    const extra of [
+      { "redirect-uris": [ANTIGRAVITY_CALLBACK] },
+      { "client-ids": ["https://antigravity.google/oauth/*"] },
+      { name: "agy" },
+    ]
+  ) {
+    assertThrows(
+      () =>
+        McpOAuthClientPolicy.parse({
+          clients: [{ builtin: "antigravity", ...extra }],
+        }),
+      Error,
+      "builtin takes no other keys",
+    );
+  }
+});

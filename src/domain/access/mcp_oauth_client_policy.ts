@@ -78,6 +78,12 @@ const BUILT_IN_ENTRIES: readonly McpOAuthClientEntry[] = [
     redirectUris: [],
     clientIds: ["https://chatgpt.com/oauth/codex/client.json"],
   },
+  {
+    name: "antigravity",
+    displayName: "Google Antigravity",
+    redirectUris: [],
+    clientIds: ["https://antigravity.google/oauth/client-metadata.json"],
+  },
   // the callback-ID forms serve only servers without RFC 9207 iss, which serve
   // always sends; an operator lists those redirects one by one
   {
