@@ -117,8 +117,8 @@ Plain serve's settings split between the host and its root:
 
 - **The listener goes to the host.** `--host`, `--port`, `--cert-file`,
   `--key-file`, `--address`, `--trust-proxy`, `--trusted-proxy-hops` and
-  `--trusted-hosts` become the host's listener, from wherever the operator set them: a flag, an environment
-  variable or `serve.yaml`.
+  `--trusted-hosts` become the host's listener, from wherever the operator set
+  them: a flag, an environment variable or `serve.yaml`.
 - **Everything else goes to the root.** Every other serve flag and every
   `SERVE_ENV_MAP` variable reaches the root child as the operator set it.
 - **The root never gets the listener.** The host still starts the root with

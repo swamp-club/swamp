@@ -2418,8 +2418,8 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   API, run, webhook-run and signal-wait limits, queue, idle, drain and
   listener-grace timeouts, auto-resume, triggers, webhooks and the routes
   directory, `trust-proxy`, `trusted-proxy-hops`, `trusted-hosts`,
-  `dispatch-env-allow`,
-  `verify-on-enroll`, scheduling and `max-concurrent-scheduled-runs`
+  `dispatch-env-allow`, `verify-on-enroll`, scheduling and
+  `max-concurrent-scheduled-runs`
   (`ScheduledExecutionLifecycle` in
   `src/serve/scheduled_execution_lifecycle.ts`: turning scheduling off
   drains the scheduler, keeping queued runs pending for replay while runs in

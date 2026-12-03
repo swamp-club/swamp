@@ -202,9 +202,8 @@ rightmost entry after `trusted-proxy-hops` proxies), so each child, which runs
 with `--trust-proxy` and one hop, reads exactly that address and never a chain
 a caller started. It overwrites `X-Forwarded-Host` with the caller's `Host` and
 `X-Forwarded-Proto` with the listener's protocol, so a caller cannot supply its
-own. Serve reads the
-protocol for its dashboard session cookie's `Secure` flag and expected origin,
-so the router, which terminates TLS, must send it. It sets
+own. Serve reads the protocol for its dashboard session cookie's `Secure` flag
+and expected origin, so the router, which terminates TLS, must send it. It sets
 `X-Forwarded-Prefix` to `/w/<name>` for a workspace and removes it for the
 root, so a worker's data plane follows the workspace it connected to. A host
 that is itself behind a proxy is told so in `host.yaml` and passes on what that
