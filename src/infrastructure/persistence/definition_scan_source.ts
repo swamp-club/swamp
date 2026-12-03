@@ -19,6 +19,7 @@
 
 import { join, resolve } from "@std/path";
 import { parse as parseYaml } from "@std/yaml";
+import { parseDocument, visit } from "yaml";
 import {
   type BehaviorSummary,
   type BehaviorWorkspace,
@@ -181,10 +182,31 @@ export async function readListedDefinition(
     };
   }
   const text = new TextDecoder().decode(bytes);
+  if (holdsYamlAlias(text)) {
+    return {
+      parse: { kind: "broken", error: new Error("holds a YAML alias") },
+      bytes: bytes.length,
+    };
+  }
   return {
     parse: parseDefinitionText(text, file.pathSegments),
     bytes: bytes.length,
   };
+}
+
+/**
+ * zod revalidates each shared object an alias makes, so aliases nested under
+ * a recursive schema such as inputs cost exponential time in a small file
+ */
+function holdsYamlAlias(text: string): boolean {
+  let found = false;
+  visit(parseDocument(text), {
+    Alias() {
+      found = true;
+      return visit.BREAK;
+    },
+  });
+  return found;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

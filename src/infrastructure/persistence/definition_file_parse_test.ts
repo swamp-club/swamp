@@ -67,17 +67,3 @@ Deno.test("parseDefinitionText: flow collections nested past the parser's stack 
   );
   assertEquals(parseDefinitionText(text, ["t"]).kind, "broken");
 });
-
-Deno.test("parseDefinitionText: aliases are not expanded while the definition is built", () => {
-  // expanded, these aliases would never finish building
-  const lines = [
-    "globalArguments:",
-    "  l0: &l0 [x, x, x, x, x, x, x, x, x, x]",
-  ];
-  for (let i = 1; i <= 25; i++) {
-    lines.push(`  l${i}: &l${i} [${Array(10).fill(`*l${i - 1}`).join(", ")}]`);
-  }
-  const parsed = parseDefinitionText(definitionYaml(lines.join("\n")), ["t"]);
-  assert(parsed.kind === "definition");
-  assertEquals(parsed.definition.name, "web");
-});

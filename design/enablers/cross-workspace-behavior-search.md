@@ -160,6 +160,9 @@ nothing else from it:
   the workspace as `unreadable`. Symlinked folders are not descended.
 - It sorts I/O errors by their `code` alone (`hasIoErrorCode`), never by the
   message, which carries a path that may name an error code.
+- It counts a file holding any YAML alias with the broken files. Zod
+  revalidates every shared object an alias makes, so aliases nested under a
+  recursive schema such as `inputs` cost exponential time in a small file.
 - It stats every file it reads, `.swamp.yaml` included, and opens it only when
   it is a regular file within the size limit, because opening a FIFO blocks.
 - It escapes control characters (`escapeControlCharacters`) in every name,

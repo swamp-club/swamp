@@ -200,6 +200,33 @@ Deno.test("DefinitionScanSource: broken files are counted, not returned", async 
   });
 });
 
+Deno.test("DefinitionScanSource: a file holding a YAML alias is counted broken, so nested aliases under inputs cannot stall the scan", async () => {
+  await withTempDir(async (dir) => {
+    await makeRepo(dir);
+    await write(join(dir, "models", "t", "a.yaml"), definitionYaml("a"));
+    const lines = [
+      "inputs:",
+      "  properties:",
+      "    l0: &l0 {type: string}",
+    ];
+    for (let i = 1; i <= 20; i++) {
+      const fields = "abcdefghij".split("").map((c) => `${c}: *l${i - 1}`);
+      lines.push(`    l${i}: &l${i} {properties: {${fields.join(", ")}}}`);
+    }
+    await write(
+      join(dir, "models", "t", "bomb.yaml"),
+      definitionYaml("bomb", lines.join("\n") + "\n"),
+    );
+    await write(
+      join(dir, "models", "t", "anchor.yaml"),
+      definitionYaml("anchor", "tags: &t {env: prod}\n"),
+    );
+    const result = scanned(await scan(dir));
+    assertEquals(result.summaries.map((s) => s.name), ["a", "anchor"]);
+    assertEquals(result.brokenFiles, 1);
+  });
+});
+
 Deno.test("DefinitionScanSource: a file over the size limit is counted broken", async () => {
   await withTempDir(async (dir) => {
     await makeRepo(dir);
