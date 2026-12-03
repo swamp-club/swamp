@@ -316,7 +316,7 @@ export async function rehearseMigration(
     : undefined;
   const walkStarted = performance.now();
   const walk = await walkV2Datastore(setup.v2Root, {
-    catalogPath: join(setup.v2Root, "data", "_catalog.db"),
+    catalogPath: join(setup.repoDir, ".swamp", "data", "_catalog.db"),
     directories: DEFAULT_DATASTORE_SUBDIRS,
     ...(previous !== undefined ? { previous } : {}),
     signal: options.signal,
@@ -505,7 +505,7 @@ export async function cutOverMigration(
   let released = false;
   try {
     const walk = await walkV2Datastore(setup.v2Root, {
-      catalogPath: join(setup.v2Root, "data", "_catalog.db"),
+      catalogPath: join(setup.repoDir, ".swamp", "data", "_catalog.db"),
       directories: DEFAULT_DATASTORE_SUBDIRS,
       previous: { manifest: rehearsal, takenAtMs: run.rehearsal!.takenAtMs },
       signal: options.signal,
