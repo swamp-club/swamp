@@ -193,6 +193,7 @@ import {
   RUN_INITIATOR_FEATURE,
   SERVE_DATASTORE_ACCESS_HEADER,
   SERVE_DATASTORE_FEATURES_HEADER,
+  SERVE_DATASTORE_LOCK_GRACE_HEADER,
   SERVE_DATASTORE_LOG_HEADER,
   SERVE_DATASTORE_PRINCIPAL_HEADER,
   STEP_STARTS_FEATURE,
@@ -2589,6 +2590,7 @@ class DatastoreApi {
    * writer must know which versions are used. Names and numbers only.
    */
   async acquireLock(req: Request): Promise<Response> {
+    const receivedAt = performance.now();
     const body = await readJson(req, 16 * 1024);
     const fields = typeof body === "object" && body !== null &&
         !Array.isArray(body)
@@ -2629,9 +2631,13 @@ class DatastoreApi {
         );
       }
     }
+    // a command lease's teamTtlMs is granted only where a takeover waits out
+    // command leases; elsewhere it would only cost renewals
+    const team = holdMs === undefined && fields.teamTtlMs !== undefined &&
+      this.#deps.locks.takesOverWithGrace;
     const ttlMs = holdMs !== undefined
       ? holdMs as number
-      : this.#ttlOf(fields.ttlMs);
+      : this.#ttlOf(team ? fields.teamTtlMs : fields.ttlMs);
     if (ttlMs instanceof Response) return ttlMs;
     const waitMs = fields.waitMs ?? 0;
     if (
@@ -2687,6 +2693,7 @@ class DatastoreApi {
     if (graceMs > 0) {
       return withHeaders(adoptionPendingResponse(), [
         ["Retry-After", String(Math.ceil(graceMs / 1000))],
+        [SERVE_DATASTORE_LOCK_GRACE_HEADER, String(Math.ceil(graceMs))],
       ]);
     }
     const outcome = await this.#deps.locks.acquire({
@@ -2699,6 +2706,7 @@ class DatastoreApi {
       ...(holdMs !== undefined ? { holdMs: holdMs as number } : {}),
       ...(budgetMs !== undefined ? { budgetMs: budgetMs as number } : {}),
       ...(requestId !== undefined ? { requestId: requestId as string } : {}),
+      receivedAt,
     });
     switch (outcome.kind) {
       case "acquired": {
