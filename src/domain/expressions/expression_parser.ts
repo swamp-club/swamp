@@ -528,14 +528,16 @@ function delimiterRanges(
 ): DataRange[] {
   const ranges: DataRange[] = [];
   let spans: { start: number; end: number }[] | undefined;
+  // spans and delimiters both come in order, so one pass is linear
+  let next = 0;
   let at = text.indexOf(OPENING_DELIMITER);
   while (at !== -1) {
     spans ??= scanExpressions(text).filter((span) => vouches(span.raw));
-    const i = at;
-    if (!spans.some((span) => span.start <= i && i < span.end)) {
-      ranges.push([i, i + OPENING_DELIMITER.length]);
+    while (next < spans.length && spans[next].end <= at) next++;
+    if (!(next < spans.length && spans[next].start <= at)) {
+      ranges.push([at, at + OPENING_DELIMITER.length]);
     }
-    at = text.indexOf(OPENING_DELIMITER, at + 1);
+    at = text.indexOf(OPENING_DELIMITER, at + OPENING_DELIMITER.length);
   }
   return ranges;
 }

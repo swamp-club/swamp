@@ -1046,7 +1046,12 @@ own, and refuses swamp's (see
 `${{ literal('${{ github.sha }}') }}` reaches the method as `${{ github.sha }}`
 on that run and every later one.
 `${{ literal('${{ inputs.version }}') }}` fails the step with
-`Refusing to persist definition` (swamp-club#3401).
+`Refusing to persist definition` (swamp-club#3401). `swamp workflow validate`
+fails the same text ahead of a run when `literal()` or a constant expression
+(one with no free roots) builds it, splicing those constants as a run does. Text
+whose shape depends on an expression that reads a binding, such as
+`${{ inputs.v + literal('${{') + ' inputs.version }}' }}`, is refused only by
+the run.
 
 Validation treats every swamp root as bound. The runtime binds `run`, `steps`,
 `workflow` and `webhook` only inside a workflow. One definition can run both

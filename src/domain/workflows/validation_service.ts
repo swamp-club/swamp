@@ -85,8 +85,11 @@ function constantSpliceOccurrences(
 ): ExpressionLocation[] {
   const values = new Map<string, unknown>();
   const origins = new Map<string, SpliceOrigin>();
+  const unspliced = new Set<string>();
   for (const expr of extractExpressions(globalArgs)) {
-    if (values.has(expr.raw) || freeRoots(expr.celExpression)?.size !== 0) {
+    if (values.has(expr.raw)) continue;
+    if (freeRoots(expr.celExpression)?.size !== 0) {
+      unspliced.add(expr.raw);
       continue;
     }
     let value: unknown;
@@ -106,9 +109,11 @@ function constantSpliceOccurrences(
     (raw) => origins.get(raw) ?? AUTHORED_ORIGIN,
   );
   return extractExpressions(data).filter((expr) =>
-    expr.start === undefined || expr.end === undefined
+    (expr.start === undefined || expr.end === undefined
       ? provenance.hasDataAtOrBelow(expr.path)
-      : provenance.overlapsData(expr.path, expr.start, expr.end)
+      : provenance.overlapsData(expr.path, expr.start, expr.end)) &&
+    // its end depends on a value validation never evaluates
+    ![...unspliced].some((raw) => raw !== expr.raw && expr.raw.includes(raw))
   );
 }
 

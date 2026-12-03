@@ -206,6 +206,13 @@ Deno.test("spliceOrigin: a constant record whose key holds a delimiter stays dat
   assertEquals(result.provenance.overlapsData("v", at, at + 3), true);
 });
 
+Deno.test("spliceOrigin: a delimiter nested in a vouched occurrence is not marked", () => {
+  const nested = "${{ a == '${{ b }}' }}";
+  const value = `${nested} \${{`;
+  const map = spliceOrigin("inputs.v", ctx({ v: value }, {}), value).map;
+  assertEquals(map.rangesAt(""), [[nested.length + 1, nested.length + 4]]);
+});
+
 Deno.test("attachBindingProvenance: replaces the namespaces it names and keeps the others", () => {
   const c = ctx({}, { inputs: ProvenanceMap.data() });
   attachBindingProvenance(c, { self: ProvenanceMap.data() });
