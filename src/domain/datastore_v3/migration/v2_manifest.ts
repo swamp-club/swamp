@@ -234,6 +234,8 @@ function classifyConfig(segments: readonly string[]): V2Classification {
   if (segments.length === 2 && segments[1] === "upstream_extensions.json") {
     return moved("lockfile");
   }
+  // a managed-config checkout keeps its pulled extension sources here
+  if (segments[1] === "pulled-extensions") return excluded("always_local");
   if (!segments[segments.length - 1].endsWith(".yaml")) {
     return excluded("unrecognised");
   }

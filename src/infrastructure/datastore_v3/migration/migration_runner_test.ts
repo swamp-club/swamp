@@ -1,0 +1,177 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { assertEquals, assertRejects } from "@std/assert";
+import { exists } from "@std/fs";
+import { join } from "@std/path";
+import { RepoPath } from "../../../domain/repo/repo_path.ts";
+import { DATASTORE_FORMAT_MARKER_FILE } from "../../../domain/datastore/datastore_format.ts";
+import { RepoMarkerRepository } from "../../persistence/repo_marker_repository.ts";
+import { v2StoreFixture } from "./v2_store_fixture.ts";
+import {
+  cutOverMigration,
+  MigrationRefusedError,
+  rehearseMigration,
+  revertMigration,
+} from "./migration_runner.ts";
+
+const noOthers = () => Promise.resolve([]);
+
+async function withRepo(
+  fn: (
+    store: Awaited<ReturnType<typeof v2StoreFixture>>,
+    setupFor: (runId: string, target: string) => {
+      repoDir: string;
+      v2Root: string;
+      layout: "checkout";
+      targetPath: string;
+      runId: string;
+    },
+  ) => Promise<void>,
+) {
+  await using store = await v2StoreFixture([
+    { kind: "save", model: 0, name: 0, bytes: 100, keep: 10 },
+    { kind: "save", model: 0, name: 0, bytes: 200_000, keep: 10 },
+    { kind: "save", model: 1, name: 1, bytes: 50, keep: 10 },
+  ]);
+  await new RepoMarkerRepository().write(RepoPath.create(store.repoDir), {
+    swampVersion: "test",
+    initializedAt: new Date(0).toISOString(),
+  });
+  await Deno.mkdir(join(store.datastoreRoot, "config/pulled-extensions"), {
+    recursive: true,
+  });
+  await Deno.writeTextFile(
+    join(store.datastoreRoot, "config/pulled-extensions/x.ts"),
+    "export {};",
+  );
+  await fn(store, (runId, target) => ({
+    repoDir: store.repoDir,
+    v2Root: store.datastoreRoot,
+    layout: "checkout",
+    targetPath: join(store.repoDir, target),
+    runId,
+  }));
+}
+
+async function datastoreBlock(repoDir: string) {
+  return (await new RepoMarkerRepository().read(RepoPath.create(repoDir)))
+    ?.datastore;
+}
+
+Deno.test("migration runner: rehearse, cut over, revert and cut over again", async () => {
+  await withRepo(async (store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    const first = setupFor("run-1", "v3-a");
+    const rehearsal = await rehearseMigration(first, { signal });
+    assertEquals(rehearsal.refusals, []);
+    assertEquals(rehearsal.versions, 3);
+
+    await store.apply([{
+      kind: "save",
+      model: 1,
+      name: 1,
+      bytes: 60,
+      keep: 10,
+    }]);
+    const cut = await cutOverMigration(first, { signal, scan: noOthers });
+    assertEquals(cut.versions, 4);
+    assertEquals(cut.changedSinceRehearsal > 0, true);
+    assertEquals(
+      await exists(join(first.targetPath, DATASTORE_FORMAT_MARKER_FILE)),
+      true,
+    );
+    assertEquals(await exists(join(store.datastoreRoot, "data")), false);
+    assertEquals(
+      await exists(join(store.datastoreRoot, "config/pulled-extensions/x.ts")),
+      true,
+    );
+    assertEquals((await datastoreBlock(store.repoDir))?.format, 3);
+
+    const reverted = await revertMigration(store.repoDir, "run-1");
+    assertEquals(reverted.restored.length > 0, true);
+    assertEquals(await exists(join(store.datastoreRoot, "data")), true);
+    assertEquals(await datastoreBlock(store.repoDir), undefined);
+
+    const second = setupFor("run-2", "v3-b");
+    await rehearseMigration(second, { signal });
+    const again = await cutOverMigration(second, { signal, scan: noOthers });
+    assertEquals(again.versions, 4);
+  });
+});
+
+Deno.test("migration runner: a v2 write during the cut-over rolls back to v2", async () => {
+  await withRepo(async (store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    const setup = setupFor("run-1", "v3");
+    await rehearseMigration(setup, { signal });
+    const before = await datastoreBlock(store.repoDir);
+    let calls = 0;
+    let lateScan = 0;
+    await assertRejects(
+      () =>
+        cutOverMigration(setup, {
+          signal,
+          scan: async () => {
+            // the second scan runs after the switch: a writer that slipped in
+            if (++lateScan === 2) {
+              await store.apply([
+                { kind: "save", model: 0, name: 0, bytes: 7, keep: 10 },
+              ]);
+            }
+            return [];
+          },
+          verify: () => {
+            calls++;
+            return Promise.resolve({ ok: true, mismatches: [] });
+          },
+        }),
+      MigrationRefusedError,
+    );
+    assertEquals(calls, 1);
+    assertEquals(await datastoreBlock(store.repoDir), before);
+    assertEquals(await exists(join(store.datastoreRoot, "data")), true);
+    assertEquals(await exists(setup.targetPath), false);
+    const rehearsed = await rehearseMigration(setup, { signal })
+      .catch((error) => error);
+    assertEquals(rehearsed instanceof Error, false, String(rehearsed));
+  });
+});
+
+Deno.test("migration runner: a verifier mismatch refuses before anything changes", async () => {
+  await withRepo(async (store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    const setup = setupFor("run-1", "v3");
+    await rehearseMigration(setup, { signal });
+    await assertRejects(
+      () =>
+        cutOverMigration(setup, {
+          signal,
+          scan: noOthers,
+          verify: () =>
+            Promise.resolve({ ok: false, mismatches: ["x: differs"] }),
+        }),
+      MigrationRefusedError,
+      "x: differs",
+    );
+    assertEquals(await exists(join(store.datastoreRoot, "data")), true);
+    assertEquals(await exists(setup.targetPath), false);
+    assertEquals(await datastoreBlock(store.repoDir), undefined);
+  });
+});
