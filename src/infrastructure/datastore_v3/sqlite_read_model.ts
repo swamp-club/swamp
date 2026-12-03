@@ -5112,7 +5112,6 @@ export class SqliteReadModel implements ReadModel {
     if ((this.#pool?.length ?? 0) > 0) this.#onPoolDrain?.();
     const drainStarted = performance.now();
     const failure = await this.#settlePool();
-    this.#stats?.bump("pool_drains");
     this.#stats?.bump(
       "pool_drain_ms",
       Math.round(performance.now() - drainStarted),
@@ -5137,7 +5136,6 @@ export class SqliteReadModel implements ReadModel {
     this.#onPoolDrain?.();
     const waitStarted = performance.now();
     await Promise.all(overlapping.map((write) => write.done));
-    this.#stats?.bump("drain_waits");
     this.#stats?.bump(
       "drain_wait_ms",
       Math.round(performance.now() - waitStarted),
