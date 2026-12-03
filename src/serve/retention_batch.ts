@@ -37,15 +37,13 @@ export function serveRetentionBatch(deps: {
   return (fn) =>
     deps.gated(async () => {
       const result = await deps.unit(fn);
-      const v3 = deps.v3();
-      if (v3 !== undefined) {
-        try {
-          await catchUpServeReadModel(v3);
-        } catch (error) {
-          // the next commit's reply catches up instead
-          logger
-            .debug`Catching serve up after a retention batch failed: ${error}`;
-        }
+      try {
+        const v3 = deps.v3();
+        if (v3 !== undefined) await catchUpServeReadModel(v3);
+      } catch (error) {
+        // the next commit's reply catches up instead, paying for this batch
+        logger
+          .warn`Catching serve up after a retention batch failed; the next commit's reply catches up: ${error}`;
       }
       return result;
     });

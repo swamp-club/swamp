@@ -1008,3 +1008,44 @@ Deno.test("ChunkCollector.collect: a writer that starts waiting mid-sweep waits 
   // a pause after every batch the budget cut; the 300 come in two listings
   assertEquals(pauses, batches - 2);
 });
+
+Deno.test("ChunkCollector.collect: a candidate a budget-cut batch carried, referenced before the next batch runs, is kept (swamp-club#5374)", async () => {
+  let now = NOW.getTime();
+  class SlowStorage extends AgedStorage {
+    override get(namespace: string, sha256: string, signal: AbortSignal) {
+      now += 100;
+      return super.get(namespace, sha256, signal);
+    }
+    override delete(namespace: string, sha256: string, signal: AbortSignal) {
+      now += 100;
+      return super.delete(namespace, sha256, signal);
+    }
+  }
+  const storage = new SlowStorage();
+  // the first batch's last candidate is carried; a commit names it between
+  // that batch's reference check and the next
+  let carried: string | undefined;
+  class RefsNamingCarried extends FakeRefs {
+    override async referencedChunks(
+      namespace: string,
+      hashes: readonly string[],
+    ) {
+      const found = await super.referencedChunks(namespace, hashes);
+      if (carried === undefined) {
+        carried = hashes.at(-1);
+        this.add("acme", carried!);
+      }
+      return found;
+    }
+  }
+  const refs = new RefsNamingCarried();
+  for (let i = 0; i < 40; i++) storage.seed("acme", `chunk ${i}`, OLD);
+  const report = await collector(storage, refs, {
+    clock: () => new Date(now),
+  }).collect(ACME, { signal });
+  assertEquals(storage.stored("acme"), [carried]);
+  assertEquals(report.deleted, 39);
+  // kept by the next batch's own check, never deleted and put back
+  assertEquals(storage.deleted.includes(carried!), false);
+  assertEquals(report.restored, 0);
+});
