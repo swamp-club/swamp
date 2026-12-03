@@ -25,7 +25,10 @@ import type { AuthMode } from "../src/domain/access/serve_auth_config.ts";
 import { UserError } from "../src/domain/errors.ts";
 import { serveIdKey } from "../src/domain/serve/managed_serve.ts";
 import type { WorkspaceOrigin } from "../src/domain/workspace/workspace_registry.ts";
-import { HostConfig } from "../src/serve/host/host_config.ts";
+import {
+  HostConfig,
+  type HostConfigInput,
+} from "../src/serve/host/host_config.ts";
 import { hostLayout } from "../src/serve/host/host_layout.ts";
 import {
   type ServeHost,
@@ -697,6 +700,78 @@ Deno.test("serve host: a root that is not a swamp repo refuses to start and star
     UserError,
   );
   assert(error.message.includes("is not a swamp repo"), error.message);
+  assertEquals(port.children.length, 0);
+});
+
+const VALUE_SOURCE = "the test's host settings";
+
+/** as a caller with no host.yaml starts it: a config built from a value */
+async function startFromValue(
+  h: HostDirs,
+  value: HostConfigInput,
+  port: StandInPort,
+): Promise<ServeHost> {
+  return await startServeHost({
+    config: HostConfig.fromValue(value, {
+      source: VALUE_SOURCE,
+      stateDir: h.stateDir,
+    }),
+    processPort: port,
+    childEnv: { PATH: "/usr/bin" },
+    workspaceStore: hostWorkspaceStore({
+      dataDir: h.dataDir,
+      configDir: h.configDir,
+    }),
+    configuredParent: hostConfiguredParent(h.configDir),
+    rescanMs: RESCAN_MS,
+  });
+}
+
+Deno.test("serve host: a host started from a config built from a value serves its root, and no host.yaml is written", async () => {
+  await using h = await hostDirs();
+  const root = join(h.dir, "root-repo");
+  await makeRepo(root);
+  const port = new StandInPort();
+  const host = await startFromValue(
+    h,
+    { address: "https://serve.acme.internal", listen: { port: 0 }, root },
+    port,
+  );
+  try {
+    await waitFor(
+      () => answers(`http://127.0.0.1:${host.port}/health`, "root"),
+      "the root to answer",
+    );
+    assertEquals(port.of("root")[0].spec.repoDir, root);
+    assertEquals(host.rootWorkspace, null);
+    await assertRejects(
+      () => Deno.stat(join(h.configDir, "host.yaml")),
+      Deno.errors.NotFound,
+    );
+  } finally {
+    await host.shutdown();
+  }
+});
+
+Deno.test("serve host: a config built from a value whose root is not a swamp repo is refused naming its source, and starts no serve", async () => {
+  await using h = await hostDirs();
+  const root = join(h.dir, "root-repo");
+  await Deno.mkdir(root);
+  const port = new StandInPort();
+  const error = await assertRejects(
+    () =>
+      startFromValue(
+        h,
+        { address: "https://serve.acme.internal", listen: { port: 0 }, root },
+        port,
+      ),
+    UserError,
+  );
+  assert(
+    error.message.includes(`named in ${VALUE_SOURCE} is not a swamp repo`),
+    error.message,
+  );
+  assert(!error.message.includes("host.yaml"), error.message);
   assertEquals(port.children.length, 0);
 });
 

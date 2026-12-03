@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { Command } from "@cliffy/command";
+import type { Logger } from "@logtape/logtape";
 import { join, resolve } from "@std/path";
 import { createContext, type GlobalOptions } from "../context.ts";
 import {
@@ -25,7 +26,10 @@ import {
   getSwampDataDir,
 } from "../../infrastructure/persistence/paths.ts";
 import { registerShutdownHandler } from "../../infrastructure/process/shutdown_handlers.ts";
-import { createServeHostRenderer } from "../../presentation/renderers/serve_host.ts";
+import {
+  createServeHostRenderer,
+  type ServeHostRenderer,
+} from "../../presentation/renderers/serve_host.ts";
 import {
   hostChildEnv,
   withheldServeSettings,
@@ -90,64 +94,77 @@ export const serveHostCommand = new Command()
       state: layout.stateDir,
     });
     const config = HostConfig.parse(text, layout);
-    const hostEnv = Deno.env.toObject();
-    for (const name of withheldServeSettings(hostEnv)) {
-      ctx.logger.warn(
-        "{name} is set but not passed to any workspace's serve: each workspace's serve settings come from its own repo, such as its .swamp/serve.yaml",
-        { name },
-      );
-    }
-
-    // the children are pinned to the same two folders, so the root writes the same registry
-    const swampHome = resolve(getSwampDataDir());
-    const configDir = resolve(getSwampConfigDir());
-    const childEnv = hostChildEnv(hostEnv, {
-      swampHome,
-      configDir,
-      cwd: Deno.cwd(),
-    });
-    const workspaceStore = hostWorkspaceStore({
-      dataDir: swampHome,
-      configDir,
-    });
-    const configuredParent = hostConfiguredParent(configDir);
-    const host = await startServeHost({
-      config,
-      processPort: DENO_SERVE_PROCESS_PORT,
-      childEnv,
-      workspaceStore,
-      configuredParent,
-      rootWorkspace: () =>
-        resolveRootWorkspace({
-          stateDir: config.stateDir,
-          store: workspaceStore,
-          location: rootWorkspaceLocation({
-            dataDir: swampHome,
-            configuredParent,
-          }),
-          creator: childRootWorkspaceCreator({ env: childEnv, cwd: swampHome }),
-        }),
-      onWorkspaceChange: (change) => renderer.workspacesChanged(change),
-    });
-    if (host.rootWorkspace !== null) {
-      renderer.rootWorkspace({
-        ...host.rootWorkspace,
-        serveConfig: join(host.rootWorkspace.folder, SERVE_CONFIG_PATH),
-      });
-    }
-
-    renderer.listening({
-      host: host.hostname,
-      port: host.port,
-      url: listeningUrl(config.protocol, host.hostname, host.port),
-      address: config.address,
-      root: config.root !== null || host.rootWorkspace !== null,
-      rootWorkspace: host.rootWorkspace?.name ?? null,
-      workspaces: host.workspaces.length,
-    });
-    await serveUntilStopped(host, PROCESS_STOP_SIGNALS);
-    renderer.stopped();
+    await runServeHost(config, { renderer, logger: ctx.logger });
   });
+
+/** runs a host from a built config until it is stopped */
+export async function runServeHost(
+  config: HostConfig,
+  out: {
+    readonly renderer: ServeHostRenderer;
+    readonly logger: Pick<Logger, "warn">;
+  },
+): Promise<void> {
+  const { renderer, logger } = out;
+  const hostEnv = Deno.env.toObject();
+  for (const name of withheldServeSettings(hostEnv)) {
+    logger.warn(
+      "{name} is set but not passed to any workspace's serve: each workspace's serve settings come from its own repo, such as its .swamp/serve.yaml",
+      { name },
+    );
+  }
+
+  // the children are pinned to the same two folders, so the root writes the same registry
+  const swampHome = resolve(getSwampDataDir());
+  const configDir = resolve(getSwampConfigDir());
+  const childEnv = hostChildEnv(hostEnv, {
+    swampHome,
+    configDir,
+    cwd: Deno.cwd(),
+  });
+  const workspaceStore = hostWorkspaceStore({
+    dataDir: swampHome,
+    configDir,
+  });
+  const configuredParent = hostConfiguredParent(configDir);
+  const host = await startServeHost({
+    config,
+    processPort: DENO_SERVE_PROCESS_PORT,
+    childEnv,
+    workspaceStore,
+    configuredParent,
+    rootWorkspace: () =>
+      resolveRootWorkspace({
+        stateDir: config.stateDir,
+        store: workspaceStore,
+        configSource: config.source,
+        location: rootWorkspaceLocation({
+          dataDir: swampHome,
+          configuredParent,
+        }),
+        creator: childRootWorkspaceCreator({ env: childEnv, cwd: swampHome }),
+      }),
+    onWorkspaceChange: (change) => renderer.workspacesChanged(change),
+  });
+  if (host.rootWorkspace !== null) {
+    renderer.rootWorkspace({
+      ...host.rootWorkspace,
+      serveConfig: join(host.rootWorkspace.folder, SERVE_CONFIG_PATH),
+    });
+  }
+
+  renderer.listening({
+    host: host.hostname,
+    port: host.port,
+    url: listeningUrl(config.protocol, host.hostname, host.port),
+    address: config.address,
+    root: config.root !== null || host.rootWorkspace !== null,
+    rootWorkspace: host.rootWorkspace?.name ?? null,
+    workspaces: host.workspaces.length,
+  });
+  await serveUntilStopped(host, PROCESS_STOP_SIGNALS);
+  renderer.stopped();
+}
 
 export function listeningUrl(
   protocol: string,

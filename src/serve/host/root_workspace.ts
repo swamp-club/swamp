@@ -21,6 +21,7 @@ import { isAbsolute, join, resolve } from "@std/path";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
 import { z } from "zod";
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
+import { HOST_CONFIG_FILE } from "./host_layout.ts";
 import { atomicWriteTextFile } from "../../infrastructure/persistence/atomic_write.ts";
 import {
   readCapped,
@@ -67,6 +68,8 @@ export interface RootWorkspaceDeps {
   readonly creator: RootWorkspaceCreator;
   readonly realPath?: (path: string) => Promise<string>;
   readonly repoIdentity?: (folder: string) => Promise<RepoIdentity>;
+  /** where the host's config came from, named in refusals; host.yaml when absent */
+  readonly configSource?: string;
 }
 
 /** where swamp workspace create, run with the host's own dirs, makes the root workspace */
@@ -114,6 +117,7 @@ export async function planRootWorkspace(
 ): Promise<RootWorkspacePlan> {
   const realPath = deps.realPath ?? realPathOrSelf;
   const repoIdentity = deps.repoIdentity ?? folderRepoIdentity;
+  const source = deps.configSource ?? HOST_CONFIG_FILE;
   const recordFile = join(deps.stateDir, ROOT_WORKSPACE_RECORD_FILE);
   const record = await readRecord(recordFile);
   const read = await readHostedRegistry(deps.store);
@@ -131,7 +135,7 @@ export async function planRootWorkspace(
     ) {
       throw markErrorPaths(
         new UserError(
-          `The workspace ${ROOT_WORKSPACE_NAME} at ${entry.path} was not made by this host, so it is not its root workspace. To use it as the root, set root: ${entry.path} in host.yaml; otherwise remove it with swamp workspace remove ${ROOT_WORKSPACE_NAME} and move its folder aside.`,
+          `The workspace ${ROOT_WORKSPACE_NAME} at ${entry.path} was not made by this host, so it is not its root workspace. To use it as the root, set root: ${entry.path} in ${source}; otherwise remove it with swamp workspace remove ${ROOT_WORKSPACE_NAME} and move its folder aside.`,
         ),
         [entry.path],
       );
@@ -140,7 +144,7 @@ export async function planRootWorkspace(
     if (identity.kind === "absent") {
       throw markErrorPaths(
         new UserError(
-          `The root workspace ${ROOT_WORKSPACE_NAME} is registered at ${entry.path}, but that folder is gone. Put it back, or run swamp workspace remove ${ROOT_WORKSPACE_NAME} and the host makes a new one on its next start, or set root: in host.yaml to a swamp repo of your own.`,
+          `The root workspace ${ROOT_WORKSPACE_NAME} is registered at ${entry.path}, but that folder is gone. Put it back, or run swamp workspace remove ${ROOT_WORKSPACE_NAME} and the host makes a new one on its next start, or set root: in ${source} to a swamp repo of your own.`,
         ),
         [entry.path],
       );
@@ -153,7 +157,7 @@ export async function planRootWorkspace(
     ) {
       throw markErrorPaths(
         new UserError(
-          `${entry.path}, registered as the root workspace ${ROOT_WORKSPACE_NAME}, no longer holds the repo the host made there, so the host does not serve it as its root. Put that repo back, or run swamp workspace remove ${ROOT_WORKSPACE_NAME} and move the folder aside so the host makes a new one, or set root: in host.yaml.`,
+          `${entry.path}, registered as the root workspace ${ROOT_WORKSPACE_NAME}, no longer holds the repo the host made there, so the host does not serve it as its root. Put that repo back, or run swamp workspace remove ${ROOT_WORKSPACE_NAME} and move the folder aside so the host makes a new one, or set root: in ${source}.`,
         ),
         [entry.path],
       );
@@ -172,8 +176,8 @@ export async function planRootWorkspace(
       await realPath(resolve(record.folder)) === await realPath(location) &&
       sameRepo(await repoIdentity(location), record.repoId);
     const what = own
-      ? `The root workspace ${ROOT_WORKSPACE_NAME} at ${location} is no longer registered. Bring it back with: swamp workspace import "${location}" --name ${ROOT_WORKSPACE_NAME}. Or move the folder aside so the host makes a new one, or set root: in host.yaml.`
-      : `The host would create its root workspace ${ROOT_WORKSPACE_NAME} at ${location}, but a folder this host did not make, or did not finish making, is already there. Move it aside so the host makes a new one, or set root: ${location} in host.yaml to use it as the root.`;
+      ? `The root workspace ${ROOT_WORKSPACE_NAME} at ${location} is no longer registered. Bring it back with: swamp workspace import "${location}" --name ${ROOT_WORKSPACE_NAME}. Or move the folder aside so the host makes a new one, or set root: in ${source}.`
+      : `The host would create its root workspace ${ROOT_WORKSPACE_NAME} at ${location}, but a folder this host did not make, or did not finish making, is already there. Move it aside so the host makes a new one, or set root: ${location} in ${source} to use it as the root.`;
     throw markErrorPaths(new UserError(what), [location]);
   }
   const leftFolder = record !== null &&
@@ -226,7 +230,9 @@ export async function resolveRootWorkspace(
     const failure = new UserError(
       `The host could not create its root workspace ${ROOT_WORKSPACE_NAME}: ${
         messageOf(error).replace(/\.$/, "")
-      }. To use a repo of your own, set root: in host.yaml.`,
+      }. To use a repo of your own, set root: in ${
+        deps.configSource ?? HOST_CONFIG_FILE
+      }.`,
     );
     failure.cause = error;
     throw failure;

@@ -588,6 +588,11 @@ The `host.yaml` a first run creates sets `listen.host`, `listen.port` and
 `address` to the loopback defaults above and lists every other key but
 `version` as a comment.
 
+A `HostConfig` can also be built from a value with the same keys
+(`HostConfig.fromValue`), held to every rule above. Its relative paths are taken
+from a base dir given with it, and are refused without one. Its errors name the
+source given with it in place of `host.yaml`.
+
 The host binds its listener before it starts any child, so a listener that
 cannot bind starts nothing. SIGTERM and SIGINT stop the watcher, drain every
 child, then close the listener. SIGHUP follows plain serve: where serve would
