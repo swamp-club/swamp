@@ -1,0 +1,168 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { assert, assertEquals } from "@std/assert";
+import { join } from "@std/path";
+import fc from "fast-check";
+import { ChunkStore } from "../../../domain/datastore_v3/chunk_store.ts";
+import {
+  V2Manifest,
+  type V2ManifestEntry,
+} from "../../../domain/datastore_v3/migration/v2_manifest.ts";
+import { FileSystemStorage } from "../../persistence/fs_datastore_storage.ts";
+import { swampPath } from "../../persistence/paths.ts";
+import { SqliteCommitStore } from "../sqlite_commit_store.ts";
+import { verifyMigration } from "./migration_verify.ts";
+import { walkV2Datastore } from "./v2_filesystem_source.ts";
+import { v2StoreFixture, type V2StoreStep } from "./v2_store_fixture.ts";
+import { buildV3Target } from "./v3_target_builder.ts";
+
+const arbStep: fc.Arbitrary<V2StoreStep> = fc.oneof(
+  {
+    weight: 6,
+    arbitrary: fc.record({
+      kind: fc.constant("save" as const),
+      model: fc.integer({ min: 0, max: 2 }),
+      name: fc.integer({ min: 0, max: 3 }),
+      bytes: fc.integer({ min: 1, max: 9000 }),
+      keep: fc.integer({ min: 1, max: 5 }),
+    }),
+  },
+  fc.record({
+    kind: fc.constant("append" as const),
+    model: fc.integer({ min: 0, max: 2 }),
+    name: fc.integer({ min: 0, max: 3 }),
+  }),
+  fc.record({
+    kind: fc.constant("delete_version" as const),
+    model: fc.integer({ min: 0, max: 2 }),
+    name: fc.integer({ min: 0, max: 3 }),
+    back: fc.integer({ min: 0, max: 2 }),
+  }),
+  fc.record({
+    kind: fc.constant("delete_name" as const),
+    model: fc.integer({ min: 0, max: 2 }),
+    name: fc.integer({ min: 0, max: 3 }),
+  }),
+  fc.record({
+    kind: fc.constant("gc" as const),
+    model: fc.integer({ min: 0, max: 2 }),
+  }),
+);
+
+type Mutation = "flip_raw_byte" | "delete_v2_version" | "drop_manifest_entry";
+
+async function migrateAndVerify(
+  steps: readonly V2StoreStep[],
+  mutation: Mutation | undefined,
+  pick: number,
+): Promise<{ ok: boolean; moved: number; detail: string }> {
+  await using store = await v2StoreFixture(steps);
+  const signal = AbortSignal.timeout(120_000);
+  const walk = await walkV2Datastore(store.datastoreRoot, {
+    catalogPath: swampPath(store.repoDir, "data", "_catalog.db"),
+    signal,
+  });
+  const staging = await Deno.makeTempDir({ prefix: "swamp-migrate-test-" });
+  await Deno.remove(staging);
+  try {
+    const built = await buildV3Target({
+      v2Root: store.datastoreRoot,
+      manifest: walk.manifest,
+      stagingDir: staging,
+      signal,
+    });
+    const raws = walk.manifest.moved().filter((e) =>
+      e.moved!.kind === "data_raw"
+    );
+    let manifest = walk.manifest;
+    if (mutation !== undefined && raws.length > 0) {
+      const target = raws[pick % raws.length];
+      const path = join(store.datastoreRoot, ...target.path.split("/"));
+      if (mutation === "flip_raw_byte") {
+        const bytes = await Deno.readFile(path);
+        bytes[bytes.length - 1] ^= 0x01;
+        await Deno.writeFile(path, bytes);
+      } else if (mutation === "delete_v2_version") {
+        await Deno.remove(join(path, ".."), { recursive: true });
+      } else {
+        manifest = V2Manifest.fromEntries(
+          walk.manifest.entries().filter((e: V2ManifestEntry) =>
+            e.path !== target.path
+          ),
+        );
+      }
+    }
+    const commitStore = SqliteCommitStore.open(built.commitsDbPath);
+    try {
+      const verdict = await verifyMigration({
+        v2: {
+          repoDir: store.repoDir,
+          datastoreRoot: store.datastoreRoot,
+          namespace: "",
+        },
+        manifest,
+        v3: {
+          commitStore,
+          chunkStore: new ChunkStore(new FileSystemStorage(staging)),
+          namespace: "",
+        },
+        signal,
+      });
+      return {
+        ok: verdict.ok,
+        moved: raws.length,
+        detail: JSON.stringify(verdict.mismatches.slice(0, 3)),
+      };
+    } finally {
+      await commitStore.close();
+    }
+  } finally {
+    await Deno.remove(staging, { recursive: true }).catch(() => {});
+  }
+}
+
+Deno.test("verifyMigration (property): a migrated v2 store verifies, and a flipped byte, a deleted version or a dropped manifest entry is refused (swamp-club#5378)", async () => {
+  const coverage = { passes: 0, refusals: 0, empty: 0 };
+  await fc.assert(
+    fc.asyncProperty(
+      fc.array(arbStep, { minLength: 1, maxLength: 20 }),
+      fc.constantFrom<Mutation>(
+        "flip_raw_byte",
+        "delete_v2_version",
+        "drop_manifest_entry",
+      ),
+      fc.nat(),
+      async (steps, mutation, pick) => {
+        const clean = await migrateAndVerify(steps, undefined, pick);
+        assert(clean.ok, `a faithful migration refused: ${clean.detail}`);
+        coverage.passes++;
+        if (clean.moved === 0) {
+          coverage.empty++;
+          return;
+        }
+        const mutated = await migrateAndVerify(steps, mutation, pick);
+        assertEquals(mutated.ok, false, `${mutation} was not refused`);
+        coverage.refusals++;
+      },
+    ),
+    { numRuns: 30 },
+  );
+  console.error(`migration verify coverage: ${JSON.stringify(coverage)}`);
+});

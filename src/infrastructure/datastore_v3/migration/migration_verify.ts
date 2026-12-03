@@ -76,6 +76,7 @@ export async function verifyMigration(
           input.v2.datastoreRoot,
           pending,
           signal,
+          (path) => input.manifest.get(path)?.fingerprint,
         ),
       v3Partitions: (signal) =>
         v3PartitionsOf(input.v3.commitStore, input.v3.namespace, signal),

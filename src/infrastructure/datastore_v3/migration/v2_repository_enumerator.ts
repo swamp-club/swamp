@@ -23,7 +23,10 @@ import { DatabaseSync } from "node:sqlite";
 import { parse as parseYaml } from "@std/yaml";
 import { DataMetadataSchema } from "../../../domain/data/data_metadata.ts";
 import type { V2NameView } from "../../../domain/datastore_v3/migration/migration_verifier.ts";
-import type { V2ExclusionReason } from "../../../domain/datastore_v3/migration/v2_manifest.ts";
+import type {
+  V2ExclusionReason,
+  V2Fingerprint,
+} from "../../../domain/datastore_v3/migration/v2_manifest.ts";
 import type { FileSystemUnifiedDataRepository } from "../../persistence/unified_data_repository.ts";
 
 /** a file's bytes hashed, or undefined when the repository's path holds none */
@@ -49,14 +52,30 @@ async function schemaAccepts(path: string): Promise<boolean> {
   return DataMetadataSchema.safeParse(parsed).success;
 }
 
-async function exists(path: string): Promise<boolean> {
+async function fingerprintOf(
+  path: string,
+): Promise<V2Fingerprint | undefined> {
   try {
-    await Deno.lstat(path);
-    return true;
+    const info = await Deno.lstat(path);
+    return {
+      size: info.size,
+      mtimeMs: info.mtime?.getTime() ?? 0,
+      ...(info.ctime ? { ctimeMs: info.ctime.getTime() } : {}),
+      ...(info.ino !== null ? { ino: info.ino } : {}),
+    };
   } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return false;
+    if (error instanceof Deno.errors.NotFound) return undefined;
     throw error;
   }
+}
+
+function sameFingerprint(
+  now: V2Fingerprint,
+  then: V2Fingerprint | undefined,
+): boolean {
+  return then !== undefined && now.size === then.size &&
+    now.mtimeMs === then.mtimeMs && now.ctimeMs === then.ctimeMs &&
+    now.ino === then.ino;
 }
 
 function isoOf(date: Date | string | undefined): string | undefined {
@@ -121,6 +140,8 @@ export async function* v2NamesFromRepository(
   datastoreRoot: string,
   pending: ReadonlySet<string>,
   signal: AbortSignal,
+  /** the fingerprint the migration recorded for a path, if it recorded one */
+  recorded: (path: string) => V2Fingerprint | undefined = () => undefined,
 ): AsyncIterable<V2NameView> {
   const relativeOf = (path: string) =>
     relative(datastoreRoot, path).split(SEPARATOR).join("/");
@@ -148,11 +169,17 @@ export async function* v2NamesFromRepository(
       const data = await repository.findByName(type, modelId, dataName, version)
         .catch(() => null);
       const metadataSha256 = await sha256Of(metadataPath);
-      // the metadata's own checksum names the raw's bytes; hash only without one
-      const rawSha256 =
-        data?.checksum !== undefined && SHA256.test(data.checksum)
-          ? (await exists(rawPath) ? data.checksum : undefined)
-          : await sha256Of(rawPath);
+      // the metadata's checksum names the raw's bytes only while the raw is the
+      // file the migration fingerprinted; anything else is hashed
+      const rawFingerprint = await fingerprintOf(rawPath);
+      const trusted = rawFingerprint !== undefined &&
+        sameFingerprint(rawFingerprint, recorded(relativeOf(rawPath))) &&
+        data?.checksum !== undefined && SHA256.test(data.checksum);
+      const rawSha256 = rawFingerprint === undefined
+        ? undefined
+        : trusted
+        ? data!.checksum!
+        : await sha256Of(rawPath);
       let exclusion: V2ExclusionReason | undefined;
       let unreadable: string | undefined;
       if (
