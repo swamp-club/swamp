@@ -57,6 +57,8 @@ import {
 } from "./sqlite_migration.ts";
 import { useWalJournal } from "./sqlite_wal.ts";
 
+const LEFTOVERS_SWEPT = "queued_leftovers_swept";
+
 /**
  * migration i takes user_version i to i + 1; append new ones and never edit one
  * that has shipped
@@ -1965,6 +1967,16 @@ export class ReadModelState {
       version: number;
       metadata: string;
     }[];
+  }
+
+  leftoversSwept(): boolean {
+    this.#requireOpen();
+    return this.#selectMeta.get(LEFTOVERS_SWEPT) !== undefined;
+  }
+
+  markLeftoversSwept(): void {
+    this.#requireOpen();
+    this.#upsertMeta.run(LEFTOVERS_SWEPT, 1);
   }
 
   holdsLiveVersion(

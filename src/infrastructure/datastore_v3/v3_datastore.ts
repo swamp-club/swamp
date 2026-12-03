@@ -829,6 +829,11 @@ export interface V3Datastore {
   /** false when one could not be retired: the marker stays for the next command */
   retireQueuedVersions?(signal?: AbortSignal): Promise<boolean>;
   /**
+   * once per checkout, queues the versions earlier swamp builds left at the
+   * numbers offline writes landed away from, for retireQueuedVersions
+   */
+  queueLeftoverRetirements?(): Promise<void>;
+  /**
    * run only while this process holds a current writer lease; roots wait while
    * it runs
    */
@@ -972,6 +977,8 @@ export interface V3DatastoreFaults {
   /** what the read model reads its commits through, so a test can pause a catch-up between pages */
   readonly wrapReadModelCommits?: (commits: CommitStore) => CommitStore;
   readonly wrapOutbox?: (outbox: SqliteCommitOutbox) => SqliteCommitOutbox;
+  /** skips queuing retirements, so a test can leave versions behind */
+  readonly retireNothing?: boolean;
 }
 
 export function setV3DatastoreFaultsForTesting(
@@ -1417,7 +1424,9 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     readonly name: string;
     readonly version: number;
     readonly dir: string;
+    readonly leftover?: true;
   }[] = [];
+  let sweepingLeftovers = false;
   // run by the outbox recovery under the writer hold, once serve is reachable
   const offlineFlushPort: OfflineFlushPort | undefined =
     serveSink !== undefined && serveCatchUp !== undefined
@@ -1557,6 +1566,7 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         },
         // retired at teardown, once the landing is applied
         retireQueued: (queued, renumbered) => {
+          if (datastoreProcessState().faultsForTesting?.retireNothing) return;
           for (const { name, from, to } of renumbered) {
             if (from === to) continue;
             const dir = queuedVersionDir(queued.partition, name, from);
@@ -2151,9 +2161,44 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         : { since: units.droppedSince, openUnits: units.open };
     },
     hasQueuedRetirements: () => retiring.length > 0,
+    async queueLeftoverRetirements() {
+      if (
+        sweepingLeftovers || readModel.leftoversSwept() ||
+        datastoreProcessState().faultsForTesting?.retireNothing
+      ) {
+        return;
+      }
+      const candidates = await outbox.renumberedAway(namespace);
+      if (candidates.length === 0) {
+        readModel.markLeftoversSwept();
+        return;
+      }
+      for (const found of candidates) {
+        let partition: PartitionKey;
+        try {
+          partition = PartitionKey.parse(found.partition);
+        } catch {
+          continue;
+        }
+        const dir = queuedVersionDir(partition, found.name, found.from);
+        if (dir === undefined) continue;
+        retiring.push({
+          namespace,
+          partition,
+          name: found.name,
+          version: found.from,
+          dir,
+          leftover: true,
+        });
+      }
+      sweepingLeftovers = true;
+    },
     async retireQueuedVersions(signal) {
       const stop = signal ?? lifetime.signal;
       let all = true;
+      let leftoversRemoved = 0;
+      // a leftover left in place needs no recovery, so keeps no marker
+      let leftoversLeft = false;
       // each leaves the list once handled, so an abort keeps the rest due;
       // teardown is the one caller, so no two runs share the list
       while (retiring.length > 0) {
@@ -2167,19 +2212,22 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
               due.version,
             )
           ) {
-            all = false;
+            if (due.leftover === true) leftoversLeft = true;
+            else all = false;
             retiring.shift();
             continue;
           }
-          await readModel.retireQueuedVersion(
+          const removed = await readModel.retireQueuedVersion(
             due.namespace,
             due.partition,
             due,
             { admits, signal: stop },
           );
+          if (due.leftover === true && removed > 0) leftoversRemoved++;
         } catch (error) {
           if (stop.aborted) throw error;
-          all = false;
+          if (due.leftover === true) leftoversLeft = true;
+          else all = false;
           retiring.shift();
           logger
             .debug`Retiring ${due.dir}, renumbered when its offline write landed, failed: ${error}`;
@@ -2187,6 +2235,13 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         }
         retiring.shift();
       }
+      if (leftoversRemoved > 0) {
+        logger
+          .info`Removed ${leftoversRemoved} versions an earlier swamp left at the numbers offline writes were queued under`;
+      }
+      // a sweep left undone is queued again by the next writing command
+      if (sweepingLeftovers && !leftoversLeft) readModel.markLeftoversSwept();
+      sweepingLeftovers = false;
       return all;
     },
     async recoverDroppedWork(signal) {

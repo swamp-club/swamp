@@ -9601,6 +9601,17 @@ twice.
   checkout listed a version no other member had (swamp-club#5321). A teardown
   that keeps its writer marker leaves the sweep to the next command's
   interrupted-writer recovery, which sweeps the data names the flush journaled.
+- **Versions earlier builds left at queued numbers are swept once.** Before
+  the retire, a landing that renumbered left its files at the queued number,
+  a version serve never held, so retention never removes it
+  (swamp-club#5370). The first writing command after the upgrade, online and
+  with a current copy, queues for the same retire every version its own
+  `outbox_landed_offline` carries show moved away (`from` ≠ `to`). Each one is
+  kept if an applied version or a queued entry holds the number. Once the
+  retire completes, the read model's `queued_leftovers_swept` stops it for
+  good. Records pruned 8 days after a later landing, carry-less rows, or a
+  reset outbox leave nothing to find; those leftovers stay for a hand
+  cleanup.
 - **A recovery shows the checkout's own queued writes again.** Every read-model
   recovery, targeted or full, ends by re-projecting the outbox's still-queued
   entries (marked offline, not abandoned, not landed) in outbox order: each
