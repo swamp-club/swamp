@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { isBehaviorGroupWord, MODEL_GROUP_WORD } from "./behavior_twin.ts";
 import { runRetentionAtCommandEnd } from "./retention_teardown.ts";
 import { Command } from "@cliffy/command";
 import { isAbsolute, join, resolve } from "@std/path";
@@ -1111,8 +1112,8 @@ function isWorkspacePromote(
 // it reads registered workspaces as YAML only, so the cwd repo's extensions
 // and catalog are never set up for it
 function isCrossWorkspaceSearch(commandInfo: CommandInvocationData): boolean {
-  return (commandInfo.command === "behavior" ||
-    commandInfo.command === "model") &&
+  return (isBehaviorGroupWord(commandInfo.command) ||
+    commandInfo.command === MODEL_GROUP_WORD) &&
     (commandInfo.subcommand === "search" ||
       commandInfo.subcommand === "list") &&
     commandInfo.optionKeys.some((key) =>

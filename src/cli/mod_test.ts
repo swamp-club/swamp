@@ -533,6 +533,8 @@ Deno.test("commandNeedsLoaderSetup returns false for a cross-workspace behavior 
       ["behavior", "search", "aws", "--workspace", "infra"],
       ["behavior", "search", "--workspace=infra"],
       ["behavior", "list", "--all-workspaces"],
+      ["behaviour", "search", "--all-workspaces"],
+      ["behaviour", "list", "--workspace=infra"],
       ["model", "search", "--workspace", "infra", "--json"],
       ["model", "list", "--workspace=infra"],
     ]
