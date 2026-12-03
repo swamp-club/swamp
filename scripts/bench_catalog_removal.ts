@@ -17,9 +17,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-// Times removing versions one at a time from names holding many, as a
-// catch-up's or a reproject's remove-version actions do, and prints the query
-// plan of each read the flag recompute makes.
 
 import { join } from "@std/path";
 import type { DatabaseSync } from "node:sqlite";
@@ -91,7 +88,6 @@ try {
       console.log(`PLAN ${plan}`);
     }
     const started = performance.now();
-    // in one transaction per 500 removals, as a catch-up page applies them
     let pending: [number, number][] = [];
     const flush = () => {
       const batch = pending;
@@ -112,6 +108,7 @@ try {
     for (let v = 1; v <= REMOVED; v++) {
       for (let n = 0; n < NAMES; n++) {
         pending.push([n, v]);
+        // one transaction per 500 removals, as a catch-up page applies them
         if (pending.length >= 500) flush();
       }
     }

@@ -2817,8 +2817,8 @@ export class CatalogStore {
 
   /**
    * reads only the name's maxima and its flagged rows, so a removal costs the
-   * same however many versions the name holds; a test holds it to the old
-   * whole-name SQL and to computeLatestFlags
+   * same however many versions the name holds; a test holds it to a
+   * whole-name recompute and to computeLatestFlags
    */
   private recomputeGroupFlags(
     namespace: string,

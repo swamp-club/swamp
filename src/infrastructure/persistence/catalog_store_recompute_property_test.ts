@@ -253,7 +253,7 @@ Deno.test("CatalogStore.recomputeGroupFlags: the SQL recompute sets the flags th
   console.error(`recompute property coverage: ${JSON.stringify(coverage)}`);
 });
 
-// the recompute as it stood before it read only maxima and flagged rows
+// reference implementation: reads every version of the name
 const OLD_GROUP =
   "g.namespace = ? AND g.type_normalized = ? AND g.model_id = ? AND g.data_name = ? AND g.is_pending = 0";
 const OLD_RECOMPUTE_SQL = `
