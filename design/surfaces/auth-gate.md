@@ -295,7 +295,7 @@ down when a refresh is due.
 
 | File                        | Holds                                              | Cleared by                 |
 | --------------------------- | -------------------------------------------------- | -------------------------- |
-| `auth_verified.json`        | The proof and the public keys from the last whoami (data only, never trusted) | a rejection, `auth logout` |
+| `auth_verified.json`        | The proof and whoami's public keys (data only)     | a rejection, `auth logout` |
 | `auth_fail_open.json`       | When the current 24-hour fail-open window started  | a verified answer, logout  |
 | `auth_token_check.json`     | The fingerprint and time of the last token check   | a rejection, logout        |
 | `auth_refresh_attempt.json` | When the weekly refresh was last attempted         | logout                     |
@@ -377,17 +377,19 @@ Planned rotation, in order:
    signed with the old key then falls back to a live check on every run, and
    blocks when swamp-club cannot be reached.
 
-A binary that never upgrades keeps trusting every key it pinned, so a removed
-key stays usable against it. If the old key is compromised, shorten the
-period, and swamp-club stops signing with it at once.
+A binary that never upgrades keeps trusting every key it pinned. If a key is
+compromised, every release that pins it accepts proofs signed with it for good:
+removing it protects only the binaries that upgrade. swamp-club stops signing
+with it at once, and the overlap period is cut short.
 
 ## Non-goals
 
 - **Tamper resistance.** Only pinned keys verify a proof, so a local user
   cannot mint one by writing `auth_verified.json`. The token-check and
   fail-open stamps are still files the user can write, and a local user can
-  forge them, just as they can patch the source. A nested pass is no stronger: it needs a proof swamp-club issued, an
-  ancestor started before that proof expired, and a swamp ancestor, which a
+  forge them, just as they can patch the source. A nested pass is no
+  stronger: it needs a proof swamp-club issued, an ancestor started before
+  that proof expired, and a swamp ancestor, which a
   gate-exempt command can be made to provide. Under `deno run dev` any `deno`
   ancestor counts as the same executable. A worker's pass is weaker still: a
   worker trusts whatever its orchestrator sends, so a fake orchestrator could

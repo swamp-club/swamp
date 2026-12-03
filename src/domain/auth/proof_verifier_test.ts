@@ -279,8 +279,8 @@ Deno.test("verifyProof: rejects malformed proof JSON", async () => {
 });
 
 Deno.test("verifyProof: a proof signed by its own key is refused against the pinned keys", async () => {
-  // the forgery from swamp-club#5371: any key pair, any claims. Naming the
-  // forger's kid finds no pinned key; naming the pinned kid fails the signature
+  // a forgery: any key pair, any claims. Naming the forger's kid finds no
+  // pinned key; naming the pinned kid fails the signature
   const keys = await generateTestKeyPair();
   const now = Math.floor(Date.now() / 1000);
   for (

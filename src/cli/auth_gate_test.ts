@@ -912,7 +912,7 @@ Deno.test("admitOrchestratorPass: a signed proof valid at the gate admits the wo
 });
 
 // a forger who can write the config dir signs with their own key and caches it
-// in auth_verified.json beside the proof, as swamp-club#5371 describes
+// in auth_verified.json beside the proof
 async function cacheForgedProof(
   h: Harness,
   apiKey: string,
