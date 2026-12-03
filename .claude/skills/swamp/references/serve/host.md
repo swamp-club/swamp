@@ -40,8 +40,7 @@ listen:
   key-file: tls/key.pem
 address: https://host.example # the public address clients use
 root: /srv/swamp/root # optional; see below
-trust-proxy: false # true behind a proxy that appends to X-Forwarded-For
-trusted-proxy-hops: 1 # proxies in front that append, with trust-proxy
+trust-proxy: false # true behind a proxy that sets forwarding headers
 ```
 
 With no `root:`, the host makes an ordinary workspace named `host-root` on its
