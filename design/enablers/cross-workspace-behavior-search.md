@@ -1,13 +1,15 @@
 ---
 audience: maintainer
 enables: [behaviors, serve]
-last-verified: 2026-12-02 @ 7a99ec210
+last-verified: 2026-12-03 @ a585d3ef3
 ---
 
 # Cross-workspace behavior search
 
-**Status:** Plan. Nothing here is built yet. The phases below say what each step
-adds.
+**Status:** Phase 1 in progress. The domain (`BehaviorQuery`, `BehaviorSummary`,
+`matchBehavior`), current-repo search on `matchBehavior`, and the live scan
+(`DefinitionScanSource`) are built. The CLI flags and the application service
+are not. The phases below say what each step adds.
 
 `swamp behavior search` sees only the repo it runs in. A user with many
 registered workspaces cannot ask which of them already has a behavior for a task
@@ -112,8 +114,11 @@ filters of one kind:
 
 ## Reading another workspace
 
-A port, `WorkspaceBehaviorSource`, gives `summaries(workspace)`. Two adapters
-implement it.
+A port, `WorkspaceBehaviorSource`
+(`src/domain/models/workspace_behavior_source.ts`), gives
+`summaries(workspace)`: either the workspace's summaries with a count of its
+broken files, or a skip with a reason. It never throws for a workspace it cannot
+read. Two adapters implement it.
 
 **`DefinitionScanSource`** walks the workspace's definitions live. It reads
 `models/` and leaves out auto-definitions, as today's search does. It can't use
@@ -122,12 +127,18 @@ one warning per broken file (`collectAllDefinitions`, `readDefinitionEntry`).
 So the scan does its own walk with the same file rules: `.yaml` files and file
 symlinks, in sorted order, with the [limits](#limits) checked as it goes.
 
-Each file it lists is parsed the way `readDefinitionEntry` parses it today, so a
+Each file it lists is parsed by `parseDefinitionText`
+(`definition_file_parse.ts`), which `readDefinitionEntry` also calls, so a
 definition reads the same in both places. Each definition's type is its declared
-`type` field, or its folder path when that is missing. Phase 1 factors that
-parse out of `readDefinitionEntry` so that it returns a broken file as a value,
-which the scan counts, rather than logging it. The live scan and the index share
-this listing step.
+`type` field, or its folder path when that is missing. The parse returns a
+broken file as a value, which the scan counts and `readDefinitionEntry` logs. It
+lives in its own module because the import closure of
+`yaml_definition_repository.ts` reaches the extension auto-resolver and the
+model registry, which a scan must never load. Listing (`listDefinitionFiles`) is
+separate from parsing, so the live scan and the index share it.
+
+The scan leaves `methods` unset in each summary. The application service fills
+it for built-in types.
 
 **`BehaviorIndex`** caches summaries. Phase 2 adds it. See
 [The index](#the-index).
@@ -140,9 +151,20 @@ nothing else from it:
 - It never loads extensions and never evaluates CEL.
 - It never calls the datastore resolver for another workspace, because the
   datastore type may itself be an extension.
-- It follows the existing symlink rule. A link that leaves the repo fails
-  `assertSafePath` and is skipped with a warning. Symlinked folders are not
-  descended.
+- It follows the existing symlink rule, checked for every file when it is read
+  rather than trusted from the listing. A file whose path leaves the repo,
+  through a link on the file or on a folder above it, fails `assertSafePath` and
+  is counted with the broken files, with no warning per file. A swap between
+  that check and the open is still possible, because Deno cannot open a file
+  without following links. A `models/` link that leaves the repo skips the
+  workspace as `unreadable`. Symlinked folders are not descended.
+- It sorts I/O errors by their `code` alone (`hasIoErrorCode`), never by the
+  message, which carries a path that may name an error code.
+- It counts a file holding any YAML alias with the broken files. Zod revalidates
+  every shared object an alias makes, so aliases nested under a recursive schema
+  such as `inputs` cost exponential time in a small file.
+- It stats every file it reads, `.swamp.yaml` included, and opens it only when
+  it is a regular file within the size limit, because opening a FIFO blocks.
 - It escapes control characters (`escapeControlCharacters`) in every name,
   description and tag it prints in log and picker output.
 
@@ -151,19 +173,29 @@ definitions in the datastore's config folder. A repository built on such a
 folder without opening its repo context reads an empty `models/` and finds
 nothing, because `resolveEffectiveDefinitionsDir` reads a registry that only an
 open repo context fills. Phase 1 therefore skips these workspaces with reason
-`managed_config` and never returns an empty result for them.
+`managed_config` and never returns an empty result for them. It applies the
+check `resolveManagedConfigPaths` uses to choose the definitions folder:
+`managedConfig` is set only when it is the boolean `true`. A string such as
+`"true"` or an `${{ env.… }}` expression leaves definitions in `models/`, so the
+scan reads them. `resolveManagedConfig` reads strings more loosely, but only to
+gate vault expressions. The scan parses `.swamp.yaml` itself rather than through
+`RepoMarkerRepository`, which warns and refuses on keys a scan does not need.
 
 ### Limits
 
 An imported workspace is untrusted input, so each scan has limits. These are
-the folder depth under `models/`, the number of definition files, and the size
-of one YAML file, checked by stat before it is read. Phase 1 sets their values
-from its measurements.
+the folder depth under `models/`, the number of definition files, the number of
+directory entries of any kind (so a folder of non-YAML files is bounded too),
+the size of one YAML file, checked by stat before it is read, and the bytes of
+definition files read across the workspace, which bounds what its summaries
+hold. Phase 1 sets their values from its measurements; until then
+`DEFAULT_DEFINITION_SCAN_LIMITS` holds placeholders.
 
-A workspace over the depth or file limit is skipped whole with reason
-`too_large`. The skip names the workspace and the limit. A partial result would
-look complete, so none is returned. `--workspace <name>` is held to the same
-limits. A single file over the size limit is counted with the broken files.
+A workspace over the depth, file, entry or total byte limit is skipped whole
+with reason `too_large`. The skip names the workspace and the limit. A partial
+result would look complete, so none is returned. `--workspace <name>` is held to
+the same limits. A single file over the size limit is counted with the broken
+files.
 
 ### Skips and errors
 
@@ -173,7 +205,7 @@ reason, and never fails the search:
 | Reason           | When                                                |
 | ---------------- | --------------------------------------------------- |
 | `missing`        | The folder is gone                                  |
-| `not_a_repo`     | The folder has no `.swamp.yaml`                     |
+| `not_a_repo`     | No readable `.swamp.yaml` mapping, or not a folder  |
 | `managed_config` | Definitions live in the datastore's config folder   |
 | `unreadable`     | An I/O error, such as a permission error            |
 | `too_large`      | The workspace is over a scan limit                  |
@@ -381,14 +413,14 @@ adversarial test for an oversized imported repo.
   folder from `.swamp.yaml`, without the resolver, could be added later behind
   the same port.
 - Extension types have no method list. See [Method names](#method-names).
-- The scan limits have no values until phase 1 measures them.
+- The scan limits hold placeholder values until phase 1 measures them.
 
 ## Where the code will live
 
-| Layer          | Path                                                                              |
-| -------------- | --------------------------------------------------------------------------------- |
-| Domain         | `src/domain/models/`: `BehaviorQuery`, `BehaviorSummary`, `matchBehavior`         |
-| Infrastructure | `DefinitionScanSource` and `BehaviorIndex` in `src/infrastructure/persistence/`   |
-| Application    | `crossWorkspaceBehaviorSearch` in `src/libswamp/workspace/`                       |
-| CLI            | `src/cli/commands/model_search.ts`, `src/presentation/renderers/model_search.tsx` |
-| Serve          | `handleModelSearch` in `src/serve/handlers/model_handlers.ts`                     |
+| Layer          | Path                                                                                                   |
+| -------------- | ------------------------------------------------------------------------------------------------------ |
+| Domain         | `src/domain/models/`: `BehaviorQuery`, `BehaviorSummary`, `matchBehavior`, `WorkspaceBehaviorSource`   |
+| Infrastructure | `DefinitionScanSource`, `parseDefinitionText` and `BehaviorIndex` in `src/infrastructure/persistence/` |
+| Application    | `crossWorkspaceBehaviorSearch` in `src/libswamp/workspace/`                                            |
+| CLI            | `src/cli/commands/model_search.ts`, `src/presentation/renderers/model_search.tsx`                      |
+| Serve          | `handleModelSearch` in `src/serve/handlers/model_handlers.ts`                                          |
