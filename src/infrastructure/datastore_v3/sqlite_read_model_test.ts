@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { PendingWrites } from "../../domain/datastore_v3/pending_writes.ts";
 import fc from "fast-check";
 import {
   assert,
@@ -1759,6 +1760,38 @@ for (const [index, { reason, arrange }] of FALLBACKS.entries()) {
       const rows = env.catalogRows().map((row) => `${row[1]}@${row[2]}`);
       assert(!rows.includes("r12@2"), "the full rebuild dropped the row");
       assert(rows.includes("r12@1"));
+    });
+  });
+}
+
+for (const [index, { reason, arrange }] of FALLBACKS.entries()) {
+  Deno.test(`SqliteReadModel.recover: with writes queued offline, a recovery that must run in full still does: ${reason} (${index}, swamp-club#5316)`, async () => {
+    await withEnv(async (env) => {
+      const { since, clock } = await interruptedCheckout(env);
+      await writeUncommittedRow(env, "r12", 2);
+      const arranged = await arrange(env, since) ?? {};
+      const readModel = env.open({ clock, pageSize: 5, ...arranged.options });
+      try {
+        const { attributes } = await recoverWithSpan(readModel, {
+          ...targetedOptions(arranged.since ?? since),
+          markedInstances: [],
+          pending: PendingWrites.of([{
+            commit: modelCommit(90, [await savePut("queued", 1)], {
+              txnId: "queued-1",
+            }),
+            unitId: "queued-unit",
+            base: { seq: 0, txnId: undefined },
+            sequence: 1,
+            createdAt: 0,
+            state: "offline",
+          }]),
+          ...arranged.recover,
+        });
+        assertEquals(attributes["path"], "full");
+        assertEquals(attributes["fallback"], reason);
+      } finally {
+        await readModel.close();
+      }
     });
   });
 }

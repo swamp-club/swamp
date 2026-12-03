@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { PendingWrites } from "../../domain/datastore_v3/pending_writes.ts";
 import { withSpan, withSyncSpan } from "../tracing/tracer.ts";
 import {
   type FollowCompactionReport,
@@ -804,6 +805,11 @@ export interface V3Datastore {
       readonly liveInstances?: readonly string[];
       /** every writer judged gone; any other writer's scopes are kept */
       readonly deadInstances?: readonly string[];
+      /** every writer a marker names; with `pending`, any other has ended */
+      readonly markedInstances?: readonly string[];
+      /** lists the markers again once the journal is read */
+      readonly markedNow?: () => Promise<readonly string[]>;
+      readonly pending?: PendingWrites;
     },
   ): Promise<string[]>;
   /**
@@ -1017,7 +1023,7 @@ function offlineRefusalFor(partition: PartitionKey): Error {
  * the entries still queued for serve, oldest first, each with the keys a commit
  * other than this checkout's own landed offline ones changed after its base
  */
-async function queuedOverlayOf(
+export async function queuedOverlayOf(
   commitStore: Pick<SqliteCommitStore, "landedSeq" | "readPartition">,
   outbox: SqliteCommitOutbox,
   namespace: string,
@@ -1029,7 +1035,8 @@ async function queuedOverlayOf(
     if (commit.namespace !== namespace || entry.abandonedAt !== undefined) {
       continue;
     }
-    if (entry.state !== undefined && entry.state !== "offline") continue;
+    // a prepared entry may still drop until outbox recovery settles it
+    if (entry.state !== "offline") continue;
     if (
       await commitStore.landedSeq(namespace, commit.partition, commit.txnId) !==
         undefined
@@ -2073,6 +2080,15 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           : {}),
         ...(recoverOptions?.deadInstances !== undefined
           ? { deadInstances: recoverOptions.deadInstances }
+          : {}),
+        ...(recoverOptions?.markedInstances !== undefined
+          ? { markedInstances: recoverOptions.markedInstances }
+          : {}),
+        ...(recoverOptions?.markedNow !== undefined
+          ? { markedNow: recoverOptions.markedNow }
+          : {}),
+        ...(recoverOptions?.pending !== undefined
+          ? { pending: recoverOptions.pending }
           : {}),
         targeted: true,
       });

@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { PendingWrites } from "../../domain/datastore_v3/pending_writes.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { dirname, join } from "@std/path";
 import type {
@@ -478,6 +479,53 @@ Deno.test("recoverInterruptedWriter: puts back the step starts a dead writer que
       );
     }
   });
+});
+
+Deno.test("recoverInterruptedWriter: hands the recovery what the outbox has yet to land and every marked writer, or neither when an entry cannot be read (swamp-club#5316)", async () => {
+  for (const unreadable of [[], ["entry-9"], "throws"] as const) {
+    await withTempDir(async (dir) => {
+      const workflowId = crypto.randomUUID();
+      const runId = crypto.randomUUID();
+      const entries = [
+        await queuedStart(workflowId, runId, `${"d".repeat(64)}.yaml`),
+      ];
+      const seen: Record<string, unknown>[] = [];
+      let reads = 0;
+      const handle = {
+        datastorePath: dir,
+        recoverInterruptedWriter: (
+          _since: number,
+          _signal: AbortSignal | undefined,
+          options: Record<string, unknown>,
+        ) => {
+          seen.push(options);
+          return Promise.resolve([]);
+        },
+        outbox: {
+          // only the read before recovery fails, as a locked database does
+          entries: () =>
+            unreadable === "throws" && reads++ === 0
+              ? Promise.reject(new Error("database is locked"))
+              : Promise.resolve({
+                entries,
+                unreadable: unreadable === "throws" ? [] : unreadable,
+              }),
+        },
+      } as unknown as V3Datastore;
+      await writeRaw(dir, "");
+      await recoverInterruptedWriter(handle, dir, { holdsWriterLock: true });
+      assertEquals(seen.length, 1);
+      if (unreadable !== "throws" && unreadable.length === 0) {
+        assert(seen[0].pending instanceof PendingWrites);
+        assert(Array.isArray(seen[0].markedInstances));
+      } else {
+        // an entry it cannot read may hold anything: every writer not judged
+        // gone is waited on
+        assertEquals(seen[0].pending, undefined);
+        assertEquals(seen[0].markedInstances, undefined);
+      }
+    });
+  }
 });
 
 Deno.test("recoverOwnPredecessor: a follower recovers a predecessor this host judges gone, and leaves a live, unjudgeable or unreadable one to the lease", async () => {

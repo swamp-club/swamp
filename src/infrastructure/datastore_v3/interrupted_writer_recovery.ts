@@ -19,6 +19,7 @@
 
 // a writer's marker goes last, so a failed recovery reruns
 
+import { PendingWrites } from "../../domain/datastore_v3/pending_writes.ts";
 import { basename, dirname, join } from "@std/path";
 import { ensureDir } from "@std/fs";
 import { getSwampLogger } from "../logging/logger.ts";
@@ -39,6 +40,7 @@ import { isWriterInstanceLiveHere, writerInstance } from "./writer_instance.ts";
 import { readModelStateDir, v3CatalogPath } from "./record_path_guard.ts";
 import { prewarmForRecovery } from "./recovery_prewarm.ts";
 import {
+  PendingContentUnavailableError,
   READ_MODEL_STATE_FILE,
   RecoveryDeferredError,
 } from "./sqlite_read_model.ts";
@@ -465,12 +467,14 @@ export async function otherLiveWriters(
 interface Peers {
   readonly live: readonly string[];
   readonly dead: readonly string[];
+  readonly marked: readonly string[];
 }
 
 function peersOf(judged: readonly JudgedMarker[]): Peers {
   return {
     live: liveInstancesOf(judged),
     dead: judged.filter(isDead).map(journalInstanceOf),
+    marked: judged.map(journalInstanceOf).filter((token) => token !== ""),
   };
 }
 
@@ -630,6 +634,7 @@ async function recoverLocked(
     ],
     ...(signal === undefined ? {} : { signal }),
   });
+  const pending = await pendingWritesOf(handle);
   let removed: string[];
   try {
     removed = await handle.recoverInterruptedWriter(since, signal, {
@@ -639,14 +644,28 @@ async function recoverLocked(
       instance: journalInstanceOf(marker),
       liveInstances: live.live.filter((token) => token !== ""),
       deadInstances: live.dead,
+      ...(pending === undefined ? {} : {
+        markedInstances: live.marked,
+        markedNow: async () =>
+          (await listWriterMarkerFiles(repoDir)).map(journalInstanceOf)
+            .filter((token) => token !== ""),
+        pending,
+      }),
     });
     await restoreQueuedStepStarts(handle, repoDir);
   } catch (error) {
     if (!(error instanceof RecoveryDeferredError)) throw error;
-    logger
-      .info`Not recovering ${repoDir} yet: ${
-      describeMarker(file)
-    }, and another writer is still writing this checkout: ${error.message}`;
+    if (error instanceof PendingContentUnavailableError) {
+      logger
+        .info`Not recovering ${repoDir} yet: ${
+        describeMarker(file)
+      }, waiting for content queued offline: ${error.message}`;
+    } else {
+      logger
+        .info`Not recovering ${repoDir} yet: ${
+        describeMarker(file)
+      }, and another writer is still writing this checkout: ${error.message}`;
+    }
     return undefined;
   } finally {
     // The replay may have rewritten run records before any failure.
@@ -671,6 +690,26 @@ async function recoverLocked(
   }
   await Deno.remove(marker.path);
   return removed;
+}
+
+/**
+ * undefined when the outbox or an entry cannot be read: what it holds is
+ * unknown, so every writer not judged gone is waited on
+ */
+async function pendingWritesOf(
+  handle: Partial<Pick<V3Datastore, "outbox">>,
+): Promise<PendingWrites | undefined> {
+  if (handle.outbox === undefined) return PendingWrites.none();
+  let listing: Awaited<ReturnType<V3Datastore["outbox"]["entries"]>>;
+  try {
+    listing = await handle.outbox.entries();
+  } catch (error) {
+    logger
+      .debug`The outbox could not be read for recovery; writers not judged gone are waited on: ${error}`;
+    return undefined;
+  }
+  if (listing.unreadable.length > 0) return undefined;
+  return PendingWrites.of(listing.entries);
 }
 
 /** the replay swept starts still queued offline; put back, never one given up */

@@ -199,3 +199,53 @@ Deno.test("keyBindsToPartition: a config partition binds nothing", () => {
     false,
   );
 });
+
+Deno.test("RecoveryScope: a key a queued write holds is judged apart, only where the interrupted writer wrote, and never counts as left to anyone", () => {
+  const queuedName = `data/${MODEL_TYPE.normalized}/${MODEL_ID}/queued`;
+  const both = `data/${MODEL_TYPE.normalized}/${MODEL_ID}/both`;
+  const pending = {
+    key: (_ns: string, key: string) =>
+      key.startsWith(queuedName) || key.startsWith(both),
+    name: (_ns: string, prefix: string) =>
+      prefix === queuedName || prefix === both,
+  };
+  const scope = new RecoveryScope(
+    () => false,
+    (_ns, key) => key.startsWith(both),
+    pending,
+  );
+  scope.addKeyToCheck("", `${queuedName}/2/raw`);
+  scope.addRemoval("", `${queuedName}/2/metadata.yaml`, "/c/meta");
+  scope.addRemoval("", `${both}/2/raw`, "/c/both-raw");
+  scope.addKeyToCheck("", `${both}/latest`);
+  assertEquals(scope.pendingKeys(), [{
+    namespace: "",
+    keys: [`${both}/2/raw`, `${both}/latest`],
+  }]);
+  assertEquals(scope.removals(), []);
+  assertEquals(scope.keysToCheck(), []);
+  assertEquals(scope.leftToLiveWriters, false);
+  // the name the interrupted writer wrote under is reprojected; the other stays
+  assertEquals(scope.names().map((name) => name.name), ["both"]);
+});
+
+Deno.test("RecoveryScope.addMarkerToCheck: a reprojected name's marker is checked whoever wrote it", () => {
+  const name = `data/${MODEL_TYPE.normalized}/${MODEL_ID}/n`;
+  const scope = new RecoveryScope(() => false, () => false, {
+    key: (_ns, key) => key === `${name}/latest`,
+    name: () => false,
+  });
+  scope.addKeyToCheck("", `${name}/latest`);
+  assertEquals(scope.pendingKeys(), [], "never written by the dead writer");
+  scope.addMarkerToCheck("", `${name}/latest`);
+  assertEquals(scope.pendingKeys(), [{
+    namespace: "",
+    keys: [`${name}/latest`],
+  }]);
+  const unqueued = new RecoveryScope(() => false, () => false);
+  unqueued.addMarkerToCheck("", `${name}/latest`);
+  assertEquals(unqueued.keysToCheck(), [{
+    namespace: "",
+    keys: [`${name}/latest`],
+  }]);
+});
