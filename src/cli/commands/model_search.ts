@@ -41,11 +41,24 @@ import {
   type ModelSearchDeps,
   type ModelSearchItem,
 } from "../../libswamp/models/search.ts";
-import { createModelTypeDetailLookup } from "../../libswamp/models/type_detail.ts";
+import {
+  builtInModelTypeDetail,
+  createModelTypeDetailLookup,
+} from "../../libswamp/models/type_detail.ts";
+import {
+  createCrossWorkspaceSearchDeps,
+  crossWorkspaceBehaviorSearch,
+} from "../../libswamp/workspace/cross_workspace_search.ts";
+import {
+  emptyBehaviorQuery,
+  parseBehaviorQuery,
+} from "../../domain/models/behavior_query.ts";
+import { UserError } from "../../domain/errors.ts";
 import { createCurrentWorkspaceLookup } from "../../libswamp/workspace/current_workspace.ts";
 import { modelRegistry } from "../../domain/models/model.ts";
 import type { YamlDefinitionRepository } from "../../infrastructure/persistence/yaml_definition_repository.ts";
 import {
+  createCrossWorkspaceSearchRenderer,
   createModelSearchRenderer,
   type ModelSearchFetchers,
 } from "../../presentation/renderers/model_search.tsx";
@@ -105,11 +118,63 @@ export async function createModelSearchFetchers(
   };
 }
 
+async function crossWorkspaceSearchAction(
+  options: AnyOptions,
+  query: string | undefined,
+  surface: CommandSurface,
+): Promise<void> {
+  // SWAMP_REPO_DIR is ignored rather than refused: agents and shells export it
+  if (options.repoDir !== undefined) {
+    throw new UserError(
+      "--repo-dir cannot be combined with --all-workspaces or --workspace: they search registered workspaces, never a current repo.",
+    );
+  }
+  if (options.server !== undefined) {
+    throw new UserError(
+      "--server cannot be combined with --all-workspaces or --workspace: a cross-workspace search runs locally.",
+    );
+  }
+  const ctx = createContext(options as GlobalOptions, ["model", "search"]);
+  const mode = interactiveOutputMode(ctx);
+  const workspaces: "all" | string[] = options.allWorkspaces === true
+    ? "all"
+    : options.workspace as string[];
+  ctx.logger.debug`Searching workspaces with query: ${query ?? "(none)"}`;
+
+  // as in a current-repo search, the picker gets everything and filters as
+  // the user types
+  const picker = mode === "log";
+  const renderer = createCrossWorkspaceSearchRenderer(
+    mode,
+    { builtInTypeDetail: builtInModelTypeDetail },
+    surface,
+    picker ? { pickerQuery: query ?? "" } : {},
+  );
+  await consumeStream(
+    crossWorkspaceBehaviorSearch(
+      createLibSwampContext(),
+      createCrossWorkspaceSearchDeps({
+        isInternalType: (type) => modelRegistry.isInternal(type),
+      }),
+      {
+        query: picker ? emptyBehaviorQuery : parseBehaviorQuery(query ?? ""),
+        workspaces,
+        includeInternal: options.all === true,
+      },
+    ),
+    renderer.handlers(),
+  );
+}
+
 export async function modelSearchAction(
   options: AnyOptions,
   query?: string,
   surface: CommandSurface = DEFAULT_COMMAND_SURFACE,
 ): Promise<void> {
+  if (options.allWorkspaces === true || options.workspace !== undefined) {
+    await crossWorkspaceSearchAction(options, query, surface);
+    return;
+  }
   const ctx = createContext(options as GlobalOptions, ["model", "search"]);
   const includeInternal = options.all as boolean | undefined;
 
@@ -199,16 +264,36 @@ export function createModelSearchCommand(syntax: CommandSyntax) {
     new Command()
       .name("search")
       .alias("list")
-      .description(`Search for ${syntax.surface} definitions`)
+      .description(
+        `Search for ${syntax.surface} definitions in this repo or in registered workspaces`,
+      )
       .example(`Browse all ${syntax.surface}s`, syntax.invocation)
       .example("Search by keyword", `${syntax.invocation} aws`)
       .example("Include internal types", `${syntax.invocation} --all`)
+      .example(
+        "Search every registered workspace",
+        `${syntax.invocation} aws --all-workspaces`,
+      )
+      .example(
+        "Search named workspaces",
+        `${syntax.invocation} aws --workspace infra --workspace apps`,
+      )
       .arguments("[query:string]")
       .option(
         "--repo-dir <dir:string>",
         "Repository directory (env: SWAMP_REPO_DIR)",
       )
-      .option("--all", `Include internal ${syntax.surface} types`),
+      .option("--all", `Include internal ${syntax.surface} types`)
+      .option(
+        "--all-workspaces",
+        "Search every registered workspace instead of this repo",
+        { conflicts: ["workspace"] },
+      )
+      .option(
+        "--workspace <name:string>",
+        "Search this registered workspace instead of this repo (repeatable)",
+        { collect: true },
+      ),
     syntax,
   )).action((options: AnyOptions, query?: string) =>
     modelSearchAction(options, query, syntax.surface)

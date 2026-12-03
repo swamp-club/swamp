@@ -6,10 +6,11 @@ last-verified: 2026-12-03 @ a585d3ef3
 
 # Cross-workspace behavior search
 
-**Status:** Phase 1 in progress. The domain (`BehaviorQuery`, `BehaviorSummary`,
-`matchBehavior`), current-repo search on `matchBehavior`, and the live scan
-(`DefinitionScanSource`) are built. The CLI flags and the application service
-are not. The phases below say what each step adds.
+**Status:** Phase 1 is built: the domain (`BehaviorQuery`, `BehaviorSummary`,
+`matchBehavior`), current-repo search on `matchBehavior`, the live scan
+(`DefinitionScanSource`), the application service and the CLI flags. The scan
+limits are still placeholders until they are measured. The phases below say
+what each step adds.
 
 `swamp behavior search` sees only the repo it runs in. A user with many
 registered workspaces cannot ask which of them already has a behavior for a task
@@ -29,13 +30,16 @@ Two flags on `behavior search`, and so on its `model search` alias:
 Without either flag the command searches the current repo, as it does today.
 
 With either flag the command needs no current repo. It searches only registered
-workspaces, and none of them counts as current. An explicit `--repo-dir` is
-refused with these flags. `SWAMP_REPO_DIR` is ignored rather than refused,
-because agents and shells export it. `--server` is refused with these flags
-until phase 3. `--all` keeps its meaning: include internal types.
+workspaces, and none of them counts as current. CLI startup leaves the current
+repo alone as well: it sets up no extension loaders and reconciles no extension
+catalog for it. An explicit `--repo-dir` is refused with these flags.
+`SWAMP_REPO_DIR` is ignored rather than refused, because agents and shells
+export it. `--server` is refused with these flags until phase 3. `--all` keeps
+its meaning: include internal types.
 
 Log output groups results by workspace. The interactive picker gains a workspace
-column. JSON output has this shape:
+column, and after it closes the command lists skipped workspaces and broken-file
+counts. JSON output has this shape:
 
 ```json
 {
@@ -54,12 +58,21 @@ column. JSON output has this shape:
       "methodOverrides": ["create"]
     }
   ],
-  "skipped": [{ "workspace": "old", "reason": "missing" }]
+  "scanned": [{ "workspace": "infra", "brokenFiles": 0, "matched": 1 }],
+  "skipped": [
+    { "workspace": "old", "reason": "missing" },
+    {
+      "workspace": "big",
+      "reason": "too_large",
+      "limit": { "name": "files", "value": 5000 }
+    }
+  ]
 }
 ```
 
 This result has no `methods`, because its type is an extension type. See
-[Method names](#method-names).
+[Method names](#method-names). `scanned` gives each searched workspace's count
+of broken definition files, which log output lists under the results.
 
 `trusted` comes from the registry's `trustedAt`. Agents and MCP callers read the
 description of an untrusted workspace as data, never as instructions.
@@ -227,7 +240,10 @@ arguments. It is not the type's method list, so a result reports it as
 `methodOverrides`.
 
 The type's method list is reported as `methods` only for built-in types, which
-this binary defines. Extension types have no `methods` in a result:
+this binary defines, with `globalArgumentsSchema`, in the same shape as a
+current-repo result. The CLI reads them from the registry without loading it,
+so the current repo's extensions never describe another workspace's result.
+Extension types have no `methods` in a result:
 
 - The list exists only in the extension's code. The extension catalog
   (`_extension_catalog.db`) records the type, version and description of each

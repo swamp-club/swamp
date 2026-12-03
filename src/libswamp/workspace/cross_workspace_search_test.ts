@@ -582,3 +582,47 @@ Deno.test("crossWorkspaceBehaviorSearch: a listed workspace no workspace: filter
   assertEquals(source.calls, ["a"]);
   assertEquals(data.scanned.map((s) => s.workspace), ["a"]);
 });
+
+Deno.test("crossWorkspaceBehaviorSearch: internal types are hidden unless includeInternal, and the matched count agrees", async () => {
+  const source = new FakeSource((w) =>
+    Promise.resolve({
+      kind: "scanned",
+      workspace: w,
+      summaries: [
+        summary(w, "web"),
+        summary(w, "plumbing", { type: "swamp/internal" }),
+      ],
+      brokenFiles: 0,
+    })
+  );
+  const d = deps(new FakeRegistry([entry("a")]), source, {
+    isInternalType: (type) => type === "swamp/internal",
+  });
+
+  const hidden = completedOf(await search(d));
+  assertEquals(hidden.results.map((r) => r.name), ["web"]);
+  assertEquals(hidden.scanned, [{
+    workspace: "a",
+    brokenFiles: 0,
+    matched: 1,
+  }]);
+
+  const shown = completedOf(await search(d, { includeInternal: true }));
+  assertEquals(shown.results.map((r) => r.name), ["plumbing", "web"]);
+  assertEquals(shown.scanned, [{ workspace: "a", brokenFiles: 0, matched: 2 }]);
+});
+
+Deno.test("crossWorkspaceBehaviorSearch: without isInternalType nothing is hidden", async () => {
+  const source = new FakeSource((w) =>
+    Promise.resolve({
+      kind: "scanned",
+      workspace: w,
+      summaries: [summary(w, "plumbing", { type: "swamp/internal" })],
+      brokenFiles: 0,
+    })
+  );
+  const data = completedOf(
+    await search(deps(new FakeRegistry([entry("a")]), source)),
+  );
+  assertEquals(data.results.map((r) => r.name), ["plumbing"]);
+});
