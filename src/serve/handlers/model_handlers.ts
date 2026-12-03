@@ -103,9 +103,12 @@ import {
   nestedRunReadDecider,
 } from "./nested_run_redaction.ts";
 import {
+  filterModelSearchItems,
   modelSearch,
   type ModelSearchDeps,
+  type ModelSearchItem,
 } from "../../libswamp/models/search.ts";
+import { createCurrentWorkspaceLookup } from "../../libswamp/workspace/current_workspace.ts";
 import {
   resolveOutputIdReference,
   resolveOutputReference,
@@ -1626,6 +1629,7 @@ export async function handleModelSearch(
     const deps: ModelSearchDeps = {
       findAllGlobal: () => ctx.repoContext.definitionRepo.findAllGlobal(),
       isInternalType: (type: string) => modelRegistry.isInternal(type),
+      currentWorkspace: createCurrentWorkspaceLookup(ctx.repoDir),
     };
 
     let result: Record<string, unknown> | undefined;
@@ -1650,18 +1654,19 @@ export async function handleModelSearch(
       return;
     }
 
-    const data = (result ?? {}) as {
-      results?: Array<{ id: string; name: string; type: string }>;
-    };
+    const data = (result ?? {}) as { results?: ModelSearchItem[] };
     if (data.results) {
       const canonical = canonicalResources(ctx);
-      data.results = await filterByResources(
-        data.results,
-        (item) => canonical.model(item.id, item.name, item.type),
-        socket,
-        principal,
-        "read",
-        ctx,
+      data.results = filterModelSearchItems(
+        await filterByResources(
+          data.results,
+          (item) => canonical.model(item.id, item.name, item.type),
+          socket,
+          principal,
+          "read",
+          ctx,
+        ),
+        payload?.query,
       );
     }
 

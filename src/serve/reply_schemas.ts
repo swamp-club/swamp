@@ -1960,7 +1960,14 @@ export const ModelOutputLogsReplySchema = dataOf(
 export const ModelSearchReplySchema = dataOf(
   accepting<ModelSearchData>()(z.object({
     query: optText,
-    results: z.array(z.object({ id: text, name: text, type: text })),
+    results: z.array(z.object({
+      id: text,
+      name: text,
+      type: text,
+      description: z.string().optional(),
+      tags: textMap.optional(),
+      workspace: z.string().optional(),
+    })),
   })),
 );
 

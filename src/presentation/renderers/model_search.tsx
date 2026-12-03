@@ -23,9 +23,10 @@ import { Box, Text } from "ink";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import type { ModelGetData } from "../../libswamp/models/get.ts";
 import type { ModelTypeDetail } from "../../libswamp/models/type_detail.ts";
-import type {
-  ModelSearchEvent,
-  ModelSearchItem,
+import {
+  filterModelSearchItems,
+  type ModelSearchEvent,
+  type ModelSearchItem,
 } from "../../libswamp/models/search.ts";
 import type {
   SearchRenderer,
@@ -53,20 +54,6 @@ import {
 
 const INDENT_2 = "  ";
 const INDENT_4 = "    ";
-
-export function filterModels(
-  models: ModelSearchItem[],
-  query: string,
-): ModelSearchItem[] {
-  if (!query) return models;
-  const lowerQuery = query.toLowerCase();
-  return models.filter(
-    (m) =>
-      m.name.toLowerCase().includes(lowerQuery) ||
-      m.type.toLowerCase().includes(lowerQuery) ||
-      m.id.toLowerCase().includes(lowerQuery),
-  );
-}
 
 export type ModelPreviewFetcher = (
   item: ModelSearchItem,
@@ -106,7 +93,7 @@ class JsonModelSearchRenderer implements ModelSearchRenderer {
     return {
       resolving: () => {},
       completed: async (e) => {
-        const filtered = filterModels(e.data.results, e.data.query);
+        const filtered = filterModelSearchItems(e.data.results, e.data.query);
 
         if (!this.fetchTypeDetail) {
           console.log(
@@ -173,7 +160,8 @@ class InkModelSearchRenderer implements ModelSearchRenderer {
           ModelGetData
         >(
           e.data.results,
-          e.data.query,
+          // results arrive filtered by the query; fzf sees only name/type/id
+          "",
           (item) => `${item.name} ${item.type} ${item.id}`,
           renderModelResultLine,
           renderModelPreview,
@@ -223,7 +211,7 @@ export function createModelSearchRenderer(
       if (options.interactive === false) {
         return createSearchListRenderer<ModelSearchEvent, ModelSearchItem>({
           itemLabel: modelSearchPickerLabels(surface).itemLabel,
-          items: (e) => filterModels(e.data.results, e.data.query),
+          items: (e) => filterModelSearchItems(e.data.results, e.data.query),
           renderEntry: (item) => renderModelScrollback(item, undefined),
           toError: (error) =>
             carryModelWording(error, new UserError(error.message)),

@@ -42,6 +42,7 @@ import {
   type ModelSearchItem,
 } from "../../libswamp/models/search.ts";
 import { createModelTypeDetailLookup } from "../../libswamp/models/type_detail.ts";
+import { createCurrentWorkspaceLookup } from "../../libswamp/workspace/current_workspace.ts";
 import { modelRegistry } from "../../domain/models/model.ts";
 import type { YamlDefinitionRepository } from "../../infrastructure/persistence/yaml_definition_repository.ts";
 import {
@@ -144,7 +145,7 @@ export async function modelSearchAction(
   const libCtx = createLibSwampContext();
   ctx.logger.debug`Searching models with query: ${query ?? "(none)"}`;
 
-  const { repoContext } = await requireInitializedRepoReadOnly({
+  const { repoContext, repoDir } = await requireInitializedRepoReadOnly({
     repoDir: resolveRepoDir(options.repoDir),
     outputMode: effectiveMode,
   });
@@ -152,6 +153,7 @@ export async function modelSearchAction(
   const deps: ModelSearchDeps = {
     findAllGlobal: () => repoContext.definitionRepo.findAllGlobal(),
     isInternalType: (type: string) => modelRegistry.isInternal(type),
+    currentWorkspace: createCurrentWorkspaceLookup(repoDir),
   };
 
   const renderer = createModelSearchRenderer(

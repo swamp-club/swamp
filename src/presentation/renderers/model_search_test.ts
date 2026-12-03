@@ -247,3 +247,52 @@ Deno.test("createModelSearchRenderer: non-interactive log lists matching models 
     assertEquals(modelSearchPickerLabels(surface).itemLabel, label);
   }
 });
+
+Deno.test("JsonModelSearchRenderer: re-filters an unfiltered reply from an older serve, keeping description, tags and workspace", async () => {
+  const renderer = createModelSearchRenderer("json");
+  const items: ModelSearchItem[] = [
+    {
+      id: "id-1",
+      name: "prod-web",
+      type: "@swamp/aws/ec2",
+      description: "Serves the storefront",
+      tags: { env: "prod" },
+      workspace: "infra",
+    },
+    { id: "id-2", name: "prod-db", type: "@swamp/aws/rds" },
+    { id: "id-3", name: "web-staging", type: "command/shell" },
+  ];
+  const logs: string[] = [];
+  const originalLog = console.log;
+  console.log = (...args: unknown[]) => logs.push(String(args[0]));
+  try {
+    await renderer.handlers().completed({
+      kind: "completed",
+      data: { query: "web prod", results: items },
+    });
+  } finally {
+    console.log = originalLog;
+  }
+  assertEquals(JSON.parse(logs[0]), {
+    query: "web prod",
+    results: [items[0]],
+  });
+});
+
+Deno.test("createModelSearchRenderer: non-interactive log applies type: and tag: filters", async () => {
+  const renderer = createModelSearchRenderer("log", {}, "behavior", {
+    interactive: false,
+  });
+  const results: ModelSearchItem[] = [
+    { id: "id-1", name: "web", type: "@swamp/aws/ec2", tags: { env: "prod" } },
+    { id: "id-2", name: "db", type: "@swamp/aws/rds", tags: { env: "dev" } },
+    { id: "id-3", name: "sh", type: "command/shell", tags: { env: "prod" } },
+  ];
+  const lines = await captureLog(() =>
+    renderer.handlers().completed({
+      kind: "completed",
+      data: { query: "type:@swamp/aws tag:env=prod", results },
+    })
+  );
+  assertEquals(lines, ["web (@swamp/aws/ec2)", "", "behaviors: 1"]);
+});
