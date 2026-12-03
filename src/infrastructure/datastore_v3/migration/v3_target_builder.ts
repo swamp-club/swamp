@@ -23,6 +23,10 @@ import { parse as parseYaml } from "@std/yaml";
 import { ChunkStore } from "../../../domain/datastore_v3/chunk_store.ts";
 import type { TypedChange } from "../../../domain/datastore_v3/commit_log_unit_of_work.ts";
 import { ModelChanges } from "../../../domain/datastore_v3/repository_changes.ts";
+import {
+  changeForTarget,
+  v2RecordTarget,
+} from "../../../domain/datastore_v3/migration/migration_mapping.ts";
 import { ModelType } from "../../../domain/models/model_type.ts";
 import { SOLO_NAMESPACE } from "../../../domain/data/namespace.ts";
 import type {
@@ -48,6 +52,8 @@ export interface BuiltV3Target {
   readonly chunkDir: string;
   readonly partitions: number;
   readonly versions: number;
+  /** non-data records: outputs, runs, evaluated records, config, lockfile */
+  readonly records: number;
 }
 
 export class MigrationBuildError extends Error {
@@ -161,18 +167,6 @@ async function changesForName(
 export async function buildV3Target(
   input: BuildV3TargetInput,
 ): Promise<BuiltV3Target> {
-  const unsupported = input.manifest.moved().filter((entry) =>
-    !entry.moved!.kind.startsWith("data_")
-  );
-  if (unsupported.length > 0) {
-    throw new MigrationBuildError(
-      `Moving ${
-        unsupported[0].moved!.kind
-      } records is not built yet (${unsupported.length} records, e.g. ${
-        unsupported[0].path
-      })`,
-    );
-  }
   await initializeV3Datastore(input.stagingDir, "swamp datastore migrate-v3");
   const commitsDbPath = join(input.stagingDir, "commits.db");
   const store = SqliteCommitStore.open(commitsDbPath);
@@ -184,7 +178,28 @@ export async function buildV3Target(
     list.push(records);
     byModel.set(model, list);
   }
+  const others = new Map<string, V2ManifestEntry[]>();
+  for (const entry of input.manifest.moved()) {
+    if (entry.moved!.kind.startsWith("data_")) continue;
+    const partition = entry.moved!.partition;
+    if (partition === undefined) {
+      throw new MigrationBuildError(`${entry.path} has no v3 partition`);
+    }
+    const list = others.get(partition) ?? [];
+    list.push(entry);
+    others.set(partition, list);
+  }
+  const unitFor = () =>
+    createCommitLogUnitOfWork(() => Promise.resolve(), {
+      sink: store,
+      chunkStore,
+      namespace: SOLO_NAMESPACE,
+      writer: { host: hostname(), pid: Deno.pid, instance: "migrate-v3" },
+      signal: input.signal,
+      clock: () => new Date(),
+    });
   let versions = 0;
+  let records = 0;
   try {
     for (const names of byModel.values()) {
       input.signal.throwIfAborted();
@@ -192,24 +207,32 @@ export async function buildV3Target(
         ModelType.create(names[0].type),
         names[0].modelId,
       );
-      const unit = createCommitLogUnitOfWork(() => Promise.resolve(), {
-        sink: store,
-        chunkStore,
-        namespace: SOLO_NAMESPACE,
-        writer: {
-          host: hostname(),
-          pid: Deno.pid,
-          instance: "migrate-v3",
-        },
-        signal: input.signal,
-        clock: () => new Date(),
-      });
+      const unit = unitFor();
       for (const records of names.sort((a, b) => a.name < b.name ? -1 : 1)) {
         const built = await changesForName(input.v2Root, records, changes);
         await unit.stageOps(built.typed);
         versions += built.versions;
       }
       await unit.commit();
+    }
+    for (const entries of others.values()) {
+      input.signal.throwIfAborted();
+      const unit = unitFor();
+      const changes = [];
+      for (const entry of entries) {
+        const bytes = await Deno.readFile(join(input.v2Root, entry.path));
+        const kind = entry.moved!.kind as Parameters<typeof v2RecordTarget>[0];
+        changes.push(
+          changeForTarget(
+            v2RecordTarget(kind, entry.path, bytes),
+            entry.path,
+            bytes,
+          ),
+        );
+      }
+      await unit.stageOps(changes);
+      await unit.commit();
+      records += entries.length;
     }
   } finally {
     await store.close();
@@ -218,7 +241,14 @@ export async function buildV3Target(
     stagingDir: input.stagingDir,
     commitsDbPath,
     chunkDir: join(input.stagingDir, "_blobs"),
-    partitions: byModel.size,
+    partitions: new Set([
+      ...[...byModel.values()].map((names) =>
+        new ModelChanges(ModelType.create(names[0].type), names[0].modelId)
+          .partition.toString()
+      ),
+      ...others.keys(),
+    ]).size,
     versions,
+    records,
   };
 }

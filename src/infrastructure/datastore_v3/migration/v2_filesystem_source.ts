@@ -25,6 +25,11 @@ import { sha256Hex } from "../../persistence/config_staging.ts";
 import { ModelType } from "../../../domain/models/model_type.ts";
 import { partitionOf } from "../../../domain/datastore_v3/partition_key.ts";
 import {
+  MigrationMappingError,
+  partitionOfTarget,
+  v2RecordTarget,
+} from "../../../domain/datastore_v3/migration/migration_mapping.ts";
+import {
   classifyV2Path,
   type V2DataCoordinates,
   type V2ExclusionReason,
@@ -273,7 +278,9 @@ export async function walkV2Datastore(
         Math.abs(fingerprint.mtimeMs - previous.takenAtMs) >
           MTIME_GRANULARITY_MS;
       let sha256: string;
+      let contentPartition: string | undefined;
       if (trusted) {
+        contentPartition = before!.moved!.partition;
         sha256 = before!.sha256!;
       } else {
         const full = join(root, path);
@@ -289,14 +296,28 @@ export async function walkV2Datastore(
               legacyNames.set(versionKey(data), reason);
             }
           }
-        } else {
+        } else if (c.moved.kind === "data_raw") {
           const read = await sha256Of(full);
           sha256 = read.sha256;
           bytesRead += read.bytes;
+        } else {
+          const bytes = await Deno.readFile(full);
+          sha256 = await sha256Hex(bytes);
+          bytesRead += bytes.length;
+          try {
+            contentPartition = partitionOfTarget(
+              v2RecordTarget(c.moved.kind, path, bytes),
+            ).toString();
+          } catch (error) {
+            if (!(error instanceof MigrationMappingError)) throw error;
+            exclude("unrecognised", error.message);
+            continue;
+          }
         }
         filesRead++;
       }
-      const partition = partitionFor(c.moved.kind, path, data);
+      const partition = contentPartition ??
+        partitionFor(c.moved.kind, path, data);
       entries[at] = {
         path,
         moved: {

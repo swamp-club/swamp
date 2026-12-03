@@ -64,3 +64,64 @@ Deno.test("buildV3Target: every live v2 version lands in v3 with v2's bytes, ver
     await v3.close();
   }
 });
+
+const MODEL = "0b6c4bb4-9d61-4f0c-9a43-6f0c1f7b2a11";
+const WF = "5f1e2d3c-4b5a-4968-8778-695a4b3c2d1e";
+const RUN = "9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d";
+
+Deno.test("buildV3Target: outputs, runs, evaluated records, auto-definitions, the config tier and the lockfile land in v3 with v2's bytes", async () => {
+  await using store = await v2StoreFixture([
+    { kind: "save", model: 0, name: 0, bytes: 10, keep: 10 },
+  ]);
+  const files: Record<string, string> = {
+    [`outputs/test/fixture/run/${MODEL}-2026-12-03T10-00-00-000Z.yaml`]:
+      `id: 11111111-2222-4333-8444-555555555555\ndefinitionId: ${MODEL}\nmethodName: run\n`,
+    [`workflow-runs/${WF}/workflow-run-${RUN}.yaml`]:
+      `id: ${RUN}\nworkflowId: ${WF}\n`,
+    [`workflow-runs/${WF}/starts/${RUN}/${"a".repeat(64)}.yaml`]: `step: one\n`,
+    [`workflows-evaluated/runs/${RUN}/evaluated-workflow.yaml`]:
+      `id: ${WF}\nname: deploy\n`,
+    ["workflows-evaluated/workflow-deploy.yaml"]: `id: ${WF}\nname: deploy\n`,
+    ["definitions-evaluated/test/fixture/vpc.yaml"]:
+      `id: ${MODEL}\nname: vpc\n`,
+    [`auto-definitions/test/fixture/${MODEL}.yaml`]:
+      `id: ${MODEL}\nname: auto\n`,
+    ["config/models/test/fixture/vpc.yaml"]: `id: ${MODEL}\nname: vpc\n`,
+    ["config/workflows/workflow-deploy.yaml"]: `id: ${WF}\nname: deploy\n`,
+    ["config/vaults/local/main.yaml"]: `id: ${RUN}\nname: main\n`,
+    ["config/upstream_extensions.json"]: `{}`,
+  };
+  for (const [path, text] of Object.entries(files)) {
+    const full = join(store.datastoreRoot, path);
+    await Deno.mkdir(join(full, ".."), { recursive: true });
+    await Deno.writeTextFile(full, text);
+  }
+  const { manifest } = await walkV2Datastore(store.datastoreRoot);
+  assertEquals(manifest.refusals().map((e) => e.path), []);
+  for (const path of Object.keys(files)) {
+    assertEquals(manifest.get(path)?.moved !== undefined, true, path);
+  }
+  const built = await buildV3Target({
+    v2Root: store.datastoreRoot,
+    manifest,
+    stagingDir: join(store.repoDir, "staging"),
+    signal: AbortSignal.timeout(60_000),
+  });
+  assertEquals(built.records, Object.keys(files).length);
+  const v3 = SqliteCommitStore.open(built.commitsDbPath);
+  try {
+    for (const entry of manifest.moved()) {
+      assertEquals(
+        await v3.recordSha256(
+          "",
+          PartitionKey.parse(entry.moved!.partition!),
+          RecordKey.create(entry.moved!.key),
+        ),
+        entry.sha256,
+        entry.path,
+      );
+    }
+  } finally {
+    await v3.close();
+  }
+});
