@@ -49,6 +49,7 @@ import {
   ChunkNotCachedError,
   ServeCommitMayLandError,
   ServeCommitRefusedError,
+  ServeTxnIdReusedError,
   ServeUnreachableError,
 } from "./serve_upstream_errors.ts";
 import { CommitRejectedError } from "../../domain/datastore_v3/partition.ts";
@@ -56,7 +57,19 @@ import { COMPACTED_TXN_RETENTION_MS } from "../../domain/datastore_v3/commit_out
 
 await initializeLogging({});
 
-type Answer = "land" | "unreachable" | "forbidden" | "content" | "uncached";
+type Answer =
+  | "land"
+  | "unreachable"
+  | "forbidden"
+  | "content"
+  | "uncached"
+  | "landed-before"
+  | "other-holds";
+
+type ServeRead = "read" | "flaky" | "behind" | "compacted";
+
+const reused = (landedSeq: number) =>
+  new ServeTxnIdReusedError("Transaction already landed", landedSeq);
 
 type Step =
   | { readonly kind: "offline"; readonly minute: number }
@@ -69,6 +82,29 @@ class Model implements OfflineFlushPort {
   readonly outbox = new Map<string, OutboxEntry>();
   readonly own = new Set<string>();
   answers: Answer[] = [];
+  serveRead: ServeRead = "read";
+  readonly othersHold = new Set<string>();
+  readonly failedReads = new Set<string>();
+
+  serveCommitOf(
+    _namespace: string,
+    _partition: unknown,
+    txnId: string,
+  ): Promise<Commit | { compactedThrough: number } | undefined> {
+    const first = !this.failedReads.has(txnId);
+    this.failedReads.add(txnId);
+    if (this.serveRead === "flaky" && first) {
+      return Promise.reject(new Error("serve timed out"));
+    }
+    // serve's head stops short of it until its replication catches up
+    if (this.serveRead === "behind" && first) return Promise.resolve(undefined);
+    if (this.serveRead === "compacted" && !this.othersHold.has(txnId)) {
+      return Promise.resolve({ compactedThrough: Number.MAX_SAFE_INTEGER });
+    }
+    return Promise.resolve(
+      this.commits.find((commit) => commit.txnId === txnId),
+    );
+  }
 
   catchUpPartition(): Promise<void> {
     return Promise.resolve();
@@ -85,9 +121,28 @@ class Model implements OfflineFlushPort {
   head(): Promise<number> {
     return Promise.resolve(this.history.partition.seq);
   }
-  send(commit: Commit): Promise<unknown> {
+  async send(commit: Commit): Promise<unknown> {
+    // serve refuses a txnId it already holds, as it does
+    const held = this.commits.find((landed) => landed.txnId === commit.txnId);
+    if (held !== undefined) throw reused(held.seq);
     const answer = this.answers.shift() ?? "land";
     switch (answer) {
+      case "landed-before":
+        this.land(commit);
+        throw reused(this.history.partition.seq);
+      case "other-holds":
+        this.land(fixtureCommit({
+          seq: this.history.partition.seq + 1,
+          txnId: commit.txnId,
+          fence: 1,
+          ops: await saveOps({
+            name: "other",
+            version: (this.history.partition.versions("other").at(-1) ?? 0) +
+              1,
+          }),
+        }));
+        this.othersHold.add(commit.txnId);
+        throw reused(this.history.partition.seq);
       case "unreachable":
         return Promise.reject(
           new ServeUnreachableError("https://serve.test", "never", new Error()),
@@ -109,7 +164,7 @@ class Model implements OfflineFlushPort {
         return Promise.reject(new ChunkNotCachedError("abc", "p"));
       case "land":
         this.land(commit);
-        return Promise.resolve();
+        return undefined;
     }
   }
   encodeMetadata = encodeMetadata;
@@ -210,6 +265,14 @@ const answer = fc.constantFrom<Answer>(
   "forbidden",
   "content",
   "uncached",
+  "landed-before",
+  "other-holds",
+);
+const serveRead = fc.constantFrom<ServeRead>(
+  "read",
+  "flaky",
+  "behind",
+  "compacted",
 );
 const step: fc.Arbitrary<Step> = fc.oneof(
   fc.record({
@@ -231,8 +294,10 @@ for (const batched of [false, true]) {
     await fc.assert(
       fc.asyncProperty(
         fc.array(step, { minLength: 1, maxLength: 14 }),
-        async (steps) => {
+        serveRead,
+        async (steps, read) => {
           const model = batched ? new BatchingModel() : new Model();
+          model.serveRead = read;
           const queuedTxnIds: string[] = [];
           let next = 0;
           for (const current of steps) {
@@ -279,16 +344,27 @@ for (const batched of [false, true]) {
             }
           }
           model.answers = [];
-          await flushOfflineEntries(model, model.queued(), {
-            writer: { host: "h", pid: 1, instance: "p" },
-            fence: 1,
-            clock: () => new Date("2026-10-30T12:00:00.000Z"),
-          });
+          // a rejection holds its partition until the next command's flush
+          for (let left = model.queued().length; left > 0;) {
+            await flushOfflineEntries(model, model.queued(), {
+              writer: { host: "h", pid: 1, instance: "p" },
+              fence: 1,
+              clock: () => new Date("2026-10-30T12:00:00.000Z"),
+            });
+            const now = model.queued().length;
+            if (now === left) break;
+            left = now;
+          }
 
           const landed = model.commits.map((commit) => commit.txnId);
           for (const txnId of queuedTxnIds) {
             const kept = model.outbox.get(txnId);
             const times = landed.filter((id) => id === txnId).length;
+            // serve holds another commit under it: kept, never taken as landed
+            if (model.othersHold.has(txnId)) {
+              assertEquals(kept?.state, "rejected", `${txnId} taken as landed`);
+              continue;
+            }
             if (kept === undefined) {
               assertEquals(times, 1, `${txnId} settled without landing once`);
             } else {

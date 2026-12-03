@@ -85,6 +85,8 @@ import {
 import type { GrantSpec } from "./serve_upstream_server.ts";
 import { startProcessHost } from "./process_host.ts";
 import { keepV3WriterMarkers } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
+import { setV3DatastoreFaultsForTesting } from "../src/infrastructure/datastore_v3/v3_datastore.ts";
+import type { SqliteCommitOutbox } from "../src/infrastructure/datastore_v3/sqlite_commit_outbox.ts";
 import { listWriterMarkerFiles } from "../src/infrastructure/datastore_v3/interrupted_writer_recovery.ts";
 import { endWriterInstanceForTesting } from "../src/infrastructure/datastore_v3/writer_instance.ts";
 
@@ -2466,6 +2468,9 @@ async function renumberedFlush(
     readonly offlineElsewhere?: boolean;
     readonly landFrom?: "copy";
     readonly keepMarker?: boolean;
+    /** the outbox still holds every queued number when the teardown retires */
+    readonly outboxHolds?: boolean;
+    readonly abortRetire?: boolean;
   } = {},
 ): Promise<OrphanRun & { readonly aliceAt: (string | null)[] }> {
   let result: (OrphanRun & { aliceAt: (string | null)[] }) | undefined;
@@ -2511,15 +2516,59 @@ async function renumberedFlush(
         await copy(alice.repoDir, elsewhere.repoDir);
         await command(scratch, elsewhere, env, () => Promise.resolve());
       }
-      const flush = () =>
-        command(scratch, alice, env, () => {
-          if (options.keepMarker === true) keepV3WriterMarkers();
-          return Promise.resolve();
+      let aborting: AbortController | undefined;
+      const faults = () =>
+        setV3DatastoreFaultsForTesting({
+          wrapOutbox: (outbox) =>
+            new Proxy(outbox, {
+              get(target, property) {
+                if (
+                  property === "holdsQueuedVersion" &&
+                  options.outboxHolds === true
+                ) {
+                  return () => Promise.resolve(true);
+                }
+                if (
+                  property === "holdsQueuedVersion" && aborting !== undefined
+                ) {
+                  return () => {
+                    aborting!.abort();
+                    return Promise.reject(
+                      new DOMException("aborted", "AbortError"),
+                    );
+                  };
+                }
+                const value = Reflect.get(target, property);
+                return typeof value === "function" ? value.bind(target) : value;
+              },
+            }) as SqliteCommitOutbox,
         });
+      // set in the process that flushes, whose state is its own
+      const flush = () => (faults(),
+        command(scratch, alice, env, async () => {
+          if (options.keepMarker === true) keepV3WriterMarkers();
+          if (options.abortRetire !== true) return;
+          const handle = v3DatastoreFor(
+            alice.repoDir,
+            await v3LocationOf(await resolveDatastoreForRepo(alice.repoDir)),
+          );
+          assert(handle.hasQueuedRetirements?.() === true);
+          aborting = new AbortController();
+          try {
+            await assertRejects(() =>
+              handle.retireQueuedVersions!(aborting!.signal)
+            );
+          } finally {
+            aborting = undefined;
+          }
+          assertEquals(handle.hasQueuedRetirements?.(), true);
+        }).finally(() => setV3DatastoreFaultsForTesting(undefined)));
+      const marked = options.keepMarker === true ||
+        options.outboxHolds === true;
       // a kept marker is recovered by the next swamp process, not its own
-      if (options.keepMarker === true) await inOtherProcess(flush);
+      if (marked) await inOtherProcess(flush);
       else await flush();
-      if (options.keepMarker === true) {
+      if (marked) {
         // the kept marker's process has ended, as a CLI command's has by the
         // next one; that command recovers what the teardown left
         const markers = await listWriterMarkerFiles(alice.repoDir);
@@ -2614,6 +2663,34 @@ Deno.test({
     const run = await renumberedFlush(2, 1, {
       keepMarker: true,
       offlineElsewhere: true,
+    });
+    assertEquals(run.alice, run.bob, JSON.stringify(run));
+  },
+});
+
+Deno.test({
+  name:
+    "serve offline: a retirement skipped because the outbox still holds its number keeps the teardown's writer marker, and the next command's recovery leaves no version at its queued numbers (swamp-club#5321)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const run = await renumberedFlush(2, 1, {
+      offlineElsewhere: true,
+      outboxHolds: true,
+    });
+    assertEquals(run.alice, run.bob, JSON.stringify(run));
+  },
+});
+
+Deno.test({
+  name:
+    "serve offline: retirements an abort cut short stay due, and the teardown retires them (swamp-club#5321)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const run = await renumberedFlush(2, 1, {
+      landFrom: "copy",
+      abortRetire: true,
     });
     assertEquals(run.alice, run.bob, JSON.stringify(run));
   },
@@ -2980,6 +3057,68 @@ Deno.test({
           version: 2,
           by: "bob",
         });
+      });
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "serve offline: a checkout behind serve's compaction that sends again an offline write another copy landed renumbered gets serve's 409, reads on past the compaction, and settles it with no version at its queued number (swamp-club#5321)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve({ grants: TEAM });
+      const alice = await scratch.client("a");
+      const bob = await scratch.client("b");
+      const bobEnv = serveEnv(serve, "bob-token");
+      await withProxy(serve, async (proxy) => {
+        const env = serveEnv(proxy, "alice-token");
+        await command(
+          scratch,
+          alice,
+          env,
+          (ctx) => saveOut(ctx, serve, "first"),
+        );
+        await takeLease(scratch, serve, alice, env);
+        await proxy.down();
+        await lockedSave(scratch, serve, alice, env, "alice offline");
+        proxy.up();
+        await releaseLease(scratch, serve, alice, env);
+        await writeCommand(
+          scratch,
+          bob,
+          bobEnv,
+          async (repos) =>
+            (await repos.unifiedDataRepo.save(
+              serve.modelType,
+              serve.models.web,
+              dataOf("out", DATA_ID),
+              json({ by: "bob" }),
+            )).version,
+        );
+        // another copy of the checkout lands it, and serve compacts past it
+        const elsewhere = { ...alice, repoDir: `${alice.repoDir}-copy` };
+        await copy(alice.repoDir, elsewhere.repoDir);
+        await command(scratch, elsewhere, env, () => Promise.resolve());
+        await serve.compact();
+        const before = new Set(await servedVersions(serve));
+        await command(scratch, alice, env, () => Promise.resolve());
+        assertEquals(
+          await withOutbox(
+            scratch,
+            alice,
+            env,
+            async (outbox) => (await outbox.entries()).entries.length,
+          ),
+          0,
+        );
+        assertEquals(new Set(await servedVersions(serve)), before);
+        assertEquals(
+          await versionsOf(scratch, serve, alice, env),
+          await versionsOf(scratch, serve, bob, bobEnv),
+        );
       });
     });
   },

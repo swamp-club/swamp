@@ -5085,7 +5085,11 @@ export function datastoreErrorResponse(error: unknown): Response {
     }, { status: 409 });
   }
   if (error instanceof TxnIdReusedError) {
-    return failure(409, error.code, error.message);
+    return Response.json({
+      code: error.code,
+      message: error.message,
+      ...(error.seq === undefined ? {} : { seq: error.seq }),
+    }, { status: 409 });
   }
   if (error instanceof ChunksMissingError) {
     return Response.json({

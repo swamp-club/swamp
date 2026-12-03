@@ -1967,6 +1967,18 @@ export class ReadModelState {
     }[];
   }
 
+  holdsLiveVersion(
+    namespace: string,
+    partition: string,
+    name: string,
+    version: number,
+  ): boolean {
+    this.#requireOpen();
+    return this.#db.prepare(
+      "SELECT 1 FROM data_versions WHERE namespace = ? AND partition = ? AND name = ? AND version = ? LIMIT 1",
+    ).get(namespace, partition, name, version) !== undefined;
+  }
+
   unreadableRecord(
     namespace: string,
     recordKey: string,

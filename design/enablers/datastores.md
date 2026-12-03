@@ -9593,9 +9593,10 @@ twice.
 - **The checkout's own queued versions follow the landing.** A queued unit
   leaves its files as if it had landed, at the numbers it queued. When an entry
   lands renumbered, by this flush or by another copy of the checkout whose
-  landing recovery settles, every version it moved (`from` ≠ `to`) is handed to
-  the dropped-work sweep at teardown (`retireQueued`). The sweep removes the
-  uncommitted files at the queued number and keeps any commit there, such as
+  landing recovery settles, every version it moved (`from` ≠ `to`), or every version a landing serve could
+  not show queued, is retired at teardown (`retireQueued`, `retireQueuedVersion`).
+  Retiring removes the catalog row and the uncommitted files at the queued
+  number and keeps any commit there, such as
   another member's version that took the number. Before this, the queuing
   checkout listed a version no other member had (swamp-club#5321). A teardown
   that keeps its writer marker leaves the sweep to the next command's
@@ -9608,15 +9609,21 @@ twice.
   replaces them with serve's commit (swamp-club#5331). Without it a dropped
   unit's sweep or a full rebuild hid the member's own write until it landed.
   It never writes over committed data:
-  - a key an applied commit owns is overlaid only when no commit after the
-    entry's base touched it other than this checkout's own landed offline
+  - a key is overlaid only when no commit after the entry's base touched it
+    (wrote or removed it) other than this checkout's own landed offline
     writes (`outbox_landed_offline`); any doubt, such as a compacted or
     unreadable partition, counts as touched;
   - a version is hidden, its files and its name's `latest` with it, when an
     applied commit holds its number or another writer's commit changed its
     name's `latest` after the base; it renumbers when it lands;
   - `latest` always names a version whose files are present, and the
-    catalog's latest agrees.
+    catalog's latest agrees: an entry that fails partway, or is aborted,
+    takes back its new files and restores each file it overwrote from a hard
+    link taken before the write (`_datastore_v3_overlay_undo`, cleared at
+    each overlay's start).
+  A recovery rewrites nothing already on disk with the queued bytes (inline
+  content compared byte for byte, blob content by sha-256), so an unchanged
+  queue costs one read of each queued file and no write or sync.
   This checkout's own **online** writes after the base count as another
   writer's: in a checkout whose queue stayed stuck while its online writes
   landed (r8's `off-rel`), the member sees the committed `latest` and outputs
@@ -9634,6 +9641,20 @@ twice.
   `rejected`. Queued versions also count the outbox's pending entries, so an
   offline write does not take a version an unconfirmed commit holds.
 - **Serve unreachable again** stops the flush; the rest stays `offline`.
+- **A txnId serve says landed already** (`409 txn_id_reused`, a copy that
+  could not see its own landed commit) is judged on serve's commit under it,
+  read from the entry's base to serve's head:
+  | serve's read | the entry |
+  | --- | --- |
+  | the same writes, renumbered | lands; its queued numbers are retired |
+  | different writes | `rejected` (`txn_id_reused`), never sent again |
+  | serve compacted past the base (`410`), the rest read to the head without it, and the `409`'s landed `seq` at or below the compaction point | lands unverified, with one notice; every number it queued is retired, a commit there kept |
+  | not found otherwise (past serve's replicated head, filtered, or a serve whose `409` names no `seq`), failed, timed out, or did not advance | the entry's partition waits (`serve-unconfirmed`); the next command sends it again |
+  An abort is rethrown. Only a confirmed difference rejects: the refusal
+  itself says the txnId landed. Compaction is bounded by retention, not by
+  what serve replicated, so a fold of an unreplicated tail (a clock running
+  ahead or a forced `--before`, then a takeover in the same window) is the one
+  case an unverified landing could still be wrong.
 - **An error of the entry's own** (a chunk missing from the checkout's
   cache, content that does not check, a commit that cannot be rebuilt)
   makes it `rejected`, and the flush goes on. Any other local failure (a
@@ -9656,7 +9677,7 @@ twice.
   named too (`waitingWrites`: behavior, txnId and why: another holder's
   lease, a version serve keeps refusing, queued behind one of its
   partition's that waits, serve unreachable, an unanswered send, a local
-  failure). A behavior whose head entry serve refused gets one warning
+  failure, serve's commit under a reused txnId left unread). A behavior whose head entry serve refused gets one warning
   naming the count, the reason and how they land; the unreachable cases are
   not warned twice, as the command already says it works offline.
 - **Releasing a lease** that offline entries were queued under still

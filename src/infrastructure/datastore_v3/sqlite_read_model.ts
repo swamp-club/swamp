@@ -409,7 +409,7 @@ export type ReadModelSettlingCause =
 
 export interface QueuedOverlay {
   readonly commit: Commit;
-  readonly foreignKeys: ReadonlySet<string> | "all";
+  readonly foreignKeys: { has(key: string): boolean } | "all";
 }
 
 export interface SqliteReadModelOptions {
@@ -1320,154 +1320,160 @@ export class SqliteReadModel implements ReadModel {
     let shown = 0;
     let hidden = 0;
     let unavailable = 0;
-    for (const { commit, foreignKeys } of queued) {
-      options.signal.throwIfAborted();
-      const identity = commit.partition.identity;
-      // a queued removal stays unseen until it lands
-      if (
-        identity.kind !== "model" ||
-        commit.ops.some((op) => op.kind === "tombstone")
-      ) {
-        hidden++;
-        continue;
-      }
-      const partition = commit.partition.toString();
-      const prefix = `data/${identity.type}/${identity.id}/`;
-      const nameOf = (key: string) =>
-        key.startsWith(prefix)
-          ? key.slice(prefix.length).split("/")[0]
-          : undefined;
-      const foreign = (key: string) =>
-        foreignKeys === "all" || foreignKeys.has(key);
-      const puts = finalKeyStates(commit).filter((change) =>
-        change.put !== null
-      );
-      const skipped = (key: string) =>
-        !options.admits(key) ||
-        (foreign(key) &&
-          this.#state.fileOwnership(namespace, key)?.present === true);
-      // a name is shown whole or not at all, so its files and rows agree
-      const hiddenNames = new Set<string>();
-      for (const op of commit.ops) {
-        if (op.kind !== "data-version") continue;
-        const { name, version } = op.metadata;
+    // a run's own stash: one a failed restore left may hold the only copy
+    const undoRoot = join(this.#cacheRoot(namespace), OVERLAY_UNDO_DIR);
+    const stash = join(undoRoot, crypto.randomUUID());
+    try {
+      for (const { commit, foreignKeys } of queued) {
+        options.signal.throwIfAborted();
+        const identity = commit.partition.identity;
+        // a queued removal stays unseen until it lands
         if (
-          this.#state.liveVersionRows(namespace, partition, name)
-            .some((row) => row.version === version) ||
-          foreign(`${prefix}${name}/latest`)
+          identity.kind !== "model" ||
+          commit.ops.some((op) => op.kind === "tombstone")
         ) {
-          hiddenNames.add(name);
+          hidden++;
+          continue;
         }
-      }
-      for (const change of puts) {
-        const key = change.key.toString();
-        const name = nameOf(key);
-        if (name !== undefined && skipped(key)) hiddenNames.add(name);
-      }
-      hidden += hiddenNames.size;
-      const writes = puts.filter((change) => {
-        const key = change.key.toString();
-        const name = nameOf(key);
-        return name === undefined ? !skipped(key) : !hiddenNames.has(name);
-      });
-      const ns = namespaceOf(namespace);
-      const written: { key: string; path: string }[] = [];
-      const batch = new DurableWriteBatch();
-      try {
-        for (const change of writes) {
-          const content = change.put!.content;
+        const partition = commit.partition.toString();
+        const prefix = `data/${identity.type}/${identity.id}/`;
+        const nameOf = (key: string) =>
+          key.startsWith(prefix)
+            ? key.slice(prefix.length).split("/")[0]
+            : undefined;
+        const foreign = (key: string) =>
+          foreignKeys === "all" || foreignKeys.has(key);
+        const puts = finalKeyStates(commit).filter((change) =>
+          change.put !== null
+        );
+        const skipped = (key: string) => !options.admits(key) || foreign(key);
+        // a name is shown whole or not at all, so its files and rows agree
+        const hiddenNames = new Set<string>();
+        for (const op of commit.ops) {
+          if (op.kind !== "data-version") continue;
+          const { name, version } = op.metadata;
           if (
-            "blob" in content &&
-            (await this.#chunkStore.missing(ns, content.blob, options.signal))
-                .length > 0
+            this.#state.holdsLiveVersion(namespace, partition, name, version) ||
+            foreign(`${prefix}${name}/latest`)
           ) {
-            throw new Error(`a chunk of ${change.key} is not cached`);
+            hiddenNames.add(name);
           }
         }
-        // new paths first, existing files last, so a failure before the last
-        // leaves only new files to take back
-        const targets: {
-          key: string;
-          path: string;
-          fresh: boolean;
-          content: RecordContent;
-        }[] = [];
-        for (const change of writes) {
-          const target = await this.#targetOf(
-            namespace,
-            change.key,
-            true,
-            `queued commit ${commit.txnId}`,
-          );
-          if (target === undefined) continue;
-          const content = change.put!.content;
-          if (
-            "inline" in content && target.existing !== undefined &&
-            await holdsBytes(target.path, decodeBase64(content.inline))
-          ) {
-            continue;
-          }
-          targets.push({
-            key: change.key.toString(),
-            path: target.path,
-            fresh: target.existing === undefined,
-            content,
-          });
+        for (const change of puts) {
+          const key = change.key.toString();
+          const name = nameOf(key);
+          if (name !== undefined && skipped(key)) hiddenNames.add(name);
         }
-        targets.sort((a, b) => Number(b.fresh) - Number(a.fresh));
-        for (const { key, path, fresh, content } of targets) {
-          const absentDirectories = this.#paths.takeAbsent(path);
-          await batch.write(
-            path,
-            "inline" in content
-              ? decodeBase64(content.inline)
-              : this.#chunkStore.read(ns, content.blob, options.signal),
-            options.signal,
-            absentDirectories === undefined ? {} : { absentDirectories },
-          );
-          if (fresh) written.push({ key, path });
-        }
-        await batch.barrier();
-      } catch (error) {
-        if (options.signal.aborted) throw error;
-        unavailable++;
-        logger
-          .debug`Could not show ${commit.txnId}, queued for serve, again after the recovery; it lands with the next writing command: ${error}`;
-        // a new file already renamed into place is taken back
-        const undo = new DurableWriteBatch();
+        hidden += hiddenNames.size;
+        const writes = puts.filter((change) => {
+          const key = change.key.toString();
+          const name = nameOf(key);
+          return name === undefined ? !skipped(key) : !hiddenNames.has(name);
+        });
+        const ns = namespaceOf(namespace);
+        const written: { key: string; path: string }[] = [];
+        const stashed: { saved: string; path: string }[] = [];
+        const batch = new DurableWriteBatch();
         try {
-          for (const { key, path } of written) {
-            await this.#removeRecord(
-              namespace,
-              key,
-              path,
-              undo,
-              options.signal,
-              NO_COMMIT,
-            );
+          for (const change of writes) {
+            const content = change.put!.content;
+            if (
+              "blob" in content &&
+              (await this.#chunkStore.missing(ns, content.blob, options.signal))
+                  .length > 0
+            ) {
+              throw new Error(`a chunk of ${change.key} is not cached`);
+            }
           }
-          await undo.barrier();
+          // new paths first, existing files last, so a failure before the last
+          // leaves only new files to take back
+          const targets: {
+            key: string;
+            path: string;
+            fresh: boolean;
+            content: RecordContent;
+          }[] = [];
+          for (const change of writes) {
+            const target = await this.#targetOf(
+              namespace,
+              change.key,
+              true,
+              `queued commit ${commit.txnId}`,
+            );
+            if (target === undefined) continue;
+            const content = change.put!.content;
+            if (
+              target.existing !== undefined &&
+              ("inline" in content
+                ? await holdsBytes(target.path, decodeBase64(content.inline))
+                : await holdsSha256(target.path, change.put!.sha256))
+            ) {
+              continue;
+            }
+            targets.push({
+              key: change.key.toString(),
+              path: target.path,
+              fresh: target.existing === undefined,
+              content,
+            });
+          }
+          targets.sort((a, b) => Number(b.fresh) - Number(a.fresh));
+          for (const { key, path, fresh, content } of targets) {
+            if (!fresh) {
+              stashed.push({ saved: await stashOf(path, stash), path });
+            }
+            const absentDirectories = this.#paths.takeAbsent(path);
+            await batch.write(
+              path,
+              "inline" in content
+                ? decodeBase64(content.inline)
+                : this.#chunkStore.read(ns, content.blob, options.signal),
+              options.signal,
+              absentDirectories === undefined ? {} : { absentDirectories },
+            );
+            if (fresh) written.push({ key, path });
+          }
+          if (targets.length > 0) await batch.barrier();
+          const ops = commit.ops.filter((op) =>
+            op.kind === "data-version"
+              ? !hiddenNames.has(op.metadata.name)
+              : !("key" in op) ||
+                !hiddenNames.has(nameOf(op.key.toString()) ?? "\0")
+          );
+          const projection = projectCatalog(
+            ops,
+            (name, excluding) =>
+              this.#state.greatestLiveVersion(
+                namespace,
+                partition,
+                name,
+                excluding,
+              ).found,
+          );
+          this.#catalog.apply(namespace, commit.partition, projection.actions);
+        } catch (error) {
+          // new files are taken back and overwritten ones restored, abort or not
+          await this.#undoOverlay(namespace, written, stashed).catch(
+            (undoError) => {
+              logger
+                .debug`Showing ${commit.txnId} again failed, and so did taking it back: ${error}`;
+              throw undoError;
+            },
+          );
+          if (options.signal.aborted) throw error;
+          unavailable++;
+          logger
+            .debug`Could not show ${commit.txnId}, queued for serve, again after the recovery; it lands with the next writing command: ${error}`;
+          continue;
         } finally {
-          undo.discard();
+          batch.discard();
         }
-        continue;
-      } finally {
-        batch.discard();
+        for (const { saved } of stashed) await removeQuietly(saved);
+        shown++;
       }
-      const ops = commit.ops.filter((op) =>
-        op.kind === "data-version"
-          ? !hiddenNames.has(op.metadata.name)
-          : !("key" in op) ||
-            !hiddenNames.has(nameOf(op.key.toString()) ?? "\0")
-      );
-      const projection = projectCatalog(
-        ops,
-        (name, excluding) =>
-          this.#state.greatestLiveVersion(namespace, partition, name, excluding)
-            .found,
-      );
-      this.#catalog.apply(namespace, commit.partition, projection.actions);
-      shown++;
+    } finally {
+      await removeEmptyDir(stash);
+      await removeEmptyDir(undoRoot);
     }
     span.setAttributes({
       "swamp.datastore.v3.readmodel.recover.queued_shown": shown,
@@ -1479,6 +1485,28 @@ export class SqliteReadModel implements ReadModel {
         .info`${
         hidden + unavailable
       } change(s) this checkout queued for serve are not shown until they land: another member's write took their version meanwhile, they remove data, or their content is not in this checkout's cache. The next command that writes to the datastore sends them.`;
+    }
+  }
+
+  async #undoOverlay(
+    namespace: string,
+    written: readonly { key: string; path: string }[],
+    stashed: readonly { saved: string; path: string }[],
+  ): Promise<void> {
+    const signal = AbortSignal.timeout(OVERLAY_UNDO_TIMEOUT_MS);
+    const undo = new DurableWriteBatch();
+    try {
+      for (const { key, path } of written) {
+        await this.#removeRecord(namespace, key, path, undo, signal, NO_COMMIT);
+      }
+      for (const { saved, path } of stashed) {
+        await Deno.rename(saved, path);
+        // a rename onto its own hard link leaves both names in place
+        await removeQuietly(saved);
+      }
+      await undo.barrier();
+    } finally {
+      undo.discard();
     }
   }
 
@@ -1569,8 +1597,12 @@ export class SqliteReadModel implements ReadModel {
     return this.#exclusive(async () => {
       const { name, version, dir } = retired;
       if (
-        this.#state.liveVersionRows(namespace, partition.toString(), name)
-          .some((row) => row.version === version)
+        this.#state.holdsLiveVersion(
+          namespace,
+          partition.toString(),
+          name,
+          version,
+        )
       ) {
         return 0;
       }
@@ -7778,6 +7810,54 @@ async function holdsBytes(path: string, bytes: Uint8Array): Promise<boolean> {
     if (held[i] !== bytes[i]) return false;
   }
   return true;
+}
+
+async function holdsSha256(path: string, sha256: string): Promise<boolean> {
+  try {
+    const info = await Deno.lstat(path);
+    if (!info.isFile || (info.nlink ?? 1) > 1) return false;
+    const hash = createHash("sha256");
+    const file = await Deno.open(path);
+    for await (const chunk of file.readable) hash.update(chunk);
+    return hash.digest("hex") === sha256;
+  } catch {
+    return false;
+  }
+}
+
+const OVERLAY_UNDO_DIR = "_datastore_v3_overlay_undo";
+const OVERLAY_UNDO_TIMEOUT_MS = 30_000;
+
+/** a hard link keeps the old bytes once a write renames over the path */
+async function stashOf(path: string, stash: string): Promise<string> {
+  await Deno.mkdir(stash, { recursive: true });
+  const saved = join(stash, crypto.randomUUID());
+  try {
+    await Deno.link(path, saved);
+  } catch {
+    await Deno.copyFile(path, saved);
+  }
+  return saved;
+}
+
+/** a stashed copy left behind costs disk, never the recovery */
+async function removeQuietly(path: string): Promise<void> {
+  try {
+    await Deno.remove(path);
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) {
+      logger.debug`Could not remove ${path}: ${error}`;
+    }
+  }
+}
+
+/** kept while it holds anything */
+async function removeEmptyDir(path: string): Promise<void> {
+  try {
+    await Deno.remove(path);
+  } catch {
+    // absent, or not empty
+  }
 }
 
 /**
