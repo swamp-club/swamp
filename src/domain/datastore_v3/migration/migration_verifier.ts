@@ -608,3 +608,47 @@ function canonicalTags(tags: Readonly<Record<string, string>>): string {
     Object.keys(tags).sort().map((key) => [key, tags[key]]),
   );
 }
+
+/** how a name at the v2 datastore's root is handled; undefined refuses */
+export type RootEntryClass =
+  | { readonly kind: "synced" }
+  | { readonly kind: "excluded"; readonly reason: string };
+
+/**
+ * every name at the v2 datastore's root, listed by the verifier itself: a name
+ * no rule covers refuses, and so does an excluded one the manifest never
+ * accounted for
+ */
+export function rootCoverageMismatches(
+  names: readonly string[],
+  classify: (name: string) => RootEntryClass | undefined,
+  manifest: Pick<V2Manifest, "entries">,
+): MigrationMismatch[] {
+  const accounted = new Set<string>();
+  for (const entry of manifest.entries()) {
+    accounted.add(entry.path.split("/")[0]);
+  }
+  const mismatches: MigrationMismatch[] = [];
+  for (const name of [...names].sort()) {
+    const known = classify(name);
+    if (known === undefined) {
+      mismatches.push({
+        check: "v2_enumeration",
+        path: name,
+        detail:
+          "the v2 datastore holds this at its root, and no rule says whether it moves",
+      });
+      continue;
+    }
+    if (known.kind === "excluded" && !accounted.has(name)) {
+      mismatches.push({
+        check: "v2_enumeration",
+        path: name,
+        expected: known.reason,
+        detail:
+          "the v2 datastore holds this at its root, and the manifest does not account for it",
+      });
+    }
+  }
+  return mismatches;
+}

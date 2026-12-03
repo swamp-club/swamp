@@ -21,6 +21,7 @@ import { assert, assertEquals } from "@std/assert";
 import {
   compareMigration,
   type MigrationVerifierPorts,
+  rootCoverageMismatches,
   type V2NameView,
   type V3PartitionView,
 } from "./migration_verifier.ts";
@@ -352,4 +353,38 @@ Deno.test("compareMigration after a switch with no recorded cursor: a new v3 rec
     "unknown",
   );
   assert(!refused.ok);
+});
+
+Deno.test("rootCoverageMismatches: an unknown root name refuses, an excluded one must be in the manifest, a synced one passes (swamp-club#5378)", () => {
+  const classify = (name: string) =>
+    name === "data"
+      ? { kind: "synced" as const }
+      : name === "_control"
+      ? { kind: "excluded" as const, reason: "always_local" }
+      : undefined;
+  const manifest = { entries: () => migrated().manifest };
+  assertEquals(
+    rootCoverageMismatches(["data"], classify, manifest),
+    [],
+  );
+  const found = rootCoverageMismatches(
+    ["data", "_control", "mystery"],
+    classify,
+    manifest,
+  );
+  assertEquals(found.map((m) => m.path), ["_control", "mystery"]);
+  const withControl = {
+    entries: () => [
+      ...migrated().manifest,
+      {
+        path: "_control/leases/a.json",
+        excluded: { reason: "always_local" as const },
+        fingerprint: FINGERPRINT,
+      },
+    ],
+  };
+  assertEquals(
+    rootCoverageMismatches(["data", "_control"], classify, withControl),
+    [],
+  );
 });
