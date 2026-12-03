@@ -120,6 +120,18 @@ Deno.test("collectServeExtraArgs: includes --trust-proxy", () => {
   assertEquals(args, ["--trust-proxy"]);
 });
 
+Deno.test("collectServeExtraArgs: passes an explicit --trusted-proxy-hops, the default included, so it overrides serve.yaml", () => {
+  assertEquals(
+    collectServeExtraArgs({ trustProxy: true, trustedProxyHops: 2 }),
+    ["--trust-proxy", "--trusted-proxy-hops", "2"],
+  );
+  assertEquals(
+    collectServeExtraArgs({ trustProxy: true, trustedProxyHops: 1 }),
+    ["--trust-proxy", "--trusted-proxy-hops", "1"],
+  );
+  assertEquals(collectServeExtraArgs({ trustProxy: true }), ["--trust-proxy"]);
+});
+
 Deno.test("collectServeExtraArgs: includes --ws-idle-timeout", () => {
   const args = collectServeExtraArgs({ wsIdleTimeout: "2m" });
   assertEquals(args, ["--ws-idle-timeout", "2m"]);

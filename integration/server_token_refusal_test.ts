@@ -144,7 +144,6 @@ Deno.test("server token refusal: an unknown name and a known name with a wrong s
       repoDir,
       repoContext,
       policySnapshotLoader: denyAll(),
-      trustProxy: false,
     };
     const bodies: Record<string, string[]> = {};
     let ip = 0;

@@ -99,7 +99,8 @@ without it the default file is optional.
 | `--webhook-routes-poll` / `webhook-routes-poll` | `SWAMP_WEBHOOK_ROUTES_POLL` | `off` | Polls the routes directory at this interval (minimum `1s`) and applies changed route files without `swamp serve reload`; a change applies once two polls agree, one to two intervals after it lands. Needs no `--hot-reload` and no managed config. A reload changes the interval, and turns the poller on or off |
 | `--max-concurrent-webhook-runs` / `max-concurrent-webhook-runs` | `SWAMP_MAX_CONCURRENT_WEBHOOK_RUNS` | `1` | Webhook runs in flight at once, across all routes; deliveries to the same route may overlap. Separate from `--max-concurrent-runs`. A reload changes it: a raised limit starts queued deliveries, a lowered one lets running runs finish |
 | `triggers.<workflow>.{schedule,inputs}` | — | none | yaml only; overrides a workflow's own trigger |
-| `--trust-proxy`, `--trusted-hosts` | `SWAMP_TRUSTED_HOSTS` | `false`, unset | `X-Forwarded-For` and WebSocket `Origin` handling |
+| `--trust-proxy`, `--trusted-hosts` | `SWAMP_TRUSTED_HOSTS` | `false`, unset | `X-Forwarded-For` and WebSocket `Origin` handling. Behind `--trust-proxy` the client address, which keys the per-address limits and `sourceIp` in audit, is the rightmost `X-Forwarded-For` entry after the trusted proxies (`forwardedClientAddress` in `src/serve/client_address.ts`), resolved once per request by `requestClientAddress`; a client writes only entries to the left, so it cannot pick it |
+| `--trusted-proxy-hops` / `trusted-proxy-hops` | — | `1` | With `--trust-proxy`, how many proxies in front each append to `X-Forwarded-For` (a CDN then nginx is 2). Above 1 holds only while the inner proxies are reachable solely through the outer ones. Refused above 1 without `trust-proxy`, at startup and on reload. A reload applies it |
 | `--ws-idle-timeout`, `--queue-timeout` | `SWAMP_WS_IDLE_TIMEOUT`, `SWAMP_QUEUE_TIMEOUT` | unset | Worker-facing |
 | `--verify-on-enroll` | `SWAMP_VERIFY_ON_ENROLL` | `false` | Fleet probe on each enrolling worker; failures marked unverified |
 | `--reserved-worker-labels` / `reserved-worker-labels` | `SWAMP_RESERVED_WORKER_LABELS` | none | Label keys a worker may carry only when its enrollment token supplies them; a worker that sets one itself is refused with `label_conflict`. Needs a restart to change. Set it on every node of an HA serve. See [remote execution](../enablers/remote-execution.md#enrollment-tokens) |
@@ -2416,8 +2417,9 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   every setting is in `SETTING_CATALOGUE`. Applied: the dashboard and internal
   API, run, webhook-run and signal-wait limits, queue, idle, drain and
   listener-grace timeouts, auto-resume, triggers, webhooks and the routes
-  directory, `trust-proxy`, `trusted-hosts`, `dispatch-env-allow`,
-  `verify-on-enroll`, scheduling and `max-concurrent-scheduled-runs`
+  directory, `trust-proxy`, `trusted-proxy-hops`, `trusted-hosts`,
+  `dispatch-env-allow`, `verify-on-enroll`, scheduling and
+  `max-concurrent-scheduled-runs`
   (`ScheduledExecutionLifecycle` in
   `src/serve/scheduled_execution_lifecycle.ts`: turning scheduling off
   drains the scheduler, keeping queued runs pending for replay while runs in

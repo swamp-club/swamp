@@ -233,6 +233,9 @@ export function collectServeExtraArgs(options: AnyOptions): string[] {
   if (options.trustProxy) {
     args.push("--trust-proxy");
   }
+  if (options.trustedProxyHops !== undefined) {
+    args.push("--trusted-proxy-hops", String(options.trustedProxyHops));
+  }
   if (options.wsIdleTimeout) {
     args.push("--ws-idle-timeout", options.wsIdleTimeout as string);
   }
@@ -634,6 +637,18 @@ export function resolveServeStartupSettings(
     );
   }
   const tlsEnabled = Boolean(certFile && keyFile);
+  if (
+    !Number.isInteger(merged.trustedProxyHops) || merged.trustedProxyHops < 1
+  ) {
+    throw new UserError(
+      `--trusted-proxy-hops must be an integer of at least 1, got ${merged.trustedProxyHops}`,
+    );
+  }
+  if (merged.trustedProxyHops > 1 && !merged.trustProxy) {
+    throw new UserError(
+      "--trusted-proxy-hops counts the proxies --trust-proxy trusts; set trust-proxy as well, or remove trusted-proxy-hops",
+    );
+  }
   const ownerAddress = merged.address === undefined
     ? undefined
     : normalizeOwnerAddress(merged.address);

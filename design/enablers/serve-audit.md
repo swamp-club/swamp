@@ -368,8 +368,9 @@ Actions:
   principal's sessions and streams without one
 
 `DeviceAuthDeps` carries the `AuditEmitter` and `instanceId`. The serve HTTP
-handler resolves `sourceIp` (honouring `trustProxy` / `X-Forwarded-For`) and
-passes it on. With no `auditEmitter`, the emit helper does nothing.
+handler resolves `sourceIp` once per request (`requestClientAddress`: behind
+`--trust-proxy` the rightmost `X-Forwarded-For` entry after the trusted
+proxies) and passes it on. With no `auditEmitter`, the emit helper does nothing.
 
 The `access.token.revoke` WebSocket handler audits token revocation under the
 `admin` category.
@@ -437,7 +438,8 @@ workflow as the resource:
   requests on the workflow (`workflow.schedule.pause`,
   `workflow.schedule.resume`).
 - `workflow.webhook.fire`: a webhook run started. Detail carries `route` and
-  `run`; source IP is the sender's (`X-Forwarded-For` when `--trust-proxy`).
+  `run`; source IP is the sender's (the rightmost `X-Forwarded-For` entry after
+  the trusted proxies when `--trust-proxy`).
 - `workflow.webhook.rejected`: a delivery was refused before it queued (missing
   header, invalid signature, oversized body, queue full, shutting down, handler
   failure). Outcome `failure`; detail carries `route` and `reason`. Because

@@ -3898,3 +3898,45 @@ Deno.test("loadServeConfig: an invalid mcp-oauth names the key", () => {
     );
   });
 });
+
+Deno.test("loadServeConfig: trusted-proxy-hops must be an integer of at least 1", () => {
+  for (const value of [0, -1, 1.5, "2", true]) {
+    withTempDir((dir) => {
+      writeConfig(dir, { "trust-proxy": true, "trusted-proxy-hops": value });
+      assertThrows(
+        () => loadServeConfig(undefined, dir),
+        Error,
+        "Invalid trusted-proxy-hops",
+      );
+    });
+  }
+  withTempDir((dir) => {
+    writeConfig(dir, { "trust-proxy": true, "trusted-proxy-hops": 2 });
+    assertEquals(loadServeConfig(undefined, dir)?.["trusted-proxy-hops"], 2);
+  });
+});
+
+Deno.test("mergeServeOptions: trusted-proxy-hops defaults to 1, takes the file's value, and an explicit flag wins", () => {
+  const cliOptions = { port: 9090, host: "127.0.0.1", trustedProxyHops: 3 };
+  const envLookup = () => undefined;
+  assertEquals(
+    mergeServeOptions(null, { port: 9090 }, new Set(), envLookup)
+      .trustedProxyHops,
+    1,
+  );
+  const config: ServeConfigFile = { "trusted-proxy-hops": 2 };
+  assertEquals(
+    mergeServeOptions(config, cliOptions, new Set(), envLookup)
+      .trustedProxyHops,
+    2,
+  );
+  assertEquals(
+    mergeServeOptions(
+      config,
+      cliOptions,
+      new Set(["trusted-proxy-hops"]),
+      envLookup,
+    ).trustedProxyHops,
+    3,
+  );
+});

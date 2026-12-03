@@ -2142,7 +2142,11 @@ export const serveCommand = new Command()
   )
   .option(
     "--trust-proxy",
-    "Trust X-Forwarded-For for client IP in token auth rate limiting, and X-Forwarded-Prefix for the path prefix workers send their data plane under (enable when behind a reverse proxy)",
+    "Trust the reverse proxy in front: the client IP for rate limiting and audit is the rightmost X-Forwarded-For entry after the trusted proxies, and X-Forwarded-Prefix sets the path prefix workers send their data plane under (enable when behind a reverse proxy)",
+  )
+  .option(
+    "--trusted-proxy-hops <count:integer>",
+    "With --trust-proxy, how many proxies in front each append to X-Forwarded-For (default 1). Above 1, the inner proxies must be reachable only through the outer ones, or a client can pick its address",
   )
   .option(
     "--ws-idle-timeout <duration:string>",
@@ -2547,6 +2551,7 @@ export const serveCommand = new Command()
       checkReusePortListen({ port, hostname: host, cert, key });
     }
     let trustProxy = merged.trustProxy;
+    let trustedProxyHops = merged.trustedProxyHops;
 
     const mcpRefusal = mcpSettingRefusal(merged.mcp, authConfig.mode);
     if (mcpRefusal !== null) throw new UserError(mcpRefusal);
@@ -6913,9 +6918,6 @@ export const serveCommand = new Command()
       repoDir: resolvedRepoDir,
       repoContext,
       policySnapshotLoader,
-      get trustProxy() {
-        return trustProxy;
-      },
       auditEmitter: connectionCtx.auditEmitter,
       instanceId,
       resolvedUserNames: connectionCtx.resolvedUserNames,
@@ -7344,6 +7346,9 @@ export const serveCommand = new Command()
         trustProxy: ({ merged: next }) => {
           trustProxy = next.trustProxy;
         },
+        trustedProxyHops: ({ merged: next }) => {
+          trustedProxyHops = next.trustedProxyHops;
+        },
         trustedHosts: ({ merged: next }) => {
           trustedHosts = trustedHostsFrom(next.trustedHosts);
         },
@@ -7661,24 +7666,20 @@ export const serveCommand = new Command()
     });
     const authenticateDashboardHealth = async (
       req: Request,
-      remoteAddr: string,
+      clientAddr: string,
     ) => {
       if (adminAuthDeps.authMode === "none") {
-        return await authenticateToken(req, remoteAddr, adminAuthDeps);
+        return await authenticateToken(req, clientAddr, adminAuthDeps);
       }
       const authHeader = req.headers.get("authorization");
       if (authHeader?.startsWith("Bearer ")) {
-        return await authenticateToken(req, remoteAddr, adminAuthDeps);
+        return await authenticateToken(req, clientAddr, adminAuthDeps);
       }
       const sessionId = extractDashboardSessionId(req, dashboardCookie.name);
       if (sessionId === null) {
-        return await authenticateToken(req, remoteAddr, adminAuthDeps);
+        return await authenticateToken(req, clientAddr, adminAuthDeps);
       }
-      const ipBurst = checkDashboardSessionIpBurst(
-        req,
-        remoteAddr,
-        adminAuthDeps,
-      );
+      const ipBurst = checkDashboardSessionIpBurst(clientAddr);
       if (!ipBurst.ok) {
         return {
           ok: false as const,
@@ -7757,6 +7758,7 @@ export const serveCommand = new Command()
           req.headers,
           info.remoteAddr.hostname,
           Boolean(trustProxy),
+          trustedProxyHops,
           (header) => teamPeerKey?.verifyCached(header) === true,
         );
         const clientAddress = () => resolvedClientAddress;
@@ -8267,11 +8269,7 @@ export const serveCommand = new Command()
           const cancelAction: ControlAction = cancelMatch
             ? cancelMatch[1] === "method-run" ? "method cancel" : "cancel"
             : "cancel all";
-          const cancelRemoteAddr = trustProxy
-            ? (req.headers.get("x-forwarded-for")
-              ?.split(",")[0]?.trim() ??
-              info.remoteAddr.hostname)
-            : info.remoteAddr.hostname;
+          const cancelRemoteAddr = clientAddress();
           const signalRoute = matchSignalRoute(url.pathname);
           if (signalRoute !== undefined) {
             return await handleSignalHttpRequest(
@@ -8471,7 +8469,7 @@ export const serveCommand = new Command()
           if (url.pathname === "/api/v1/health") {
             const auth = await authenticateDashboardHealth(
               req,
-              info.remoteAddr.hostname,
+              clientAddress(),
             );
             if (!auth.ok) return auth.response;
             return Response.json(
@@ -8487,7 +8485,7 @@ export const serveCommand = new Command()
           if (url.pathname === "/api/v1/health/stream") {
             const auth = await authenticateDashboardHealth(
               req,
-              info.remoteAddr.hostname,
+              clientAddress(),
             );
             if (!auth.ok) return auth.response;
             const token = auth.token;
@@ -8531,7 +8529,7 @@ export const serveCommand = new Command()
           if (url.pathname === "/api/v1/cluster/instances") {
             const auth = await authenticateAdmin(
               req,
-              info.remoteAddr.hostname,
+              clientAddress(),
               adminAuthDeps,
             );
             if (!auth.ok) return auth.response;
@@ -8551,7 +8549,7 @@ export const serveCommand = new Command()
           if (url.pathname === "/api/v1/serve/config") {
             const auth = await authenticateAdmin(
               req,
-              info.remoteAddr.hostname,
+              clientAddress(),
               adminAuthDeps,
             );
             if (!auth.ok) return auth.response;
@@ -8567,7 +8565,7 @@ export const serveCommand = new Command()
             }
             const auth = await authenticateAdmin(
               req,
-              info.remoteAddr.hostname,
+              clientAddress(),
               adminAuthDeps,
             );
             if (!auth.ok) return auth.response;
@@ -8633,11 +8631,7 @@ export const serveCommand = new Command()
           | undefined;
         let deviceRemoteAddr: string | undefined;
         if (authConfig.mode === "oauth" && authConfig.oauthClientId) {
-          deviceRemoteAddr = trustProxy
-            ? (req.headers.get("x-forwarded-for")
-              ?.split(",")[0]?.trim() ??
-              info.remoteAddr.hostname)
-            : info.remoteAddr.hostname;
+          deviceRemoteAddr = clientAddress();
           if (isDeviceAuthRequest) {
             const deviceRateCheck = checkIpBurst(deviceRemoteAddr);
             if (!deviceRateCheck.allowed) {
