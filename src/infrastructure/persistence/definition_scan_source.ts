@@ -52,13 +52,13 @@ export interface DefinitionScanLimits {
   readonly maxTotalBytes: number;
 }
 
-// placeholders, not yet measured
+// chosen from measurements; see Limits in cross-workspace-behavior-search.md
 export const DEFAULT_DEFINITION_SCAN_LIMITS: DefinitionScanLimits = {
-  maxDepth: 16,
+  maxDepth: 64,
   maxFiles: 10_000,
   maxEntries: 50_000,
   maxFileBytes: 1024 * 1024,
-  maxTotalBytes: 64 * 1024 * 1024,
+  maxTotalBytes: 8 * 1024 * 1024,
 };
 
 export interface DefinitionFileListing {
@@ -242,7 +242,9 @@ export async function readListedDefinition(
  */
 function holdsYamlAlias(text: string): boolean {
   try {
-    const document = parseDocument(text);
+    // duplicate keys are refused by the definition parse; the yaml package's own
+    // check is quadratic in the keys of one mapping
+    const document = parseDocument(text, { uniqueKeys: false });
     if (document.errors.length > 0) return true;
     let found = false;
     visit(document, {

@@ -163,7 +163,10 @@ nothing else from it:
   message, which carries a path that may name an error code.
 - It counts a file holding any YAML alias with the broken files. Zod revalidates
   every shared object an alias makes, so aliases nested under a recursive schema
-  such as `inputs` cost exponential time in a small file.
+  such as `inputs` cost exponential time in a small file. The alias check leaves
+  duplicate keys to the definition parse, which refuses them, because the
+  `yaml` package's own duplicate-key check is quadratic in the keys of one
+  mapping.
 - It opens every file it reads, `.swamp.yaml` included, non-blocking through
   `node:fs`, and takes the regular-file and size checks from the open
   descriptor, reading from that same descriptor. A FIFO swapped in at any point
@@ -192,14 +195,48 @@ the folder depth under `models/`, the number of definition files, the number of
 directory entries of any kind (so a folder of non-YAML files is bounded too),
 the size of one YAML file, checked by stat before it is read, and the bytes of
 definition files read across the workspace, which bounds what its summaries
-hold. Phase 1 sets their values from its measurements; until then
-`DEFAULT_DEFINITION_SCAN_LIMITS` holds placeholders.
+hold.
 
 A workspace over the depth, file, entry or total byte limit is skipped whole
 with reason `too_large`. The skip names the workspace and the limit. A partial
 result would look complete, so none is returned. `--workspace <name>` is held to
 the same limits. A single file over the size limit is counted with the broken
 files.
+
+The values in `DEFAULT_DEFINITION_SCAN_LIMITS` come from measuring the scan with
+`scripts/bench_definition_scan.ts`. It scans 20 synthetic repos of 200 to 400
+definitions, whose file sizes and folder depths follow the largest real repo
+available (229 definitions, 0.5 MiB, largest file 55 KiB, 4 folders deep), that
+real repo itself, and workspaces built to sit at each limit in its costliest
+shape. The costliest shape is dense flow-style YAML, such as
+`k: {a: {b: [1, {c: [2, 3]}]}}` on every line. The numbers below were measured
+on Linux with Deno 2.9.8 on an AMD Ryzen AI MAX+ 395, with the fixtures on
+tmpfs and a warm cache, so I/O was at its fastest. Slower disks, a cold cache
+and Windows are left to the margins.
+
+| Limit                | Value  | Largest realistic | A workspace at the limit                           |
+| -------------------- | ------ | ----------------- | -------------------------------------------------- |
+| Folder depth         | 64     | 4                 | 50,000 entries, 64 deep: 0.1 s                     |
+| Definition files     | 10,000 | 397               | Small files: 1.3 s; all over the size limit: 0.4 s |
+| Directory entries    | 50,000 | 621               | 0.1 s                                              |
+| Bytes in one file    | 1 MiB  | 55 KiB            | Costliest shape: about 1.2 s and 375 MiB to parse  |
+| Bytes in a workspace | 8 MiB  | 0.9 MiB           | Costliest shape: 9.5 s, up to 1.3 GiB peak RSS     |
+
+Each limit sits well above the largest realistic workspace: at least 10 times,
+except the workspace byte limit at about 9 times. That limit is the one that
+bounds scan time. The costliest shape parses at about 1.2 s per MiB against
+about 0.2 s per MiB for realistic definitions, and 8 MiB already holds about
+3,400 definitions of the real repo's average size. A higher limit would let a
+workspace that is within every limit outlast the scan timeout (see
+[Application service](#application-service)). Depth and entries cost almost
+nothing on their own: the entry limit bounds the walk, and depth only refuses
+absurd trees. The byte limit is reached before the file limit unless the files
+average under about 800 bytes.
+
+Peak memory follows the largest file being parsed more than the total. The
+alias check builds a full document for each file, so the file size limit bounds
+it. Each file is also parsed synchronously, so that limit bounds the longest
+stretch one file can hold the thread, and no timer can cut it short.
 
 ### Skips and errors
 
@@ -245,18 +282,30 @@ searches every registered workspace or a list of names. A name that is invalid
 or not registered fails the search before any scan runs.
 
 It scans the chosen workspaces with bounded parallelism and puts a timeout
-around each scan, which covers the window between a file's stat and its open
-that Deno cannot close. A scan that times out is skipped as `timed_out`. The
-port has no such reason, because only the service imposes the timeout.
+around each scan. A scan that times out is skipped as `timed_out`. The port has
+no such reason, because only the service imposes the timeout.
 
-Deno cannot cancel the blocked open, so the scan is abandoned, not awaited. That
-has a cost. A scan stuck opening a FIFO holds one of Deno's blocking threads
-until something opens the FIFO for writing, and an abandoned scan no longer
-counts against the concurrency bound. So anyone who can write to a registered
-workspace can cost a thread per search. The CLI is unaffected, because it exits
-when the command ends. A long-lived process such as serve keeps those threads,
-and a test that leaves one stuck never exits. That has to be settled before
-serve uses this service.
+The timeout is a backstop for a filesystem that stalls, such as a hung network
+or FUSE mount, whose open or read can block. It is not a size limit: the
+[limits](#limits) bound what a scan costs, and a workspace within them finishes
+inside the timeout. A FIFO cannot stall a scan on Linux or macOS, because each
+file is opened non-blocking, and Windows has no FIFOs.
+
+A scan that times out is abandoned, not awaited, and no longer counts against
+the concurrency bound. Deno cannot cancel a blocked open, so a scan stuck in one
+holds one of Deno's blocking threads until the open returns. The CLI is
+unaffected, because it exits when the command ends. A long-lived process such
+as serve keeps those threads, and a test that leaves one stuck never exits. That
+has to be settled before serve uses this service. A scan that times out while
+parsing keeps running until it ends, which the limits bound.
+
+Concurrency defaults to 4 and the timeout to 60 seconds. Parsing runs on one
+thread, so past a few scans parallelism only overlaps I/O. A sweep of the 21
+measured workspaces took 1.15 s at concurrency 1, 0.91 s at 4, and no less at 8
+or 16. Because scans share that thread, n costly scans at once each take about n
+times as long as one alone. Four workspaces at the limits in the costliest shape
+took 37 s each at concurrency 4, with a peak RSS of 1.9 GiB. 60 seconds leaves a
+margin over that and is about 300 times a realistic scan.
 
 A workspace whose name cannot satisfy every `workspace:` filter in the query is
 not scanned, because `matchBehavior` would reject all its summaries.
@@ -450,7 +499,6 @@ adversarial test for an oversized imported repo.
   folder from `.swamp.yaml`, without the resolver, could be added later behind
   the same port.
 - Extension types have no method list. See [Method names](#method-names).
-- The scan limits hold placeholder values until phase 1 measures them.
 - `O_NOFOLLOW` guards only the last component, so a folder above a file swapped
   for a link between the resolve and the open is still followed. Closing it
   would need an open that refuses links in every component, which Deno does not
