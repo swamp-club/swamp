@@ -366,6 +366,14 @@ for (const aborted of [false, true]) {
           aLatest: await fileText(root, `${nameDir("a")}/latest`),
           bRaw: await fileText(root, `${nameDir("b")}/1/raw`),
         }, { aRaw: null, aLatest: "1", bRaw: "b@1 committed" });
+        // restored in full, so the run's stash is gone
+        assertEquals(
+          await Deno.stat(join(root, "_datastore_v3_overlay_undo")).then(
+            () => true,
+            () => false,
+          ),
+          false,
+        );
         if (!aborted) {
           assertEquals(catalogVersions(env, "a"), { versions: [1], latest: 1 });
         }

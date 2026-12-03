@@ -104,7 +104,8 @@ export class PreconditionConflictError extends Error {
 
 export class TxnIdReusedError extends Error {
   readonly code = "txn_id_reused";
-  constructor(readonly txnId: string) {
+  /** `seq`: where the txnId landed, which a client compares with compaction */
+  constructor(readonly txnId: string, readonly seq?: number) {
     super(`Transaction ${txnId} already landed as a different commit`);
     this.name = "TxnIdReusedError";
   }
@@ -210,7 +211,7 @@ async function landedResult(
     // Compacted away: its ops can no longer be compared, so the txnId
     // cannot be honoured as the same commit.
     if (error instanceof CommitsCompactedError) {
-      throw new TxnIdReusedError(request.txnId);
+      throw new TxnIdReusedError(request.txnId, seq);
     }
     throw error;
   }
@@ -224,7 +225,7 @@ async function landedResult(
     JSON.stringify(clientOps.map((op) => op.toJSON())) !==
       JSON.stringify(request.ops.map((op) => op.toJSON()))
   ) {
-    throw new TxnIdReusedError(request.txnId);
+    throw new TxnIdReusedError(request.txnId, seq);
   }
   return { seq, duplicate: true, commit };
 }

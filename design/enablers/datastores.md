@@ -9628,10 +9628,13 @@ twice.
   | --- | --- |
   | the same writes, renumbered | lands; its queued numbers are retired |
   | different writes | `rejected` (`txn_id_reused`), never sent again |
-  | read to the head, not found (compacted) | lands unverified, with one notice; every number it queued is retired, a commit there kept |
-  | failed, timed out, or did not advance | the flush stops; the entry stays `offline` (`serve-unconfirmed`) |
+  | serve compacted past the base (`410`), the rest read to the head without it, and the `409`'s landed `seq` at or below the compaction point | lands unverified, with one notice; every number it queued is retired, a commit there kept |
+  | not found otherwise (past serve's replicated head, filtered, or a serve whose `409` names no `seq`), failed, timed out, or did not advance | the entry's partition waits (`serve-unconfirmed`); the next command sends it again |
   An abort is rethrown. Only a confirmed difference rejects: the refusal
-  itself says the txnId landed.
+  itself says the txnId landed. Compaction is bounded by retention, not by
+  what serve replicated, so a fold of an unreplicated tail (a clock running
+  ahead or a forced `--before`, then a takeover in the same window) is the one
+  case an unverified landing could still be wrong.
 - **An error of the entry's own** (a chunk missing from the checkout's
   cache, content that does not check, a commit that cannot be rebuilt)
   makes it `rejected`, and the flush goes on. Any other local failure (a

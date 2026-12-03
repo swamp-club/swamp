@@ -56,6 +56,7 @@ import {
   ServePreconditionFailedError,
   ServeRateLimitedError,
   ServeStaleSeqError,
+  ServeTxnIdReusedError,
   ServeUnreachableError,
   ServeUpstreamError,
 } from "./serve_upstream_errors.ts";
@@ -435,4 +436,20 @@ Deno.test("MayLandLaterError: a cause or reason that is not a serve request keep
     true,
     error.message,
   );
+});
+
+Deno.test("serveErrorFromReply: a 409 txn_id_reused carries the seq its txnId landed at, and none from a serve that predates the field", () => {
+  const named = serveErrorFromReply(409, {
+    code: "txn_id_reused",
+    message: "Transaction t already landed as a different commit",
+    seq: 7,
+  }, "https://serve.test");
+  assertInstanceOf(named, ServeTxnIdReusedError);
+  assertEquals([named.code, named.landedSeq], ["txn_id_reused", 7]);
+  const bare = serveErrorFromReply(409, {
+    code: "txn_id_reused",
+    message: "Transaction t already landed as a different commit",
+  }, "https://serve.test");
+  assertInstanceOf(bare, ServeTxnIdReusedError);
+  assertEquals(bare.landedSeq, undefined);
 });

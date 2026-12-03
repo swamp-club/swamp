@@ -72,6 +72,7 @@ import {
   ServeCommitMayLandError,
   ServeCommitRefusedError,
   ServeNeverReadError,
+  ServeTxnIdReusedError,
   ServeUnreachableError,
   ServeUpstreamDivergedError,
   ServeUpstreamError,
@@ -139,16 +140,22 @@ export interface OfflineFlushPort {
   ): Promise<ReadonlySet<string>>;
   markSentMaybe?(key: OutboxKey, at: number): Promise<void>;
   heldLease?(namespace: string, partition: PartitionKey): string | undefined;
-  /** throws when serve's log cannot be read to its head */
+  /**
+   * `compactedThrough` only when serve confirmed it compacted past `afterSeq`
+   * and the rest of its log, read to its head, lacks the txnId; throws when
+   * unread
+   */
   serveCommitOf?(
     namespace: string,
     partition: PartitionKey,
     txnId: string,
     afterSeq: number,
-  ): Promise<Commit | undefined>;
+    signal?: AbortSignal,
+  ): Promise<Commit | { readonly compactedThrough: number } | undefined>;
   /**
    * the checkout still shows a landed entry's versions at the numbers it queued
-   * them under; one renumbered away is retired, any commit there kept
+   * them under; one renumbered away, or every one when `to` is unknown, is
+   * retired, any commit there kept
    */
   retireQueued?(
     queued: Commit,
@@ -245,7 +252,6 @@ type EntryOutcome =
     readonly kind: "stop";
     readonly sentMaybe?: boolean;
     readonly local?: boolean;
-    readonly unconfirmed?: boolean;
   }
   | {
     readonly kind: "rejected";
@@ -345,8 +351,6 @@ export async function flushOfflineEntries(
           entry,
           outcome.local === true
             ? "local-failure"
-            : outcome.unconfirmed === true
-            ? "serve-unconfirmed"
             : outcome.sentMaybe === true
             ? "outcome-unknown"
             : "serve-unreachable",
@@ -354,8 +358,6 @@ export async function flushOfflineEntries(
         stopped = true;
         stoppedBy ??= outcome.local === true
           ? "local-failure"
-          : outcome.unconfirmed === true
-          ? "serve-unconfirmed"
           : "serve-unreachable";
         if (outcome.sentMaybe === true && port.markSentMaybe !== undefined) {
           await port.markSentMaybe(key, clock().getTime());
@@ -819,7 +821,12 @@ async function flushEntryIn(
         return { kind: "stop", sentMaybe: true };
       }
       if (error instanceof ServeUpstreamError && error.code === TXN_ID_REUSED) {
-        return await landedElsewhere(port, entry, options.signal);
+        return await landedElsewhere(
+          port,
+          entry,
+          options.signal,
+          error instanceof ServeTxnIdReusedError ? error.landedSeq : undefined,
+        );
       }
       if (
         error instanceof ServeUpstreamError &&
@@ -976,26 +983,39 @@ async function landedElsewhere(
   port: OfflineFlushPort,
   entry: OutboxEntry,
   signal: AbortSignal | undefined,
+  landedSeq: number | undefined,
 ): Promise<EntryOutcome> {
   const { commit } = entry;
-  if (port.serveCommitOf === undefined) {
-    return { kind: "stop", unconfirmed: true };
-  }
-  let landed: Commit | undefined;
+  // held to its partition, so a read that keeps failing blocks no other
+  const unconfirmed: EntryOutcome = {
+    kind: "waiting",
+    reason: "serve-unconfirmed",
+  };
+  if (port.serveCommitOf === undefined) return unconfirmed;
+  let landed: Commit | { readonly compactedThrough: number } | undefined;
   try {
     landed = await port.serveCommitOf(
       commit.namespace,
       commit.partition,
       commit.txnId,
       entry.base.seq,
+      signal,
     );
   } catch (error) {
     if (signal?.aborted) throw error;
     logger
       .debug`Could not read serve's commit ${commit.txnId} to compare with the one queued; it is sent again by the next command: ${error}`;
-    return { kind: "stop", unconfirmed: true };
+    return unconfirmed;
   }
-  if (landed === undefined) {
+  // a commit serve does not show yet, as past its replicated head, is not
+  // proof it never landed: sent again by the next command
+  if (landed === undefined) return unconfirmed;
+  if (!(landed instanceof Commit)) {
+    // landed at or below the compaction point, it is in serve's folded base;
+    // a serve that names no seq proves nothing
+    if (landedSeq === undefined || landedSeq > landed.compactedThrough) {
+      return unconfirmed;
+    }
     logger
       .info`A change this checkout saved offline to ${commit.partition.toString()} landed earlier; its content could not be compared because serve compacted it`;
     return {
@@ -1018,7 +1038,6 @@ async function landedElsewhere(
   return { kind: "landed", renumbered: carry.versions, latest: [], carry };
 }
 
-/** every version the entry queued, its landed number unknown */
 function queuedVersionsOf(commit: Commit): RetiredVersion[] {
   return commit.ops.flatMap((op) =>
     op.kind === "data-version"
@@ -1071,7 +1090,15 @@ function sameWritesRenumbered(queued: Commit, landed: Commit): boolean {
       }
     }
   }
-  if (mine.size === 0 || mine.size !== theirs.size) return false;
+  // nothing compared on either side: the versions they record must match
+  if (mine.size === 0 && theirs.size === 0) {
+    const names = (commit: Commit) =>
+      commit.ops.flatMap((op) =>
+        op.kind === "data-version" ? [op.metadata.name] : []
+      ).sort().join("\0");
+    return names(queued) !== "" && names(queued) === names(landed);
+  }
+  if (mine.size !== theirs.size) return false;
   for (const [key, sha] of mine) {
     if (theirs.get(key) !== sha) return false;
   }

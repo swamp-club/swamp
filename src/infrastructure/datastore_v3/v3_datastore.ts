@@ -129,6 +129,7 @@ import {
 import {
   ServeCommitMayLandError,
   ServeCommitRefusedError,
+  ServeCommitsCompactedError,
   ServeNeverReadError,
   ServeUnreachableError,
 } from "./serve_upstream_errors.ts";
@@ -1080,7 +1081,6 @@ export async function queuedOverlayOf(
   });
 }
 
-/** each key's last foreign seq */
 type ForeignHistory = ReadonlyMap<string, number>;
 
 /** "all" when the partition's commits since the base cannot be read */
@@ -1509,26 +1509,45 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         markSentMaybe: (key, at) => outbox.markSentMaybe(key, at),
         heldLease: (_ns, partition) =>
           heldServeLeaseOf(serve!.root, partition)?.leaseId,
-        serveCommitOf: async (_ns, partition, txnId, afterSeq) => {
+        serveCommitOf: async (_ns, partition, txnId, afterSeq, signal) => {
           if (serveClient === undefined) {
             throw new Error("no serve client to read the commit from");
           }
+          let compacted: number | undefined;
           for (let after = afterSeq;;) {
-            const page = await serveClient.partitionCommits(
-              partition,
-              after,
-              AbortSignal.any([
-                lifetime.signal,
-                AbortSignal.timeout(SERVE_COMMIT_READ_TIMEOUT_MS),
-              ]),
-            );
+            let page;
+            try {
+              page = await serveClient.partitionCommits(
+                partition,
+                after,
+                AbortSignal.any([
+                  signal ?? lifetime.signal,
+                  AbortSignal.timeout(SERVE_COMMIT_READ_TIMEOUT_MS),
+                ]),
+              );
+            } catch (error) {
+              // serve compacted from where the read stands: read on past it
+              if (
+                error instanceof ServeCommitsCompactedError &&
+                error.compactedSeq !== undefined && error.compactedSeq > after
+              ) {
+                compacted = error.compactedSeq;
+                after = error.compactedSeq;
+                continue;
+              }
+              throw error;
+            }
             const from = after;
             for (const raw of page.commits) {
               const commit = await Commit.fromJSON(raw);
               if (commit.txnId === txnId) return commit;
               after = Math.max(after, commit.seq);
             }
-            if (after >= page.head) return undefined;
+            if (after >= page.head) {
+              return compacted === undefined
+                ? undefined
+                : { compactedThrough: compacted };
+            }
             // serve leaves out commits this reader may not see, so a page
             // that moves nothing is unread, never proof of absence
             if (after === from) {
@@ -2135,7 +2154,8 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     async retireQueuedVersions(signal) {
       const stop = signal ?? lifetime.signal;
       let all = true;
-      // each leaves the list once handled, so an abort keeps the rest due
+      // each leaves the list once handled, so an abort keeps the rest due;
+      // teardown is the one caller, so no two runs share the list
       while (retiring.length > 0) {
         const due = retiring[0];
         try {

@@ -2470,7 +2470,6 @@ async function renumberedFlush(
     readonly keepMarker?: boolean;
     /** the outbox still holds every queued number when the teardown retires */
     readonly outboxHolds?: boolean;
-    /** the flush command aborts its own retirements partway */
     readonly abortRetire?: boolean;
   } = {},
 ): Promise<OrphanRun & { readonly aliceAt: (string | null)[] }> {
@@ -2562,7 +2561,6 @@ async function renumberedFlush(
           } finally {
             aborting = undefined;
           }
-          // what the abort left undone is still due, for the teardown
           assertEquals(handle.hasQueuedRetirements?.(), true);
         }).finally(() => setV3DatastoreFaultsForTesting(undefined)));
       const marked = options.keepMarker === true ||
@@ -3059,6 +3057,68 @@ Deno.test({
           version: 2,
           by: "bob",
         });
+      });
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "serve offline: a checkout behind serve's compaction that sends again an offline write another copy landed renumbered gets serve's 409, reads on past the compaction, and settles it with no version at its queued number (swamp-club#5321)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve({ grants: TEAM });
+      const alice = await scratch.client("a");
+      const bob = await scratch.client("b");
+      const bobEnv = serveEnv(serve, "bob-token");
+      await withProxy(serve, async (proxy) => {
+        const env = serveEnv(proxy, "alice-token");
+        await command(
+          scratch,
+          alice,
+          env,
+          (ctx) => saveOut(ctx, serve, "first"),
+        );
+        await takeLease(scratch, serve, alice, env);
+        await proxy.down();
+        await lockedSave(scratch, serve, alice, env, "alice offline");
+        proxy.up();
+        await releaseLease(scratch, serve, alice, env);
+        await writeCommand(
+          scratch,
+          bob,
+          bobEnv,
+          async (repos) =>
+            (await repos.unifiedDataRepo.save(
+              serve.modelType,
+              serve.models.web,
+              dataOf("out", DATA_ID),
+              json({ by: "bob" }),
+            )).version,
+        );
+        // another copy of the checkout lands it, and serve compacts past it
+        const elsewhere = { ...alice, repoDir: `${alice.repoDir}-copy` };
+        await copy(alice.repoDir, elsewhere.repoDir);
+        await command(scratch, elsewhere, env, () => Promise.resolve());
+        await serve.compact();
+        const before = new Set(await servedVersions(serve));
+        await command(scratch, alice, env, () => Promise.resolve());
+        assertEquals(
+          await withOutbox(
+            scratch,
+            alice,
+            env,
+            async (outbox) => (await outbox.entries()).entries.length,
+          ),
+          0,
+        );
+        assertEquals(new Set(await servedVersions(serve)), before);
+        assertEquals(
+          await versionsOf(scratch, serve, alice, env),
+          await versionsOf(scratch, serve, bob, bobEnv),
+        );
       });
     });
   },

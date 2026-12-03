@@ -49,8 +49,8 @@ import {
   ChunkNotCachedError,
   ServeCommitMayLandError,
   ServeCommitRefusedError,
+  ServeTxnIdReusedError,
   ServeUnreachableError,
-  ServeUpstreamError,
 } from "./serve_upstream_errors.ts";
 import { CommitRejectedError } from "../../domain/datastore_v3/partition.ts";
 import { COMPACTED_TXN_RETENTION_MS } from "../../domain/datastore_v3/commit_outbox.ts";
@@ -66,11 +66,10 @@ type Answer =
   | "landed-before"
   | "other-holds";
 
-/** how serve answers a read of the commit under a reused txnId */
-type ServeRead = "read" | "flaky" | "compacted";
+type ServeRead = "read" | "flaky" | "behind" | "compacted";
 
-const reused = () =>
-  new ServeUpstreamError(409, "txn_id_reused", "Transaction already landed");
+const reused = (landedSeq: number) =>
+  new ServeTxnIdReusedError("Transaction already landed", landedSeq);
 
 type Step =
   | { readonly kind: "offline"; readonly minute: number }
@@ -91,13 +90,16 @@ class Model implements OfflineFlushPort {
     _namespace: string,
     _partition: unknown,
     txnId: string,
-  ): Promise<Commit | undefined> {
-    if (this.serveRead === "flaky" && !this.failedReads.has(txnId)) {
-      this.failedReads.add(txnId);
+  ): Promise<Commit | { compactedThrough: number } | undefined> {
+    const first = !this.failedReads.has(txnId);
+    this.failedReads.add(txnId);
+    if (this.serveRead === "flaky" && first) {
       return Promise.reject(new Error("serve timed out"));
     }
+    // serve's head stops short of it until its replication catches up
+    if (this.serveRead === "behind" && first) return Promise.resolve(undefined);
     if (this.serveRead === "compacted" && !this.othersHold.has(txnId)) {
-      return Promise.resolve(undefined);
+      return Promise.resolve({ compactedThrough: Number.MAX_SAFE_INTEGER });
     }
     return Promise.resolve(
       this.commits.find((commit) => commit.txnId === txnId),
@@ -121,14 +123,13 @@ class Model implements OfflineFlushPort {
   }
   async send(commit: Commit): Promise<unknown> {
     // serve refuses a txnId it already holds, as it does
-    if (this.commits.some((landed) => landed.txnId === commit.txnId)) {
-      throw reused();
-    }
+    const held = this.commits.find((landed) => landed.txnId === commit.txnId);
+    if (held !== undefined) throw reused(held.seq);
     const answer = this.answers.shift() ?? "land";
     switch (answer) {
       case "landed-before":
         this.land(commit);
-        throw reused();
+        throw reused(this.history.partition.seq);
       case "other-holds":
         this.land(fixtureCommit({
           seq: this.history.partition.seq + 1,
@@ -141,7 +142,7 @@ class Model implements OfflineFlushPort {
           }),
         }));
         this.othersHold.add(commit.txnId);
-        throw reused();
+        throw reused(this.history.partition.seq);
       case "unreachable":
         return Promise.reject(
           new ServeUnreachableError("https://serve.test", "never", new Error()),
@@ -267,7 +268,12 @@ const answer = fc.constantFrom<Answer>(
   "landed-before",
   "other-holds",
 );
-const serveRead = fc.constantFrom<ServeRead>("read", "flaky", "compacted");
+const serveRead = fc.constantFrom<ServeRead>(
+  "read",
+  "flaky",
+  "behind",
+  "compacted",
+);
 const step: fc.Arbitrary<Step> = fc.oneof(
   fc.record({
     kind: fc.constant("offline" as const),

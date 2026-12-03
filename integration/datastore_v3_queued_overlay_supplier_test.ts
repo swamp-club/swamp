@@ -83,7 +83,6 @@ Deno.test("queuedOverlayOf: each offline entry's foreign keys are the keys a com
       );
       const queue = async (
         txnId: string,
-        partition: typeof PARTITION,
         seq: number,
         commit: Commit,
         offline = true,
@@ -94,11 +93,8 @@ Deno.test("queuedOverlayOf: each offline entry's foreign keys are the keys a com
           base: { seq, txnId: seq === 0 ? undefined : "h-1" },
           ...(offline ? { queuedOffline: true } : {}),
         });
-      // e1 queued at base 1 on two names, e2 at base 3, e3 on another
-      // partition, a prepared one and a landed one left out
       await queue(
         "q1",
-        PARTITION,
         1,
         modelCommit(101, [await put(aLatest, "2"), await put(cRaw, "c")], {
           partition: PARTITION,
@@ -119,7 +115,6 @@ Deno.test("queuedOverlayOf: each offline entry's foreign keys are the keys a com
       await outbox.recordLandedOffline(outboxKeyOf(own), Date.now(), 60_000);
       await queue(
         "q2",
-        PARTITION,
         3,
         modelCommit(102, [await put(cRaw, "c2"), await put(aLatest, "3")], {
           partition: PARTITION,
@@ -134,7 +129,6 @@ Deno.test("queuedOverlayOf: each offline entry's foreign keys are the keys a com
       );
       await queue(
         "q3",
-        OTHER,
         0,
         modelCommit(103, [await put(other, "1", OTHER_ID)], {
           partition: OTHER,
@@ -143,7 +137,6 @@ Deno.test("queuedOverlayOf: each offline entry's foreign keys are the keys a com
       );
       await queue(
         "prepared",
-        PARTITION,
         1,
         modelCommit(104, [await put(aLatest, "p")], {
           partition: PARTITION,
@@ -153,7 +146,6 @@ Deno.test("queuedOverlayOf: each offline entry's foreign keys are the keys a com
       );
       await queue(
         "landed",
-        PARTITION,
         1,
         modelCommit(105, [await put(aLatest, "l")], {
           partition: PARTITION,

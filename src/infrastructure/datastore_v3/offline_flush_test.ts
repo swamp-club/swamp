@@ -55,6 +55,7 @@ import {
   ServeAuthFailedError,
   ServeCommitMayLandError,
   ServeCommitRefusedError,
+  ServeTxnIdReusedError,
   ServeUnreachableError,
   ServeUpstreamError,
 } from "./serve_upstream_errors.ts";
@@ -88,8 +89,10 @@ class FakePort implements OfflineFlushPort {
   held: string | undefined;
   readonly ownTxnIds = new Set<string>();
   readonly retired: string[] = [];
-  serveCommit: Commit | Error | undefined;
-  serveCommitOf(): Promise<Commit | undefined> {
+  serveCommit: Commit | Error | { compactedThrough: number } | undefined;
+  serveCommitOf(): Promise<
+    Commit | { compactedThrough: number } | undefined
+  > {
     return this.serveCommit instanceof Error
       ? Promise.reject(this.serveCommit)
       : Promise.resolve(this.serveCommit);
@@ -1199,11 +1202,10 @@ Deno.test("flushOfflineEntries: a landed entry hands the checkout what it renumb
   assertEquals(port.retired, ["moved out 1->3"]);
 });
 
-const reused = () =>
-  new ServeUpstreamError(
-    409,
-    "txn_id_reused",
+const reused = (landedSeq?: number) =>
+  new ServeTxnIdReusedError(
     "Transaction q already landed as a different commit",
+    landedSeq,
   );
 
 Deno.test("flushOfflineEntries: serve refusing an entry's txnId as already landed settles it when serve's commit writes the same content renumbered, and retires its queued number (swamp-club#5321)", async () => {
@@ -1236,7 +1238,6 @@ Deno.test("flushOfflineEntries: serve holding a different commit under an entry'
   assertEquals(port.markCodes, ["q txn_id_reused"]);
   assertEquals(port.retired, []);
   assertEquals([report.landed, report.rejected, report.waiting], [0, 1, 1]);
-  // the rejected entry is kept and never sent again; the next flush lands the rest
   const after = await flush(port, [next]);
   assertEquals(after.landed, 1);
   assertEquals(port.settled, ["next"]);
@@ -1256,7 +1257,7 @@ Deno.test("flushOfflineEntries: serve's commit under a reused txnId that cannot 
   assertEquals(port.settled, []);
   assertEquals(
     report.waitingWrites.map((write) => `${write.txnId} ${write.reason}`),
-    ["q serve-unconfirmed", "next serve-unconfirmed"],
+    ["q serve-unconfirmed", "next queued-behind"],
   );
   port.answers = [reused()];
   port.serveCommit = fixtureCommit({
@@ -1272,10 +1273,43 @@ Deno.test("flushOfflineEntries: serve's commit under a reused txnId that cannot 
   ]);
 });
 
-Deno.test("flushOfflineEntries: a reused txnId serve no longer lists settles as landed unverified and retires every number the entry queued (swamp-club#5321)", async () => {
+Deno.test("flushOfflineEntries: a reused txnId serve does not show, as past its replicated head, stops the flush with the entry kept, never settled (swamp-club#5321)", async () => {
   const port = new FakePort();
   port.answers = [reused()];
   port.serveCommit = undefined;
+  const report = await flush(port, [await offlineEntry(1, "q", 1)]);
+  assertEquals([report.landed, report.rejected], [0, 0]);
+  assertEquals([port.marks, port.settled, port.retired], [[], [], []]);
+  assertEquals(
+    report.waitingWrites.map((write) => write.reason),
+    ["serve-unconfirmed"],
+  );
+});
+
+for (const landedSeq of [undefined, 6]) {
+  Deno.test(
+    `flushOfflineEntries: a reused txnId serve compacted through 5, landed ${
+      landedSeq === undefined ? "at a seq serve does not name" : "at seq 6"
+    }, is not settled: the entry waits for the next command (swamp-club#5321)`,
+    async () => {
+      const port = new FakePort();
+      port.answers = [reused(landedSeq)];
+      port.serveCommit = { compactedThrough: 5 };
+      const report = await flush(port, [await offlineEntry(1, "q", 1)]);
+      assertEquals([report.landed, report.rejected], [0, 0]);
+      assertEquals([port.marks, port.settled, port.retired], [[], [], []]);
+      assertEquals(
+        report.waitingWrites.map((write) => write.reason),
+        ["serve-unconfirmed"],
+      );
+    },
+  );
+}
+
+Deno.test("flushOfflineEntries: a reused txnId that landed at or below the seq serve compacted through settles as landed unverified and retires every number the entry queued (swamp-club#5321)", async () => {
+  const port = new FakePort();
+  port.answers = [reused(5)];
+  port.serveCommit = { compactedThrough: 5 };
   const report = await flush(port, [await offlineEntry(1, "q", 1)]);
   assertEquals([report.landed, report.rejected], [1, 0]);
   assertEquals(port.marks, []);
