@@ -216,6 +216,7 @@ import {
   followEachWithin,
 } from "./serve_compaction_follow.ts";
 import {
+  anyServeOffline,
   reportQueuedOffline,
   resetServeOffline,
   serveOfflineAt,
@@ -3128,6 +3129,8 @@ export async function closeV3Datastores(
   // offline mode lasts the command; json mode says what it queued now, after
   // its result
   reportQueuedOffline();
+  // judged before the reset: a command that worked offline sweeps nothing
+  const workedOffline = anyServeOffline();
   resetServeOffline();
   const entries = [...repoState().opened.entries()];
   const handles = entries.map(([, handle]) => handle);
@@ -3140,6 +3143,19 @@ export async function closeV3Datastores(
       ? []
       : [{ key, handle, current: writesCurrentCopy(key, handle) }]
   );
+  // only a writer's teardown, whose copy is current, sweeps what earlier
+  // builds left at queued numbers
+  for (const [key, handle] of entries) {
+    if (workedOffline || !writesCurrentCopy(key, handle)) continue;
+    try {
+      await handle.queueLeftoverRetirements?.();
+    } catch (error) {
+      logger
+        .debug`Could not list versions an earlier swamp left at queued numbers in ${
+        key.split("\0")[0]
+      }: ${error}`;
+    }
+  }
   const retiring = entries.flatMap(([key, handle]) =>
     handle.hasQueuedRetirements?.() === true
       ? [{ key, handle, current: writesCurrentCopy(key, handle) }]

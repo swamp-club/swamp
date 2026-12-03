@@ -1580,6 +1580,14 @@ export class SqliteReadModel implements ReadModel {
     );
   }
 
+  leftoversSwept(): boolean {
+    return this.#state.leftoversSwept();
+  }
+
+  markLeftoversSwept(): void {
+    this.#state.markLeftoversSwept();
+  }
+
   /** a commit holding that number keeps it whole; a queued sibling's rows and files stay */
   retireQueuedVersion(
     namespace: string,
