@@ -373,9 +373,10 @@ Planned rotation, in order:
 4. Collectives that use signin tokens upgrade, then issue new tokens. A token
    issued before the upgrade does not verify on a CLI that lacks the new key.
 5. After a stated period, remove the old key and ship a release. Choose the
-   period to cover the longest-lived proof and signin token. A token still
-   signed with the old key then falls back to a live check on every run, and
-   blocks when swamp-club cannot be reached.
+   period to outlast cached file proofs and to give collectives time to issue
+   new signin tokens, which never expire. A token still signed with the old key
+   then falls back to a live check on every run, and blocks when swamp-club
+   cannot be reached.
 
 A binary that never upgrades keeps trusting every key it pinned. If a key is
 compromised, every release that pins it accepts proofs signed with it for good:

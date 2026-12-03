@@ -465,11 +465,8 @@ async function assessNestedPass(
   };
 }
 
-/**
- * Check a handed-over proof's signature against the pinned keys only, never a
- * key the pass or a cache supplies. Expiry is the caller's rule, so it is
- * ignored here.
- */
+// pinned keys only, never one the pass or a cache supplies; expiry is the
+// caller's rule
 async function verifyWithTrustedKeys(
   trustedKeys: TrustedSigningKeys,
   pass: OrchestratorGatePass,

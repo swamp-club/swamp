@@ -17,10 +17,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-// a throwaway credential so legacy subprocess-test children pass the auth gate
-// without a product switch: auth.json points at a local whoami that verifies
-// any key. A signed proof cannot stand in, since only pinned keys are trusted
-
 import { join } from "@std/path";
 
 export const GATE_FIXTURE_API_KEY = "swamp_integration_fixture_key";
@@ -41,6 +37,7 @@ export async function writeGateCredential(
   configDir: string,
 ): Promise<GateCredential> {
   const controller = new AbortController();
+  // a local whoami, because only pinned keys can sign a proof
   const server = Deno.serve(
     {
       hostname: "127.0.0.1",

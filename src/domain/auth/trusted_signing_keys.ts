@@ -34,11 +34,17 @@ export class TrustedSigningKeys {
   }
 
   static pinned(): TrustedSigningKeys {
-    return new TrustedSigningKeys(PINNED_PUBLIC_KEYS);
+    return TrustedSigningKeys.checked(PINNED_PUBLIC_KEYS);
   }
 
   /** for tests that sign proofs with a throwaway key */
   static of(keys: readonly PinnedPublicKey[]): TrustedSigningKeys {
+    return TrustedSigningKeys.checked(keys);
+  }
+
+  private static checked(
+    keys: readonly PinnedPublicKey[],
+  ): TrustedSigningKeys {
     if (keys.length === 0) {
       throw new Error("TrustedSigningKeys needs at least one key");
     }

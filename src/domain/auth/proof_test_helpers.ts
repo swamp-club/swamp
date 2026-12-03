@@ -17,9 +17,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-// proofs signed by a throwaway key verify only where a test hands that key to
-// the gate as trustedKeys; production trusts the pinned keys alone
-
 import { TrustedSigningKeys } from "./trusted_signing_keys.ts";
 import {
   base64urlEncode,

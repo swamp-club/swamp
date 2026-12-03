@@ -77,8 +77,7 @@ interface World {
   ): Promise<AuthGateOutcome>;
 }
 
-// the real wiring with the test key in place of the pinned keys, which test
-// proofs can never be signed by
+// test proofs can never be signed by a pinned key
 function gateDeps(trusted: TestSigningKey): AuthGateDeps {
   return {
     ...createAuthGateDeps({ liveChecks: true, canWrite: true }),
