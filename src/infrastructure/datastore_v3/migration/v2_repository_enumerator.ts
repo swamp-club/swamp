@@ -20,6 +20,8 @@
 import { createHash } from "node:crypto";
 import { relative, SEPARATOR } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
+import { parse as parseYaml } from "@std/yaml";
+import { DataMetadataSchema } from "../../../domain/data/data_metadata.ts";
 import type { V2NameView } from "../../../domain/datastore_v3/migration/migration_verifier.ts";
 import type { V2ExclusionReason } from "../../../domain/datastore_v3/migration/v2_manifest.ts";
 import type { FileSystemUnifiedDataRepository } from "../../persistence/unified_data_repository.ts";
@@ -34,6 +36,17 @@ async function sha256Of(path: string): Promise<string | undefined> {
     if (error instanceof Deno.errors.NotFound) return undefined;
     throw error;
   }
+}
+
+/** the migration's legacy rule: the bytes parse as YAML the schema accepts */
+async function schemaAccepts(path: string): Promise<boolean> {
+  let parsed: unknown;
+  try {
+    parsed = parseYaml(await Deno.readTextFile(path));
+  } catch {
+    return false;
+  }
+  return DataMetadataSchema.safeParse(parsed).success;
 }
 
 async function exists(path: string): Promise<boolean> {
@@ -141,14 +154,17 @@ export async function* v2NamesFromRepository(
           ? (await exists(rawPath) ? data.checksum : undefined)
           : await sha256Of(rawPath);
       let exclusion: V2ExclusionReason | undefined;
+      let unreadable: string | undefined;
       if (
         pending.has(pendingKey(type.normalized, modelId, dataName, version))
       ) {
         exclusion = "pending_version";
       } else if (rawSha256 === undefined || metadataSha256 === undefined) {
         exclusion = "incomplete_version";
-      } else if (data === null) {
+      } else if (!await schemaAccepts(metadataPath)) {
         exclusion = "legacy_metadata";
+      } else if (data === null) {
+        unreadable = "findByName found no version the schema accepts";
       }
       versions.push({
         rawPath: relativeOf(rawPath),
@@ -159,6 +175,7 @@ export async function* v2NamesFromRepository(
         tags: data?.tags ?? {},
         version,
         ...(exclusion === undefined ? {} : { exclusion }),
+        ...(unreadable === undefined ? {} : { unreadable }),
       });
     }
     yield {

@@ -30,6 +30,8 @@ type VerifiedManifestEntry = V2ManifestEntry;
 export interface V2VersionView {
   /** what the v2 repositories show it must be excluded for, if anything */
   readonly exclusion?: V2ExclusionReason;
+  /** why the repository could not read a version it lists, if it could not */
+  readonly unreadable?: string;
   readonly rawPath: string;
   readonly metadataPath: string;
   readonly rawSha256: string | undefined;
@@ -306,6 +308,17 @@ export async function compareMigration(
     const moved: number[] = [];
     for (const version of name.versions) {
       bump("v2.versions");
+      if (version.unreadable !== undefined) {
+        seen.add(version.rawPath);
+        seen.add(version.metadataPath);
+        findings.add({
+          check: "v2_enumeration",
+          path: version.metadataPath,
+          detail:
+            `the v2 repository lists this version but cannot read it: ${version.unreadable}`,
+        });
+        continue;
+      }
       const raw = accounted(
         version.rawPath,
         version.rawSha256,
