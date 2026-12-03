@@ -71,7 +71,8 @@ export interface WorkflowGetData {
       };
     }[];
   }[];
-  path: string;
+  /** absent when a serve caller asks for a file outside the serve's repo */
+  path?: string;
   /** stored, whole */
   definition?: Record<string, unknown>;
 }
@@ -91,7 +92,7 @@ export interface WorkflowGetDeps {
     id: string,
     expectedName?: string,
   ) => Promise<Workflow | null>;
-  getWorkflowPath: (id: WorkflowId) => string;
+  getWorkflowPath: (id: WorkflowId) => string | undefined;
 }
 
 export function createWorkflowGetDeps(
@@ -131,6 +132,7 @@ export async function* workflowGet(
         return;
       }
 
+      const path = deps.getWorkflowPath(workflow.id);
       const data: WorkflowGetData = {
         id: workflow.id,
         name: workflow.name,
@@ -159,7 +161,7 @@ export async function* workflowGet(
             task: step.task.toData(),
           })),
         })),
-        path: deps.getWorkflowPath(workflow.id),
+        ...(path !== undefined ? { path } : {}),
         ...(options.withDefinition
           ? { definition: asStored(workflow.toData()) }
           : {}),

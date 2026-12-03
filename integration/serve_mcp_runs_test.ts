@@ -294,6 +294,9 @@ for (const era of ["modern", "legacy"] as const) {
       );
       const finished = await call("workflow_run_get", { runId: gated.runId });
       assertEquals(finished.structuredContent!.status, "succeeded");
+      // the action route leaves out where the run file lives
+      assertEquals("path" in finished.structuredContent!, false);
+      assertEquals(finished.content[0].text.includes(repo.repoDir), false);
 
       const run = (await storedRun(repo, gated.name, gated.runId))!;
       assertEquals(run.client, CLIENT);

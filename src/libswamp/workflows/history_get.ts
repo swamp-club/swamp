@@ -268,7 +268,7 @@ export type WorkflowHistoryGetEvent =
   | { kind: "error"; error: SwampError };
 
 export interface WorkflowHistoryGetDeps extends RunReferenceDeps {
-  getRunPath: (workflowId: WorkflowId, runId: string) => string;
+  getRunPath: (workflowId: WorkflowId, runId: string) => string | undefined;
   /**
    * reads the nested runs a run's steps wait on, to derive whether it can
    * resume; without it nested waits are not resolved

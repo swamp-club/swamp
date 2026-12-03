@@ -21,7 +21,7 @@ import { RunIndexSnapshot } from "../../domain/workflows/run_index_snapshot.ts";
 import type { WorkflowRunSummary } from "../../domain/workflows/workflow_run_summary.ts";
 import { assert, assertEquals, assertThrows } from "@std/assert";
 import type { AuditEvent } from "../../domain/serve_audit/audit_event.ts";
-import { dirname, join } from "@std/path";
+import { dirname, isAbsolute, join } from "@std/path";
 import { stringify as stringifyYaml } from "@std/yaml";
 import { YamlWorkflowRepository } from "../../infrastructure/persistence/yaml_workflow_repository.ts";
 import { ExtensionWorkflowRepository } from "../../infrastructure/persistence/extension_workflow_repository.ts";
@@ -34,6 +34,7 @@ import {
   handleWorkflowCreate,
   handleWorkflowDelete,
   handleWorkflowEdit,
+  handleWorkflowGet,
   handleWorkflowHistoryGet,
   handleWorkflowHistoryLogs,
   handleWorkflowRunSearch,
@@ -797,6 +798,72 @@ Deno.test("handleWorkflowHistoryGet: returns step outputs read from the datastor
       stdout: "hello",
       apiKey: "not-for-you",
     });
+  });
+});
+
+Deno.test("handleWorkflowHistoryGet: names the run file relative to the serve's repo", async () => {
+  await withHistoryRepo(async (dir) => {
+    const workflow = await seedHistoryRun(dir);
+
+    const frame = await historyGet(makeHistoryCtx(dir, workflow), null);
+
+    const data = frame.payload?.data as { id?: string; path?: string };
+    const path = data.path ?? "";
+    assert(!isAbsolute(path), path);
+    assert(!path.startsWith(".."), path);
+    assert(path.endsWith(`workflow-run-${data.id}.yaml`), path);
+  });
+});
+
+async function workflowGetPath(
+  dir: string,
+  filePath: string,
+): Promise<{ path?: string; name?: string }> {
+  const workflow = Workflow.create({ name: "pathed", jobs: [] });
+  const ctx = makeHistoryCtx(dir, workflow);
+  const repoContext = ctx.repoContext as unknown as Record<string, unknown>;
+  repoContext.workflowRepo = {
+    ...makeWorkflowRepo(new Map([[workflow.name, workflow]])),
+    getPath: () => filePath,
+  };
+  const frames: Array<
+    { type: string; payload?: { data: { path?: string; name?: string } } }
+  > = [];
+  const socket = {
+    readyState: WebSocket.OPEN,
+    send: (data: string) => frames.push(JSON.parse(data)),
+  } as unknown as WebSocket;
+  await handleWorkflowGet(
+    socket,
+    ctx,
+    "req-get",
+    { workflowIdOrName: "pathed" },
+    new AbortController(),
+    null,
+  );
+  assertEquals(frames.map((f) => f.type), ["workflow.get"]);
+  return frames[0].payload!.data;
+}
+
+Deno.test("handleWorkflowGet: names the workflow file relative to the serve's repo", async () => {
+  await withHistoryRepo(async (dir) => {
+    const data = await workflowGetPath(
+      dir,
+      join(dir, "workflows", "workflow-pathed.yaml"),
+    );
+    assertEquals(data.name, "pathed");
+    assertEquals(data.path, join("workflows", "workflow-pathed.yaml"));
+  });
+});
+
+Deno.test("handleWorkflowGet: leaves the path out for a workflow file outside the serve's repo", async () => {
+  await withHistoryRepo(async (dir) => {
+    const data = await workflowGetPath(
+      dir,
+      join(dirname(dir), "elsewhere", "workflow-pathed.yaml"),
+    );
+    assertEquals(data.name, "pathed");
+    assertEquals("path" in data, false);
   });
 });
 
@@ -3558,6 +3625,32 @@ Deno.test("runStreamFor: a subscriber whose read is cancelled gets the completed
 
       assertEquals(sent, completed);
       assertEquals(frames.length, 0);
+    } finally {
+      close();
+    }
+  });
+});
+
+Deno.test("runStreamFor: a run event names its run file relative to the serve's repo, and not at all outside it", async () => {
+  await withHistoryRepo(async (dir) => {
+    const workflow = await seedHistoryRun(dir);
+    const { ctx, slot, close } = await servedHistoryRun(dir, workflow);
+    try {
+      const { socket } = makeSearchSocket();
+      const forClient = runStreamFor(ctx, socket, null, slot);
+      const sentPath = async (path: string) => {
+        const sent = await forClient(serializeEvent({
+          kind: "cancelled",
+          run: toRunData(slot.run!, path),
+        }));
+        return sent.run as Record<string, unknown>;
+      };
+
+      const inRepo = await sentPath(join(dir, ".swamp", "run.yaml"));
+      assertEquals(inRepo.path, join(".swamp", "run.yaml"));
+      const outside = await sentPath(join(dirname(dir), "datastore", "r.yaml"));
+      assertEquals("path" in outside, false);
+      assertEquals(outside.id, slot.run!.id);
     } finally {
       close();
     }
