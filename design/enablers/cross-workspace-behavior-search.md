@@ -150,9 +150,12 @@ nothing else from it:
 - It never loads extensions and never evaluates CEL.
 - It never calls the datastore resolver for another workspace, because the
   datastore type may itself be an extension.
-- It follows the existing symlink rule. A file link that leaves the repo fails
-  `assertSafePath` and is counted with the broken files, with no warning per
-  file. A `models/` link that leaves the repo skips the workspace as
+- It follows the existing symlink rule, checked for every file when it is read
+  rather than trusted from the listing. A file whose path leaves the repo,
+  through a link on the file or on a folder above it, fails `assertSafePath`
+  and is counted with the broken files, with no warning per file. A swap
+  between that check and the open is still possible, because Deno cannot open
+  a file without following links. A `models/` link that leaves the repo skips the workspace as
   `unreadable`. Symlinked folders are not descended.
 - It stats every file it reads, `.swamp.yaml` included, and opens it only when
   it is a regular file within the size limit, because opening a FIFO blocks.
@@ -164,11 +167,14 @@ definitions in the datastore's config folder. A repository built on such a
 folder without opening its repo context reads an empty `models/` and finds
 nothing, because `resolveEffectiveDefinitionsDir` reads a registry that only an
 open repo context fills. Phase 1 therefore skips these workspaces with reason
-`managed_config` and never returns an empty result for them. A literal is read
-as swamp reads it: `true`, `"true"` or `"1"` is set. An `${{ env.… }}`
-expression counts as set, because the scan may not resolve it. The scan parses
-`.swamp.yaml` itself rather than through `RepoMarkerRepository`, which warns
-and refuses on keys a scan does not need.
+`managed_config` and never returns an empty result for them. It applies the
+check `resolveManagedConfigPaths` uses to choose the definitions folder:
+`managedConfig` is set only when it is the boolean `true`. A string such as
+`"true"` or an `${{ env.… }}` expression leaves definitions in `models/`, so the
+scan reads them. `resolveManagedConfig` reads strings more loosely, but only to
+gate vault expressions. The scan parses `.swamp.yaml` itself rather than
+through `RepoMarkerRepository`, which warns and refuses on keys a scan does not
+need.
 
 ### Limits
 

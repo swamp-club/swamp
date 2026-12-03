@@ -30,7 +30,10 @@ import type {
   WorkspaceScanLimit,
   WorkspaceSkipReason,
 } from "../../domain/models/workspace_behavior_source.ts";
-import { parseDefinitionText } from "./definition_file_parse.ts";
+import {
+  type DefinitionFileParse,
+  parseDefinitionText,
+} from "./definition_file_parse.ts";
 import { isIoError } from "./io_errors.ts";
 import { swampMarkerPath } from "./paths.ts";
 import { assertSafePath, PathTraversalError } from "./safe_path.ts";
@@ -57,7 +60,6 @@ export interface DefinitionFileListing {
   readonly path: string;
   /** folders between models/ and the file */
   readonly pathSegments: readonly string[];
-  readonly isSymlink: boolean;
 }
 
 export type DefinitionListing =
@@ -101,7 +103,7 @@ export async function listDefinitionFiles(
         if (files.length >= limits.maxFiles) {
           return { name: "files", value: limits.maxFiles };
         }
-        files.push({ path, pathSegments, isSymlink: entry.isSymlink });
+        files.push({ path, pathSegments });
       } else if (entry.isDirectory) {
         if (pathSegments.length + 1 > limits.maxDepth) {
           return { name: "depth", value: limits.maxDepth };
@@ -126,12 +128,14 @@ export async function listDefinitionFiles(
  */
 async function readBoundedText(
   path: string,
-  isSymlink: boolean,
   boundary: string,
   maxBytes: number,
 ): Promise<string | undefined> {
   try {
-    if (isSymlink) await assertSafePath(path, boundary);
+    // checked at read time, so a file or folder swapped for a link after the
+    // listing is refused; a swap between this check and the open is not,
+    // since Deno cannot open without following links
+    await assertSafePath(path, boundary);
     const info = await Deno.stat(path);
     if (!info.isFile || info.size > maxBytes) return undefined;
     using file = await Deno.open(path, { read: true });
@@ -158,6 +162,22 @@ async function readBoundedText(
   }
 }
 
+/**
+ * a file that cannot be read as a regular file within the size limit is
+ * broken, as is one that fails to parse; an I/O error is raised
+ */
+export async function readListedDefinition(
+  file: DefinitionFileListing,
+  boundary: string,
+  maxBytes: number,
+): Promise<DefinitionFileParse> {
+  const text = await readBoundedText(file.path, boundary, maxBytes);
+  if (text === undefined) {
+    return { kind: "broken", error: new Error(`Unreadable: ${file.path}`) };
+  }
+  return parseDefinitionText(text, file.pathSegments);
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -166,15 +186,11 @@ async function readMarker(
   realFolder: string,
   maxBytes: number,
 ): Promise<"repo" | "not_a_repo" | "managed_config"> {
-  const path = swampMarkerPath(realFolder);
-  let isSymlink: boolean;
-  try {
-    isSymlink = (await Deno.lstat(path)).isSymlink;
-  } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return "not_a_repo";
-    throw error;
-  }
-  const text = await readBoundedText(path, isSymlink, realFolder, maxBytes);
+  const text = await readBoundedText(
+    swampMarkerPath(realFolder),
+    realFolder,
+    maxBytes,
+  );
   if (text === undefined) return "not_a_repo";
   let marker: unknown;
   try {
@@ -185,18 +201,9 @@ async function readMarker(
   if (!isRecord(marker)) return "not_a_repo";
   const datastore = marker.datastore;
   if (!isRecord(datastore)) return "repo";
-  return isManagedConfig(datastore.managedConfig) ? "managed_config" : "repo";
-}
-
-/** as resolveManagedConfig reads a literal: true, "true" or "1" */
-function isManagedConfig(value: unknown): boolean {
-  if (value === undefined || value === null || typeof value === "boolean") {
-    return value === true;
-  }
-  const text = String(value);
-  // an expression needs the resolver, which a scan never runs
-  if (text.includes("${{")) return true;
-  return text.toLowerCase() === "true" || text === "1";
+  // the strict check resolveManagedConfigPaths uses to choose the definitions
+  // folder; resolveManagedConfig's looser reading only gates vault expressions
+  return datastore.managedConfig === true ? "managed_config" : "repo";
 }
 
 /**
@@ -252,17 +259,11 @@ export class DefinitionScanSource implements WorkspaceBehaviorSource {
       const summaries: BehaviorSummary[] = [];
       let brokenFiles = 0;
       for (const file of listing.files) {
-        const text = await readBoundedText(
-          file.path,
-          file.isSymlink,
+        const parsed = await readListedDefinition(
+          file,
           realFolder,
           this.#limits.maxFileBytes,
         );
-        if (text === undefined) {
-          brokenFiles++;
-          continue;
-        }
-        const parsed = parseDefinitionText(text, file.pathSegments);
         if (parsed.kind === "broken") {
           brokenFiles++;
           continue;

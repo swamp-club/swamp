@@ -23,6 +23,8 @@ import {
   DEFAULT_DEFINITION_SCAN_LIMITS,
   type DefinitionScanLimits,
   DefinitionScanSource,
+  listDefinitionFiles,
+  readListedDefinition,
 } from "./definition_scan_source.ts";
 import type { WorkspaceBehaviors } from "../../domain/models/workspace_behavior_source.ts";
 
@@ -382,38 +384,79 @@ Deno.test("DefinitionScanSource: a .swamp.yaml link leaving the workspace is ski
   });
 });
 
-Deno.test("DefinitionScanSource: managedConfig set to true or an expression is skipped as managed_config", async () => {
-  for (
-    const value of ["true", "'TRUE'", "'1'", "1", "'${{ env.SWAMP_MANAGED }}'"]
-  ) {
-    await withTempDir(async (dir) => {
-      await makeRepo(
-        dir,
-        `swampVersion: '1'\ndatastore:\n  type: filesystem\n  managedConfig: ${value}\n`,
-      );
-      await write(join(dir, "models", "t", "a.yaml"), definitionYaml("a"));
-      const result = await scan(dir);
-      assert(result.kind === "skipped", value);
-      assertEquals(result.reason, "managed_config");
-    });
-  }
+Deno.test("DefinitionScanSource: managedConfig set to boolean true is skipped as managed_config", async () => {
+  await withTempDir(async (dir) => {
+    await makeRepo(
+      dir,
+      "swampVersion: '1'\ndatastore:\n  type: filesystem\n  managedConfig: true\n",
+    );
+    await write(join(dir, "models", "t", "a.yaml"), definitionYaml("a"));
+    const result = await scan(dir);
+    assert(result.kind === "skipped");
+    assertEquals(result.reason, "managed_config");
+  });
 });
 
-Deno.test("DefinitionScanSource: managedConfig false, a literal other than true or 1, or absent reads models/", async () => {
+Deno.test("DefinitionScanSource: managedConfig other than boolean true reads models/, as swamp does", async () => {
   for (
     const datastore of [
       "  managedConfig: false\n",
-      "  managedConfig: 'false'\n",
-      "  managedConfig: 'no'\n",
+      "  managedConfig: 'true'\n",
+      "  managedConfig: 'TRUE'\n",
+      "  managedConfig: '1'\n",
+      "  managedConfig: 1\n",
+      "  managedConfig: '${{ env.SWAMP_MANAGED }}'\n",
       "  type: filesystem\n",
     ]
   ) {
     await withTempDir(async (dir) => {
       await makeRepo(dir, `swampVersion: '1'\ndatastore:\n${datastore}`);
       await write(join(dir, "models", "t", "a.yaml"), definitionYaml("a"));
-      assertEquals(names(await scan(dir)), ["a"]);
+      assertEquals(names(await scan(dir)), ["a"], datastore);
     });
   }
+});
+
+Deno.test("readListedDefinition: a file swapped for a link leaving the workspace after listing is broken", async () => {
+  await withTempDir(async (dir) => {
+    const repo = join(dir, "repo");
+    await write(join(repo, "models", "t", "a.yaml"), definitionYaml("a"));
+    await write(join(dir, "outside.yaml"), definitionYaml("outside"));
+    const listing = await listDefinitionFiles(
+      join(repo, "models"),
+      DEFAULT_DEFINITION_SCAN_LIMITS,
+    );
+    assert(listing.kind === "listed");
+    const [file] = listing.files;
+
+    await Deno.remove(file.path);
+    await Deno.symlink(join(dir, "outside.yaml"), file.path, { type: "file" });
+
+    const read = await readListedDefinition(file, repo, 1024 * 1024);
+    assertEquals(read.kind, "broken");
+  });
+});
+
+Deno.test("readListedDefinition: a folder swapped for a link leaving the workspace after listing is broken", async () => {
+  await withTempDir(async (dir) => {
+    const repo = join(dir, "repo");
+    await write(join(repo, "models", "t", "a.yaml"), definitionYaml("a"));
+    await write(join(dir, "outside", "a.yaml"), definitionYaml("outside"));
+    const listing = await listDefinitionFiles(
+      join(repo, "models"),
+      DEFAULT_DEFINITION_SCAN_LIMITS,
+    );
+    assert(listing.kind === "listed");
+    const [file] = listing.files;
+
+    await Deno.remove(join(repo, "models", "t"), { recursive: true });
+    await Deno.symlink(join(dir, "outside"), join(repo, "models", "t"), {
+      type: "dir",
+    });
+
+    const read = await readListedDefinition(file, repo, 1024 * 1024);
+    assertEquals(read.kind, "broken");
+  });
 });
 
 Deno.test("DefinitionScanSource: a models/ link leaving the workspace is skipped as unreadable", async () => {
