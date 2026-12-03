@@ -149,6 +149,7 @@ export async function v2StoreFixture(
       definition: Definition.create({
         id: modelId,
         name: `${NAMES[model % NAMES.length]}-def`,
+        typeVersion: "1",
       }),
     };
   };
@@ -297,7 +298,8 @@ async function applyRecordStep(
           triggeredBy: "workflow",
         },
       });
-      await new YamlOutputRepository(repoDir).save(type, "run", output);
+      await new YamlOutputRepository(repoDir, swampPath(repoDir, "outputs"))
+        .save(type, "run", output);
       return true;
     }
     case "run": {
@@ -313,7 +315,10 @@ async function applyRecordStep(
         stepName: "gate",
         startedAt: Date.now(),
       }));
-      await new YamlEvaluatedWorkflowRepository(repoDir).saveForRun(
+      await new YamlEvaluatedWorkflowRepository(
+        repoDir,
+        swampPath(repoDir, "workflows-evaluated"),
+      ).saveForRun(
         run.id,
         workflow,
       );
@@ -321,7 +326,10 @@ async function applyRecordStep(
     }
     case "evaluated_definition": {
       const { type, definition } = definitionOf(step.model);
-      await new YamlEvaluatedDefinitionRepository(repoDir).save(
+      await new YamlEvaluatedDefinitionRepository(
+        repoDir,
+        swampPath(repoDir, "definitions-evaluated"),
+      ).save(
         type,
         definition,
         undefined,
@@ -329,7 +337,10 @@ async function applyRecordStep(
       return true;
     }
     case "evaluated_workflow":
-      await new YamlEvaluatedWorkflowRepository(repoDir).save(
+      await new YamlEvaluatedWorkflowRepository(
+        repoDir,
+        swampPath(repoDir, "workflows-evaluated"),
+      ).save(
         workflowFor(step.workflow, workflows),
         undefined,
       );

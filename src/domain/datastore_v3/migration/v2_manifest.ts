@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { markErrorPaths } from "../../errors.ts";
 import {
   ALWAYS_LOCAL_SUBDIRS,
   isCatalogFileName,
@@ -288,7 +289,10 @@ export class V2Manifest {
     for (const entry of entries) {
       assertEntry(entry);
       if (byPath.has(entry.path)) {
-        throw new Error(`The v2 manifest lists ${entry.path} twice`);
+        throw markErrorPaths(
+          new Error(`The v2 manifest lists ${entry.path} twice`),
+          [entry.path],
+        );
       }
       byPath.set(entry.path, entry);
     }
@@ -389,22 +393,33 @@ function assertEntry(entry: V2ManifestEntry): void {
     typeof entry.path !== "string" || entry.path.length === 0 ||
     entry.path.startsWith("/") || entry.path.split("/").includes("..")
   ) {
-    throw new Error(`A v2 manifest path must be relative: ${entry.path}`);
+    throw markErrorPaths(
+      new Error(`A v2 manifest path must be relative: ${entry.path}`),
+      [entry.path],
+    );
   }
   if ((entry.moved === undefined) === (entry.excluded === undefined)) {
-    throw new Error(
-      `A v2 manifest entry is either moved or excluded: ${entry.path}`,
+    throw markErrorPaths(
+      new Error(
+        `A v2 manifest entry is either moved or excluded: ${entry.path}`,
+      ),
+      [entry.path],
     );
   }
   if (
     entry.moved !== undefined && !V2_MOVED_KINDS.includes(entry.moved.kind)
   ) {
-    throw new Error(`Unknown moved kind for ${entry.path}`);
+    throw markErrorPaths(new Error(`Unknown moved kind for ${entry.path}`), [
+      entry.path,
+    ]);
   }
   if (
     entry.excluded !== undefined &&
     !V2_EXCLUSION_REASONS.includes(entry.excluded.reason)
   ) {
-    throw new Error(`Unknown exclusion reason for ${entry.path}`);
+    throw markErrorPaths(
+      new Error(`Unknown exclusion reason for ${entry.path}`),
+      [entry.path],
+    );
   }
 }

@@ -134,13 +134,14 @@ async function changesForName(
     }
     const metadataBytes = await Deno.readFile(join(v2Root, metadata.path));
     const rawPath = join(v2Root, raw.path);
-    typed.push(...changes.writeVersion(MIGRATION_WRITE, {
+    const written = changes.writeVersion(MIGRATION_WRITE, {
       name: records.name,
       version,
       metadata: parseYaml(new TextDecoder().decode(metadataBytes)),
       metadataBytes,
       raw: async () => (await Deno.open(rawPath, { read: true })).readable,
-    }));
+    });
+    for (const change of written) typed.push(change);
   }
   if (records.latest !== undefined) {
     const version = await latestVersionOf(v2Root, records.latest);

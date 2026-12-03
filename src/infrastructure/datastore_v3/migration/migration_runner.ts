@@ -19,7 +19,7 @@
 
 import { dirname, join, SEPARATOR } from "@std/path";
 import { exists } from "@std/fs";
-import { UserError } from "../../../domain/errors.ts";
+import { markErrorPaths, UserError } from "../../../domain/errors.ts";
 import { DEFAULT_DATASTORE_SUBDIRS } from "../../../domain/datastore/datastore_config.ts";
 import { PartitionKey } from "../../../domain/datastore_v3/partition_key.ts";
 import { RecordKey } from "../../../domain/datastore_v3/record_key.ts";
@@ -84,6 +84,8 @@ export interface MigrationRunRecord {
   cutover?: {
     readonly at: string;
     readonly freezeMs: number;
+    /** the target's last commit at the switch: later commits are v3's own */
+    readonly cursor: number;
     readonly previousDatastore: unknown;
     readonly moved: readonly MovedPath[];
   };
@@ -311,7 +313,7 @@ async function buildAndVerify(
       stagingDir,
       signal,
     });
-    if (!verdict.ok) mismatches.push(...verdict.mismatches);
+    if (!verdict.ok) { for (const m of verdict.mismatches) mismatches.push(m); }
   }
   if (mismatches.length > 0) {
     throw new MigrationRefusedError(
@@ -475,7 +477,10 @@ async function switchRepoConfig(repoDir: string, targetPath: string) {
   const path = RepoPath.create(repoDir);
   const marker = await repo.read(path);
   if (marker === null) {
-    throw new UserError(`${repoDir} is not a swamp repository`);
+    throw markErrorPaths(
+      new UserError(`${repoDir} is not a swamp repository`),
+      [repoDir],
+    );
   }
   const previous = marker.datastore ?? null;
   const kept = previous !== null && typeof previous === "object"
@@ -500,7 +505,10 @@ async function restoreRepoConfig(repoDir: string, previous: unknown) {
   const path = RepoPath.create(repoDir);
   const marker = await repo.read(path);
   if (marker === null) {
-    throw new UserError(`${repoDir} is not a swamp repository`);
+    throw markErrorPaths(
+      new UserError(`${repoDir} is not a swamp repository`),
+      [repoDir],
+    );
   }
   if (previous === null || previous === undefined) delete marker.datastore;
   else marker.datastore = previous as typeof marker.datastore;
@@ -581,7 +589,7 @@ export async function cutOverMigration(
     }
     await writeManifest(setup.repoDir, setup.runId, "freeze.json", freeze);
     const delta = rehearsal.delta(freeze);
-    const { built } = await buildAndVerify(
+    const { built: builtTarget } = await buildAndVerify(
       setup,
       freeze,
       stagingDir,
@@ -590,6 +598,13 @@ export async function cutOverMigration(
       options.signal,
     );
     options.signal.throwIfAborted();
+    const built = SqliteCommitStore.open(builtTarget.commitsDbPath);
+    let cursor: number;
+    try {
+      cursor = built.lastCursor();
+    } finally {
+      await built.close();
+    }
 
     // the first change: the target appears, still without its marker, so no
     // swamp can open it before the guard has passed
@@ -659,6 +674,7 @@ export async function cutOverMigration(
     run.cutover = {
       at: new Date().toISOString(),
       freezeMs,
+      cursor,
       previousDatastore,
       moved,
     };
@@ -668,8 +684,8 @@ export async function cutOverMigration(
     return {
       runId: setup.runId,
       counts: freeze.counts(),
-      versions: built.versions,
-      records: built.records,
+      versions: builtTarget.versions,
+      records: builtTarget.records,
       changedSinceRehearsal: delta.added.length + delta.changed.length +
         delta.removed.length,
       freezeMs,

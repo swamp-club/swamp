@@ -116,6 +116,13 @@ Deno.test("migration runner: rehearse, cut over, revert and cut over again", asy
       true,
     );
     assertEquals((await datastoreBlock(store.repoDir))?.format, 3);
+    const run = JSON.parse(
+      await Deno.readTextFile(
+        join(store.repoDir, ".swamp/migrate-v3/run-1/run.json"),
+      ),
+    );
+    assertEquals(run.state, "switched");
+    assertEquals(run.cutover.cursor > 0, true);
     const outputs = await Array.fromAsync(
       walk(join(store.datastoreRoot, "outputs"), { includeDirs: false }),
     );

@@ -32,7 +32,7 @@ import {
   type GlobalOptions,
   resolveRepoDir,
 } from "../context.ts";
-import { UserError } from "../../domain/errors.ts";
+import { markErrorPaths, UserError } from "../../domain/errors.ts";
 import { isCustomDatastoreConfig } from "../../domain/datastore/datastore_config.ts";
 import { DATASTORE_FORMAT_MARKER_FILE } from "../../domain/datastore/datastore_format.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
@@ -67,7 +67,10 @@ async function migrationSetup(
     RepoPath.create(repoDir),
   );
   if (marker === null) {
-    throw new UserError(`${repoDir} is not a swamp repository.`);
+    throw markErrorPaths(
+      new UserError(`${repoDir} is not a swamp repository.`),
+      [repoDir],
+    );
   }
   const config = await resolveDatastoreConfig(marker, undefined, repoDir);
   if (isCustomDatastoreConfig(config)) {
@@ -89,7 +92,10 @@ async function migrationSetup(
       await Deno.readTextFile(join(v2Root, DATASTORE_FORMAT_MARKER_FILE)),
     ) as { format?: number };
     if (marker.format === 3) {
-      throw new UserError(`${v2Root} is already a v3 datastore.`);
+      throw markErrorPaths(
+        new UserError(`${v2Root} is already a v3 datastore.`),
+        [v2Root],
+      );
     }
   } catch (error) {
     if (error instanceof UserError) throw error;

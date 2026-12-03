@@ -275,10 +275,16 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       READ_ONLY_DB,
     "src/infrastructure/datastore_v3/v3_datastore.ts: v3CheckoutFilterRefusal":
       READ_ONLY_DB,
+    "src/infrastructure/datastore_v3/migration/v2_filesystem_source.ts: pendingVersions":
+      READ_ONLY_DB,
+    "src/infrastructure/datastore_v3/migration/v2_repository_enumerator.ts: v2PendingVersions":
+      READ_ONLY_DB,
     "src/infrastructure/persistence/extension_catalog_store.ts: ExtensionCatalogStore":
       "Indexes installed extension metadata; no expression is evaluated into it.",
   },
   "spawn": {
+    "src/infrastructure/datastore_v3/migration/v2_freeze.ts: defaultRun":
+      "Runs ps with fixed arguments to list processes; nothing is passed in.",
     "src/cli/commands/app.ts: runVite":
       "Runs the app's own Vite through node with fixed arguments; only NO_COLOR is passed in, never a value derived from an expression.",
     "src/cli/commands/datastore_setup.ts: datastoreSetupCommand":
@@ -381,6 +387,12 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
     "src/libswamp/extensions/fmt.ts: createExtensionFmtDeps": TOOLING,
   },
   "temp": {
+    "src/infrastructure/datastore_v3/migration/migration_runner.ts: defaultMigrationVerify":
+      "A copy of the datastore's own records, made beside it to compare them and removed after; it holds nothing the datastore does not already store.",
+    "src/infrastructure/datastore_v3/migration/migration_verify.ts: verifyMigration":
+      "A scratch catalog the migration verifier reads v2 through, removed after; it indexes record names and versions, never a value.",
+    "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: v2StoreFixture":
+      "A test fixture's repository of generated records, removed when the test ends.",
     "src/infrastructure/datastore_v3/v3_bucket_setup.ts: holdsV2RootData":
       "A scratch sync-service cache for v3 setup's v2 probe (swamp-club#3534): fetchContent writes nothing locally, and the directory is removed after.",
     "src/cli/commands/issue_bug.ts: issueBugCommand": UNEVALUATED_TEMP,
@@ -421,6 +433,10 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
     "src/serve/sync_gate.ts: runGated": VALUE_FREE_STATUS,
   },
   "file-write": {
+    "src/infrastructure/datastore_v3/migration/migration_runner.ts: writeManifest":
+      "Writes record paths, sizes, timestamps and sha256 digests, never a record's content.",
+    "src/infrastructure/datastore_v3/migration/migration_runner.ts: writeRun":
+      CONFIG_WRITE,
     "src/infrastructure/persistence/filesystem_app_catalog.ts: writeDevRegistration":
       "Writes an app's name, folder and loopback URL, never a value derived from an expression.",
     "src/infrastructure/persistence/pending_publish_store.ts: recordPendingPublish":

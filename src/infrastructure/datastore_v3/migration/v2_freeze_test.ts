@@ -38,12 +38,13 @@ const TABLE = `
   700     1  1000 /bin/zsh -c cd ~/q && swamp data list ops --json
   701   700  1000 swamp data list ops --json
   800     1  1000 /usr/bin/ssh -T host -- swamp data list x
+  900     1 -1181384723 /usr/local/bin/swamp serve
 `;
 
 Deno.test("otherSwampProcesses: finds swamp processes of every user and dev builds, never this one, its ancestors, its children or a sibling's non-swamp process", () => {
   const found = otherSwampProcesses(parseProcessTable(TABLE), 200)
     .map((row) => row.pid);
-  assertEquals(found, [300, 400, 500, 701]);
+  assertEquals(found, [300, 400, 500, 701, 900]);
 });
 
 Deno.test("scanForOtherSwampProcesses: refuses when ps fails, gives no table, or the table lacks this process", async () => {

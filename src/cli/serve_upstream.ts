@@ -194,6 +194,10 @@ export const SERVE_UPSTREAM_COMMANDS: Readonly<
         applies: false,
         reason: "migrates the storage's index format",
       },
+      "migrate-v3": {
+        applies: false,
+        reason: "moves the storage to a new format and rewrites .swamp.yaml",
+      },
       catalog: {
         applies: false,
         reason: "pulls catalog metadata from other namespaces in the storage",

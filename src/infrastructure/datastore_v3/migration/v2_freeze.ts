@@ -51,7 +51,8 @@ function isSwampProcess(args: string): boolean {
 export function parseProcessTable(output: string): ProcessRow[] {
   const rows: ProcessRow[] = [];
   for (const line of output.split("\n")) {
-    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+    // ps prints a uid past 2^31 (OS Login, LDAP) as a negative number
+    const match = /^\s*(\d+)\s+(\d+)\s+(-?\d+)\s+(.*)$/.exec(line);
     if (match === null) continue;
     rows.push({
       pid: Number(match[1]),
