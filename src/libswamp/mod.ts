@@ -327,6 +327,7 @@ export {
   type StalenessState,
 } from "./models/get.ts";
 export {
+  filterModelSearchItems,
   modelSearch,
   type ModelSearchData,
   type ModelSearchDeps,
@@ -2332,6 +2333,7 @@ export {
   type WorkspaceFolderState,
   type WorkspaceSummary,
 } from "./workspace/deps.ts";
+export { createCurrentWorkspaceLookup } from "./workspace/current_workspace.ts";
 export {
   workspaceGet,
   type WorkspaceGetData,

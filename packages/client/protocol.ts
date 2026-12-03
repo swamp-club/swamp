@@ -1755,6 +1755,10 @@ export interface ModelSearchItem {
   id: string;
   name: string;
   type: string;
+  description?: string;
+  tags?: Record<string, string>;
+  /** the serve's repo's registered workspace name; never its folder */
+  workspace?: string;
 }
 
 export interface ModelSearchData {

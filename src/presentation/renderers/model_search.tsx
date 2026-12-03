@@ -20,12 +20,14 @@
 // deno-lint-ignore verbatim-module-syntax
 import React from "react";
 import { Box, Text } from "ink";
+import { Fzf, type FzfResultItem } from "fzf";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import type { ModelGetData } from "../../libswamp/models/get.ts";
 import type { ModelTypeDetail } from "../../libswamp/models/type_detail.ts";
-import type {
-  ModelSearchEvent,
-  ModelSearchItem,
+import {
+  filterModelSearchItems,
+  type ModelSearchEvent,
+  type ModelSearchItem,
 } from "../../libswamp/models/search.ts";
 import type {
   SearchRenderer,
@@ -36,6 +38,10 @@ import type { OutputMode } from "../output/output.ts";
 import { UserError } from "../../domain/errors.ts";
 import { escapeControlCharacters as esc } from "../../domain/control_characters.ts";
 import { carryModelWording } from "../../domain/behavior_wording.ts";
+import {
+  parseBehaviorQuery,
+  printBehaviorQuery,
+} from "../../domain/models/behavior_query.ts";
 import {
   type PickerResult,
   renderInteractivePicker,
@@ -53,20 +59,6 @@ import {
 
 const INDENT_2 = "  ";
 const INDENT_4 = "    ";
-
-export function filterModels(
-  models: ModelSearchItem[],
-  query: string,
-): ModelSearchItem[] {
-  if (!query) return models;
-  const lowerQuery = query.toLowerCase();
-  return models.filter(
-    (m) =>
-      m.name.toLowerCase().includes(lowerQuery) ||
-      m.type.toLowerCase().includes(lowerQuery) ||
-      m.id.toLowerCase().includes(lowerQuery),
-  );
-}
 
 export type ModelPreviewFetcher = (
   item: ModelSearchItem,
@@ -90,6 +82,43 @@ export type ModelSearchRenderer = SearchRenderer<
   ModelSearchItem
 >;
 
+export interface ModelSearchRendererOptions extends SearchRendererOptions {
+  /** the picker's starting input, for results not already filtered by it */
+  pickerQuery?: string;
+}
+
+const FzfOf = Fzf as unknown as new <T>(
+  items: readonly T[],
+  options: { selector: (item: T) => string },
+) => { find(query: string): FzfResultItem<T>[] };
+
+function modelPickerLabel(item: ModelSearchItem): string {
+  return `${item.name} ${item.type} ${item.id}`;
+}
+
+/**
+ * The picker's match: filters always hold, word matches come first, then fuzzy
+ * matches over name, type and id, so a typo still finds its behavior.
+ */
+export function matchModelPickerItems(
+  items: readonly ModelSearchItem[],
+  queryText: string,
+): ModelSearchItem[] {
+  const query = parseBehaviorQuery(queryText);
+  const candidates = filterModelSearchItems(
+    items,
+    printBehaviorQuery({ ...query, terms: [] }),
+  );
+  if (query.terms.length === 0) return candidates;
+  const words = filterModelSearchItems(candidates, queryText);
+  const matched = new Set(words);
+  const fuzzy = new FzfOf(
+    candidates.filter((item) => !matched.has(item)),
+    { selector: modelPickerLabel },
+  ).find(query.terms.join(" ")).map((r) => r.item);
+  return [...words, ...fuzzy];
+}
+
 class JsonModelSearchRenderer implements ModelSearchRenderer {
   private _selected: ModelSearchItem | undefined;
   private readonly fetchTypeDetail: ModelTypeDetailFetcher | undefined;
@@ -106,7 +135,7 @@ class JsonModelSearchRenderer implements ModelSearchRenderer {
     return {
       resolving: () => {},
       completed: async (e) => {
-        const filtered = filterModels(e.data.results, e.data.query);
+        const filtered = filterModelSearchItems(e.data.results, e.data.query);
 
         if (!this.fetchTypeDetail) {
           console.log(
@@ -150,13 +179,16 @@ class InkModelSearchRenderer implements ModelSearchRenderer {
   private _selected: ModelSearchItem | undefined;
   private readonly fetchPreview: ModelPreviewFetcher | undefined;
   private readonly surface: CommandSurface;
+  private readonly pickerQuery: string | undefined;
 
   constructor(
     fetchPreview: ModelPreviewFetcher | undefined,
     surface: CommandSurface,
+    pickerQuery: string | undefined,
   ) {
     this.fetchPreview = fetchPreview;
     this.surface = surface;
+    this.pickerQuery = pickerQuery;
   }
 
   selectedItem(): ModelSearchItem | undefined {
@@ -173,8 +205,8 @@ class InkModelSearchRenderer implements ModelSearchRenderer {
           ModelGetData
         >(
           e.data.results,
-          e.data.query,
-          (item) => `${item.name} ${item.type} ${item.id}`,
+          this.pickerQuery ?? e.data.query,
+          modelPickerLabel,
           renderModelResultLine,
           renderModelPreview,
           renderModelScrollback,
@@ -183,6 +215,7 @@ class InkModelSearchRenderer implements ModelSearchRenderer {
             fetchPreview: this.fetchPreview,
             previewKeyFn: (item) => item.id,
             commandName: labels.commandName,
+            match: matchModelPickerItems,
           },
         );
         if (result) {
@@ -214,7 +247,7 @@ export function createModelSearchRenderer(
   mode: OutputMode,
   fetchers: ModelSearchFetchers = {},
   surface: CommandSurface = DEFAULT_COMMAND_SURFACE,
-  options: SearchRendererOptions = {},
+  options: ModelSearchRendererOptions = {},
 ): ModelSearchRenderer {
   switch (mode) {
     case "json":
@@ -223,13 +256,17 @@ export function createModelSearchRenderer(
       if (options.interactive === false) {
         return createSearchListRenderer<ModelSearchEvent, ModelSearchItem>({
           itemLabel: modelSearchPickerLabels(surface).itemLabel,
-          items: (e) => filterModels(e.data.results, e.data.query),
+          items: (e) => filterModelSearchItems(e.data.results, e.data.query),
           renderEntry: (item) => renderModelScrollback(item, undefined),
           toError: (error) =>
             carryModelWording(error, new UserError(error.message)),
         });
       }
-      return new InkModelSearchRenderer(fetchers.preview, surface);
+      return new InkModelSearchRenderer(
+        fetchers.preview,
+        surface,
+        options.pickerQuery,
+      );
   }
 }
 

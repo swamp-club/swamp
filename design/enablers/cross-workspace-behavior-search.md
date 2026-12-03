@@ -216,10 +216,11 @@ gives the same result as filtering once.
 
 ### What changes for current-repo search
 
-Today `filterModels` treats the whole query as one case-insensitive substring
-and matches it against name, type and id. `modelSearch` itself doesn't filter,
-so serve and other libswamp callers get every definition. Moving onto
-`matchBehavior` changes what users see:
+Before phase 1, `filterModels` treated the whole query as one case-insensitive
+substring and matched it against name, type and id, and `modelSearch` itself
+didn't filter, so serve and other libswamp callers got every definition. All
+three now share `filterModelSearchItems`, which applies `matchBehavior`. What
+users see:
 
 - The query is split into terms, and every term must match. `prod web` no
   longer has to appear as one phrase.
@@ -227,9 +228,28 @@ so serve and other libswamp callers get every definition. Moving onto
 - `type:`, `tag:` and `workspace:` are filters, not literal text.
 - `modelSearch` and serve's `model.search` return filtered results.
 
-Current-repo JSON keeps every field it has today and gains `description` and
-`tags`. No field is removed or renamed. A test pins the new matching for each
-point above.
+In the current repo, `workspace:` matches the name the repo is registered under,
+found by comparing real paths with the registry's entries. It matches nothing
+when the repo is not registered or the registry can't be read; a broken registry
+never fails the search. Serve reads the default config dir's registry, so a
+hosted serve whose workspaces are registered only in another config dir answers
+as unregistered.
+
+Current-repo JSON keeps every field it has today and gains `description`,
+`tags` and, when the repo is registered, `workspace`: its name, never its
+folder. No field is removed or renamed. The renderer filters again so that a new
+client using `--server` against an older serve still gets a filtered list; that
+second pass changes nothing, because each result carries every field
+`matchBehavior` reads. An older serve sends no `workspace`, so a `workspace:`
+filter against one returns nothing. A test pins the new matching for each point
+above.
+
+The interactive picker gets every definition and opens with the query in its
+input, so backspacing widens the list. It matches what is typed in two passes:
+`type:`, `tag:` and `workspace:` filters always hold, terms that `matchBehavior`
+accepts come first, then fuzzy matches over name, type and id, so a typo such as
+`webprd` still finds `web-prod`. Only the picker matches fuzzily; JSON, the
+plain list and serve keep `matchBehavior` alone.
 
 The picker previews a result from another workspace from the summary it already
 holds. It shows type detail only for built-in types. It never resolves the type
