@@ -63,15 +63,24 @@ export interface AcceptedForeignExportRows {
   rejected: number;
 }
 
+export function isSafePathSegment(segment: string): boolean {
+  return segment !== "" && segment !== "." && segment !== ".." &&
+    !/[/\\\0]/.test(segment);
+}
+
 /**
- * an export speaks only for its namespace, so a row naming any other (the
- * reader's, the solo one, a third) is dropped rather than stored under the
- * namespace it claims
+ * the other namespace writes these rows, so one naming another namespace or a
+ * path outside its own data tree is dropped rather than stored
  */
 export function acceptForeignExportRows(
   namespace: Namespace,
   rows: readonly CatalogExportRow[],
 ): AcceptedForeignExportRows {
-  const accepted = rows.filter((row) => row.namespace === namespace);
+  const accepted = rows.filter((row) =>
+    row.namespace === namespace &&
+    row.type_normalized.split("/").every(isSafePathSegment) &&
+    isSafePathSegment(row.model_id) &&
+    isSafePathSegment(row.data_name)
+  );
   return { rows: accepted, rejected: rows.length - accepted.length };
 }

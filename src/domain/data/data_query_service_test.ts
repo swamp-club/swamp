@@ -1477,20 +1477,11 @@ Deno.test("DataQueryService: a foreign row whose fields would leave its namespac
     type_normalized: "command/shell",
   }));
 
-  // Some of these rows are refused earlier, by the local read's own
-  // containment check; the rest reach the fetch. Either way nothing outside
-  // the namespace's data tree is asked for.
   for (let i = 0; i < escapes.length; i++) {
-    let attributes: Record<string, unknown> = {};
-    try {
-      const [record] = await service.query(
-        `ns == "security" && modelName == "escape-${i}"`,
-      ) as DataRecord[];
-      attributes = record.attributes;
-    } catch {
-      // refused by the local containment check
-    }
-    assertEquals(attributes, {}, JSON.stringify(escapes[i]));
+    const [record] = await service.query(
+      `ns == "security" && modelName == "escape-${i}"`,
+    ) as DataRecord[];
+    assertEquals(record.attributes, {}, JSON.stringify(escapes[i]));
   }
   assertEquals(fetched, []);
 
@@ -1500,6 +1491,34 @@ Deno.test("DataQueryService: a foreign row whose fields would leave its namespac
   assertEquals(ordinary.attributes, { leaked: true });
   assertEquals(fetched.length, 1);
   assertEquals(fetched[0].startsWith("data/command/shell/"), true);
+
+  catalog.close();
+});
+
+Deno.test("DataQueryService: a query matching a foreign row whose names leave its data tree returns every row", async () => {
+  using t = setupForeignTest(() => Promise.resolve(null), "infra");
+  const { catalog, service } = t;
+  const escapes: Array<Partial<CatalogRow>> = [
+    { data_name: "../../../infra/data/x" },
+    { data_name: ".." },
+    { model_id: "../other-model" },
+    { type_normalized: "test/../../infra" },
+  ];
+  for (const [i, fields] of escapes.entries()) {
+    catalog.upsert(foreignRow({
+      model_name: `escape-${i}`,
+      id: `uuid-escape-${i}`,
+      ...fields,
+    }));
+  }
+  catalog.upsert(foreignRow({ model_name: "ordinary", id: "uuid-ordinary" }));
+
+  const results = await service.query('modelName != ""') as DataRecord[];
+
+  assertEquals(
+    results.map((r) => r.modelName).sort(),
+    ["escape-0", "escape-1", "escape-2", "escape-3", "ordinary"],
+  );
 
   catalog.close();
 });
