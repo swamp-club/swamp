@@ -439,22 +439,90 @@ const GROUP_STEP_INDEX = "idx_catalog_group_step_version";
 // replaying a name's history costs the square of its versions.
 const STEP_LATEST_FLAG_INDEX = "idx_catalog_group_step_latest_version";
 
-function groupWhere(alias: string): string {
-  return `${alias}.namespace = ? AND ${alias}.type_normalized = ? AND ${alias}.model_id = ? AND ${alias}.data_name = ? AND ${alias}.is_pending = 0`;
-}
-
 /**
  * is_latest goes on the highest version; a model-method row (empty step_name)
  * is step-latest only as the highest; a step row is step-latest as its step's
  * highest unless a model-method version is higher
  */
-const RECOMPUTE_GROUP_FLAGS_SQL = `
+const NAME_COLUMNS =
+  "namespace = ? AND type_normalized = ? AND model_id = ? AND data_name = ?";
+
+// the published maxima, each one seek down an index; nothing is read into JS
+const FLAG_TOP = `WITH top AS (
+  SELECT
+    (SELECT version FROM catalog
+     WHERE ${NAME_COLUMNS} AND is_pending = 0
+     ORDER BY version DESC LIMIT 1) AS overall,
+    (SELECT version FROM catalog
+     WHERE ${NAME_COLUMNS} AND is_pending = 0 AND step_name = ''
+     ORDER BY version DESC LIMIT 1) AS method
+)`;
+
+const TARGET_LATEST =
+  "CASE WHEN catalog.version = top.overall THEN 1 ELSE 0 END";
+
+const TARGET_STEP_LATEST = `CASE
+  WHEN catalog.step_name = '' THEN ${TARGET_LATEST}
+  WHEN top.method IS NOT NULL AND catalog.version < top.method THEN 0
+  WHEN catalog.version = (
+    SELECT s.version FROM catalog s
+    WHERE s.namespace = catalog.namespace
+      AND s.type_normalized = catalog.type_normalized
+      AND s.model_id = catalog.model_id AND s.data_name = catalog.data_name
+      AND s.step_name = catalog.step_name AND s.is_pending = 0
+    ORDER BY s.version DESC LIMIT 1
+  ) THEN 1
+  ELSE 0
+END`;
+
+/**
+ * sets the flags the rules give on the published rows of one name that pick
+ * out `rows`, writing only a row whose flags differ, so the dirty triggers fire
+ * where a full recompute's would
+ */
+function flagUpdate(rows: string): string {
+  return `${FLAG_TOP}
+  UPDATE catalog
+  SET is_latest = ${TARGET_LATEST}, is_step_latest = ${TARGET_STEP_LATEST}
+  FROM top
+  WHERE catalog.namespace = ? AND catalog.type_normalized = ?
+    AND catalog.model_id = ? AND catalog.data_name = ?
+    AND catalog.is_pending = 0 AND ${rows}
+    AND (catalog.is_latest IS NOT ${TARGET_LATEST}
+      OR catalog.is_step_latest IS NOT ${TARGET_STEP_LATEST})`;
+}
+
+// a flag may hold anything a pulled export stored: text sorts above numbers
+const FLAGGED_ROWS = [
+  "catalog.is_latest > 0",
+  "catalog.is_latest < 0",
+  "catalog.is_step_latest > 0",
+  "catalog.is_step_latest < 0",
+].map(flagUpdate);
+
+const OVERALL_MAX_ROW = flagUpdate("catalog.version = top.overall");
+
+const STEP_MAX_ROW = flagUpdate(`catalog.step_name = ? AND catalog.version = (
+  SELECT version FROM catalog
+  WHERE ${NAME_COLUMNS} AND is_pending = 0 AND step_name = ?
+  ORDER BY version DESC LIMIT 1
+)`);
+
+/**
+ * past this many step names a name's seeks cost more than reading its rows
+ * once, so the whole-name statement runs instead
+ */
+export const STEP_SEEK_LIMIT = 8;
+
+const WHOLE_NAME =
+  "namespace = ? AND type_normalized = ? AND model_id = ? AND data_name = ? AND is_pending = 0";
+
+// every published row of the name in one pass, rewriting only rows that differ
+const WHOLE_NAME_RECOMPUTE = `
   WITH top AS (
     SELECT
-      (SELECT MAX(version) FROM catalog g WHERE ${groupWhere("g")}) AS overall,
-      (SELECT MAX(version) FROM catalog g WHERE ${
-  groupWhere("g")
-} AND g.step_name = '') AS method
+      (SELECT MAX(version) FROM catalog WHERE ${WHOLE_NAME}) AS overall,
+      (SELECT MAX(version) FROM catalog WHERE ${WHOLE_NAME} AND step_name = '') AS method
   ),
   flags AS (
     SELECT c.rowid AS id,
@@ -470,13 +538,19 @@ const RECOMPUTE_GROUP_FLAGS_SQL = `
         ) THEN 1
         ELSE 0
       END AS step
-    FROM catalog c, top WHERE ${groupWhere("c")}
+    FROM catalog c, top
+    WHERE c.namespace = ? AND c.type_normalized = ? AND c.model_id = ?
+      AND c.data_name = ? AND c.is_pending = 0
   )
   UPDATE catalog SET is_latest = flags.latest, is_step_latest = flags.step
   FROM flags
   WHERE catalog.rowid = flags.id
     AND (catalog.is_latest IS NOT flags.latest OR catalog.is_step_latest IS NOT flags.step)
 `;
+
+const NEXT_STEP_NAME = `SELECT step_name FROM catalog
+  WHERE ${NAME_COLUMNS} AND step_name > ?
+  ORDER BY step_name LIMIT 1`;
 
 export class CatalogStore {
   private db: DatabaseSync;
@@ -2782,9 +2856,9 @@ export class CatalogStore {
   }
 
   /**
-   * runs in SQL from the primary key and GROUP_STEP_INDEX, so no row is read
-   * into JS, as reading the whole group per removal made replays slow; a test
-   * holds it to computeLatestFlags
+   * reads only the name's maxima and its flagged rows, so a removal costs the
+   * same however many versions the name holds, unless the name has more step
+   * names than seeks pay for; a test holds both paths to computeLatestFlags
    */
   private recomputeGroupFlags(
     namespace: string,
@@ -2792,13 +2866,43 @@ export class CatalogStore {
     modelId: string,
     dataName: string,
     _computeFlags: (rows: CatalogRow[]) => void,
-  ): void {
+  ): "seeks" | "whole-name" {
     const group = [namespace, typeNormalized, modelId, dataName];
-    this.#prepareCached(RECOMPUTE_GROUP_FLAGS_SQL).run(
-      ...group,
-      ...group,
-      ...group,
-    );
+    const steps: string[] = [];
+    const nextStep = this.#prepareCached(NEXT_STEP_NAME);
+    for (let after = ""; steps.length <= STEP_SEEK_LIMIT;) {
+      const next = nextStep.get(...group, after) as
+        | { step_name: string }
+        | undefined;
+      if (next === undefined) break;
+      after = next.step_name;
+      steps.push(after);
+    }
+    if (steps.length > STEP_SEEK_LIMIT) {
+      this.#prepareCached(WHOLE_NAME_RECOMPUTE).run(
+        ...group,
+        ...group,
+        ...group,
+      );
+      return "whole-name";
+    }
+    // a row whose flags must change either carries a flag now or must gain
+    // one, and only a maximum gains one
+    for (const sql of FLAGGED_ROWS) {
+      this.#prepareCached(sql).run(...group, ...group, ...group);
+    }
+    this.#prepareCached(OVERALL_MAX_ROW).run(...group, ...group, ...group);
+    for (const step of steps) {
+      this.#prepareCached(STEP_MAX_ROW).run(
+        ...group,
+        ...group,
+        ...group,
+        step,
+        ...group,
+        step,
+      );
+    }
+    return "seeks";
   }
 
   private writeRecomputedFlags(
