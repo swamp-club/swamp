@@ -114,8 +114,9 @@ filters of one kind:
 
 ## Reading another workspace
 
-A port, `WorkspaceBehaviorSource` (`src/domain/models/workspace_behavior_source.ts`),
-gives `summaries(workspace)`: either the workspace's summaries with a count of
+A port, `WorkspaceBehaviorSource`
+(`src/domain/models/workspace_behavior_source.ts`), gives
+`summaries(workspace)`: either the workspace's summaries with a count of
 its broken files, or a skip with a reason. It never throws for a workspace it
 cannot read. Two adapters implement it.
 
@@ -155,8 +156,10 @@ nothing else from it:
   through a link on the file or on a folder above it, fails `assertSafePath`
   and is counted with the broken files, with no warning per file. A swap
   between that check and the open is still possible, because Deno cannot open
-  a file without following links. A `models/` link that leaves the repo skips the workspace as
-  `unreadable`. Symlinked folders are not descended.
+  a file without following links. A `models/` link that leaves the repo skips
+  the workspace as `unreadable`. Symlinked folders are not descended.
+- It sorts I/O errors by their `code` alone (`hasIoErrorCode`), never by the
+  message, which carries a path that may name an error code.
 - It stats every file it reads, `.swamp.yaml` included, and opens it only when
   it is a regular file within the size limit, because opening a FIFO blocks.
 - It escapes control characters (`escapeControlCharacters`) in every name,
@@ -181,11 +184,13 @@ need.
 An imported workspace is untrusted input, so each scan has limits. These are
 the folder depth under `models/`, the number of definition files, the number of
 directory entries of any kind (so a folder of non-YAML files is bounded too),
-and the size of one YAML file, checked by stat before it is read. Phase 1 sets
+the size of one YAML file, checked by stat before it is read, and the bytes
+read across the workspace, which bounds what its summaries hold. Phase 1 sets
 their values from its measurements; until then
 `DEFAULT_DEFINITION_SCAN_LIMITS` holds placeholders.
 
-A workspace over the depth, file or entry limit is skipped whole with reason
+A workspace over the depth, file, entry or total byte limit is skipped whole
+with reason
 `too_large`. The skip names the workspace and the limit. A partial result would
 look complete, so none is returned. `--workspace <name>` is held to the same
 limits. A single file over the size limit is counted with the broken files.
@@ -406,14 +411,14 @@ adversarial test for an oversized imported repo.
   folder from `.swamp.yaml`, without the resolver, could be added later behind
   the same port.
 - Extension types have no method list. See [Method names](#method-names).
-- The scan limits have no values until phase 1 measures them.
+- The scan limits hold placeholder values until phase 1 measures them.
 
 ## Where the code will live
 
-| Layer          | Path                                                                              |
-| -------------- | --------------------------------------------------------------------------------- |
-| Domain         | `src/domain/models/`: `BehaviorQuery`, `BehaviorSummary`, `matchBehavior`, `WorkspaceBehaviorSource` |
+| Layer          | Path                                                                                                   |
+| -------------- | ------------------------------------------------------------------------------------------------------ |
+| Domain         | `src/domain/models/`: `BehaviorQuery`, `BehaviorSummary`, `matchBehavior`, `WorkspaceBehaviorSource`   |
 | Infrastructure | `DefinitionScanSource`, `parseDefinitionText` and `BehaviorIndex` in `src/infrastructure/persistence/` |
-| Application    | `crossWorkspaceBehaviorSearch` in `src/libswamp/workspace/`                       |
-| CLI            | `src/cli/commands/model_search.ts`, `src/presentation/renderers/model_search.tsx` |
-| Serve          | `handleModelSearch` in `src/serve/handlers/model_handlers.ts`                     |
+| Application    | `crossWorkspaceBehaviorSearch` in `src/libswamp/workspace/`                                            |
+| CLI            | `src/cli/commands/model_search.ts`, `src/presentation/renderers/model_search.tsx`                      |
+| Serve          | `handleModelSearch` in `src/serve/handlers/model_handlers.ts`                                          |

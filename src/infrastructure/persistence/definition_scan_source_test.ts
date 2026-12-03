@@ -285,6 +285,41 @@ Deno.test("DefinitionScanSource: a broken link whose path names an I/O error cod
   });
 });
 
+Deno.test("DefinitionScanSource: a looping link named after an error code is one broken file, not an unreadable workspace", async () => {
+  await withTempDir(async (dir) => {
+    const repo = join(dir, "GEIO-infra");
+    await makeRepo(repo);
+    await write(join(repo, "models", "t", "a.yaml"), definitionYaml("a"));
+    const loop = join(repo, "models", "t", "EIO.yaml");
+    await Deno.symlink(loop, loop, { type: "file" });
+    const result = scanned(await scan(repo));
+    assertEquals(result.summaries.map((s) => s.name), ["a"]);
+    assertEquals(result.brokenFiles, 1);
+  });
+});
+
+Deno.test("DefinitionScanSource: a workspace whose files add up past the total byte limit is skipped whole", async () => {
+  await withTempDir(async (dir) => {
+    await makeRepo(dir);
+    for (const name of ["a", "b", "c"]) {
+      await write(
+        join(dir, "models", "t", `${name}.yaml`),
+        definitionYaml(name, `description: ${"x".repeat(400)}\n`),
+      );
+    }
+    assertEquals(
+      names(await scan(dir, { maxTotalBytes: 3 * 1024 })),
+      ["a", "b", "c"],
+    );
+    assertEquals(await scan(dir, { maxTotalBytes: 1024 }), {
+      kind: "skipped",
+      workspace: { name: "infra", folder: dir },
+      reason: "too_large",
+      limit: { name: "bytes", value: 1024 },
+    });
+  });
+});
+
 Deno.test("DefinitionScanSource: a dangling file link is counted broken", async () => {
   await withTempDir(async (dir) => {
     await makeRepo(dir);
@@ -329,6 +364,15 @@ Deno.test("DefinitionScanSource: a missing folder is skipped as missing", async 
       workspace: { name: "infra", folder: join(dir, "gone") },
       reason: "missing",
     });
+  });
+});
+
+Deno.test("DefinitionScanSource: a workspace path under a file is skipped as missing", async () => {
+  await withTempDir(async (dir) => {
+    await write(join(dir, "file"), "x");
+    const result = await scan(join(dir, "file", "repo"));
+    assert(result.kind === "skipped");
+    assertEquals(result.reason, "missing");
   });
 });
 
@@ -433,7 +477,7 @@ Deno.test("readListedDefinition: a file swapped for a link leaving the workspace
     await Deno.symlink(join(dir, "outside.yaml"), file.path, { type: "file" });
 
     const read = await readListedDefinition(file, repo, 1024 * 1024);
-    assertEquals(read.kind, "broken");
+    assertEquals(read.parse.kind, "broken");
   });
 });
 
@@ -455,7 +499,7 @@ Deno.test("readListedDefinition: a folder swapped for a link leaving the workspa
     });
 
     const read = await readListedDefinition(file, repo, 1024 * 1024);
-    assertEquals(read.kind, "broken");
+    assertEquals(read.parse.kind, "broken");
   });
 });
 

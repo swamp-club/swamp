@@ -19,6 +19,7 @@
 
 import { assertEquals } from "@std/assert";
 import {
+  hasIoErrorCode,
   isIoError,
   isSqliteTransientError,
   isTransientError,
@@ -158,4 +159,19 @@ Deno.test("isTransientError: returns true for SQLite transient errors", () => {
 
 Deno.test("isTransientError: returns false for parse errors", () => {
   assertEquals(isTransientError(new SyntaxError("Unexpected token")), false);
+});
+
+Deno.test("hasIoErrorCode: reads the code, never a path in the message", () => {
+  assertEquals(
+    hasIoErrorCode(Object.assign(new Error("x"), { code: "EACCES" })),
+    true,
+  );
+  assertEquals(
+    hasIoErrorCode(
+      Object.assign(new Error("loop at /srv/EIO"), { code: "ELOOP" }),
+    ),
+    false,
+  );
+  assertEquals(hasIoErrorCode(new Error("Permission denied: /a/EPERM")), false);
+  assertEquals(hasIoErrorCode(null), false);
 });

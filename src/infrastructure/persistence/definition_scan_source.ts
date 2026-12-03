@@ -34,7 +34,7 @@ import {
   type DefinitionFileParse,
   parseDefinitionText,
 } from "./definition_file_parse.ts";
-import { isIoError } from "./io_errors.ts";
+import { hasIoErrorCode } from "./io_errors.ts";
 import { swampMarkerPath } from "./paths.ts";
 import { assertSafePath, PathTraversalError } from "./safe_path.ts";
 import { sortDirEntriesByName } from "./sorted_dir_entries.ts";
@@ -46,14 +46,17 @@ export interface DefinitionScanLimits {
   /** directory entries of any kind, so folders of non-YAML files are bounded too */
   readonly maxEntries: number;
   readonly maxFileBytes: number;
+  /** bytes read across the workspace, which bounds what its summaries hold */
+  readonly maxTotalBytes: number;
 }
 
-// placeholders until phase 1 measures a realistic multi-workspace setup
+// placeholders, not yet measured
 export const DEFAULT_DEFINITION_SCAN_LIMITS: DefinitionScanLimits = {
   maxDepth: 16,
   maxFiles: 10_000,
   maxEntries: 50_000,
   maxFileBytes: 1024 * 1024,
+  maxTotalBytes: 64 * 1024 * 1024,
 };
 
 export interface DefinitionFileListing {
@@ -71,7 +74,8 @@ export type DefinitionListing =
 
 /**
  * walks .yaml files and file links in sorted depth-first order, never into a
- * linked folder, and stops at the first limit crossed; fs errors are raised
+ * linked folder, and stops at the first limit crossed; fs errors other than a
+ * vanished folder are raised
  */
 export async function listDefinitionFiles(
   modelsDir: string,
@@ -130,7 +134,7 @@ async function readBoundedText(
   path: string,
   boundary: string,
   maxBytes: number,
-): Promise<string | undefined> {
+): Promise<Uint8Array | undefined> {
   try {
     // checked at read time, so a file or folder swapped for a link after the
     // listing is refused; a swap between this check and the open is not,
@@ -150,14 +154,9 @@ async function readBoundedText(
     }
     // grown since the stat: the size check no longer holds
     if (filled > opened.size) return undefined;
-    return new TextDecoder().decode(buffer.subarray(0, filled));
+    return buffer.subarray(0, filled);
   } catch (error) {
-    // their messages carry the path, which isIoError would match on
-    if (
-      error instanceof PathTraversalError ||
-      error instanceof Deno.errors.NotFound
-    ) return undefined;
-    if (isIoError(error)) throw error;
+    if (hasIoErrorCode(error)) throw error;
     return undefined;
   }
 }
@@ -170,12 +169,19 @@ export async function readListedDefinition(
   file: DefinitionFileListing,
   boundary: string,
   maxBytes: number,
-): Promise<DefinitionFileParse> {
-  const text = await readBoundedText(file.path, boundary, maxBytes);
-  if (text === undefined) {
-    return { kind: "broken", error: new Error(`Unreadable: ${file.path}`) };
+): Promise<{ parse: DefinitionFileParse; bytes: number }> {
+  const bytes = await readBoundedText(file.path, boundary, maxBytes);
+  if (bytes === undefined) {
+    return {
+      parse: { kind: "broken", error: new Error(`Unreadable: ${file.path}`) },
+      bytes: 0,
+    };
   }
-  return parseDefinitionText(text, file.pathSegments);
+  const text = new TextDecoder().decode(bytes);
+  return {
+    parse: parseDefinitionText(text, file.pathSegments),
+    bytes: bytes.length,
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -186,15 +192,15 @@ async function readMarker(
   realFolder: string,
   maxBytes: number,
 ): Promise<"repo" | "not_a_repo" | "managed_config"> {
-  const text = await readBoundedText(
+  const bytes = await readBoundedText(
     swampMarkerPath(realFolder),
     realFolder,
     maxBytes,
   );
-  if (text === undefined) return "not_a_repo";
+  if (bytes === undefined) return "not_a_repo";
   let marker: unknown;
   try {
-    marker = parseYaml(text);
+    marker = parseYaml(new TextDecoder().decode(bytes));
   } catch {
     return "not_a_repo";
   }
@@ -233,8 +239,12 @@ export class DefinitionScanSource implements WorkspaceBehaviorSource {
       realFolder = await Deno.realPath(resolve(workspace.folder));
       if (!(await Deno.stat(realFolder)).isDirectory) return skip("not_a_repo");
     } catch (error) {
+      // a file where a parent folder should be also means the folder is gone
       return skip(
-        error instanceof Deno.errors.NotFound ? "missing" : "unreadable",
+        error instanceof Deno.errors.NotFound ||
+          error instanceof Deno.errors.NotADirectory
+          ? "missing"
+          : "unreadable",
       );
     }
 
@@ -258,12 +268,20 @@ export class DefinitionScanSource implements WorkspaceBehaviorSource {
       };
       const summaries: BehaviorSummary[] = [];
       let brokenFiles = 0;
+      let bytesRead = 0;
       for (const file of listing.files) {
-        const parsed = await readListedDefinition(
+        const { parse: parsed, bytes } = await readListedDefinition(
           file,
           realFolder,
           this.#limits.maxFileBytes,
         );
+        bytesRead += bytes;
+        if (bytesRead > this.#limits.maxTotalBytes) {
+          return skip("too_large", {
+            name: "bytes",
+            value: this.#limits.maxTotalBytes,
+          });
+        }
         if (parsed.kind === "broken") {
           brokenFiles++;
           continue;

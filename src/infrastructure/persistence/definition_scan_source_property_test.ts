@@ -96,6 +96,7 @@ Deno.test("DefinitionScanSource: a workspace under every limit returns each vali
             maxFiles,
             maxEntries,
             maxFileBytes: 1024,
+            maxTotalBytes: 1024 * 1024,
           }).summaries({ name: "w", folder: dir });
 
           const crossed = [

@@ -26,7 +26,7 @@ export type WorkspaceSkipReason =
   | "unreadable"
   | "too_large";
 
-export type WorkspaceScanLimitName = "depth" | "files" | "entries";
+export type WorkspaceScanLimitName = "depth" | "files" | "entries" | "bytes";
 
 export interface WorkspaceScanLimit {
   readonly name: WorkspaceScanLimitName;
