@@ -439,10 +439,6 @@ const GROUP_STEP_INDEX = "idx_catalog_group_step_version";
 // replaying a name's history costs the square of its versions.
 const STEP_LATEST_FLAG_INDEX = "idx_catalog_group_step_latest_version";
 
-function groupWhere(alias: string): string {
-  return `${alias}.namespace = ? AND ${alias}.type_normalized = ? AND ${alias}.model_id = ? AND ${alias}.data_name = ? AND ${alias}.is_pending = 0`;
-}
-
 /**
  * is_latest goes on the highest version; a model-method row (empty step_name)
  * is step-latest only as the highest; a step row is step-latest as its step's
@@ -2820,9 +2816,9 @@ export class CatalogStore {
   }
 
   /**
-   * runs in SQL from the primary key and GROUP_STEP_INDEX, so no row is read
-   * into JS, as reading the whole group per removal made replays slow; a test
-   * holds it to computeLatestFlags
+   * reads only the name's maxima and its flagged rows, so a removal costs the
+   * same however many versions the name holds; a test holds it to the old
+   * whole-name SQL and to computeLatestFlags
    */
   private recomputeGroupFlags(
     namespace: string,
