@@ -181,7 +181,10 @@ export async function buildV3Target(
   }
   const others = new Map<string, V2ManifestEntry[]>();
   for (const entry of input.manifest.moved()) {
-    if (entry.moved!.kind.startsWith("data_")) continue;
+    if (
+      entry.moved!.kind.startsWith("data_") ||
+      entry.moved!.kind === "control_plane"
+    ) continue;
     const partition = entry.moved!.partition;
     if (partition === undefined) {
       throw new MigrationBuildError(`${entry.path} has no v3 partition`);

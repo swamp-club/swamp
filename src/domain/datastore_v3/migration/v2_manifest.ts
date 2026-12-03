@@ -40,6 +40,9 @@ export const V2_MOVED_KINDS = [
   "config_workflow",
   "config_vault",
   "lockfile",
+  // serve's control plane: copied file by file into the target's _control,
+  // never committed, so it has no partition
+  "control_plane",
 ] as const;
 
 export type V2MovedKind = typeof V2_MOVED_KINDS[number];
@@ -149,6 +152,12 @@ export function classifyV2Path(path: string): V2Classification {
   const segments = path.split("/");
   const top = segments[0];
   const base = segments[segments.length - 1];
+  if (top === CONTROL_PLANE_DIR) {
+    if (base.endsWith(".tmp")) return excluded("temp");
+    return segments.length >= 2
+      ? moved("control_plane")
+      : excluded("unrecognised");
+  }
   if (isRepoLocalStreamSubdir(top)) return excluded("stream_directory");
   if ((ALWAYS_LOCAL_SUBDIRS as readonly string[]).includes(top)) {
     return excluded("always_local");
@@ -422,4 +431,130 @@ function assertEntry(entry: V2ManifestEntry): void {
       [entry.path],
     );
   }
+}
+
+export const CONTROL_PLANE_DIR = "_control";
+
+/** a name at the v2 datastore's root: walked, or left in place for a reason */
+export type V2RootEntry =
+  | { readonly kind: "walked" }
+  | {
+    readonly kind: "excluded";
+    readonly reason: V2ExclusionReason;
+    readonly detail: string;
+  };
+
+const STAYS_IN_CHECKOUT = "stays in the checkout, where v3 reads it too";
+const ROOT_EXCLUSIONS: Readonly<Record<string, V2RootEntry>> = {
+  ".datastore.lock": {
+    kind: "excluded",
+    reason: "lock",
+    detail: "v2's global lock",
+  },
+  "datastore-format.json": {
+    kind: "excluded",
+    reason: "catalog",
+    detail: "the v2 format marker",
+  },
+  "run_tracker.db": {
+    kind: "excluded",
+    reason: "always_local",
+    detail: STAYS_IN_CHECKOUT,
+  },
+  "run_tracker.db-wal": {
+    kind: "excluded",
+    reason: "always_local",
+    detail: STAYS_IN_CHECKOUT,
+  },
+  "run_tracker.db-shm": {
+    kind: "excluded",
+    reason: "always_local",
+    detail: STAYS_IN_CHECKOUT,
+  },
+  "_extension_catalog.db": {
+    kind: "excluded",
+    reason: "catalog",
+    detail: "rebuilt from installed extensions",
+  },
+  "_extension_catalog.db-wal": {
+    kind: "excluded",
+    reason: "catalog",
+    detail: "rebuilt from installed extensions",
+  },
+  "_extension_catalog.db-shm": {
+    kind: "excluded",
+    reason: "catalog",
+    detail: "rebuilt from installed extensions",
+  },
+  "_read_model_v3": {
+    kind: "excluded",
+    reason: "catalog",
+    detail: "a v3 read model, rebuilt from the log",
+  },
+  "_catalog_v3.db": {
+    kind: "excluded",
+    reason: "catalog",
+    detail: "a v3 catalog, rebuilt from the log",
+  },
+  "deno-runner": {
+    kind: "excluded",
+    reason: "always_local",
+    detail: "an extension's own cached runtime; " + STAYS_IN_CHECKOUT,
+  },
+  "migrate-v3": {
+    kind: "excluded",
+    reason: "always_local",
+    detail: "this migration's own run records",
+  },
+};
+
+/** swamp's own local directories at a checkout's .swamp root */
+const LOCAL_ROOT_DIRS = [
+  "pulled-extensions",
+  "webhook-bundles",
+  "audit-wal",
+  "app-dev",
+  "definitions",
+  "workflows",
+  "vault",
+  "inputs",
+  "inputs-evaluated",
+  "resources",
+  "datastore-bundles",
+  "cache",
+  "start",
+  "pre-v3-records",
+  "managed-config-lockfile-unpublished",
+  "repos",
+  "deno",
+  "deno-cache",
+  "source",
+  "log",
+  "workspaces",
+  "litestream",
+  "worker-daemon-cache",
+  "lock-queues",
+];
+
+/**
+ * one table for the walk and the verifier; undefined is a name no rule
+ * covers, which refuses the migration
+ */
+export function classifyV2RootName(
+  name: string,
+  walked: readonly string[],
+): V2RootEntry | undefined {
+  if (walked.includes(name) || name === CONTROL_PLANE_DIR) {
+    return { kind: "walked" };
+  }
+  const known = ROOT_EXCLUSIONS[name];
+  if (known !== undefined) return known;
+  if (LOCAL_ROOT_DIRS.includes(name)) {
+    return {
+      kind: "excluded",
+      reason: "always_local",
+      detail: STAYS_IN_CHECKOUT,
+    };
+  }
+  return undefined;
 }

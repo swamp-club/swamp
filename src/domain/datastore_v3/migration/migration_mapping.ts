@@ -98,7 +98,10 @@ function text(
 
 /** the record's v3 home; non-data kinds only, data moves by name */
 export function v2RecordTarget(
-  kind: Exclude<V2MovedKind, "data_raw" | "data_metadata" | "data_latest">,
+  kind: Exclude<
+    V2MovedKind,
+    "data_raw" | "data_metadata" | "data_latest" | "control_plane"
+  >,
   path: string,
   bytes: Uint8Array,
 ): V2RecordTarget {

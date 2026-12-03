@@ -24,6 +24,7 @@ import { DEFAULT_DATASTORE_SUBDIRS } from "../../../domain/datastore/datastore_c
 import { PartitionKey } from "../../../domain/datastore_v3/partition_key.ts";
 import { RecordKey } from "../../../domain/datastore_v3/record_key.ts";
 import {
+  CONTROL_PLANE_DIR,
   V2Manifest,
   type V2ManifestCounts,
 } from "../../../domain/datastore_v3/migration/v2_manifest.ts";
@@ -37,6 +38,7 @@ import {
 import { SqliteCommitStore } from "../sqlite_commit_store.ts";
 import { readModelStateDir } from "../record_path_guard.ts";
 import { walkV2Datastore } from "./v2_filesystem_source.ts";
+import { sha256Hex } from "../../persistence/config_staging.ts";
 import { verifyMigration } from "./migration_verify.ts";
 import { ChunkStore } from "../../../domain/datastore_v3/chunk_store.ts";
 import { FileSystemStorage } from "../../persistence/fs_datastore_storage.ts";
@@ -136,6 +138,8 @@ export interface CutoverReport {
   readonly versions: number;
   readonly records: number;
   readonly changedSinceRehearsal: number;
+  /** serve's control plane files copied into the target's _control */
+  readonly controlPlaneFiles: number;
   readonly freezeMs: number;
   readonly targetPath: string;
 }
@@ -226,6 +230,7 @@ async function selfCheck(
   const mismatches: string[] = [];
   try {
     for (const entry of manifest.moved()) {
+      if (entry.moved!.kind === "control_plane") continue;
       const sha = await store.recordSha256(
         "",
         PartitionKey.parse(entry.moved!.partition!),
@@ -339,6 +344,50 @@ async function assertTargetFree(targetPath: string) {
   } catch (error) {
     if (!(error instanceof Deno.errors.NotFound)) throw error;
   }
+}
+
+/**
+ * serve's control plane, copied whole into the target: the target is new, so
+ * its token secrets key is the one copied, as v3's own import would claim it
+ */
+async function copyControlPlane(
+  sources: readonly string[],
+  stagingDir: string,
+): Promise<{ files: number; bytes: number }> {
+  const dest = join(stagingDir, CONTROL_PLANE_DIR);
+  const written = new Map<string, string>();
+  let bytes = 0;
+  for (const source of sources) {
+    if (!(await exists(source))) continue;
+    for await (const file of walkFiles(source)) {
+      if (file.endsWith(".tmp")) continue;
+      const key = file.slice(source.length + 1).split(SEPARATOR).join("/");
+      const content = await Deno.readFile(file);
+      const sha = await sha256Hex(content);
+      const prior = written.get(key);
+      if (prior !== undefined) {
+        if (prior !== sha) {
+          throw new MigrationRefusedError(
+            `The control plane key ${key} differs between ${
+              sources.join(" and ")
+            }. Nothing was changed.`,
+          );
+        }
+        continue;
+      }
+      const to = join(dest, key);
+      await Deno.mkdir(dirname(to), { recursive: true });
+      await Deno.writeFile(to, content, { createNew: true });
+      if (await sha256Hex(await Deno.readFile(to)) !== sha) {
+        throw new MigrationRefusedError(
+          `The copy of control plane key ${key} does not match its source. Nothing was changed.`,
+        );
+      }
+      written.set(key, sha);
+      bytes += content.length;
+    }
+  }
+  return { files: written.size, bytes };
 }
 
 /** builds and verifies a full v3 copy while v2 keeps serving; takes no v2 lock */
@@ -606,6 +655,16 @@ export async function cutOverMigration(
       await built.close();
     }
 
+    const control = await copyControlPlane(
+      [
+        ...new Set([
+          join(setup.v2Root, CONTROL_PLANE_DIR),
+          join(setup.repoDir, ".swamp", CONTROL_PLANE_DIR),
+        ]),
+      ],
+      stagingDir,
+    );
+
     // the first change: the target appears, still without its marker, so no
     // swamp can open it before the guard has passed
     await Deno.remove(join(stagingDir, DATASTORE_FORMAT_MARKER_FILE));
@@ -637,18 +696,30 @@ export async function cutOverMigration(
       directories: DEFAULT_DATASTORE_SUBDIRS,
       signal: options.signal,
     });
-    const changed = movedDiffers(freeze, relist.manifest);
+    // with the checkout layout the control plane is copied, not moved aside, so
+    // it is re-listed where it stays
+    const here = setup.layout === "checkout"
+      ? (await walkV2Datastore(swampDir, {
+        directories: DEFAULT_DATASTORE_SUBDIRS,
+        signal: options.signal,
+      })).manifest
+      : undefined;
+    const changed = here === undefined
+      ? movedDiffers(freeze, relist.manifest, () => true)
+      : [
+        ...movedDiffers(freeze, relist.manifest, (kind) => !isControl(kind)),
+        ...movedDiffers(freeze, here, isControl),
+      ];
     if (changed.length > 0) {
       throw new MigrationRefusedError(
         "v2 changed during the cut-over; it was rolled back.",
         changed,
       );
     }
-    if (setup.layout === "checkout") {
-      const strays = (await walkV2Datastore(swampDir, {
-        directories: DEFAULT_DATASTORE_SUBDIRS,
-        signal: options.signal,
-      })).manifest.moved().map((e) => e.path);
+    if (here !== undefined) {
+      const strays = here.moved()
+        .filter((e) => !isControl(e.moved!.kind))
+        .map((e) => e.path);
       if (strays.length > 0 || await exists(readModelStateDir(setup.repoDir))) {
         throw new MigrationRefusedError(
           "Records were written into the checkout during the cut-over; it was rolled back.",
@@ -688,6 +759,7 @@ export async function cutOverMigration(
       records: builtTarget.records,
       changedSinceRehearsal: delta.added.length + delta.changed.length +
         delta.removed.length,
+      controlPlaneFiles: control.files,
       freezeMs,
       targetPath: setup.targetPath,
     };
@@ -715,9 +787,23 @@ export async function cutOverMigration(
   }
 }
 
-function movedDiffers(freeze: V2Manifest, relist: V2Manifest): string[] {
-  const a = new Map(freeze.moved().map((e) => [e.path, e]));
-  const b = new Map(relist.moved().map((e) => [e.path, e]));
+const isControl = (kind: string) => kind === "control_plane";
+
+function movedDiffers(
+  freeze: V2Manifest,
+  relist: V2Manifest,
+  include: (kind: string) => boolean,
+): string[] {
+  const a = new Map(
+    freeze.moved().filter((e) => include(e.moved!.kind)).map((
+      e,
+    ) => [e.path, e]),
+  );
+  const b = new Map(
+    relist.moved().filter((e) => include(e.moved!.kind)).map((
+      e,
+    ) => [e.path, e]),
+  );
   const out: string[] = [];
   for (const [path, entry] of b) {
     const before = a.get(path);
@@ -742,7 +828,7 @@ async function rollBack(input: {
     // v2 back never lands on top of it
     const strays = (await walkV2Datastore(swampDir, {
       directories: DEFAULT_DATASTORE_SUBDIRS,
-    })).manifest.moved();
+    })).manifest.moved().filter((e) => !isControl(e.moved!.kind));
     const straysDir = join(
       runDirOf(setup.repoDir, setup.runId),
       `strays-${Date.now()}`,

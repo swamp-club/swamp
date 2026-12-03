@@ -32,6 +32,7 @@ import {
 } from "../../../domain/datastore_v3/migration/migration_mapping.ts";
 import {
   classifyV2Path,
+  classifyV2RootName,
   type V2DataCoordinates,
   type V2ExclusionReason,
   V2Manifest,
@@ -73,6 +74,8 @@ export interface V2Walk {
 interface Listed {
   readonly path: string;
   readonly info: Deno.FileInfo;
+  /** a root name left in place: no rule covers it when reason is unrecognised */
+  readonly root?: { reason: V2ExclusionReason; detail: string };
 }
 
 async function* list(
@@ -224,23 +227,43 @@ export async function walkV2Datastore(
   const previous = options.previous;
   const pending = pendingVersions(options.catalogPath);
   const listed: Listed[] = [];
-  for (const dir of options.directories ?? DEFAULT_DATASTORE_SUBDIRS) {
-    for await (const item of list(root, dir, options.signal)) listed.push(item);
+  const walked = options.directories ?? DEFAULT_DATASTORE_SUBDIRS;
+  let rootNames: string[];
+  try {
+    rootNames = (await Array.fromAsync(Deno.readDir(root))).map((e) => e.name)
+      .sort();
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+    rootNames = [];
   }
-  for (const lockName of [".datastore.lock"]) {
-    try {
-      listed.push({
-        path: lockName,
-        info: await Deno.lstat(join(root, lockName)),
-      });
-    } catch (error) {
-      if (!(error instanceof Deno.errors.NotFound)) throw error;
+  // every name at the root is accounted for: walked, left in place with its
+  // reason, or refused
+  for (const name of rootNames) {
+    const entry = classifyV2RootName(name, walked);
+    const info = await Deno.lstat(join(root, name));
+    if (entry?.kind === "walked" && info.isDirectory) {
+      for await (const item of list(root, name, options.signal)) {
+        listed.push(item);
+      }
+      continue;
     }
+    listed.push({
+      path: name,
+      info,
+      root: entry?.kind === "excluded"
+        ? { reason: entry.reason, detail: entry.detail }
+        : {
+          reason: "unrecognised",
+          detail: "a name at the datastore root that no rule covers",
+        },
+    });
   }
 
   const versions = new Map<string, Set<"raw" | "metadata.yaml">>();
-  const classified = listed.map(({ path, info }) => {
-    const c = classifyV2Path(path);
+  const classified = listed.map(({ path, info, root: rootName }) => {
+    const c: ReturnType<typeof classifyV2Path> = rootName !== undefined
+      ? { excluded: rootName }
+      : classifyV2Path(path);
     if ("moved" in c && c.data?.version !== undefined) {
       const files = versions.get(versionKey(c.data)) ?? new Set();
       files.add(c.moved.kind === "data_raw" ? "raw" : "metadata.yaml");
@@ -314,7 +337,9 @@ export async function walkV2Datastore(
               legacyNames.set(versionKey(data), reason);
             }
           }
-        } else if (c.moved.kind === "data_raw") {
+        } else if (
+          c.moved.kind === "data_raw" || c.moved.kind === "control_plane"
+        ) {
           const read = await sha256Of(full);
           sha256 = read.sha256;
           bytesRead += read.bytes;

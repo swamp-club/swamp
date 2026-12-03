@@ -23,6 +23,8 @@ import { join } from "@std/path";
 import { RepoPath } from "../../../domain/repo/repo_path.ts";
 import { DATASTORE_FORMAT_MARKER_FILE } from "../../../domain/datastore/datastore_format.ts";
 import { RepoMarkerRepository } from "../../persistence/repo_marker_repository.ts";
+import { FileSystemControlPlaneStore } from "../../persistence/fs_control_plane_store.ts";
+import { ControlPlaneScheduleStateRepository } from "../../persistence/control_plane_schedule_state_repository.ts";
 import {
   V2_RECORD_STEP_KINDS,
   type V2RecordStep,
@@ -36,6 +38,35 @@ import {
 } from "./migration_runner.ts";
 
 const noOthers = () => Promise.resolve([]);
+
+const CONTROL_KEYS: Record<string, string> = {
+  "federation/link/instances/hub-1.json": '{"hub":"https://hub.example"}',
+  "federation/tokens/peer-a": "token-a",
+  "parked/run-1.json": '{"runId":"run-1"}',
+  "schedule-pauses/wf-1.json": '{"paused":true}',
+  "token-secrets/encryption-key": "key-bytes",
+  "token-secrets/tok-1": "sealed-secret",
+};
+
+/** every key and its bytes, read through the store serve uses */
+async function controlPlaneOf(root: string) {
+  const store = new FileSystemControlPlaneStore(root);
+  const out: Record<string, string> = {};
+  for (
+    const prefix of [
+      "federation/",
+      "parked/",
+      "schedule-pauses/",
+      "schedule-states/",
+      "token-secrets/",
+    ]
+  ) {
+    for (const key of await store.list(prefix)) {
+      out[key] = new TextDecoder().decode((await store.get(key))!);
+    }
+  }
+  return out;
+}
 
 async function withRepo(
   fn: (
@@ -74,6 +105,16 @@ async function withRepo(
     join(store.datastoreRoot, "config/pulled-extensions/x.ts"),
     "export {};",
   );
+  const control = new FileSystemControlPlaneStore(store.datastoreRoot);
+  await new ControlPlaneScheduleStateRepository(control).save({
+    workflowId: "5f1e2d3c-4b5a-4968-8778-695a4b3c2d1e",
+    workflowName: "nightly",
+    lastEvaluatedFireTime: "2026-12-03T00:00:00.000Z",
+    cronExpression: "0 0 * * *",
+  });
+  for (const [key, text] of Object.entries(CONTROL_KEYS)) {
+    await control.put(key, new TextEncoder().encode(text));
+  }
   await fn(store, (runId, target) => ({
     repoDir: store.repoDir,
     v2Root: store.datastoreRoot,
@@ -116,6 +157,17 @@ Deno.test("migration runner: rehearse, cut over, revert and cut over again", asy
       true,
     );
     assertEquals((await datastoreBlock(store.repoDir))?.format, 3);
+    assertEquals(cut.controlPlaneFiles, Object.keys(CONTROL_KEYS).length + 1);
+    assertEquals(
+      await controlPlaneOf(first.targetPath),
+      await controlPlaneOf(store.datastoreRoot),
+    );
+    assertEquals(
+      (await new ControlPlaneScheduleStateRepository(
+        new FileSystemControlPlaneStore(first.targetPath),
+      ).list()).map((state) => state.workflowName),
+      ["nightly"],
+    );
     const run = JSON.parse(
       await Deno.readTextFile(
         join(store.repoDir, ".swamp/migrate-v3/run-1/run.json"),
