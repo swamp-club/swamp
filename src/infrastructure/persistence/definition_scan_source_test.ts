@@ -268,6 +268,28 @@ Deno.test("DefinitionScanSource: a file holding a YAML alias is counted broken, 
   });
 });
 
+Deno.test("DefinitionScanSource: a file with a duplicated key is counted broken, top-level or nested", async () => {
+  await withTempDir(async (dir) => {
+    await makeRepo(dir);
+    await write(join(dir, "models", "t", "a.yaml"), definitionYaml("a"));
+    await write(
+      join(dir, "models", "t", "top.yaml"),
+      definitionYaml("top", "name: again\n"),
+    );
+    await write(
+      join(dir, "models", "t", "nested.yaml"),
+      definitionYaml("nested", "globalArguments:\n  k: 1\n  k: 2\n"),
+    );
+    await write(
+      join(dir, "models", "t", "flow.yaml"),
+      definitionYaml("flow", "globalArguments: {k: 1, k: 2}\n"),
+    );
+    const result = scanned(await scan(dir));
+    assertEquals(result.summaries.map((s) => s.name), ["a"]);
+    assertEquals(result.brokenFiles, 3);
+  });
+});
+
 Deno.test("DefinitionScanSource: a file nested past the parsers' stacks is one broken file, not an unreadable workspace", async () => {
   await withTempDir(async (dir) => {
     await makeRepo(dir);
@@ -726,6 +748,15 @@ Deno.test("DefinitionScanSource: a models/ folder that cannot be listed is skipp
       await Deno.chmod(locked, 0o755).catch(() => {});
     }
   });
+});
+
+Deno.test("DEFAULT_DEFINITION_SCAN_LIMITS: every limit is a positive integer that another limit cannot make unreachable", () => {
+  const defaults = DEFAULT_DEFINITION_SCAN_LIMITS;
+  for (const [name, value] of Object.entries(defaults)) {
+    assert(Number.isInteger(value) && value > 0, `${name} is ${value}`);
+  }
+  assert(defaults.maxEntries >= defaults.maxFiles);
+  assert(defaults.maxTotalBytes >= defaults.maxFileBytes);
 });
 
 Deno.test("DefinitionScanSource: a workspace deeper than the depth limit is skipped whole", async () => {

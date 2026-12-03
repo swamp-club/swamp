@@ -55,9 +55,10 @@ import {
   type WorkspaceRegistryAccess,
 } from "./workspace_store.ts";
 
-// Placeholders, like DEFAULT_DEFINITION_SCAN_LIMITS, until phase 1 measures.
+// chosen from measurements; see Application service in
+// cross-workspace-behavior-search.md
 export const DEFAULT_CROSS_WORKSPACE_SCAN_CONCURRENCY = 4;
-export const DEFAULT_CROSS_WORKSPACE_SCAN_TIMEOUT_MS = 10_000;
+export const DEFAULT_CROSS_WORKSPACE_SCAN_TIMEOUT_MS = 60_000;
 
 /** timed_out is the service's own: no source imposes a timeout */
 export type CrossWorkspaceSkipReason = WorkspaceSkipReason | "timed_out";
