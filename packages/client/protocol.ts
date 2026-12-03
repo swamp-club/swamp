@@ -1858,7 +1858,8 @@ export interface WorkflowGetData {
       task: { type: string; [key: string]: unknown };
     }[];
   }[];
-  path: string;
+  /** Relative to the serve's repo; absent for a file outside it. */
+  path?: string;
   /** With `withDefinition`. Absent from an older serve; never given to an app. */
   definition?: Record<string, unknown>;
 }

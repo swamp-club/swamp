@@ -177,6 +177,7 @@ import { exactRunReference } from "../../libswamp/workflows/run_lookup.ts";
 import {
   createWorkflowId,
   createWorkflowRunId,
+  type WorkflowId,
 } from "../../domain/workflows/workflow_id.ts";
 import {
   isGuardedRunRecord,
@@ -302,6 +303,7 @@ import {
   send,
   sendError,
   sendTraced,
+  servedRepoPath,
   socketAuthority,
   subscribeUntilDetach,
   wasRequestErrored,
@@ -1171,7 +1173,16 @@ export async function handleWorkflowGet(
 
   try {
     const libCtx = handlerLibSwampContext(ctx);
-    const deps = createWorkflowGetDeps(ctx.repoContext.workflowRepo);
+    const repoDeps = createWorkflowGetDeps(ctx.repoContext.workflowRepo);
+    const deps = {
+      ...repoDeps,
+      getWorkflowPath: (id: WorkflowId) => {
+        const path = repoDeps.getWorkflowPath(id);
+        return path === undefined
+          ? undefined
+          : servedRepoPath(ctx.repoDir, path);
+      },
+    };
 
     let result: Record<string, unknown> | undefined;
     await consumeStream(
@@ -1226,16 +1237,23 @@ export async function handleWorkflowHistoryGet(
   const access = await resolveRunAccess(
     ctx.repoContext.workflowRepo,
     async () => {
+      const repoDeps = createWorkflowHistoryGetDeps(
+        ctx.repoDir,
+        ctx.datastoreResolver,
+        ctx.repoContext.workflowRepo,
+        dataReadPolicy(socket, ctx, principal, controller.signal),
+        ctx.repoContext.signalWaits,
+        ctx.repoContext.unreadableContent,
+        ctx.repoContext.takesForwardedRunRecords,
+      );
       const deps = {
-        ...createWorkflowHistoryGetDeps(
-          ctx.repoDir,
-          ctx.datastoreResolver,
-          ctx.repoContext.workflowRepo,
-          dataReadPolicy(socket, ctx, principal, controller.signal),
-          ctx.repoContext.signalWaits,
-          ctx.repoContext.unreadableContent,
-          ctx.repoContext.takesForwardedRunRecords,
-        ),
+        ...repoDeps,
+        getRunPath: (workflowId: WorkflowId, runId: string) => {
+          const path = repoDeps.getRunPath(workflowId, runId);
+          return path === undefined
+            ? undefined
+            : servedRepoPath(ctx.repoDir, path);
+        },
         retentionWatermarks: ctx.repoContext.retentionWatermarks,
       };
       return {

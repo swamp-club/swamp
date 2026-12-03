@@ -36,7 +36,11 @@ import type { SerializedEvent } from "../protocol.ts";
 import { serializeEvent } from "../serializer.ts";
 import { redactingFor } from "./nested_run_redaction.ts";
 import { canonicalResources } from "./resource_resolution.ts";
-import { type ConnectionContext, filterByResources } from "./shared.ts";
+import {
+  type ConnectionContext,
+  filterByResources,
+  servedRepoPath,
+} from "./shared.ts";
 
 const logger = getSwampLogger(["serve", "run-data"]);
 
@@ -225,6 +229,32 @@ export function runStreamFor(
   const redact = redactingFor(ctx, socket, principal);
   return async (event) => {
     const withAttributes = await attributes(event);
-    return redact ? await redact(withAttributes) : withAttributes;
+    return withServedRunPath(
+      ctx.repoDir,
+      redact ? await redact(withAttributes) : withAttributes,
+    );
+  };
+}
+
+/** a run event names its run file as `servedRepoPath` does, or not at all */
+export function withServedRunPath(
+  repoDir: string,
+  event: SerializedEvent,
+): SerializedEvent {
+  const run = event.run;
+  if (typeof run !== "object" || run === null) return event;
+  const path = (run as { path?: unknown }).path;
+  if (typeof path !== "string") return event;
+  const served = servedRepoPath(repoDir, path);
+  return {
+    ...event,
+    run: Object.fromEntries(
+      Object.entries(run).flatMap(([key, value]) =>
+        key !== "path" ? [[key, value]] : served === undefined ? [] : [[
+          key,
+          served,
+        ]]
+      ),
+    ),
   };
 }

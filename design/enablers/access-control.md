@@ -567,7 +567,7 @@ ending and audit are the delegation rules above.
   choose it. The resource is `<issuer>/mcp`. Under a
   forwarded path prefix (a host's workspace other than the root) nothing is
   offered and `/mcp`'s 401 stays a bare `Bearer`. `serve check-config` warns when
-  no trusted host is set.
+  no trusted host is set and serve binds off loopback or trusts a proxy.
 - **Clients.** Only an app on the allowlist, `mcp-oauth.clients` in
   `serve.yaml`, may sign in. There is no default: with no list, or an empty
   one, no app may, and serve says so at startup and at a reload that changes `mcp`

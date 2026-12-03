@@ -112,9 +112,9 @@ whoever may write the workflow and returned only to callers who may read it
 | --- | --- | --- |
 | `health` | `/api/v1/health`'s read (`readHealthFor`) | The health snapshot narrowed to what the token may read |
 | `workflow_search` | `workflow.search` | Readable workflows matching `query`, 50 by default, 200 at most; each with guidance carries `guidance: { description }` |
-| `workflow_get` | `workflow.get` | One readable workflow's definition, with its `guidance` when it has one |
+| `workflow_get` | `workflow.get` | One readable workflow's definition, with its `guidance` when it has one, and its file's `path` within the repo |
 | `workflow_run` | `workflow.run` | The run id, once the run has started |
-| `workflow_run_get` | `workflow.history.get` (`exactRun`) | One run's status, jobs and steps |
+| `workflow_run_get` | `workflow.history.get` (`exactRun`) | One run's status, jobs and steps, without its file's path |
 | `workflow_run_logs` | `workflow.history.logs` | The log's last lines: 200 by default, 1000 and 64 KiB at most |
 | `workflow_run_list` | `workflow.run.search` | Readable runs, 20 by default, 100 at most |
 | `workflow_approval_list` | `workflow.approvals` | Gates waiting for a decision, optionally for one run |

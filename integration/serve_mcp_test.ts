@@ -17,7 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertStringIncludes } from "@std/assert";
+import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import { isAbsolute } from "@std/path";
 import { Ceiling } from "../src/domain/access/ceiling.ts";
 import { Job } from "../src/domain/workflows/job.ts";
 import { Step } from "../src/domain/workflows/step.ts";
@@ -209,6 +210,10 @@ for (const era of ["modern", "legacy"] as const) {
       );
       assertEquals(readable.isError, undefined);
       assertEquals(readable.structuredContent?.name, "deploy");
+      // the workflow file is named within the repo, never by its host path
+      const path = String(readable.structuredContent?.path);
+      assert(path.endsWith(".yaml") && !isAbsolute(path), path);
+      assertEquals(readable.content[0].text.includes(repo.repoDir), false);
 
       const hidden = await resultOf(
         await route.handle(

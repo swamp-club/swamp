@@ -39,7 +39,12 @@ Deno.test("mcpSettingRefusal: mcp stands under token and oauth, and off is never
 });
 
 Deno.test("mcpOAuthHostWarning: warns only for mcp in oauth mode with no trusted host", () => {
-  const base = { mcp: true, authMode: "oauth" };
+  const base = {
+    mcp: true,
+    authMode: "oauth",
+    bindHost: "0.0.0.0",
+    trustProxy: false,
+  };
   assertEquals(mcpOAuthHostWarning(base), MCP_OAUTH_HOST_WARNING);
   assertEquals(
     mcpOAuthHostWarning({ ...base, trustedHosts: "serve.example.com" }),
@@ -47,6 +52,28 @@ Deno.test("mcpOAuthHostWarning: warns only for mcp in oauth mode with no trusted
   );
   assertEquals(mcpOAuthHostWarning({ ...base, mcp: false }), null);
   assertEquals(mcpOAuthHostWarning({ ...base, authMode: "token" }), null);
+});
+
+Deno.test("mcpOAuthHostWarning: a loopback bind without a trusted proxy signs in at a loopback name, so it does not warn", () => {
+  const base = { mcp: true, authMode: "oauth", trustProxy: false };
+  for (const bindHost of ["127.0.0.1", "localhost", "::1", "[::1]"]) {
+    assertEquals(mcpOAuthHostWarning({ ...base, bindHost }), null, bindHost);
+  }
+});
+
+Deno.test("mcpOAuthHostWarning: a trusted proxy or a non-loopback bind still needs a trusted host", () => {
+  const base = { mcp: true, authMode: "oauth" };
+  assertEquals(
+    mcpOAuthHostWarning({ ...base, bindHost: "127.0.0.1", trustProxy: true }),
+    MCP_OAUTH_HOST_WARNING,
+  );
+  for (const bindHost of ["0.0.0.0", "::", "192.168.1.20", "serve.lan"]) {
+    assertEquals(
+      mcpOAuthHostWarning({ ...base, bindHost, trustProxy: false }),
+      MCP_OAUTH_HOST_WARNING,
+      bindHost,
+    );
+  }
 });
 
 Deno.test("mcpOAuthClientWarnings: an empty list in oauth mode, and each * outside loopback", () => {
