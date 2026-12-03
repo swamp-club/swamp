@@ -116,9 +116,9 @@ filters of one kind:
 
 A port, `WorkspaceBehaviorSource`
 (`src/domain/models/workspace_behavior_source.ts`), gives
-`summaries(workspace)`: either the workspace's summaries with a count of
-its broken files, or a skip with a reason. It never throws for a workspace it
-cannot read. Two adapters implement it.
+`summaries(workspace)`: either the workspace's summaries with a count of its
+broken files, or a skip with a reason. It never throws for a workspace it cannot
+read. Two adapters implement it.
 
 **`DefinitionScanSource`** walks the workspace's definitions live. It reads
 `models/` and leaves out auto-definitions, as today's search does. It can't use
@@ -131,11 +131,11 @@ Each file it lists is parsed by `parseDefinitionText`
 (`definition_file_parse.ts`), which `readDefinitionEntry` also calls, so a
 definition reads the same in both places. Each definition's type is its declared
 `type` field, or its folder path when that is missing. The parse returns a
-broken file as a value, which the scan counts and `readDefinitionEntry` logs.
-It lives in its own module because the import closure of
+broken file as a value, which the scan counts and `readDefinitionEntry` logs. It
+lives in its own module because the import closure of
 `yaml_definition_repository.ts` reaches the extension auto-resolver and the
-model registry, which a scan must never load. Listing (`listDefinitionFiles`)
-is separate from parsing, so the live scan and the index share it.
+model registry, which a scan must never load. Listing (`listDefinitionFiles`) is
+separate from parsing, so the live scan and the index share it.
 
 The scan leaves `methods` unset in each summary. The application service fills
 it for built-in types.
@@ -153,16 +153,16 @@ nothing else from it:
   datastore type may itself be an extension.
 - It follows the existing symlink rule, checked for every file when it is read
   rather than trusted from the listing. A file whose path leaves the repo,
-  through a link on the file or on a folder above it, fails `assertSafePath`
-  and is counted with the broken files, with no warning per file. A swap
-  between that check and the open is still possible, because Deno cannot open
-  a file without following links. A `models/` link that leaves the repo skips
-  the workspace as `unreadable`. Symlinked folders are not descended.
+  through a link on the file or on a folder above it, fails `assertSafePath` and
+  is counted with the broken files, with no warning per file. A swap between
+  that check and the open is still possible, because Deno cannot open a file
+  without following links. A `models/` link that leaves the repo skips the
+  workspace as `unreadable`. Symlinked folders are not descended.
 - It sorts I/O errors by their `code` alone (`hasIoErrorCode`), never by the
   message, which carries a path that may name an error code.
-- It counts a file holding any YAML alias with the broken files. Zod
-  revalidates every shared object an alias makes, so aliases nested under a
-  recursive schema such as `inputs` cost exponential time in a small file.
+- It counts a file holding any YAML alias with the broken files. Zod revalidates
+  every shared object an alias makes, so aliases nested under a recursive schema
+  such as `inputs` cost exponential time in a small file.
 - It stats every file it reads, `.swamp.yaml` included, and opens it only when
   it is a regular file within the size limit, because opening a FIFO blocks.
 - It escapes control characters (`escapeControlCharacters`) in every name,
@@ -178,9 +178,8 @@ check `resolveManagedConfigPaths` uses to choose the definitions folder:
 `managedConfig` is set only when it is the boolean `true`. A string such as
 `"true"` or an `${{ env.… }}` expression leaves definitions in `models/`, so the
 scan reads them. `resolveManagedConfig` reads strings more loosely, but only to
-gate vault expressions. The scan parses `.swamp.yaml` itself rather than
-through `RepoMarkerRepository`, which warns and refuses on keys a scan does not
-need.
+gate vault expressions. The scan parses `.swamp.yaml` itself rather than through
+`RepoMarkerRepository`, which warns and refuses on keys a scan does not need.
 
 ### Limits
 
@@ -189,15 +188,14 @@ the folder depth under `models/`, the number of definition files, the number of
 directory entries of any kind (so a folder of non-YAML files is bounded too),
 the size of one YAML file, checked by stat before it is read, and the bytes of
 definition files read across the workspace, which bounds what its summaries
-hold. Phase 1 sets
-their values from its measurements; until then
+hold. Phase 1 sets their values from its measurements; until then
 `DEFAULT_DEFINITION_SCAN_LIMITS` holds placeholders.
 
 A workspace over the depth, file, entry or total byte limit is skipped whole
-with reason
-`too_large`. The skip names the workspace and the limit. A partial result would
-look complete, so none is returned. `--workspace <name>` is held to the same
-limits. A single file over the size limit is counted with the broken files.
+with reason `too_large`. The skip names the workspace and the limit. A partial
+result would look complete, so none is returned. `--workspace <name>` is held to
+the same limits. A single file over the size limit is counted with the broken
+files.
 
 ### Skips and errors
 

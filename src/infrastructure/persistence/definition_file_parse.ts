@@ -29,7 +29,6 @@ export type DefinitionFileParse =
   | { kind: "empty" }
   | { kind: "broken"; error: unknown };
 
-/** the type is the declared `type` field, else the folder path under models/ */
 export function parseDefinitionText(
   text: string,
   pathSegments: readonly string[],

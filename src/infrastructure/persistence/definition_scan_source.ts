@@ -74,9 +74,9 @@ export type DefinitionListing =
   | { readonly kind: "too_large"; readonly limit: WorkspaceScanLimit };
 
 /**
- * walks .yaml files and file links in sorted depth-first order, never into a
- * linked folder, and stops at the first limit crossed; fs errors other than a
- * vanished folder are raised
+ * walks .yaml files and links named .yaml in sorted depth-first order, never
+ * into a linked folder, and stops at the first limit crossed; fs errors other
+ * than a vanished folder are raised
  */
 export async function listDefinitionFiles(
   modelsDir: string,
@@ -137,9 +137,9 @@ async function readBoundedText(
   maxBytes: number,
 ): Promise<Uint8Array | undefined> {
   try {
-    // checked at read time, so a file or folder swapped for a link after the
-    // listing is refused; a swap between this check and the open is not,
-    // since Deno cannot open without following links
+    // checked at read time, so a link leaving the workspace swapped in after
+    // the listing is refused; one swapped in between this check and the open
+    // is not, since Deno cannot open without following links
     await assertSafePath(path, boundary);
     const info = await Deno.stat(path);
     if (!info.isFile || info.size > maxBytes) return undefined;
