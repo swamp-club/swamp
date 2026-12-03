@@ -26,7 +26,7 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { join } from "@std/path";
 import { denoProjectArgs } from "../src/domain/models/bundle.ts";
-import { SHARED_SWAMP_DENO_CACHE } from "./test_helpers.ts";
+import { SHARED_SWAMP_DENO_CACHE, warmSharedEsbuild } from "./test_helpers.ts";
 
 const ENV = {
   DENO_DIR: SHARED_SWAMP_DENO_CACHE,
@@ -38,6 +38,7 @@ const EVIL_MARKER = "consumer-config-reached-pulled-source";
 async function withConsumerRepo(
   fn: (repoDir: string, source: string) => Promise<void>,
 ): Promise<void> {
+  await warmSharedEsbuild();
   const repoDir = await Deno.realPath(
     await Deno.makeTempDir({ prefix: "swamp-pulled-no-config-" }),
   );
