@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { join } from "@std/path";
-import { UserError } from "../../../domain/errors.ts";
+import { markErrorPaths, UserError } from "../../../domain/errors.ts";
 import { ChunkStore } from "../../../domain/datastore_v3/chunk_store.ts";
 import type {
   AfterSwitch,
@@ -99,8 +99,11 @@ export async function verifySwitchedMigration(
     run = JSON.parse(await Deno.readTextFile(join(runDir, "run.json")));
   } catch (error) {
     if (error instanceof Deno.errors.NotFound) {
-      throw new UserError(
-        `There is no migration run ${runId} in ${repoDir}. Pass the --run the cut-over used.`,
+      throw markErrorPaths(
+        new UserError(
+          `There is no migration run ${runId} in ${repoDir}. Pass the --run the cut-over used.`,
+        ),
+        [repoDir],
       );
     }
     throw error;

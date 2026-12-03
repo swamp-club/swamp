@@ -150,6 +150,7 @@ function isV3File(rel: string): boolean {
 /** The production imports of v3 code from outside it. */
 const PINNED_V3_IMPORTERS: readonly string[] = [
   // migrate-v3 builds a v3 datastore from a v2 one; it runs only when invoked
+  "src/cli/commands/datastore_migrate_v3.ts -> src/infrastructure/datastore_v3/migration/migration_post_verify.ts",
   "src/cli/commands/datastore_migrate_v3.ts -> src/infrastructure/datastore_v3/migration/migration_runner.ts",
   // swamp-club#3250, the shared typed staging route: type-only imports of
   // `TypedChange`, which a repository's builder returns and the commit-log
@@ -672,6 +673,8 @@ const PINNED_FS_STORAGE_IMPORTERS: readonly string[] = [
   "src/infrastructure/datastore_v3/serve_datastore_storage.ts -> src/infrastructure/persistence/fs_datastore_storage.ts",
   // migrate-v3 builds a filesystem v3 datastore in a staging directory and
   // verifies its chunks there before it is installed
+  // and verify reads the switched filesystem datastore's chunks the same way
+  "src/infrastructure/datastore_v3/migration/migration_post_verify.ts -> src/infrastructure/persistence/fs_datastore_storage.ts",
   "src/infrastructure/datastore_v3/migration/migration_runner.ts -> src/infrastructure/persistence/fs_datastore_storage.ts",
   "src/infrastructure/datastore_v3/migration/v3_target_builder.ts -> src/infrastructure/persistence/fs_datastore_storage.ts",
 ];
@@ -1158,6 +1161,9 @@ const PINNED_COMMITS_DB_NAMERS: readonly string[] = [
   // datastore's root commits.db to tell a v3 datastore whose marker a
   // crash lost from a v2 one; persistence may not import v3_datastore.ts.
   "src/infrastructure/persistence/datastore_format_guard.ts",
+  // migrate-v3 verify reads the switched datastore's own log, which no
+  // checkout copy stands in for
+  "src/infrastructure/datastore_v3/migration/migration_post_verify.ts",
   // a staging datastore migrate-v3 builds: no checkout copy of it exists
   "src/infrastructure/datastore_v3/migration/v3_target_builder.ts",
 ];
