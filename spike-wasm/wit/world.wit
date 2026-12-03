@@ -1,0 +1,22 @@
+package swamp:extension@0.1.0;
+
+/// Host-provided capabilities. The guest has no ambient fs/env; everything
+/// it can touch outside its own memory comes through these imports.
+interface host {
+  enum level { debug, info, warning, error }
+  log: func(level: level, msg: string);
+  /// Persist one resource; returns the stored instance name (data handle).
+  write-resource: func(spec: string, name: string, json: string) -> result<string, string>;
+  /// Vault / secret lookup mediated by the host (replaces Deno.env reads).
+  vault-get: func(key: string) -> option<string>;
+}
+
+/// A swamp extension component.
+world extension {
+  import host;
+  // Outbound HTTP: guests import wasi:http/outgoing-handler themselves (StarlingMonkey fetch, Rust wstd); host allow-lists it.
+  /// JSON: { type, version, globalArguments(JSON Schema), methods{name:{description,arguments}} }
+  export describe: func() -> string;
+  /// args-json: { globalArgs: {...}, args: {...} } -> JSON { dataHandles: [...] }
+  export execute: func(method: string, args-json: string) -> result<string, string>;
+}
