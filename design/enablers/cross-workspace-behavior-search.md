@@ -184,8 +184,9 @@ need.
 An imported workspace is untrusted input, so each scan has limits. These are
 the folder depth under `models/`, the number of definition files, the number of
 directory entries of any kind (so a folder of non-YAML files is bounded too),
-the size of one YAML file, checked by stat before it is read, and the bytes
-read across the workspace, which bounds what its summaries hold. Phase 1 sets
+the size of one YAML file, checked by stat before it is read, and the bytes of
+definition files read across the workspace, which bounds what its summaries
+hold. Phase 1 sets
 their values from its measurements; until then
 `DEFAULT_DEFINITION_SCAN_LIMITS` holds placeholders.
 

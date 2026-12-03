@@ -46,7 +46,7 @@ export interface DefinitionScanLimits {
   /** directory entries of any kind, so folders of non-YAML files are bounded too */
   readonly maxEntries: number;
   readonly maxFileBytes: number;
-  /** bytes read across the workspace, which bounds what its summaries hold */
+  /** definition bytes read in one workspace, bounding what summaries hold */
   readonly maxTotalBytes: number;
 }
 
@@ -173,7 +173,10 @@ export async function readListedDefinition(
   const bytes = await readBoundedText(file.path, boundary, maxBytes);
   if (bytes === undefined) {
     return {
-      parse: { kind: "broken", error: new Error(`Unreadable: ${file.path}`) },
+      parse: {
+        kind: "broken",
+        error: new Error("not a regular file within the size limit"),
+      },
       bytes: 0,
     };
   }
