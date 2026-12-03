@@ -261,6 +261,28 @@ Deno.test("DefinitionScanSource: a .yaml link to a folder is counted broken befo
   });
 });
 
+Deno.test("DefinitionScanSource: a broken link whose path names an I/O error code is still one broken file", async () => {
+  await withTempDir(async (dir) => {
+    const repo = join(dir, "EPERM-repo");
+    await makeRepo(repo);
+    await write(join(repo, "models", "t", "a.yaml"), definitionYaml("a"));
+    await write(join(dir, "EACCES", "outside.yaml"), definitionYaml("outside"));
+    await Deno.symlink(
+      join(repo, "models", "gone.yaml"),
+      join(repo, "models", "t", "EIO.yaml"),
+      { type: "file" },
+    );
+    await Deno.symlink(
+      join(dir, "EACCES", "outside.yaml"),
+      join(repo, "models", "t", "escape.yaml"),
+      { type: "file" },
+    );
+    const result = scanned(await scan(repo));
+    assertEquals(result.summaries.map((s) => s.name), ["a"]);
+    assertEquals(result.brokenFiles, 2);
+  });
+});
+
 Deno.test("DefinitionScanSource: a dangling file link is counted broken", async () => {
   await withTempDir(async (dir) => {
     await makeRepo(dir);
@@ -362,7 +384,7 @@ Deno.test("DefinitionScanSource: a .swamp.yaml link leaving the workspace is ski
 
 Deno.test("DefinitionScanSource: managedConfig set to true or an expression is skipped as managed_config", async () => {
   for (
-    const value of ["true", "'${{ env.SWAMP_MANAGED }}'", "'false'"]
+    const value of ["true", "'TRUE'", "'1'", "1", "'${{ env.SWAMP_MANAGED }}'"]
   ) {
     await withTempDir(async (dir) => {
       await makeRepo(
@@ -377,9 +399,14 @@ Deno.test("DefinitionScanSource: managedConfig set to true or an expression is s
   }
 });
 
-Deno.test("DefinitionScanSource: managedConfig false or absent reads models/", async () => {
+Deno.test("DefinitionScanSource: managedConfig false, a literal other than true or 1, or absent reads models/", async () => {
   for (
-    const datastore of ["  managedConfig: false\n", "  type: filesystem\n"]
+    const datastore of [
+      "  managedConfig: false\n",
+      "  managedConfig: 'false'\n",
+      "  managedConfig: 'no'\n",
+      "  type: filesystem\n",
+    ]
   ) {
     await withTempDir(async (dir) => {
       await makeRepo(dir, `swampVersion: '1'\ndatastore:\n${datastore}`);

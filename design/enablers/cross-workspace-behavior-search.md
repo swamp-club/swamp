@@ -164,10 +164,11 @@ definitions in the datastore's config folder. A repository built on such a
 folder without opening its repo context reads an empty `models/` and finds
 nothing, because `resolveEffectiveDefinitionsDir` reads a registry that only an
 open repo context fills. Phase 1 therefore skips these workspaces with reason
-`managed_config` and never returns an empty result for them. Any value other
-than `false` counts as set, including an `${{ env.… }}` expression, which the
-scan may not resolve. The scan parses `.swamp.yaml` itself rather than through
-`RepoMarkerRepository`, which warns and refuses on keys a scan does not need.
+`managed_config` and never returns an empty result for them. A literal is read
+as swamp reads it: `true`, `"true"` or `"1"` is set. An `${{ env.… }}`
+expression counts as set, because the scan may not resolve it. The scan parses
+`.swamp.yaml` itself rather than through `RepoMarkerRepository`, which warns
+and refuses on keys a scan does not need.
 
 ### Limits
 

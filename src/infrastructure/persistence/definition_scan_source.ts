@@ -148,6 +148,11 @@ async function readBoundedText(
     if (filled > opened.size) return undefined;
     return new TextDecoder().decode(buffer.subarray(0, filled));
   } catch (error) {
+    // their messages carry the path, which isIoError would match on
+    if (
+      error instanceof PathTraversalError ||
+      error instanceof Deno.errors.NotFound
+    ) return undefined;
     if (isIoError(error)) throw error;
     return undefined;
   }
@@ -180,11 +185,18 @@ async function readMarker(
   if (!isRecord(marker)) return "not_a_repo";
   const datastore = marker.datastore;
   if (!isRecord(datastore)) return "repo";
-  const managed = datastore.managedConfig;
-  // an expression string would need the resolver, so it is never guessed false
-  return managed === undefined || managed === null || managed === false
-    ? "repo"
-    : "managed_config";
+  return isManagedConfig(datastore.managedConfig) ? "managed_config" : "repo";
+}
+
+/** as resolveManagedConfig reads a literal: true, "true" or "1" */
+function isManagedConfig(value: unknown): boolean {
+  if (value === undefined || value === null || typeof value === "boolean") {
+    return value === true;
+  }
+  const text = String(value);
+  // an expression needs the resolver, which a scan never runs
+  if (text.includes("${{")) return true;
+  return text.toLowerCase() === "true" || text === "1";
 }
 
 /**
