@@ -117,7 +117,7 @@ Write in plain English:
 | [serve-workspaces](./surfaces/serve-workspaces.md) | Partly built: one host, a serve per workspace   |
 | [workspace-promotion](./surfaces/workspace-promotion.md) | Partly built: sending a workspace to a host |
 | [serve-via-host](./surfaces/serve-via-host.md) | Planned: `swamp serve --via-host`, stage 1 of every serve under a host |
-| [mcp](./surfaces/mcp.md)                         | Serve's `/mcp`: opt-in, bearer tokens, read-only tools |
+| [mcp](./surfaces/mcp.md)                         | Serve's `/mcp`: opt-in, serve tokens or OAuth sign-in, workflow tools |
 
 ## Reading order for a new engineer
 

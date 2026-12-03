@@ -49,10 +49,25 @@ type Era = "modern" | "legacy";
 
 const CLIENT = "integration:mcp-claude";
 
-const PEOPLE: Record<string, string> = {
-  caller: `user:${CALLER.id}`,
-  reader: "user:reader",
-  nobody: "user:nobody",
+const MINTED = "direct:token";
+
+interface TokenHolder {
+  principalId: string;
+  client: string;
+  collectives: string[];
+}
+
+const PEOPLE: Record<string, TokenHolder> = {
+  caller: { principalId: `user:${CALLER.id}`, client: CLIENT, collectives: [] },
+  reader: { principalId: "user:reader", client: CLIENT, collectives: [] },
+  nobody: { principalId: "user:nobody", client: CLIENT, collectives: [] },
+  // the caller's own minted token, which carries no collectives
+  minted: { principalId: `user:${CALLER.id}`, client: MINTED, collectives: [] },
+  member: {
+    principalId: `user:${CALLER.id}`,
+    client: CLIENT,
+    collectives: ["acme"],
+  },
 };
 
 const EVERY_ACTION = grant({
@@ -67,15 +82,18 @@ const READER = grant({
 });
 
 function tokenOf(name: string): ServerTokenAuthResult {
+  const holder = PEOPLE[name];
   return {
     ok: true,
-    principalId: PEOPLE[name],
-    collectives: [],
+    principalId: holder.principalId,
+    collectives: holder.collectives,
     groups: [],
     tokenName: name,
     tokenCreatedAt: "2026-11-01T00:00:00.000Z",
-    client: CLIENT,
-    delegation: testDelegationOf(CLIENT),
+    client: holder.client,
+    ...(holder.client === MINTED
+      ? {}
+      : { delegation: testDelegationOf(holder.client) }),
   } as ServerTokenAuthResult;
 }
 
@@ -530,4 +548,168 @@ test("an MCP client's ceiling that leaves out run, approve and signal blocks the
       await settled(open).catch(() => {});
     }
   });
+});
+
+const APP_CLIENTS = 'client.startsWith("integration:mcp-")';
+const SELF = "principal.sub == run.initiator.sub";
+
+function denyApprove(
+  id: string,
+  subject: ReturnType<typeof grant>["subject"],
+  condition: string,
+) {
+  return grant({
+    id,
+    subject,
+    effect: "deny",
+    actions: ["approve"],
+    resource: { kind: "workflow", pattern: "*" },
+    condition,
+  });
+}
+
+const APPROVER = grant({
+  subject: { kind: "user", name: "reader" },
+  actions: ["read", "run", "approve"],
+  resource: { kind: "workflow", pattern: "*" },
+});
+
+function actingAs(call: Caller, who: string): Caller {
+  return (name, args) => call(name, args, who);
+}
+
+function decideArgs(tool: string, gated: Gated): Record<string, unknown> {
+  return tool === "workflow_reject"
+    ? { ...gated.gate, reason: "not mine to decide" }
+    : gated.gate;
+}
+
+async function assertRefused(
+  call: Caller,
+  repo: ServeRepo,
+  gated: Gated,
+  as: string,
+): Promise<void> {
+  for (const tool of ["workflow_approve", "workflow_reject"]) {
+    const reply = await call(tool, decideArgs(tool, gated), as);
+    assertEquals(reply.isError, true, `${tool} as ${as}`);
+    assertEquals(reply.content[0].text, HIDDEN_RUN_TEXT, `${tool} as ${as}`);
+  }
+  assertEquals(
+    (await storedRun(repo, gated.name, gated.runId))!.status,
+    "suspended",
+  );
+}
+
+function canDecide(
+  call: Caller,
+  runId: string,
+  as: string,
+): Promise<unknown> {
+  return call("workflow_approval_list", { runId }, as).then((listed) =>
+    (listed.structuredContent!.approvals as Record<string, unknown>[])[0]
+      .canDecide
+  );
+}
+
+function denialsBy(audit: AuditEvent[], grantId: string, client: string) {
+  return audit.filter((e) =>
+    e.outcome === "denied" && e.decision?.grantId === grantId &&
+    e.client === client
+  );
+}
+
+async function approvedAndFinished(
+  call: Caller,
+  repo: ServeRepo,
+  gated: Gated,
+  as: string,
+): Promise<void> {
+  const approved = await call("workflow_approve", gated.gate, as);
+  assertEquals(approved.isError, undefined, approved.content[0].text);
+  await waitFor(
+    async () =>
+      (await storedRun(repo, gated.name, gated.runId))?.status ===
+        "succeeded",
+    "the approved run finishes",
+  );
+}
+
+for (const era of ["modern", "legacy"] as const) {
+  test(`(${era}) a deny on approve for MCP clients refuses approve and reject from the app, and the member's minted token still approves`, async () => {
+    const denyApps = denyApprove(
+      "deny-apps",
+      { kind: "user", name: CALLER.id },
+      APP_CLIENTS,
+    );
+    await withMcp([EVERY_ACTION, denyApps], async (callIn, repo, ctx) => {
+      const call = callIn(era);
+      const gated = await startGated(call, repo, ctx, { autoResume: true });
+      const audit = captureAudit(ctx);
+
+      await assertRefused(call, repo, gated, "caller");
+      assertEquals(await canDecide(call, gated.runId, "caller"), false);
+      assert(
+        denialsBy(audit, "deny-apps", CLIENT).length >= 2,
+        JSON.stringify(audit),
+      );
+
+      assertEquals(await canDecide(call, gated.runId, "minted"), true);
+      await approvedAndFinished(call, repo, gated, "minted");
+    });
+  });
+}
+
+test("a self-approval deny written for the person refuses both the app and their minted token, and another member decides", async () => {
+  const denySelf = denyApprove(
+    "deny-self",
+    { kind: "user", name: CALLER.id },
+    SELF,
+  );
+  await withMcp(
+    [EVERY_ACTION, APPROVER, denySelf],
+    async (callIn, repo, ctx) => {
+      const call = callIn("modern");
+      const gated = await startGated(call, repo, ctx, { autoResume: true });
+      const audit = captureAudit(ctx);
+
+      await assertRefused(call, repo, gated, "caller");
+      await assertRefused(call, repo, gated, "minted");
+      assert(denialsBy(audit, "deny-self", CLIENT).length >= 2);
+      assert(denialsBy(audit, "deny-self", MINTED).length >= 2);
+
+      await approvedAndFinished(call, repo, gated, "reader");
+
+      const theirs = await startGated(actingAs(call, "reader"), repo, ctx, {
+        autoResume: true,
+      });
+      await approvedAndFinished(call, repo, theirs, "minted");
+    },
+  );
+});
+
+test("pins documented behaviour: a self-approval deny written for a collective refuses the app sign-in but not the member's minted token, which carries no collectives", async () => {
+  const denyCollective = denyApprove(
+    "deny-acme",
+    { kind: "collective", name: "acme" },
+    SELF,
+  );
+  await withMcp(
+    [EVERY_ACTION, APPROVER, denyCollective],
+    async (callIn, repo, ctx) => {
+      const call = callIn("modern");
+      const gated = await startGated(call, repo, ctx, { autoResume: true });
+      const audit = captureAudit(ctx);
+
+      await assertRefused(call, repo, gated, "member");
+      assert(denialsBy(audit, "deny-acme", CLIENT).length >= 2);
+
+      await approvedAndFinished(call, repo, gated, "minted");
+
+      const theirs = await startGated(actingAs(call, "reader"), repo, ctx, {
+        autoResume: true,
+      });
+      await approvedAndFinished(call, repo, theirs, "member");
+    },
+  );
 });
