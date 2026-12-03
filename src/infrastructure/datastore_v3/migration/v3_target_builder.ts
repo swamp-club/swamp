@@ -1,0 +1,224 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { join } from "@std/path";
+import { hostname } from "node:os";
+import { parse as parseYaml } from "@std/yaml";
+import { ChunkStore } from "../../../domain/datastore_v3/chunk_store.ts";
+import type { TypedChange } from "../../../domain/datastore_v3/commit_log_unit_of_work.ts";
+import { ModelChanges } from "../../../domain/datastore_v3/repository_changes.ts";
+import { ModelType } from "../../../domain/models/model_type.ts";
+import { SOLO_NAMESPACE } from "../../../domain/data/namespace.ts";
+import type {
+  V2Manifest,
+  V2ManifestEntry,
+} from "../../../domain/datastore_v3/migration/v2_manifest.ts";
+import { FileSystemStorage } from "../../persistence/fs_datastore_storage.ts";
+import { createCommitLogUnitOfWork } from "../commit_log_unit_of_work.ts";
+import { SqliteCommitStore } from "../sqlite_commit_store.ts";
+import { initializeV3Datastore } from "../v3_datastore.ts";
+
+export interface BuildV3TargetInput {
+  readonly v2Root: string;
+  readonly manifest: V2Manifest;
+  /** a new, empty directory on the target's filesystem */
+  readonly stagingDir: string;
+  readonly signal: AbortSignal;
+}
+
+export interface BuiltV3Target {
+  readonly stagingDir: string;
+  readonly commitsDbPath: string;
+  readonly chunkDir: string;
+  readonly partitions: number;
+  readonly versions: number;
+}
+
+export class MigrationBuildError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "MigrationBuildError";
+  }
+}
+
+interface NameRecords {
+  readonly type: string;
+  readonly modelId: string;
+  readonly name: string;
+  readonly versions: Map<
+    number,
+    { raw?: V2ManifestEntry; metadata?: V2ManifestEntry }
+  >;
+  latest?: V2ManifestEntry;
+}
+
+const MIGRATION_WRITE = { kind: "data.save" } as const;
+
+function namesOf(manifest: V2Manifest): Map<string, NameRecords> {
+  const names = new Map<string, NameRecords>();
+  for (const entry of manifest.moved()) {
+    const data = entry.data;
+    if (data === undefined) continue;
+    const id = `${data.type}\0${data.modelId}\0${data.name}`;
+    let records = names.get(id);
+    if (records === undefined) {
+      records = { ...data, versions: new Map() };
+      names.set(id, records);
+    }
+    if (entry.moved!.kind === "data_latest") {
+      records.latest = entry;
+      continue;
+    }
+    const slot = records.versions.get(data.version!) ?? {};
+    if (entry.moved!.kind === "data_raw") slot.raw = entry;
+    else slot.metadata = entry;
+    records.versions.set(data.version!, slot);
+  }
+  return names;
+}
+
+async function latestVersionOf(
+  v2Root: string,
+  entry: V2ManifestEntry,
+): Promise<number> {
+  const path = join(v2Root, entry.path);
+  const info = await Deno.lstat(path);
+  const text = info.isSymlink
+    ? await Deno.readLink(path)
+    : await Deno.readTextFile(path);
+  const version = Number(text.trim());
+  if (!Number.isSafeInteger(version) || version < 0) {
+    throw new MigrationBuildError(
+      `The latest marker ${entry.path} holds ${
+        JSON.stringify(text)
+      }, not a version`,
+    );
+  }
+  return version;
+}
+
+async function changesForName(
+  v2Root: string,
+  records: NameRecords,
+  changes: ModelChanges,
+): Promise<{ typed: TypedChange[]; versions: number }> {
+  const typed: TypedChange[] = [];
+  const ordered = [...records.versions.entries()].sort(([a], [b]) => a - b);
+  for (const [version, { raw, metadata }] of ordered) {
+    if (raw === undefined || metadata === undefined) {
+      throw new MigrationBuildError(
+        `${records.type}/${records.modelId}/${records.name} version ${version} is missing its raw or metadata`,
+      );
+    }
+    const metadataBytes = await Deno.readFile(join(v2Root, metadata.path));
+    const rawPath = join(v2Root, raw.path);
+    typed.push(...changes.writeVersion(MIGRATION_WRITE, {
+      name: records.name,
+      version,
+      metadata: parseYaml(new TextDecoder().decode(metadataBytes)),
+      metadataBytes,
+      raw: async () => (await Deno.open(rawPath, { read: true })).readable,
+    }));
+  }
+  if (records.latest !== undefined) {
+    const version = await latestVersionOf(v2Root, records.latest);
+    const bytes = await Deno.readFile(join(v2Root, records.latest.path))
+      .catch(() => new TextEncoder().encode(String(version)));
+    typed.push(
+      changes.latestPut(
+        MIGRATION_WRITE,
+        records.name,
+        version,
+        (await Deno.lstat(join(v2Root, records.latest.path))).isSymlink
+          ? new TextEncoder().encode(String(version))
+          : bytes,
+      ),
+    );
+  }
+  return { typed, versions: ordered.length };
+}
+
+/**
+ * builds every moved record into a fresh commit log and chunk store in the
+ * staging directory; nothing outside it is written
+ */
+export async function buildV3Target(
+  input: BuildV3TargetInput,
+): Promise<BuiltV3Target> {
+  const unsupported = input.manifest.moved().filter((entry) =>
+    !entry.moved!.kind.startsWith("data_")
+  );
+  if (unsupported.length > 0) {
+    throw new MigrationBuildError(
+      `Moving ${
+        unsupported[0].moved!.kind
+      } records is not built yet (${unsupported.length} records, e.g. ${
+        unsupported[0].path
+      })`,
+    );
+  }
+  await initializeV3Datastore(input.stagingDir, "swamp datastore migrate-v3");
+  const commitsDbPath = join(input.stagingDir, "commits.db");
+  const store = SqliteCommitStore.open(commitsDbPath);
+  const chunkStore = new ChunkStore(new FileSystemStorage(input.stagingDir));
+  const byModel = new Map<string, NameRecords[]>();
+  for (const records of namesOf(input.manifest).values()) {
+    const model = `${records.type}\0${records.modelId}`;
+    const list = byModel.get(model) ?? [];
+    list.push(records);
+    byModel.set(model, list);
+  }
+  let versions = 0;
+  try {
+    for (const names of byModel.values()) {
+      input.signal.throwIfAborted();
+      const changes = new ModelChanges(
+        ModelType.create(names[0].type),
+        names[0].modelId,
+      );
+      const unit = createCommitLogUnitOfWork(() => Promise.resolve(), {
+        sink: store,
+        chunkStore,
+        namespace: SOLO_NAMESPACE,
+        writer: {
+          host: hostname(),
+          pid: Deno.pid,
+          instance: "migrate-v3",
+        },
+        signal: input.signal,
+        clock: () => new Date(),
+      });
+      for (const records of names.sort((a, b) => a.name < b.name ? -1 : 1)) {
+        const built = await changesForName(input.v2Root, records, changes);
+        await unit.stageOps(built.typed);
+        versions += built.versions;
+      }
+      await unit.commit();
+    }
+  } finally {
+    await store.close();
+  }
+  return {
+    stagingDir: input.stagingDir,
+    commitsDbPath,
+    chunkDir: join(input.stagingDir, "_blobs"),
+    partitions: byModel.size,
+    versions,
+  };
+}
