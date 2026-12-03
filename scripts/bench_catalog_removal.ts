@@ -29,10 +29,11 @@ import {
 const NAMES = Number(Deno.args[0] ?? "20");
 const VERSIONS = Number(Deno.args[1] ?? "420");
 const REMOVED = Number(Deno.args[2] ?? "400");
-const STEPS = ["", "a", "b"];
+// distinct step names per data name; version % STEP_COUNT of 0 is the method
+const STEP_COUNT = Number(Deno.args[3] ?? "3");
 
 function row(name: string, version: number): CatalogRow {
-  const step = STEPS[version % STEPS.length];
+  const step = version % STEP_COUNT === 0 ? "" : `s${version % STEP_COUNT}`;
   return {
     namespace: "",
     type_normalized: "bench-model",
@@ -115,7 +116,7 @@ try {
     if (pending.length > 0) flush();
     const ms = performance.now() - started;
     console.log(
-      `REMOVALS names=${NAMES} versions=${VERSIONS} removed=${
+      `REMOVALS names=${NAMES} versions=${VERSIONS} steps=${STEP_COUNT} removed=${
         NAMES * REMOVED
       } total_ms=${ms.toFixed(0)} per_removal_ms=${
         (ms / (NAMES * REMOVED)).toFixed(3)

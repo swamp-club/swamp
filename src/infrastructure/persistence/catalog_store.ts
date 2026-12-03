@@ -508,6 +508,46 @@ const STEP_MAX_ROW = flagUpdate(`catalog.step_name = ? AND catalog.version = (
   ORDER BY version DESC LIMIT 1
 )`);
 
+/**
+ * past this many step names a name's seeks cost more than reading its rows
+ * once, so the whole-name statement runs instead
+ */
+export const STEP_SEEK_LIMIT = 8;
+
+const WHOLE_NAME =
+  "namespace = ? AND type_normalized = ? AND model_id = ? AND data_name = ? AND is_pending = 0";
+
+// every published row of the name in one pass, rewriting only rows that differ
+const WHOLE_NAME_RECOMPUTE = `
+  WITH top AS (
+    SELECT
+      (SELECT MAX(version) FROM catalog WHERE ${WHOLE_NAME}) AS overall,
+      (SELECT MAX(version) FROM catalog WHERE ${WHOLE_NAME} AND step_name = '') AS method
+  ),
+  flags AS (
+    SELECT c.rowid AS id,
+      CASE WHEN c.version = top.overall THEN 1 ELSE 0 END AS latest,
+      CASE
+        WHEN c.step_name = '' THEN CASE WHEN c.version = top.overall THEN 1 ELSE 0 END
+        WHEN top.method IS NOT NULL AND c.version < top.method THEN 0
+        WHEN c.version = (
+          SELECT MAX(s.version) FROM catalog s
+          WHERE s.namespace = c.namespace AND s.type_normalized = c.type_normalized
+            AND s.model_id = c.model_id AND s.data_name = c.data_name
+            AND s.step_name = c.step_name AND s.is_pending = 0
+        ) THEN 1
+        ELSE 0
+      END AS step
+    FROM catalog c, top
+    WHERE c.namespace = ? AND c.type_normalized = ? AND c.model_id = ?
+      AND c.data_name = ? AND c.is_pending = 0
+  )
+  UPDATE catalog SET is_latest = flags.latest, is_step_latest = flags.step
+  FROM flags
+  WHERE catalog.rowid = flags.id
+    AND (catalog.is_latest IS NOT flags.latest OR catalog.is_step_latest IS NOT flags.step)
+`;
+
 const NEXT_STEP_NAME = `SELECT step_name FROM catalog
   WHERE ${NAME_COLUMNS} AND step_name > ?
   ORDER BY step_name LIMIT 1`;
@@ -2817,8 +2857,8 @@ export class CatalogStore {
 
   /**
    * reads only the name's maxima and its flagged rows, so a removal costs the
-   * same however many versions the name holds; a test holds it to a
-   * whole-name recompute and to computeLatestFlags
+   * same however many versions the name holds, unless the name has more step
+   * names than seeks pay for; a test holds both paths to computeLatestFlags
    */
   private recomputeGroupFlags(
     namespace: string,
@@ -2826,30 +2866,43 @@ export class CatalogStore {
     modelId: string,
     dataName: string,
     _computeFlags: (rows: CatalogRow[]) => void,
-  ): void {
+  ): "seeks" | "whole-name" {
     const group = [namespace, typeNormalized, modelId, dataName];
+    const steps: string[] = [];
+    const nextStep = this.#prepareCached(NEXT_STEP_NAME);
+    for (let after = ""; steps.length <= STEP_SEEK_LIMIT;) {
+      const next = nextStep.get(...group, after) as
+        | { step_name: string }
+        | undefined;
+      if (next === undefined) break;
+      after = next.step_name;
+      steps.push(after);
+    }
+    if (steps.length > STEP_SEEK_LIMIT) {
+      this.#prepareCached(WHOLE_NAME_RECOMPUTE).run(
+        ...group,
+        ...group,
+        ...group,
+      );
+      return "whole-name";
+    }
     // a row whose flags must change either carries a flag now or must gain
     // one, and only a maximum gains one
     for (const sql of FLAGGED_ROWS) {
       this.#prepareCached(sql).run(...group, ...group, ...group);
     }
     this.#prepareCached(OVERALL_MAX_ROW).run(...group, ...group, ...group);
-    const nextStep = this.#prepareCached(NEXT_STEP_NAME);
-    for (let after = "";;) {
-      const next = nextStep.get(...group, after) as
-        | { step_name: string }
-        | undefined;
-      if (next === undefined) break;
-      after = next.step_name;
+    for (const step of steps) {
       this.#prepareCached(STEP_MAX_ROW).run(
         ...group,
         ...group,
         ...group,
-        after,
+        step,
         ...group,
-        after,
+        step,
       );
     }
+    return "seeks";
   }
 
   private writeRecomputedFlags(

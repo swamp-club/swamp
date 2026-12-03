@@ -28,7 +28,11 @@ import { join } from "@std/path";
 import type { DatabaseSync } from "node:sqlite";
 import fc from "fast-check";
 import { computeLatestFlags } from "../../domain/data/data_query_service.ts";
-import { type CatalogRow, CatalogStore } from "./catalog_store.ts";
+import {
+  type CatalogRow,
+  CatalogStore,
+  STEP_SEEK_LIMIT,
+} from "./catalog_store.ts";
 
 const GROUPS = ["one", "two"] as const;
 const STEPS = ["", "a", "b"] as const;
@@ -286,6 +290,12 @@ const OLD_RECOMPUTE_SQL = `
 
 const FLAG_VALUES = [0, 1, 2, -1, "x", ""] as const;
 
+// enough step names for a name to sit on either side of the seek limit
+const WIDE_STEPS = [
+  "",
+  ...Array.from({ length: STEP_SEEK_LIMIT * 3 }, (_, i) => `s${i}`),
+];
+
 interface Seeded {
   readonly name: number;
   readonly version: number;
@@ -297,8 +307,8 @@ interface Seeded {
 
 const arbSeeded: fc.Arbitrary<Seeded> = fc.record({
   name: fc.integer({ min: 0, max: GROUPS.length - 1 }),
-  version: arbVersion,
-  step: fc.integer({ min: 0, max: STEPS.length - 1 }),
+  version: fc.integer({ min: 1, max: STEP_SEEK_LIMIT * 4 }),
+  step: fc.integer({ min: 0, max: WIDE_STEPS.length - 1 }),
   pending: fc.boolean(),
   latest: fc.integer({ min: 0, max: FLAG_VALUES.length - 1 }),
   stepLatest: fc.integer({ min: 0, max: FLAG_VALUES.length - 1 }),
@@ -319,7 +329,12 @@ function seed(store: CatalogStore, rows: readonly Seeded[]): void {
   );
   for (const row of rows) {
     const values = {
-      ...rowOf(GROUPS[row.name], row.version, STEPS[row.step], row.pending),
+      ...rowOf(
+        GROUPS[row.name],
+        row.version,
+        WIDE_STEPS[row.step],
+        row.pending,
+      ),
       is_latest: FLAG_VALUES[row.latest],
       is_step_latest: FLAG_VALUES[row.stepLatest],
     } as Record<string, string | number>;
@@ -379,12 +394,21 @@ function recomputeOn(
 
 Deno.test("CatalogStore.recomputeGroupFlags: leaves every row and every dirty mark as the full-table recompute did, from any stored flags (swamp-club#5359)", () => {
   const dir = Deno.makeTempDirSync({ prefix: "swamp-catalog-recompute-" });
-  const coverage = { changed: 0, unchanged: 0, odd: 0, pendingOnly: 0 };
+  const coverage = {
+    changed: 0,
+    unchanged: 0,
+    odd: 0,
+    pendingOnly: 0,
+    wholeName: 0,
+  };
   try {
     let run = 0;
     fc.assert(
       fc.property(
-        fc.array(arbSeeded, { maxLength: 24 }),
+        fc.oneof(
+          fc.array(arbSeeded, { maxLength: 24 }),
+          fc.array(arbSeeded, { minLength: 30, maxLength: 90 }),
+        ),
         fc.integer({ min: 0, max: GROUPS.length }),
         fc.boolean(),
         (rows, target, suppressed) => {
@@ -409,6 +433,10 @@ Deno.test("CatalogStore.recomputeGroupFlags: leaves every row and every dirty ma
               coverage.odd++;
             }
             const mine = rows.filter((r) => GROUPS[r.name] === name);
+            const named = new Set(
+              mine.filter((r) => r.step > 0).map((r) => r.step),
+            );
+            if (named.size > STEP_SEEK_LIMIT) coverage.wholeName++;
             if (mine.length > 0 && mine.every((r) => r.pending)) {
               coverage.pendingOnly++;
             }
@@ -424,4 +452,51 @@ Deno.test("CatalogStore.recomputeGroupFlags: leaves every row and every dirty ma
     Deno.removeSync(dir, { recursive: true });
   }
   console.error(`recompute equivalence coverage: ${JSON.stringify(coverage)}`);
+});
+
+Deno.test("CatalogStore.recomputeGroupFlags: seeks up to the step limit and reads the whole name past it (swamp-club#5359)", () => {
+  const dir = Deno.makeTempDirSync({ prefix: "swamp-catalog-recompute-" });
+  try {
+    for (const steps of [STEP_SEEK_LIMIT, STEP_SEEK_LIMIT + 1]) {
+      const store = new CatalogStore(join(dir, `limit-${steps}.db`));
+      try {
+        store.ensureDirtyTracking(1);
+        seed(
+          store,
+          Array.from({ length: steps }, (_, i) => ({
+            name: 0,
+            version: i + 1,
+            step: i + 1,
+            pending: false,
+            latest: 0,
+            stepLatest: 0,
+          })),
+        );
+        const path = (store as unknown as {
+          recomputeGroupFlags(
+            namespace: string,
+            type: string,
+            modelId: string,
+            dataName: string,
+            computeFlags: (rows: CatalogRow[]) => void,
+          ): string;
+        }).recomputeGroupFlags(
+          "",
+          "test-model",
+          "model-001",
+          GROUPS[0],
+          computeLatestFlags,
+        );
+        assertEquals(
+          path,
+          steps > STEP_SEEK_LIMIT ? "whole-name" : "seeks",
+          `${steps} step names`,
+        );
+      } finally {
+        store.close();
+      }
+    }
+  } finally {
+    Deno.removeSync(dir, { recursive: true });
+  }
 });
