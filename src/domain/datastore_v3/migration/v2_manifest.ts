@@ -157,6 +157,14 @@ export function classifyV2Path(path: string): V2Classification {
   if (top === "data" && segments.length === 2 && isCatalogFileName(base)) {
     return excluded("catalog");
   }
+  // the per-workflow run index is derived from the runs, and its .lock is an
+  // flock file left on disk after release, so neither is a held lock
+  if (
+    top === "workflow-runs" && segments.length === 3 &&
+    base.startsWith(".runs-index.")
+  ) {
+    return excluded("catalog", "run index, rebuilt from the runs");
+  }
   if (base.endsWith(".tmp")) return excluded("temp");
   if (segments.length >= 2 && isRunLogFile(top, base)) {
     return excluded("run_log");

@@ -18,12 +18,16 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertRejects } from "@std/assert";
-import { exists } from "@std/fs";
+import { exists, walk } from "@std/fs";
 import { join } from "@std/path";
 import { RepoPath } from "../../../domain/repo/repo_path.ts";
 import { DATASTORE_FORMAT_MARKER_FILE } from "../../../domain/datastore/datastore_format.ts";
 import { RepoMarkerRepository } from "../../persistence/repo_marker_repository.ts";
-import { v2StoreFixture } from "./v2_store_fixture.ts";
+import {
+  V2_RECORD_STEP_KINDS,
+  type V2RecordStep,
+  v2StoreFixture,
+} from "./v2_store_fixture.ts";
 import {
   cutOverMigration,
   MigrationRefusedError,
@@ -49,6 +53,15 @@ async function withRepo(
     { kind: "save", model: 0, name: 0, bytes: 100, keep: 10 },
     { kind: "save", model: 0, name: 0, bytes: 200_000, keep: 10 },
     { kind: "save", model: 1, name: 1, bytes: 50, keep: 10 },
+    ...V2_RECORD_STEP_KINDS.map((kind) =>
+      ({
+        kind,
+        model: 0,
+        workflow: 0,
+        vault: 0,
+        extension: 0,
+      }) as unknown as V2RecordStep
+    ),
   ]);
   await new RepoMarkerRepository().write(RepoPath.create(store.repoDir), {
     swampVersion: "test",
@@ -103,11 +116,27 @@ Deno.test("migration runner: rehearse, cut over, revert and cut over again", asy
       true,
     );
     assertEquals((await datastoreBlock(store.repoDir))?.format, 3);
+    const outputs = await Array.fromAsync(
+      walk(join(store.datastoreRoot, "outputs"), { includeDirs: false }),
+    );
+    assertEquals(outputs.filter((e) => e.name.endsWith(".yaml")), []);
+    assertEquals(
+      await exists(
+        join(store.datastoreRoot, "config/upstream_extensions.json"),
+      ),
+      false,
+    );
 
     const reverted = await revertMigration(store.repoDir, "run-1");
     assertEquals(reverted.restored.length > 0, true);
     assertEquals(await exists(join(store.datastoreRoot, "data")), true);
     assertEquals(await datastoreBlock(store.repoDir), undefined);
+    assertEquals(
+      await exists(
+        join(store.datastoreRoot, "config/upstream_extensions.json"),
+      ),
+      true,
+    );
 
     const second = setupFor("run-2", "v3-b");
     await rehearseMigration(second, { signal });

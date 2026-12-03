@@ -19,7 +19,11 @@
 
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
-import { v2StoreFixture } from "./v2_store_fixture.ts";
+import {
+  V2_RECORD_STEP_KINDS,
+  type V2RecordStep,
+  v2StoreFixture,
+} from "./v2_store_fixture.ts";
 import { walkV2Datastore } from "./v2_filesystem_source.ts";
 import { buildV3Target } from "./v3_target_builder.ts";
 import { SqliteCommitStore } from "../sqlite_commit_store.ts";
@@ -108,6 +112,68 @@ Deno.test("buildV3Target: outputs, runs, evaluated records, auto-definitions, th
     signal: AbortSignal.timeout(60_000),
   });
   assertEquals(built.records, Object.keys(files).length);
+  const v3 = SqliteCommitStore.open(built.commitsDbPath);
+  try {
+    for (const entry of manifest.moved()) {
+      assertEquals(
+        await v3.recordSha256(
+          "",
+          PartitionKey.parse(entry.moved!.partition!),
+          RecordKey.create(entry.moved!.key),
+        ),
+        entry.sha256,
+        entry.path,
+      );
+    }
+  } finally {
+    await v3.close();
+  }
+});
+
+Deno.test("buildV3Target: every record kind v2's own repositories write moves with its bytes", async () => {
+  await using store = await v2StoreFixture([
+    { kind: "save", model: 0, name: 0, bytes: 10, keep: 10 },
+    ...V2_RECORD_STEP_KINDS.flatMap((kind) =>
+      [0, 1].map((i) =>
+        ({
+          kind,
+          model: i,
+          workflow: i,
+          vault: i,
+          extension: i,
+        }) as unknown as V2RecordStep
+      )
+    ),
+  ]);
+  const { manifest } = await walkV2Datastore(store.datastoreRoot);
+  assertEquals(
+    manifest.refusals().map((e) => `${e.path}: ${e.excluded!.detail}`),
+    [],
+  );
+  const kinds = new Set(manifest.moved().map((e) => e.moved!.kind));
+  for (
+    const kind of [
+      "output",
+      "run_record",
+      "run_start",
+      "run_snapshot",
+      "definition_evaluated",
+      "workflow_evaluated",
+      "config_definition",
+      "config_workflow",
+      "config_vault",
+      "auto_definition",
+      "lockfile",
+    ] as const
+  ) {
+    assertEquals(kinds.has(kind), true, kind);
+  }
+  const built = await buildV3Target({
+    v2Root: store.datastoreRoot,
+    manifest,
+    stagingDir: join(store.repoDir, "staging"),
+    signal: AbortSignal.timeout(60_000),
+  });
   const v3 = SqliteCommitStore.open(built.commitsDbPath);
   try {
     for (const entry of manifest.moved()) {

@@ -23,9 +23,54 @@ import { ModelType } from "../../../domain/models/model_type.ts";
 import { CatalogStore } from "../../persistence/catalog_store.ts";
 import { FileSystemUnifiedDataRepository } from "../../persistence/unified_data_repository.ts";
 import { swampPath } from "../../persistence/paths.ts";
+import { ModelOutput } from "../../../domain/models/model_output.ts";
+import {
+  createDefinitionId,
+  Definition,
+} from "../../../domain/definitions/definition.ts";
+import { Workflow } from "../../../domain/workflows/workflow.ts";
+import { Job } from "../../../domain/workflows/job.ts";
+import { Step } from "../../../domain/workflows/step.ts";
+import { StepTask } from "../../../domain/workflows/step_task.ts";
+import { WorkflowRun } from "../../../domain/workflows/workflow_run.ts";
+import { StepStart } from "../../../domain/workflows/step_start.ts";
+import { VaultConfig } from "../../../domain/vaults/vault_config.ts";
+import { YamlOutputRepository } from "../../persistence/yaml_output_repository.ts";
+import { YamlWorkflowRunRepository } from "../../persistence/yaml_workflow_run_repository.ts";
+import { YamlEvaluatedDefinitionRepository } from "../../persistence/yaml_evaluated_definition_repository.ts";
+import { YamlEvaluatedWorkflowRepository } from "../../persistence/yaml_evaluated_workflow_repository.ts";
+import { YamlDefinitionRepository } from "../../persistence/yaml_definition_repository.ts";
+import { YamlWorkflowRepository } from "../../persistence/yaml_workflow_repository.ts";
+import { YamlVaultConfigRepository } from "../../persistence/yaml_vault_config_repository.ts";
+import { LockfileRepository } from "../../persistence/lockfile_repository.ts";
 
 /** one step a v2 store went through, replayable through v2's own writers */
+/** records beside data, each written by the v2 repository that owns it */
+export type V2RecordStep =
+  | { readonly kind: "output"; readonly model: number }
+  | { readonly kind: "run"; readonly workflow: number }
+  | { readonly kind: "evaluated_definition"; readonly model: number }
+  | { readonly kind: "evaluated_workflow"; readonly workflow: number }
+  | { readonly kind: "config_definition"; readonly model: number }
+  | { readonly kind: "config_workflow"; readonly workflow: number }
+  | { readonly kind: "config_vault"; readonly vault: number }
+  | { readonly kind: "auto_definition"; readonly model: number }
+  | { readonly kind: "lockfile"; readonly extension: number };
+
+export const V2_RECORD_STEP_KINDS: readonly V2RecordStep["kind"][] = [
+  "output",
+  "run",
+  "evaluated_definition",
+  "evaluated_workflow",
+  "config_definition",
+  "config_workflow",
+  "config_vault",
+  "auto_definition",
+  "lockfile",
+];
+
 export type V2StoreStep =
+  | V2RecordStep
   | {
     readonly kind: "save";
     readonly model: number;
@@ -96,14 +141,29 @@ export async function v2StoreFixture(
   const catalog = new CatalogStore(join(datastoreRoot, "data", "_catalog.db"));
   const repo = new FileSystemUnifiedDataRepository(repoDir, undefined, catalog);
   let salt = 0;
+  const workflows = new Map<number, Workflow>();
+  const definitionOf = (model: number) => {
+    const { type, modelId } = target({ model });
+    return {
+      type,
+      definition: Definition.create({
+        id: modelId,
+        name: `${NAMES[model % NAMES.length]}-def`,
+      }),
+    };
+  };
   const target = (step: { model: number }) => ({
     type: TYPES[step.model % TYPES.length],
     modelId: MODEL_IDS[step.model % MODEL_IDS.length],
   });
   const apply = async (more: readonly V2StoreStep[]) => {
     for (const step of more) {
-      const { type, modelId } = target(step);
+      const { type, modelId } = target("model" in step ? step : { model: 0 });
       const name = "name" in step ? NAMES[step.name % NAMES.length] : "";
+      // record steps never fail by design, so their errors are not swallowed
+      if (await applyRecordStep(repoDir, step, workflows, definitionOf)) {
+        continue;
+      }
       try {
         switch (step.kind) {
           case "save": {
@@ -185,4 +245,145 @@ export async function v2StoreFixture(
       });
     },
   };
+}
+
+const WORKFLOW_IDS = [
+  "5f1e2d3c-4b5a-4968-8778-695a4b3c2d1e",
+  "6a2f3e4d-5c6b-4a79-9889-7a6b5c4d3e2f",
+];
+
+function workflowFor(index: number, workflows: Map<number, Workflow>) {
+  const slot = index % WORKFLOW_IDS.length;
+  let workflow = workflows.get(slot);
+  if (workflow === undefined) {
+    workflow = Workflow.create({
+      id: WORKFLOW_IDS[slot],
+      name: `wf-${slot}`,
+      jobs: [
+        Job.create({
+          name: "main",
+          steps: [
+            Step.create({
+              name: "gate",
+              task: StepTask.waitForSignal(60, { type: "object" }),
+            }),
+          ],
+        }),
+      ],
+    });
+    workflows.set(slot, workflow);
+  }
+  return workflow;
+}
+
+async function applyRecordStep(
+  repoDir: string,
+  step: V2StoreStep,
+  workflows: Map<number, Workflow>,
+  definitionOf: (
+    model: number,
+  ) => { type: ModelType; definition: Definition },
+): Promise<boolean> {
+  const config = (dir: string) => swampPath(repoDir, "config", dir);
+  switch (step.kind) {
+    case "output": {
+      const { type, definition } = definitionOf(step.model);
+      const output = ModelOutput.create({
+        definitionId: createDefinitionId(definition.id),
+        methodName: "run",
+        provenance: {
+          definitionHash: "fixture",
+          modelVersion: "1",
+          triggeredBy: "workflow",
+        },
+      });
+      await new YamlOutputRepository(repoDir).save(type, "run", output);
+      return true;
+    }
+    case "run": {
+      const workflow = workflowFor(step.workflow, workflows);
+      const run = WorkflowRun.create(workflow);
+      run.start();
+      const runs = new YamlWorkflowRunRepository(repoDir);
+      await runs.save(workflow.id, run);
+      await runs.writeStepStart(StepStart.create({
+        workflowId: workflow.id,
+        runId: run.id,
+        jobName: "main",
+        stepName: "gate",
+        startedAt: Date.now(),
+      }));
+      await new YamlEvaluatedWorkflowRepository(repoDir).saveForRun(
+        run.id,
+        workflow,
+      );
+      return true;
+    }
+    case "evaluated_definition": {
+      const { type, definition } = definitionOf(step.model);
+      await new YamlEvaluatedDefinitionRepository(repoDir).save(
+        type,
+        definition,
+        undefined,
+      );
+      return true;
+    }
+    case "evaluated_workflow":
+      await new YamlEvaluatedWorkflowRepository(repoDir).save(
+        workflowFor(step.workflow, workflows),
+        undefined,
+      );
+      return true;
+    case "config_definition": {
+      const { type, definition } = definitionOf(step.model);
+      await new YamlDefinitionRepository(
+        repoDir,
+        undefined,
+        config("models"),
+        false,
+      ).save(type, definition);
+      return true;
+    }
+    case "config_workflow":
+      await new YamlWorkflowRepository(repoDir, undefined, config("workflows"))
+        .save(workflowFor(step.workflow, workflows));
+      return true;
+    case "config_vault":
+      await new YamlVaultConfigRepository(
+        repoDir,
+        undefined,
+        config("vaults"),
+      ).save(
+        VaultConfig.create(
+          `00000000-0000-4000-8000-00000000000${step.vault % 10}`,
+          `vault-${step.vault % 10}`,
+          "local_encryption",
+          { auto_generate: true },
+        ),
+      );
+      return true;
+    case "auto_definition": {
+      const { type, definition } = definitionOf(step.model);
+      await new YamlDefinitionRepository(
+        repoDir,
+        undefined,
+        swampPath(repoDir, "auto-definitions"),
+        false,
+      ).save(type, definition);
+      return true;
+    }
+    case "lockfile": {
+      const lockfile = await LockfileRepository.create(
+        join(config(""), "upstream_extensions.json"),
+      );
+      await lockfile.writeEntry(
+        `@fixture/ext-${step.extension % 3}`,
+        "1.0.0",
+        [],
+      );
+      return true;
+    }
+    default:
+      return false;
+  }
 }
