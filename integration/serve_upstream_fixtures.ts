@@ -24,7 +24,7 @@
  */
 
 import { join } from "@std/path";
-import { waitFor } from "@swamp-club/swamp-testing";
+import { waitFor, withMockedFetch } from "@swamp-club/swamp-testing";
 import { VERSION } from "../src/infrastructure/runtime/build_info.ts";
 import {
   resetServeUpstreamCommandPath,
@@ -734,4 +734,28 @@ export function startProxy(
     requests,
     close: () => server.shutdown(),
   };
+}
+
+/**
+ * a stopped serve's port can be bound again by another test before this one
+ * is done, so the address is refused at fetch for as long as `fn` runs, with
+ * the error Deno's fetch gives a refused connect; other origins go through
+ */
+export async function refuseServe<T>(
+  origin: string,
+  fn: () => Promise<T>,
+): Promise<{ result: T; refused: number }> {
+  const realFetch = globalThis.fetch;
+  let refused = 0;
+  const { result } = await withMockedFetch((request) => {
+    if (new URL(request.url).origin !== origin) return realFetch(request);
+    refused++;
+    throw new TypeError("fetch failed", {
+      cause: new Error(
+        `error sending request for url (${request.url}): client error ` +
+          `(Connect): tcp connect error: Connection refused`,
+      ),
+    });
+  }, fn);
+  return { result, refused };
 }
