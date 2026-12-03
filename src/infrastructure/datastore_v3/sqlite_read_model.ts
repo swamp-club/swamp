@@ -409,7 +409,7 @@ export type ReadModelSettlingCause =
 
 export interface QueuedOverlay {
   readonly commit: Commit;
-  readonly foreignKeys: ReadonlySet<string> | "all";
+  readonly foreignKeys: { has(key: string): boolean } | "all";
 }
 
 export interface SqliteReadModelOptions {
@@ -1302,6 +1302,26 @@ export class SqliteReadModel implements ReadModel {
    * never over a key another writer changed since the entry's base nor at a
    * number an applied commit holds; no applied row, so a landing replaces it
    */
+  async #undoOverlay(
+    namespace: string,
+    written: readonly { key: string; path: string }[],
+    stashed: readonly { saved: string; path: string }[],
+  ): Promise<void> {
+    const signal = AbortSignal.timeout(OVERLAY_UNDO_TIMEOUT_MS);
+    const undo = new DurableWriteBatch();
+    try {
+      for (const { key, path } of written) {
+        await this.#removeRecord(namespace, key, path, undo, signal, NO_COMMIT);
+      }
+      for (const { saved, path } of stashed) {
+        await Deno.rename(saved, path);
+      }
+      await undo.barrier();
+    } finally {
+      undo.discard();
+    }
+  }
+
   async #overlayQueued(
     namespace: string,
     options: Pick<RecoverOptions, "admits" | "signal">,
@@ -1320,6 +1340,8 @@ export class SqliteReadModel implements ReadModel {
     let shown = 0;
     let hidden = 0;
     let unavailable = 0;
+    const stash = join(this.#cacheRoot(namespace), OVERLAY_UNDO_DIR);
+    await removeIfPresent(stash);
     for (const { commit, foreignKeys } of queued) {
       options.signal.throwIfAborted();
       const identity = commit.partition.identity;
@@ -1342,18 +1364,14 @@ export class SqliteReadModel implements ReadModel {
       const puts = finalKeyStates(commit).filter((change) =>
         change.put !== null
       );
-      const skipped = (key: string) =>
-        !options.admits(key) ||
-        (foreign(key) &&
-          this.#state.fileOwnership(namespace, key)?.present === true);
+      const skipped = (key: string) => !options.admits(key) || foreign(key);
       // a name is shown whole or not at all, so its files and rows agree
       const hiddenNames = new Set<string>();
       for (const op of commit.ops) {
         if (op.kind !== "data-version") continue;
         const { name, version } = op.metadata;
         if (
-          this.#state.liveVersionRows(namespace, partition, name)
-            .some((row) => row.version === version) ||
+          this.#state.holdsLiveVersion(namespace, partition, name, version) ||
           foreign(`${prefix}${name}/latest`)
         ) {
           hiddenNames.add(name);
@@ -1372,6 +1390,7 @@ export class SqliteReadModel implements ReadModel {
       });
       const ns = namespaceOf(namespace);
       const written: { key: string; path: string }[] = [];
+      const stashed: { saved: string; path: string }[] = [];
       const batch = new DurableWriteBatch();
       try {
         for (const change of writes) {
@@ -1402,8 +1421,10 @@ export class SqliteReadModel implements ReadModel {
           if (target === undefined) continue;
           const content = change.put!.content;
           if (
-            "inline" in content && target.existing !== undefined &&
-            await holdsBytes(target.path, decodeBase64(content.inline))
+            target.existing !== undefined &&
+            ("inline" in content
+              ? await holdsBytes(target.path, decodeBase64(content.inline))
+              : await holdsSha256(target.path, change.put!.sha256))
           ) {
             continue;
           }
@@ -1416,6 +1437,7 @@ export class SqliteReadModel implements ReadModel {
         }
         targets.sort((a, b) => Number(b.fresh) - Number(a.fresh));
         for (const { key, path, fresh, content } of targets) {
+          if (!fresh) stashed.push({ saved: await stashOf(path, stash), path });
           const absentDirectories = this.#paths.takeAbsent(path);
           await batch.write(
             path,
@@ -1427,46 +1449,36 @@ export class SqliteReadModel implements ReadModel {
           );
           if (fresh) written.push({ key, path });
         }
-        await batch.barrier();
+        if (targets.length > 0) await batch.barrier();
+        const ops = commit.ops.filter((op) =>
+          op.kind === "data-version"
+            ? !hiddenNames.has(op.metadata.name)
+            : !("key" in op) ||
+              !hiddenNames.has(nameOf(op.key.toString()) ?? "\0")
+        );
+        const projection = projectCatalog(
+          ops,
+          (name, excluding) =>
+            this.#state.greatestLiveVersion(
+              namespace,
+              partition,
+              name,
+              excluding,
+            ).found,
+        );
+        this.#catalog.apply(namespace, commit.partition, projection.actions);
       } catch (error) {
+        // new files are taken back and overwritten ones restored, abort or not
+        await this.#undoOverlay(namespace, written, stashed);
         if (options.signal.aborted) throw error;
         unavailable++;
         logger
           .debug`Could not show ${commit.txnId}, queued for serve, again after the recovery; it lands with the next writing command: ${error}`;
-        // a new file already renamed into place is taken back
-        const undo = new DurableWriteBatch();
-        try {
-          for (const { key, path } of written) {
-            await this.#removeRecord(
-              namespace,
-              key,
-              path,
-              undo,
-              options.signal,
-              NO_COMMIT,
-            );
-          }
-          await undo.barrier();
-        } finally {
-          undo.discard();
-        }
         continue;
       } finally {
         batch.discard();
       }
-      const ops = commit.ops.filter((op) =>
-        op.kind === "data-version"
-          ? !hiddenNames.has(op.metadata.name)
-          : !("key" in op) ||
-            !hiddenNames.has(nameOf(op.key.toString()) ?? "\0")
-      );
-      const projection = projectCatalog(
-        ops,
-        (name, excluding) =>
-          this.#state.greatestLiveVersion(namespace, partition, name, excluding)
-            .found,
-      );
-      this.#catalog.apply(namespace, commit.partition, projection.actions);
+      await removeIfPresent(stash);
       shown++;
     }
     span.setAttributes({
@@ -1569,8 +1581,12 @@ export class SqliteReadModel implements ReadModel {
     return this.#exclusive(async () => {
       const { name, version, dir } = retired;
       if (
-        this.#state.liveVersionRows(namespace, partition.toString(), name)
-          .some((row) => row.version === version)
+        this.#state.holdsLiveVersion(
+          namespace,
+          partition.toString(),
+          name,
+          version,
+        )
       ) {
         return 0;
       }
@@ -7762,6 +7778,42 @@ async function pathConflict(
  * stat first, as the guard reads a file: a link, a directory or a file
  * hard-linked from elsewhere never holds the bytes
  */
+async function holdsSha256(path: string, sha256: string): Promise<boolean> {
+  try {
+    const info = await Deno.lstat(path);
+    if (!info.isFile || (info.nlink ?? 1) > 1) return false;
+    const hash = createHash("sha256");
+    const file = await Deno.open(path);
+    for await (const chunk of file.readable) hash.update(chunk);
+    return hash.digest("hex") === sha256;
+  } catch {
+    return false;
+  }
+}
+
+const OVERLAY_UNDO_DIR = "_datastore_v3_overlay_undo";
+const OVERLAY_UNDO_TIMEOUT_MS = 30_000;
+
+/** a hard link keeps the old bytes once a write renames over the path */
+async function stashOf(path: string, stash: string): Promise<string> {
+  await Deno.mkdir(stash, { recursive: true });
+  const saved = join(stash, crypto.randomUUID());
+  try {
+    await Deno.link(path, saved);
+  } catch {
+    await Deno.copyFile(path, saved);
+  }
+  return saved;
+}
+
+async function removeIfPresent(path: string): Promise<void> {
+  try {
+    await Deno.remove(path, { recursive: true });
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  }
+}
+
 async function holdsBytes(path: string, bytes: Uint8Array): Promise<boolean> {
   let held: Uint8Array;
   try {

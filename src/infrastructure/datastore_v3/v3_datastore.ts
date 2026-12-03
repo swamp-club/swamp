@@ -101,7 +101,6 @@ import {
   notDueRun,
   retentionOf,
 } from "../../domain/datastore_v3/compaction_policy.ts";
-import type { CommitWriter } from "../../domain/datastore_v3/commit.ts";
 import type { WorkflowRunRepository } from "../../domain/workflows/repositories.ts";
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
 import { V3CopySetupRacedError } from "../../domain/datastore_v3/copy_setup_raced_error.ts";
@@ -151,7 +150,7 @@ import {
   DataMetadataSchema,
 } from "../../domain/data/data_metadata.ts";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
-import type { Commit } from "../../domain/datastore_v3/commit.ts";
+import { Commit, type CommitWriter } from "../../domain/datastore_v3/commit.ts";
 import { CommitsCompactedError } from "../../domain/datastore_v3/commit_store.ts";
 import {
   emitServeOfflineNotice,
@@ -971,6 +970,7 @@ export interface V3DatastoreFaults {
   readonly wrapSink?: (sink: OutboxCommitSink) => OutboxCommitSink;
   /** what the read model reads its commits through, so a test can pause a catch-up between pages */
   readonly wrapReadModelCommits?: (commits: CommitStore) => CommitStore;
+  readonly wrapOutbox?: (outbox: SqliteCommitOutbox) => SqliteCommitOutbox;
 }
 
 export function setV3DatastoreFaultsForTesting(
@@ -1018,6 +1018,8 @@ function offlineRefusalFor(partition: PartitionKey): Error {
   }
   return new OfflineConfigEditError(offlineSubjectOf(partition));
 }
+
+const SERVE_COMMIT_READ_TIMEOUT_MS = 30_000;
 
 /**
  * the entries still queued for serve, oldest first, each with the keys a commit
@@ -1070,19 +1072,16 @@ export async function queuedOverlayOf(
   return queued.map((entry) => {
     const history = histories.get(entry.commit.partition.toString())!;
     if (history === "all") return { commit: entry.commit, foreignKeys: "all" };
-    const keys = new Set<string>();
-    for (const commit of history) {
-      if (commit.seq <= entry.base.seq) continue;
-      for (const key of commit.keys) keys.add(key);
-    }
-    return { commit: entry.commit, foreignKeys: keys };
+    const base = entry.base.seq;
+    return {
+      commit: entry.commit,
+      foreignKeys: { has: (key) => (history.get(key) ?? 0) > base },
+    };
   });
 }
 
-type ForeignHistory = readonly {
-  readonly seq: number;
-  readonly keys: readonly string[];
-}[];
+/** each key's last foreign seq */
+type ForeignHistory = ReadonlyMap<string, number>;
 
 /** "all" when the partition's commits since the base cannot be read */
 async function foreignHistory(
@@ -1097,7 +1096,7 @@ async function foreignHistory(
       namespace,
       partition.toString(),
     );
-    const history: { seq: number; keys: string[] }[] = [];
+    const history = new Map<string, number>();
     for (let from = baseSeq + 1;;) {
       const page = await commitStore.readPartition(
         namespace,
@@ -1108,14 +1107,11 @@ async function foreignHistory(
       if (page.length === 0) return history;
       for (const { commit } of page) {
         if (own.has(commit.txnId)) continue;
-        history.push({
-          seq: commit.seq,
-          keys: commit.ops.flatMap((op) =>
-            op.kind === "put" || op.kind === "tombstone"
-              ? [op.key.toString()]
-              : []
-          ),
-        });
+        for (const op of commit.ops) {
+          if (op.kind === "put" || op.kind === "tombstone") {
+            history.set(op.key.toString(), commit.seq);
+          }
+        }
       }
       from = page[page.length - 1].commit.seq + 1;
     }
@@ -1124,7 +1120,6 @@ async function foreignHistory(
   }
 }
 
-/** the version directory a model partition's data version is kept under */
 function queuedVersionDir(
   partition: PartitionKey,
   name: string,
@@ -1200,10 +1195,13 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         ...(serve !== undefined ? { follower: true } : {}),
       }),
   );
-  const outbox = new SqliteCommitOutbox(v3OutboxPath(commitsDbPath), {
+  const baseOutbox = new SqliteCommitOutbox(v3OutboxPath(commitsDbPath), {
     // recovery judges whether this process still runs by it
     writerProcess: async () => (await localProcess()).identity,
   });
+  const outbox =
+    datastoreProcessState().faultsForTesting?.wrapOutbox?.(baseOutbox) ??
+      baseOutbox;
   const bucket = v3BucketBindingAt(datastorePath);
   const serveClient = serve?.client();
   // a filesystem datastore's storage also sweeps stale temp files; a provider's
@@ -1511,6 +1509,33 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         markSentMaybe: (key, at) => outbox.markSentMaybe(key, at),
         heldLease: (_ns, partition) =>
           heldServeLeaseOf(serve!.root, partition)?.leaseId,
+        serveCommitOf: async (_ns, partition, txnId, afterSeq) => {
+          if (serveClient === undefined) {
+            throw new Error("no serve client to read the commit from");
+          }
+          for (let after = afterSeq;;) {
+            const page = await serveClient.partitionCommits(
+              partition,
+              after,
+              AbortSignal.any([
+                lifetime.signal,
+                AbortSignal.timeout(SERVE_COMMIT_READ_TIMEOUT_MS),
+              ]),
+            );
+            const from = after;
+            for (const raw of page.commits) {
+              const commit = await Commit.fromJSON(raw);
+              if (commit.txnId === txnId) return commit;
+              after = Math.max(after, commit.seq);
+            }
+            if (after >= page.head) return undefined;
+            // serve leaves out commits this reader may not see, so a page
+            // that moves nothing is unread, never proof of absence
+            if (after === from) {
+              throw new Error(`serve's commits after ${after} did not advance`);
+            }
+          }
+        },
         // retired at teardown, once the landing is applied
         retireQueued: (queued, renumbered) => {
           for (const { name, from, to } of renumbered) {
@@ -2110,7 +2135,9 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     async retireQueuedVersions(signal) {
       const stop = signal ?? lifetime.signal;
       let all = true;
-      for (const due of retiring.splice(0)) {
+      // each leaves the list once handled, so an abort keeps the rest due
+      while (retiring.length > 0) {
+        const due = retiring[0];
         try {
           if (
             await outbox.holdsQueuedVersion(
@@ -2120,6 +2147,8 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
               due.version,
             )
           ) {
+            all = false;
+            retiring.shift();
             continue;
           }
           await readModel.retireQueuedVersion(
@@ -2131,9 +2160,12 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         } catch (error) {
           if (stop.aborted) throw error;
           all = false;
+          retiring.shift();
           logger
             .debug`Retiring ${due.dir}, renumbered when its offline write landed, failed: ${error}`;
+          continue;
         }
+        retiring.shift();
       }
       return all;
     },

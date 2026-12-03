@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
+import { join } from "@std/path";
 import {
   metadata,
   MODEL_TYPE,
@@ -224,19 +225,23 @@ Deno.test("SqliteReadModel.recover: a queued delete stays unseen until it lands,
 });
 
 /** a chunk the store says it holds but cannot read back, as a torn read does */
-function unreadableChunks(store: ChunkStore): ChunkStore {
+function unreadableChunks(
+  store: ChunkStore,
+  onRead: () => void = () => {},
+): ChunkStore {
   return new Proxy(store, {
-    get(target, property, receiver) {
+    get(target, property) {
       if (property === "missing") return () => Promise.resolve([]);
       if (property === "read") {
         return () =>
           new ReadableStream({
             start(controller) {
+              onRead();
               controller.error(new Error("chunk read failed"));
             },
           });
       }
-      const value = Reflect.get(target, property, receiver);
+      const value = Reflect.get(target, property);
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
@@ -290,5 +295,159 @@ Deno.test("SqliteReadModel.recover: a queued entry that fails partway never leav
       latest: "1",
       catalog: { versions: [1], latest: 1 },
     });
+  });
+});
+
+/** a queued entry that moves a's latest to 2 and then overwrites b's v1 raw */
+async function twoOverwrites(env: { chunkStore: ChunkStore }) {
+  const blob = await env.chunkStore.write(
+    SOLO_NAMESPACE,
+    utf8("b@1 queued"),
+    AbortSignal.timeout(30_000),
+  );
+  return modelCommit(101, [
+    await putOp({
+      intent: intent("a", 2),
+      key: RecordKey.create(`${nameDir("a")}/2/raw`),
+      inline: btoa("a@2 queued"),
+    }),
+    dataVersionOp({
+      key: RecordKey.create(`${nameDir("a")}/2/metadata.yaml`),
+      metadata: metadata("a", 2) as never,
+    }),
+    await putOp({
+      intent: intent("a", 2),
+      key: RecordKey.create(`${nameDir("a")}/latest`),
+      inline: btoa("2"),
+    }),
+    await putOp({
+      intent: intent("b", 1),
+      key: RecordKey.create(`${nameDir("b")}/1/raw`),
+      blob,
+    }),
+  ], { partition: PARTITION, txnId: "queued-two" });
+}
+
+for (const aborted of [false, true]) {
+  Deno.test(
+    `SqliteReadModel.recover: a queued entry whose second overwrite ${
+      aborted ? "is aborted" : "fails"
+    } restores the file it already overwrote, so latest names a present version (swamp-club#5321)`,
+    async () => {
+      await withCheckout(["a", "b"], async (checkout) => {
+        const { env, root } = checkout;
+        const queued = await twoOverwrites(env);
+        const abort = new AbortController();
+        const chunkStore = unreadableChunks(env.chunkStore, () => {
+          if (aborted) abort.abort(new DOMException("aborted", "AbortError"));
+        });
+        const readModel = env.openReadModel({
+          chunkStore,
+          queuedOverlay: () =>
+            Promise.resolve([{
+              commit: queued,
+              foreignKeys: new Set<string>(),
+            }]),
+        });
+        try {
+          await recoverPath(readModel, {
+            since: 0,
+            admits: () => true,
+            signal: aborted ? abort.signal : AbortSignal.timeout(30_000),
+            entry: "view_change",
+          }).catch((error) => {
+            if (!aborted) throw error;
+          });
+        } finally {
+          await readModel.close();
+        }
+        assertEquals({
+          aRaw: await fileText(root, `${nameDir("a")}/2/raw`),
+          aLatest: await fileText(root, `${nameDir("a")}/latest`),
+          bRaw: await fileText(root, `${nameDir("b")}/1/raw`),
+        }, { aRaw: null, aLatest: "1", bRaw: "b@1 committed" });
+        if (!aborted) {
+          assertEquals(catalogVersions(env, "a"), { versions: [1], latest: 1 });
+        }
+      });
+    },
+  );
+}
+
+Deno.test("SqliteReadModel.recover: a queued key another writer removed after the entry's base is not shown again, outside data/ too (swamp-club#5321)", async () => {
+  await withCheckout(["b"], async (checkout) => {
+    const { env, root } = checkout;
+    const key = `outputs/${MODEL_TYPE.normalized}/create/x.yaml`;
+    const queued = modelCommit(101, [
+      await putOp({
+        intent: intent("b", 1),
+        key: RecordKey.create(key),
+        inline: btoa("queued output"),
+      }),
+    ], { partition: PARTITION, txnId: "queued-output" });
+    const readModel = env.openReadModel({
+      queuedOverlay: () =>
+        Promise.resolve([{ commit: queued, foreignKeys: new Set([key]) }]),
+    });
+    try {
+      await recoverPath(readModel, {
+        since: 0,
+        admits: () => true,
+        signal: AbortSignal.timeout(30_000),
+        entry: "view_change",
+      });
+    } finally {
+      await readModel.close();
+    }
+    assertEquals(await fileText(root, key), null);
+  });
+});
+
+Deno.test("SqliteReadModel.recover: a queued blob already on disk with the same bytes is not written again by a later recovery (swamp-club#5321)", async () => {
+  await withCheckout(["a", "b"], async (checkout) => {
+    const { env, root } = checkout;
+    const blob = await env.chunkStore.write(
+      SOLO_NAMESPACE,
+      utf8("b@2 queued"),
+      AbortSignal.timeout(30_000),
+    );
+    const queued = modelCommit(101, [
+      await putOp({
+        intent: intent("b", 2),
+        key: RecordKey.create(`${nameDir("b")}/2/raw`),
+        blob,
+      }),
+      dataVersionOp({
+        key: RecordKey.create(`${nameDir("b")}/2/metadata.yaml`),
+        metadata: metadata("b", 2) as never,
+      }),
+    ], { partition: PARTITION, txnId: "queued-blob" });
+    const recoverOnce = async () => {
+      const readModel = env.openReadModel({
+        queuedOverlay: () =>
+          Promise.resolve([{ commit: queued, foreignKeys: new Set<string>() }]),
+      });
+      try {
+        // a sweep of another name, as a dropped unit's leaves b alone
+        await recoverPath(readModel, {
+          since: Date.now() - 2_000,
+          admits: () => true,
+          signal: AbortSignal.timeout(30_000),
+          entry: "dropped_work",
+          droppedDirs: [`${nameDir("a")}/2`],
+          journaled: true,
+          targeted: true,
+        });
+      } finally {
+        await readModel.close();
+      }
+    };
+    await recoverOnce();
+    const raw = join(root, ...`${nameDir("b")}/2/raw`.split("/"));
+    assertEquals(await Deno.readTextFile(raw), "b@2 queued");
+    const old = new Date(1_000_000);
+    await Deno.utime(raw, old, old);
+    await recoverOnce();
+    assertEquals((await Deno.stat(raw)).mtime?.getTime(), old.getTime());
   });
 });
