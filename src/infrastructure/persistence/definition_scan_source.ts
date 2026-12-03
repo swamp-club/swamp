@@ -1,0 +1,281 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { join, resolve } from "@std/path";
+import { parse as parseYaml } from "@std/yaml";
+import {
+  type BehaviorSummary,
+  type BehaviorWorkspace,
+  createBehaviorSummary,
+} from "../../domain/models/behavior_summary.ts";
+import type {
+  WorkspaceBehaviors,
+  WorkspaceBehaviorSource,
+  WorkspaceScanLimit,
+  WorkspaceSkipReason,
+} from "../../domain/models/workspace_behavior_source.ts";
+import { parseDefinitionText } from "./definition_file_parse.ts";
+import { isIoError } from "./io_errors.ts";
+import { swampMarkerPath } from "./paths.ts";
+import { assertSafePath, PathTraversalError } from "./safe_path.ts";
+import { sortDirEntriesByName } from "./sorted_dir_entries.ts";
+
+export interface DefinitionScanLimits {
+  /** folders below models/; models/a is depth 1 */
+  readonly maxDepth: number;
+  readonly maxFiles: number;
+  /** directory entries of any kind, so folders of non-YAML files are bounded too */
+  readonly maxEntries: number;
+  readonly maxFileBytes: number;
+}
+
+// placeholders until phase 1 measures a realistic multi-workspace setup
+export const DEFAULT_DEFINITION_SCAN_LIMITS: DefinitionScanLimits = {
+  maxDepth: 16,
+  maxFiles: 10_000,
+  maxEntries: 50_000,
+  maxFileBytes: 1024 * 1024,
+};
+
+export interface DefinitionFileListing {
+  readonly path: string;
+  /** folders between models/ and the file */
+  readonly pathSegments: readonly string[];
+  readonly isSymlink: boolean;
+}
+
+export type DefinitionListing =
+  | {
+    readonly kind: "listed";
+    readonly files: readonly DefinitionFileListing[];
+  }
+  | { readonly kind: "too_large"; readonly limit: WorkspaceScanLimit };
+
+/**
+ * walks .yaml files and file links in sorted depth-first order, never into a
+ * linked folder, and stops at the first limit crossed; fs errors are raised
+ */
+export async function listDefinitionFiles(
+  modelsDir: string,
+  limits: DefinitionScanLimits,
+): Promise<DefinitionListing> {
+  const files: DefinitionFileListing[] = [];
+  let entriesSeen = 0;
+
+  const walk = async (
+    dir: string,
+    pathSegments: readonly string[],
+  ): Promise<WorkspaceScanLimit | undefined> => {
+    const entries: Deno.DirEntry[] = [];
+    try {
+      for await (const entry of Deno.readDir(dir)) {
+        if (++entriesSeen > limits.maxEntries) {
+          return { name: "entries", value: limits.maxEntries };
+        }
+        entries.push(entry);
+      }
+    } catch (error) {
+      // a folder removed mid-walk reads as empty, as collectAllDefinitions does
+      if (error instanceof Deno.errors.NotFound) return undefined;
+      throw error;
+    }
+    for (const entry of sortDirEntriesByName(entries)) {
+      const path = join(dir, entry.name);
+      if ((entry.isFile || entry.isSymlink) && entry.name.endsWith(".yaml")) {
+        if (files.length >= limits.maxFiles) {
+          return { name: "files", value: limits.maxFiles };
+        }
+        files.push({ path, pathSegments, isSymlink: entry.isSymlink });
+      } else if (entry.isDirectory) {
+        if (pathSegments.length + 1 > limits.maxDepth) {
+          return { name: "depth", value: limits.maxDepth };
+        }
+        const crossed = await walk(path, [...pathSegments, entry.name]);
+        if (crossed) return crossed;
+      }
+    }
+    return undefined;
+  };
+
+  const crossed = await walk(modelsDir, []);
+  return crossed ? { kind: "too_large", limit: crossed } : {
+    kind: "listed",
+    files,
+  };
+}
+
+/**
+ * undefined for a file the scan counts as broken; an I/O error is raised. A
+ * FIFO blocks its open, so the path must stat as a regular file before it.
+ */
+async function readBoundedText(
+  path: string,
+  isSymlink: boolean,
+  boundary: string,
+  maxBytes: number,
+): Promise<string | undefined> {
+  try {
+    if (isSymlink) await assertSafePath(path, boundary);
+    const info = await Deno.stat(path);
+    if (!info.isFile || info.size > maxBytes) return undefined;
+    using file = await Deno.open(path, { read: true });
+    const opened = await file.stat();
+    if (!opened.isFile || opened.size > maxBytes) return undefined;
+    const buffer = new Uint8Array(opened.size + 1);
+    let filled = 0;
+    while (filled < buffer.length) {
+      const read = await file.read(buffer.subarray(filled));
+      if (read === null) break;
+      filled += read;
+    }
+    // grown since the stat: the size check no longer holds
+    if (filled > opened.size) return undefined;
+    return new TextDecoder().decode(buffer.subarray(0, filled));
+  } catch (error) {
+    if (isIoError(error)) throw error;
+    return undefined;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+async function readMarker(
+  realFolder: string,
+  maxBytes: number,
+): Promise<"repo" | "not_a_repo" | "managed_config"> {
+  const path = swampMarkerPath(realFolder);
+  let isSymlink: boolean;
+  try {
+    isSymlink = (await Deno.lstat(path)).isSymlink;
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return "not_a_repo";
+    throw error;
+  }
+  const text = await readBoundedText(path, isSymlink, realFolder, maxBytes);
+  if (text === undefined) return "not_a_repo";
+  let marker: unknown;
+  try {
+    marker = parseYaml(text);
+  } catch {
+    return "not_a_repo";
+  }
+  if (!isRecord(marker)) return "not_a_repo";
+  const datastore = marker.datastore;
+  if (!isRecord(datastore)) return "repo";
+  const managed = datastore.managedConfig;
+  // an expression string would need the resolver, so it is never guessed false
+  return managed === undefined || managed === null || managed === false
+    ? "repo"
+    : "managed_config";
+}
+
+/**
+ * reads another workspace's YAML and nothing else: no extension, expression or
+ * datastore resolver is ever run for it. Keeps no state between calls.
+ */
+export class DefinitionScanSource implements WorkspaceBehaviorSource {
+  readonly #limits: DefinitionScanLimits;
+
+  constructor(limits: DefinitionScanLimits = DEFAULT_DEFINITION_SCAN_LIMITS) {
+    this.#limits = limits;
+  }
+
+  async summaries(workspace: BehaviorWorkspace): Promise<WorkspaceBehaviors> {
+    const skip = (
+      reason: WorkspaceSkipReason,
+      limit?: WorkspaceScanLimit,
+    ): WorkspaceBehaviors => ({
+      kind: "skipped",
+      workspace,
+      reason,
+      ...(limit !== undefined ? { limit } : {}),
+    });
+
+    let realFolder: string;
+    try {
+      realFolder = await Deno.realPath(resolve(workspace.folder));
+      if (!(await Deno.stat(realFolder)).isDirectory) return skip("not_a_repo");
+    } catch (error) {
+      return skip(
+        error instanceof Deno.errors.NotFound ? "missing" : "unreadable",
+      );
+    }
+
+    try {
+      const marker = await readMarker(realFolder, this.#limits.maxFileBytes);
+      if (marker !== "repo") return skip(marker);
+
+      const modelsDir = join(realFolder, "models");
+      try {
+        await assertSafePath(modelsDir, realFolder);
+      } catch (error) {
+        if (error instanceof PathTraversalError) return skip("unreadable");
+        throw error;
+      }
+      const listing = await listDefinitionFiles(modelsDir, this.#limits);
+      if (listing.kind === "too_large") return skip("too_large", listing.limit);
+
+      const scanned: BehaviorWorkspace = {
+        name: workspace.name,
+        folder: realFolder,
+      };
+      const summaries: BehaviorSummary[] = [];
+      let brokenFiles = 0;
+      for (const file of listing.files) {
+        const text = await readBoundedText(
+          file.path,
+          file.isSymlink,
+          realFolder,
+          this.#limits.maxFileBytes,
+        );
+        if (text === undefined) {
+          brokenFiles++;
+          continue;
+        }
+        const parsed = parseDefinitionText(text, file.pathSegments);
+        if (parsed.kind === "broken") {
+          brokenFiles++;
+          continue;
+        }
+        if (parsed.kind === "empty") continue;
+        const { definition, type } = parsed;
+        summaries.push(createBehaviorSummary({
+          workspace: scanned,
+          id: definition.id,
+          name: definition.name,
+          type: type.normalized,
+          ...(definition.typeVersion !== undefined
+            ? { typeVersion: definition.typeVersion }
+            : {}),
+          ...(definition.description !== undefined
+            ? { description: definition.description }
+            : {}),
+          tags: definition.tags,
+          methodOverrides: Object.keys(definition.methodData),
+        }));
+      }
+      return { kind: "scanned", workspace: scanned, summaries, brokenFiles };
+    } catch {
+      // the port never fails its caller, so an error left here reads as unreadable
+      return skip("unreadable");
+    }
+  }
+}
