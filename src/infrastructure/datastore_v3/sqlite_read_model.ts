@@ -5110,7 +5110,13 @@ export class SqliteReadModel implements ReadModel {
 
   async #drainPool(): Promise<void> {
     if ((this.#pool?.length ?? 0) > 0) this.#onPoolDrain?.();
+    const drainStarted = performance.now();
     const failure = await this.#settlePool();
+    this.#stats?.bump("pool_drains");
+    this.#stats?.bump(
+      "pool_drain_ms",
+      Math.round(performance.now() - drainStarted),
+    );
     if (failure !== undefined) throw failure.error;
   }
 
@@ -5129,7 +5135,13 @@ export class SqliteReadModel implements ReadModel {
     if (overlapping.length === 0) return;
     // only the writes this path meets: the others go on in the pool
     this.#onPoolDrain?.();
+    const waitStarted = performance.now();
     await Promise.all(overlapping.map((write) => write.done));
+    this.#stats?.bump("drain_waits");
+    this.#stats?.bump(
+      "drain_wait_ms",
+      Math.round(performance.now() - waitStarted),
+    );
     if (this.#poolFailure !== undefined) throw this.#poolFailure.error;
   }
 
@@ -5302,31 +5314,34 @@ export class SqliteReadModel implements ReadModel {
           }
         }
       }
-      const projection: CatalogProjection = this.#timeSync("catalog", () => {
-        const projection = projectCatalog(
-          commit.ops,
-          (name, excluding) => {
-            const { found, rowsRead } = this.#state.greatestLiveVersion(
-              namespace,
-              partition,
-              name,
-              excluding,
-            );
-            this.#stats?.bump("versions_read", rowsRead);
-            return found;
-          },
-        );
-        for (const changes of projection.versions.values()) {
-          this.#stats?.bump(
-            "versions_written",
-            changes.put.length + changes.removed.length,
+      const projection: CatalogProjection = this.#timeSync(
+        "catalog_project",
+        () => {
+          const projection = projectCatalog(
+            commit.ops,
+            (name, excluding) => {
+              const { found, rowsRead } = this.#state.greatestLiveVersion(
+                namespace,
+                partition,
+                name,
+                excluding,
+              );
+              this.#stats?.bump("versions_read", rowsRead);
+              return found;
+            },
           );
-        }
-        for (const action of projection.actions) {
-          this.#stats?.bump(`catalog_${action.kind.replaceAll("-", "_")}`);
-        }
-        return projection;
-      });
+          for (const changes of projection.versions.values()) {
+            this.#stats?.bump(
+              "versions_written",
+              changes.put.length + changes.removed.length,
+            );
+          }
+          for (const action of projection.actions) {
+            this.#stats?.bump(`catalog_${action.kind.replaceAll("-", "_")}`);
+          }
+          return projection;
+        },
+      );
       this.#timeSync(
         "catalog_store",
         () =>
@@ -6008,7 +6023,13 @@ export class SqliteReadModel implements ReadModel {
     this.#stats?.bump("base_stage_ms", Math.round(performance.now() - started));
     if (point === undefined) return;
 
+    const planStarted = performance.now();
     if (net) this.#net = await this.#planBaseNet(point, signal);
+    this.#stats?.bump(
+      "base_net_plan_ms",
+      Math.round(performance.now() - planStarted),
+    );
+    const listStarted = performance.now();
     // a boot-named load writes unsynced, so only this boot's earlier attempt
     // at this point is trusted to have left its files in place
     const resume: LoadResume | undefined = this.#boot === undefined
@@ -6016,6 +6037,10 @@ export class SqliteReadModel implements ReadModel {
       : { point, boot: this.#boot };
     const removals = this.#state.loadRemovals(resume);
     const writes = this.#state.loadWrites(resume);
+    this.#stats?.bump(
+      "base_list_ms",
+      Math.round(performance.now() - listStarted),
+    );
     span.setAttributes({
       "swamp.datastore.v3.readmodel.load_base.point": point,
       "swamp.datastore.v3.readmodel.load_base.removals": removals.length,
@@ -6029,7 +6054,12 @@ export class SqliteReadModel implements ReadModel {
         ? 0
         : this.#state.loadRemovedCount(resume),
     });
+    const touchStarted = performance.now();
     this.#state.touchKeys([...removals, ...writes]);
+    this.#stats?.bump(
+      "base_touch_ms",
+      Math.round(performance.now() - touchStarted),
+    );
     this.#stats?.bump("base_removals", removals.length);
     this.#stats?.bump("base_writes", writes.length);
     // unsynced like a page's files: keys are listed with the boot and checked
@@ -6048,7 +6078,12 @@ export class SqliteReadModel implements ReadModel {
         resume,
       ));
       await batch.barrier();
+      const releaseStarted = performance.now();
       await this.#releaseFetched(signal);
+      this.#stats?.bump(
+        "base_release_ms",
+        Math.round(performance.now() - releaseStarted),
+      );
     } finally {
       batch.discard();
     }
