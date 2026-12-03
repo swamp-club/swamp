@@ -2332,8 +2332,9 @@ export const serveCommand = new Command()
   )
   .option(
     "--mcp",
-    "Answer MCP clients at /mcp with read-only tools, authenticated by serve tokens. " +
-      "Refused with --auth-mode none (env: SWAMP_MCP)",
+    "Answer MCP clients at /mcp with workflow tools that read, start and steer runs, " +
+      "as the member signed in with a serve token or, under --auth-mode oauth, " +
+      "an OAuth sign-in. Refused with --auth-mode none (env: SWAMP_MCP)",
   )
   .option(
     "--remote-only",

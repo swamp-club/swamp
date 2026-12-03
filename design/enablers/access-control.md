@@ -1752,12 +1752,24 @@ To forbid self-approval, write a `deny`, once for each subject that holds `run`,
 `approve` or `admin`:
 
 ```yaml
-- subject: "idp-group:approvers"
+- subject: "group:approvers"
+  effect: deny
+  actions: [approve]
+  resource: "workflow:@acme/*"
+  condition: "principal.sub == run.initiator.sub"
+- subject: "user:3f2a9c1e"
   effect: deny
   actions: [approve]
   resource: "workflow:@acme/*"
   condition: "principal.sub == run.initiator.sub"
 ```
+
+Name people or local groups here, not `idp-group:` or `collective:` subjects. A
+token a member mints carries no IdP groups or collectives (see
+[Subjects](#subjects)), so a deny written only for those leaves the member free
+to approve their own run with that token. A person or a local group matches
+every token the member holds. In OAuth mode a grant file can name the person as
+`username:<name>`; see [Usernames in grant files](#usernames-in-grant-files).
 
 An `allow` conditioned on the initiator is not enough. `run` implies `approve`
 unless serve requires an explicit grant, and an unmatched request still reaches

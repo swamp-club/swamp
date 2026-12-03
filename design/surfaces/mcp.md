@@ -1,7 +1,7 @@
 ---
 audience: operator, maintainer
 enables: [serve]
-last-verified: 2026-12-02 @ HEAD
+last-verified: 2026-12-03 @ HEAD
 ---
 
 # MCP
