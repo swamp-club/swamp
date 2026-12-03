@@ -22,6 +22,8 @@ import { walk } from "@std/fs";
 import { ModelType } from "../../../domain/models/model_type.ts";
 import { join, relative, SEPARATOR } from "@std/path";
 import type { V2RecordView } from "../../../domain/datastore_v3/migration/migration_verifier.ts";
+import { FileSystemControlPlaneStore } from "../../persistence/fs_control_plane_store.ts";
+import { swampPath } from "../../persistence/paths.ts";
 import { YamlDefinitionRepository } from "../../persistence/yaml_definition_repository.ts";
 import { YamlEvaluatedDefinitionRepository } from "../../persistence/yaml_evaluated_definition_repository.ts";
 import { YamlEvaluatedWorkflowRepository } from "../../persistence/yaml_evaluated_workflow_repository.ts";
@@ -216,6 +218,35 @@ async function* recordsOf(
   );
   for (const vault of await vaults.findAll()) {
     yield await record("config_vault", vaults.getPath(vault.type, vault.id));
+  }
+
+  // serve's control plane, through the store serve itself reads it with; the
+  // default layout keeps it in the checkout's .swamp beside the datastore's
+  const controlRoots = [...new Set([datastoreRoot, swampPath(repoDir)])];
+  const controlSeen = new Map<string, string | undefined>();
+  for (const root of controlRoots) {
+    const controlStore = new FileSystemControlPlaneStore(root);
+    for (const key of await controlStore.list("")) {
+      signal.throwIfAborted();
+      if (key.endsWith(".tmp")) continue;
+      const bytes = await controlStore.get(key);
+      const sha256 = bytes === null
+        ? undefined
+        : createHash("sha256").update(bytes).digest("hex");
+      const path = `_control/${key}`;
+      if (controlSeen.has(path) && controlSeen.get(path) !== sha256) {
+        yield {
+          kind: "control_plane",
+          failure: `${path} differs between ${
+            controlRoots.join(" and ")
+          }, so no one copy is v2's`,
+        };
+        continue;
+      }
+      if (controlSeen.has(path)) continue;
+      controlSeen.set(path, sha256);
+      yield { kind: "control_plane", path, sha256 };
+    }
   }
 
   const lockfile = join(datastoreRoot, "config", "upstream_extensions.json");

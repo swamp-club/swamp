@@ -22,7 +22,35 @@ import {
   type AfterSwitch,
   compareMigration,
   type MigrationVerdict,
+  rootCoverageMismatches,
+  type V3ControlPlaneKey,
 } from "../../../domain/datastore_v3/migration/migration_verifier.ts";
+import { createHash } from "node:crypto";
+
+/** the target's control plane keys, through the store serve reads them with */
+async function* controlPlaneKeysOf(
+  root: string,
+  switchedAtMs: number | undefined,
+  signal: AbortSignal,
+): AsyncIterable<V3ControlPlaneKey> {
+  const store = new FileSystemControlPlaneStore(root);
+  for (const key of await store.list("")) {
+    signal.throwIfAborted();
+    if (key.endsWith(".tmp")) continue;
+    const bytes = await store.get(key);
+    if (bytes === null) continue;
+    let changedAfterSwitch = false;
+    if (switchedAtMs !== undefined) {
+      const info = await Deno.lstat(join(root, "_control", ...key.split("/")));
+      changedAfterSwitch = (info.mtime?.getTime() ?? 0) > switchedAtMs;
+    }
+    yield {
+      path: `_control/${key}`,
+      sha256: createHash("sha256").update(bytes).digest("hex"),
+      changedAfterSwitch,
+    };
+  }
+}
 import type { V2Manifest } from "../../../domain/datastore_v3/migration/v2_manifest.ts";
 import type { ChunkStore } from "../../../domain/datastore_v3/chunk_store.ts";
 import { CatalogStore } from "../../persistence/catalog_store.ts";
@@ -34,6 +62,9 @@ import {
   v2PendingVersions,
 } from "./v2_repository_enumerator.ts";
 import { v3PartitionsOf } from "./v3_target_inspector.ts";
+import { FileSystemControlPlaneStore } from "../../persistence/fs_control_plane_store.ts";
+import { DEFAULT_DATASTORE_SUBDIRS } from "../../../domain/datastore/datastore_config.ts";
+import { classifyV2RootName } from "../../../domain/datastore_v3/migration/v2_manifest.ts";
 import { v2RecordsFromRepositories } from "./v2_records_enumerator.ts";
 import { compareMaterialised } from "./materialised_compare.ts";
 
@@ -49,12 +80,16 @@ export interface MigrationVerifyInput {
     readonly commitStore: SqliteCommitStore;
     readonly chunkStore: ChunkStore;
     readonly namespace: string;
+    /** the directory whose _control the cut-over copies serve's into */
+    readonly controlPlaneRoot?: string;
   };
   /** set in a rehearsal: catch up into this directory and compare trees */
   readonly materialise?: { readonly scratchDir: string };
   readonly signal: AbortSignal;
   /** set after the switch: what later commits touched only shows as notes */
   readonly afterSwitch?: AfterSwitch;
+  /** the switch's time: a control plane key written later is the target's own */
+  readonly switchedAtMs?: number;
 }
 
 /** the migration's verdict on v2, its manifest and the v3 log it built */
@@ -73,7 +108,7 @@ export async function verifyMigration(
     const pending = v2PendingVersions(
       swampPath(input.v2.repoDir, "data", "_catalog.db"),
     );
-    const verdict = await compareMigration(
+    let verdict = await compareMigration(
       {
         manifest: input.manifest,
         v2Names: (signal) =>
@@ -86,6 +121,14 @@ export async function verifyMigration(
           ),
         v3Partitions: (signal) =>
           v3PartitionsOf(input.v3.commitStore, input.v3.namespace, signal),
+        ...(input.v3.controlPlaneRoot === undefined ? {} : {
+          v3ControlPlane: (signal: AbortSignal) =>
+            controlPlaneKeysOf(
+              input.v3.controlPlaneRoot!,
+              input.switchedAtMs,
+              signal,
+            ),
+        }),
         v2Records: (signal) =>
           v2RecordsFromRepositories(
             input.v2.repoDir,
@@ -97,6 +140,29 @@ export async function verifyMigration(
       undefined,
       input.afterSwitch,
     );
+    // every name at v2's root, listed here rather than taken from the walk
+    const rootNames: string[] = [];
+    for await (const entry of Deno.readDir(input.v2.datastoreRoot)) {
+      rootNames.push(entry.name);
+    }
+    const rootMismatches = rootCoverageMismatches(
+      rootNames,
+      (name) => {
+        const known = classifyV2RootName(name, DEFAULT_DATASTORE_SUBDIRS);
+        return known === undefined
+          ? undefined
+          : known.kind === "walked"
+          ? { kind: "synced" }
+          : { kind: "excluded", reason: known.reason };
+      },
+    );
+    if (rootMismatches.length > 0) {
+      verdict = {
+        ...verdict,
+        ok: false,
+        mismatches: verdict.mismatches.concat(rootMismatches),
+      };
+    }
     if (input.materialise === undefined) return verdict;
     const started = performance.now();
     const materialised = await compareMaterialised(

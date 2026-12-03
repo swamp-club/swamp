@@ -27,6 +27,7 @@ import { createIntent, modelRef } from "../../../domain/datastore_v3/intent.ts";
 import { modelCommit } from "../../../domain/datastore_v3/v3_test_helpers.ts";
 import { UserError } from "../../../domain/errors.ts";
 import { RepoMarkerRepository } from "../../persistence/repo_marker_repository.ts";
+import { FileSystemControlPlaneStore } from "../../persistence/fs_control_plane_store.ts";
 import { SqliteCommitStore } from "../sqlite_commit_store.ts";
 import {
   cutOverMigration,
@@ -70,6 +71,11 @@ async function switched(
     targetPath: join(store.repoDir, "v3"),
     runId: "main",
   };
+  // a key of serve's control plane, written as serve writes it
+  await new FileSystemControlPlaneStore(store.datastoreRoot).put(
+    "parked/run-1.json",
+    new TextEncoder().encode('{"parked":true}'),
+  );
   await rehearseMigration(setup, { signal });
   await cutOverMigration(setup, { signal, scan: noOthers });
   await fn(store.repoDir, setup.targetPath);
@@ -167,4 +173,35 @@ Deno.test("verifySwitchedMigration: refuses a run that has not switched (swamp-c
   } finally {
     await Deno.remove(repoDir, { recursive: true });
   }
+});
+
+Deno.test("verifySwitchedMigration: the target holds the control plane as v2 had it; a key changed since the switch is a note, one changed before it refuses (swamp-club#5378)", async () => {
+  await switched(async (repoDir, targetPath) => {
+    const clean = await verifySwitchedMigration(
+      repoDir,
+      "main",
+      AbortSignal.timeout(60_000),
+    );
+    assert(clean.ok, JSON.stringify(clean.mismatches.slice(0, 3)));
+    assertEquals(clean.checked["v3.control_plane"], 1);
+
+    const keyPath = join(targetPath, "_control", "parked", "run-1.json");
+    await Deno.writeTextFile(keyPath, '{"parked":false}');
+    const later = await verifySwitchedMigration(
+      repoDir,
+      "main",
+      AbortSignal.timeout(60_000),
+    );
+    assert(later.ok, JSON.stringify(later.mismatches.slice(0, 3)));
+    assert(later.notes.some((n) => n.path === "_control/parked/run-1.json"));
+
+    // the same bytes, but dated before the switch: not the target's own write
+    await Deno.utime(keyPath, new Date(0), new Date(0));
+    const before = await verifySwitchedMigration(
+      repoDir,
+      "main",
+      AbortSignal.timeout(60_000),
+    );
+    assert(!before.ok);
+  });
 });

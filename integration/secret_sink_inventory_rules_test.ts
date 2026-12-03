@@ -433,6 +433,8 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
     "src/serve/sync_gate.ts: runGated": VALUE_FREE_STATUS,
   },
   "file-write": {
+    "src/infrastructure/datastore_v3/migration/migration_runner.ts: copyControlPlane":
+      "Copies serve's control plane key by key, unchanged, from the v2 datastore into the v3 datastore that replaces it; token secrets stay in a swamp datastore's _control, where serve reads them.",
     "src/infrastructure/datastore_v3/migration/migration_runner.ts: writeManifest":
       "Writes record paths, sizes, timestamps and sha256 digests, never a record's content.",
     "src/infrastructure/datastore_v3/migration/migration_runner.ts: writeRun":

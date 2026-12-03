@@ -70,6 +70,8 @@ export async function compareMaterialised(
   const mismatches: MigrationMismatch[] = [];
   const expected = new Map<string, string | undefined>();
   for (const entry of manifest.moved()) {
+    // the control plane is copied, never committed, so never materialised
+    if (entry.moved!.kind === "control_plane") continue;
     expected.set(entry.moved!.key, entry.sha256);
   }
   let files = 0;

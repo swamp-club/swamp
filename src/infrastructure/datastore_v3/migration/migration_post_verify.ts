@@ -133,7 +133,11 @@ export async function verifySwitchedMigration(
         commitStore: store,
         chunkStore: new ChunkStore(new FileSystemStorage(run.targetPath)),
         namespace: "",
+        controlPlaneRoot: run.targetPath,
       },
+      ...(run.cutover?.at === undefined
+        ? {}
+        : { switchedAtMs: Date.parse(run.cutover.at) }),
       signal,
       afterSwitch: touched.after,
     });

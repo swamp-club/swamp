@@ -90,7 +90,19 @@ export interface MigrationVerifierPorts {
   v3Partitions(signal: AbortSignal): AsyncIterable<V3PartitionView>;
   /** non-data records through their own repositories, if checked */
   v2Records?(signal: AbortSignal): AsyncIterable<V2RecordView>;
+  /** the target's control plane keys, which the cut-over copies, not commits */
+  v3ControlPlane?(signal: AbortSignal): AsyncIterable<V3ControlPlaneKey>;
 }
+
+export interface V3ControlPlaneKey {
+  /** as the manifest names it: `_control/<key>` */
+  readonly path: string;
+  readonly sha256: string;
+  /** written after the switch, so a difference is the live datastore's own */
+  readonly changedAfterSwitch: boolean;
+}
+
+const CONTROL_PLANE_KIND = "control_plane";
 
 export type MigrationCheck =
   | "v2_enumeration"
@@ -207,6 +219,7 @@ export async function compareMigration(
   };
 
   const byPath = new Map<string, VerifiedManifestEntry>();
+  const controlExpected = new Map<string, VerifiedManifestEntry>();
   // moved keys still to be found in v3, per partition
   const expected = new Map<string, Map<string, VerifiedManifestEntry>>();
   for (const entry of ports.manifest.entries()) {
@@ -233,6 +246,11 @@ export async function compareMigration(
       continue;
     }
     bump(`moved.${entry.moved.kind}`);
+    // copied file by file by the cut-over, never committed: checked on its own
+    if (entry.moved.kind === CONTROL_PLANE_KIND) {
+      controlExpected.set(entry.path, entry);
+      continue;
+    }
     if (entry.moved.partition === undefined) {
       findings.add({
         check: "commit",
@@ -304,6 +322,63 @@ export async function compareMigration(
     }
   }
   durationsMs.commit = Math.round(now() - started);
+
+  // the control plane, against the target's own copy
+  // before the cut-over copies it there is no target control plane to check;
+  // the copy checks each key's bytes itself, and verify checks it after
+  if (ports.v3ControlPlane === undefined) {
+    if (controlExpected.size > 0) {
+      bump("control_plane.unchecked", controlExpected.size);
+    }
+  } else {
+    started = now();
+    const note = (mismatch: MigrationMismatch) => {
+      if (findings.notes.length < MISMATCH_LIST_CAP) {
+        findings.notes.push(mismatch);
+      }
+    };
+    for await (const key of ports.v3ControlPlane(signal)) {
+      signal.throwIfAborted();
+      bump("v3.control_plane");
+      const entry = controlExpected.get(key.path);
+      if (entry === undefined) {
+        const mismatch: MigrationMismatch = {
+          check: "commit",
+          path: key.path,
+          actual: key.sha256,
+          detail: "a target control plane key no manifest entry moved",
+        };
+        if (key.changedAfterSwitch) note(mismatch);
+        else findings.add(mismatch);
+        continue;
+      }
+      controlExpected.delete(key.path);
+      if (entry.sha256 !== key.sha256) {
+        const mismatch: MigrationMismatch = {
+          check: "commit",
+          path: key.path,
+          expected: entry.sha256,
+          actual: key.sha256,
+          detail:
+            "the target control plane key's bytes are not the moved file's",
+        };
+        if (key.changedAfterSwitch) note(mismatch);
+        else findings.add(mismatch);
+      }
+    }
+    for (const [path, entry] of controlExpected) {
+      const mismatch: MigrationMismatch = {
+        check: "commit",
+        path,
+        expected: entry.sha256,
+        detail: "a moved control plane key the target does not hold",
+      };
+      // a live control plane drops keys (leases, parked work) after the switch
+      if (afterSwitch !== undefined) note(mismatch);
+      else findings.add(mismatch);
+    }
+    durationsMs.control_plane = Math.round(now() - started);
+  }
 
   // check 1, v2 through its repositories: every version moved or excluded
   started = now();
@@ -616,39 +691,22 @@ export type RootEntryClass =
 
 /**
  * every name at the v2 datastore's root, listed by the verifier itself: a name
- * no rule covers refuses, and so does an excluded one the manifest never
- * accounted for
+ * no rule covers refuses; a name some rule covers is the walk's to record,
+ * and may appear after it (the run's own directory does)
  */
 export function rootCoverageMismatches(
   names: readonly string[],
   classify: (name: string) => RootEntryClass | undefined,
-  manifest: Pick<V2Manifest, "entries">,
 ): MigrationMismatch[] {
-  const accounted = new Set<string>();
-  for (const entry of manifest.entries()) {
-    accounted.add(entry.path.split("/")[0]);
-  }
   const mismatches: MigrationMismatch[] = [];
   for (const name of [...names].sort()) {
-    const known = classify(name);
-    if (known === undefined) {
-      mismatches.push({
-        check: "v2_enumeration",
-        path: name,
-        detail:
-          "the v2 datastore holds this at its root, and no rule says whether it moves",
-      });
-      continue;
-    }
-    if (known.kind === "excluded" && !accounted.has(name)) {
-      mismatches.push({
-        check: "v2_enumeration",
-        path: name,
-        expected: known.reason,
-        detail:
-          "the v2 datastore holds this at its root, and the manifest does not account for it",
-      });
-    }
+    if (classify(name) !== undefined) continue;
+    mismatches.push({
+      check: "v2_enumeration",
+      path: name,
+      detail:
+        "the v2 datastore holds this at its root, and no rule says whether it moves",
+    });
   }
   return mismatches;
 }
