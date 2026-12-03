@@ -27,7 +27,10 @@ import type {
   V2ExclusionReason,
   V2Fingerprint,
 } from "../../../domain/datastore_v3/migration/v2_manifest.ts";
-import type { FileSystemUnifiedDataRepository } from "../../persistence/unified_data_repository.ts";
+import type {
+  DataNameKey,
+  FileSystemUnifiedDataRepository,
+} from "../../persistence/unified_data_repository.ts";
 
 /** a file's bytes hashed, or undefined when the repository's path holds none */
 async function sha256Of(path: string): Promise<string | undefined> {
@@ -42,14 +45,26 @@ async function sha256Of(path: string): Promise<string | undefined> {
 }
 
 /** the migration's legacy rule: the bytes parse as YAML the schema accepts */
-async function schemaAccepts(path: string): Promise<boolean> {
+function parsedMetadata(bytes: Uint8Array):
+  | { checksum?: string; createdAt: string; tags: Record<string, string> }
+  | undefined {
   let parsed: unknown;
   try {
-    parsed = parseYaml(await Deno.readTextFile(path));
+    parsed = parseYaml(new TextDecoder().decode(bytes));
   } catch {
-    return false;
+    return undefined;
   }
-  return DataMetadataSchema.safeParse(parsed).success;
+  const result = DataMetadataSchema.safeParse(parsed);
+  return result.success ? result.data : undefined;
+}
+
+async function readIfThere(path: string): Promise<Uint8Array | undefined> {
+  try {
+    return await Deno.readFile(path);
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return undefined;
+    throw error;
+  }
 }
 
 async function fingerprintOf(
@@ -135,6 +150,9 @@ export function pendingKey(
  * through the v2 repository rather than the migration's own walk, with the
  * exclusion each version shows
  */
+/** names read at once; each read waits on disk, not on this thread */
+const NAMES_IN_FLIGHT = 16;
+
 export async function* v2NamesFromRepository(
   repository: FileSystemUnifiedDataRepository,
   datastoreRoot: string,
@@ -145,8 +163,7 @@ export async function* v2NamesFromRepository(
 ): AsyncIterable<V2NameView> {
   const relativeOf = (path: string) =>
     relative(datastoreRoot, path).split(SEPARATOR).join("/");
-  for await (const key of repository.iterateDataNames()) {
-    signal.throwIfAborted();
+  const readName = async (key: DataNameKey): Promise<V2NameView> => {
     const { type, modelId, dataName } = key;
     const latest = await repository.findByName(type, modelId, dataName)
       .catch(() => null);
@@ -166,46 +183,48 @@ export async function* v2NamesFromRepository(
         dataName,
         version,
       );
-      const data = await repository.findByName(type, modelId, dataName, version)
-        .catch(() => null);
-      const metadataSha256 = await sha256Of(metadataPath);
+      // read once: its hash, and the fields the schema accepts or refuses
+      const metadataBytes = await readIfThere(metadataPath);
+      const metadataSha256 = metadataBytes === undefined
+        ? undefined
+        : createHash("sha256").update(metadataBytes).digest("hex");
+      const metadata = metadataBytes === undefined
+        ? undefined
+        : parsedMetadata(metadataBytes);
       // the metadata's checksum names the raw's bytes only while the raw is the
       // file the migration fingerprinted; anything else is hashed
       const rawFingerprint = await fingerprintOf(rawPath);
+      const checksum = metadata?.checksum;
       const trusted = rawFingerprint !== undefined &&
         sameFingerprint(rawFingerprint, recorded(relativeOf(rawPath))) &&
-        data?.checksum !== undefined && SHA256.test(data.checksum);
+        checksum !== undefined && SHA256.test(checksum);
       const rawSha256 = rawFingerprint === undefined
         ? undefined
         : trusted
-        ? data!.checksum!
+        ? checksum
         : await sha256Of(rawPath);
       let exclusion: V2ExclusionReason | undefined;
-      let unreadable: string | undefined;
       if (
         pending.has(pendingKey(type.normalized, modelId, dataName, version))
       ) {
         exclusion = "pending_version";
       } else if (rawSha256 === undefined || metadataSha256 === undefined) {
         exclusion = "incomplete_version";
-      } else if (!await schemaAccepts(metadataPath)) {
+      } else if (metadata === undefined) {
         exclusion = "legacy_metadata";
-      } else if (data === null) {
-        unreadable = "findByName found no version the schema accepts";
       }
       versions.push({
         rawPath: relativeOf(rawPath),
         metadataPath: relativeOf(metadataPath),
         rawSha256,
         metadataSha256,
-        createdAt: isoOf(data?.createdAt),
-        tags: data?.tags ?? {},
+        createdAt: isoOf(metadata?.createdAt),
+        tags: metadata?.tags ?? {},
         version,
         ...(exclusion === undefined ? {} : { exclusion }),
-        ...(unreadable === undefined ? {} : { unreadable }),
       });
     }
-    yield {
+    return {
       type: type.normalized,
       modelId,
       name: dataName,
@@ -217,5 +236,22 @@ export async function* v2NamesFromRepository(
       ),
       versions,
     };
+  };
+  const inFlight = new Map<number, Promise<[number, V2NameView]>>();
+  let next = 0;
+  for await (const key of repository.iterateDataNames()) {
+    signal.throwIfAborted();
+    const id = next++;
+    inFlight.set(id, readName(key).then((view) => [id, view]));
+    if (inFlight.size >= NAMES_IN_FLIGHT) {
+      const [done, view] = await Promise.race(inFlight.values());
+      inFlight.delete(done);
+      yield view;
+    }
+  }
+  while (inFlight.size > 0) {
+    const [done, view] = await Promise.race(inFlight.values());
+    inFlight.delete(done);
+    yield view;
   }
 }

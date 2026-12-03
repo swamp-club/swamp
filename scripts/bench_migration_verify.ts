@@ -102,11 +102,17 @@ try {
         ] as const
       ) {
         const key = `${nameDir}/${v}/${leaf}`;
+        const info = await Deno.lstat(join(versionDir, leaf));
         entries.push({
           path: key,
           moved: { kind, partition: partition.toString(), key },
           sha256: sha(bytes),
-          fingerprint: { size: bytes.length, mtimeMs: 0 },
+          fingerprint: {
+            size: info.size,
+            mtimeMs: info.mtime?.getTime() ?? 0,
+            ...(info.ctime ? { ctimeMs: info.ctime.getTime() } : {}),
+            ...(info.ino !== null ? { ino: info.ino } : {}),
+          },
           data: { type: modelType.normalized, modelId, name, version: v },
         });
         ops.push(
