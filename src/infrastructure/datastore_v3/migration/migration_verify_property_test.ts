@@ -264,3 +264,72 @@ Deno.test("verifyMigration: a corrupted chunk behind a moved record is refused o
     await Deno.remove(staging, { recursive: true }).catch(() => {});
   }
 });
+
+async function verifyFixture(
+  steps: readonly V2StoreStep[],
+  before?: (datastoreRoot: string) => Promise<void>,
+) {
+  await using store = await v2StoreFixture(steps);
+  await before?.(store.datastoreRoot);
+  const signal = AbortSignal.timeout(120_000);
+  const walk = await walkV2Datastore(store.datastoreRoot, {
+    catalogPath: swampPath(store.repoDir, "data", "_catalog.db"),
+    signal,
+  });
+  const staging = await Deno.makeTempDir({ prefix: "swamp-migrate-test-" });
+  await Deno.remove(staging);
+  try {
+    const built = await buildV3Target({
+      v2Root: store.datastoreRoot,
+      manifest: walk.manifest,
+      stagingDir: staging,
+      signal,
+    });
+    const commitStore = SqliteCommitStore.open(built.commitsDbPath);
+    try {
+      return await verifyMigration({
+        v2: {
+          repoDir: store.repoDir,
+          datastoreRoot: store.datastoreRoot,
+          namespace: "",
+        },
+        manifest: walk.manifest,
+        v3: {
+          commitStore,
+          chunkStore: new ChunkStore(new FileSystemStorage(staging)),
+          namespace: "",
+        },
+        signal,
+      });
+    } finally {
+      await commitStore.close();
+    }
+  } finally {
+    await Deno.remove(staging, { recursive: true }).catch(() => {});
+  }
+}
+
+Deno.test("verifyMigration: a renamed evaluated definition's old file, shadowed by the same id, moves and is a note (swamp-club#5378)", async () => {
+  const verdict = await verifyFixture([
+    { kind: "evaluated_definition", model: 0 },
+    { kind: "evaluated_definition", model: 3 },
+  ] as unknown as V2StoreStep[]);
+  assert(verdict.ok, JSON.stringify(verdict.mismatches));
+  assert(
+    verdict.notes.some((n) =>
+      n.check === "v2_enumeration" && n.detail.includes("for the same id")
+    ),
+    JSON.stringify(verdict.notes),
+  );
+});
+
+Deno.test("verifyMigration: a v3 namespaced key in a v2 control plane refuses (swamp-club#5378)", async () => {
+  const verdict = await verifyFixture(
+    [{ kind: "save", model: 0, name: 0, bytes: 10, keep: 5 }],
+    async (root) => {
+      await Deno.mkdir(join(root, "_control", "ns", "_"), { recursive: true });
+      await Deno.writeTextFile(join(root, "_control", "ns", "_", "x"), "v3");
+    },
+  );
+  assert(!verdict.ok);
+});

@@ -19,6 +19,8 @@
 
 import { createHash } from "node:crypto";
 import { walk } from "@std/fs";
+import { parse as parseYaml } from "@std/yaml";
+import { classifyV2Path } from "../../../domain/datastore_v3/migration/v2_manifest.ts";
 import { ModelType } from "../../../domain/models/model_type.ts";
 import { join, relative, SEPARATOR } from "@std/path";
 import type { V2RecordView } from "../../../domain/datastore_v3/migration/migration_verifier.ts";
@@ -160,6 +162,14 @@ async function* recordsOf(
     }
   }
 
+  // the file each listed id was read from, per kind, for the shadow scan
+  const listed = new Map<string, Map<string, string>>();
+  const noteListed = (kind: string, id: string, path: string) => {
+    let ids = listed.get(kind);
+    if (ids === undefined) listed.set(kind, ids = new Map());
+    ids.set(id, relativeOf(path));
+  };
+
   const evaluatedDefinitions = new YamlEvaluatedDefinitionRepository(
     repoDir,
     join(datastoreRoot, "definitions-evaluated"),
@@ -167,16 +177,14 @@ async function* recordsOf(
   for (
     const { definition, type } of await evaluatedDefinitions.findAllGlobal()
   ) {
-    yield await record(
-      "definition_evaluated",
-      evaluatedDefinitions.getPath(type, definition.id),
-    );
+    const path = evaluatedDefinitions.getPath(type, definition.id);
+    noteListed("definition_evaluated", definition.id, path);
+    yield await record("definition_evaluated", path);
   }
   for (const workflow of await evaluatedWorkflows.findAll()) {
-    yield await record(
-      "workflow_evaluated",
-      evaluatedWorkflows.getPath(workflow.id),
-    );
+    const path = evaluatedWorkflows.getPath(workflow.id);
+    noteListed("workflow_evaluated", workflow.id, path);
+    yield await record("workflow_evaluated", path);
   }
 
   const definitions = new YamlDefinitionRepository(
@@ -187,10 +195,9 @@ async function* recordsOf(
   );
   const configured = await definitions.findAllGlobal();
   for (const { definition, type } of configured) {
-    yield await record(
-      "config_definition",
-      definitions.getPath(type, definition.id),
-    );
+    const path = definitions.getPath(type, definition.id);
+    noteListed("config_definition", definition.id, path);
+    yield await record("config_definition", path);
   }
   const all = await definitions.findAllIncludingAutoGlobal();
   const auto = all.length - configured.length;
@@ -208,7 +215,9 @@ async function* recordsOf(
     join(datastoreRoot, "config", "workflows"),
   );
   for (const workflow of await workflows.findAll()) {
-    yield await record("config_workflow", workflows.getPath(workflow.id));
+    const path = workflows.getPath(workflow.id);
+    noteListed("config_workflow", workflow.id, path);
+    yield await record("config_workflow", path);
   }
 
   const vaults = new YamlVaultConfigRepository(
@@ -220,6 +229,50 @@ async function* recordsOf(
     yield await record("config_vault", vaults.getPath(vault.type, vault.id));
   }
 
+  // a renamed record leaves its old file behind, and the repository, keyed by
+  // id, lists only one: the others are named, never mistaken for unknown
+  for (
+    const [kind, dir] of [
+      ["definition_evaluated", "definitions-evaluated"],
+      ["workflow_evaluated", "workflows-evaluated"],
+      ["config_definition", "config/models"],
+      ["config_workflow", "config/workflows"],
+    ] as const
+  ) {
+    const ids = listed.get(kind);
+    if (ids === undefined) continue;
+    const reported = new Set(ids.values());
+    try {
+      for await (
+        const file of walk(join(datastoreRoot, dir), {
+          includeDirs: false,
+          exts: [".yaml"],
+        })
+      ) {
+        signal.throwIfAborted();
+        const path = relativeOf(file.path);
+        if (reported.has(path)) continue;
+        const classified = classifyV2Path(path);
+        if (!("moved" in classified) || classified.moved.kind !== kind) {
+          continue;
+        }
+        let id: unknown;
+        try {
+          id = (parseYaml(await Deno.readTextFile(file.path)) as {
+            id?: unknown;
+          })?.id;
+        } catch {
+          continue;
+        }
+        const shadowedBy = typeof id === "string" ? ids.get(id) : undefined;
+        if (shadowedBy === undefined) continue;
+        yield { kind, path, sha256: await sha256Of(file.path), shadowedBy };
+      }
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
+  }
+
   // serve's control plane, through the store serve itself reads it with; the
   // default layout keeps it in the checkout's .swamp beside the datastore's
   const controlRoots = [...new Set([datastoreRoot, swampPath(repoDir)])];
@@ -229,6 +282,15 @@ async function* recordsOf(
     for (const key of await controlStore.list("")) {
       signal.throwIfAborted();
       if (key.endsWith(".tmp")) continue;
+      // v2 never namespaces its control plane: ns/ is v3's, written into it
+      if (key.startsWith("ns/")) {
+        yield {
+          kind: "control_plane",
+          failure:
+            `_control/${key} is a v3 namespaced control plane key, which a v2 datastore never holds`,
+        };
+        continue;
+      }
       const bytes = await controlStore.get(key);
       const sha256 = bytes === null
         ? undefined

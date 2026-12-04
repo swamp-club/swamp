@@ -66,7 +66,15 @@ export type V2RecordView =
     readonly directory: string;
     readonly count: number;
   }
-  | { readonly kind: string; readonly failure: string };
+  | { readonly kind: string; readonly failure: string }
+  | {
+    /** a file of this kind the repository does not list, because another
+     * file of the same kind and id is the one it reads */
+    readonly kind: string;
+    readonly path: string;
+    readonly sha256: string | undefined;
+    readonly shadowedBy: string;
+  };
 
 /** one v3 partition as the built commit log holds it */
 export interface V3PartitionView {
@@ -582,6 +590,32 @@ export async function compareMigration(
           detail:
             `the v2 ${record.kind} repository could not list its records: ${record.failure}`,
         });
+        continue;
+      }
+      if ("shadowedBy" in record) {
+        seen.add(record.path);
+        const entry = byPath.get(record.path);
+        if (
+          entry?.moved?.kind === record.kind && entry.sha256 === record.sha256
+        ) {
+          if (findings.notes.length < MISMATCH_LIST_CAP) {
+            findings.notes.push({
+              check: "v2_enumeration",
+              path: record.path,
+              detail:
+                `moved as it is, though v2's repository reads ${record.shadowedBy} for the same id instead`,
+            });
+          }
+        } else {
+          findings.add({
+            check: "v2_enumeration",
+            path: record.path,
+            expected: record.sha256,
+            actual: entry?.sha256,
+            detail:
+              `a ${record.kind} shadowed by ${record.shadowedBy} that the manifest does not move faithfully`,
+          });
+        }
         continue;
       }
       if ("count" in record) {
