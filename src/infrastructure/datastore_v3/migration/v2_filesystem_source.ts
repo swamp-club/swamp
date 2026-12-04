@@ -402,6 +402,49 @@ export async function walkV2Datastore(
     }
     return entry;
   });
+  // a name holding a version that cannot move cannot say which is latest
+  // either: v2 may name or fall back on the very version that is left
+  const namesWithLegacy = new Set(
+    result.filter((e) => e.excluded?.reason === "legacy_metadata" && e.data)
+      .map((e) => nameKey(e.data!)),
+  );
+  // a latest whose name keeps no version has nothing to name in v3
+  const namesWithVersions = new Set(
+    result.filter((e) => e.moved?.kind === "data_raw" && e.data !== undefined)
+      .map((e) => nameKey(e.data!)),
+  );
+  for (let at = 0; at < result.length; at++) {
+    const entry = result[at];
+    if (
+      entry.moved?.kind === "data_latest" && entry.data !== undefined &&
+      namesWithLegacy.has(nameKey(entry.data))
+    ) {
+      result[at] = {
+        path: entry.path,
+        excluded: {
+          reason: "legacy_metadata",
+          detail: "its name holds a version that cannot be moved",
+        },
+        fingerprint: entry.fingerprint,
+        data: entry.data,
+      };
+      continue;
+    }
+    if (
+      entry.moved?.kind === "data_latest" && entry.data !== undefined &&
+      !namesWithVersions.has(nameKey(entry.data))
+    ) {
+      result[at] = {
+        path: entry.path,
+        excluded: {
+          reason: "incomplete_version",
+          detail: "its name keeps no version the migration moves",
+        },
+        fingerprint: entry.fingerprint,
+        data: entry.data,
+      };
+    }
+  }
   return {
     manifest: V2Manifest.fromEntries(result),
     takenAtMs,

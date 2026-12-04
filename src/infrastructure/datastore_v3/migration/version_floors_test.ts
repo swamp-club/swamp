@@ -262,9 +262,8 @@ Deno.test("buildV3Target: a version v2 left behind (incomplete) still holds its 
   );
 });
 
-Deno.test("refuseDroppedFloors: a floor with no metadata in its model to carry it refuses unless accepted; a carried one never does (swamp-club#5378)", async () => {
-  await using store = await v2StoreFixture(TWO_SAVES);
-  // a model with no data at all, only a floor
+Deno.test("refuseDroppedFloors: only a store with no data at all leaves a floor uncarried, and that refuses unless accepted (swamp-club#5378)", async () => {
+  await using store = await v2StoreFixture([]);
   const lonely = nameDir(
     store.datastoreRoot,
     store.types[1],
@@ -273,10 +272,6 @@ Deno.test("refuseDroppedFloors: a floor with no metadata in its model to carry i
   );
   await Deno.mkdir(join(lonely, ".."), { recursive: true });
   await writeFloor(lonely, 4);
-  await writeFloor(
-    nameDir(store.datastoreRoot, store.types[0], store.modelIds[0], "vpc"),
-    9,
-  );
   const walk = await walkV2Datastore(store.datastoreRoot, {
     catalogPath: swampPath(store.repoDir, "data", "_catalog.db"),
     signal: signal(),
@@ -288,6 +283,62 @@ Deno.test("refuseDroppedFloors: a floor with no metadata in its model to carry i
   assertEquals(refusal.details.length, 1);
   assert(refusal.details[0].includes("/gone:"), refusal.details[0]);
   await refuseDroppedFloors(store.datastoreRoot, walk.manifest, true);
+});
+
+Deno.test("buildV3Target: a floor in a model with no data left borrows another model's metadata for its placeholder, and nothing of it surfaces (swamp-club#5378)", async () => {
+  await withBuilt(TWO_SAVES, async (root, types, ids) => {
+    const lonely = nameDir(root, types[1], ids[1], "gone");
+    await Deno.mkdir(join(lonely, ".."), { recursive: true });
+    await writeFloor(lonely, 4);
+  }, async (built) => {
+    const partition = new ModelChanges(built.types[1], built.modelIds[1])
+      .partition;
+    assertEquals(
+      await built.commitStore.dataHighWater(SOLO_NAMESPACE, partition, "gone"),
+      4,
+    );
+    assertEquals(built.floorsCarried, 1);
+    const verdict = await built.verify();
+    assertEquals(verdict.mismatches, []);
+    const scratch = await Deno.makeTempDir({ prefix: "swamp-floor-borrow-" });
+    try {
+      await Deno.mkdir(readModelStateDir(scratch), { recursive: true });
+      const readModel = SqliteReadModel.open({
+        commitStore: built.commitStore,
+        chunkStore: built.chunkStore,
+        cacheRoot: (ns) => v3CacheRoot(scratch, ns),
+        stateDir: readModelStateDir(scratch),
+        catalog: new V3Catalog(new CatalogStore(v3CatalogPath(scratch))),
+        checkout: { namespace: "", admits: () => true },
+      });
+      try {
+        await readModel.catchUp(signal());
+      } finally {
+        await readModel.close();
+      }
+      const db = new DatabaseSync(v3CatalogPath(scratch), { readOnly: true });
+      try {
+        const rows = db.prepare(
+          "SELECT count(*) AS n FROM catalog WHERE data_name = ? OR model_id = ?",
+        ).get("gone", built.modelIds[1]) as { n: number };
+        assertEquals(rows.n, 0);
+      } finally {
+        db.close();
+      }
+      const borrowedFrom = nameDir(
+        v3CacheRoot(scratch, ""),
+        built.types[1],
+        built.modelIds[1],
+        "gone",
+      );
+      assertEquals(
+        await Deno.stat(borrowedFrom).then(() => true, () => false),
+        false,
+      );
+    } finally {
+      await Deno.remove(scratch, { recursive: true }).catch(() => {});
+    }
+  });
 });
 
 Deno.test("buildV3Target: no version at or below v2's next-version floor is ever given out again on v3 (swamp-club#5378)", async () => {

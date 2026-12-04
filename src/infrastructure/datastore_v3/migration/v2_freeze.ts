@@ -19,7 +19,8 @@
 
 import { UserError } from "../../../domain/errors.ts";
 import type { V2Manifest } from "../../../domain/datastore_v3/migration/v2_manifest.ts";
-import { FileLock } from "../../persistence/file_lock.ts";
+import { join } from "@std/path";
+import { FileLock, readLockFileState } from "../../persistence/file_lock.ts";
 
 export interface ProcessRow {
   readonly pid: number;
@@ -135,11 +136,40 @@ async function defaultRun(cmd: string, args: string[]) {
   return { code: output.code, stdout: new TextDecoder().decode(output.stdout) };
 }
 
-/** a v2 lock file exists only while its lock is held: v2 deletes it on release */
-export function heldV2Locks(manifest: V2Manifest): string[] {
-  return manifest.excluded()
-    .filter((entry) => entry.excluded!.reason === "lock")
-    .map((entry) => entry.path);
+/** what a v2 lock's ttl is when its file does not say */
+const V2_LOCK_TTL_MS = 30_000;
+
+/**
+ * a lock is held by v2's own rule: its holder renews acquiredAt within its
+ * ttl, so one older than that is stale and v2 itself would take it over
+ */
+export async function heldV2Locks(
+  manifest: V2Manifest,
+  root: string,
+  now: () => number = Date.now,
+): Promise<string[]> {
+  const held: string[] = [];
+  for (const entry of manifest.excluded()) {
+    if (entry.excluded!.reason !== "lock") continue;
+    const state = await readLockFileState(
+      join(root, entry.path),
+      V2_LOCK_TTL_MS,
+    );
+    if (state.kind === "absent") continue;
+    if (state.kind === "unreadable") {
+      if (now() - state.mtimeMs <= V2_LOCK_TTL_MS) held.push(entry.path);
+      continue;
+    }
+    const acquired = new Date(state.info.acquiredAt).getTime();
+    const ttl = typeof state.info.ttlMs === "number"
+      ? state.info.ttlMs
+      : V2_LOCK_TTL_MS;
+    // a file that does not say when it was taken is held, never assumed stale
+    if (!Number.isFinite(acquired) || now() - acquired <= ttl) {
+      held.push(entry.path);
+    }
+  }
+  return held;
 }
 
 export function describeProcesses(rows: readonly ProcessRow[]): string {

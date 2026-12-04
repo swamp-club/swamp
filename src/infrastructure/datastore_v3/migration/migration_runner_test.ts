@@ -560,11 +560,11 @@ Deno.test("migration runner: a rehearsal refuses when the target's disk is short
   });
 });
 
-Deno.test("migration runner: a version floor the migration cannot carry refuses the cut-over unless accepted", async () => {
+Deno.test("migration runner: a version floor in a model with no data left is carried, with no flag needed", async () => {
   await withRepo(async (store, setupFor) => {
     const signal = AbortSignal.timeout(120_000);
     const setup = setupFor("run-1", "v3");
-    // a model that holds no data any more: nothing to build a placeholder from
+    // a model that holds no data any more: its placeholder borrows another's
     const empty = join(
       store.datastoreRoot,
       "data/test/fixture/9c0d1e2f-3a4b-4c5d-8e6f-7a8b9c0d1e2f",
@@ -572,20 +572,8 @@ Deno.test("migration runner: a version floor the migration cannot carry refuses 
     await Deno.mkdir(empty, { recursive: true });
     await Deno.writeTextFile(join(empty, "gone..version-floor"), "9\n");
     const rehearsal = await rehearseMigration(setup, { signal });
-    assertEquals(rehearsal.droppedFloors.length, 1);
-    const before = await datastoreBlock(store.repoDir);
-    await assertRejects(
-      () => cutOverMigration(setup, { signal, scan: noOthers }),
-      Error,
-      "--accept-dropped-floors",
-    );
-    assertEquals(await datastoreBlock(store.repoDir), before);
-    assertEquals(await exists(setup.targetPath), false);
-    const cut = await cutOverMigration(setup, {
-      signal,
-      scan: noOthers,
-      acceptDroppedFloors: true,
-    });
+    assertEquals(rehearsal.droppedFloors, []);
+    const cut = await cutOverMigration(setup, { signal, scan: noOthers });
     assertEquals(cut.versions > 0, true);
     assertEquals((await datastoreBlock(store.repoDir))?.format, 3);
   });
@@ -896,5 +884,91 @@ Deno.test("migration runner: a revert leaves v2's own excluded files where they 
     await cutOverMigration(setup, { signal, scan: noOthers });
     await revertMigration(store.repoDir, "run-1", { scan: noOthers });
     for (const path of indexes) assertEquals(await exists(path), true, path);
+  });
+});
+
+Deno.test("migration runner: a torn write (a name whose only version is empty files, with an empty latest) is reported by the rehearsal and refuses the cut-over", async () => {
+  await withRepo(async (store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    const torn = join(
+      store.datastoreRoot,
+      "data/test/fixture/0b6c4bb4-9d61-4f0c-9a43-6f0c1f7b2a11/torn-log",
+    );
+    await Deno.mkdir(join(torn, "1"), { recursive: true });
+    await Deno.writeTextFile(join(torn, "1", "raw"), "");
+    await Deno.writeTextFile(join(torn, "1", "metadata.yaml"), "");
+    await Deno.writeTextFile(join(torn, "latest"), "");
+    const setup = setupFor("run-1", "v3");
+    const rehearsal = await rehearseMigration(setup, { signal });
+    assertEquals(
+      rehearsal.refusals.filter((r) => r.includes("torn-log")).length,
+      3,
+      rehearsal.refusals.join("\n"),
+    );
+    await assertRejects(
+      () => cutOverMigration(setup, { signal, scan: noOthers }),
+      MigrationRefusedError,
+      "cannot be moved",
+    );
+  });
+});
+
+Deno.test("migration runner: a torn newest version refuses its name's latest too, and the rehearsal still reports cleanly", async () => {
+  await withRepo(async (store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    const marker = (await walkV2Datastore(store.datastoreRoot)).manifest
+      .moved().find((e) => e.moved!.kind === "data_latest")!;
+    const nameDir = join(store.datastoreRoot, marker.path, "..");
+    const latest = Number(await Deno.readTextFile(join(nameDir, "latest")));
+    await Deno.mkdir(join(nameDir, String(latest + 1)));
+    await Deno.writeTextFile(join(nameDir, String(latest + 1), "raw"), "");
+    await Deno.writeTextFile(
+      join(nameDir, String(latest + 1), "metadata.yaml"),
+      "",
+    );
+    await Deno.writeTextFile(join(nameDir, "latest"), "");
+    const setup = setupFor("run-1", "v3");
+    const rehearsal = await rehearseMigration(setup, { signal });
+    assertEquals(
+      rehearsal.refusals.some((r) => r.startsWith(marker.path)),
+      true,
+      rehearsal.refusals.join("\n"),
+    );
+  });
+});
+
+Deno.test("migration runner: a v2 lock past its ttl is stale, as v2 treats it, and a fresh one refuses", async () => {
+  await withRepo(async (store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    const modelDir = join(
+      store.datastoreRoot,
+      "data/test/fixture/0b6c4bb4-9d61-4f0c-9a43-6f0c1f7b2a11",
+    );
+    const lockOf = (acquiredAt: Date) =>
+      JSON.stringify({
+        holder: "swamp@elsewhere",
+        hostname: "elsewhere",
+        pid: 1,
+        acquiredAt: acquiredAt.toISOString(),
+        ttlMs: 30_000,
+        nonce: crypto.randomUUID(),
+      });
+    await Deno.writeTextFile(
+      join(modelDir, ".lock"),
+      lockOf(new Date(Date.now() + 3_600_000)),
+    );
+    const setup = setupFor("run-1", "v3");
+    await rehearseMigration(setup, { signal });
+    await assertRejects(
+      () => cutOverMigration(setup, { signal, scan: noOthers }),
+      Error,
+      "locks are held",
+    );
+    await Deno.writeTextFile(
+      join(modelDir, ".lock"),
+      lockOf(new Date("2026-11-06T00:03:27.657Z")),
+    );
+    const cut = await cutOverMigration(setup, { signal, scan: noOthers });
+    assertEquals(cut.versions > 0, true);
   });
 });

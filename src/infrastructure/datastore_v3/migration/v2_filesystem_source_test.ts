@@ -69,7 +69,10 @@ Deno.test("walkV2Datastore: an incomplete version and metadata the schema refuse
       ?.reason,
     "legacy_metadata",
   );
-  assertEquals(manifest.refusals().length, 2);
+  // the name's latest refuses with it: v2 may resolve it to that version
+  const latest = metadata.path.replace(/\/\d+\/metadata\.yaml$/, "/latest");
+  assertEquals(manifest.get(latest)!.excluded?.reason, "legacy_metadata");
+  assertEquals(manifest.refusals().length, 3);
 });
 
 Deno.test("walkV2Datastore: a second walk reuses a large unchanged file's hash, re-reads small and changed ones, and its delta names what changed", async () => {

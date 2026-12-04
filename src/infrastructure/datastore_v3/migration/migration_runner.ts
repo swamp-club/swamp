@@ -405,7 +405,16 @@ async function buildAndVerify(
       stagingDir,
       signal,
     });
-    if (!verdict.ok) { for (const m of verdict.mismatches) mismatches.push(m); }
+    // a path the manifest already refuses is reported as a refusal: in a
+    // rehearsal the verifier's word on it adds nothing, and the cut-over
+    // refuses on it before it builds
+    const refused = new Set(manifest.refusals().map((e) => e.path));
+    if (!verdict.ok) {
+      for (const m of verdict.mismatches) {
+        const path = m.slice(m.lastIndexOf(" ") + 1);
+        if (!refused.has(path)) mismatches.push(m);
+      }
+    }
   }
   if (mismatches.length > 0) {
     throw new MigrationRefusedError(
@@ -923,7 +932,7 @@ export async function cutOverMigration(
       signal: options.signal,
     });
     const freeze = walk.manifest;
-    const locks = heldV2Locks(freeze).filter((path) =>
+    const locks = (await heldV2Locks(freeze, setup.v2Root)).filter((path) =>
       path !== ".datastore.lock"
     );
     if (locks.length > 0) {

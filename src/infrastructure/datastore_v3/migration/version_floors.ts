@@ -77,6 +77,7 @@ export async function planFloorCarry(
   const highestMoved = new Map<string, { version: number; path: string }>();
   const floorFiles = new Map<string, string>();
   const modelMetadata = new Map<string, string>();
+  let anyMetadata: string | undefined;
   const coordinates = new Map<
     string,
     { type: string; modelId: string; name: string }
@@ -98,6 +99,7 @@ export async function planFloorCarry(
         highestMoved.set(id, { version: data.version, path: entry.path });
       }
       modelMetadata.set(`${data.type}\0${data.modelId}`, entry.path);
+      anyMetadata ??= entry.path;
     }
   }
   const carried: NameFloor[] = [];
@@ -110,8 +112,10 @@ export async function planFloorCarry(
     const highWater = Math.max(floor, highest.get(id) ?? 0);
     const moved = highestMoved.get(id);
     if (highWater <= (moved?.version ?? 0)) continue;
+    // a model with no data left borrows any moved version's metadata: the
+    // placeholder is removed in the commit that writes it, so none surfaces
     const metadataPath = moved?.path ??
-      modelMetadata.get(`${data.type}\0${data.modelId}`);
+      modelMetadata.get(`${data.type}\0${data.modelId}`) ?? anyMetadata;
     const named = {
       type: data.type,
       modelId: data.modelId,
