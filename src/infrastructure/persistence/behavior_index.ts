@@ -686,9 +686,7 @@ export class BehaviorIndex implements Disposable {
     this.close();
   }
 
-  // the version is read inside the transaction, so it describes the snapshot
-  // the read sees
-  /** whether fn ran on the current stored form and the read finished */
+  /** whether fn ran and finished; the version is read inside the transaction */
   #read(fn: (db: DatabaseSync) => void): boolean {
     const db = this.#db;
     if (db === undefined) return false;

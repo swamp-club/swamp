@@ -20,9 +20,10 @@
 import type { BehaviorQuery } from "../../domain/models/behavior_query.ts";
 import type { BehaviorSummary } from "../../domain/models/behavior_summary.ts";
 
-// bounds what a remote query costs FTS5; it changes how far FTS5 narrows, never
-// which results matchBehavior returns
+// both bound what a remote query costs FTS5; they change how far FTS5 narrows,
+// never which results matchBehavior returns
 export const MAX_FTS_TERMS = 8;
+export const MAX_FTS_TERM_LENGTH = 256;
 
 // trigram cannot match fewer than three characters
 const MIN_FTS_TERM_LENGTH = 3;
@@ -60,7 +61,8 @@ export function behaviorIndexedText(
 
 /** a term FTS5 answers exactly as matchBehavior would */
 export function ftsAnswerableTerm(term: string): boolean {
-  return term.length >= MIN_FTS_TERM_LENGTH && PRINTABLE_ASCII.test(term);
+  return term.length >= MIN_FTS_TERM_LENGTH &&
+    term.length <= MAX_FTS_TERM_LENGTH && PRINTABLE_ASCII.test(term);
 }
 
 /**

@@ -24,6 +24,7 @@ import {
   behaviorFtsExpression,
   behaviorIndexedText,
   ftsAnswerableTerm,
+  MAX_FTS_TERM_LENGTH,
   MAX_FTS_TERMS,
 } from "./behavior_index_text.ts";
 
@@ -81,8 +82,10 @@ Deno.test("behaviorFtsExpression: keeps the longest terms, ties in query order, 
   ]);
 });
 
-Deno.test("ftsAnswerableTerm: three or more printable ASCII characters", () => {
+Deno.test("ftsAnswerableTerm: three or more printable ASCII characters, up to the length cap", () => {
   assertEquals(ftsAnswerableTerm("abc"), true);
+  assertEquals(ftsAnswerableTerm("a".repeat(MAX_FTS_TERM_LENGTH)), true);
+  assertEquals(ftsAnswerableTerm("a".repeat(MAX_FTS_TERM_LENGTH + 1)), false);
   assertEquals(ftsAnswerableTerm("a b"), true);
   assertEquals(ftsAnswerableTerm("ab"), false);
   assertEquals(ftsAnswerableTerm("abç"), false);

@@ -460,10 +460,10 @@ returns. That holds only if FTS5's candidates always include every row
 - A term FTS5 cannot answer faithfully is left out of the FTS5 expression. Only
   terms of three or more printable ASCII characters go to FTS5; shorter terms,
   and terms with any other character, are left out. At most the eight longest
-  terms go, so a long query from a remote client costs a bounded FTS5 lookup.
-  The other terms still narrow through FTS5, and `matchBehavior` checks the
-  left-out ones. A query with no term FTS5 can answer reads every row of the
-  chosen workspaces.
+  terms go, each of at most 256 characters, so a long query from a remote
+  client costs a bounded FTS5 lookup. The other terms still narrow through
+  FTS5, and `matchBehavior` checks the left-out ones. A query with no term
+  FTS5 can answer reads every row of the chosen workspaces.
 - The `type:`, `tag:` and `workspace:` filters never go to FTS5. `matchBehavior`
   applies them to the candidates. The row does not store the workspace name,
   and the service already skips a workspace whose name no `workspace:` filter
