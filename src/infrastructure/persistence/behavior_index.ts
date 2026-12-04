@@ -54,8 +54,10 @@ const CORRUPT_MESSAGES = [
 const UNWRITABLE_MESSAGES = [
   "attempt to write a readonly database",
   "unable to open database file",
+  "read-only file system",
 ];
 
+// -journal too: a crash before the switch to WAL can leave a rollback journal
 const SIDE_FILES = ["-journal", "-wal", "-shm", ""];
 
 export function behaviorIndexPath(dataDir: string): string {
@@ -138,7 +140,7 @@ function unavailableReason(error: unknown): BehaviorIndexUnavailableReason {
   if (code === SQLITE_READONLY || code === SQLITE_CANTOPEN) {
     return "unwritable";
   }
-  const message = messageOf(error);
+  const message = messageOf(error).toLowerCase();
   if (UNWRITABLE_MESSAGES.some((m) => message.includes(m))) {
     return "unwritable";
   }
@@ -195,7 +197,7 @@ function prepareFile(path: string): void {
 
 /**
  * an earlier aside is replaced, so asides never pile up; side files move before
- * the main file, so a failed move never leaves an old WAL beside a fresh file
+ * the main file, so a failed rename never leaves an old WAL beside a fresh file
  */
 function moveAside(path: string): boolean {
   const aside = `${path}.corrupt`;
@@ -358,7 +360,7 @@ export class BehaviorIndex implements Disposable {
       db.exec("PRAGMA synchronous=NORMAL");
       const schema = prepareSchema(db);
       if (schema !== "ready") {
-        db.close();
+        closeQuietly(db);
         return { status: "unavailable", reason: schema };
       }
       return { status: "open", index: new BehaviorIndex(db, path) };

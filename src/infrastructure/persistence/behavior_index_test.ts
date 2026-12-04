@@ -421,7 +421,9 @@ Deno.test({
     const path = behaviorIndexPath(dataDir);
     using _index = opened(BehaviorIndex.open(path));
     assertEquals(modeOf(dirname(path)), 0o700);
-    assertEquals(modeOf(dataDir), 0o777 & ~Deno.umask());
+    const reference = join(tmp.dir, "reference");
+    Deno.mkdirSync(reference);
+    assertEquals(modeOf(dataDir), modeOf(reference));
   },
 });
 
