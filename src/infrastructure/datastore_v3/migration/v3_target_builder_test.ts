@@ -247,3 +247,39 @@ Deno.test("buildV3Target: a name with 12,000 versions and a model with 12,000 ou
     await v3.close();
   }
 });
+
+Deno.test("buildV3Target: an empty or garbage latest marker means the highest version, as v2 reads it, and keeps its bytes", async () => {
+  await using store = await v2StoreFixture([
+    { kind: "save", model: 0, name: 0, bytes: 10, keep: 10 },
+    { kind: "save", model: 0, name: 0, bytes: 11, keep: 10 },
+    { kind: "save", model: 1, name: 1, bytes: 12, keep: 10 },
+  ]);
+  const { manifest: first } = await walkV2Datastore(store.datastoreRoot);
+  const markers = first.moved().filter((e) => e.moved!.kind === "data_latest");
+  assertEquals(markers.length, 2);
+  await Deno.writeTextFile(join(store.datastoreRoot, markers[0].path), "");
+  await Deno.writeTextFile(join(store.datastoreRoot, markers[1].path), "x\n");
+  const { manifest } = await walkV2Datastore(store.datastoreRoot);
+  const built = await buildV3Target({
+    v2Root: store.datastoreRoot,
+    manifest,
+    stagingDir: join(store.repoDir, "staging"),
+    signal: AbortSignal.timeout(60_000),
+  });
+  const v3 = SqliteCommitStore.open(built.commitsDbPath);
+  try {
+    for (const entry of manifest.moved()) {
+      assertEquals(
+        await v3.recordSha256(
+          "",
+          PartitionKey.parse(entry.moved!.partition!),
+          RecordKey.create(entry.moved!.key),
+        ),
+        entry.sha256,
+        entry.path,
+      );
+    }
+  } finally {
+    await v3.close();
+  }
+});

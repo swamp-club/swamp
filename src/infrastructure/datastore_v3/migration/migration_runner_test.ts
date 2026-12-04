@@ -766,3 +766,41 @@ Deno.test("migration runner: a read model built in the checkout during a cut-ove
     assertEquals((await datastoreBlock(store.repoDir))?.format, 3);
   });
 });
+
+Deno.test("migration runner: a production store's leftovers (an empty latest, a stale pid, empty claim dirs, a summary index, a probe file) cut over cleanly", async () => {
+  await withRepo(async (store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    const root = store.datastoreRoot;
+    const marker = (await walkV2Datastore(root)).manifest.moved()
+      .find((e) => e.moved!.kind === "data_latest")!;
+    await Deno.writeTextFile(join(root, marker.path), "");
+    await Deno.writeTextFile(join(root, "serve.pid"), "12345\n");
+    await Deno.writeTextFile(join(root, "serve.pid.json"), '{"pid":12345}');
+    await Deno.writeTextFile(join(root, "retention-last-attempt.json"), "{}");
+    await Deno.writeTextFile(
+      join(root, ".swamp-health-check-6d7669b7-1099-438a-a722-8bc26d5dc25c"),
+      "health-check",
+    );
+    await Deno.mkdir(join(root, "_output_summaries", "v1"), {
+      recursive: true,
+    });
+    await Deno.writeTextFile(
+      join(root, "_output_summaries", "v1", "a.ndjson"),
+      "",
+    );
+    await Deno.mkdir(join(root, "workflow-run-claims", crypto.randomUUID()), {
+      recursive: true,
+    });
+    const setup = setupFor("run-1", "v3");
+    const rehearsal = await rehearseMigration(setup, { signal });
+    assertEquals(rehearsal.refusals, []);
+    const cut = await cutOverMigration(setup, { signal, scan: noOthers });
+    assertEquals(cut.versions > 0, true);
+    assertEquals((await datastoreBlock(store.repoDir))?.format, 3);
+    assertEquals(await exists(join(root, "serve.pid")), true);
+    assertEquals(
+      await exists(join(root, "_output_summaries", "v1", "a.ndjson")),
+      true,
+    );
+  });
+});

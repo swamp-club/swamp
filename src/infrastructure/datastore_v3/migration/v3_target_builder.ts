@@ -105,24 +105,38 @@ function namesOf(manifest: V2Manifest): Map<string, NameRecords> {
   return names;
 }
 
+/**
+ * read as v2 reads it: the text's leading integer, then a link's target, then
+ * the highest version; a marker v2 would fall back on keeps its own bytes
+ */
 async function latestVersionOf(
   v2Root: string,
   entry: V2ManifestEntry,
+  versions: readonly number[],
 ): Promise<number> {
   const path = join(v2Root, entry.path);
-  const info = await Deno.lstat(path);
-  const text = info.isSymlink
-    ? await Deno.readLink(path)
-    : await Deno.readTextFile(path);
-  const version = Number(text.trim());
-  if (!Number.isSafeInteger(version) || version < 0) {
+  const parsed = (text: string) => {
+    const version = parseInt(text, 10);
+    // v3 numbers versions from 1, so a marker naming 0 falls back too
+    return Number.isNaN(version) || version < 1 ? undefined : version;
+  };
+  const fromText = await Deno.readTextFile(path).then(
+    (text) => parsed(text.trim()),
+    () => undefined,
+  );
+  if (fromText !== undefined) return fromText;
+  const fromLink = await Deno.readLink(path).then(
+    (target) => parsed(target.replace(/\/$/, "")),
+    () => undefined,
+  );
+  if (fromLink !== undefined) return fromLink;
+  const highest = versions.reduce((max, v) => Math.max(max, v), 0);
+  if (highest < 1) {
     throw new MigrationBuildError(
-      `The latest marker ${entry.path} holds ${
-        JSON.stringify(text)
-      }, not a version`,
+      `The latest marker ${entry.path} names no version, and its name has none to fall back on`,
     );
   }
-  return version;
+  return highest;
 }
 
 async function changesForName(
@@ -150,7 +164,11 @@ async function changesForName(
     groups.push(written);
   }
   if (records.latest !== undefined) {
-    const version = await latestVersionOf(v2Root, records.latest);
+    const version = await latestVersionOf(
+      v2Root,
+      records.latest,
+      ordered.map(([v]) => v),
+    );
     const bytes = await Deno.readFile(join(v2Root, records.latest.path))
       .catch(() => new TextEncoder().encode(String(version)));
     groups.push([

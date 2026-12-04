@@ -21,6 +21,7 @@ import { assertEquals, assertThrows } from "@std/assert";
 import fc from "fast-check";
 import {
   classifyV2Path,
+  classifyV2RootName,
   V2_EXCLUSION_REASONS,
   V2_MOVED_KINDS,
   V2Manifest,
@@ -209,4 +210,31 @@ Deno.test("V2Manifest: every kind and reason is countable", () => {
     Object.keys(counts.excluded).sort(),
     [...V2_EXCLUSION_REASONS].sort(),
   );
+});
+
+Deno.test("classifyV2RootName: names a production store holds are walked or left in place, never refused", () => {
+  const walked = ["data", "outputs"];
+  const cases: Record<string, string> = {
+    "_output_summaries": "catalog",
+    ".swamp-health-check-6d7669b7-1099-438a-a722-8bc26d5dc25c": "temp",
+    "retention-last-attempt.json": "always_local",
+    "serve.pid": "always_local",
+    "serve.pid.json": "always_local",
+    "datastore-bundles": "always_local",
+  };
+  for (const [name, reason] of Object.entries(cases)) {
+    const entry = classifyV2RootName(name, walked);
+    assertEquals(
+      entry?.kind === "excluded" ? entry.reason : entry?.kind,
+      reason,
+      name,
+    );
+  }
+  for (const name of ["workflow-run-claims", "server-token-locks"]) {
+    assertEquals(classifyV2RootName(name, walked)?.kind, "walked", name);
+  }
+  const claim = classifyV2Path("workflow-run-claims/r1/.lock");
+  assertEquals("excluded" in claim ? claim.excluded.reason : undefined, "lock");
+  assertEquals(classifyV2RootName("constructor", walked), undefined);
+  assertEquals(classifyV2RootName("something-new", walked), undefined);
 });

@@ -435,7 +435,8 @@ function assertEntry(entry: V2ManifestEntry): void {
 }
 
 export const CONTROL_PLANE_DIR = "_control";
-const SERVER_TOKEN_LOCKS_DIR = "server-token-locks";
+const WALKED_LOCK_DIRS = ["server-token-locks", "workflow-run-claims"];
+const HEALTH_CHECK_PREFIX = ".swamp-health-check-";
 
 /** a name at the v2 datastore's root: walked, or left in place for a reason */
 export type V2RootEntry =
@@ -513,10 +514,26 @@ const ROOT_EXCLUSIONS: Readonly<Record<string, V2RootEntry>> = {
     reason: "always_local",
     detail: "this migration's own run records",
   },
+  // a pid file outlives a serve that crashed; the process scan refuses a live one
   "serve.pid": {
     kind: "excluded",
-    reason: "lock",
+    reason: "always_local",
     detail: "a serve's pid file",
+  },
+  "serve.pid.json": {
+    kind: "excluded",
+    reason: "always_local",
+    detail: "an older swamp's pid file",
+  },
+  "_output_summaries": {
+    kind: "excluded",
+    reason: "catalog",
+    detail: "the output summary index, never synced; " + STAYS_IN_CHECKOUT,
+  },
+  "retention-last-attempt.json": {
+    kind: "excluded",
+    reason: "always_local",
+    detail: "the retention pass's hourly gate",
   },
   "serve.yaml": {
     kind: "excluded",
@@ -569,12 +586,22 @@ export function classifyV2RootName(
   // a lock directory outlives its locks: only a .lock file inside is held
   if (
     walked.includes(name) || name === CONTROL_PLANE_DIR ||
-    name === SERVER_TOKEN_LOCKS_DIR
+    WALKED_LOCK_DIRS.includes(name)
   ) {
     return { kind: "walked" };
   }
-  const known = ROOT_EXCLUSIONS[name];
+  const known = Object.hasOwn(ROOT_EXCLUSIONS, name)
+    ? ROOT_EXCLUSIONS[name]
+    : undefined;
   if (known !== undefined) return known;
+  // a health probe's file, left when its own remove failed
+  if (name.startsWith(HEALTH_CHECK_PREFIX)) {
+    return {
+      kind: "excluded",
+      reason: "temp",
+      detail: "a health probe's file",
+    };
+  }
   if (LOCAL_ROOT_DIRS.includes(name)) {
     return {
       kind: "excluded",
