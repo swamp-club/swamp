@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertRejects } from "@std/assert";
+import { DatabaseSync } from "node:sqlite";
 import { exists, walk } from "@std/fs";
 import { join } from "@std/path";
 import { RepoPath } from "../../../domain/repo/repo_path.ts";
@@ -454,5 +455,48 @@ Deno.test("migration runner: a run id that is a path, a changed target and a sym
       assertEquals(await exists(setup.targetPath), false);
       assertEquals(await exists(join(store.datastoreRoot, "data")), true);
     }
+  });
+});
+
+Deno.test("migration runner: a version v2's catalog marks pending stays out of the move and the guard agrees", async () => {
+  await withRepo(async (store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    const setup = setupFor("run-1", "v3");
+    // a deferred write in flight: the next version's files are written and
+    // its catalog row is pending, while latest still names the one before
+    const nameDir = join(
+      store.datastoreRoot,
+      "data/test/fixture/0b6c4bb4-9d61-4f0c-9a43-6f0c1f7b2a11/vpc",
+    );
+    const latest = Number(await Deno.readTextFile(join(nameDir, "latest")));
+    const next = latest + 1;
+    await Deno.mkdir(join(nameDir, String(next)));
+    await Deno.copyFile(
+      join(nameDir, String(latest), "raw"),
+      join(nameDir, String(next), "raw"),
+    );
+    await Deno.writeTextFile(
+      join(nameDir, String(next), "metadata.yaml"),
+      (await Deno.readTextFile(
+        join(nameDir, String(latest), "metadata.yaml"),
+      )).replace(/^version: \d+$/m, `version: ${next}`),
+    );
+    const db = new DatabaseSync(
+      join(store.datastoreRoot, "data", "_catalog.db"),
+    );
+    try {
+      db.exec(
+        `CREATE TEMP TABLE pending AS SELECT * FROM catalog WHERE data_name = 'vpc' AND version = ${latest};
+         UPDATE pending SET version = ${next}, is_pending = 1;
+         INSERT INTO catalog SELECT * FROM pending;`,
+      );
+    } finally {
+      db.close();
+    }
+    const rehearsal = await rehearseMigration(setup, { signal });
+    assertEquals(rehearsal.counts.excluded.pending_version > 0, true);
+    const cut = await cutOverMigration(setup, { signal, scan: noOthers });
+    assertEquals(cut.counts.excluded.pending_version > 0, true);
+    assertEquals((await datastoreBlock(store.repoDir))?.format, 3);
   });
 });

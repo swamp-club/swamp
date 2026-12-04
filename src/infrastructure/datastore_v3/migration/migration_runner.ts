@@ -793,7 +793,12 @@ export async function cutOverMigration(
       );
     }
     const relistRoot = setup.layout === "checkout" ? asideDir : setup.v2Root;
+    // pending rows decide exclusions as at the freeze; the checkout's catalog
+    // moved aside with data/
     const relist = await walkV2Datastore(relistRoot, {
+      catalogPath: setup.layout === "checkout"
+        ? join(asideDir, "data", "_catalog.db")
+        : join(setup.repoDir, ".swamp", "data", "_catalog.db"),
       directories: DEFAULT_DATASTORE_SUBDIRS,
       signal: options.signal,
     });

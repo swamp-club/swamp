@@ -191,3 +191,59 @@ Deno.test("buildV3Target: every record kind v2's own repositories write moves wi
     await v3.close();
   }
 });
+
+Deno.test("buildV3Target: a name with 12,000 versions and a model with 12,000 outputs commit in chunks under the op limit", async () => {
+  await using store = await v2StoreFixture([
+    { kind: "save", model: 0, name: 0, bytes: 10, keep: 100_000 },
+  ]);
+  const { manifest: one } = await walkV2Datastore(store.datastoreRoot);
+  const latest = one.moved().find((e) => e.moved!.kind === "data_latest")!;
+  const nameDir = join(store.datastoreRoot, latest.path, "..");
+  const versionOne = join(nameDir, "1");
+  const metadata = await Deno.readTextFile(join(versionOne, "metadata.yaml"));
+  assertEquals(/^version: 1$/m.test(metadata), true);
+  for (let v = 2; v <= 12_000; v++) {
+    const dir = join(nameDir, String(v));
+    await Deno.mkdir(dir);
+    await Deno.copyFile(join(versionOne, "raw"), join(dir, "raw"));
+    await Deno.writeTextFile(
+      join(dir, "metadata.yaml"),
+      metadata.replace(/^version: 1$/m, `version: ${v}`),
+    );
+  }
+  await Deno.writeTextFile(join(nameDir, "latest"), "12000");
+  const outputs = join(store.datastoreRoot, "outputs/test/fixture/run");
+  await Deno.mkdir(outputs, { recursive: true });
+  for (let i = 0; i < 12_000; i++) {
+    await Deno.writeTextFile(
+      join(outputs, `${MODEL}-${String(i).padStart(6, "0")}.yaml`),
+      `id: ${crypto.randomUUID()}\ndefinitionId: ${MODEL}\nmethodName: run\n`,
+    );
+  }
+  const { manifest } = await walkV2Datastore(store.datastoreRoot);
+  assertEquals(manifest.refusals().length, 0);
+  const built = await buildV3Target({
+    v2Root: store.datastoreRoot,
+    manifest,
+    stagingDir: join(store.repoDir, "staging"),
+    signal: AbortSignal.timeout(300_000),
+  });
+  assertEquals(built.versions, 12_000);
+  assertEquals(built.records, 12_000);
+  const v3 = SqliteCommitStore.open(built.commitsDbPath);
+  try {
+    for (const entry of manifest.moved()) {
+      assertEquals(
+        await v3.recordSha256(
+          "",
+          PartitionKey.parse(entry.moved!.partition!),
+          RecordKey.create(entry.moved!.key),
+        ),
+        entry.sha256,
+        entry.path,
+      );
+    }
+  } finally {
+    await v3.close();
+  }
+});

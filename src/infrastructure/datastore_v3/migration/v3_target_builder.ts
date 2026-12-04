@@ -75,6 +75,8 @@ interface NameRecords {
 }
 
 const MIGRATION_WRITE = { kind: "data.save" } as const;
+/** under MAX_COMMIT_OPS, leaving room for the lease op a commit may carry */
+export const OPS_PER_COMMIT = 9_000;
 
 function namesOf(manifest: V2Manifest): Map<string, NameRecords> {
   const names = new Map<string, NameRecords>();
@@ -123,8 +125,8 @@ async function changesForName(
   v2Root: string,
   records: NameRecords,
   changes: ModelChanges,
-): Promise<{ typed: TypedChange[]; versions: number }> {
-  const typed: TypedChange[] = [];
+): Promise<{ groups: TypedChange[][]; versions: number }> {
+  const groups: TypedChange[][] = [];
   const ordered = [...records.versions.entries()].sort(([a], [b]) => a - b);
   for (const [version, { raw, metadata }] of ordered) {
     if (raw === undefined || metadata === undefined) {
@@ -141,13 +143,13 @@ async function changesForName(
       metadataBytes,
       raw: async () => (await Deno.open(rawPath, { read: true })).readable,
     });
-    for (const change of written) typed.push(change);
+    groups.push(written);
   }
   if (records.latest !== undefined) {
     const version = await latestVersionOf(v2Root, records.latest);
     const bytes = await Deno.readFile(join(v2Root, records.latest.path))
       .catch(() => new TextEncoder().encode(String(version)));
-    typed.push(
+    groups.push([
       changes.latestPut(
         MIGRATION_WRITE,
         records.name,
@@ -156,9 +158,9 @@ async function changesForName(
           ? new TextEncoder().encode(String(version))
           : bytes,
       ),
-    );
+    ]);
   }
-  return { typed, versions: ordered.length };
+  return { groups, versions: ordered.length };
 }
 
 /**
@@ -202,6 +204,20 @@ export async function buildV3Target(
       signal: input.signal,
       clock: () => new Date(),
     });
+  // one partition's changes, committed whenever the next group would pass
+  // the limit; a group (a version, or a record) never splits across commits
+  let pending: TypedChange[] = [];
+  const flush = async () => {
+    if (pending.length === 0) return;
+    const unit = unitFor();
+    await unit.stageOps(pending);
+    await unit.commit();
+    pending = [];
+  };
+  const add = async (group: readonly TypedChange[]) => {
+    if (pending.length + group.length > OPS_PER_COMMIT) await flush();
+    for (const change of group) pending.push(change);
+  };
   let versions = 0;
   let records = 0;
   try {
@@ -211,31 +227,27 @@ export async function buildV3Target(
         ModelType.create(names[0].type),
         names[0].modelId,
       );
-      const unit = unitFor();
       for (const records of names.sort((a, b) => a.name < b.name ? -1 : 1)) {
         const built = await changesForName(input.v2Root, records, changes);
-        await unit.stageOps(built.typed);
+        for (const group of built.groups) await add(group);
         versions += built.versions;
       }
-      await unit.commit();
+      await flush();
     }
     for (const entries of others.values()) {
       input.signal.throwIfAborted();
-      const unit = unitFor();
-      const changes = [];
       for (const entry of entries) {
         const bytes = await Deno.readFile(join(input.v2Root, entry.path));
         const kind = entry.moved!.kind as Parameters<typeof v2RecordTarget>[0];
-        changes.push(
+        await add([
           changeForTarget(
             v2RecordTarget(kind, entry.path, bytes),
             entry.path,
             bytes,
           ),
-        );
+        ]);
       }
-      await unit.stageOps(changes);
-      await unit.commit();
+      await flush();
       records += entries.length;
     }
   } finally {
