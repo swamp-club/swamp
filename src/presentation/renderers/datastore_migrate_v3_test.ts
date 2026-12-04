@@ -85,6 +85,7 @@ const rehearsal = (refusals: string[]): MigrateV3Data => ({
   counts: COUNTS,
   excluded: [],
   droppedFloors: [],
+  emptySetAside: [],
   refusals,
   versions: 3,
   records: 7,

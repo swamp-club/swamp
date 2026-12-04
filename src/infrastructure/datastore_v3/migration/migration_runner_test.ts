@@ -972,3 +972,154 @@ Deno.test("migration runner: a v2 lock past its ttl is stale, as v2 treats it, a
     assertEquals(cut.versions > 0, true);
   });
 });
+
+/** the three torn shapes production holds, written into the fixture */
+async function tearStore(root: string): Promise<string> {
+  const model = join(
+    root,
+    "data/test/fixture/0b6c4bb4-9d61-4f0c-9a43-6f0c1f7b2a11",
+  );
+  // a name whose only version is torn
+  await Deno.mkdir(join(model, "torn-only", "1"), { recursive: true });
+  await Deno.writeTextFile(join(model, "torn-only", "1", "raw"), "");
+  await Deno.writeTextFile(join(model, "torn-only", "1", "metadata.yaml"), "");
+  await Deno.writeTextFile(join(model, "torn-only", "latest"), "");
+  // a torn newest version above good ones, with an empty latest
+  const marker = (await walkV2Datastore(root)).manifest.moved()
+    .find((e) =>
+      e.moved!.kind === "data_latest" && e.path.startsWith("data/")
+    )!;
+  const nameDir = join(root, marker.path, "..");
+  const next = Number(await Deno.readTextFile(join(nameDir, "latest"))) + 1;
+  await Deno.mkdir(join(nameDir, String(next)));
+  await Deno.writeTextFile(join(nameDir, String(next), "raw"), "");
+  await Deno.writeTextFile(join(nameDir, String(next), "metadata.yaml"), "");
+  await Deno.writeTextFile(join(nameDir, "latest"), "");
+  // an empty record
+  await Deno.mkdir(join(root, "auto-definitions/test/fixture"), {
+    recursive: true,
+  });
+  await Deno.writeTextFile(
+    join(root, "auto-definitions/test/fixture/oauth-1.yaml"),
+    "",
+  );
+  return marker.path;
+}
+
+/** every file under the checkout's .swamp but the migration's own, by sha */
+async function filesOf(root: string): Promise<Record<string, string>> {
+  const out: Record<string, string> = {};
+  for await (const entry of walk(root, { includeDirs: false })) {
+    const rel = entry.path.slice(root.length + 1).split("\\").join("/");
+    // SQLite rewrites a -shm index whenever anyone reads the database
+    if (
+      rel.startsWith("migrate-v3/") || rel.startsWith("_read_model_v3/") ||
+      rel.endsWith("-shm")
+    ) {
+      continue;
+    }
+    const bytes = await Deno.readFile(entry.path);
+    out[rel] = Array.from(
+      new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
+      (b) => b.toString(16).padStart(2, "0"),
+    ).join("");
+  }
+  return out;
+}
+
+Deno.test("migration runner: --set-aside-empty moves empty files aside under the freeze, repoints latest, and revert puts every byte back", async () => {
+  await withRepo(async (store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    const marker = await tearStore(store.datastoreRoot);
+    const before = await filesOf(store.datastoreRoot);
+    const setup = setupFor("run-1", "v3");
+    const rehearsal = await rehearseMigration(setup, { signal });
+    assertEquals(rehearsal.emptySetAside.length, 3);
+    await assertRejects(
+      () => cutOverMigration(setup, { signal, scan: noOthers }),
+      MigrationRefusedError,
+      "--set-aside-empty",
+    );
+    const cut = await cutOverMigration(setup, {
+      signal,
+      scan: noOthers,
+      setAsideEmpty: true,
+    });
+    assertEquals((await datastoreBlock(store.repoDir))?.format, 3);
+    assertEquals(cut.versions > 0, true);
+    // the repointed latest moved aside with v2's records names a good version
+    const aside = join(runDirOf(store.repoDir, "run-1"), "v2", marker);
+    assertEquals(/^[1-9][0-9]*$/.test(await Deno.readTextFile(aside)), true);
+    await revertMigration(store.repoDir, "run-1", { scan: noOthers });
+    assertEquals(await filesOf(store.datastoreRoot), before);
+  });
+});
+
+Deno.test("migration runner: a cut-over that dies right after the set-aside is put back exactly by revert, and can cut over again", async () => {
+  await withRepo(async (store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    await tearStore(store.datastoreRoot);
+    const before = await filesOf(store.datastoreRoot);
+    const setup = setupFor("run-1", "v3");
+    await rehearseMigration(setup, { signal });
+    await assertRejects(
+      () =>
+        cutOverMigration(setup, {
+          signal,
+          scan: noOthers,
+          setAsideEmpty: true,
+          stopAfterForTesting: "set_aside",
+        }),
+      CutoverStoppedForTesting,
+    );
+    assertEquals(
+      JSON.parse(
+        await Deno.readTextFile(
+          join(runDirOf(store.repoDir, "run-1"), "run.json"),
+        ),
+      ).state,
+      "setting_aside",
+    );
+    await assertRejects(
+      () => rehearseMigration(setupFor("run-2", "v3b"), { signal }),
+      MigrationRefusedError,
+      "revert",
+    );
+    const report = await revertMigration(store.repoDir, "run-1", {
+      scan: noOthers,
+    });
+    assertEquals(report.finishedCutover, true);
+    assertEquals(await filesOf(store.datastoreRoot), before);
+    const cut = await cutOverMigration(setup, {
+      signal,
+      scan: noOthers,
+      setAsideEmpty: true,
+    });
+    assertEquals(cut.versions > 0, true);
+  });
+});
+
+Deno.test("migration runner: --set-aside-empty refuses, changing nothing, when a planned file is no longer empty", async () => {
+  await withRepo(async (store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    await tearStore(store.datastoreRoot);
+    const setup = setupFor("run-1", "v3");
+    await rehearseMigration(setup, { signal });
+    await Deno.writeTextFile(
+      join(store.datastoreRoot, "auto-definitions/test/fixture/oauth-1.yaml"),
+      "id: written-since\n",
+    );
+    const before = await filesOf(store.datastoreRoot);
+    await assertRejects(
+      () =>
+        cutOverMigration(setup, {
+          signal,
+          scan: noOthers,
+          setAsideEmpty: true,
+        }),
+      Error,
+      "not empty any more",
+    );
+    assertEquals(await filesOf(store.datastoreRoot), before);
+  });
+});

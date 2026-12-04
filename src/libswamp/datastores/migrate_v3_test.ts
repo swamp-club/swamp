@@ -33,6 +33,7 @@ function deps(seen: AbortSignal[]): MigrateV3Deps {
         counts: COUNTS,
         excluded: [],
         droppedFloors: [],
+        emptySetAside: [],
         refusals: [],
         versions: 1,
         records: 0,

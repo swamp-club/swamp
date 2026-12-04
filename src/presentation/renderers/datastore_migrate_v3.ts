@@ -165,6 +165,17 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
               logger
                 .warn`Cut-over refuses until these ${data.refusals.length} records are resolved`;
             }
+            for (const path of data.emptySetAside.slice(0, 20)) {
+              logger
+                .warn`Every file is empty (a write that never finished): ${path}`;
+            }
+            if (data.emptySetAside.length > 20) {
+              logger.warn`… and ${data.emptySetAside.length - 20} more empty`;
+            }
+            if (data.emptySetAside.length > 0) {
+              logger
+                .warn`cutover --set-aside-empty moves these ${data.emptySetAside.length} aside under the freeze, and revert puts them back`;
+            }
             for (const floor of data.droppedFloors.slice(0, 20)) {
               logger.warn`Version floor cannot be carried: ${floor}`;
             }

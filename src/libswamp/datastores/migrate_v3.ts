@@ -43,6 +43,8 @@ export interface MigrateV3RehearseData {
   readonly excluded: readonly MigrateV3Excluded[];
   /** floors the cut-over refuses on unless --accept-dropped-floors */
   readonly droppedFloors: readonly string[];
+  /** v2 paths whose every file is 0 bytes, which cutover --set-aside-empty moves aside */
+  readonly emptySetAside: readonly string[];
   readonly refusals: readonly string[];
   readonly versions: number;
   readonly records: number;

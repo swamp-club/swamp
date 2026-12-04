@@ -41,6 +41,13 @@ import { SqliteCommitStore } from "../sqlite_commit_store.ts";
 import { v3SharedCommitsDbPath } from "../v3_datastore.ts";
 import { readModelStateDir } from "../record_path_guard.ts";
 import { walkV2Datastore } from "./v2_filesystem_source.ts";
+import {
+  applyEmptySetAside,
+  type EmptySetAsideRecord,
+  planEmptySetAside,
+  recordEmptySetAside,
+  restoreEmptySetAside,
+} from "./empty_set_aside.ts";
 import { readManifestFile, writeManifestFile } from "./manifest_file.ts";
 import { freeBytesAt, SPACE_FACTOR } from "./disk_space.ts";
 import {
@@ -79,12 +86,18 @@ export interface MigrationSetup {
 
 export type MigrationState =
   | "rehearsed"
+  | "setting_aside"
   | "switching"
   | "switched"
   | "reverted";
 
 /** a cut-over step a test stops after, as if the process died there */
-export type CutoverStep = "installed" | "moved" | "switched" | "marked";
+export type CutoverStep =
+  | "set_aside"
+  | "installed"
+  | "moved"
+  | "switched"
+  | "marked";
 
 export interface MovedPath {
   readonly from: string;
@@ -115,6 +128,8 @@ export interface MigrationRunRecord {
     /** the built log's last commit; what lands after it was written on v3 */
     readonly cursor?: number;
   };
+  /** v2's empty files moved aside under the freeze, recorded before the first move */
+  setAside?: EmptySetAsideRecord;
   reverted?: { readonly at: string };
 }
 
@@ -162,6 +177,8 @@ export interface RehearsalReport {
   readonly runId: string;
   /** floors the cut-over refuses on unless --accept-dropped-floors */
   readonly droppedFloors: readonly string[];
+  /** v2 paths whose every file is 0 bytes, which --set-aside-empty moves aside */
+  readonly emptySetAside: readonly string[];
   readonly counts: V2ManifestCounts;
   readonly excluded: readonly ExcludedPath[];
   readonly refusals: readonly string[];
@@ -711,6 +728,10 @@ export async function rehearseMigration(
     counts: walk.manifest.counts(),
     excluded: excludedOf(walk.manifest),
     droppedFloors,
+    emptySetAside: (() => {
+      const plan = planEmptySetAside(walk.manifest);
+      return [...plan.versions, ...plan.records];
+    })(),
     refusals,
     versions: built.versions,
     records: built.records,
@@ -877,6 +898,8 @@ export async function cutOverMigration(
     readonly failRecordingSwitchForTesting?: boolean;
     /** cut over though some version floors cannot be carried to v3 */
     readonly acceptDroppedFloors?: boolean;
+    /** move v2's files that are all 0 bytes aside under the freeze */
+    readonly setAsideEmpty?: boolean;
   },
 ): Promise<CutoverReport> {
   assertRunId(setup.runId);
@@ -927,6 +950,28 @@ export async function cutOverMigration(
   let switched = false;
   let done = false;
   try {
+    if (options.setAsideEmpty) {
+      const plan = planEmptySetAside(rehearsal);
+      if (plan.versions.length + plan.records.length > 0) {
+        const record = await recordEmptySetAside(
+          setup.v2Root,
+          join(runDirOf(setup.repoDir, setup.runId), "torn-aside"),
+          plan,
+        );
+        // on disk before the first move, so a crash is undone from it
+        await writeRun(setup.repoDir, {
+          ...run,
+          state: "setting_aside",
+          setAside: record,
+        });
+        run.state = "setting_aside";
+        run.setAside = record;
+        await applyEmptySetAside(record);
+        if (options.stopAfterForTesting === "set_aside") {
+          throw new CutoverStoppedForTesting();
+        }
+      }
+    }
     const walk = await listV2(setup, {
       previous: { manifest: rehearsal, takenAtMs: run.rehearsal!.takenAtMs },
       signal: options.signal,
@@ -944,8 +989,11 @@ export async function cutOverMigration(
     }
     const refusals = freeze.refusals();
     if (refusals.length > 0) {
+      const empty = planEmptySetAside(freeze);
       throw new MigrationRefusedError(
-        "Some v2 records cannot be moved. Nothing was changed.",
+        empty.versions.length + empty.records.length > 0
+          ? "Some v2 records cannot be moved. Nothing was changed. Those whose every file is 0 bytes are set aside by cutover --set-aside-empty."
+          : "Some v2 records cannot be moved. Nothing was changed.",
         refusals.map((e) =>
           `${e.path}: ${e.excluded!.reason}${
             e.excluded!.detail ? ` (${e.excluded!.detail})` : ""
@@ -1121,7 +1169,7 @@ export async function cutOverMigration(
       await lock.release();
       throw error;
     }
-    if (run.state === "switching") {
+    if (run.state === "switching" || run.state === "setting_aside") {
       // any failure after the first change goes back to v2 before release
       try {
         if (installed) {
@@ -1133,6 +1181,10 @@ export async function cutOverMigration(
             previousDatastore,
             stagingDir,
           });
+        }
+        if (run.setAside !== undefined) {
+          await restoreEmptySetAside(run.setAside);
+          delete run.setAside;
         }
         run.state = "rehearsed";
         await writeRun(setup.repoDir, run);
@@ -1175,7 +1227,9 @@ async function switchingRunOf(repoDir: string): Promise<string | undefined> {
       // a record that cannot be read may be one a dying cut-over was writing
       return entry.name;
     }
-    if (run?.state === "switching") return entry.name;
+    if (run?.state === "switching" || run?.state === "setting_aside") {
+      return entry.name;
+    }
   }
   return undefined;
 }
@@ -1276,7 +1330,10 @@ export async function revertMigration(
   if (run === undefined) {
     throw new MigrationRefusedError(`There is no migration run ${runId}.`);
   }
-  if (run.state !== "switched" && run.state !== "switching") {
+  if (
+    run.state !== "switched" && run.state !== "switching" &&
+    run.state !== "setting_aside"
+  ) {
     throw new MigrationRefusedError(
       `Migration run ${runId} is ${run.state}; there is nothing to switch back.`,
     );
@@ -1295,6 +1352,14 @@ export async function revertMigration(
   }
   const lock = await holdV2GlobalLock(run.v2Root, undefined);
   try {
+    if (run.state === "setting_aside") {
+      // died before anything but the set-aside: putting it back is all
+      await restoreEmptySetAside(run.setAside!);
+      delete run.setAside;
+      run.state = "rehearsed";
+      await writeRun(repoDir, run);
+      return { runId, restored: [], finishedCutover: true };
+    }
     // past the marker v3 was live, though the run never recorded the switch
     const marked = run.state === "switching" &&
       await exists(join(run.targetPath, DATASTORE_FORMAT_MARKER_FILE));
@@ -1362,6 +1427,11 @@ export async function revertMigration(
         await Deno.rename(state, join(v3SetAside, "_read_model_v3"));
       }
       await moveBack(moved);
+    }
+    // v2's empty files go back last, into the record directories just restored
+    if (run.setAside !== undefined) {
+      await restoreEmptySetAside(run.setAside);
+      if (finishing) delete run.setAside;
     }
     await restoreRepoConfig(
       repoDir,

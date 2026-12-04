@@ -146,6 +146,9 @@ function migrateCommand(action: MigrateV3Action) {
     command = command.option(
       "--accept-dropped-floors",
       "Cut over even though some deleted version numbers cannot be held back on v3, so a new version may reuse one",
+    ).option(
+      "--set-aside-empty",
+      "Under the freeze, move v2 records whose every file is 0 bytes (writes that never finished) into the run's torn-aside folder; revert puts them back",
     );
   }
   return command
@@ -176,6 +179,7 @@ function migrateCommand(action: MigrateV3Action) {
           cutOverMigration(setup!, {
             signal,
             acceptDroppedFloors: options.acceptDroppedFloors === true,
+            setAsideEmpty: options.setAsideEmpty === true,
           }),
         verify: async (signal) => {
           const result = await verifySwitchedMigration(repoDir, runId, signal);
