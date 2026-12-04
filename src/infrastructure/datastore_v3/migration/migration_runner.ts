@@ -26,7 +26,7 @@ import { PartitionKey } from "../../../domain/datastore_v3/partition_key.ts";
 import { RecordKey } from "../../../domain/datastore_v3/record_key.ts";
 import {
   CONTROL_PLANE_DIR,
-  V2Manifest,
+  type V2Manifest,
   type V2ManifestCounts,
 } from "../../../domain/datastore_v3/migration/v2_manifest.ts";
 import { RepoPath } from "../../../domain/repo/repo_path.ts";
@@ -855,7 +855,9 @@ export async function cutOverMigration(
       (await Array.fromAsync(Deno.readDir(stagingDir))).map((e) => e.name),
     );
     await Deno.mkdir(dirname(setup.targetPath), { recursive: true });
-    await Deno.remove(setup.targetPath).catch(() => {});
+    await Deno.remove(setup.targetPath).catch((error) => {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    });
     await Deno.rename(stagingDir, setup.targetPath);
     installed = true;
     stopAfter("installed");

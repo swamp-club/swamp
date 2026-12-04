@@ -39,11 +39,7 @@ export interface MaterialisedCompare {
   readonly files: number;
 }
 
-/**
- * catches a fresh checkout up from the built log and compares its tree with
- * the manifest both ways: every moved entry is a file with the manifest's
- * bytes, and every file a moved entry
- */
+/** the tree a fresh checkout catches up to, compared with the manifest both ways */
 export async function compareMaterialised(
   commitStore: SqliteCommitStore,
   chunkStore: ChunkStore,

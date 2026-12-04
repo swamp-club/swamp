@@ -143,11 +143,7 @@ function moved(
   return { moved: { kind }, ...(data !== undefined ? { data } : {}) };
 }
 
-/**
- * the rules shared by the migration's walk and its verifier; what only the
- * freeze can know (pending rows, a version missing a file, metadata the schema
- * refuses) is applied by the caller on top
- */
+/** shared by walk and verifier; what only the freeze knows the caller applies */
 export function classifyV2Path(path: string): V2Classification {
   const segments = path.split("/");
   const top = segments[0];

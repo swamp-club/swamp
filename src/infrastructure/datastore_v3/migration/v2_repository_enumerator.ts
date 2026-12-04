@@ -148,11 +148,7 @@ export function pendingKey(
 /** names read at once; each read waits on disk, not on this thread */
 const NAMES_IN_FLIGHT = 16;
 
-/**
- * every v2 data name, its versions, latest, bytes and catalog fields, read
- * through the v2 repository rather than the migration's own walk, with the
- * exclusion each version shows
- */
+/** read through the v2 repository, never the migration's own walk */
 export async function* v2NamesFromRepository(
   repository: FileSystemUnifiedDataRepository,
   datastoreRoot: string,

@@ -222,12 +222,7 @@ class Findings {
   }
 }
 
-/**
- * refuses unless v2, the manifest and the v3 commit log agree: every v2 data
- * version read through the v2 repositories is moved or excluded with a reason,
- * every moved entry is a v3 record with the same bytes and every v3 record is a
- * moved entry, and every moved version's catalog metadata is v2's
- */
+/** refuses on any disagreement between v2, the manifest and the v3 log */
 export async function compareMigration(
   ports: MigrationVerifierPorts,
   signal: AbortSignal,
@@ -834,11 +829,7 @@ export type RootEntryClass =
   | { readonly kind: "synced" }
   | { readonly kind: "excluded"; readonly reason: string };
 
-/**
- * every name at the v2 datastore's root, listed by the verifier itself: a name
- * no rule covers refuses; a name some rule covers is the walk's to record,
- * and may appear after it (the run's own directory does)
- */
+/** a covered root name may appear after the walk: the run's own directory does */
 export function rootCoverageMismatches(
   names: readonly string[],
   classify: (name: string) => RootEntryClass | undefined,

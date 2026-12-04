@@ -45,11 +45,7 @@ async function sha256Of(path: string): Promise<string | undefined> {
   }
 }
 
-/**
- * every non-data record v2 holds, as its own repository lists it: by path and
- * bytes where the repository names the file, by count where it only lists; a
- * repository that cannot read its records is reported, never skipped
- */
+/** a repository that cannot read its records is reported, never skipped */
 export async function* v2RecordsFromRepositories(
   repoDir: string,
   datastoreRoot: string,

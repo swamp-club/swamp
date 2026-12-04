@@ -22,6 +22,7 @@ import { exists } from "@std/fs";
 
 /** v3's copy measured about twice v2's bytes, and a rehearsal's compare once more */
 export const SPACE_FACTOR = 3;
+const DF_TIMEOUT_MS = 10_000;
 
 /** free bytes on the filesystem holding path, or undefined when df cannot say */
 export async function freeBytesAt(
@@ -36,8 +37,11 @@ export async function freeBytesAt(
   try {
     const result = await run("df", ["-Pk", dir]);
     if (result.code !== 0) return undefined;
+    // the filesystem name and the mount point may hold spaces: the available
+    // column is the one before the capacity percentage
     const fields = result.stdout.trim().split("\n").at(-1)?.split(/\s+/) ?? [];
-    const kb = Number(fields[3]);
+    const capacity = fields.findIndex((field) => /^\d+%$/.test(field));
+    const kb = capacity > 0 ? Number(fields[capacity - 1]) : NaN;
     return Number.isFinite(kb) ? kb * 1024 : undefined;
   } catch {
     return undefined;
@@ -45,10 +49,12 @@ export async function freeBytesAt(
 }
 
 async function defaultRun(cmd: string, args: string[]) {
+  // a stale network mount can hang df; the check is then skipped, not stuck
   const output = await new Deno.Command(cmd, {
     args,
     stdout: "piped",
     stderr: "null",
+    signal: AbortSignal.timeout(DF_TIMEOUT_MS),
   }).output();
   return { code: output.code, stdout: new TextDecoder().decode(output.stdout) };
 }
