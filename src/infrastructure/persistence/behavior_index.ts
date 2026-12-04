@@ -86,7 +86,7 @@ export type BehaviorIndexWrite =
   | { readonly written: true }
   | {
     readonly written: false;
-    readonly reason: "busy" | "corrupt" | "closed" | "failed";
+    readonly reason: "busy" | "corrupt" | "closed" | "changed" | "failed";
   };
 
 /** the fingerprint read back is untrusted: check it with fingerprintMatches */
@@ -518,12 +518,19 @@ export class BehaviorIndex implements Disposable {
     this.close();
   }
 
+  // the version is read inside the transaction, so it describes the snapshot
+  // the read sees
   #read(fn: (db: DatabaseSync) => void): void {
     const db = this.#db;
     if (db === undefined) return;
     try {
-      fn(db);
+      db.exec("BEGIN");
+      if (this.#current(db)) {
+        fn(db);
+        db.exec("COMMIT");
+      }
     } catch (error) {
+      rollbackQuietly(db);
       this.#failed(error);
     }
   }
@@ -537,6 +544,7 @@ export class BehaviorIndex implements Disposable {
       return { written: false, reason: this.#failed(error) };
     }
     try {
+      if (!this.#current(db)) return { written: false, reason: "changed" };
       fn(db);
       db.exec("COMMIT");
       return { written: true };
@@ -544,6 +552,20 @@ export class BehaviorIndex implements Disposable {
       rollbackQuietly(db);
       return { written: false, reason: this.#failed(error) };
     }
+  }
+
+  /**
+   * another swamp version may rebuild the file under an open handle; the handle
+   * then closes, so the caller's reopen applies the version rules
+   */
+  #current(db: DatabaseSync): boolean {
+    const version = readUserVersion(db);
+    if (version === BEHAVIOR_INDEX_VERSION) return true;
+    logger
+      .debug`Behavior index stored form changed to version ${version} under an open handle`;
+    rollbackQuietly(db);
+    this.close();
+    return false;
   }
 
   /**

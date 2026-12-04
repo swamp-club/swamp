@@ -302,6 +302,48 @@ Deno.test("BehaviorIndex.open: a newer stored-form version is seen while another
   }
 });
 
+Deno.test("BehaviorIndex.upsert: a stored form changed under an open handle closes it and writes nothing", () => {
+  using tmp = makeTempIndex();
+  const index = opened(BehaviorIndex.open(tmp.path));
+  try {
+    index.upsert(WORKSPACE.folder, [entry("a.yaml", "a")]);
+    writeRaw(tmp.path, `PRAGMA user_version = ${BEHAVIOR_INDEX_VERSION + 1};`);
+
+    assertEquals(index.upsert(WORKSPACE.folder, [entry("b.yaml", "b")]), {
+      written: false,
+      reason: "changed",
+    });
+    assertFalse(index.isOpen);
+  } finally {
+    index.close();
+  }
+  const db = new DatabaseSync(tmp.path);
+  try {
+    assertEquals(
+      db.prepare("SELECT count(*) AS n FROM behavior_rows").get()?.n,
+      1,
+    );
+  } finally {
+    db.close();
+  }
+  assertEquals(BehaviorIndex.open(tmp.path), {
+    status: "unavailable",
+    reason: "newer",
+  });
+});
+
+Deno.test("BehaviorIndex.rowsFor: a stored form changed under an open handle reads nothing and closes it", () => {
+  using tmp = makeTempIndex();
+  using index = opened(BehaviorIndex.open(tmp.path));
+  index.upsert(WORKSPACE.folder, [entry("a.yaml", "a")]);
+  assertEquals(index.rowsFor(WORKSPACE).size, 1);
+  writeRaw(tmp.path, `PRAGMA user_version = ${BEHAVIOR_INDEX_VERSION + 1};`);
+
+  assertEquals(index.rowsFor(WORKSPACE).size, 0);
+  assertFalse(index.isOpen);
+  assertEquals(index.workspaceFolders(), []);
+});
+
 Deno.test("BehaviorIndex.open: a current index opens and reads while another process writes", () => {
   using tmp = makeTempIndex();
   const first = opened(BehaviorIndex.open(tmp.path));

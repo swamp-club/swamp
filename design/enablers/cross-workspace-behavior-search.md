@@ -487,7 +487,10 @@ version is rebuilt. One with a newer version is left alone, so an older serve
 and a newer CLI sharing the data dir never rebuild each other's index. Opening
 reads the version before taking any lock or parsing the schema, so it sees a
 newer file even while another process writes, or when that file's schema does
-not parse in this version.
+not parse in this version. An open index reads the version again at the start of
+every read and write; if another swamp has changed it, the index closes and the
+operation answers as a miss, so a long-running serve stops using a file a newer
+version has rebuilt.
 
 ## Phases
 
