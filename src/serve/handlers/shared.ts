@@ -22,7 +22,11 @@ import type { DelegationStore } from "../delegation_store.ts";
 import type { ContinuedScheduledRuns } from "../continued_scheduled_runs.ts";
 import type { DelegationAuditRecord } from "../delegation_routes.ts";
 import { delegationOfSessionName } from "../delegated_token_auth.ts";
-import { borrowsMemberships } from "../member_membership_index.ts";
+import {
+  borrowsMemberships,
+  memberMembershipIndexFor,
+  tokenMemberships,
+} from "../member_membership_index.ts";
 import { integrationClient } from "../../domain/access/client.ts";
 import { FAN_OUT_EVENT_KINDS } from "../../domain/workflows/execution_events.ts";
 import {
@@ -1419,10 +1423,14 @@ export async function decideSubjectAccess(
   ) {
     return false;
   }
+  const memberships = await tokenMemberships(
+    record,
+    memberMembershipIndexFor(ctx.repoContext),
+  );
   const subjectPrincipal: AccessPrincipal = {
     principal,
-    collectives: record.collectives,
-    groups: record.groups,
+    collectives: memberships.collectives,
+    groups: memberships.groups,
     client: record.client,
     // a server-token record never carries a delegation
     delegation: undefined,

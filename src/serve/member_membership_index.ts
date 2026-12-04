@@ -60,6 +60,8 @@ interface LoginEntry {
 export class MemberMembershipIndex {
   readonly #deps: MemberMembershipIndexDeps;
   readonly #logins = new Map<string, LoginEntry>();
+  /** bumped by forget, so a read already in flight cannot undo it */
+  readonly #generations = new Map<string, number>();
 
   constructor(deps: MemberMembershipIndexDeps) {
     this.#deps = deps;
@@ -72,10 +74,14 @@ export class MemberMembershipIndex {
       entry === undefined ||
       this.#now() - entry.readAtMs >= this.#cacheMs()
     ) {
+      const startedAt = this.#now();
+      const generation = this.#generations.get(principalId) ?? 0;
       const tokens = await this.#deps.readTokens(principalId);
+      const forgotten = (this.#generations.get(principalId) ?? 0) !==
+        generation;
       this.#logins.set(principalId, {
         sources: loginSources(principalId, tokens, this.#now()),
-        readAtMs: this.#now(),
+        readAtMs: forgotten ? -Infinity : startedAt,
       });
     }
     return this.cached(principalId) ?? {};
@@ -109,6 +115,10 @@ export class MemberMembershipIndex {
   }
 
   forget(principalId: string): void {
+    this.#generations.set(
+      principalId,
+      (this.#generations.get(principalId) ?? 0) + 1,
+    );
     const entry = this.#logins.get(principalId);
     if (entry !== undefined) {
       this.#logins.set(principalId, { ...entry, readAtMs: -Infinity });
@@ -116,9 +126,9 @@ export class MemberMembershipIndex {
   }
 
   /** a login issued after the last read means that read is out of date */
-  async noteLogin(principalId: string, issuedAtMs: number): Promise<void> {
+  async noteLogin(principalId: string, issuedAt: string): Promise<void> {
     const entry = this.#logins.get(principalId);
-    if (entry === undefined || issuedAtMs < entry.readAtMs) return;
+    if (entry === undefined || timeOf(issuedAt) < entry.readAtMs) return;
     this.forget(principalId);
     await this.resolve(principalId);
   }
@@ -176,6 +186,45 @@ export async function serverTokensOfPrincipal(
     const parsed = ServerTokenSchema.safeParse(record.attributes);
     return parsed.success ? [parsed.data] : [];
   });
+}
+
+/**
+ * a token minted for a member carries what the member's own sign-ins on this
+ * serve say now, and nothing when there is none or serve cannot tell
+ */
+export async function tokenMemberships(
+  token: Pick<
+    ServerToken,
+    | "name"
+    | "oauthIdentity"
+    | "principalId"
+    | "collectives"
+    | "groups"
+    | "createdAt"
+  >,
+  index: MemberMembershipIndex | undefined,
+): Promise<{ collectives: readonly string[]; groups: readonly string[] }> {
+  const own = { collectives: token.collectives, groups: token.groups };
+  if (index === undefined) return own;
+  if (!isMintedForMember(token)) {
+    // a login token in use may be newer than the logins the index read
+    await index.noteLogin(token.principalId, token.createdAt)
+      .catch(() => undefined);
+    return own;
+  }
+  try {
+    const live = (await index.resolve(token.principalId)).live;
+    return { collectives: live?.collectives ?? [], groups: live?.groups ?? [] };
+  } catch (error) {
+    logger.warn(
+      "Could not read the sign-ins token {name} takes its collectives and groups from; it carries none until serve can: {error}",
+      {
+        name: token.name,
+        error: error instanceof Error ? error.message : String(error),
+      },
+    );
+    return { collectives: [], groups: [] };
+  }
 }
 
 /** worker tokens hold no memberships, so only a user token borrows */

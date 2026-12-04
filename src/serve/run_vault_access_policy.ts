@@ -23,6 +23,10 @@
  * allow scopes the principal; data grants play no part
  */
 
+import {
+  memberMembershipIndexFor,
+  tokenMemberships,
+} from "./member_membership_index.ts";
 import type { TokenAdmissionChecker } from "./token_admission.ts";
 import { delegationOfSessionName } from "./delegated_token_auth.ts";
 import type { AccessPrincipal } from "../domain/access/access_decision_service.ts";
@@ -316,6 +320,10 @@ export interface RunVaultPolicyDeps {
     readonly decisionService: RunVaultDecisionService;
   };
   readonly readTokenRecord?: (name: string) => Promise<ServerToken>;
+  /** absent: a token record's own lists stand */
+  readonly tokenMemberships?: (
+    record: ServerToken,
+  ) => Promise<{ collectives: readonly string[]; groups: readonly string[] }>;
   /**
    * a run bound to a delegation is checked against the delegation, never a
    * token record, so rotating its tokens does not cut the run off
@@ -485,21 +493,25 @@ export class ServeRunVaultPolicy implements VaultPrincipalPolicy {
     ) {
       return null;
     }
-    return inputs.source === "token"
-      ? {
+    if (inputs.source === "token") {
+      const memberships = this.#deps.tokenMemberships
+        ? await this.#deps.tokenMemberships(record)
+        : { collectives: record.collectives, groups: record.groups };
+      return {
         principal: inputs.principal,
-        groups: record.groups,
-        collectives: record.collectives,
-        client: undefined,
-        delegation: undefined,
-      }
-      : {
-        principal: inputs.principal,
-        groups: inputs.idpGroups,
-        collectives: inputs.collectives,
+        groups: memberships.groups,
+        collectives: memberships.collectives,
         client: undefined,
         delegation: undefined,
       };
+    }
+    return {
+      principal: inputs.principal,
+      groups: inputs.idpGroups,
+      collectives: inputs.collectives,
+      client: undefined,
+      delegation: undefined,
+    };
   }
 }
 
@@ -534,6 +546,8 @@ export function runVaultScopeContext(
     }),
     policySnapshotLoader: ctx.policySnapshotLoader,
     readTokenRecord: (name) => readServerTokenRecord(ctx.repoContext, name),
+    tokenMemberships: (record) =>
+      tokenMemberships(record, memberMembershipIndexFor(ctx.repoContext)),
     admission: ctx.tokenAdmission ?? null,
     delegationPrincipal: (id) => {
       const directory = ctx.delegationDirectory;

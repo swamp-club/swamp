@@ -25,6 +25,7 @@ import {
   isMintedForMember,
   MemberMembershipIndex,
   MintedSessionRefresh,
+  tokenMemberships,
 } from "./member_membership_index.ts";
 
 const MEMBER = "user:member-sub";
@@ -283,12 +284,57 @@ Deno.test("MemberMembershipIndex.noteLogin: re-reads only for a login issued aft
   let now = 1_000;
   const reads = { count: 0 };
   const idx = index(() => [login()], undefined, { now: () => now, reads });
-  await idx.noteLogin(MEMBER, 2_000);
+  await idx.noteLogin(MEMBER, new Date(2000).toISOString());
   assertEquals(reads.count, 0);
   await idx.resolve(MEMBER);
   now = 1_500;
-  await idx.noteLogin(MEMBER, 500);
+  await idx.noteLogin(MEMBER, new Date(500).toISOString());
   assertEquals(reads.count, 1);
-  await idx.noteLogin(MEMBER, 1_200);
+  await idx.noteLogin(MEMBER, new Date(1200).toISOString());
   assertEquals(reads.count, 2);
+});
+
+Deno.test("MemberMembershipIndex.resolve: a forget during a read leaves the read to be done again", async () => {
+  const reads = { count: 0 };
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => release = resolve);
+  const idx = new MemberMembershipIndex({
+    readTokens: async () => {
+      reads.count++;
+      if (reads.count === 1) await gate;
+      return [login()];
+    },
+    links: () => [],
+    isStanding: () => true,
+    now: () => 0,
+  });
+  const first = idx.resolve(MEMBER);
+  idx.forget(MEMBER);
+  release();
+  await first;
+  await idx.resolve(MEMBER);
+  assertEquals(reads.count, 2);
+});
+
+Deno.test("tokenMemberships: a minted token carries its member's live sign-in, a login token its own lists", async () => {
+  const idx = index(() => [login()]);
+  const minted = login({
+    name: "minted",
+    oauthIdentity: undefined,
+    client: "direct:token",
+    collectives: [],
+    groups: [],
+  });
+  assertEquals(await tokenMemberships(minted, idx), {
+    collectives: ["acme"],
+    groups: ["approvers"],
+  });
+  assertEquals(
+    await tokenMemberships(login({ collectives: ["own"], groups: [] }), idx),
+    { collectives: ["own"], groups: [] },
+  );
+  assertEquals(await tokenMemberships(minted, undefined), {
+    collectives: [],
+    groups: [],
+  });
 });

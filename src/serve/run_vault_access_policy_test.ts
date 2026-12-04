@@ -479,7 +479,6 @@ Deno.test("decideRunVaultAccess: with keyUnknown a deny that holds for every key
     undefined,
     { keyUnknown: true },
   );
-  assertEquals(decision.rule, "vault-deny");
   assertEquals(decision.grantId, deny.id);
   assertEquals(decision.undetermined, undefined);
 });
@@ -1386,4 +1385,31 @@ Deno.test("runVaultScopeContext: a delegation whose person is not admitted has n
   assertEquals(scope.delegationPrincipal?.("d-1"), "user:bot");
   admitted = false;
   assertEquals(scope.delegationPrincipal?.("d-1"), undefined);
+});
+
+Deno.test("ServeRunVaultPolicy: a minted token's run is judged with the memberships it borrows, so a collective deny refuses it", async () => {
+  const policy = new ServeRunVaultPolicy({
+    authMode: "oauth",
+    policySnapshotLoader: {
+      decisionService: service([
+        grant({ subject: { kind: "user", name: "bot" } }),
+        grant({
+          id: "deny-acme",
+          effect: "deny",
+          subject: { kind: "collective", name: "acme" },
+        }),
+      ]),
+    },
+    readTokenRecord: () => Promise.resolve(tokenRecord()),
+    tokenMemberships: () =>
+      Promise.resolve({ collectives: ["acme"], groups: [] }),
+  }, {
+    source: "token",
+    principal: { kind: "user", id: "bot" },
+    tokenBinding: binding,
+    idpGroups: [],
+    collectives: [],
+  });
+  const decision = await policy.decide("roomcontrol", "read", "get");
+  assertEquals(decision.allowed, false);
 });

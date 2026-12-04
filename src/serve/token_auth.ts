@@ -47,9 +47,9 @@ import { resolveActorIdentity } from "../domain/serve_audit/actor_identity.ts";
 import { parsePrincipal, type Principal } from "../domain/access/principal.ts";
 import type { TokenAdmissionChecker } from "./token_admission.ts";
 import {
-  isMintedForMember,
   type MemberMembershipIndex,
   memberMembershipIndexFor,
+  tokenMemberships,
 } from "./member_membership_index.ts";
 import { parseClient } from "../domain/access/client.ts";
 import { assertAuthenticatablePrincipal } from "../domain/access/service_principal.ts";
@@ -89,45 +89,6 @@ export interface ServerTokenAuthDeps {
   readonly delegations?: DelegationLookup;
   /** where a minted token borrows its member's memberships, when not registered */
   readonly memberships?: MemberMembershipIndex;
-}
-
-/**
- * a token minted for a member carries what the member's own sign-ins on this
- * serve say now, and nothing when there is none or serve cannot tell
- */
-async function membershipsOf(
-  token: Pick<
-    ServerToken,
-    | "name"
-    | "oauthIdentity"
-    | "principalId"
-    | "collectives"
-    | "groups"
-    | "createdAt"
-  >,
-  index: MemberMembershipIndex | undefined,
-): Promise<{ collectives: readonly string[]; groups: readonly string[] }> {
-  const own = { collectives: token.collectives, groups: token.groups };
-  if (index === undefined) return own;
-  if (!isMintedForMember(token)) {
-    // a login token in use may be newer than the logins the index read
-    await index.noteLogin(token.principalId, Date.parse(token.createdAt))
-      .catch(() => undefined);
-    return own;
-  }
-  try {
-    const live = (await index.resolve(token.principalId)).live;
-    return { collectives: live?.collectives ?? [], groups: live?.groups ?? [] };
-  } catch (error) {
-    logger.warn(
-      "Could not read the sign-ins token {name} takes its collectives and groups from; it carries none until serve can: {error}",
-      {
-        name: token.name,
-        error: error instanceof Error ? error.message : String(error),
-      },
-    );
-    return { collectives: [], groups: [] };
-  }
 }
 
 export interface TokenAuthAuditContext {
@@ -598,7 +559,7 @@ export async function authenticateServerToken(
     );
     if (refused) return refused;
 
-    const memberships = await membershipsOf(
+    const memberships = await tokenMemberships(
       token,
       deps.memberships ?? memberMembershipIndexFor(repoContext),
     );
@@ -688,7 +649,7 @@ export async function authenticateDashboardSession(
       token,
     );
     if (refused) return refused;
-    const memberships = await membershipsOf(
+    const memberships = await tokenMemberships(
       token,
       memberMembershipIndexFor(repoContext),
     );

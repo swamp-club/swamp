@@ -17,6 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  MemberMembershipIndex,
+  registerMemberMembershipIndex,
+} from "../member_membership_index.ts";
 import { UserError } from "../../domain/errors.ts";
 import { join } from "@std/path";
 import {
@@ -3243,4 +3247,47 @@ Deno.test("servedRepoPath: a file outside the repo, or the repo itself, is not n
   );
   assertEquals(servedRepoPath(repo, Deno.cwd()), undefined);
   assertEquals(servedRepoPath(repo, repo), undefined);
+});
+
+Deno.test("decideSubjectAccess: a minted token is judged with the memberships it borrows, so a collective deny refuses it", async () => {
+  const ctx = withTokenRecord(
+    makeCtx([
+      approveDeploy,
+      makeGrant({
+        effect: "deny",
+        subject: { kind: "collective", name: "acme" },
+        actions: ["approve"],
+        resource: { kind: "workflow", pattern: "deploy" },
+      }),
+    ]),
+    {},
+  );
+  assertEquals(
+    await decideSubjectAccess(ctx, subjectOn(), "approve", deployWorkflow),
+    true,
+  );
+  registerMemberMembershipIndex(
+    ctx.repoContext,
+    new MemberMembershipIndex({
+      readTokens: () =>
+        Promise.resolve([{
+          name: "oauth-1a2b3c4d",
+          state: "active",
+          principalId: "user:adam",
+          principalEmail: "adam@example.com",
+          collectives: ["acme"],
+          groups: [],
+          createdAt: "2026-01-01T00:00:00.000Z",
+          expiresAt: "2999-01-01T00:00:00.000Z",
+          vaultName: "v",
+          secretKey: "k",
+        }]),
+      links: () => [],
+      isStanding: () => true,
+    }),
+  );
+  assertEquals(
+    await decideSubjectAccess(ctx, subjectOn(), "approve", deployWorkflow),
+    false,
+  );
 });
