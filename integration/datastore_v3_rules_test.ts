@@ -1260,6 +1260,10 @@ Deno.test("datastore v3: no production code keeps a v3 extension datastore off t
 const PINNED_BUCKET_NAMESPACED_STORE_USERS: readonly string[] = [
   // Signal waits and retention watermarks, through v3BucketNamespacedStoreAt.
   "src/infrastructure/datastore_v3/v3_repo_context.ts",
+  // migrate-v3 copies v2's control plane to, and verifies it at, the path the
+  // binding's solo namespaced store reads
+  "src/infrastructure/datastore_v3/migration/migration_runner.ts",
+  "src/infrastructure/datastore_v3/migration/migration_verify.ts",
 ];
 
 Deno.test("datastore v3: a bucket datastore's namespaced records live only under ns/", async () => {

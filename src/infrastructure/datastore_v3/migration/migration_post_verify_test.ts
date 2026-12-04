@@ -185,7 +185,14 @@ Deno.test("verifySwitchedMigration: the target holds the control plane as v2 had
     assert(clean.ok, JSON.stringify(clean.mismatches.slice(0, 3)));
     assertEquals(clean.checked["v3.control_plane"], 1);
 
-    const keyPath = join(targetPath, "_control", "parked", "run-1.json");
+    const keyPath = join(
+      targetPath,
+      "_control",
+      "ns",
+      "_",
+      "parked",
+      "run-1.json",
+    );
     await Deno.writeTextFile(keyPath, '{"parked":false}');
     const later = await verifySwitchedMigration(
       repoDir,

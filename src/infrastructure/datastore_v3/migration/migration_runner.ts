@@ -38,6 +38,12 @@ import {
 import { SqliteCommitStore } from "../sqlite_commit_store.ts";
 import { readModelStateDir } from "../record_path_guard.ts";
 import { walkV2Datastore } from "./v2_filesystem_source.ts";
+import {
+  V3_BUCKET_NAMESPACED_PREFIX,
+  V3_BUCKET_SOLO_SEGMENT,
+} from "../v3_datastore_binding.ts";
+
+const V3_SOLO_CONTROL = [V3_BUCKET_NAMESPACED_PREFIX, V3_BUCKET_SOLO_SEGMENT];
 import { sha256Hex } from "../../persistence/config_staging.ts";
 import { verifyMigration } from "./migration_verify.ts";
 import { ChunkStore } from "../../../domain/datastore_v3/chunk_store.ts";
@@ -370,7 +376,7 @@ async function copyControlPlane(
     const segments = key.split("/").slice(0, -1);
     for (let depth = 0; depth <= segments.length; depth++) {
       const relative = segments.slice(0, depth);
-      const to = join(dest, ...relative);
+      const to = join(dest, ...V3_SOLO_CONTROL, ...relative);
       if (moded.has(to)) continue;
       const from = join(source, ...relative);
       const mode = ((await Deno.stat(from)).mode ?? CONTROL_DIR_MODE_CAP) &
@@ -398,8 +404,23 @@ async function copyControlPlane(
         }
         continue;
       }
-      const to = join(dest, key);
+      // serve on v3 reads the solo namespace's control plane under ns/_
+      const to = join(dest, ...V3_SOLO_CONTROL, key);
       await Deno.mkdir(dirname(to), { recursive: true });
+      if (keepModes && !moded.has(dest)) {
+        const rootMode = ((await Deno.stat(source)).mode ??
+          CONTROL_DIR_MODE_CAP) & CONTROL_DIR_MODE_CAP;
+        for (
+          const dir of [
+            dest,
+            join(dest, V3_SOLO_CONTROL[0]),
+            join(dest, ...V3_SOLO_CONTROL),
+          ]
+        ) {
+          await Deno.chmod(dir, rootMode);
+          moded.add(dir);
+        }
+      }
       await modeDirsOf(source, key);
       if (keepModes) {
         const mode = ((await Deno.lstat(file)).mode ?? CONTROL_FILE_MODE_CAP) &

@@ -154,6 +154,10 @@ export function classifyV2Path(path: string): V2Classification {
   const base = segments[segments.length - 1];
   if (top === CONTROL_PLANE_DIR) {
     if (base.endsWith(".tmp")) return excluded("temp");
+    // v2 never namespaces its control plane: ns/ means v3 has written here
+    if (segments[1] === "ns") {
+      return excluded("unrecognised", "a v3 control plane inside v2's");
+    }
     return segments.length >= 2
       ? moved("control_plane")
       : excluded("unrecognised");

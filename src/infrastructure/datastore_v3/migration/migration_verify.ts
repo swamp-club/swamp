@@ -26,6 +26,16 @@ import {
   type V3ControlPlaneKey,
 } from "../../../domain/datastore_v3/migration/migration_verifier.ts";
 import { createHash } from "node:crypto";
+import {
+  V3_BUCKET_NAMESPACED_PREFIX,
+  V3_BUCKET_SOLO_SEGMENT,
+  v3NamespacedStore,
+} from "../v3_datastore_binding.ts";
+
+const V3_SOLO_CONTROL_SEGMENTS = [
+  V3_BUCKET_NAMESPACED_PREFIX,
+  V3_BUCKET_SOLO_SEGMENT,
+];
 
 /** the target's control plane keys, through the store serve reads them with */
 async function* controlPlaneKeysOf(
@@ -33,7 +43,8 @@ async function* controlPlaneKeysOf(
   switchedAtMs: number | undefined,
   signal: AbortSignal,
 ): AsyncIterable<V3ControlPlaneKey> {
-  const store = new FileSystemControlPlaneStore(root);
+  // serve on v3 reads its control plane through the namespaced store
+  const store = v3NamespacedStore(new FileSystemControlPlaneStore(root), "");
   for (const key of await store.list("")) {
     signal.throwIfAborted();
     if (key.endsWith(".tmp")) continue;
@@ -41,7 +52,9 @@ async function* controlPlaneKeysOf(
     if (bytes === null) continue;
     let changedAfterSwitch = false;
     if (switchedAtMs !== undefined) {
-      const info = await Deno.lstat(join(root, "_control", ...key.split("/")));
+      const info = await Deno.lstat(
+        join(root, "_control", ...V3_SOLO_CONTROL_SEGMENTS, ...key.split("/")),
+      );
       changedAfterSwitch = (info.mtime?.getTime() ?? 0) > switchedAtMs;
     }
     yield {

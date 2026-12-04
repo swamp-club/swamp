@@ -24,6 +24,7 @@ import { RepoPath } from "../../../domain/repo/repo_path.ts";
 import { DATASTORE_FORMAT_MARKER_FILE } from "../../../domain/datastore/datastore_format.ts";
 import { RepoMarkerRepository } from "../../persistence/repo_marker_repository.ts";
 import { FileSystemControlPlaneStore } from "../../persistence/fs_control_plane_store.ts";
+import { v3NamespacedStore } from "../v3_datastore_binding.ts";
 import { ControlPlaneScheduleStateRepository } from "../../persistence/control_plane_schedule_state_repository.ts";
 import {
   V2_RECORD_STEP_KINDS,
@@ -49,8 +50,9 @@ const CONTROL_KEYS: Record<string, string> = {
 };
 
 /** every key and its bytes, read through the store serve uses */
-async function controlPlaneOf(root: string) {
-  const store = new FileSystemControlPlaneStore(root);
+async function controlPlaneOf(root: string, v3 = false) {
+  const plain = new FileSystemControlPlaneStore(root);
+  const store = v3 ? v3NamespacedStore(plain, "") : plain;
   const out: Record<string, string> = {};
   for (
     const prefix of [
@@ -159,12 +161,15 @@ Deno.test("migration runner: rehearse, cut over, revert and cut over again", asy
     assertEquals((await datastoreBlock(store.repoDir))?.format, 3);
     assertEquals(cut.controlPlaneFiles, Object.keys(CONTROL_KEYS).length + 1);
     assertEquals(
-      await controlPlaneOf(first.targetPath),
+      await controlPlaneOf(first.targetPath, true),
       await controlPlaneOf(store.datastoreRoot),
     );
     assertEquals(
       (await new ControlPlaneScheduleStateRepository(
-        new FileSystemControlPlaneStore(first.targetPath),
+        v3NamespacedStore(
+          new FileSystemControlPlaneStore(first.targetPath),
+          "",
+        ),
       ).list()).map((state) => state.workflowName),
       ["nightly"],
     );
@@ -201,6 +206,10 @@ Deno.test("migration runner: rehearse, cut over, revert and cut over again", asy
     await rehearseMigration(second, { signal });
     const again = await cutOverMigration(second, { signal, scan: noOthers });
     assertEquals(again.versions, 4);
+    assertEquals(
+      await controlPlaneOf(second.targetPath, true),
+      await controlPlaneOf(store.datastoreRoot),
+    );
   });
 });
 
@@ -282,9 +291,18 @@ Deno.test({
       await rehearseMigration(setup, { signal });
       await cutOverMigration(setup, { signal, scan: noOthers });
 
-      const target = join(setup.targetPath, "_control");
+      // serve on v3 reads the solo namespace's keys under ns/_
+      const target = join(setup.targetPath, "_control", "ns", "_");
       const modeOf = async (path: string) =>
         ((await Deno.stat(path)).mode ?? 0) & 0o777;
+      for (
+        const above of [
+          join(setup.targetPath, "_control"),
+          join(setup.targetPath, "_control", "ns"),
+        ]
+      ) {
+        assertEquals((await modeOf(above)) & ~0o700, 0, above);
+      }
       let files = 0;
       for await (const entry of walk(target)) {
         const relative = entry.path.slice(target.length);
