@@ -877,3 +877,45 @@ Deno.test("authLogin: refreshes account notices after the login is saved and rep
   }
   assertEquals(order, ["save", "completed", "refresh"]);
 });
+
+Deno.test("createAuthLoginDeps: signIn reports a two-factor challenge as a UserError", async () => {
+  const deps = createAuthLoginDeps();
+  await withMockedFetch(
+    () => Response.json({ twoFactorRedirect: true }),
+    async () => {
+      await assertRejects(
+        () => deps.signIn(UNREACHABLE, "alice", "pw"),
+        UserError,
+        "two-factor authentication on",
+      );
+    },
+  );
+});
+
+Deno.test("authLogin: a refused password sign-in creates and saves no key", async () => {
+  let created = false;
+  let saved = false;
+  const deps = makeDeps({
+    signIn: () => Promise.reject(new UserError("refused")),
+    createApiKey: () => {
+      created = true;
+      return Promise.resolve({ id: "k", key: "swamp_k" });
+    },
+    saveCredentials: () => {
+      saved = true;
+      return Promise.resolve();
+    },
+  });
+  const input = makeInput({
+    useBrowserFlow: false,
+    username: "alice",
+    password: "pw",
+  });
+  await assertRejects(
+    () => collect(authLogin(createLibSwampContext(), deps, input)),
+    UserError,
+    "refused",
+  );
+  assertEquals(created, false);
+  assertEquals(saved, false);
+});
