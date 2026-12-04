@@ -326,8 +326,9 @@ answers as a miss, closes the index and moves the file aside; the caller
 reopens, and the open builds a fresh file. A file with an older stored-form
 version is rebuilt. One with a newer version is left alone, so an older serve
 and a newer CLI sharing the data dir never rebuild each other's index. Opening
-reads the version before taking any lock, so it sees a newer file even while
-another process writes.
+reads the version before taking any lock or parsing the schema, so it sees a
+newer file even while another process writes, or when that file's schema does
+not parse in this version.
 
 ## Phases
 

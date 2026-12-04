@@ -326,14 +326,7 @@ Deno.test("BehaviorIndex: corruption past the header is moved aside by the opera
     Array.from({ length: 200 }, (_, i) => entry(`m${i}.yaml`, `m${i}`)),
   );
   first.close();
-  const file = Deno.openSync(tmp.path, { read: true, write: true });
-  try {
-    const size = file.statSync().size;
-    file.seekSync(4096, Deno.SeekMode.Start);
-    file.writeSync(new Uint8Array(size - 4096).fill(0xa5));
-  } finally {
-    file.close();
-  }
+  corruptPagesAfterHeader(tmp.path);
 
   const damaged = opened(BehaviorIndex.open(tmp.path));
   assertEquals(damaged.rowsFor(WORKSPACE).size, 0);
@@ -475,6 +468,72 @@ Deno.test({
       assertEquals([...index.rowsFor(WORKSPACE).keys()], ["a.yaml"], path);
     }
   },
+});
+
+function corruptPagesAfterHeader(path: string): void {
+  const file = Deno.openSync(path, { read: true, write: true });
+  try {
+    const size = file.statSync().size;
+    file.seekSync(4096, Deno.SeekMode.Start);
+    file.writeSync(new Uint8Array(size - 4096).fill(0xa5));
+  } finally {
+    file.close();
+  }
+}
+
+Deno.test({
+  name:
+    "BehaviorIndex: a linked index file healed by an operation is built again where the link points",
+  ignore: !POSIX,
+  fn: () => {
+    using tmp = makeTempIndex();
+    const realPath = behaviorIndexPath(join(tmp.dir, "real-home"));
+    const first = opened(BehaviorIndex.open(realPath));
+    first.upsert(
+      WORKSPACE.folder,
+      Array.from({ length: 200 }, (_, i) => entry(`m${i}.yaml`, `m${i}`)),
+    );
+    first.close();
+    const viaFile = behaviorIndexPath(join(tmp.dir, "file-home"));
+    Deno.mkdirSync(dirname(viaFile), { recursive: true });
+    Deno.symlinkSync(realPath, viaFile, { type: "file" });
+    corruptPagesAfterHeader(realPath);
+
+    const damaged = opened(BehaviorIndex.open(viaFile));
+    assertEquals(damaged.rowsFor(WORKSPACE).size, 0);
+    assertFalse(damaged.isOpen);
+
+    using rebuilt = opened(BehaviorIndex.open(viaFile));
+    assertEquals(rebuilt.upsert(WORKSPACE.folder, [entry("a.yaml", "a")]), {
+      written: true,
+    });
+    assert(Deno.lstatSync(viaFile).isSymlink);
+    assert(Deno.lstatSync(realPath).isFile);
+  },
+});
+
+Deno.test("BehaviorIndex.open: a newer index whose schema does not parse here is left alone", () => {
+  using tmp = makeTempIndex();
+  opened(BehaviorIndex.open(tmp.path)).close();
+  writeRaw(tmp.path, `PRAGMA user_version = ${BEHAVIOR_INDEX_VERSION + 1};`);
+  const bytes = Deno.readFileSync(tmp.path);
+  const at = new TextDecoder("latin1").decode(bytes).indexOf(
+    "CREATE TABLE behavior_rows",
+  );
+  assert(at >= 0);
+  bytes.set(new TextEncoder().encode("CREATE TABLX"), at);
+  Deno.writeFileSync(tmp.path, bytes);
+
+  assertEquals(BehaviorIndex.open(tmp.path), {
+    status: "unavailable",
+    reason: "newer",
+  });
+  assertEquals(Deno.readFileSync(tmp.path), bytes);
+  assertFalse(
+    [...Deno.readDirSync(dirname(tmp.path))].some((e) =>
+      e.name.includes(".corrupt")
+    ),
+  );
 });
 
 Deno.test("BehaviorIndex.upsert: replaces the row under the same key", () => {

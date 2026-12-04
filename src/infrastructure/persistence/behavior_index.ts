@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { DatabaseSync } from "node:sqlite";
-import { basename, dirname, join } from "@std/path";
+import { basename, dirname, join, resolve } from "@std/path";
 import { getLogger } from "@logtape/logtape";
 import {
   type BehaviorSummary,
@@ -59,6 +59,8 @@ const UNWRITABLE_MESSAGES = [
 
 // -journal too: a crash before the switch to WAL can leave a rollback journal
 const SIDE_FILES = ["-journal", "-wal", "-shm", ""];
+
+const MAX_LINK_HOPS = 40;
 
 // one name across stored-form versions, so swamp versions sharing a data dir
 // share one file and user_version decides which of them may use it
@@ -184,14 +186,20 @@ function resolveLocation(path: string): IndexLocation {
     if (!(error instanceof Deno.errors.AlreadyExists)) throw error;
   }
   const dir = Deno.realPathSync(dirname(path));
-  const named = join(dir, basename(path));
-  let isLink = false;
-  try {
-    isLink = Deno.lstatSync(named).isSymlink;
-  } catch (error) {
-    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  let file = join(dir, basename(path));
+  // a linked file is followed by its target path, not realPath, so a target
+  // moved aside by a heal is built again where the link points
+  for (let hops = 0; hops < MAX_LINK_HOPS; hops++) {
+    try {
+      if (!Deno.lstatSync(file).isSymlink) break;
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) break;
+      throw error;
+    }
+    const target = resolve(dirname(file), Deno.readLinkSync(file));
+    file = join(Deno.realPathSync(dirname(target)), basename(target));
   }
-  return { dir, file: isLink ? Deno.realPathSync(named) : named };
+  return { dir, file };
 }
 
 /** SQLite gives -wal and -shm the main file's mode, so they inherit 0600 */
@@ -391,6 +399,12 @@ export class BehaviorIndex implements Disposable {
       prepareFile(location);
       db = new DatabaseSync(path);
       db.exec(`PRAGMA busy_timeout=${busyTimeoutMs}`);
+      // before the WAL switch, which parses the schema: a newer swamp's schema
+      // may not parse here, and must not read as corrupt
+      if (readUserVersion(db) > BEHAVIOR_INDEX_VERSION) {
+        closeQuietly(db);
+        return { status: "unavailable", reason: "newer" };
+      }
       useWalJournal(db);
       db.exec("PRAGMA synchronous=NORMAL");
       const schema = prepareSchema(db);
