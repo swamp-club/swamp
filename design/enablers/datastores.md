@@ -6864,6 +6864,49 @@ that throw, read-your-writes, dry-run GC and run-artifact digests. Every v2 suit
 unchanged, apart from tests that used format 3 to stand for "a newer format",
 which now use 4.
 
+### Moving a filesystem v2 datastore to v3 (`datastore migrate-v3`)
+
+`swamp datastore migrate-v3` moves a filesystem v2 datastore, with its full
+history, into a new filesystem v3 datastore behind a short write freeze. It is
+opt-in and run by hand: `rehearse`, then `cutover`, then `verify`; `revert`
+switches back.
+
+- **Rehearse** lists the v2 datastore into a manifest (every file moved,
+  excluded with a reason, or refused), builds a complete v3 commit log and
+  chunk store in a staging directory beside the target, and verifies it. v2
+  keeps serving and no v2 lock is taken. Repeat it to bring the copy up to
+  date.
+- **Cut-over** refuses while any other swamp process runs or any v2 lock is
+  held, then holds v2's global lock. Inside the freeze it lists v2 again,
+  rebuilds, and verifies; any mismatch refuses before anything changes. It
+  then installs the target without its format marker, moves the checkout's v2
+  record files aside (default layout), copies serve's control plane into the
+  target's `_control` under the solo namespace v3 reads, rewrites
+  `.swamp.yaml`, and runs a guard (a second process scan and a re-list). Any
+  change, signal or error rolls back to v2 before the lock is released. The
+  marker is written last, so no swamp opens the target before the guard
+  passes.
+- **Verify** compares the live v3 datastore with v2 as it was frozen. Commits
+  after the switch, and control plane keys written after it, are notes.
+- **Revert** restores the moved v2 records and the saved datastore block.
+  Writes made on v3 after the switch stay in the v3 target.
+
+What moves: every live data version with its metadata and latest marker,
+outputs, workflow runs with their starts and snapshots, evaluated definitions
+and workflows, auto-definitions, the config tier and the lockfile, each staged
+with the change v3's own repository would make. What stays in the checkout,
+where v3 reads it too: secrets, bundles, run logs, the run tracker, repo-local
+stream directories, pulled extensions and caches. A name at the datastore root
+that no rule covers refuses (`classifyV2RootName` in `v2_manifest.ts`, shared
+by the walk and the verifier). Version floors are not carried; commit times are
+the migration's. Run records live in `.swamp/migrate-v3/<run>/`.
+
+The verifier reads v2 only through its own repositories and v3 only through its
+commit log and chunk store; a rehearsal also materialises a fresh read model
+from the built log and compares the trees. A file v2's repository hides behind
+another of the same id (a renamed definition) moves byte for byte and is a
+note.
+
 ### v3 on S3 and GCS (datastore rework Phase 4E)
 
 swamp-club#3534 creates v3 datastores on buckets in solo mode: one writer at
