@@ -55,7 +55,7 @@ import {
   runMigration,
   type SqliteMigration,
 } from "./sqlite_migration.ts";
-import { useWalJournal } from "./sqlite_wal.ts";
+import { useWalJournal } from "../persistence/sqlite_wal.ts";
 
 /**
  * migration i takes user_version i to i + 1; append new ones and never edit one

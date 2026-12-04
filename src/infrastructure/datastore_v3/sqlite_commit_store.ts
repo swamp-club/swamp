@@ -126,7 +126,7 @@ import {
   runMigration,
   type SqliteMigration,
 } from "./sqlite_migration.ts";
-import { useWalJournal } from "./sqlite_wal.ts";
+import { useWalJournal } from "../persistence/sqlite_wal.ts";
 import {
   type CommitsDbGate,
   commitsDbGatePath,

@@ -277,6 +277,8 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       READ_ONLY_DB,
     "src/infrastructure/persistence/extension_catalog_store.ts: ExtensionCatalogStore":
       "Indexes installed extension metadata; no expression is evaluated into it.",
+    "src/infrastructure/persistence/behavior_index.ts: BehaviorIndex":
+      "Caches summaries of authored definitions (id, name, type, description, tags, method names) and file stats; never an argument value or a value derived from an expression.",
   },
   "spawn": {
     "src/cli/commands/app.ts: runVite":

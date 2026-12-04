@@ -1,13 +1,14 @@
 ---
 audience: maintainer
 enables: [behaviors, serve]
-last-verified: 2026-12-02 @ 7a99ec210
+last-verified: 2026-12-04 @ 98d02b89e
 ---
 
 # Cross-workspace behavior search
 
-**Status:** Plan. Nothing here is built yet. The phases below say what each step
-adds.
+**Status:** Plan. `BehaviorQuery`, `BehaviorSummary`, `matchBehavior` and the
+index's storage exist; nothing calls the index yet. The phases below say what
+each step adds.
 
 `swamp behavior search` sees only the repo it runs in. A user with many
 registered workspaces cannot ask which of them already has a behavior for a task
@@ -239,13 +240,22 @@ extensions. A result from the current repo keeps today's preview.
 ## The index
 
 `BehaviorIndex` is a read model at `<data dir>/behavior-index/v1.db`, a SQLite
-file with mode 0600. The YAML definitions stay the only truth. The index can be
-deleted at any time, and the next search rebuilds it. It follows the pattern of
-the [output summary index](./output-summary-index.md).
+file with mode 0600. The data dir is `SWAMP_HOME`, or `~/.swamp` without it,
+because the index spans workspaces and so lives outside any repo. The YAML
+definitions stay the only truth. The index can be deleted at any time, and the
+next search rebuilds it. It follows the pattern of the
+[output summary index](./output-summary-index.md).
 
 Rows are keyed by workspace folder and definition file. Each row stores the
 summary and the file's fingerprint: mtime, size, and ctime and inode where the
-platform has them.
+platform has them. The row leaves out the workspace name: the registry owns it,
+and it can change without the files changing, so the search attaches the
+registry's name on read. `PRAGMA user_version` holds the stored form's version.
+
+Two searches may write at once. The index runs in WAL mode with a busy timeout
+of one second, and each write is one transaction. A write still blocked after
+the timeout is dropped and reported, never thrown, so the next search parses
+that file again. Reads never wait in WAL.
 
 ### How a search uses it
 
@@ -292,14 +302,23 @@ of the two it was built with.
 
 ### How it heals
 
-| What happened                       | What the next search does                 |
-| ----------------------------------- | ----------------------------------------- |
-| A definition was edited in place    | Stat moved: reads the file, rewrites row  |
-| A definition was deleted            | Finds no file, so never returns the row   |
-| A workspace was removed             | Never returns its rows, then deletes them |
-| A workspace folder is gone          | Skips it as `missing`, keeps no rows      |
-| The index is corrupt or unreadable  | Searches live, rebuilds the file          |
-| The index can't be written          | Searches live, as without an index        |
+| What happened                        | What the next search does                 |
+| ------------------------------------ | ----------------------------------------- |
+| A definition was edited in place     | Stat moved: reads the file, rewrites row  |
+| A definition was deleted             | Finds no file, so never returns the row   |
+| A workspace was removed              | Never returns its rows, then deletes them |
+| A workspace folder is gone           | Skips it as `missing`, keeps no rows      |
+| The index is corrupt or unreadable   | Searches live, rebuilds the file          |
+| The index can't be written           | Searches live, as without an index        |
+| The index was built by a newer swamp | Searches live, leaves the file alone      |
+
+Only opening the index heals it. A corrupt file is moved aside to
+`v1.db.corrupt`, replacing an earlier one, and a fresh file is built. An open
+connection reads through SQLite's page cache, so corruption shows at the next
+open; an operation that meets it answers as a miss and closes the index, and the
+caller reopens. A file with an older stored-form version is rebuilt. One with a
+newer version is left alone, so an older serve and a newer CLI sharing the data
+dir never rebuild each other's index.
 
 ## Phases
 
