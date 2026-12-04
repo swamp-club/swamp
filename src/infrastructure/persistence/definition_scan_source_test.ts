@@ -728,6 +728,62 @@ Deno.test("DefinitionScanSource: a models/ link leaving the workspace is skipped
   });
 });
 
+/** root ignores the mode; only assert where a locked file really cannot be read */
+async function lockFiles(paths: readonly string[]): Promise<boolean> {
+  for (const path of paths) await Deno.chmod(path, 0o000);
+  return await Deno.readFile(paths[0]).then(() => false, () => true);
+}
+
+async function unlockFiles(paths: readonly string[]): Promise<void> {
+  for (const path of paths) await Deno.chmod(path, 0o644).catch(() => {});
+}
+
+Deno.test({
+  name:
+    "DefinitionScanSource: a definition file that cannot be read is one broken file, and the files after it are still read",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withTempDir(async (dir) => {
+      await makeRepo(dir);
+      const locked = join(dir, "models", "t", "a.yaml");
+      await write(locked, definitionYaml("a"));
+      await write(join(dir, "models", "t", "b.yaml"), definitionYaml("b"));
+      await write(join(dir, "models", "t", "c.yaml"), definitionYaml("c"));
+      try {
+        if (!(await lockFiles([locked]))) return;
+        const result = await scan(dir);
+        assertEquals(names(result), ["b", "c"]);
+        assertEquals(scanned(result).brokenFiles, 1);
+      } finally {
+        await unlockFiles([locked]);
+      }
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "DefinitionScanSource: a workspace whose every definition file cannot be read is scanned with them all broken",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withTempDir(async (dir) => {
+      await makeRepo(dir);
+      const locked = ["a", "b"].map((n) =>
+        join(dir, "models", "t", `${n}.yaml`)
+      );
+      for (const path of locked) await write(path, definitionYaml("x"));
+      try {
+        if (!(await lockFiles(locked))) return;
+        const result = scanned(await scan(dir));
+        assertEquals(result.summaries, []);
+        assertEquals(result.brokenFiles, 2);
+      } finally {
+        await unlockFiles(locked);
+      }
+    });
+  },
+});
+
 Deno.test("DefinitionScanSource: a models/ folder that cannot be listed is skipped as unreadable", async () => {
   await withTempDir(async (dir) => {
     await makeRepo(dir);

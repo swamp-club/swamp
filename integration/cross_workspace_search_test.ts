@@ -195,3 +195,46 @@ Deno.test("crossWorkspaceBehaviorSearch: before any registry exists, searches th
     assertEquals(await snapshot(configDir), {});
   });
 });
+
+Deno.test({
+  name:
+    "crossWorkspaceBehaviorSearch: a definition file that cannot be read is counted broken, and the workspace's other definitions are found",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withTempDir(async (dir) => {
+      const configDir = join(dir, "config");
+      const dataDir = join(dir, "data");
+      const repo = join(dir, "repos", "infra");
+      await makeRepo(repo, {
+        "api.yaml": definition("api"),
+        "db.yaml": definition("db"),
+        "web.yaml": definition("web"),
+      });
+      const registry = new WorkspaceRegistryFileRepository(configDir);
+      await registry.update((r) => {
+        r.register({
+          name: "infra",
+          path: repo,
+          createdAt: "2026-10-14T10:00:00.000Z",
+          origin: "imported",
+        });
+      });
+      const locked = join(repo, "models", "command", "shell", "api.yaml");
+      await Deno.chmod(locked, 0o000);
+      try {
+        // root ignores the mode: only assert where the file cannot be read
+        if (await Deno.readFile(locked).then(() => true, () => false)) return;
+
+        const { data } = await run(configDir, dataDir);
+
+        assertEquals(data.results.map((r) => r.name), ["db", "web"]);
+        assertEquals(data.scanned, [
+          { workspace: "infra", brokenFiles: 1, matched: 2 },
+        ]);
+        assertEquals(data.skipped, []);
+      } finally {
+        await Deno.chmod(locked, 0o644).catch(() => {});
+      }
+    });
+  },
+});
