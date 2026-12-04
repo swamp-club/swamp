@@ -499,7 +499,7 @@ function skipReasonText(skip: CrossWorkspaceSkipped): string {
     case "not_a_repo":
       return "not a swamp repo";
     case "managed_config":
-      return "definitions live in a managed datastore config, which this search does not read yet";
+      return "uses a managed datastore config (not searched yet)";
     case "unreadable":
       return "folder could not be read";
     case "too_large":
@@ -691,8 +691,8 @@ class InkCrossWorkspaceSearchRenderer implements CrossWorkspaceSearchRenderer {
           (width, r) => Math.max(width, esc(r.workspace.name).length),
           0,
         );
-        // picker mode hands the service an empty query, so no workspace:
-        // filter drops workspaces: only an empty registry gets here
+        // picker mode sends an empty query, so the workspace: filter drops
+        // nothing and only an empty registry gets here
         if (e.data.scanned.length === 0 && e.data.skipped.length === 0) {
           writeOutput(yellow(`No workspace is registered`));
           writeOutput(

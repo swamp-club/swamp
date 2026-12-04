@@ -554,7 +554,7 @@ Deno.test("crossWorkspaceSearchFooter: prints a plain phrase for each skip reaso
   assertEquals(lines.slice(1), [
     "  a: folder not found",
     "  b: not a swamp repo",
-    "  c: definitions live in a managed datastore config, which this search does not read yet",
+    "  c: uses a managed datastore config (not searched yet)",
     "  d: folder could not be read",
     "  e: over the files scan limit (3)",
     "  f: over a scan limit",
