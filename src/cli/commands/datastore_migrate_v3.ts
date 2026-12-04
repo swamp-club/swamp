@@ -39,6 +39,7 @@ import { RepoPath } from "../../domain/repo/repo_path.ts";
 import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { swampPath } from "../../infrastructure/persistence/paths.ts";
 import { resolveDatastoreConfig } from "../resolve_datastore.ts";
+import { registerShutdownHandler } from "../../infrastructure/process/shutdown_handlers.ts";
 import {
   cutOverMigration,
   MigrationRefusedError,
@@ -206,16 +207,30 @@ function migrateCommand(action: MigrateV3Action) {
           };
         },
       };
-      const ctx = createLibSwampContext({ logger: cliCtx.logger });
-      await consumeStream(
-        datastoreMigrateV3(ctx, deps, {
-          action,
-          runId,
-          v2Root: setup?.v2Root ?? swampPath(repoDir),
-          ...(setup !== undefined ? { targetPath: setup.targetPath } : {}),
-        }),
-        createDatastoreMigrateV3Renderer(cliCtx.outputMode).handlers(),
-      );
+      // a signal aborts the run, and a cut-over past its first change rolls
+      // back before it exits; later signals wait for that, never force an exit
+      const abort = new AbortController();
+      const shutdown = registerShutdownHandler({
+        handler: () => abort.abort(),
+        forceExitOnRepeat: false,
+      });
+      const ctx = createLibSwampContext({
+        logger: cliCtx.logger,
+        signal: abort.signal,
+      });
+      try {
+        await consumeStream(
+          datastoreMigrateV3(ctx, deps, {
+            action,
+            runId,
+            v2Root: setup?.v2Root ?? swampPath(repoDir),
+            ...(setup !== undefined ? { targetPath: setup.targetPath } : {}),
+          }),
+          createDatastoreMigrateV3Renderer(cliCtx.outputMode).handlers(),
+        );
+      } finally {
+        shutdown.dispose();
+      }
       if (verdict !== undefined && !verdict.ok) {
         throw new MigrationRefusedError(
           `The live v3 datastore does not hold what v2 held at the freeze (${verdict.refusal.length} mismatches).`,

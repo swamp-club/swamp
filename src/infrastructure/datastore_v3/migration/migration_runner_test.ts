@@ -332,3 +332,28 @@ Deno.test({
     });
   },
 });
+
+Deno.test("migration runner: a signal after the switch rolls back to v2 before the cut-over ends", async () => {
+  await withRepo(async (store, setupFor) => {
+    const setup = setupFor("run-1", "v3");
+    await rehearseMigration(setup, { signal: AbortSignal.timeout(120_000) });
+    const before = await datastoreBlock(store.repoDir);
+    const abort = new AbortController();
+    let scans = 0;
+    await assertRejects(() =>
+      cutOverMigration(setup, {
+        signal: abort.signal,
+        scan: () => {
+          // the second scan runs after the target is installed and the
+          // config switched: the operator's Ctrl-C lands here
+          if (++scans === 2) abort.abort();
+          return Promise.resolve([]);
+        },
+      })
+    );
+    assertEquals(scans, 2);
+    assertEquals(await datastoreBlock(store.repoDir), before);
+    assertEquals(await exists(join(store.datastoreRoot, "data")), true);
+    assertEquals(await exists(setup.targetPath), false);
+  });
+});

@@ -788,6 +788,8 @@ export async function cutOverMigration(
         extra,
       );
     }
+    // the last point a signal rolls back; past the marker the switch stands
+    options.signal.throwIfAborted();
     await writeDatastoreFormatMarker(setup.targetPath, {
       format: V3_DATASTORE_FORMAT,
       minReaderFormat: V3_DATASTORE_FORMAT,
