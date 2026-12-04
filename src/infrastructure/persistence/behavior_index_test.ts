@@ -391,6 +391,40 @@ Deno.test("BehaviorIndex: an empty write succeeds without the write lock", () =>
   }
 });
 
+Deno.test("BehaviorIndex.open: another process building the schema reports busy", () => {
+  using tmp = makeTempIndex();
+  Deno.mkdirSync(dirname(tmp.path), { recursive: true });
+  writeRaw(tmp.path, "PRAGMA journal_mode=WAL; CREATE TABLE other (x);");
+  const holder = new DatabaseSync(tmp.path);
+  try {
+    holder.exec("BEGIN IMMEDIATE");
+    assertEquals(BehaviorIndex.open(tmp.path, { busyTimeoutMs: 10 }), {
+      status: "unavailable",
+      reason: "busy",
+    });
+  } finally {
+    holder.exec("ROLLBACK");
+    holder.close();
+  }
+  using index = opened(BehaviorIndex.open(tmp.path));
+  assertEquals(index.upsert(WORKSPACE.folder, [entry("a.yaml", "a")]), {
+    written: true,
+  });
+});
+
+Deno.test({
+  name: "BehaviorIndex.open: only the index directory is made private",
+  ignore: !POSIX,
+  fn: () => {
+    using tmp = makeTempIndex();
+    const dataDir = join(tmp.dir, "fresh-home");
+    const path = behaviorIndexPath(dataDir);
+    using _index = opened(BehaviorIndex.open(path));
+    assertEquals(modeOf(dirname(path)), 0o700);
+    assertEquals(modeOf(dataDir), 0o777 & ~Deno.umask());
+  },
+});
+
 Deno.test("BehaviorIndex.upsert: replaces the row under the same key", () => {
   using tmp = makeTempIndex();
   using index = opened(BehaviorIndex.open(tmp.path));

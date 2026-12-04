@@ -37,6 +37,7 @@ export const BEHAVIOR_INDEX_VERSION = 1;
 // a dropped write costs only a re-parse on the next search, so a search never
 // waits long for another one
 const DEFAULT_BUSY_TIMEOUT_MS = 1_000;
+const MAX_BUSY_TIMEOUT_MS = 60_000;
 
 const SQLITE_BUSY = 5;
 const SQLITE_LOCKED = 6;
@@ -163,7 +164,14 @@ function rollbackQuietly(db: DatabaseSync): void {
 /** SQLite gives -wal and -shm the main file's mode, so they inherit 0600 */
 function prepareFile(path: string): void {
   const dir = dirname(path);
-  Deno.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  // only the index's own directory is private; a data dir made here keeps the
+  // default mode other swamp code expects
+  Deno.mkdirSync(dirname(dir), { recursive: true });
+  try {
+    Deno.mkdirSync(dir, { mode: 0o700 });
+  } catch (error) {
+    if (!(error instanceof Deno.errors.AlreadyExists)) throw error;
+  }
   if (Deno.build.os !== "windows") {
     const dirMode = (Deno.statSync(dir).mode ?? 0) & 0o777;
     if (dirMode !== (dirMode & 0o700)) Deno.chmodSync(dir, dirMode & 0o700);
@@ -233,16 +241,16 @@ function readUserVersion(db: DatabaseSync): number {
  * index is seen even while another process writes, and a current one opens
  * without queuing behind a writer
  */
-function prepareSchema(db: DatabaseSync): "ready" | "newer" {
+function prepareSchema(db: DatabaseSync): "ready" | "newer" | "busy" {
   const seen = readUserVersion(db);
   if (seen > BEHAVIOR_INDEX_VERSION) return "newer";
   if (seen === BEHAVIOR_INDEX_VERSION && hasRowsTable(db)) return "ready";
   try {
     db.exec("BEGIN IMMEDIATE");
   } catch (error) {
-    // another process is likely building the same schema; operations answer
-    // as misses until it commits
-    if (isBusy(error)) return "ready";
+    // another process is building or migrating the schema, maybe to a newer
+    // version, so this process searches live rather than write into it
+    if (isBusy(error)) return "busy";
     throw error;
   }
   try {
@@ -328,7 +336,7 @@ export class BehaviorIndex implements Disposable {
   ): BehaviorIndexOpenResult {
     const requested = options.busyTimeoutMs;
     const busyTimeoutMs = requested !== undefined && Number.isFinite(requested)
-      ? Math.max(0, Math.floor(requested))
+      ? Math.min(MAX_BUSY_TIMEOUT_MS, Math.max(0, Math.floor(requested)))
       : DEFAULT_BUSY_TIMEOUT_MS;
     const first = BehaviorIndex.#attempt(path, busyTimeoutMs);
     if (first.status !== "corrupt") return first;
@@ -348,9 +356,10 @@ export class BehaviorIndex implements Disposable {
       db.exec(`PRAGMA busy_timeout=${busyTimeoutMs}`);
       useWalJournal(db);
       db.exec("PRAGMA synchronous=NORMAL");
-      if (prepareSchema(db) === "newer") {
+      const schema = prepareSchema(db);
+      if (schema !== "ready") {
         db.close();
-        return { status: "unavailable", reason: "newer" };
+        return { status: "unavailable", reason: schema };
       }
       return { status: "open", index: new BehaviorIndex(db, path) };
     } catch (error) {
