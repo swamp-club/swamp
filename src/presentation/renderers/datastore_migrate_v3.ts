@@ -87,6 +87,17 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
               logger
                 .info`Records written in the checkout after the switch were set aside in ${data.v3SetAside}`;
             }
+            if (
+              data.commitsAfterSwitch !== undefined &&
+              data.commitsAfterSwitch > 0
+            ) {
+              logger
+                .warn`${data.commitsAfterSwitch} commits were written on v3 after the switch; they stay in the v3 datastore and are not on v2`;
+            }
+            if (data.finishedCutover) {
+              logger
+                .info`The cut-over that stopped part-way is undone; run cutover again when ready`;
+            }
             break;
           case "verify": {
             const total = Object.values(data.durationsMs).reduce(

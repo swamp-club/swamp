@@ -59,6 +59,10 @@ export interface MigrateV3RevertData {
   readonly runId: string;
   readonly restored: number;
   readonly v3SetAside?: string;
+  /** commits written on v3 after the switch; they stay in the v3 target */
+  readonly commitsAfterSwitch?: number;
+  /** a cut-over that died was undone; the run can cut over again */
+  readonly finishedCutover?: boolean;
 }
 
 export interface MigrateV3Finding {

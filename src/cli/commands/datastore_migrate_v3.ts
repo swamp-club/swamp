@@ -204,6 +204,10 @@ function migrateCommand(action: MigrateV3Action) {
             ...(report.v3SetAside !== undefined
               ? { v3SetAside: report.v3SetAside }
               : {}),
+            ...(report.commitsAfterSwitch !== undefined
+              ? { commitsAfterSwitch: report.commitsAfterSwitch }
+              : {}),
+            ...(report.finishedCutover ? { finishedCutover: true } : {}),
           };
         },
       };

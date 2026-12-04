@@ -34,6 +34,7 @@ import {
 } from "./v2_store_fixture.ts";
 import {
   cutOverMigration,
+  CutoverStoppedForTesting,
   MigrationRefusedError,
   rehearseMigration,
   revertMigration,
@@ -500,3 +501,43 @@ Deno.test("migration runner: a version v2's catalog marks pending stays out of t
     assertEquals((await datastoreBlock(store.repoDir))?.format, 3);
   });
 });
+
+for (const step of ["installed", "moved", "switched", "marked"] as const) {
+  Deno.test(`migration runner: a cut-over that dies after ${step} is finished by revert, with v2 back exactly`, async () => {
+    await withRepo(async (store, setupFor) => {
+      const signal = AbortSignal.timeout(120_000);
+      const setup = setupFor("run-1", "v3");
+      await rehearseMigration(setup, { signal });
+      const fingerprint = async () =>
+        (await walkV2Datastore(store.datastoreRoot)).manifest.moved()
+          .map((e) => `${e.path}=${e.sha256}`).sort();
+      const v2Before = await fingerprint();
+      const configBefore = await datastoreBlock(store.repoDir);
+      await assertRejects(
+        () =>
+          cutOverMigration(setup, {
+            signal,
+            scan: noOthers,
+            stopAfterForTesting: step,
+          }),
+        CutoverStoppedForTesting,
+      );
+      const died = JSON.parse(
+        await Deno.readTextFile(
+          join(runDirOf(store.repoDir, "run-1"), "run.json"),
+        ),
+      );
+      assertEquals(died.state, "switching");
+      const report = await revertMigration(store.repoDir, "run-1", {
+        scan: noOthers,
+      });
+      assertEquals(report.finishedCutover, true);
+      assertEquals(await fingerprint(), v2Before);
+      assertEquals(await datastoreBlock(store.repoDir), configBefore);
+      assertEquals(await exists(setup.targetPath), false);
+      const again = await cutOverMigration(setup, { signal, scan: noOthers });
+      assertEquals(again.versions > 0, true);
+      assertEquals((await datastoreBlock(store.repoDir))?.format, 3);
+    });
+  });
+}
