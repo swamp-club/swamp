@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { DatabaseSync } from "node:sqlite";
-import { dirname, join } from "@std/path";
+import { basename, dirname, join } from "@std/path";
 import { getLogger } from "@logtape/logtape";
 import {
   type BehaviorSummary,
@@ -60,8 +60,10 @@ const UNWRITABLE_MESSAGES = [
 // -journal too: a crash before the switch to WAL can leave a rollback journal
 const SIDE_FILES = ["-journal", "-wal", "-shm", ""];
 
+// one name across stored-form versions, so swamp versions sharing a data dir
+// share one file and user_version decides which of them may use it
 export function behaviorIndexPath(dataDir: string): string {
-  return join(dataDir, "behavior-index", `v${BEHAVIOR_INDEX_VERSION}.db`);
+  return join(dataDir, "behavior-index", "index.db");
 }
 
 export type BehaviorIndexUnavailableReason =
@@ -163,17 +165,37 @@ function rollbackQuietly(db: DatabaseSync): void {
   }
 }
 
-/** SQLite gives -wal and -shm the main file's mode, so they inherit 0600 */
-function prepareFile(path: string): void {
-  const dir = dirname(path);
+interface IndexLocation {
+  readonly dir: string;
+  readonly file: string;
+}
+
+/**
+ * SQLite here cannot open a database through any symlink in its path, so the
+ * index opens on canonical paths and works as its target does
+ */
+function resolveLocation(path: string): IndexLocation {
   // only the index's own directory is private; a data dir made here keeps the
   // default mode other swamp code expects
-  Deno.mkdirSync(dirname(dir), { recursive: true });
+  Deno.mkdirSync(dirname(dirname(path)), { recursive: true });
   try {
-    Deno.mkdirSync(dir, { mode: 0o700 });
+    Deno.mkdirSync(dirname(path), { mode: 0o700 });
   } catch (error) {
     if (!(error instanceof Deno.errors.AlreadyExists)) throw error;
   }
+  const dir = Deno.realPathSync(dirname(path));
+  const named = join(dir, basename(path));
+  let isLink = false;
+  try {
+    isLink = Deno.lstatSync(named).isSymlink;
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  }
+  return { dir, file: isLink ? Deno.realPathSync(named) : named };
+}
+
+/** SQLite gives -wal and -shm the main file's mode, so they inherit 0600 */
+function prepareFile({ dir, file: path }: IndexLocation): void {
   if (Deno.build.os !== "windows") {
     const dirMode = (Deno.statSync(dir).mode ?? 0) & 0o777;
     if (dirMode !== (dirMode & 0o700)) Deno.chmodSync(dir, dirMode & 0o700);
@@ -340,20 +362,33 @@ export class BehaviorIndex implements Disposable {
     const busyTimeoutMs = requested !== undefined && Number.isFinite(requested)
       ? Math.min(MAX_BUSY_TIMEOUT_MS, Math.max(0, Math.floor(requested)))
       : DEFAULT_BUSY_TIMEOUT_MS;
-    const first = BehaviorIndex.#attempt(path, busyTimeoutMs);
+    let location: IndexLocation;
+    try {
+      location = resolveLocation(path);
+    } catch (error) {
+      const reason = unavailableReason(error);
+      logger.debug`Behavior index ${path} is unavailable (${reason}): ${
+        messageOf(error)
+      }`;
+      return { status: "unavailable", reason };
+    }
+    const first = BehaviorIndex.#attempt(location, busyTimeoutMs);
     if (first.status !== "corrupt") return first;
-    logger.debug`Behavior index ${path} is corrupt; moving it aside`;
-    if (!moveAside(path)) return { status: "unavailable", reason: "corrupt" };
-    const second = BehaviorIndex.#attempt(path, busyTimeoutMs);
+    logger.debug`Behavior index ${location.file} is corrupt; moving it aside`;
+    if (!moveAside(location.file)) {
+      return { status: "unavailable", reason: "corrupt" };
+    }
+    const second = BehaviorIndex.#attempt(location, busyTimeoutMs);
     return second.status === "corrupt"
       ? { status: "unavailable", reason: "corrupt" }
       : second;
   }
 
-  static #attempt(path: string, busyTimeoutMs: number): Attempt {
+  static #attempt(location: IndexLocation, busyTimeoutMs: number): Attempt {
+    const path = location.file;
     let db: DatabaseSync | undefined;
     try {
-      prepareFile(path);
+      prepareFile(location);
       db = new DatabaseSync(path);
       db.exec(`PRAGMA busy_timeout=${busyTimeoutMs}`);
       useWalJournal(db);

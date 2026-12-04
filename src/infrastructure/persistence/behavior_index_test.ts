@@ -103,7 +103,7 @@ function writeRaw(path: string, sql: string): void {
 Deno.test("behaviorIndexPath: places the index under the data dir", () => {
   assertEquals(
     behaviorIndexPath(join("home", ".swamp")),
-    join("home", ".swamp", "behavior-index", "v1.db"),
+    join("home", ".swamp", "behavior-index", "index.db"),
   );
 });
 
@@ -129,7 +129,7 @@ Deno.test({
     index.upsert(WORKSPACE.folder, [entry("a.yaml", "a")]);
     assertEquals(modeOf(dirname(tmp.path)), 0o700);
     for (const suffix of ["", "-wal", "-shm"]) {
-      assertEquals(modeOf(tmp.path + suffix), 0o600, `v1.db${suffix}`);
+      assertEquals(modeOf(tmp.path + suffix), 0o600, `index.db${suffix}`);
     }
   },
 });
@@ -179,7 +179,7 @@ Deno.test("BehaviorIndex.open: a later corrupt file replaces the earlier aside",
   const asides = [...Deno.readDirSync(dirname(tmp.path))]
     .map((e) => e.name)
     .filter((n) => n.includes(".corrupt"));
-  assertEquals(asides, ["v1.db.corrupt"]);
+  assertEquals(asides, ["index.db.corrupt"]);
 });
 
 Deno.test({
@@ -424,6 +424,56 @@ Deno.test({
     const reference = join(tmp.dir, "reference");
     Deno.mkdirSync(reference);
     assertEquals(modeOf(dataDir), modeOf(reference));
+  },
+});
+
+Deno.test({
+  name:
+    "BehaviorIndex.open: a data dir reached through a symlink opens as its target",
+  ignore: !POSIX,
+  fn: () => {
+    using tmp = makeTempIndex();
+    const real = join(tmp.dir, "real-home");
+    const link = join(tmp.dir, "linked-home");
+    Deno.mkdirSync(real);
+    Deno.symlinkSync(real, link, { type: "dir" });
+
+    const first = opened(BehaviorIndex.open(behaviorIndexPath(link)));
+    assertEquals(first.upsert(WORKSPACE.folder, [entry("a.yaml", "a")]), {
+      written: true,
+    });
+    first.close();
+    assert(Deno.lstatSync(behaviorIndexPath(real)).isFile);
+
+    using again = opened(BehaviorIndex.open(behaviorIndexPath(link)));
+    assertEquals([...again.rowsFor(WORKSPACE).keys()], ["a.yaml"]);
+  },
+});
+
+Deno.test({
+  name:
+    "BehaviorIndex.open: an index directory and file reached through symlinks open as their targets",
+  ignore: !POSIX,
+  fn: () => {
+    using tmp = makeTempIndex();
+    const realPath = behaviorIndexPath(join(tmp.dir, "real-home"));
+    const first = opened(BehaviorIndex.open(realPath));
+    first.upsert(WORKSPACE.folder, [entry("a.yaml", "a")]);
+    first.close();
+
+    const viaDir = join(tmp.dir, "dir-home");
+    Deno.mkdirSync(viaDir);
+    Deno.symlinkSync(dirname(realPath), join(viaDir, "behavior-index"), {
+      type: "dir",
+    });
+    const viaFile = behaviorIndexPath(join(tmp.dir, "file-home"));
+    Deno.mkdirSync(dirname(viaFile), { recursive: true });
+    Deno.symlinkSync(realPath, viaFile, { type: "file" });
+
+    for (const path of [behaviorIndexPath(viaDir), viaFile]) {
+      using index = opened(BehaviorIndex.open(path));
+      assertEquals([...index.rowsFor(WORKSPACE).keys()], ["a.yaml"], path);
+    }
   },
 });
 

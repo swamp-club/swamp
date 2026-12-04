@@ -239,9 +239,11 @@ extensions. A result from the current repo keeps today's preview.
 
 ## The index
 
-`BehaviorIndex` is a read model at `<data dir>/behavior-index/v1.db`, a SQLite
-file with mode 0600. The data dir is `SWAMP_HOME`, or `~/.swamp` without it,
-because the index spans workspaces and so lives outside any repo. The YAML
+`BehaviorIndex` is a read model at `<data dir>/behavior-index/index.db`, a
+SQLite file with mode 0600. The data dir is `SWAMP_HOME`, or `~/.swamp` without
+it, because the index spans workspaces and so lives outside any repo. The index
+opens on the canonical path, since SQLite here cannot open a database through a
+symlink, so a data dir reached through one works as its target does. The YAML
 definitions stay the only truth. The index can be deleted at any time, and the
 next search rebuilds it. It follows the pattern of the
 [output summary index](./output-summary-index.md).
@@ -251,6 +253,8 @@ summary and the file's fingerprint: mtime, size, and ctime and inode where the
 platform has them. The row leaves out the workspace name: the registry owns it,
 and it can change without the files changing, so the search attaches the
 registry's name on read. `PRAGMA user_version` holds the stored form's version.
+The file name stays the same across versions, so every swamp version sharing a
+data dir opens the same file, and no older file is left behind.
 
 Two searches may write at once. The index runs in WAL mode with a busy timeout
 of one second, and each write is one transaction. A write still blocked after
@@ -314,9 +318,9 @@ of the two it was built with.
 | The index can't be written           | Searches live, as without an index        |
 | The index was built by a newer swamp | Searches live, leaves the file alone      |
 
-A corrupt file is moved aside to `v1.db.corrupt`, replacing an earlier one, and
-a fresh file is built. Opening reads only the header and the schema page, so it
-heals what those show: a file that is not a database, a damaged header, or a
+A corrupt file is moved aside to `index.db.corrupt`, replacing an earlier one,
+and a fresh file is built. Opening reads only the header and the schema page, so
+it heals what those show: a file that is not a database, a damaged header, or a
 missing table. Corruption deeper in the file is met by an operation, which
 answers as a miss, closes the index and moves the file aside; the caller
 reopens, and the open builds a fresh file. A file with an older stored-form
