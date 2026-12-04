@@ -41,6 +41,10 @@ import {
   runDirOf,
 } from "./migration_runner.ts";
 import { walkV2Datastore } from "./v2_filesystem_source.ts";
+import { ModelType } from "../../../domain/models/model_type.ts";
+import { ModelChanges } from "../../../domain/datastore_v3/repository_changes.ts";
+import { v3SharedCommitsDbPath } from "../v3_datastore.ts";
+import { SqliteCommitStore } from "../sqlite_commit_store.ts";
 import { readModelStateDir } from "../record_path_guard.ts";
 
 const noOthers = () => Promise.resolve([]);
@@ -1119,6 +1123,86 @@ Deno.test("migration runner: --set-aside-empty refuses, changing nothing, when a
         }),
       Error,
       "not empty any more",
+    );
+    assertEquals(await filesOf(store.datastoreRoot), before);
+  });
+});
+
+Deno.test("migration runner: versions set aside as empty still hold their numbers back on v3, as v2 would", async () => {
+  await withRepo(async (store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    const marker = await tearStore(store.datastoreRoot);
+    const name = marker.split("/").at(-2)!;
+    const modelId = marker.split("/").at(-3)!;
+    const type = marker.split("/").slice(1, -3).join("/");
+    const tornVersion = Math.max(
+      ...(await Array.fromAsync(
+        Deno.readDir(join(store.datastoreRoot, marker, "..")),
+      )).filter((e) => /^[1-9][0-9]*$/.test(e.name)).map((e) => Number(e.name)),
+    );
+    const before = await filesOf(store.datastoreRoot);
+    const setup = setupFor("run-1", "v3");
+    await rehearseMigration(setup, { signal });
+    await cutOverMigration(setup, {
+      signal,
+      scan: noOthers,
+      setAsideEmpty: true,
+    });
+    const v3 = SqliteCommitStore.open(v3SharedCommitsDbPath(setup.targetPath));
+    try {
+      const highWater = (modelOf: string, dataName: string, t: string) =>
+        v3.dataHighWater(
+          "",
+          new ModelChanges(ModelType.create(t), modelOf).partition,
+          dataName,
+        );
+      assertEquals(await highWater(modelId, name, type), tornVersion);
+      assertEquals(
+        await highWater(
+          "0b6c4bb4-9d61-4f0c-9a43-6f0c1f7b2a11",
+          "torn-only",
+          "test/fixture",
+        ),
+        1,
+      );
+    } finally {
+      await v3.close();
+    }
+    await revertMigration(store.repoDir, "run-1", { scan: noOthers });
+    assertEquals(await filesOf(store.datastoreRoot), before);
+  });
+});
+
+Deno.test("migration runner: a held lock on a model the set-aside would touch refuses before anything moves", async () => {
+  await withRepo(async (store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    await tearStore(store.datastoreRoot);
+    const setup = setupFor("run-1", "v3");
+    await rehearseMigration(setup, { signal });
+    await Deno.writeTextFile(
+      join(
+        store.datastoreRoot,
+        "data/test/fixture/0b6c4bb4-9d61-4f0c-9a43-6f0c1f7b2a11/.lock",
+      ),
+      JSON.stringify({
+        holder: "swamp@elsewhere",
+        hostname: "elsewhere",
+        pid: 1,
+        acquiredAt: new Date(Date.now() + 3_600_000).toISOString(),
+        ttlMs: 30_000,
+        nonce: crypto.randomUUID(),
+      }),
+    );
+    const before = await filesOf(store.datastoreRoot);
+    await assertRejects(
+      () =>
+        cutOverMigration(setup, {
+          signal,
+          scan: noOthers,
+          setAsideEmpty: true,
+        }),
+      Error,
+      "models the set-aside would touch",
     );
     assertEquals(await filesOf(store.datastoreRoot), before);
   });

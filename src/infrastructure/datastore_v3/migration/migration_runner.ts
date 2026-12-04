@@ -55,6 +55,7 @@ import {
   V3_BUCKET_SOLO_SEGMENT,
 } from "../v3_datastore_binding.ts";
 import { sha256Hex } from "../../persistence/config_staging.ts";
+import { syncDirectoryStrict } from "../../persistence/sync_directory.ts";
 import { verifyMigration } from "./migration_verify.ts";
 import { ChunkStore } from "../../../domain/datastore_v3/chunk_store.ts";
 import { FileSystemStorage } from "../../persistence/fs_datastore_storage.ts";
@@ -62,6 +63,7 @@ import { buildV3Target } from "./v3_target_builder.ts";
 import {
   describeProcesses,
   FreezeRefusedError,
+  heldModelLocks,
   heldV2Locks,
   holdV2GlobalLock,
   scanForOtherSwampProcesses,
@@ -249,12 +251,26 @@ async function readRun(
   }
 }
 
+/**
+ * on disk before it returns, file and directory both: a state written ahead of
+ * a move must survive a power loss the move survives
+ */
 async function writeRun(repoDir: string, run: MigrationRunRecord) {
   const dir = runDirOf(repoDir, run.runId);
   await Deno.mkdir(dir, { recursive: true });
   const tmp = join(dir, `run.json.${crypto.randomUUID()}.tmp`);
-  await Deno.writeTextFile(tmp, JSON.stringify(run, null, 2));
+  const file = await Deno.open(tmp, { write: true, createNew: true });
+  try {
+    const bytes = new TextEncoder().encode(JSON.stringify(run, null, 2));
+    for (let at = 0; at < bytes.length;) {
+      at += await file.write(bytes.subarray(at));
+    }
+    await file.sync();
+  } finally {
+    file.close();
+  }
   await Deno.rename(tmp, join(dir, "run.json"));
+  await syncDirectoryStrict(dir);
 }
 
 async function readManifest(repoDir: string, runId: string, name: string) {
@@ -953,6 +969,15 @@ export async function cutOverMigration(
     if (options.setAsideEmpty) {
       const plan = planEmptySetAside(rehearsal);
       if (plan.versions.length + plan.records.length > 0) {
+        // a model a writer holds is not touched: its lock is checked first
+        const held = await heldModelLocks(setup.v2Root, plan.versions);
+        if (held.length > 0) {
+          throw new FreezeRefusedError(
+            `v2 locks are held on models the set-aside would touch; stop their holders, then run cutover again. Nothing was changed: ${
+              held.join(", ")
+            }`,
+          );
+        }
         const record = await recordEmptySetAside(
           setup.v2Root,
           join(runDirOf(setup.repoDir, setup.runId), "torn-aside"),

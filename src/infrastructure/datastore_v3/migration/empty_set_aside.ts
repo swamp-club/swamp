@@ -52,7 +52,8 @@ export interface EmptySetAsidePlan {
  */
 export interface EmptySetAsideRecord {
   readonly moves: readonly { readonly from: string; readonly to: string }[];
-  readonly latest: readonly {
+  /** latest markers and version floors the set-aside rewrites */
+  readonly markers: readonly {
     readonly path: string;
     /** base64 of the marker's bytes before, or null when it was absent */
     readonly before: string | null;
@@ -154,7 +155,17 @@ export async function recordEmptySetAside(
       (byName.get(name) ?? new Set()).add(dir.slice(name.length + 1)),
     );
   }
-  const latest: EmptySetAsideRecord["latest"][number][] = [];
+  const markers: EmptySetAsideRecord["markers"][number][] = [];
+  const readMarker = async (path: string): Promise<Uint8Array | null> => {
+    try {
+      return (await Deno.lstat(path)).isSymlink
+        ? new TextEncoder().encode(await Deno.readLink(path))
+        : await Deno.readFile(path);
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) return null;
+      throw error;
+    }
+  };
   for (const [name, gone] of byName) {
     const nameDir = join(v2Root, name);
     const left = (await Array.fromAsync(Deno.readDir(nameDir)))
@@ -162,15 +173,23 @@ export async function recordEmptySetAside(
         e.isDirectory && /^[1-9][0-9]*$/.test(e.name) && !gone.has(e.name)
       )
       .map((e) => Number(e.name));
-    const marker = join(nameDir, "latest");
-    let before: Uint8Array | null = null;
-    try {
-      before = (await Deno.lstat(marker)).isSymlink
-        ? new TextEncoder().encode(await Deno.readLink(marker))
-        : await Deno.readFile(marker);
-    } catch (error) {
-      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    // as v2 does when it deletes a name's newest versions: the floor holds
+    // their numbers back, so neither v2 nor v3 gives them out again
+    const tornMax = [...gone].reduce((max, v) => Math.max(max, Number(v)), 0);
+    const floorPath = `${nameDir}..version-floor`;
+    const floorBefore = await readMarker(floorPath);
+    const floorNow = floorBefore === null
+      ? 0
+      : parseInt(new TextDecoder().decode(floorBefore).trim(), 10);
+    if (!(Number.isSafeInteger(floorNow) && floorNow >= tornMax)) {
+      markers.push({
+        path: floorPath,
+        before: floorBefore === null ? null : encodeBase64(floorBefore),
+        after: `${tornMax}\n`,
+      });
     }
+    const marker = join(nameDir, "latest");
+    const before = await readMarker(marker);
     const highest = left.reduce((max, v) => Math.max(max, v), 0);
     const named = before === null ? NaN : parseInt(
       new TextDecoder().decode(before).trim().replace(/\/$/, ""),
@@ -180,13 +199,13 @@ export async function recordEmptySetAside(
     // version; set aside versions are gone, so either may need repointing
     const resolves = !Number.isNaN(named) && left.includes(named);
     if (resolves) continue;
-    latest.push({
+    markers.push({
       path: marker,
       before: before === null ? null : encodeBase64(before),
       after: highest > 0 ? String(highest) : null,
     });
   }
-  for (const entry of latest) {
+  for (const entry of markers) {
     if (entry.after === null && entry.before !== null) {
       moves.push({
         from: entry.path,
@@ -194,7 +213,7 @@ export async function recordEmptySetAside(
       });
     }
   }
-  return { moves, latest };
+  return { moves, markers };
 }
 
 /** carries out a recorded set-aside; re-runnable */
@@ -206,7 +225,7 @@ export async function applyEmptySetAside(
     await Deno.mkdir(dirname(to), { recursive: true });
     await Deno.rename(from, to);
   }
-  for (const { path, after } of record.latest) {
+  for (const { path, after } of record.markers) {
     if (after === null) continue;
     const tmp = `${path}.${crypto.randomUUID()}.tmp`;
     await Deno.writeTextFile(tmp, after);
@@ -234,7 +253,7 @@ export async function restoreEmptySetAside(
     await Deno.mkdir(dirname(from), { recursive: true });
     await Deno.rename(to, from);
   }
-  for (const { path, before, after } of record.latest) {
+  for (const { path, before, after } of record.markers) {
     if (after === null) continue;
     await Deno.remove(path).catch((error) => {
       if (!(error instanceof Deno.errors.NotFound)) throw error;

@@ -143,6 +143,45 @@ const V2_LOCK_TTL_MS = 30_000;
  * a lock is held by v2's own rule: its holder renews acquiredAt within its
  * ttl, so one older than that is stale and v2 itself would take it over
  */
+const MODEL_ID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** the per-model locks, held by v2's own rule, of the data paths given */
+export async function heldModelLocks(
+  root: string,
+  dataPaths: readonly string[],
+  now: () => number = Date.now,
+): Promise<string[]> {
+  const models = new Set<string>();
+  for (const path of dataPaths) {
+    const segments = path.split("/");
+    const at = segments.findIndex((s) => MODEL_ID.test(s));
+    if (segments[0] === "data" && at > 0) {
+      models.add(segments.slice(0, at + 1).join("/"));
+    }
+  }
+  const held: string[] = [];
+  for (const model of [...models].sort()) {
+    const path = `${model}/.lock`;
+    if (await lockHeld(join(root, path), now)) held.push(path);
+  }
+  return held;
+}
+
+async function lockHeld(path: string, now: () => number): Promise<boolean> {
+  const state = await readLockFileState(path, V2_LOCK_TTL_MS);
+  if (state.kind === "absent") return false;
+  if (state.kind === "unreadable") {
+    return now() - state.mtimeMs <= V2_LOCK_TTL_MS;
+  }
+  const acquired = new Date(state.info.acquiredAt).getTime();
+  const ttl = typeof state.info.ttlMs === "number"
+    ? state.info.ttlMs
+    : V2_LOCK_TTL_MS;
+  // a file that does not say when it was taken is held, never assumed stale
+  return !Number.isFinite(acquired) || now() - acquired <= ttl;
+}
+
 export async function heldV2Locks(
   manifest: V2Manifest,
   root: string,
@@ -151,23 +190,7 @@ export async function heldV2Locks(
   const held: string[] = [];
   for (const entry of manifest.excluded()) {
     if (entry.excluded!.reason !== "lock") continue;
-    const state = await readLockFileState(
-      join(root, entry.path),
-      V2_LOCK_TTL_MS,
-    );
-    if (state.kind === "absent") continue;
-    if (state.kind === "unreadable") {
-      if (now() - state.mtimeMs <= V2_LOCK_TTL_MS) held.push(entry.path);
-      continue;
-    }
-    const acquired = new Date(state.info.acquiredAt).getTime();
-    const ttl = typeof state.info.ttlMs === "number"
-      ? state.info.ttlMs
-      : V2_LOCK_TTL_MS;
-    // a file that does not say when it was taken is held, never assumed stale
-    if (!Number.isFinite(acquired) || now() - acquired <= ttl) {
-      held.push(entry.path);
-    }
+    if (await lockHeld(join(root, entry.path), now)) held.push(entry.path);
   }
   return held;
 }

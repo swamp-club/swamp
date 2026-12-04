@@ -441,8 +441,6 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       "Puts back a latest marker's own earlier bytes, a version number, never a value derived from an expression.",
     "src/infrastructure/datastore_v3/migration/migration_runner.ts: copyControlPlane":
       "Copies serve's control plane key by key, unchanged, from the v2 datastore into the v3 datastore that replaces it; token secrets stay in a swamp datastore's _control, where serve reads them.",
-    "src/infrastructure/datastore_v3/migration/migration_runner.ts: writeRun":
-      CONFIG_WRITE,
     "src/infrastructure/persistence/filesystem_app_catalog.ts: writeDevRegistration":
       "Writes an app's name, folder and loopback URL, never a value derived from an expression.",
     "src/infrastructure/persistence/pending_publish_store.ts: recordPendingPublish":
