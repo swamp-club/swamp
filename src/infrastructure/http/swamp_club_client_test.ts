@@ -193,6 +193,7 @@ for (
 for (
   const [label, body] of [
     ["no token", { user: { username: "alice" }, secret: "s3cr3t-body" }],
+    ["an empty token", { token: "", user: {}, secret: "s3cr3t-body" }],
     ["no user", { token: "t", secret: "s3cr3t-body" }],
     ["not JSON", "s3cr3t-body"],
   ] as const
@@ -214,6 +215,20 @@ for (
     }
   });
 }
+
+Deno.test("SwampClubClient - signIn accepts a session whose user has no username", async () => {
+  const mock = startMockServer((_req) =>
+    Response.json({ token: "session-token-abc", user: { id: "u1" } })
+  );
+  try {
+    const client = new SwampClubClient(`http://localhost:${mock.port}`);
+    const result = await client.signIn("alice@example.com", "pw");
+    assertEquals(result.token, "session-token-abc");
+    assertEquals(result.user.username, undefined);
+  } finally {
+    await mock.shutdown();
+  }
+});
 
 Deno.test("SwampClubClient - createApiKey returns id and key", async () => {
   const mock = startMockServer((_req) =>

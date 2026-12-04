@@ -209,7 +209,8 @@ export interface SignInResponse {
     id: string;
     email: string;
     name: string;
-    username: string;
+    // whoami supplies it after login when a server leaves it out
+    username?: string;
   };
 }
 
@@ -394,10 +395,10 @@ export class SwampClubClient {
     }
     if (
       !isRecord(data) || typeof data.token !== "string" || !data.token ||
-      !isRecord(data.user) || typeof data.user.username !== "string"
+      !isRecord(data.user)
     ) {
       throw new UserError(
-        `Sign-in failed (HTTP ${res.status}): the server's answer had no session.`,
+        `Sign-in failed (HTTP ${res.status}): the server returned no session token.`,
       );
     }
     return {

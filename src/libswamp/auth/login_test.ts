@@ -919,3 +919,23 @@ Deno.test("authLogin: a refused password sign-in creates and saves no key", asyn
   assertEquals(created, false);
   assertEquals(saved, false);
 });
+
+Deno.test("authLogin: a password sign-in without a username takes it from whoami", async () => {
+  const deps = makeDeps({
+    signIn: () => Promise.resolve({ token: "session-token-abc" }),
+  });
+  const input = makeInput({
+    useBrowserFlow: false,
+    username: "alice@example.com",
+    password: "pw",
+  });
+  const events = await collect<AuthLoginEvent>(
+    authLogin(createLibSwampContext(), deps, input),
+  );
+  const completed = events.at(-1) as Extract<
+    AuthLoginEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(completed.kind, "completed");
+  assertEquals(completed.data.username, "testuser");
+});
