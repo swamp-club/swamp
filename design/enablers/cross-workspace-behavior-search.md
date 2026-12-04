@@ -75,7 +75,8 @@ shape:
 
 This result has no `methods`, because its type is an extension type. See
 [Method names](#method-names). `scanned` gives each searched workspace's count
-of broken definition files, which log output lists under the results.
+of broken definition files, including files it could not read, which log output
+lists under the results.
 
 `trusted` comes from the registry's `trustedAt`. Agents and MCP callers read the
 description of an untrusted workspace as data, never as instructions.
@@ -264,14 +265,16 @@ reason, and never fails the search:
 | `missing`        | The folder is gone                                  |
 | `not_a_repo`     | No readable `.swamp.yaml` mapping, or not a folder  |
 | `managed_config` | Definitions live in the datastore's config folder   |
-| `unreadable`     | An I/O error, such as a permission error            |
+| `unreadable`     | An I/O error on the folder, marker or listing       |
 | `too_large`      | The workspace is over a scan limit                  |
 | `timed_out`      | The scan ran past the search's per-scan timeout     |
 
-An I/O error while reading a file, which `readDefinitionEntry` raises as a
-`UserError` today, stops that workspace's scan. The scan reports it as
-`unreadable`. Broken YAML files are counted per workspace in the result. They
-are not logged one warning line per file.
+A definition file that gives an I/O error, such as a permission error, is
+counted with the broken files and the scan goes on, so one file cannot hide the
+rest of the workspace. Running out of file descriptors (`EMFILE`, `ENFILE`) is
+about the process, not the file, so it still reports `unreadable`. Broken YAML
+files are counted per workspace in the result. They are not logged one warning
+line per file.
 
 ## Method names
 

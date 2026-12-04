@@ -37,6 +37,15 @@ export function hasIoErrorCode(error: unknown): boolean {
   return typeof code === "string" && IO_ERROR_CODES.has(code);
 }
 
+const PROCESS_WIDE_IO_ERROR_CODES = new Set(["EMFILE", "ENFILE"]);
+
+/** out of file descriptors: about the process, not the file being opened */
+export function hasProcessWideIoErrorCode(error: unknown): boolean {
+  if (error == null || typeof error !== "object") return false;
+  const code = (error as Record<string, unknown>).code;
+  return typeof code === "string" && PROCESS_WIDE_IO_ERROR_CODES.has(code);
+}
+
 /**
  * only parse errors belong in the skip-this-file path; I/O errors must
  * propagate so callers can surface an actionable message

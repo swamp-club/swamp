@@ -36,7 +36,7 @@ import {
   type DefinitionFileParse,
   parseDefinitionText,
 } from "./definition_file_parse.ts";
-import { hasIoErrorCode } from "./io_errors.ts";
+import { hasIoErrorCode, hasProcessWideIoErrorCode } from "./io_errors.ts";
 import { swampMarkerPath } from "./paths.ts";
 import { assertSafePath, PathTraversalError } from "./safe_path.ts";
 import { sortDirEntriesByName } from "./sorted_dir_entries.ts";
@@ -345,11 +345,23 @@ export class DefinitionScanSource implements WorkspaceBehaviorSource {
       let brokenFiles = 0;
       let bytesRead = 0;
       for (const file of listing.files) {
-        const { parse: parsed, bytes } = await readListedDefinition(
-          file,
-          realFolder,
-          this.#limits.maxFileBytes,
-        );
+        let read: Awaited<ReturnType<typeof readListedDefinition>>;
+        try {
+          read = await readListedDefinition(
+            file,
+            realFolder,
+            this.#limits.maxFileBytes,
+          );
+        } catch (error) {
+          // one file's I/O error hides only that file; running out of
+          // descriptors would read every later file as broken, so it skips
+          if (!hasIoErrorCode(error) || hasProcessWideIoErrorCode(error)) {
+            throw error;
+          }
+          brokenFiles++;
+          continue;
+        }
+        const { parse: parsed, bytes } = read;
         bytesRead += bytes;
         if (bytesRead > this.#limits.maxTotalBytes) {
           return skip("too_large", {
