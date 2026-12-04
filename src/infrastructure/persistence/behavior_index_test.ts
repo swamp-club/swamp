@@ -726,7 +726,7 @@ function candidateFiles(
   q: BehaviorQuery,
   workspace = WORKSPACE,
 ): string[] | undefined {
-  const rows = index.candidatesFor(workspace, q);
+  const rows = index.candidatesFor([workspace], q)?.get(workspace.folder);
   return rows === undefined ? undefined : [...rows.keys()].sort();
 }
 
@@ -848,14 +848,49 @@ Deno.test("BehaviorIndex.candidatesFor: follows upsert, deleteFiles and deleteWo
   }
 });
 
+Deno.test("BehaviorIndex.candidatesFor: answers each chosen workspace by folder", () => {
+  using tmp = makeTempIndex();
+  using index = opened(BehaviorIndex.open(tmp.path));
+  const third = { name: "ops", folder: "/work/ops" };
+  const empty = { name: "empty", folder: "/work/empty" };
+  index.upsert(WORKSPACE.folder, [
+    described("a.yaml", { description: "web" }),
+    described("b.yaml", { description: "db" }),
+  ]);
+  index.upsert(OTHER.folder, [described("c.yaml", { description: "web" })]);
+  index.upsert(third.folder, [described("d.yaml", { description: "web" })]);
+
+  for (const q of [query("web"), emptyBehaviorQuery]) {
+    const found = index.candidatesFor([WORKSPACE, OTHER, empty, OTHER], q);
+    assert(found !== undefined);
+    assertEquals([...found.keys()].sort(), [
+      OTHER.folder,
+      empty.folder,
+      WORKSPACE.folder,
+    ]);
+    assertEquals([...found.get(OTHER.folder)!.keys()], ["c.yaml"]);
+    assertEquals(
+      found.get(OTHER.folder)!.get("c.yaml")!.summary.workspace,
+      OTHER,
+    );
+    assertEquals(found.get(empty.folder)!.size, 0);
+  }
+  assertEquals(
+    [...index.candidatesFor([WORKSPACE], query("web"))!.get(WORKSPACE.folder)!
+      .keys()],
+    ["a.yaml"],
+  );
+  assertEquals(index.candidatesFor([], query("web")), new Map());
+});
+
 Deno.test("BehaviorIndex.candidatesFor: undefined when the index cannot answer", () => {
   using tmp = makeTempIndex();
   const index = opened(BehaviorIndex.open(tmp.path));
   index.upsert(WORKSPACE.folder, [described("a.yaml", {})]);
   writeRaw(tmp.path, `PRAGMA user_version = ${BEHAVIOR_INDEX_VERSION + 1};`);
-  assertEquals(index.candidatesFor(WORKSPACE, query("a.yaml")), undefined);
+  assertEquals(index.candidatesFor([WORKSPACE], query("a.yaml")), undefined);
   assertFalse(index.isOpen);
-  assertEquals(index.candidatesFor(WORKSPACE, emptyBehaviorQuery), undefined);
+  assertEquals(index.candidatesFor([WORKSPACE], emptyBehaviorQuery), undefined);
 });
 
 Deno.test("BehaviorIndex.candidatesFor: a damaged text table answers undefined and is rebuilt", () => {
@@ -872,7 +907,7 @@ Deno.test("BehaviorIndex.candidatesFor: a damaged text table answers undefined a
   corruptTable(tmp.path, "behavior_text_data");
 
   const damaged = opened(BehaviorIndex.open(tmp.path));
-  assertEquals(damaged.candidatesFor(WORKSPACE, query("words")), undefined);
+  assertEquals(damaged.candidatesFor([WORKSPACE], query("words")), undefined);
   assertFalse(damaged.isOpen);
   assert(Deno.statSync(`${tmp.path}.corrupt`).isFile);
 

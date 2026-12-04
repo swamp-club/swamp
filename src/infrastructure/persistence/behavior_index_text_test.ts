@@ -17,14 +17,15 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import { emptyBehaviorQuery } from "../../domain/models/behavior_query.ts";
 import { createBehaviorSummary } from "../../domain/models/behavior_summary.ts";
 import {
   behaviorFtsExpression,
   behaviorIndexedText,
   ftsAnswerableTerm,
-  MAX_FTS_TERM_LENGTH,
+  MAX_FTS_CHARACTERS,
+  MAX_FTS_FRAGMENT_LENGTH,
   MAX_FTS_TERMS,
 } from "./behavior_index_text.ts";
 
@@ -82,10 +83,53 @@ Deno.test("behaviorFtsExpression: keeps the longest terms, ties in query order, 
   ]);
 });
 
-Deno.test("ftsAnswerableTerm: three or more printable ASCII characters, up to the length cap", () => {
+Deno.test("behaviorFtsExpression: sends only a prefix of a long term", () => {
+  const long = "abcdefghij".repeat(30);
+  assertEquals(
+    behaviorFtsExpression(terms(long.toUpperCase())),
+    `"${long.slice(0, MAX_FTS_FRAGMENT_LENGTH)}"`,
+  );
+});
+
+Deno.test("behaviorFtsExpression: drops repeats and terms inside a kept one", () => {
+  assertEquals(
+    behaviorFtsExpression(terms("web", "WEB", "server", "erv", "web")),
+    '"server" AND "web"',
+  );
+  const repeated = Array(MAX_FTS_TERMS * 4).fill("the ".repeat(64));
+  assertEquals(
+    behaviorFtsExpression(terms(...repeated)),
+    `"${"the ".repeat(64).slice(0, MAX_FTS_FRAGMENT_LENGTH)}"`,
+  );
+});
+
+Deno.test("behaviorFtsExpression: sends at most the character budget, longest first", () => {
+  const fragments = ["a", "b", "c", "d", "e"].map((c) =>
+    c.repeat(MAX_FTS_FRAGMENT_LENGTH)
+  );
+  const expression = behaviorFtsExpression(terms(...fragments, "xyz"));
+  const kept = expression?.split(" AND ").map((t) => t.slice(1, -1)) ?? [];
+  assert(kept.join("").length <= MAX_FTS_CHARACTERS);
+  assertEquals(
+    kept,
+    fragments.slice(
+      0,
+      Math.floor(MAX_FTS_CHARACTERS / MAX_FTS_FRAGMENT_LENGTH),
+    ),
+  );
+  assertEquals(
+    behaviorFtsExpression(
+      terms(..."abcdefg".split("").map((c) => c.repeat(15)), "xyz"),
+    ),
+    ["a", "b", "c"].map((c) => `"${c.repeat(15)}"`).concat('"xyz"').join(
+      " AND ",
+    ),
+  );
+});
+
+Deno.test("ftsAnswerableTerm: three or more printable ASCII characters, of any length", () => {
   assertEquals(ftsAnswerableTerm("abc"), true);
-  assertEquals(ftsAnswerableTerm("a".repeat(MAX_FTS_TERM_LENGTH)), true);
-  assertEquals(ftsAnswerableTerm("a".repeat(MAX_FTS_TERM_LENGTH + 1)), false);
+  assertEquals(ftsAnswerableTerm("a".repeat(10_000)), true);
   assertEquals(ftsAnswerableTerm("a b"), true);
   assertEquals(ftsAnswerableTerm("ab"), false);
   assertEquals(ftsAnswerableTerm("abç"), false);

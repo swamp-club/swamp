@@ -84,7 +84,8 @@ const fieldText = fc.array(
     { weight: 2, arbitrary: fc.constantFrom(...RISKY) },
     { weight: 1, arbitrary: fc.constant("\u0130") },
   ),
-  { maxLength: 6 },
+  // long enough for printable runs past the FTS5 fragment length
+  { maxLength: 10 },
 ).map((parts) => parts.join(""));
 
 const nonEmptyField = fieldText.map((t) => (t.length > 0 ? t : "x"));
@@ -207,40 +208,57 @@ function assertCandidatesCoverMatches(fullTextSearch: boolean): void {
 
   fc.assert(
     fc.property(caseArbitrary, ([summaries, queries]) => {
-      // a fresh folder per case, so no case reads an earlier one's rows
-      const workspace = { name: "ws", folder: crypto.randomUUID() };
-      const write = index.upsert(
-        workspace.folder,
-        summaries.map((summary, i) => ({
-          definitionFile: `def-${i}.yaml`,
-          fingerprint: { mtimeMs: i, size: i },
-          summary,
-        })),
+      // fresh folders per case, so no case reads an earlier one's rows; two
+      // workspaces, so one FTS5 match must serve both
+      const workspaces = [
+        { name: "ws", folder: crypto.randomUUID() },
+        { name: "other", folder: crypto.randomUUID() },
+      ];
+      workspaces.forEach((workspace, w) => {
+        const write = index.upsert(
+          workspace.folder,
+          summaries.flatMap((summary, i) =>
+            i % 2 === w
+              ? [{
+                definitionFile: `def-${i}.yaml`,
+                fingerprint: { mtimeMs: i, size: i },
+                summary,
+              }]
+              : []
+          ),
+        );
+        assertEquals(write, { written: true });
+      });
+      const all = new Map(workspaces.map((w) => [w.folder, index.rowsFor(w)]));
+      assertEquals(
+        [...all.values()].reduce((n, rows) => n + rows.size, 0),
+        summaries.length,
       );
-      assertEquals(write, { written: true });
-      const all = index.rowsFor(workspace);
-      assertEquals(all.size, summaries.length);
 
       for (const query of queries) {
-        const candidates = index.candidatesFor(workspace, query);
+        const candidates = index.candidatesFor(workspaces, query);
         assert(candidates !== undefined, JSON.stringify(query));
-        for (const [file, row] of all) {
-          if (matchBehavior(query, row.summary)) {
-            assert(
-              candidates.has(file),
-              `${file} missing for ${JSON.stringify(query)}: ${
-                JSON.stringify(row.summary)
-              }`,
-            );
+        for (const [folder, rows] of all) {
+          const found = candidates.get(folder);
+          assert(found !== undefined, folder);
+          for (const [file, row] of rows) {
+            if (matchBehavior(query, row.summary)) {
+              assert(
+                found.has(file),
+                `${file} missing for ${JSON.stringify(query)}: ${
+                  JSON.stringify(row.summary)
+                }`,
+              );
+            }
           }
+          const kept = [...found]
+            .filter(([, row]) => matchBehavior(query, row.summary))
+            .map(([file]) => file).sort();
+          const live = [...rows]
+            .filter(([, row]) => matchBehavior(query, row.summary))
+            .map(([file]) => file).sort();
+          assertEquals(kept, live);
         }
-        const kept = [...candidates]
-          .filter(([, row]) => matchBehavior(query, row.summary))
-          .map(([file]) => file).sort();
-        const live = [...all]
-          .filter(([, row]) => matchBehavior(query, row.summary))
-          .map(([file]) => file).sort();
-        assertEquals(kept, live);
       }
     }),
     { numRuns: 300 },

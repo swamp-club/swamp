@@ -555,32 +555,52 @@ export class BehaviorIndex implements Disposable {
   }
 
   /**
-   * Every row matchBehavior would accept in the workspace, and maybe more:
+   * By workspace folder, every row matchBehavior would accept, and maybe more:
    * matchBehavior has the final say. Undefined when the index cannot answer,
    * since an empty map means that nothing matches.
    */
   candidatesFor(
-    workspace: BehaviorWorkspace,
+    workspaces: readonly BehaviorWorkspace[],
     query: BehaviorQuery,
-  ): Map<string, BehaviorIndexRow> | undefined {
+  ): Map<string, Map<string, BehaviorIndexRow>> | undefined {
     const expression = this.#textMatch === "fts5"
       ? behaviorFtsExpression(query)
       : undefined;
-    const rows = new Map<string, BehaviorIndexRow>();
+    const byKey = new Map<string, {
+      workspace: BehaviorWorkspace;
+      rows: Map<string, BehaviorIndexRow>;
+    }>();
+    for (const workspace of workspaces) {
+      byKey.set(storedKey(workspace.folder), { workspace, rows: new Map() });
+    }
     const completed = this.#read((db) => {
-      const folder = storedKey(workspace.folder);
+      const folders = JSON.stringify([...byKey.keys()]);
+      // one statement, so FTS5 matches once however many workspaces it serves
       const found = expression === undefined
-        ? db.prepare(
-          "SELECT definition_file, fingerprint, summary FROM behavior_rows WHERE workspace_folder = ?",
-        ).all(folder)
+        ? db.prepare(`
+          SELECT workspace_folder, definition_file, fingerprint, summary
+          FROM behavior_rows
+          WHERE workspace_folder IN (SELECT value FROM json_each(?))
+        `).all(folders)
         : db.prepare(`
-          SELECT definition_file, fingerprint, summary FROM behavior_rows
-          WHERE workspace_folder = ?
+          SELECT workspace_folder, definition_file, fingerprint, summary
+          FROM behavior_rows
+          WHERE workspace_folder IN (SELECT value FROM json_each(?))
             AND id IN (SELECT rowid FROM behavior_text WHERE behavior_text MATCH ?)
-        `).all(folder, expression);
-      collectRows(found, workspace, rows);
+        `).all(folders, expression);
+      for (const row of found) {
+        const target = byKey.get(String(row.workspace_folder));
+        if (target !== undefined) {
+          collectRows([row], target.workspace, target.rows);
+        }
+      }
     });
-    return completed ? rows : undefined;
+    if (!completed) return undefined;
+    return new Map(
+      [...byKey.values()].map((
+        { workspace, rows },
+      ) => [workspace.folder, rows]),
+    );
   }
 
   workspaceFolders(): string[] {
