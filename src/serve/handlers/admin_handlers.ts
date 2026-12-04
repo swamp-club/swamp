@@ -3541,6 +3541,7 @@ export function redactServeOptions(
     webhookRoutesDir: opts.webhookRoutesDir ?? null,
     webhookRoutesPoll: opts.webhookRoutesPoll ?? null,
     maxConcurrentRuns: opts.maxConcurrentRuns ?? null,
+    minWorkers: opts.minWorkers ?? null,
     maxConcurrentWebhookRuns: opts.maxConcurrentWebhookRuns ?? null,
     maxRunsPerPrincipal: opts.maxRunsPerPrincipal ?? null,
     maxRunDuration: opts.maxRunDuration ?? null,

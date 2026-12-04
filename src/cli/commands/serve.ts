@@ -627,6 +627,10 @@ import {
 } from "../../serve/trigger_run_metrics.ts";
 import { ComponentHealthChecker } from "../../serve/component_health_checker.ts";
 import { HealthCollector } from "../../serve/health_collector.ts";
+import {
+  WORKER_PROBE_PATH,
+  workerReadinessProbe,
+} from "../../serve/worker_readiness.ts";
 import { createRetentionHealthProvider } from "../../serve/retention_health.ts";
 import { createHealthStreamResponse } from "../../serve/health_stream.ts";
 import {
@@ -2252,6 +2256,12 @@ export const serveCommand = new Command()
       "(env: SWAMP_MAX_CONCURRENT_RUNS)",
   )
   .option(
+    "--min-workers <count:integer>",
+    "Workers this serve needs to run steps. Below it, admin health reports a degraded workers component and " +
+      "GET /ready/workers answers 503 too_few_workers; /ready itself never counts workers, so keep load balancers on /ready. " +
+      "A remote-only serve needs 1 when unset (env: SWAMP_MIN_WORKERS)",
+  )
+  .option(
     "--max-concurrent-scheduled-runs <count:integer>",
     "Maximum number of scheduled workflow runs in flight at once. Different " +
       "workflows run together up to this limit; a workflow never overlaps " +
@@ -2491,6 +2501,7 @@ export const serveCommand = new Command()
       dispatchEnvAllow,
       reservedWorkerLabels,
       maxConcurrentRuns,
+      minWorkers: startupMinWorkers,
       maxConcurrentScheduledRuns,
       maxConcurrentWebhookRuns,
       maxRunsPerPrincipal,
@@ -2504,6 +2515,7 @@ export const serveCommand = new Command()
     // reload replaces these; everything that reads them reads them when used
     let shutdownDrainTimeoutMs = startupShutdownDrainTimeoutMs;
     let shutdownListenerGraceMs = startupShutdownListenerGraceMs;
+    let minWorkers = startupMinWorkers;
     // each loop reads the interval in force when it next schedules itself
     const liveIntervals = {
       reconciliationMs: reconciliationIntervalMs ?? 60_000,
@@ -6874,6 +6886,11 @@ export const serveCommand = new Command()
         ...webhookRouteApplier.status(),
       }),
       remoteOnly: merged.remoteOnly,
+      // a follower relays each worker to its leader's pool
+      workerRequirement: () =>
+        isFollowing()
+          ? undefined
+          : { remoteOnly: merged.remoteOnly, minWorkers },
       // read at most once a minute: the watermarks may live on a remote control
       // plane
       retentionProvider: createRetentionHealthProvider({
@@ -7260,6 +7277,9 @@ export const serveCommand = new Command()
           shutdownDrainTimeoutMs = startup.shutdownDrainTimeoutMs;
         },
         maxConcurrentRuns: ({ startup }) => applyRunLimits(startup),
+        minWorkers: ({ startup }) => {
+          minWorkers = startup.minWorkers;
+        },
         maxRunsPerPrincipal: ({ startup }) => applyRunLimits(startup),
         maxRunDuration: ({ startup }) => applyRunLimits(startup),
         queueTimeout: ({ startup }) =>
@@ -7748,6 +7768,67 @@ export const serveCommand = new Command()
       if (webhookService.matchesEndpoint(req)) return true;
       return Boolean(federationHub) &&
         isFederationHubPath(new URL(req.url).pathname);
+    };
+    // /ready's refusal, in its order; undefined when /ready answers 200
+    const unreadyResponse = async (): Promise<Response | undefined> => {
+      // ahead of shutting_down: the step-down it starts is a shutdown
+      const cannotCommit = connectionCtx.commitHealth?.cannotCommit();
+      if (cannotCommit !== undefined) {
+        return Response.json(
+          {
+            status: "cannot_commit",
+            reason: leaderUnreadyReason(cannotCommit),
+            instanceId,
+          },
+          { status: 503 },
+        );
+      }
+      if (shuttingDown) {
+        return Response.json(
+          { status: "shutting_down", instanceId },
+          { status: 503 },
+        );
+      }
+      if (!isReady) {
+        return Response.json(
+          { status: "not_ready", instanceId },
+          { status: 503 },
+        );
+      }
+      const rebuilding = readinessRefusal(admission);
+      if (rebuilding !== undefined) {
+        return Response.json(
+          { status: rebuilding, instanceId },
+          { status: 503 },
+        );
+      }
+      if (serveLeadership?.leadLost() === true) {
+        return Response.json(
+          { status: "lead_lost", instanceId },
+          { status: 503 },
+        );
+      }
+      const broken = serveLeadership?.role === "follower" &&
+          serveFollowerFeed !== undefined && v3Location !== undefined
+        ? followerUnreadyReason({
+          localApplyFailures: serveFollowerFeed.localApplyFailures,
+          walBytes: await v3FollowerWalBytes(resolvedRepoDir, v3Location),
+        })
+        : undefined;
+      if (broken !== undefined) {
+        return Response.json(
+          { status: "follower_broken", reason: broken, instanceId },
+          { status: 503 },
+        );
+      }
+      // a team node's only: no other node takes over a single node's lease
+      const unready = serveFollowerFeed !== undefined
+        ? serveLeadership?.unreadyStatus()
+        : undefined;
+      if (unready !== undefined) {
+        return Response.json({ ...unready, instanceId }, { status: 503 });
+      }
+      return undefined;
     };
     const serveHandler: Deno.ServeHandler<Deno.NetAddr> = unscopedHttpHandler(
       traceHttpRequests(async (req, info) => {
@@ -8912,67 +8993,33 @@ export const serveCommand = new Command()
         // Readiness endpoint — returns 200 only after full startup and
         // before shutdown begins, and never for a follower broken on its own
         if (req.method === "GET" && new URL(req.url).pathname === "/ready") {
-          // ahead of shutting_down: the step-down it starts is a shutdown
-          const cannotCommit = connectionCtx.commitHealth?.cannotCommit();
-          if (cannotCommit !== undefined) {
-            return Response.json(
-              {
-                status: "cannot_commit",
-                reason: leaderUnreadyReason(cannotCommit),
-                instanceId,
-              },
-              { status: 503 },
-            );
-          }
-          if (shuttingDown) {
-            return Response.json(
-              { status: "shutting_down", instanceId },
-              { status: 503 },
-            );
-          }
-          if (!isReady) {
-            return Response.json(
-              { status: "not_ready", instanceId },
-              { status: 503 },
-            );
-          }
-          const rebuilding = readinessRefusal(admission);
-          if (rebuilding !== undefined) {
-            return Response.json(
-              { status: rebuilding, instanceId },
-              { status: 503 },
-            );
-          }
-          if (serveLeadership?.leadLost() === true) {
-            return Response.json(
-              { status: "lead_lost", instanceId },
-              { status: 503 },
-            );
-          }
-          const broken = serveLeadership?.role === "follower" &&
-              serveFollowerFeed !== undefined && v3Location !== undefined
-            ? followerUnreadyReason({
-              localApplyFailures: serveFollowerFeed.localApplyFailures,
-              walBytes: await v3FollowerWalBytes(resolvedRepoDir, v3Location),
-            })
-            : undefined;
-          if (broken !== undefined) {
-            return Response.json(
-              { status: "follower_broken", reason: broken, instanceId },
-              { status: 503 },
-            );
-          }
-          // a team node's only: no other node takes over a single node's lease
-          const unready = serveFollowerFeed !== undefined
-            ? serveLeadership?.unreadyStatus()
-            : undefined;
-          if (unready !== undefined) {
-            return Response.json({ ...unready, instanceId }, { status: 503 });
-          }
-          return Response.json({
+          return await unreadyResponse() ?? Response.json({
             status: "ready",
             mode: deploymentMode.mode,
             instanceId,
+          });
+        }
+
+        // never a load balancer's check: workers enroll through the listener
+        // that /ready keeps in rotation
+        if (
+          req.method === "GET" &&
+          new URL(req.url).pathname === WORKER_PROBE_PATH
+        ) {
+          return await workerReadinessProbe(req, {
+            instanceId,
+            minWorkers: () => minWorkers,
+            workers: () => workerGateway.workers(),
+            unready: unreadyResponse,
+            ...(leaderLink !== undefined && isFollowing()
+              ? {
+                forwardToLeader: (forwarded: Request) =>
+                  leaderLink.forward(forwarded, {
+                    clientIp: clientAddress(),
+                    nameLeader: false,
+                  }),
+              }
+              : {}),
           });
         }
 

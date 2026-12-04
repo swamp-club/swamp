@@ -829,6 +829,20 @@ Also settable as `remote-only: true` in the serve config YAML. See the
 [remote-execution guide](../workflow/references/remote-execution.md#remote-only-mode)
 for the error message, the fix, and the control-plane exemption.
 
+### Alerting when no worker can take a step
+
+`/ready` stays 200 on a remote-only serve with no workers, because workers
+connect through the same listener a load balancer routes by `/ready`. To monitor
+worker capacity:
+
+- Admin health (`/api/v1/health`) carries a `workers` component, unhealthy and
+  `degraded` when fewer workers than required can take a step (1 under
+  `--remote-only`, or `--min-workers`).
+- Set `--min-workers <n>` (`SWAMP_MIN_WORKERS`, `min-workers:` in YAML;
+  reloadable) to serve the unauthenticated `GET /ready/workers`: 503
+  `too_few_workers` below the minimum, else 200. Point monitors and updater
+  gates at it — never a load balancer, which must keep using `/ready`.
+
 ## Auto-Resume
 
 Serve resumes a suspended run by itself once every approval gate on it is

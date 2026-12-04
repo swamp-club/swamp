@@ -27,6 +27,11 @@ import type {
   ComponentHealthChecker,
 } from "./component_health_checker.ts";
 import type { WorkerSnapshot } from "./worker_gateway.ts";
+import {
+  assessWorkerReadiness,
+  type WorkerRequirement,
+  workersComponent,
+} from "./worker_readiness.ts";
 
 export interface HealthSnapshotRun {
   readonly runId: string;
@@ -205,6 +210,8 @@ export interface HealthCollectorDeps {
   readonly scheduleEnabled: boolean;
   readonly webhookProvider: WebhookProvider | null;
   readonly remoteOnly: boolean;
+  /** read each collect; undefined where this node holds no worker pool */
+  readonly workerRequirement?: () => WorkerRequirement | undefined;
   readonly retentionProvider?: RetentionHealthProvider | null;
   readonly webhookRouteFilesProvider?:
     | (() => HealthSnapshotWebhookRouteFiles)
@@ -328,7 +335,14 @@ export class HealthCollector {
       }))
       : [];
 
-    const components = await this.#deps.componentChecker.checkAll(signal);
+    const checked = await this.#deps.componentChecker.checkAll(signal);
+    const requirement = this.#deps.workerRequirement?.();
+    const readiness = requirement === undefined
+      ? undefined
+      : assessWorkerReadiness(workers, requirement);
+    const components = readiness === undefined
+      ? checked
+      : [...checked, workersComponent(readiness)];
 
     // Retention is context, never a health verdict: a failed read leaves it
     // out rather than failing the snapshot.

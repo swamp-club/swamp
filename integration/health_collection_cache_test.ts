@@ -183,3 +183,46 @@ Deno.test("health collection cache: readers in one window share one collection a
     }
   }
 });
+
+Deno.test("health collection cache: the workers component reaches admins only, and a non-admin learns no worker count", async () => {
+  const collector = new HealthCollector({
+    instanceId: "inst-workers",
+    deploymentMode: "local",
+    startedAt: Date.now(),
+    isReady: () => true,
+    activeRunRegistry: null,
+    metricsTracker: new RunMetricsTracker(),
+    componentChecker: new ComponentHealthChecker({}),
+    workerProvider: { workers: () => [] },
+    scheduleProvider: null,
+    scheduleEnabled: false,
+    webhookProvider: null,
+    remoteOnly: true,
+    workerRequirement: () => ({ remoteOnly: true, minWorkers: 2 }),
+  });
+  const snapshot = await collector.collect();
+  const resolver = {
+    workflow: () => Promise.resolve(null),
+    model: () => Promise.resolve(null),
+  };
+
+  const admin = await healthSnapshotFor(
+    snapshot,
+    reader(true, () => true),
+    resolver,
+  );
+  assertEquals(admin.components, [{
+    name: "workers",
+    healthy: false,
+    message: "0 can take a step, 2 required",
+    latencyMs: 0,
+  }]);
+
+  const member = await healthSnapshotFor(
+    snapshot,
+    reader(false, () => true),
+    resolver,
+  );
+  assertEquals(member.components, []);
+  assertEquals(JSON.stringify(member).includes("required"), false);
+});

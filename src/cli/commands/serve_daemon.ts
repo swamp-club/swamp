@@ -323,6 +323,12 @@ const daemonEnableCommand = new Command()
       "(env: SWAMP_MAX_CONCURRENT_RUNS)",
   )
   .option(
+    "--min-workers <count:integer>",
+    "Workers this serve needs to run steps. Below it, admin health reports a degraded workers component and " +
+      "GET /ready/workers answers 503 too_few_workers; /ready itself never counts workers, so keep load balancers on /ready. " +
+      "A remote-only serve needs 1 when unset (env: SWAMP_MIN_WORKERS)",
+  )
+  .option(
     "--max-concurrent-scheduled-runs <count:integer>",
     "Maximum scheduled workflow runs in flight at once; a workflow never " +
       "overlaps itself. Default: 1 (env: SWAMP_MAX_CONCURRENT_SCHEDULED_RUNS)",

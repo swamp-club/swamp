@@ -224,6 +224,7 @@ export interface FingerprintSettingsSource {
   readonly dispatchEnvAllow?: string;
   readonly reservedWorkerLabels?: string;
   readonly maxConcurrentRuns?: number;
+  readonly minWorkers?: number;
   readonly maxRunsPerPrincipal?: number;
   readonly maxRunDuration?: string;
   readonly approveRequiresExplicitGrant: boolean;
@@ -256,6 +257,9 @@ export function computeSettingsHash(source: FingerprintSettingsSource): string {
     ...(reservedWorkerLabels.length > 0 ? { reservedWorkerLabels } : {}),
     ...(source.stepsRequireExplicitGrant
       ? { stepsRequireExplicitGrant: true }
+      : {}),
+    ...(source.minWorkers !== undefined
+      ? { minWorkers: source.minWorkers }
       : {}),
     authMode: source.authMode,
     tls: !!source.certFile,

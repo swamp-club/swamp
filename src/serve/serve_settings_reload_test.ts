@@ -63,6 +63,12 @@ Deno.test("diffServeSettings: a reloadable setting is reported applied", () => {
   assertEquals(report.needsRestart, []);
 });
 
+Deno.test("diffServeSettings: min-workers is applied without a restart", () => {
+  const report = diff({ "min-workers": 1 }, { "min-workers": 2 });
+  assertEquals(report.applied, ["min-workers"]);
+  assertEquals(report.needsRestart, []);
+});
+
 Deno.test("diffServeSettings: a listener setting needs a new process, with the reason", () => {
   const report = diff({ port: 9090 }, { port: 9191 });
   assertEquals(report.applied, []);

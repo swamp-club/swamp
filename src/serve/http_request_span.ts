@@ -42,6 +42,7 @@ import {
   OAUTH_TOKEN_PATH,
   PROTECTED_RESOURCE_METADATA_PATH,
 } from "./mcp/oauth/oauth_metadata.ts";
+import { WORKER_PROBE_PATH } from "./worker_readiness.ts";
 
 // Routes `swamp serve` answers at a fixed path; serve_http_route_span_rules_test
 // fails when the handler in src/cli/commands/serve.ts answers one missing here.
@@ -49,6 +50,7 @@ const EXACT_ROUTES: ReadonlySet<string> = new Set([
   "/",
   "/health",
   "/ready",
+  WORKER_PROBE_PATH,
   "/auth/info",
   "/auth/device",
   "/auth/device/token",
