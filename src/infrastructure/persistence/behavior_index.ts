@@ -1,0 +1,591 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { DatabaseSync } from "node:sqlite";
+import { basename, dirname, join, resolve } from "@std/path";
+import { getLogger } from "@logtape/logtape";
+import {
+  type BehaviorSummary,
+  behaviorSummaryFromData,
+  behaviorSummaryToData,
+  type BehaviorWorkspace,
+  createBehaviorSummary,
+} from "../../domain/models/behavior_summary.ts";
+import { useWalJournal } from "./sqlite_wal.ts";
+import type { RecordFingerprint } from "./workflow_run_index.ts";
+
+const logger = getLogger(["behavior-index"]);
+
+export const BEHAVIOR_INDEX_VERSION = 1;
+
+// a dropped write costs only a re-parse on the next search, so a search never
+// waits long for another one
+const DEFAULT_BUSY_TIMEOUT_MS = 1_000;
+const MAX_BUSY_TIMEOUT_MS = 60_000;
+
+const SQLITE_BUSY = 5;
+const SQLITE_LOCKED = 6;
+const SQLITE_READONLY = 8;
+const SQLITE_CORRUPT = 11;
+const SQLITE_CANTOPEN = 14;
+const SQLITE_NOTADB = 26;
+
+// exec() errors carry no errcode, only SQLite's fixed message
+const CORRUPT_MESSAGES = [
+  "database disk image is malformed",
+  "file is not a database",
+];
+const UNWRITABLE_MESSAGES = [
+  "attempt to write a readonly database",
+  "unable to open database file",
+  "read-only file system",
+];
+
+// -journal too: a crash before the switch to WAL can leave a rollback journal
+const SIDE_FILES = ["-journal", "-wal", "-shm", ""];
+
+const MAX_LINK_HOPS = 40;
+
+// one name across stored-form versions, so swamp versions sharing a data dir
+// share one file and user_version decides which of them may use it
+export function behaviorIndexPath(dataDir: string): string {
+  return join(dataDir, "behavior-index", "index.db");
+}
+
+export type BehaviorIndexUnavailableReason =
+  | "unwritable"
+  | "newer"
+  | "corrupt"
+  | "busy"
+  | "failed";
+
+export type BehaviorIndexOpenResult =
+  | { readonly status: "open"; readonly index: BehaviorIndex }
+  | {
+    readonly status: "unavailable";
+    readonly reason: BehaviorIndexUnavailableReason;
+  };
+
+export type BehaviorIndexWrite =
+  | { readonly written: true }
+  | {
+    readonly written: false;
+    readonly reason: "busy" | "corrupt" | "closed" | "changed" | "failed";
+  };
+
+/** the fingerprint read back is untrusted: check it with fingerprintMatches */
+export interface BehaviorIndexRow {
+  readonly fingerprint: unknown;
+  readonly summary: BehaviorSummary;
+}
+
+export interface BehaviorIndexEntry {
+  readonly definitionFile: string;
+  readonly fingerprint: RecordFingerprint;
+  readonly summary: BehaviorSummary;
+}
+
+export interface BehaviorIndexOptions {
+  readonly busyTimeoutMs?: number;
+}
+
+type Attempt =
+  | BehaviorIndexOpenResult
+  | { readonly status: "corrupt" };
+
+function errcodeOf(error: unknown): number | undefined {
+  if (typeof error !== "object" || error === null) return undefined;
+  const code = (error as { errcode?: unknown }).errcode;
+  // extended result codes keep the primary code in the low byte
+  return typeof code === "number" ? code & 0xff : undefined;
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function isCorrupt(error: unknown): boolean {
+  const code = errcodeOf(error);
+  if (code === SQLITE_CORRUPT || code === SQLITE_NOTADB) return true;
+  const message = messageOf(error);
+  return CORRUPT_MESSAGES.some((m) => message.includes(m));
+}
+
+function isBusy(error: unknown): boolean {
+  const code = errcodeOf(error);
+  if (code === SQLITE_BUSY || code === SQLITE_LOCKED) return true;
+  return /database is (locked|busy)/i.test(messageOf(error));
+}
+
+function unavailableReason(error: unknown): BehaviorIndexUnavailableReason {
+  if (
+    error instanceof Deno.errors.PermissionDenied ||
+    error instanceof Deno.errors.NotCapable
+  ) {
+    return "unwritable";
+  }
+  const code = errcodeOf(error);
+  if (code === SQLITE_READONLY || code === SQLITE_CANTOPEN) {
+    return "unwritable";
+  }
+  const message = messageOf(error).toLowerCase();
+  if (UNWRITABLE_MESSAGES.some((m) => message.includes(m))) {
+    return "unwritable";
+  }
+  return isBusy(error) ? "busy" : "failed";
+}
+
+function closeQuietly(db: DatabaseSync | undefined): void {
+  try {
+    db?.close();
+  } catch {
+    // already closed
+  }
+}
+
+function rollbackQuietly(db: DatabaseSync): void {
+  try {
+    db.exec("ROLLBACK");
+  } catch {
+    // SQLite already rolled back on the failure
+  }
+}
+
+interface IndexLocation {
+  readonly dir: string;
+  readonly file: string;
+}
+
+/**
+ * SQLite here cannot open a database through any symlink in its path, so the
+ * index opens on canonical paths and works as its target does
+ */
+function resolveLocation(path: string): IndexLocation {
+  // only the index's own directory is private; a data dir made here keeps the
+  // default mode other swamp code expects
+  Deno.mkdirSync(dirname(dirname(path)), { recursive: true });
+  try {
+    Deno.mkdirSync(dirname(path), { mode: 0o700 });
+  } catch (error) {
+    if (!(error instanceof Deno.errors.AlreadyExists)) throw error;
+  }
+  const dir = Deno.realPathSync(dirname(path));
+  let file = join(dir, basename(path));
+  // a linked file is followed by its target path, not realPath, so a target
+  // moved aside by a heal is built again where the link points
+  for (let hops = 0; hops < MAX_LINK_HOPS; hops++) {
+    try {
+      if (!Deno.lstatSync(file).isSymlink) break;
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) break;
+      throw error;
+    }
+    const target = resolve(dirname(file), Deno.readLinkSync(file));
+    file = join(Deno.realPathSync(dirname(target)), basename(target));
+  }
+  return { dir, file };
+}
+
+/** SQLite gives -wal and -shm the main file's mode, so they inherit 0600 */
+function prepareFile({ dir, file: path }: IndexLocation): void {
+  if (Deno.build.os !== "windows") {
+    const dirMode = (Deno.statSync(dir).mode ?? 0) & 0o777;
+    if (dirMode !== (dirMode & 0o700)) Deno.chmodSync(dir, dirMode & 0o700);
+  }
+  try {
+    Deno.openSync(path, { createNew: true, write: true, mode: 0o600 })
+      .close();
+    return;
+  } catch (error) {
+    if (!(error instanceof Deno.errors.AlreadyExists)) throw error;
+  }
+  // SQLite opens a file it cannot write read-only and still begins write
+  // transactions on it, failing only at the first write
+  Deno.openSync(path, { write: true }).close();
+  if (Deno.build.os === "windows") return;
+  const mode = (Deno.statSync(path).mode ?? 0) & 0o777;
+  // tightens only, like the directory: a read-only file stays read-only and
+  // reports unwritable
+  if (mode !== (mode & 0o600)) Deno.chmodSync(path, mode & 0o600);
+}
+
+/**
+ * an earlier aside is replaced, so asides never pile up; side files move before
+ * the main file, so a failed rename never leaves an old WAL beside a fresh file
+ */
+function moveAside(path: string): boolean {
+  const aside = `${path}.corrupt`;
+  try {
+    for (const suffix of SIDE_FILES) {
+      try {
+        Deno.removeSync(aside + suffix);
+      } catch (error) {
+        if (!(error instanceof Deno.errors.NotFound)) throw error;
+      }
+    }
+    for (const suffix of SIDE_FILES) {
+      try {
+        Deno.renameSync(path + suffix, aside + suffix);
+      } catch (error) {
+        if (!(error instanceof Deno.errors.NotFound)) throw error;
+      }
+    }
+    return true;
+  } catch (error) {
+    logger.debug`Cannot move the corrupt behavior index aside: ${
+      messageOf(error)
+    }`;
+    return false;
+  }
+}
+
+function hasRowsTable(db: DatabaseSync): boolean {
+  return db.prepare(
+    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'behavior_rows'",
+  ).get() !== undefined;
+}
+
+function readUserVersion(db: DatabaseSync): number {
+  const row = db.prepare("PRAGMA user_version").get() as
+    | { user_version: number }
+    | undefined;
+  return row?.user_version ?? 0;
+}
+
+/**
+ * the version is read before any lock, since WAL reads never wait: a newer
+ * index is seen even while another process writes, and a current one opens
+ * without queuing behind a writer
+ */
+function prepareSchema(db: DatabaseSync): "ready" | "newer" | "busy" {
+  const seen = readUserVersion(db);
+  if (seen > BEHAVIOR_INDEX_VERSION) return "newer";
+  if (seen === BEHAVIOR_INDEX_VERSION && hasRowsTable(db)) return "ready";
+  try {
+    db.exec("BEGIN IMMEDIATE");
+  } catch (error) {
+    // another process is building or migrating the schema, maybe to a newer
+    // version, so this process searches live rather than write into it
+    if (isBusy(error)) return "busy";
+    throw error;
+  }
+  try {
+    const version = readUserVersion(db);
+    if (version > BEHAVIOR_INDEX_VERSION) {
+      db.exec("ROLLBACK");
+      return "newer";
+    }
+    if (version < BEHAVIOR_INDEX_VERSION || !hasRowsTable(db)) {
+      // a rowid table, so a later FTS5 external-content table can join on it
+      db.exec(`
+        DROP TABLE IF EXISTS behavior_rows;
+        CREATE TABLE behavior_rows (
+          workspace_folder TEXT NOT NULL,
+          definition_file  TEXT NOT NULL,
+          fingerprint      TEXT NOT NULL,
+          summary          TEXT NOT NULL,
+          PRIMARY KEY (workspace_folder, definition_file)
+        );
+        PRAGMA user_version = ${BEHAVIOR_INDEX_VERSION};
+      `);
+    }
+    db.exec("COMMIT");
+    return "ready";
+  } catch (error) {
+    rollbackQuietly(db);
+    throw error;
+  }
+}
+
+function storedSummary(summary: BehaviorSummary): string {
+  // the registry owns the workspace name, which changes without the files
+  const { workspace: _workspace, ...data } = behaviorSummaryToData(summary);
+  return JSON.stringify(data);
+}
+
+function storedFingerprint(fingerprint: RecordFingerprint): string {
+  return JSON.stringify({
+    mtimeMs: fingerprint.mtimeMs,
+    size: fingerprint.size,
+    ...(fingerprint.ctimeMs !== undefined
+      ? { ctimeMs: fingerprint.ctimeMs }
+      : {}),
+    ...(fingerprint.ino !== undefined ? { ino: fingerprint.ino } : {}),
+  });
+}
+
+// SQLite text cuts at NUL and replaces lone surrogates, so two keys could
+// share a row; JSON escapes both, and keeps distinct strings distinct
+function storedKey(value: string): string {
+  return JSON.stringify(value);
+}
+
+function parseJson(text: unknown): unknown {
+  if (typeof text !== "string") return undefined;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * A cache of behavior summaries across workspaces; the YAML definitions stay
+ * the only truth. Every operation answers a failure as a miss, never a throw.
+ */
+export class BehaviorIndex implements Disposable {
+  #db: DatabaseSync | undefined;
+  readonly #path: string;
+
+  private constructor(db: DatabaseSync, path: string) {
+    this.#db = db;
+    this.#path = path;
+  }
+
+  /**
+   * never throws; it reads only the header and the schema page, so corruption
+   * deeper in the file is healed by the operation that meets it
+   */
+  static open(
+    path: string,
+    options: BehaviorIndexOptions = {},
+  ): BehaviorIndexOpenResult {
+    const requested = options.busyTimeoutMs;
+    const busyTimeoutMs = requested !== undefined && Number.isFinite(requested)
+      ? Math.min(MAX_BUSY_TIMEOUT_MS, Math.max(0, Math.floor(requested)))
+      : DEFAULT_BUSY_TIMEOUT_MS;
+    let location: IndexLocation;
+    try {
+      location = resolveLocation(path);
+    } catch (error) {
+      const reason = unavailableReason(error);
+      logger.debug`Behavior index ${path} is unavailable (${reason}): ${
+        messageOf(error)
+      }`;
+      return { status: "unavailable", reason };
+    }
+    const first = BehaviorIndex.#attempt(location, busyTimeoutMs);
+    if (first.status !== "corrupt") return first;
+    logger.debug`Behavior index ${location.file} is corrupt; moving it aside`;
+    if (!moveAside(location.file)) {
+      return { status: "unavailable", reason: "corrupt" };
+    }
+    const second = BehaviorIndex.#attempt(location, busyTimeoutMs);
+    return second.status === "corrupt"
+      ? { status: "unavailable", reason: "corrupt" }
+      : second;
+  }
+
+  static #attempt(location: IndexLocation, busyTimeoutMs: number): Attempt {
+    const path = location.file;
+    let db: DatabaseSync | undefined;
+    try {
+      prepareFile(location);
+      db = new DatabaseSync(path);
+      db.exec(`PRAGMA busy_timeout=${busyTimeoutMs}`);
+      // before the WAL switch, which parses the schema: a newer swamp's schema
+      // may not parse here, and must not read as corrupt
+      if (readUserVersion(db) > BEHAVIOR_INDEX_VERSION) {
+        closeQuietly(db);
+        return { status: "unavailable", reason: "newer" };
+      }
+      useWalJournal(db);
+      db.exec("PRAGMA synchronous=NORMAL");
+      const schema = prepareSchema(db);
+      if (schema !== "ready") {
+        closeQuietly(db);
+        return { status: "unavailable", reason: schema };
+      }
+      return { status: "open", index: new BehaviorIndex(db, path) };
+    } catch (error) {
+      closeQuietly(db);
+      if (isCorrupt(error)) return { status: "corrupt" };
+      const reason = unavailableReason(error);
+      logger.debug`Behavior index ${path} is unavailable (${reason}): ${
+        messageOf(error)
+      }`;
+      return { status: "unavailable", reason };
+    }
+  }
+
+  get isOpen(): boolean {
+    return this.#db !== undefined;
+  }
+
+  /** a row whose stored key or summary does not parse is left out */
+  rowsFor(workspace: BehaviorWorkspace): Map<string, BehaviorIndexRow> {
+    const rows = new Map<string, BehaviorIndexRow>();
+    this.#read((db) => {
+      const found = db.prepare(
+        "SELECT definition_file, fingerprint, summary FROM behavior_rows WHERE workspace_folder = ?",
+      ).all(storedKey(workspace.folder));
+      for (const row of found) {
+        const file = parseJson(row.definition_file);
+        const summary = behaviorSummaryFromData(parseJson(row.summary));
+        if (summary === undefined || typeof file !== "string") continue;
+        rows.set(file, {
+          fingerprint: parseJson(row.fingerprint),
+          summary: createBehaviorSummary({ ...summary, workspace }),
+        });
+      }
+    });
+    return rows;
+  }
+
+  workspaceFolders(): string[] {
+    const folders: string[] = [];
+    this.#read((db) => {
+      const found = db.prepare(
+        "SELECT DISTINCT workspace_folder FROM behavior_rows",
+      ).all();
+      for (const row of found) {
+        const folder = parseJson(row.workspace_folder);
+        if (typeof folder === "string") folders.push(folder);
+      }
+    });
+    return folders.sort();
+  }
+
+  upsert(
+    workspaceFolder: string,
+    entries: readonly BehaviorIndexEntry[],
+  ): BehaviorIndexWrite {
+    if (entries.length === 0) return { written: true };
+    return this.#write((db) => {
+      const statement = db.prepare(`
+        INSERT INTO behavior_rows
+          (workspace_folder, definition_file, fingerprint, summary)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT (workspace_folder, definition_file) DO UPDATE SET
+          fingerprint = excluded.fingerprint,
+          summary = excluded.summary
+      `);
+      for (const entry of entries) {
+        statement.run(
+          storedKey(workspaceFolder),
+          storedKey(entry.definitionFile),
+          storedFingerprint(entry.fingerprint),
+          storedSummary(entry.summary),
+        );
+      }
+    });
+  }
+
+  deleteFiles(
+    workspaceFolder: string,
+    definitionFiles: readonly string[],
+  ): BehaviorIndexWrite {
+    if (definitionFiles.length === 0) return { written: true };
+    return this.#write((db) => {
+      const statement = db.prepare(
+        "DELETE FROM behavior_rows WHERE workspace_folder = ? AND definition_file = ?",
+      );
+      for (const file of definitionFiles) {
+        statement.run(storedKey(workspaceFolder), storedKey(file));
+      }
+    });
+  }
+
+  deleteWorkspace(workspaceFolder: string): BehaviorIndexWrite {
+    return this.#write((db) => {
+      db.prepare("DELETE FROM behavior_rows WHERE workspace_folder = ?")
+        .run(storedKey(workspaceFolder));
+    });
+  }
+
+  close(): void {
+    closeQuietly(this.#db);
+    this.#db = undefined;
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
+  }
+
+  // the version is read inside the transaction, so it describes the snapshot
+  // the read sees
+  #read(fn: (db: DatabaseSync) => void): void {
+    const db = this.#db;
+    if (db === undefined) return;
+    try {
+      db.exec("BEGIN");
+      if (this.#current(db)) {
+        fn(db);
+        db.exec("COMMIT");
+      }
+    } catch (error) {
+      rollbackQuietly(db);
+      this.#failed(error);
+    }
+  }
+
+  #write(fn: (db: DatabaseSync) => void): BehaviorIndexWrite {
+    const db = this.#db;
+    if (db === undefined) return { written: false, reason: "closed" };
+    try {
+      db.exec("BEGIN IMMEDIATE");
+    } catch (error) {
+      return { written: false, reason: this.#failed(error) };
+    }
+    try {
+      if (!this.#current(db)) return { written: false, reason: "changed" };
+      fn(db);
+      db.exec("COMMIT");
+      return { written: true };
+    } catch (error) {
+      rollbackQuietly(db);
+      return { written: false, reason: this.#failed(error) };
+    }
+  }
+
+  /**
+   * another swamp version may rebuild the file under an open handle; the handle
+   * then closes, so the caller's reopen applies the version rules
+   */
+  #current(db: DatabaseSync): boolean {
+    const version = readUserVersion(db);
+    if (version === BEHAVIOR_INDEX_VERSION) return true;
+    logger
+      .debug`Behavior index stored form changed to version ${version} under an open handle`;
+    rollbackQuietly(db);
+    this.close();
+    return false;
+  }
+
+  /**
+   * a corrupt file is moved aside once this handle closes, and the next open
+   * rebuilds it. Known limit: if another process healed first, its fresh file
+   * is moved aside instead, losing only cached rows
+   */
+  #failed(error: unknown): "busy" | "corrupt" | "failed" {
+    const reason = isCorrupt(error)
+      ? "corrupt"
+      : isBusy(error)
+      ? "busy"
+      : "failed";
+    logger.debug`Behavior index operation answered as a miss (${reason}): ${
+      messageOf(error)
+    }`;
+    if (reason === "corrupt") {
+      this.close();
+      moveAside(this.#path);
+    }
+    return reason;
+  }
+}

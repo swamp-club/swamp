@@ -55,7 +55,7 @@ import {
   runMigration,
   type SqliteMigration,
 } from "./sqlite_migration.ts";
-import { useWalJournal } from "./sqlite_wal.ts";
+import { useWalJournal } from "../persistence/sqlite_wal.ts";
 
 const LEFTOVERS_SWEPT = "queued_leftovers_swept";
 const TOMBSTONED_SWEPT = "tombstoned_versions_swept:";

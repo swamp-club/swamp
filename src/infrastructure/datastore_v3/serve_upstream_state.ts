@@ -27,7 +27,7 @@ import { dirname } from "@std/path";
 import { ensureDirSync } from "@std/fs";
 import { DatabaseSync } from "node:sqlite";
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
-import { useWalJournal } from "./sqlite_wal.ts";
+import { useWalJournal } from "../persistence/sqlite_wal.ts";
 import type { ServeInitiatorMode } from "../../domain/datastore_v3/serve_upstream.ts";
 
 export const SERVE_UPSTREAM_STATE_SCHEMA_NEWER_CODE =

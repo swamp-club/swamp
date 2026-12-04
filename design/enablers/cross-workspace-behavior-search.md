@@ -1,7 +1,7 @@
 ---
 audience: maintainer
 enables: [behaviors, serve]
-last-verified: 2026-12-03 @ a585d3ef3
+last-verified: 2026-12-04 @ 7f3762e83
 ---
 
 # Cross-workspace behavior search
@@ -9,8 +9,8 @@ last-verified: 2026-12-03 @ a585d3ef3
 **Status:** Phase 1 is built: the domain (`BehaviorQuery`, `BehaviorSummary`,
 `matchBehavior`), current-repo search on `matchBehavior`, the live scan
 (`DefinitionScanSource`), the application service and the CLI flags. The scan
-limits are still placeholders until they are measured. The phases below say
-what each step adds.
+limits are still placeholders until they are measured. Phase 2 has the index's
+storage; nothing calls the index yet. The phases below say what each step adds.
 
 `swamp behavior search` sees only the repo it runs in. A user with many
 registered workspaces cannot ask which of them already has a behavior for a task
@@ -398,14 +398,29 @@ extensions. A result from the current repo keeps today's preview.
 
 ## The index
 
-`BehaviorIndex` is a read model at `<data dir>/behavior-index/v1.db`, a SQLite
-file with mode 0600. The YAML definitions stay the only truth. The index can be
-deleted at any time, and the next search rebuilds it. It follows the pattern of
-the [output summary index](./output-summary-index.md).
+`BehaviorIndex` is a read model at `<data dir>/behavior-index/index.db`, a
+SQLite file with mode 0600. The data dir is `SWAMP_HOME`, or `~/.swamp` without
+it, because the index spans workspaces and so lives outside any repo. The index
+opens on the canonical path, since SQLite here cannot open a database through a
+symlink, so a data dir reached through one works as its target does. The YAML
+definitions stay the only truth. The index can be deleted at any time, and the
+next search rebuilds it. It follows the pattern of the
+[output summary index](./output-summary-index.md).
 
 Rows are keyed by workspace folder and definition file. Each row stores the
 summary and the file's fingerprint: mtime, size, and ctime and inode where the
-platform has them.
+platform has them. The row leaves out the workspace name: the registry owns it,
+and it can change without the files changing, so the search attaches the
+registry's name on read. `PRAGMA user_version` holds the stored form's version.
+The file name stays the same across versions, so every swamp version sharing a
+data dir opens the same file, and no older file is left behind.
+
+Two searches may write at once. The index runs in WAL mode with a busy timeout
+of one second, and each write is one transaction. A write still blocked after
+the timeout is dropped and reported, never thrown, so the next search parses
+that file again. Reads never wait in WAL. The one longer wait is the switch to
+WAL on a brand-new file, which can wait up to five seconds when two processes
+create the index at once.
 
 ### How a search uses it
 
@@ -452,14 +467,30 @@ of the two it was built with.
 
 ### How it heals
 
-| What happened                       | What the next search does                 |
-| ----------------------------------- | ----------------------------------------- |
-| A definition was edited in place    | Stat moved: reads the file, rewrites row  |
-| A definition was deleted            | Finds no file, so never returns the row   |
-| A workspace was removed             | Never returns its rows, then deletes them |
-| A workspace folder is gone          | Skips it as `missing`, keeps no rows      |
-| The index is corrupt or unreadable  | Searches live, rebuilds the file          |
-| The index can't be written          | Searches live, as without an index        |
+| What happened                        | What the next search does                 |
+| ------------------------------------ | ----------------------------------------- |
+| A definition was edited in place     | Stat moved: reads the file, rewrites row  |
+| A definition was deleted             | Finds no file, so never returns the row   |
+| A workspace was removed              | Never returns its rows, then deletes them |
+| A workspace folder is gone           | Skips it as `missing`, keeps no rows      |
+| The index is corrupt or unreadable   | Searches live, rebuilds the file          |
+| The index can't be written           | Searches live, as without an index        |
+| The index was built by a newer swamp | Searches live, leaves the file alone      |
+
+A corrupt file is moved aside to `index.db.corrupt`, replacing an earlier one,
+and a fresh file is built. Opening reads only the header and the schema page, so
+it heals what those show: a file that is not a database, a damaged header, or a
+missing table. Corruption deeper in the file is met by an operation, which
+answers as a miss, closes the index and moves the file aside; the caller
+reopens, and the open builds a fresh file. A file with an older stored-form
+version is rebuilt. One with a newer version is left alone, so an older serve
+and a newer CLI sharing the data dir never rebuild each other's index. Opening
+reads the version before taking any lock or parsing the schema, so it sees a
+newer file even while another process writes, or when that file's schema does
+not parse in this version. An open index reads the version again at the start of
+every read and write; if another swamp has changed it, the index closes and the
+operation answers as a miss, so a long-running serve stops using a file a newer
+version has rebuilt.
 
 ## Phases
 
@@ -528,6 +559,14 @@ adversarial test for an oversized imported repo.
 - Windows keeps the stat-then-open sequence, because its `fs.constants` has no
   `O_NOFOLLOW`. That is safe from the FIFO stall only because Windows has no
   FIFOs.
+- Healing is not coordinated across processes. When one process moves a corrupt
+  index aside while another still holds a connection to it, that connection
+  deletes the new file's `-wal` and `-shm` when it closes, and may move the new
+  file aside when its next operation fails. The new file loses its cached rows,
+  and the next open builds it again. Every row is still checked against its own
+  key and the file's stat, so a search never returns a wrong summary. A
+  cross-process lock around healing would prevent it, at a cost a cache does not
+  justify.
 
 ## Where the code will live
 

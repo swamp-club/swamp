@@ -1,0 +1,683 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { assert, assertEquals, assertFalse } from "@std/assert";
+import { dirname, join } from "@std/path";
+import { DatabaseSync } from "node:sqlite";
+import { createBehaviorSummary } from "../../domain/models/behavior_summary.ts";
+import {
+  BEHAVIOR_INDEX_VERSION,
+  BehaviorIndex,
+  type BehaviorIndexEntry,
+  type BehaviorIndexOpenResult,
+  behaviorIndexPath,
+} from "./behavior_index.ts";
+import {
+  fingerprintMatches,
+  type RecordFingerprint,
+} from "./workflow_run_index.ts";
+
+const POSIX = Deno.build.os !== "windows";
+const AS_ROOT = POSIX && Deno.uid() === 0;
+
+function makeTempIndex(): Disposable & { dir: string; path: string } {
+  const dir = Deno.makeTempDirSync({ prefix: "swamp-behavior-index-test-" });
+  return {
+    dir,
+    path: behaviorIndexPath(dir),
+    [Symbol.dispose]() {
+      try {
+        Deno.chmodSync(join(dir, "behavior-index"), 0o700);
+      } catch {
+        // never created, or Windows
+      }
+      try {
+        Deno.removeSync(dir, { recursive: true });
+      } catch (error) {
+        // Windows refuses while V8 still holds the SQLite handle.
+        if (Deno.build.os !== "windows") throw error;
+      }
+    },
+  };
+}
+
+function opened(result: BehaviorIndexOpenResult): BehaviorIndex {
+  if (result.status !== "open") {
+    throw new Error(`expected an open index, got ${result.reason}`);
+  }
+  return result.index;
+}
+
+const WORKSPACE = { name: "infra", folder: "/work/infra" };
+const OTHER = { name: "apps", folder: "/work/apps" };
+
+function fingerprint(mtimeMs: number): RecordFingerprint {
+  return { mtimeMs, size: 42, ctimeMs: mtimeMs, ino: 7 };
+}
+
+function entry(file: string, name: string, mtimeMs = 1): BehaviorIndexEntry {
+  return {
+    definitionFile: file,
+    fingerprint: fingerprint(mtimeMs),
+    summary: createBehaviorSummary({
+      workspace: WORKSPACE,
+      id: crypto.randomUUID(),
+      name,
+      type: "@swamp/aws/ec2",
+      description: "a web server",
+      tags: { env: "prod" },
+      methodOverrides: ["create"],
+    }),
+  };
+}
+
+function modeOf(path: string): number {
+  return (Deno.statSync(path).mode ?? 0) & 0o777;
+}
+
+function writeRaw(path: string, sql: string): void {
+  const db = new DatabaseSync(path);
+  try {
+    db.exec(sql);
+  } finally {
+    db.close();
+  }
+}
+
+Deno.test("behaviorIndexPath: places the index under the data dir", () => {
+  assertEquals(
+    behaviorIndexPath(join("home", ".swamp")),
+    join("home", ".swamp", "behavior-index", "index.db"),
+  );
+});
+
+Deno.test("BehaviorIndex.open: creates a missing file and round-trips a row", () => {
+  using tmp = makeTempIndex();
+  using index = opened(BehaviorIndex.open(tmp.path));
+  const written = entry("models/web.yaml", "web");
+  assertEquals(index.upsert(WORKSPACE.folder, [written]), { written: true });
+
+  const rows = index.rowsFor(WORKSPACE);
+  assertEquals([...rows.keys()], ["models/web.yaml"]);
+  const row = rows.get("models/web.yaml")!;
+  assertEquals(row.summary, written.summary);
+  assert(fingerprintMatches(row.fingerprint, written.fingerprint));
+});
+
+Deno.test({
+  name: "BehaviorIndex.open: the file, -wal, -shm and directory are private",
+  ignore: !POSIX,
+  fn: () => {
+    using tmp = makeTempIndex();
+    using index = opened(BehaviorIndex.open(tmp.path));
+    index.upsert(WORKSPACE.folder, [entry("a.yaml", "a")]);
+    assertEquals(modeOf(dirname(tmp.path)), 0o700);
+    for (const suffix of ["", "-wal", "-shm"]) {
+      assertEquals(modeOf(tmp.path + suffix), 0o600, `index.db${suffix}`);
+    }
+  },
+});
+
+Deno.test({
+  name: "BehaviorIndex.open: tightens an existing 0644 file to 0600",
+  ignore: !POSIX,
+  fn: () => {
+    using tmp = makeTempIndex();
+    Deno.mkdirSync(dirname(tmp.path), { recursive: true });
+    Deno.writeFileSync(tmp.path, new Uint8Array(), { mode: 0o644 });
+    Deno.chmodSync(tmp.path, 0o644);
+    using _index = opened(BehaviorIndex.open(tmp.path));
+    assertEquals(modeOf(tmp.path), 0o600);
+  },
+});
+
+Deno.test("BehaviorIndex.open: a corrupt file is moved aside and rebuilt", () => {
+  using tmp = makeTempIndex();
+  Deno.mkdirSync(dirname(tmp.path), { recursive: true });
+  const garbage = crypto.getRandomValues(new Uint8Array(8192));
+  Deno.writeFileSync(tmp.path, garbage);
+  Deno.writeTextFileSync(`${tmp.path}-wal`, "stale wal");
+
+  using index = opened(BehaviorIndex.open(tmp.path));
+  assertEquals(index.rowsFor(WORKSPACE).size, 0);
+  assertEquals(index.upsert(WORKSPACE.folder, [entry("a.yaml", "a")]), {
+    written: true,
+  });
+  assertEquals(Deno.readFileSync(`${tmp.path}.corrupt`), garbage);
+  index.close();
+  using reopened = opened(BehaviorIndex.open(tmp.path));
+  assertEquals([...reopened.rowsFor(WORKSPACE).keys()], ["a.yaml"]);
+});
+
+Deno.test("BehaviorIndex.open: a later corrupt file replaces the earlier aside", () => {
+  using tmp = makeTempIndex();
+  Deno.mkdirSync(dirname(tmp.path), { recursive: true });
+  Deno.writeTextFileSync(tmp.path, "first garbage ".repeat(400));
+  opened(BehaviorIndex.open(tmp.path)).close();
+
+  const second = crypto.getRandomValues(new Uint8Array(8192));
+  Deno.writeFileSync(tmp.path, second);
+  opened(BehaviorIndex.open(tmp.path)).close();
+
+  assertEquals(Deno.readFileSync(`${tmp.path}.corrupt`), second);
+  const asides = [...Deno.readDirSync(dirname(tmp.path))]
+    .map((e) => e.name)
+    .filter((n) => n.includes(".corrupt"));
+  assertEquals(asides, ["index.db.corrupt"]);
+});
+
+Deno.test({
+  name:
+    "BehaviorIndex.open: an unwritable directory with no file is unavailable",
+  ignore: !POSIX || AS_ROOT,
+  fn: () => {
+    using tmp = makeTempIndex();
+    Deno.mkdirSync(dirname(tmp.path), { recursive: true });
+    Deno.chmodSync(dirname(tmp.path), 0o500);
+    assertEquals(BehaviorIndex.open(tmp.path), {
+      status: "unavailable",
+      reason: "unwritable",
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "BehaviorIndex.open: an unwritable directory holding a writable file is unavailable and leaves it",
+  ignore: !POSIX || AS_ROOT,
+  fn: () => {
+    using tmp = makeTempIndex();
+    opened(BehaviorIndex.open(tmp.path)).close();
+    for (const suffix of ["-wal", "-shm"]) {
+      try {
+        Deno.removeSync(tmp.path + suffix);
+      } catch (error) {
+        if (!(error instanceof Deno.errors.NotFound)) throw error;
+      }
+    }
+    const before = Deno.readFileSync(tmp.path);
+    Deno.chmodSync(dirname(tmp.path), 0o500);
+
+    const result = BehaviorIndex.open(tmp.path);
+    assertEquals(result.status, "unavailable");
+    assertEquals(Deno.readFileSync(tmp.path), before);
+    assertFalse(
+      [...Deno.readDirSync(dirname(tmp.path))].some((e) =>
+        e.name.includes(".corrupt")
+      ),
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "BehaviorIndex.open: a read-only file is unavailable and stays read-only",
+  ignore: !POSIX || AS_ROOT,
+  fn: () => {
+    using tmp = makeTempIndex();
+    opened(BehaviorIndex.open(tmp.path)).close();
+    Deno.chmodSync(tmp.path, 0o400);
+
+    const result = BehaviorIndex.open(tmp.path);
+    if (result.status === "open") result.index.close();
+    assertEquals(result, { status: "unavailable", reason: "unwritable" });
+    assertEquals(modeOf(tmp.path), 0o400);
+  },
+});
+
+Deno.test("BehaviorIndex.open: an older stored-form version rebuilds", () => {
+  using tmp = makeTempIndex();
+  opened(BehaviorIndex.open(tmp.path)).close();
+  writeRaw(
+    tmp.path,
+    `INSERT INTO behavior_rows VALUES ('"${WORKSPACE.folder}"', '"a.yaml"', '{}', '{}');
+     PRAGMA user_version = 0;`,
+  );
+
+  using index = opened(BehaviorIndex.open(tmp.path));
+  assertEquals(index.workspaceFolders(), []);
+  const db = new DatabaseSync(tmp.path);
+  try {
+    assertEquals(
+      db.prepare("PRAGMA user_version").get()?.user_version,
+      BEHAVIOR_INDEX_VERSION,
+    );
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("BehaviorIndex.open: a newer stored-form version is unavailable and keeps its rows", () => {
+  using tmp = makeTempIndex();
+  const index = opened(BehaviorIndex.open(tmp.path));
+  index.upsert(WORKSPACE.folder, [entry("a.yaml", "a")]);
+  index.close();
+  writeRaw(tmp.path, `PRAGMA user_version = ${BEHAVIOR_INDEX_VERSION + 1};`);
+
+  assertEquals(BehaviorIndex.open(tmp.path), {
+    status: "unavailable",
+    reason: "newer",
+  });
+  const db = new DatabaseSync(tmp.path);
+  try {
+    assertEquals(
+      db.prepare("SELECT count(*) AS n FROM behavior_rows").get()?.n,
+      1,
+    );
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("BehaviorIndex.open: a newer stored-form version is seen while another process writes", () => {
+  using tmp = makeTempIndex();
+  opened(BehaviorIndex.open(tmp.path)).close();
+  writeRaw(tmp.path, `PRAGMA user_version = ${BEHAVIOR_INDEX_VERSION + 1};`);
+  const holder = new DatabaseSync(tmp.path);
+  try {
+    holder.exec("BEGIN IMMEDIATE");
+    assertEquals(BehaviorIndex.open(tmp.path, { busyTimeoutMs: 10 }), {
+      status: "unavailable",
+      reason: "newer",
+    });
+  } finally {
+    holder.exec("ROLLBACK");
+    holder.close();
+  }
+});
+
+Deno.test("BehaviorIndex.upsert: a stored form changed under an open handle closes it and writes nothing", () => {
+  using tmp = makeTempIndex();
+  const index = opened(BehaviorIndex.open(tmp.path));
+  try {
+    index.upsert(WORKSPACE.folder, [entry("a.yaml", "a")]);
+    writeRaw(tmp.path, `PRAGMA user_version = ${BEHAVIOR_INDEX_VERSION + 1};`);
+
+    assertEquals(index.upsert(WORKSPACE.folder, [entry("b.yaml", "b")]), {
+      written: false,
+      reason: "changed",
+    });
+    assertFalse(index.isOpen);
+  } finally {
+    index.close();
+  }
+  const db = new DatabaseSync(tmp.path);
+  try {
+    assertEquals(
+      db.prepare("SELECT count(*) AS n FROM behavior_rows").get()?.n,
+      1,
+    );
+  } finally {
+    db.close();
+  }
+  assertEquals(BehaviorIndex.open(tmp.path), {
+    status: "unavailable",
+    reason: "newer",
+  });
+});
+
+Deno.test("BehaviorIndex.rowsFor: a stored form changed under an open handle reads nothing and closes it", () => {
+  using tmp = makeTempIndex();
+  using index = opened(BehaviorIndex.open(tmp.path));
+  index.upsert(WORKSPACE.folder, [entry("a.yaml", "a")]);
+  assertEquals(index.rowsFor(WORKSPACE).size, 1);
+  writeRaw(tmp.path, `PRAGMA user_version = ${BEHAVIOR_INDEX_VERSION + 1};`);
+
+  assertEquals(index.rowsFor(WORKSPACE).size, 0);
+  assertFalse(index.isOpen);
+  assertEquals(index.workspaceFolders(), []);
+});
+
+Deno.test("BehaviorIndex.open: a current index opens and reads while another process writes", () => {
+  using tmp = makeTempIndex();
+  const first = opened(BehaviorIndex.open(tmp.path));
+  first.upsert(WORKSPACE.folder, [entry("a.yaml", "a")]);
+  first.close();
+  const holder = new DatabaseSync(tmp.path);
+  try {
+    holder.exec("BEGIN IMMEDIATE");
+    using index = opened(BehaviorIndex.open(tmp.path, { busyTimeoutMs: 10 }));
+    assertEquals([...index.rowsFor(WORKSPACE).keys()], ["a.yaml"]);
+  } finally {
+    holder.exec("ROLLBACK");
+    holder.close();
+  }
+});
+
+Deno.test("BehaviorIndex: corruption past the header is moved aside by the operation that meets it", () => {
+  using tmp = makeTempIndex();
+  const first = opened(BehaviorIndex.open(tmp.path));
+  first.upsert(
+    WORKSPACE.folder,
+    Array.from({ length: 200 }, (_, i) => entry(`m${i}.yaml`, `m${i}`)),
+  );
+  first.close();
+  corruptPagesAfterHeader(tmp.path);
+
+  const damaged = opened(BehaviorIndex.open(tmp.path));
+  assertEquals(damaged.rowsFor(WORKSPACE).size, 0);
+  assertFalse(damaged.isOpen);
+  assert(Deno.statSync(`${tmp.path}.corrupt`).isFile);
+
+  using rebuilt = opened(BehaviorIndex.open(tmp.path));
+  assertEquals(rebuilt.upsert(WORKSPACE.folder, [entry("a.yaml", "a")]), {
+    written: true,
+  });
+  assertEquals([...rebuilt.rowsFor(WORKSPACE).keys()], ["a.yaml"]);
+});
+
+Deno.test("BehaviorIndex.open: a current version with no table rebuilds", () => {
+  using tmp = makeTempIndex();
+  opened(BehaviorIndex.open(tmp.path)).close();
+  writeRaw(tmp.path, "DROP TABLE behavior_rows;");
+
+  using index = opened(BehaviorIndex.open(tmp.path));
+  assertEquals(index.upsert(WORKSPACE.folder, [entry("a.yaml", "a")]), {
+    written: true,
+  });
+});
+
+Deno.test("BehaviorIndex.open: a non-finite busy timeout falls back to the default", () => {
+  using tmp = makeTempIndex();
+  for (const busyTimeoutMs of [NaN, Infinity]) {
+    opened(BehaviorIndex.open(tmp.path, { busyTimeoutMs })).close();
+  }
+});
+
+Deno.test({
+  name: "BehaviorIndex.open: tightens an existing 0755 directory to 0700",
+  ignore: !POSIX,
+  fn: () => {
+    using tmp = makeTempIndex();
+    Deno.mkdirSync(dirname(tmp.path), { recursive: true });
+    Deno.chmodSync(dirname(tmp.path), 0o755);
+    using _index = opened(BehaviorIndex.open(tmp.path));
+    assertEquals(modeOf(dirname(tmp.path)), 0o700);
+  },
+});
+
+Deno.test("BehaviorIndex: an empty write succeeds without the write lock", () => {
+  using tmp = makeTempIndex();
+  using index = opened(BehaviorIndex.open(tmp.path, { busyTimeoutMs: 10 }));
+  const holder = new DatabaseSync(tmp.path);
+  try {
+    holder.exec("BEGIN IMMEDIATE");
+    assertEquals(index.upsert(WORKSPACE.folder, []), { written: true });
+    assertEquals(index.deleteFiles(WORKSPACE.folder, []), { written: true });
+  } finally {
+    holder.exec("ROLLBACK");
+    holder.close();
+  }
+});
+
+Deno.test("BehaviorIndex.open: another process building the schema reports busy", () => {
+  using tmp = makeTempIndex();
+  Deno.mkdirSync(dirname(tmp.path), { recursive: true });
+  writeRaw(tmp.path, "PRAGMA journal_mode=WAL; CREATE TABLE other (x);");
+  const holder = new DatabaseSync(tmp.path);
+  try {
+    holder.exec("BEGIN IMMEDIATE");
+    assertEquals(BehaviorIndex.open(tmp.path, { busyTimeoutMs: 10 }), {
+      status: "unavailable",
+      reason: "busy",
+    });
+  } finally {
+    holder.exec("ROLLBACK");
+    holder.close();
+  }
+  using index = opened(BehaviorIndex.open(tmp.path));
+  assertEquals(index.upsert(WORKSPACE.folder, [entry("a.yaml", "a")]), {
+    written: true,
+  });
+});
+
+Deno.test({
+  name: "BehaviorIndex.open: only the index directory is made private",
+  ignore: !POSIX,
+  fn: () => {
+    using tmp = makeTempIndex();
+    const dataDir = join(tmp.dir, "fresh-home");
+    const path = behaviorIndexPath(dataDir);
+    using _index = opened(BehaviorIndex.open(path));
+    assertEquals(modeOf(dirname(path)), 0o700);
+    const reference = join(tmp.dir, "reference");
+    Deno.mkdirSync(reference);
+    assertEquals(modeOf(dataDir), modeOf(reference));
+  },
+});
+
+Deno.test({
+  name:
+    "BehaviorIndex.open: a data dir reached through a symlink opens as its target",
+  ignore: !POSIX,
+  fn: () => {
+    using tmp = makeTempIndex();
+    const real = join(tmp.dir, "real-home");
+    const link = join(tmp.dir, "linked-home");
+    Deno.mkdirSync(real);
+    Deno.symlinkSync(real, link, { type: "dir" });
+
+    const first = opened(BehaviorIndex.open(behaviorIndexPath(link)));
+    assertEquals(first.upsert(WORKSPACE.folder, [entry("a.yaml", "a")]), {
+      written: true,
+    });
+    first.close();
+    assert(Deno.lstatSync(behaviorIndexPath(real)).isFile);
+
+    using again = opened(BehaviorIndex.open(behaviorIndexPath(link)));
+    assertEquals([...again.rowsFor(WORKSPACE).keys()], ["a.yaml"]);
+  },
+});
+
+Deno.test({
+  name:
+    "BehaviorIndex.open: an index directory and file reached through symlinks open as their targets",
+  ignore: !POSIX,
+  fn: () => {
+    using tmp = makeTempIndex();
+    const realPath = behaviorIndexPath(join(tmp.dir, "real-home"));
+    const first = opened(BehaviorIndex.open(realPath));
+    first.upsert(WORKSPACE.folder, [entry("a.yaml", "a")]);
+    first.close();
+
+    const viaDir = join(tmp.dir, "dir-home");
+    Deno.mkdirSync(viaDir);
+    Deno.symlinkSync(dirname(realPath), join(viaDir, "behavior-index"), {
+      type: "dir",
+    });
+    const viaFile = behaviorIndexPath(join(tmp.dir, "file-home"));
+    Deno.mkdirSync(dirname(viaFile), { recursive: true });
+    Deno.symlinkSync(realPath, viaFile, { type: "file" });
+
+    for (const path of [behaviorIndexPath(viaDir), viaFile]) {
+      using index = opened(BehaviorIndex.open(path));
+      assertEquals([...index.rowsFor(WORKSPACE).keys()], ["a.yaml"], path);
+    }
+  },
+});
+
+function corruptPagesAfterHeader(path: string): void {
+  const file = Deno.openSync(path, { read: true, write: true });
+  try {
+    const size = file.statSync().size;
+    file.seekSync(4096, Deno.SeekMode.Start);
+    file.writeSync(new Uint8Array(size - 4096).fill(0xa5));
+  } finally {
+    file.close();
+  }
+}
+
+Deno.test({
+  name:
+    "BehaviorIndex: a linked index file healed by an operation is built again where the link points",
+  ignore: !POSIX,
+  fn: () => {
+    using tmp = makeTempIndex();
+    const realPath = behaviorIndexPath(join(tmp.dir, "real-home"));
+    const first = opened(BehaviorIndex.open(realPath));
+    first.upsert(
+      WORKSPACE.folder,
+      Array.from({ length: 200 }, (_, i) => entry(`m${i}.yaml`, `m${i}`)),
+    );
+    first.close();
+    const viaFile = behaviorIndexPath(join(tmp.dir, "file-home"));
+    Deno.mkdirSync(dirname(viaFile), { recursive: true });
+    Deno.symlinkSync(realPath, viaFile, { type: "file" });
+    corruptPagesAfterHeader(realPath);
+
+    const damaged = opened(BehaviorIndex.open(viaFile));
+    assertEquals(damaged.rowsFor(WORKSPACE).size, 0);
+    assertFalse(damaged.isOpen);
+
+    using rebuilt = opened(BehaviorIndex.open(viaFile));
+    assertEquals(rebuilt.upsert(WORKSPACE.folder, [entry("a.yaml", "a")]), {
+      written: true,
+    });
+    assert(Deno.lstatSync(viaFile).isSymlink);
+    assert(Deno.lstatSync(realPath).isFile);
+  },
+});
+
+Deno.test("BehaviorIndex.open: a newer index whose schema does not parse here is left alone", () => {
+  using tmp = makeTempIndex();
+  opened(BehaviorIndex.open(tmp.path)).close();
+  writeRaw(tmp.path, `PRAGMA user_version = ${BEHAVIOR_INDEX_VERSION + 1};`);
+  const bytes = Deno.readFileSync(tmp.path);
+  const at = new TextDecoder("latin1").decode(bytes).indexOf(
+    "CREATE TABLE behavior_rows",
+  );
+  assert(at >= 0);
+  bytes.set(new TextEncoder().encode("CREATE TABLX"), at);
+  Deno.writeFileSync(tmp.path, bytes);
+
+  assertEquals(BehaviorIndex.open(tmp.path), {
+    status: "unavailable",
+    reason: "newer",
+  });
+  assertEquals(Deno.readFileSync(tmp.path), bytes);
+  assertFalse(
+    [...Deno.readDirSync(dirname(tmp.path))].some((e) =>
+      e.name.includes(".corrupt")
+    ),
+  );
+});
+
+Deno.test("BehaviorIndex.upsert: replaces the row under the same key", () => {
+  using tmp = makeTempIndex();
+  using index = opened(BehaviorIndex.open(tmp.path));
+  index.upsert(WORKSPACE.folder, [entry("a.yaml", "old", 1)]);
+  const newer = entry("a.yaml", "new", 2);
+  index.upsert(WORKSPACE.folder, [newer]);
+
+  const rows = index.rowsFor(WORKSPACE);
+  assertEquals(rows.size, 1);
+  assertEquals(rows.get("a.yaml")!.summary.name, "new");
+  assert(
+    fingerprintMatches(rows.get("a.yaml")!.fingerprint, newer.fingerprint),
+  );
+  assertFalse(
+    fingerprintMatches(rows.get("a.yaml")!.fingerprint, fingerprint(1)),
+  );
+});
+
+Deno.test("BehaviorIndex.deleteFiles: removes only the named files of that workspace", () => {
+  using tmp = makeTempIndex();
+  using index = opened(BehaviorIndex.open(tmp.path));
+  index.upsert(WORKSPACE.folder, [entry("a.yaml", "a"), entry("b.yaml", "b")]);
+  index.upsert(OTHER.folder, [entry("a.yaml", "a")]);
+
+  assertEquals(index.deleteFiles(WORKSPACE.folder, ["a.yaml"]), {
+    written: true,
+  });
+  assertEquals([...index.rowsFor(WORKSPACE).keys()], ["b.yaml"]);
+  assertEquals([...index.rowsFor(OTHER).keys()], ["a.yaml"]);
+});
+
+Deno.test("BehaviorIndex.deleteWorkspace: removes only that workspace's rows", () => {
+  using tmp = makeTempIndex();
+  using index = opened(BehaviorIndex.open(tmp.path));
+  index.upsert(WORKSPACE.folder, [entry("a.yaml", "a")]);
+  index.upsert(OTHER.folder, [entry("b.yaml", "b")]);
+  assertEquals(index.workspaceFolders(), [OTHER.folder, WORKSPACE.folder]);
+
+  assertEquals(index.deleteWorkspace(WORKSPACE.folder), { written: true });
+  assertEquals(index.workspaceFolders(), [OTHER.folder]);
+  assertEquals(index.rowsFor(WORKSPACE).size, 0);
+  assertEquals(index.rowsFor(OTHER).size, 1);
+});
+
+Deno.test("BehaviorIndex.rowsFor: leaves out a row whose summary does not parse", () => {
+  using tmp = makeTempIndex();
+  using index = opened(BehaviorIndex.open(tmp.path));
+  index.upsert(WORKSPACE.folder, [entry("good.yaml", "good")]);
+  writeRaw(
+    tmp.path,
+    `INSERT INTO behavior_rows VALUES
+       ('"${WORKSPACE.folder}"', '"bad.yaml"', '{}', '{"id": 1}'),
+       ('"${WORKSPACE.folder}"', '"junk.yaml"', 'not json', 'not json'),
+       ('"${WORKSPACE.folder}"', 'unquoted.yaml', '{}', '{}');`,
+  );
+  assertEquals([...index.rowsFor(WORKSPACE).keys()], ["good.yaml"]);
+});
+
+Deno.test("BehaviorIndex.rowsFor: attaches the caller's workspace, not the stored one", () => {
+  using tmp = makeTempIndex();
+  using index = opened(BehaviorIndex.open(tmp.path));
+  index.upsert(WORKSPACE.folder, [entry("a.yaml", "a")]);
+
+  const renamed = { name: "infrastructure", folder: WORKSPACE.folder };
+  const row = index.rowsFor(renamed).get("a.yaml")!;
+  assertEquals(row.summary.workspace, renamed);
+});
+
+Deno.test("BehaviorIndex: every operation on a closed index answers a miss", () => {
+  using tmp = makeTempIndex();
+  const index = opened(BehaviorIndex.open(tmp.path));
+  index.upsert(WORKSPACE.folder, [entry("a.yaml", "a")]);
+  index.close();
+
+  assertFalse(index.isOpen);
+  assertEquals(index.rowsFor(WORKSPACE).size, 0);
+  assertEquals(index.workspaceFolders(), []);
+  const closed = { written: false, reason: "closed" } as const;
+  assertEquals(index.upsert(WORKSPACE.folder, [entry("b.yaml", "b")]), closed);
+  assertEquals(index.deleteFiles(WORKSPACE.folder, ["a.yaml"]), closed);
+  assertEquals(index.deleteWorkspace(WORKSPACE.folder), closed);
+});
+
+Deno.test("BehaviorIndex.upsert: a write blocked by another writer is dropped, then succeeds", () => {
+  using tmp = makeTempIndex();
+  using index = opened(BehaviorIndex.open(tmp.path, { busyTimeoutMs: 10 }));
+  const holder = new DatabaseSync(tmp.path);
+  try {
+    holder.exec("BEGIN IMMEDIATE");
+    const blocked = entry("a.yaml", "a");
+    assertEquals(index.upsert(WORKSPACE.folder, [blocked]), {
+      written: false,
+      reason: "busy",
+    });
+    assertEquals(index.rowsFor(WORKSPACE).size, 0);
+
+    holder.exec("COMMIT");
+    assertEquals(index.upsert(WORKSPACE.folder, [blocked]), { written: true });
+    assertEquals(index.rowsFor(WORKSPACE).size, 1);
+  } finally {
+    holder.close();
+  }
+});

@@ -50,7 +50,7 @@ import {
   parseProcessIdentity,
   type ProcessIdentity,
 } from "../../domain/datastore_v3/process_liveness.ts";
-import { useWalJournal } from "./sqlite_wal.ts";
+import { useWalJournal } from "../persistence/sqlite_wal.ts";
 import { withSyncSpan } from "../tracing/tracer.ts";
 
 export const COMMIT_OUTBOX_SCHEMA_NEWER_CODE =
