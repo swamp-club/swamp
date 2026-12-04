@@ -129,7 +129,7 @@ export async function planFloorCarry(
   return { carried: carried.sort(order), dropped: dropped.sort(order) };
 }
 
-/** any moved version's, renamed and renumbered: removed in the same commit, its other fields never surface */
+/** a moved version's, renamed and renumbered; removed in the same commit */
 export async function placeholderMetadata(
   v2Root: string,
   floor: NameFloor,

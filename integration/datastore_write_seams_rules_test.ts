@@ -546,8 +546,7 @@ const PINNED_REPO_CONSTRUCTIONS: readonly string[] = [
 ];
 
 const PINNED_UNHOOKED_WRITERS: readonly string[] = [
-  // the migration verifier reads a v2 datastore through its own repositories
-  // and writes nothing; the test fixture writes a v2 store with no unit
+  // the migration readers pinned in PINNED_REPO_CONSTRUCTIONS
   "src/infrastructure/datastore_v3/migration/migration_verify.ts: verifyMigration: FileSystemUnifiedDataRepository",
   "src/infrastructure/datastore_v3/migration/v2_records_enumerator.ts: recordsOf: YamlDefinitionRepository",
   "src/infrastructure/datastore_v3/migration/v2_records_enumerator.ts: recordsOf: YamlEvaluatedDefinitionRepository",

@@ -17,9 +17,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-// Times verifyMigration on a synthetic v2 store of NAMES x VERSIONS versions,
-// its manifest and a v3 log built from it.
-
 import { join } from "@std/path";
 import { stringify as stringifyYaml } from "@std/yaml";
 import { createHash } from "node:crypto";
