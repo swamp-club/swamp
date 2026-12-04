@@ -558,3 +558,33 @@ Deno.test("migration runner: a rehearsal refuses when the target's disk is short
     assertEquals(await exists(`${setup.targetPath}.migrate-v3-staging`), false);
   });
 });
+
+Deno.test("migration runner: a version floor the migration cannot carry refuses the cut-over unless accepted", async () => {
+  await withRepo(async (store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    const setup = setupFor("run-1", "v3");
+    // a model that holds no data any more: nothing to build a placeholder from
+    const empty = join(
+      store.datastoreRoot,
+      "data/test/fixture/9c0d1e2f-3a4b-4c5d-8e6f-7a8b9c0d1e2f",
+    );
+    await Deno.mkdir(empty, { recursive: true });
+    await Deno.writeTextFile(join(empty, "gone..version-floor"), "9\n");
+    await rehearseMigration(setup, { signal });
+    const before = await datastoreBlock(store.repoDir);
+    await assertRejects(
+      () => cutOverMigration(setup, { signal, scan: noOthers }),
+      Error,
+      "--accept-dropped-floors",
+    );
+    assertEquals(await datastoreBlock(store.repoDir), before);
+    assertEquals(await exists(setup.targetPath), false);
+    const cut = await cutOverMigration(setup, {
+      signal,
+      scan: noOthers,
+      acceptDroppedFloors: true,
+    });
+    assertEquals(cut.versions > 0, true);
+    assertEquals((await datastoreBlock(store.repoDir))?.format, 3);
+  });
+});
