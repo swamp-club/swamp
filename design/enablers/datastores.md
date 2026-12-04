@@ -6898,8 +6898,10 @@ with the change v3's own repository would make. What stays in the checkout,
 where v3 reads it too: secrets, bundles, run logs, the run tracker, repo-local
 stream directories, pulled extensions and caches. A name at the datastore root
 that no rule covers refuses (`classifyV2RootName` in `v2_manifest.ts`, shared
-by the walk and the verifier). Version floors are not carried; commit times are
-the migration's. Run records live in `.swamp/migrate-v3/<run>/`.
+by the walk and the verifier). v2's version floors become v3 high-water marks,
+so v3 never reuses a deleted version number; a floor in a model that holds no
+data cannot be carried, the rehearsal lists it, and the cut-over refuses until
+`--accept-dropped-floors`. Commit times are the migration's. Run records live in `.swamp/migrate-v3/<run>/`.
 
 The verifier reads v2 only through its own repositories and v3 only through its
 commit log and chunk store; a rehearsal also materialises a fresh read model

@@ -41,6 +41,8 @@ export interface MigrateV3RehearseData {
   readonly counts: MigrateV3Counts;
   /** every v2 file left where it is, with its reason */
   readonly excluded: readonly MigrateV3Excluded[];
+  /** floors the cut-over refuses on unless --accept-dropped-floors */
+  readonly droppedFloors: readonly string[];
   readonly refusals: readonly string[];
   readonly versions: number;
   readonly records: number;

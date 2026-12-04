@@ -20,7 +20,7 @@
 import { dirname } from "@std/path";
 import { exists } from "@std/fs";
 
-/** v3's copy measured about twice v2's bytes, and a rehearsal's compare once more */
+/** v3 needs about two copies of v2's bytes; a rehearsal's compare adds one more */
 export const SPACE_FACTOR = 3;
 const DF_TIMEOUT_MS = 10_000;
 

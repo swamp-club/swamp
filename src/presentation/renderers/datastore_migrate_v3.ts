@@ -165,6 +165,13 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
               logger
                 .warn`Cut-over refuses until these ${data.refusals.length} records are resolved`;
             }
+            for (const floor of data.droppedFloors.slice(0, 20)) {
+              logger.warn`Version floor cannot be carried: ${floor}`;
+            }
+            if (data.droppedFloors.length > 0) {
+              logger
+                .warn`Cut-over refuses on these ${data.droppedFloors.length} floors unless --accept-dropped-floors: v3 could then reuse their deleted version numbers`;
+            }
             break;
           }
           case "cutover":

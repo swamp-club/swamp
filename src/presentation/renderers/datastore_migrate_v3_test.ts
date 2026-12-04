@@ -84,6 +84,7 @@ const rehearsal = (refusals: string[]): MigrateV3Data => ({
   targetPath: "/repo/.swamp-v3",
   counts: COUNTS,
   excluded: [],
+  droppedFloors: [],
   refusals,
   versions: 3,
   records: 7,

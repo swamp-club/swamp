@@ -570,7 +570,8 @@ Deno.test("migration runner: a version floor the migration cannot carry refuses 
     );
     await Deno.mkdir(empty, { recursive: true });
     await Deno.writeTextFile(join(empty, "gone..version-floor"), "9\n");
-    await rehearseMigration(setup, { signal });
+    const rehearsal = await rehearseMigration(setup, { signal });
+    assertEquals(rehearsal.droppedFloors.length, 1);
     const before = await datastoreBlock(store.repoDir);
     await assertRejects(
       () => cutOverMigration(setup, { signal, scan: noOthers }),
@@ -586,5 +587,24 @@ Deno.test("migration runner: a version floor the migration cannot carry refuses 
     });
     assertEquals(cut.versions > 0, true);
     assertEquals((await datastoreBlock(store.repoDir))?.format, 3);
+  });
+});
+
+Deno.test("migration runner: a repeat rehearsal frees its old staging copy before checking disk space", async () => {
+  await withRepo(async (_store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    const setup = setupFor("run-1", "v3");
+    await rehearseMigration(setup, { signal });
+    const staging = `${setup.targetPath}.migrate-v3-staging`;
+    assertEquals(await exists(staging), true);
+    let stagingAtCheck: boolean | undefined;
+    await rehearseMigration(setup, {
+      signal,
+      freeBytes: async () => {
+        stagingAtCheck = await exists(staging);
+        return Number.MAX_SAFE_INTEGER;
+      },
+    });
+    assertEquals(stagingAtCheck, false);
   });
 });

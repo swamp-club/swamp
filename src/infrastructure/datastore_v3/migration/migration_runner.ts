@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { dirname, join, resolve, SEPARATOR } from "@std/path";
-import { refuseDroppedFloors } from "./version_floors.ts";
+import { planFloorCarry, refuseDroppedFloors } from "./version_floors.ts";
 import { exists } from "@std/fs";
 import { markErrorPaths, UserError } from "../../../domain/errors.ts";
 import { DEFAULT_DATASTORE_SUBDIRS } from "../../../domain/datastore/datastore_config.ts";
@@ -154,6 +154,8 @@ function excludedOf(manifest: V2Manifest): ExcludedPath[] {
 
 export interface RehearsalReport {
   readonly runId: string;
+  /** floors the cut-over refuses on unless --accept-dropped-floors */
+  readonly droppedFloors: readonly string[];
   readonly counts: V2ManifestCounts;
   readonly excluded: readonly ExcludedPath[];
   readonly refusals: readonly string[];
@@ -527,6 +529,11 @@ export async function rehearseMigration(
     signal: options.signal,
   });
   const walkMs = performance.now() - walkStarted;
+  // a previous rehearsal's staging copy is rebuilt from scratch, so its space
+  // is freed before the check rather than counted against it
+  await Deno.remove(stagingDir, { recursive: true }).catch((error) => {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  });
   const movedBytes = walk.manifest.moved().reduce(
     (sum, entry) => sum + entry.fingerprint.size,
     0,
@@ -543,6 +550,10 @@ export async function rehearseMigration(
       } MB it moves). Free space and run rehearse again.`,
     );
   }
+  const droppedFloors = (await planFloorCarry(setup.v2Root, walk.manifest))
+    .dropped.map((floor) =>
+      `${floor.type}/${floor.modelId}/${floor.name}: next version above ${floor.highWater}`
+    );
   const refusals = walk.manifest.refusals().map((entry) =>
     `${entry.path}: ${entry.excluded!.reason}${
       entry.excluded!.detail ? ` (${entry.excluded!.detail})` : ""
@@ -577,6 +588,7 @@ export async function rehearseMigration(
     runId: setup.runId,
     counts: walk.manifest.counts(),
     excluded: excludedOf(walk.manifest),
+    droppedFloors,
     refusals,
     versions: built.versions,
     records: built.records,

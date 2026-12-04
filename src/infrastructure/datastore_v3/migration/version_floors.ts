@@ -40,7 +40,6 @@ export interface NameFloor {
   readonly name: string;
   /** v2's floor file, or the highest version directory, whichever is higher */
   readonly highWater: number;
-  /** the floor file's path, when there is one */
   readonly floorPath?: string;
   /** a moved version's metadata the placeholder is made from */
   readonly metadataPath?: string;
