@@ -20,6 +20,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { assert, assertEquals } from "@std/assert";
 import { dirname, join } from "@std/path";
+import { waitFor } from "@swamp-club/swamp-testing";
 import type { BehaviorWorkspace } from "../../domain/models/behavior_summary.ts";
 import type { WorkspaceBehaviors } from "../../domain/models/workspace_behavior_source.ts";
 import { BehaviorIndex, behaviorIndexPath } from "./behavior_index.ts";
@@ -123,10 +124,14 @@ function live(
   }).summaries(workspace);
 }
 
-function indexedFiles(dataDir: string, folder: string): string[] {
+function indexed(dataDir: string): BehaviorIndex {
   const opened = BehaviorIndex.open(behaviorIndexPath(dataDir));
   assert(opened.status === "open", JSON.stringify(opened));
-  using index = opened.index;
+  return opened.index;
+}
+
+function indexedFiles(dataDir: string, folder: string): string[] {
+  using index = indexed(dataDir);
   return [...index.rowsFor({ name: "x", folder }).keys()].sort();
 }
 
@@ -390,31 +395,116 @@ Deno.test("IndexedBehaviorSource: a write blocked by another process is dropped 
   });
 });
 
-Deno.test("IndexedBehaviorSource: forgetUnregistered deletes rows of unregistered and vanished workspaces and keeps registered ones", async () => {
+Deno.test("IndexedBehaviorSource: forgetUnregistered deletes rows of unregistered workspaces without touching registered folders", async () => {
   await withTempDir(async (dir) => {
     const dataDir = join(dir, "data");
     const kept = join(dir, "kept");
     const removed = join(dir, "removed");
-    const vanished = join(dir, "vanished");
-    for (const repo of [kept, removed, vanished]) {
+    for (const repo of [kept, removed]) {
       await makeRepo(repo, { "web.yaml": definitionYaml("web") });
     }
     const { source } = harness(dataDir);
     using _ = source;
-    for (const folder of [kept, removed, vanished]) {
+    for (const folder of [kept, removed]) {
       await source.summaries({ name: "w", folder });
     }
-    await Deno.remove(vanished, { recursive: true });
+    // a folder it had to resolve would now read as gone
+    await Deno.rename(kept, join(dir, "moved"));
 
-    await source.forgetUnregistered([
-      { name: "kept", folder: kept },
-      { name: "vanished", folder: vanished },
-    ]);
+    source.forgetUnregistered([{ name: "kept", folder: kept }]);
 
-    const opened = BehaviorIndex.open(behaviorIndexPath(dataDir));
-    assert(opened.status === "open");
-    using index = opened.index;
+    using index = indexed(dataDir);
     assertEquals(index.workspaceFolders(), [kept]);
+  });
+});
+
+Deno.test({
+  name:
+    "IndexedBehaviorSource: forgetUnregistered keeps a workspace registered through a link that this source resolved",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withTempDir(async (dir) => {
+      const dataDir = join(dir, "data");
+      const real = join(dir, "real");
+      const linked = join(dir, "linked");
+      await makeRepo(real, { "web.yaml": definitionYaml("web") });
+      await Deno.symlink(real, linked, { type: "dir" });
+      const { source } = harness(dataDir);
+      using _ = source;
+      await source.summaries({ name: "w", folder: linked });
+
+      source.forgetUnregistered([{ name: "w", folder: linked }]);
+
+      using index = indexed(dataDir);
+      assertEquals(index.workspaceFolders(), [real]);
+    });
+  },
+});
+
+Deno.test("IndexedBehaviorSource: a workspace found missing loses its rows", async () => {
+  await withTempDir(async (dir) => {
+    const repo = join(dir, "infra");
+    const dataDir = join(dir, "data");
+    await makeRepo(repo, { "web.yaml": definitionYaml("web") });
+    const workspace = { name: "infra", folder: repo };
+    await searchOnce(dataDir, workspace);
+
+    await Deno.remove(repo, { recursive: true });
+    const { result } = await searchOnce(dataDir, workspace);
+
+    assertEquals(result.kind, "skipped");
+    assertEquals(indexedFiles(dataDir, repo), []);
+  });
+});
+
+Deno.test("IndexedBehaviorSource: a scan whose index was healed and reopened meanwhile writes its hits to the fresh file too", async () => {
+  await withTempDir(async (dir) => {
+    const dataDir = join(dir, "data");
+    const first = join(dir, "first");
+    const second = join(dir, "second");
+    await makeRepo(first, {
+      "web.yaml": definitionYaml("web"),
+      "db.yaml": definitionYaml("db"),
+    });
+    await makeRepo(second, { "api.yaml": definitionYaml("api") });
+    await searchOnce(dataDir, { name: "first", folder: first });
+    const edited = modelPath(first, "web.yaml");
+    await Deno.writeTextFile(edited, definitionYaml("web-renamed"));
+
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => release = resolve);
+    let held = false;
+    const source = new IndexedBehaviorSource({
+      indexPath: behaviorIndexPath(dataDir),
+      now: settledClock,
+      readDefinition: async (file, boundary, maxBytes) => {
+        if (file.path === edited) {
+          held = true;
+          await gate;
+        }
+        return await readListedDefinition(file, boundary, maxBytes);
+      },
+    });
+    using _ = source;
+    const firstScan = source.summaries({ name: "first", folder: first });
+    await waitFor(() => held, "the edited file's read to start");
+    const other = new DatabaseSync(
+      await Deno.realPath(behaviorIndexPath(dataDir)),
+    );
+    try {
+      other.exec("PRAGMA user_version = 1");
+    } finally {
+      other.close();
+    }
+    await source.summaries({ name: "second", folder: second });
+    release();
+    const result = await firstScan;
+
+    assertEquals(names(result), ["db", "web-renamed"]);
+    assertEquals(indexedFiles(dataDir, first), [
+      join("models", "command", "shell", "db.yaml"),
+      join("models", "command", "shell", "web.yaml"),
+    ]);
   });
 });
 
@@ -429,7 +519,7 @@ Deno.test("IndexedBehaviorSource: after dispose it searches live and forgets not
     source[Symbol.dispose]();
 
     const result = await source.summaries(workspace);
-    await source.forgetUnregistered([]);
+    source.forgetUnregistered([]);
 
     assertEquals(reads.length, 1);
     assertEquals(result, await live(workspace));

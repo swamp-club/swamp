@@ -110,10 +110,10 @@ export interface CrossWorkspaceSearchDeps {
   readonly scanTimeoutMs: number;
   /** knows only this process's types, so another workspace's internal extension type is shown */
   readonly isInternalType?: (type: string) => boolean;
-  /** drops what a source caches for workspaces no longer registered; never changes results */
+  /** drops what a source caches for workspaces no longer registered; must do no I/O, and never changes results */
   readonly forgetUnregistered?: (
     registered: readonly BehaviorWorkspace[],
-  ) => Promise<void>;
+  ) => void;
 }
 
 /** dispose it to close the behavior index */
@@ -232,32 +232,24 @@ async function scanWithTimeout(
   }
 }
 
-/** bounded like a scan, and a failure only leaves cached rows behind */
-async function forgetUnregistered(
+/** a failure only leaves cached rows behind */
+function forgetUnregistered(
   ctx: LibSwampContext,
   deps: CrossWorkspaceSearchDeps,
   registry: WorkspaceRegistry,
-): Promise<void> {
-  const forget = deps.forgetUnregistered;
-  if (forget === undefined) return;
-  const registered = registry.list().map((entry) => ({
-    name: entry.name,
-    folder: entry.path,
-  }));
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timedOut = new Promise<void>((resolve) => {
-    timer = setTimeout(resolve, deps.scanTimeoutMs);
-  });
-  const forgetting = Promise.resolve().then(() => forget(registered));
+): void {
+  if (deps.forgetUnregistered === undefined) return;
   try {
-    await Promise.race([forgetting, timedOut]);
+    deps.forgetUnregistered(
+      registry.list().map((entry) => ({
+        name: entry.name,
+        folder: entry.path,
+      })),
+    );
   } catch (error) {
     ctx.logger.debug`Forgetting unregistered workspaces failed: ${
       String(error)
     }`;
-  } finally {
-    clearTimeout(timer);
-    forgetting.catch(() => {});
   }
 }
 
@@ -391,7 +383,7 @@ export async function* crossWorkspaceBehaviorSearch(
         await Promise.allSettled(inFlight.values());
       }
 
-      if (!ctx.signal.aborted) await forgetUnregistered(ctx, deps, registry);
+      if (!ctx.signal.aborted) forgetUnregistered(ctx, deps, registry);
       if (ctx.signal.aborted) {
         yield { kind: "error" as const, error: cancelled() };
         return;

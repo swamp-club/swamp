@@ -633,7 +633,6 @@ Deno.test("crossWorkspaceBehaviorSearch: forgetUnregistered gets every registere
     deps(new FakeRegistry([entry("a"), entry("b")]), immediate(["web"]), {
       forgetUnregistered: (registered) => {
         forgotten.push([...registered]);
-        return Promise.resolve();
       },
     }),
     { workspaces: ["a"] },
@@ -645,29 +644,12 @@ Deno.test("crossWorkspaceBehaviorSearch: forgetUnregistered gets every registere
   ]]);
 });
 
-Deno.test("crossWorkspaceBehaviorSearch: a forgetUnregistered that rejects or throws never fails the search", async () => {
-  for (
-    const forget of [
-      () => Promise.reject(new Error("index gone")),
-      () => {
-        throw new Error("index gone");
-      },
-    ]
-  ) {
-    const events = await search(
-      deps(new FakeRegistry([entry("a")]), immediate(["web"]), {
-        forgetUnregistered: forget,
-      }),
-    );
-    assertEquals(completedOf(events).results.map((r) => r.name), ["web"]);
-  }
-});
-
-Deno.test("crossWorkspaceBehaviorSearch: a forgetUnregistered that never settles is abandoned after the scan timeout", async () => {
+Deno.test("crossWorkspaceBehaviorSearch: a forgetUnregistered that throws never fails the search", async () => {
   const events = await search(
     deps(new FakeRegistry([entry("a")]), immediate(["web"]), {
-      scanTimeoutMs: 10,
-      forgetUnregistered: () => new Promise<void>(() => {}),
+      forgetUnregistered: () => {
+        throw new Error("index gone");
+      },
     }),
   );
   assertEquals(completedOf(events).results.map((r) => r.name), ["web"]);
@@ -684,7 +666,6 @@ Deno.test("crossWorkspaceBehaviorSearch: a cancelled search does not call forget
     deps(new FakeRegistry([entry("a")]), source, {
       forgetUnregistered: () => {
         calls++;
-        return Promise.resolve();
       },
     }),
     {},

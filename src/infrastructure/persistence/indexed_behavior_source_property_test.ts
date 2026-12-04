@@ -169,9 +169,7 @@ function pathOf(repos: readonly string[], at: FileSpec): string {
   );
 }
 
-// in-place writes can land in one millisecond at one size, which only the
-// racy-stat window guards; the tests turn that window off with their clock,
-// so each write gets a distinct mtime instead
+// the settled clock turns off the racy-stat window, so each write gets its own mtime
 let writes = 0;
 const MTIME_BASE_MS = Date.now() - 1_000_000_000;
 

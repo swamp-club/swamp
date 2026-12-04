@@ -392,10 +392,11 @@ export function listedFileOutcome(
 export function liveFileReader(
   scanned: BehaviorWorkspace,
   maxFileBytes: number,
+  read: typeof readListedDefinition = readListedDefinition,
 ): ListedFileReader {
   return async (file) =>
     listedFileOutcome(
-      await readListedDefinition(file, scanned.folder, maxFileBytes),
+      await read(file, scanned.folder, maxFileBytes),
       scanned,
     );
 }
@@ -406,11 +407,7 @@ export interface WorkspaceScan {
   readonly realFolder?: string;
 }
 
-/**
- * The live scan's walk, limits and per-file rules, with each listed file
- * answered by the reader readerFor gives for the workspace's real folder.
- * Never throws.
- */
+/** the live scan's walk, limits and per-file rules around any reader; never throws */
 export async function scanWorkspace(
   workspace: BehaviorWorkspace,
   limits: DefinitionScanLimits,

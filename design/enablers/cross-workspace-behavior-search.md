@@ -440,9 +440,12 @@ create the index at once.
    bytes were read. Broken and empty files get no row and are read every time.
 4. Rows of workspaces that are no longer registered are never returned, and the
    search deletes them. After its scans the search hands every registered
-   workspace, not only the chosen ones, to `forgetUnregistered`, which deletes
-   the rows of any other folder, including one whose folder is gone. A
-   workspace that is scanned but skipped keeps no rows.
+   workspace, not only the chosen ones, to `forgetUnregistered`. It keeps the
+   rows of a folder a registered path names, or that this search resolved a
+   registered path to, and deletes the rest. It touches no folder, so a
+   registered workspace on a hung mount cannot stall a search that did not
+   choose it. A chosen workspace that is skipped, or found missing, keeps no
+   rows.
 
 A file that resolves anywhere but its listed path, which is a link or a folder
 above it swapped for one, is always read and never stored, so a retargeted link
@@ -454,8 +457,8 @@ needs a new stored-form version.
 
 A failed index write never fails the search. When the index can't be opened,
 the search runs the live scan. When an operation heals a corrupt file, the
-source reopens the index once per search and writes that workspace's rows to
-the fresh file.
+source reopens the index once per search and writes every row the scan
+checked, hits included, to the fresh file.
 
 ### Text matching with FTS5
 
@@ -607,6 +610,11 @@ adversarial test for an oversized imported repo.
 - The index lives in the data dir and the registry in the config dir. Two
   config dirs sharing one data dir delete each other's rows as unregistered,
   which costs only parsing those files again.
+- A workspace registered through a link keeps its rows only through searches
+  that choose it, since only a scan resolves the link. A search that leaves it
+  out deletes them, and the next search that includes it parses its files
+  again. A gone folder that no search chooses keeps its rows, which are never
+  returned.
 - Managed-config workspaces are skipped. Reading a filesystem datastore's config
   folder from `.swamp.yaml`, without the resolver, could be added later behind
   the same port.
