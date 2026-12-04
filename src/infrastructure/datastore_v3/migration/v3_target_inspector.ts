@@ -49,9 +49,11 @@ export async function* v3PartitionsOf(
       }
       const versions = new Map<string, readonly number[]>();
       const latest = new Map<string, number | undefined>();
+      const highWater = new Map<string, number>();
       for (const name of state.dataNames()) {
         versions.set(name, state.versions(name));
         latest.set(name, state.latest(name));
+        highWater.set(name, state.highWater(name));
       }
       // the migration writes a fresh log, so every commit from the first is
       // there to read; a compacted partition throws rather than compare less
@@ -73,7 +75,14 @@ export async function* v3PartitionsOf(
         if (page.length < PAGE) break;
         from = page[page.length - 1].commit.seq + 1;
       }
-      yield { partition: key.toString(), records, versions, latest, catalog };
+      yield {
+        partition: key.toString(),
+        records,
+        versions,
+        latest,
+        highWater,
+        catalog,
+      };
     }
     after = keys[keys.length - 1].toString();
   }

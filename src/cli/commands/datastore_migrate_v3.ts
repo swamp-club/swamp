@@ -146,6 +146,12 @@ function migrateCommand(action: MigrateV3Action) {
       { required: true },
     );
   }
+  if (action === "cutover") {
+    command = command.option(
+      "--accept-dropped-floors",
+      "Cut over even though some deleted version numbers cannot be held back on v3, so a new version may reuse one",
+    );
+  }
   return command
     .example(
       `${action[0].toUpperCase()}${action.slice(1)} the migration`,
@@ -170,7 +176,11 @@ function migrateCommand(action: MigrateV3Action) {
           const report = await rehearseMigration(setup!, { signal });
           return { ...report, targetPath: setup!.targetPath };
         },
-        cutover: (signal) => cutOverMigration(setup!, { signal }),
+        cutover: (signal) =>
+          cutOverMigration(setup!, {
+            signal,
+            acceptDroppedFloors: options.acceptDroppedFloors === true,
+          }),
         verify: async (signal) => {
           const result = await verifySwitchedMigration(repoDir, runId, signal);
           verdict = {

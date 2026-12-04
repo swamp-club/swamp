@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { dirname, join, resolve, SEPARATOR } from "@std/path";
+import { refuseDroppedFloors } from "./version_floors.ts";
 import { exists } from "@std/fs";
 import { markErrorPaths, UserError } from "../../../domain/errors.ts";
 import { DEFAULT_DATASTORE_SUBDIRS } from "../../../domain/datastore/datastore_config.ts";
@@ -738,6 +739,8 @@ export async function cutOverMigration(
     readonly signal: AbortSignal;
     readonly scan?: typeof scanForOtherSwampProcesses;
     readonly stopAfterForTesting?: CutoverStep;
+    /** cut over though some version floors cannot be carried to v3 */
+    readonly acceptDroppedFloors?: boolean;
   },
 ): Promise<CutoverReport> {
   assertRunId(setup.runId);
@@ -809,6 +812,11 @@ export async function cutOverMigration(
         ),
       );
     }
+    await refuseDroppedFloors(
+      setup.v2Root,
+      freeze,
+      options.acceptDroppedFloors === true,
+    );
     await writeManifest(setup.repoDir, setup.runId, FREEZE_MANIFEST, freeze);
     const delta = rehearsal.delta(freeze);
     const { built: builtTarget, control } = await buildAndVerify(

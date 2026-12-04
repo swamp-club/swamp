@@ -23,6 +23,8 @@ import { parse as parseYaml } from "@std/yaml";
 import { ChunkStore } from "../../../domain/datastore_v3/chunk_store.ts";
 import type { TypedChange } from "../../../domain/datastore_v3/commit_log_unit_of_work.ts";
 import { ModelChanges } from "../../../domain/datastore_v3/repository_changes.ts";
+import { dataVersionOp } from "../../../domain/datastore_v3/op.ts";
+import { placeholderMetadata, planFloorCarry } from "./version_floors.ts";
 import {
   changeForTarget,
   v2RecordTarget,
@@ -54,6 +56,8 @@ export interface BuiltV3Target {
   readonly versions: number;
   /** non-data records: outputs, runs, evaluated records, config, lockfile */
   readonly records: number;
+  /** names whose high-water mark was raised to v2's next-version floor */
+  readonly floorsCarried: number;
 }
 
 export class MigrationBuildError extends Error {
@@ -220,6 +224,7 @@ export async function buildV3Target(
   };
   let versions = 0;
   let records = 0;
+  let floorsCarried = 0;
   try {
     for (const names of byModel.values()) {
       input.signal.throwIfAborted();
@@ -234,6 +239,29 @@ export async function buildV3Target(
       }
       await flush();
     }
+    // a placeholder version at the floor, recorded and removed in one commit,
+    // leaves the name's high-water mark there and the number never reissued
+    const floors = await planFloorCarry(input.v2Root, input.manifest);
+    for (const floor of floors.carried) {
+      input.signal.throwIfAborted();
+      const changes = new ModelChanges(
+        ModelType.create(floor.type),
+        floor.modelId,
+      );
+      const metadata = await placeholderMetadata(input.v2Root, floor);
+      await add([
+        {
+          partition: changes.partition,
+          op: dataVersionOp({
+            key: changes.dataKey(floor.name, floor.highWater, "metadata.yaml"),
+            metadata,
+          }),
+        },
+        ...changes.removeVersion("data.delete", floor.name, floor.highWater),
+      ]);
+      floorsCarried++;
+    }
+    await flush();
     for (const entries of others.values()) {
       input.signal.throwIfAborted();
       for (const entry of entries) {
@@ -266,5 +294,6 @@ export async function buildV3Target(
     ]).size,
     versions,
     records,
+    floorsCarried,
   };
 }

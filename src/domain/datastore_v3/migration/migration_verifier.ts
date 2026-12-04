@@ -76,12 +76,22 @@ export type V2RecordView =
     readonly shadowedBy: string;
   };
 
+/** a v2 floor file: no new version of the name may be numbered at or below it */
+export interface V2FloorView {
+  readonly path: string;
+  readonly partition: string;
+  readonly name: string;
+  readonly floor: number;
+}
+
 /** one v3 partition as the built commit log holds it */
 export interface V3PartitionView {
   readonly partition: string;
   readonly records: ReadonlyMap<string, string>;
   readonly versions: ReadonlyMap<string, readonly number[]>;
   readonly latest: ReadonlyMap<string, number | undefined>;
+  /** each name's high-water mark: no version at or below it is given out */
+  readonly highWater?: ReadonlyMap<string, number>;
   /** a data-version op's metadata, keyed by `${name}\0${version}` */
   readonly catalog: ReadonlyMap<
     string,
@@ -98,6 +108,10 @@ export interface MigrationVerifierPorts {
   v3Partitions(signal: AbortSignal): AsyncIterable<V3PartitionView>;
   /** non-data records through their own repositories, if checked */
   v2Records?(signal: AbortSignal): AsyncIterable<V2RecordView>;
+  /** v2's version floor files, read for themselves, if checked */
+  v2Floors?(signal: AbortSignal): AsyncIterable<V2FloorView>;
+  /** the v3 partition a model's data lives in, for names nothing moved */
+  partitionOfModel?(type: string, modelId: string): string;
   /** the target's control plane keys, which the cut-over copies, not commits */
   v3ControlPlane?(signal: AbortSignal): AsyncIterable<V3ControlPlaneKey>;
 }
@@ -116,7 +130,8 @@ export type MigrationCheck =
   | "v2_enumeration"
   | "commit"
   | "catalog"
-  | "materialised";
+  | "materialised"
+  | "version_floor";
 
 export interface MigrationMismatch {
   readonly check: MigrationCheck;
@@ -280,6 +295,24 @@ export async function compareMigration(
   const catalogOf = new Map<string, V3PartitionView["catalog"]>();
   const versionsOf = new Map<string, V3PartitionView["versions"]>();
   const latestOf = new Map<string, V3PartitionView["latest"]>();
+  const highWaterOf = new Map<string, ReadonlyMap<string, number>>();
+  // the number each name's next v3 version must come above, from v2
+  const mustExceed = new Map<
+    string,
+    { partition: string; name: string; floor: number; path?: string }
+  >();
+  const raiseMustExceed = (
+    partition: string,
+    name: string,
+    floor: number,
+    path?: string,
+  ) => {
+    const id = `${partition}\0${name}`;
+    const prior = mustExceed.get(id);
+    if (prior === undefined || floor > prior.floor) {
+      mustExceed.set(id, { partition, name, floor, path: path ?? prior?.path });
+    }
+  };
   let started = now();
   for await (const partition of ports.v3Partitions(signal)) {
     signal.throwIfAborted();
@@ -315,6 +348,9 @@ export async function compareMigration(
       catalogOf.set(partition.partition, partition.catalog);
       versionsOf.set(partition.partition, partition.versions);
       latestOf.set(partition.partition, partition.latest);
+    }
+    if (partition.highWater !== undefined) {
+      highWaterOf.set(partition.partition, partition.highWater);
     }
   }
   for (const [partition, keys] of expected) {
@@ -527,6 +563,16 @@ export async function compareMigration(
         });
       }
     }
+    // every version v2 holds, left behind or not, counts toward the next number
+    const highestV2 = name.versions.reduce(
+      (high, v) => Math.max(high, v.version),
+      0,
+    );
+    const floorPartition = partition ??
+      ports.partitionOfModel?.(name.type, name.modelId);
+    if (floorPartition !== undefined && highestV2 > 0) {
+      raiseMustExceed(floorPartition, name.name, highestV2);
+    }
     if (partition === undefined) continue;
     const v3Versions = [...(versionsOf.get(partition)?.get(name.name) ?? [])]
       .sort((a, b) => a - b);
@@ -566,6 +612,42 @@ export async function compareMigration(
           expected: String(name.latest),
           actual: String(v3Latest),
           detail: "the latest version differs",
+        });
+      }
+    }
+  }
+  // the floors: v3 must never give out a number v2 would not
+  if (ports.v2Floors !== undefined) {
+    for await (const floor of ports.v2Floors(signal)) {
+      bump("v2.floors");
+      raiseMustExceed(floor.partition, floor.name, floor.floor, floor.path);
+    }
+  }
+  // checked whenever floors are supplied: a target with no partitions at all
+  // still owes v2's floors
+  if (ports.v2Floors !== undefined || highWaterOf.size > 0) {
+    for (const { partition, name, floor, path } of mustExceed.values()) {
+      const highWater = highWaterOf.get(partition)?.get(name) ?? 0;
+      bump("v3.floors_checked");
+      if (highWater < floor) {
+        findings.add({
+          check: "version_floor",
+          ...(path === undefined ? {} : { path }),
+          partition,
+          key: name,
+          expected: String(floor),
+          actual: String(highWater),
+          detail: "v3 would number a new version where v2 never would",
+        });
+      } else if (highWater > floor && afterSwitch === undefined) {
+        findings.add({
+          check: "version_floor",
+          ...(path === undefined ? {} : { path }),
+          partition,
+          key: name,
+          expected: String(floor),
+          actual: String(highWater),
+          detail: "v3 holds back more version numbers than v2 did",
         });
       }
     }

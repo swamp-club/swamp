@@ -17,7 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import type { MigrateV3Event } from "../../libswamp/datastores/migrate_v3.ts";
+import type {
+  MigrateV3Event,
+  MigrateV3Excluded,
+} from "../../libswamp/datastores/migrate_v3.ts";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import type { Renderer } from "../renderer.ts";
 import type { OutputMode } from "../output/output.ts";
@@ -25,6 +28,92 @@ import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import { UserError } from "../../domain/errors.ts";
 
 const seconds = (ms: number) => Number((ms / 1000).toFixed(1));
+
+const LISTED_PATHS = 20;
+
+/** what is not moved, by reason; the ones a reader must see come first, as warnings */
+const LEFT_BEHIND: readonly {
+  readonly reason: string;
+  readonly level: "warn" | "info";
+  readonly says: string;
+  readonly paths: boolean;
+}[] = [
+  {
+    reason: "pending_version",
+    level: "warn",
+    says: "files of data versions v2 had not finished writing are not moved",
+    paths: true,
+  },
+  {
+    reason: "incomplete_version",
+    level: "warn",
+    says: "files of data versions missing their raw or metadata are not moved",
+    paths: true,
+  },
+  {
+    reason: "stream_directory",
+    level: "warn",
+    says: "files of streams written outside the datastore are not moved",
+    paths: true,
+  },
+  {
+    reason: "excluded_by_operator",
+    level: "warn",
+    says: "files excluded by the operator are not moved",
+    paths: true,
+  },
+  {
+    reason: "version_floor",
+    level: "info",
+    says: "version floors are carried as v3 high-water marks, not as files",
+    paths: true,
+  },
+  {
+    reason: "run_log",
+    level: "info",
+    says: "run logs stay in the checkout",
+    paths: true,
+  },
+  {
+    reason: "always_local",
+    level: "info",
+    says: "files that always stay local are not moved",
+    paths: false,
+  },
+  {
+    reason: "catalog",
+    level: "info",
+    says: "catalog files are rebuilt by v3, not moved",
+    paths: false,
+  },
+];
+
+/** a count per reason, then the paths a reader may need to act on */
+function logLeftBehind(
+  logger: ReturnType<typeof getSwampLogger>,
+  excluded: readonly MigrateV3Excluded[],
+): void {
+  const byReason = new Map<string, string[]>();
+  for (const entry of excluded) {
+    const paths = byReason.get(entry.reason) ?? [];
+    paths.push(entry.path);
+    byReason.set(entry.reason, paths);
+  }
+  for (const { reason, level, says, paths } of LEFT_BEHIND) {
+    const listed = byReason.get(reason);
+    if (listed === undefined) continue;
+    const log = (message: string, properties: Record<string, unknown>) =>
+      level === "warn"
+        ? logger.warn(message, properties)
+        : logger.info(message, properties);
+    log(`{count} ${says}`, { count: listed.length });
+    if (!paths) continue;
+    for (const path of listed.slice(0, LISTED_PATHS)) log("  {path}", { path });
+    if (listed.length > LISTED_PATHS) {
+      log("  … and {more} more", { more: listed.length - LISTED_PATHS });
+    }
+  }
+}
 
 class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
   handlers(): EventHandlers<MigrateV3Event> {
@@ -65,6 +154,7 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
             }s, verify ${seconds(data.verifyMs)}s)`;
             logger
               .info`Read ${data.filesRead} files, ${data.bytesRead} bytes`;
+            logLeftBehind(logger, data.excluded);
             for (const refusal of data.refusals.slice(0, 20)) {
               logger.warn`Cannot move: ${refusal}`;
             }
@@ -81,6 +171,7 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
             logger
               .info`Switched to v3 at ${data.targetPath}: ${data.versions} data versions and ${data.records} other records, ${data.changedSinceRehearsal} changed since the rehearsal`;
             logger.info`Writes were frozen for ${seconds(data.freezeMs)}s`;
+            logLeftBehind(logger, data.excluded);
             logger
               .info`To switch back: swamp datastore migrate-v3 revert --run ${data.runId}`;
             break;

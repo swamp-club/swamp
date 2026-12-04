@@ -269,3 +269,42 @@ Deno.test("datastoreMigrateV3Renderer: an error event is a user error in both mo
     );
   }
 });
+
+Deno.test("datastoreMigrateV3Renderer log: what is left behind is counted by reason, data not moved is a warning with its paths, and local files are only counted", async () => {
+  const pending = Array.from({ length: 22 }, (_, i) => ({
+    reason: "pending_version",
+    path: `data/t/m/a/${i}/raw`,
+  }));
+  const data = {
+    ...rehearsal([]),
+    excluded: [
+      ...pending,
+      { reason: "version_floor", path: "data/t/m/a..version-floor" },
+      { reason: "always_local", path: ".DS_Store" },
+      { reason: "catalog", path: "data/_catalog.db" },
+    ],
+  } as MigrateV3Data;
+  const { messages } = await logged((handlers) =>
+    handlers.completed({ kind: "completed", data })
+  );
+  const warnings = messages.filter((m) => m.level === "warning");
+  assertEquals(
+    warnings[0].message,
+    "22 files of data versions v2 had not finished writing are not moved",
+  );
+  assertEquals(warnings[1].message, "  data/t/m/a/0/raw");
+  assertEquals(warnings.length, 1 + 20 + 1);
+  assertEquals(warnings.at(-1)?.message, "  … and 2 more");
+  const infos = messages.filter((m) => m.level === "info").map((m) =>
+    m.message
+  );
+  assert(
+    infos.includes(
+      "1 version floors are carried as v3 high-water marks, not as files",
+    ),
+  );
+  assert(infos.includes("  data/t/m/a..version-floor"));
+  assert(infos.includes("1 files that always stay local are not moved"));
+  assert(!infos.includes("  .DS_Store"));
+  assert(!infos.includes("  data/_catalog.db"));
+});

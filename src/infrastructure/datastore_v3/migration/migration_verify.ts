@@ -23,8 +23,11 @@ import {
   compareMigration,
   type MigrationVerdict,
   rootCoverageMismatches,
+  type V2FloorView,
   type V3ControlPlaneKey,
 } from "../../../domain/datastore_v3/migration/migration_verifier.ts";
+import { ModelChanges } from "../../../domain/datastore_v3/repository_changes.ts";
+import { ModelType } from "../../../domain/models/model_type.ts";
 import { createHash } from "node:crypto";
 import {
   V3_BUCKET_NAMESPACED_PREFIX,
@@ -36,6 +39,41 @@ const V3_SOLO_CONTROL_SEGMENTS = [
   V3_BUCKET_NAMESPACED_PREFIX,
   V3_BUCKET_SOLO_SEGMENT,
 ];
+
+/** v2's floor files as v2 reads them: anything but a positive integer is none */
+async function* v2FloorsOf(
+  datastoreRoot: string,
+  manifest: Pick<V2Manifest, "entries">,
+  signal: AbortSignal,
+): AsyncIterable<V2FloorView> {
+  for (const entry of manifest.entries()) {
+    if (
+      entry.excluded?.reason !== "version_floor" || entry.data === undefined
+    ) {
+      continue;
+    }
+    signal.throwIfAborted();
+    let floor = 0;
+    try {
+      floor = Number.parseInt(
+        (await Deno.readTextFile(join(datastoreRoot, entry.path))).trim(),
+        10,
+      );
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
+    if (!Number.isSafeInteger(floor) || floor <= 0) continue;
+    yield {
+      path: entry.path,
+      partition: new ModelChanges(
+        ModelType.create(entry.data.type),
+        entry.data.modelId,
+      ).partition.toString(),
+      name: entry.data.name,
+      floor,
+    };
+  }
+}
 
 /** the target's control plane keys, through the store serve reads them with */
 async function* controlPlaneKeysOf(
@@ -145,6 +183,11 @@ export async function verifyMigration(
               signal,
             ),
         }),
+        v2Floors: (signal) =>
+          v2FloorsOf(input.v2.datastoreRoot, input.manifest, signal),
+        partitionOfModel: (type, modelId) =>
+          new ModelChanges(ModelType.create(type), modelId).partition
+            .toString(),
         v2Records: (signal) =>
           v2RecordsFromRepositories(
             input.v2.repoDir,
