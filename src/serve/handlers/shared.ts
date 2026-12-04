@@ -627,8 +627,8 @@ export function removeConnection(socket: WebSocket): void {
 }
 
 /**
- * a login's refresh updates the principal's own sessions; a token minted for
- * the member borrows its memberships separately, so `minted` picks which
+ * `minted` selects sessions of tokens minted for the member instead of the
+ * member's own, since each set is refreshed from a different source
  */
 export function updateCollectivesForPrincipal(
   principalId: string,

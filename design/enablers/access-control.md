@@ -799,24 +799,28 @@ built-in service principals carry neither. A collective cannot be a serve admin
 
 A token an admin mints for a member (`swamp access token mint`, principal
 `user:<sub>`, no login behind it) carries no lists of its own. In OAuth mode it
-borrows what the member's own sign-ins on this serve say now. The source is the member's standing serve link, an MCP sign-in or a delegation. Without one, it is
+borrows what the member's own sign-ins on this serve say now. The source is the
+member's standing serve link, an MCP sign-in or a delegation. Without one, it is
 their newest active login token. Serve never merges two sources, so an
-out-of-date one cannot add access. Authentication reads the borrowed lists, so
+out-of-date one cannot add access. Authentication, a run's vault checks and
+decisions taken after a session ends all read the borrowed lists, so
 connections, runs started with the token, HTTP and `/mcp` all see them. A pass
-every 30 seconds updates sessions the token already holds open.
+every 30 seconds updates sessions the token already holds open, and ends a
+stream whose lists changed.
 
 A change on swamp-club reaches the token within the window its source has. A
 link is re-read every 5 minutes. A login is re-read every
 `--group-refresh-interval` (4 hours by default, and never when it is 0). Serve
 adds up to 30 seconds of caching, and up to 30 seconds more for an open
-session. While swamp-club is unreachable, the token keeps what the sign-in keeps.
+session. While swamp-club is unreachable, the token keeps what the sign-in
+keeps.
 
 When the member has no live sign-in, the token carries no collectives or IdP
 groups, so no `collective:` or `idp-group:` grant allows it anything. The lists
 the member's latest ended sign-in held still count for denies, and only for
 denies, so a deny written for a collective keeps refusing. A serve that
-restarted counts them again once the token next authenticates. They last as long as
-that record does. An ended MCP sign-in is deleted after 30 days, or after 24
+restarted counts them again once the token next authenticates. They last as long
+as that record does. An ended MCP sign-in is deleted after 30 days, or after 24
 hours if nobody approved it. Login token and integration delegation records are
 kept. A member who never signed in or linked on this serve gives serve nothing
 to borrow, and collective or IdP-group denies do not reach their minted token.

@@ -479,6 +479,7 @@ Deno.test("decideRunVaultAccess: with keyUnknown a deny that holds for every key
     undefined,
     { keyUnknown: true },
   );
+  assertEquals(decision.rule, "vault-deny");
   assertEquals(decision.grantId, deny.id);
   assertEquals(decision.undetermined, undefined);
 });

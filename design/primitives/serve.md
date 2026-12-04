@@ -1046,9 +1046,9 @@ choose whose collectives a token gets. A token is refreshed only when an
 OAuth login stored an access token for it. The lookup reads `_token-secrets`,
 and reads a user vault only for a token whose record still names one, so a
 manually minted or worker server token costs no user-vault read
-(`src/serve/oauth_access_token_lookup.ts`). A manually minted token is never refreshed
-itself. It borrows its member's memberships from their sign-ins instead (see
-"Minted tokens borrow memberships" in
+(`src/serve/oauth_access_token_lookup.ts`). A manually minted token is never
+refreshed itself. It borrows its member's memberships from their sign-ins
+instead (see "Minted tokens borrow memberships" in
 [enablers/access-control.md](../enablers/access-control.md)), and the refresh
 updates only the sessions of the login it read. The token secret migration keeps
 a record naming `_token-secrets` only once its access token is there (see
