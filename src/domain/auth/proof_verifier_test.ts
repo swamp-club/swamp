@@ -18,11 +18,20 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
+import { PINNED_PUBLIC_KEYS } from "./pinned_public_keys.ts";
 import {
-  PINNED_PUBLIC_KEYS,
-  type SigningAlgorithm,
-} from "./pinned_public_keys.ts";
-import { verifyProof, verifyProofSignature } from "./proof_verifier.ts";
+  verifyPostQuantumSignature,
+  verifyProof,
+  verifyProofSignature,
+} from "./proof_verifier.ts";
+import {
+  generateTestPostQuantumKey,
+  generateTestSigningKey,
+  type MintedProof,
+  mintTestProof,
+  signPostQuantum,
+  trustedKeysFor,
+} from "./proof_test_helpers.ts";
 import { TrustedSigningKeys } from "./trusted_signing_keys.ts";
 import {
   base64urlEncode,
@@ -285,6 +294,10 @@ Deno.test("verifyProof: a proof signed by its own key is refused against the pin
     const [kid, reason] of [
       [keys.kid, "no pinned key for kid"],
       [PINNED_PUBLIC_KEYS[0].kid, "signature verification failed"],
+      [
+        PINNED_PUBLIC_KEYS.find((k) => k.alg === "ML-DSA-65")!.kid,
+        "no pinned key for kid",
+      ],
     ]
   ) {
     const { proofJson, signatureB64 } = await signTestProof(
@@ -355,25 +368,23 @@ Deno.test("verifyProof: once a key is removed its proofs are refused", async () 
   assertEquals(result, { valid: false, reason: "no pinned key for kid" });
 });
 
-Deno.test("verifyProof: a trusted key of an unknown algorithm never matches, and leaves other pinned keys usable", async () => {
+Deno.test("verifyProof: the Ed25519 check never tries an ML-DSA-65 key, and leaves other pinned keys usable", async () => {
   const keys = await generateTestKeyPair();
   const { proofJson, signatureB64 } = await signedProof(keys);
-  // as a binary older than a new algorithm would see a key using it
-  const unknownAlg = "ML-DSA-65" as unknown as SigningAlgorithm;
 
   assertEquals(
     await verifyProof(
       proofJson,
       signatureB64,
       TrustedSigningKeys.of([
-        { kid: keys.kid, alg: unknownAlg, key: keys.publicKeyB64 },
+        { kid: keys.kid, alg: "ML-DSA-65", key: keys.publicKeyB64 },
       ]),
       TEST_API_KEY,
     ),
-    { valid: false, reason: "signature verification failed" },
+    { valid: false, reason: "no pinned key for kid" },
   );
   const mixed = TrustedSigningKeys.of([
-    { kid: "pq-1", alg: unknownAlg, key: "unparsed" },
+    { kid: "pq-1", alg: "ML-DSA-65", key: "unparsed" },
     { kid: keys.kid, alg: "Ed25519", key: keys.publicKeyB64 },
   ]);
   assertEquals(
@@ -467,4 +478,226 @@ Deno.test("verifyProofSignature: rejects malformed proof JSON", async () => {
     TrustedSigningKeys.pinned(),
   );
   assertEquals(result, { valid: false, reason: "malformed proof payload" });
+});
+
+const PQ_NOW = 1_800_000_000;
+
+async function dualSigned(pq?: unknown) {
+  const ed = await generateTestSigningKey();
+  const ml = await generateTestPostQuantumKey();
+  const minted = await mintTestProof(ed, TEST_API_KEY, {
+    iat: PQ_NOW,
+    exp: PQ_NOW + 86_400,
+    pq: pq ?? ml,
+  });
+  return { ed, ml, minted, trusted: trustedKeysFor(ed, ml) };
+}
+
+async function reSigned(
+  ed: Awaited<ReturnType<typeof generateTestSigningKey>>,
+  payload: Record<string, unknown>,
+): Promise<MintedProof> {
+  const proof = canonicalJson(payload);
+  const signature = await crypto.subtle.sign(
+    "Ed25519",
+    ed.privateKey,
+    new TextEncoder().encode(proof),
+  );
+  return {
+    proof,
+    signature: base64urlEncode(new Uint8Array(signature)),
+    publicKeys: [ed.publicKey],
+  };
+}
+
+Deno.test("verifyPostQuantumSignature: a pq signed by a pinned ML-DSA-65 key is verified", async () => {
+  const { minted, trusted } = await dualSigned();
+  assertEquals(
+    await verifyPostQuantumSignature(minted.proof, trusted),
+    "verified",
+  );
+});
+
+Deno.test("verifyPostQuantumSignature: a proof without pq is absent", async () => {
+  const ed = await generateTestSigningKey();
+  const ml = await generateTestPostQuantumKey();
+  const minted = await mintTestProof(ed, TEST_API_KEY, { iat: PQ_NOW });
+  assertEquals(
+    await verifyPostQuantumSignature(minted.proof, trustedKeysFor(ed, ml)),
+    "absent",
+  );
+});
+
+Deno.test("verifyPostQuantumSignature: a pq naming a kid that is not pinned is unknown-kid", async () => {
+  const { ed, minted } = await dualSigned();
+  const otherMl = await generateTestPostQuantumKey();
+  assertEquals(
+    await verifyPostQuantumSignature(
+      minted.proof,
+      trustedKeysFor(ed, otherMl),
+    ),
+    "unknown-kid",
+  );
+});
+
+Deno.test("verifyPostQuantumSignature: an Ed25519 key with the pq kid is never tried", async () => {
+  const { ed, ml, minted } = await dualSigned();
+  const impostor = await generateTestSigningKey(ml.kid);
+  assertEquals(
+    await verifyPostQuantumSignature(
+      minted.proof,
+      trustedKeysFor(ed, impostor),
+    ),
+    "unknown-kid",
+  );
+});
+
+Deno.test("verifyPostQuantumSignature: a signature over other bytes is invalid", async () => {
+  const ed = await generateTestSigningKey();
+  const ml = await generateTestPostQuantumKey();
+  const pq = await signPostQuantum(ml, { sub: "someone-else" });
+  const minted = await mintTestProof(ed, TEST_API_KEY, { iat: PQ_NOW, pq });
+  assertEquals(
+    await verifyPostQuantumSignature(minted.proof, trustedKeysFor(ed, ml)),
+    "invalid",
+  );
+});
+
+Deno.test("verifyPostQuantumSignature: a malformed pq or proof is invalid", async () => {
+  const ml = await generateTestPostQuantumKey();
+  for (
+    const pq of [
+      42,
+      null,
+      ["a", "b"],
+      "",
+      "no-dot",
+      `${ml.kid}.`,
+      `${ml.kid}.!!!not-base64!!!`,
+      `${ml.kid}.AAAA`,
+    ]
+  ) {
+    const ed = await generateTestSigningKey();
+    const minted = await mintTestProof(ed, TEST_API_KEY, { iat: PQ_NOW, pq });
+    assertEquals(
+      await verifyPostQuantumSignature(minted.proof, trustedKeysFor(ed, ml)),
+      "invalid",
+      JSON.stringify(pq),
+    );
+  }
+  assertEquals(
+    await verifyPostQuantumSignature("not json", trustedKeysFor(ml)),
+    "invalid",
+  );
+});
+
+Deno.test("verifyPostQuantumSignature: a runtime that cannot import ML-DSA-65 is unsupported", async () => {
+  const { minted, trusted } = await dualSigned();
+  assertEquals(
+    await verifyPostQuantumSignature(minted.proof, trusted, {
+      importKey: () =>
+        Promise.reject(
+          new DOMException("Unrecognized algorithm", "NotSupportedError"),
+        ),
+    }),
+    "unsupported",
+  );
+});
+
+Deno.test("verifyPostQuantumSignature: the pinned production key is selected by the pq kid", async () => {
+  const pinnedPq = PINNED_PUBLIC_KEYS.find((k) => k.alg === "ML-DSA-65")!;
+  const ed = await generateTestSigningKey();
+  const forged = await generateTestPostQuantumKey(pinnedPq.kid);
+  const minted = await mintTestProof(ed, TEST_API_KEY, {
+    iat: PQ_NOW,
+    pq: forged,
+  });
+  assertEquals(
+    await verifyPostQuantumSignature(
+      minted.proof,
+      TrustedSigningKeys.pinned(),
+    ),
+    "invalid",
+  );
+});
+
+Deno.test("verifyProof: Ed25519 alone decides validity, whatever pq reports", async () => {
+  for (const pq of [undefined, "unknown.AAAA", 42, "no-dot"]) {
+    const ed = await generateTestSigningKey();
+    const ml = await generateTestPostQuantumKey();
+    const minted = await mintTestProof(ed, TEST_API_KEY, {
+      iat: PQ_NOW,
+      exp: PQ_NOW + 86_400,
+      pq,
+    });
+    const trusted = trustedKeysFor(ed, ml);
+    assertEquals(
+      (await verifyProof(
+        minted.proof,
+        minted.signature,
+        trusted,
+        TEST_API_KEY,
+        PQ_NOW,
+      )).valid,
+      true,
+      JSON.stringify(pq),
+    );
+    assertEquals(
+      (await verifyProofSignature(minted.proof, minted.signature, trusted, {
+        now: PQ_NOW,
+      })).valid,
+      true,
+    );
+  }
+
+  const { ed, minted, trusted } = await dualSigned();
+  const otherEd = await generateTestSigningKey(ed.publicKey.kid);
+  const resigned = await reSigned(otherEd, JSON.parse(minted.proof));
+  assertEquals(
+    await verifyPostQuantumSignature(resigned.proof, trusted),
+    "verified",
+  );
+  assertEquals(
+    await verifyProof(
+      resigned.proof,
+      resigned.signature,
+      trusted,
+      TEST_API_KEY,
+      PQ_NOW,
+    ),
+    { valid: false, reason: "signature verification failed" },
+  );
+});
+
+Deno.test("verifyProof: stripping or altering pq breaks the Ed25519 signature", async () => {
+  const { minted, trusted } = await dualSigned();
+  const payload = JSON.parse(minted.proof) as Record<string, unknown>;
+  const pq = payload.pq as string;
+  const { pq: _dropped, ...stripped } = payload;
+  const flipped = pq.slice(0, -1) + (pq.endsWith("A") ? "B" : "A");
+
+  for (
+    const proof of [
+      canonicalJson(stripped),
+      canonicalJson({ ...payload, pq: flipped }),
+    ]
+  ) {
+    assertEquals(
+      await verifyProof(
+        proof,
+        minted.signature,
+        trusted,
+        TEST_API_KEY,
+        PQ_NOW,
+      ),
+      { valid: false, reason: "signature verification failed" },
+    );
+  }
+  assertEquals(
+    await verifyPostQuantumSignature(
+      canonicalJson({ ...payload, pq: flipped }),
+      trusted,
+    ),
+    "invalid",
+  );
 });

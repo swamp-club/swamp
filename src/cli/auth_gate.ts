@@ -708,6 +708,11 @@ export async function runProofRefresh(
  * network) every live check reports swamp-club unreachable, so only a locally
  * valid proof passes.
  */
+/** the keys every proof check trusts; the one place a build chooses them */
+export function pinnedTrustedKeys(): TrustedSigningKeys {
+  return TrustedSigningKeys.pinned();
+}
+
 export function createAuthGateDeps(
   options: { liveChecks: boolean; canWrite: boolean },
 ): AuthGateDeps {
@@ -734,7 +739,7 @@ export function createAuthGateDeps(
         : null;
     },
     verificationRepo: new AuthVerificationRepository(),
-    trustedKeys: TrustedSigningKeys.pinned(),
+    trustedKeys: pinnedTrustedKeys(),
     verifyIdentity: async (credential, signal) => {
       if (!options.liveChecks) {
         return { outcome: { kind: "unreachable", reason: "hook mode" } };

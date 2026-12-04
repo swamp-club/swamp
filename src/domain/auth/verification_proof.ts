@@ -25,6 +25,39 @@ export interface ProofPayload {
   org: string[];
   scopes: string[];
   sub: string;
+  // unknown, not string: parseProofPayload never checks it, so the Ed25519
+  // path accepts exactly the proofs it accepted before pq existed
+  pq?: unknown;
+}
+
+export const POST_QUANTUM_ALGORITHM = "ML-DSA-65";
+
+export interface PostQuantumField {
+  readonly kid: string;
+  readonly signature: string;
+}
+
+/** splits a proof's pq, "<kid>.<base64url signature>", at its first dot */
+export function parsePostQuantumField(
+  value: unknown,
+): PostQuantumField | undefined {
+  if (typeof value !== "string") return undefined;
+  const dot = value.indexOf(".");
+  if (dot <= 0 || dot === value.length - 1) return undefined;
+  return { kid: value.slice(0, dot), signature: value.slice(dot + 1) };
+}
+
+export async function importPostQuantumPublicKey(
+  raw: Uint8Array,
+): Promise<CryptoKey> {
+  return await crypto.subtle.importKey(
+    // Deno's KeyFormat typings lack "raw-public"
+    "raw-public" as unknown as "raw",
+    raw.buffer as ArrayBuffer,
+    POST_QUANTUM_ALGORITHM,
+    false,
+    ["verify"],
+  );
 }
 
 export interface PublicKeyEntry {

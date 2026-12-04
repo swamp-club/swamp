@@ -22,6 +22,7 @@ import {
   base64urlEncode,
   canonicalJson,
   computeProofFingerprint,
+  POST_QUANTUM_ALGORITHM,
   type PublicKeyEntry,
 } from "./verification_proof.ts";
 
@@ -45,15 +46,45 @@ export async function generateTestSigningKey(
   };
 }
 
+export interface TestPostQuantumKey {
+  readonly alg: "ML-DSA-65";
+  readonly kid: string;
+  readonly privateKey: CryptoKey;
+  /** raw public key, base64url */
+  readonly key: string;
+}
+
+export async function generateTestPostQuantumKey(
+  kid = crypto.randomUUID().replaceAll("-", "").slice(0, 24),
+): Promise<TestPostQuantumKey> {
+  const pair = await crypto.subtle.generateKey(
+    POST_QUANTUM_ALGORITHM,
+    true,
+    ["sign", "verify"],
+  ) as CryptoKeyPair;
+  const raw = await crypto.subtle.exportKey(
+    "raw-public" as unknown as "raw",
+    pair.publicKey,
+  );
+  return {
+    alg: "ML-DSA-65",
+    kid,
+    privateKey: pair.privateKey,
+    key: base64urlEncode(new Uint8Array(raw)),
+  };
+}
+
 export function trustedKeysFor(
-  ...keys: readonly TestSigningKey[]
+  ...keys: readonly (TestSigningKey | TestPostQuantumKey)[]
 ): TrustedSigningKeys {
   return TrustedSigningKeys.of(
-    keys.map((k) => ({
-      kid: k.publicKey.kid,
-      alg: "Ed25519" as const,
-      key: k.publicKey.key,
-    })),
+    keys.map((k) =>
+      "alg" in k ? { kid: k.kid, alg: k.alg, key: k.key } : {
+        kid: k.publicKey.kid,
+        alg: "Ed25519" as const,
+        key: k.publicKey.key,
+      }
+    ),
   );
 }
 
@@ -66,7 +97,14 @@ export interface MintedProof {
 export async function mintTestProof(
   key: TestSigningKey,
   apiKey: string,
-  options: { iat: number; exp?: number; sub?: string; scopes?: string[] },
+  options: {
+    iat: number;
+    exp?: number;
+    sub?: string;
+    scopes?: string[];
+    /** a key signs pq the server's way; any other value is set verbatim */
+    pq?: unknown;
+  },
 ): Promise<MintedProof> {
   const payload: Record<string, unknown> = {
     fpr: await computeProofFingerprint(apiKey),
@@ -77,6 +115,11 @@ export async function mintTestProof(
     sub: options.sub ?? "test-user",
   };
   if (options.exp !== undefined) payload.exp = options.exp;
+  if (isPostQuantumKey(options.pq)) {
+    payload.pq = await signPostQuantum(options.pq, payload);
+  } else if (options.pq !== undefined) {
+    payload.pq = options.pq;
+  }
   const proof = canonicalJson(payload);
   const signature = await crypto.subtle.sign(
     "Ed25519",
@@ -94,4 +137,22 @@ export function toSigninToken(minted: MintedProof): string {
   return `${
     base64urlEncode(new TextEncoder().encode(minted.proof))
   }.${minted.signature}`;
+}
+
+function isPostQuantumKey(value: unknown): value is TestPostQuantumKey {
+  return typeof value === "object" && value !== null &&
+    (value as { alg?: unknown }).alg === "ML-DSA-65";
+}
+
+/** ML-DSA over the payload without pq, as swamp-club signs it */
+export async function signPostQuantum(
+  key: TestPostQuantumKey,
+  payloadWithoutPq: Record<string, unknown>,
+): Promise<string> {
+  const signature = await crypto.subtle.sign(
+    POST_QUANTUM_ALGORITHM,
+    key.privateKey,
+    new TextEncoder().encode(canonicalJson(payloadWithoutPq)),
+  );
+  return `${key.kid}.${base64urlEncode(new Uint8Array(signature))}`;
 }

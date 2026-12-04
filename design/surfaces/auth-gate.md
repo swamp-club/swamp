@@ -21,7 +21,9 @@ down: a user who has proved who they are once keeps running.
    swamp-club with Ed25519. It names the key it was issued for by fingerprint
    (`fpr`), and it may expire (`exp`). `/api/whoami` returns one with every
    verified answer. The CLI caches it in `auth_verified.json`. A signature is
-   valid only against a key pinned in the binary (see Key rotation).
+   valid only against a key pinned in the binary (see Key rotation). Its
+   ML-DSA-65 signature is reported, never enforced (see Post-quantum
+   signature).
 3. **Without a valid proof, the CLI asks swamp-club.** A verified answer passes
    and caches the new proof.
 4. **A rejection always blocks.** This holds even with a valid proof.
@@ -353,10 +355,31 @@ A proof is verified only against `PINNED_PUBLIC_KEYS`
 The proof's `kid` picks among the pinned keys, and a `kid` that no pinned key
 carries is refused. Keys whoami returns in `publicKeys` are cached in
 `auth_verified.json` but never decide trust: a key read from a file the user
-can write would let anyone with that file mint a proof. `alg` leaves room for a
-post-quantum key. A pinned key whose `alg` this build cannot verify never
-matches, so a proof naming its `kid` is refused; proofs naming another pinned
-key are unaffected.
+can write would let anyone with that file mint a proof. The proof's `kid`
+selects only among pinned Ed25519 keys, so a proof naming a key of another
+`alg` is refused; proofs naming another pinned key are unaffected.
+
+### Post-quantum signature
+
+swamp-club also signs each proof with ML-DSA-65. The payload carries it as
+`pq`, `"<ML-DSA kid>.<base64url signature>"`, over the canonical JSON of the
+payload without `pq`. The Ed25519 signature covers the whole proof, `pq`
+included, so stripping or altering `pq` fails the Ed25519 check. `pq` rides
+inside the proof string through every carrier: `auth_verified.json`,
+`SWAMP_SIGNIN_TOKEN`, and the nested and worker passes.
+
+The ML-DSA key is pinned beside the Ed25519 key and is selected only by the
+`pq` kid. The ML-DSA signature is reported, never enforced: Ed25519 alone
+decides whether a proof is valid, and the gate never checks `pq`.
+`swamp auth whoami` reports the ML-DSA signature of the proof it just
+received, and only that signature, as one of:
+
+- `verified`: the `pq` kid is pinned and the signature verifies.
+- `absent`: the proof has no `pq`, as with signin tokens issued before
+  swamp-club signed with ML-DSA.
+- `unknown-kid`: no pinned ML-DSA key has the `pq` kid.
+- `invalid`: the signature fails, or `pq` is malformed.
+- `unsupported`: this runtime cannot verify ML-DSA-65.
 
 Because trust ships in the binary, a new key reaches users only through a
 release, and it must be pinned before swamp-club signs with it.

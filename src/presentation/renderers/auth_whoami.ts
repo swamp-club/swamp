@@ -66,6 +66,12 @@ class LogAuthWhoamiRenderer implements Renderer<AuthWhoamiEvent> {
           writeOutput(`Fingerprint: ${esc(e.identity.fingerprint)}`);
         }
 
+        if (e.identity.postQuantumSignature) {
+          writeOutput(
+            `Post-quantum signature: ${e.identity.postQuantumSignature}`,
+          );
+        }
+
         if (this.options.effectiveServeUrl) {
           writeOutput(`Serve: ${this.options.effectiveServeUrl}`);
         }
@@ -125,6 +131,9 @@ class JsonAuthWhoamiRenderer implements Renderer<AuthWhoamiEvent> {
               }),
             ...(e.identity.fingerprint
               ? { fingerprint: e.identity.fingerprint }
+              : {}),
+            ...(e.identity.postQuantumSignature
+              ? { postQuantumSignature: e.identity.postQuantumSignature }
               : {}),
             ...(e.identity.collectives
               ? { collectives: e.identity.collectives }

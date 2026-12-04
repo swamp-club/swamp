@@ -21,8 +21,12 @@ import type { PinnedPublicKey } from "./pinned_public_keys.ts";
 import type { TrustedSigningKeys } from "./trusted_signing_keys.ts";
 import {
   base64urlDecode,
+  canonicalJson,
   computeProofFingerprint,
+  importPostQuantumPublicKey,
+  parsePostQuantumField,
   parseProofPayload,
+  POST_QUANTUM_ALGORITHM,
   type ProofPayload,
 } from "./verification_proof.ts";
 
@@ -103,7 +107,9 @@ async function verifySignature(
   signatureB64: string,
   trustedKeys: TrustedSigningKeys,
 ): Promise<ProofVerificationResult> {
-  const candidates = trustedKeys.keys.filter((k) => k.kid === payload.kid);
+  const candidates = trustedKeys.keys.filter((k) =>
+    k.kid === payload.kid && k.alg === "Ed25519"
+  );
   if (candidates.length === 0) {
     return { valid: false, reason: "no pinned key for kid" };
   }
@@ -126,8 +132,6 @@ async function signatureMatches(
   data: Uint8Array,
   signatureB64: string,
 ): Promise<boolean> {
-  // an algorithm this build cannot verify never matches
-  if (trusted.alg !== "Ed25519") return false;
   try {
     const cryptoKey = await crypto.subtle.importKey(
       "raw",
@@ -145,5 +149,72 @@ async function signatureMatches(
     );
   } catch {
     return false;
+  }
+}
+
+export type PostQuantumStatus =
+  | "verified"
+  | "absent"
+  | "unknown-kid"
+  | "invalid"
+  | "unsupported";
+
+export interface PostQuantumVerifyOptions {
+  readonly importKey?: (raw: Uint8Array) => Promise<CryptoKey>;
+}
+
+/**
+ * reports the proof's ML-DSA-65 signature, which signs the payload without pq;
+ * a report only, never a reason to admit or refuse a run
+ */
+export async function verifyPostQuantumSignature(
+  proofJson: string,
+  trustedKeys: TrustedSigningKeys,
+  options: PostQuantumVerifyOptions = {},
+): Promise<PostQuantumStatus> {
+  const payload = parseProofPayload(proofJson);
+  if (!payload) return "invalid";
+  const { pq, ...signed } = payload;
+  if (pq === undefined) return "absent";
+  const field = parsePostQuantumField(pq);
+  if (!field) return "invalid";
+
+  const pinned = trustedKeys.keys.find((k) =>
+    k.kid === field.kid && k.alg === POST_QUANTUM_ALGORITHM
+  );
+  if (!pinned) return "unknown-kid";
+
+  let signature: Uint8Array;
+  try {
+    signature = base64urlDecode(field.signature);
+  } catch {
+    return "invalid";
+  }
+
+  let key: CryptoKey;
+  try {
+    key = await (options.importKey ?? importPostQuantumPublicKey)(
+      base64urlDecode(pinned.key),
+    );
+  } catch {
+    // every pinned key is tested to import, so a refusal is this runtime
+    return "unsupported";
+  }
+
+  const data = new TextEncoder().encode(
+    canonicalJson(signed as Record<string, unknown>),
+  );
+  try {
+    const valid = await crypto.subtle.verify(
+      POST_QUANTUM_ALGORITHM,
+      key,
+      signature.buffer as ArrayBuffer,
+      data.buffer as ArrayBuffer,
+    );
+    return valid ? "verified" : "invalid";
+  } catch (error) {
+    return error instanceof DOMException && error.name === "NotSupportedError"
+      ? "unsupported"
+      : "invalid";
   }
 }
