@@ -834,6 +834,8 @@ export interface V3Datastore {
    * numbers offline writes landed away from, for retireQueuedVersions
    */
   queueLeftoverRetirements?(): Promise<void>;
+  /** once per checkout, until a whole walk keeps none: version directories whose every file a commit removed */
+  queueTombstonedRetirements?(until: number): Promise<void>;
   /**
    * run only while this process holds a current writer lease; roots wait while
    * it runs
@@ -1127,6 +1129,9 @@ async function foreignHistory(
     return "all";
   }
 }
+
+// a directory every walk keeps (a lasting hold or error) stops costing walks
+const TOMBSTONED_MAX_TRIES = 3;
 
 function queuedVersionDir(
   partition: PartitionKey,
@@ -1426,8 +1431,11 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     readonly version: number;
     readonly dir: string;
     readonly leftover?: true;
+    readonly tombstoned?: true;
   }[] = [];
   let sweepingLeftovers = false;
+  // set once a walk saw the whole checkout, so its flag may be marked
+  let tombstonedWalked = false;
   // run by the outbox recovery under the writer hold, once serve is reachable
   const offlineFlushPort: OfflineFlushPort | undefined =
     serveSink !== undefined && serveCatchUp !== undefined
@@ -2194,12 +2202,64 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
       }
       sweepingLeftovers = true;
     },
+    async queueTombstonedRetirements(until) {
+      if (
+        retiring.some((due) => due.tombstoned === true) ||
+        readModel.tombstonedVersionsSwept(namespace) ||
+        datastoreProcessState().faultsForTesting?.retireNothing
+      ) {
+        return;
+      }
+      const { dirs, finished } = await readModel.tombstonedVersionDirs(
+        namespace,
+        { signal: lifetime.signal, until },
+      );
+      if (
+        finished && dirs.length === 0 &&
+        !readModel.tombstonedLeftInWalk(namespace) &&
+        !readModel.tombstonedPending(namespace)
+      ) {
+        readModel.markTombstonedVersionsSwept(namespace);
+        readModel.clearTombstonedTries(namespace);
+        return;
+      }
+      // a teardown that skips or loses the retire leaves these due, and the
+      // walk has saved its place past them
+      for (const found of dirs) {
+        readModel.setTombstonedPending(namespace, found.dir, true);
+      }
+      for (const found of dirs) {
+        retiring.push({
+          namespace,
+          partition: found.partition,
+          name: found.name,
+          version: found.version,
+          dir: found.dir,
+          leftover: true,
+          tombstoned: true,
+        });
+      }
+      tombstonedWalked = finished;
+    },
     async retireQueuedVersions(signal) {
       const stop = signal ?? lifetime.signal;
       let all = true;
       let leftoversRemoved = 0;
+      let tombstonedRemoved = 0;
       // a leftover left in place needs no recovery, so keeps no marker
       let leftoversLeft = false;
+      let tombstonedLeft = false;
+      const keepTombstoned = (dir: string) => {
+        const tries = readModel.bumpTombstonedTries(namespace, dir);
+        if (tries < TOMBSTONED_MAX_TRIES) {
+          tombstonedLeft = true;
+          return;
+        }
+        if (tries === TOMBSTONED_MAX_TRIES) {
+          logger
+            .warn`Gave up removing ${dir}: ${tries} walks kept it, though a commit removed its files`;
+        }
+      };
       // each leaves the list once handled, so an abort keeps the rest due;
       // teardown is the one caller, so no two runs share the list
       while (retiring.length > 0) {
@@ -2213,7 +2273,10 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
               due.version,
             )
           ) {
-            if (due.leftover === true) leftoversLeft = true;
+            if (due.tombstoned === true) {
+              readModel.setTombstonedPending(namespace, due.dir, false);
+              keepTombstoned(due.dir);
+            } else if (due.leftover === true) leftoversLeft = true;
             else all = false;
             retiring.shift();
             continue;
@@ -2224,10 +2287,16 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
             due,
             { admits, signal: stop },
           );
-          if (due.leftover === true && removed > 0) leftoversRemoved++;
+          if (due.tombstoned === true) {
+            readModel.setTombstonedPending(namespace, due.dir, false);
+            if (removed > 0) tombstonedRemoved++;
+          } else if (due.leftover === true && removed > 0) leftoversRemoved++;
         } catch (error) {
           if (stop.aborted) throw error;
-          if (due.leftover === true) leftoversLeft = true;
+          if (due.tombstoned === true) {
+            readModel.setTombstonedPending(namespace, due.dir, false);
+            keepTombstoned(due.dir);
+          } else if (due.leftover === true) leftoversLeft = true;
           else all = false;
           retiring.shift();
           logger
@@ -2243,6 +2312,20 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
       // a sweep left undone is queued again by the next writing command
       if (sweepingLeftovers && !leftoversLeft) readModel.markLeftoversSwept();
       sweepingLeftovers = false;
+      if (tombstonedRemoved > 0) {
+        logger
+          .info`Removed ${tombstonedRemoved} versions whose files a commit had already removed`;
+      }
+      // a candidate kept by any command of this walk holds the flag back
+      if (tombstonedLeft) readModel.noteTombstonedLeft(namespace);
+      if (
+        tombstonedWalked && !readModel.tombstonedLeftInWalk(namespace) &&
+        !readModel.tombstonedPending(namespace)
+      ) {
+        readModel.markTombstonedVersionsSwept(namespace);
+        readModel.clearTombstonedTries(namespace);
+      }
+      tombstonedWalked = false;
       return all;
     },
     async recoverDroppedWork(signal) {

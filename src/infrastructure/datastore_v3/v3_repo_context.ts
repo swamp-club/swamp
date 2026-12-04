@@ -2889,6 +2889,8 @@ export const UNREACHABLE_RELEASE_BOUND_MS = 1_000;
  * lease to expire by its TTL
  */
 export const SHUTDOWN_RELEASE_BOUND_MS = 5_000;
+// a larger checkout's walk resumes over later commands
+const TOMBSTONED_WALK_BUDGET_MS = 2_000;
 
 export function setV3TeardownTimingForTesting(
   timing: { probeGraceMs: number; releaseBoundMs: number } | undefined,
@@ -3181,6 +3183,18 @@ export async function closeV3Datastores(
         .debug`Could not list versions an earlier swamp left at queued numbers in ${
         key.split("\0")[0]
       }: ${error}`;
+    }
+    try {
+      await handle.queueTombstonedRetirements?.(
+        Date.now() +
+          (shutdownDeadline?.remaining(TOMBSTONED_WALK_BUDGET_MS) ??
+            TOMBSTONED_WALK_BUDGET_MS),
+      );
+    } catch (error) {
+      logger
+        .debug`Could not walk ${
+        key.split("\0")[0]
+      } for versions whose files a commit already removed: ${error}`;
     }
   }
   const retiring = entries.flatMap(([key, handle]) =>
