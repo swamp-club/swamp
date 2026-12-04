@@ -395,6 +395,46 @@ Deno.test("IndexedBehaviorSource: a write blocked by another process is dropped 
   });
 });
 
+Deno.test("IndexedBehaviorSource: after one busy write the search writes nothing more, and the next search writes again", async () => {
+  await withTempDir(async (dir) => {
+    const dataDir = join(dir, "data");
+    const old = join(dir, "old");
+    const first = join(dir, "first");
+    const second = join(dir, "second");
+    for (const repo of [old, first, second]) {
+      await makeRepo(repo, { "web.yaml": definitionYaml("web") });
+    }
+    await searchOnce(dataDir, { name: "old", folder: old });
+    const blocker = new DatabaseSync(
+      await Deno.realPath(behaviorIndexPath(dataDir)),
+    );
+    const { source } = harness(dataDir, { busyTimeoutMs: 0 });
+    try {
+      blocker.exec("BEGIN IMMEDIATE");
+      await source.summaries({ name: "first", folder: first });
+      blocker.exec("ROLLBACK");
+
+      const result = await source.summaries({ name: "second", folder: second });
+      source.forgetUnregistered([]);
+
+      assertEquals(result, await live({ name: "second", folder: second }));
+    } finally {
+      source[Symbol.dispose]();
+      blocker.close();
+    }
+    assertEquals(indexedFiles(dataDir, first), []);
+    assertEquals(indexedFiles(dataDir, second), []);
+    assertEquals(indexedFiles(dataDir, old), [
+      join("models", "command", "shell", "web.yaml"),
+    ]);
+
+    await searchOnce(dataDir, { name: "second", folder: second });
+    assertEquals(indexedFiles(dataDir, second), [
+      join("models", "command", "shell", "web.yaml"),
+    ]);
+  });
+});
+
 Deno.test("IndexedBehaviorSource: forgetUnregistered deletes rows of unregistered workspaces without touching registered folders", async () => {
   await withTempDir(async (dir) => {
     const dataDir = join(dir, "data");

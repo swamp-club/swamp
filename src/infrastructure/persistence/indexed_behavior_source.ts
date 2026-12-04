@@ -65,12 +65,6 @@ type RowCheck =
   }
   | { readonly kind: "miss"; readonly cacheable: boolean };
 
-function logDropped(write: BehaviorIndexWrite, what: string): void {
-  if (!write.written) {
-    logger.debug`Behavior index dropped ${what} (${write.reason})`;
-  }
-}
-
 /** a row answers for a listed file only while a stat of the file still matches it */
 export class IndexedBehaviorSource
   implements WorkspaceBehaviorSource, Disposable {
@@ -82,6 +76,9 @@ export class IndexedBehaviorSource
   #index: BehaviorIndex | undefined;
   #opens = 0;
   #disposed = false;
+  // SQLite waits out its busy timeout on the event loop, so one busy write
+  // stops writing for the rest of the search instead of costing it per workspace
+  #writesHeld = false;
   /** registered folder, resolved, to the real folder this source scanned for it */
   readonly #resolved = new Map<string, string>();
 
@@ -179,14 +176,20 @@ export class IndexedBehaviorSource
     const target = this.#openIndex();
     if (target === undefined) return result;
     if (realFolder === undefined) {
-      logDropped(target.deleteWorkspace(registered), "a missing workspace");
+      this.#write(
+        () => target.deleteWorkspace(registered),
+        "a missing workspace",
+      );
     } else if (result.kind === "scanned") {
       const written = target === index ? fresh : [...hits, ...fresh];
-      logDropped(target.upsert(realFolder, written), "new rows");
+      this.#write(() => target.upsert(realFolder, written), "new rows");
       const stale = [...rows.keys()].filter((key) => !answered.has(key));
-      logDropped(target.deleteFiles(realFolder, stale), "stale rows");
+      this.#write(() => target.deleteFiles(realFolder, stale), "stale rows");
     } else {
-      logDropped(target.deleteWorkspace(realFolder), "a skipped workspace");
+      this.#write(
+        () => target.deleteWorkspace(realFolder),
+        "a skipped workspace",
+      );
     }
     return result;
   }
@@ -237,10 +240,22 @@ export class IndexedBehaviorSource
       if (real !== undefined) kept.add(real);
     }
     for (const folder of index.workspaceFolders()) {
+      if (this.#writesHeld) return;
       if (!kept.has(folder)) {
-        logDropped(index.deleteWorkspace(folder), "an unregistered workspace");
+        this.#write(
+          () => index.deleteWorkspace(folder),
+          "an unregistered workspace",
+        );
       }
     }
+  }
+
+  #write(write: () => BehaviorIndexWrite, what: string): void {
+    if (this.#writesHeld) return;
+    const result = write();
+    if (result.written) return;
+    logger.debug`Behavior index dropped ${what} (${result.reason})`;
+    if (result.reason === "busy") this.#writesHeld = true;
   }
 
   [Symbol.dispose](): void {

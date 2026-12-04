@@ -422,7 +422,9 @@ data dir opens the same file, and no older file is left behind.
 Two searches may write at once. The index runs in WAL mode with a busy timeout
 of one second, and each write is one transaction. A write still blocked after
 the timeout is dropped and reported, never thrown, so the next search parses
-that file again. Reads never wait in WAL. The one longer wait is the switch to
+that file again. SQLite waits out that timeout on the event loop, so after one
+busy write a search writes nothing more: a held lock costs a search one timeout,
+not one per workspace. Reads never wait in WAL. The one longer wait is the switch to
 WAL on a brand-new file, which can wait up to five seconds when two processes
 create the index at once.
 
@@ -453,7 +455,11 @@ can never be answered by a row. As in the
 [output summary index](./output-summary-index.md), no row is kept for a stat
 whose mtime or ctime is less than two seconds old, with the clock read before
 the stat. Rows store parsed summaries, so a change to how a definition parses
-needs a new stored-form version.
+needs a new stored-form version, or upgraded users keep the old parse for every
+unchanged file. `behavior_index_parse_version_rules_test.ts` pins a digest of
+the parse code, its runtime imports and the locked versions of the libraries
+they use, together with the version, so such a change fails until someone
+either bumps the version or records that no summary can differ.
 
 A failed index write never fails the search. When the index can't be opened,
 the search runs the live scan. When an operation heals a corrupt file, the
