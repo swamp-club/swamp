@@ -1,0 +1,244 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { relative, resolve } from "@std/path";
+import { getLogger } from "@logtape/logtape";
+import type { BehaviorWorkspace } from "../../domain/models/behavior_summary.ts";
+import type {
+  WorkspaceBehaviors,
+  WorkspaceBehaviorSource,
+} from "../../domain/models/workspace_behavior_source.ts";
+import {
+  BehaviorIndex,
+  type BehaviorIndexEntry,
+  type BehaviorIndexOptions,
+  type BehaviorIndexRow,
+  type BehaviorIndexWrite,
+} from "./behavior_index.ts";
+import {
+  DefinitionScanSource,
+  type ListedFileOutcome,
+  listedFileOutcome,
+  readListedDefinition,
+  scanWorkspace,
+  statListedFile,
+} from "./definition_scan_source.ts";
+import { fingerprintMatches, isRacyStat } from "./workflow_run_index.ts";
+
+const logger = getLogger(["behavior-index", "source"]);
+
+export interface IndexedBehaviorSourceOptions {
+  readonly indexPath: string;
+  readonly scan?: DefinitionScanSource;
+  readonly index?: BehaviorIndexOptions;
+  /** read before each file's stat, to leave out stats too recent to trust */
+  readonly now?: () => number;
+  readonly readDefinition?: typeof readListedDefinition;
+}
+
+type RowCheck =
+  | { readonly kind: "hit"; readonly outcome: ListedFileOutcome }
+  | { readonly kind: "miss"; readonly cacheable: boolean };
+
+function logDropped(write: BehaviorIndexWrite, what: string): void {
+  if (!write.written) {
+    logger.debug`Behavior index dropped ${what} (${write.reason})`;
+  }
+}
+
+/**
+ * The live scan with BehaviorIndex in front: a row answers for a listed file
+ * only while a stat of that file still matches it. The index never fails a
+ * search; when it cannot be used the scan runs live.
+ */
+export class IndexedBehaviorSource
+  implements WorkspaceBehaviorSource, Disposable {
+  readonly #indexPath: string;
+  readonly #scan: DefinitionScanSource;
+  readonly #indexOptions: BehaviorIndexOptions;
+  readonly #now: () => number;
+  readonly #readDefinition: typeof readListedDefinition;
+  #index: BehaviorIndex | undefined;
+  #opens = 0;
+  #disposed = false;
+
+  constructor(options: IndexedBehaviorSourceOptions) {
+    this.#indexPath = options.indexPath;
+    this.#scan = options.scan ?? new DefinitionScanSource();
+    this.#indexOptions = options.index ?? {};
+    this.#now = options.now ?? Date.now;
+    this.#readDefinition = options.readDefinition ?? readListedDefinition;
+  }
+
+  // the first open, and one reopen after an operation healed the file and
+  // closed it, as the index expects of its caller
+  #openIndex(): BehaviorIndex | undefined {
+    if (this.#disposed) return undefined;
+    if (this.#index?.isOpen) return this.#index;
+    if (this.#opens >= 2 || (this.#opens === 1 && !this.#index)) {
+      return undefined;
+    }
+    this.#opens++;
+    const opened = BehaviorIndex.open(this.#indexPath, this.#indexOptions);
+    if (opened.status === "open") {
+      this.#index = opened.index;
+      return opened.index;
+    }
+    logger.debug`Searching live: behavior index unavailable (${opened.reason})`;
+    this.#index = undefined;
+    return undefined;
+  }
+
+  async summaries(workspace: BehaviorWorkspace): Promise<WorkspaceBehaviors> {
+    const limits = this.#scan.limits;
+    const index = this.#openIndex();
+    if (index === undefined) {
+      const scan = await scanWorkspace(
+        workspace,
+        limits,
+        (scanned) => async (file) =>
+          listedFileOutcome(
+            await this.#readDefinition(
+              file,
+              scanned.folder,
+              limits.maxFileBytes,
+            ),
+            scanned,
+          ),
+      );
+      return scan.result;
+    }
+
+    let rows = new Map<string, BehaviorIndexRow>();
+    const answered = new Set<string>();
+    const fresh: BehaviorIndexEntry[] = [];
+
+    const scan = await scanWorkspace(workspace, limits, (scanned) => {
+      rows = index.rowsFor(scanned);
+      return async (file) => {
+        const key = relative(scanned.folder, file.path);
+        const check = await this.#check(
+          file.path,
+          rows.get(key),
+          limits.maxFileBytes,
+        );
+        if (check.kind === "hit") {
+          answered.add(key);
+          return check.outcome;
+        }
+        const statAt = this.#now();
+        const read = await this.#readDefinition(
+          file,
+          scanned.folder,
+          limits.maxFileBytes,
+        );
+        const outcome = listedFileOutcome(read, scanned);
+        if (
+          check.cacheable && outcome.kind === "summary" &&
+          read.fingerprint !== undefined &&
+          !isRacyStat(read.fingerprint, statAt)
+        ) {
+          answered.add(key);
+          fresh.push({
+            definitionFile: key,
+            fingerprint: read.fingerprint,
+            summary: outcome.summary,
+          });
+        }
+        return outcome;
+      };
+    });
+
+    const { result, realFolder } = scan;
+    // the rows are checked against the files, not the index, so they are
+    // written to a file reopened after a heal during the scan
+    const target = this.#openIndex();
+    if (realFolder !== undefined && target !== undefined) {
+      if (result.kind === "scanned") {
+        logDropped(target.upsert(realFolder, fresh), "new rows");
+        const stale = [...rows.keys()].filter((key) => !answered.has(key));
+        logDropped(target.deleteFiles(realFolder, stale), "stale rows");
+      } else {
+        logDropped(target.deleteWorkspace(realFolder), "a skipped workspace");
+      }
+    }
+    return result;
+  }
+
+  /** any error is a miss that writes no row, so the read meets it as the live scan does */
+  async #check(
+    path: string,
+    row: BehaviorIndexRow | undefined,
+    maxFileBytes: number,
+  ): Promise<RowCheck> {
+    try {
+      // the real folder is canonical, so only a link, or a folder above the
+      // file swapped for one, resolves elsewhere; such a file is always read
+      if (await Deno.realPath(path) !== path) {
+        return { kind: "miss", cacheable: false };
+      }
+      if (row === undefined) return { kind: "miss", cacheable: true };
+      const stat = await statListedFile(path);
+      if (
+        !stat.isFile || stat.size > maxFileBytes ||
+        stat.fingerprint === undefined ||
+        !fingerprintMatches(row.fingerprint, stat.fingerprint)
+      ) {
+        return { kind: "miss", cacheable: true };
+      }
+      return {
+        kind: "hit",
+        outcome: { kind: "summary", summary: row.summary, bytes: stat.size },
+      };
+    } catch {
+      return { kind: "miss", cacheable: false };
+    }
+  }
+
+  /**
+   * deletes the rows of every folder that is not a registered workspace's
+   * real folder, which covers a registered workspace whose folder is gone
+   */
+  async forgetUnregistered(
+    registered: readonly BehaviorWorkspace[],
+  ): Promise<void> {
+    if (this.#disposed || !this.#index?.isOpen) return;
+    const kept = new Set<string>();
+    await Promise.all(registered.map(async (workspace) => {
+      try {
+        kept.add(await Deno.realPath(resolve(workspace.folder)));
+      } catch {
+        // a folder that cannot be resolved keeps no rows
+      }
+    }));
+    const index = this.#index;
+    if (!index?.isOpen) return;
+    for (const folder of index.workspaceFolders()) {
+      if (!kept.has(folder)) {
+        logDropped(index.deleteWorkspace(folder), "an unregistered workspace");
+      }
+    }
+  }
+
+  [Symbol.dispose](): void {
+    this.#disposed = true;
+    this.#index?.close();
+    this.#index = undefined;
+  }
+}

@@ -150,12 +150,13 @@ async function crossWorkspaceSearchAction(
     surface,
     picker ? { pickerQuery: query ?? "" } : {},
   );
+  using deps = createCrossWorkspaceSearchDeps({
+    isInternalType: (type) => modelRegistry.isInternal(type),
+  });
   await consumeStream(
     crossWorkspaceBehaviorSearch(
       createLibSwampContext(),
-      createCrossWorkspaceSearchDeps({
-        isInternalType: (type) => modelRegistry.isInternal(type),
-      }),
+      deps,
       {
         query: picker ? emptyBehaviorQuery : parseBehaviorQuery(query ?? ""),
         workspaces,

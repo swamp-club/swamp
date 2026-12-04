@@ -29,6 +29,9 @@ const SCAN_MODULES = [
   "src/domain/models/workspace_behavior_source.ts",
   "src/infrastructure/persistence/definition_file_parse.ts",
   "src/infrastructure/persistence/definition_scan_source.ts",
+  "src/infrastructure/persistence/behavior_index.ts",
+  "src/infrastructure/persistence/behavior_index_text.ts",
+  "src/infrastructure/persistence/indexed_behavior_source.ts",
 ];
 
 const FORBIDDEN = [

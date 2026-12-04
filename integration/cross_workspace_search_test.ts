@@ -17,16 +17,24 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import { dirname, join } from "@std/path";
 import { emptyBehaviorQuery } from "../src/domain/models/behavior_query.ts";
-import { DEFAULT_DEFINITION_SCAN_LIMITS } from "../src/infrastructure/persistence/definition_scan_source.ts";
+import {
+  BehaviorIndex,
+  behaviorIndexPath,
+} from "../src/infrastructure/persistence/behavior_index.ts";
+import {
+  DEFAULT_DEFINITION_SCAN_LIMITS,
+  DefinitionScanSource,
+} from "../src/infrastructure/persistence/definition_scan_source.ts";
 import { WorkspaceRegistryFileRepository } from "../src/infrastructure/persistence/workspace_registry_file_repository.ts";
 import { createLibSwampContext } from "../src/libswamp/context.ts";
 import {
   createCrossWorkspaceSearchDeps,
   crossWorkspaceBehaviorSearch,
   type CrossWorkspaceSearchData,
+  type CrossWorkspaceSearchDeps,
   type CrossWorkspaceSearchEvent,
 } from "../src/libswamp/workspace/cross_workspace_search.ts";
 
@@ -81,18 +89,33 @@ async function snapshot(dir: string): Promise<Record<string, string>> {
   return files;
 }
 
+const LIMITS = { ...DEFAULT_DEFINITION_SCAN_LIMITS, maxFiles: 3 };
+
+// files a test writes are always within the racy window of a real clock
+const settledClock = () => Date.now() + 60_000;
+
 async function run(
   configDir: string,
   dataDir: string,
+  options: { live?: boolean } = {},
 ): Promise<{
   events: CrossWorkspaceSearchEvent[];
   data: CrossWorkspaceSearchData;
 }> {
-  const deps = createCrossWorkspaceSearchDeps({
+  using indexed = createCrossWorkspaceSearchDeps({
     configDir,
     dataDir,
-    limits: { ...DEFAULT_DEFINITION_SCAN_LIMITS, maxFiles: 3 },
+    limits: LIMITS,
+    indexClock: settledClock,
   });
+  const deps: CrossWorkspaceSearchDeps = options.live
+    ? {
+      registryAccess: indexed.registryAccess,
+      concurrency: indexed.concurrency,
+      scanTimeoutMs: indexed.scanTimeoutMs,
+      source: new DefinitionScanSource(LIMITS),
+    }
+    : indexed;
   const events: CrossWorkspaceSearchEvent[] = [];
   for await (
     const event of crossWorkspaceBehaviorSearch(ctx, deps, {
@@ -234,6 +257,190 @@ Deno.test({
         assertEquals(data.skipped, []);
       } finally {
         await Deno.chmod(locked, 0o644).catch(() => {});
+      }
+    });
+  },
+});
+
+function indexed(dataDir: string): BehaviorIndex {
+  const opened = BehaviorIndex.open(behaviorIndexPath(dataDir));
+  assert(opened.status === "open", JSON.stringify(opened));
+  return opened.index;
+}
+
+function indexedFiles(dataDir: string, folder: string): string[] {
+  using index = indexed(dataDir);
+  return [...index.rowsFor({ name: "x", folder }).keys()].sort();
+}
+
+function indexedFolders(dataDir: string): string[] {
+  using index = indexed(dataDir);
+  return index.workspaceFolders();
+}
+
+// a distinct mtime per write, since a same-size rewrite in one millisecond is
+// guarded only by the racy-stat window the settled clock turns off
+let writes = 0;
+async function edit(path: string, text: string): Promise<void> {
+  await Deno.writeTextFile(path, text);
+  const mtime = new Date(Date.now() - 1_000_000_000 + (writes++) * 1000);
+  await Deno.utime(path, mtime, mtime);
+}
+
+async function register(
+  configDir: string,
+  repos: Record<string, string>,
+): Promise<void> {
+  await new WorkspaceRegistryFileRepository(configDir).update((r) => {
+    for (const [name, path] of Object.entries(repos)) {
+      r.register({
+        name,
+        path,
+        createdAt: "2026-10-14T10:00:00.000Z",
+        origin: "imported",
+      });
+    }
+  });
+}
+
+function shellFile(file: string): string {
+  return join("models", "command", "shell", file);
+}
+
+Deno.test("crossWorkspaceBehaviorSearch: through the index, every skip and count matches a live search, cold and warm", async () => {
+  await withTempDir(async (dir) => {
+    const configDir = join(dir, "config");
+    const dataDir = join(dir, "data");
+    const repos = join(dir, "repos");
+    await makeRepo(join(repos, "apps"), {
+      "api.yaml": definition("api"),
+      "broken.yaml": "name: [unclosed\n",
+    });
+    await makeRepo(
+      join(repos, "managed"),
+      { "hidden.yaml": definition("hidden") },
+      "swampVersion: '1'\ndatastore:\n  type: filesystem\n  managedConfig: true\n",
+    );
+    await makeRepo(join(repos, "huge"), {
+      "a.yaml": definition("a"),
+      "b.yaml": definition("b"),
+      "c.yaml": definition("c"),
+      "d.yaml": definition("d"),
+    });
+    await register(configDir, {
+      apps: join(repos, "apps"),
+      managed: join(repos, "managed"),
+      huge: join(repos, "huge"),
+    });
+
+    const live = await run(configDir, dataDir, { live: true });
+    const cold = await run(configDir, dataDir);
+    const warm = await run(configDir, dataDir);
+
+    assertEquals(cold.data, live.data);
+    assertEquals(warm.data, live.data);
+    assertEquals(indexedFolders(dataDir), [join(repos, "apps")]);
+    assertEquals(indexedFiles(dataDir, join(repos, "apps")), [
+      shellFile("api.yaml"),
+    ]);
+  });
+});
+
+Deno.test("crossWorkspaceBehaviorSearch: the index heals an in-place edit, a deleted definition, a removed workspace and a missing folder", async () => {
+  await withTempDir(async (dir) => {
+    const configDir = join(dir, "config");
+    const dataDir = join(dir, "data");
+    const infra = join(dir, "repos", "infra");
+    const apps = join(dir, "repos", "apps");
+    await makeRepo(infra, {
+      "web.yaml": definition("web"),
+      "db.yaml": definition("db"),
+    });
+    await makeRepo(apps, { "api.yaml": definition("api") });
+    await register(configDir, { infra, apps });
+    await run(configDir, dataDir);
+    assertEquals(indexedFolders(dataDir), [apps, infra].sort());
+
+    await edit(
+      join(infra, "models", "command", "shell", "web.yaml"),
+      definition("web-renamed"),
+    );
+    let { data } = await run(configDir, dataDir);
+    assertEquals(data.results.map((r) => r.name), ["api", "db", "web-renamed"]);
+    assertEquals(data, (await run(configDir, dataDir, { live: true })).data);
+
+    await Deno.remove(join(infra, "models", "command", "shell", "db.yaml"));
+    ({ data } = await run(configDir, dataDir));
+    assertEquals(data.results.map((r) => r.name), ["api", "web-renamed"]);
+    assertEquals(indexedFiles(dataDir, infra), [
+      shellFile("web.yaml"),
+    ]);
+
+    await new WorkspaceRegistryFileRepository(configDir).update((r) =>
+      r.remove("apps")
+    );
+    ({ data } = await run(configDir, dataDir));
+    assertEquals(data.results.map((r) => r.name), ["web-renamed"]);
+    assertEquals(indexedFolders(dataDir), [infra]);
+
+    await Deno.remove(infra, { recursive: true });
+    ({ data } = await run(configDir, dataDir));
+    assertEquals(data.skipped, [{ workspace: "infra", reason: "missing" }]);
+    assertEquals(indexedFolders(dataDir), []);
+  });
+});
+
+Deno.test("crossWorkspaceBehaviorSearch: a corrupt index searches live and is rebuilt", async () => {
+  await withTempDir(async (dir) => {
+    const configDir = join(dir, "config");
+    const dataDir = join(dir, "data");
+    const infra = join(dir, "repos", "infra");
+    await makeRepo(infra, { "web.yaml": definition("web") });
+    await register(configDir, { infra });
+    await run(configDir, dataDir);
+
+    await Deno.writeTextFile(
+      behaviorIndexPath(dataDir),
+      "not a database ".repeat(512),
+    );
+    const { data } = await run(configDir, dataDir);
+
+    assertEquals(data, (await run(configDir, dataDir, { live: true })).data);
+    assertEquals(indexedFiles(dataDir, infra), [shellFile("web.yaml")]);
+  });
+});
+
+Deno.test({
+  name:
+    "crossWorkspaceBehaviorSearch: an index that cannot be written searches live",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withTempDir(async (dir) => {
+      const configDir = join(dir, "config");
+      const dataDir = join(dir, "data");
+      const infra = join(dir, "repos", "infra");
+      await makeRepo(infra, { "web.yaml": definition("web") });
+      await register(configDir, { infra });
+      const indexDir = dirname(behaviorIndexPath(dataDir));
+      await Deno.mkdir(indexDir, { recursive: true });
+      await Deno.chmod(indexDir, 0o500);
+      try {
+        // root ignores the mode: only assert where the folder cannot be written
+        const probe = join(indexDir, "probe");
+        if (await Deno.writeTextFile(probe, "").then(() => true, () => false)) {
+          return;
+        }
+
+        const { data } = await run(configDir, dataDir);
+
+        assertEquals(data.results.map((r) => r.name), ["web"]);
+        assertEquals(
+          data,
+          (await run(configDir, dataDir, { live: true })).data,
+        );
+        assertEquals([...Deno.readDirSync(indexDir)], []);
+      } finally {
+        await Deno.chmod(indexDir, 0o700).catch(() => {});
       }
     });
   },

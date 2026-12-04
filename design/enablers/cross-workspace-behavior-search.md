@@ -1,16 +1,18 @@
 ---
 audience: maintainer
 enables: [behaviors, serve]
-last-verified: 2026-12-04 @ 7f3762e83
+last-verified: 2026-12-04 @ f274dc0d7
 ---
 
 # Cross-workspace behavior search
 
-**Status:** Phase 1 is built: the domain (`BehaviorQuery`, `BehaviorSummary`,
-`matchBehavior`), current-repo search on `matchBehavior`, the live scan
-(`DefinitionScanSource`), the application service and the CLI flags. The scan
-limits are still placeholders until they are measured. Phase 2 has the index's
-storage and its FTS5 narrowing; nothing calls the index yet. The phases below say what each step adds.
+**Status:** Phases 1 and 2 are built: the domain (`BehaviorQuery`,
+`BehaviorSummary`, `matchBehavior`), current-repo search on `matchBehavior`, the
+live scan (`DefinitionScanSource`) with measured limits, the application service,
+the CLI flags, and `BehaviorIndex`, which a cross-workspace search now reads
+through (`IndexedBehaviorSource`). FTS5 narrowing is built but not on the CLI
+path; see [Text matching with FTS5](#text-matching-with-fts5). Phase 3 is not
+started.
 
 `swamp behavior search` sees only the repo it runs in. A user with many
 registered workspaces cannot ask which of them already has a behavior for a task
@@ -157,7 +159,9 @@ separate from parsing, so the live scan and the index share it.
 The scan leaves `methods` unset in each summary. The application service fills
 it for built-in types.
 
-**`BehaviorIndex`** caches summaries. Phase 2 adds it. See
+**`IndexedBehaviorSource`** puts `BehaviorIndex` in front of the live scan. It
+runs the scan's own walk, limits and per-file rules (`scanWorkspace`), and
+answers a file from the index only while a stat of the file matches its row. See
 [The index](#the-index).
 
 ### What a scan never does
@@ -427,13 +431,31 @@ create the index at once.
 1. The scan lists definition files as it does without the index, and applies
    the same limits.
 2. A row whose key and fingerprint match a stat of the file now answers for that
-   file.
+   file. The key is the file's path relative to the workspace's real folder. The
+   stat is taken the way the read takes it, and a file answered from a row
+   counts its size toward the per-workspace byte limit, so a search through the
+   index skips a workspace as `too_large` exactly when a live scan does.
 3. Any other file is read and parsed, and its row is written for the next
-   search.
+   search, with the fingerprint of the file the read opened, taken before its
+   bytes were read. Broken and empty files get no row and are read every time.
 4. Rows of workspaces that are no longer registered are never returned, and the
-   search deletes them.
+   search deletes them. After its scans the search hands every registered
+   workspace, not only the chosen ones, to `forgetUnregistered`, which deletes
+   the rows of any other folder, including one whose folder is gone. A
+   workspace that is scanned but skipped keeps no rows.
 
-A failed index write never fails the search.
+A file that resolves anywhere but its listed path, which is a link or a folder
+above it swapped for one, is always read and never stored, so a retargeted link
+can never be answered by a row. As in the
+[output summary index](./output-summary-index.md), no row is kept for a stat
+whose mtime or ctime is less than two seconds old, with the clock read before
+the stat. Rows store parsed summaries, so a change to how a definition parses
+needs a new stored-form version.
+
+A failed index write never fails the search. When the index can't be opened,
+the search runs the live scan. When an operation heals a corrupt file, the
+source reopens the index once per search and writes that workspace's rows to
+the fresh file.
 
 ### Text matching with FTS5
 
@@ -475,6 +497,12 @@ returns. That holds only if FTS5's candidates always include every row
   allows.
 - When the index cannot answer, `candidatesFor` says so instead of returning no
   rows, because no rows means that nothing matches.
+
+The CLI search does not call `candidatesFor`. Every listed file needs a stat
+against its row whatever the query, since a changed file may now match, so
+narrowing would save only parsing the rows that do not match. The interactive
+picker also always sends an empty query. `candidatesFor` is kept for phase 3's
+host-level search.
 
 Query text never reaches FTS5 as syntax. Each term is bound as a quoted FTS5
 string with any inner quotes doubled. Terms are joined with `AND`, because
@@ -571,6 +599,14 @@ adversarial test for an oversized imported repo.
 
 ## Known limits
 
+- **A write the stat cannot see.** The index trusts mtime, size, ctime and inode.
+  Deno reports ctime in whole seconds, so a same-size rewrite in place with its
+  mtime set back, within the second of a stat, leaves the stat unchanged and an
+  old row answers. A definition written in the last two seconds is read on every
+  search until it ages, since no row is kept for a stat that recent.
+- The index lives in the data dir and the registry in the config dir. Two
+  config dirs sharing one data dir delete each other's rows as unregistered,
+  which costs only parsing those files again.
 - Managed-config workspaces are skipped. Reading a filesystem datastore's config
   folder from `.swamp.yaml`, without the resolver, could be added later behind
   the same port.
@@ -596,7 +632,7 @@ adversarial test for an oversized imported repo.
 | Layer          | Path                                                                                                                                                                           |
 | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Domain         | `src/domain/models/`: `BehaviorQuery`, `BehaviorSummary`, `matchBehavior`, `WorkspaceBehaviorSource`                                                                           |
-| Infrastructure | `DefinitionScanSource`, `parseDefinitionText`, `BehaviorIndex` (with `candidatesFor`) and its FTS5 translation (`behavior_index_text.ts`) in `src/infrastructure/persistence/` |
+| Infrastructure | `DefinitionScanSource`, `parseDefinitionText`, `IndexedBehaviorSource`, `BehaviorIndex` (with `candidatesFor`) and its FTS5 translation (`behavior_index_text.ts`) in `src/infrastructure/persistence/` |
 | Application    | `crossWorkspaceBehaviorSearch` in `src/libswamp/workspace/`                                                                                                                    |
 | CLI            | `src/cli/commands/model_search.ts`, `src/presentation/renderers/model_search.tsx`                                                                                              |
 | Serve          | `handleModelSearch` in `src/serve/handlers/model_handlers.ts`                                                                                                                  |

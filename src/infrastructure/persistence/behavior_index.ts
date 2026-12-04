@@ -37,6 +37,8 @@ import type { RecordFingerprint } from "./workflow_run_index.ts";
 
 const logger = getLogger(["behavior-index"]);
 
+// rows hold parsed summaries, so a change to how a definition file parses
+// into one needs a new version, or old rows keep answering with the old parse
 export const BEHAVIOR_INDEX_VERSION = 2;
 
 /** fixed when the file is built, so it never changes under an open handle */

@@ -17,7 +17,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { constants as fsConstants, promises as fsPromises } from "node:fs";
+import {
+  constants as fsConstants,
+  promises as fsPromises,
+  type Stats,
+} from "node:fs";
 import { join, resolve } from "@std/path";
 import { parse as parseYaml } from "@std/yaml";
 import { parseDocument, visit } from "yaml";
@@ -40,6 +44,7 @@ import { hasIoErrorCode, hasProcessWideIoErrorCode } from "./io_errors.ts";
 import { swampMarkerPath } from "./paths.ts";
 import { assertSafePath, PathTraversalError } from "./safe_path.ts";
 import { sortDirEntriesByName } from "./sorted_dir_entries.ts";
+import { fingerprintOf, type RecordFingerprint } from "./workflow_run_index.ts";
 
 export interface DefinitionScanLimits {
   /** folders below models/; models/a is depth 1 */
@@ -148,12 +153,52 @@ async function readExactly(
   return filled > size ? undefined : buffer.subarray(0, filled);
 }
 
+interface BoundedRead {
+  readonly bytes: Uint8Array;
+  /** of the opened file, taken before its bytes were read */
+  readonly fingerprint: RecordFingerprint | undefined;
+}
+
+function fingerprintOfStats(stats: Stats): RecordFingerprint | undefined {
+  if (!Number.isFinite(stats.mtimeMs)) return undefined;
+  return {
+    mtimeMs: stats.mtimeMs,
+    size: stats.size,
+    ...(Number.isFinite(stats.ctimeMs) ? { ctimeMs: stats.ctimeMs } : {}),
+    ...(Number.isFinite(stats.ino) ? { ino: stats.ino } : {}),
+  };
+}
+
+export interface ListedFileStat {
+  readonly isFile: boolean;
+  readonly size: number;
+  readonly fingerprint: RecordFingerprint | undefined;
+}
+
+/** read the way readListedDefinition fingerprints the file it opens, so the two compare */
+export async function statListedFile(path: string): Promise<ListedFileStat> {
+  if (Deno.build.os === "windows") {
+    const info = await Deno.stat(path);
+    return {
+      isFile: info.isFile,
+      size: info.size,
+      fingerprint: fingerprintOf(info),
+    };
+  }
+  const stats = await fsPromises.stat(path);
+  return {
+    isFile: stats.isFile(),
+    size: stats.size,
+    fingerprint: fingerprintOfStats(stats),
+  };
+}
+
 /** undefined for a file the scan counts as broken; an I/O error is raised */
 async function readBoundedText(
   path: string,
   boundary: string,
   maxBytes: number,
-): Promise<Uint8Array | undefined> {
+): Promise<BoundedRead | undefined> {
   try {
     if (Deno.build.os === "windows") {
       return await readBoundedTextWithoutOpenFlags(path, boundary, maxBytes);
@@ -166,11 +211,14 @@ async function readBoundedText(
     try {
       const opened = await handle.stat();
       if (!opened.isFile() || opened.size > maxBytes) return undefined;
-      return await readExactly(
+      const bytes = await readExactly(
         opened.size,
         async (into) =>
           (await handle.read(into, 0, into.length, null)).bytesRead,
       );
+      return bytes === undefined
+        ? undefined
+        : { bytes, fingerprint: fingerprintOfStats(opened) };
     } finally {
       await handle.close();
     }
@@ -185,17 +233,27 @@ async function readBoundedTextWithoutOpenFlags(
   path: string,
   boundary: string,
   maxBytes: number,
-): Promise<Uint8Array | undefined> {
+): Promise<BoundedRead | undefined> {
   await assertSafePath(path, boundary);
   const info = await Deno.stat(path);
   if (!info.isFile || info.size > maxBytes) return undefined;
   using file = await Deno.open(path, { read: true });
   const opened = await file.stat();
   if (!opened.isFile || opened.size > maxBytes) return undefined;
-  return await readExactly(
+  const bytes = await readExactly(
     opened.size,
     async (into) => (await file.read(into)) ?? 0,
   );
+  return bytes === undefined
+    ? undefined
+    : { bytes, fingerprint: fingerprintOf(opened) };
+}
+
+export interface ListedDefinitionRead {
+  readonly parse: DefinitionFileParse;
+  readonly bytes: number;
+  /** set only for a file whose bytes were read */
+  readonly fingerprint?: RecordFingerprint;
 }
 
 /**
@@ -206,9 +264,9 @@ export async function readListedDefinition(
   file: DefinitionFileListing,
   boundary: string,
   maxBytes: number,
-): Promise<{ parse: DefinitionFileParse; bytes: number }> {
-  const bytes = await readBoundedText(file.path, boundary, maxBytes);
-  if (bytes === undefined) {
+): Promise<ListedDefinitionRead> {
+  const read = await readBoundedText(file.path, boundary, maxBytes);
+  if (read === undefined) {
     return {
       parse: {
         kind: "broken",
@@ -217,6 +275,7 @@ export async function readListedDefinition(
       bytes: 0,
     };
   }
+  const { bytes, fingerprint } = read;
   const text = new TextDecoder().decode(bytes);
   if (holdsYamlAlias(text)) {
     return {
@@ -232,6 +291,7 @@ export async function readListedDefinition(
   return {
     parse: parseDefinitionText(text, file.pathSegments),
     bytes: bytes.length,
+    ...(fingerprint !== undefined ? { fingerprint } : {}),
   };
 }
 
@@ -267,15 +327,15 @@ async function readMarker(
   realFolder: string,
   maxBytes: number,
 ): Promise<"repo" | "not_a_repo" | "managed_config"> {
-  const bytes = await readBoundedText(
+  const read = await readBoundedText(
     swampMarkerPath(realFolder),
     realFolder,
     maxBytes,
   );
-  if (bytes === undefined) return "not_a_repo";
+  if (read === undefined) return "not_a_repo";
   let marker: unknown;
   try {
-    marker = parseYaml(new TextDecoder().decode(bytes));
+    marker = parseYaml(new TextDecoder().decode(read.bytes));
   } catch {
     return "not_a_repo";
   }
@@ -285,6 +345,169 @@ async function readMarker(
   // the strict check resolveManagedConfigPaths uses to choose the definitions
   // folder; resolveManagedConfig's looser reading only gates vault expressions
   return datastore.managedConfig === true ? "managed_config" : "repo";
+}
+
+export type ListedFileOutcome =
+  | {
+    readonly kind: "summary";
+    readonly summary: BehaviorSummary;
+    readonly bytes: number;
+  }
+  | { readonly kind: "broken"; readonly bytes: number }
+  | { readonly kind: "empty"; readonly bytes: number };
+
+/** an I/O error is raised, so the scan applies the live scan's rules to it */
+export type ListedFileReader = (
+  file: DefinitionFileListing,
+) => Promise<ListedFileOutcome>;
+
+export function listedFileOutcome(
+  read: ListedDefinitionRead,
+  scanned: BehaviorWorkspace,
+): ListedFileOutcome {
+  const { parse: parsed, bytes } = read;
+  if (parsed.kind === "broken") return { kind: "broken", bytes };
+  if (parsed.kind === "empty") return { kind: "empty", bytes };
+  const { definition, type } = parsed;
+  return {
+    kind: "summary",
+    bytes,
+    summary: createBehaviorSummary({
+      workspace: scanned,
+      id: definition.id,
+      name: definition.name,
+      type: type.normalized,
+      ...(definition.typeVersion !== undefined
+        ? { typeVersion: definition.typeVersion }
+        : {}),
+      ...(definition.description !== undefined
+        ? { description: definition.description }
+        : {}),
+      tags: definition.tags,
+      methodOverrides: Object.keys(definition.methodData),
+    }),
+  };
+}
+
+export function liveFileReader(
+  scanned: BehaviorWorkspace,
+  maxFileBytes: number,
+): ListedFileReader {
+  return async (file) =>
+    listedFileOutcome(
+      await readListedDefinition(file, scanned.folder, maxFileBytes),
+      scanned,
+    );
+}
+
+export interface WorkspaceScan {
+  readonly result: WorkspaceBehaviors;
+  /** set once the folder resolved, whether or not the workspace was then skipped */
+  readonly realFolder?: string;
+}
+
+/**
+ * The live scan's walk, limits and per-file rules, with each listed file
+ * answered by the reader readerFor gives for the workspace's real folder.
+ * Never throws.
+ */
+export async function scanWorkspace(
+  workspace: BehaviorWorkspace,
+  limits: DefinitionScanLimits,
+  readerFor: (scanned: BehaviorWorkspace) => ListedFileReader,
+): Promise<WorkspaceScan> {
+  const skip = (
+    reason: WorkspaceSkipReason,
+    limit?: WorkspaceScanLimit,
+  ): WorkspaceBehaviors => ({
+    kind: "skipped",
+    workspace,
+    reason,
+    ...(limit !== undefined ? { limit } : {}),
+  });
+
+  let realFolder: string;
+  try {
+    realFolder = await Deno.realPath(resolve(workspace.folder));
+    if (!(await Deno.stat(realFolder)).isDirectory) {
+      return { result: skip("not_a_repo"), realFolder };
+    }
+  } catch (error) {
+    // a file where a parent folder should be also means the folder is gone
+    return {
+      result: skip(
+        error instanceof Deno.errors.NotFound ||
+          error instanceof Deno.errors.NotADirectory
+          ? "missing"
+          : "unreadable",
+      ),
+    };
+  }
+
+  const skipped = (
+    reason: WorkspaceSkipReason,
+    limit?: WorkspaceScanLimit,
+  ): WorkspaceScan => ({ result: skip(reason, limit), realFolder });
+
+  try {
+    const marker = await readMarker(realFolder, limits.maxFileBytes);
+    if (marker !== "repo") return skipped(marker);
+
+    const modelsDir = join(realFolder, "models");
+    try {
+      await assertSafePath(modelsDir, realFolder);
+    } catch (error) {
+      if (error instanceof PathTraversalError) return skipped("unreadable");
+      throw error;
+    }
+    const listing = await listDefinitionFiles(modelsDir, limits);
+    if (listing.kind === "too_large") {
+      return skipped("too_large", listing.limit);
+    }
+
+    const scanned: BehaviorWorkspace = {
+      name: workspace.name,
+      folder: realFolder,
+    };
+    const read = readerFor(scanned);
+    const summaries: BehaviorSummary[] = [];
+    let brokenFiles = 0;
+    let bytesRead = 0;
+    for (const file of listing.files) {
+      let outcome: ListedFileOutcome;
+      try {
+        outcome = await read(file);
+      } catch (error) {
+        // one file's I/O error hides only that file; running out of
+        // descriptors would read every later file as broken, so it skips
+        if (!hasIoErrorCode(error) || hasProcessWideIoErrorCode(error)) {
+          throw error;
+        }
+        brokenFiles++;
+        continue;
+      }
+      bytesRead += outcome.bytes;
+      if (bytesRead > limits.maxTotalBytes) {
+        return skipped("too_large", {
+          name: "bytes",
+          value: limits.maxTotalBytes,
+        });
+      }
+      if (outcome.kind === "broken") {
+        brokenFiles++;
+        continue;
+      }
+      if (outcome.kind === "empty") continue;
+      summaries.push(outcome.summary);
+    }
+    return {
+      result: { kind: "scanned", workspace: scanned, summaries, brokenFiles },
+      realFolder,
+    };
+  } catch {
+    // the port never fails its caller, so an error left here reads as unreadable
+    return skipped("unreadable");
+  }
 }
 
 /**
@@ -298,102 +521,16 @@ export class DefinitionScanSource implements WorkspaceBehaviorSource {
     this.#limits = limits;
   }
 
+  get limits(): DefinitionScanLimits {
+    return this.#limits;
+  }
+
   async summaries(workspace: BehaviorWorkspace): Promise<WorkspaceBehaviors> {
-    const skip = (
-      reason: WorkspaceSkipReason,
-      limit?: WorkspaceScanLimit,
-    ): WorkspaceBehaviors => ({
-      kind: "skipped",
+    const scan = await scanWorkspace(
       workspace,
-      reason,
-      ...(limit !== undefined ? { limit } : {}),
-    });
-
-    let realFolder: string;
-    try {
-      realFolder = await Deno.realPath(resolve(workspace.folder));
-      if (!(await Deno.stat(realFolder)).isDirectory) return skip("not_a_repo");
-    } catch (error) {
-      // a file where a parent folder should be also means the folder is gone
-      return skip(
-        error instanceof Deno.errors.NotFound ||
-          error instanceof Deno.errors.NotADirectory
-          ? "missing"
-          : "unreadable",
-      );
-    }
-
-    try {
-      const marker = await readMarker(realFolder, this.#limits.maxFileBytes);
-      if (marker !== "repo") return skip(marker);
-
-      const modelsDir = join(realFolder, "models");
-      try {
-        await assertSafePath(modelsDir, realFolder);
-      } catch (error) {
-        if (error instanceof PathTraversalError) return skip("unreadable");
-        throw error;
-      }
-      const listing = await listDefinitionFiles(modelsDir, this.#limits);
-      if (listing.kind === "too_large") return skip("too_large", listing.limit);
-
-      const scanned: BehaviorWorkspace = {
-        name: workspace.name,
-        folder: realFolder,
-      };
-      const summaries: BehaviorSummary[] = [];
-      let brokenFiles = 0;
-      let bytesRead = 0;
-      for (const file of listing.files) {
-        let read: Awaited<ReturnType<typeof readListedDefinition>>;
-        try {
-          read = await readListedDefinition(
-            file,
-            realFolder,
-            this.#limits.maxFileBytes,
-          );
-        } catch (error) {
-          // one file's I/O error hides only that file; running out of
-          // descriptors would read every later file as broken, so it skips
-          if (!hasIoErrorCode(error) || hasProcessWideIoErrorCode(error)) {
-            throw error;
-          }
-          brokenFiles++;
-          continue;
-        }
-        const { parse: parsed, bytes } = read;
-        bytesRead += bytes;
-        if (bytesRead > this.#limits.maxTotalBytes) {
-          return skip("too_large", {
-            name: "bytes",
-            value: this.#limits.maxTotalBytes,
-          });
-        }
-        if (parsed.kind === "broken") {
-          brokenFiles++;
-          continue;
-        }
-        if (parsed.kind === "empty") continue;
-        const { definition, type } = parsed;
-        summaries.push(createBehaviorSummary({
-          workspace: scanned,
-          id: definition.id,
-          name: definition.name,
-          type: type.normalized,
-          ...(definition.typeVersion !== undefined
-            ? { typeVersion: definition.typeVersion }
-            : {}),
-          ...(definition.description !== undefined
-            ? { description: definition.description }
-            : {}),
-          tags: definition.tags,
-          methodOverrides: Object.keys(definition.methodData),
-        }));
-      }
-      return { kind: "scanned", workspace: scanned, summaries, brokenFiles };
-    } catch {
-      // the port never fails its caller, so an error left here reads as unreadable
-      return skip("unreadable");
-    }
+      this.#limits,
+      (scanned) => liveFileReader(scanned, this.#limits.maxFileBytes),
+    );
+    return scan.result;
   }
 }

@@ -626,3 +626,70 @@ Deno.test("crossWorkspaceBehaviorSearch: without isInternalType nothing is hidde
   );
   assertEquals(data.results.map((r) => r.name), ["plumbing"]);
 });
+
+Deno.test("crossWorkspaceBehaviorSearch: forgetUnregistered gets every registered workspace, not only the chosen ones", async () => {
+  const forgotten: BehaviorWorkspace[][] = [];
+  const events = await search(
+    deps(new FakeRegistry([entry("a"), entry("b")]), immediate(["web"]), {
+      forgetUnregistered: (registered) => {
+        forgotten.push([...registered]);
+        return Promise.resolve();
+      },
+    }),
+    { workspaces: ["a"] },
+  );
+  completedOf(events);
+  assertEquals(forgotten, [[
+    { name: "a", folder: "/workspaces/a" },
+    { name: "b", folder: "/workspaces/b" },
+  ]]);
+});
+
+Deno.test("crossWorkspaceBehaviorSearch: a forgetUnregistered that rejects or throws never fails the search", async () => {
+  for (
+    const forget of [
+      () => Promise.reject(new Error("index gone")),
+      () => {
+        throw new Error("index gone");
+      },
+    ]
+  ) {
+    const events = await search(
+      deps(new FakeRegistry([entry("a")]), immediate(["web"]), {
+        forgetUnregistered: forget,
+      }),
+    );
+    assertEquals(completedOf(events).results.map((r) => r.name), ["web"]);
+  }
+});
+
+Deno.test("crossWorkspaceBehaviorSearch: a forgetUnregistered that never settles is abandoned after the scan timeout", async () => {
+  const events = await search(
+    deps(new FakeRegistry([entry("a")]), immediate(["web"]), {
+      scanTimeoutMs: 10,
+      forgetUnregistered: () => new Promise<void>(() => {}),
+    }),
+  );
+  assertEquals(completedOf(events).results.map((r) => r.name), ["web"]);
+});
+
+Deno.test("crossWorkspaceBehaviorSearch: a cancelled search does not call forgetUnregistered", async () => {
+  const controller = new AbortController();
+  let calls = 0;
+  const source = new FakeSource((w) => {
+    controller.abort();
+    return Promise.resolve(scanned(w, ["web"]));
+  });
+  const events = await search(
+    deps(new FakeRegistry([entry("a")]), source, {
+      forgetUnregistered: () => {
+        calls++;
+        return Promise.resolve();
+      },
+    }),
+    {},
+    createLibSwampContext({ signal: controller.signal }),
+  );
+  assertEquals(events.map((e) => e.kind), ["error"]);
+  assertEquals(calls, 0);
+});
