@@ -120,16 +120,21 @@ export function workflowStepTargets(workflow: Workflow): StepTarget[] {
   return targets;
 }
 
-// a name given by expression resolves only as its step runs, so it is left out
-export function stepBehaviorNames(workflows: readonly Workflow[]): string[] {
+// expression names are skipped; direct names are opt-in, as a missing one
+// makes the priming walk read every definition
+export function stepBehaviorNames(
+  workflows: readonly Workflow[],
+  options: { direct?: boolean } = {},
+): string[] {
   const names = new Set<string>();
   for (const workflow of workflows) {
     for (const target of workflowStepTargets(workflow)) {
-      if (
-        target.kind === "model" && !containsExpression(target.modelIdOrName)
-      ) {
-        names.add(target.modelIdOrName);
-      }
+      const name = target.kind === "model"
+        ? target.modelIdOrName
+        : target.kind === "direct" && options.direct
+        ? target.modelName
+        : undefined;
+      if (name !== undefined && !containsExpression(name)) names.add(name);
     }
   }
   return [...names];
@@ -139,6 +144,7 @@ export function stepBehaviorNames(workflows: readonly Workflow[]): string[] {
 export async function reachableStepBehaviorNames(
   workflows: readonly Workflow[],
   findWorkflow: (idOrName: string) => Promise<Workflow | null>,
+  options: { direct?: boolean } = {},
 ): Promise<string[]> {
   const visited = new Set(workflows.map((workflow) => workflow.id));
   const reached = [...workflows];
@@ -155,7 +161,7 @@ export async function reachableStepBehaviorNames(
       reached.push(child);
     }
   }
-  return stepBehaviorNames(reached);
+  return stepBehaviorNames(reached, options);
 }
 
 /**

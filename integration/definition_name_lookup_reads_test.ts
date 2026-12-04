@@ -217,6 +217,41 @@ Deno.test("Integration: workflow validate resolves steps naming behaviors in asc
   });
 });
 
+Deno.test("Integration: workflow validate resolves type steps naming existing behaviors with one definition walk", async () => {
+  await withHarness(() => ({}), async ({ dir, names, type }) => {
+    const repo = createRepositoryContext({ repoDir: dir });
+    try {
+      const steps = names.slice(-STEPS).map((name) =>
+        Step.create({
+          name: `step-${name}`,
+          task: StepTask.directExecution(type.normalized, name, "run"),
+        })
+      );
+      await repo.workflowRepo.save(workflowOf(steps));
+      const deps = createWorkflowValidateDeps(
+        repo.workflowRepo,
+        new YamlDefinitionRepository(dir),
+      );
+      const { result: events, filesRead, primaryWalks } = await tallied(() =>
+        collect<WorkflowValidateEvent>(
+          workflowValidate(createLibSwampContext(), deps, {}),
+        )
+      );
+
+      const completed = events.find((e) => e.kind === "completed");
+      assert(completed && isWorkflowValidateAllData(completed.data));
+      assertEquals(completed.data.passed, true);
+      assert(primaryWalks <= 1, `${primaryWalks} definition walks`);
+      assert(
+        filesRead <= DEFINITIONS + STEPS * READS_PER_LOOKUP,
+        `read ${filesRead} definition files for ${STEPS} steps`,
+      );
+    } finally {
+      repo.catalogStore.close();
+    }
+  });
+});
+
 Deno.test("Integration: workflow run resolves steps naming behaviors in ascending order with one definition walk, not one per step", async () => {
   await withHarness(() => ({}), async ({ dir, names }) => {
     const { result: run, filesRead, primaryWalks } = await runWorkflow(
