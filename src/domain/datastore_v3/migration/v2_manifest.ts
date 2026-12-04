@@ -434,6 +434,7 @@ function assertEntry(entry: V2ManifestEntry): void {
 }
 
 export const CONTROL_PLANE_DIR = "_control";
+const SERVER_TOKEN_LOCKS_DIR = "server-token-locks";
 
 /** a name at the v2 datastore's root: walked, or left in place for a reason */
 export type V2RootEntry =
@@ -506,6 +507,21 @@ const ROOT_EXCLUSIONS: Readonly<Record<string, V2RootEntry>> = {
     reason: "always_local",
     detail: "this migration's own run records",
   },
+  "serve.pid": {
+    kind: "excluded",
+    reason: "lock",
+    detail: "a serve's pid file",
+  },
+  "serve.yaml": {
+    kind: "excluded",
+    reason: "always_local",
+    detail: "serve's config, with its federation block; " + STAYS_IN_CHECKOUT,
+  },
+  "_datastore_v3_copies": {
+    kind: "excluded",
+    reason: "catalog",
+    detail: "v3 local copies, rebuilt",
+  },
 };
 
 /** swamp's own local directories at a checkout's .swamp root */
@@ -544,7 +560,11 @@ export function classifyV2RootName(
   name: string,
   walked: readonly string[],
 ): V2RootEntry | undefined {
-  if (walked.includes(name) || name === CONTROL_PLANE_DIR) {
+  // a lock directory outlives its locks: only a .lock file inside is held
+  if (
+    walked.includes(name) || name === CONTROL_PLANE_DIR ||
+    name === SERVER_TOKEN_LOCKS_DIR
+  ) {
     return { kind: "walked" };
   }
   const known = ROOT_EXCLUSIONS[name];
