@@ -268,6 +268,7 @@ Deno.test("verifyMigration: a corrupted chunk behind a moved record is refused o
 async function verifyFixture(
   steps: readonly V2StoreStep[],
   before?: (datastoreRoot: string) => Promise<void>,
+  afterBuild?: (datastoreRoot: string) => Promise<void>,
 ) {
   await using store = await v2StoreFixture(steps);
   await before?.(store.datastoreRoot);
@@ -285,6 +286,7 @@ async function verifyFixture(
       stagingDir: staging,
       signal,
     });
+    await afterBuild?.(store.datastoreRoot);
     const commitStore = SqliteCommitStore.open(built.commitsDbPath);
     try {
       return await verifyMigration({
@@ -332,4 +334,57 @@ Deno.test("verifyMigration: a v3 namespaced key in a v2 control plane refuses (s
     },
   );
   assert(!verdict.ok);
+});
+
+Deno.test("verifyMigration: a latest naming a version the migration leaves behind refuses (swamp-club#5378)", async () => {
+  const verdict = await verifyFixture(
+    [
+      { kind: "save", model: 0, name: 0, bytes: 10, keep: 5 },
+      { kind: "save", model: 0, name: 0, bytes: 20, keep: 5 },
+    ] as V2StoreStep[],
+    async (root) => {
+      // version 2 loses its raw: incomplete, so excluded, while latest stays 2
+      for await (
+        const file of walkFs(join(root, "data"), { includeDirs: false })
+      ) {
+        if (file.path.endsWith(join("2", "raw"))) await Deno.remove(file.path);
+      }
+    },
+  );
+  assert(!verdict.ok);
+  assert(
+    verdict.mismatches.some((m) =>
+      m.detail === "latest names a version the migration does not move"
+    ),
+    JSON.stringify(verdict.mismatches),
+  );
+});
+
+Deno.test("verifyMigration: a run start or auto-definition whose bytes differ from the moved file refuses, though its count matches (swamp-club#5378)", async () => {
+  for (
+    const [kind, dir] of [["run", "workflow-runs"], [
+      "auto_definition",
+      "auto-definitions",
+    ]] as const
+  ) {
+    let changed = "";
+    const verdict = await verifyFixture(
+      [{ kind, model: 0, workflow: 0 }] as unknown as V2StoreStep[],
+      undefined,
+      async (root) => {
+        for await (
+          const file of walkFs(join(root, dir), { includeDirs: false })
+        ) {
+          if (kind === "run" && !file.path.includes("starts")) continue;
+          await Deno.writeTextFile(file.path, "\n# changed\n", {
+            append: true,
+          });
+          changed = file.path;
+          break;
+        }
+      },
+    );
+    assert(changed !== "", `the fixture wrote no ${dir} file to change`);
+    assert(!verdict.ok, `${kind}: ${JSON.stringify(verdict.checked)}`);
+  }
 });

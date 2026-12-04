@@ -122,6 +122,23 @@ async function* recordsOf(
     }
   }
 
+  // the repository only counts these; each file is still hashed by its path
+  async function* filesOfKind(directory: string, kind: string) {
+    try {
+      for await (const file of walk(directory, { includeDirs: false })) {
+        signal.throwIfAborted();
+        const path = relativeOf(file.path);
+        const classified = classifyV2Path(path);
+        if (!("moved" in classified) || classified.moved.kind !== kind) {
+          continue;
+        }
+        yield await record(kind, file.path);
+      }
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
+  }
+
   const runs = new YamlWorkflowRunRepository(
     repoDir,
     undefined,
@@ -136,13 +153,19 @@ async function* recordsOf(
     yield await record("run_record", runs.getPath(workflowId, run.id));
     const starts = await runs.findStepStarts(workflowId, run.id);
     if (starts.length > 0) {
+      const directory = join(
+        datastoreRoot,
+        "workflow-runs",
+        workflowId,
+        "starts",
+        run.id,
+      );
       yield {
         kind: "run_start",
-        directory: relativeOf(
-          join(datastoreRoot, "workflow-runs", workflowId, "starts", run.id),
-        ),
+        directory: relativeOf(directory),
         count: starts.length,
       };
+      yield* filesOfKind(directory, "run_start");
     }
     if (await evaluatedWorkflows.findByRunId(run.id) !== null) {
       yield await record(
@@ -203,6 +226,10 @@ async function* recordsOf(
       directory: "auto-definitions",
       count: auto,
     };
+    yield* filesOfKind(
+      join(datastoreRoot, "auto-definitions"),
+      "auto_definition",
+    );
   }
 
   const workflows = new YamlWorkflowRepository(

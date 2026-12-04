@@ -19,6 +19,7 @@
 
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
+import { DatabaseSync } from "node:sqlite";
 import { RepoPath } from "../../../domain/repo/repo_path.ts";
 import { putOp } from "../../../domain/datastore_v3/op.ts";
 import { PartitionKey } from "../../../domain/datastore_v3/partition_key.ts";
@@ -45,6 +46,7 @@ const noOthers = () => Promise.resolve([]);
 
 async function switched(
   fn: (repoDir: string, targetPath: string) => Promise<void>,
+  beforeRehearsal?: (repoDir: string) => Promise<void>,
 ) {
   await using store = await v2StoreFixture([
     { kind: "save", model: 0, name: 0, bytes: 100, keep: 10 },
@@ -76,6 +78,7 @@ async function switched(
     "parked/run-1.json",
     new TextEncoder().encode('{"parked":true}'),
   );
+  await beforeRehearsal?.(store.repoDir);
   await rehearseMigration(setup, { signal });
   await cutOverMigration(setup, { signal, scan: noOthers });
   await fn(store.repoDir, setup.targetPath);
@@ -211,4 +214,32 @@ Deno.test("verifySwitchedMigration: the target holds the control plane as v2 had
     );
     assert(!before.ok);
   });
+});
+
+Deno.test("verifySwitchedMigration: a version v2's catalog held pending stays excluded after the switch moved the catalog aside (swamp-club#5378)", async () => {
+  await switched(
+    async (repoDir) => {
+      const verdict = await verifySwitchedMigration(
+        repoDir,
+        "main",
+        AbortSignal.timeout(60_000),
+      );
+      assert(verdict.ok, JSON.stringify(verdict.mismatches.slice(0, 3)));
+      assertEquals(verdict.checked["v2.excluded.pending_version"], 2);
+    },
+    (repoDir) => {
+      const db = new DatabaseSync(
+        join(repoDir, ".swamp", "data", "_catalog.db"),
+      );
+      try {
+        const changed = db.prepare(
+          "UPDATE catalog SET is_pending = 1 WHERE version = 1",
+        ).run();
+        assertEquals(Number(changed.changes) > 0, true);
+      } finally {
+        db.close();
+      }
+      return Promise.resolve();
+    },
+  );
 });

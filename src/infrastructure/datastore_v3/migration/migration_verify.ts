@@ -87,6 +87,8 @@ export interface MigrationVerifyInput {
     readonly repoDir: string;
     readonly datastoreRoot: string;
     readonly namespace: string;
+    /** v2's catalog, where the switch left it; the checkout's by default */
+    readonly catalogPath?: string;
   };
   readonly manifest: V2Manifest;
   readonly v3: {
@@ -119,7 +121,8 @@ export async function verifyMigration(
       catalog,
     );
     const pending = v2PendingVersions(
-      swampPath(input.v2.repoDir, "data", "_catalog.db"),
+      input.v2.catalogPath ??
+        swampPath(input.v2.repoDir, "data", "_catalog.db"),
     );
     let verdict = await compareMigration(
       {

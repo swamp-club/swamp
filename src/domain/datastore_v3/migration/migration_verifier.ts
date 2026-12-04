@@ -544,6 +544,18 @@ export async function compareMigration(
     seen.add(name.latestPath);
     const latestEntry = byPath.get(name.latestPath);
     if (latestEntry?.moved !== undefined) {
+      // copied as it is, a marker naming a version left behind reads as gone
+      if (name.latest !== undefined && !moved.includes(name.latest)) {
+        findings.add({
+          check: "commit",
+          path: name.latestPath,
+          partition,
+          key: name.name,
+          expected: v2Versions.join(","),
+          actual: String(name.latest),
+          detail: "latest names a version the migration does not move",
+        });
+      }
       const v3Latest = latestOf.get(partition)?.get(name.name);
       if (v3Latest !== name.latest) {
         findings.add({

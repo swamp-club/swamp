@@ -188,7 +188,7 @@ Deno.test("compareMigration: refuses a version v3 drops from the name, and a cat
   assert(details.includes("tags differ"));
 });
 
-Deno.test("compareMigration: an excluded version is counted by its reason, not refused", async () => {
+Deno.test("compareMigration: an excluded version is counted by its reason, and a latest that names it refuses", async () => {
   const store = migrated();
   for (const entry of store.manifest) {
     if (entry.path.startsWith("data/t/m1/a/2/")) {
@@ -217,6 +217,16 @@ Deno.test("compareMigration: an excluded version is counted by its reason, not r
     [],
   );
   assertEquals(verdict.checked["v2.excluded.pending_version"], 2);
+  assertEquals(
+    verdict.mismatches.map((m) => m.detail),
+    ["latest names a version the migration does not move"],
+  );
+
+  // the same exclusion under a latest that names a moved version passes
+  store.v2[0] = { ...store.v2[0], latest: 1 };
+  (store.v3[0].latest as Map<string, number>).set("a", 1);
+  const lowered = await verify(store);
+  assertEquals(lowered.mismatches, []);
 });
 
 Deno.test("compareMigration: refuses data the manifest moved that the v2 repositories do not hold", async () => {

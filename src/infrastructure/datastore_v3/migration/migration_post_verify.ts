@@ -127,7 +127,15 @@ export async function verifySwitchedMigration(
       ? { after: "unknown" as const, commits: 0 }
       : await touchedAfter(store, cursor, signal);
     const verdict = await verifyMigration({
-      v2: { repoDir, datastoreRoot, namespace: "" },
+      v2: {
+        repoDir,
+        datastoreRoot,
+        namespace: "",
+        // a checkout's catalog moved aside with its data directory
+        ...(run.layout === "checkout"
+          ? { catalogPath: join(datastoreRoot, "data", "_catalog.db") }
+          : {}),
+      },
       manifest,
       v3: {
         commitStore: store,
