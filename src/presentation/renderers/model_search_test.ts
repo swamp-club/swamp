@@ -503,13 +503,63 @@ Deno.test("createCrossWorkspaceSearchRenderer: JSON prints one object and throws
   assertStringIncludes(thrown.message, "No workspace named");
 });
 
-Deno.test("createCrossWorkspaceSearchRenderer: with no workspace searched, log mode prints a hint and never opens the picker", async () => {
+Deno.test("createCrossWorkspaceSearchRenderer: with no workspace registered, log mode names workspace import and create and never opens the picker", async () => {
   const renderer = createCrossWorkspaceSearchRenderer("log");
   const lines = await captureLog(() =>
     renderer.handlers().completed({ kind: "completed", data: crossData([]) })
   );
-  assertEquals(lines[0], "No workspace was searched");
-  assertStringIncludes(lines[1], "swamp workspace list");
+  assertEquals(lines, [
+    "No workspace is registered",
+    "Register an existing repo with 'swamp workspace import <path>', or make one with 'swamp workspace create <name>'.",
+  ]);
+});
+
+Deno.test("createCrossWorkspaceSearchRenderer: when every workspace was skipped, log mode prints the skips and never opens the picker", async () => {
+  const renderer = createCrossWorkspaceSearchRenderer("log");
+  const lines = await captureLog(() =>
+    renderer.handlers().completed({
+      kind: "completed",
+      data: crossData([], {
+        skipped: [
+          { workspace: "old", reason: "missing" },
+          { workspace: "slow", reason: "timed_out" },
+        ],
+      }),
+    })
+  );
+  assertEquals(lines, [
+    "No workspace could be searched",
+    "Skipped workspaces:",
+    "  old: folder not found",
+    "  slow: scan timed out",
+  ]);
+});
+
+Deno.test("crossWorkspaceSearchFooter: prints a plain phrase for each skip reason", () => {
+  const lines = crossWorkspaceSearchFooter(crossData([], {
+    skipped: [
+      { workspace: "a", reason: "missing" },
+      { workspace: "b", reason: "not_a_repo" },
+      { workspace: "c", reason: "managed_config" },
+      { workspace: "d", reason: "unreadable" },
+      {
+        workspace: "e",
+        reason: "too_large",
+        limit: { name: "files", value: 3 },
+      },
+      { workspace: "f", reason: "too_large" },
+      { workspace: "g", reason: "timed_out" },
+    ],
+  }));
+  assertEquals(lines.slice(1), [
+    "  a: folder not found",
+    "  b: not a swamp repo",
+    "  c: uses a managed datastore config (not searched yet)",
+    "  d: folder could not be read",
+    "  e: over the files scan limit (3)",
+    "  f: over a scan limit",
+    "  g: scan timed out",
+  ]);
 });
 
 Deno.test("renderCrossWorkspaceResultLine: starts with a padded workspace column", () => {
@@ -517,6 +567,36 @@ Deno.test("renderCrossWorkspaceResultLine: starts with a padded workspace column
     renderCrossWorkspaceResultLine(crossResult("infra", "web"), 8),
   );
   assertEquals(frame, "infra    web (command/shell)");
+});
+
+Deno.test("renderCrossWorkspaceResultLine: marks an untrusted result before its name, and pads trusted rows when the column is shown", () => {
+  const untrusted = frameOf(
+    renderCrossWorkspaceResultLine(
+      crossResult("apps", "api", { trusted: false }),
+      5,
+      true,
+    ),
+  );
+  const trusted = frameOf(
+    renderCrossWorkspaceResultLine(crossResult("infra", "web"), 5, true),
+  );
+  assertEquals(untrusted, "apps  untrusted api (command/shell)");
+  assertEquals(trusted, "infra           web (command/shell)");
+});
+
+Deno.test("renderCrossWorkspaceScrollback: includes the definition id, and method names only for built-in types", () => {
+  const builtIn = renderCrossWorkspaceScrollback(
+    crossResult("infra", "web"),
+    stubBuiltIn,
+  );
+  assertStringIncludes(builtIn, "  id: infra-web");
+  assertStringIncludes(builtIn, "  methods: execute");
+  const ext = renderCrossWorkspaceScrollback(
+    crossResult("apps", "api", { type: "@someone/ext" }),
+    stubBuiltIn,
+  );
+  assertStringIncludes(ext, "  id: apps-api");
+  assertEquals(ext.includes("methods:"), false);
 });
 
 Deno.test("renderCrossWorkspacePreview: shows the summary, marks an untrusted workspace and lists built-in methods only", () => {
@@ -559,6 +639,7 @@ Deno.test("renderCrossWorkspacePreview: shows the summary, marks an untrusted wo
 
 Deno.test("cross-workspace output escapes control characters and terminal escapes from another workspace", () => {
   const hostile = crossResult("apps", "na\x1b[31mme", {
+    id: "id\x1b]0;pwned\x07",
     description: "desc\x1b]0;pwned\x07\nnext",
     tags: { "k\x1b[2J": "v\r" },
   });
@@ -578,7 +659,7 @@ Deno.test("cross-workspace output escapes control characters and terminal escape
   }
 });
 
-Deno.test("crossWorkspaceSearchFooter: lists skipped workspaces with their reason and limit, and broken-file counts", () => {
+Deno.test("crossWorkspaceSearchFooter: lists skipped workspaces with a plain reason, and broken-file counts", () => {
   const lines = crossWorkspaceSearchFooter(crossData([], {
     scanned: [
       { workspace: "apps", brokenFiles: 2, matched: 0 },
@@ -595,8 +676,8 @@ Deno.test("crossWorkspaceSearchFooter: lists skipped workspaces with their reaso
   })).map(stripAnsiCode);
   assertEquals(lines, [
     "Skipped workspaces:",
-    "  big: too_large (files limit 3)",
-    "  old: missing",
+    "  big: over the files scan limit (3)",
+    "  old: folder not found",
     "Unreadable definition files:",
     "  apps: 2",
   ]);
