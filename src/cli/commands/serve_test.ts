@@ -1315,6 +1315,13 @@ Deno.test("collectServeExtraArgs: forwards --enable-internal-api", () => {
   assertEquals(args, ["--enable-internal-api"]);
 });
 
+Deno.test("collectServeExtraArgs: forwards --min-workers", () => {
+  assertEquals(collectServeExtraArgs({ minWorkers: 2 }), [
+    "--min-workers",
+    "2",
+  ]);
+});
+
 Deno.test("collectServeExtraArgs: forwards --max-concurrent-runs", () => {
   const args = collectServeExtraArgs({ maxConcurrentRuns: 50 });
   assertEquals(args, ["--max-concurrent-runs", "50"]);
@@ -2385,6 +2392,31 @@ Deno.test("resolveServeStartupSettings: rejects a max-concurrent-webhook-runs be
         ),
       UserError,
       `--max-concurrent-webhook-runs must be a positive integer, got ${value}`,
+    );
+  }
+});
+
+Deno.test("resolveServeStartupSettings: min-workers is unset by default and kept when set", () => {
+  assertEquals(
+    resolveServeStartupSettings(mergedServeOptions()).minWorkers,
+    undefined,
+  );
+  assertEquals(
+    resolveServeStartupSettings(mergedServeOptions({ minWorkers: 2 }))
+      .minWorkers,
+    2,
+  );
+});
+
+Deno.test("resolveServeStartupSettings: rejects a min-workers below 1 or not an integer", () => {
+  for (const value of [0, -1, 1.5]) {
+    assertThrows(
+      () =>
+        resolveServeStartupSettings(
+          mergedServeOptions({ minWorkers: value }),
+        ),
+      UserError,
+      `--min-workers must be a positive integer, got ${value}`,
     );
   }
 });

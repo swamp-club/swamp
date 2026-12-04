@@ -412,6 +412,32 @@ Deno.test("redactServeOptions: reports the webhook run limit", () => {
   );
 });
 
+Deno.test("redactServeOptions: reports min-workers, null when unset", () => {
+  const base = {
+    port: 9090,
+    host: "0.0.0.0",
+    authMode: "token",
+    schedule: false,
+    dashboard: false,
+    trustProxy: false,
+    verifyOnEnroll: false,
+    detachRuns: false,
+    hotReload: false,
+    enableInternalApi: false,
+    remoteOnly: true,
+  };
+  assertEquals(
+    redactServeOptions(base as unknown as MergedServeOptions).minWorkers,
+    null,
+  );
+  assertEquals(
+    redactServeOptions(
+      { ...base, minWorkers: 2 } as unknown as MergedServeOptions,
+    ).minWorkers,
+    2,
+  );
+});
+
 Deno.test("redactServeOptions: reports the webhook routes directory", () => {
   const opts = {
     port: 9090,

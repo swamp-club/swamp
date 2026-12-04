@@ -175,6 +175,7 @@ export interface ServeConfigFile {
   "stale-ttl"?: string;
   "reconciliation-interval"?: string;
   "max-concurrent-runs"?: number;
+  "min-workers"?: number;
   "max-concurrent-scheduled-runs"?: number;
   "max-concurrent-webhook-runs"?: number;
   "max-runs-per-principal"?: number;
@@ -310,6 +311,7 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
   "stale-ttl",
   "reconciliation-interval",
   "max-concurrent-runs",
+  "min-workers",
   "max-concurrent-scheduled-runs",
   "max-concurrent-webhook-runs",
   "max-runs-per-principal",
@@ -1476,6 +1478,7 @@ export interface MergedServeOptions {
   hotReload: boolean;
   triggerOverrides?: Record<string, TriggerOverrideEntry>;
   maxConcurrentRuns?: number;
+  minWorkers?: number;
   maxConcurrentScheduledRuns?: number;
   maxConcurrentWebhookRuns?: number;
   maxRunsPerPrincipal?: number;
@@ -1886,6 +1889,12 @@ export function mergeServeOptions(
     config?.["max-concurrent-runs"],
   );
 
+  const minWorkers = resolveOptionalNumber(
+    "min-workers",
+    cliOptions.minWorkers as number | undefined,
+    config?.["min-workers"],
+  );
+
   const maxConcurrentScheduledRuns = resolveOptionalNumber(
     "max-concurrent-scheduled-runs",
     cliOptions.maxConcurrentScheduledRuns as number | undefined,
@@ -2110,6 +2119,7 @@ export function mergeServeOptions(
     hotReload,
     triggerOverrides,
     maxConcurrentRuns,
+    minWorkers,
     maxConcurrentScheduledRuns,
     maxConcurrentWebhookRuns,
     maxRunsPerPrincipal,

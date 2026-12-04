@@ -323,6 +323,9 @@ export function collectServeExtraArgs(options: AnyOptions): string[] {
       String(options.maxConcurrentRuns),
     );
   }
+  if (options.minWorkers !== undefined) {
+    args.push("--min-workers", String(options.minWorkers));
+  }
   if (options.maxConcurrentScheduledRuns !== undefined) {
     args.push(
       "--max-concurrent-scheduled-runs",
@@ -620,6 +623,7 @@ export interface ServeStartupSettings {
   dispatchEnvAllow?: readonly string[];
   reservedWorkerLabels: readonly string[];
   maxConcurrentRuns?: number;
+  minWorkers?: number;
   maxConcurrentScheduledRuns?: number;
   maxConcurrentWebhookRuns?: number;
   maxRunsPerPrincipal?: number;
@@ -750,6 +754,15 @@ export function resolveServeStartupSettings(
       `--max-concurrent-runs must be a positive integer, got ${maxConcurrentRuns}`,
     );
   }
+  const minWorkers = merged.minWorkers;
+  if (
+    minWorkers !== undefined &&
+    (!Number.isInteger(minWorkers) || minWorkers < 1)
+  ) {
+    throw new UserError(
+      `--min-workers must be a positive integer, got ${minWorkers}`,
+    );
+  }
   const maxConcurrentScheduledRuns = merged.maxConcurrentScheduledRuns;
   if (
     maxConcurrentScheduledRuns !== undefined &&
@@ -830,6 +843,7 @@ export function resolveServeStartupSettings(
     ...(dispatchEnvAllow !== undefined ? { dispatchEnvAllow } : {}),
     reservedWorkerLabels,
     maxConcurrentRuns,
+    minWorkers,
     maxConcurrentScheduledRuns,
     maxConcurrentWebhookRuns,
     maxRunsPerPrincipal,

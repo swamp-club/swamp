@@ -47,6 +47,7 @@ Deno.test("resolveHttpRoute: maps known paths to low-cardinality routes", () => 
     ["/", "/"],
     ["/health", "/health"],
     ["/ready", "/ready"],
+    ["/ready/workers", "/ready/workers"],
     ["/auth/info", "/auth/info"],
     ["/auth/device", "/auth/device"],
     ["/auth/device/token", "/auth/device/token"],

@@ -26,6 +26,7 @@ import {
 } from "./health_collector.ts";
 import { RunMetricsTracker } from "./run_metrics_tracker.ts";
 import { ComponentHealthChecker } from "./component_health_checker.ts";
+import type { WorkerSnapshot } from "./worker_gateway.ts";
 
 function makeDeps(
   overrides: Partial<HealthCollectorDeps> = {},
@@ -607,4 +608,86 @@ Deno.test("HealthCollector: reports route file status from its provider", async 
 Deno.test("HealthCollector: leaves route file status out without a provider", async () => {
   const snapshot = await new HealthCollector(makeDeps()).collect();
   assertEquals("webhookRouteFiles" in snapshot, false);
+});
+
+function workerSnapshot(
+  name: string,
+  status: WorkerSnapshot["status"],
+  connected = true,
+): WorkerSnapshot {
+  return {
+    name,
+    instanceUuid: crypto.randomUUID(),
+    labels: {},
+    platform: "linux",
+    arch: "x86_64",
+    swampVersion: "test",
+    protocolVersion: 2,
+    status,
+    connected,
+    capacity: 1,
+    activeDispatchIds: [],
+  };
+}
+
+Deno.test("HealthCollector: no workers component when the serve needs no worker", async () => {
+  const collector = new HealthCollector(makeDeps({
+    workerRequirement: () => ({ remoteOnly: false, minWorkers: undefined }),
+  }));
+  assertEquals((await collector.collect()).components, []);
+});
+
+Deno.test("HealthCollector: no workers component where the node holds no worker pool", async () => {
+  const collector = new HealthCollector(makeDeps({
+    remoteOnly: true,
+    workerRequirement: () => undefined,
+  }));
+  assertEquals((await collector.collect()).components, []);
+});
+
+Deno.test("HealthCollector: a remote-only serve with no placeable worker reports an unhealthy workers component and turns degraded", async () => {
+  const transitions: { previous: HealthStatus; current: HealthStatus }[] = [];
+  let workers: WorkerSnapshot[] = [workerSnapshot("w1", "idle")];
+  const collector = new HealthCollector(makeDeps({
+    remoteOnly: true,
+    workerProvider: { workers: () => workers },
+    workerRequirement: () => ({ remoteOnly: true, minWorkers: undefined }),
+    onHealthTransition: (previous, current) => {
+      transitions.push({ previous, current });
+    },
+  }));
+
+  const healthy = await collector.collect();
+  assertEquals(healthy.components, [{
+    name: "workers",
+    healthy: true,
+    message: "1 can take a step, 1 required",
+    latencyMs: 0,
+  }]);
+
+  workers = [
+    workerSnapshot("w1", "unverified"),
+    workerSnapshot("w2", "idle", false),
+  ];
+  const degraded = await collector.collect();
+  assertEquals(degraded.components[0].healthy, false);
+  assertEquals(transitions, [{ previous: "healthy", current: "degraded" }]);
+});
+
+Deno.test("HealthCollector: reads min-workers on every collect, so a reload is seen", async () => {
+  let minWorkers: number | undefined = 1;
+  const collector = new HealthCollector(makeDeps({
+    workerProvider: {
+      workers: () => [workerSnapshot("w1", "busy")],
+    },
+    workerRequirement: () => ({ remoteOnly: false, minWorkers }),
+  }));
+  assertEquals((await collector.collect()).components[0].healthy, true);
+  minWorkers = 2;
+  assertEquals(
+    (await collector.collect()).components[0].message,
+    "1 can take a step, 2 required",
+  );
+  minWorkers = undefined;
+  assertEquals((await collector.collect()).components, []);
 });

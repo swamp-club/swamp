@@ -105,8 +105,8 @@ Deno.test("serve admission rules: a team follower is held while its read model s
 
   const ready = between(
     source,
-    'new URL(req.url).pathname === "/ready"',
-    'status: "ready",',
+    "const unreadyResponse = async",
+    "const serveHandler: Deno.ServeHandler",
   );
   assert(
     ready.includes("readinessRefusal(admission)"),
@@ -136,8 +136,8 @@ Deno.test("serve admission rules: a team follower is held while its read model s
 Deno.test("serve admission rules: /ready asks a team node's leadership whether its lease is unconfirmed or its leader silent past the lapse, after every shared gate (swamp-club#5231)", async () => {
   const ready = between(
     await Deno.readTextFile(SERVE),
-    'new URL(req.url).pathname === "/ready"',
-    'status: "ready",',
+    "const unreadyResponse = async",
+    "const serveHandler: Deno.ServeHandler",
   );
   const unready = ready.indexOf("serveLeadership?.unreadyStatus()");
   assert(unready > 0, "/ready does not ask unreadyStatus()");
@@ -161,4 +161,34 @@ Deno.test("serve admission rules: /ready asks a team node's leadership whether i
     ready,
     /return Response\.json\(\{ \.\.\.unready, instanceId \}, \{ status: 503 \}\);/,
   );
+});
+
+Deno.test("serve admission rules: /ready never counts workers, and /ready/workers gives /ready's verdict first", async () => {
+  const source = await Deno.readTextFile(SERVE);
+  const verdict = between(
+    source,
+    "const unreadyResponse = async",
+    "const serveHandler: Deno.ServeHandler",
+  );
+  const ready = between(
+    source,
+    'new URL(req.url).pathname === "/ready"',
+    "new URL(req.url).pathname === WORKER_PROBE_PATH",
+  );
+  for (
+    const [name, text] of [["unreadyResponse", verdict], ["/ready", ready]]
+  ) {
+    assert(
+      !/workerReadiness|minWorkers|workerGateway/.test(text),
+      `${name} consults worker readiness; load balancers would drop the node and workers could never enroll`,
+    );
+  }
+  assertMatch(ready, /return await unreadyResponse\(\) \?\?/);
+  const probe = between(
+    source,
+    "new URL(req.url).pathname === WORKER_PROBE_PATH",
+    'if (req.method === "GET") {',
+  );
+  assertMatch(probe, /unready: unreadyResponse,/);
+  assertMatch(probe, /leaderLink !== undefined && isFollowing\(\)/);
 });

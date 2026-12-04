@@ -225,6 +225,7 @@ export const SETTING_CATALOGUE = {
     "shutdown-drain-timeout",
   ),
   maxConcurrentRuns: applied("max-concurrent-runs", "max-concurrent-runs"),
+  minWorkers: applied("min-workers", "min-workers"),
   maxRunsPerPrincipal: applied(
     "max-runs-per-principal",
     "max-runs-per-principal",

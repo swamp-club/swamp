@@ -210,6 +210,21 @@ Deno.test("computeSettingsHash: steps-require-explicit-grant joins the hash only
   );
 });
 
+Deno.test("computeSettingsHash: min-workers joins the hash only when set, so nodes without it keep their hash", () => {
+  assertEquals(
+    computeSettingsHash({ ...SETTINGS, minWorkers: undefined }),
+    computeSettingsHash(SETTINGS),
+  );
+  assertNotEquals(
+    computeSettingsHash({ ...SETTINGS, minWorkers: 2 }),
+    computeSettingsHash(SETTINGS),
+  );
+  assertNotEquals(
+    computeSettingsHash({ ...SETTINGS, minWorkers: 2 }),
+    computeSettingsHash({ ...SETTINGS, minWorkers: 3 }),
+  );
+});
+
 const UNKNOWN_VALUES: [string, (props: FingerprintProps) => unknown][] = [
   ["serveYamlVersion", (p) => ({ ...p, serveYamlVersion: 3 })],
   ["deploymentMode", (p) => ({ ...p, deploymentMode: "edge" })],

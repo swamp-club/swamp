@@ -2082,6 +2082,15 @@ provisioning can fan out across them.
 
 ## Failure, reconnection, and retry
 
+**A serve with no worker.** A remote-only serve whose workers are all gone
+still answers `/ready` 200, by design: workers enroll through the listener a
+load balancer routes by `/ready`, so a `/ready` that failed for want of
+workers would keep them out for good. The admin health snapshot carries an
+unhealthy `workers` component instead, and with `--min-workers` set,
+`GET /ready/workers` answers 503 `too_few_workers` for monitors and updaters.
+Point a load balancer at `/ready`, never at `/ready/workers`. See "Worker
+readiness" in `design/primitives/serve.md`.
+
 Immediate writes make naive retry unsafe. Writes are **not idempotent**:
 `dataId` is a fresh UUID and each save bumps a version counter, so re-running a
 step that already wrote creates duplicate versions and orphaned artifacts. This

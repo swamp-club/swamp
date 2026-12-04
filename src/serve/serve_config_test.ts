@@ -1220,6 +1220,41 @@ Deno.test("mergeServeOptions: max-concurrent-runs defaults to undefined", () => 
   assertEquals(merged.maxConcurrentRuns, undefined);
 });
 
+Deno.test("mergeServeOptions: min-workers from flag, env var and config file, unset by default", () => {
+  assertEquals(
+    mergeServeOptions(
+      { "min-workers": 3 },
+      { minWorkers: 2 },
+      new Set(["min-workers"]),
+      () => "4",
+    ).minWorkers,
+    2,
+  );
+  assertEquals(
+    mergeServeOptions(
+      { "min-workers": 3 },
+      {},
+      new Set<string>(),
+      (name) => name === "SWAMP_MIN_WORKERS" ? "4" : undefined,
+    ).minWorkers,
+    4,
+  );
+  assertEquals(
+    mergeServeOptions(
+      { "min-workers": 3 },
+      {},
+      new Set<string>(),
+      () => undefined,
+    ).minWorkers,
+    3,
+  );
+  assertEquals(
+    mergeServeOptions(null, {}, new Set<string>(), () => undefined)
+      .minWorkers,
+    undefined,
+  );
+});
+
 Deno.test("mergeServeOptions: max-concurrent-scheduled-runs from CLI flag", () => {
   const merged = mergeServeOptions(
     null,
