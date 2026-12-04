@@ -9733,6 +9733,29 @@ twice.
   good. Records pruned 8 days after a later landing, carry-less rows, or a
   reset outbox leave nothing to find; those leftovers stay for a hand
   cleanup.
+- **Version directories whose every file a commit removed are swept once.** A
+  member checkout can hold a version directory whose every file the read model
+  records as removed by a commit (`present 0` in `materialised_keys`, such as
+  serve's retention `data.gc`), though the files are on disk; `data versions`
+  reads the directories, so that member lists a version the others do not
+  (swamp-club#5370). What left them is not known. The teardown that sweeps
+  #4139's leftovers, online with a current copy, walks the namespace's `data/`
+  files (`tombstonedVersionDirs`) and queues for the same retire each version
+  directory that holds only plain files, each with a row that says removed.
+  It never queues a directory holding a subdirectory, a symlink, a file with
+  no row (local or uncommitted work, which the retire would take too), a
+  present file, or a file a present key of another spelling folds onto (on a
+  case- or normalisation-insensitive filesystem it may be that key's file).
+  The walk keeps its place in `rebuild_progress` and stops at the teardown's
+  budget (2 s), so a large checkout finishes over several commands. Each
+  queued directory stays noted as pending until a retire handles it, and one
+  a queued write kept is noted beside the walk's place; a walk that sees the
+  whole tree with nothing pending or kept sets
+  `tombstoned_versions_swept:<namespace>`, and any other starts the next walk
+  from the top. A directory three walks keep is given up with a warning. A
+  full rebuild clears `rebuild_progress`, which only restarts the walk. A file
+  left the same way after the flag stays until the reboot check (which expects
+  any `present 0` key still listed unsynced absent) or a rebuild removes it.
 - **A recovery shows the checkout's own queued writes again.** Every read-model
   recovery, targeted or full, ends by re-projecting the outbox's still-queued
   entries (marked offline, not abandoned, not landed) in outbox order: each

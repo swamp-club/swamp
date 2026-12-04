@@ -31,7 +31,7 @@ import {
 import { waitFor } from "@swamp-club/swamp-testing";
 import { copy, walk } from "@std/fs";
 import { createHash } from "node:crypto";
-import { join, SEPARATOR } from "@std/path";
+import { dirname, join, SEPARATOR } from "@std/path";
 import { localProcess } from "../src/infrastructure/datastore_v3/process_identity.ts";
 import {
   acquireModelLocks,
@@ -90,7 +90,10 @@ import {
 import type { GrantSpec } from "./serve_upstream_server.ts";
 import { startProcessHost } from "./process_host.ts";
 import { keepV3WriterMarkers } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
-import { setV3DatastoreFaultsForTesting } from "../src/infrastructure/datastore_v3/v3_datastore.ts";
+import {
+  setV3DatastoreFaultsForTesting,
+  v3CacheRoot,
+} from "../src/infrastructure/datastore_v3/v3_datastore.ts";
 import { DatabaseSync } from "node:sqlite";
 import { swampPath } from "../src/infrastructure/persistence/paths.ts";
 import type { SqliteCommitOutbox } from "../src/infrastructure/datastore_v3/sqlite_commit_outbox.ts";
@@ -3289,5 +3292,532 @@ Deno.test({
       }
       assertEquals(looked, 1);
     });
+  },
+});
+
+Deno.test({
+  name:
+    "a writer's teardown removes, once, a version a commit removed whose file stayed on disk; an offline command removes nothing (swamp-club#5370)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve({ grants: TEAM });
+      const alice = await scratch.client("a");
+      await withProxy(serve, async (proxy) => {
+        const env = serveEnv(proxy, "alice-token");
+        const first = await command(
+          scratch,
+          alice,
+          env,
+          (ctx) => saveOut(ctx, serve, "first"),
+        );
+        const second = await command(
+          scratch,
+          alice,
+          env,
+          (ctx) => saveOut(ctx, serve, "second"),
+        );
+        await command(
+          scratch,
+          alice,
+          env,
+          (ctx) =>
+            ctx.repoContext.unifiedDataRepo.delete(
+              serve.modelType,
+              serve.models.web,
+              "out",
+              first,
+            ),
+        );
+        // the next command's catch-up applies the delete to the read model
+        await command(scratch, alice, env, () => Promise.resolve());
+        const segments = [
+          "data",
+          ...serve.modelType.normalized.split("/"),
+          serve.models.web,
+          "out",
+          String(first),
+        ];
+        const dir = join(v3CacheRoot(alice.repoDir, ""), ...segments);
+        const meta = join(dir, "metadata.yaml");
+        const stateFile = join(
+          swampPath(alice.repoDir),
+          "_read_model_v3",
+          "_read_model_v3.db",
+        );
+        const state = new DatabaseSync(stateFile);
+        try {
+          const row = state.prepare(
+            "SELECT present FROM materialised_keys WHERE namespace = '' AND record_key = ?",
+          ).get(`${segments.join("/")}/metadata.yaml`) as
+            | { present: number }
+            | undefined;
+          assertEquals(row?.present, 0, "the delete recorded the file removed");
+          // a read model an earlier build kept carries no sweep flag
+          state.prepare("DELETE FROM meta WHERE key = ?").run(
+            "tombstoned_versions_swept:",
+          );
+        } finally {
+          state.close();
+        }
+        const leaveBehind = async () => {
+          await Deno.mkdir(dir, { recursive: true });
+          await Deno.writeTextFile(meta, "left on disk\n");
+        };
+        await leaveBehind();
+        assertEquals(await versionsOf(scratch, serve, alice, env), [
+          first,
+          second,
+        ]);
+
+        await proxy.down();
+        await command(scratch, alice, env, () => Promise.resolve()).catch(
+          () => {},
+        );
+        proxy.up();
+        assert(await exists(meta), "an offline command removes nothing");
+
+        await command(scratch, alice, env, () => Promise.resolve());
+        assertEquals(await exists(meta), false);
+        assertEquals(await versionsOf(scratch, serve, alice, env), [second]);
+
+        // swept once: a file left again stays until something else clears it
+        await leaveBehind();
+        await command(scratch, alice, env, () => Promise.resolve());
+        assert(await exists(meta), "the sweep ran once");
+      });
+    });
+  },
+});
+
+async function exists(path: string): Promise<boolean> {
+  try {
+    await Deno.lstat(path);
+    return true;
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw error;
+  }
+}
+
+Deno.test({
+  name:
+    "a walk for versions a commit removed that its budget cuts short sets no flag, and the next teardown resumes it (swamp-club#5370)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve({ grants: TEAM });
+      const alice = await scratch.client("a");
+      await withProxy(serve, async (proxy) => {
+        const env = serveEnv(proxy, "alice-token");
+        const versions: number[] = [];
+        for (const by of ["first", "second", "third"]) {
+          versions.push(
+            await command(
+              scratch,
+              alice,
+              env,
+              (ctx) => saveOut(ctx, serve, by),
+            ),
+          );
+        }
+        const removed = versions.slice(0, 2);
+        await command(scratch, alice, env, async (ctx) => {
+          for (const version of removed) {
+            await ctx.repoContext.unifiedDataRepo.delete(
+              serve.modelType,
+              serve.models.web,
+              "out",
+              version,
+            );
+          }
+        });
+        await command(scratch, alice, env, () => Promise.resolve());
+        const metaOf = (version: number) =>
+          join(
+            v3CacheRoot(alice.repoDir, ""),
+            "data",
+            ...serve.modelType.normalized.split("/"),
+            serve.models.web,
+            "out",
+            String(version),
+            "metadata.yaml",
+          );
+        for (const version of removed) {
+          await Deno.mkdir(dirname(metaOf(version)), { recursive: true });
+          await Deno.writeTextFile(metaOf(version), "left\n");
+        }
+        const stateFile = join(
+          swampPath(alice.repoDir),
+          "_read_model_v3",
+          "_read_model_v3.db",
+        );
+        const flagged = () => {
+          const state = new DatabaseSync(stateFile, { readOnly: true });
+          try {
+            return state.prepare("SELECT 1 FROM meta WHERE key = ?").get(
+              "tombstoned_versions_swept:",
+            ) !== undefined;
+          } finally {
+            state.close();
+          }
+        };
+        const state = new DatabaseSync(stateFile);
+        try {
+          state.prepare("DELETE FROM meta WHERE key = ?").run(
+            "tombstoned_versions_swept:",
+          );
+        } finally {
+          state.close();
+        }
+        await command(scratch, alice, env, async () => {
+          const handle = v3DatastoreFor(
+            alice.repoDir,
+            await v3LocationOf(await resolveDatastoreForRepo(alice.repoDir)),
+          );
+          // a budget already spent stops the walk after its first directory
+          await handle.queueTombstonedRetirements!(Date.now() - 1);
+          await handle.retireQueuedVersions!();
+          assertEquals(await exists(metaOf(removed[0])), false);
+          assert(
+            await exists(metaOf(removed[1])),
+            "the cut walk left the rest",
+          );
+          assertEquals(flagged(), false, "an unfinished walk sets no flag");
+        });
+        // this command's own teardown resumed the walk and finished it
+        assertEquals(await exists(metaOf(removed[1])), false);
+        assertEquals(flagged(), true);
+        assertEquals(await versionsOf(scratch, serve, alice, env), [
+          versions[2],
+        ]);
+      });
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "a version a queued write holds in one part of a walk for versions a commit removed keeps the sweep unflagged after a later part finishes, and the next walk removes it (swamp-club#5370)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withScratch(async (scratch) => {
+      const serve = await scratch.serve({ grants: TEAM });
+      const alice = await scratch.client("a");
+      await withProxy(serve, async (proxy) => {
+        const env = serveEnv(proxy, "alice-token");
+        const versions: number[] = [];
+        for (const by of ["first", "second", "third"]) {
+          versions.push(
+            await command(
+              scratch,
+              alice,
+              env,
+              (ctx) => saveOut(ctx, serve, by),
+            ),
+          );
+        }
+        const [held, freed] = versions;
+        await command(scratch, alice, env, async (ctx) => {
+          for (const version of [held, freed]) {
+            await ctx.repoContext.unifiedDataRepo.delete(
+              serve.modelType,
+              serve.models.web,
+              "out",
+              version,
+            );
+          }
+        });
+        await command(scratch, alice, env, () => Promise.resolve());
+        const metaOf = (version: number) =>
+          join(
+            v3CacheRoot(alice.repoDir, ""),
+            "data",
+            ...serve.modelType.normalized.split("/"),
+            serve.models.web,
+            "out",
+            String(version),
+            "metadata.yaml",
+          );
+        for (const version of [held, freed]) {
+          await Deno.mkdir(dirname(metaOf(version)), { recursive: true });
+          await Deno.writeTextFile(metaOf(version), "left\n");
+        }
+        const stateFile = join(
+          swampPath(alice.repoDir),
+          "_read_model_v3",
+          "_read_model_v3.db",
+        );
+        const flagged = () => {
+          const state = new DatabaseSync(stateFile, { readOnly: true });
+          try {
+            return state.prepare("SELECT 1 FROM meta WHERE key = ?").get(
+              "tombstoned_versions_swept:",
+            ) !== undefined;
+          } finally {
+            state.close();
+          }
+        };
+        const state = new DatabaseSync(stateFile);
+        try {
+          state.prepare("DELETE FROM meta WHERE key = ?").run(
+            "tombstoned_versions_swept:",
+          );
+        } finally {
+          state.close();
+        }
+        setV3DatastoreFaultsForTesting({
+          wrapOutbox: (outbox) =>
+            new Proxy(outbox, {
+              get(target, property) {
+                if (property === "holdsQueuedVersion") {
+                  return (
+                    _namespace: string,
+                    _partition: string,
+                    _name: string,
+                    version: number,
+                  ) => Promise.resolve(version === held);
+                }
+                const value = Reflect.get(target, property);
+                return typeof value === "function" ? value.bind(target) : value;
+              },
+            }) as SqliteCommitOutbox,
+        });
+        try {
+          await command(scratch, alice, env, async () => {
+            const handle = v3DatastoreFor(
+              alice.repoDir,
+              await v3LocationOf(await resolveDatastoreForRepo(alice.repoDir)),
+            );
+            // the first part of the walk: the held version is kept
+            await handle.queueTombstonedRetirements!(Date.now() - 1);
+            await handle.retireQueuedVersions!();
+          });
+        } finally {
+          setV3DatastoreFaultsForTesting(undefined);
+        }
+        // that command's teardown finished the walk, removing the free one
+        assertEquals(await exists(metaOf(freed)), false);
+        assert(await exists(metaOf(held)), "a held version stays");
+        assertEquals(flagged(), false, "a walk that kept one is not done");
+
+        await command(scratch, alice, env, () => Promise.resolve());
+        assertEquals(await exists(metaOf(held)), false);
+        assertEquals(flagged(), true);
+      });
+    });
+  },
+});
+
+/** a checkout whose versions after the first have files a commit removed, its sweep unflagged */
+async function withRemovedLeftovers(
+  removedCount: number,
+  fn: (fixture: {
+    readonly scratch: Scratch;
+    readonly serve: Serve;
+    readonly alice: Client;
+    readonly env: Record<string, string | undefined>;
+    readonly removed: readonly number[];
+    readonly metaOf: (version: number) => string;
+    readonly flagged: () => boolean;
+  }) => Promise<void>,
+): Promise<void> {
+  await withScratch(async (scratch) => {
+    const serve = await scratch.serve({ grants: TEAM });
+    const alice = await scratch.client("a");
+    await withProxy(serve, async (proxy) => {
+      const env = serveEnv(proxy, "alice-token");
+      const versions: number[] = [];
+      for (let i = 0; i <= removedCount; i++) {
+        versions.push(
+          await command(
+            scratch,
+            alice,
+            env,
+            (ctx) => saveOut(ctx, serve, `v${i}`),
+          ),
+        );
+      }
+      const removed = versions.slice(0, removedCount);
+      await command(scratch, alice, env, async (ctx) => {
+        for (const version of removed) {
+          await ctx.repoContext.unifiedDataRepo.delete(
+            serve.modelType,
+            serve.models.web,
+            "out",
+            version,
+          );
+        }
+      });
+      await command(scratch, alice, env, () => Promise.resolve());
+      const metaOf = (version: number) =>
+        join(
+          v3CacheRoot(alice.repoDir, ""),
+          "data",
+          ...serve.modelType.normalized.split("/"),
+          serve.models.web,
+          "out",
+          String(version),
+          "metadata.yaml",
+        );
+      for (const version of removed) {
+        await Deno.mkdir(dirname(metaOf(version)), { recursive: true });
+        await Deno.writeTextFile(metaOf(version), "left\n");
+      }
+      const stateFile = join(
+        swampPath(alice.repoDir),
+        "_read_model_v3",
+        "_read_model_v3.db",
+      );
+      const state = new DatabaseSync(stateFile);
+      try {
+        state.prepare("DELETE FROM meta WHERE key = ?").run(
+          "tombstoned_versions_swept:",
+        );
+      } finally {
+        state.close();
+      }
+      const flagged = () => {
+        const db = new DatabaseSync(stateFile, { readOnly: true });
+        try {
+          return db.prepare("SELECT 1 FROM meta WHERE key = ?").get(
+            "tombstoned_versions_swept:",
+          ) !== undefined;
+        } finally {
+          db.close();
+        }
+      };
+      await fn({ scratch, serve, alice, env, removed, metaOf, flagged });
+    });
+  });
+}
+
+Deno.test({
+  name:
+    "candidates of a walk whose retire never ran keep the sweep unflagged after the walk finishes elsewhere, and a later walk removes them (swamp-club#5370)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withRemovedLeftovers(
+      2,
+      async ({ scratch, alice, env, removed, metaOf, flagged }) => {
+        // a teardown that keeps its marker retires nothing, as a killed one does
+        await inOtherProcess(() =>
+          command(scratch, alice, env, async () => {
+            keepV3WriterMarkers();
+            const handle = v3DatastoreFor(
+              alice.repoDir,
+              await v3LocationOf(await resolveDatastoreForRepo(alice.repoDir)),
+            );
+            await handle.queueTombstonedRetirements!(Date.now() - 1);
+          })
+        );
+        for (
+          const { path, file } of await listWriterMarkerFiles(alice.repoDir)
+        ) {
+          if (file.kind !== "marker") continue;
+          await Deno.writeTextFile(
+            path,
+            JSON.stringify({
+              ...file.marker,
+              pid: GONE_PID,
+              ...(file.marker.process === undefined ? {} : {
+                process: { ...file.marker.process, startTime: "gone:0" },
+              }),
+            }),
+          );
+        }
+        assert(await exists(metaOf(removed[0])), "its retire never ran");
+        // the next command's walk finishes; the flag never stands over a
+        // candidate still on disk
+        await command(scratch, alice, env, () => Promise.resolve());
+        assertEquals(await exists(metaOf(removed[1])), false);
+        const held = await exists(metaOf(removed[0]));
+        assert(!(held && flagged()), "a candidate never retired holds it");
+        await command(scratch, alice, env, () => Promise.resolve());
+        assertEquals(await exists(metaOf(removed[0])), false);
+        assertEquals(flagged(), true);
+      },
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "a version every walk keeps is given up after three walks, so the sweep is flagged and stops costing commands (swamp-club#5370)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withRemovedLeftovers(
+      1,
+      async ({ scratch, alice, env, removed, metaOf, flagged }) => {
+        setV3DatastoreFaultsForTesting({
+          wrapOutbox: (outbox) =>
+            new Proxy(outbox, {
+              get(target, property) {
+                if (property === "holdsQueuedVersion") {
+                  return () => Promise.resolve(true);
+                }
+                const value = Reflect.get(target, property);
+                return typeof value === "function" ? value.bind(target) : value;
+              },
+            }) as SqliteCommitOutbox,
+        });
+        try {
+          for (const expected of [false, false, true]) {
+            await command(scratch, alice, env, () => Promise.resolve());
+            assertEquals(flagged(), expected);
+          }
+        } finally {
+          setV3DatastoreFaultsForTesting(undefined);
+        }
+        assert(await exists(metaOf(removed[0])), "a held version stays");
+      },
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "a candidate a lost retire left pending keeps the sweep unflagged when a resumed walk finishes, and the next walk from the top removes it (swamp-club#5370)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withRemovedLeftovers(
+      2,
+      async ({ scratch, serve, alice, env, removed, metaOf, flagged }) => {
+        // what a teardown that lost its retire leaves: the walk past the first
+        // candidate, which is still due
+        const dir = [
+          "data",
+          ...serve.modelType.normalized.split("/"),
+          serve.models.web,
+          "out",
+          String(removed[0]),
+        ];
+        const state = new DatabaseSync(
+          join(swampPath(alice.repoDir), "_read_model_v3", "_read_model_v3.db"),
+        );
+        try {
+          const set = state.prepare(
+            "INSERT INTO rebuild_progress (key, value) VALUES (?, ?)",
+          );
+          set.run("tombstoned_walk_after:", JSON.stringify(dir));
+          set.run(`tombstoned_walk_pending::${dir.join("/")}`, "1");
+        } finally {
+          state.close();
+        }
+        await command(scratch, alice, env, () => Promise.resolve());
+        assertEquals(await exists(metaOf(removed[1])), false);
+        assert(await exists(metaOf(removed[0])), "the resumed walk passed it");
+        assertEquals(flagged(), false, "a pending candidate holds the flag");
+        await command(scratch, alice, env, () => Promise.resolve());
+        assertEquals(await exists(metaOf(removed[0])), false);
+        assertEquals(flagged(), true);
+      },
+    );
   },
 });

@@ -1601,6 +1601,145 @@ export class SqliteReadModel implements ReadModel {
     this.#state.markLeftoversSwept();
   }
 
+  tombstonedVersionsSwept(namespace: string): boolean {
+    return this.#state.tombstonedVersionsSwept(namespace);
+  }
+
+  markTombstonedVersionsSwept(namespace: string): void {
+    this.#state.markTombstonedVersionsSwept(namespace);
+  }
+
+  noteTombstonedLeft(namespace: string): void {
+    this.#state.noteTombstonedLeft(namespace);
+  }
+
+  tombstonedLeftInWalk(namespace: string): boolean {
+    return this.#state.tombstonedLeftInWalk(namespace);
+  }
+
+  setTombstonedPending(namespace: string, dir: string, pending: boolean): void {
+    this.#state.setTombstonedPending(namespace, dir, pending);
+  }
+
+  tombstonedPending(namespace: string): boolean {
+    return this.#state.tombstonedPending(namespace);
+  }
+
+  bumpTombstonedTries(namespace: string, dir: string): number {
+    return this.#state.bumpTombstonedTries(namespace, dir);
+  }
+
+  clearTombstonedTries(namespace: string): void {
+    this.#state.clearTombstonedTries(namespace);
+  }
+
+  /** a file with no ownership row is local work the retire would take too, so its directory is never a candidate */
+  tombstonedVersionDirs(
+    namespace: string,
+    options: { readonly signal: AbortSignal; readonly until: number },
+  ): Promise<{
+    readonly dirs: readonly TombstonedVersionDir[];
+    readonly finished: boolean;
+  }> {
+    return this.#exclusive(async () => {
+      const root = this.#cacheRoot(namespace);
+      const after = this.#state.tombstonedWalkAfter(namespace);
+      // a walk from the top forgets what an earlier walk kept, which it finds again
+      if (after === undefined) this.#state.clearTombstonedLeft(namespace);
+      const dirs: TombstonedVersionDir[] = [];
+      let saved = this.#clock().getTime();
+      const walk = async (segments: string[]): Promise<boolean> => {
+        options.signal.throwIfAborted();
+        let entries: Deno.DirEntry[];
+        try {
+          entries = await Array.fromAsync(
+            Deno.readDir(join(root, ...segments)),
+          );
+        } catch (error) {
+          if (error instanceof Deno.errors.NotFound) return true;
+          throw error;
+        }
+        entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+        const files = entries.filter((entry) => entry.isFile).map((entry) =>
+          [...segments, entry.name].join("/")
+        );
+        // committed keys are files of the version directory itself; the retire
+        // walks it whole, so anything else in it keeps it
+        const flat = entries.every((entry) => entry.isFile);
+        if (flat && files.length > 0 && !walkedPast(after, segments)) {
+          const found = this.#tombstonedDir(namespace, segments, files);
+          if (found !== undefined) dirs.push(found);
+        }
+        for (const entry of entries) {
+          if (!entry.isDirectory) continue;
+          const child = [...segments, entry.name];
+          if (
+            after !== undefined && walkedPast(after, child) &&
+            !isPrefixOf(child, after)
+          ) continue;
+          if (!await walk(child)) return false;
+          if (dataVersionDirOf(child) === undefined) continue;
+          const now = this.#clock().getTime();
+          if (now >= options.until) {
+            this.#state.setTombstonedWalkAfter(namespace, child);
+            return false;
+          }
+          // a cut keeps most of the walk without a write per directory
+          if (now - saved >= TOMBSTONED_WALK_SAVE_MS) {
+            this.#state.setTombstonedWalkAfter(namespace, child);
+            saved = now;
+          }
+        }
+        return true;
+      };
+      const finished = await walk(["data"]);
+      // a finished walk starts again from the top, so a directory it found but
+      // the retire kept is found again
+      if (finished) this.#state.clearTombstonedWalk(namespace);
+      return { dirs, finished };
+    }, options.signal);
+  }
+
+  #tombstonedDir(
+    namespace: string,
+    segments: readonly string[],
+    files: readonly string[],
+  ): TombstonedVersionDir | undefined {
+    const version = dataVersionDirOf(segments);
+    if (version === undefined) return undefined;
+    const rows = this.#state.ownershipOf(namespace, files);
+    let owner: string | undefined;
+    for (const file of files) {
+      const row = rows.get(file);
+      if (row === undefined || row.present) return undefined;
+      // where the filesystem folds case or normalisation, a present key of
+      // another spelling may be this very file
+      for (
+        const other of this.#state.presentKeysFoldedTo(
+          namespace,
+          foldSpelling(file),
+        )
+      ) {
+        if (other !== file) return undefined;
+      }
+      if (owner !== undefined && row.owner !== owner) return undefined;
+      owner = row.owner;
+    }
+    if (owner === undefined) return undefined;
+    let partition: PartitionKey;
+    try {
+      partition = PartitionKey.parse(owner);
+    } catch {
+      return undefined;
+    }
+    return {
+      partition,
+      name: version.name,
+      version: version.version,
+      dir: segments.join("/"),
+    };
+  }
+
   /** a commit holding that number keeps it whole; a queued sibling's rows and files stay */
   retireQueuedVersion(
     namespace: string,
@@ -8597,4 +8736,39 @@ function pendingChangeOf(
 ): PendingChange | undefined {
   return pending.changeOf(namespace, key) ??
     pending.changeOf(namespace, key.normalize("NFC"));
+}
+
+const TOMBSTONED_WALK_SAVE_MS = 1_000;
+
+export interface TombstonedVersionDir {
+  readonly partition: PartitionKey;
+  readonly name: string;
+  readonly version: number;
+  readonly dir: string;
+}
+
+/** a model's data version directory, data/<type>/<id>/<name>/<version> */
+function dataVersionDirOf(
+  segments: readonly string[],
+): { readonly name: string; readonly version: number } | undefined {
+  const named = dataNameOfKey(`${segments.join("/")}/f`);
+  if (named === undefined) return undefined;
+  const typeDepth = named.type.split("/").length;
+  if (segments.length !== typeDepth + 4) return undefined;
+  const last = segments[segments.length - 1];
+  if (!/^[1-9][0-9]{0,14}$/.test(last)) return undefined;
+  return { name: named.name, version: Number(last) };
+}
+
+/** whether a walk that finished `after` has already passed `segments` */
+function walkedPast(
+  after: readonly string[] | undefined,
+  segments: readonly string[],
+): boolean {
+  if (after === undefined) return false;
+  for (let i = 0; i < Math.min(after.length, segments.length); i++) {
+    if (segments[i] < after[i]) return true;
+    if (segments[i] > after[i]) return false;
+  }
+  return segments.length <= after.length;
 }
