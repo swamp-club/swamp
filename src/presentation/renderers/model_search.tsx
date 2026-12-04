@@ -493,9 +493,22 @@ export function crossWorkspaceSearchJson(
 }
 
 function skipReasonText(skip: CrossWorkspaceSkipped): string {
-  return skip.limit !== undefined
-    ? `${skip.reason} (${skip.limit.name} limit ${skip.limit.value})`
-    : skip.reason;
+  switch (skip.reason) {
+    case "missing":
+      return "folder not found";
+    case "not_a_repo":
+      return "not a swamp repo";
+    case "managed_config":
+      return "definitions live in a managed datastore config, which this search does not read yet";
+    case "unreadable":
+      return "folder could not be read";
+    case "too_large":
+      return skip.limit !== undefined
+        ? `over the ${skip.limit.name} scan limit (${skip.limit.value})`
+        : "over a scan limit";
+    case "timed_out":
+      return "scan timed out";
+  }
 }
 
 /** what the picker cannot show: workspaces left out and files it could not read */
@@ -525,14 +538,24 @@ function formatTags(tags: Readonly<Record<string, string>>): string {
   );
 }
 
+const UNTRUSTED_MARKER = "untrusted";
+
 export function renderCrossWorkspaceResultLine(
   item: CrossWorkspaceBehaviorResult,
   workspaceWidth: number,
+  trustColumn = false,
 ): React.ReactElement {
+  // the picker truncates rows at the end, so the marker sits before the name
+  const markerCell = !item.trusted
+    ? <Text color="yellow">{`${UNTRUSTED_MARKER} `}</Text>
+    : trustColumn
+    ? " ".repeat(UNTRUSTED_MARKER.length + 1)
+    : null;
   return (
     <Text>
       <Text dimColor>{esc(item.workspace.name).padEnd(workspaceWidth)}</Text>
       {" "}
+      {markerCell}
       {esc(item.name)} <Text dimColor>({esc(item.type)})</Text>
     </Text>
   );
@@ -592,9 +615,11 @@ export function renderCrossWorkspacePreview(
 
 export function renderCrossWorkspaceScrollback(
   item: CrossWorkspaceBehaviorResult,
+  builtInTypeDetail?: BuiltInTypeDetailFetcher,
 ): string {
   const lines = [
     `${esc(item.name)} (${esc(item.type)})`,
+    `${INDENT_2}id: ${esc(item.id)}`,
     `${INDENT_2}workspace: ${esc(item.workspace.name)}${
       item.trusted ? "" : " (untrusted)"
     }`,
@@ -605,6 +630,12 @@ export function renderCrossWorkspaceScrollback(
   }
   const tags = formatTags(item.tags);
   if (tags) lines.push(`${INDENT_2}tags: ${tags}`);
+  const methods = builtInTypeDetail?.(item.type)?.methods ?? [];
+  if (methods.length > 0) {
+    lines.push(
+      `${INDENT_2}methods: ${methods.map((m) => esc(m.name)).join(", ")}`,
+    );
+  }
   return lines.join("\n");
 }
 
@@ -660,13 +691,25 @@ class InkCrossWorkspaceSearchRenderer implements CrossWorkspaceSearchRenderer {
           (width, r) => Math.max(width, esc(r.workspace.name).length),
           0,
         );
+        // picker mode hands the service an empty query, so no workspace:
+        // filter drops workspaces: only an empty registry gets here
         if (e.data.scanned.length === 0 && e.data.skipped.length === 0) {
-          writeOutput(yellow(`No workspace was searched`));
+          writeOutput(yellow(`No workspace is registered`));
           writeOutput(
-            dim("Run 'swamp workspace list' to see the registered workspaces."),
+            dim(
+              "Register an existing repo with 'swamp workspace import <path>', or make one with 'swamp workspace create <name>'.",
+            ),
           );
           return;
         }
+        if (e.data.scanned.length === 0) {
+          writeOutput(yellow(`No workspace could be searched`));
+          for (const line of crossWorkspaceSearchFooter(e.data)) {
+            writeOutput(line);
+          }
+          return;
+        }
+        const trustColumn = e.data.results.some((r) => !r.trusted);
         const result = await renderInteractivePicker<
           CrossWorkspaceBehaviorResult,
           undefined
@@ -674,10 +717,12 @@ class InkCrossWorkspaceSearchRenderer implements CrossWorkspaceSearchRenderer {
           [...e.data.results],
           this.pickerQuery ?? e.data.query,
           crossWorkspacePickerLabel,
-          (item) => renderCrossWorkspaceResultLine(item, workspaceWidth),
+          (item) =>
+            renderCrossWorkspaceResultLine(item, workspaceWidth, trustColumn),
           (item, _detail, width) =>
             renderCrossWorkspacePreview(item, this.builtInTypeDetail, width),
-          (item) => renderCrossWorkspaceScrollback(item),
+          (item) =>
+            renderCrossWorkspaceScrollback(item, this.builtInTypeDetail),
           labels.itemLabel,
           {
             previewKeyFn: crossWorkspaceResultKey,

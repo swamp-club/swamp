@@ -38,8 +38,11 @@ export it. `--server` is refused with these flags until phase 3. `--all` keeps
 its meaning: include internal types.
 
 Log output groups results by workspace. The interactive picker gains a workspace
-column, and after it closes the command lists skipped workspaces and broken-file
-counts. JSON output has this shape:
+column and marks rows from untrusted workspaces. After it closes the command
+lists skipped workspaces, each with a plain-English reason, and broken-file
+counts. When no workspace could be searched, it prints those skips instead of
+opening the picker. JSON output keeps each skip's reason code and has this
+shape:
 
 ```json
 {
