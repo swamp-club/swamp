@@ -10,7 +10,7 @@ last-verified: 2026-12-04 @ 7f3762e83
 `matchBehavior`), current-repo search on `matchBehavior`, the live scan
 (`DefinitionScanSource`), the application service and the CLI flags. The scan
 limits are still placeholders until they are measured. Phase 2 has the index's
-storage; nothing calls the index yet. The phases below say what each step adds.
+storage and its FTS5 narrowing; nothing calls the index yet. The phases below say what each step adds.
 
 `swamp behavior search` sees only the repo it runs in. A user with many
 registered workspaces cannot ask which of them already has a behavior for a task
@@ -437,10 +437,18 @@ A failed index write never fails the search.
 
 ### Text matching with FTS5
 
-The index has an FTS5 table using the trigram tokenizer. Trigram matches
-substrings case-insensitively, which is what `matchBehavior` does, for terms of
-three or more characters. Deno's `node:sqlite` ships SQLite 3.54.1 with FTS5 and
-the trigram tokenizer.
+The index has a contentless FTS5 table using the trigram tokenizer, joined to
+the rows by rowid. Trigram matches substrings, which is what `matchBehavior`
+does, for terms of three or more characters. Deno's `node:sqlite` ships SQLite
+3.54.1 with FTS5 and the trigram tokenizer.
+
+The table stores each field already lowercased by `toLowerCase`, and the
+tokenizer runs with `case_sensitive 1`, so SQLite never folds case itself. Its
+folding differs from `toLowerCase` in the fields too, not only in the query:
+`toLowerCase` turns `İ` (U+0130) into `i` and a combining dot, so `matchBehavior`
+finds the term `zzi` in `ZZİ`, and SQLite's folding does not. NUL is replaced
+before the text is stored. `candidatesFor` is the index operation that returns
+the narrowed rows.
 
 FTS5 only narrows the candidates. `matchBehavior` runs over every candidate and
 has the final say. So an index-backed search returns exactly what a live scan
@@ -449,21 +457,31 @@ returns. That holds only if FTS5's candidates always include every row
 
 - The FTS5 table covers exactly the fields that `matchBehavior`'s free text
   reads: id, name, type, description and tag values.
-- A term FTS5 cannot answer faithfully is left out of the FTS5 expression. This
-  covers terms shorter than three characters, and terms with non-ASCII letters,
-  whose case folding may differ from `toLowerCase`. The other terms still narrow
-  through FTS5, and `matchBehavior` checks the left-out ones. A query with no
-  term FTS5 can answer reads every row of the chosen workspaces.
-- The `type:`, `tag:` and `workspace:` filters read plain columns.
+- A term FTS5 cannot answer faithfully is left out of the FTS5 expression. Only
+  terms of three or more printable ASCII characters go to FTS5; shorter terms,
+  and terms with any other character, are left out. At most the eight longest
+  terms go, so a long query from a remote client costs a bounded FTS5 lookup.
+  The other terms still narrow through FTS5, and `matchBehavior` checks the
+  left-out ones. A query with no term FTS5 can answer reads every row of the
+  chosen workspaces.
+- The `type:`, `tag:` and `workspace:` filters never go to FTS5. `matchBehavior`
+  applies them to the candidates. The row does not store the workspace name,
+  and the service already skips a workspace whose name no `workspace:` filter
+  allows.
+- When the index cannot answer, `candidatesFor` says so instead of returning no
+  rows, because no rows means that nothing matches.
 
 Query text never reaches FTS5 as syntax. Each term is bound as a quoted FTS5
 string with any inner quotes doubled. Terms are joined with `AND`, because
 `matchBehavior` requires every term. So a query holding `"`, `OR`, `NEAR`, a
 column name or `*` matches that text literally and never raises a syntax error.
 
-If the FTS5 table can't be created when the index opens, the index keeps its
+If the FTS5 table can't be created when the index is built, the index keeps its
 plain rows and matches with `matchBehavior` alone. The stored form records which
-of the two it was built with.
+of the two it was built with, and that stays fixed for the life of the file, so
+an open index never sees it change. A process that cannot use FTS5 treats a file
+built with it as unavailable and searches live, since writing that file without
+FTS5 would leave its text table missing rows.
 
 ### How it heals
 
@@ -478,9 +496,9 @@ of the two it was built with.
 | The index was built by a newer swamp | Searches live, leaves the file alone      |
 
 A corrupt file is moved aside to `index.db.corrupt`, replacing an earlier one,
-and a fresh file is built. Opening reads only the header and the schema page, so
-it heals what those show: a file that is not a database, a damaged header, or a
-missing table. Corruption deeper in the file is met by an operation, which
+and a fresh file is built. Opening reads only the header, the schema page and the
+recorded mode, so it heals what those show: a file that is not a database, a
+damaged header, or a missing table. Corruption deeper in the file is met by an operation, which
 answers as a miss, closes the index and moves the file aside; the caller
 reopens, and the open builds a fresh file. A file with an older stored-form
 version is rebuilt. One with a newer version is left alone, so an older serve
@@ -570,10 +588,10 @@ adversarial test for an oversized imported repo.
 
 ## Where the code will live
 
-| Layer          | Path                                                                                                   |
-| -------------- | ------------------------------------------------------------------------------------------------------ |
-| Domain         | `src/domain/models/`: `BehaviorQuery`, `BehaviorSummary`, `matchBehavior`, `WorkspaceBehaviorSource`   |
-| Infrastructure | `DefinitionScanSource`, `parseDefinitionText` and `BehaviorIndex` in `src/infrastructure/persistence/` |
-| Application    | `crossWorkspaceBehaviorSearch` in `src/libswamp/workspace/`                                            |
-| CLI            | `src/cli/commands/model_search.ts`, `src/presentation/renderers/model_search.tsx`                      |
-| Serve          | `handleModelSearch` in `src/serve/handlers/model_handlers.ts`                                          |
+| Layer          | Path                                                                                                                                                                           |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Domain         | `src/domain/models/`: `BehaviorQuery`, `BehaviorSummary`, `matchBehavior`, `WorkspaceBehaviorSource`                                                                           |
+| Infrastructure | `DefinitionScanSource`, `parseDefinitionText`, `BehaviorIndex` (with `candidatesFor`) and its FTS5 translation (`behavior_index_text.ts`) in `src/infrastructure/persistence/` |
+| Application    | `crossWorkspaceBehaviorSearch` in `src/libswamp/workspace/`                                                                                                                    |
+| CLI            | `src/cli/commands/model_search.ts`, `src/presentation/renderers/model_search.tsx`                                                                                              |
+| Serve          | `handleModelSearch` in `src/serve/handlers/model_handlers.ts`                                                                                                                  |
