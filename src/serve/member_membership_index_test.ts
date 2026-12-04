@@ -240,23 +240,12 @@ Deno.test("MintedSessionRefresh.runOnce: a member's sign-in ending takes the mem
   assertEquals(applied, [[MEMBER, [], []]]);
 });
 
-Deno.test("MintedSessionRefresh.runOnce: a streams-only principal is applied only on a later change", async () => {
+Deno.test("MintedSessionRefresh.runOnce: a stream whose memberships changed before the first pass is ended", async () => {
   const applied: [string, readonly string[], readonly string[]][] = [];
-  const sessions = new Map<string, never[]>([[MEMBER, []]]);
-  let tokens = [login()];
-  let now = 0;
-  const service = new MintedSessionRefresh({
-    index: index(() => tokens, undefined, { now: () => now }),
-    principals: () => sessions.keys(),
-    current: () => [],
-    apply: (p, c, g) => applied.push([p, c, g]),
-  });
-  await service.runOnce();
-  assertEquals(applied, []);
-  tokens = [login({ collectives: ["changed"] })];
-  now = 60_000;
-  await service.runOnce();
-  assertEquals(applied, [[MEMBER, ["changed"], ["approvers"]]]);
+  // the stream opened with acme; the member has since left it
+  const sessions = new Map([[MEMBER, [{ collectives: ["acme"], groups: [] }]]]);
+  await refresh(() => [], sessions, applied).runOnce();
+  assertEquals(applied, [[MEMBER, [], []]]);
 });
 
 Deno.test("MintedSessionRefresh.runOnce: updates when any one of a member's minted sessions differs", async () => {
@@ -286,7 +275,20 @@ Deno.test("MemberMembershipIndex.forget: keeps answering with what it read until
   await idx.resolve(MEMBER);
   idx.forget(MEMBER);
   assertEquals(idx.cached(MEMBER)?.remembered?.collectives, ["acme"]);
-  assertEquals(idx.has(MEMBER), true);
   await idx.resolve(MEMBER);
+  assertEquals(reads.count, 2);
+});
+
+Deno.test("MemberMembershipIndex.noteLogin: re-reads only for a login issued after the last read", async () => {
+  let now = 1_000;
+  const reads = { count: 0 };
+  const idx = index(() => [login()], undefined, { now: () => now, reads });
+  await idx.noteLogin(MEMBER, 2_000);
+  assertEquals(reads.count, 0);
+  await idx.resolve(MEMBER);
+  now = 1_500;
+  await idx.noteLogin(MEMBER, 500);
+  assertEquals(reads.count, 1);
+  await idx.noteLogin(MEMBER, 1_200);
   assertEquals(reads.count, 2);
 });

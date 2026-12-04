@@ -1252,7 +1252,7 @@ Deno.test("updateCollectivesForPrincipal: a login refresh leaves minted sessions
       createdAt: MINT_1,
       principalId: principal,
       client: undefined,
-      borrowsMemberships: true,
+      borrowed: { collectives: [], groups: [] },
     },
     { sourceIp: "192.0.2.20", close: () => {} },
   );

@@ -98,7 +98,12 @@ export interface ServerTokenAuthDeps {
 async function membershipsOf(
   token: Pick<
     ServerToken,
-    "name" | "oauthIdentity" | "principalId" | "collectives" | "groups"
+    | "name"
+    | "oauthIdentity"
+    | "principalId"
+    | "collectives"
+    | "groups"
+    | "createdAt"
   >,
   index: MemberMembershipIndex | undefined,
 ): Promise<{ collectives: readonly string[]; groups: readonly string[] }> {
@@ -106,10 +111,8 @@ async function membershipsOf(
   if (index === undefined) return own;
   if (!isMintedForMember(token)) {
     // a login token in use may be newer than the logins the index read
-    if (index.has(token.principalId)) {
-      index.forget(token.principalId);
-      await index.resolve(token.principalId).catch(() => undefined);
-    }
+    await index.noteLogin(token.principalId, Date.parse(token.createdAt))
+      .catch(() => undefined);
     return own;
   }
   try {

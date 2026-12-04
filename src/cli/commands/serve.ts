@@ -8649,10 +8649,17 @@ export const serveCommand = new Command()
                     createdAt: token.createdAt,
                     principalId: auth.authResult.principalId,
                     client: auth.authResult.client,
-                    borrowsMemberships: borrowsMemberships({
-                      ...auth.authResult,
-                      tokenName: token.name,
-                    }),
+                    ...(borrowsMemberships({
+                        ...auth.authResult,
+                        tokenName: token.name,
+                      })
+                      ? {
+                        borrowed: {
+                          collectives: auth.authResult.collectives,
+                          groups: auth.authResult.groups,
+                        },
+                      }
+                      : {}),
                   }, {
                     sourceIp: auth.clientAddr,
                     close: (code, reason) => closer.close(code, reason),

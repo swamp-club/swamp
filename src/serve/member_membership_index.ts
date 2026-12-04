@@ -83,6 +83,7 @@ export class MemberMembershipIndex {
 
   /** undefined until resolve has run for the principal */
   cached(principalId: string): MemberMemberships | undefined {
+    if (!principalId.startsWith("user:")) return undefined;
     const entry = this.#logins.get(principalId);
     if (entry === undefined) return undefined;
     const sub = principalId.slice("user:".length);
@@ -114,8 +115,12 @@ export class MemberMembershipIndex {
     }
   }
 
-  has(principalId: string): boolean {
-    return this.#logins.has(principalId);
+  /** a login issued after the last read means that read is out of date */
+  async noteLogin(principalId: string, issuedAtMs: number): Promise<void> {
+    const entry = this.#logins.get(principalId);
+    if (entry === undefined || issuedAtMs < entry.readAtMs) return;
+    this.forget(principalId);
+    await this.resolve(principalId);
   }
 
   #now(): number {
@@ -215,7 +220,6 @@ export function memberMembershipIndexFor(
 export interface MintedSessionRefreshDeps {
   readonly index: MemberMembershipIndex;
   readonly principals: () => Iterable<string>;
-  /** empty when the principal holds only streams, which keep no list */
   readonly current: (
     principalId: string,
   ) => readonly { collectives: readonly string[]; groups: readonly string[] }[];
@@ -229,8 +233,6 @@ export interface MintedSessionRefreshDeps {
 
 export class MintedSessionRefresh {
   readonly #deps: MintedSessionRefreshDeps;
-  /** what a streams-only principal was last given */
-  readonly #applied = new Map<string, string>();
   #timer: ReturnType<typeof setTimeout> | null = null;
   #pending: Promise<void> = Promise.resolve();
   #disposed = false;
@@ -258,10 +260,8 @@ export class MintedSessionRefresh {
   }
 
   async runOnce(): Promise<void> {
-    const seen = new Set<string>();
     for (const principalId of this.#deps.principals()) {
       if (this.#disposed) return;
-      seen.add(principalId);
       let live: { collectives: readonly string[]; groups: readonly string[] };
       try {
         live = (await this.#deps.index.resolve(principalId)).live ??
@@ -273,16 +273,10 @@ export class MintedSessionRefresh {
         live = { collectives: [], groups: [] };
       }
       const key = membershipKey(live);
-      const current = this.#deps.current(principalId).map(membershipKey);
-      const previous = this.#applied.get(principalId);
-      this.#applied.set(principalId, key);
-      const changed = current.length > 0
-        ? current.some((held) => held !== key)
-        : previous !== undefined && previous !== key;
+      const changed = this.#deps.current(principalId).some((held) =>
+        membershipKey(held) !== key
+      );
       if (changed) this.#deps.apply(principalId, live.collectives, live.groups);
-    }
-    for (const principalId of [...this.#applied.keys()]) {
-      if (!seen.has(principalId)) this.#applied.delete(principalId);
     }
   }
 }

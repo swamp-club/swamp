@@ -642,7 +642,7 @@ export function updateCollectivesForPrincipal(
   for (const streams of [...tokenStreams.values()]) {
     for (const stream of [...streams]) {
       if (stream.binding.principalId !== principalId) continue;
-      if ((stream.binding.borrowsMemberships === true) !== minted) continue;
+      if ((stream.binding.borrowed !== undefined) !== minted) continue;
       unregisterStream(stream);
       closeStream(
         stream,
@@ -664,7 +664,6 @@ function socketBorrowsMemberships(socket: WebSocket): boolean {
     });
 }
 
-/** principals with an open session or stream through a token minted for them */
 export function mintedSessionPrincipals(): Set<string> {
   const principals = new Set<string>();
   for (const [principalId, sockets] of principalSockets) {
@@ -674,7 +673,7 @@ export function mintedSessionPrincipals(): Set<string> {
   }
   for (const streams of tokenStreams.values()) {
     for (const stream of streams) {
-      if (stream.binding.borrowsMemberships === true) {
+      if (stream.binding.borrowed !== undefined) {
         principals.add(stream.binding.principalId);
       }
     }
@@ -682,7 +681,6 @@ export function mintedSessionPrincipals(): Set<string> {
   return principals;
 }
 
-/** what each minted session holds now, to tell whether any changed */
 export function mintedSessionMemberships(
   principalId: string,
 ): { collectives: readonly string[]; groups: readonly string[] }[] {
@@ -693,6 +691,14 @@ export function mintedSessionMemberships(
       collectives: connectionCollectives.get(socket) ?? [],
       groups: connectionGroups.get(socket) ?? [],
     });
+  }
+  for (const streams of tokenStreams.values()) {
+    for (const stream of streams) {
+      if (
+        stream.binding.principalId === principalId &&
+        stream.binding.borrowed !== undefined
+      ) held.push(stream.binding.borrowed);
+    }
   }
   return held;
 }
@@ -748,8 +754,11 @@ export interface TokenSessionBinding {
 /** required so no stream can forget it and survive a revoke */
 export interface StreamSessionBinding extends TokenSessionBinding {
   readonly client: string | undefined;
-  /** opened by a token minted for the member, which borrows memberships */
-  readonly borrowsMemberships?: boolean;
+  /** a stream keeps what it opened with, so a change can only end it */
+  readonly borrowed?: {
+    readonly collectives: readonly string[];
+    readonly groups: readonly string[];
+  };
 }
 
 export type TokenSessionTerminationCause =

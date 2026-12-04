@@ -80,8 +80,8 @@ export type ServerToken = z.infer<typeof ServerTokenSchema>;
 
 export const TOKEN_DATA_NAME = "token-main";
 
-// login tokens minted before oauthIdentity existed carry only this name, and
-// rotation keeps them alive
+// a login token without oauthIdentity is known only by this name; rotation
+// keeps such tokens alive
 const LOGIN_TOKEN_NAME = /^oauth-[0-9a-f]{8}$/;
 
 export function isLoginIssued(
