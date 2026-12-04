@@ -27,10 +27,12 @@ import type {
 import { FileSystemStorage } from "../../persistence/fs_datastore_storage.ts";
 import { SqliteCommitStore } from "../sqlite_commit_store.ts";
 import {
+  assertRunId,
   FREEZE_MANIFEST,
   type MigrationRunRecord,
   runDirOf,
 } from "./migration_runner.ts";
+import { v3SharedCommitsDbPath } from "../v3_datastore.ts";
 import { readManifestFile } from "./manifest_file.ts";
 import { verifyMigration } from "./migration_verify.ts";
 
@@ -97,6 +99,7 @@ export async function verifySwitchedMigration(
   runId: string,
   signal: AbortSignal,
 ): Promise<SwitchedVerdict> {
+  assertRunId(runId);
   const runDir = runDirOf(repoDir, runId);
   let run: MigrationRunRecord & { cutover?: { cursor?: number } };
   try {
@@ -122,7 +125,7 @@ export async function verifySwitchedMigration(
   const datastoreRoot = run.layout === "checkout"
     ? join(runDir, "v2")
     : run.v2Root;
-  const store = SqliteCommitStore.open(join(run.targetPath, "commits.db"));
+  const store = SqliteCommitStore.open(v3SharedCommitsDbPath(run.targetPath));
   try {
     const cursor = run.cutover?.cursor;
     const touched = cursor === undefined

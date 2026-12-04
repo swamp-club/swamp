@@ -1161,9 +1161,6 @@ const PINNED_COMMITS_DB_NAMERS: readonly string[] = [
   // datastore's root commits.db to tell a v3 datastore whose marker a
   // crash lost from a v2 one; persistence may not import v3_datastore.ts.
   "src/infrastructure/persistence/datastore_format_guard.ts",
-  // migrate-v3 verify reads the switched datastore's own log, which no
-  // checkout copy stands in for
-  "src/infrastructure/datastore_v3/migration/migration_post_verify.ts",
   // a staging datastore migrate-v3 builds: no checkout copy of it exists
   "src/infrastructure/datastore_v3/migration/v3_target_builder.ts",
 ];

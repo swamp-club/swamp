@@ -705,6 +705,43 @@ Deno.test("migration runner: after a cut-over dies, cut-over and rehearse of any
   });
 });
 
+Deno.test("migration runner: while one run's cut-over is stopped part-way, another rehearsed run cannot cut over or revert, and an unreadable run record counts as stopped", async () => {
+  await withRepo(async (store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    const other = setupFor("run-2", "v3-b");
+    await rehearseMigration(other, { signal });
+    const setup = setupFor("run-1", "v3-a");
+    await rehearseMigration(setup, { signal });
+    await assertRejects(
+      () =>
+        cutOverMigration(setup, {
+          signal,
+          scan: noOthers,
+          stopAfterForTesting: "installed",
+        }),
+      CutoverStoppedForTesting,
+    );
+    await assertRejects(
+      () => cutOverMigration(other, { signal, scan: noOthers }),
+      MigrationRefusedError,
+      "migrate-v3 revert --run run-1",
+    );
+    assertEquals(await exists(other.targetPath), false);
+    await revertMigration(store.repoDir, "run-1", { scan: noOthers });
+
+    // a record half-written by a dying process reads as a stopped run
+    await Deno.writeTextFile(
+      join(runDirOf(store.repoDir, "run-1"), "run.json"),
+      '{"v":1,"st',
+    );
+    await assertRejects(
+      () => cutOverMigration(other, { signal, scan: noOthers }),
+      MigrationRefusedError,
+      "migrate-v3 revert --run run-1",
+    );
+  });
+});
+
 Deno.test("migration runner: a read model built in the checkout during a cut-over is set aside by the rollback, so the next cut-over goes through", async () => {
   await withRepo(async (store, setupFor) => {
     const signal = AbortSignal.timeout(120_000);

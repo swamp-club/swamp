@@ -768,10 +768,12 @@ export async function cutOverMigration(
   },
 ): Promise<CutoverReport> {
   assertRunId(setup.runId);
-  const run = await readRun(setup.repoDir, setup.runId);
-  if (run?.state === "switching") {
-    throw new MigrationRefusedError(stoppedPartWay(setup.runId));
+  // any run's died cut-over leaves the checkout part-moved, not only this one's
+  const stopped = await switchingRunOf(setup.repoDir);
+  if (stopped !== undefined) {
+    throw new MigrationRefusedError(stoppedPartWay(stopped));
   }
+  const run = await readRun(setup.repoDir, setup.runId);
   if (run === undefined || run.state !== "rehearsed") {
     throw new MigrationRefusedError(
       `Migration run ${setup.runId} has no rehearsal to cut over from${
@@ -1053,7 +1055,8 @@ async function switchingRunOf(repoDir: string): Promise<string | undefined> {
     try {
       run = await readRun(repoDir, entry.name);
     } catch {
-      continue;
+      // a record that cannot be read may be one a dying cut-over was writing
+      return entry.name;
     }
     if (run?.state === "switching") return entry.name;
   }
@@ -1160,6 +1163,10 @@ export async function revertMigration(
     throw new MigrationRefusedError(
       `Migration run ${runId} is ${run.state}; there is nothing to switch back.`,
     );
+  }
+  const stopped = await switchingRunOf(repoDir);
+  if (stopped !== undefined && stopped !== runId) {
+    throw new MigrationRefusedError(stoppedPartWay(stopped));
   }
   const others = await (options.scan ?? scanForOtherSwampProcesses)();
   if (others.length > 0) {
