@@ -27,12 +27,22 @@ import {
   type BehaviorWorkspace,
   createBehaviorSummary,
 } from "../../domain/models/behavior_summary.ts";
+import type { BehaviorQuery } from "../../domain/models/behavior_query.ts";
+import {
+  behaviorFtsExpression,
+  behaviorIndexedText,
+} from "./behavior_index_text.ts";
 import { useWalJournal } from "./sqlite_wal.ts";
 import type { RecordFingerprint } from "./workflow_run_index.ts";
 
 const logger = getLogger(["behavior-index"]);
 
-export const BEHAVIOR_INDEX_VERSION = 1;
+export const BEHAVIOR_INDEX_VERSION = 2;
+
+/** fixed when the file is built, so it never changes under an open handle */
+export type BehaviorIndexTextMatch = "fts5" | "plain";
+
+const TEXT_MATCH_KEY = "text_match";
 
 // a dropped write costs only a re-parse on the next search, so a search never
 // waits long for another one
@@ -103,6 +113,8 @@ export interface BehaviorIndexEntry {
 
 export interface BehaviorIndexOptions {
   readonly busyTimeoutMs?: number;
+  /** false builds as if the FTS5 table could not be created */
+  readonly fullTextSearch?: boolean;
 }
 
 type Attempt =
@@ -255,10 +267,44 @@ function moveAside(path: string): boolean {
   }
 }
 
-function hasRowsTable(db: DatabaseSync): boolean {
+function hasTable(db: DatabaseSync, name: string): boolean {
   return db.prepare(
-    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'behavior_rows'",
-  ).get() !== undefined;
+    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+  ).get(name) !== undefined;
+}
+
+/** undefined unless the recorded mode and the tables agree */
+function readTextMatch(db: DatabaseSync): BehaviorIndexTextMatch | undefined {
+  if (!hasTable(db, "behavior_rows") || !hasTable(db, "behavior_meta")) {
+    return undefined;
+  }
+  const row = db.prepare("SELECT value FROM behavior_meta WHERE key = ?")
+    .get(TEXT_MATCH_KEY);
+  const hasText = hasTable(db, "behavior_text");
+  if (row?.value === "fts5" && hasText) return "fts5";
+  if (row?.value === "plain" && !hasText) return "plain";
+  return undefined;
+}
+
+function createTextTable(db: DatabaseSync, fullTextSearch: boolean): boolean {
+  if (!fullTextSearch) return false;
+  try {
+    // case_sensitive 1: the text is lowercased by toLowerCase before it is
+    // stored, and FTS5 must not fold it again
+    db.exec(`
+      CREATE VIRTUAL TABLE behavior_text USING fts5(
+        id, name, type, description, tags,
+        tokenize = 'trigram case_sensitive 1',
+        content = '',
+        contentless_delete = 1
+      );
+    `);
+    return true;
+  } catch (error) {
+    if (isCorrupt(error) || isBusy(error)) throw error;
+    logger.debug`Behavior index matches without FTS5: ${messageOf(error)}`;
+    return false;
+  }
 }
 
 function readUserVersion(db: DatabaseSync): number {
@@ -273,10 +319,16 @@ function readUserVersion(db: DatabaseSync): number {
  * index is seen even while another process writes, and a current one opens
  * without queuing behind a writer
  */
-function prepareSchema(db: DatabaseSync): "ready" | "newer" | "busy" {
+function prepareSchema(
+  db: DatabaseSync,
+  fullTextSearch: boolean,
+): BehaviorIndexTextMatch | "newer" | "busy" {
   const seen = readUserVersion(db);
   if (seen > BEHAVIOR_INDEX_VERSION) return "newer";
-  if (seen === BEHAVIOR_INDEX_VERSION && hasRowsTable(db)) return "ready";
+  if (seen === BEHAVIOR_INDEX_VERSION) {
+    const textMatch = readTextMatch(db);
+    if (textMatch !== undefined) return textMatch;
+  }
   try {
     db.exec("BEGIN IMMEDIATE");
   } catch (error) {
@@ -291,22 +343,36 @@ function prepareSchema(db: DatabaseSync): "ready" | "newer" | "busy" {
       db.exec("ROLLBACK");
       return "newer";
     }
-    if (version < BEHAVIOR_INDEX_VERSION || !hasRowsTable(db)) {
-      // a rowid table, so a later FTS5 external-content table can join on it
+    let textMatch = version === BEHAVIOR_INDEX_VERSION
+      ? readTextMatch(db)
+      : undefined;
+    if (textMatch === undefined) {
+      // an explicit rowid, which VACUUM keeps, since behavior_text rows are
+      // joined to these by rowid
       db.exec(`
+        DROP TABLE IF EXISTS behavior_text;
+        DROP TABLE IF EXISTS behavior_meta;
         DROP TABLE IF EXISTS behavior_rows;
         CREATE TABLE behavior_rows (
+          id               INTEGER PRIMARY KEY,
           workspace_folder TEXT NOT NULL,
           definition_file  TEXT NOT NULL,
           fingerprint      TEXT NOT NULL,
           summary          TEXT NOT NULL,
-          PRIMARY KEY (workspace_folder, definition_file)
+          UNIQUE (workspace_folder, definition_file)
         );
-        PRAGMA user_version = ${BEHAVIOR_INDEX_VERSION};
+        CREATE TABLE behavior_meta (
+          key   TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
       `);
+      textMatch = createTextTable(db, fullTextSearch) ? "fts5" : "plain";
+      db.prepare("INSERT INTO behavior_meta (key, value) VALUES (?, ?)")
+        .run(TEXT_MATCH_KEY, textMatch);
+      db.exec(`PRAGMA user_version = ${BEHAVIOR_INDEX_VERSION}`);
     }
     db.exec("COMMIT");
-    return "ready";
+    return textMatch;
   } catch (error) {
     rollbackQuietly(db);
     throw error;
@@ -345,6 +411,22 @@ function parseJson(text: unknown): unknown {
   }
 }
 
+function collectRows(
+  found: readonly Record<string, unknown>[],
+  workspace: BehaviorWorkspace,
+  rows: Map<string, BehaviorIndexRow>,
+): void {
+  for (const row of found) {
+    const file = parseJson(row.definition_file);
+    const summary = behaviorSummaryFromData(parseJson(row.summary));
+    if (summary === undefined || typeof file !== "string") continue;
+    rows.set(file, {
+      fingerprint: parseJson(row.fingerprint),
+      summary: createBehaviorSummary({ ...summary, workspace }),
+    });
+  }
+}
+
 /**
  * A cache of behavior summaries across workspaces; the YAML definitions stay
  * the only truth. Every operation answers a failure as a miss, never a throw.
@@ -352,15 +434,21 @@ function parseJson(text: unknown): unknown {
 export class BehaviorIndex implements Disposable {
   #db: DatabaseSync | undefined;
   readonly #path: string;
+  readonly #textMatch: BehaviorIndexTextMatch;
 
-  private constructor(db: DatabaseSync, path: string) {
+  private constructor(
+    db: DatabaseSync,
+    path: string,
+    textMatch: BehaviorIndexTextMatch,
+  ) {
     this.#db = db;
     this.#path = path;
+    this.#textMatch = textMatch;
   }
 
   /**
-   * never throws; it reads only the header and the schema page, so corruption
-   * deeper in the file is healed by the operation that meets it
+   * never throws; it reads only the header, the schema page and the mode row,
+   * so corruption deeper in the file is healed by the operation that meets it
    */
   static open(
     path: string,
@@ -380,19 +468,32 @@ export class BehaviorIndex implements Disposable {
       }`;
       return { status: "unavailable", reason };
     }
-    const first = BehaviorIndex.#attempt(location, busyTimeoutMs);
+    const fullTextSearch = options.fullTextSearch ?? true;
+    const first = BehaviorIndex.#attempt(
+      location,
+      busyTimeoutMs,
+      fullTextSearch,
+    );
     if (first.status !== "corrupt") return first;
     logger.debug`Behavior index ${location.file} is corrupt; moving it aside`;
     if (!moveAside(location.file)) {
       return { status: "unavailable", reason: "corrupt" };
     }
-    const second = BehaviorIndex.#attempt(location, busyTimeoutMs);
+    const second = BehaviorIndex.#attempt(
+      location,
+      busyTimeoutMs,
+      fullTextSearch,
+    );
     return second.status === "corrupt"
       ? { status: "unavailable", reason: "corrupt" }
       : second;
   }
 
-  static #attempt(location: IndexLocation, busyTimeoutMs: number): Attempt {
+  static #attempt(
+    location: IndexLocation,
+    busyTimeoutMs: number,
+    fullTextSearch: boolean,
+  ): Attempt {
     const path = location.file;
     let db: DatabaseSync | undefined;
     try {
@@ -407,12 +508,21 @@ export class BehaviorIndex implements Disposable {
       }
       useWalJournal(db);
       db.exec("PRAGMA synchronous=NORMAL");
-      const schema = prepareSchema(db);
-      if (schema !== "ready") {
+      const schema = prepareSchema(db, fullTextSearch);
+      if (schema === "newer" || schema === "busy") {
         closeQuietly(db);
         return { status: "unavailable", reason: schema };
       }
-      return { status: "open", index: new BehaviorIndex(db, path) };
+      if (schema === "fts5") {
+        // a file built with FTS5 must be written with it, or its text table
+        // would miss rows; a process that cannot is searched live instead
+        if (!fullTextSearch) {
+          closeQuietly(db);
+          return { status: "unavailable", reason: "failed" };
+        }
+        db.prepare("SELECT rowid FROM behavior_text WHERE 0").all();
+      }
+      return { status: "open", index: new BehaviorIndex(db, path, schema) };
     } catch (error) {
       closeQuietly(db);
       if (isCorrupt(error)) return { status: "corrupt" };
@@ -428,6 +538,10 @@ export class BehaviorIndex implements Disposable {
     return this.#db !== undefined;
   }
 
+  get textMatch(): BehaviorIndexTextMatch {
+    return this.#textMatch;
+  }
+
   /** a row whose stored key or summary does not parse is left out */
   rowsFor(workspace: BehaviorWorkspace): Map<string, BehaviorIndexRow> {
     const rows = new Map<string, BehaviorIndexRow>();
@@ -435,17 +549,58 @@ export class BehaviorIndex implements Disposable {
       const found = db.prepare(
         "SELECT definition_file, fingerprint, summary FROM behavior_rows WHERE workspace_folder = ?",
       ).all(storedKey(workspace.folder));
-      for (const row of found) {
-        const file = parseJson(row.definition_file);
-        const summary = behaviorSummaryFromData(parseJson(row.summary));
-        if (summary === undefined || typeof file !== "string") continue;
-        rows.set(file, {
-          fingerprint: parseJson(row.fingerprint),
-          summary: createBehaviorSummary({ ...summary, workspace }),
-        });
-      }
+      collectRows(found, workspace, rows);
     });
     return rows;
+  }
+
+  /**
+   * By workspace folder, every row matchBehavior would accept, and maybe more:
+   * matchBehavior has the final say. Undefined when the index cannot answer,
+   * since an empty map means that nothing matches.
+   */
+  candidatesFor(
+    workspaces: readonly BehaviorWorkspace[],
+    query: BehaviorQuery,
+  ): Map<string, Map<string, BehaviorIndexRow>> | undefined {
+    const expression = this.#textMatch === "fts5"
+      ? behaviorFtsExpression(query)
+      : undefined;
+    const byKey = new Map<string, {
+      workspace: BehaviorWorkspace;
+      rows: Map<string, BehaviorIndexRow>;
+    }>();
+    for (const workspace of workspaces) {
+      byKey.set(storedKey(workspace.folder), { workspace, rows: new Map() });
+    }
+    const completed = this.#read((db) => {
+      const folders = JSON.stringify([...byKey.keys()]);
+      // one statement, so FTS5 matches once however many workspaces it serves
+      const found = expression === undefined
+        ? db.prepare(`
+          SELECT workspace_folder, definition_file, fingerprint, summary
+          FROM behavior_rows
+          WHERE workspace_folder IN (SELECT value FROM json_each(?))
+        `).all(folders)
+        : db.prepare(`
+          SELECT workspace_folder, definition_file, fingerprint, summary
+          FROM behavior_rows
+          WHERE workspace_folder IN (SELECT value FROM json_each(?))
+            AND id IN (SELECT rowid FROM behavior_text WHERE behavior_text MATCH ?)
+        `).all(folders, expression);
+      for (const row of found) {
+        const target = byKey.get(String(row.workspace_folder));
+        if (target !== undefined) {
+          collectRows([row], target.workspace, target.rows);
+        }
+      }
+    });
+    if (!completed) return undefined;
+    return new Map(
+      [...byKey.values()].map((
+        { workspace, rows },
+      ) => [workspace.folder, rows]),
+    );
   }
 
   workspaceFolders(): string[] {
@@ -475,13 +630,36 @@ export class BehaviorIndex implements Disposable {
         ON CONFLICT (workspace_folder, definition_file) DO UPDATE SET
           fingerprint = excluded.fingerprint,
           summary = excluded.summary
+        RETURNING id
       `);
+      const text = this.#textMatch === "fts5"
+        ? {
+          remove: db.prepare("DELETE FROM behavior_text WHERE rowid = ?"),
+          insert: db.prepare(`
+            INSERT INTO behavior_text (rowid, id, name, type, description, tags)
+            VALUES (?, ?, ?, ?, ?, ?)
+          `),
+        }
+        : undefined;
       for (const entry of entries) {
-        statement.run(
+        const row = statement.get(
           storedKey(workspaceFolder),
           storedKey(entry.definitionFile),
           storedFingerprint(entry.fingerprint),
           storedSummary(entry.summary),
+        );
+        if (text === undefined) continue;
+        const id = row?.id;
+        if (typeof id !== "number") throw new Error("upsert returned no id");
+        const indexed = behaviorIndexedText(entry.summary);
+        text.remove.run(id);
+        text.insert.run(
+          id,
+          indexed.id,
+          indexed.name,
+          indexed.type,
+          indexed.description,
+          indexed.tags,
         );
       }
     });
@@ -493,10 +671,15 @@ export class BehaviorIndex implements Disposable {
   ): BehaviorIndexWrite {
     if (definitionFiles.length === 0) return { written: true };
     return this.#write((db) => {
-      const statement = db.prepare(
-        "DELETE FROM behavior_rows WHERE workspace_folder = ? AND definition_file = ?",
-      );
+      const where = "workspace_folder = ? AND definition_file = ?";
+      const text = this.#textMatch === "fts5"
+        ? db.prepare(
+          `DELETE FROM behavior_text WHERE rowid IN (SELECT id FROM behavior_rows WHERE ${where})`,
+        )
+        : undefined;
+      const statement = db.prepare(`DELETE FROM behavior_rows WHERE ${where}`);
       for (const file of definitionFiles) {
+        text?.run(storedKey(workspaceFolder), storedKey(file));
         statement.run(storedKey(workspaceFolder), storedKey(file));
       }
     });
@@ -504,6 +687,11 @@ export class BehaviorIndex implements Disposable {
 
   deleteWorkspace(workspaceFolder: string): BehaviorIndexWrite {
     return this.#write((db) => {
+      if (this.#textMatch === "fts5") {
+        db.prepare(
+          "DELETE FROM behavior_text WHERE rowid IN (SELECT id FROM behavior_rows WHERE workspace_folder = ?)",
+        ).run(storedKey(workspaceFolder));
+      }
       db.prepare("DELETE FROM behavior_rows WHERE workspace_folder = ?")
         .run(storedKey(workspaceFolder));
     });
@@ -518,20 +706,20 @@ export class BehaviorIndex implements Disposable {
     this.close();
   }
 
-  // the version is read inside the transaction, so it describes the snapshot
-  // the read sees
-  #read(fn: (db: DatabaseSync) => void): void {
+  /** whether fn ran and finished; the version is read inside the transaction */
+  #read(fn: (db: DatabaseSync) => void): boolean {
     const db = this.#db;
-    if (db === undefined) return;
+    if (db === undefined) return false;
     try {
       db.exec("BEGIN");
-      if (this.#current(db)) {
-        fn(db);
-        db.exec("COMMIT");
-      }
+      if (!this.#current(db)) return false;
+      fn(db);
+      db.exec("COMMIT");
+      return true;
     } catch (error) {
       rollbackQuietly(db);
       this.#failed(error);
+      return false;
     }
   }
 

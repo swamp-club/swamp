@@ -20,6 +20,10 @@
 import { assert, assertEquals, assertFalse } from "@std/assert";
 import { dirname, join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
+import {
+  type BehaviorQuery,
+  emptyBehaviorQuery,
+} from "../../domain/models/behavior_query.ts";
 import { createBehaviorSummary } from "../../domain/models/behavior_summary.ts";
 import {
   BEHAVIOR_INDEX_VERSION,
@@ -246,7 +250,8 @@ Deno.test("BehaviorIndex.open: an older stored-form version rebuilds", () => {
   opened(BehaviorIndex.open(tmp.path)).close();
   writeRaw(
     tmp.path,
-    `INSERT INTO behavior_rows VALUES ('"${WORKSPACE.folder}"', '"a.yaml"', '{}', '{}');
+    `INSERT INTO behavior_rows (workspace_folder, definition_file, fingerprint, summary)
+     VALUES ('"${WORKSPACE.folder}"', '"a.yaml"', '{}', '{}');
      PRAGMA user_version = 0;`,
   );
 
@@ -368,7 +373,7 @@ Deno.test("BehaviorIndex: corruption past the header is moved aside by the opera
     Array.from({ length: 200 }, (_, i) => entry(`m${i}.yaml`, `m${i}`)),
   );
   first.close();
-  corruptPagesAfterHeader(tmp.path);
+  corruptTable(tmp.path);
 
   const damaged = opened(BehaviorIndex.open(tmp.path));
   assertEquals(damaged.rowsFor(WORKSPACE).size, 0);
@@ -512,12 +517,25 @@ Deno.test({
   },
 });
 
-function corruptPagesAfterHeader(path: string): void {
+// damages one table's root page; open reads neither the rows nor the text
+function corruptTable(path: string, table = "behavior_rows"): void {
+  const db = new DatabaseSync(path);
+  let pageSize: number;
+  let rootPage: number;
+  try {
+    pageSize = Number(db.prepare("PRAGMA page_size").get()?.page_size);
+    rootPage = Number(
+      db.prepare(
+        "SELECT rootpage FROM sqlite_master WHERE name = ?",
+      ).get(table)?.rootpage,
+    );
+  } finally {
+    db.close();
+  }
   const file = Deno.openSync(path, { read: true, write: true });
   try {
-    const size = file.statSync().size;
-    file.seekSync(4096, Deno.SeekMode.Start);
-    file.writeSync(new Uint8Array(size - 4096).fill(0xa5));
+    file.seekSync((rootPage - 1) * pageSize, Deno.SeekMode.Start);
+    file.writeSync(new Uint8Array(pageSize).fill(0xa5));
   } finally {
     file.close();
   }
@@ -539,7 +557,7 @@ Deno.test({
     const viaFile = behaviorIndexPath(join(tmp.dir, "file-home"));
     Deno.mkdirSync(dirname(viaFile), { recursive: true });
     Deno.symlinkSync(realPath, viaFile, { type: "file" });
-    corruptPagesAfterHeader(realPath);
+    corruptTable(realPath);
 
     const damaged = opened(BehaviorIndex.open(viaFile));
     assertEquals(damaged.rowsFor(WORKSPACE).size, 0);
@@ -628,7 +646,7 @@ Deno.test("BehaviorIndex.rowsFor: leaves out a row whose summary does not parse"
   index.upsert(WORKSPACE.folder, [entry("good.yaml", "good")]);
   writeRaw(
     tmp.path,
-    `INSERT INTO behavior_rows VALUES
+    `INSERT INTO behavior_rows (workspace_folder, definition_file, fingerprint, summary) VALUES
        ('"${WORKSPACE.folder}"', '"bad.yaml"', '{}', '{"id": 1}'),
        ('"${WORKSPACE.folder}"', '"junk.yaml"', 'not json', 'not json'),
        ('"${WORKSPACE.folder}"', 'unquoted.yaml', '{}', '{}');`,
@@ -679,5 +697,332 @@ Deno.test("BehaviorIndex.upsert: a write blocked by another writer is dropped, t
     assertEquals(index.rowsFor(WORKSPACE).size, 1);
   } finally {
     holder.close();
+  }
+});
+
+function described(
+  file: string,
+  props: { name?: string; description?: string; tags?: Record<string, string> },
+): BehaviorIndexEntry {
+  return {
+    definitionFile: file,
+    fingerprint: fingerprint(1),
+    summary: createBehaviorSummary({
+      id: `id-${file}`,
+      name: props.name ?? file,
+      type: "@swamp/aws/ec2",
+      description: props.description,
+      tags: props.tags,
+    }),
+  };
+}
+
+function query(...terms: string[]): BehaviorQuery {
+  return { ...emptyBehaviorQuery, terms };
+}
+
+function candidateFiles(
+  index: BehaviorIndex,
+  q: BehaviorQuery,
+  workspace = WORKSPACE,
+): string[] | undefined {
+  const rows = index.candidatesFor([workspace], q)?.get(workspace.folder);
+  return rows === undefined ? undefined : [...rows.keys()].sort();
+}
+
+function textMatchRow(path: string): unknown {
+  const db = new DatabaseSync(path);
+  try {
+    return db.prepare(
+      "SELECT value FROM behavior_meta WHERE key = 'text_match'",
+    )
+      .get()?.value;
+  } finally {
+    db.close();
+  }
+}
+
+Deno.test("BehaviorIndex.candidatesFor: narrows to rows whose free text holds every term", () => {
+  using tmp = makeTempIndex();
+  using index = opened(BehaviorIndex.open(tmp.path));
+  assertEquals(index.textMatch, "fts5");
+  index.upsert(WORKSPACE.folder, [
+    described("web.yaml", { description: "A Web Server" }),
+    described("db.yaml", { description: "a database", tags: { role: "web" } }),
+    described("cache.yaml", { description: "a cache" }),
+  ]);
+
+  assertEquals(candidateFiles(index, query("web")), ["db.yaml", "web.yaml"]);
+  assertEquals(candidateFiles(index, query("WEB", "server")), ["web.yaml"]);
+  assertEquals(candidateFiles(index, query("id-cache")), ["cache.yaml"]);
+  assertEquals(candidateFiles(index, query("aws/ec2")), [
+    "cache.yaml",
+    "db.yaml",
+    "web.yaml",
+  ]);
+  assertEquals(candidateFiles(index, query("nothing")), []);
+});
+
+Deno.test("BehaviorIndex.candidatesFor: a query FTS5 cannot narrow reads every row of the workspace", () => {
+  using tmp = makeTempIndex();
+  using index = opened(BehaviorIndex.open(tmp.path));
+  index.upsert(WORKSPACE.folder, [
+    described("a.yaml", { description: "alpha" }),
+    described("b.yaml", { description: "beta" }),
+  ]);
+  index.upsert(OTHER.folder, [described("c.yaml", { description: "alpha" })]);
+
+  for (const q of [emptyBehaviorQuery, query("al"), query("ålpha")]) {
+    assertEquals(candidateFiles(index, q), ["a.yaml", "b.yaml"]);
+  }
+  assertEquals(
+    candidateFiles(index, { ...emptyBehaviorQuery, types: ["nope"] }),
+    ["a.yaml", "b.yaml"],
+  );
+});
+
+Deno.test("BehaviorIndex.candidatesFor: FTS5 syntax in a term matches literally and never throws", () => {
+  using tmp = makeTempIndex();
+  using index = opened(BehaviorIndex.open(tmp.path));
+  index.upsert(WORKSPACE.folder, [
+    described("q.yaml", { description: 'say "hi" OR NEAR(x y) name:* ^' }),
+    described("plain.yaml", { description: "hi there" }),
+  ]);
+
+  for (
+    const term of ['"hi" or', "near(x y)", "name:*", "hi there", '"', "or near"]
+  ) {
+    const found = candidateFiles(index, query(term));
+    assert(found !== undefined, term);
+  }
+  assertEquals(candidateFiles(index, query('"hi" or')), ["q.yaml"]);
+  assertEquals(candidateFiles(index, query("name:*")), ["q.yaml"]);
+  assertEquals(candidateFiles(index, query("hi there")), ["plain.yaml"]);
+});
+
+Deno.test("BehaviorIndex.candidatesFor: matches the text toLowerCase gives, not SQLite's folding", () => {
+  using tmp = makeTempIndex();
+  using index = opened(BehaviorIndex.open(tmp.path));
+  index.upsert(WORKSPACE.folder, [
+    described("dotted.yaml", { name: "ZZİ" }),
+    described("kelvin.yaml", { name: "\u212Aelvin" }),
+  ]);
+
+  assertEquals(candidateFiles(index, query("zzi")), ["dotted.yaml"]);
+  assertEquals(candidateFiles(index, query("kelvin")), ["kelvin.yaml"]);
+});
+
+Deno.test("BehaviorIndex.candidatesFor: follows upsert, deleteFiles and deleteWorkspace", () => {
+  using tmp = makeTempIndex();
+  using index = opened(BehaviorIndex.open(tmp.path));
+  index.upsert(WORKSPACE.folder, [
+    described("a.yaml", { description: "old words" }),
+    described("b.yaml", { description: "shared words" }),
+  ]);
+  index.upsert(OTHER.folder, [described("a.yaml", { description: "old" })]);
+
+  index.upsert(WORKSPACE.folder, [
+    described("a.yaml", { description: "new words" }),
+  ]);
+  assertEquals(candidateFiles(index, query("old")), []);
+  assertEquals(candidateFiles(index, query("new")), ["a.yaml"]);
+  assertEquals(candidateFiles(index, query("old"), OTHER), ["a.yaml"]);
+
+  index.deleteFiles(WORKSPACE.folder, ["a.yaml"]);
+  assertEquals(candidateFiles(index, query("words")), ["b.yaml"]);
+
+  index.deleteWorkspace(WORKSPACE.folder);
+  assertEquals(candidateFiles(index, query("words")), []);
+  assertEquals(candidateFiles(index, query("old"), OTHER), ["a.yaml"]);
+
+  const db = new DatabaseSync(tmp.path);
+  try {
+    const n = (sql: string) => db.prepare(sql).get()?.n;
+    assertEquals(n("SELECT count(*) AS n FROM behavior_rows"), 1);
+    assertEquals(
+      n("SELECT count(*) AS n FROM behavior_text WHERE behavior_text MATCH '\"words\"'"),
+      0,
+    );
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("BehaviorIndex.candidatesFor: answers each chosen workspace by folder", () => {
+  using tmp = makeTempIndex();
+  using index = opened(BehaviorIndex.open(tmp.path));
+  const third = { name: "ops", folder: "/work/ops" };
+  const empty = { name: "empty", folder: "/work/empty" };
+  index.upsert(WORKSPACE.folder, [
+    described("a.yaml", { description: "web" }),
+    described("b.yaml", { description: "db" }),
+  ]);
+  index.upsert(OTHER.folder, [described("c.yaml", { description: "web" })]);
+  index.upsert(third.folder, [described("d.yaml", { description: "web" })]);
+
+  for (const q of [query("web"), emptyBehaviorQuery]) {
+    const found = index.candidatesFor([WORKSPACE, OTHER, empty, OTHER], q);
+    assert(found !== undefined);
+    assertEquals([...found.keys()].sort(), [
+      OTHER.folder,
+      empty.folder,
+      WORKSPACE.folder,
+    ]);
+    assertEquals([...found.get(OTHER.folder)!.keys()], ["c.yaml"]);
+    assertEquals(
+      found.get(OTHER.folder)!.get("c.yaml")!.summary.workspace,
+      OTHER,
+    );
+    assertEquals(found.get(empty.folder)!.size, 0);
+  }
+  assertEquals(
+    [...index.candidatesFor([WORKSPACE], query("web"))!.get(WORKSPACE.folder)!
+      .keys()],
+    ["a.yaml"],
+  );
+  assertEquals(index.candidatesFor([], query("web")), new Map());
+});
+
+Deno.test("BehaviorIndex.candidatesFor: undefined when the index cannot answer", () => {
+  using tmp = makeTempIndex();
+  const index = opened(BehaviorIndex.open(tmp.path));
+  index.upsert(WORKSPACE.folder, [described("a.yaml", {})]);
+  writeRaw(tmp.path, `PRAGMA user_version = ${BEHAVIOR_INDEX_VERSION + 1};`);
+  assertEquals(index.candidatesFor([WORKSPACE], query("a.yaml")), undefined);
+  assertFalse(index.isOpen);
+  assertEquals(index.candidatesFor([WORKSPACE], emptyBehaviorQuery), undefined);
+});
+
+Deno.test("BehaviorIndex.candidatesFor: a damaged text table answers undefined and is rebuilt", () => {
+  using tmp = makeTempIndex();
+  const first = opened(BehaviorIndex.open(tmp.path));
+  first.upsert(
+    WORKSPACE.folder,
+    Array.from(
+      { length: 200 },
+      (_, i) => described(`m${i}.yaml`, { description: `words ${i}` }),
+    ),
+  );
+  first.close();
+  corruptTable(tmp.path, "behavior_text_data");
+
+  const damaged = opened(BehaviorIndex.open(tmp.path));
+  assertEquals(damaged.candidatesFor([WORKSPACE], query("words")), undefined);
+  assertFalse(damaged.isOpen);
+  assert(Deno.statSync(`${tmp.path}.corrupt`).isFile);
+
+  using rebuilt = opened(BehaviorIndex.open(tmp.path));
+  rebuilt.upsert(WORKSPACE.folder, [described("a.yaml", { name: "words" })]);
+  assertEquals(candidateFiles(rebuilt, query("words")), ["a.yaml"]);
+});
+
+Deno.test("BehaviorIndex.upsert: a damaged text table answers corrupt and moves the file aside", () => {
+  using tmp = makeTempIndex();
+  const first = opened(BehaviorIndex.open(tmp.path));
+  first.upsert(
+    WORKSPACE.folder,
+    Array.from(
+      { length: 200 },
+      (_, i) => described(`m${i}.yaml`, { description: `words ${i}` }),
+    ),
+  );
+  first.close();
+  corruptTable(tmp.path, "behavior_text_data");
+
+  const damaged = opened(BehaviorIndex.open(tmp.path));
+  assertEquals(
+    damaged.upsert(WORKSPACE.folder, [
+      described("m1.yaml", { description: "other" }),
+    ]),
+    { written: false, reason: "corrupt" },
+  );
+  assertFalse(damaged.isOpen);
+  assert(Deno.statSync(`${tmp.path}.corrupt`).isFile);
+});
+
+Deno.test("BehaviorIndex.open: a version 1 file rebuilds into version 2 with FTS5", () => {
+  using tmp = makeTempIndex();
+  Deno.mkdirSync(dirname(tmp.path), { recursive: true });
+  writeRaw(
+    tmp.path,
+    `CREATE TABLE behavior_rows (
+       workspace_folder TEXT NOT NULL,
+       definition_file  TEXT NOT NULL,
+       fingerprint      TEXT NOT NULL,
+       summary          TEXT NOT NULL,
+       PRIMARY KEY (workspace_folder, definition_file)
+     );
+     INSERT INTO behavior_rows VALUES ('"${WORKSPACE.folder}"', '"a.yaml"', '{}', '{}');
+     PRAGMA user_version = 1;`,
+  );
+
+  using index = opened(BehaviorIndex.open(tmp.path));
+  assertEquals(index.textMatch, "fts5");
+  assertEquals(index.workspaceFolders(), []);
+  assertEquals(textMatchRow(tmp.path), "fts5");
+});
+
+Deno.test("BehaviorIndex.open: without FTS5 the index keeps plain rows and every row is a candidate", () => {
+  using tmp = makeTempIndex();
+  {
+    using index = opened(
+      BehaviorIndex.open(tmp.path, { fullTextSearch: false }),
+    );
+    assertEquals(index.textMatch, "plain");
+    index.upsert(WORKSPACE.folder, [
+      described("a.yaml", { description: "alpha" }),
+      described("b.yaml", { description: "beta" }),
+    ]);
+    index.upsert(OTHER.folder, [described("c.yaml", { description: "alpha" })]);
+    assertEquals(candidateFiles(index, query("alpha")), ["a.yaml", "b.yaml"]);
+    assertEquals(index.deleteFiles(WORKSPACE.folder, ["b.yaml"]), {
+      written: true,
+    });
+    assertEquals(index.deleteWorkspace(OTHER.folder), { written: true });
+    assertEquals(candidateFiles(index, query("alpha")), ["a.yaml"]);
+  }
+  assertEquals(textMatchRow(tmp.path), "plain");
+
+  // the mode is fixed for the file's life, so a handle never sees it change
+  using reopened = opened(BehaviorIndex.open(tmp.path));
+  assertEquals(reopened.textMatch, "plain");
+  assertEquals(candidateFiles(reopened, query("zzz")), ["a.yaml"]);
+});
+
+Deno.test("BehaviorIndex.open: a file built with FTS5 is unavailable to a process without it, and keeps its rows", () => {
+  using tmp = makeTempIndex();
+  {
+    using index = opened(BehaviorIndex.open(tmp.path));
+    index.upsert(WORKSPACE.folder, [described("a.yaml", {})]);
+  }
+
+  assertEquals(BehaviorIndex.open(tmp.path, { fullTextSearch: false }), {
+    status: "unavailable",
+    reason: "failed",
+  });
+  using again = opened(BehaviorIndex.open(tmp.path));
+  assertEquals([...again.rowsFor(WORKSPACE).keys()], ["a.yaml"]);
+});
+
+Deno.test("BehaviorIndex.open: a current version whose mode and tables disagree rebuilds", () => {
+  for (
+    const damage of [
+      "DELETE FROM behavior_meta;",
+      "DROP TABLE behavior_meta;",
+      "DROP TABLE behavior_text;",
+      "UPDATE behavior_meta SET value = 'plain';",
+    ]
+  ) {
+    using tmp = makeTempIndex();
+    {
+      using index = opened(BehaviorIndex.open(tmp.path));
+      index.upsert(WORKSPACE.folder, [described("a.yaml", {})]);
+    }
+    writeRaw(tmp.path, damage);
+
+    using index = opened(BehaviorIndex.open(tmp.path));
+    assertEquals(index.textMatch, "fts5", damage);
+    assertEquals(index.rowsFor(WORKSPACE).size, 0, damage);
+    assertEquals(textMatchRow(tmp.path), "fts5", damage);
   }
 });
