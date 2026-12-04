@@ -626,3 +626,51 @@ Deno.test("crossWorkspaceBehaviorSearch: without isInternalType nothing is hidde
   );
   assertEquals(data.results.map((r) => r.name), ["plumbing"]);
 });
+
+Deno.test("crossWorkspaceBehaviorSearch: forgetUnregistered gets every registered workspace, not only the chosen ones", async () => {
+  const forgotten: BehaviorWorkspace[][] = [];
+  const events = await search(
+    deps(new FakeRegistry([entry("a"), entry("b")]), immediate(["web"]), {
+      forgetUnregistered: (registered) => {
+        forgotten.push([...registered]);
+      },
+    }),
+    { workspaces: ["a"] },
+  );
+  completedOf(events);
+  assertEquals(forgotten, [[
+    { name: "a", folder: "/workspaces/a" },
+    { name: "b", folder: "/workspaces/b" },
+  ]]);
+});
+
+Deno.test("crossWorkspaceBehaviorSearch: a forgetUnregistered that throws never fails the search", async () => {
+  const events = await search(
+    deps(new FakeRegistry([entry("a")]), immediate(["web"]), {
+      forgetUnregistered: () => {
+        throw new Error("index gone");
+      },
+    }),
+  );
+  assertEquals(completedOf(events).results.map((r) => r.name), ["web"]);
+});
+
+Deno.test("crossWorkspaceBehaviorSearch: a cancelled search does not call forgetUnregistered", async () => {
+  const controller = new AbortController();
+  let calls = 0;
+  const source = new FakeSource((w) => {
+    controller.abort();
+    return Promise.resolve(scanned(w, ["web"]));
+  });
+  const events = await search(
+    deps(new FakeRegistry([entry("a")]), source, {
+      forgetUnregistered: () => {
+        calls++;
+      },
+    }),
+    {},
+    createLibSwampContext({ signal: controller.signal }),
+  );
+  assertEquals(events.map((e) => e.kind), ["error"]);
+  assertEquals(calls, 0);
+});

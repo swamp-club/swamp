@@ -39,11 +39,13 @@ import type {
   WorkspaceEntry,
   WorkspaceRegistry,
 } from "../../domain/workspace/workspace_registry.ts";
+import { behaviorIndexPath } from "../../infrastructure/persistence/behavior_index.ts";
 import {
   DEFAULT_DEFINITION_SCAN_LIMITS,
   type DefinitionScanLimits,
   DefinitionScanSource,
 } from "../../infrastructure/persistence/definition_scan_source.ts";
+import { IndexedBehaviorSource } from "../../infrastructure/persistence/indexed_behavior_source.ts";
 import { getSwampDataDir } from "../../infrastructure/persistence/paths.ts";
 import { WorkspaceRegistryFileRepository } from "../../infrastructure/persistence/workspace_registry_file_repository.ts";
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
@@ -108,19 +110,34 @@ export interface CrossWorkspaceSearchDeps {
   readonly scanTimeoutMs: number;
   /** knows only this process's types, so another workspace's internal extension type is shown */
   readonly isInternalType?: (type: string) => boolean;
+  /** drops what a source caches for workspaces no longer registered; must touch no workspace folder, and never changes results */
+  readonly forgetUnregistered?: (
+    registered: readonly BehaviorWorkspace[],
+  ) => void;
 }
 
+/** dispose it to close the behavior index */
 export function createCrossWorkspaceSearchDeps(
   options: {
     configDir?: string;
     dataDir?: string;
     limits?: DefinitionScanLimits;
     isInternalType?: (type: string) => boolean;
+    /** for tests: the clock that decides whether a file's stat is too recent to index */
+    indexClock?: () => number;
   } = {},
-): CrossWorkspaceSearchDeps {
+): CrossWorkspaceSearchDeps & Disposable {
+  const dataDir = options.dataDir ?? getSwampDataDir();
+  const source = new IndexedBehaviorSource({
+    indexPath: behaviorIndexPath(dataDir),
+    scan: new DefinitionScanSource(
+      options.limits ?? DEFAULT_DEFINITION_SCAN_LIMITS,
+    ),
+    ...(options.indexClock !== undefined ? { now: options.indexClock } : {}),
+  });
   return {
     registryAccess: {
-      dataDir: options.dataDir ?? getSwampDataDir(),
+      dataDir,
       registry: new WorkspaceRegistryFileRepository(options.configDir),
       now: () => new Date(),
       repo: {
@@ -133,14 +150,14 @@ export function createCrossWorkspaceSearchDeps(
         },
       },
     },
-    source: new DefinitionScanSource(
-      options.limits ?? DEFAULT_DEFINITION_SCAN_LIMITS,
-    ),
+    source,
+    forgetUnregistered: (registered) => source.forgetUnregistered(registered),
     concurrency: DEFAULT_CROSS_WORKSPACE_SCAN_CONCURRENCY,
     scanTimeoutMs: DEFAULT_CROSS_WORKSPACE_SCAN_TIMEOUT_MS,
     ...(options.isInternalType !== undefined
       ? { isInternalType: options.isInternalType }
       : {}),
+    [Symbol.dispose]: () => source[Symbol.dispose](),
   };
 }
 
@@ -212,6 +229,27 @@ async function scanWithTimeout(
     // thread, outside the concurrency bound, until the open returns. It must
     // never reject unhandled.
     scan.catch(() => {});
+  }
+}
+
+/** a failure only leaves cached rows behind */
+function forgetUnregistered(
+  ctx: LibSwampContext,
+  deps: CrossWorkspaceSearchDeps,
+  registry: WorkspaceRegistry,
+): void {
+  if (deps.forgetUnregistered === undefined) return;
+  try {
+    deps.forgetUnregistered(
+      registry.list().map((entry) => ({
+        name: entry.name,
+        folder: entry.path,
+      })),
+    );
+  } catch (error) {
+    ctx.logger.debug`Forgetting unregistered workspaces failed: ${
+      String(error)
+    }`;
   }
 }
 
@@ -345,6 +383,7 @@ export async function* crossWorkspaceBehaviorSearch(
         await Promise.allSettled(inFlight.values());
       }
 
+      if (!ctx.signal.aborted) forgetUnregistered(ctx, deps, registry);
       if (ctx.signal.aborted) {
         yield { kind: "error" as const, error: cancelled() };
         return;
