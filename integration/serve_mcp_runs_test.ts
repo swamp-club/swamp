@@ -61,8 +61,14 @@ const PEOPLE: Record<string, TokenHolder> = {
   caller: { principalId: `user:${CALLER.id}`, client: CLIENT, collectives: [] },
   reader: { principalId: "user:reader", client: CLIENT, collectives: [] },
   nobody: { principalId: "user:nobody", client: CLIENT, collectives: [] },
-  // the caller's own minted token, which carries no collectives
+  // the caller's own minted token while the caller has no sign-in to borrow from
   minted: { principalId: `user:${CALLER.id}`, client: MINTED, collectives: [] },
+  // the same minted token while the caller's sign-in is in acme
+  mintedMember: {
+    principalId: `user:${CALLER.id}`,
+    client: MINTED,
+    collectives: ["acme"],
+  },
   member: {
     principalId: `user:${CALLER.id}`,
     client: CLIENT,
@@ -691,7 +697,7 @@ test("a self-approval deny written for the person refuses both the app and their
   );
 });
 
-test("pins documented behaviour: a self-approval deny written for a collective refuses the app sign-in but not the member's minted token, which carries no collectives", async () => {
+test("a self-approval deny written for a collective refuses the app sign-in and the minted token that borrows the collective, but not a minted token with nothing to borrow", async () => {
   const denyCollective = denyApprove(
     "deny-acme",
     { kind: "collective", name: "acme" },
@@ -706,6 +712,8 @@ test("pins documented behaviour: a self-approval deny written for a collective r
 
       await assertRefused(call, repo, gated, "member");
       assert(denialsBy(audit, "deny-acme", CLIENT).length >= 2);
+      await assertRefused(call, repo, gated, "mintedMember");
+      assert(denialsBy(audit, "deny-acme", MINTED).length >= 2);
 
       await approvedAndFinished(call, repo, gated, "minted");
 

@@ -47,6 +47,8 @@ import {
 import type { AuditEvent } from "../domain/serve_audit/audit_event.ts";
 import { createTokenAdmissionChecker } from "./token_admission.ts";
 import type { AdmissionLists } from "../domain/access/admission.ts";
+import { MemberMembershipIndex } from "./member_membership_index.ts";
+import type { DelegationRecord } from "../domain/models/access/delegation_model.ts";
 
 Deno.test("splitServerToken: splits valid name.secret", () => {
   const result = splitServerToken("adam-token.abc123def456");
@@ -1335,4 +1337,117 @@ Deno.test("authenticateServerToken: an unknown name is refused without any vault
   assertEquals(unknown.ok, false);
   if (!unknown.ok) assertEquals(unknown.reason, "no-definition");
   assertEquals(vaultCalls, 0);
+});
+
+const loginIdentity = { email: "member@example.com", username: "member" };
+
+function borrowingIndex(
+  tokens: ServerToken[],
+  links: DelegationRecord[] = [],
+): MemberMembershipIndex {
+  return new MemberMembershipIndex({
+    readTokens: (principalId) =>
+      Promise.resolve(tokens.filter((t) => t.principalId === principalId)),
+    links: () => links,
+    isStanding: () => true,
+  });
+}
+
+function mintedToken(overrides: Partial<ServerToken> = {}): ServerToken {
+  return activeToken({
+    client: "direct:token",
+    collectives: [],
+    groups: [],
+    ...overrides,
+  });
+}
+
+Deno.test("authenticateServerToken: a token minted for a member borrows the collectives and groups of the member's live login", async () => {
+  const login = activeToken({
+    name: "login",
+    client: "direct:cli",
+    oauthIdentity: loginIdentity,
+    collectives: ["acme"],
+    groups: ["approvers"],
+  });
+  const result = await authenticateWithDeps(
+    "test-token.secret-value",
+    makeAuthDeps({
+      readToken: () => Promise.resolve(mintedToken()),
+      memberships: borrowingIndex([login]),
+    }),
+  );
+  assertEquals(result.ok && result.collectives, ["acme"]);
+  assertEquals(result.ok && result.groups, ["approvers"]);
+});
+
+Deno.test("authenticateServerToken: a minted token carries nothing when its member has no live sign-in, even what the record holds", async () => {
+  const ended = activeToken({
+    name: "login",
+    client: "direct:cli",
+    oauthIdentity: loginIdentity,
+    state: "revoked",
+    revokedAt: "2026-02-01T00:00:00.000Z",
+    collectives: ["acme"],
+  });
+  const result = await authenticateWithDeps(
+    "test-token.secret-value",
+    makeAuthDeps({
+      readToken: () => Promise.resolve(mintedToken({ collectives: ["stale"] })),
+      memberships: borrowingIndex([ended]),
+    }),
+  );
+  assertEquals(result.ok && result.collectives, []);
+  assertEquals(result.ok && result.groups, []);
+});
+
+Deno.test("authenticateServerToken: a minted token carries nothing when serve cannot read its member's sign-ins", async () => {
+  const result = await authenticateWithDeps(
+    "test-token.secret-value",
+    makeAuthDeps({
+      readToken: () => Promise.resolve(mintedToken()),
+      memberships: new MemberMembershipIndex({
+        readTokens: () => Promise.reject(new Error("datastore unavailable")),
+        links: () => [],
+        isStanding: () => true,
+      }),
+    }),
+  );
+  assertEquals(result.ok, true);
+  assertEquals(result.ok && result.collectives, []);
+});
+
+Deno.test("authenticateServerToken: a login token keeps its own memberships beside an index", async () => {
+  const result = await authenticateWithDeps(
+    "test-token.secret-value",
+    makeAuthDeps({
+      readToken: () =>
+        Promise.resolve(
+          activeToken({ client: "direct:cli", oauthIdentity: loginIdentity }),
+        ),
+      memberships: borrowingIndex([]),
+    }),
+  );
+  assertEquals(result.ok && result.collectives, ["engineering"]);
+  assertEquals(result.ok && result.groups, ["developers"]);
+});
+
+Deno.test("authenticateServerToken: a minted token keeps its record's memberships where no index is registered, as in token mode", async () => {
+  const result = await authenticateWithDeps(
+    "test-token.secret-value",
+    makeAuthDeps({ readToken: () => Promise.resolve(mintedToken()) }),
+  );
+  assertEquals(result.ok && result.collectives, []);
+});
+
+Deno.test("authenticateServerToken: a login token from before oauthIdentity keeps its own memberships", async () => {
+  const result = await authenticateWithDeps(
+    "oauth-1a2b3c4d.secret-value",
+    makeAuthDeps({
+      readToken: () => Promise.resolve(activeToken({ name: "oauth-1a2b3c4d" })),
+      memberships: borrowingIndex([]),
+    }),
+  );
+  assertEquals(result.ok && result.collectives, ["engineering"]);
+  assertEquals(result.ok && result.groups, ["developers"]);
 });

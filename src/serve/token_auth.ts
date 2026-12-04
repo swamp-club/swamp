@@ -46,6 +46,11 @@ import { buildAuditEvent } from "../domain/serve_audit/audit_event_builder.ts";
 import { resolveActorIdentity } from "../domain/serve_audit/actor_identity.ts";
 import { parsePrincipal, type Principal } from "../domain/access/principal.ts";
 import type { TokenAdmissionChecker } from "./token_admission.ts";
+import {
+  type MemberMembershipIndex,
+  memberMembershipIndexFor,
+  tokenMemberships,
+} from "./member_membership_index.ts";
 import { parseClient } from "../domain/access/client.ts";
 import { assertAuthenticatablePrincipal } from "../domain/access/service_principal.ts";
 import {
@@ -82,6 +87,8 @@ export interface ServerTokenAuthDeps {
   readonly now?: () => number;
   /** the directory delegated tokens are checked against, when not registered */
   readonly delegations?: DelegationLookup;
+  /** where a minted token borrows its member's memberships, when not registered */
+  readonly memberships?: MemberMembershipIndex;
 }
 
 export interface TokenAuthAuditContext {
@@ -552,6 +559,10 @@ export async function authenticateServerToken(
     );
     if (refused) return refused;
 
+    const memberships = await tokenMemberships(
+      token,
+      deps.memberships ?? memberMembershipIndexFor(repoContext),
+    );
     rememberTokenUsername(auditContext, token);
     emitTokenUseAuditEvent(auditContext, split.name, principal, token);
     logger.info("Authenticated token {name} as {principal}", {
@@ -561,8 +572,8 @@ export async function authenticateServerToken(
     return {
       ok: true,
       principalId: token.principalId,
-      collectives: token.collectives,
-      groups: token.groups,
+      collectives: memberships.collectives,
+      groups: memberships.groups,
       tokenName: split.name,
       tokenCreatedAt: token.createdAt,
       tokenExpiresAt: token.expiresAt,
@@ -638,13 +649,17 @@ export async function authenticateDashboardSession(
       token,
     );
     if (refused) return refused;
+    const memberships = await tokenMemberships(
+      token,
+      memberMembershipIndexFor(repoContext),
+    );
     rememberTokenUsername(auditContext, token);
     emitTokenUseAuditEvent(auditContext, binding.tokenName, principal, token);
     return {
       ok: true,
       principalId: token.principalId,
-      collectives: token.collectives,
-      groups: token.groups,
+      collectives: memberships.collectives,
+      groups: memberships.groups,
       tokenName: binding.tokenName,
       tokenCreatedAt: token.createdAt,
       tokenExpiresAt: token.expiresAt,

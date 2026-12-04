@@ -3064,3 +3064,147 @@ Deno.test("explain: an unconditional allow comes before an allow depending on th
   );
   assertEquals(decisions.map((d) => d.dependsOn), [undefined, ["run"]]);
 });
+
+function rememberedService(
+  grants: Grant[],
+  remembered: { collectives: string[]; groups: string[] } | undefined,
+): GrantBasedAccessDecisionService {
+  return new GrantBasedAccessDecisionService(
+    new PolicySnapshot(grants, [], celEvaluator),
+    { rememberedMemberships: () => remembered },
+  );
+}
+
+Deno.test("decide: a remembered collective applies its deny", () => {
+  const allow = makeGrant({ actions: ["read"] });
+  const deny = makeGrant({
+    subject: { kind: "collective", name: "acme" },
+    effect: "deny",
+    actions: ["read"],
+  });
+  const service = rememberedService([allow, deny], {
+    collectives: ["acme"],
+    groups: [],
+  });
+  const result = service.decide(makePrincipal("adam"), "read", makeResource());
+  assertEquals(result?.effect, "deny");
+  assertEquals(result?.grantId, deny.id);
+});
+
+Deno.test("decide: a remembered IdP group applies its deny", () => {
+  const allow = makeGrant({ actions: ["read"] });
+  const deny = makeGrant({
+    subject: { kind: "idp-group", name: "approvers" },
+    effect: "deny",
+    actions: ["read"],
+  });
+  const service = rememberedService([allow, deny], {
+    collectives: [],
+    groups: ["approvers"],
+  });
+  assertEquals(
+    service.decide(makePrincipal("adam"), "read", makeResource())?.grantId,
+    deny.id,
+  );
+});
+
+Deno.test("decide: a remembered collective never allows", () => {
+  const allow = makeGrant({
+    subject: { kind: "collective", name: "acme" },
+    actions: ["read", "admin"],
+  });
+  const service = rememberedService([allow], {
+    collectives: ["acme"],
+    groups: ["g"],
+  });
+  assertEquals(
+    service.decide(makePrincipal("adam"), "read", makeResource()),
+    null,
+  );
+  assertEquals(
+    service.decide(makePrincipal("adam"), "admin", {
+      kind: "access",
+      name: "*",
+      fields: {},
+    }),
+    null,
+  );
+  assertEquals(
+    service.explain(makePrincipal("adam"), "read", makeResource()),
+    [],
+  );
+  assertEquals(
+    service.hasAnyGrantForKind(makePrincipal("adam"), "read", "workflow"),
+    false,
+  );
+});
+
+Deno.test("decide: a collective the principal holds live still allows beside remembered ones", () => {
+  const allow = makeGrant({
+    subject: { kind: "collective", name: "acme" },
+    actions: ["read"],
+  });
+  const service = rememberedService([allow], {
+    collectives: ["acme"],
+    groups: [],
+  });
+  assertEquals(
+    service.decide(makePrincipal("adam", ["acme"]), "read", makeResource())
+      ?.grantId,
+    allow.id,
+  );
+});
+
+Deno.test("explain: lists a deny reached through a remembered collective", () => {
+  const deny = makeGrant({
+    subject: { kind: "collective", name: "acme" },
+    effect: "deny",
+    actions: ["read"],
+  });
+  const service = rememberedService([deny], {
+    collectives: ["acme"],
+    groups: [],
+  });
+  assertEquals(
+    service.explain(makePrincipal("adam"), "read", makeResource()).map((d) =>
+      d.grantId
+    ),
+    [deny.id],
+  );
+});
+
+Deno.test("decideAll: a remembered collective's kind-wide deny refuses", () => {
+  const allow = makeGrant({ actions: ["read"] });
+  const deny = makeGrant({
+    subject: { kind: "collective", name: "acme" },
+    effect: "deny",
+    actions: ["read"],
+  });
+  const service = rememberedService([allow, deny], {
+    collectives: ["acme"],
+    groups: [],
+  });
+  assertEquals(
+    service.decideAll(makePrincipal("adam"), "read", "workflow")?.grantId,
+    deny.id,
+  );
+});
+
+Deno.test("readAccessFingerprint: changes when remembered memberships change", () => {
+  const deny = makeGrant({
+    subject: { kind: "collective", name: "acme" },
+    effect: "deny",
+    actions: ["read"],
+  });
+  const held: {
+    remembered?: { collectives: string[]; groups: string[] };
+  } = {};
+  const service = new GrantBasedAccessDecisionService(
+    new PolicySnapshot([deny], [], celEvaluator),
+    { rememberedMemberships: () => held.remembered },
+  );
+  const before = service.readAccessFingerprint(makePrincipal("adam"), []);
+  held.remembered = { collectives: ["acme"], groups: [] };
+  const after = service.readAccessFingerprint(makePrincipal("adam"), []);
+  assertEquals(before === after, false);
+});

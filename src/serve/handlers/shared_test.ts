@@ -17,6 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  MemberMembershipIndex,
+  registerMemberMembershipIndex,
+} from "../member_membership_index.ts";
 import { UserError } from "../../domain/errors.ts";
 import { join } from "@std/path";
 import {
@@ -52,6 +56,7 @@ import {
   authorizeAnyOrReject,
   authorizeOrReject,
   authorizeRetag,
+  bindAuthenticatedConnection,
   cancelActor,
   cancelReasonFor,
   captureDecisionSubject,
@@ -67,6 +72,7 @@ import {
   emitRunCancelAudit,
   emitSystemAuditEvent,
   filterByResources,
+  getConnectionCollectives,
   isAccessModelType,
   isAdminOnlyModelType,
   isAuthorized,
@@ -77,6 +83,8 @@ import {
   markUncappedSocket,
   MAX_STREAM_SESSIONS_PER_PRINCIPAL,
   MAX_STREAM_SESSIONS_PER_TOKEN,
+  mintedSessionMemberships,
+  mintedSessionPrincipals,
   paginate,
   pushChangedToRemote,
   registerStreamSession,
@@ -1221,6 +1229,56 @@ Deno.test("updateCollectivesForPrincipal: ends that principal's streams so they 
   assertEquals(theirs.closes, []);
   assertEquals(sessionsFor(name), []);
   theirs.unregister();
+});
+
+Deno.test("updateCollectivesForPrincipal: a login refresh leaves minted sessions alone, and a minted update touches only them", () => {
+  const principal = `user:${crypto.randomUUID()}`;
+  const login = {} as WebSocket;
+  const minted = {} as WebSocket;
+  bindAuthenticatedConnection(login, {
+    principalId: principal,
+    collectives: ["old"],
+    groups: [],
+    tokenName: `login-${crypto.randomUUID()}`,
+    tokenCreatedAt: MINT_1,
+    oauthIdentity: { email: "member@example.com" },
+  });
+  bindAuthenticatedConnection(minted, {
+    principalId: principal,
+    collectives: [],
+    groups: [],
+    tokenName: `minted-${crypto.randomUUID()}`,
+    tokenCreatedAt: MINT_1,
+  });
+  const mintedStream = registerStreamSession(
+    {
+      name: `tok-${crypto.randomUUID()}`,
+      createdAt: MINT_1,
+      principalId: principal,
+      client: undefined,
+      borrowed: { collectives: [], groups: [] },
+    },
+    { sourceIp: "192.0.2.20", close: () => {} },
+  );
+  try {
+    assertEquals([...mintedSessionPrincipals()].includes(principal), true);
+
+    updateCollectivesForPrincipal(principal, ["login-new"], ["g"]);
+    assertEquals(getConnectionCollectives(login), ["login-new"]);
+    assertEquals(getConnectionCollectives(minted), []);
+
+    updateCollectivesForPrincipal(principal, ["borrowed"], ["bg"], true);
+    assertEquals(getConnectionCollectives(login), ["login-new"]);
+    assertEquals(mintedSessionMemberships(principal), [{
+      collectives: ["borrowed"],
+      groups: ["bg"],
+    }]);
+  } finally {
+    mintedStream?.();
+    removeConnection(login);
+    removeConnection(minted);
+  }
+  assertEquals([...mintedSessionPrincipals()].includes(principal), false);
 });
 
 function recordingSocket(): { socket: WebSocket; frames: string[] } {
@@ -3189,4 +3247,47 @@ Deno.test("servedRepoPath: a file outside the repo, or the repo itself, is not n
   );
   assertEquals(servedRepoPath(repo, Deno.cwd()), undefined);
   assertEquals(servedRepoPath(repo, repo), undefined);
+});
+
+Deno.test("decideSubjectAccess: a minted token is judged with the memberships it borrows, so a collective deny refuses it", async () => {
+  const ctx = withTokenRecord(
+    makeCtx([
+      approveDeploy,
+      makeGrant({
+        effect: "deny",
+        subject: { kind: "collective", name: "acme" },
+        actions: ["approve"],
+        resource: { kind: "workflow", pattern: "deploy" },
+      }),
+    ]),
+    {},
+  );
+  assertEquals(
+    await decideSubjectAccess(ctx, subjectOn(), "approve", deployWorkflow),
+    true,
+  );
+  registerMemberMembershipIndex(
+    ctx.repoContext,
+    new MemberMembershipIndex({
+      readTokens: () =>
+        Promise.resolve([{
+          name: "oauth-1a2b3c4d",
+          state: "active",
+          principalId: "user:adam",
+          principalEmail: "adam@example.com",
+          collectives: ["acme"],
+          groups: [],
+          createdAt: "2026-01-01T00:00:00.000Z",
+          expiresAt: "2999-01-01T00:00:00.000Z",
+          vaultName: "v",
+          secretKey: "k",
+        }]),
+      links: () => [],
+      isStanding: () => true,
+    }),
+  );
+  assertEquals(
+    await decideSubjectAccess(ctx, subjectOn(), "approve", deployWorkflow),
+    false,
+  );
 });

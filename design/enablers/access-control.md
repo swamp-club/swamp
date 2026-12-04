@@ -791,9 +791,44 @@ A grant targets a _subject_, not a principal. There are five subject kinds:
 IdP groups and collectives are separate lists from the OAuth userinfo response
 (`groups` and the `--groups-field` field) and never stand in for each other: a
 team without SSO has no IdP groups, so it grants its members by `collective:`.
-Only OAuth logins carry either list; a manually minted token, a no-auth session
-and the built-in service principals carry neither. A collective cannot be a
-serve admin (`--admins`).
+OAuth logins carry both lists. A no-auth session, a worker token and the
+built-in service principals carry neither. A collective cannot be a serve admin
+(`--admins`), though a grant may still name a collective.
+
+### Minted tokens borrow memberships
+
+A token an admin mints for a member (`swamp access token mint`, principal
+`user:<sub>`, no login behind it) carries no lists of its own. In OAuth mode it
+borrows what the member's own sign-ins on this serve say now. The source is the
+member's standing serve link, an MCP sign-in or a delegation. Without one, it is
+their newest active login token. Serve never merges two sources, so an
+out-of-date one cannot add access. Authentication, a run's vault checks and
+decisions taken after a session ends all read the borrowed lists, so
+connections, runs started with the token, HTTP and `/mcp` all see them. A pass
+every 30 seconds updates sessions the token already holds open, and ends a
+stream whose lists changed.
+
+A change on swamp-club reaches the token within the window its source has. A
+link is re-read every 5 minutes. A login is re-read every
+`--group-refresh-interval` (4 hours by default, and never when it is 0). Serve
+adds up to 30 seconds of caching, and up to 30 seconds more for an open
+session. While swamp-club is unreachable, the token keeps what the sign-in
+keeps.
+
+When the member has no live sign-in, the token carries no collectives or IdP
+groups, so no `collective:` or `idp-group:` grant allows it anything. The lists
+the member's latest ended sign-in held still count for denies, and only for
+denies, so a deny written for a collective keeps refusing. A serve that
+restarted counts them again once the token next authenticates. They last as long
+as that record does. An ended MCP sign-in is deleted after 30 days, or after 24
+hours if nobody approved it. Login token and integration delegation records are
+kept. A member who never signed in or linked on this serve gives serve nothing
+to borrow, and collective or IdP-group denies do not reach their minted token.
+A token minted for a principal that is not the member's swamp-club sub borrows
+nothing. In token mode a minted token carries nothing, as before.
+
+Implementation: `src/domain/access/member_memberships.ts` (which source wins)
+and `src/serve/member_membership_index.ts`.
 
 In OAuth mode a grant file can also write `username:<name>`, which serve
 resolves to `user:<sub>`; see [Usernames in grant files](#usernames-in-grant-files).
@@ -1769,12 +1804,14 @@ To forbid self-approval, write a `deny`, once for each subject that holds `run`,
   condition: "principal.sub == run.initiator.sub"
 ```
 
-Name people or local groups here, not `idp-group:` or `collective:` subjects. A
-token a member mints carries no IdP groups or collectives (see
-[Subjects](#subjects)), so a deny written only for those leaves the member free
-to approve their own run with that token. A person or a local group matches
-every token the member holds. In OAuth mode a grant file can name the person as
-`username:<name>`; see [Usernames in grant files](#usernames-in-grant-files).
+Prefer people or local groups here. A deny written for an `idp-group:` or
+`collective:` subject also covers a token minted for a member, but only once the
+member has signed in or linked on this serve (see
+[Minted tokens borrow memberships](#minted-tokens-borrow-memberships)). A member
+who never has can still approve their own run with that token. A person or a
+local group matches every token the member holds. In OAuth mode a grant file can
+name the person as `username:<name>`; see
+[Usernames in grant files](#usernames-in-grant-files).
 
 An `allow` conditioned on the initiator is not enough. `run` implies `approve`
 unless serve requires an explicit grant, and an unmatched request still reaches

@@ -22,6 +22,11 @@ import type { DelegationStore } from "../delegation_store.ts";
 import type { ContinuedScheduledRuns } from "../continued_scheduled_runs.ts";
 import type { DelegationAuditRecord } from "../delegation_routes.ts";
 import { delegationOfSessionName } from "../delegated_token_auth.ts";
+import {
+  borrowsMemberships,
+  memberMembershipIndexFor,
+  tokenMemberships,
+} from "../member_membership_index.ts";
 import { integrationClient } from "../../domain/access/client.ts";
 import { FAN_OUT_EVENT_KINDS } from "../../domain/workflows/execution_events.ts";
 import {
@@ -621,12 +626,18 @@ export function removeConnection(socket: WebSocket): void {
   }
 }
 
+/**
+ * `minted` selects sessions of tokens minted for the member instead of the
+ * member's own, since each set is refreshed from a different source
+ */
 export function updateCollectivesForPrincipal(
   principalId: string,
   collectives: readonly string[],
   groups: readonly string[],
+  minted = false,
 ): void {
   for (const socket of principalSockets.get(principalId) ?? []) {
+    if (socketBorrowsMemberships(socket) !== minted) continue;
     connectionCollectives.set(socket, collectives);
     connectionGroups.set(socket, groups);
   }
@@ -635,6 +646,7 @@ export function updateCollectivesForPrincipal(
   for (const streams of [...tokenStreams.values()]) {
     for (const stream of [...streams]) {
       if (stream.binding.principalId !== principalId) continue;
+      if ((stream.binding.borrowed !== undefined) !== minted) continue;
       unregisterStream(stream);
       closeStream(
         stream,
@@ -643,6 +655,56 @@ export function updateCollectivesForPrincipal(
       );
     }
   }
+}
+
+function socketBorrowsMemberships(socket: WebSocket): boolean {
+  const binding = connectionTokens.get(socket);
+  return binding !== undefined &&
+    borrowsMemberships({
+      tokenName: binding.name,
+      principalId: binding.principalId,
+      oauthIdentity: connectionLoginIdentity.get(socket),
+      delegation: connectionDelegation.get(socket),
+    });
+}
+
+export function mintedSessionPrincipals(): Set<string> {
+  const principals = new Set<string>();
+  for (const [principalId, sockets] of principalSockets) {
+    for (const socket of sockets) {
+      if (socketBorrowsMemberships(socket)) principals.add(principalId);
+    }
+  }
+  for (const streams of tokenStreams.values()) {
+    for (const stream of streams) {
+      if (stream.binding.borrowed !== undefined) {
+        principals.add(stream.binding.principalId);
+      }
+    }
+  }
+  return principals;
+}
+
+export function mintedSessionMemberships(
+  principalId: string,
+): { collectives: readonly string[]; groups: readonly string[] }[] {
+  const held = [];
+  for (const socket of principalSockets.get(principalId) ?? []) {
+    if (!socketBorrowsMemberships(socket)) continue;
+    held.push({
+      collectives: connectionCollectives.get(socket) ?? [],
+      groups: connectionGroups.get(socket) ?? [],
+    });
+  }
+  for (const streams of tokenStreams.values()) {
+    for (const stream of streams) {
+      if (
+        stream.binding.principalId === principalId &&
+        stream.binding.borrowed !== undefined
+      ) held.push(stream.binding.borrowed);
+    }
+  }
+  return held;
 }
 
 export function closeConnectionsForPrincipal(principalId: string): void {
@@ -696,6 +758,11 @@ export interface TokenSessionBinding {
 /** required so no stream can forget it and survive a revoke */
 export interface StreamSessionBinding extends TokenSessionBinding {
   readonly client: string | undefined;
+  /** a stream keeps what it opened with, so a change can only end it */
+  readonly borrowed?: {
+    readonly collectives: readonly string[];
+    readonly groups: readonly string[];
+  };
 }
 
 export type TokenSessionTerminationCause =
@@ -1356,10 +1423,14 @@ export async function decideSubjectAccess(
   ) {
     return false;
   }
+  const memberships = await tokenMemberships(
+    record,
+    memberMembershipIndexFor(ctx.repoContext),
+  );
   const subjectPrincipal: AccessPrincipal = {
     principal,
-    collectives: record.collectives,
-    groups: record.groups,
+    collectives: memberships.collectives,
+    groups: memberships.groups,
     client: record.client,
     // a server-token record never carries a delegation
     delegation: undefined,

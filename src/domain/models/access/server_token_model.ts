@@ -80,6 +80,16 @@ export type ServerToken = z.infer<typeof ServerTokenSchema>;
 
 export const TOKEN_DATA_NAME = "token-main";
 
+// a login token without oauthIdentity is known only by this name; rotation
+// keeps such tokens alive
+const LOGIN_TOKEN_NAME = /^oauth-[0-9a-f]{8}$/;
+
+export function isLoginIssued(
+  token: { readonly name: string; readonly oauthIdentity?: unknown },
+): boolean {
+  return token.oauthIdentity !== undefined || LOGIN_TOKEN_NAME.test(token.name);
+}
+
 const DEFAULT_DURATION_MS = 30 * 24 * 60 * 60 * 1000;
 
 export const SERVER_TOKEN_SECRET_KEY_PREFIX = "server-token-";
