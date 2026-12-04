@@ -505,6 +505,7 @@ function mapApprovalDecision(
         ? { approvedByUsername: decision.decidedByUsername }
         : {}),
       approvedAt: decision.decidedAt,
+      ...(decision.reason !== undefined ? { reason: decision.reason } : {}),
       ...(decision.client !== undefined ? { client: decision.client } : {}),
     };
     if (stepStartedAt) {
