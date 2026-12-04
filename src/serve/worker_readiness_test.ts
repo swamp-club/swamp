@@ -166,7 +166,7 @@ Deno.test("workerReadinessProbe: a follower answers with its leader's 200, never
     }),
   );
   assertEquals(res.status, 200);
-  assertEquals(await res.json(), { status: "ready", instanceId: "leader" });
+  assertEquals(await res.json(), { status: "ready", instanceId: "node-1" });
   assertEquals(forwarded, ["/ready/workers"]);
 });
 

@@ -78,10 +78,7 @@ export interface WorkerProbeDeps {
   readonly leaderTimeoutMs?: number;
 }
 
-/**
- * GET /ready/workers, served only while min-workers is set. The body names no
- * count: the probe answers anyone.
- */
+/** the body names no count: the probe answers anyone */
 export async function workerReadinessProbe(
   req: Request,
   deps: WorkerProbeDeps,
@@ -111,7 +108,7 @@ function tooFewWorkers(instanceId: string): Response {
   );
 }
 
-// only a 200 the leader gave passes; this node cannot vouch for anything else
+// 200 only when the leader said so; this node cannot vouch for anything else
 async function leaderVerdict(
   req: Request,
   forward: (req: Request) => Promise<Response>,
@@ -128,12 +125,10 @@ async function leaderVerdict(
         signal: AbortSignal.any([req.signal, deadline.signal]),
       }),
     );
-    const body = await reply.text();
-    if (reply.status !== 200) return tooFewWorkers(deps.instanceId);
-    return new Response(body, {
-      status: 200,
-      headers: { "content-type": "application/json" },
-    });
+    await reply.body?.cancel();
+    return reply.status === 200
+      ? Response.json({ status: "ready", instanceId: deps.instanceId })
+      : tooFewWorkers(deps.instanceId);
   } catch {
     return tooFewWorkers(deps.instanceId);
   } finally {

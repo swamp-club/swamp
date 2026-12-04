@@ -2257,9 +2257,9 @@ export const serveCommand = new Command()
   )
   .option(
     "--min-workers <count:integer>",
-    "Workers this serve needs to run steps. Below it, admin health reports a degraded workers component and " +
-      "GET /ready/workers answers 503 too_few_workers; /ready itself never counts workers, so keep load balancers on /ready. " +
-      "A remote-only serve needs 1 when unset (env: SWAMP_MIN_WORKERS)",
+    "Workers this serve needs to run steps; a remote-only serve needs 1 when unset. Below it, admin health shows " +
+      "an unhealthy workers component and reads degraded. Setting it also serves GET /ready/workers, 503 too_few_workers " +
+      "below the minimum; /ready never counts workers, so keep load balancers on /ready (env: SWAMP_MIN_WORKERS)",
   )
   .option(
     "--max-concurrent-scheduled-runs <count:integer>",
