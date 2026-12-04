@@ -617,8 +617,9 @@ adversarial test for an oversized imported repo.
 - The index lives in the data dir and the registry in the config dir. Two
   config dirs sharing one data dir delete each other's rows as unregistered,
   which costs only parsing those files again.
-- A workspace registered through a link keeps its rows only through searches
-  that choose it, since only a scan resolves the link. A search that leaves it
+- A workspace registered by a path whose real form differs, through a link,
+  macOS's `/tmp` or a Windows drive letter in another case, keeps its rows only
+  through searches that choose it, since only a scan resolves the path. A search that leaves it
   out deletes them, and the next search that includes it parses its files
   again. A gone folder that no search chooses keeps its rows, which are never
   returned.

@@ -222,9 +222,13 @@ Deno.test("IndexedBehaviorSource: a stat too recent to trust stores no row, so t
     const dataDir = join(dir, "data");
     await makeRepo(repo, { "web.yaml": definitionYaml("web") });
     const workspace = { name: "infra", folder: repo };
+    const mtime = new Date(Date.now() - 1_000_000_000);
+    await Deno.utime(modelPath(repo, "web.yaml"), mtime, mtime);
+    // half a second after the file's mtime, whatever the runner's speed
+    const now = () => mtime.getTime() + 500;
 
-    await searchOnce(dataDir, workspace, { now: Date.now });
-    const second = await searchOnce(dataDir, workspace, { now: Date.now });
+    await searchOnce(dataDir, workspace, { now });
+    const second = await searchOnce(dataDir, workspace, { now });
 
     assertEquals(second.reads.length, 1);
     assertEquals(names(second.result), ["web"]);

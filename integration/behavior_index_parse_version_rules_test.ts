@@ -31,8 +31,8 @@ const PARSE_ENTRIES = [
   "src/infrastructure/persistence/definition_file_parse.ts",
   "src/domain/models/behavior_summary.ts",
 ];
-// these also decide whether a file is a summary or broken, and broken files keep no row
-const PARSE_FUNCTIONS = [
+// these decide whether a file is broken, and broken files keep no row
+const BROKEN_FILE_FUNCTIONS = [
   [
     "src/infrastructure/persistence/definition_scan_source.ts",
     "listedFileOutcome",
@@ -53,13 +53,17 @@ const PARSE_FUNCTIONS = [
     "src/infrastructure/persistence/definition_scan_source.ts",
     "readBoundedTextWithoutOpenFlags",
   ],
+  ["src/infrastructure/persistence/definition_scan_source.ts", "readExactly"],
+] as const;
+// these set what a row stores and how it reads back
+const STORED_FORM_FUNCTIONS = [
   ["src/infrastructure/persistence/behavior_index.ts", "storedSummary"],
   ["src/infrastructure/persistence/behavior_index.ts", "collectRows"],
 ] as const;
 
 const PINNED = {
   version: 2,
-  digest: "b00ea7bed0885743ca082e1a385706aaee69962fabe9ed481689c4dac8305dd6",
+  digest: "46ed4c5cb239bf14e2b42b3c0bb7e8a85d89ac07d0120eafb8cc694aebacb36d",
 };
 
 function functionSource(source: string, name: string): string {
@@ -109,7 +113,9 @@ async function parseDigest(): Promise<string> {
   addLibraries(
     await read("src/infrastructure/persistence/definition_scan_source.ts"),
   );
-  for (const [file, name] of PARSE_FUNCTIONS) {
+  for (
+    const [file, name] of [...BROKEN_FILE_FUNCTIONS, ...STORED_FORM_FUNCTIONS]
+  ) {
     parts.push(
       `function ${file} ${name}\n${functionSource(await read(file), name)}`,
     );
