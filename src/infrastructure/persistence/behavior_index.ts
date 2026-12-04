@@ -55,7 +55,7 @@ const UNWRITABLE_MESSAGES = [
   "unable to open database file",
 ];
 
-const SIDE_FILES = ["", "-wal", "-shm"];
+const SIDE_FILES = ["-wal", "-shm", ""];
 
 export function behaviorIndexPath(dataDir: string): string {
   return join(dataDir, "behavior-index", `v${BEHAVIOR_INDEX_VERSION}.db`);
@@ -170,8 +170,8 @@ function prepareFile(path: string): void {
   } catch (error) {
     if (!(error instanceof Deno.errors.AlreadyExists)) throw error;
   }
-  // SQLite falls back to read-only and begins write transactions on such a
-  // file, failing only at the first write
+  // SQLite opens a file it cannot write read-only and still begins write
+  // transactions on it, failing only at the first write
   Deno.openSync(path, { write: true }).close();
   if (Deno.build.os === "windows") return;
   const mode = (Deno.statSync(path).mode ?? 0) & 0o777;
@@ -180,8 +180,8 @@ function prepareFile(path: string): void {
 }
 
 /**
- * an earlier aside is replaced, so asides never pile up; SQLite deletes -wal
- * and -shm on close even for a corrupt file, so usually only v1.db is left
+ * an earlier aside is replaced, so asides never pile up; side files move before
+ * the main file, so a failed move never leaves an old WAL beside a fresh file
  */
 function moveAside(path: string): boolean {
   const aside = `${path}.corrupt`;
@@ -217,13 +217,19 @@ function readUserVersion(db: DatabaseSync): number {
 }
 
 /**
- * busy here means another process holds the write lock, likely creating the
- * same schema, and operations answer as misses until it commits
+ * the version is read before any lock, since WAL reads never wait: a newer
+ * index is seen even while another process writes, and a current one opens
+ * without queuing behind a writer
  */
 function prepareSchema(db: DatabaseSync): "ready" | "newer" {
+  const seen = readUserVersion(db);
+  if (seen > BEHAVIOR_INDEX_VERSION) return "newer";
+  if (seen === BEHAVIOR_INDEX_VERSION) return "ready";
   try {
     db.exec("BEGIN IMMEDIATE");
   } catch (error) {
+    // another process is likely building the same schema; operations answer
+    // as misses until it commits
     if (isBusy(error)) return "ready";
     throw error;
   }
@@ -299,8 +305,9 @@ export class BehaviorIndex implements Disposable {
   }
 
   /**
-   * never throws, and is the only place that heals: it runs synchronously from
-   * stat to rename, so no handle opened earlier moves a newer file aside
+   * never throws, and is the only place that heals; an operation meeting
+   * corruption only closes its handle. Known limit: another process's handle
+   * on a file moved aside deletes the new file's -wal and -shm when it closes
    */
   static open(
     path: string,

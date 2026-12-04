@@ -318,7 +318,8 @@ connection reads through SQLite's page cache, so corruption shows at the next
 open; an operation that meets it answers as a miss and closes the index, and the
 caller reopens. A file with an older stored-form version is rebuilt. One with a
 newer version is left alone, so an older serve and a newer CLI sharing the data
-dir never rebuild each other's index.
+dir never rebuild each other's index. Opening reads the version before taking
+any lock, so it sees a newer file even while another process writes.
 
 ## Phases
 
@@ -381,6 +382,13 @@ adversarial test for an oversized imported repo.
   the same port.
 - Extension types have no method list. See [Method names](#method-names).
 - The scan limits have no values until phase 1 measures them.
+- Healing is not coordinated across processes. When one process moves a
+  corrupt index aside while another still holds a connection to it, that
+  connection deletes the new file's `-wal` and `-shm` when it closes. The new
+  file loses its cached rows and reads as corrupt, and the next open heals it
+  again. Every row is still checked against its own key and the file's stat, so
+  a search never returns a wrong summary. A cross-process lock around healing
+  would prevent it, at a cost a cache does not justify.
 
 ## Where the code will live
 

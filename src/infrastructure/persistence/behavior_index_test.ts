@@ -285,6 +285,39 @@ Deno.test("BehaviorIndex.open: a newer stored-form version is unavailable and ke
   }
 });
 
+Deno.test("BehaviorIndex.open: a newer stored-form version is seen while another process writes", () => {
+  using tmp = makeTempIndex();
+  opened(BehaviorIndex.open(tmp.path)).close();
+  writeRaw(tmp.path, `PRAGMA user_version = ${BEHAVIOR_INDEX_VERSION + 1};`);
+  const holder = new DatabaseSync(tmp.path);
+  try {
+    holder.exec("BEGIN IMMEDIATE");
+    assertEquals(BehaviorIndex.open(tmp.path, { busyTimeoutMs: 10 }), {
+      status: "unavailable",
+      reason: "newer",
+    });
+  } finally {
+    holder.exec("ROLLBACK");
+    holder.close();
+  }
+});
+
+Deno.test("BehaviorIndex.open: a current index opens and reads while another process writes", () => {
+  using tmp = makeTempIndex();
+  const first = opened(BehaviorIndex.open(tmp.path));
+  first.upsert(WORKSPACE.folder, [entry("a.yaml", "a")]);
+  first.close();
+  const holder = new DatabaseSync(tmp.path);
+  try {
+    holder.exec("BEGIN IMMEDIATE");
+    using index = opened(BehaviorIndex.open(tmp.path, { busyTimeoutMs: 10 }));
+    assertEquals([...index.rowsFor(WORKSPACE).keys()], ["a.yaml"]);
+  } finally {
+    holder.exec("ROLLBACK");
+    holder.close();
+  }
+});
+
 Deno.test("BehaviorIndex.upsert: replaces the row under the same key", () => {
   using tmp = makeTempIndex();
   using index = opened(BehaviorIndex.open(tmp.path));
