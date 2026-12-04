@@ -166,7 +166,7 @@ export function partitionOfTarget(target: V2RecordTarget): PartitionKey {
       return partitionOf({
         kind: "config",
         definitionKind: "workflow",
-        name: target.kind === "workflow_evaluated" ? target.name : target.name,
+        name: target.name,
       });
     case "config_definition":
       return partitionOf({

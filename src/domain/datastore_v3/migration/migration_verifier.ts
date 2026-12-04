@@ -276,7 +276,7 @@ export async function compareMigration(
     keys.set(entry.moved.key, entry);
   }
 
-  // check 2, commit level: v3 records against the moved entries, both ways
+  // commit level: v3 records against the moved entries, both ways
   const catalogOf = new Map<string, V3PartitionView["catalog"]>();
   const versionsOf = new Map<string, V3PartitionView["versions"]>();
   const latestOf = new Map<string, V3PartitionView["latest"]>();
@@ -388,7 +388,7 @@ export async function compareMigration(
     durationsMs.control_plane = Math.round(now() - started);
   }
 
-  // check 1, v2 through its repositories: every version moved or excluded
+  // v2 through its repositories: every version moved or excluded
   started = now();
   const seen = new Set<string>();
   const accounted = (
@@ -491,7 +491,7 @@ export async function compareMigration(
       partition = raw.moved!.partition;
       if (partition === undefined) continue;
       moved.push(version.version);
-      // check 3, catalog: the version's metadata as v3 projects it
+      // catalog: the version's metadata as v3 projects it
       const projected = catalogOf.get(partition)?.get(
         `${name.name}\0${version.version}`,
       );
@@ -575,7 +575,7 @@ export async function compareMigration(
   }
   durationsMs.v2_enumeration = Math.round(now() - started);
 
-  // check 1 for every other kind, through each kind's own repository
+  // the same for every other kind, through each kind's own repository
   if (ports.v2Records !== undefined) {
     started = now();
     const counted = new Map<string, number>();

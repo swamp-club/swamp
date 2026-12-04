@@ -36,7 +36,9 @@ import {
   MigrationRefusedError,
   rehearseMigration,
   revertMigration,
+  runDirOf,
 } from "./migration_runner.ts";
+import { walkV2Datastore } from "./v2_filesystem_source.ts";
 
 const noOthers = () => Promise.resolve([]);
 
@@ -191,7 +193,9 @@ Deno.test("migration runner: rehearse, cut over, revert and cut over again", asy
       false,
     );
 
-    const reverted = await revertMigration(store.repoDir, "run-1");
+    const reverted = await revertMigration(store.repoDir, "run-1", {
+      scan: noOthers,
+    });
     assertEquals(reverted.restored.length > 0, true);
     assertEquals(await exists(join(store.datastoreRoot, "data")), true);
     assertEquals(await datastoreBlock(store.repoDir), undefined);
@@ -355,5 +359,100 @@ Deno.test("migration runner: a signal after the switch rolls back to v2 before t
     assertEquals(await datastoreBlock(store.repoDir), before);
     assertEquals(await exists(join(store.datastoreRoot, "data")), true);
     assertEquals(await exists(setup.targetPath), false);
+  });
+});
+
+Deno.test("migration runner: a move aside that fails part-way rolls back with every v2 record where it was", async () => {
+  await withRepo(async (store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    const setup = setupFor("run-1", "v3");
+    await rehearseMigration(setup, { signal });
+    const before = await datastoreBlock(store.repoDir);
+    const output = (await Array.fromAsync(
+      walk(join(store.datastoreRoot, "outputs"), { includeDirs: false }),
+    )).find((e) => e.name.endsWith(".yaml"))!;
+    const relative = output.path.slice(store.datastoreRoot.length + 1);
+    // a non-empty directory where the output's move lands makes that rename
+    // fail after data/ and the other directories have already moved
+    const blocker = join(runDirOf(store.repoDir, "run-1"), "v2", relative);
+    await Deno.mkdir(join(blocker, "x"), { recursive: true });
+    await assertRejects(() =>
+      cutOverMigration(setup, { signal, scan: noOthers })
+    );
+    assertEquals(await datastoreBlock(store.repoDir), before);
+    assertEquals(await exists(join(store.datastoreRoot, "data")), true);
+    assertEquals(await exists(output.path), true);
+    assertEquals(await exists(setup.targetPath), false);
+    const after = await walkV2Datastore(store.datastoreRoot);
+    assertEquals(after.manifest.moved().length > 0, true);
+    const strays = await Array.fromAsync(
+      Deno.readDir(runDirOf(store.repoDir, "run-1")),
+    );
+    assertEquals(
+      strays.filter((e) => e.name.startsWith("strays-")).length <= 1,
+      true,
+    );
+  });
+});
+
+Deno.test("migration runner: a revert re-run after a partial revert finishes without setting v2 aside", async () => {
+  await withRepo(async (store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    const setup = setupFor("run-1", "v3");
+    await rehearseMigration(setup, { signal });
+    const v2Before = (await walkV2Datastore(store.datastoreRoot)).manifest
+      .moved().filter((e) => e.moved!.kind !== "control_plane")
+      .map((e) => `${e.path}=${e.sha256}`).sort();
+    await cutOverMigration(setup, { signal, scan: noOthers });
+    // a revert that died after bringing data/ back
+    await Deno.remove(join(store.datastoreRoot, "data"), { recursive: true })
+      .catch(() => {});
+    await Deno.rename(
+      join(runDirOf(store.repoDir, "run-1"), "v2", "data"),
+      join(store.datastoreRoot, "data"),
+    );
+    await revertMigration(store.repoDir, "run-1", { scan: noOthers });
+    const v2After = (await walkV2Datastore(store.datastoreRoot)).manifest
+      .moved().filter((e) => e.moved!.kind !== "control_plane")
+      .map((e) => `${e.path}=${e.sha256}`).sort();
+    assertEquals(v2After, v2Before);
+  });
+});
+
+Deno.test("migration runner: a run id that is a path, a changed target and a symlinked control plane key refuse", async () => {
+  await withRepo(async (store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    await assertRejects(
+      () => rehearseMigration(setupFor("../escape", "v3"), { signal }),
+      MigrationRefusedError,
+      "run id",
+    );
+    const setup = setupFor("run-1", "v3");
+    await rehearseMigration(setup, { signal });
+    await assertRejects(
+      () =>
+        cutOverMigration(
+          { ...setup, targetPath: join(store.repoDir, "other") },
+          {
+            signal,
+            scan: noOthers,
+          },
+        ),
+      MigrationRefusedError,
+      "was rehearsed for",
+    );
+    if (Deno.build.os !== "windows") {
+      await Deno.symlink(
+        join(store.datastoreRoot, "_control", "parked", "run-1.json"),
+        join(store.datastoreRoot, "_control", "parked", "link.json"),
+        { type: "file" },
+      );
+      await assertRejects(
+        () => cutOverMigration(setup, { signal, scan: noOthers }),
+        MigrationRefusedError,
+      );
+      assertEquals(await exists(setup.targetPath), false);
+      assertEquals(await exists(join(store.datastoreRoot, "data")), true);
+    }
   });
 });

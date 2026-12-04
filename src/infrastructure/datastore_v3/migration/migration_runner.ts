@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { dirname, join, SEPARATOR } from "@std/path";
+import { dirname, join, resolve, SEPARATOR } from "@std/path";
 import { exists } from "@std/fs";
 import { markErrorPaths, UserError } from "../../../domain/errors.ts";
 import { DEFAULT_DATASTORE_SUBDIRS } from "../../../domain/datastore/datastore_config.ts";
@@ -42,8 +42,6 @@ import {
   V3_BUCKET_NAMESPACED_PREFIX,
   V3_BUCKET_SOLO_SEGMENT,
 } from "../v3_datastore_binding.ts";
-
-const V3_SOLO_CONTROL = [V3_BUCKET_NAMESPACED_PREFIX, V3_BUCKET_SOLO_SEGMENT];
 import { sha256Hex } from "../../persistence/config_staging.ts";
 import { verifyMigration } from "./migration_verify.ts";
 import { ChunkStore } from "../../../domain/datastore_v3/chunk_store.ts";
@@ -58,6 +56,8 @@ import {
 } from "./v2_freeze.ts";
 
 export const MIGRATION_RUNS_DIR = "migrate-v3";
+
+const V3_SOLO_CONTROL = [V3_BUCKET_NAMESPACED_PREFIX, V3_BUCKET_SOLO_SEGMENT];
 
 /** v2 records that live in the checkout's own .swamp move aside for v3's */
 export type V2Layout = "checkout" | "external";
@@ -156,6 +156,19 @@ export interface RevertReport {
   readonly v3SetAside?: string;
 }
 
+const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+/** a run id names a directory under .swamp/migrate-v3, never a path */
+export function assertRunId(runId: string): void {
+  if (!RUN_ID.test(runId) || runId.includes("..")) {
+    throw new MigrationRefusedError(
+      `The run id must be letters, digits, dots, dashes or underscores, got ${
+        JSON.stringify(runId)
+      }.`,
+    );
+  }
+}
+
 export function runDirOf(repoDir: string, runId: string): string {
   return join(repoDir, ".swamp", MIGRATION_RUNS_DIR, runId);
 }
@@ -204,27 +217,14 @@ async function writeManifest(
   );
 }
 
-/** keeps the chunks a previous build wrote, so a rebuild uploads nothing twice */
 async function rebuildStaging(
   stagingDir: string,
   build: () => Promise<void>,
 ): Promise<void> {
-  const kept = `${stagingDir}.blobs-${crypto.randomUUID()}`;
-  if (await exists(join(stagingDir, "_blobs"))) {
-    await Deno.rename(join(stagingDir, "_blobs"), kept);
-  }
   await Deno.remove(stagingDir, { recursive: true }).catch((error) => {
     if (!(error instanceof Deno.errors.NotFound)) throw error;
   });
   await build();
-  if (await exists(kept)) {
-    // chunks the new build did not need are kept too; chunk GC owns them
-    for await (const entry of Deno.readDir(kept)) {
-      const to = join(stagingDir, "_blobs", entry.name);
-      if (!(await exists(to))) await Deno.rename(join(kept, entry.name), to);
-    }
-    await Deno.remove(kept, { recursive: true });
-  }
 }
 
 /** the records of the manifest, compared with what landed, by digest */
@@ -352,15 +352,15 @@ async function assertTargetFree(targetPath: string) {
   }
 }
 
-/**
- * serve's control plane, copied whole into the target: the target is new, so
- * its token secrets key is the one copied, as v3's own import would claim it
- */
 /** a copied key is never readable wider than its source, nor than 0600 */
 const CONTROL_FILE_MODE_CAP = 0o600;
 /** a copied directory is never wider than its source, nor than 0700 */
 const CONTROL_DIR_MODE_CAP = 0o700;
 
+/**
+ * serve's control plane, copied whole into the target: the target is new, so
+ * its token secrets key is the one copied, as v3's own import would claim it
+ */
 async function copyControlPlane(
   sources: readonly string[],
   stagingDir: string,
@@ -391,6 +391,14 @@ async function copyControlPlane(
     for await (const file of walkFiles(source)) {
       if (file.endsWith(".tmp")) continue;
       const key = file.slice(source.length + 1).split(SEPARATOR).join("/");
+      if ((await Deno.lstat(file)).isSymlink) {
+        throw markErrorPaths(
+          new MigrationRefusedError(
+            `The control plane holds a symbolic link, ${key}; swamp writes none there. Nothing was changed.`,
+          ),
+          [file],
+        );
+      }
       const content = await Deno.readFile(file);
       const sha = await sha256Hex(content);
       const prior = written.get(key);
@@ -448,6 +456,7 @@ export async function rehearseMigration(
   setup: MigrationSetup,
   options: { readonly verify?: MigrationVerify; readonly signal: AbortSignal },
 ): Promise<RehearsalReport> {
+  assertRunId(setup.runId);
   await assertTargetFree(setup.targetPath);
   const prior = await readRun(setup.repoDir, setup.runId);
   if (prior !== undefined && prior.state !== "rehearsed") {
@@ -531,12 +540,13 @@ const CHECKOUT_RENAMED_DIRS = [
 const CHECKOUT_PER_FILE_DIRS = ["config", "outputs", "workflow-runs"];
 const STAYS_LOCAL = /\.log$|^config\/pulled-extensions\//;
 
+/** each move is recorded as it lands, so a failure part-way rolls back exactly those */
 async function moveCheckoutRecordsAside(
   swampDir: string,
   asideDir: string,
   freeze: V2Manifest,
-): Promise<MovedPath[]> {
-  const moved: MovedPath[] = [];
+  moved: MovedPath[],
+): Promise<void> {
   await Deno.mkdir(asideDir, { recursive: true });
   for (const dir of CHECKOUT_RENAMED_DIRS) {
     const from = join(swampDir, dir);
@@ -553,7 +563,6 @@ async function moveCheckoutRecordsAside(
     await Deno.rename(from, to);
     moved.push({ from, to });
   }
-  return moved;
 }
 
 async function* walkFiles(dir: string): AsyncGenerator<string> {
@@ -564,14 +573,44 @@ async function* walkFiles(dir: string): AsyncGenerator<string> {
   }
 }
 
+/** re-runnable: a move already restored is skipped */
 async function moveBack(moved: readonly MovedPath[]) {
   for (const { from, to } of [...moved].reverse()) {
-    if (await exists(from)) {
-      throw new Error(`${from} exists again; it cannot be restored over`);
+    const back = await exists(from);
+    if (!(await exists(to))) {
+      if (back) continue;
+      throw markErrorPaths(
+        new Error(`${to} is missing, so ${from} cannot be restored`),
+        [to, from],
+      );
+    }
+    if (back) {
+      throw markErrorPaths(
+        new Error(`${from} exists again; it cannot be restored over`),
+        [from],
+      );
     }
     await Deno.mkdir(dirname(from), { recursive: true });
     await Deno.rename(to, from);
   }
+}
+
+/** a path written where a moved v2 path belongs, set aside so it can return */
+async function setAsideCollisions(
+  moved: readonly MovedPath[],
+  swampDir: string,
+  asideDir: string,
+): Promise<number> {
+  let count = 0;
+  for (const { from, to } of moved) {
+    if (!(await exists(to)) || !(await exists(from))) continue;
+    const relative = from.slice(swampDir.length + 1);
+    const dest = join(asideDir, relative);
+    await Deno.mkdir(dirname(dest), { recursive: true });
+    await Deno.rename(from, dest);
+    count++;
+  }
+  return count;
 }
 
 async function switchRepoConfig(repoDir: string, targetPath: string) {
@@ -629,6 +668,7 @@ export async function cutOverMigration(
     readonly scan?: typeof scanForOtherSwampProcesses;
   },
 ): Promise<CutoverReport> {
+  assertRunId(setup.runId);
   const run = await readRun(setup.repoDir, setup.runId);
   if (run === undefined || run.state !== "rehearsed") {
     throw new MigrationRefusedError(
@@ -637,7 +677,18 @@ export async function cutOverMigration(
       }. Run rehearse first.`,
     );
   }
+  if (resolve(run.targetPath) !== resolve(setup.targetPath)) {
+    throw new MigrationRefusedError(
+      `Migration run ${setup.runId} was rehearsed for ${run.targetPath}; cut over to the same target, or rehearse a new run for ${setup.targetPath}.`,
+    );
+  }
   await assertTargetFree(setup.targetPath);
+  // read before the lock is taken, so a missing manifest leaves no lock behind
+  const rehearsal = await readManifest(
+    setup.repoDir,
+    setup.runId,
+    "rehearsal.json",
+  );
   const scan = options.scan ?? scanForOtherSwampProcesses;
   const others = await scan();
   if (others.length > 0) {
@@ -649,19 +700,14 @@ export async function cutOverMigration(
   }
   const started = performance.now();
   const lock = await holdV2GlobalLock(setup.v2Root, undefined);
-  const rehearsal = await readManifest(
-    setup.repoDir,
-    setup.runId,
-    "rehearsal.json",
-  );
   const stagingDir = run.stagingDir;
   const swampDir = join(setup.repoDir, ".swamp");
   const asideDir = join(runDirOf(setup.repoDir, setup.runId), "v2");
-  let moved: MovedPath[] = [];
+  const moved: MovedPath[] = [];
   let previousDatastore: unknown = undefined;
   let installed = false;
   let switched = false;
-  let released = false;
+  let done = false;
   try {
     const walk = await walkV2Datastore(setup.v2Root, {
       catalogPath: join(setup.repoDir, ".swamp", "data", "_catalog.db"),
@@ -685,7 +731,9 @@ export async function cutOverMigration(
       throw new MigrationRefusedError(
         "Some v2 records cannot be moved. Nothing was changed.",
         refusals.map((e) =>
-          `${e.path}: ${e.excluded!.reason} ${e.excluded!.detail ?? ""}`
+          `${e.path}: ${e.excluded!.reason}${
+            e.excluded!.detail ? ` (${e.excluded!.detail})` : ""
+          }`
         ),
       );
     }
@@ -729,7 +777,7 @@ export async function cutOverMigration(
     await Deno.rename(stagingDir, setup.targetPath);
     installed = true;
     if (setup.layout === "checkout") {
-      moved = await moveCheckoutRecordsAside(swampDir, asideDir, freeze);
+      await moveCheckoutRecordsAside(swampDir, asideDir, freeze, moved);
     }
     previousDatastore = await switchRepoConfig(setup.repoDir, setup.targetPath);
     switched = true;
@@ -805,8 +853,9 @@ export async function cutOverMigration(
       moved,
     };
     await writeRun(setup.repoDir, run);
-    await lock.release();
-    released = true;
+    done = true;
+    // the switch stands now; a lock v2 no longer serves is not worth failing for
+    await lock.release().catch(() => {});
     return {
       runId: setup.runId,
       counts: freeze.counts(),
@@ -819,9 +868,10 @@ export async function cutOverMigration(
       targetPath: setup.targetPath,
     };
   } catch (error) {
+    if (done) throw error;
     if (installed) {
       // any failure after the first change goes back to v2 before release; a
-      // failed rollback keeps the lock so nothing writes to a half-restored tree
+      // failed rollback throws past the release, so the lock is held until exit
       await rollBack({
         setup,
         swampDir,
@@ -832,13 +882,7 @@ export async function cutOverMigration(
       });
     }
     await lock.release();
-    released = true;
     throw error;
-  } finally {
-    if (!released) {
-      // reached only when the rollback itself failed: the lock stays held
-      // until this process exits, and the error names what to restore
-    }
   }
 }
 
@@ -879,32 +923,13 @@ async function rollBack(input: {
 }) {
   const { setup, swampDir } = input;
   if (setup.layout === "checkout") {
-    // a late write at the original paths goes aside first, counted, so moving
-    // v2 back never lands on top of it
-    const strays = (await walkV2Datastore(swampDir, {
-      directories: DEFAULT_DATASTORE_SUBDIRS,
-    })).manifest.moved().filter((e) => !isControl(e.moved!.kind));
-    const straysDir = join(
-      runDirOf(setup.repoDir, setup.runId),
-      `strays-${Date.now()}`,
+    // a late write where a moved path belongs goes aside first, so moving v2
+    // back never lands on it; v2 records never moved stay where they are
+    await setAsideCollisions(
+      input.moved,
+      swampDir,
+      join(runDirOf(setup.repoDir, setup.runId), `strays-${Date.now()}`),
     );
-    for (const stray of strays) {
-      const to = join(straysDir, stray.path);
-      await Deno.mkdir(dirname(to), { recursive: true });
-      await Deno.rename(join(swampDir, stray.path), to);
-    }
-    for (const dir of CHECKOUT_RENAMED_DIRS) {
-      const leftover = join(swampDir, dir);
-      if (
-        input.moved.some((m) => m.from === leftover) && await exists(leftover)
-      ) {
-        await Deno.rename(
-          leftover,
-          join(straysDir, `${dir}-empty-${Date.now()}`),
-        )
-          .catch(() => Deno.remove(leftover, { recursive: true }));
-      }
-    }
     await moveBack(input.moved);
   }
   if (input.switched) {
@@ -917,7 +942,9 @@ async function rollBack(input: {
 export async function revertMigration(
   repoDir: string,
   runId: string,
+  options: { readonly scan?: typeof scanForOtherSwampProcesses } = {},
 ): Promise<RevertReport> {
+  assertRunId(runId);
   const run = await readRun(repoDir, runId);
   if (run === undefined) {
     throw new MigrationRefusedError(`There is no migration run ${runId}.`);
@@ -927,20 +954,33 @@ export async function revertMigration(
       `Migration run ${runId} is ${run.state}; there is nothing to switch back.`,
     );
   }
+  const others = await (options.scan ?? scanForOtherSwampProcesses)();
+  if (others.length > 0) {
+    throw new FreezeRefusedError(
+      `Other swamp processes are running; stop them, then run revert again. Nothing was changed: ${
+        describeProcesses(others)
+      }`,
+    );
+  }
   const swampDir = join(repoDir, ".swamp");
   let v3SetAside: string | undefined;
   if (run.layout === "checkout") {
+    // a v2 path a failed revert already brought back is v2's, never v3's
+    const restored = new Set<string>();
+    for (const { from, to } of run.cutover!.moved) {
+      if (!(await exists(to)) && await exists(from)) restored.add(from);
+    }
     v3SetAside = join(runDirOf(repoDir, runId), `v3-aside-${Date.now()}`);
     await Deno.mkdir(v3SetAside, { recursive: true });
     for (const dir of [...CHECKOUT_RENAMED_DIRS, ...CHECKOUT_PER_FILE_DIRS]) {
       const from = join(swampDir, dir);
-      if (!(await exists(from))) continue;
+      if (!(await exists(from)) || restored.has(from)) continue;
       if (CHECKOUT_PER_FILE_DIRS.includes(dir)) {
         for await (const file of walkFiles(from)) {
           const relative = `${dir}/${
             file.slice(from.length + 1).split(SEPARATOR).join("/")
           }`;
-          if (STAYS_LOCAL.test(relative)) continue;
+          if (STAYS_LOCAL.test(relative) || restored.has(file)) continue;
           const to = join(v3SetAside, relative);
           await Deno.mkdir(dirname(to), { recursive: true });
           await Deno.rename(file, to);
