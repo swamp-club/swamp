@@ -51,6 +51,7 @@ import {
   latestOf,
   MEMBER,
   readCommand,
+  refuseServe,
   serveEnv,
   startProxy,
   withScratch,
@@ -126,92 +127,94 @@ Deno.test({
           repos.unifiedDataRepo.save(type, web, dataOf("vpc"), json(1)),
       );
       await serve.stop();
+      const { refused } = await refuseServe(serve.origin, async () => {
+        let read: unknown;
+        const logs = await captureLogs(async () => {
+          read = await readCommand(
+            scratch,
+            client,
+            env,
+            async (repos) => {
+              await v3DatastoreFor(client.repoDir, {
+                path: serveUpstreamLocalRoot(client.repoDir, serve.origin, ""),
+              }).catchUp();
+              return await latestOf(repos, type, web, "vpc");
+            },
+          );
+        });
+        assertEquals(read, { version: 1, content: "1" });
+        assert(
+          logs.some((log) =>
+            log.level === "warning" &&
+            log.text.includes(`Could not reach serve at ${serve.origin}`)
+          ),
+          `no warning that serve was unreachable: ${JSON.stringify(logs)}`,
+        );
+        assertEquals(
+          logs.filter((log) =>
+            log.level === "warning" &&
+            log.text.includes(`Could not reach serve at ${serve.origin}`)
+          ).length,
+          1,
+          `the warning repeats within one command: ${JSON.stringify(logs)}`,
+        );
+        // The cause's message, never the error object, which the CLI's sink
+        // renders with its whole stack.
+        assert(
+          !logs.some((log) =>
+            log.text.includes("Could not reach serve") &&
+            /\b\w*Error: /.test(log.text)
+          ),
+          `the warning interpolates the error object: ${JSON.stringify(logs)}`,
+        );
 
-      let read: unknown;
-      const logs = await captureLogs(async () => {
-        read = await readCommand(
-          scratch,
-          client,
-          env,
-          async (repos) => {
-            await v3DatastoreFor(client.repoDir, {
-              path: serveUpstreamLocalRoot(client.repoDir, serve.origin, ""),
-            }).catchUp();
-            return await latestOf(repos, type, web, "vpc");
-          },
+        // a save to a behavior this checkout holds no lease on, by a command no
+        // offline rule judged at its start, is refused at commit by the serve
+        // sink's backstop before anything changed
+        const before = await copyContent(client, serve.origin);
+        assert(before.commits.length > 0, "the copy holds no commits");
+        let actionRan = false;
+        const error = await assertRejects(() =>
+          writeCommand(
+            scratch,
+            client,
+            env,
+            (repos) => {
+              actionRan = true;
+              return repos.unifiedDataRepo.save(
+                type,
+                web,
+                dataOf("vpc"),
+                json(2),
+              );
+            },
+          )
+        );
+        assertEquals(
+          (error as { code?: string }).code,
+          OFFLINE_LEASE_REQUIRED_CODE,
+          String(error),
+        );
+        assert(actionRan, "the write context was refused as it opened");
+        assertEquals(exitCodeForError(error), 75);
+        assertEquals(
+          await copyContent(client, serve.origin),
+          before,
+          "the refused write changed the follower copy or its outbox",
+        );
+        assertEquals(await outboxEntries(client, serve.origin), []);
+        assertEquals(bucket.touched(), []);
+        assertEquals(
+          await readCommand(
+            scratch,
+            client,
+            env,
+            (repos) => latestOf(repos, type, web, "vpc"),
+          ),
+          { version: 1, content: "1" },
         );
       });
-      assertEquals(read, { version: 1, content: "1" });
-      assert(
-        logs.some((log) =>
-          log.level === "warning" &&
-          log.text.includes(`Could not reach serve at ${serve.origin}`)
-        ),
-        `no warning that serve was unreachable: ${JSON.stringify(logs)}`,
-      );
-      assertEquals(
-        logs.filter((log) =>
-          log.level === "warning" &&
-          log.text.includes(`Could not reach serve at ${serve.origin}`)
-        ).length,
-        1,
-        `the warning repeats within one command: ${JSON.stringify(logs)}`,
-      );
-      // The cause's message, never the error object, which the CLI's sink
-      // renders with its whole stack.
-      assert(
-        !logs.some((log) =>
-          log.text.includes("Could not reach serve") &&
-          /\b\w*Error: /.test(log.text)
-        ),
-        `the warning interpolates the error object: ${JSON.stringify(logs)}`,
-      );
-
-      // a save to a behavior this checkout holds no lease on, by a command no
-      // offline rule judged at its start, is refused at commit by the serve
-      // sink's backstop before anything changed
-      const before = await copyContent(client, serve.origin);
-      assert(before.commits.length > 0, "the copy holds no commits");
-      let actionRan = false;
-      const error = await assertRejects(() =>
-        writeCommand(
-          scratch,
-          client,
-          env,
-          (repos) => {
-            actionRan = true;
-            return repos.unifiedDataRepo.save(
-              type,
-              web,
-              dataOf("vpc"),
-              json(2),
-            );
-          },
-        )
-      );
-      assertEquals(
-        (error as { code?: string }).code,
-        OFFLINE_LEASE_REQUIRED_CODE,
-        String(error),
-      );
-      assert(actionRan, "the write context was refused as it opened");
-      assertEquals(exitCodeForError(error), 75);
-      assertEquals(
-        await copyContent(client, serve.origin),
-        before,
-        "the refused write changed the follower copy or its outbox",
-      );
-      assertEquals(await outboxEntries(client, serve.origin), []);
-      assertEquals(bucket.touched(), []);
-      assertEquals(
-        await readCommand(
-          scratch,
-          client,
-          env,
-          (repos) => latestOf(repos, type, web, "vpc"),
-        ),
-        { version: 1, content: "1" },
-      );
+      assert(refused > 0, "no request reached the stopped serve's address");
     });
   },
 });
@@ -713,24 +716,27 @@ Deno.test({
       );
       const fresh = await scratch.client("fresh", { bucket });
       await serve.stop();
-      const error = await assertRejects(() =>
-        readCommand(
-          scratch,
-          fresh,
-          env,
-          (repos) => latestOf(repos, type, web, "vpc"),
-        )
-      );
-      assertEquals(
-        (error as { code?: string }).code,
-        V3_SERVE_UNREACHABLE_CODE,
-        String(error),
-      );
-      assertEquals(exitCodeForError(error), 75);
-      assert(
-        String(error).includes("has not read this datastore from serve yet"),
-        String(error),
-      );
+      const { refused } = await refuseServe(serve.origin, async () => {
+        const error = await assertRejects(() =>
+          readCommand(
+            scratch,
+            fresh,
+            env,
+            (repos) => latestOf(repos, type, web, "vpc"),
+          )
+        );
+        assertEquals(
+          (error as { code?: string }).code,
+          V3_SERVE_UNREACHABLE_CODE,
+          String(error),
+        );
+        assertEquals(exitCodeForError(error), 75);
+        assert(
+          String(error).includes("has not read this datastore from serve yet"),
+          String(error),
+        );
+      });
+      assert(refused > 0, "no request reached the stopped serve's address");
     });
   },
 });

@@ -66,12 +66,15 @@ const VERIFIER = "z".repeat(50);
 const CLAUDE_CODE_DOC = "https://claude.ai/oauth/claude-code-client-metadata";
 const CLAUDE_AI_DOC = "https://claude.ai/oauth/mcp-oauth-client-metadata";
 const CLAUDE_AI_CALLBACK = "https://claude.ai/api/mcp/auth_callback";
+const ANTIGRAVITY_DOC = "https://antigravity.google/oauth/client-metadata.json";
+const ANTIGRAVITY_CALLBACK = "https://antigravity.google/oauth-callback";
 const OWN_GEMINI = "https://oauth-redirect.googleusercontent.com/r/own-partner";
 const OWN_CONNECTOR = "https://chatgpt.com/connector/oauth/own-connector";
 const LISTED = [
   { builtin: "claude" },
   { builtin: "claude-code" },
   { builtin: "codex" },
+  { builtin: "antigravity" },
   { builtin: "chatgpt", "redirect-uris": [OWN_CONNECTOR] },
   { builtin: "gemini", "redirect-uris": [OWN_GEMINI] },
   { builtin: "local" },
@@ -214,6 +217,8 @@ async function withRig(
           client_name: "Claude Code",
           redirect_uris: url === CLAUDE_AI_DOC
             ? [CLAUDE_AI_CALLBACK]
+            : url === ANTIGRAVITY_DOC
+            ? [ANTIGRAVITY_CALLBACK]
             : connectorOf(url) !== null
             ? [`https://chatgpt.com/connector/oauth/${connectorOf(url)}`]
             : ["http://localhost/callback"],
@@ -1384,6 +1389,61 @@ Deno.test("mcp oauth: claude.ai signs in with its client ID metadata document un
       (await rig.integrationStore.read("mcp-claude"))?.mcpOAuthEntry,
       "claude",
     );
+  });
+});
+
+Deno.test("mcp oauth: Antigravity signs in with its client ID metadata document under builtin antigravity, held to the document's redirect", async () => {
+  await withRig(async (rig) => {
+    const started = await signIn(rig, ANTIGRAVITY_DOC, ANTIGRAVITY_CALLBACK);
+    assertEquals(rig.fetched, [ANTIGRAVITY_DOC]);
+    assertStringIncludes(
+      started.page,
+      "Google Antigravity wants to act as you",
+    );
+    const tokens = await approveAndExchange(
+      rig,
+      started,
+      ANTIGRAVITY_CALLBACK,
+    );
+    assertEquals(await toolNames(await rig.mcp(tokens.access)), ["deploy"]);
+    assertEquals(
+      (await rig.integrationStore.read("mcp-antigravity"))?.mcpOAuthEntry,
+      "antigravity",
+    );
+
+    const offDocument = await rig.send(
+      "GET",
+      authorizePath(
+        ANTIGRAVITY_DOC,
+        {},
+        "https://antigravity.google/other-callback",
+        await pkceS256Challenge(VERIFIER),
+      ),
+    );
+    assertEquals(offDocument.status, 400);
+    assertEquals(offDocument.headers.get("location"), null);
+    await offDocument.body?.cancel();
+  });
+});
+
+Deno.test("mcp oauth: without builtin antigravity, Antigravity's document is refused on a page and never fetched", async () => {
+  await withRig(async (rig) => {
+    rig.policy.current = McpOAuthClientPolicy.parse({
+      clients: LISTED.filter((entry) => entry.builtin !== "antigravity"),
+    });
+    const response = await rig.send(
+      "GET",
+      authorizePath(
+        ANTIGRAVITY_DOC,
+        {},
+        ANTIGRAVITY_CALLBACK,
+        await pkceS256Challenge(VERIFIER),
+      ),
+    );
+    assertEquals(response.status, 400);
+    assertEquals(response.headers.get("location"), null);
+    await response.body?.cancel();
+    assertEquals(rig.fetched, []);
   });
 });
 

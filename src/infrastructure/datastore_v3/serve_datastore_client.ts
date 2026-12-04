@@ -66,6 +66,7 @@ import {
   trustDiffersFromFetch,
 } from "./serve_chunk_upload.ts";
 import {
+  MIN_SERVE_UPLOAD_BYTES_PER_SECOND,
   SERVE_PROMPT_RESPONSE_BASE_MS,
   SERVE_READ_REFUSAL_BUDGET_MS,
   SERVE_REQUEST_SYNC_DEADLINE_MS,
@@ -78,6 +79,10 @@ import {
   ServeNotLeaderError,
 } from "../../domain/datastore_v3/serve_leader.ts";
 import { recordServeClock } from "./serve_offline.ts";
+import {
+  type SharedServeHttp,
+  sharedServeHttpFor,
+} from "./serve_shared_http.ts";
 import {
   serveErrorFromReply,
   ServeLeaseLapsedLatch,
@@ -105,8 +110,7 @@ export const SERVE_RESPONSE_BASE_MS = 10_000;
 export const SERVE_COMMIT_RESPONSE_BASE_MS = SERVE_REQUEST_SYNC_DEADLINE_MS +
   5_000;
 
-/** the slowest upload a request's deadline allows for, past its flat timeout */
-export const MIN_SERVE_UPLOAD_BYTES_PER_SECOND = 256 * 1024;
+export { MIN_SERVE_UPLOAD_BYTES_PER_SECOND } from "./serve_request_deadlines.ts";
 
 function bodyBytesOf(spec: RequestSpec): number {
   if (spec.streamedBody !== undefined) return spec.streamedBody.size;
@@ -283,6 +287,15 @@ export const SERVE_DATASTORE_LOG_HEADER = "x-swamp-datastore-log";
 
 export const SERVE_DATASTORE_ACCESS_HEADER = "x-swamp-datastore-access";
 
+/**
+ * sent only on a lock request a new leader's takeover grace refused: how long
+ * the grace has left, which the caller waits out at once
+ */
+export const SERVE_DATASTORE_LOCK_GRACE_HEADER =
+  "x-swamp-datastore-lock-grace-ms";
+
+const MAX_LOCK_GRACE_WAIT_MS = 120_000;
+
 export interface ServeBaseIndex {
   readonly point: number;
   readonly partitions: readonly BaseIndexEntry[];
@@ -378,6 +391,11 @@ export interface ServeDatastoreClientOptions {
    * they go through the same client as every other request.
    */
   readonly bulkHttpClient?: () => Deno.HttpClient;
+  /**
+   * the process's connection to this serve, in place of a client of its own;
+   * looked up per request, so a client outliving a teardown finds a fresh one
+   */
+  readonly sharedHttp?: () => SharedServeHttp;
   /** the CA certificates the HTTP clients trust, for a chunk upload sent over node:https */
   readonly caCerts?: readonly string[];
   /**
@@ -549,6 +567,8 @@ export type LockAcquireReply =
     readonly catchUp?: DeliveredCatchUp;
     /** how long ago, by this client's clock, the granted request was sent */
     readonly sentElapsedMs?: number;
+    /** how long serve held the request before its grant, by serve's clock */
+    readonly waitedMs?: number;
   }
   | {
     readonly acquired: false;
@@ -634,6 +654,7 @@ export class ServeDatastoreClient {
   readonly #makeHttpClient: (() => Deno.HttpClient) | undefined;
   #httpClient: Deno.HttpClient | undefined;
   readonly #makeBulkHttpClient: (() => Deno.HttpClient) | undefined;
+  readonly #sharedHttpOf: (() => SharedServeHttp) | undefined;
   #bulkHttpClient: Deno.HttpClient | undefined;
   readonly #caCerts: readonly string[] | undefined;
   readonly #streamChunkUploads: boolean;
@@ -674,6 +695,7 @@ export class ServeDatastoreClient {
     this.#token = options.token === "" ? undefined : options.token;
     this.#makeHttpClient = options.httpClient;
     this.#makeBulkHttpClient = options.bulkHttpClient;
+    this.#sharedHttpOf = options.sharedHttp;
     this.#caCerts = options.caCerts;
     this.#streamChunkUploads = options.streamChunkUploads ??
       options.fetch === undefined;
@@ -1266,6 +1288,8 @@ export class ServeDatastoreClient {
       readonly holdMs?: number;
       readonly budgetMs?: number;
       readonly catchUp?: CatchUpRequest;
+      /** a shorter TTL a serve a team can take over may grant instead */
+      readonly teamTtlMs?: number;
     } = {},
   ): Promise<LockAcquireReply> {
     const started = this.#now();
@@ -1288,6 +1312,9 @@ export class ServeDatastoreClient {
           }
           : {}),
         ...(options.catchUp !== undefined ? { catchUp: options.catchUp } : {}),
+        ...(options.teamTtlMs !== undefined && options.holdMs === undefined
+          ? { teamTtlMs: options.teamTtlMs }
+          : {}),
         requestId: crypto.randomUUID(),
       };
       try {
@@ -1455,6 +1482,7 @@ export class ServeDatastoreClient {
           acquired: true,
           lease: leaseOf(body),
           sentElapsedMs: this.#now() - sentAt,
+          ...waitedOf(body),
           ...(catchUp === undefined ? {} : { catchUp }),
         };
       },
@@ -1885,7 +1913,8 @@ export class ServeDatastoreClient {
       }
       const clientInit = this.#clientInit(spec);
       const used = clientInit.client;
-      if (used !== undefined) {
+      const holder = clientInit.holder;
+      if (used !== undefined && holder === undefined) {
         this.#inFlight.set(used, (this.#inFlight.get(used) ?? 0) + 1);
       }
       try {
@@ -1947,7 +1976,7 @@ export class ServeDatastoreClient {
               headers,
               ...(spec.body === undefined ? {} : { body: spec.body }),
               signal: AbortSignal.any([timed, unanswered.signal]),
-              ...clientInit,
+              ...(used === undefined ? {} : { client: used }),
             });
         } catch (error) {
           if (latch.aborted && !signal.aborted) {
@@ -1964,7 +1993,7 @@ export class ServeDatastoreClient {
           ) {
             // its connection may reach a node that no longer answers: the next
             // request opens a fresh one, which the address may route elsewhere
-            this.#retireConnection();
+            this.#retireConnection(used, holder);
           }
           if (unanswered.signal.aborted && !signal.aborted) {
             if (isReadSpec(spec) && !resentOnFreshConnection) {
@@ -1995,7 +2024,11 @@ export class ServeDatastoreClient {
         span.setAttribute("http.response.status_code", response.status);
         // a node that is not serving (an old leader, a follower behind, one
         // shutting down): a fresh connection may reach another behind the address
-        if (response.status === 503) this.#retireConnection();
+        if (
+          response.status === 503 && !await landedButUnconfirmed(response)
+        ) {
+          this.#retireConnection(used, holder);
+        }
         if (response.status === 429 && resends + 1 < this.#maxAttempts) {
           const wait = retryAfterMs(response.headers.get("retry-after"));
           if (wait !== undefined) {
@@ -2093,7 +2126,12 @@ export class ServeDatastoreClient {
           );
           if (spec.noRefusalRetry === true || left <= 0) throw refusal;
           const hinted = retryAfterMs(response.headers.get("retry-after"));
-          const wait = Math.max(
+          const grace = isLockAcquire(spec)
+            ? lockGraceMs(
+              response.headers.get(SERVE_DATASTORE_LOCK_GRACE_HEADER),
+            )
+            : undefined;
+          const wait = grace !== undefined ? Math.min(grace, left) : Math.max(
             Math.min(refusalWaitMs, hinted ?? Infinity, left),
             Math.min(FIRST_REFUSAL_RETRY_MS, left),
           );
@@ -2124,7 +2162,10 @@ export class ServeDatastoreClient {
           throw this.#unreachable(error, signal, "maybe");
         }
       } finally {
-        if (used !== undefined) this.#settle(used);
+        if (used !== undefined) {
+          if (holder !== undefined) holder.settle(used);
+          else this.#settle(used);
+        }
       }
     }
   }
@@ -2210,7 +2251,9 @@ export class ServeDatastoreClient {
     return headers;
   }
 
-  #clientInit(spec: RequestSpec): { client?: Deno.HttpClient } {
+  #clientInit(
+    spec: RequestSpec,
+  ): { client?: Deno.HttpClient; holder?: SharedServeHttp } {
     // its own node:http connection, never a fetch client's
     if (spec.streamedBody !== undefined) return {};
     if (
@@ -2219,6 +2262,10 @@ export class ServeDatastoreClient {
     ) {
       this.#bulkHttpClient ??= this.#makeBulkHttpClient();
       return { client: this.#bulkHttpClient };
+    }
+    if (this.#sharedHttpOf !== undefined) {
+      const holder = this.#sharedHttpOf();
+      return { client: holder.take(), holder };
     }
     const make = this.#makeHttpClient ??
       (this.#ownConnectionAfterRetire
@@ -2239,7 +2286,8 @@ export class ServeDatastoreClient {
     if (this.#retiredClients.delete(client)) client.close();
   }
 
-  #retireConnection(): void {
+  #retireConnection(used?: Deno.HttpClient, holder?: SharedServeHttp): void {
+    if (holder !== undefined && used !== undefined) holder.retire(used);
     const clients = [this.#httpClient, this.#bulkHttpClient];
     this.#httpClient = undefined;
     this.#bulkHttpClient = undefined;
@@ -2252,6 +2300,20 @@ export class ServeDatastoreClient {
     if (this.#makeHttpClient === undefined) {
       this.#ownConnectionAfterRetire = true;
     }
+  }
+}
+
+/**
+ * a 503 naming the seq of a commit that landed and is not yet confirmed comes
+ * from a serving node, so its connection is kept for the re-send
+ */
+async function landedButUnconfirmed(response: Response): Promise<boolean> {
+  try {
+    const body: unknown = await response.clone().json();
+    return typeof body === "object" && body !== null &&
+      typeof (body as { seq?: unknown }).seq === "number";
+  } catch {
+    return false;
   }
 }
 
@@ -2530,6 +2592,20 @@ function retryAfterSeconds(header: string | null): number | undefined {
   return Number(header.trim());
 }
 
+function waitedOf(body: unknown): { waitedMs?: number } {
+  const waitedMs = (body as { waitedMs?: unknown } | null)?.waitedMs;
+  return typeof waitedMs === "number" && Number.isSafeInteger(waitedMs) &&
+      waitedMs >= 0
+    ? { waitedMs }
+    : {};
+}
+
+function lockGraceMs(header: string | null): number | undefined {
+  if (header === null || !/^\s*\d{1,9}\s*$/.test(header)) return undefined;
+  const ms = Number(header.trim());
+  return ms > 0 ? Math.min(ms, MAX_LOCK_GRACE_WAIT_MS) : undefined;
+}
+
 function retryAfterMs(header: string | null): number | undefined {
   const seconds = retryAfterSeconds(header);
   if (seconds !== undefined) return seconds * 1000;
@@ -2618,8 +2694,8 @@ function certificateRefusedBeforeSending(error: unknown): boolean {
 }
 
 /**
- * ownConnection keeps the client off the shared fetch pool, so its requests
- * never queue behind another client's upload
+ * ownConnection keeps the client off the process's shared connection, so its
+ * requests never queue behind another client's upload
  */
 export function serveDatastoreClientFor(
   target: ServeUpstreamTarget,
@@ -2635,12 +2711,12 @@ export function serveDatastoreClientFor(
     ...(caCerts !== undefined ? { caCerts } : {}),
     ...(target.token !== undefined ? { token: target.token } : {}),
     extraHeaders: target.extraHeaders,
-    ...(caCerts !== undefined || options.ownConnection === true
+    ...(options.ownConnection === true
       ? {
         httpClient: () =>
           Deno.createHttpClient(caCerts !== undefined ? { caCerts } : {}),
       }
-      : {}),
+      : { sharedHttp: () => sharedServeHttpFor(target.serverUrl, caCerts) }),
     bulkHttpClient: () => Deno.createHttpClient(bulkHttpClientOptions(caCerts)),
   });
 }

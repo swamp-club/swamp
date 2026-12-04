@@ -72,6 +72,7 @@ Deno.test("DEFAULT_HOST_YAML: names every key it leaves unset in a comment", () 
       "key-file:",
       "root:",
       "trust-proxy:",
+      "trusted-proxy-hops:",
       "allow-unauthenticated-behind-proxy:",
       "oauth-client:",
       "id:",

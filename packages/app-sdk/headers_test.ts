@@ -104,3 +104,10 @@ Deno.test("appResponseHeaders: the platform loads from the app's own host, nowhe
   }
   assertEquals(policy.get("connect-src")?.includes("app-platform"), false);
 });
+
+Deno.test("appResponseHeaders: audio plays from the app, the platform, https, blobs and data", () => {
+  assertEquals(
+    directives(appResponseHeaders(base)).get("media-src"),
+    "serve.example/apps/id/ serve.example/app-platform/ https: blob: data:",
+  );
+});

@@ -319,6 +319,14 @@ export class ServeAuthFailedError extends ServeUpstreamError {
   }
 }
 
+/** `landedSeq` absent from a serve that predates it */
+export class ServeTxnIdReusedError extends ServeUpstreamError {
+  constructor(message: string, readonly landedSeq?: number) {
+    super(409, "txn_id_reused", message);
+    this.name = "ServeTxnIdReusedError";
+  }
+}
+
 export class ServeStaleSeqError extends ServeUpstreamError {
   declare readonly code: "stale_seq";
 
@@ -520,6 +528,9 @@ export function serveErrorFromReply(
   const seq = seqField(fields, "seq");
   if (status === 401) return new ServeAuthFailedError(serveUrl, message);
   if (status === 409) {
+    if (code === "txn_id_reused") {
+      return new ServeTxnIdReusedError(message, seq);
+    }
     if (code === "stale_seq" && seq !== undefined) {
       return new ServeStaleSeqError(seq, message);
     }

@@ -17,8 +17,26 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-// fallback public key for proofs when no cached key matches, chiefly
-// SWAMP_SIGNIN_TOKEN; a rotation needs a CLI release carrying the new key
-// before the old one leaves the whoami response
-export const EMBEDDED_PUBLIC_KEY: string | undefined =
-  "rIXC70V_y64Se9pDjifRLMBWMhOmsa5z3mMCyCZXKns";
+export type SigningAlgorithm = "Ed25519";
+
+export const SUPPORTED_SIGNING_ALGORITHMS: readonly SigningAlgorithm[] = [
+  "Ed25519",
+];
+
+export interface PinnedPublicKey {
+  /** the kid swamp-club names in the proofs this key signs */
+  readonly kid: string;
+  readonly alg: SigningAlgorithm;
+  /** raw public key, base64url */
+  readonly key: string;
+}
+
+// the only keys a proof may be signed by; pin a new key in a release before
+// swamp-club signs with it
+export const PINNED_PUBLIC_KEYS: readonly PinnedPublicKey[] = [
+  {
+    kid: "6aab0d1b1c656c22adc781d5",
+    alg: "Ed25519",
+    key: "rIXC70V_y64Se9pDjifRLMBWMhOmsa5z3mMCyCZXKns",
+  },
+];

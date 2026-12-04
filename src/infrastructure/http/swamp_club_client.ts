@@ -192,13 +192,25 @@ export type RevokePresentingApiKeyResult =
 
 const MAX_ERROR_BODY_CHARS = 200;
 
+const TWO_FACTOR_SIGN_IN_REFUSED =
+  "This account has two-factor authentication on, so a password sign-in " +
+  "from the CLI can't complete. Run 'swamp auth login' at a terminal " +
+  "without --username, --password or --no-browser to approve it in your " +
+  "browser, or for scripts create a personal API key on your swamp-club " +
+  "profile and set SWAMP_API_KEY.";
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 export interface SignInResponse {
   token: string;
   user: {
     id: string;
     email: string;
     name: string;
-    username: string;
+    // whoami supplies it after login when a server leaves it out
+    username?: string;
   };
 }
 
@@ -372,10 +384,26 @@ export class SwampClubClient {
       );
     }
 
-    const data = await res.json();
+    let data: unknown;
+    try {
+      data = await res.json();
+    } catch {
+      data = undefined;
+    }
+    if (isRecord(data) && data.twoFactorRedirect === true) {
+      throw new UserError(TWO_FACTOR_SIGN_IN_REFUSED);
+    }
+    if (
+      !isRecord(data) || typeof data.token !== "string" || !data.token ||
+      !isRecord(data.user)
+    ) {
+      throw new UserError(
+        `Sign-in failed (HTTP ${res.status}): the server returned no session token.`,
+      );
+    }
     return {
       token: data.token,
-      user: data.user,
+      user: data.user as SignInResponse["user"],
     };
   }
 

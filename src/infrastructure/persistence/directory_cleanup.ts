@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { dirname, join } from "@std/path";
+import { dirname, join, SEPARATOR } from "@std/path";
 import {
   assertContainedPath,
   type EscapingLink,
@@ -74,6 +74,13 @@ async function hasEntries(
   return false;
 }
 
+export interface EmptyDirsCleaned {
+  /** deepest first */
+  readonly removed: readonly string[];
+  /** a symlinked directory was among them */
+  readonly linked: boolean;
+}
+
 /**
  * each directory is removed without listing: a non-recursive remove fails on a
  * non-empty one, so cost does not grow with sibling count; that failure or any
@@ -83,7 +90,9 @@ export async function cleanupEmptyParentDirs(
   filePath: string,
   stopAtDir: string,
   fs: DirectoryCleanupFs = denoCleanupFs,
-): Promise<void> {
+): Promise<EmptyDirsCleaned> {
+  const removed: string[] = [];
+  let linked = false;
   let currentDir = dirname(filePath);
 
   while (currentDir !== stopAtDir && currentDir.startsWith(stopAtDir)) {
@@ -94,6 +103,8 @@ export async function cleanupEmptyParentDirs(
       if (info.isSymlink && await hasEntries(fs, currentDir)) break;
 
       await fs.remove(currentDir);
+      removed.push(currentDir);
+      if (info.isSymlink) linked = true;
       currentDir = dirname(currentDir);
     } catch (error) {
       if (error instanceof Deno.errors.NotFound) {
@@ -104,4 +115,56 @@ export async function cleanupEmptyParentDirs(
       }
     }
   }
+  return { removed, linked };
+}
+
+/**
+ * cleans up from many directories at once, a level at a time, deepest first:
+ * a level's directories go together, and a parent is tried only after every
+ * directory below it, so the end state is that of cleaning each in turn
+ */
+export async function cleanupEmptyDirsTogether(
+  dirs: Iterable<string>,
+  stopAtDir: string,
+  concurrency: number,
+  fs: DirectoryCleanupFs = denoCleanupFs,
+): Promise<EmptyDirsCleaned> {
+  const removed: string[] = [];
+  let linked = false;
+  const levels = new Map<number, Set<string>>();
+  const add = (dir: string) => {
+    if (!dir.startsWith(stopAtDir + SEPARATOR)) return;
+    const depth = dir.split(SEPARATOR).length;
+    let level = levels.get(depth);
+    if (level === undefined) levels.set(depth, level = new Set());
+    level.add(dir);
+  };
+  for (const dir of dirs) add(dir);
+  const clean = async (dir: string) => {
+    try {
+      const info = await fs.lstat(dir);
+      if (info.isSymlink && await hasEntries(fs, dir)) return;
+      await fs.remove(dir);
+      removed.push(dir);
+      if (info.isSymlink) linked = true;
+      add(dirname(dir));
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) add(dirname(dir));
+      // Not empty (each OS words it differently), or another error: stop
+    }
+  };
+  while (levels.size > 0) {
+    let deepest = 0;
+    for (const depth of levels.keys()) deepest = Math.max(deepest, depth);
+    const level = [...levels.get(deepest)!];
+    levels.delete(deepest);
+    let next = 0;
+    const worker = async () => {
+      while (next < level.length) await clean(level[next++]);
+    };
+    await Promise.all(
+      Array.from({ length: Math.max(1, concurrency) }, worker),
+    );
+  }
+  return { removed, linked };
 }

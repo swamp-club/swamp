@@ -327,6 +327,7 @@ export {
   type StalenessState,
 } from "./models/get.ts";
 export {
+  filterModelSearchItems,
   modelSearch,
   type ModelSearchData,
   type ModelSearchDeps,
@@ -335,6 +336,7 @@ export {
   type ModelSearchItem,
 } from "./models/search.ts";
 export {
+  builtInModelTypeDetail,
   createModelTypeDetailLookup,
   type ModelTypeDetail,
 } from "./models/type_detail.ts";
@@ -2332,6 +2334,21 @@ export {
   type WorkspaceFolderState,
   type WorkspaceSummary,
 } from "./workspace/deps.ts";
+export { createCurrentWorkspaceLookup } from "./workspace/current_workspace.ts";
+export {
+  createCrossWorkspaceSearchDeps,
+  type CrossWorkspaceBehaviorResult,
+  crossWorkspaceBehaviorSearch,
+  type CrossWorkspaceScanned,
+  type CrossWorkspaceSearchData,
+  type CrossWorkspaceSearchDeps,
+  type CrossWorkspaceSearchEvent,
+  type CrossWorkspaceSearchInput,
+  type CrossWorkspaceSkipped,
+  type CrossWorkspaceSkipReason,
+  DEFAULT_CROSS_WORKSPACE_SCAN_CONCURRENCY,
+  DEFAULT_CROSS_WORKSPACE_SCAN_TIMEOUT_MS,
+} from "./workspace/cross_workspace_search.ts";
 export {
   workspaceGet,
   type WorkspaceGetData,

@@ -31,7 +31,9 @@ import {
   LockTimeoutError,
 } from "../../domain/datastore/distributed_lock.ts";
 import {
+  BUCKET_QUEUE_CADENCE,
   type FenceRecord,
+  LOCAL_QUEUE_CADENCE,
   V3_WRITER_BUSY_CODE,
   WRITER_LEASE_CLOCK_SKEW_MS,
   WriterFencedError,
@@ -39,6 +41,7 @@ import {
   WriterLeaseBusyError,
   type WriterLeaseHold,
   type WriterLeaseInspection,
+  type WriterLeaseQueue,
   type WriterLeaseState,
   type WriterLeaseStore,
 } from "../../domain/datastore_v3/writer_lease.ts";
@@ -158,6 +161,7 @@ interface Held {
     readonly fenceStore?: V3WriterFenceStore;
     readonly role?: "serve";
     readonly poll?: V3LeasePoll;
+    readonly queue?: V3LeaseQueue;
   };
   /**
    * a one-shot command's hold just ends: its later commits are refused too, so
@@ -187,7 +191,20 @@ export interface AcquireV3WriterLockOptions {
   readonly role?: "serve";
   /** the whole-command backoff when undefined */
   readonly poll?: V3LeasePoll;
+  /**
+   * waits in arrival order behind this checkout's other waiting commands; only
+   * an acquire that may wait (maxWaitMs above 0) queues
+   */
+  readonly queue?: V3LeaseQueue;
 }
+
+export interface V3LeaseQueue {
+  /** a limit the user set, which bounds the whole wait */
+  readonly capMs?: number;
+}
+
+/** a safety net far above a realistic queue: a moving one is never failed sooner */
+export const V3_LEASE_QUEUE_CEILING_MS = 10 * 60_000;
 
 /**
  * a lost one-shot hold is never joined: its commits are refused anyway, and a
@@ -215,6 +232,7 @@ export async function acquireV3WriterLock(
           : {}),
         ...(options.role !== undefined ? { role: options.role } : {}),
         ...(options.poll !== undefined ? { poll: options.poll } : {}),
+        ...(options.queue !== undefined ? { queue: options.queue } : {}),
       },
     };
     created.acquiring = retakeLease(created, datastorePath, maxWaitMs).then(
@@ -319,6 +337,7 @@ async function retakeLease(
       : {}),
     ...(retake.role !== undefined ? { role: retake.role } : {}),
     ...(retake.poll !== undefined ? { poll: retake.poll } : {}),
+    ...(retake.queue !== undefined ? { queue: retake.queue } : {}),
   });
   entry.hold = hold;
   entry.confirmedAt = asked;
@@ -647,6 +666,7 @@ async function takeLease(
     readonly fenceStore?: V3WriterFenceStore;
     readonly role?: "serve";
     readonly poll?: V3LeasePoll;
+    readonly queue?: V3LeaseQueue;
   },
 ): Promise<WriterLeaseHold> {
   await refuseLiveV3LegacyWriter(datastorePath);
@@ -659,10 +679,15 @@ async function takeLease(
     const marker = v3BucketBindingAt(datastorePath)?.confirmMarker();
     // acquire rethrows its failure; this only covers the lease's construction
     marker?.catch(() => {});
+    // decided per call: the renewal timer's zero-wait retake never queues
+    const queue = options.queue !== undefined && options.maxWaitMs > 0
+      ? queueOf(datastorePath, options.maxWaitMs, options.queue)
+      : undefined;
     hold = await (await writerLease(datastorePath, ttlMs, role, poll)).acquire({
       maxWaitMs: options.maxWaitMs,
       ...(floor !== undefined ? { floor } : {}),
       ...(marker !== undefined ? { before: marker } : {}),
+      ...(queue !== undefined ? { queue } : {}),
     });
   } catch (error) {
     if (error instanceof WriterLeaseBusyError) {
@@ -692,6 +717,32 @@ async function takeLease(
     hold.predecessorClean,
   );
   return hold;
+}
+
+function queueOf(
+  datastorePath: string,
+  stallMs: number,
+  queue: V3LeaseQueue,
+): WriterLeaseQueue {
+  return {
+    cadence: v3BucketBindingAt(datastorePath) !== undefined
+      ? BUCKET_QUEUE_CADENCE
+      : LOCAL_QUEUE_CADENCE,
+    stallMs,
+    ceilingMs: V3_LEASE_QUEUE_CEILING_MS,
+    ...(queue.capMs !== undefined ? { capMs: queue.capMs } : {}),
+    onWaiting: (waiting) => {
+      if (waiting.holder === undefined) {
+        logger
+          .warn`Waiting for the writer lease of ${datastorePath}: ${waiting.position} of ${waiting.queued} in line`;
+        return;
+      }
+      logger
+        .warn`Waiting for the writer lease of ${datastorePath}: ${waiting.position} of ${waiting.queued} in line, held by ${waiting.holder} for ${
+        Math.round((waiting.heldForMs ?? 0) / 1000)
+      }s`;
+    },
+  };
 }
 
 export type V3LeaseTakenListener = (

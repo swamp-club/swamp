@@ -233,7 +233,11 @@ const daemonEnableCommand = new Command()
   )
   .option(
     "--trust-proxy",
-    "Trust X-Forwarded-For for client IP in token auth rate limiting, and X-Forwarded-Prefix for the path prefix workers send their data plane under",
+    "Trust the reverse proxy in front: the client IP for rate limiting and audit is the rightmost X-Forwarded-For entry after the trusted proxies, and X-Forwarded-Prefix sets the path prefix workers send their data plane under",
+  )
+  .option(
+    "--trusted-proxy-hops <count:integer>",
+    "With --trust-proxy, how many proxies in front each append to X-Forwarded-For (default 1). Above 1, the inner proxies must be reachable only through the outer ones, or a client can pick its address",
   )
   .option(
     "--verify-on-enroll",
@@ -355,8 +359,9 @@ const daemonEnableCommand = new Command()
   )
   .option(
     "--mcp",
-    "Answer MCP clients at /mcp with read-only tools, authenticated by serve tokens. " +
-      "Refused with --auth-mode none (env: SWAMP_MCP)",
+    "Answer MCP clients at /mcp with workflow tools that read, start and steer runs, " +
+      "as the member signed in with a serve token or, under --auth-mode oauth, " +
+      "an OAuth sign-in. Refused with --auth-mode none (env: SWAMP_MCP)",
   )
   .option(
     "--dashboard",

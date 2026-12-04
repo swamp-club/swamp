@@ -291,6 +291,32 @@ Deno.test("renderWorkflowRunDisplay: a decision names the client it came through
   assertStringIncludes(rejected, "by user:bob via integration:ops-slack at");
 });
 
+Deno.test("renderWorkflowRunDisplay: an approved step shows its reason, escaped", () => {
+  const output = captureOutput(() =>
+    renderWorkflowRunDisplay(
+      decided({
+        status: "approved",
+        approvedBy: "user:bob",
+        approvedAt: "2026-11-05T14:03:00.000Z",
+        reason: "ship it\x1b[31m\nforged",
+      }),
+      "log",
+    )
+  );
+  assertStringIncludes(output, "      Reason: ship it\\x1b[31m\\x0aforged");
+  const none = captureOutput(() =>
+    renderWorkflowRunDisplay(
+      decided({
+        status: "approved",
+        approvedBy: "user:bob",
+        approvedAt: "2026-11-05T14:03:00.000Z",
+      }),
+      "log",
+    )
+  );
+  assertEquals(none.includes("Reason:"), false);
+});
+
 Deno.test("renderWorkflowRunDisplay: a decision with no client reads as before", () => {
   const output = captureOutput(() =>
     renderWorkflowRunDisplay(

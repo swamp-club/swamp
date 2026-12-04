@@ -46,7 +46,6 @@ export interface AdminAuthDeps {
   readonly repoDir: string;
   readonly repoContext: RepositoryContext;
   readonly policySnapshotLoader: PolicySnapshotLoader | null;
-  readonly trustProxy: boolean;
   readonly auditEmitter?: AuditEmitter;
   readonly instanceId?: string;
   readonly resolvedUserNames?: Readonly<Record<string, string>>;
@@ -86,13 +85,8 @@ export type DashboardSessionIpBurstResult =
  * lookup. Call this before resolving a dashboard session from its opaque ID.
  */
 export function checkDashboardSessionIpBurst(
-  req: Request,
-  remoteAddr: string,
-  deps: AdminAuthDeps,
+  clientAddr: string,
 ): DashboardSessionIpBurstResult {
-  const clientAddr = deps.trustProxy
-    ? (req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? remoteAddr)
-    : remoteAddr;
   const ipBurst = checkIpBurst(clientAddr);
   if (!ipBurst.allowed) {
     return {
@@ -108,13 +102,9 @@ export function checkDashboardSessionIpBurst(
 
 export async function authenticateToken(
   req: Request,
-  remoteAddr: string,
+  clientAddr: string,
   deps: AdminAuthDeps,
 ): Promise<TokenAuthResult> {
-  const clientAddr = deps.trustProxy
-    ? (req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? remoteAddr)
-    : remoteAddr;
-
   if (deps.authMode === "none") {
     return {
       ok: true,
@@ -251,10 +241,10 @@ export async function authenticateDashboardSessionToken(
 
 export async function authenticateAdmin(
   req: Request,
-  remoteAddr: string,
+  clientAddr: string,
   deps: AdminAuthDeps,
 ): Promise<AdminAuthResult> {
-  const authenticated = await authenticateToken(req, remoteAddr, deps);
+  const authenticated = await authenticateToken(req, clientAddr, deps);
   if (!authenticated.ok) return authenticated;
   if (deps.authMode === "none") {
     return { ok: true, authResult: authenticated.authResult };

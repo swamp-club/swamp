@@ -17,9 +17,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import { dirname, join } from "@std/path";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
-import type { ModelSearchItem } from "../../libswamp/models/search.ts";
+import { UserError } from "../../domain/errors.ts";
+import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
+import { WorkspaceRegistryFileRepository } from "../../infrastructure/persistence/workspace_registry_file_repository.ts";
+import { captureLog } from "../../presentation/renderers/search_list_test_helpers.ts";
 
 import "../../domain/models/models.ts";
 
@@ -34,7 +38,7 @@ Deno.test("modelSearchCommand has correct description", async () => {
   const { modelSearchCommand } = await import("./model_search.ts");
   assertEquals(
     modelSearchCommand.getDescription(),
-    "Search for model definitions",
+    "Search for model definitions in this repo or in registered workspaces",
   );
 });
 
@@ -61,91 +65,145 @@ Deno.test("model list alias has --all option", async () => {
   assertEquals(allOption !== undefined, true);
 });
 
-Deno.test("filterModels returns all models when query is empty", async () => {
-  const { filterModels } = await import(
-    "../../presentation/renderers/model_search.tsx"
+async function makeTempDir(): Promise<AsyncDisposable & { path: string }> {
+  const path = await Deno.realPath(
+    await Deno.makeTempDir({ prefix: "swamp-model-search-" }),
   );
-  const models: ModelSearchItem[] = [
-    { id: "id-1", name: "model-a", type: "swamp/echo" },
-    { id: "id-2", name: "model-b", type: "swamp/echo" },
-  ];
-
-  const result = filterModels(models, "");
-  assertEquals(result.length, 2);
-});
-
-Deno.test("filterModels filters by name (case-insensitive)", async () => {
-  const { filterModels } = await import(
-    "../../presentation/renderers/model_search.tsx"
-  );
-  const models: ModelSearchItem[] = [
-    { id: "id-1", name: "Production-Server", type: "swamp/echo" },
-    { id: "id-2", name: "staging-server", type: "swamp/echo" },
-    { id: "id-3", name: "dev-database", type: "swamp/echo" },
-  ];
-
-  const result = filterModels(models, "server");
-  assertEquals(result.length, 2);
-  assertEquals(result[0].name, "Production-Server");
-  assertEquals(result[1].name, "staging-server");
-});
-
-Deno.test("filterModels filters by type", async () => {
-  const { filterModels } = await import(
-    "../../presentation/renderers/model_search.tsx"
-  );
-  const models: ModelSearchItem[] = [
-    { id: "id-1", name: "model-a", type: "swamp/echo" },
-    { id: "id-2", name: "model-b", type: "swamp/database" },
-    { id: "id-3", name: "model-c", type: "swamp/echo" },
-  ];
-
-  const result = filterModels(models, "database");
-  assertEquals(result.length, 1);
-  assertEquals(result[0].name, "model-b");
-});
-
-Deno.test("filterModels filters by id", async () => {
-  const { filterModels } = await import(
-    "../../presentation/renderers/model_search.tsx"
-  );
-  const models: ModelSearchItem[] = [
-    {
-      id: "550e8400-e29b-41d4-a716-446655440000",
-      name: "model-a",
-      type: "swamp/echo",
+  return {
+    path,
+    [Symbol.asyncDispose]: async () => {
+      if (Deno.build.os === "windows") {
+        await Deno.remove(path, { recursive: true }).catch(() => {});
+      } else {
+        await Deno.remove(path, { recursive: true });
+      }
     },
-    {
-      id: "660e8400-e29b-41d4-a716-446655440001",
-      name: "model-b",
-      type: "swamp/echo",
+  };
+}
+
+async function registerRepo(home: string, name: string): Promise<string> {
+  const repo = join(home, "repos", name);
+  const file = join(repo, "models", "command", "shell", "web.yaml");
+  await Deno.mkdir(dirname(file), { recursive: true });
+  await Deno.writeTextFile(join(repo, ".swamp.yaml"), "swampVersion: '1'\n");
+  await Deno.writeTextFile(
+    file,
+    `id: ${crypto.randomUUID()}\nname: web\nversion: 1\n`,
+  );
+  await new WorkspaceRegistryFileRepository(join(home, "config")).update(
+    (r) => {
+      r.register({
+        name,
+        path: repo,
+        createdAt: "2026-10-14T10:00:00.000Z",
+        origin: "imported",
+      });
     },
-  ];
+  );
+  return repo;
+}
 
-  const result = filterModels(models, "550e8400");
-  assertEquals(result.length, 1);
-  assertEquals(result[0].name, "model-a");
+function withHome<T>(
+  home: string,
+  fn: () => Promise<T>,
+  extra: Record<string, string | undefined> = {},
+): Promise<T> {
+  return withMockedEnv({
+    SWAMP_HOME: home,
+    SWAMP_CONFIG_DIR: join(home, "config"),
+    SWAMP_REPO_DIR: undefined,
+    SWAMP_SERVE_URL: undefined,
+    SWAMP_SERVER_URL: undefined,
+    ...extra,
+  }, fn);
+}
+
+Deno.test("createModelSearchCommand: both surfaces and the list alias take --all-workspaces and a repeatable --workspace", async () => {
+  const { modelSearchCommand } = await import("./model_search.ts");
+  const behaviorCommand = await (await import("./behavior.ts"))
+    .createBehaviorCommand();
+  const modelCommand = await (await import("./model.ts")).createModelCommand();
+  for (
+    const command of [
+      modelSearchCommand,
+      behaviorCommand.getCommand("search", true)!,
+      behaviorCommand.getCommand("list", true)!,
+      modelCommand.getCommand("list", true)!,
+    ]
+  ) {
+    const names = command.getOptions().map((o) => o.name);
+    assertEquals(names.includes("all-workspaces"), true);
+    assertEquals(names.includes("workspace"), true);
+    assertEquals(command.getOption("workspace")?.collect, true);
+  }
 });
 
-Deno.test("filterModels returns empty array when no matches", async () => {
-  const { filterModels } = await import(
-    "../../presentation/renderers/model_search.tsx"
+Deno.test("modelSearchAction: --repo-dir is refused with --all-workspaces", async () => {
+  const { modelSearchAction } = await import("./model_search.ts");
+  const error = await assertRejects(
+    () => modelSearchAction({ allWorkspaces: true, repoDir: "/tmp/x" }),
+    UserError,
   );
-  const models: ModelSearchItem[] = [
-    { id: "id-1", name: "model-a", type: "swamp/echo" },
-    { id: "id-2", name: "model-b", type: "swamp/echo" },
-  ];
-
-  const result = filterModels(models, "nonexistent");
-  assertEquals(result.length, 0);
+  assertStringIncludes(error.message, "--repo-dir");
 });
 
-Deno.test("filterModels handles empty model list", async () => {
-  const { filterModels } = await import(
-    "../../presentation/renderers/model_search.tsx"
+Deno.test("modelSearchAction: --server is refused with --workspace", async () => {
+  const { modelSearchAction } = await import("./model_search.ts");
+  const error = await assertRejects(
+    () =>
+      modelSearchAction({
+        workspace: ["infra"],
+        server: "http://127.0.0.1:1",
+      }),
+    UserError,
   );
-  const models: ModelSearchItem[] = [];
+  assertStringIncludes(error.message, "--server");
+});
 
-  const result = filterModels(models, "anything");
-  assertEquals(result.length, 0);
+Deno.test("modelSearchCommand: --all-workspaces and --workspace together are refused", async () => {
+  const { createModelSearchCommand, BEHAVIOR_SEARCH_SYNTAX } = await import(
+    "./model_search.ts"
+  );
+  const command = createModelSearchCommand(BEHAVIOR_SEARCH_SYNTAX)
+    .noExit()
+    .action(() => {});
+  await assertRejects(
+    () => command.parse(["--all-workspaces", "--workspace", "infra"]),
+    Error,
+    "conflicts",
+  );
+});
+
+Deno.test("modelSearchAction: SWAMP_REPO_DIR is ignored with --all-workspaces", async () => {
+  const { modelSearchAction } = await import("./model_search.ts");
+  await using home = await makeTempDir();
+  await registerRepo(home.path, "infra");
+  const lines = await withHome(
+    home.path,
+    () =>
+      captureLog(() =>
+        modelSearchAction({ allWorkspaces: true, json: true }, "web")
+      ),
+    { SWAMP_REPO_DIR: join(home.path, "not-a-repo") },
+  );
+  const parsed = JSON.parse(lines.join("\n"));
+  assertEquals(
+    parsed.results.map((r: { workspace: string }) => r.workspace),
+    ["infra"],
+  );
+});
+
+Deno.test("modelSearchAction: an unknown --workspace name is a UserError that names it", async () => {
+  const { modelSearchAction } = await import("./model_search.ts");
+  await using home = await makeTempDir();
+  await registerRepo(home.path, "infra");
+  const error = await withHome(
+    home.path,
+    () =>
+      assertRejects(
+        () => modelSearchAction({ workspace: ["nope"], json: true }),
+        UserError,
+      ),
+  );
+  assertStringIncludes(error.message, "nope");
 });

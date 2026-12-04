@@ -24,11 +24,16 @@ import {
   modelRegistry,
 } from "../../domain/models/model.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
+import "../../domain/models/models.ts";
 import {
   toMethodDescribeData,
   zodToJsonSchema,
 } from "../types/schema_helpers.ts";
-import { createModelTypeDetailLookup, modelTypeDetail } from "./type_detail.ts";
+import {
+  builtInModelTypeDetail,
+  createModelTypeDetailLookup,
+  modelTypeDetail,
+} from "./type_detail.ts";
 
 function testModelDef(type: ModelType): ModelDefinition {
   return {
@@ -79,5 +84,14 @@ Deno.test("createModelTypeDetailLookup: an unregistered type yields an empty det
   assertEquals(
     await lookup(`test-type-detail/missing-${crypto.randomUUID().slice(0, 8)}`),
     { globalArgumentsSchema: undefined, methods: undefined },
+  );
+});
+
+Deno.test("builtInModelTypeDetail: describes a built-in type and no other", () => {
+  const shell = builtInModelTypeDetail("command/shell");
+  assertEquals((shell?.methods?.length ?? 0) > 0, true);
+  assertEquals(
+    builtInModelTypeDetail(`@test/${crypto.randomUUID()}`),
+    undefined,
   );
 });

@@ -88,7 +88,7 @@ export interface ServeHostOptions {
   readonly workspaceStore: HostedRegistryDeps;
   /** workspaces.dir as set, where the host creates; undefined for the data dir's own */
   readonly configuredParent?: () => Promise<string | undefined>;
-  /** decides the root when host.yaml names none; absent, such a host has no root */
+  /** decides the root when the config names none; absent, such a host has no root */
   readonly rootWorkspace?: () => Promise<RootWorkspace>;
   readonly onWorkspaceChange?: (change: WorkspaceChange) => void;
   readonly rescanMs?: number;
@@ -103,7 +103,7 @@ export interface ServeHost {
   readonly port: number;
   /** the workspaces found at startup, sorted */
   readonly workspaces: readonly string[];
-  /** null when host.yaml names the root */
+  /** null when the config names the root */
   readonly rootWorkspace: RootWorkspace | null;
   reload(): void;
   shutdown(): Promise<void>;
@@ -215,6 +215,7 @@ async function startLocked(
     directory: hostDirectory(root, supervisor),
     protocol: config.protocol,
     trustProxy: config.trustProxy,
+    trustedProxyHops: config.trustedProxyHops,
     sessionCookieName: (name) =>
       DashboardSessionCookie.forAddress(config.childAddress(name)).name,
     signal: routerAbort.signal,
@@ -234,7 +235,7 @@ async function startLocked(
     await supervisor.shutdown();
     const reason = error instanceof Error ? error.message : String(error);
     throw new UserError(
-      `The host cannot listen on ${config.listen.host}:${config.listen.port}: ${reason}. Set listen.host or listen.port in host.yaml.`,
+      `The host cannot listen on ${config.listen.host}:${config.listen.port}: ${reason}. Set listen.host or listen.port in ${config.source}.`,
     );
   }
   const bound = server.addr;
@@ -283,6 +284,7 @@ async function startLocked(
     created: createdWorkspaceRemoval({ ...options, stateDir: config.stateDir }),
     holdsOAuthSecret: (folder) =>
       secretFile !== null && isWithin(realPathSyncOrSelf(folder), secretFile),
+    configSource: config.source,
     supervisor,
     specOf: (name, folder) => specOf(workspaceServe(name), folder),
     repository,
@@ -384,7 +386,7 @@ export function rootNoAuthRefusal(
   // the root workspace has serve's default auth, which only its own serve.yaml changes
   return `${refusal}. The root workspace ${rootWorkspace.name} takes its auth from ${
     join(rootWorkspace.folder, SERVE_CONFIG_PATH)
-  }: set auth.mode there, or set root: in host.yaml to a swamp repo of your own`;
+  }: set auth.mode there, or set root: in ${config.source} to a swamp repo of your own`;
 }
 
 export function noAuthAdmission(
@@ -438,12 +440,12 @@ type HostTls = { cert: string; key: string } | Record<never, never>;
 /** refuses what a start refuses before it looks for a root workspace; resolves with the listener's TLS */
 export async function checkHostConfig(config: HostConfig): Promise<HostTls> {
   const tls = await readTls(config);
-  if (config.root !== null) await requireRootRepo(config.root);
+  if (config.root !== null) await requireRootRepo(config.root, config.source);
   if (config.oauthClient !== null) {
     // read only to refuse what each child would refuse; the value is dropped
     readCredentialFile(
       config.oauthClient.secretFile,
-      "host.yaml oauth-client.secret-file",
+      `${config.source} oauth-client.secret-file`,
     );
   }
   return tls;
@@ -457,7 +459,7 @@ export function requireRootPlacement(
   if (refusal === null) return;
   throw markErrorPaths(
     new UserError(
-      `The root workspace ${rootWorkspace.name} cannot be the host's root: ${refusal}. Set root: in host.yaml to a swamp repo of your own.`,
+      `The root workspace ${rootWorkspace.name} cannot be the host's root: ${refusal}. Set root: in ${config.source} to a swamp repo of your own.`,
     ),
     [rootWorkspace.folder],
   );
@@ -475,7 +477,7 @@ async function readTls(config: HostConfig): Promise<HostTls> {
 }
 
 // a mistyped root would otherwise crash-loop until it is held as failed
-async function requireRootRepo(root: string): Promise<void> {
+async function requireRootRepo(root: string, source: string): Promise<void> {
   try {
     if ((await Deno.stat(join(root, REPO_MARKER_FILE))).isFile) return;
   } catch {
@@ -483,7 +485,7 @@ async function requireRootRepo(root: string): Promise<void> {
   }
   throw markErrorPaths(
     new UserError(
-      `The root ${root} named in host.yaml is not a swamp repo: it has no ${REPO_MARKER_FILE}.`,
+      `The root ${root} named in ${source} is not a swamp repo: it has no ${REPO_MARKER_FILE}.`,
     ),
     [root],
   );

@@ -149,6 +149,7 @@ import type {
 import type { LeaderSteppingDown } from "../leader_stepping_down.ts";
 import type { CommitHealthPort } from "../leader_commit_health.ts";
 import type { QuarantineStore } from "../../domain/datastore_v3/quarantine.ts";
+import { isAbsolute, relative, SEPARATOR } from "@std/path";
 
 const pushLogger = getSwampLogger(["serve", "sync"]);
 const streamLogger = getSwampLogger(["serve", "stream"]);
@@ -1405,6 +1406,20 @@ function decideDelegatedSubject(
     resource,
   );
   return decision?.effect === "allow";
+}
+
+/**
+ * a host file path as a serve caller sees it: relative to the repo, or
+ * undefined outside it, since even a ../ path shows the host's layout
+ */
+export function servedRepoPath(
+  repoDir: string,
+  path: string,
+): string | undefined {
+  const inRepo = relative(repoDir, path);
+  if (inRepo === "" || isAbsolute(inRepo)) return undefined;
+  if (inRepo === ".." || inRepo.startsWith(`..${SEPARATOR}`)) return undefined;
+  return inRepo;
 }
 
 /**

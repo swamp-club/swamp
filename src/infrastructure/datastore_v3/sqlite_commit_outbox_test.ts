@@ -1204,3 +1204,61 @@ Deno.test("SqliteCommitOutbox: an outbox written before staged names opens witho
     }
   });
 });
+
+Deno.test("SqliteCommitOutbox.renumberedAway: lists each version a landed offline entry moved to another number once, and nothing a landing kept at its number or recorded without a carry (swamp-club#5370)", async () => {
+  await withTempDir(async (dir) => {
+    const outbox = new SqliteCommitOutbox(join(dir, "outbox.db"));
+    try {
+      const landed = fixtureCommit({
+        seq: 1,
+        txnId: "a",
+        ops: await saveOps({ name: "out", version: 3 }),
+      });
+      const carry = (
+        versions: { name: string; from: number; to: number }[],
+      ) => ({
+        versions,
+        digests: [],
+        createdAt: [],
+      });
+      const key = (txnId: string) => ({ ...outboxKeyOf(landed), txnId });
+      // the file exists once something was queued
+      await outbox.prepare({
+        commit: landed,
+        unitId: "u",
+        base: { seq: 0, txnId: undefined },
+      });
+      await outbox.recordLandedOffline(
+        key("a"),
+        1_000,
+        10_000,
+        carry([{ name: "out", from: 3, to: 5 }, {
+          name: "out",
+          from: 4,
+          to: 4,
+        }]),
+      );
+      await outbox.recordLandedOffline(
+        key("b"),
+        1_001,
+        10_000,
+        carry([{ name: "out", from: 3, to: 5 }, {
+          name: "log",
+          from: 2,
+          to: 6,
+        }]),
+      );
+      await outbox.recordLandedOffline(key("c"), 1_002, 10_000);
+      const partition = landed.partition.toString();
+      assertEquals(
+        (await outbox.renumberedAway("")).map((one) =>
+          `${one.partition === partition} ${one.name} ${one.from}`
+        ).sort(),
+        ["true log 2", "true out 3"],
+      );
+      assertEquals(await outbox.renumberedAway("elsewhere"), []);
+    } finally {
+      await outbox.close();
+    }
+  });
+});

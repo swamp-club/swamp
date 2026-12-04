@@ -74,6 +74,7 @@ import {
   resetHeardServeRepliesForTesting,
   routeTemplate,
   SERVE_DATASTORE_ACCESS_HEADER,
+  SERVE_DATASTORE_LOCK_GRACE_HEADER,
   SERVE_DATASTORE_LOG_HEADER,
   SERVE_ERROR_BODY_MAX_BYTES,
   SERVE_LEASE_REPLY_MAX_BYTES,
@@ -3101,5 +3102,86 @@ Deno.test("ServeDatastoreClient.releaseLock: a release serve does not start answ
     assertEquals(deadlineOf(acquire), 400);
   } finally {
     client.close();
+  }
+});
+
+function graceRefusal(graceMs: string): Response {
+  const refusal = notLeader();
+  refusal.headers.set(SERVE_DATASTORE_LOCK_GRACE_HEADER, graceMs);
+  return refusal;
+}
+
+Deno.test("ServeDatastoreClient.acquireLock: a takeover grace's refusal is waited out once, for the time it names", async () => {
+  await withRefusalState(async () => {
+    const clock = refusalClock();
+    const { client, requests } = clientWith(
+      (_req, call) =>
+        call === 1
+          ? graceRefusal("9400")
+          : Response.json(LEASE, { status: 201 }),
+      { ...clock, lockRefusalBudgetMs: 60_000 },
+    );
+    assertEquals(
+      (await client.acquireLock(LOCK_KEY, 10_000, 0, signal())).acquired,
+      true,
+    );
+    assertEquals(requests.length, 2);
+    assertEquals(clock.waits, [9_400]);
+  });
+});
+
+Deno.test("ServeDatastoreClient.acquireLock: a grace wait stops at the ride-out budget left", async () => {
+  await withRefusalState(async () => {
+    const clock = refusalClock();
+    const { client } = clientWith(() => graceRefusal("90000"), {
+      ...clock,
+      lockRefusalBudgetMs: 3_000,
+    });
+    await assertRejects(
+      () => client.acquireLock(LOCK_KEY, 10_000, 0, signal()),
+      ServeNotLeaderError,
+    );
+    assertEquals(clock.waits, [3_000]);
+  });
+});
+
+Deno.test("ServeDatastoreClient: a refusal without the grace header, or with one that is no time, keeps its backoff; a read ignores the header", async () => {
+  await withRefusalState(async () => {
+    for (const refusal of [() => notLeader(), () => graceRefusal("Infinity")]) {
+      const clock = refusalClock();
+      const { client } = clientWith(
+        (_req, call) =>
+          call <= 3 ? refusal() : Response.json(LEASE, { status: 201 }),
+        { ...clock, lockRefusalBudgetMs: 60_000 },
+      );
+      await client.acquireLock(LOCK_KEY, 10_000, 0, signal());
+      assertEquals(clock.waits, [250, 500, 1_000]);
+    }
+    const clock = refusalClock();
+    const { client } = clientWith(
+      (_req, call) => call <= 3 ? graceRefusal("9400") : chunkReply(CHUNK),
+      clock,
+    );
+    assertEquals(await client.getChunk(sha(CHUNK), signal()), CHUNK);
+    assertEquals(clock.waits, [250, 500, 1_000]);
+  });
+});
+
+Deno.test("ServeDatastoreClient.acquireLock: a grant's waitedMs is passed on when it is a whole non-negative number, and dropped otherwise", async () => {
+  for (
+    const [waitedMs, expected] of [
+      [9_400, 9_400],
+      [0, 0],
+      [-1, undefined],
+      ["9400", undefined],
+      [1.5, undefined],
+    ] as const
+  ) {
+    const { client } = clientWith(() =>
+      Response.json({ ...LEASE, waitedMs }, { status: 201 })
+    );
+    const reply = await client.acquireLock(LOCK_KEY, 10_000, 0, signal());
+    assert(reply.acquired);
+    assertEquals(reply.waitedMs, expected, `waitedMs ${waitedMs}`);
   }
 });

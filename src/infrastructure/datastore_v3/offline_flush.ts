@@ -72,6 +72,7 @@ import {
   ServeCommitMayLandError,
   ServeCommitRefusedError,
   ServeNeverReadError,
+  ServeTxnIdReusedError,
   ServeUnreachableError,
   ServeUpstreamDivergedError,
   ServeUpstreamError,
@@ -139,6 +140,27 @@ export interface OfflineFlushPort {
   ): Promise<ReadonlySet<string>>;
   markSentMaybe?(key: OutboxKey, at: number): Promise<void>;
   heldLease?(namespace: string, partition: PartitionKey): string | undefined;
+  /**
+   * `compactedThrough` only when serve confirmed it compacted past `afterSeq`
+   * and the rest of its log, read to its head, lacks the txnId; throws when
+   * unread
+   */
+  serveCommitOf?(
+    namespace: string,
+    partition: PartitionKey,
+    txnId: string,
+    afterSeq: number,
+    signal?: AbortSignal,
+  ): Promise<Commit | { readonly compactedThrough: number } | undefined>;
+  /**
+   * the checkout still shows a landed entry's versions at the numbers it queued
+   * them under; one renumbered away, or every one when `to` is unknown, is
+   * retired, any commit there kept
+   */
+  retireQueued?(
+    queued: Commit,
+    renumbered: readonly RetiredVersion[],
+  ): void;
   compactedThrough?(
     namespace: string,
     partition: PartitionKey,
@@ -179,13 +201,19 @@ export interface OfflineFlushReport {
   readonly latestAtEnd: readonly FlushedLatest[];
 }
 
+/** a version left at the number it was queued under; `to` unknown when unread */
+export type RetiredVersion = Omit<RenumberedVersion, "to"> & {
+  readonly to?: number;
+};
+
 export type WaitingReason =
   | "lease-held-elsewhere"
   | "version-refused"
   | "queued-behind"
   | "serve-unreachable"
   | "outcome-unknown"
-  | "local-failure";
+  | "local-failure"
+  | "serve-unconfirmed";
 
 export interface WaitingWrite {
   readonly behavior: string;
@@ -217,6 +245,7 @@ type EntryOutcome =
     readonly renumbered: readonly RenumberedVersion[];
     readonly latest: readonly LatestOutcome[];
     readonly carry: OfflineRebaseCarry;
+    readonly retire?: readonly RetiredVersion[];
   }
   | { readonly kind: "waiting"; readonly reason: WaitingReason }
   | {
@@ -308,6 +337,10 @@ export async function flushOfflineEntries(
         );
         await port.recordOwnLanded?.(key, clock().getTime(), outcome.carry);
         await port.settle([key]);
+        port.retireQueued?.(
+          entry.commit,
+          outcome.retire ?? outcome.carry.versions,
+        );
         break;
       case "waiting":
         wait(entry, outcome.reason);
@@ -636,7 +669,11 @@ async function flushBlockIn(
 function flushEntry(
   port: OfflineFlushPort,
   entry: OutboxEntry,
-  options: { readonly writer: CommitWriter; readonly fence: number },
+  options: {
+    readonly writer: CommitWriter;
+    readonly fence: number;
+    readonly signal?: AbortSignal;
+  },
   clock: () => Date,
   flushed: ReadonlySet<string>,
   carry: OfflineRebaseCarry,
@@ -664,7 +701,11 @@ function flushEntry(
 async function flushEntryIn(
   port: OfflineFlushPort,
   entry: OutboxEntry,
-  options: { readonly writer: CommitWriter; readonly fence: number },
+  options: {
+    readonly writer: CommitWriter;
+    readonly fence: number;
+    readonly signal?: AbortSignal;
+  },
   clock: () => Date,
   flushed: ReadonlySet<string>,
   carry: OfflineRebaseCarry,
@@ -778,6 +819,14 @@ async function flushEntryIn(
       }
       if (error instanceof ServeCommitMayLandError) {
         return { kind: "stop", sentMaybe: true };
+      }
+      if (error instanceof ServeUpstreamError && error.code === TXN_ID_REUSED) {
+        return await landedElsewhere(
+          port,
+          entry,
+          options.signal,
+          error instanceof ServeTxnIdReusedError ? error.landedSeq : undefined,
+        );
       }
       if (
         error instanceof ServeUpstreamError &&
@@ -924,6 +973,137 @@ function freshVersionsOf(ops: readonly Op[]): Map<string, number> {
 }
 
 const CHUNK_NOT_PROVIDED = "chunk_not_provided";
+const TXN_ID_REUSED = "txn_id_reused";
+
+/**
+ * serve holds a commit under the entry's txnId: rejected only when its writes
+ * differ; one serve no longer lists landed earlier and cannot be compared
+ */
+async function landedElsewhere(
+  port: OfflineFlushPort,
+  entry: OutboxEntry,
+  signal: AbortSignal | undefined,
+  landedSeq: number | undefined,
+): Promise<EntryOutcome> {
+  const { commit } = entry;
+  // held to its partition, so a read that keeps failing blocks no other
+  const unconfirmed: EntryOutcome = {
+    kind: "waiting",
+    reason: "serve-unconfirmed",
+  };
+  if (port.serveCommitOf === undefined) return unconfirmed;
+  let landed: Commit | { readonly compactedThrough: number } | undefined;
+  try {
+    landed = await port.serveCommitOf(
+      commit.namespace,
+      commit.partition,
+      commit.txnId,
+      entry.base.seq,
+      signal,
+    );
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    logger
+      .debug`Could not read serve's commit ${commit.txnId} to compare with the one queued; it is sent again by the next command: ${error}`;
+    return unconfirmed;
+  }
+  // a commit serve does not show yet, as past its replicated head, is not
+  // proof it never landed: sent again by the next command
+  if (landed === undefined) return unconfirmed;
+  if (!(landed instanceof Commit)) {
+    // landed at or below the compaction point, it is in serve's folded base;
+    // a serve that names no seq proves nothing
+    if (landedSeq === undefined || landedSeq > landed.compactedThrough) {
+      return unconfirmed;
+    }
+    logger
+      .info`A change this checkout saved offline to ${commit.partition.toString()} landed earlier; its content could not be compared because serve compacted it`;
+    return {
+      kind: "landed",
+      renumbered: [],
+      latest: [],
+      carry: EMPTY_REBASE_CARRY,
+      retire: queuedVersionsOf(commit),
+    };
+  }
+  if (!sameWritesRenumbered(commit, landed)) {
+    return {
+      kind: "rejected",
+      code: TXN_ID_REUSED,
+      reason:
+        "serve already holds a different commit under this change's txnId",
+    };
+  }
+  const carry = carryOfLanded(commit, landed);
+  return { kind: "landed", renumbered: carry.versions, latest: [], carry };
+}
+
+function queuedVersionsOf(commit: Commit): RetiredVersion[] {
+  return commit.ops.flatMap((op) =>
+    op.kind === "data-version"
+      ? [{ name: op.metadata.name, from: op.metadata.version }]
+      : []
+  );
+}
+
+/**
+ * the same content under each key, a data version's files compared across its
+ * renumbering; metadata and latest markers follow the number, so are not
+ */
+function sameWritesRenumbered(queued: Commit, landed: Commit): boolean {
+  const moved = new Map(
+    carryOfLanded(queued, landed).versions.map((one) => [
+      `${one.name}/${one.from}`,
+      `${one.name}/${one.to}`,
+    ]),
+  );
+  const contentOf = (commit: Commit, rename: (key: string) => string) => {
+    const content = new Map<string, string>();
+    for (const op of commit.ops) {
+      if (op.kind !== "put" && op.kind !== "tombstone") continue;
+      const key = rename(op.key.toString());
+      if (key.endsWith("/metadata.yaml") || key.endsWith("/latest")) continue;
+      content.set(key, op.kind === "put" ? op.sha256 : "removed");
+    }
+    return content;
+  };
+  const renamed = (key: string) => {
+    for (const [from, to] of moved) {
+      const at = key.indexOf(`/${from}/`);
+      if (at >= 0) {
+        return `${key.slice(0, at)}/${to}/${key.slice(at + from.length + 2)}`;
+      }
+    }
+    return key;
+  };
+  const mine = contentOf(queued, renamed);
+  const theirs = contentOf(landed, (key) => key);
+  // a restatement the landing added stands for another writer's version
+  for (const op of landed.ops) {
+    if (
+      op.kind === "data-version" &&
+      restatedVersionOf(op.metadata.tags) !== undefined
+    ) {
+      const at = `/${op.metadata.name}/${op.metadata.version}/`;
+      for (const key of [...theirs.keys()]) {
+        if (key.includes(at)) theirs.delete(key);
+      }
+    }
+  }
+  // nothing compared on either side: the versions they record must match
+  if (mine.size === 0 && theirs.size === 0) {
+    const names = (commit: Commit) =>
+      commit.ops.flatMap((op) =>
+        op.kind === "data-version" ? [op.metadata.name] : []
+      ).sort().join("\0");
+    return names(queued) !== "" && names(queued) === names(landed);
+  }
+  if (mine.size !== theirs.size) return false;
+  for (const [key, sha] of mine) {
+    if (theirs.get(key) !== sha) return false;
+  }
+  return true;
+}
 
 function notProvided(choice: LatestOutcome): LatestOutcome {
   return choice.kind === "rebased" && choice.restateSkipped === "disabled"

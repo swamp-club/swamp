@@ -21,10 +21,21 @@ import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
 
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
+import { matchBehavior } from "../../domain/models/behavior_match.ts";
+import { parseBehaviorQuery } from "../../domain/models/behavior_query.ts";
+import {
+  type BehaviorWorkspace,
+  createBehaviorSummary,
+} from "../../domain/models/behavior_summary.ts";
+
 export interface ModelSearchItem {
   id: string;
   name: string;
   type: string;
+  description?: string;
+  tags?: Record<string, string>;
+  /** the current repo's registered name; never its folder */
+  workspace?: string;
 }
 
 export interface ModelSearchData {
@@ -40,11 +51,17 @@ export type ModelSearchEvent =
 export interface ModelSearchDeps {
   findAllGlobal(): Promise<
     Array<{
-      definition: { id: string; name: string };
+      definition: {
+        id: string;
+        name: string;
+        description?: string;
+        tags?: Record<string, string>;
+      };
       type: { normalized: string };
     }>
   >;
   isInternalType?: (type: string) => boolean;
+  currentWorkspace?: () => Promise<BehaviorWorkspace | undefined>;
 }
 
 export interface ModelSearchInput {
@@ -52,8 +69,51 @@ export interface ModelSearchInput {
   includeInternal?: boolean;
 }
 
+/**
+ * Applying it to its own output changes nothing, so the renderer and serve may
+ * filter results that were already filtered.
+ */
+export function filterModelSearchItems(
+  items: readonly ModelSearchItem[],
+  queryText: string | undefined,
+): ModelSearchItem[] {
+  const query = parseBehaviorQuery(queryText ?? "");
+  return items.filter((item) =>
+    matchBehavior(
+      query,
+      createBehaviorSummary({
+        // matchBehavior reads only the workspace name
+        ...(item.workspace !== undefined
+          ? { workspace: { name: item.workspace, folder: "" } }
+          : {}),
+        id: item.id,
+        name: item.name,
+        type: item.type,
+        ...(item.description !== undefined
+          ? { description: item.description }
+          : {}),
+        tags: item.tags ?? {},
+      }),
+    )
+  );
+}
+
+async function lookUpWorkspace(
+  ctx: LibSwampContext,
+  deps: ModelSearchDeps,
+): Promise<BehaviorWorkspace | undefined> {
+  if (!deps.currentWorkspace) return undefined;
+  try {
+    return await deps.currentWorkspace();
+  } catch (error) {
+    // a broken registry never fails a search; the repo reads as unregistered
+    ctx.logger.debug`Workspace lookup failed: ${String(error)}`;
+    return undefined;
+  }
+}
+
 export async function* modelSearch(
-  _ctx: LibSwampContext,
+  ctx: LibSwampContext,
   deps: ModelSearchDeps,
   input: ModelSearchInput,
 ): AsyncGenerator<ModelSearchEvent> {
@@ -63,15 +123,23 @@ export async function* modelSearch(
     (async function* () {
       yield { kind: "resolving" };
 
-      const allResults = await deps.findAllGlobal();
-      const filtered = input.includeInternal || !deps.isInternalType
+      const [allResults, workspace] = await Promise.all([
+        deps.findAllGlobal(),
+        lookUpWorkspace(ctx, deps),
+      ]);
+      const visible = input.includeInternal || !deps.isInternalType
         ? allResults
         : allResults.filter((r) => !deps.isInternalType!(r.type.normalized));
-      const results: ModelSearchItem[] = filtered.map(
+      const items: ModelSearchItem[] = visible.map(
         ({ definition, type }) => ({
           id: definition.id,
           name: definition.name,
           type: type.normalized,
+          ...(definition.description !== undefined
+            ? { description: definition.description }
+            : {}),
+          tags: { ...(definition.tags ?? {}) },
+          ...(workspace !== undefined ? { workspace: workspace.name } : {}),
         }),
       );
 
@@ -79,7 +147,7 @@ export async function* modelSearch(
         kind: "completed",
         data: {
           query: input.query ?? "",
-          results,
+          results: filterModelSearchItems(items, input.query),
         },
       };
     })(),

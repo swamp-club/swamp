@@ -347,3 +347,40 @@ Deno.test({
     assertEquals(before?.includes("row-0."), true);
   },
 });
+
+Deno.test({
+  name:
+    "SearchPicker: match replaces the fuzzy match, and backspacing the initial query widens the rows",
+  ...inkTestOptions,
+  fn: async () => {
+    const picker = render(
+      <SearchPicker<string>
+        items={["alpha", "bravo", "charlie"]}
+        initialQuery="b"
+        selector={(item) => item}
+        match={(items, query) => items.filter((item) => item.startsWith(query))}
+        renderResultLine={(item) => <Text>{item}</Text>}
+        renderPreview={(item) => <Text>{item}</Text>}
+        renderScrollback={(item) => item}
+        itemLabel="items"
+        onSelect={() => {}}
+        onCancel={() => {}}
+      />,
+    );
+
+    await waitFor(
+      () => (picker.lastFrame() ?? "").includes("b\u258F"),
+      "the initial query to show",
+    );
+    const narrowed = picker.lastFrame() ?? "";
+    assertStringIncludes(narrowed, "1 / 3");
+    assertEquals(narrowed.includes("charlie"), false);
+
+    picker.stdin.write("\x7f");
+    await waitFor(
+      () => (picker.lastFrame() ?? "").includes("3 / 3"),
+      "the rows to widen",
+    );
+    assertStringIncludes(picker.lastFrame() ?? "", "charlie");
+  },
+});

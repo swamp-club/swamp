@@ -21,7 +21,7 @@ import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
 import { join, resolve } from "@std/path";
 import { UserError } from "../../domain/errors.ts";
 import { assertPathEquals } from "../../infrastructure/persistence/path_test_helpers.ts";
-import { HostConfig } from "./host_config.ts";
+import { HostConfig, type HostConfigInput } from "./host_config.ts";
 import { hostLayout } from "./host_layout.ts";
 
 const CONFIG_DIR = resolve("config-dir");
@@ -50,6 +50,7 @@ Deno.test("HostConfig.parse: a minimal file listens on loopback over http", () =
   assertEquals(config.offLoopback, false);
   assertEquals(config.root, null);
   assertEquals(config.trustProxy, false);
+  assertEquals(config.trustedProxyHops, 1);
   assertEquals(config.oauthClient, null);
   assertPathEquals(config.stateDir, join(DATA_DIR, "host"));
 });
@@ -127,6 +128,23 @@ Deno.test("HostConfig.parse: names the field that is wrong", () => {
     assertStringIncludes(message, "Invalid host.yaml", yaml);
     assertStringIncludes(message, expected, yaml);
   }
+});
+
+Deno.test("HostConfig.parse: trusted-proxy-hops counts the proxies trust-proxy trusts", () => {
+  const address = "address: https://serve.acme.internal\n";
+  assertEquals(
+    parse(`${address}trust-proxy: true\ntrusted-proxy-hops: 2\n`)
+      .trustedProxyHops,
+    2,
+  );
+  assertStringIncludes(
+    refusal(`${address}trusted-proxy-hops: 2\n`),
+    "set trust-proxy: true as well",
+  );
+  assertStringIncludes(
+    refusal(`${address}trust-proxy: true\ntrusted-proxy-hops: 0\n`),
+    "trusted-proxy-hops",
+  );
 });
 
 Deno.test("HostConfig.parse: refuses an off-loopback listener without TLS, as serve does", () => {
@@ -392,4 +410,111 @@ Deno.test("HostConfig.rootRefusal: a root workspace holding the OAuth client's s
     "holds oauth-client.secret-file",
   );
   assertEquals(config.rootRefusal(join(DATA_DIR, "elsewhere")), null);
+});
+
+const STATE_DIR = resolve("state-dir");
+const SOURCE = "the test settings";
+
+function fromValue(
+  value: HostConfigInput,
+  baseDir?: string,
+): HostConfig {
+  return HostConfig.fromValue(value, {
+    source: SOURCE,
+    stateDir: STATE_DIR,
+    ...(baseDir === undefined ? {} : { baseDir }),
+  });
+}
+
+Deno.test("HostConfig.fromValue: a minimal value listens on loopback over http and keeps its state dir and source", () => {
+  const config = fromValue({ address: "http://127.0.0.1:8080" });
+  assertEquals(config.listen, {
+    host: "127.0.0.1",
+    port: 8080,
+    certFile: null,
+    keyFile: null,
+  });
+  assertEquals(config.source, SOURCE);
+  assertPathEquals(config.stateDir, STATE_DIR);
+});
+
+Deno.test("HostConfig.fromValue: without a base dir, absolute paths are kept and each relative path is refused naming its field", () => {
+  const root = resolve("repos", "root");
+  const secret = resolve("secrets", "client");
+  const cert = resolve("tls", "cert.pem");
+  const key = resolve("tls", "key.pem");
+  const config = fromValue({
+    address: "https://serve.example",
+    listen: { "cert-file": cert, "key-file": key },
+    root,
+    "oauth-client": { id: "c", "secret-file": secret },
+  });
+  assertPathEquals(config.root!, root);
+  assertPathEquals(config.listen.certFile!, cert);
+  assertPathEquals(config.listen.keyFile!, key);
+  assertPathEquals(config.oauthClient!.secretFile, secret);
+
+  const cases: Array<[HostConfigInput, string]> = [
+    [{ address: "http://a", root: "repo" }, "root repo"],
+    [
+      {
+        address: "http://a",
+        listen: { "cert-file": "c.pem", "key-file": key },
+      },
+      "listen.cert-file c.pem",
+    ],
+    [
+      {
+        address: "http://a",
+        listen: { "cert-file": cert, "key-file": "k.pem" },
+      },
+      "listen.key-file k.pem",
+    ],
+    [
+      { address: "http://a", "oauth-client": { id: "c", "secret-file": "s" } },
+      "oauth-client.secret-file s",
+    ],
+  ];
+  for (const [value, field] of cases) {
+    const message = assertThrows(() => fromValue(value), UserError).message;
+    assertStringIncludes(message, `Invalid ${SOURCE}: ${field} is relative`);
+  }
+});
+
+Deno.test("HostConfig.fromValue: with a base dir, relative paths are taken from it", () => {
+  const base = resolve("base-dir");
+  const config = fromValue({
+    address: "http://a",
+    root: "../root-repo",
+    "oauth-client": { id: "c", "secret-file": "secret" },
+  }, base);
+  assertPathEquals(config.root!, resolve(base, "..", "root-repo"));
+  assertPathEquals(config.oauthClient!.secretFile, join(base, "secret"));
+});
+
+Deno.test("HostConfig.fromValue: a refusal names the given source, never host.yaml", () => {
+  const values: unknown[] = [
+    {},
+    { address: "ftp://a" },
+    { address: "http://a", listen: { host: "0.0.0.0" } },
+    { address: "http://a", extra: true },
+    { address: "http://a", root: join(STATE_DIR, "repo") },
+  ];
+  for (const value of values) {
+    const message = assertThrows(
+      () => fromValue(value as HostConfigInput),
+      UserError,
+    ).message;
+    assertStringIncludes(message, `Invalid ${SOURCE}:`);
+    assertEquals(message.includes("host.yaml"), false, message);
+  }
+});
+
+Deno.test("HostConfig.noAuthRefusal: the override hint names the config's source", () => {
+  const refusal = fromValue({ address: "http://a", "trust-proxy": true })
+    .noAuthRefusal();
+  assertStringIncludes(
+    refusal!,
+    `set allow-unauthenticated-behind-proxy: true in ${SOURCE}`,
+  );
 });

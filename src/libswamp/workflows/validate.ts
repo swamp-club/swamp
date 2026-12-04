@@ -40,6 +40,10 @@ import { WorkflowSchemaError } from "../../domain/workflows/workflow_schema_erro
 import type { YamlDefinitionRepository } from "../../infrastructure/persistence/yaml_definition_repository.ts";
 import type { ExtensionWorkflowRepository } from "../../infrastructure/persistence/extension_workflow_repository.ts";
 import { findDefinitionByIdOrName } from "../../domain/models/model_lookup.ts";
+import { routeInputsBySchema } from "../models/direct_execution.ts";
+import type { ModelDefinition } from "../../domain/models/model.ts";
+import type { Definition } from "../../domain/definitions/definition.ts";
+import { containsExpression } from "../../domain/expressions/expression_parser.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
 import { DefaultModelValidationService } from "../../domain/models/validation_service.ts";
 import {
@@ -158,9 +162,15 @@ function createModelMethodResolver(
   definitionRepo: YamlDefinitionRepository,
 ): ModelMethodResolver {
   return {
-    async resolve(modelIdOrName, methodName, modelTypeArg?) {
+    async resolve(modelIdOrName, methodName, modelTypeArg?, step?) {
       if (modelTypeArg) {
-        return resolveByType(modelTypeArg, methodName);
+        return await resolveByType(
+          definitionRepo,
+          modelTypeArg,
+          modelIdOrName,
+          methodName,
+          step,
+        );
       }
 
       const lookupResult = await findDefinitionByIdOrName(
@@ -223,12 +233,31 @@ function createModelMethodResolver(
   };
 }
 
-async function resolveByType(
+// as the direct type resolver does: a repo-local type registers without the @
+async function resolveStepType(
   typeArg: string,
-  methodName: string,
-): Promise<MethodResolution> {
+): Promise<{ type: ModelType; modelDef?: ModelDefinition }> {
   const type = ModelType.create(typeArg);
   const modelDef = await resolveModelType(type, getAutoResolver());
+  if (modelDef) return { type: modelDef.type, modelDef };
+  if (typeArg.startsWith("@")) {
+    const stripped = await resolveModelType(
+      ModelType.create(typeArg.slice(1)),
+      getAutoResolver(),
+    );
+    if (stripped) return { type: stripped.type, modelDef: stripped };
+  }
+  return { type };
+}
+
+async function resolveByType(
+  definitionRepo: YamlDefinitionRepository,
+  typeArg: string,
+  name: string,
+  methodName: string,
+  step: Parameters<ModelMethodResolver["resolve"]>[3],
+): Promise<MethodResolution> {
+  const { type, modelDef } = await resolveStepType(typeArg);
   if (!modelDef) {
     return { status: "type_unresolvable", modelType: type.normalized };
   }
@@ -240,23 +269,80 @@ async function resolveByType(
 
   // what the step supplies is what each schema fails to parse without
   const methodRequired = await requiredArgumentNames(method.arguments);
+  const reservedTagRefusal = reservedRunTagRefusal({
+    modelType: type,
+    specs: outputSpecTags(modelDef),
+  })?.text;
+
+  // a name only the run knows may be an existing instance's, so only the
+  // method's own arguments are required
+  if (containsExpression(name)) {
+    return {
+      status: "resolved",
+      requiredArgs: methodRequired,
+      reservedTagRefusal,
+      modelType: type.normalized,
+    };
+  }
+
   const globalRequired = modelDef.globalArguments
     ? await requiredArgumentNames(modelDef.globalArguments)
     : [];
-
   const requiredArgs = Array.from(
     new Set([...methodRequired, ...globalRequired]),
   );
 
+  const existing = await findDefinitionByIdOrName(definitionRepo, name);
+  if (existing && existing.type.normalized !== type.normalized) {
+    return {
+      status: "type_mismatch",
+      message: `Definition '${name}' exists with type ` +
+        `'${existing.type.normalized}' but '${typeArg}' resolves to ` +
+        `'${type.normalized}'`,
+      modelType: type.normalized,
+    };
+  }
+
   return {
     status: "resolved",
     requiredArgs,
-    reservedTagRefusal: reservedRunTagRefusal({
-      modelType: type,
-      specs: outputSpecTags(modelDef),
-    })?.text,
+    instanceProvidedArgs: existing
+      ? adoptedInstanceArgs(existing.definition, methodName, modelDef, step)
+      : undefined,
+    reservedTagRefusal,
     modelType: type.normalized,
   };
+}
+
+// follows adoptDefinition's keep-or-replace rule on authored values, not its
+// persisted forms, so a value it could match counts as replacing, never kept
+function adoptedInstanceArgs(
+  definition: Definition,
+  methodName: string,
+  modelDef: ModelDefinition,
+  step: Parameters<ModelMethodResolver["resolve"]>[3],
+): string[] {
+  const methodArgs = Object.keys(definition.getMethodArguments(methodName));
+  const stored = definition.globalArguments as Record<string, unknown>;
+  let routed: Record<string, unknown>;
+  if (step?.globalArgs !== undefined) {
+    if (step.globalArgs === "unknown") return methodArgs;
+    routed = step.globalArgs;
+  } else {
+    if (step?.inputs === "unknown") return methodArgs;
+    const result = routeInputsBySchema(
+      step?.inputs ?? {},
+      methodName,
+      modelDef,
+    );
+    if ("error" in result) return methodArgs;
+    routed = result.globalArguments;
+  }
+  const keepsStored = Object.entries(routed).every(([key, value]) =>
+    !containsExpression(JSON.stringify(value) ?? "") &&
+    JSON.stringify(stored[key]) === JSON.stringify(value)
+  );
+  return keepsStored ? [...methodArgs, ...Object.keys(stored)] : methodArgs;
 }
 
 function createSensitiveOutputVaultResolver(
@@ -345,6 +431,7 @@ export function createWorkflowValidateDeps(
             async (idOrName) =>
               await workflowRepo.findByName(idOrName) ??
                 await workflowRepo.findById(createWorkflowId(idOrName)),
+            { direct: true },
           );
           // read errors resurface in the validator's own lookup of top-level names
           await definitionRepo.primeNameHints(names).catch(() => {});

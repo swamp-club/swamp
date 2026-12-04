@@ -19,6 +19,7 @@
 
 import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
+import { waitFor } from "@swamp-club/swamp-testing";
 import {
   dataKey,
   modelIntent,
@@ -27,7 +28,9 @@ import {
 import { SERVE_NOT_LEADER_CODE } from "../src/domain/datastore_v3/serve_leader.ts";
 import {
   commandLeaseTtlKeyOf,
+  parseCommandLeaseTtl,
   serializeCommandLeaseTtl,
+  SWAMP_COMMAND_LEASE_TTL_MS,
 } from "../src/domain/datastore_v3/takeover_grace.ts";
 import {
   contextHook,
@@ -39,6 +42,7 @@ import { ServeCatchUp } from "../src/infrastructure/datastore_v3/serve_catch_up.
 import { createServeCommitSink } from "../src/infrastructure/datastore_v3/serve_commit_sink.ts";
 import {
   clearServeUnreachableLatches,
+  SERVE_DATASTORE_LOCK_GRACE_HEADER,
   ServeDatastoreClient,
 } from "../src/infrastructure/datastore_v3/serve_datastore_client.ts";
 import {
@@ -104,7 +108,10 @@ Deno.test({
         assert(grace > 0 && grace <= EARLIER_TTL_MS, `grace ${grace}ms`);
 
         const origin = new URL(server.url).origin;
-        const refusals: { retryAfter: string | null }[] = [];
+        const refusals: {
+          retryAfter: string | null;
+          graceMs: string | null;
+        }[] = [];
         const client = new ServeDatastoreClient({
           baseUrl: origin,
           token: "alice-token",
@@ -118,7 +125,10 @@ Deno.test({
               const body = await reply.clone().json();
               assertEquals(body.code, SERVE_NOT_LEADER_CODE);
               assertEquals(body.inFlight, undefined);
-              refusals.push({ retryAfter: reply.headers.get("retry-after") });
+              refusals.push({
+                retryAfter: reply.headers.get("retry-after"),
+                graceMs: reply.headers.get(SERVE_DATASTORE_LOCK_GRACE_HEADER),
+              });
             }
             return reply;
           },
@@ -142,6 +152,13 @@ Deno.test({
             ["1", "2"].includes(refusals[0].retryAfter ?? ""),
             `Retry-After ${refusals[0].retryAfter}`,
           );
+          const graceMs = Number(refusals[0].graceMs);
+          assert(
+            Number.isSafeInteger(graceMs) && graceMs > 0 &&
+              graceMs <= EARLIER_TTL_MS,
+            `grace header ${refusals[0].graceMs}`,
+          );
+          assert(refusals.length <= 2, `${refusals.length} refusals`);
           assertEquals(server.locks.takeoverGraceRemainingMs(), 0);
           assert(reply.acquired, JSON.stringify(reply));
           const lease = reply.lease;
@@ -193,8 +210,18 @@ Deno.test({
             await client.releaseLock(lease.leaseId, lifetime.signal),
             true,
           );
-          // this leader's record carries its grace; the one before it went
-          assert(shared.records.has(commandLeaseTtlKeyOf(2)));
+          // this leader's record carries its grace and, its 30 s lease ended,
+          // drops back to swamp's own TTL; the one before it went
+          const ownTtl = () => {
+            const own = shared.records.get(commandLeaseTtlKeyOf(2));
+            return own === undefined
+              ? undefined
+              : parseCommandLeaseTtl(own)?.ttlMs;
+          };
+          await waitFor(
+            () => ownTtl() === SWAMP_COMMAND_LEASE_TTL_MS,
+            "the record lowered",
+          );
           assertEquals(shared.records.has(commandLeaseTtlKeyOf(1)), false);
         } finally {
           lifetime.abort();

@@ -21,9 +21,11 @@ import { assertEquals } from "@std/assert";
 import { collect } from "../testing.ts";
 import { createLibSwampContext } from "../context.ts";
 import {
+  filterModelSearchItems,
   modelSearch,
   type ModelSearchDeps,
   type ModelSearchEvent,
+  type ModelSearchItem,
 } from "./search.ts";
 
 const DEFAULT_RESULTS = [
@@ -80,7 +82,7 @@ Deno.test("modelSearch: returns all models with no query", async () => {
   assertEquals(completed.data.results[0].type, "aws/ec2-instance");
 });
 
-Deno.test("modelSearch: passes query through in data", async () => {
+Deno.test("modelSearch: filters results by its query", async () => {
   const deps = makeDeps();
   const events = await collect<ModelSearchEvent>(
     modelSearch(createLibSwampContext(), deps, { query: "ec2" }),
@@ -92,7 +94,7 @@ Deno.test("modelSearch: passes query through in data", async () => {
     { kind: "completed" }
   >;
   assertEquals(completed.data.query, "ec2");
-  assertEquals(completed.data.results.length, 2);
+  assertEquals(completed.data.results.map((r) => r.name), ["my-ec2"]);
 });
 
 Deno.test("modelSearch: returns empty results when no models exist", async () => {
@@ -158,4 +160,206 @@ Deno.test("modelSearch: returns all when isInternalType dep is not provided", as
     { kind: "completed" }
   >;
   assertEquals(completed.data.results.length, 4);
+});
+
+function completedData(events: ModelSearchEvent[]) {
+  const completed = events.find((e) => e.kind === "completed") as Extract<
+    ModelSearchEvent,
+    { kind: "completed" }
+  >;
+  return completed.data;
+}
+
+const DESCRIBED_RESULTS: Awaited<
+  ReturnType<ModelSearchDeps["findAllGlobal"]>
+> = [
+  {
+    definition: {
+      id: "def-1",
+      name: "prod-web-1",
+      description: "Serves the storefront",
+      tags: { env: "prod", team: "Platform" },
+    },
+    type: { normalized: "@swamp/aws/ec2" },
+  },
+  {
+    definition: {
+      id: "def-2",
+      name: "prod-db",
+      tags: { env: "prod" },
+    },
+    type: { normalized: "@swamp/aws/rds" },
+  },
+  {
+    definition: { id: "def-3", name: "web-staging", tags: { env: "staging" } },
+    type: { normalized: "command/shell" },
+  },
+];
+
+async function searchNames(
+  query: string,
+  overrides: Partial<ModelSearchDeps> = {},
+): Promise<string[]> {
+  const deps = makeDeps({
+    findAllGlobal: () => Promise.resolve(DESCRIBED_RESULTS),
+    ...overrides,
+  });
+  const data = completedData(
+    await collect<ModelSearchEvent>(
+      modelSearch(createLibSwampContext(), deps, { query }),
+    ),
+  );
+  return data.results.map((r) => r.name);
+}
+
+Deno.test("modelSearch: splits the query into terms that must all match", async () => {
+  assertEquals(await searchNames("prod web"), ["prod-web-1"]);
+  assertEquals(await searchNames("web prod"), ["prod-web-1"]);
+  assertEquals(await searchNames("web"), ["prod-web-1", "web-staging"]);
+});
+
+Deno.test("modelSearch: matches descriptions and tag values", async () => {
+  assertEquals(await searchNames("storefront"), ["prod-web-1"]);
+  assertEquals(await searchNames("platform"), ["prod-web-1"]);
+  assertEquals(await searchNames("staging"), ["web-staging"]);
+});
+
+Deno.test("modelSearch: type: filters by type and every type under it", async () => {
+  assertEquals(await searchNames("type:@swamp/aws"), ["prod-web-1", "prod-db"]);
+  assertEquals(await searchNames("type:@swamp/aws/rds"), ["prod-db"]);
+  assertEquals(await searchNames("type:@swamp/aw"), []);
+});
+
+Deno.test("modelSearch: tag: filters by key, or by key and value", async () => {
+  assertEquals(await searchNames("tag:team"), ["prod-web-1"]);
+  assertEquals(await searchNames("tag:env=prod"), ["prod-web-1", "prod-db"]);
+  assertEquals(await searchNames("tag:env=prod db"), ["prod-db"]);
+});
+
+Deno.test("modelSearch: a filter prefix is not matched as literal text", async () => {
+  const deps = {
+    findAllGlobal: () =>
+      Promise.resolve([{
+        definition: { id: "def-9", name: "type:aws-notes" },
+        type: { normalized: "command/shell" },
+      }]),
+  };
+  assertEquals(await searchNames("type:aws", deps), []);
+  assertEquals(await searchNames('"type:aws"', deps), ["type:aws-notes"]);
+});
+
+Deno.test("modelSearch: workspace: matches the current repo's registered name", async () => {
+  const currentWorkspace = () =>
+    Promise.resolve({ name: "Infra", folder: "/repos/infra" });
+  assertEquals(
+    await searchNames("workspace:infra", { currentWorkspace }),
+    ["prod-web-1", "prod-db", "web-staging"],
+  );
+  assertEquals(await searchNames("workspace:other", { currentWorkspace }), []);
+});
+
+Deno.test("modelSearch: workspace: matches nothing when the repo is not registered", async () => {
+  const currentWorkspace = () => Promise.resolve(undefined);
+  assertEquals(await searchNames("workspace:infra", { currentWorkspace }), []);
+  assertEquals(await searchNames("workspace:infra"), []);
+});
+
+Deno.test("modelSearch: a failed workspace lookup reads as unregistered and never fails the search", async () => {
+  const currentWorkspace = () => Promise.reject(new Error("registry broken"));
+  assertEquals(await searchNames("web", { currentWorkspace }), [
+    "prod-web-1",
+    "web-staging",
+  ]);
+  assertEquals(await searchNames("workspace:infra", { currentWorkspace }), []);
+});
+
+Deno.test("modelSearch: results carry description, tags and the workspace name, never its folder", async () => {
+  const deps = makeDeps({
+    findAllGlobal: () => Promise.resolve(DESCRIBED_RESULTS),
+    currentWorkspace: () =>
+      Promise.resolve({ name: "infra", folder: "/repos/infra" }),
+  });
+  const data = completedData(
+    await collect<ModelSearchEvent>(
+      modelSearch(createLibSwampContext(), deps, { query: "prod-web" }),
+    ),
+  );
+  assertEquals(data.results, [{
+    id: "def-1",
+    name: "prod-web-1",
+    type: "@swamp/aws/ec2",
+    description: "Serves the storefront",
+    tags: { env: "prod", team: "Platform" },
+    workspace: "infra",
+  }]);
+});
+
+Deno.test("filterModelSearchItems: returns all items when the query is empty", () => {
+  const items: ModelSearchItem[] = [
+    { id: "id-1", name: "model-a", type: "swamp/echo" },
+    { id: "id-2", name: "model-b", type: "swamp/echo" },
+  ];
+  assertEquals(filterModelSearchItems(items, "").length, 2);
+  assertEquals(filterModelSearchItems(items, undefined).length, 2);
+});
+
+Deno.test("filterModelSearchItems: filters by name (case-insensitive)", () => {
+  const items: ModelSearchItem[] = [
+    { id: "id-1", name: "Production-Server", type: "swamp/echo" },
+    { id: "id-2", name: "staging-server", type: "swamp/echo" },
+    { id: "id-3", name: "dev-database", type: "swamp/echo" },
+  ];
+  assertEquals(
+    filterModelSearchItems(items, "SERVER").map((i) => i.name),
+    ["Production-Server", "staging-server"],
+  );
+});
+
+Deno.test("filterModelSearchItems: filters by type", () => {
+  const items: ModelSearchItem[] = [
+    { id: "id-1", name: "model-a", type: "swamp/echo" },
+    { id: "id-2", name: "model-b", type: "swamp/database" },
+  ];
+  assertEquals(
+    filterModelSearchItems(items, "database").map((i) => i.name),
+    ["model-b"],
+  );
+});
+
+Deno.test("filterModelSearchItems: filters by id", () => {
+  const items: ModelSearchItem[] = [
+    {
+      id: "550e8400-e29b-41d4-a716-446655440000",
+      name: "model-a",
+      type: "swamp/echo",
+    },
+    {
+      id: "660e8400-e29b-41d4-a716-446655440001",
+      name: "model-b",
+      type: "swamp/echo",
+    },
+  ];
+  assertEquals(
+    filterModelSearchItems(items, "550e8400").map((i) => i.name),
+    ["model-a"],
+  );
+});
+
+Deno.test("filterModelSearchItems: returns an empty list when nothing matches", () => {
+  const items: ModelSearchItem[] = [
+    { id: "id-1", name: "model-a", type: "swamp/echo" },
+  ];
+  assertEquals(filterModelSearchItems(items, "nonexistent"), []);
+  assertEquals(filterModelSearchItems([], "anything"), []);
+});
+
+Deno.test("filterModelSearchItems: a workspace filter holds for an item carrying that workspace", () => {
+  const items: ModelSearchItem[] = [
+    { id: "id-1", name: "model-a", type: "swamp/echo", workspace: "infra" },
+    { id: "id-2", name: "model-b", type: "swamp/echo" },
+  ];
+  assertEquals(
+    filterModelSearchItems(items, "workspace:INFRA").map((i) => i.name),
+    ["model-a"],
+  );
 });

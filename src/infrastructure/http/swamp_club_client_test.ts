@@ -167,6 +167,69 @@ Deno.test("SwampClubClient - signIn throws UserError on 401", async () => {
   }
 });
 
+for (
+  const [label, body] of [
+    ["bare", { twoFactorRedirect: true }],
+    ["with methods", { twoFactorRedirect: true, twoFactorMethods: ["totp"] }],
+  ] as const
+) {
+  Deno.test(`SwampClubClient - signIn refuses a two-factor challenge (${label}) with guidance`, async () => {
+    const mock = startMockServer((_req) => Response.json(body));
+    try {
+      const client = new SwampClubClient(`http://localhost:${mock.port}`);
+      const err = await assertRejects(
+        () => client.signIn("alice", "pw"),
+        UserError,
+        "two-factor authentication on",
+      );
+      assertStringIncludes(err.message, "browser");
+      assertStringIncludes(err.message, "SWAMP_API_KEY");
+    } finally {
+      await mock.shutdown();
+    }
+  });
+}
+
+for (
+  const [label, body] of [
+    ["no token", { user: { username: "alice" }, secret: "s3cr3t-body" }],
+    ["an empty token", { token: "", user: {}, secret: "s3cr3t-body" }],
+    ["no user", { token: "t", secret: "s3cr3t-body" }],
+    ["not JSON", "s3cr3t-body"],
+  ] as const
+) {
+  Deno.test(`SwampClubClient - signIn refuses a 200 with ${label} without echoing the body`, async () => {
+    const mock = startMockServer((_req) =>
+      typeof body === "string" ? new Response(body) : Response.json(body)
+    );
+    try {
+      const client = new SwampClubClient(`http://localhost:${mock.port}`);
+      const err = await assertRejects(
+        () => client.signIn("alice", "pw"),
+        UserError,
+        "Sign-in failed (HTTP 200)",
+      );
+      assertEquals(err.message.includes("s3cr3t-body"), false);
+    } finally {
+      await mock.shutdown();
+    }
+  });
+}
+
+Deno.test("SwampClubClient - signIn accepts a session whose user has no username", async () => {
+  const mock = startMockServer((_req) =>
+    Response.json({ token: "session-token-abc", user: { id: "u1" } })
+  );
+  try {
+    const client = new SwampClubClient(`http://localhost:${mock.port}`);
+    const result = await client.signIn("alice@example.com", "pw");
+    assertEquals(result.token, "session-token-abc");
+    assertEquals(result.user.username, undefined);
+  } finally {
+    await mock.shutdown();
+  }
+});
+
 Deno.test("SwampClubClient - createApiKey returns id and key", async () => {
   const mock = startMockServer((_req) =>
     Response.json({ id: "key-1", key: "swamp_abc123" })

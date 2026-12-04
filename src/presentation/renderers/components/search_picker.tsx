@@ -45,6 +45,8 @@ export interface SearchPickerProps<T, D = T> {
   items: T[];
   initialQuery: string;
   selector: (item: T) => string;
+  /** replaces the fuzzy match over `selector`; returns the rows in order */
+  match?: (items: T[], query: string) => T[];
   renderResultLine: (item: T) => React.ReactElement;
   renderPreview: (
     item: T,
@@ -77,6 +79,7 @@ export function SearchPicker<T, D = T>(
     items,
     initialQuery,
     selector,
+    match,
     renderResultLine,
     renderPreview,
     renderScrollback,
@@ -105,7 +108,10 @@ export function SearchPicker<T, D = T>(
     return new FzfCtor(items, { selector });
   }, [items, selector]);
 
-  const results: FzfResultItem<T>[] = fzf.find(query);
+  const results: T[] = useMemo(
+    () => match ? match(items, query) : fzf.find(query).map((r) => r.item),
+    [fzf, match, items, query],
+  );
 
   const {
     selectedIndex,
@@ -115,7 +121,7 @@ export function SearchPicker<T, D = T>(
   } = useScrollableList(results, layout.resultsHeight, [query], initialIndex);
 
   const highlightedItem = results.length > 0 && selectedIndex < results.length
-    ? results[selectedIndex].item
+    ? results[selectedIndex]
     : undefined;
 
   const { detail } = usePreviewFetch(
@@ -159,7 +165,7 @@ export function SearchPicker<T, D = T>(
     (action?: string) => {
       const { results, selectedIndex, detail } = latest.current;
       if (results.length > 0 && selectedIndex < results.length) {
-        const selected = results[selectedIndex].item;
+        const selected = results[selectedIndex];
         const scrollbackText = renderScrollback(selected, detail);
         exit();
         onSelect(selected, scrollbackText, action);
@@ -252,7 +258,7 @@ export function SearchPicker<T, D = T>(
     )
     : (
       <ResultsList
-        visibleItems={visibleResults.map((r) => r.item)}
+        visibleItems={visibleResults}
         selectedIndex={selectedIndex}
         scrollMetrics={scrollMetrics}
         renderLine={renderResultLine}
@@ -410,6 +416,7 @@ export async function renderInteractivePicker<T, D = T>(
     emptyHint?: (query: string) => React.ReactElement | undefined;
     actions?: ActionDef[];
     initialIndex?: number;
+    match?: (items: T[], query: string) => T[];
   },
 ): Promise<PickerResult<T> | undefined> {
   let pendingScrollback: string | undefined;
@@ -428,6 +435,7 @@ export async function renderInteractivePicker<T, D = T>(
         items={items}
         initialQuery={initialQuery}
         selector={selector}
+        match={options?.match}
         renderResultLine={renderResultLine}
         renderPreview={renderPreview}
         renderScrollback={renderScrollback}

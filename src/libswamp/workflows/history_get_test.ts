@@ -1138,6 +1138,7 @@ function fanOutRun(options: { evaluated?: boolean } = {}): {
           decidedAt: "2026-01-01T00:00:30.000Z",
           decidedBy: "user-1",
           decidedByUsername: "ops",
+          reason: "canary looked fine",
         },
       },
       {
@@ -1223,6 +1224,7 @@ Deno.test("workflowHistoryGet: a fan-out job shows its plan, lanes, halt and gat
   assertEquals(fanOut.gates.length, 1);
   assertEquals(fanOut.gates[0].status, "approved");
   assertEquals(fanOut.gates[0].approval?.approvedByUsername, "ops");
+  assertEquals(fanOut.gates[0].approval?.reason, "canary looked fine");
   assertEquals(JSON.stringify(completed.data).includes("uuid-"), false);
 });
 

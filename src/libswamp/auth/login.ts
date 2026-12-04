@@ -122,7 +122,7 @@ export interface AuthLoginDeps {
     serverUrl: string,
     username: string,
     password: string,
-  ) => Promise<{ token: string; username: string }>;
+  ) => Promise<{ token: string; username?: string }>;
   readCredentials: (prefilled?: {
     username?: string;
     password?: string;

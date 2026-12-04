@@ -331,6 +331,7 @@ async function hostRoot(
   }
   const plan = await planRootWorkspace({
     stateDir: config.stateDir,
+    configSource: config.source,
     store: hostWorkspaceStore({ dataDir, configDir }),
     location: rootWorkspaceLocation({
       dataDir,

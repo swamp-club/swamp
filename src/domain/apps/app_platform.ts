@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { z } from "zod";
-import type { AppReadCapability } from "@swamp-club/app-sdk/capabilities";
+import type { AppCapability } from "@swamp-club/app-sdk/capabilities";
 
 /** Where serve answers for the app platform: `/app-platform/<major>/<file>`. */
 export const APP_PLATFORM_PATH = "/app-platform";
@@ -100,7 +100,7 @@ export function platformRefusal(
 
 /** The platform each capability arrived in. */
 export const CAPABILITY_PLATFORM: Readonly<
-  Record<AppReadCapability, PlatformRequirement>
+  Record<AppCapability, PlatformRequirement>
 > = {
   "runs:read": { major: 1, minor: 0 },
   "data:read": { major: 1, minor: 0 },
@@ -108,6 +108,7 @@ export const CAPABILITY_PLATFORM: Readonly<
   "health:read": { major: 1, minor: 0 },
   "workers:read": { major: 1, minor: 0 },
   "federation:read": { major: 1, minor: 6 },
+  "microphone": { major: 1, minor: 7 },
 };
 
 function covers(
@@ -125,7 +126,7 @@ export function declaredPlatformProblem(app: {
 }): string | null {
   for (const capability of app.capabilities) {
     const needed = Object.hasOwn(CAPABILITY_PLATFORM, capability)
-      ? CAPABILITY_PLATFORM[capability as AppReadCapability]
+      ? CAPABILITY_PLATFORM[capability as AppCapability]
       : undefined;
     if (needed !== undefined && !covers(app.platform, needed)) {
       const version = formatRequirement(needed);

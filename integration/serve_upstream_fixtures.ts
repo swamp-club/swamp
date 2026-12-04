@@ -24,7 +24,7 @@
  */
 
 import { join } from "@std/path";
-import { waitFor } from "@swamp-club/swamp-testing";
+import { waitFor, withMockedFetch } from "@swamp-club/swamp-testing";
 import { VERSION } from "../src/infrastructure/runtime/build_info.ts";
 import {
   resetServeUpstreamCommandPath,
@@ -99,6 +99,11 @@ export interface Serve {
     dataId: string,
     count: number,
   ): Promise<{ versions: readonly number[]; errors: readonly string[] }>;
+  /**
+   * serve's versionLimits retention pass; `backlog` is the commits serve's
+   * read model replayed after it, which the next commit's reply would pay
+   */
+  retain(): Promise<{ removed: number; backlog: number }>;
   runWorkflow(
     workflowName: string,
     initiatedBy: string,
@@ -212,11 +217,13 @@ async function startServe(options: ServeOptions): Promise<Serve> {
   let ranReply:
     | { statuses: readonly string[]; errors: readonly string[] }
     | undefined;
+  let retained: { removed: number; backlog: number } | undefined;
   const onMessage = (message: ServeWorkerMessage) => {
     if (message.kind === "ready") ready = message;
     else if (message.kind === "failed") failed = message.error;
     else if (message.kind === "stopped") stopped = true;
     else if (message.kind === "wrote") wroteReply = message;
+    else if (message.kind === "retained") retained = message;
     else if (message.kind === "ran-workflow") ranReply = message;
     else if (message.kind === "compacted") compactedPoint = message.point;
     else if (message.kind === "granted") granted = true;
@@ -386,6 +393,17 @@ async function startServe(options: ServeOptions): Promise<Serve> {
       );
       if (wroteReply === undefined) throw new Error(`serve failed: ${failed}`);
       return wroteReply;
+    },
+    async retain() {
+      retained = undefined;
+      worker.postMessage({ kind: "retain" } satisfies ServeWorkerRequest);
+      await waitFor(
+        () => retained !== undefined || failed !== undefined,
+        "serve's retention pass",
+        { timeoutMs: 120_000 },
+      );
+      if (retained === undefined) throw new Error(`serve failed: ${failed}`);
+      return retained;
     },
     async runWorkflow(workflowName, initiatedBy, barrier) {
       ranReply = undefined;
@@ -734,4 +752,28 @@ export function startProxy(
     requests,
     close: () => server.shutdown(),
   };
+}
+
+/**
+ * a stopped serve's port can be bound again by another test before this one
+ * is done, so the address is refused at fetch for as long as `fn` runs, with
+ * the error Deno's fetch gives a refused connect; other origins go through
+ */
+export async function refuseServe<T>(
+  origin: string,
+  fn: () => Promise<T>,
+): Promise<{ result: T; refused: number }> {
+  const realFetch = globalThis.fetch;
+  let refused = 0;
+  const { result } = await withMockedFetch((request) => {
+    if (new URL(request.url).origin !== origin) return realFetch(request);
+    refused++;
+    throw new TypeError("fetch failed", {
+      cause: new Error(
+        `error sending request for url (${request.url}): client error ` +
+          `(Connect): tcp connect error: Connection refused`,
+      ),
+    });
+  }, fn);
+  return { result, refused };
 }

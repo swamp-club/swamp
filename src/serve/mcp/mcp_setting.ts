@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { McpOAuthClientPolicy } from "../../domain/access/mcp_oauth_client_policy.ts";
+import { isLoopbackHost } from "../../domain/serve/loopback.ts";
 
 export const MCP_REFUSED_WITHOUT_AUTH =
   "MCP is refused with --auth-mode none, which checks no token; set --auth-mode token or oauth, or turn mcp off";
@@ -37,9 +38,14 @@ export function mcpOAuthHostWarning(options: {
   readonly mcp: boolean;
   readonly authMode: string;
   readonly trustedHosts?: string;
+  readonly bindHost: string;
+  readonly trustProxy: boolean;
 }): string | null {
   if (!options.mcp || options.authMode !== "oauth") return null;
   if ((options.trustedHosts ?? "").trim() !== "") return null;
+  // as serveBaseOf: a loopback Host names the issuer on a loopback bind, but a
+  // trusted proxy names it through X-Forwarded-Host, which must be trusted
+  if (isLoopbackHost(options.bindHost) && !options.trustProxy) return null;
   return MCP_OAUTH_HOST_WARNING;
 }
 

@@ -45,6 +45,20 @@ export const DEFAULT_CHUNK_GRACE_MS = 24 * 60 * 60 * 1000;
 export const CHUNK_COLLECTION_BATCH = 256;
 
 /**
+ * a batch stops taking candidates once its storage calls have run this long,
+ * so a writer that waits on the batch waits about this long
+ */
+export const SWEEP_BATCH_BUDGET_MS = 1_000;
+
+export interface SweepBatchStats {
+  readonly storageCalls: number;
+  readonly deleted: number;
+  readonly durationMs: number;
+  /** candidates left for the next batch because the budget ran out */
+  readonly carried: number;
+}
+
+/**
  * a candidate is read before it is deleted so it can be put back; past this
  * budget candidates are kept for the next sweep
  */
@@ -90,6 +104,10 @@ export interface SweepMonitor {
    * was prepared is back or absent and the writer's check stores it
    */
   batch?(run: () => Promise<void>): Promise<void>;
+  /** what the batch just run did */
+  batchDone?(stats: SweepBatchStats): void;
+  /** between batches, so a writer waiting on a polled section takes it first */
+  betweenBatches?(): Promise<void>;
 }
 
 export interface ChunkCollectorOptions {
@@ -200,6 +218,7 @@ export class ChunkCollector {
     const damagedInSweep: string[] = [];
     let batch: string[] = [];
 
+    let storageCalls = 0;
     const settle = async (held: { sha256: string; bytes: Uint8Array }[]) => {
       if (held.length === 0) return;
       // Every chunk a delete was started for, so the re-check covers it even
@@ -212,6 +231,7 @@ export class ChunkCollector {
         for (const chunk of held) {
           signal.throwIfAborted();
           started.push(chunk);
+          storageCalls++;
           await this.#storage.delete(ns, chunk.sha256, signal);
         }
       } finally {
@@ -228,18 +248,24 @@ export class ChunkCollector {
       }
     };
 
+    // a batch cut by its budget leaves the rest for the next, which checks
+    // their references again
     const flush = async () => {
-      if (batch.length === 0) return;
-      await this.#sweep?.heartbeat();
-      if (this.#sweep?.batch !== undefined) {
-        await this.#sweep.batch(sweepBatch);
-      } else {
-        await sweepBatch();
+      while (batch.length > 0) {
+        await this.#sweep?.heartbeat();
+        if (this.#sweep?.batch !== undefined) {
+          await this.#sweep.batch(sweepBatch);
+        } else {
+          await sweepBatch();
+        }
+        if (batch.length > 0) await this.#sweep?.betweenBatches?.();
       }
-      batch = [];
     };
 
     const sweepBatch = async () => {
+      const started = this.#clock().getTime();
+      const callsBefore = storageCalls;
+      const deletedBefore = deleted;
       const names = await this.#commitStore.referencedChunks(
         namespace,
         batch,
@@ -247,7 +273,17 @@ export class ChunkCollector {
       );
       let held: { sha256: string; bytes: Uint8Array }[] = [];
       let heldBytes = 0;
+      let taken = 0;
       for (const sha256 of batch) {
+        // at least one, so every batch moves the sweep on; the reads stop at
+        // half the budget, as each read's delete costs about the same
+        if (
+          taken > 0 &&
+          this.#clock().getTime() - started >= SWEEP_BATCH_BUDGET_MS / 2
+        ) {
+          break;
+        }
+        taken++;
         if (names.has(sha256)) {
           referenced++;
           continue;
@@ -257,6 +293,7 @@ export class ChunkCollector {
           continue;
         }
         signal.throwIfAborted();
+        storageCalls++;
         const bytes = await this.#storage.get(ns, sha256, signal);
         if (bytes === null) continue;
         readBudget -= bytes.length;
@@ -274,6 +311,7 @@ export class ChunkCollector {
             );
             if (outcome !== "restored") damagedInSweep.push(sha256);
           } else {
+            storageCalls++;
             await this.#storage.delete(ns, sha256, signal);
             damagedInSweep.push(sha256);
           }
@@ -288,6 +326,13 @@ export class ChunkCollector {
         }
       }
       await settle(held);
+      batch = batch.slice(taken);
+      this.#sweep?.batchDone?.({
+        storageCalls: storageCalls - callsBefore,
+        deleted: deleted - deletedBefore,
+        durationMs: this.#clock().getTime() - started,
+        carried: batch.length,
+      });
     };
 
     for await (const chunk of this.#storage.list(ns, signal)) {

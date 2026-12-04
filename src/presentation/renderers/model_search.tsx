@@ -20,12 +20,22 @@
 // deno-lint-ignore verbatim-module-syntax
 import React from "react";
 import { Box, Text } from "ink";
+import { Fzf, type FzfResultItem } from "fzf";
+import { dim, yellow } from "@std/fmt/colors";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import type { ModelGetData } from "../../libswamp/models/get.ts";
 import type { ModelTypeDetail } from "../../libswamp/models/type_detail.ts";
 import type {
-  ModelSearchEvent,
-  ModelSearchItem,
+  CrossWorkspaceBehaviorResult,
+  CrossWorkspaceSearchData,
+  CrossWorkspaceSearchEvent,
+  CrossWorkspaceSkipped,
+} from "../../libswamp/workspace/cross_workspace_search.ts";
+import { writeOutput } from "../../infrastructure/logging/logger.ts";
+import {
+  filterModelSearchItems,
+  type ModelSearchEvent,
+  type ModelSearchItem,
 } from "../../libswamp/models/search.ts";
 import type {
   SearchRenderer,
@@ -36,6 +46,11 @@ import type { OutputMode } from "../output/output.ts";
 import { UserError } from "../../domain/errors.ts";
 import { escapeControlCharacters as esc } from "../../domain/control_characters.ts";
 import { carryModelWording } from "../../domain/behavior_wording.ts";
+import {
+  parseBehaviorQuery,
+  printBehaviorQuery,
+} from "../../domain/models/behavior_query.ts";
+import { matchBehavior } from "../../domain/models/behavior_match.ts";
 import {
   type PickerResult,
   renderInteractivePicker,
@@ -53,20 +68,6 @@ import {
 
 const INDENT_2 = "  ";
 const INDENT_4 = "    ";
-
-export function filterModels(
-  models: ModelSearchItem[],
-  query: string,
-): ModelSearchItem[] {
-  if (!query) return models;
-  const lowerQuery = query.toLowerCase();
-  return models.filter(
-    (m) =>
-      m.name.toLowerCase().includes(lowerQuery) ||
-      m.type.toLowerCase().includes(lowerQuery) ||
-      m.id.toLowerCase().includes(lowerQuery),
-  );
-}
 
 export type ModelPreviewFetcher = (
   item: ModelSearchItem,
@@ -90,6 +91,43 @@ export type ModelSearchRenderer = SearchRenderer<
   ModelSearchItem
 >;
 
+export interface ModelSearchRendererOptions extends SearchRendererOptions {
+  /** the picker's starting input, for results not already filtered by it */
+  pickerQuery?: string;
+}
+
+const FzfOf = Fzf as unknown as new <T>(
+  items: readonly T[],
+  options: { selector: (item: T) => string },
+) => { find(query: string): FzfResultItem<T>[] };
+
+function modelPickerLabel(item: ModelSearchItem): string {
+  return `${item.name} ${item.type} ${item.id}`;
+}
+
+/**
+ * The picker's match: filters always hold, word matches come first, then fuzzy
+ * matches over name, type and id, so a typo still finds its behavior.
+ */
+export function matchModelPickerItems(
+  items: readonly ModelSearchItem[],
+  queryText: string,
+): ModelSearchItem[] {
+  const query = parseBehaviorQuery(queryText);
+  const candidates = filterModelSearchItems(
+    items,
+    printBehaviorQuery({ ...query, terms: [] }),
+  );
+  if (query.terms.length === 0) return candidates;
+  const words = filterModelSearchItems(candidates, queryText);
+  const matched = new Set(words);
+  const fuzzy = new FzfOf(
+    candidates.filter((item) => !matched.has(item)),
+    { selector: modelPickerLabel },
+  ).find(query.terms.join(" ")).map((r) => r.item);
+  return [...words, ...fuzzy];
+}
+
 class JsonModelSearchRenderer implements ModelSearchRenderer {
   private _selected: ModelSearchItem | undefined;
   private readonly fetchTypeDetail: ModelTypeDetailFetcher | undefined;
@@ -106,7 +144,7 @@ class JsonModelSearchRenderer implements ModelSearchRenderer {
     return {
       resolving: () => {},
       completed: async (e) => {
-        const filtered = filterModels(e.data.results, e.data.query);
+        const filtered = filterModelSearchItems(e.data.results, e.data.query);
 
         if (!this.fetchTypeDetail) {
           console.log(
@@ -150,13 +188,16 @@ class InkModelSearchRenderer implements ModelSearchRenderer {
   private _selected: ModelSearchItem | undefined;
   private readonly fetchPreview: ModelPreviewFetcher | undefined;
   private readonly surface: CommandSurface;
+  private readonly pickerQuery: string | undefined;
 
   constructor(
     fetchPreview: ModelPreviewFetcher | undefined,
     surface: CommandSurface,
+    pickerQuery: string | undefined,
   ) {
     this.fetchPreview = fetchPreview;
     this.surface = surface;
+    this.pickerQuery = pickerQuery;
   }
 
   selectedItem(): ModelSearchItem | undefined {
@@ -173,8 +214,8 @@ class InkModelSearchRenderer implements ModelSearchRenderer {
           ModelGetData
         >(
           e.data.results,
-          e.data.query,
-          (item) => `${item.name} ${item.type} ${item.id}`,
+          this.pickerQuery ?? e.data.query,
+          modelPickerLabel,
           renderModelResultLine,
           renderModelPreview,
           renderModelScrollback,
@@ -183,6 +224,7 @@ class InkModelSearchRenderer implements ModelSearchRenderer {
             fetchPreview: this.fetchPreview,
             previewKeyFn: (item) => item.id,
             commandName: labels.commandName,
+            match: matchModelPickerItems,
           },
         );
         if (result) {
@@ -214,7 +256,7 @@ export function createModelSearchRenderer(
   mode: OutputMode,
   fetchers: ModelSearchFetchers = {},
   surface: CommandSurface = DEFAULT_COMMAND_SURFACE,
-  options: SearchRendererOptions = {},
+  options: ModelSearchRendererOptions = {},
 ): ModelSearchRenderer {
   switch (mode) {
     case "json":
@@ -223,13 +265,17 @@ export function createModelSearchRenderer(
       if (options.interactive === false) {
         return createSearchListRenderer<ModelSearchEvent, ModelSearchItem>({
           itemLabel: modelSearchPickerLabels(surface).itemLabel,
-          items: (e) => filterModels(e.data.results, e.data.query),
+          items: (e) => filterModelSearchItems(e.data.results, e.data.query),
           renderEntry: (item) => renderModelScrollback(item, undefined),
           toError: (error) =>
             carryModelWording(error, new UserError(error.message)),
         });
       }
-      return new InkModelSearchRenderer(fetchers.preview, surface);
+      return new InkModelSearchRenderer(
+        fetchers.preview,
+        surface,
+        options.pickerQuery,
+      );
   }
 }
 
@@ -358,6 +404,360 @@ function renderModelScrollback(
   }
 
   return lines.join("\n");
+}
+
+/** synchronous, so a result is never resolved through the current repo's extensions */
+export type BuiltInTypeDetailFetcher = (
+  type: string,
+) => ModelTypeDetail | undefined;
+
+export interface CrossWorkspaceSearchFetchers {
+  builtInTypeDetail?: BuiltInTypeDetailFetcher;
+}
+
+export type CrossWorkspaceSearchRenderer = SearchRenderer<
+  CrossWorkspaceSearchEvent,
+  CrossWorkspaceBehaviorResult
+>;
+
+// two checkouts of one repo share definition ids
+export function crossWorkspaceResultKey(
+  item: CrossWorkspaceBehaviorResult,
+): string {
+  return `${item.workspace.name}\u0000${item.id}`;
+}
+
+function crossWorkspacePickerLabel(item: CrossWorkspaceBehaviorResult): string {
+  return `${item.workspace.name} ${item.name} ${item.type} ${item.id}`;
+}
+
+/**
+ * Word matches keep the results' workspace grouping; fuzzy matches follow,
+ * and filters hold for both.
+ */
+export function matchCrossWorkspacePickerItems(
+  items: readonly CrossWorkspaceBehaviorResult[],
+  queryText: string,
+): CrossWorkspaceBehaviorResult[] {
+  const query = parseBehaviorQuery(queryText);
+  const filtersOnly = { ...query, terms: [] };
+  const candidates = items.filter((item) => matchBehavior(filtersOnly, item));
+  if (query.terms.length === 0) return candidates;
+  const words = candidates.filter((item) => matchBehavior(query, item));
+  const matched = new Set(words);
+  const fuzzy = new FzfOf(
+    candidates.filter((item) => !matched.has(item)),
+    { selector: crossWorkspacePickerLabel },
+  ).find(query.terms.join(" ")).map((r) => r.item);
+  return [...words, ...fuzzy];
+}
+
+export function crossWorkspaceSearchJson(
+  data: CrossWorkspaceSearchData,
+  builtInTypeDetail?: BuiltInTypeDetailFetcher,
+): Record<string, unknown> {
+  return {
+    query: data.query,
+    results: data.results.map((r) => {
+      const detail = builtInTypeDetail?.(r.type);
+      return {
+        workspace: r.workspace.name,
+        folder: r.workspace.folder,
+        trusted: r.trusted,
+        id: r.id,
+        name: r.name,
+        type: r.type,
+        ...(r.typeVersion !== undefined ? { typeVersion: r.typeVersion } : {}),
+        ...(r.description !== undefined ? { description: r.description } : {}),
+        tags: Object.fromEntries(Object.entries(r.tags)),
+        methodOverrides: [...r.methodOverrides],
+        ...(detail?.methods !== undefined ? { methods: detail.methods } : {}),
+        ...(detail?.globalArgumentsSchema !== undefined
+          ? { globalArgumentsSchema: detail.globalArgumentsSchema }
+          : {}),
+      };
+    }),
+    scanned: data.scanned.map((s) => ({
+      workspace: s.workspace,
+      brokenFiles: s.brokenFiles,
+      matched: s.matched,
+    })),
+    skipped: data.skipped.map((s) => ({
+      workspace: s.workspace,
+      reason: s.reason,
+      ...(s.limit !== undefined
+        ? { limit: { name: s.limit.name, value: s.limit.value } }
+        : {}),
+    })),
+  };
+}
+
+function skipReasonText(skip: CrossWorkspaceSkipped): string {
+  switch (skip.reason) {
+    case "missing":
+      return "folder not found";
+    case "not_a_repo":
+      return "not a swamp repo";
+    case "managed_config":
+      return "uses a managed datastore config (not searched yet)";
+    case "unreadable":
+      return "folder could not be read";
+    case "too_large":
+      return skip.limit !== undefined
+        ? `over the ${skip.limit.name} scan limit (${skip.limit.value})`
+        : "over a scan limit";
+    case "timed_out":
+      return "scan timed out";
+  }
+}
+
+/** what the picker cannot show: workspaces left out and files it could not read */
+export function crossWorkspaceSearchFooter(
+  data: CrossWorkspaceSearchData,
+): string[] {
+  const lines: string[] = [];
+  if (data.skipped.length > 0) {
+    lines.push(yellow("Skipped workspaces:"));
+    for (const skip of data.skipped) {
+      lines.push(`${INDENT_2}${esc(skip.workspace)}: ${skipReasonText(skip)}`);
+    }
+  }
+  const broken = data.scanned.filter((s) => s.brokenFiles > 0);
+  if (broken.length > 0) {
+    lines.push(yellow("Unreadable definition files:"));
+    for (const s of broken) {
+      lines.push(`${INDENT_2}${esc(s.workspace)}: ${s.brokenFiles}`);
+    }
+  }
+  return lines;
+}
+
+function formatTags(tags: Readonly<Record<string, string>>): string {
+  return Object.entries(tags).map(([k, v]) => `${esc(k)}=${esc(v)}`).join(
+    ", ",
+  );
+}
+
+const UNTRUSTED_MARKER = "untrusted";
+
+export function renderCrossWorkspaceResultLine(
+  item: CrossWorkspaceBehaviorResult,
+  workspaceWidth: number,
+  trustColumn = false,
+): React.ReactElement {
+  // the picker truncates rows at the end, so the marker sits before the name
+  const markerCell = !item.trusted
+    ? <Text color="yellow">{`${UNTRUSTED_MARKER} `}</Text>
+    : trustColumn
+    ? " ".repeat(UNTRUSTED_MARKER.length + 1)
+    : null;
+  return (
+    <Text>
+      <Text dimColor>{esc(item.workspace.name).padEnd(workspaceWidth)}</Text>
+      {" "}
+      {markerCell}
+      {esc(item.name)} <Text dimColor>({esc(item.type)})</Text>
+    </Text>
+  );
+}
+
+export function renderCrossWorkspacePreview(
+  item: CrossWorkspaceBehaviorResult,
+  builtInTypeDetail: BuiltInTypeDetailFetcher | undefined,
+  width: number,
+): React.ReactElement {
+  const innerWidth = Math.max(10, width - 1);
+  const tags = formatTags(item.tags);
+  const methods = builtInTypeDetail?.(item.type)?.methods ?? [];
+  return (
+    <Box flexDirection="column" marginLeft={1} width={innerWidth}>
+      <Text bold wrap="truncate-end">{esc(item.name)}</Text>
+      <Text dimColor wrap="truncate-end">
+        workspace: {esc(item.workspace.name)}
+        {item.trusted ? "" : " (untrusted)"}
+      </Text>
+      <Text dimColor wrap="truncate-end">
+        folder: {esc(item.workspace.folder)}
+      </Text>
+      <Text dimColor wrap="truncate-end">type: {esc(item.type)}</Text>
+      {item.typeVersion !== undefined
+        ? (
+          <Text dimColor wrap="truncate-end">
+            version: {esc(item.typeVersion)}
+          </Text>
+        )
+        : null}
+      {item.description !== undefined
+        ? <Text wrap="wrap">{esc(item.description)}</Text>
+        : null}
+      {tags ? <Text dimColor wrap="truncate-end">tags: {tags}</Text> : null}
+      {item.methodOverrides.length > 0
+        ? (
+          <Text dimColor wrap="truncate-end">
+            overrides: {item.methodOverrides.map(esc).join(", ")}
+          </Text>
+        )
+        : null}
+      {methods.length > 0 ? <Text /> : null}
+      {methods.length > 0
+        ? <Text color="cyan" bold wrap="truncate-end">Methods:</Text>
+        : null}
+      {methods.map((method) => (
+        <Text key={`m-${method.name}`} wrap="truncate-end">
+          {INDENT_2}
+          <Text color="cyan" bold>{esc(method.name)}</Text>
+          <Text dimColor>- {esc(method.description)}</Text>
+        </Text>
+      ))}
+    </Box>
+  );
+}
+
+export function renderCrossWorkspaceScrollback(
+  item: CrossWorkspaceBehaviorResult,
+  builtInTypeDetail?: BuiltInTypeDetailFetcher,
+): string {
+  const lines = [
+    `${esc(item.name)} (${esc(item.type)})`,
+    `${INDENT_2}id: ${esc(item.id)}`,
+    `${INDENT_2}workspace: ${esc(item.workspace.name)}${
+      item.trusted ? "" : " (untrusted)"
+    }`,
+    `${INDENT_2}folder: ${esc(item.workspace.folder)}`,
+  ];
+  if (item.description !== undefined) {
+    lines.push(`${INDENT_2}${esc(item.description)}`);
+  }
+  const tags = formatTags(item.tags);
+  if (tags) lines.push(`${INDENT_2}tags: ${tags}`);
+  const methods = builtInTypeDetail?.(item.type)?.methods ?? [];
+  if (methods.length > 0) {
+    lines.push(
+      `${INDENT_2}methods: ${methods.map((m) => esc(m.name)).join(", ")}`,
+    );
+  }
+  return lines.join("\n");
+}
+
+class JsonCrossWorkspaceSearchRenderer implements CrossWorkspaceSearchRenderer {
+  constructor(
+    private readonly builtInTypeDetail: BuiltInTypeDetailFetcher | undefined,
+  ) {}
+
+  selectedItem(): CrossWorkspaceBehaviorResult | undefined {
+    return undefined;
+  }
+
+  handlers(): EventHandlers<CrossWorkspaceSearchEvent> {
+    return {
+      workspace_scanned: () => {},
+      workspace_skipped: () => {},
+      completed: (e) => {
+        console.log(
+          JSON.stringify(
+            crossWorkspaceSearchJson(e.data, this.builtInTypeDetail),
+            null,
+            2,
+          ),
+        );
+      },
+      error: (e) => {
+        throw carryModelWording(e.error, new UserError(e.error.message));
+      },
+    };
+  }
+}
+
+class InkCrossWorkspaceSearchRenderer implements CrossWorkspaceSearchRenderer {
+  private _selected: CrossWorkspaceBehaviorResult | undefined;
+
+  constructor(
+    private readonly builtInTypeDetail: BuiltInTypeDetailFetcher | undefined,
+    private readonly surface: CommandSurface,
+    private readonly pickerQuery: string | undefined,
+  ) {}
+
+  selectedItem(): CrossWorkspaceBehaviorResult | undefined {
+    return this._selected;
+  }
+
+  handlers(): EventHandlers<CrossWorkspaceSearchEvent> {
+    return {
+      workspace_scanned: () => {},
+      workspace_skipped: () => {},
+      completed: async (e) => {
+        const labels = modelSearchPickerLabels(this.surface);
+        const workspaceWidth = e.data.results.reduce(
+          (width, r) => Math.max(width, esc(r.workspace.name).length),
+          0,
+        );
+        // picker mode sends an empty query, so the workspace: filter drops
+        // nothing and only an empty registry gets here
+        if (e.data.scanned.length === 0 && e.data.skipped.length === 0) {
+          writeOutput(yellow(`No workspace is registered`));
+          writeOutput(
+            dim(
+              "Register an existing repo with 'swamp workspace import <path>', or make one with 'swamp workspace create <name>'.",
+            ),
+          );
+          return;
+        }
+        if (e.data.scanned.length === 0) {
+          writeOutput(yellow(`No workspace could be searched`));
+          for (const line of crossWorkspaceSearchFooter(e.data)) {
+            writeOutput(line);
+          }
+          return;
+        }
+        const trustColumn = e.data.results.some((r) => !r.trusted);
+        const result = await renderInteractivePicker<
+          CrossWorkspaceBehaviorResult,
+          undefined
+        >(
+          [...e.data.results],
+          this.pickerQuery ?? e.data.query,
+          crossWorkspacePickerLabel,
+          (item) =>
+            renderCrossWorkspaceResultLine(item, workspaceWidth, trustColumn),
+          (item, _detail, width) =>
+            renderCrossWorkspacePreview(item, this.builtInTypeDetail, width),
+          (item) =>
+            renderCrossWorkspaceScrollback(item, this.builtInTypeDetail),
+          labels.itemLabel,
+          {
+            previewKeyFn: crossWorkspaceResultKey,
+            commandName: labels.commandName,
+            match: matchCrossWorkspacePickerItems,
+          },
+        );
+        if (result) this._selected = result.item;
+        for (const line of crossWorkspaceSearchFooter(e.data)) {
+          writeOutput(line);
+        }
+      },
+      error: (e) => {
+        throw carryModelWording(e.error, new UserError(e.error.message));
+      },
+    };
+  }
+}
+
+export function createCrossWorkspaceSearchRenderer(
+  mode: OutputMode,
+  fetchers: CrossWorkspaceSearchFetchers = {},
+  surface: CommandSurface = DEFAULT_COMMAND_SURFACE,
+  options: { pickerQuery?: string } = {},
+): CrossWorkspaceSearchRenderer {
+  switch (mode) {
+    case "json":
+      return new JsonCrossWorkspaceSearchRenderer(fetchers.builtInTypeDetail);
+    case "log":
+      return new InkCrossWorkspaceSearchRenderer(
+        fetchers.builtInTypeDetail,
+        surface,
+        options.pickerQuery,
+      );
+  }
 }
 
 export type { PickerResult };

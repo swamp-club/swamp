@@ -163,6 +163,7 @@ export const SETTING_CATALOGUE = {
   webhookRoutesDir: applied("webhook-routes-dir", "webhook-routes-dir"),
   webhookRoutesPoll: applied("webhook-routes-poll", "webhook-routes-poll"),
   trustProxy: applied("trust-proxy", "trust-proxy"),
+  trustedProxyHops: applied("trusted-proxy-hops", "trusted-proxy-hops"),
   trustedHosts: applied("trusted-hosts", "trusted-hosts"),
   verifyOnEnroll: applied("verify-on-enroll", "verify-on-enroll"),
   dispatchEnvAllow: applied("dispatch-env-allow", "dispatch-env-allow"),

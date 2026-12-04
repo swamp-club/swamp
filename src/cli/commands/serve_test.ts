@@ -2298,6 +2298,32 @@ function mergedServeOptions(flags: Record<string, unknown> = {}) {
   );
 }
 
+Deno.test("resolveServeStartupSettings: refuses more than one trusted proxy hop without trust-proxy", () => {
+  assertThrows(
+    () =>
+      resolveServeStartupSettings(mergedServeOptions({ trustedProxyHops: 2 })),
+    UserError,
+    "set trust-proxy as well",
+  );
+  resolveServeStartupSettings(
+    mergedServeOptions({ trustProxy: true, trustedProxyHops: 2 }),
+  );
+  resolveServeStartupSettings(mergedServeOptions({ trustedProxyHops: 1 }));
+});
+
+Deno.test("resolveServeStartupSettings: refuses a trusted proxy hop count below 1", () => {
+  for (const trustedProxyHops of [0, -2]) {
+    assertThrows(
+      () =>
+        resolveServeStartupSettings(
+          mergedServeOptions({ trustProxy: true, trustedProxyHops }),
+        ),
+      UserError,
+      "--trusted-proxy-hops must be an integer of at least 1",
+    );
+  }
+});
+
 Deno.test("resolveServeStartupSettings: applies the startup defaults", () => {
   const settings = resolveServeStartupSettings(mergedServeOptions());
   assertEquals(settings.authConfig.mode, "none");

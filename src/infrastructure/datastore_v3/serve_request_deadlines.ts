@@ -43,3 +43,43 @@ export const SERVE_TAKEOVER_RIDE_OUT_MS = 60_000;
  * answers is left quickly
  */
 export const SERVE_PROMPT_RESPONSE_BASE_MS = 5_000;
+
+/** the slowest upload a request's deadline allows for, past its flat timeout */
+export const MIN_SERVE_UPLOAD_BYTES_PER_SECOND = 256 * 1024;
+
+/**
+ * a forward that may wait for the leader to confirm a replicated write: past
+ * that deadline and a margin, under the member's own for it
+ */
+export const FORWARD_COMMIT_RESPONSE_BASE_MS = SERVE_REQUEST_SYNC_DEADLINE_MS +
+  3_000;
+
+/** a follower's hop to the leader and the reply's build, inside its forward */
+export const CONFIRM_FORWARD_MARGIN_MS = 1_000;
+
+/** one sync round, even for a commit whose stages used its whole budget */
+export const CONFIRM_FLOOR_MS = 500;
+
+/**
+ * when serve stops waiting for a landed commit's replication, so its 503
+ * reaches a forwarding follower, and so a member, before their deadlines:
+ * anchored to the request's arrival, as theirs are to its send
+ */
+export function commitConfirmDeadlineAt(
+  arrivedAt: number,
+  now: number,
+  boundMs: number,
+  bodyBytes: number,
+): number {
+  const upload = Math.ceil(
+    bodyBytes * 1000 / MIN_SERVE_UPLOAD_BYTES_PER_SECOND,
+  );
+  return Math.max(
+    now + CONFIRM_FLOOR_MS,
+    Math.min(
+      now + boundMs,
+      arrivedAt + FORWARD_COMMIT_RESPONSE_BASE_MS - CONFIRM_FORWARD_MARGIN_MS +
+        upload,
+    ),
+  );
+}

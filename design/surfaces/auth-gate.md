@@ -20,7 +20,8 @@ down: a user who has proved who they are once keeps running.
 2. **A valid proof passes with no network call.** A proof is a payload signed by
    swamp-club with Ed25519. It names the key it was issued for by fingerprint
    (`fpr`), and it may expire (`exp`). `/api/whoami` returns one with every
-   verified answer. The CLI caches it in `auth_verified.json`.
+   verified answer. The CLI caches it in `auth_verified.json`. A signature is
+   valid only against a key pinned in the binary (see Key rotation).
 3. **Without a valid proof, the CLI asks swamp-club.** A verified answer passes
    and caches the new proof.
 4. **A rejection always blocks.** This holds even with a valid proof.
@@ -132,9 +133,9 @@ collective token page on swamp-club.com:
 - `SWAMP_SIGNIN_TOKEN`: a proof for that key, encoded as
   `<base64url proof>.<signature>`. It has no expiry.
 
-The token carries no public key. It is verified against keys cached by an
-earlier whoami, then against the production key built into the binary
-(`src/domain/auth/embedded_public_key.ts`).
+The token carries no public key. Like every proof, it is verified against the
+keys pinned in the binary (`src/domain/auth/pinned_public_keys.ts`), never
+against keys an earlier whoami cached.
 
 An environment variable cannot be deleted when a key is revoked. So a valid
 signin token is checked live before the command, with a 3-second timeout, at
@@ -176,10 +177,9 @@ fixed for the life of the process, because the gate runs once.
 
 A swamp with no credential accepts the pass when all three checks hold:
 
-- **swamp-club signed the proof.** The signature is checked against the keys
-  cached in `auth_verified.json`, then the embedded key, never a key the pass
-  supplies. The fingerprint is not checked, since the nested run has no key to
-  match.
+- **swamp-club signed the proof.** The signature is checked against the pinned
+  keys only, never a key the pass supplies or `auth_verified.json` caches. The
+  fingerprint is not checked, since the nested run has no key to match.
 - **The issuer is a live ancestor running this executable.** The gate walks
   the live parent chain upward from its own process, reading `/proc` on Linux
   and libproc on macOS (both through libc over FFI, because Deno reads
@@ -207,12 +207,10 @@ than its parent (another installed version, or a parent run with
 Revocation is inherited: a key revoked while a long-running parent runs keeps
 its children passing until the parent exits. The issuer must stay alive: a
 nested swamp that outlives it (a backgrounded `serve` started from a shell
-step, say) can no longer hand its pass on. A nested run verifies the proof
-against the keys cached in its own config dir, because `SWAMP_CONFIG_DIR`,
-`SWAMP_HOME` and `SWAMP_CLUB_URL` are stripped too. Under a parent configured
-through them, after a signing-key rotation or against a non-production
-swamp-club, it may find no key for the proof and block. On macOS a binary
-replaced in place may no longer match its running ancestor.
+step, say) can no longer hand its pass on. Parent and child run the same
+executable, so they pin the same keys. A proof from a non-production swamp-club
+signs with a key no release pins, so a nested run under it blocks. On macOS a
+binary replaced in place may no longer match its running ancestor.
 
 ## Remote workers
 
@@ -237,8 +235,8 @@ token, so the worker uses up no enrollment.
 The worker accepts the pass when both checks hold:
 
 - **swamp-club signed the proof.** The check is the nested pass's check:
-  against the keys cached in the worker's `auth_verified.json`, then the
-  embedded key. A key the pass supplies is never used.
+  against the keys pinned in the worker's binary. A key the pass supplies or
+  the worker's `auth_verified.json` caches is never used.
 - **The proof had an `exp` later than when the worker reached the gate.** A
   proof without one (a signin token) never qualifies.
 
@@ -297,7 +295,7 @@ down when a refresh is due.
 
 | File                        | Holds                                              | Cleared by                 |
 | --------------------------- | -------------------------------------------------- | -------------------------- |
-| `auth_verified.json`        | The proof and the public keys from the last whoami | a rejection, `auth logout` |
+| `auth_verified.json`        | The proof and whoami's public keys (data only)     | a rejection, `auth logout` |
 | `auth_fail_open.json`       | When the current 24-hour fail-open window started  | a verified answer, logout  |
 | `auth_token_check.json`     | The fingerprint and time of the last token check   | a rejection, logout        |
 | `auth_refresh_attempt.json` | When the weekly refresh was last attempted         | logout                     |
@@ -350,42 +348,50 @@ scope cache. Without such a proof, a command that needs a scope fails with
 
 ## Key rotation
 
-A proof is verified against the keys cached with it in `auth_verified.json`,
-and only when none matches its `kid`, against the key built into the binary
-(`src/domain/auth/embedded_public_key.ts`). A signin token carries no key, so
-on a fresh runner it depends on the embedded key. A cached file proof keeps
-verifying with its own copy of the old key until it expires (14 days) or the
-weekly refresh replaces it; a release cannot shorten that, which is
-acceptable because the gate is not a security boundary (see Non-goals).
+A proof is verified only against `PINNED_PUBLIC_KEYS`
+(`src/domain/auth/pinned_public_keys.ts`). Each entry is `{ kid, alg, key }`.
+The proof's `kid` picks among the pinned keys, and a `kid` that no pinned key
+carries is refused. Keys whoami returns in `publicKeys` are cached in
+`auth_verified.json` but never decide trust: a key read from a file the user
+can write would let anyone with that file mint a proof. `alg` leaves room for a
+post-quantum key. A pinned key whose `alg` this build cannot verify never
+matches, so a proof naming its `kid` is refused; proofs naming another pinned
+key are unaffected.
+
+Because trust ships in the binary, a new key reaches users only through a
+release, and it must be pinned before swamp-club signs with it.
 
 Planned rotation, in order:
 
-1. swamp-club starts signing with the new key and returns both keys in
-   whoami's `publicKeys`, the old one for 30 days. Every verified answer and
-   weekly refresh caches a proof signed with the new key.
-2. Replace `EMBEDDED_PUBLIC_KEY` with the new key (and its `kid` in the
-   comment) and ship a release inside the 30 days.
-3. Collectives issue new signin tokens and update their CI secrets. A token
-   signed with the old key does not verify against the new embedded key, so
-   CI on the new release without a new token falls back to a live check.
-4. After the 30 days swamp-club drops the old key from whoami.
+1. Pin the new key beside the old one and ship a release. That release
+   accepts proofs signed by either key.
+2. Wait while the release rolls out.
+3. swamp-club starts signing with the new key. Verified answers and the weekly
+   refresh cache proofs signed with it. A cached proof signed with the old key
+   keeps verifying. A CLI older than step 1 cannot verify the new proofs
+   locally: it still passes online, but loses offline runs, signin tokens and
+   worker passes until it upgrades.
+4. Collectives that use signin tokens upgrade, then issue new tokens. A token
+   issued before the upgrade does not verify on a CLI that lacks the new key.
+5. After a stated period, remove the old key and ship a release. Choose the
+   period to outlast cached file proofs and to give collectives time to issue
+   new signin tokens, which never expire. A token still signed with the old key
+   then falls back to a live check on every run, and blocks when swamp-club
+   cannot be reached.
 
-Emergency rotation (the old key is compromised):
-
-1. swamp-club drops the old key from whoami and signs with the new key.
-   Users re-verify when their cached proof expires or is refreshed.
-2. Replace `EMBEDDED_PUBLIC_KEY` and ship a release as soon as possible.
-3. Collectives issue new signin tokens. Until a CI job has both the new token
-   and the new release, it verifies live on every run and blocks when
-   swamp-club cannot be reached.
+A binary that never upgrades keeps trusting every key it pinned. If a key is
+compromised, every release that pins it accepts proofs signed with it for good:
+removing it protects only the binaries that upgrade. swamp-club stops signing
+with it at once, and the overlap period is cut short.
 
 ## Non-goals
 
-- **Tamper resistance.** Public keys cached in `auth_verified.json` are taken
-  from whoami and stored in a file the user can write. So are the token-check
-  and fail-open stamps. A local user can forge them, just as they can patch the
-  source. A nested pass is no stronger: it needs a proof swamp-club issued, an
-  ancestor started before that proof expired, and a swamp ancestor, which a
+- **Tamper resistance.** Only pinned keys verify a proof, so a local user
+  cannot mint one by writing `auth_verified.json`. The token-check and
+  fail-open stamps are still files the user can write, and a local user can
+  forge them, just as they can patch the source. A nested pass is no
+  stronger: it needs a proof swamp-club issued, an ancestor started before
+  that proof expired, and a swamp ancestor, which a
   gate-exempt command can be made to provide. Under `deno run dev` any `deno`
   ancestor counts as the same executable. A worker's pass is weaker still: a
   worker trusts whatever its orchestrator sends, so a fake orchestrator could

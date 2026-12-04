@@ -23,6 +23,8 @@ import {
   exposedRequestTypes,
   healthForGrant,
   holdsExpression,
+  isAppCapability,
+  isAppDeviceCapability,
   isAppReadCapability,
   isGatedAppReadCapability,
 } from "./capabilities.ts";
@@ -207,4 +209,20 @@ Deno.test("healthForGrant: workers reach an app only with workers:read", () => {
     healthForGrant({ capabilities: ["health:read"] }, { ready: true }),
     { ready: true },
   );
+});
+
+Deno.test("isAppCapability: microphone is a device capability, not a read", () => {
+  assertEquals(isAppDeviceCapability("microphone"), true);
+  assertEquals(isAppReadCapability("microphone"), false);
+  assertEquals(isAppCapability("microphone"), true);
+  assertEquals(isAppCapability("data:read"), true);
+  assertEquals(isAppCapability("camera"), false);
+});
+
+Deno.test("decideAppRequest: microphone lets no serve request through", () => {
+  const grant = { capabilities: ["microphone"], run: [], methods: [] };
+  for (const type of exposedRequestTypes()) {
+    if (type === "server.version") continue;
+    assertEquals(decideAppRequest(grant, type, {}).allowed, false, type);
+  }
 });

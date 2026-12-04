@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { createHash } from "node:crypto";
 import type {
   ChunkDirectorySync,
@@ -33,6 +33,7 @@ import {
   ChunkCollector,
   type ChunkCollectorOptions,
   DEFAULT_CHUNK_GRACE_MS,
+  SWEEP_BATCH_BUDGET_MS,
 } from "./chunk_collector.ts";
 import { ChunkStore } from "./chunk_store.ts";
 import type { CommitStore } from "./commit_store.ts";
@@ -909,4 +910,142 @@ Deno.test("ChunkCollector.collect: each batch runs inside the sweep's batch, fro
     "delete in batch",
     "lookup in batch",
   ]);
+});
+
+Deno.test("ChunkCollector.collect: a sweep batch stops taking candidates once its storage calls pass a second, so a writer waiting on the batch waits about that long (swamp-club#5374)", async () => {
+  // each storage call costs 100 ms, as a bucket's does
+  let now = NOW.getTime();
+  class SlowStorage extends AgedStorage {
+    override get(namespace: string, sha256: string, signal: AbortSignal) {
+      now += 100;
+      return super.get(namespace, sha256, signal);
+    }
+    override delete(namespace: string, sha256: string, signal: AbortSignal) {
+      now += 100;
+      return super.delete(namespace, sha256, signal);
+    }
+  }
+  const storage = new SlowStorage();
+  const refs = new FakeRefs();
+  for (let i = 0; i < 300; i++) storage.seed("acme", `chunk ${i}`, OLD);
+  const deletesPerBatch: number[] = [];
+  const report = await collector(storage, refs, {
+    clock: () => new Date(now),
+    sweep: {
+      begin: () => Promise.resolve(),
+      heartbeat: () => Promise.resolve(),
+      end: () => Promise.resolve(),
+      async batch(run) {
+        const before = storage.deleted.length;
+        await run();
+        deletesPerBatch.push(storage.deleted.length - before);
+      },
+    },
+  }).collect(ACME, { signal });
+  assertEquals(report.deleted, 300);
+  assertEquals(storage.stored("acme"), []);
+  // a get and a delete per candidate, 100 ms each
+  const perCandidateMs = 200;
+  assertEquals(
+    Math.max(...deletesPerBatch) <= SWEEP_BATCH_BUDGET_MS / perCandidateMs + 1,
+    true,
+    `${deletesPerBatch}`,
+  );
+});
+
+Deno.test("ChunkCollector.collect: a writer that starts waiting mid-sweep waits for one batch's storage calls at most, and the sweep pauses between batches for a writer polling its section (swamp-club#5374)", async () => {
+  let now = NOW.getTime();
+  let calls = 0;
+  class SlowStorage extends AgedStorage {
+    override get(namespace: string, sha256: string, signal: AbortSignal) {
+      now += 100;
+      calls++;
+      return super.get(namespace, sha256, signal);
+    }
+    override delete(namespace: string, sha256: string, signal: AbortSignal) {
+      now += 100;
+      calls++;
+      return super.delete(namespace, sha256, signal);
+    }
+  }
+  const storage = new SlowStorage();
+  for (let i = 0; i < 300; i++) storage.seed("acme", `chunk ${i}`, OLD);
+  let inFlight: Promise<void> | undefined;
+  let batches = 0;
+  let pauses = 0;
+  const waited: number[] = [];
+  const report = await collector(storage, new FakeRefs(), {
+    clock: () => new Date(now),
+    sweep: {
+      begin: () => Promise.resolve(),
+      heartbeat: () => Promise.resolve(),
+      end: () => Promise.resolve(),
+      async batch(run) {
+        batches++;
+        const done = run();
+        inFlight = done;
+        // a writer arriving in the middle of every third batch
+        if (batches % 3 === 0) {
+          const from = calls;
+          await inFlight;
+          waited.push(calls - from);
+        }
+        await done;
+      },
+      betweenBatches: () => {
+        pauses++;
+        return Promise.resolve();
+      },
+    },
+  }).collect(ACME, { signal });
+  assertEquals(report.deleted, 300);
+  assert(waited.length > 0);
+  assertEquals(
+    Math.max(...waited) <= SWEEP_BATCH_BUDGET_MS / 100 + 2,
+    true,
+    `${waited}`,
+  );
+  // a pause after every batch the budget cut; the 300 come in two listings
+  assertEquals(pauses, batches - 2);
+});
+
+Deno.test("ChunkCollector.collect: a candidate a budget-cut batch carried, referenced before the next batch runs, is kept (swamp-club#5374)", async () => {
+  let now = NOW.getTime();
+  class SlowStorage extends AgedStorage {
+    override get(namespace: string, sha256: string, signal: AbortSignal) {
+      now += 100;
+      return super.get(namespace, sha256, signal);
+    }
+    override delete(namespace: string, sha256: string, signal: AbortSignal) {
+      now += 100;
+      return super.delete(namespace, sha256, signal);
+    }
+  }
+  const storage = new SlowStorage();
+  // the first batch's last candidate is carried; a commit names it between
+  // that batch's reference check and the next
+  let carried: string | undefined;
+  class RefsNamingCarried extends FakeRefs {
+    override async referencedChunks(
+      namespace: string,
+      hashes: readonly string[],
+    ) {
+      const found = await super.referencedChunks(namespace, hashes);
+      if (carried === undefined) {
+        carried = hashes.at(-1);
+        this.add("acme", carried!);
+      }
+      return found;
+    }
+  }
+  const refs = new RefsNamingCarried();
+  for (let i = 0; i < 40; i++) storage.seed("acme", `chunk ${i}`, OLD);
+  const report = await collector(storage, refs, {
+    clock: () => new Date(now),
+  }).collect(ACME, { signal });
+  assertEquals(storage.stored("acme"), [carried]);
+  assertEquals(report.deleted, 39);
+  // kept by the next batch's own check, never deleted and put back
+  assertEquals(storage.deleted.includes(carried!), false);
+  assertEquals(report.restored, 0);
 });

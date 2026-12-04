@@ -86,6 +86,9 @@ class FakeServe implements ServeLockClient {
   renewal: "renew" | "expired" | Error = "renew";
   /** renewals left that never answer until their signal aborts */
   hangingRenewals = 0;
+  /** how long a renewal takes to be answered */
+  renewalLatencyMs = 0;
+  renewalsAnswered = 0;
   /** a hanging renewal that never sees its abort, as a stuck connection might */
   renewalsIgnoreAbort = false;
   releaseError: Error | undefined;
@@ -101,16 +104,22 @@ class FakeServe implements ServeLockClient {
   beforeGrant: (() => void) | undefined;
   /** how long ago the granted request was sent, as the real client says */
   sentElapsedMs: number | undefined;
+  waitedMs: number | undefined;
+  /** grants the team TTL when asked, as a serve a team can take over does */
+  grantsTeamTtl = false;
+  readonly teamTtls: (number | undefined)[] = [];
+  readonly renewTtls: number[] = [];
 
   acquireLock(
     lockKey: string,
     ttlMs: number,
     waitMs: number,
     _signal?: AbortSignal,
-    options: { readonly budgetMs?: number } = {},
+    options: { readonly budgetMs?: number; readonly teamTtlMs?: number } = {},
   ): Promise<LockAcquireReply> {
     this.calls.push(`acquire ${lockKey} ttl=${ttlMs} wait=${waitMs}`);
     this.budgets.push(options.budgetMs);
+    this.teamTtls.push(options.teamTtlMs);
     const answer = this.answers.length > 1
       ? this.answers.shift()!
       : this.answers[0];
@@ -126,10 +135,15 @@ class FakeServe implements ServeLockClient {
     this.beforeGrant?.();
     return Promise.resolve({
       acquired: true,
-      lease: this.#lease(ttlMs),
+      lease: this.#lease(
+        this.grantsTeamTtl && options.teamTtlMs !== undefined
+          ? options.teamTtlMs
+          : ttlMs,
+      ),
       ...(this.sentElapsedMs === undefined
         ? {}
         : { sentElapsedMs: this.sentElapsedMs }),
+      ...(this.waitedMs === undefined ? {} : { waitedMs: this.waitedMs }),
     });
   }
 
@@ -142,6 +156,7 @@ class FakeServe implements ServeLockClient {
     options: { readonly responseBaseMs?: number } = {},
   ): Promise<LockLease | undefined> {
     this.calls.push(`renew ${leaseId}`);
+    this.renewTtls.push(ttlMs);
     this.renewDeadlines.push(options.responseBaseMs);
     if (this.hangingRenewals > 0) {
       this.hangingRenewals--;
@@ -152,12 +167,19 @@ class FakeServe implements ServeLockClient {
         });
       });
     }
-    if (this.renewal instanceof Error) return Promise.reject(this.renewal);
-    return Promise.resolve(
-      this.renewal === "expired"
+    const answer = async () => {
+      if (this.renewalLatencyMs > 0) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, this.renewalLatencyMs)
+        );
+      }
+      this.renewalsAnswered++;
+      if (this.renewal instanceof Error) throw this.renewal;
+      return this.renewal === "expired"
         ? undefined
-        : { ...this.#lease(ttlMs), leaseId },
-    );
+        : { ...this.#lease(ttlMs), leaseId };
+    };
+    return answer();
   }
 
   /** a release that never answers until its signal aborts */
@@ -269,7 +291,32 @@ Deno.test("ServeLock.acquire: each request asks serve to wait within the request
   await subject.release();
   // Ten seconds at most per request, below half the 30s request timeout.
   assertStringIncludes(serve.calls[0], "wait=10000");
+  // swamp's own command lease, and the shorter one a team serve may grant
   assertStringIncludes(serve.calls[0], "ttl=30000");
+  assertEquals(serve.teamTtls, [10_000]);
+});
+
+Deno.test("ServeLock: a lease serve granted at the team TTL is renewed at it", async () => {
+  resetServeLeasesForTesting();
+  const serve = new FakeServe();
+  serve.grantsTeamTtl = true;
+  const subject = lock(serve, { ttlMs: 3_000, teamTtlMs: 300 });
+  await subject.acquire();
+  try {
+    assertEquals(subject.lease?.ttlMs, 300);
+    await waitFor(() => serve.renewTtls.length >= 1, "a renewal");
+    assertEquals(serve.renewTtls[0], 300);
+  } finally {
+    await subject.release();
+  }
+});
+
+Deno.test("ServeLock: an explicit TTL asks no team TTL", async () => {
+  const serve = new FakeServe();
+  const subject = lock(serve, { ttlMs: 3_000 });
+  await subject.acquire();
+  await subject.release();
+  assertEquals(serve.teamTtls, [undefined]);
 });
 
 Deno.test("ServeLock.acquire: serve unreachable is thrown as it is, so the command exits 75", async () => {
@@ -541,6 +588,174 @@ Deno.test("ServeLock: a lease whose granted request was the first ask, answered 
   } finally {
     clearServeUnreachableLatches();
   }
+});
+
+Deno.test("ServeLock: a 10 s lease serve granted after holding a contended request 9.5 s is timed from the send plus that hold, so it does not lapse on arrival", async () => {
+  resetServeLeasesForTesting();
+  clearServeUnreachableLatches();
+  const serve = new FakeServe();
+  serve.fence = 2;
+  let monotonic = 0;
+  serve.beforeGrant = () => monotonic += 9_600;
+  serve.sentElapsedMs = 9_600;
+  serve.waitedMs = 9_500;
+  const lost: Error[] = [];
+  const subject = lock(serve, {
+    root: ROOT,
+    ttlMs: 10_000,
+    monotonic: () => monotonic,
+    onLost: (error) => lost.push(error),
+  });
+  try {
+    await subject.acquire();
+    // a deadline already due would be a zero-delay timer armed before this one
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assertEquals(lost, []);
+    assertEquals(serveUnreachableLatched(serve.baseUrl), false);
+    await subject.release();
+  } finally {
+    clearServeUnreachableLatches();
+  }
+});
+
+Deno.test("ServeLock: a hold serve claims beyond what has passed here counts only what has passed, so the lease still lapses unrenewed", async () => {
+  resetServeLeasesForTesting();
+  clearServeUnreachableLatches();
+  const serve = new FakeServe();
+  serve.fence = 2;
+  // renewals never answer, so only the local deadline ends the lease
+  serve.hangingRenewals = 1_000;
+  let monotonic = 0;
+  serve.beforeGrant = () => monotonic += 500;
+  serve.sentElapsedMs = 500;
+  serve.waitedMs = 10_000_000;
+  const lost: Error[] = [];
+  const subject = lock(serve, {
+    root: ROOT,
+    ttlMs: 1_000,
+    monotonic: () => monotonic,
+    onLost: (error) => lost.push(error),
+  });
+  try {
+    await subject.acquire();
+    await waitFor(() => lost.length > 0, "the lapse");
+    assertStringIncludes(lost[0].message, "could not be renewed in time");
+    await subject.release();
+  } finally {
+    clearServeUnreachableLatches();
+  }
+});
+
+/** a grant that leaves less than one interval before the local deadline */
+function lateGrant(serve: FakeServe): { monotonic: () => number } {
+  serve.fence = 2;
+  let monotonic = 0;
+  serve.beforeGrant = () => monotonic += 1_800;
+  serve.sentElapsedMs = 1_800;
+  return { monotonic: () => monotonic };
+}
+
+Deno.test("ServeLock: a lease granted late in its window is renewed before its local deadline, not lost to the first interval tick", async () => {
+  resetServeLeasesForTesting();
+  clearServeUnreachableLatches();
+  const serve = new FakeServe();
+  serve.renewalLatencyMs = 200;
+  const lost: Error[] = [];
+  const subject = lock(serve, {
+    root: ROOT,
+    ttlMs: 3_000,
+    ...lateGrant(serve),
+    onLost: (error) => lost.push(error),
+  });
+  try {
+    await subject.acquire();
+    await waitFor(
+      () => lost.length > 0 || serve.renewalsAnswered > 0,
+      "a renewal answered, or the lapse",
+    );
+    assertEquals(lost, []);
+    assertEquals(serve.renewalsAnswered, 1);
+    assert(heldServeLeaseOf(ROOT, PARTITION) !== undefined, "still held");
+  } finally {
+    await subject.release();
+    clearServeUnreachableLatches();
+  }
+});
+
+Deno.test("ServeLock: the early renewal of a late grant never extends a lease serve has revoked", async () => {
+  resetServeLeasesForTesting();
+  clearServeUnreachableLatches();
+  const serve = new FakeServe();
+  serve.renewal = "expired";
+  const lost: Error[] = [];
+  const subject = lock(serve, {
+    root: ROOT,
+    ttlMs: 3_000,
+    ...lateGrant(serve),
+    onLost: (error) => lost.push(error),
+  });
+  try {
+    await subject.acquire();
+    await waitFor(() => lost.length > 0, "the lapse");
+    assertStringIncludes(lost[0].message, "serve no longer holds it");
+    assertEquals(heldServeLeaseOf(ROOT, PARTITION), undefined);
+    assertEquals(serve.calls.filter((c) => c.startsWith("renew")).length, 1);
+  } finally {
+    await subject.release();
+    clearServeUnreachableLatches();
+  }
+});
+
+Deno.test("ServeLock: a late grant's early renewal is refused by serve: the lease lapses at once and is never renewed again", async () => {
+  resetServeLeasesForTesting();
+  clearServeUnreachableLatches();
+  const serve = new FakeServe();
+  serve.renewal = new ServeUpstreamError(403, "forbidden", "revoked");
+  const lost: Error[] = [];
+  const subject = lock(serve, {
+    root: ROOT,
+    ttlMs: 3_000,
+    ...lateGrant(serve),
+    onLost: (error) => lost.push(error),
+  });
+  try {
+    await subject.acquire();
+    await waitFor(() => lost.length > 0, "the lapse");
+    assertStringIncludes(lost[0].message, "serve refused its renewal");
+    assertEquals(serve.calls.filter((c) => c.startsWith("renew")).length, 1);
+  } finally {
+    await subject.release();
+    clearServeUnreachableLatches();
+  }
+});
+
+Deno.test("ServeLock: a hold released before a late grant's early renewal is due sends no renewal and leaves no timer", async () => {
+  resetServeLeasesForTesting();
+  clearServeUnreachableLatches();
+  const serve = new FakeServe();
+  const subject = lock(serve, {
+    root: ROOT,
+    ttlMs: 3_000,
+    ...lateGrant(serve),
+  });
+  await subject.acquire();
+  await subject.release();
+  assertEquals(serve.calls.filter((c) => c.startsWith("renew")), []);
+  clearServeUnreachableLatches();
+});
+
+Deno.test("ServeLock: a lease granted early in its window renews only at the interval", async () => {
+  resetServeLeasesForTesting();
+  const serve = new FakeServe();
+  serve.fence = 2;
+  const subject = lock(serve, { root: ROOT, ttlMs: 3_000, monotonic: () => 0 });
+  await subject.acquire();
+  const leaseId = subject.lease!.leaseId;
+  // quieted before the first interval tick: an early renewal would be the
+  // only one that could have gone
+  await quietServeLeaseForRelease(leaseId);
+  await subject.release();
+  assertEquals(serve.calls.filter((c) => c.startsWith("renew")), []);
 });
 
 Deno.test("ServeLock: a renewed fenced lease keeps its fence and floor", async () => {

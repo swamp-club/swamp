@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { PendingWrites } from "../../domain/datastore_v3/pending_writes.ts";
 import fc from "fast-check";
 import {
   assert,
@@ -27,6 +28,7 @@ import {
 import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { dirname, join } from "@std/path";
+import { exists } from "@std/fs";
 import { DatabaseSync } from "node:sqlite";
 import { ChunkStore } from "../../domain/datastore_v3/chunk_store.ts";
 import { READ_AHEAD_CONCURRENCY } from "../../domain/datastore_v3/chunk_read_ahead.ts";
@@ -1763,6 +1765,38 @@ for (const [index, { reason, arrange }] of FALLBACKS.entries()) {
   });
 }
 
+for (const [index, { reason, arrange }] of FALLBACKS.entries()) {
+  Deno.test(`SqliteReadModel.recover: with writes queued offline, a recovery that must run in full still does: ${reason} (${index}, swamp-club#5316)`, async () => {
+    await withEnv(async (env) => {
+      const { since, clock } = await interruptedCheckout(env);
+      await writeUncommittedRow(env, "r12", 2);
+      const arranged = await arrange(env, since) ?? {};
+      const readModel = env.open({ clock, pageSize: 5, ...arranged.options });
+      try {
+        const { attributes } = await recoverWithSpan(readModel, {
+          ...targetedOptions(arranged.since ?? since),
+          markedInstances: [],
+          pending: PendingWrites.of([{
+            commit: modelCommit(90, [await savePut("queued", 1)], {
+              txnId: "queued-1",
+            }),
+            unitId: "queued-unit",
+            base: { seq: 0, txnId: undefined },
+            sequence: 1,
+            createdAt: 0,
+            state: "offline",
+          }]),
+          ...arranged.recover,
+        });
+        assertEquals(attributes["path"], "full");
+        assertEquals(attributes["fallback"], reason);
+      } finally {
+        await readModel.close();
+      }
+    });
+  });
+}
+
 Deno.test("SqliteReadModel.recover: a full rebuild forgets every dirty name and the owed full recovery, so the next one is targeted (swamp-club#4581)", async () => {
   await withEnv(async (env) => {
     const { since, clock } = await interruptedCheckout(env);
@@ -3209,6 +3243,146 @@ Deno.test("SqliteReadModel follower: catchUpPartition reads past the gaps", asyn
       await readModel.close();
     }
   }, { follower: true });
+});
+
+Deno.test("SqliteReadModel.catchUp: a page that fails after a pooled removal keeps the commits before it with the directories they emptied cleaned", async () => {
+  await withEnv(async (env) => {
+    await env.append(1, "", [await savePut("a", 1), versionOp("a", 1)]);
+    const readModel = env.open();
+    try {
+      await readModel.catchUp(signal());
+      const versionDir = dirname(env.contentPath("", "a", 1));
+      assertEquals(await exists(versionDir), true);
+      await env.append(2, "", [
+        deleteVersion("a", 1),
+        tombstoneOp({
+          intent: modelIntent({ kind: "data.delete", name: "a", version: 1 }),
+          key: RecordKey.create(
+            `data/${MODEL_TYPE.normalized}/${MODEL_ID}/a/1/metadata.yaml`,
+          ),
+        }),
+      ]);
+      // a gap a solo read model refuses, after commit 2 in the same page
+      await env.append(4, "", [await savePut("b", 4), versionOp("b", 4)]);
+      await assertRejects(
+        () => readModel.catchUp(signal()),
+        ReadModelApplyError,
+      );
+      assertEquals(await exists(versionDir), false);
+      assertEquals(await exists(dirname(versionDir)), false);
+    } finally {
+      await readModel.close();
+    }
+  }, { follower: true });
+});
+
+Deno.test("SqliteReadModel.catchUp: a tail that removes many versions probes each removed path a bounded number of times", async () => {
+  const names = 40;
+  await withEnv(async (env) => {
+    const saves: Op[] = [];
+    for (let i = 0; i < names; i++) {
+      saves.push(await savePut(`n${i}`, 1), versionOp(`n${i}`, 1));
+    }
+    await env.append(1, "", saves);
+    const readModel = env.open({ spellingFolding: "off" });
+    try {
+      await readModel.catchUp(signal());
+      const removals: Op[] = [];
+      for (let i = 0; i < names; i++) {
+        removals.push(
+          deleteVersion(`n${i}`, 1),
+          tombstoneOp({
+            intent: modelIntent({
+              kind: "data.delete",
+              name: `n${i}`,
+              version: 1,
+            }),
+            key: RecordKey.create(
+              `data/${MODEL_TYPE.normalized}/${MODEL_ID}/n${i}/1/metadata.yaml`,
+            ),
+          }),
+        );
+      }
+      await env.append(2, "", removals);
+      let lstats = 0;
+      await withCapturedSpans(async (spans) => {
+        await readModel.catchUp(signal());
+        lstats = Number(
+          findSpan(spans, "swamp.datastore.v3.readmodel.catchup")
+            .attributes["swamp.datastore.v3.path_lstats"],
+        );
+      });
+      // a removal forgets only its own facts, so lstats grow with removals
+      assert(lstats <= 4 * names * 2, `${lstats} lstats`);
+      assertEquals(await exists(dirname(env.contentPath("", "n0", 1))), false);
+    } finally {
+      await readModel.close();
+    }
+  });
+});
+
+Deno.test("SqliteReadModel.recover: a full rebuild's removals each forget a bounded part of the path cache, however much the rebuild wrote", async () => {
+  // the cache a rebuild fills is large, so a removal must not scan all of it
+  const names = 300;
+  await withEnv(async (env) => {
+    const saves: Op[] = [];
+    for (let i = 0; i < names; i++) {
+      saves.push(
+        await savePut(`n${i}`, 1),
+        versionOp(`n${i}`, 1),
+        await savePut(`n${i}`, 2),
+        versionOp(`n${i}`, 2),
+      );
+    }
+    await env.append(1, "", saves);
+    const removals: Op[] = [];
+    for (let i = 0; i < names; i++) {
+      removals.push(
+        deleteVersion(`n${i}`, 1),
+        tombstoneOp({
+          intent: modelIntent({
+            kind: "data.delete",
+            name: `n${i}`,
+            version: 1,
+          }),
+          key: RecordKey.create(
+            `data/${MODEL_TYPE.normalized}/${MODEL_ID}/n${i}/1/metadata.yaml`,
+          ),
+        }),
+      );
+    }
+    await env.append(2, "", removals);
+    const readModel = env.open({ spellingFolding: "off" });
+    try {
+      await readModel.catchUp(signal());
+      let scanned = 0;
+      let forgotten = 0;
+      await withCapturedSpans(async (spans) => {
+        await readModel.recover("", {
+          since: 0,
+          admits: () => true,
+          signal: signal(),
+          entry: "interrupted_writer",
+        });
+        const attributes =
+          findSpan(spans, "swamp.datastore.v3.readmodel.recover").attributes;
+        scanned = Number(
+          attributes["swamp.datastore.v3.path_forget_scanned"] ?? 0,
+        );
+        forgotten = Number(
+          attributes["swamp.datastore.v3.path_dirs_forgotten"] ?? 0,
+        );
+      });
+      assert(
+        scanned <= 64 * Math.max(1, forgotten),
+        `${scanned} cache entries scanned to forget ${forgotten} directories`,
+      );
+      assertEquals(await exists(dirname(env.contentPath("", "n0", 1))), false);
+      assertEquals(await exists(env.contentPath("", "n0", 2)), true);
+    } finally {
+      await readModel.close();
+    }
+  });
 });
 
 Deno.test("SqliteReadModel: a solo read model still refuses a gap", async () => {

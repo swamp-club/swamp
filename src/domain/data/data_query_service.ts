@@ -32,6 +32,7 @@ import {
   querySortTagKey,
 } from "./query_sort.ts";
 import { isUnreadableContentError } from "../datastore/unreadable_content.ts";
+import { isSafePathSegment } from "./foreign_catalog_export.ts";
 import {
   type ContentAvailability,
   type ForeignContentFetcher,
@@ -351,11 +352,6 @@ interface MatchResult {
 interface ProjectedContent {
   content: unknown;
   contentEncoding: ContentEncoding | null;
-}
-
-function isSafePathSegment(segment: string): boolean {
-  return segment !== "" && segment !== "." && segment !== ".." &&
-    !/[/\\\0]/.test(segment);
 }
 
 function catalogRowKey(row: CatalogRow): string {

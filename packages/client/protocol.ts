@@ -1755,6 +1755,10 @@ export interface ModelSearchItem {
   id: string;
   name: string;
   type: string;
+  description?: string;
+  tags?: Record<string, string>;
+  /** the serve's repo's registered workspace name; never its folder */
+  workspace?: string;
 }
 
 export interface ModelSearchData {
@@ -1854,7 +1858,8 @@ export interface WorkflowGetData {
       task: { type: string; [key: string]: unknown };
     }[];
   }[];
-  path: string;
+  /** Relative to the serve's repo; absent for a file outside it. */
+  path?: string;
   /** With `withDefinition`. Absent from an older serve; never given to an app. */
   definition?: Record<string, unknown>;
 }

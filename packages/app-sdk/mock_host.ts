@@ -24,15 +24,31 @@ import type {
   BridgePort,
   HostMessage,
 } from "./bridge.ts";
-import { BRIDGE_VERSION, isAppMessage } from "./bridge.ts";
+import {
+  AUDIO_RECORD_FEATURE,
+  BRIDGE_VERSION,
+  isAppMessage,
+} from "./bridge.ts";
 import {
   CANCEL_REQUEST,
   decideAppRequest,
   healthForGrant,
 } from "./capabilities.ts";
 
+/** What the mock host's microphone does when an app with `microphone` records. */
+export interface MockAudio {
+  /** The bytes a stopped recording returns; three bytes by default. */
+  readonly bytes?: Uint8Array;
+  readonly mimeType?: string;
+  readonly durationMs?: number;
+  /** Fails every recording this way instead. */
+  readonly outcome?: "denied" | "unsupported" | "error";
+}
+
 export interface MockHostOptions {
   readonly app?: Partial<AppInfo>;
+  /** Offers recording, as a dashboard does; leave unset to play an older host. */
+  readonly audio?: MockAudio;
   readonly theme?: AppTheme;
   /** Replies by request type: a payload, or a function of the request. */
   readonly responses?: Readonly<
@@ -151,9 +167,69 @@ export function createMockHost(options: MockHostOptions = {}): {
     if (!stopped.has(id)) reply({ type: "done", id });
   };
 
+  const recording = new Set<string>();
+  const finishing = new Set<string>();
   hostPort.onmessage = (event) => {
     const message = event.data;
     if (!isAppMessage(message)) return;
+    if (message.kind === "audio-record-start") {
+      const audio = options.audio;
+      if (audio === undefined) return;
+      const { id } = message;
+      if (!app.capabilities.includes("microphone")) {
+        post({
+          kind: "audio-record-state",
+          id,
+          status: "denied",
+          reason: "This app was not approved to use the microphone.",
+        });
+        return;
+      }
+      if (recording.size > 0) {
+        post({
+          kind: "audio-record-state",
+          id,
+          status: "error",
+          reason: "This app is already recording.",
+        });
+        return;
+      }
+      post({ kind: "audio-record-state", id, status: "requesting" });
+      if (audio.outcome !== undefined) {
+        post({
+          kind: "audio-record-state",
+          id,
+          status: audio.outcome,
+          reason: `Mock recording ${audio.outcome}.`,
+        });
+        return;
+      }
+      recording.add(id);
+      post({ kind: "audio-record-state", id, status: "recording" });
+      return;
+    }
+    if (message.kind === "audio-record-stop") {
+      const audio = options.audio;
+      const { id } = message;
+      if (audio === undefined || !recording.has(id) || finishing.has(id)) {
+        return;
+      }
+      // as the dashboard does, a stopped recording stays active until its bytes are ready
+      finishing.add(id);
+      queueMicrotask(() => {
+        recording.delete(id);
+        finishing.delete(id);
+        post({
+          kind: "audio-record-result",
+          id,
+          audio: (audio.bytes ?? new Uint8Array([1, 2, 3])).slice().buffer,
+          mimeType: audio.mimeType ?? "audio/webm;codecs=opus",
+          durationMs: audio.durationMs ?? 1000,
+          ended: "stopped",
+        });
+      });
+      return;
+    }
     if (message.kind === "health-subscribe") {
       if (app.capabilities.includes("health:read")) {
         post({
@@ -214,6 +290,7 @@ export function createMockHost(options: MockHostOptions = {}): {
     theme: options.theme ?? DEFAULT_THEME,
     connected: true,
     path: "/",
+    features: options.audio === undefined ? [] : [AUDIO_RECORD_FEATURE],
   });
 
   return {

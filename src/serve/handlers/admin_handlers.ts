@@ -3551,6 +3551,7 @@ export function redactServeOptions(
     reusePort: opts.reusePort,
     autoResume: opts.autoResume,
     trustProxy: opts.trustProxy,
+    trustedProxyHops: opts.trustedProxyHops,
     verifyOnEnroll: opts.verifyOnEnroll,
   };
 }

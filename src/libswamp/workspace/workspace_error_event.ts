@@ -17,23 +17,21 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals } from "@std/assert";
-import { EMBEDDED_PUBLIC_KEY } from "./embedded_public_key.ts";
-import { base64urlDecode } from "./verification_proof.ts";
+import { UserError } from "../../domain/errors.ts";
+import type { SwampError } from "../errors.ts";
 
-Deno.test("EMBEDDED_PUBLIC_KEY: is a raw 32-byte Ed25519 public key", async () => {
-  assert(
-    EMBEDDED_PUBLIC_KEY,
-    "a signin token cannot verify offline without it",
-  );
-  const bytes = base64urlDecode(EMBEDDED_PUBLIC_KEY);
-  assertEquals(bytes.length, 32);
-  const key = await crypto.subtle.importKey(
-    "raw",
-    bytes.buffer as ArrayBuffer,
-    "Ed25519",
-    false,
-    ["verify"],
-  );
-  assertEquals(key.algorithm.name, "Ed25519");
-});
+export function workspaceErrorEvent(
+  error: unknown,
+): { kind: "error"; error: SwampError } {
+  if (error instanceof UserError) {
+    return {
+      kind: "error",
+      error: {
+        code: error.code ?? "user_error",
+        message: error.message,
+        cause: error,
+      },
+    };
+  }
+  throw error;
+}

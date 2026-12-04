@@ -126,6 +126,8 @@ export type MethodResolution =
     requiredArgs: string[];
     definitionProvidedArgs?: string[];
     definitionProvidedArgValues?: Record<string, unknown>;
+    /** what a type step's existing named instance supplies when run adopts it */
+    instanceProvidedArgs?: string[];
     literalSensitiveGlobals?: string[];
     /**
      * the definition's own tags are checked with the workflow's through
@@ -138,13 +140,19 @@ export type MethodResolution =
   }
   | { status: "model_not_found" }
   | { status: "method_not_found"; modelType: string }
-  | { status: "type_unresolvable"; modelType: string };
+  | { status: "type_unresolvable"; modelType: string }
+  /** a type step names an instance of another type, which its run refuses */
+  | { status: "type_mismatch"; modelType: string; message: string };
+
+/** a step's argument record, or "unknown" when given as a whole-field expression */
+export type StepArgumentRecord = Record<string, unknown> | "unknown";
 
 export interface ModelMethodResolver {
   resolve(
     modelIdOrName: string,
     methodName: string,
     modelType?: string,
+    step?: { inputs?: StepArgumentRecord; globalArgs?: StepArgumentRecord },
   ): Promise<MethodResolution>;
 }
 
@@ -1304,11 +1312,11 @@ export class DefaultWorkflowValidationService
                 modelRef,
                 taskData.methodName,
                 typeof taskData.inputs === "string"
-                  ? undefined
+                  ? "unknown"
                   : taskData.inputs,
                 taskData.modelType,
                 typeof taskData.globalArgs === "string"
-                  ? undefined
+                  ? "unknown"
                   : taskData.globalArgs,
                 workflow.inputs?.properties,
                 placementOrigins(workflow, job, step),
@@ -1336,9 +1344,9 @@ export class DefaultWorkflowValidationService
     stepName: string,
     modelIdOrName: string,
     methodName: string,
-    inputs: Record<string, unknown> | undefined,
+    inputs: StepArgumentRecord | undefined,
     modelType?: string,
-    globalArgs?: Record<string, unknown>,
+    globalArgs?: StepArgumentRecord,
     inputProperties?: Record<string, { default?: unknown }>,
     stepPlacement: readonly string[] = [],
   ): Promise<WorkflowValidationResult[]> {
@@ -1350,32 +1358,32 @@ export class DefaultWorkflowValidationService
       ),
     ];
 
-    // dynamic CEL references cannot be resolved statically; for modelType steps
-    // only the type matters, and a single input target with a literal default
-    // is checked at that default
+    // dynamic CEL references cannot be resolved statically; a single input
+    // target with a literal default is checked at that default
     let target = modelIdOrName;
     let atDefault = "";
-    if (modelType) {
-      if (modelType.includes("${{")) return notChecked;
-    } else if (modelIdOrName.includes("${{")) {
+    if (modelType?.includes("${{")) return notChecked;
+    if (modelIdOrName.includes("${{")) {
       const inputName = extractWholeFieldInputRef(modelIdOrName);
       const fallback = inputName === null
         ? undefined
         : inputProperties?.[inputName]?.default;
       if (
-        typeof fallback !== "string" || fallback === "" ||
-        fallback.includes("${{")
+        typeof fallback === "string" && fallback !== "" &&
+        !fallback.includes("${{")
       ) {
+        target = fallback;
+        atDefault = `With input '${inputName}' at its default '${fallback}': `;
+      } else if (!modelType) {
         return notChecked;
       }
-      target = fallback;
-      atDefault = `With input '${inputName}' at its default '${fallback}': `;
     }
 
     const resolution = await this.methodResolver!.resolve(
       target,
       methodName,
       modelType,
+      { inputs, globalArgs },
     );
 
     switch (resolution.status) {
@@ -1400,6 +1408,14 @@ export class DefaultWorkflowValidationService
               `Behavior type '${resolution.modelType}' could not be resolved — ` +
               `ensure the extension is available so its step ` +
               `inputs can be validated`,
+          ),
+        ];
+      case "type_mismatch":
+        return [
+          WorkflowValidationResult.fail(
+            checkName,
+            atDefault + resolution.message +
+              ". Delete the existing definition or use a different name",
           ),
         ];
       case "method_not_found":
@@ -1457,9 +1473,10 @@ export class DefaultWorkflowValidationService
           ...placement,
         ];
         const provided = new Set<string>([
-          ...Object.keys(inputs ?? {}),
-          ...Object.keys(globalArgs ?? {}),
+          ...Object.keys(typeof inputs === "object" ? inputs : {}),
+          ...Object.keys(typeof globalArgs === "object" ? globalArgs : {}),
           ...(resolution.definitionProvidedArgs ?? []),
+          ...(resolution.instanceProvidedArgs ?? []),
         ]);
         const missing = resolution.requiredArgs.filter((arg) =>
           !provided.has(arg)

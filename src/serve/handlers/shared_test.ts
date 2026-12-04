@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { UserError } from "../../domain/errors.ts";
+import { join } from "@std/path";
 import {
   assertEquals,
   assertInstanceOf,
@@ -89,6 +90,7 @@ import {
   sendError,
   sendSerialized,
   sendTraced,
+  servedRepoPath,
   setConnectionClient,
   setConnectionCollectives,
   setConnectionCompression,
@@ -3165,4 +3167,26 @@ Deno.test("confirmRunReplicated: a not-leader refusal at a run's terminal carrie
   );
   assertEquals(unconfirmed?.code, "serve_not_leader");
   assertEquals(unconfirmed?.details, { inFlight: true });
+});
+
+Deno.test("servedRepoPath: a file in the repo is named relative to it", () => {
+  const repo = join(Deno.cwd(), "repo");
+  assertEquals(
+    servedRepoPath(repo, join(repo, "workflows", "workflow-a.yaml")),
+    join("workflows", "workflow-a.yaml"),
+  );
+  assertEquals(
+    servedRepoPath(repo, join(repo, "..hidden", "a.yaml")),
+    join("..hidden", "a.yaml"),
+  );
+});
+
+Deno.test("servedRepoPath: a file outside the repo, or the repo itself, is not named", () => {
+  const repo = join(Deno.cwd(), "repo");
+  assertEquals(
+    servedRepoPath(repo, join(Deno.cwd(), "datastore", "run.yaml")),
+    undefined,
+  );
+  assertEquals(servedRepoPath(repo, Deno.cwd()), undefined);
+  assertEquals(servedRepoPath(repo, repo), undefined);
 });

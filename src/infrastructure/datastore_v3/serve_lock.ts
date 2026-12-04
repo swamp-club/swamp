@@ -28,6 +28,7 @@ import { UserError } from "../../domain/errors.ts";
 import { LEASE_LAPSED_CODE } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
 import { ServeNotLeaderError } from "../../domain/datastore_v3/serve_leader.ts";
 import { WRITER_LEASE_CLOCK_SKEW_MS } from "../../domain/datastore_v3/writer_lease.ts";
+import { SWAMP_COMMAND_LEASE_TTL_MS } from "../../domain/datastore_v3/takeover_grace.ts";
 import {
   type DistributedLock,
   type LockInfo,
@@ -74,6 +75,11 @@ import {
 const logger = getSwampLogger(["datastore", "lock", "serve"]);
 
 export const SERVE_LOCK_TTL_MS = 30_000;
+/**
+ * asked beside SERVE_LOCK_TTL_MS: only a serve a team can take over grants
+ * it, as there it shortens the grace a takeover waits
+ */
+export const SERVE_LOCK_TEAM_TTL_MS = SWAMP_COMMAND_LEASE_TTL_MS;
 export const SERVE_LOCK_REQUEST_WAIT_MS = 10_000;
 /**
  * commits a catch-up under a lock may still have to apply; further behind,
@@ -89,6 +95,26 @@ export function setLockCatchUpMaxCommitsForTesting(max?: number): void {
 }
 /** bounded rounds before the rest is caught up under the lock, with a warning */
 export const LOCK_CATCH_UP_ROUNDS = 3;
+
+/**
+ * when to send a renewal ahead of the interval, given the time left before the
+ * local deadline; undefined when the first interval tick and a renewal's
+ * round trip still land before it
+ */
+export function earlyRenewalDelayMs(
+  leftMs: number,
+  intervalMs: number,
+  roundTripMs: number,
+): number | undefined {
+  if (leftMs >= intervalMs + roundTripMs) return undefined;
+  return Math.max(0, Math.min(leftMs / 2, leftMs - roundTripMs));
+}
+
+interface AcquireCounts {
+  asks: number;
+  backoffMs: number;
+  rounds: number;
+}
 const RETRY_INTERVAL_MS = 100;
 const MAX_BACKOFF_MS = 1_000;
 
@@ -123,6 +149,8 @@ export interface ServeLockOptions {
   readonly lockKey: string;
   readonly displayKey?: string;
   readonly ttlMs?: number;
+  /** asked beside ttlMs; a serve a team can take over grants it instead */
+  readonly teamTtlMs?: number;
   readonly maxWaitMs: number;
   readonly requestWaitMs?: number;
   readonly retryIntervalMs?: number;
@@ -187,15 +215,22 @@ export interface ServeLockOptions {
 export class ServeLock implements DistributedLock {
   readonly #options: ServeLockOptions;
   readonly #ttlMs: number;
+  readonly #teamTtlMs: number | undefined;
   readonly #now: () => number;
   readonly #monotonic: () => number;
   #client: ServeLockClient | undefined;
   #lease: LockLease | undefined;
   #acquiredAt: number | undefined;
   #heartbeat: ReturnType<typeof setInterval> | undefined;
+  /** one renewal ahead of the interval, for a lease granted late in its window */
+  #earlyRenewal: ReturnType<typeof setTimeout> | undefined;
+  /** moves on every stop, so a renewal scheduled before it never runs */
+  #heartbeatGeneration = 0;
   #renewing: Promise<void> | undefined;
   #hold: AbortController | undefined;
   #deadline: ReturnType<typeof setTimeout> | undefined;
+  /** the local deadline on the monotonic clock, while one is armed */
+  #deadlineAt: number | undefined;
   #lost = false;
   #adopted = false;
   #local: DistributedLock | undefined;
@@ -214,6 +249,8 @@ export class ServeLock implements DistributedLock {
   constructor(options: ServeLockOptions) {
     this.#options = options;
     this.#ttlMs = options.ttlMs ?? SERVE_LOCK_TTL_MS;
+    this.#teamTtlMs = options.teamTtlMs ??
+      (options.ttlMs === undefined ? SERVE_LOCK_TEAM_TTL_MS : undefined);
     this.#now = options.now ?? Date.now;
     this.#monotonic = options.monotonic ?? (() => performance.now());
   }
@@ -233,11 +270,25 @@ export class ServeLock implements DistributedLock {
     return withSpan(
       "swamp.datastore.v3.serve.lock.acquire",
       {},
-      () => this.#acquire(signal),
+      async (span) => {
+        const asks = { asks: 0, backoffMs: 0, rounds: 0 };
+        try {
+          await this.#acquire(signal, asks);
+        } finally {
+          span.setAttributes({
+            "swamp.datastore.v3.lock.asks": asks.asks,
+            "swamp.datastore.v3.lock.backoff_ms": Math.round(asks.backoffMs),
+            "swamp.datastore.v3.lock.catch_up_rounds": asks.rounds,
+          });
+        }
+      },
     );
   }
 
-  async #acquire(signal: AbortSignal | undefined): Promise<void> {
+  async #acquire(
+    signal: AbortSignal | undefined,
+    asks: AcquireCounts,
+  ): Promise<void> {
     if (this.#lease !== undefined || this.#localOnly) return;
     signal?.throwIfAborted();
     const offline = this.#options.offline?.();
@@ -248,12 +299,13 @@ export class ServeLock implements DistributedLock {
     if (await this.#offlineUnrenewed()) return;
     const outside = this.#options.catchUpOutside;
     for (let round = 1;; round++) {
+      asks.rounds = round;
       const maxCommits = outside !== undefined && round <= LOCK_CATCH_UP_ROUNDS
         ? lockCatchUp().maxCommits
         : undefined;
       this.#settleFailed = false;
       try {
-        await this.#acquireOnline(signal, maxCommits);
+        await this.#acquireOnline(signal, maxCommits, asks);
         return;
       } catch (error) {
         if (
@@ -357,10 +409,21 @@ export class ServeLock implements DistributedLock {
   async #acquireOnline(
     signal: AbortSignal | undefined,
     maxCommits: number | undefined,
+    asks: AcquireCounts,
   ): Promise<void> {
-    if (await this.#adoptExplicit(maxCommits)) return;
+    if (
+      await withSpan(
+        "swamp.datastore.v3.lock.adopt",
+        {},
+        () => this.#adoptExplicit(maxCommits),
+      )
+    ) return;
     const client = this.#options.client();
-    await this.#releaseDeadPredecessors(client);
+    await withSpan(
+      "swamp.datastore.v3.lock.release_dead",
+      {},
+      () => this.#releaseDeadPredecessors(client),
+    );
     const hold = new AbortController();
     let delivered: DeliveredCatchUp | undefined;
     const started = this.#now();
@@ -387,6 +450,7 @@ export class ServeLock implements DistributedLock {
         const asked = this.#now();
         const askedMonotonic = this.#monotonic();
         const catchUp = this.#options.catchUpRequest?.();
+        asks.asks++;
         const reply = await client.acquireLock(
           this.#options.lockKey,
           this.#ttlMs,
@@ -395,6 +459,9 @@ export class ServeLock implements DistributedLock {
           {
             budgetMs: remaining,
             ...(catchUp === undefined ? {} : { catchUp }),
+            ...(this.#teamTtlMs === undefined
+              ? {}
+              : { teamTtlMs: this.#teamTtlMs }),
           },
         );
         if (reply.acquired) {
@@ -405,13 +472,12 @@ export class ServeLock implements DistributedLock {
           this.#acquiredAt = this.#now();
           this.#lost = false;
           this.#lapsedWhileReleasing = undefined;
-          // Measured from when the granted request was sent, which a ride-out
-          // or a re-acquire may make later than this ask: serve's TTL started
-          // no earlier.
+          // the granted send plus serve's hold, capped at now: its TTL started no earlier
           this.#armDeadline(
-            reply.sentElapsedMs === undefined
+            (reply.sentElapsedMs === undefined
               ? askedMonotonic
-              : this.#monotonic() - reply.sentElapsedMs,
+              : this.#monotonic() - reply.sentElapsedMs) +
+              Math.max(0, reply.waitedMs ?? 0),
           );
           this.#startHeartbeat();
           break;
@@ -436,6 +502,7 @@ export class ServeLock implements DistributedLock {
             Math.max(0, remaining - (this.#now() - asked)),
           );
           await sleepUnlessAborted(pause, signal);
+          asks.backoffMs += pause;
           backoff = Math.min(backoff * 2, MAX_BACKOFF_MS);
         }
       }
@@ -443,7 +510,11 @@ export class ServeLock implements DistributedLock {
       if (this.#lease === undefined) client.close?.();
       throw error;
     }
-    await this.#recordCommandLease();
+    await withSpan(
+      "swamp.datastore.v3.lock.record_lease",
+      {},
+      () => this.#recordCommandLease(),
+    );
     await this.#settleAcquired(delivered, maxCommits);
   }
 
@@ -660,7 +731,11 @@ export class ServeLock implements DistributedLock {
     maxCommits?: number,
   ): Promise<void> {
     try {
-      await this.#options.onAcquired?.(delivered, maxCommits);
+      await withSpan(
+        "swamp.datastore.v3.lock.settle",
+        {},
+        async () => await this.#options.onAcquired?.(delivered, maxCommits),
+      );
     } catch (error) {
       this.#settleFailed = true;
       await this.release();
@@ -839,7 +914,9 @@ export class ServeLock implements DistributedLock {
   }
 
   #holdTtlMs(): number {
-    return this.#lease?.holdMs ?? this.#ttlMs;
+    // the TTL serve granted, which may be the shorter team one
+    return this.#lease?.holdMs ??
+      Math.min(this.#lease?.ttlMs ?? this.#ttlMs, this.#ttlMs);
   }
 
   #renewIntervalMs(): number {
@@ -858,18 +935,46 @@ export class ServeLock implements DistributedLock {
 
   #startHeartbeat(): void {
     const interval = this.#renewIntervalMs();
-    this.#heartbeat = setInterval(() => {
-      if (this.#renewing !== undefined) return;
-      this.#renewing = this.#renew().finally(() => {
-        this.#renewing = undefined;
-      });
-    }, interval);
+    this.#heartbeat = setInterval(() => this.#tick(), interval);
+    this.#scheduleEarlyRenewal();
+  }
+
+  #tick(): void {
+    if (this.#renewing !== undefined) return;
+    this.#renewing = this.#renew().finally(() => {
+      this.#renewing = undefined;
+    });
+  }
+
+  /**
+   * a late grant leaves under an interval plus a round trip before the local
+   * deadline: renew once, early; a failure is not retried early
+   */
+  #scheduleEarlyRenewal(): void {
+    const client = this.#client;
+    if (this.#deadlineAt === undefined || client === undefined) return;
+    const delay = earlyRenewalDelayMs(
+      this.#deadlineAt - this.#monotonic(),
+      this.#renewIntervalMs(),
+      this.#renewDeadlineMs(client),
+    );
+    if (delay === undefined) return;
+    const generation = this.#heartbeatGeneration;
+    this.#earlyRenewal = setTimeout(() => {
+      this.#earlyRenewal = undefined;
+      if (generation === this.#heartbeatGeneration) this.#tick();
+    }, delay);
   }
 
   #stopHeartbeat(): void {
+    this.#heartbeatGeneration++;
     if (this.#heartbeat !== undefined) {
       clearInterval(this.#heartbeat);
       this.#heartbeat = undefined;
+    }
+    if (this.#earlyRenewal !== undefined) {
+      clearTimeout(this.#earlyRenewal);
+      this.#earlyRenewal = undefined;
     }
   }
 
@@ -881,7 +986,13 @@ export class ServeLock implements DistributedLock {
       return;
     }
     const asked = this.#monotonic();
-    const deadline = AbortSignal.timeout(this.#renewDeadlineMs(client));
+    // a reply after the local deadline comes too late to keep the lease
+    const left = this.#deadlineAt === undefined
+      ? Infinity
+      : this.#deadlineAt - asked;
+    const deadline = AbortSignal.timeout(
+      Math.max(1, Math.min(this.#renewDeadlineMs(client), left)),
+    );
     try {
       const renewed = await settledBy(
         client.renewLock(
@@ -929,9 +1040,11 @@ export class ServeLock implements DistributedLock {
     const from = Math.min(asked, this.#monotonic());
     const ttlMs = this.#holdTtlMs();
     const margin = Math.min(MAX_DEADLINE_MARGIN_MS, Math.floor(ttlMs / 10));
-    const due = Math.max(0, from + ttlMs - margin - this.#monotonic());
+    this.#deadlineAt = from + ttlMs - margin;
+    const due = Math.max(0, this.#deadlineAt - this.#monotonic());
     this.#deadline = setTimeout(() => {
       this.#deadline = undefined;
+      this.#deadlineAt = undefined;
       this.#stopHeartbeat();
       logger
         .warn`Could not renew the lock ${this.#displayKey()} at serve before its lease ran out`;
@@ -949,6 +1062,7 @@ export class ServeLock implements DistributedLock {
   }
 
   #clearDeadline(): void {
+    this.#deadlineAt = undefined;
     if (this.#deadline !== undefined) {
       clearTimeout(this.#deadline);
       this.#deadline = undefined;
@@ -1001,8 +1115,10 @@ export type ServeLockFactoryOptions = Omit<ServeLockOptions, "client">;
  */
 const lockClientState = processRuntimeSlot<{
   readonly lockClients: Map<string, ServeLockClient & { close(): void }>;
+  readonly onShared: Map<string, ServeLockClient & { close(): void }>;
 }>(() => ({
   lockClients: new Map(),
+  onShared: new Map(),
 }));
 
 function lockClientFor(
@@ -1022,21 +1138,32 @@ function lockClientFor(
     });
     lockClientState().lockClients.set(key, client);
   }
-  const shared = client;
-  // no close: a hold that ends leaves the connection for the next lock
+  let onShared = lockClientState().onShared.get(key);
+  if (onShared === undefined) {
+    onShared = serveDatastoreClientFor(binding.target, binding.namespace);
+    lockClientState().onShared.set(key, onShared);
+  }
+  const renewing = client;
+  const asking = onShared;
+  // the command's own requests wait on the acquire and the release, so they
+  // ride its warm connection; only renewals, which must never wait, keep one
+  // of their own. No close: a hold that ends leaves both for the next lock
   return {
-    acquireLock: (...args) => shared.acquireLock(...args),
-    renewLock: (...args) => shared.renewLock(...args),
-    releaseLock: (...args) => shared.releaseLock(...args),
-    baseUrl: shared.baseUrl,
-    timeoutMs: shared.timeoutMs,
+    acquireLock: (...args) => asking.acquireLock(...args),
+    renewLock: (...args) => renewing.renewLock(...args),
+    releaseLock: (...args) => asking.releaseLock(...args),
+    baseUrl: renewing.baseUrl,
+    timeoutMs: renewing.timeoutMs,
   };
 }
 
 /** once the process's holds have ended */
 export function closeServeLockClients(): void {
-  for (const client of lockClientState().lockClients.values()) client.close();
-  lockClientState().lockClients.clear();
+  const state = lockClientState();
+  for (const client of state.lockClients.values()) client.close();
+  for (const client of state.onShared.values()) client.close();
+  state.lockClients.clear();
+  state.onShared.clear();
 }
 
 export function createServeLock(

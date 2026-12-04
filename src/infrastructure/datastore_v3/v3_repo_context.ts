@@ -28,6 +28,7 @@ import { bindRenewalUnanswered } from "./explicit_model_leases.ts";
 import { dirname, join, resolve } from "@std/path";
 import {
   type DatastoreConfig,
+  explicitLockTimeoutMs,
   type FilesystemDatastoreConfig,
   isCustomDatastoreConfig,
   resolveLockTimeoutMs,
@@ -195,7 +196,11 @@ import {
 import type { RepositoryFactoryConfig } from "../persistence/repository_factory.ts";
 import { getSwampLogger } from "../logging/logger.ts";
 import { commandStopSignal } from "../process/shutdown_handlers.ts";
-import { getTracer, withSpan } from "../tracing/tracer.ts";
+import {
+  activeSpanAttributeSetter,
+  getTracer,
+  withSpan,
+} from "../tracing/tracer.ts";
 import { unreadableContentLookup } from "./unreadable_content_lookup.ts";
 import {
   drainAllOwed,
@@ -211,11 +216,13 @@ import { isChunkQuarantine } from "../../domain/datastore/datastore_storage.ts";
 import { serveUpstreamAt } from "./serve_upstream_registry.ts";
 import { ServeUnreachableError } from "./serve_upstream_errors.ts";
 import { LockCatchUpBehindError } from "./serve_catch_up.ts";
+import { closeSharedServeHttp } from "./serve_shared_http.ts";
 import {
   FOLLOW_COMPACTION_BUDGET_MS,
   followEachWithin,
 } from "./serve_compaction_follow.ts";
 import {
+  anyServeOffline,
   reportQueuedOffline,
   resetServeOffline,
   serveOfflineAt,
@@ -967,14 +974,29 @@ async function hydrateBestEffort(
   partitions: readonly string[],
   budgetMs: number,
 ): Promise<void> {
+  const note = activeSpanAttributeSetter();
+  let owed: number | undefined;
   try {
-    await hydrateOwedPartitions(
+    owed = lazy.owedCount();
+    const hydrated = await hydrateOwedPartitions(
       lazy,
       namespace,
       partitions,
       AbortSignal.timeout(budgetMs),
     );
+    note({
+      "swamp.datastore.v3.hydrate.owed": owed,
+      "swamp.datastore.v3.hydrate.hydrated": hydrated,
+    });
   } catch (error) {
+    note({
+      ...(owed === undefined
+        ? {}
+        : { "swamp.datastore.v3.hydrate.owed": owed }),
+      "swamp.datastore.v3.hydrate.failed": true,
+      "swamp.datastore.v3.hydrate.timed_out": error instanceof DOMException &&
+        error.name === "TimeoutError",
+    });
     logger
       .debug`Hydrating the locked partition's owed files ahead of the work failed; reads hydrate on demand: ${error}`;
   }
@@ -1848,6 +1870,13 @@ async function takeV3WriterHold(
           maxWaitMs: claimHint === undefined && !follows
             ? resolveLockTimeoutMs()
             : 0,
+          // in line behind the checkout's other waiting commands; a timeout the
+          // user set still bounds the whole wait
+          queue: {
+            ...(explicitLockTimeoutMs() !== undefined
+              ? { capMs: explicitLockTimeoutMs() }
+              : {}),
+          },
           // records the lease's fence in commits.db, so a writer that loses the
           // lease can commit nothing; while replicating the copy opens only once
           // current and the first fence is raised then; a retake raises it here
@@ -2860,6 +2889,8 @@ export const UNREACHABLE_RELEASE_BOUND_MS = 1_000;
  * lease to expire by its TTL
  */
 export const SHUTDOWN_RELEASE_BOUND_MS = 5_000;
+// a larger checkout's walk resumes over later commands
+const TOMBSTONED_WALK_BUDGET_MS = 2_000;
 
 export function setV3TeardownTimingForTesting(
   timing: { probeGraceMs: number; releaseBoundMs: number } | undefined,
@@ -3128,6 +3159,8 @@ export async function closeV3Datastores(
   // offline mode lasts the command; json mode says what it queued now, after
   // its result
   reportQueuedOffline();
+  // judged before the reset: a command that worked offline sweeps nothing
+  const workedOffline = anyServeOffline();
   resetServeOffline();
   const entries = [...repoState().opened.entries()];
   const handles = entries.map(([, handle]) => handle);
@@ -3139,6 +3172,35 @@ export async function closeV3Datastores(
     handle.droppedWork() === undefined
       ? []
       : [{ key, handle, current: writesCurrentCopy(key, handle) }]
+  );
+  // only a writer's teardown, whose copy is current, sweeps leftovers
+  for (const [key, handle] of entries) {
+    if (workedOffline || !writesCurrentCopy(key, handle)) continue;
+    try {
+      await handle.queueLeftoverRetirements?.();
+    } catch (error) {
+      logger
+        .debug`Could not list versions an earlier swamp left at queued numbers in ${
+        key.split("\0")[0]
+      }: ${error}`;
+    }
+    try {
+      await handle.queueTombstonedRetirements?.(
+        Date.now() +
+          (shutdownDeadline?.remaining(TOMBSTONED_WALK_BUDGET_MS) ??
+            TOMBSTONED_WALK_BUDGET_MS),
+      );
+    } catch (error) {
+      logger
+        .debug`Could not walk ${
+        key.split("\0")[0]
+      } for versions whose files a commit already removed: ${error}`;
+    }
+  }
+  const retiring = entries.flatMap(([key, handle]) =>
+    handle.hasQueuedRetirements?.() === true
+      ? [{ key, handle, current: writesCurrentCopy(key, handle) }]
+      : []
   );
   // a writer folds history the policy does not retain before it lets go of the
   // lock: compaction is the single writer's
@@ -3230,6 +3292,24 @@ export async function closeV3Datastores(
   }
   // After the closing sync, which serve's drain deadline is for, and before
   // the stores close.
+  await withSpan("swamp.datastore.v3.close.retire_queued", {}, async () => {
+    for (const { key, handle, current } of retiring) {
+      // one left undone keeps the marker, whose recovery sweeps the name;
+      // serve's drain may leave runs writing there, so none is swept then
+      if (
+        unreachable || !current || repoState().keepMarkers ||
+        await handle.retireQueuedVersions?.() !== true
+      ) {
+        repoState().keptMarkers.add(key.split("\0")[0]);
+      }
+    }
+    // a landing during the closing sync queued after the list was taken
+    for (const [key, handle] of entries) {
+      if (handle.hasQueuedRetirements?.() === true) {
+        repoState().keptMarkers.add(key.split("\0")[0]);
+      }
+    }
+  });
   await withSpan("swamp.datastore.v3.close.dropped_work", {}, async () => {
     for (const { key, handle, current } of dropped) {
       await recoverDroppedWork(key, handle, current, unreachable);
@@ -3302,6 +3382,8 @@ export async function closeV3Datastores(
   );
   repoState().keepMarkers = false;
   repoState().keptMarkers.clear();
+  // last: the dropped-work replay and the releases above still send on it
+  await closeSharedServeHttp();
   clearServeUnreachableLatches();
   // A replication failure comes first: it is what the command reports.
   const failed = [...closing, ...closed, ...unheld, ...released].find((

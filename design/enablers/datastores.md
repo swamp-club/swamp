@@ -4122,8 +4122,9 @@ the same partition. Across partitions it does not: see "Keys two partitions
 write" below. A commit's
 ops see each other's effects, so only each key's last put or tombstone is
 materialised, removals before writes, so a removal can clear the path a write
-needs (a put of `data/x` beside a tombstone of `data/x/y`). Effects come in a
-fixed order:
+needs (a put of `data/x` beside a tombstone of `data/x/y`); a pooled removal's
+empty directories are cleaned before the page's next put for that reason.
+Effects come in a fixed order:
 
 1. **Files.** A put is written under the namespace's cache root: inline
    bytes, or streamed from `ChunkStore.read`. The content goes to a temp file
@@ -4134,8 +4135,18 @@ fixed order:
    removed only when empty. Every path passes `assertContainedPath` and the
    symlink check `assertSafePath` makes; within one exclusive section a
    directory's real path and whether it is a directory are looked up once
-   (`PathCache`), and forgotten whenever the read model removes anything,
-   moves a file aside or loses a pooled write. `PathCache` also keeps
+   (`PathCache`). A removal forgets only what it falsified: the removed file's
+   facts, and every fact at or under a directory the cleanup removed, in one
+   pass over the cache per cleanup. That pass is taken only while the cache
+   holds at most 64 facts per directory forgotten; past that the cache is
+   dropped instead. A full recovery is one section, so its cache holds every
+   file the rebuild wrote, and a pass per one-at-a-time removal there was
+   quadratic (a rebuild of 81k writes and 7k removals ran for over 26 min);
+   a pooled page's cleanup forgets many directories against a page's facts
+   and keeps the pass (swamp-club#5317). On a root that may fold spellings, or
+   once a link is seen, a removal forgets everything, since another spelling's
+   facts would be keyed differently. Moving a file aside or losing a pooled
+   write forgets everything too. `PathCache` also keeps
    existence facts, so an absent path costs no probe: a directory an
    `lstat` found missing holds nothing until the section next creates
    something, and a directory the section created holds only the names it
@@ -4223,10 +4234,19 @@ catch-up still reads only its new commit): it leaves off disk a write a later wr
 the key in the tail replaces, under the same path-prefix rule, but never skips
 a removal, and only for a key the read model owns a file for or whose path
 holds nothing, since its files are already on disk. A catch-up's page runs up to
-`POOLED_WRITES` (16) inline writes at once when its batch does not sync; any
-other change to the disk that could meet one (a removal, a write at, above or
-below its path, or under a directory it makes) waits for it first, and a page
-with a failed pooled write rolls back whole, as after a crash.
+`POOLED_WRITES` (16) inline writes and removals at once when its batch does not
+sync; any other change to the disk that could meet one (a removal, a write at,
+above or below its path, or under a directory it makes) waits for it first, and
+a page with a failed pooled write or removal rolls back whole, as after a crash.
+A pooled removal leaves its emptied directories pending: they are cleaned, a
+level at a time with the deepest first (`cleanupEmptyDirsTogether`), before
+the page's next put, at its barrier and on its apply-error path, so the end
+state is that of each removal cleaning up after itself. Removals outside a
+page's apply (recovery, the sweeps, the base load) and any batch that syncs
+remove and clean one at a time, as before. A page that rolls back replays its
+commits over removals that already landed, so where keys meet as file and
+directory a put refused the first time can land on the replay; that holds for
+pooled writes and removals alike.
 
 **Fetching chunks for a page (swamp-club#4457).** Before a page applies, the
 read model fetches together every chunk the page's writes will read: puts of
@@ -4552,7 +4572,11 @@ and exclude patterns, then a fresh checkout, naming the local-only files
 (the subdirectories this checkout keeps local, and anything its exclude
 patterns keep out) that a fresh checkout will not have, since they were
 never committed, so they can be copied out first. Nothing is changed. A state with no row (a projection from
-before the fix) is stamped with the current inputs. `doctor datastores`
+before the fix) is stamped with the current inputs. The check reads the
+stamp first and writes only when there is none (swamp-club#5317): a stamp is
+never rewritten, and another command's read-model catch-up holds the state's
+write lock for a whole page, so a write at every open waited behind it and
+failed past SQLite's busy timeout as `datastore_v3_database_busy`. `doctor datastores`
 reports the refusal as a failing `v3_directories` check
 (`v3CheckoutFilterRefusal`, which reads the state read-only and stamps
 nothing) and skips the checks that would open the checkout.
@@ -5102,6 +5126,16 @@ is a domain service over the `CommitStore` and `storage/1` ports:
    batch, read which are referenced. Read the rest, delete them, check their
    references again, and put back any a commit landed on (see "Races with a
    concurrent write").
+   A batch runs where an overlapping writer waits (the commit section, or on
+   serve the in-flight batch's promise), so it is bounded in time: its reads
+   stop at half of `SWEEP_BATCH_BUDGET_MS` (1 s), as each delete costs about
+   what its read did, and the candidates it did not take go to the next
+   batch, which checks their references again. A writer that arrives
+   mid-sweep waits for one batch at most, about a second, never for the 256
+   (swamp-club#5374). Where the section is a polled lease, the sweep pauses
+   past the section's longest backoff between batches, so the waiting writer
+   takes it first. Each batch is a `swamp.datastore.v3.chunks.sweep_batch`
+   span with its storage calls, deletions, duration and carried candidates.
 5. Remove the storage's stale temp files, when it has a `TempFileSweeper`.
 
 The report counts what was scanned, kept as referenced, deleted, restored,
@@ -6711,6 +6745,33 @@ leave every checkout with the same records.
   marker, a fallback reason below), it waits for the live writers to end
   and runs then. A read-only command that finds this leaves the recovery to
   a later command.
+- *A writer that ended is not waited on, and its queued writes stay
+  (swamp-club#5316).* A command that ends with writes queued offline keeps
+  its touched scopes until its outbox entries land, and it has no marker any
+  more. When recovery can read every outbox entry, it is handed every
+  instance a marker names and the writes still pending: entries marked
+  offline and not abandoned, last change per key in outbox order. A prepared
+  entry is not pending: it may still drop until outbox recovery settles it,
+  and a read-only command recovers before any outbox recovery runs. A row of
+  an instance no marker names has ended and is never waited on; a row with
+  no instance, or of an instance first seen after the markers were judged,
+  is still taken as live, and a dead writer's own rows never are. Within the
+  dead writer's scopes each key is judged in turn: one the read model
+  applied is put back to that, even if a queued write also wrote it; one
+  only a queued write holds keeps the bytes that write will land, read from
+  the entry (a chunked one from the local chunk store); any other is
+  restored or removed as before. The dead writer's walk also checks the
+  queued keys under its scopes, since a queued file it removed is on no disk
+  and in no state. A name it touched is re-projected and its `latest` marker
+  checked whoever wrote it, so the name reads as the read model applied it;
+  the queued overlay below then shows its queued version again, unless that
+  is hidden. A queued name it never touched stays as the offline
+  command left it. Recovery never writes a byte a commit or a queued entry
+  does not hold. A queued file whose chunks are not in this checkout waits
+  (`PendingContentUnavailableError`): every other name is recovered, the
+  marker stays, and the next command tries again. Until then the queued
+  overlay does not run, so other queued names show their applied view. An outbox entry that
+  cannot be read leaves every writer not judged gone waited on, as before.
 - *An older swamp cannot open a newer checkout.* The read-model state's
   schema version (`_read_model_v3.db`) is raised with the per-writer
   journal, and an older swamp refuses a newer version ("upgrade swamp"). An
@@ -7101,6 +7162,16 @@ leader election and followers").
   keeps its own code.
 - `--format 3` through `--server` is refused.
 
+**Serve's retention pays for its own replay.** Serve answers a commit only
+once its read model has caught up, so a commit's reply waits for whatever its
+own work committed meanwhile. Each batch of serve's retention pass
+(`serveRetentionBatch`) catches serve's read model up after its root unit,
+inside the sync gate and through the same coalescer a reply uses, so the next
+reply pays for at most what landed since (swamp-club#5374). Before, a pass of
+about 100 versionLimits batches left the read model dozens of commits behind,
+and the first member commit after it replayed them all past the client's
+15 s.
+
 **Retention and sweeps.** The end-of-command retention pass confirms the
 command's own commits first (`confirmV3CommandReplicated`), after the
 command's action returned, so they have all landed. If that fails, the pass
@@ -7340,6 +7411,59 @@ refuses a provider that offers none or only a read-only one (swamp-club#3364;
 see "Datastore-wide writes" in the format marker section). A v3 datastore on
 a bucket binds it there (**v3 on S3 and GCS**, swamp-club#3534); the S3 and
 GCS extensions' side was part G.
+
+**Waiters queue** (swamp-club#5317). Without a queue, whoever read the free
+lease first took it, so a waiter polling every 2 s kept losing to commands
+that had just released and asked again; at three or four commands per
+checkout one waited out the 60 s lock timeout. A command's whole-command hold
+(`takeV3WriterHold`, any acquire with a wait above 0) now waits in line;
+every other acquire (commit sections, serve, follow and claim holds, the
+renewal retake, recovery) neither writes nor reads the queue, so a zero-wait
+acquire behaves as before.
+
+- A waiter that finds the lease held, or the queue not empty, writes a ticket
+  `writer-queue/<arrival ms, 16 digits>-<nonce>` with `putIfAbsent`, after
+  the read its `before` step runs beside. `writer-queue/` is apart from
+  `writer/`, so the lease's own readers never list it, and an older swamp
+  ignores it. The queue is listed beside the first lease read, so an
+  uncontended acquire pays one more request but no more round trips.
+- Key order is arrival order. Only the oldest live ticket (the head) may take
+  a free lease; the fence still decides who holds, so the queue orders who
+  tries and never makes two holders.
+- A ticket carries its writer's holder record and process identity. One
+  whose process is known gone (a process on this host that has ended, judged
+  as the lease judges a holder) is deleted on first sight, so a waiter killed
+  in line (a second Ctrl-C, SIGKILL) never delays a later command.
+- Otherwise a ticket is live while its counter keeps changing as each reader
+  sees it on its own clock, never by comparing clocks: one unchanged for the
+  TTL is deleted, so the next command does not wait on it again; a live
+  waiter that slow queues again at the back. A reader whose poll sleep
+  overran by half a TTL was paused and watched nothing, so it starts its
+  clocks again rather than judge every ticket dead. Time spent reading
+  tickets is not a pause: a waiter behind many dead tickets still skips
+  them. A waiter whose ticket was deleted queues again at the back. A
+  waiter's ticket is deleted when it takes the lease, gives up or fails.
+- Cadence: on a filesystem datastore the head polls every 50 ms, the rest
+  every 500 ms, refreshes every 500 ms, and the TTL is 10 s (above a 5 s
+  synchronous SQLite wait). On a bucket the head polls every 500 ms, the rest
+  every 2 s with a refresh each, and the TTL is 12 s.
+- A waiter fails only when the lease has not gone to a new holder for the
+  lock timeout since it queued or since the last grant it saw (a holder
+  retaking its own lease raises the fence but grants nobody), or at a 10
+  minute ceiling; a lock timeout the user set (`SWAMP_LOCK_TIMEOUT_MS`) also
+  caps the whole wait. Every 10 s it logs its place in line and who holds the
+  lease.
+- Limits: arrival is each waiter's own clock, so on a bucket shared by
+  hosts whose clocks differ the order follows the skew (the fence still
+  allows one holder); and a waiter reads every ticket ahead of it in turn,
+  so a queue far longer than one checkout's commands slows each poll.
+- The queue orders the commands of one checkout. Across checkouts in team
+  mode, commands write through serve, which holds the lease for its life.
+
+Mixed versions: an older swamp neither writes nor reads tickets. It takes a
+free lease when it reads one between the head's polls, and while a queue
+exists it rarely does, so during an upgrade older commands may wait longer
+than before.
 
 ### v3 commit outbox (datastore rework Phase 4)
 
@@ -8697,12 +8821,36 @@ below describes them.
 - **The client.** `ServeLock` asks with `waitMs` up to the time left (at most
   half the request timeout) until the lock timeout, then throws
   `LockTimeoutError`. It renews at a third of the TTL; a renewal serve
-  answers `404` stops the heartbeat and logs that the lease expired. Release
+  answers `404` stops the heartbeat and logs that the lease expired. A lease
+  granted late in its local window (serve held the request) gets one renewal
+  ahead of the first tick (`earlyRenewalDelayMs`), early enough for its reply
+  to land before the local deadline; it is never re-armed by a failed
+  renewal, and any stop of the heartbeat cancels it. Release
   is idempotent, and a release serve cannot be told of is left to the TTL.
   `inspect` reports only this process's own hold, and `forceRelease` is
   always false: serve's locks are never broken from a checkout. Serve
   unreachable while acquiring is `ServeUnreachableError` (exit 75), before
   the command's action runs.
+- **Its connections (swamp-club#5317).** A process keeps one HTTP connection
+  per serve and CA (`sharedServeHttpFor`, a process-runtime slot), which every
+  `ServeDatastoreClient` built without `ownConnection` shares: the datastore
+  handle, short-lived probes and the lock's acquire and release, the
+  requests a command waits on. A client's `close` leaves it open; the
+  datastore teardown closes it last, after the dropped-work replay and the
+  releases. Heartbeat renewals keep a connection of their own, opened by the
+  first renewal, so a renewal never waits behind another request's upload;
+  an explicit lease's adoption renews on it too, bounded by its own response
+  deadline. A connection is retired after a transport failure or a 503 from
+  a node not serving; a 503 naming a landed, unconfirmed commit's seq keeps
+  it for the re-send. Binding a checkout to serve starts an unread
+  `GET /health` on the shared connection while the copy opens, unless the
+  checkout is offline; it is never awaited ahead of a real request, and the
+  teardown aborts and awaits it. A far member then pays one handshake per
+  command instead of one per client. Lock acquisition reports its local work
+  as spans: `lock.adopt`, `lock.release_dead`, `lock.record_lease` and
+  `lock.settle` (with `lock.catch_up` and `lock.hydrate`, the latter
+  counting owed and hydrated files and a budget that ran out), and the
+  acquire's asks, backoff and catch-up rounds as attributes.
 - **A dead command's lease.** Each command lease is recorded under the
   datastore root (`command_leases/`: lease id, key, serve, caller fingerprint
   and the process identity the writer marker uses) until its release. Before
@@ -8887,7 +9035,9 @@ which behaves as above.
     its lead time plus the longest TTL another
     node's term recorded (or a predecessor's own grace, carried in its
     record as `graceUntil`, plus `WRITER_LEASE_CLOCK_SKEW_MS`) it answers
-    `POST locks` with `503 serve_not_leader` and a `Retry-After`, and
+    `POST locks` with `503 serve_not_leader`, a `Retry-After` and
+    `x-swamp-datastore-lock-grace-ms` (the grace left, which a member's
+    lock request waits out at once; no other refusal carries it), and
     serve's own runs wait at the own-lock gate. Commits, renewals, releases
     and the lease listing are not held. A term that granted no command
     lease records 0, and a node's own earlier terms (a restart) count for
@@ -8896,8 +9046,26 @@ which behaves as above.
     (`leases/<fence>/complete` with no TTL record: the first takeover after
     an upgrade) or records that cannot be read cost the longest TTL,
     120 s; serve's own runs whose lock wait is shorter fail with a lock
-    timeout then, as during a slow adoption. With swamp's own 30 s command
-    leases the grace is 30 s, inside a member's 60 s lock ride-out.
+    timeout then, as during a slow adoption. A record carries the longest
+    TTL a command lease that may still be live has: when a longer lease
+    ends, the leader lowers it to that, never below swamp's own command
+    lease TTL (`SWAMP_COMMAND_LEASE_TTL_MS`, 10 s), lowering what it
+    counts as recorded before it writes, so a longer grant meanwhile
+    raises the record first (swamp-club#5332). One long lease, an older
+    member's 30 s or an API caller's 120 s, so costs a successor its grace
+    only while it could be held, and a command lease renewed to a shorter
+    TTL keeps its later expiry, which the record goes on covering. A member
+    asks 30 s with `teamTtlMs` 10 s beside it; only a serve that takes part
+    in the grace grants the 10 s, so a serve running alone keeps 30 s
+    leases, and an older serve ignores the field. With the 10 s leases the
+    grace is 10 s. The trade: a member renews every 3.3 s and lapses its
+    lease about 9 s after its last granted renewal, so a leader stalled,
+    or refusing renewals while its writer lease is unconfirmed, for longer
+    than that ends the member's command retryably. A grant names
+    `waitedMs`, how long serve held the request before the lease started
+    (its own monotonic clock), and the member counts its deadline from its
+    send plus that, never more than has passed locally, so a contended lock
+    granted late in a long-polled request is not lapsed on arrival.
 - **Forced release** (swamp-club#4195). Without `--behavior`, `swamp
   datastore lock release --force` on a serve-mode checkout releases nothing
   (`released: false`, `no lock held`): serve's writer lease is serve's, and a
@@ -9543,6 +9711,79 @@ twice.
   (swamp-club#5313). A lease serve refused is never named again. Refused
   under all of them, another holder's lease covers the behavior now: it
   stays `offline` for the first flush after that lease is released.
+- **The checkout's own queued versions follow the landing.** A queued unit
+  leaves its files as if it had landed, at the numbers it queued. When an entry
+  lands renumbered, by this flush or by another copy of the checkout whose
+  landing recovery settles, every version it moved (`from` ≠ `to`), or every version a landing serve could
+  not show queued, is retired at teardown (`retireQueued`, `retireQueuedVersion`).
+  Retiring removes the catalog row and the uncommitted files at the queued
+  number and keeps any commit there, such as
+  another member's version that took the number. Before this, the queuing
+  checkout listed a version no other member had (swamp-club#5321). A teardown
+  that keeps its writer marker leaves the sweep to the next command's
+  interrupted-writer recovery, which sweeps the data names the flush journaled.
+- **Versions earlier builds left at queued numbers are swept once.** Before
+  the retire, a landing that renumbered left its files at the queued number,
+  a version serve never held, so retention never removes it
+  (swamp-club#5370). The first writing command after the upgrade, online and
+  with a current copy, queues for the same retire every version its own
+  `outbox_landed_offline` carries show moved away (`from` ≠ `to`). Each one is
+  kept if an applied version or a queued entry holds the number. Once the
+  retire completes, the read model's `queued_leftovers_swept` stops it for
+  good. Records pruned 8 days after a later landing, carry-less rows, or a
+  reset outbox leave nothing to find; those leftovers stay for a hand
+  cleanup.
+- **Version directories whose every file a commit removed are swept once.** A
+  member checkout can hold a version directory whose every file the read model
+  records as removed by a commit (`present 0` in `materialised_keys`, such as
+  serve's retention `data.gc`), though the files are on disk; `data versions`
+  reads the directories, so that member lists a version the others do not
+  (swamp-club#5370). What left them is not known. The teardown that sweeps
+  #4139's leftovers, online with a current copy, walks the namespace's `data/`
+  files (`tombstonedVersionDirs`) and queues for the same retire each version
+  directory that holds only plain files, each with a row that says removed.
+  It never queues a directory holding a subdirectory, a symlink, a file with
+  no row (local or uncommitted work, which the retire would take too), a
+  present file, or a file a present key of another spelling folds onto (on a
+  case- or normalisation-insensitive filesystem it may be that key's file).
+  The walk keeps its place in `rebuild_progress` and stops at the teardown's
+  budget (2 s), so a large checkout finishes over several commands. Each
+  queued directory stays noted as pending until a retire handles it, and one
+  a queued write kept is noted beside the walk's place; a walk that sees the
+  whole tree with nothing pending or kept sets
+  `tombstoned_versions_swept:<namespace>`, and any other starts the next walk
+  from the top. A directory three walks keep is given up with a warning. A
+  full rebuild clears `rebuild_progress`, which only restarts the walk. A file
+  left the same way after the flag stays until the reboot check (which expects
+  any `present 0` key still listed unsynced absent) or a rebuild removes it.
+- **A recovery shows the checkout's own queued writes again.** Every read-model
+  recovery, targeted or full, ends by re-projecting the outbox's still-queued
+  entries (marked offline, not abandoned, not landed) in outbox order: each
+  key's queued bytes and the entry's catalog rows (`projectCatalog`, per commit,
+  no seq filter), with no applied or ownership row, so a landing catch-up
+  replaces them with serve's commit (swamp-club#5331). Without it a dropped
+  unit's sweep or a full rebuild hid the member's own write until it landed.
+  It never writes over committed data:
+  - a key is overlaid only when no commit after the entry's base touched it
+    (wrote or removed it) other than this checkout's own landed offline
+    writes (`outbox_landed_offline`); any doubt, such as a compacted or
+    unreadable partition, counts as touched;
+  - a version is hidden, its files and its name's `latest` with it, when an
+    applied commit holds its number or another writer's commit changed its
+    name's `latest` after the base; it renumbers when it lands;
+  - `latest` always names a version whose files are present, and the
+    catalog's latest agrees: an entry that fails partway, or is aborted,
+    takes back its new files and restores each file it overwrote from a hard
+    link taken before the write (`_datastore_v3_overlay_undo`, cleared at
+    each overlay's start).
+  A recovery rewrites nothing already on disk with the queued bytes (inline
+  content compared byte for byte, blob content by sha-256), so an unchanged
+  queue costs one read of each queued file and no write or sync.
+  This checkout's own **online** writes after the base count as another
+  writer's: in a checkout whose queue stayed stuck while its online writes
+  landed (r8's `off-rel`), the member sees the committed `latest` and outputs
+  after a recovery, with its queued versions still listed. Entries skipped
+  for a taken number or chunks the cache lacks are named in one log line.
 - **A removal whose target changed** (its version no longer live, or its
   record's digest moved) is `rejected`, with the rest of its commit.
 - **Refused for a grant** (`403` with reason `forbidden`) is
@@ -9555,6 +9796,20 @@ twice.
   `rejected`. Queued versions also count the outbox's pending entries, so an
   offline write does not take a version an unconfirmed commit holds.
 - **Serve unreachable again** stops the flush; the rest stays `offline`.
+- **A txnId serve says landed already** (`409 txn_id_reused`, a copy that
+  could not see its own landed commit) is judged on serve's commit under it,
+  read from the entry's base to serve's head:
+  | serve's read | the entry |
+  | --- | --- |
+  | the same writes, renumbered | lands; its queued numbers are retired |
+  | different writes | `rejected` (`txn_id_reused`), never sent again |
+  | serve compacted past the base (`410`), the rest read to the head without it, and the `409`'s landed `seq` at or below the compaction point | lands unverified, with one notice; every number it queued is retired, a commit there kept |
+  | not found otherwise (past serve's replicated head, filtered, or a serve whose `409` names no `seq`), failed, timed out, or did not advance | the entry's partition waits (`serve-unconfirmed`); the next command sends it again |
+  An abort is rethrown. Only a confirmed difference rejects: the refusal
+  itself says the txnId landed. Compaction is bounded by retention, not by
+  what serve replicated, so a fold of an unreplicated tail (a clock running
+  ahead or a forced `--before`, then a takeover in the same window) is the one
+  case an unverified landing could still be wrong.
 - **An error of the entry's own** (a chunk missing from the checkout's
   cache, content that does not check, a commit that cannot be rebuilt)
   makes it `rejected`, and the flush goes on. Any other local failure (a
@@ -9577,7 +9832,7 @@ twice.
   named too (`waitingWrites`: behavior, txnId and why: another holder's
   lease, a version serve keeps refusing, queued behind one of its
   partition's that waits, serve unreachable, an unanswered send, a local
-  failure). A behavior whose head entry serve refused gets one warning
+  failure, serve's commit under a reused txnId left unread). A behavior whose head entry serve refused gets one warning
   naming the count, the reason and how they land; the unreachable cases are
   not warned twice, as the command already says it works offline.
 - **Releasing a lease** that offline entries were queued under still
@@ -10034,6 +10289,22 @@ may-land is re-sent under its txnId up to twice before the commit fails
 (swamp-club#5089); one still unconfirmed is never counted landed from a read
 of serve's partition in that command, and its failure is not retried under a
 new txnId.
+
+Serve stops waiting for a landed commit's replication in time for that 503 to
+reach whoever is waiting (swamp-club#5317). The confirm's deadline is anchored
+to the request's arrival as a follower's forward deadline is to its send:
+`commitConfirmDeadlineAt` gives min(now + `CONFIRM_BOUND_MS`, arrival +
+`FORWARD_COMMIT_RESPONSE_BASE_MS` − 1 s + the upload allowance for the request's
+content length), and never less than now + 500 ms, so at least one sync round
+runs. A commit whose stages before the confirm ran long is then answered a
+may-land 503 the member rides out, rather than the member's reply-start
+deadline running out into `COMMIT_MAY_LAND` exit 1. The shared sync keeps its
+own 10 s; only each waiter's deadline moves. A member with a shorter
+`SWAMP_SERVE_TIMEOUT_MS` can still time out first. The cost: on a serve that
+stays slow, the command now fails with the same `COMMIT_MAY_LAND` after up to
+the 60 s takeover ride-out instead of at 15 s. A ride-out past 5 s
+(`RIDE_OUT_NOTICE_MS`) warns once in log mode why the command waits; json mode
+keeps its one-document contract, as the lock-wait notice does.
 
 Once serve has answered a commit may-land, from the single route or as an item
 of `POST commits`, the member's sink keeps its outcome unknown until serve

@@ -178,8 +178,12 @@ Deno.test("datastoreErrorResponse: conflicts are 409s a client can act on", asyn
   assertEquals(precondition.body.code, "precondition_failed");
   assertEquals(precondition.body.changedBy, "user:bob");
   assertEquals(precondition.body.key, "data/x");
-  const reused = await reply(new TxnIdReusedError("t"));
-  assertEquals([reused.status, reused.body.code], [409, "txn_id_reused"]);
+  const reused = await reply(new TxnIdReusedError("t", 7));
+  assertEquals([reused.status, reused.body.code, reused.body.seq], [
+    409,
+    "txn_id_reused",
+    7,
+  ]);
   const missing = await reply(new ChunksMissingError(["c".repeat(64)]));
   assertEquals([missing.status, missing.body.code], [
     409,

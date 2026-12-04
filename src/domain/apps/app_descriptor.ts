@@ -19,7 +19,7 @@
 
 import { parse as parseYaml } from "@std/yaml";
 import { z } from "zod";
-import { isAppReadCapability } from "@swamp-club/app-sdk/capabilities";
+import { isAppCapability } from "@swamp-club/app-sdk/capabilities";
 import { BRIDGE_VERSION } from "@swamp-club/app-sdk/bridge";
 import { markErrorPaths, UserError } from "../errors.ts";
 import { PlatformFieldSchema } from "./app_platform.ts";
@@ -109,7 +109,7 @@ function descriptorSchema(acceptsCapability: (value: string) => boolean) {
   });
 }
 
-export const AppDescriptorSchema = descriptorSchema(isAppReadCapability);
+export const AppDescriptorSchema = descriptorSchema(isAppCapability);
 
 export type AppDescriptor = z.infer<typeof AppDescriptorSchema>;
 

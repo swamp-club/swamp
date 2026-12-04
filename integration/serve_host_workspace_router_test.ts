@@ -393,19 +393,19 @@ Deno.test("workspace router: a child sees the caller's public host and protocol 
   });
 });
 
-Deno.test("workspace router: behind a trusted proxy the proxy's forwarding headers are carried", async () => {
+Deno.test("workspace router: behind a trusted proxy the child gets the caller the proxy appended and the proxy's other forwarding headers", async () => {
   await withFixture(async ({ router }) => {
     const reply = await nodeRequest(router.port, "/w/edge-dns/whoami", {
       headers: {
         host: "10.0.0.5",
-        "x-forwarded-for": "198.51.100.1",
+        "x-forwarded-for": "203.0.113.66, 198.51.100.1",
         "x-forwarded-host": "serve.acme.internal",
         "x-forwarded-proto": "https",
         "x-forwarded-prefix": "/swamp",
       },
     });
     const seen = JSON.parse(reply.body);
-    assertEquals(seen.forwardedFor, "198.51.100.1, 127.0.0.1");
+    assertEquals(seen.forwardedFor, "198.51.100.1");
     assertEquals(seen.forwardedHost, "serve.acme.internal");
     assertEquals(seen.forwardedProto, "https");
     assertEquals(seen.forwardedPrefix, "/swamp/w/edge-dns");

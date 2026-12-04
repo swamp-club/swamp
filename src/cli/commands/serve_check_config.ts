@@ -610,6 +610,8 @@ export const checkConfigCommand = new Command()
       mcp: merged.mcp,
       authMode: authConfig.mode,
       trustedHosts: merged.trustedHosts,
+      bindHost: merged.host,
+      trustProxy: merged.trustProxy,
     });
     // serve.yaml was validated when the config loaded, so this parse does not refuse
     const mcpOAuthClientWarningList = mcpOAuthClientWarnings({

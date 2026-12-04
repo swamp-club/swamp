@@ -31,6 +31,7 @@ import {
   removeHostedWorkspaceStatus,
   writeHostedWorkspaceStatus,
 } from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
+import { HOST_CONFIG_FILE } from "./host_layout.ts";
 import type { ServeChildSpec } from "./serve_process.ts";
 import type { StatusWriter } from "./status_writer.ts";
 import type { ServeSupervisor } from "./supervisor.ts";
@@ -64,6 +65,8 @@ export interface WorkspaceReconcilerOptions {
   readonly created: CreatedWorkspaceRemoval;
   /** whether a workspace's folder holds the OAuth client's secret file */
   readonly holdsOAuthSecret?: (folder: string) => boolean;
+  /** where the host's config came from, named in refusals; host.yaml when absent */
+  readonly configSource?: string;
 }
 
 export interface CreatedWorkspaceRemoval {
@@ -531,7 +534,9 @@ export function createWorkspaceReconciler(
       return `${listing.folder} is not a swamp repo: it is gone or has no ${REPO_MARKER_FILE}, so it is not started`;
     }
     if (options.holdsOAuthSecret?.(listing.folder) === true) {
-      return `${listing.folder} holds the OAuth client's secret file named by oauth-client.secret-file in host.yaml, so it is not started: a repo's own git, sync or team can copy it. Move the file outside every repo the host runs`;
+      return `${listing.folder} holds the OAuth client's secret file named by oauth-client.secret-file in ${
+        options.configSource ?? HOST_CONFIG_FILE
+      }, so it is not started: a repo's own git, sync or team can copy it. Move the file outside every repo the host runs`;
     }
     return null;
   };

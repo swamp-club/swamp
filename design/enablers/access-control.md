@@ -567,7 +567,7 @@ ending and audit are the delegation rules above.
   choose it. The resource is `<issuer>/mcp`. Under a
   forwarded path prefix (a host's workspace other than the root) nothing is
   offered and `/mcp`'s 401 stays a bare `Bearer`. `serve check-config` warns when
-  no trusted host is set.
+  no trusted host is set and serve binds off loopback or trusts a proxy.
 - **Clients.** Only an app on the allowlist, `mcp-oauth.clients` in
   `serve.yaml`, may sign in. There is no default: with no list, or an empty
   one, no app may, and serve says so at startup and at a reload that changes `mcp`
@@ -589,6 +589,11 @@ ending and audit are the delegation rules above.
     (`https://claude.ai/oauth/claude-code-client-metadata`,
     `https://chatgpt.com/oauth/codex/client.json`), each naming loopback
     redirects and shared by every install.
+  - `antigravity`: Antigravity's metadata document
+    (`https://antigravity.google/oauth/client-metadata.json`), which names the
+    redirect `https://antigravity.google/oauth-callback`. Every install shares
+    it, so listing Antigravity trusts any Antigravity user's sign-in; the
+    member's consent and grants are the only further control.
   - `chatgpt`: the fixed redirect
     `https://chatgpt.com/connector_platform_oauth_redirect` and document
     `https://chatgpt.com/oauth/client.json`, shared by every ChatGPT
@@ -610,8 +615,8 @@ ending and audit are the delegation rules above.
     `client-secret-hash` and each member's exact redirect (20 at most).
     Gemini Enterprise is an operator entry too, redirecting to
     `https://vertexaisearch.cloud.google.com/oauth-redirect`.
-  - `local`: any loopback redirect on any port, for the MCP Inspector, Gemini
-    CLI, VS Code and other clients on the member's own computer.
+  - `local`: any loopback redirect on any port, for the MCP Inspector, VS Code
+    and other clients on the member's own computer.
 
   Any other key on a `builtin` line is refused. An operator-written `*`
   outside a loopback redirect trusts every value of that segment, which may
@@ -1752,12 +1757,24 @@ To forbid self-approval, write a `deny`, once for each subject that holds `run`,
 `approve` or `admin`:
 
 ```yaml
-- subject: "idp-group:approvers"
+- subject: "group:approvers"
+  effect: deny
+  actions: [approve]
+  resource: "workflow:@acme/*"
+  condition: "principal.sub == run.initiator.sub"
+- subject: "user:3f2a9c1e"
   effect: deny
   actions: [approve]
   resource: "workflow:@acme/*"
   condition: "principal.sub == run.initiator.sub"
 ```
+
+Name people or local groups here, not `idp-group:` or `collective:` subjects. A
+token a member mints carries no IdP groups or collectives (see
+[Subjects](#subjects)), so a deny written only for those leaves the member free
+to approve their own run with that token. A person or a local group matches
+every token the member holds. In OAuth mode a grant file can name the person as
+`username:<name>`; see [Usernames in grant files](#usernames-in-grant-files).
 
 An `allow` conditioned on the initiator is not enough. `run` implies `approve`
 unless serve requires an explicit grant, and an unmatched request still reaches

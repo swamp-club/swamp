@@ -600,6 +600,34 @@ export class SqliteCommitOutbox implements CommitOutbox {
   }
 
   // deno-lint-ignore require-await
+  async renumberedAway(
+    namespace: string,
+  ): Promise<{ partition: string; name: string; from: number }[]> {
+    const rows = this.#read((db) =>
+      db.prepare(
+        "SELECT partition, carry FROM outbox_landed_offline WHERE namespace = ? AND carry IS NOT NULL ORDER BY partition, landed_at, txn_id",
+      ).all(namespace) as { partition: string; carry: string }[]
+    ) ?? [];
+    const found = new Map<
+      string,
+      { partition: string; name: string; from: number }
+    >();
+    for (const row of rows) {
+      for (
+        const { name, from, to } of parseRebaseCarry(row.carry)?.versions ?? []
+      ) {
+        if (from === to) continue;
+        found.set(`${row.partition}\0${name}\0${from}`, {
+          partition: row.partition,
+          name,
+          from,
+        });
+      }
+    }
+    return [...found.values()];
+  }
+
+  // deno-lint-ignore require-await
   async landedOfflineTxnIds(
     namespace: string,
     partition: string,
@@ -683,6 +711,24 @@ export class SqliteCommitOutbox implements CommitOutbox {
       ).get(namespace, partition, name) as { high: number | null } | undefined
     );
     return row?.high ?? 0;
+  }
+
+  // deno-lint-ignore require-await
+  async holdsQueuedVersion(
+    namespace: string,
+    partition: string,
+    name: string,
+    version: number,
+  ): Promise<boolean> {
+    return this.#read((db) =>
+      db.prepare(
+        "SELECT 1 AS found FROM outbox_versions AS version " +
+          "JOIN outbox_entries AS entry ON entry.sequence = version.sequence " +
+          "WHERE entry.namespace = ? AND entry.partition = ? " +
+          "AND (entry.state IS NOT NULL OR entry.abandoned_at IS NULL) " +
+          "AND version.name = ? AND version.version = ? LIMIT 1",
+      ).get(namespace, partition, name, version) !== undefined
+    ) ?? false;
   }
 
   notePendingFence(fence: number): Promise<void> {

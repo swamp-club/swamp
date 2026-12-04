@@ -23,7 +23,11 @@ import {
   assertGreater,
   assertStringIncludes,
 } from "@std/assert";
-import { disableOutputSummaries } from "../../infrastructure/persistence/path_test_helpers.ts";
+import {
+  disableOutputSummaries,
+  withMockedEnv,
+} from "../../infrastructure/persistence/path_test_helpers.ts";
+import { WorkspaceRegistryFileRepository } from "../../infrastructure/persistence/workspace_registry_file_repository.ts";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { stringify as stringifyYaml } from "@std/yaml";
 import { dirname, join } from "@std/path";
@@ -39,6 +43,7 @@ import {
   handleModelMethodHistorySearch,
   handleModelOutputGet,
   handleModelOutputSearch,
+  handleModelSearch,
   handleModelUsageSummary,
   redactWorkflowLinks,
 } from "./model_handlers.ts";
@@ -4262,6 +4267,76 @@ Deno.test("handleModelOutputSearch: names and redacts links to many extension wo
           "number",
         );
       }
+    });
+  });
+});
+
+Deno.test("handleModelSearch: filters by its query after the resource filter, and carries description, tags and the workspace name", async () => {
+  await withTempDir(async (dir) => {
+    const repoDir = await Deno.realPath(dir);
+    const configDir = join(repoDir, "config");
+    await new WorkspaceRegistryFileRepository(configDir).update((r) =>
+      r.register({
+        name: "infra",
+        path: repoDir,
+        createdAt: "2026-12-01T00:00:00.000Z",
+      })
+    );
+    const definitionRepo = new YamlDefinitionRepository(repoDir);
+    const web = Definition.create({
+      name: "readable-web",
+      description: "Serves the storefront",
+      globalArguments: {},
+      tags: { env: "prod" },
+    });
+    await definitionRepo.save(EDIT_TEST_TYPE, web);
+    await saveEditModel(definitionRepo, "readable-db", { env: "prod" });
+    await saveEditModel(definitionRepo, "hidden-web", { env: "prod" });
+    const ctx = usageSummaryCtx(
+      repoDir,
+      definitionRepo,
+      new YamlOutputRepository(repoDir),
+      new YamlWorkflowRepository(repoDir),
+      [grant({
+        actions: ["read"],
+        resource: { kind: "model", pattern: "readable-*" },
+      })],
+    );
+
+    const search = async (query: string) => {
+      const socket = createMockSocket();
+      await withMockedEnv(
+        { SWAMP_CONFIG_DIR: configDir },
+        () =>
+          handleModelSearch(
+            socket,
+            ctx,
+            "req-1",
+            new AbortController(),
+            EDITOR,
+            { query },
+          ),
+      );
+      const [response] = frames(socket);
+      assertEquals(response.type, "model.search");
+      return response.payload.data.results as Array<Record<string, unknown>>;
+    };
+
+    await withEditTestTypeRegistered(async () => {
+      assertEquals(await search("web storefront"), [{
+        id: web.id,
+        name: "readable-web",
+        type: EDIT_TEST_TYPE.normalized,
+        description: "Serves the storefront",
+        tags: { env: "prod" },
+        workspace: "infra",
+      }]);
+      assertEquals(
+        (await search("tag:env=prod workspace:infra")).map((r) => r.name)
+          .sort(),
+        ["readable-db", "readable-web"],
+      );
+      assertEquals(await search("workspace:other"), []);
     });
   });
 });

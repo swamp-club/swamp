@@ -57,6 +57,15 @@ import {
 } from "./sqlite_migration.ts";
 import { useWalJournal } from "../persistence/sqlite_wal.ts";
 
+const LEFTOVERS_SWEPT = "queued_leftovers_swept";
+const TOMBSTONED_SWEPT = "tombstoned_versions_swept:";
+const TOMBSTONED_WALK_AFTER = "tombstoned_walk_after:";
+const TOMBSTONED_WALK_LEFT = "tombstoned_walk_left:";
+const TOMBSTONED_WALK_PENDING = "tombstoned_walk_pending:";
+const TOMBSTONED_TRIES = "tombstoned_tries:";
+// below SQLite's default bound-parameter limit with the namespace added
+const PRESENCE_BATCH = 500;
+
 /**
  * migration i takes user_version i to i + 1; append new ones and never edit one
  * that has shipped
@@ -768,6 +777,10 @@ export class ReadModelState {
    * reset never clears them
    */
   stampFilterInputs(inputs: string): string {
+    // a stamp is never rewritten, so one already there is read without the
+    // write lock a catch-up page holds for the length of the page
+    const stamped = this.filterInputs();
+    if (stamped !== undefined) return stamped;
     let stored = inputs;
     this.#transaction(() => {
       this.#db.prepare(
@@ -1965,6 +1978,151 @@ export class ReadModelState {
       version: number;
       metadata: string;
     }[];
+  }
+
+  leftoversSwept(): boolean {
+    this.#requireOpen();
+    return this.#selectMeta.get(LEFTOVERS_SWEPT) !== undefined;
+  }
+
+  markLeftoversSwept(): void {
+    this.#requireOpen();
+    this.#upsertMeta.run(LEFTOVERS_SWEPT, 1);
+  }
+
+  tombstonedVersionsSwept(namespace: string): boolean {
+    this.#requireOpen();
+    return this.#selectMeta.get(`${TOMBSTONED_SWEPT}${namespace}`) !==
+      undefined;
+  }
+
+  markTombstonedVersionsSwept(namespace: string): void {
+    this.#transaction(() => {
+      this.#upsertMeta.run(`${TOMBSTONED_SWEPT}${namespace}`, 1);
+      this.#db.prepare("DELETE FROM rebuild_progress WHERE key = ?").run(
+        `${TOMBSTONED_WALK_AFTER}${namespace}`,
+      );
+    });
+  }
+
+  /** the last version directory the walk finished, as its key segments */
+  tombstonedWalkAfter(namespace: string): string[] | undefined {
+    const value = this.#rebuildProgress(
+      `${TOMBSTONED_WALK_AFTER}${namespace}`,
+    );
+    return value === undefined ? undefined : JSON.parse(value) as string[];
+  }
+
+  /** a candidate this walk found was kept, so finishing it marks nothing */
+  noteTombstonedLeft(namespace: string): void {
+    this.#setRebuildProgress(`${TOMBSTONED_WALK_LEFT}${namespace}`, "1");
+  }
+
+  tombstonedLeftInWalk(namespace: string): boolean {
+    return this.#rebuildProgress(`${TOMBSTONED_WALK_LEFT}${namespace}`) !==
+      undefined;
+  }
+
+  clearTombstonedLeft(namespace: string): void {
+    this.#requireOpen();
+    this.#db.prepare("DELETE FROM rebuild_progress WHERE key = ?").run(
+      `${TOMBSTONED_WALK_LEFT}${namespace}`,
+    );
+    this.#deleteProgressPrefix(`${TOMBSTONED_WALK_PENDING}${namespace}:`);
+  }
+
+  /** a directory queued that no retire has handled yet */
+  setTombstonedPending(namespace: string, dir: string, pending: boolean): void {
+    const key = `${TOMBSTONED_WALK_PENDING}${namespace}:${dir}`;
+    if (pending) this.#setRebuildProgress(key, "1");
+    else {
+      this.#requireOpen();
+      this.#db.prepare("DELETE FROM rebuild_progress WHERE key = ?").run(key);
+    }
+  }
+
+  tombstonedPending(namespace: string): boolean {
+    this.#requireOpen();
+    const prefix = `${TOMBSTONED_WALK_PENDING}${namespace}:`;
+    return this.#db.prepare(
+      "SELECT 1 FROM rebuild_progress WHERE substr(key, 1, ?) = ? LIMIT 1",
+    ).get(prefix.length, prefix) !== undefined;
+  }
+
+  #deleteProgressPrefix(prefix: string): void {
+    this.#requireOpen();
+    this.#db.prepare(
+      "DELETE FROM rebuild_progress WHERE substr(key, 1, ?) = ?",
+    ).run(prefix.length, prefix);
+  }
+
+  /** how many walks have kept this directory, this one included */
+  bumpTombstonedTries(namespace: string, dir: string): number {
+    const key = `${TOMBSTONED_TRIES}${namespace}:${dir}`;
+    const tries = Number(this.#rebuildProgress(key) ?? "0") + 1;
+    this.#setRebuildProgress(key, String(tries));
+    return tries;
+  }
+
+  clearTombstonedTries(namespace: string): void {
+    this.#deleteProgressPrefix(`${TOMBSTONED_TRIES}${namespace}:`);
+  }
+
+  clearTombstonedWalk(namespace: string): void {
+    this.#requireOpen();
+    this.#db.prepare("DELETE FROM rebuild_progress WHERE key = ?").run(
+      `${TOMBSTONED_WALK_AFTER}${namespace}`,
+    );
+  }
+
+  setTombstonedWalkAfter(namespace: string, segments: readonly string[]): void {
+    this.#setRebuildProgress(
+      `${TOMBSTONED_WALK_AFTER}${namespace}`,
+      JSON.stringify(segments),
+    );
+  }
+
+  /** the ownership rows of the keys that have one */
+  ownershipOf(
+    namespace: string,
+    keys: readonly string[],
+  ): Map<string, { readonly owner: string; readonly present: boolean }> {
+    this.#requireOpen();
+    const found = new Map<
+      string,
+      { readonly owner: string; readonly present: boolean }
+    >();
+    for (let at = 0; at < keys.length; at += PRESENCE_BATCH) {
+      const batch = keys.slice(at, at + PRESENCE_BATCH);
+      const rows = this.#db.prepare(
+        `SELECT record_key, owner, present FROM materialised_keys WHERE namespace = ? AND record_key IN (${
+          batch.map(() => "?").join(", ")
+        })`,
+      ).all(namespace, ...batch) as {
+        record_key: string;
+        owner: string;
+        present: number;
+      }[];
+      for (const row of rows) {
+        found.set(row.record_key, {
+          owner: row.owner,
+          present: row.present === 1,
+        });
+      }
+    }
+    return found;
+  }
+
+  holdsLiveVersion(
+    namespace: string,
+    partition: string,
+    name: string,
+    version: number,
+  ): boolean {
+    this.#requireOpen();
+    return this.#db.prepare(
+      "SELECT 1 FROM data_versions WHERE namespace = ? AND partition = ? AND name = ? AND version = ? LIMIT 1",
+    ).get(namespace, partition, name, version) !== undefined;
   }
 
   unreadableRecord(

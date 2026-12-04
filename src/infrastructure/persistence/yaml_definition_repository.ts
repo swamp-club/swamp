@@ -60,6 +60,7 @@ import {
   type YAMLMap,
 } from "yaml";
 import { assertSafePath } from "./safe_path.ts";
+import { parseDefinitionText } from "./definition_file_parse.ts";
 import {
   resolveEffectiveDefinitionsDir,
   SWAMP_SUBDIRS,
@@ -1203,9 +1204,15 @@ export class YamlDefinitionRepository implements DefinitionRepository {
       if (isSymlink) {
         await assertSafePath(fullPath, this.repoDir);
       }
-      const data = await readDefinitionData(fullPath);
-      if (!data) return null;
-      const definition = Definition.fromData(data);
+      const tally = currentDiagnosticTally();
+      const text = await readDefinitionText(fullPath);
+      const parsed = tally.measureSync(
+        "parse",
+        () => parseDefinitionText(text, pathSegments),
+      );
+      if (parsed.kind === "empty") return null;
+      if (parsed.kind === "broken") throw parsed.error;
+      const { definition, type } = parsed;
 
       if (recordPaths) {
         this.idToActualPath.set(
@@ -1213,8 +1220,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
           fullPath,
         );
       }
-      const typeStr = definition.type ?? pathSegments.join("/");
-      return { definition, type: ModelType.create(typeStr) };
+      return { definition, type };
     } catch (error) {
       if (isIoError(error)) {
         throw markErrorPaths(
@@ -1815,14 +1821,20 @@ function declaresType(definition: Definition, type: ModelType): boolean {
   }
 }
 
+async function readDefinitionText(path: string): Promise<string> {
+  const tally = currentDiagnosticTally();
+  const content = await tally.measure("read", () => Deno.readTextFile(path));
+  tally.add("files_read");
+  if (tally.recording) tally.add("bytes_read", utf8ByteLength(content));
+  return content;
+}
+
 async function readDefinitionData(
   path: string,
   mustContain?: string,
 ): Promise<DefinitionData | null> {
   const tally = currentDiagnosticTally();
-  const content = await tally.measure("read", () => Deno.readTextFile(path));
-  tally.add("files_read");
-  if (tally.recording) tally.add("bytes_read", utf8ByteLength(content));
+  const content = await readDefinitionText(path);
   // can turn a YAML-escaped needle into a miss, never into a wrong match
   if (mustContain !== undefined && !content.includes(mustContain)) return null;
   return tally.measureSync(

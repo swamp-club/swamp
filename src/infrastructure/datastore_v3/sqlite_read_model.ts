@@ -66,9 +66,14 @@ import {
   dataNameOfKey,
   dataNamePrefix,
   keyBindsToPartition,
+  type PendingScope,
   RecoveryScope,
   type ScopedPartition,
 } from "../../domain/datastore_v3/recovery_scope.ts";
+import type {
+  PendingChange,
+  PendingWrites,
+} from "../../domain/datastore_v3/pending_writes.ts";
 import {
   MAX_INLINE_BYTES,
   type PutExpect,
@@ -103,7 +108,10 @@ import {
   restoreNamespace,
   SOLO_NAMESPACE,
 } from "../../domain/data/namespace.ts";
-import { cleanupEmptyParentDirs } from "../persistence/directory_cleanup.ts";
+import {
+  cleanupEmptyDirsTogether,
+  cleanupEmptyParentDirs,
+} from "../persistence/directory_cleanup.ts";
 import {
   assertContainedPath,
   PathTraversalError,
@@ -313,6 +321,11 @@ interface PooledWrite {
   settled: boolean;
 }
 
+interface PendingCleanup {
+  readonly root: string;
+  readonly exact: boolean;
+}
+
 function pruneSettled(pool: PooledWrite[]): void {
   let kept = 0;
   for (const write of pool) if (!write.settled) pool[kept++] = write;
@@ -402,6 +415,11 @@ export type ReadModelSettlingCause =
   | "incomplete"
   | "closed";
 
+export interface QueuedOverlay {
+  readonly commit: Commit;
+  readonly foreignKeys: { has(key: string): boolean } | "all";
+}
+
 export interface SqliteReadModelOptions {
   readonly commitStore: CommitStore;
   readonly chunkStore: ChunkStore;
@@ -481,6 +499,11 @@ export interface SqliteReadModelOptions {
    * write; state and catalog still apply; never asked in recover
    */
   readonly holdsOwnWork?: (commit: Commit) => boolean;
+  /**
+   * this checkout's writes still queued for serve, oldest first, with the keys
+   * another writer changed since each one's base; shown after every recovery
+   */
+  readonly queuedOverlay?: (namespace: string) => Promise<QueuedOverlay[]>;
   /**
    * told once a commit is applied or found applied, which the read model never
    * replays but in a recovery; the caller of holdsOwnWork forgets it then
@@ -654,6 +677,18 @@ export interface RecoverOptions {
    * read again before each repair, so one that starts writing meanwhile is too
    */
   readonly deadInstances?: readonly string[];
+  /**
+   * every writer a marker file names, judged or not; with `pending` set, a row
+   * of a writer named by none has ended, so it is never waited on
+   */
+  readonly markedInstances?: readonly string[];
+  /**
+   * lists the markers again once the journal is read: a writer marks before it
+   * journals, so one that started meanwhile is marked by then
+   */
+  readonly markedNow?: () => Promise<readonly string[]>;
+  /** what the outbox has yet to land: its keys keep the bytes it will land */
+  readonly pending?: PendingWrites;
 }
 
 export interface PartitionRepairScope {
@@ -730,6 +765,18 @@ export class RecoveryDeferredError extends Error {
   }
 }
 
+/** a queued write's content is not here yet: recovery waits, never rebuilds */
+export class PendingContentUnavailableError extends RecoveryDeferredError {
+  constructor(names: readonly string[]) {
+    super(
+      `the content queued offline for ${
+        names.join(", ")
+      } is not in this checkout`,
+    );
+    this.name = "PendingContentUnavailableError";
+  }
+}
+
 function othersWrite(options: RecoverOptions): boolean {
   const own = writerInstance();
   return (options.liveInstances ?? []).some((token) => token !== own);
@@ -790,6 +837,9 @@ export class SqliteReadModel implements ReadModel {
   readonly #follower: boolean;
   readonly #writerInstance: string | undefined;
   readonly #holdsOwnWork: ((commit: Commit) => boolean) | undefined;
+  readonly #queuedOverlay:
+    | ((namespace: string) => Promise<QueuedOverlay[]>)
+    | undefined;
   readonly #ownWorkApplied: ((commit: Commit) => void) | undefined;
   readonly #liveWriters:
     | (() => Promise<ReadonlyMap<string, string>>)
@@ -853,6 +903,11 @@ export class SqliteReadModel implements ReadModel {
   #pool: PooledWrite[] | undefined;
   /** the first pooled write that failed: the page then rolls back whole */
   #poolFailure: { readonly error: unknown } | undefined;
+  /**
+   * directories a pooled removal emptied, cleaned before the page's next put,
+   * at its barrier and on its error path
+   */
+  readonly #pendingCleanup = new Map<string, PendingCleanup>();
   /** the page's chunk prefetch, which a write that reads a chunk waits for */
   #prefetched: Promise<unknown> | undefined;
   /**
@@ -926,11 +981,12 @@ export class SqliteReadModel implements ReadModel {
     this.#recordsChanged = options.recordsChanged;
     this.#writerInstance = options.writerInstance;
     this.#holdsOwnWork = options.holdsOwnWork;
+    this.#queuedOverlay = options.queuedOverlay;
     this.#ownWorkApplied = options.ownWorkApplied;
     this.#liveWriters = options.liveWriters;
     this.#forcedFolding = options.spellingFolding;
     this.#paths = new PathCache(
-      (name) => this.#stats?.bump(name),
+      (name, n) => this.#stats?.bump(name, n),
       options.pathFacts ?? true,
     );
     this.#targetedShare = options.targetedShare ?? MAX_TARGETED_SHARE;
@@ -1214,8 +1270,10 @@ export class SqliteReadModel implements ReadModel {
               span.setAttributes({
                 "swamp.datastore.v3.readmodel.recover.path": "targeted",
               });
+              await this.#overlayQueued(namespace, options, span);
               return removed;
             } catch (error) {
+              if (error instanceof PendingContentUnavailableError) throw error;
               if (!(error instanceof TargetedRecoveryFallback)) {
                 if (options.signal.aborted) throw options.signal.reason;
                 if (!fallsBackToFull(error)) throw error;
@@ -1237,7 +1295,7 @@ export class SqliteReadModel implements ReadModel {
               })`,
             );
           }
-          return await this.#recoverFull(
+          const removed = await this.#recoverFull(
             namespace,
             options,
             span,
@@ -1246,9 +1304,223 @@ export class SqliteReadModel implements ReadModel {
             fallback,
             fallbackDetail,
           );
+          await this.#overlayQueued(namespace, options, span);
+          return removed;
         }),
       options.signal,
     );
+  }
+
+  /**
+   * never over a key another writer changed since the entry's base nor at a
+   * number an applied commit holds; no applied row, so a landing replaces it
+   */
+  async #overlayQueued(
+    namespace: string,
+    options: Pick<RecoverOptions, "admits" | "signal">,
+    span: Span,
+  ): Promise<void> {
+    if (this.#queuedOverlay === undefined) return;
+    let queued: QueuedOverlay[];
+    try {
+      queued = await this.#queuedOverlay(namespace);
+    } catch (error) {
+      if (options.signal.aborted) throw error;
+      logger
+        .debug`Could not read this checkout's queued writes to show them after the recovery: ${error}`;
+      return;
+    }
+    let shown = 0;
+    let hidden = 0;
+    let unavailable = 0;
+    // a run's own stash: one a failed restore left may hold the only copy
+    const undoRoot = join(this.#cacheRoot(namespace), OVERLAY_UNDO_DIR);
+    const stash = join(undoRoot, crypto.randomUUID());
+    try {
+      for (const { commit, foreignKeys } of queued) {
+        options.signal.throwIfAborted();
+        const identity = commit.partition.identity;
+        // a queued removal stays unseen until it lands
+        if (
+          identity.kind !== "model" ||
+          commit.ops.some((op) => op.kind === "tombstone")
+        ) {
+          hidden++;
+          continue;
+        }
+        const partition = commit.partition.toString();
+        const prefix = `data/${identity.type}/${identity.id}/`;
+        const nameOf = (key: string) =>
+          key.startsWith(prefix)
+            ? key.slice(prefix.length).split("/")[0]
+            : undefined;
+        const foreign = (key: string) =>
+          foreignKeys === "all" || foreignKeys.has(key);
+        const puts = finalKeyStates(commit).filter((change) =>
+          change.put !== null
+        );
+        const skipped = (key: string) => !options.admits(key) || foreign(key);
+        // a name is shown whole or not at all, so its files and rows agree
+        const hiddenNames = new Set<string>();
+        for (const op of commit.ops) {
+          if (op.kind !== "data-version") continue;
+          const { name, version } = op.metadata;
+          if (
+            this.#state.holdsLiveVersion(namespace, partition, name, version) ||
+            foreign(`${prefix}${name}/latest`)
+          ) {
+            hiddenNames.add(name);
+          }
+        }
+        for (const change of puts) {
+          const key = change.key.toString();
+          const name = nameOf(key);
+          if (name !== undefined && skipped(key)) hiddenNames.add(name);
+        }
+        hidden += hiddenNames.size;
+        const writes = puts.filter((change) => {
+          const key = change.key.toString();
+          const name = nameOf(key);
+          return name === undefined ? !skipped(key) : !hiddenNames.has(name);
+        });
+        const ns = namespaceOf(namespace);
+        const written: { key: string; path: string }[] = [];
+        const stashed: { saved: string; path: string }[] = [];
+        const batch = new DurableWriteBatch();
+        try {
+          for (const change of writes) {
+            const content = change.put!.content;
+            if (
+              "blob" in content &&
+              (await this.#chunkStore.missing(ns, content.blob, options.signal))
+                  .length > 0
+            ) {
+              throw new Error(`a chunk of ${change.key} is not cached`);
+            }
+          }
+          // new paths first, existing files last, so a failure before the last
+          // leaves only new files to take back
+          const targets: {
+            key: string;
+            path: string;
+            fresh: boolean;
+            content: RecordContent;
+          }[] = [];
+          for (const change of writes) {
+            const target = await this.#targetOf(
+              namespace,
+              change.key,
+              true,
+              `queued commit ${commit.txnId}`,
+            );
+            if (target === undefined) continue;
+            const content = change.put!.content;
+            if (
+              target.existing !== undefined &&
+              ("inline" in content
+                ? await holdsBytes(target.path, decodeBase64(content.inline))
+                : await holdsSha256(target.path, change.put!.sha256))
+            ) {
+              continue;
+            }
+            targets.push({
+              key: change.key.toString(),
+              path: target.path,
+              fresh: target.existing === undefined,
+              content,
+            });
+          }
+          targets.sort((a, b) => Number(b.fresh) - Number(a.fresh));
+          for (const { key, path, fresh, content } of targets) {
+            if (!fresh) {
+              stashed.push({ saved: await stashOf(path, stash), path });
+            }
+            const absentDirectories = this.#paths.takeAbsent(path);
+            await batch.write(
+              path,
+              "inline" in content
+                ? decodeBase64(content.inline)
+                : this.#chunkStore.read(ns, content.blob, options.signal),
+              options.signal,
+              absentDirectories === undefined ? {} : { absentDirectories },
+            );
+            if (fresh) written.push({ key, path });
+          }
+          if (targets.length > 0) await batch.barrier();
+          const ops = commit.ops.filter((op) =>
+            op.kind === "data-version"
+              ? !hiddenNames.has(op.metadata.name)
+              : !("key" in op) ||
+                !hiddenNames.has(nameOf(op.key.toString()) ?? "\0")
+          );
+          const projection = projectCatalog(
+            ops,
+            (name, excluding) =>
+              this.#state.greatestLiveVersion(
+                namespace,
+                partition,
+                name,
+                excluding,
+              ).found,
+          );
+          this.#catalog.apply(namespace, commit.partition, projection.actions);
+        } catch (error) {
+          // new files are taken back and overwritten ones restored, abort or not
+          await this.#undoOverlay(namespace, written, stashed).catch(
+            (undoError) => {
+              logger
+                .debug`Showing ${commit.txnId} again failed, and so did taking it back: ${error}`;
+              throw undoError;
+            },
+          );
+          if (options.signal.aborted) throw error;
+          unavailable++;
+          logger
+            .debug`Could not show ${commit.txnId}, queued for serve, again after the recovery; it lands with the next writing command: ${error}`;
+          continue;
+        } finally {
+          batch.discard();
+        }
+        for (const { saved } of stashed) await removeQuietly(saved);
+        shown++;
+      }
+    } finally {
+      await removeEmptyDir(stash);
+      await removeEmptyDir(undoRoot);
+    }
+    span.setAttributes({
+      "swamp.datastore.v3.readmodel.recover.queued_shown": shown,
+      "swamp.datastore.v3.readmodel.recover.queued_hidden": hidden,
+      "swamp.datastore.v3.readmodel.recover.queued_unavailable": unavailable,
+    });
+    if (hidden + unavailable > 0) {
+      logger
+        .info`${
+        hidden + unavailable
+      } change(s) this checkout queued for serve are not shown until they land: another member's write took their version meanwhile, they remove data, or their content is not in this checkout's cache. The next command that writes to the datastore sends them.`;
+    }
+  }
+
+  async #undoOverlay(
+    namespace: string,
+    written: readonly { key: string; path: string }[],
+    stashed: readonly { saved: string; path: string }[],
+  ): Promise<void> {
+    const signal = AbortSignal.timeout(OVERLAY_UNDO_TIMEOUT_MS);
+    const undo = new DurableWriteBatch();
+    try {
+      for (const { key, path } of written) {
+        await this.#removeRecord(namespace, key, path, undo, signal, NO_COMMIT);
+      }
+      for (const { saved, path } of stashed) {
+        await Deno.rename(saved, path);
+        // a rename onto its own hard link leaves both names in place
+        await removeQuietly(saved);
+      }
+      await undo.barrier();
+    } finally {
+      undo.discard();
+    }
   }
 
   // a full rebuild whenever the rollback cannot be shown equal to a replay;
@@ -1319,6 +1591,214 @@ export class SqliteReadModel implements ReadModel {
         ),
       options.signal,
     );
+  }
+
+  leftoversSwept(): boolean {
+    return this.#state.leftoversSwept();
+  }
+
+  markLeftoversSwept(): void {
+    this.#state.markLeftoversSwept();
+  }
+
+  tombstonedVersionsSwept(namespace: string): boolean {
+    return this.#state.tombstonedVersionsSwept(namespace);
+  }
+
+  markTombstonedVersionsSwept(namespace: string): void {
+    this.#state.markTombstonedVersionsSwept(namespace);
+  }
+
+  noteTombstonedLeft(namespace: string): void {
+    this.#state.noteTombstonedLeft(namespace);
+  }
+
+  tombstonedLeftInWalk(namespace: string): boolean {
+    return this.#state.tombstonedLeftInWalk(namespace);
+  }
+
+  setTombstonedPending(namespace: string, dir: string, pending: boolean): void {
+    this.#state.setTombstonedPending(namespace, dir, pending);
+  }
+
+  tombstonedPending(namespace: string): boolean {
+    return this.#state.tombstonedPending(namespace);
+  }
+
+  bumpTombstonedTries(namespace: string, dir: string): number {
+    return this.#state.bumpTombstonedTries(namespace, dir);
+  }
+
+  clearTombstonedTries(namespace: string): void {
+    this.#state.clearTombstonedTries(namespace);
+  }
+
+  /** a file with no ownership row is local work the retire would take too, so its directory is never a candidate */
+  tombstonedVersionDirs(
+    namespace: string,
+    options: { readonly signal: AbortSignal; readonly until: number },
+  ): Promise<{
+    readonly dirs: readonly TombstonedVersionDir[];
+    readonly finished: boolean;
+  }> {
+    return this.#exclusive(async () => {
+      const root = this.#cacheRoot(namespace);
+      const after = this.#state.tombstonedWalkAfter(namespace);
+      // a walk from the top forgets what an earlier walk kept, which it finds again
+      if (after === undefined) this.#state.clearTombstonedLeft(namespace);
+      const dirs: TombstonedVersionDir[] = [];
+      let saved = this.#clock().getTime();
+      const walk = async (segments: string[]): Promise<boolean> => {
+        options.signal.throwIfAborted();
+        let entries: Deno.DirEntry[];
+        try {
+          entries = await Array.fromAsync(
+            Deno.readDir(join(root, ...segments)),
+          );
+        } catch (error) {
+          if (error instanceof Deno.errors.NotFound) return true;
+          throw error;
+        }
+        entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+        const files = entries.filter((entry) => entry.isFile).map((entry) =>
+          [...segments, entry.name].join("/")
+        );
+        // committed keys are files of the version directory itself; the retire
+        // walks it whole, so anything else in it keeps it
+        const flat = entries.every((entry) => entry.isFile);
+        if (flat && files.length > 0 && !walkedPast(after, segments)) {
+          const found = this.#tombstonedDir(namespace, segments, files);
+          if (found !== undefined) dirs.push(found);
+        }
+        for (const entry of entries) {
+          if (!entry.isDirectory) continue;
+          const child = [...segments, entry.name];
+          if (
+            after !== undefined && walkedPast(after, child) &&
+            !isPrefixOf(child, after)
+          ) continue;
+          if (!await walk(child)) return false;
+          if (dataVersionDirOf(child) === undefined) continue;
+          const now = this.#clock().getTime();
+          if (now >= options.until) {
+            this.#state.setTombstonedWalkAfter(namespace, child);
+            return false;
+          }
+          // a cut keeps most of the walk without a write per directory
+          if (now - saved >= TOMBSTONED_WALK_SAVE_MS) {
+            this.#state.setTombstonedWalkAfter(namespace, child);
+            saved = now;
+          }
+        }
+        return true;
+      };
+      const finished = await walk(["data"]);
+      // a finished walk starts again from the top, so a directory it found but
+      // the retire kept is found again
+      if (finished) this.#state.clearTombstonedWalk(namespace);
+      return { dirs, finished };
+    }, options.signal);
+  }
+
+  #tombstonedDir(
+    namespace: string,
+    segments: readonly string[],
+    files: readonly string[],
+  ): TombstonedVersionDir | undefined {
+    const version = dataVersionDirOf(segments);
+    if (version === undefined) return undefined;
+    const rows = this.#state.ownershipOf(namespace, files);
+    let owner: string | undefined;
+    for (const file of files) {
+      const row = rows.get(file);
+      if (row === undefined || row.present) return undefined;
+      // where the filesystem folds case or normalisation, a present key of
+      // another spelling may be this very file
+      for (
+        const other of this.#state.presentKeysFoldedTo(
+          namespace,
+          foldSpelling(file),
+        )
+      ) {
+        if (other !== file) return undefined;
+      }
+      if (owner !== undefined && row.owner !== owner) return undefined;
+      owner = row.owner;
+    }
+    if (owner === undefined) return undefined;
+    let partition: PartitionKey;
+    try {
+      partition = PartitionKey.parse(owner);
+    } catch {
+      return undefined;
+    }
+    return {
+      partition,
+      name: version.name,
+      version: version.version,
+      dir: segments.join("/"),
+    };
+  }
+
+  /** a commit holding that number keeps it whole; a queued sibling's rows and files stay */
+  retireQueuedVersion(
+    namespace: string,
+    partition: PartitionKey,
+    retired: {
+      readonly name: string;
+      readonly version: number;
+      readonly dir: string;
+    },
+    options: {
+      readonly admits: (key: string) => boolean;
+      readonly signal: AbortSignal;
+    },
+  ): Promise<number> {
+    return this.#exclusive(async () => {
+      const { name, version, dir } = retired;
+      if (
+        this.#state.holdsLiveVersion(
+          namespace,
+          partition.toString(),
+          name,
+          version,
+        )
+      ) {
+        return 0;
+      }
+      // the row first: a cut between leaves files nothing lists, never a
+      // listed version without its files
+      this.#catalog.apply(namespace, partition, [{
+        kind: "remove-version",
+        name,
+        version,
+      }]);
+      const scan = await this.#scanSince(namespace, {
+        since: Number.MAX_SAFE_INTEGER,
+        admits: options.admits,
+        signal: options.signal,
+        droppedDirs: [dir],
+        owned: false,
+        scopes: [dir],
+      });
+      const batch = new DurableWriteBatch();
+      try {
+        for (const { key, path } of scan.unowned) {
+          await this.#removeRecord(
+            namespace,
+            key,
+            path,
+            batch,
+            options.signal,
+            NO_COMMIT,
+          );
+        }
+        await batch.barrier();
+      } finally {
+        batch.discard();
+      }
+      return scan.unowned.length;
+    });
   }
 
   /**
@@ -2001,9 +2481,26 @@ export class SqliteReadModel implements ReadModel {
     const dead = options.deadInstances === undefined
       ? undefined
       : new Set(options.deadInstances);
+    const pending = options.pending;
+    const marked =
+      pending === undefined || options.markedInstances === undefined
+        ? undefined
+        : new Set(options.markedInstances);
+    const seen = new Set(allRows.map((row) => row.instance));
+    if (marked !== undefined && options.markedNow !== undefined) {
+      for (const token of await options.markedNow()) marked.add(token);
+    }
+    // with the outbox read, a writer no marker names has ended and its queued
+    // writes are judged key by key; an unnamed or newly seen one may be live
     const keptRows = (rows: readonly TouchedScope[]) =>
       rows.filter((row) =>
-        dead === undefined ? live.has(row.instance) : !dead.has(row.instance)
+        marked !== undefined
+          ? !(dead?.has(row.instance) ?? false) &&
+            (live.has(row.instance) || row.instance === "" ||
+              !seen.has(row.instance) || marked.has(row.instance))
+          : dead === undefined
+          ? live.has(row.instance)
+          : !dead.has(row.instance)
       );
     const covers = (
       rows: readonly TouchedScope[],
@@ -2021,11 +2518,19 @@ export class SqliteReadModel implements ReadModel {
       (options.instance === undefined || row.instance === options.instance)
     );
     const deadDirs = options.droppedDirs ?? [];
+    const queued = marked === undefined ? undefined : pending;
+    const pendingScope: PendingScope | undefined = queued === undefined
+      ? undefined
+      : {
+        key: (ns, key) => pendingChangeOf(queued, ns, key) !== undefined,
+        name: (ns, prefix) => queued.hasName(ns, prefix),
+      };
     const scope = new RecoveryScope(
       (ns, key) => covers(keptScopes, ns, key),
       (ns, key) =>
         covers(deadRows, ns, key) ||
         (ns === namespace && deadDirs.some((dir) => scopeCovers(dir, key))),
+      pendingScope,
     );
     const dirty = tracking.dirtyNames();
     this.#judgeNameShare([
@@ -2124,6 +2629,12 @@ export class SqliteReadModel implements ReadModel {
             ) {
               scope.addKeyToCheck(name.namespace, key);
             }
+            // a queued file the writer removed is on no disk and in no state
+            for (const key of queued?.keysOf(name.namespace) ?? []) {
+              if (key.startsWith(`${dataNamePrefix(name)}/`)) {
+                scope.addKeyToCheck(name.namespace, key);
+              }
+            }
           }
         } else {
           // every file a commit decided where the writer wrote, whatever its
@@ -2136,8 +2647,22 @@ export class SqliteReadModel implements ReadModel {
               scope.addKeyToCheck(namespace, key);
             }
           }
+          for (const key of queued?.keysOf(namespace) ?? []) {
+            if (bounded.walk.some((walked) => scopeCovers(walked, key))) {
+              scope.addKeyToCheck(namespace, key);
+            }
+          }
         }
         boundedWalk = bounded?.walk;
+        // a reprojected name's marker must name a version its files still hold
+        if (queued !== undefined) {
+          for (const name of scope.names()) {
+            scope.addMarkerToCheck(
+              name.namespace,
+              `${dataNamePrefix(name)}/latest`,
+            );
+          }
+        }
         this.#judgeNameShare(scope.names());
         scanSpan.setAttributes({
           "swamp.datastore.v3.readmodel.recover.files_listed": scan.listed.size,
@@ -2193,6 +2718,7 @@ export class SqliteReadModel implements ReadModel {
     }
     const stillOthers = (namespace: string, key: string) =>
       covers(keptRows(tracking.touchedScopes()), namespace, key);
+    const unavailable = new Set<string>();
     const removed = await withSpan(
       "swamp.datastore.v3.readmodel.recover.restore",
       {},
@@ -2244,6 +2770,38 @@ export class SqliteReadModel implements ReadModel {
               "restore_failed",
               "a file could not be put back to what the read model applied",
             );
+          }
+        }
+        for (const { namespace: ns, keys } of scope.pendingKeys()) {
+          if (slice.over) await slice.next();
+          if (keys.some((key) => stillOthers(ns, key))) {
+            throw new RecoveryDeferredError(
+              "a live writer started writing where the interrupted writer wrote",
+            );
+          }
+          // one the read model applied is put back to that, whatever is queued
+          const applied = this.#state.expectedFiles(ns, keys)
+            .filter((file) => file.expect === "present");
+          filesRead += keys.length;
+          if (
+            !await this.#restoreFiles(
+              applied,
+              { syncMatching: false, rethrowRefusals: true, counts },
+              signal,
+            )
+          ) {
+            throw new TargetedRecoveryFallback(
+              "restore_failed",
+              "a file could not be put back to what the read model applied",
+            );
+          }
+          const owned = new Set(applied.map((file) => file.record_key));
+          for (const key of keys) {
+            if (owned.has(key)) continue;
+            const change = pendingChangeOf(queued!, ns, key)!;
+            if (!await this.#restorePending(ns, key, change, counts, signal)) {
+              unavailable.add(dataNameOfKey(key)?.name ?? key);
+            }
           }
         }
         restoreSpan.setAttributes({
@@ -2305,8 +2863,90 @@ export class SqliteReadModel implements ReadModel {
       "swamp.datastore.v3.readmodel.recover.scan_ms": scanMs,
       "swamp.datastore.v3.readmodel.recover.files_listed": scanned.listed.size,
     });
-    tracking.forgetTouched(touchedRows.map((row) => row.id));
+    // the names stay as the read model applied them; the marker stays too
+    if (unavailable.size > 0) {
+      throw new PendingContentUnavailableError([...unavailable].sort());
+    }
+    // a queued unit's rows stay until its entry lands, as teardown keeps them
+    tracking.forgetTouched(
+      touchedRows
+        .filter((row) => queued === undefined || !queued.holdsUnit(row.unitId))
+        .map((row) => row.id),
+    );
     return removed;
+  }
+
+  /**
+   * a key only a queued write holds gets the bytes that write will land, never
+   * the interrupted writer's; false when those bytes are not in this checkout
+   */
+  async #restorePending(
+    namespace: string,
+    key: string,
+    change: PendingChange,
+    counts: { restored: number },
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const put = change.put;
+    const path = await this.#target(
+      namespace,
+      RecordKey.create(key),
+      put !== null,
+      "the check of a file a queued offline write holds",
+    );
+    if (path === undefined) {
+      throw new TargetedRecoveryFallback(
+        "restore_failed",
+        `${key} cannot be checked against the write queued offline for it`,
+      );
+    }
+    const expected: UnsyncedFile = put === null
+      ? { namespace, record_key: key, expect: "absent" }
+      : {
+        namespace,
+        record_key: key,
+        expect: "present",
+        sha256: put.sha256,
+        owner: "",
+        mark: 0,
+      };
+    if (await holdsExpected(path, expected)) return true;
+    counts.restored++;
+    const batch = new DurableWriteBatch();
+    try {
+      if (put === null) {
+        await this.#removeRecord(
+          namespace,
+          key,
+          path,
+          batch,
+          signal,
+          NO_COMMIT,
+        );
+      } else {
+        try {
+          await this.#writeContent(
+            namespace,
+            key,
+            path,
+            withAccess(put.content, put.access),
+            signal,
+            batch,
+            NO_COMMIT,
+          );
+        } catch (error) {
+          if (signal.aborted) throw signal.reason;
+          if (!isChunkError(error) && !isNetworkFailure(error)) throw error;
+          logger
+            .info`The content queued offline for ${key} is not in this checkout; its recovery waits for it`;
+          return false;
+        }
+      }
+      await batch.barrier();
+    } finally {
+      batch.discard();
+    }
+    return true;
   }
 
   /**
@@ -4570,12 +5210,14 @@ export class SqliteReadModel implements ReadModel {
           await this.#awaitPrefetched();
           await this.#drainPool();
         });
+        await this.#time("cleanup", () => this.#flushCleanup());
       } catch (error) {
         await prefetched;
         // with a pooled write lost, which commits' files landed is unknown:
         // the page rolls back, as after a crash, and is applied again
         if (await this.#settlePool() !== undefined) throw error;
         try {
+          await this.#flushCleanup();
           await batch.barrier();
           this.#catalog.commitBatch();
           this.#state.commitBatch();
@@ -4612,6 +5254,8 @@ export class SqliteReadModel implements ReadModel {
     } finally {
       await this.#settlePool();
       this.#pool = undefined;
+      // a page that rolls back is applied again, which collects them again
+      this.#pendingCleanup.clear();
       this.#prefetched = undefined;
       this.#pageChanges = undefined;
       batch.discard();
@@ -4622,6 +5266,53 @@ export class SqliteReadModel implements ReadModel {
     }
   }
 
+  /** waits for room in the pool; a write lost meanwhile fails the page */
+  async #poolSlot(pool: PooledWrite[]): Promise<void> {
+    pruneSettled(pool);
+    if (pool.length >= this.#pooledWrites) {
+      await this.#time("pool_wait", async () => {
+        while (pool.length >= this.#pooledWrites) {
+          await Promise.race(pool.map((write) => write.done));
+          pruneSettled(pool);
+        }
+      });
+    }
+    if (this.#poolFailure !== undefined) throw this.#poolFailure.error;
+  }
+
+  #notePendingCleanup(file: string, root: string, exact: boolean): void {
+    const dir = dirname(file);
+    if (!this.#pendingCleanup.has(dir)) {
+      this.#pendingCleanup.set(dir, { root, exact });
+    }
+  }
+
+  /** after the pool has landed, ending as each removal's own cleanup would */
+  async #flushCleanup(): Promise<void> {
+    if (this.#pendingCleanup.size === 0) return;
+    await this.#drainPool();
+    const byRoot = new Map<string, { dirs: string[]; exact: boolean }>();
+    for (const [dir, { root, exact }] of this.#pendingCleanup) {
+      const group = byRoot.get(root) ?? { dirs: [], exact };
+      group.dirs.push(dir);
+      byRoot.set(root, group);
+    }
+    this.#pendingCleanup.clear();
+    const removed: string[] = [];
+    let clear = false;
+    for (const [root, { dirs, exact }] of byRoot) {
+      const cleaned = await cleanupEmptyDirsTogether(
+        dirs,
+        root,
+        this.#pooledWrites,
+      );
+      for (const dir of cleaned.removed) removed.push(dir);
+      if (cleaned.linked || !exact) clear = true;
+    }
+    if (clear) this.#paths.clear();
+    else this.#paths.forgetDirectories(removed, true);
+  }
+
   async #settlePool(): Promise<{ readonly error: unknown } | undefined> {
     const pending = this.#pool?.splice(0) ?? [];
     await Promise.all(pending.map((write) => write.done));
@@ -4630,7 +5321,12 @@ export class SqliteReadModel implements ReadModel {
 
   async #drainPool(): Promise<void> {
     if ((this.#pool?.length ?? 0) > 0) this.#onPoolDrain?.();
+    const drainStarted = performance.now();
     const failure = await this.#settlePool();
+    this.#stats?.bump(
+      "pool_drain_ms",
+      Math.round(performance.now() - drainStarted),
+    );
     if (failure !== undefined) throw failure.error;
   }
 
@@ -4649,7 +5345,12 @@ export class SqliteReadModel implements ReadModel {
     if (overlapping.length === 0) return;
     // only the writes this path meets: the others go on in the pool
     this.#onPoolDrain?.();
+    const waitStarted = performance.now();
     await Promise.all(overlapping.map((write) => write.done));
+    this.#stats?.bump(
+      "drain_wait_ms",
+      Math.round(performance.now() - waitStarted),
+    );
     if (this.#poolFailure !== undefined) throw this.#poolFailure.error;
   }
 
@@ -4822,31 +5523,34 @@ export class SqliteReadModel implements ReadModel {
           }
         }
       }
-      const projection: CatalogProjection = this.#timeSync("catalog", () => {
-        const projection = projectCatalog(
-          commit.ops,
-          (name, excluding) => {
-            const { found, rowsRead } = this.#state.greatestLiveVersion(
-              namespace,
-              partition,
-              name,
-              excluding,
-            );
-            this.#stats?.bump("versions_read", rowsRead);
-            return found;
-          },
-        );
-        for (const changes of projection.versions.values()) {
-          this.#stats?.bump(
-            "versions_written",
-            changes.put.length + changes.removed.length,
+      const projection: CatalogProjection = this.#timeSync(
+        "catalog_project",
+        () => {
+          const projection = projectCatalog(
+            commit.ops,
+            (name, excluding) => {
+              const { found, rowsRead } = this.#state.greatestLiveVersion(
+                namespace,
+                partition,
+                name,
+                excluding,
+              );
+              this.#stats?.bump("versions_read", rowsRead);
+              return found;
+            },
           );
-        }
-        for (const action of projection.actions) {
-          this.#stats?.bump(`catalog_${action.kind.replaceAll("-", "_")}`);
-        }
-        return projection;
-      });
+          for (const changes of projection.versions.values()) {
+            this.#stats?.bump(
+              "versions_written",
+              changes.put.length + changes.removed.length,
+            );
+          }
+          for (const action of projection.actions) {
+            this.#stats?.bump(`catalog_${action.kind.replaceAll("-", "_")}`);
+          }
+          return projection;
+        },
+      );
       this.#timeSync(
         "catalog_store",
         () =>
@@ -4909,6 +5613,14 @@ export class SqliteReadModel implements ReadModel {
   ): Promise<FileOwnership | undefined> {
     const key = change.key.toString();
     const from = `commit ${commit.seq} of ${commit.partition.toString()}`;
+    // removals before writes: a directory a removal emptied goes first; once a
+    // link is seen any path may reach one
+    if (
+      this.#pendingCleanup.size > 0 &&
+      (change.put !== null || this.#paths.linked)
+    ) {
+      await this.#time("cleanup", () => this.#flushCleanup());
+    }
     const target = await this.#time(
       "target",
       () =>
@@ -4975,6 +5687,7 @@ export class SqliteReadModel implements ReadModel {
         batch,
         signal,
         source,
+        this.#pool !== undefined,
       );
       return decision.kind === "remove" ? decision.next : undefined;
     }
@@ -5257,6 +5970,9 @@ export class SqliteReadModel implements ReadModel {
       const path = join(this.#cacheRoot(namespace), ...key.split("/"));
       this.#paths.takeAbsent(path);
       this.#paths.takeExisting(path);
+      // and, for a removal (never resolved ahead), with no cleanup pending,
+      // whose directories the link may reach
+      if (!isPut) await this.#flushCleanup();
       outcome = await attempt();
     }
     if ("error" in outcome) throw outcome.error;
@@ -5528,7 +6244,13 @@ export class SqliteReadModel implements ReadModel {
     this.#stats?.bump("base_stage_ms", Math.round(performance.now() - started));
     if (point === undefined) return;
 
+    const planStarted = performance.now();
     if (net) this.#net = await this.#planBaseNet(point, signal);
+    this.#stats?.bump(
+      "base_net_plan_ms",
+      Math.round(performance.now() - planStarted),
+    );
+    const listStarted = performance.now();
     // a boot-named load writes unsynced, so only this boot's earlier attempt
     // at this point is trusted to have left its files in place
     const resume: LoadResume | undefined = this.#boot === undefined
@@ -5536,6 +6258,10 @@ export class SqliteReadModel implements ReadModel {
       : { point, boot: this.#boot };
     const removals = this.#state.loadRemovals(resume);
     const writes = this.#state.loadWrites(resume);
+    this.#stats?.bump(
+      "base_list_ms",
+      Math.round(performance.now() - listStarted),
+    );
     span.setAttributes({
       "swamp.datastore.v3.readmodel.load_base.point": point,
       "swamp.datastore.v3.readmodel.load_base.removals": removals.length,
@@ -5549,7 +6275,12 @@ export class SqliteReadModel implements ReadModel {
         ? 0
         : this.#state.loadRemovedCount(resume),
     });
+    const touchStarted = performance.now();
     this.#state.touchKeys([...removals, ...writes]);
+    this.#stats?.bump(
+      "base_touch_ms",
+      Math.round(performance.now() - touchStarted),
+    );
     this.#stats?.bump("base_removals", removals.length);
     this.#stats?.bump("base_writes", writes.length);
     // unsynced like a page's files: keys are listed with the boot and checked
@@ -5568,7 +6299,12 @@ export class SqliteReadModel implements ReadModel {
         resume,
       ));
       await batch.barrier();
+      const releaseStarted = performance.now();
       await this.#releaseFetched(signal);
+      this.#stats?.bump(
+        "base_release_ms",
+        Math.round(performance.now() - releaseStarted),
+      );
     } finally {
       batch.discard();
     }
@@ -5971,8 +6707,7 @@ export class SqliteReadModel implements ReadModel {
 
   /**
    * has batch sync the deepest directory still standing, since syncing the
-   * file's own directory would do nothing once cleanup removed it; the file is
-   * guarded first
+   * file's own directory does nothing once cleanup removed it; guarded first
    */
   #removeRecord(
     namespace: string,
@@ -5981,10 +6716,20 @@ export class SqliteReadModel implements ReadModel {
     batch: DurableWriteBatch,
     signal: AbortSignal,
     source: ChangeSource,
+    pooled = false,
   ): Promise<void> {
     return this.#time(
       "remove",
-      () => this.#removeRecordNow(namespace, key, path, batch, signal, source),
+      () =>
+        this.#removeRecordNow(
+          namespace,
+          key,
+          path,
+          batch,
+          signal,
+          source,
+          pooled,
+        ),
     );
   }
 
@@ -5995,10 +6740,24 @@ export class SqliteReadModel implements ReadModel {
     batch: DurableWriteBatch,
     signal: AbortSignal,
     source: ChangeSource,
+    pooled: boolean,
   ): Promise<void> {
+    const root = this.#cacheRoot(namespace);
+    const exact = await this.#foldingOf(root) === "off";
+    // a link makes a directory's cleanup depend on when its target emptied,
+    // and a folding root's alias checks read listings: both clean up in turn,
+    // as one removal at a time would
+    const pool = pooled && exact && !batch.syncs && !this.#paths.linked
+      ? this.#pool
+      : undefined;
     // a removal can take emptied directories with it
     await this.#targets?.settle();
-    await this.#drainPool();
+    if (pool === undefined) {
+      await this.#flushCleanup();
+      await this.#drainPool();
+    } else {
+      await this.#drainOverlapping(path);
+    }
     await this.#noteRewriting(key, path);
     await this.#guardExisting(
       namespace,
@@ -6009,13 +6768,48 @@ export class SqliteReadModel implements ReadModel {
       source,
       true,
     );
-    const root = this.#cacheRoot(namespace);
-    await removeRecordFile(path, batch);
+    if (pool !== undefined) {
+      // before the unlink lands: a failed pooled removal rolls the page back
+      this.#paths.forgetFile(path, exact);
+      this.#state.forgetWrittenFile(namespace, key);
+      this.#stats?.noteRemoved(namespace, key);
+      this.#notePageChange(namespace, key);
+      this.#notePendingCleanup(path, root, exact);
+      await this.#poolSlot(pool);
+      this.#stats?.bump("removals_pooled");
+      const entry: PooledWrite = {
+        folded: foldPath(path),
+        creates: [],
+        settled: false,
+        done: Promise.resolve(),
+      };
+      pool.push(entry);
+      entry.done = removeRecordFile(path, batch).then((removed) => {
+        if (removed === "directory") {
+          this.#paths.forgetDirectories([path], exact);
+        }
+      }).catch((error: unknown) => {
+        this.#poolFailure ??= { error };
+        this.#paths.clear();
+      }).finally(() => {
+        entry.settled = true;
+      });
+      return;
+    }
+    const removed = await removeRecordFile(path, batch);
     this.#state.forgetWrittenFile(namespace, key);
     this.#stats?.noteRemoved(namespace, key);
     this.#notePageChange(namespace, key);
-    await cleanupEmptyParentDirs(path, root);
-    this.#paths.clear();
+    const cleaned = await cleanupEmptyParentDirs(path, root);
+    if (cleaned.linked) {
+      this.#paths.clear();
+    } else {
+      this.#paths.forgetFile(path, exact);
+      this.#paths.forgetDirectories(
+        removed === "directory" ? [path, ...cleaned.removed] : cleaned.removed,
+        exact,
+      );
+    }
     if (!batch.syncs) return;
     for (let dir = dirname(path);; dir = dirname(dir)) {
       if (dir === root || !dir.startsWith(root + SEPARATOR)) {
@@ -7226,19 +8020,20 @@ function withAccess<T extends object>(
 async function removeRecordFile(
   path: string,
   batch: DurableWriteBatch,
-): Promise<void> {
+): Promise<"file" | "directory" | undefined> {
   await batch.release(path);
   let info: Deno.FileInfo;
   try {
     info = await Deno.lstat(path);
   } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return;
+    if (error instanceof Deno.errors.NotFound) return undefined;
     throw error;
   }
   if (info.isDirectory) {
-    for await (const _ of Deno.readDir(path)) return;
+    for await (const _ of Deno.readDir(path)) return undefined;
   }
   await Deno.remove(path);
+  return info.isDirectory ? "directory" : "file";
 }
 
 interface PathConflict {
@@ -7332,6 +8127,54 @@ async function holdsBytes(path: string, bytes: Uint8Array): Promise<boolean> {
   return true;
 }
 
+async function holdsSha256(path: string, sha256: string): Promise<boolean> {
+  try {
+    const info = await Deno.lstat(path);
+    if (!info.isFile || (info.nlink ?? 1) > 1) return false;
+    const hash = createHash("sha256");
+    const file = await Deno.open(path);
+    for await (const chunk of file.readable) hash.update(chunk);
+    return hash.digest("hex") === sha256;
+  } catch {
+    return false;
+  }
+}
+
+const OVERLAY_UNDO_DIR = "_datastore_v3_overlay_undo";
+const OVERLAY_UNDO_TIMEOUT_MS = 30_000;
+
+/** a hard link keeps the old bytes once a write renames over the path */
+async function stashOf(path: string, stash: string): Promise<string> {
+  await Deno.mkdir(stash, { recursive: true });
+  const saved = join(stash, crypto.randomUUID());
+  try {
+    await Deno.link(path, saved);
+  } catch {
+    await Deno.copyFile(path, saved);
+  }
+  return saved;
+}
+
+/** a stashed copy left behind costs disk, never the recovery */
+async function removeQuietly(path: string): Promise<void> {
+  try {
+    await Deno.remove(path);
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) {
+      logger.debug`Could not remove ${path}: ${error}`;
+    }
+  }
+}
+
+/** kept while it holds anything */
+async function removeEmptyDir(path: string): Promise<void> {
+  try {
+    await Deno.remove(path);
+  } catch {
+    // absent, or not empty
+  }
+}
+
 /**
  * always true on Windows, which keeps no modes; false when it cannot be
  * stat'ed, so the write that follows finds out why
@@ -7407,6 +8250,16 @@ function within(path: string, dir: string): boolean {
   return path === dir || path.startsWith(dir + SEPARATOR);
 }
 
+/** path or one of its ancestors is in dirs: one lookup per separator */
+function atOrUnder(path: string, dirs: ReadonlySet<string>): boolean {
+  if (dirs.has(path)) return true;
+  for (let at = path.lastIndexOf(SEPARATOR); at > 0;) {
+    if (dirs.has(path.slice(0, at))) return true;
+    at = path.lastIndexOf(SEPARATOR, at - 1);
+  }
+  return false;
+}
+
 interface ListedNames {
   readonly exact: ReadonlySet<string>;
   readonly folded: ReadonlyMap<string, string>;
@@ -7458,17 +8311,19 @@ class FoldedKeys {
 }
 
 /**
- * cleared on any removal, moveAside, failed pooled write and section start; a
- * missing-directory fact is also dropped when the section creates anything;
- * no other process writes into the tree within one section
+ * a removal forgets the facts it falsified; moveAside, a failed pooled write
+ * and section start clear it; creating anything drops missing facts; no other
+ * process writes into the tree within one section
  */
+const FORGET_SCAN_PER_DIR = 64;
+
 class PathCache {
   readonly #kinds = new Map<string, PathKind>();
   readonly #missing = new Set<string>();
   /** by real path, so a symlinked spelling of the directory finds it */
   readonly #created = new Map<string, CreatedNames>();
   #creations = 0;
-  readonly #count: (name: string) => void;
+  readonly #count: (name: string, n?: number) => void;
   readonly #factsOn: boolean;
   readonly #resolved = new Map<string, string>();
   readonly #absent = new Map<string, readonly string[]>();
@@ -7489,7 +8344,10 @@ class PathCache {
     this.#linked = true;
   }
 
-  constructor(count: (name: string) => void, factsOn: boolean) {
+  constructor(
+    count: (name: string, n?: number) => void,
+    factsOn: boolean,
+  ) {
     this.#count = count;
     this.#factsOn = factsOn;
   }
@@ -7727,7 +8585,74 @@ class PathCache {
     this.#generation++;
   }
 
-  /** a removal clears the cache mid-section, but a link seen stays seen */
+  /**
+   * a removed file; exact only where the root folds no spelling, since an
+   * alias's facts are keyed by another spelling
+   */
+  forgetFile(path: string, exact: boolean): void {
+    if (this.#linked || !exact) {
+      this.clear();
+      return;
+    }
+    this.#kinds.delete(path);
+    this.#existing.delete(path);
+    this.#nothingAt.delete(path);
+    this.#absent.delete(path);
+    this.#listings.delete(dirname(path));
+    this.#generation++;
+  }
+
+  /**
+   * removed directories: every fact at or under one goes, in one pass over
+   * each map; a missing fact stays, since a removal cannot make one false
+   */
+  forgetDirectories(dirs: readonly string[], exact: boolean): void {
+    if (dirs.length === 0) return;
+    if (this.#linked || !exact) {
+      this.clear();
+      return;
+    }
+    const size = this.#kinds.size + this.#resolved.size + this.#created.size +
+      this.#absent.size + this.#listings.size + this.#existing.size +
+      this.#nothingAt.size;
+    // scanning a cache a rebuild filled is quadratic over the rebuild, so
+    // past a bound the cache is dropped instead
+    if (size > FORGET_SCAN_PER_DIR * dirs.length) {
+      this.#count("path_forget_cleared");
+      this.clear();
+      return;
+    }
+    this.#count("path_forget_scanned", size);
+    this.#count("path_dirs_forgotten", dirs.length);
+    const gone = new Set(dirs);
+    for (const dir of dirs) {
+      const real = this.#resolved.get(dir);
+      if (real !== undefined) gone.add(real);
+      this.#listings.delete(dirname(dir));
+    }
+    const under = (path: string) => atOrUnder(path, gone);
+    for (const key of [...this.#kinds.keys()]) {
+      if (under(key)) this.#kinds.delete(key);
+    }
+    for (const [key, real] of [...this.#resolved]) {
+      if (under(key) || under(real)) this.#resolved.delete(key);
+    }
+    for (const key of [...this.#created.keys()]) {
+      if (under(key)) this.#created.delete(key);
+    }
+    for (const key of [...this.#absent.keys()]) {
+      if (under(key)) this.#absent.delete(key);
+    }
+    for (const key of [...this.#listings.keys()]) {
+      if (under(key)) this.#listings.delete(key);
+    }
+    for (const set of [this.#existing, this.#nothingAt]) {
+      for (const key of [...set]) if (under(key)) set.delete(key);
+    }
+    this.#generation++;
+  }
+
+  /** a link seen stays seen until the section ends */
   startSection(): void {
     this.clear();
     this.#linked = false;
@@ -7801,4 +8726,49 @@ function closedError(): Error {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** NFC-composed too, since HFS+ lists names decomposed */
+function pendingChangeOf(
+  pending: PendingWrites,
+  namespace: string,
+  key: string,
+): PendingChange | undefined {
+  return pending.changeOf(namespace, key) ??
+    pending.changeOf(namespace, key.normalize("NFC"));
+}
+
+const TOMBSTONED_WALK_SAVE_MS = 1_000;
+
+export interface TombstonedVersionDir {
+  readonly partition: PartitionKey;
+  readonly name: string;
+  readonly version: number;
+  readonly dir: string;
+}
+
+/** a model's data version directory, data/<type>/<id>/<name>/<version> */
+function dataVersionDirOf(
+  segments: readonly string[],
+): { readonly name: string; readonly version: number } | undefined {
+  const named = dataNameOfKey(`${segments.join("/")}/f`);
+  if (named === undefined) return undefined;
+  const typeDepth = named.type.split("/").length;
+  if (segments.length !== typeDepth + 4) return undefined;
+  const last = segments[segments.length - 1];
+  if (!/^[1-9][0-9]{0,14}$/.test(last)) return undefined;
+  return { name: named.name, version: Number(last) };
+}
+
+/** whether a walk that finished `after` has already passed `segments` */
+function walkedPast(
+  after: readonly string[] | undefined,
+  segments: readonly string[],
+): boolean {
+  if (after === undefined) return false;
+  for (let i = 0; i < Math.min(after.length, segments.length); i++) {
+    if (segments[i] < after[i]) return true;
+    if (segments[i] > after[i]) return false;
+  }
+  return segments.length <= after.length;
 }
