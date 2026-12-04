@@ -170,6 +170,9 @@ function renderLogWorkflowRun(data: WorkflowRunView): void {
               )
             }${viaClient(a.client)} at ${formatTimestamp(a.approvedAt)}`,
           );
+          if (a.reason) {
+            writeOutput(`      Reason: ${escapeControlCharacters(a.reason)}`);
+          }
         } else if (a.status === "rejected") {
           writeOutput(
             `      ${red("Rejected")} by ${

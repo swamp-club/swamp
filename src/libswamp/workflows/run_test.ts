@@ -834,6 +834,48 @@ Deno.test("toRunData: maps rejected approval decision", () => {
   assertEquals(stepView.approval?.reason, "Needs review");
 });
 
+Deno.test("toRunData: an approved decision carries its reason, and has none when none was given", () => {
+  const workflow = Workflow.create({
+    name: "approve-wf",
+    jobs: [
+      Job.create({
+        name: "job1",
+        steps: [
+          Step.create({
+            name: "with-reason",
+            task: StepTask.manualApproval("Please approve"),
+          }),
+          Step.create({
+            name: "without-reason",
+            task: StepTask.manualApproval("Please approve"),
+          }),
+        ],
+      }),
+    ],
+  });
+  const run = WorkflowRun.create(workflow);
+  const job = run.getJob("job1")!;
+  job.getStep("with-reason")!.recordApprovalDecision({
+    approved: true,
+    reason: "approved, also update the README",
+    decidedBy: "user:xyz789",
+    decidedAt: "2026-09-10T02:20:00.000Z",
+  });
+  job.getStep("without-reason")!.recordApprovalDecision({
+    approved: true,
+    decidedBy: "user:xyz789",
+    decidedAt: "2026-09-10T02:20:00.000Z",
+  });
+
+  const [withReason, withoutReason] = toRunData(run).jobs[0].steps.map((s) =>
+    s.approval
+  );
+  assertEquals(withReason?.status, "approved");
+  assertEquals(withReason?.reason, "approved, also update the README");
+  assertEquals(withoutReason?.status, "approved");
+  assertEquals("reason" in withoutReason!, false);
+});
+
 Deno.test("toRunData: step without approval has no approval field", () => {
   const workflow = createTestWorkflow();
   const run = WorkflowRun.create(workflow);
