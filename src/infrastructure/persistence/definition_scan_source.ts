@@ -403,7 +403,7 @@ export function liveFileReader(
 
 export interface WorkspaceScan {
   readonly result: WorkspaceBehaviors;
-  /** set once the folder resolved, whether or not the workspace was then skipped */
+  /** set once the folder resolved and stat'ed, whether or not the workspace was then skipped */
   readonly realFolder?: string;
 }
 

@@ -110,7 +110,7 @@ export interface CrossWorkspaceSearchDeps {
   readonly scanTimeoutMs: number;
   /** knows only this process's types, so another workspace's internal extension type is shown */
   readonly isInternalType?: (type: string) => boolean;
-  /** drops what a source caches for workspaces no longer registered; must do no I/O, and never changes results */
+  /** drops what a source caches for workspaces no longer registered; must touch no workspace folder, and never changes results */
   readonly forgetUnregistered?: (
     registered: readonly BehaviorWorkspace[],
   ) => void;

@@ -52,7 +52,7 @@ export interface IndexedBehaviorSourceOptions {
   readonly indexPath: string;
   readonly scan?: DefinitionScanSource;
   readonly index?: BehaviorIndexOptions;
-  /** read before each file's stat, to leave out stats too recent to trust */
+  /** read before a file no row answers is read, to store no row for a stat too recent to trust */
   readonly now?: () => number;
   readonly readDefinition?: typeof readListedDefinition;
 }
