@@ -25,6 +25,13 @@ import {
   registerDelegationLookup,
 } from "../../serve/delegated_token_auth.ts";
 import { RESERVED_TOKEN_NAMES } from "../../domain/access/delegated_token.ts";
+import {
+  borrowsMemberships,
+  MemberMembershipIndex,
+  MintedSessionRefresh,
+  registerMemberMembershipIndex,
+  serverTokensOfPrincipal,
+} from "../../serve/member_membership_index.ts";
 import { DelegationStore } from "../../serve/delegation_store.ts";
 import { createRecordLock } from "../../serve/deps.ts";
 import {
@@ -283,6 +290,8 @@ import {
   isRestrictedCommand,
   listTokenSessions,
   MAX_CANCEL_REASON_LENGTH,
+  mintedSessionMemberships,
+  mintedSessionPrincipals,
   NOT_ADMITTED_REASON,
   refuseIntegrationCaller,
   registerStreamSession,
@@ -4361,6 +4370,20 @@ export const serveCommand = new Command()
       { eventBus: repoContext.eventBus },
     );
     registerDelegationLookup(repoContext, delegationDirectory);
+    // only OAuth sign-ins carry memberships, so only there can a minted token
+    // borrow them
+    const memberMembershipIndex = authConfig.mode === "oauth"
+      ? new MemberMembershipIndex({
+        readTokens: (principalId) =>
+          serverTokensOfPrincipal(repoContext, principalId),
+        links: () => delegationDirectory.all(),
+        isStanding: (record) =>
+          delegationDirectory.standingOf(record.id).kind === "standing",
+      })
+      : undefined;
+    if (memberMembershipIndex !== undefined) {
+      registerMemberMembershipIndex(repoContext, memberMembershipIndex);
+    }
     const policySnapshotLoader = new PolicySnapshotLoader(
       repoContext.unifiedDataRepo,
       repoContext.eventBus,
@@ -4371,6 +4394,16 @@ export const serveCommand = new Command()
         writeImpliesTag: !authConfig.tagRequiresExplicitGrant,
         integrations: integrationDirectory,
         delegations: delegationDirectory,
+        ...(memberMembershipIndex !== undefined
+          ? {
+            rememberedMemberships: (principal) =>
+              principal.principal.kind === "user"
+                ? memberMembershipIndex.cached(
+                  `user:${principal.principal.id}`,
+                )?.remembered
+                : undefined,
+          }
+          : {}),
       },
       readConditionTypeLiterals,
       readConditionFindings,
@@ -6353,7 +6386,10 @@ export const serveCommand = new Command()
               ),
           );
         },
-        updateConnectionCollectives: updateCollectivesForPrincipal,
+        updateConnectionCollectives: (principalId, collectives, groups) => {
+          updateCollectivesForPrincipal(principalId, collectives, groups);
+          memberMembershipIndex?.forget(principalId);
+        },
         closeConnectionsForPrincipal,
         onUsernamesResolved: rememberUsernames,
       });
@@ -6394,6 +6430,17 @@ export const serveCommand = new Command()
       });
       tokenSessionRevalidationService.start();
     }
+
+    const mintedSessionRefresh = memberMembershipIndex !== undefined
+      ? new MintedSessionRefresh({
+        index: memberMembershipIndex,
+        principals: mintedSessionPrincipals,
+        current: mintedSessionMemberships,
+        apply: (principalId, collectives, groups) =>
+          updateCollectivesForPrincipal(principalId, collectives, groups, true),
+      })
+      : undefined;
+    mintedSessionRefresh?.start();
 
     // links need swamp-club's consent page, so only an oauth-mode serve with
     // its own client credentials offers them
@@ -8602,6 +8649,7 @@ export const serveCommand = new Command()
                     createdAt: token.createdAt,
                     principalId: auth.authResult.principalId,
                     client: auth.authResult.client,
+                    borrowsMemberships: borrowsMemberships(auth.authResult),
                   }, {
                     sourceIp: auth.clientAddr,
                     close: (code, reason) => closer.close(code, reason),
@@ -9373,6 +9421,10 @@ export const serveCommand = new Command()
       if (tokenSessionRevalidationService) {
         const service = tokenSessionRevalidationService;
         await stages.run("token session revalidation", () => service.dispose());
+      }
+      if (mintedSessionRefresh) {
+        const service = mintedSessionRefresh;
+        await stages.run("minted session memberships", () => service.dispose());
       }
       await stages.run(
         "delegation links",

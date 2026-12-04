@@ -52,6 +52,7 @@ import {
   authorizeAnyOrReject,
   authorizeOrReject,
   authorizeRetag,
+  bindAuthenticatedConnection,
   cancelActor,
   cancelReasonFor,
   captureDecisionSubject,
@@ -67,6 +68,7 @@ import {
   emitRunCancelAudit,
   emitSystemAuditEvent,
   filterByResources,
+  getConnectionCollectives,
   isAccessModelType,
   isAdminOnlyModelType,
   isAuthorized,
@@ -77,6 +79,8 @@ import {
   markUncappedSocket,
   MAX_STREAM_SESSIONS_PER_PRINCIPAL,
   MAX_STREAM_SESSIONS_PER_TOKEN,
+  mintedSessionMemberships,
+  mintedSessionPrincipals,
   paginate,
   pushChangedToRemote,
   registerStreamSession,
@@ -1221,6 +1225,56 @@ Deno.test("updateCollectivesForPrincipal: ends that principal's streams so they 
   assertEquals(theirs.closes, []);
   assertEquals(sessionsFor(name), []);
   theirs.unregister();
+});
+
+Deno.test("updateCollectivesForPrincipal: a login refresh leaves minted sessions alone, and a minted update touches only them", () => {
+  const principal = `user:${crypto.randomUUID()}`;
+  const login = {} as WebSocket;
+  const minted = {} as WebSocket;
+  bindAuthenticatedConnection(login, {
+    principalId: principal,
+    collectives: ["old"],
+    groups: [],
+    tokenName: `login-${crypto.randomUUID()}`,
+    tokenCreatedAt: MINT_1,
+    oauthIdentity: { email: "member@example.com" },
+  });
+  bindAuthenticatedConnection(minted, {
+    principalId: principal,
+    collectives: [],
+    groups: [],
+    tokenName: `minted-${crypto.randomUUID()}`,
+    tokenCreatedAt: MINT_1,
+  });
+  const mintedStream = registerStreamSession(
+    {
+      name: `tok-${crypto.randomUUID()}`,
+      createdAt: MINT_1,
+      principalId: principal,
+      client: undefined,
+      borrowsMemberships: true,
+    },
+    { sourceIp: "192.0.2.20", close: () => {} },
+  );
+  try {
+    assertEquals([...mintedSessionPrincipals()].includes(principal), true);
+
+    updateCollectivesForPrincipal(principal, ["login-new"], ["g"]);
+    assertEquals(getConnectionCollectives(login), ["login-new"]);
+    assertEquals(getConnectionCollectives(minted), []);
+
+    updateCollectivesForPrincipal(principal, ["borrowed"], ["bg"], true);
+    assertEquals(getConnectionCollectives(login), ["login-new"]);
+    assertEquals(mintedSessionMemberships(principal), {
+      collectives: ["borrowed"],
+      groups: ["bg"],
+    });
+  } finally {
+    mintedStream?.();
+    removeConnection(login);
+    removeConnection(minted);
+  }
+  assertEquals([...mintedSessionPrincipals()].includes(principal), false);
 });
 
 function recordingSocket(): { socket: WebSocket; frames: string[] } {

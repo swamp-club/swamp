@@ -93,10 +93,12 @@ export interface RunVaultDecision extends VaultAccessDecision {
   readonly restricted: boolean;
 }
 
-export type RunVaultDecisionService = Pick<
-  GrantBasedAccessDecisionService,
-  "decide" | "hasAnyGrantForKind" | "snapshot"
->;
+export type RunVaultDecisionService =
+  & Pick<
+    GrantBasedAccessDecisionService,
+    "decide" | "hasAnyGrantForKind" | "snapshot"
+  >
+  & Partial<Pick<GrantBasedAccessDecisionService, "rememberedMembershipsOf">>;
 
 function isAccessAdmin(
   service: RunVaultDecisionService,
@@ -130,6 +132,14 @@ function refusalDependsOnKey(
     ...principal.groups.map((g) => `idp-group:${g}`),
     ...principal.collectives.map((c) => `collective:${c}`),
   ];
+  // remembered memberships can only refuse, so only a vault deny reads them
+  if (refusal.rule === "vault-deny") {
+    const remembered = service.rememberedMembershipsOf?.(principal);
+    for (const g of remembered?.groups ?? []) subjects.push(`idp-group:${g}`);
+    for (const c of remembered?.collectives ?? []) {
+      subjects.push(`collective:${c}`);
+    }
+  }
   return snapshot.grantsForSubjects(subjects).some((grant) =>
     grant.resource.kind === "vault" &&
     grant.condition !== undefined &&

@@ -22,6 +22,7 @@ import type { DelegationStore } from "../delegation_store.ts";
 import type { ContinuedScheduledRuns } from "../continued_scheduled_runs.ts";
 import type { DelegationAuditRecord } from "../delegation_routes.ts";
 import { delegationOfSessionName } from "../delegated_token_auth.ts";
+import { borrowsMemberships } from "../member_membership_index.ts";
 import { integrationClient } from "../../domain/access/client.ts";
 import { FAN_OUT_EVENT_KINDS } from "../../domain/workflows/execution_events.ts";
 import {
@@ -621,12 +622,18 @@ export function removeConnection(socket: WebSocket): void {
   }
 }
 
+/**
+ * a login's refresh updates the principal's own sessions; a token minted for
+ * the member borrows its memberships separately, so `minted` picks which
+ */
 export function updateCollectivesForPrincipal(
   principalId: string,
   collectives: readonly string[],
   groups: readonly string[],
+  minted = false,
 ): void {
   for (const socket of principalSockets.get(principalId) ?? []) {
+    if (socketBorrowsMemberships(socket) !== minted) continue;
     connectionCollectives.set(socket, collectives);
     connectionGroups.set(socket, groups);
   }
@@ -635,6 +642,7 @@ export function updateCollectivesForPrincipal(
   for (const streams of [...tokenStreams.values()]) {
     for (const stream of [...streams]) {
       if (stream.binding.principalId !== principalId) continue;
+      if ((stream.binding.borrowsMemberships === true) !== minted) continue;
       unregisterStream(stream);
       closeStream(
         stream,
@@ -643,6 +651,48 @@ export function updateCollectivesForPrincipal(
       );
     }
   }
+}
+
+function socketBorrowsMemberships(socket: WebSocket): boolean {
+  const binding = connectionTokens.get(socket);
+  return binding !== undefined &&
+    borrowsMemberships({
+      principalId: binding.principalId,
+      oauthIdentity: connectionLoginIdentity.get(socket),
+      delegation: connectionDelegation.get(socket),
+    });
+}
+
+/** principals with an open session or stream through a token minted for them */
+export function mintedSessionPrincipals(): Set<string> {
+  const principals = new Set<string>();
+  for (const [principalId, sockets] of principalSockets) {
+    for (const socket of sockets) {
+      if (socketBorrowsMemberships(socket)) principals.add(principalId);
+    }
+  }
+  for (const streams of tokenStreams.values()) {
+    for (const stream of streams) {
+      if (stream.binding.borrowsMemberships === true) {
+        principals.add(stream.binding.principalId);
+      }
+    }
+  }
+  return principals;
+}
+
+/** the memberships a minted session holds now, to tell whether they changed */
+export function mintedSessionMemberships(
+  principalId: string,
+): { collectives: readonly string[]; groups: readonly string[] } | undefined {
+  for (const socket of principalSockets.get(principalId) ?? []) {
+    if (!socketBorrowsMemberships(socket)) continue;
+    return {
+      collectives: connectionCollectives.get(socket) ?? [],
+      groups: connectionGroups.get(socket) ?? [],
+    };
+  }
+  return undefined;
 }
 
 export function closeConnectionsForPrincipal(principalId: string): void {
@@ -696,6 +746,8 @@ export interface TokenSessionBinding {
 /** required so no stream can forget it and survive a revoke */
 export interface StreamSessionBinding extends TokenSessionBinding {
   readonly client: string | undefined;
+  /** opened by a token minted for the member, which borrows memberships */
+  readonly borrowsMemberships?: boolean;
 }
 
 export type TokenSessionTerminationCause =

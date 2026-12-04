@@ -30,6 +30,7 @@ import type {
 import type { Action } from "./action.ts";
 import { clientConditionValue, integrationOfClient } from "./client.ts";
 import type { IntegrationLookup } from "./integration_directory.ts";
+import type { MembershipSet } from "./member_memberships.ts";
 import type { ConditionOutcome, PolicySnapshot } from "./policy_snapshot.ts";
 import { principalToString } from "./principal.ts";
 import { isControlPlaneRecordResource } from "./control_plane_records.ts";
@@ -56,6 +57,7 @@ const logger = getLogger([
 function resolveSubjects(
   accessPrincipal: AccessPrincipal,
   localGroups: readonly string[],
+  remembered?: MembershipSet,
 ): string[] {
   const subjects: string[] = [];
 
@@ -75,7 +77,34 @@ function resolveSubjects(
     subjects.push(`collective:${collective}`);
   }
 
+  for (const group of remembered?.groups ?? []) {
+    subjects.push(`idp-group:${group}`);
+  }
+
+  for (const collective of remembered?.collectives ?? []) {
+    subjects.push(`collective:${collective}`);
+  }
+
   return subjects;
+}
+
+/** an allow the principal reaches only through remembered memberships */
+function reachedOnlyByRemembered(
+  grant: Grant,
+  accessPrincipal: AccessPrincipal,
+  remembered: MembershipSet | undefined,
+): boolean {
+  if (remembered === undefined) return false;
+  const { kind, name } = grant.subject;
+  if (kind === "collective") {
+    return remembered.collectives.includes(name) &&
+      !accessPrincipal.collectives.includes(name);
+  }
+  if (kind === "idp-group") {
+    return remembered.groups.includes(name) &&
+      !accessPrincipal.groups.includes(name);
+  }
+  return false;
 }
 
 /**
@@ -142,6 +171,13 @@ export interface GrantBasedAccessDecisionServiceOptions {
    * delegation exists; serve never sets it
    */
   readonly explainWithoutDelegation?: boolean;
+  /**
+   * memberships a principal held before its live source ended; they add deny
+   * subjects only, so a deny keeps applying while no allow is widened
+   */
+  readonly rememberedMemberships?: (
+    principal: AccessPrincipal,
+  ) => MembershipSet | undefined;
 }
 
 const IMPLYING_ACTION = {
@@ -347,6 +383,9 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
   readonly #integrations: IntegrationLookup | undefined;
   readonly #delegations: DelegationLookup | undefined;
   readonly #explainWithoutDelegation: boolean;
+  readonly #rememberedMemberships:
+    | ((principal: AccessPrincipal) => MembershipSet | undefined)
+    | undefined;
   readonly #fingerprints = new WeakMap<PolicySnapshot, Map<string, string>>();
 
   constructor(
@@ -362,6 +401,29 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
     this.#integrations = options.integrations;
     this.#delegations = options.delegations;
     this.#explainWithoutDelegation = options.explainWithoutDelegation === true;
+    this.#rememberedMemberships = options.rememberedMemberships;
+  }
+
+  rememberedMembershipsOf(
+    principal: AccessPrincipal,
+  ): MembershipSet | undefined {
+    return this.#rememberedMemberships?.(principal);
+  }
+
+  #candidates(
+    principal: AccessPrincipal,
+    localGroups: readonly string[],
+    remembered: MembershipSet | undefined,
+  ): Grant[] {
+    const grants = this.#snapshot.grantsForSubjects(
+      resolveSubjects(principal, localGroups, remembered),
+    );
+    return remembered === undefined
+      ? grants
+      : grants.filter((grant) =>
+        grant.effect === "deny" ||
+        !reachedOnlyByRemembered(grant, principal, remembered)
+      );
   }
 
   /**
@@ -501,10 +563,13 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
       this.#fingerprints.set(snapshot, cache);
     }
     const principalKey = principalToString(principal.principal);
+    const remembered = this.#rememberedMemberships?.(principal);
     const key = JSON.stringify([
       principalKey,
       [...principal.collectives].sort(),
       [...principal.groups].sort(),
+      [...(remembered?.collectives ?? [])].sort(),
+      [...(remembered?.groups ?? [])].sort(),
       [...restrictedTypes].sort(),
       principal.client ?? null,
       principal.delegation ?? null,
@@ -515,7 +580,7 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
     const fingerprint = readAccessFingerprint(
       principal,
       localGroups,
-      snapshot.grantsForSubjects(resolveSubjects(principal, localGroups)),
+      this.#candidates(principal, localGroups, remembered),
       restrictedTypes,
     );
     if (cache.size >= MAX_CACHED_FINGERPRINTS) cache.clear();
@@ -536,8 +601,11 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
     const snapshot = this.#snapshot;
     const principalKey = principalToString(principal.principal);
     const localGroups = snapshot.groupsForPrincipal(principalKey);
-    const subjects = resolveSubjects(principal, localGroups);
-    const candidates = snapshot.grantsForSubjects(subjects);
+    const candidates = this.#candidates(
+      principal,
+      localGroups,
+      this.#rememberedMemberships?.(principal),
+    );
     const principalContext = buildPrincipalContext(principal, localGroups);
 
     const denies: MatchedGrant[] = [];
@@ -635,8 +703,11 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
     const snapshot = this.#snapshot;
     const principalKey = principalToString(principal.principal);
     const localGroups = snapshot.groupsForPrincipal(principalKey);
-    const subjects = resolveSubjects(principal, localGroups);
-    const candidates = snapshot.grantsForSubjects(subjects);
+    const candidates = this.#candidates(
+      principal,
+      localGroups,
+      this.#rememberedMemberships?.(principal),
+    );
     const principalContext = buildPrincipalContext(principal, localGroups);
 
     let conditionsEvaluated = 0;
@@ -717,7 +788,11 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
     const snapshot = this.#snapshot;
     const principalKey = principalToString(principal.principal);
     const localGroups = snapshot.groupsForPrincipal(principalKey);
-    const subjects = resolveSubjects(principal, localGroups);
+    const subjects = resolveSubjects(
+      principal,
+      localGroups,
+      this.#rememberedMemberships?.(principal),
+    );
     const principalContext = buildPrincipalContext(principal, localGroups);
     for (const grant of snapshot.grantsForSubjects(subjects)) {
       if (grant.effect !== "deny" || grant.resource.kind !== kind) continue;

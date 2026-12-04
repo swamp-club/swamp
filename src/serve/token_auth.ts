@@ -46,6 +46,11 @@ import { buildAuditEvent } from "../domain/serve_audit/audit_event_builder.ts";
 import { resolveActorIdentity } from "../domain/serve_audit/actor_identity.ts";
 import { parsePrincipal, type Principal } from "../domain/access/principal.ts";
 import type { TokenAdmissionChecker } from "./token_admission.ts";
+import {
+  isMintedForMember,
+  type MemberMembershipIndex,
+  memberMembershipIndexFor,
+} from "./member_membership_index.ts";
 import { parseClient } from "../domain/access/client.ts";
 import { assertAuthenticatablePrincipal } from "../domain/access/service_principal.ts";
 import {
@@ -82,6 +87,41 @@ export interface ServerTokenAuthDeps {
   readonly now?: () => number;
   /** the directory delegated tokens are checked against, when not registered */
   readonly delegations?: DelegationLookup;
+  /** where a minted token borrows its member's memberships, when not registered */
+  readonly memberships?: MemberMembershipIndex;
+}
+
+/**
+ * a token minted for a member carries what the member's own sign-ins on this
+ * serve say now, and nothing when there is none or serve cannot tell
+ */
+async function membershipsOf(
+  token: Pick<
+    ServerToken,
+    "name" | "client" | "principalId" | "collectives" | "groups"
+  >,
+  index: MemberMembershipIndex | undefined,
+): Promise<{ collectives: readonly string[]; groups: readonly string[] }> {
+  const own = { collectives: token.collectives, groups: token.groups };
+  if (index === undefined) return own;
+  if (!isMintedForMember(token)) {
+    // a login token in use may be newer than the logins the index read
+    if (token.principalId.startsWith("user:")) index.forget(token.principalId);
+    return own;
+  }
+  try {
+    const live = (await index.resolve(token.principalId)).live;
+    return { collectives: live?.collectives ?? [], groups: live?.groups ?? [] };
+  } catch (error) {
+    logger.warn(
+      "Could not read the memberships token {name} borrows; it carries none until serve can: {error}",
+      {
+        name: token.name,
+        error: error instanceof Error ? error.message : String(error),
+      },
+    );
+    return { collectives: [], groups: [] };
+  }
 }
 
 export interface TokenAuthAuditContext {
@@ -552,6 +592,10 @@ export async function authenticateServerToken(
     );
     if (refused) return refused;
 
+    const memberships = await membershipsOf(
+      token,
+      deps.memberships ?? memberMembershipIndexFor(repoContext),
+    );
     rememberTokenUsername(auditContext, token);
     emitTokenUseAuditEvent(auditContext, split.name, principal, token);
     logger.info("Authenticated token {name} as {principal}", {
@@ -561,8 +605,8 @@ export async function authenticateServerToken(
     return {
       ok: true,
       principalId: token.principalId,
-      collectives: token.collectives,
-      groups: token.groups,
+      collectives: memberships.collectives,
+      groups: memberships.groups,
       tokenName: split.name,
       tokenCreatedAt: token.createdAt,
       tokenExpiresAt: token.expiresAt,
@@ -638,13 +682,17 @@ export async function authenticateDashboardSession(
       token,
     );
     if (refused) return refused;
+    const memberships = await membershipsOf(
+      token,
+      memberMembershipIndexFor(repoContext),
+    );
     rememberTokenUsername(auditContext, token);
     emitTokenUseAuditEvent(auditContext, binding.tokenName, principal, token);
     return {
       ok: true,
       principalId: token.principalId,
-      collectives: token.collectives,
-      groups: token.groups,
+      collectives: memberships.collectives,
+      groups: memberships.groups,
       tokenName: binding.tokenName,
       tokenCreatedAt: token.createdAt,
       tokenExpiresAt: token.expiresAt,

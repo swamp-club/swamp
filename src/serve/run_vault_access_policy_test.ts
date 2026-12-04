@@ -412,6 +412,50 @@ Deno.test("decideRunVaultAccess: a key-conditioned deny through a collective is 
   );
 });
 
+Deno.test("decideRunVaultAccess: a key-conditioned deny through a remembered collective is undetermined only without the key", () => {
+  const svc = new GrantBasedAccessDecisionService(
+    new PolicySnapshot(
+      [
+        grant({
+          actions: ["read", "write"],
+          resource: { kind: "vault", pattern: "*" },
+        }),
+        grant({
+          subject: { kind: "collective", name: "acme" },
+          effect: "deny",
+          actions: ["write"],
+          resource: { kind: "vault", pattern: "out*" },
+          condition: 'key == ""',
+        }),
+      ],
+      [],
+      createConditionEvaluator(),
+    ),
+    {
+      rememberedMemberships: (p) =>
+        p.principal.id === "member"
+          ? { collectives: ["acme"], groups: [] }
+          : undefined,
+    },
+  );
+  const member = user("member");
+  assertEquals(
+    decideRunVaultAccess(svc, member, "outputs", "write", "put").rule,
+    "vault-deny",
+  );
+  assertEquals(
+    decideRunVaultAccess(svc, member, "outputs", "write", "put", undefined, {
+      keyUnknown: true,
+    }).undetermined,
+    true,
+  );
+  assertEquals(
+    decideRunVaultAccess(svc, user("other"), "outputs", "write", "put")
+      .allowed,
+    true,
+  );
+});
+
 Deno.test("decideRunVaultAccess: with keyUnknown a deny that holds for every key still refuses", () => {
   const deny = grant({
     effect: "deny",
