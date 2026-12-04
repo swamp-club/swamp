@@ -108,7 +108,12 @@ export interface MigrationRunRecord {
     readonly moved: readonly MovedPath[];
   };
   /** written before the first change, so a cut-over that died is recoverable */
-  switching?: { readonly at: string; readonly previousDatastore: unknown };
+  switching?: {
+    readonly at: string;
+    readonly previousDatastore: unknown;
+    /** the built log's last commit; what lands after it was written on v3 */
+    readonly cursor?: number;
+  };
   reverted?: { readonly at: string };
 }
 
@@ -503,6 +508,11 @@ export async function rehearseMigration(
   },
 ): Promise<RehearsalReport> {
   assertRunId(setup.runId);
+  // a died cut-over leaves the checkout part-moved: nothing starts over it
+  const stopped = await switchingRunOf(setup.repoDir);
+  if (stopped !== undefined) {
+    throw new MigrationRefusedError(stoppedPartWay(stopped));
+  }
   await assertTargetFree(setup.targetPath);
   const prior = await readRun(setup.repoDir, setup.runId);
   if (prior !== undefined && prior.state !== "rehearsed") {
@@ -751,12 +761,17 @@ export async function cutOverMigration(
     readonly signal: AbortSignal;
     readonly scan?: typeof scanForOtherSwampProcesses;
     readonly stopAfterForTesting?: CutoverStep;
+    /** stands in for a run record that cannot be written once v3 is marked */
+    readonly failRecordingSwitchForTesting?: boolean;
     /** cut over though some version floors cannot be carried to v3 */
     readonly acceptDroppedFloors?: boolean;
   },
 ): Promise<CutoverReport> {
   assertRunId(setup.runId);
   const run = await readRun(setup.repoDir, setup.runId);
+  if (run?.state === "switching") {
+    throw new MigrationRefusedError(stoppedPartWay(setup.runId));
+  }
   if (run === undefined || run.state !== "rehearsed") {
     throw new MigrationRefusedError(
       `Migration run ${setup.runId} has no rehearsal to cut over from${
@@ -857,6 +872,7 @@ export async function cutOverMigration(
     run.switching = {
       at: new Date().toISOString(),
       previousDatastore: await currentDatastoreBlock(setup.repoDir),
+      cursor,
     };
     await writeRun(setup.repoDir, run);
 
@@ -949,15 +965,22 @@ export async function cutOverMigration(
     });
     stopAfter("marked");
     const freezeMs = performance.now() - started;
-    run.state = "switched";
-    run.cutover = {
-      at: new Date().toISOString(),
-      freezeMs,
-      cursor,
-      previousDatastore,
-      moved,
+    // held in memory only once written: a failed write still rolls back
+    const switchedRun: MigrationRunRecord = {
+      ...run,
+      state: "switched",
+      cutover: {
+        at: new Date().toISOString(),
+        freezeMs,
+        cursor,
+        previousDatastore,
+        moved,
+      },
     };
-    await writeRun(setup.repoDir, run);
+    if (options.failRecordingSwitchForTesting === true) {
+      throw new Error("recording the switch failed for a test");
+    }
+    await writeRun(setup.repoDir, switchedRun);
     done = true;
     // the switch stands now; a lock v2 no longer serves is not worth failing for
     await lock.release().catch(() => {});
@@ -1008,6 +1031,33 @@ export async function cutOverMigration(
     await lock.release();
     throw error;
   }
+}
+
+function stoppedPartWay(runId: string): string {
+  return `Migration run ${runId} stopped part-way through a cut-over. Stop every swamp process, then run swamp datastore migrate-v3 revert --run ${runId}; nothing else is safe until it has.`;
+}
+
+/** the id of a run whose cut-over died part-way, if there is one */
+async function switchingRunOf(repoDir: string): Promise<string | undefined> {
+  const root = dirname(runDirOf(repoDir, "x"));
+  let entries: Deno.DirEntry[];
+  try {
+    entries = await Array.fromAsync(Deno.readDir(root));
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return undefined;
+    throw error;
+  }
+  for (const entry of entries.sort((a, b) => a.name < b.name ? -1 : 1)) {
+    if (!entry.isDirectory) continue;
+    let run: MigrationRunRecord | undefined;
+    try {
+      run = await readRun(repoDir, entry.name);
+    } catch {
+      continue;
+    }
+    if (run?.state === "switching") return entry.name;
+  }
+  return undefined;
 }
 
 /** thrown only by a test's stop point, standing in for a process that died */
@@ -1073,6 +1123,17 @@ async function rollBack(input: {
       swampDir,
       join(runDirOf(setup.repoDir, setup.runId), `strays-${Date.now()}`),
     );
+    // a read model v3 built in the checkout would refuse the next cut-over
+    const state = readModelStateDir(setup.repoDir);
+    if (await exists(state)) {
+      await Deno.rename(
+        state,
+        join(
+          runDirOf(setup.repoDir, setup.runId),
+          `read-model-aside-${Date.now()}`,
+        ),
+      );
+    }
     await moveBack(input.moved);
   }
   if (input.switched) {
@@ -1110,12 +1171,15 @@ export async function revertMigration(
   }
   const lock = await holdV2GlobalLock(run.v2Root, undefined);
   try {
-    const finishing = run.state === "switching";
+    // past the marker v3 was live, though the run never recorded the switch
+    const marked = run.state === "switching" &&
+      await exists(join(run.targetPath, DATASTORE_FORMAT_MARKER_FILE));
+    const finishing = run.state === "switching" && !marked;
     const swampDir = join(repoDir, ".swamp");
     const asideDir = join(runDirOf(repoDir, runId), "v2");
     // a died cut-over recorded no moves: every planned one whose copy is
     // aside is undone, and a path still in place is v2's own
-    const candidates = finishing
+    const candidates = run.state === "switching"
       ? plannedMoves(
         swampDir,
         asideDir,
@@ -1133,12 +1197,13 @@ export async function revertMigration(
     }
     let commitsAfterSwitch: number | undefined;
     const targetDb = v3SharedCommitsDbPath(run.targetPath);
-    if (!finishing && await exists(targetDb)) {
+    const switchCursor = run.cutover?.cursor ?? run.switching?.cursor;
+    if (!finishing && switchCursor !== undefined && await exists(targetDb)) {
       const store = SqliteCommitStore.open(targetDb);
       try {
         commitsAfterSwitch = Math.max(
           0,
-          store.lastCursor() - run.cutover!.cursor,
+          store.lastCursor() - switchCursor,
         );
       } finally {
         await store.close();
@@ -1174,9 +1239,7 @@ export async function revertMigration(
     }
     await restoreRepoConfig(
       repoDir,
-      finishing
-        ? run.switching!.previousDatastore
-        : run.cutover!.previousDatastore,
+      run.cutover?.previousDatastore ?? run.switching!.previousDatastore,
     );
     if (finishing) {
       // the target was never in use: it goes back to staging, so a later

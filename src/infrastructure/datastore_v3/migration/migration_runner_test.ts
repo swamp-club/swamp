@@ -41,6 +41,7 @@ import {
   runDirOf,
 } from "./migration_runner.ts";
 import { walkV2Datastore } from "./v2_filesystem_source.ts";
+import { readModelStateDir } from "../record_path_guard.ts";
 
 const noOthers = () => Promise.resolve([]);
 
@@ -502,7 +503,7 @@ Deno.test("migration runner: a version v2's catalog marks pending stays out of t
   });
 });
 
-for (const step of ["installed", "moved", "switched", "marked"] as const) {
+for (const step of ["installed", "moved", "switched"] as const) {
   Deno.test(`migration runner: a cut-over that dies after ${step} is finished by revert, with v2 back exactly`, async () => {
     await withRepo(async (store, setupFor) => {
       const signal = AbortSignal.timeout(120_000);
@@ -606,5 +607,125 @@ Deno.test("migration runner: a repeat rehearsal frees its old staging copy befor
       },
     });
     assertEquals(stagingAtCheck, false);
+  });
+});
+
+Deno.test("migration runner: a cut-over that dies after marking v3 is reverted as a switch, keeping the target and counting what v3 wrote", async () => {
+  await withRepo(async (store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    const setup = setupFor("run-1", "v3");
+    await rehearseMigration(setup, { signal });
+    const configBefore = await datastoreBlock(store.repoDir);
+    await assertRejects(
+      () =>
+        cutOverMigration(setup, {
+          signal,
+          scan: noOthers,
+          stopAfterForTesting: "marked",
+        }),
+      CutoverStoppedForTesting,
+    );
+    const report = await revertMigration(store.repoDir, "run-1", {
+      scan: noOthers,
+    });
+    assertEquals(report.finishedCutover, false);
+    assertEquals(report.commitsAfterSwitch, 0);
+    assertEquals(
+      await exists(join(setup.targetPath, DATASTORE_FORMAT_MARKER_FILE)),
+      true,
+    );
+    assertEquals(await datastoreBlock(store.repoDir), configBefore);
+    assertEquals(await exists(join(store.datastoreRoot, "data")), true);
+    const run = JSON.parse(
+      await Deno.readTextFile(
+        join(runDirOf(store.repoDir, "run-1"), "run.json"),
+      ),
+    );
+    assertEquals(run.state, "reverted");
+  });
+});
+
+Deno.test("migration runner: a switch that cannot be recorded rolls back to v2", async () => {
+  await withRepo(async (store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    const setup = setupFor("run-1", "v3");
+    await rehearseMigration(setup, { signal });
+    const configBefore = await datastoreBlock(store.repoDir);
+    await assertRejects(
+      () =>
+        cutOverMigration(setup, {
+          signal,
+          scan: noOthers,
+          failRecordingSwitchForTesting: true,
+        }),
+      Error,
+      "recording the switch failed",
+    );
+    assertEquals(await datastoreBlock(store.repoDir), configBefore);
+    assertEquals(await exists(join(store.datastoreRoot, "data")), true);
+    assertEquals(await exists(setup.targetPath), false);
+    const run = JSON.parse(
+      await Deno.readTextFile(
+        join(runDirOf(store.repoDir, "run-1"), "run.json"),
+      ),
+    );
+    assertEquals(run.state, "rehearsed");
+  });
+});
+
+Deno.test("migration runner: after a cut-over dies, cut-over and rehearse of any run point to revert", async () => {
+  await withRepo(async (_store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    const setup = setupFor("run-1", "v3");
+    await rehearseMigration(setup, { signal });
+    await assertRejects(
+      () =>
+        cutOverMigration(setup, {
+          signal,
+          scan: noOthers,
+          stopAfterForTesting: "moved",
+        }),
+      CutoverStoppedForTesting,
+    );
+    await assertRejects(
+      () => cutOverMigration(setup, { signal, scan: noOthers }),
+      MigrationRefusedError,
+      "migrate-v3 revert --run run-1",
+    );
+    await assertRejects(
+      () => rehearseMigration(setup, { signal }),
+      MigrationRefusedError,
+      "migrate-v3 revert --run run-1",
+    );
+    await assertRejects(
+      () => rehearseMigration(setupFor("run-2", "v3-other"), { signal }),
+      MigrationRefusedError,
+      "migrate-v3 revert --run run-1",
+    );
+  });
+});
+
+Deno.test("migration runner: a read model built in the checkout during a cut-over is set aside by the rollback, so the next cut-over goes through", async () => {
+  await withRepo(async (store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    const setup = setupFor("run-1", "v3");
+    await rehearseMigration(setup, { signal });
+    let scans = 0;
+    // the scan just before the guard: a v3 command started its read model
+    const lateReadModel = async () => {
+      scans++;
+      if (scans === 2) {
+        await Deno.mkdir(readModelStateDir(store.repoDir), { recursive: true });
+      }
+      return [];
+    };
+    await assertRejects(
+      () => cutOverMigration(setup, { signal, scan: lateReadModel }),
+      MigrationRefusedError,
+      "rolled back",
+    );
+    const cut = await cutOverMigration(setup, { signal, scan: noOthers });
+    assertEquals(cut.versions > 0, true);
+    assertEquals((await datastoreBlock(store.repoDir))?.format, 3);
   });
 });
