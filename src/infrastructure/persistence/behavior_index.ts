@@ -55,7 +55,7 @@ const UNWRITABLE_MESSAGES = [
   "unable to open database file",
 ];
 
-const SIDE_FILES = ["-wal", "-shm", ""];
+const SIDE_FILES = ["-journal", "-wal", "-shm", ""];
 
 export function behaviorIndexPath(dataDir: string): string {
   return join(dataDir, "behavior-index", `v${BEHAVIOR_INDEX_VERSION}.db`);
@@ -162,7 +162,12 @@ function rollbackQuietly(db: DatabaseSync): void {
 
 /** SQLite gives -wal and -shm the main file's mode, so they inherit 0600 */
 function prepareFile(path: string): void {
-  Deno.mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const dir = dirname(path);
+  Deno.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (Deno.build.os !== "windows") {
+    const dirMode = (Deno.statSync(dir).mode ?? 0) & 0o777;
+    if (dirMode !== (dirMode & 0o700)) Deno.chmodSync(dir, dirMode & 0o700);
+  }
   try {
     Deno.openSync(path, { createNew: true, write: true, mode: 0o600 })
       .close();
@@ -175,7 +180,8 @@ function prepareFile(path: string): void {
   Deno.openSync(path, { write: true }).close();
   if (Deno.build.os === "windows") return;
   const mode = (Deno.statSync(path).mode ?? 0) & 0o777;
-  // tightens only: a read-only file stays read-only and reports unwritable
+  // tightens only, like the directory: a read-only file stays read-only and
+  // reports unwritable
   if (mode !== (mode & 0o600)) Deno.chmodSync(path, mode & 0o600);
 }
 
@@ -209,6 +215,12 @@ function moveAside(path: string): boolean {
   }
 }
 
+function hasRowsTable(db: DatabaseSync): boolean {
+  return db.prepare(
+    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'behavior_rows'",
+  ).get() !== undefined;
+}
+
 function readUserVersion(db: DatabaseSync): number {
   const row = db.prepare("PRAGMA user_version").get() as
     | { user_version: number }
@@ -224,7 +236,7 @@ function readUserVersion(db: DatabaseSync): number {
 function prepareSchema(db: DatabaseSync): "ready" | "newer" {
   const seen = readUserVersion(db);
   if (seen > BEHAVIOR_INDEX_VERSION) return "newer";
-  if (seen === BEHAVIOR_INDEX_VERSION) return "ready";
+  if (seen === BEHAVIOR_INDEX_VERSION && hasRowsTable(db)) return "ready";
   try {
     db.exec("BEGIN IMMEDIATE");
   } catch (error) {
@@ -239,7 +251,7 @@ function prepareSchema(db: DatabaseSync): "ready" | "newer" {
       db.exec("ROLLBACK");
       return "newer";
     }
-    if (version < BEHAVIOR_INDEX_VERSION) {
+    if (version < BEHAVIOR_INDEX_VERSION || !hasRowsTable(db)) {
       // a rowid table, so a later FTS5 external-content table can join on it
       db.exec(`
         DROP TABLE IF EXISTS behavior_rows;
@@ -299,21 +311,25 @@ function parseJson(text: unknown): unknown {
  */
 export class BehaviorIndex implements Disposable {
   #db: DatabaseSync | undefined;
+  readonly #path: string;
 
-  private constructor(db: DatabaseSync) {
+  private constructor(db: DatabaseSync, path: string) {
     this.#db = db;
+    this.#path = path;
   }
 
   /**
-   * never throws, and is the only place that heals; an operation meeting
-   * corruption only closes its handle. Known limit: another process's handle
-   * on a file moved aside deletes the new file's -wal and -shm when it closes
+   * never throws; it reads only the header and the schema page, so corruption
+   * deeper in the file is healed by the operation that meets it
    */
   static open(
     path: string,
     options: BehaviorIndexOptions = {},
   ): BehaviorIndexOpenResult {
-    const busyTimeoutMs = options.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS;
+    const requested = options.busyTimeoutMs;
+    const busyTimeoutMs = requested !== undefined && Number.isFinite(requested)
+      ? Math.max(0, Math.floor(requested))
+      : DEFAULT_BUSY_TIMEOUT_MS;
     const first = BehaviorIndex.#attempt(path, busyTimeoutMs);
     if (first.status !== "corrupt") return first;
     logger.debug`Behavior index ${path} is corrupt; moving it aside`;
@@ -329,14 +345,14 @@ export class BehaviorIndex implements Disposable {
     try {
       prepareFile(path);
       db = new DatabaseSync(path);
-      db.exec(`PRAGMA busy_timeout=${Math.max(0, Math.floor(busyTimeoutMs))}`);
+      db.exec(`PRAGMA busy_timeout=${busyTimeoutMs}`);
       useWalJournal(db);
       db.exec("PRAGMA synchronous=NORMAL");
       if (prepareSchema(db) === "newer") {
         db.close();
         return { status: "unavailable", reason: "newer" };
       }
-      return { status: "open", index: new BehaviorIndex(db) };
+      return { status: "open", index: new BehaviorIndex(db, path) };
     } catch (error) {
       closeQuietly(db);
       if (isCorrupt(error)) return { status: "corrupt" };
@@ -352,7 +368,7 @@ export class BehaviorIndex implements Disposable {
     return this.#db !== undefined;
   }
 
-  /** a row whose stored summary does not parse is left out */
+  /** a row whose stored key or summary does not parse is left out */
   rowsFor(workspace: BehaviorWorkspace): Map<string, BehaviorIndexRow> {
     const rows = new Map<string, BehaviorIndexRow>();
     this.#read((db) => {
@@ -390,6 +406,7 @@ export class BehaviorIndex implements Disposable {
     workspaceFolder: string,
     entries: readonly BehaviorIndexEntry[],
   ): BehaviorIndexWrite {
+    if (entries.length === 0) return { written: true };
     return this.#write((db) => {
       const statement = db.prepare(`
         INSERT INTO behavior_rows
@@ -414,6 +431,7 @@ export class BehaviorIndex implements Disposable {
     workspaceFolder: string,
     definitionFiles: readonly string[],
   ): BehaviorIndexWrite {
+    if (definitionFiles.length === 0) return { written: true };
     return this.#write((db) => {
       const statement = db.prepare(
         "DELETE FROM behavior_rows WHERE workspace_folder = ? AND definition_file = ?",
@@ -468,7 +486,11 @@ export class BehaviorIndex implements Disposable {
     }
   }
 
-  /** a corrupt file is left for the next open to heal; this handle closes */
+  /**
+   * a corrupt file is moved aside once this handle closes, and the next open
+   * rebuilds it. Known limit: if another process healed first, its fresh file
+   * is moved aside instead, losing only cached rows
+   */
   #failed(error: unknown): "busy" | "corrupt" | "failed" {
     const reason = isCorrupt(error)
       ? "corrupt"
@@ -478,7 +500,10 @@ export class BehaviorIndex implements Disposable {
     logger.debug`Behavior index operation answered as a miss (${reason}): ${
       messageOf(error)
     }`;
-    if (reason === "corrupt") this.close();
+    if (reason === "corrupt") {
+      this.close();
+      moveAside(this.#path);
+    }
     return reason;
   }
 }

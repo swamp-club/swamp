@@ -318,6 +318,79 @@ Deno.test("BehaviorIndex.open: a current index opens and reads while another pro
   }
 });
 
+Deno.test("BehaviorIndex: corruption past the header is moved aside by the operation that meets it", () => {
+  using tmp = makeTempIndex();
+  const first = opened(BehaviorIndex.open(tmp.path));
+  first.upsert(
+    WORKSPACE.folder,
+    Array.from({ length: 200 }, (_, i) => entry(`m${i}.yaml`, `m${i}`)),
+  );
+  first.close();
+  const file = Deno.openSync(tmp.path, { read: true, write: true });
+  try {
+    const size = file.statSync().size;
+    file.seekSync(4096, Deno.SeekMode.Start);
+    file.writeSync(new Uint8Array(size - 4096).fill(0xa5));
+  } finally {
+    file.close();
+  }
+
+  const damaged = opened(BehaviorIndex.open(tmp.path));
+  assertEquals(damaged.rowsFor(WORKSPACE).size, 0);
+  assertFalse(damaged.isOpen);
+  assert(Deno.statSync(`${tmp.path}.corrupt`).isFile);
+
+  using rebuilt = opened(BehaviorIndex.open(tmp.path));
+  assertEquals(rebuilt.upsert(WORKSPACE.folder, [entry("a.yaml", "a")]), {
+    written: true,
+  });
+  assertEquals([...rebuilt.rowsFor(WORKSPACE).keys()], ["a.yaml"]);
+});
+
+Deno.test("BehaviorIndex.open: a current version with no table rebuilds", () => {
+  using tmp = makeTempIndex();
+  opened(BehaviorIndex.open(tmp.path)).close();
+  writeRaw(tmp.path, "DROP TABLE behavior_rows;");
+
+  using index = opened(BehaviorIndex.open(tmp.path));
+  assertEquals(index.upsert(WORKSPACE.folder, [entry("a.yaml", "a")]), {
+    written: true,
+  });
+});
+
+Deno.test("BehaviorIndex.open: a non-finite busy timeout falls back to the default", () => {
+  using tmp = makeTempIndex();
+  for (const busyTimeoutMs of [NaN, Infinity]) {
+    opened(BehaviorIndex.open(tmp.path, { busyTimeoutMs })).close();
+  }
+});
+
+Deno.test({
+  name: "BehaviorIndex.open: tightens an existing 0755 directory to 0700",
+  ignore: !POSIX,
+  fn: () => {
+    using tmp = makeTempIndex();
+    Deno.mkdirSync(dirname(tmp.path), { recursive: true });
+    Deno.chmodSync(dirname(tmp.path), 0o755);
+    using _index = opened(BehaviorIndex.open(tmp.path));
+    assertEquals(modeOf(dirname(tmp.path)), 0o700);
+  },
+});
+
+Deno.test("BehaviorIndex: an empty write succeeds without the write lock", () => {
+  using tmp = makeTempIndex();
+  using index = opened(BehaviorIndex.open(tmp.path, { busyTimeoutMs: 10 }));
+  const holder = new DatabaseSync(tmp.path);
+  try {
+    holder.exec("BEGIN IMMEDIATE");
+    assertEquals(index.upsert(WORKSPACE.folder, []), { written: true });
+    assertEquals(index.deleteFiles(WORKSPACE.folder, []), { written: true });
+  } finally {
+    holder.exec("ROLLBACK");
+    holder.close();
+  }
+});
+
 Deno.test("BehaviorIndex.upsert: replaces the row under the same key", () => {
   using tmp = makeTempIndex();
   using index = opened(BehaviorIndex.open(tmp.path));
