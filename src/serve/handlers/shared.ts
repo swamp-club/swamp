@@ -657,6 +657,7 @@ function socketBorrowsMemberships(socket: WebSocket): boolean {
   const binding = connectionTokens.get(socket);
   return binding !== undefined &&
     borrowsMemberships({
+      tokenName: binding.name,
       principalId: binding.principalId,
       oauthIdentity: connectionLoginIdentity.get(socket),
       delegation: connectionDelegation.get(socket),
@@ -681,18 +682,19 @@ export function mintedSessionPrincipals(): Set<string> {
   return principals;
 }
 
-/** the memberships a minted session holds now, to tell whether they changed */
+/** what each minted session holds now, to tell whether any changed */
 export function mintedSessionMemberships(
   principalId: string,
-): { collectives: readonly string[]; groups: readonly string[] } | undefined {
+): { collectives: readonly string[]; groups: readonly string[] }[] {
+  const held = [];
   for (const socket of principalSockets.get(principalId) ?? []) {
     if (!socketBorrowsMemberships(socket)) continue;
-    return {
+    held.push({
       collectives: connectionCollectives.get(socket) ?? [],
       groups: connectionGroups.get(socket) ?? [],
-    };
+    });
   }
-  return undefined;
+  return held;
 }
 
 export function closeConnectionsForPrincipal(principalId: string): void {

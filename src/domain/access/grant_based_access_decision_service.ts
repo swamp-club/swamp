@@ -85,7 +85,7 @@ function resolveSubjects(
     subjects.push(`collective:${collective}`);
   }
 
-  return subjects;
+  return remembered === undefined ? subjects : [...new Set(subjects)];
 }
 
 /** an allow the principal reaches only through remembered memberships */

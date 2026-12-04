@@ -1265,10 +1265,10 @@ Deno.test("updateCollectivesForPrincipal: a login refresh leaves minted sessions
 
     updateCollectivesForPrincipal(principal, ["borrowed"], ["bg"], true);
     assertEquals(getConnectionCollectives(login), ["login-new"]);
-    assertEquals(mintedSessionMemberships(principal), {
+    assertEquals(mintedSessionMemberships(principal), [{
       collectives: ["borrowed"],
       groups: ["bg"],
-    });
+    }]);
   } finally {
     mintedStream?.();
     removeConnection(login);

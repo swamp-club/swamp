@@ -67,7 +67,6 @@ const ADMIN_RESOURCE = { kind: "access" as const, name: "*", fields: {} };
 
 function grants(memberId: string): Grant[] {
   return [
-    // the member may approve on their own; acme's members may run
     grant({
       subject: { kind: "user", name: memberId },
       actions: ["approve"],
@@ -160,7 +159,6 @@ interface World {
   refresh: CollectiveRefreshService;
 }
 
-/** an OAuth serve's pieces: a member who signed in, and a token minted for them */
 async function withWorld(
   fn: (world: World) => Promise<void>,
   links: () => DelegationRecord[] = () => [],
@@ -301,7 +299,6 @@ Deno.test("minted token memberships: a collective deny refuses the member's mint
         world.service.decide(principal, "run", RESOURCE)?.grantId,
         "acme-run",
       );
-      // an admin grant written for a collective reaches both, while signed in
       assertEquals(
         world.service.decide(principal, "admin", ADMIN_RESOURCE)?.effect,
         "allow",
@@ -331,7 +328,6 @@ Deno.test("minted token memberships: leaving the collective on swamp-club takes 
       const after = await principalOf(world);
       assertEquals(after.collectives, []);
       assertEquals(world.service.decide(after, "run", RESOURCE), null);
-      // a live sign-in without acme: nothing remembered, so the deny is gone
       assertEquals(
         world.service.decide(after, "approve", RESOURCE)?.effect,
         "allow",

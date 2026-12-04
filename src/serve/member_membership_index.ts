@@ -25,6 +25,7 @@ import {
 import type { DataRecord } from "../domain/data/data_record.ts";
 import type { DelegationRecord } from "../domain/models/access/delegation_model.ts";
 import {
+  isLoginIssued,
   SERVER_TOKEN_MODEL_TYPE,
   type ServerToken,
   ServerTokenSchema,
@@ -48,6 +49,7 @@ export interface MemberMembershipIndexDeps {
 
 interface LoginEntry {
   readonly sources: readonly MembershipSource[];
+  /** -Infinity once forgotten: still answers decisions until the next read */
   readonly readAtMs: number;
 }
 
@@ -91,7 +93,7 @@ export class MemberMembershipIndex {
       links.push({
         kind: "link",
         live,
-        atMs: Date.parse(
+        atMs: timeOf(
           live
             ? record.updatedAt
             : record.ended?.at ?? record.refusal?.at ?? record.updatedAt,
@@ -105,9 +107,15 @@ export class MemberMembershipIndex {
     return resolveMemberMemberships([...links, ...entry.sources]);
   }
 
-  /** the next resolve reads the principal's tokens again */
   forget(principalId: string): void {
-    this.#logins.delete(principalId);
+    const entry = this.#logins.get(principalId);
+    if (entry !== undefined) {
+      this.#logins.set(principalId, { ...entry, readAtMs: -Infinity });
+    }
+  }
+
+  has(principalId: string): boolean {
+    return this.#logins.has(principalId);
   }
 
   #now(): number {
@@ -128,17 +136,17 @@ function loginSources(
   const sources: MembershipSource[] = [];
   for (const token of tokens) {
     if (
-      token.principalId !== principalId || token.oauthIdentity === undefined
+      token.principalId !== principalId || !isLoginIssued(token)
     ) continue;
-    const expiresMs = Date.parse(token.expiresAt);
+    const expiresMs = timeOf(token.expiresAt);
     const live = token.state === "active" && expiresMs > nowMs;
     sources.push({
       kind: "login",
       live,
       atMs: live
-        ? Date.parse(token.createdAt)
+        ? timeOf(token.createdAt)
         : token.state === "revoked" && token.revokedAt !== undefined
-        ? Date.parse(token.revokedAt)
+        ? timeOf(token.revokedAt)
         : expiresMs,
       memberships: { collectives: token.collectives, groups: token.groups },
     });
@@ -146,7 +154,7 @@ function loginSources(
   return sources;
 }
 
-/** every readable server-token record whose principal is this one */
+// a record that fails the schema is skipped, not an error
 export async function serverTokensOfPrincipal(
   repoContext: RepositoryContext,
   principalId: string,
@@ -165,24 +173,24 @@ export async function serverTokensOfPrincipal(
   });
 }
 
-/**
- * a token an admin minted for a member: no login stands behind it, so it
- * borrows; worker tokens hold no memberships
- */
-export function isMintedForMember(
-  token: { readonly principalId: string; readonly oauthIdentity?: unknown },
-): boolean {
-  return token.oauthIdentity === undefined &&
-    token.principalId.startsWith("user:");
+/** worker tokens hold no memberships, so only a user token borrows */
+export function isMintedForMember(token: {
+  readonly name: string;
+  readonly principalId: string;
+  readonly oauthIdentity?: unknown;
+}): boolean {
+  return !isLoginIssued(token) && token.principalId.startsWith("user:");
 }
 
-/** a session or stream authenticated by such a token, not a sign-in */
+/** a delegated session names its person, whose link carries the lists */
 export function borrowsMemberships(auth: {
+  readonly tokenName: string;
   readonly principalId: string;
   readonly oauthIdentity?: unknown;
   readonly delegation?: string;
 }): boolean {
-  return auth.delegation === undefined && isMintedForMember(auth);
+  return auth.delegation === undefined &&
+    isMintedForMember({ ...auth, name: auth.tokenName });
 }
 
 const indexes = processRuntimeSlot(() =>
@@ -207,12 +215,10 @@ export function memberMembershipIndexFor(
 export interface MintedSessionRefreshDeps {
   readonly index: MemberMembershipIndex;
   readonly principals: () => Iterable<string>;
-  /** undefined when the principal holds only streams, which keep no list */
+  /** empty when the principal holds only streams, which keep no list */
   readonly current: (
     principalId: string,
-  ) =>
-    | { collectives: readonly string[]; groups: readonly string[] }
-    | undefined;
+  ) => readonly { collectives: readonly string[]; groups: readonly string[] }[];
   readonly apply: (
     principalId: string,
     collectives: readonly string[],
@@ -221,7 +227,6 @@ export interface MintedSessionRefreshDeps {
   readonly intervalMs?: number;
 }
 
-/** carries a member's membership changes into sessions their minted tokens hold open */
 export class MintedSessionRefresh {
   readonly #deps: MintedSessionRefreshDeps;
   /** what a streams-only principal was last given */
@@ -264,22 +269,28 @@ export class MintedSessionRefresh {
       } catch (error) {
         // as at authentication: serve cannot tell, so the sessions carry none
         logger
-          .warn`Could not read the memberships ${principalId} borrows; its minted sessions carry none until serve can: ${error}`;
+          .warn`Could not read the sign-ins of ${principalId}; sessions of tokens minted for them carry no collectives or groups until serve can: ${error}`;
         live = { collectives: [], groups: [] };
       }
       const key = membershipKey(live);
-      const current = this.#deps.current(principalId);
-      const previous = current === undefined
-        ? this.#applied.get(principalId)
-        : membershipKey(current);
+      const current = this.#deps.current(principalId).map(membershipKey);
+      const previous = this.#applied.get(principalId);
       this.#applied.set(principalId, key);
-      if (previous === undefined || previous === key) continue;
-      this.#deps.apply(principalId, live.collectives, live.groups);
+      const changed = current.length > 0
+        ? current.some((held) => held !== key)
+        : previous !== undefined && previous !== key;
+      if (changed) this.#deps.apply(principalId, live.collectives, live.groups);
     }
     for (const principalId of [...this.#applied.keys()]) {
       if (!seen.has(principalId)) this.#applied.delete(principalId);
     }
   }
+}
+
+/** an unreadable time sorts first, so source order never decides */
+function timeOf(value: string): number {
+  const ms = Date.parse(value);
+  return Number.isNaN(ms) ? 0 : ms;
 }
 
 function membershipKey(

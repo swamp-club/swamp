@@ -1439,3 +1439,15 @@ Deno.test("authenticateServerToken: a minted token keeps its record's membership
   );
   assertEquals(result.ok && result.collectives, []);
 });
+
+Deno.test("authenticateServerToken: a login token from before oauthIdentity keeps its own memberships", async () => {
+  const result = await authenticateWithDeps(
+    "oauth-1a2b3c4d.secret-value",
+    makeAuthDeps({
+      readToken: () => Promise.resolve(activeToken({ name: "oauth-1a2b3c4d" })),
+      memberships: borrowingIndex([]),
+    }),
+  );
+  assertEquals(result.ok && result.collectives, ["engineering"]);
+  assertEquals(result.ok && result.groups, ["developers"]);
+});

@@ -17,7 +17,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-/** the collectives and IdP groups one source says a member holds */
 export interface MembershipSet {
   readonly collectives: readonly string[];
   readonly groups: readonly string[];
@@ -25,10 +24,6 @@ export interface MembershipSet {
 
 export type MembershipSourceKind = "link" | "login";
 
-/**
- * one record serve holds for a member: a serve link (delegation) with its
- * linked person, or a server token an OAuth login issued
- */
 export interface MembershipSource {
   readonly kind: MembershipSourceKind;
   readonly memberships: MembershipSet;

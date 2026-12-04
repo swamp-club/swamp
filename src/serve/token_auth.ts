@@ -98,7 +98,7 @@ export interface ServerTokenAuthDeps {
 async function membershipsOf(
   token: Pick<
     ServerToken,
-    "name" | "client" | "principalId" | "collectives" | "groups"
+    "name" | "oauthIdentity" | "principalId" | "collectives" | "groups"
   >,
   index: MemberMembershipIndex | undefined,
 ): Promise<{ collectives: readonly string[]; groups: readonly string[] }> {
@@ -106,7 +106,10 @@ async function membershipsOf(
   if (index === undefined) return own;
   if (!isMintedForMember(token)) {
     // a login token in use may be newer than the logins the index read
-    if (token.principalId.startsWith("user:")) index.forget(token.principalId);
+    if (index.has(token.principalId)) {
+      index.forget(token.principalId);
+      await index.resolve(token.principalId).catch(() => undefined);
+    }
     return own;
   }
   try {
@@ -114,7 +117,7 @@ async function membershipsOf(
     return { collectives: live?.collectives ?? [], groups: live?.groups ?? [] };
   } catch (error) {
     logger.warn(
-      "Could not read the memberships token {name} borrows; it carries none until serve can: {error}",
+      "Could not read the sign-ins token {name} takes its collectives and groups from; it carries none until serve can: {error}",
       {
         name: token.name,
         error: error instanceof Error ? error.message : String(error),

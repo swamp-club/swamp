@@ -169,71 +169,86 @@ Deno.test("MemberMembershipIndex.cached: reads links live, and is undefined befo
 });
 
 Deno.test("isMintedForMember: a user token no login issued", () => {
-  assertEquals(isMintedForMember({ principalId: MEMBER }), true);
+  assertEquals(isMintedForMember({ name: "tok", principalId: MEMBER }), true);
   assertEquals(
     isMintedForMember({
+      name: "tok",
       principalId: MEMBER,
       oauthIdentity: { email: "member@example.com" },
     }),
     false,
   );
-  assertEquals(isMintedForMember({ principalId: "worker:w" }), false);
+  assertEquals(
+    isMintedForMember({ name: "oauth-1a2b3c4d", principalId: MEMBER }),
+    false,
+  );
+  assertEquals(
+    isMintedForMember({ name: "tok", principalId: "worker:w" }),
+    false,
+  );
 });
 
 Deno.test("borrowsMemberships: a delegated session never borrows", () => {
-  assertEquals(borrowsMemberships({ principalId: MEMBER }), true);
   assertEquals(
-    borrowsMemberships({ principalId: MEMBER, delegation: "d-1" }),
+    borrowsMemberships({ tokenName: "tok", principalId: MEMBER }),
+    true,
+  );
+  assertEquals(
+    borrowsMemberships({
+      tokenName: "tok",
+      principalId: MEMBER,
+      delegation: "d-1",
+    }),
     false,
   );
 });
 
 function refresh(
   tokens: () => ServerToken[],
-  sessions: Map<string, { collectives: string[]; groups: string[] } | null>,
+  sessions: Map<string, { collectives: string[]; groups: string[] }[]>,
   applied: [string, readonly string[], readonly string[]][],
 ): MintedSessionRefresh {
   return new MintedSessionRefresh({
     index: index(tokens, undefined, { now: () => 0 }),
     principals: () => sessions.keys(),
-    current: (p) => sessions.get(p) ?? undefined,
+    current: (p) => sessions.get(p) ?? [],
     apply: (p, c, g) => applied.push([p, c, g]),
   });
 }
 
 Deno.test("MintedSessionRefresh.runOnce: updates a minted session whose member's memberships changed", async () => {
   const applied: [string, readonly string[], readonly string[]][] = [];
-  const sessions = new Map([[MEMBER, { collectives: ["old"], groups: [] }]]);
+  const sessions = new Map([[MEMBER, [{ collectives: ["old"], groups: [] }]]]);
   await refresh(() => [login()], sessions, applied).runOnce();
   assertEquals(applied, [[MEMBER, ["acme"], ["approvers"]]]);
 });
 
 Deno.test("MintedSessionRefresh.runOnce: leaves a session alone when nothing changed", async () => {
   const applied: [string, readonly string[], readonly string[]][] = [];
-  const sessions = new Map([[MEMBER, {
+  const sessions = new Map([[MEMBER, [{
     collectives: ["acme"],
     groups: ["approvers"],
-  }]]);
+  }]]]);
   await refresh(() => [login()], sessions, applied).runOnce();
   assertEquals(applied, []);
 });
 
 Deno.test("MintedSessionRefresh.runOnce: a member's sign-in ending takes the memberships away", async () => {
   const applied: [string, readonly string[], readonly string[]][] = [];
-  const sessions = new Map([[MEMBER, { collectives: ["acme"], groups: [] }]]);
+  const sessions = new Map([[MEMBER, [{ collectives: ["acme"], groups: [] }]]]);
   await refresh(() => [], sessions, applied).runOnce();
   assertEquals(applied, [[MEMBER, [], []]]);
 });
 
 Deno.test("MintedSessionRefresh.runOnce: a streams-only principal is applied only on a later change", async () => {
   const applied: [string, readonly string[], readonly string[]][] = [];
-  const sessions = new Map<string, null>([[MEMBER, null]]);
+  const sessions = new Map<string, never[]>([[MEMBER, []]]);
   let tokens = [login()];
   let now = 0;
   const service = new MintedSessionRefresh({
     index: index(() => tokens, undefined, { now: () => now }),
     principals: () => sessions.keys(),
-    current: () => undefined,
+    current: () => [],
     apply: (p, c, g) => applied.push([p, c, g]),
   });
   await service.runOnce();
@@ -242,4 +257,36 @@ Deno.test("MintedSessionRefresh.runOnce: a streams-only principal is applied onl
   now = 60_000;
   await service.runOnce();
   assertEquals(applied, [[MEMBER, ["changed"], ["approvers"]]]);
+});
+
+Deno.test("MintedSessionRefresh.runOnce: updates when any one of a member's minted sessions differs", async () => {
+  const applied: [string, readonly string[], readonly string[]][] = [];
+  const sessions = new Map([[MEMBER, [
+    { collectives: ["acme"], groups: ["approvers"] },
+    { collectives: [], groups: [] },
+  ]]]);
+  await refresh(() => [login()], sessions, applied).runOnce();
+  assertEquals(applied, [[MEMBER, ["acme"], ["approvers"]]]);
+});
+
+Deno.test("MemberMembershipIndex.resolve: a login token from before oauthIdentity counts as a login by its name", async () => {
+  const result = await index(() => [
+    login({ name: "oauth-1a2b3c4d", oauthIdentity: undefined }),
+  ]).resolve(MEMBER);
+  assertEquals(result.live?.collectives, ["acme"]);
+});
+
+Deno.test("MemberMembershipIndex.forget: keeps answering with what it read until the next resolve", async () => {
+  const reads = { count: 0 };
+  const idx = index(
+    () => [login({ state: "revoked", revokedAt: "2026-02-01T00:00:00Z" })],
+    undefined,
+    { reads },
+  );
+  await idx.resolve(MEMBER);
+  idx.forget(MEMBER);
+  assertEquals(idx.cached(MEMBER)?.remembered?.collectives, ["acme"]);
+  assertEquals(idx.has(MEMBER), true);
+  await idx.resolve(MEMBER);
+  assertEquals(reads.count, 2);
 });
