@@ -40,8 +40,7 @@ export const PINNED_PUBLIC_KEYS: readonly PinnedPublicKey[] = [
     alg: "Ed25519",
     key: "rIXC70V_y64Se9pDjifRLMBWMhOmsa5z3mMCyCZXKns",
   },
-  // reported beside the Ed25519 signature; never decides a run until
-  // swamp-club#5398 requires it
+  // reported beside the Ed25519 signature; never decides a run
   {
     kid: "6b132cee80b08ddf2874e2f3",
     alg: "ML-DSA-65",

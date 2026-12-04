@@ -25,8 +25,8 @@ export interface ProofPayload {
   org: string[];
   scopes: string[];
   sub: string;
-  // unknown, not string: parseProofPayload never checks it, so the Ed25519
-  // path accepts exactly the proofs it accepted before pq existed
+  // unknown on purpose: left unchecked so pq can never make the Ed25519 path
+  // refuse a proof
   pq?: unknown;
 }
 

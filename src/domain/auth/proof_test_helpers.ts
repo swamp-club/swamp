@@ -79,11 +79,13 @@ export function trustedKeysFor(
 ): TrustedSigningKeys {
   return TrustedSigningKeys.of(
     keys.map((k) =>
-      "alg" in k ? { kid: k.kid, alg: k.alg, key: k.key } : {
-        kid: k.publicKey.kid,
-        alg: "Ed25519" as const,
-        key: k.publicKey.key,
-      }
+      "publicKey" in k
+        ? {
+          kid: k.publicKey.kid,
+          alg: "Ed25519" as const,
+          key: k.publicKey.key,
+        }
+        : { kid: k.kid, alg: k.alg, key: k.key }
     ),
   );
 }

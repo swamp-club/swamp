@@ -703,16 +703,16 @@ export async function runProofRefresh(
   };
 }
 
-/**
- * with liveChecks false (hook mode, which must stay fast and never touch the
- * network) every live check reports swamp-club unreachable, so only a locally
- * valid proof passes.
- */
 /** the keys every proof check trusts; the one place a build chooses them */
 export function pinnedTrustedKeys(): TrustedSigningKeys {
   return TrustedSigningKeys.pinned();
 }
 
+/**
+ * with liveChecks false (hook mode, which must stay fast and never touch the
+ * network) every live check reports swamp-club unreachable, so only a locally
+ * valid proof passes.
+ */
 export function createAuthGateDeps(
   options: { liveChecks: boolean; canWrite: boolean },
 ): AuthGateDeps {
