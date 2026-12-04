@@ -457,8 +457,9 @@ whose mtime or ctime is less than two seconds old, with the clock read before
 the stat. Rows store parsed summaries, so a change to how a definition parses
 needs a new stored-form version, or upgraded users keep the old parse for every
 unchanged file. `behavior_index_parse_version_rules_test.ts` pins a digest of
-the parse code, its runtime imports and the locked versions of the libraries
-they use, together with the version, so such a change fails until someone
+the parse code, its runtime imports, the read and alias checks that decide
+whether a file is broken, and the locked versions of the libraries they use,
+together with the version, so such a change fails until someone
 either bumps the version or records that no summary can differ.
 
 A failed index write never fails the search. When the index can't be opened,

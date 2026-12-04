@@ -494,12 +494,15 @@ async function measure(
       return { files: texts.length, aliasMs, parseMs, aliases, broken };
     }
     case "sweep": {
+      using shared = createCrossWorkspaceSearchDeps({
+        configDir: spec.configDir,
+        dataDir: spec.dataDir,
+        limits: spec.limits,
+      });
+      // the scan limits are tuned against the live scan, so the sweep times it, not the index
       const deps = {
-        ...createCrossWorkspaceSearchDeps({
-          configDir: spec.configDir,
-          dataDir: spec.dataDir,
-          limits: spec.limits,
-        }),
+        registryAccess: shared.registryAccess,
+        source: new DefinitionScanSource(spec.limits),
         concurrency: spec.concurrency,
         scanTimeoutMs: NO_TIMEOUT_MS,
       };

@@ -31,10 +31,27 @@ const PARSE_ENTRIES = [
   "src/infrastructure/persistence/definition_file_parse.ts",
   "src/domain/models/behavior_summary.ts",
 ];
+// these also decide whether a file is a summary or broken, and broken files keep no row
 const PARSE_FUNCTIONS = [
   [
     "src/infrastructure/persistence/definition_scan_source.ts",
     "listedFileOutcome",
+  ],
+  [
+    "src/infrastructure/persistence/definition_scan_source.ts",
+    "readListedDefinition",
+  ],
+  [
+    "src/infrastructure/persistence/definition_scan_source.ts",
+    "holdsYamlAlias",
+  ],
+  [
+    "src/infrastructure/persistence/definition_scan_source.ts",
+    "readBoundedText",
+  ],
+  [
+    "src/infrastructure/persistence/definition_scan_source.ts",
+    "readBoundedTextWithoutOpenFlags",
   ],
   ["src/infrastructure/persistence/behavior_index.ts", "storedSummary"],
   ["src/infrastructure/persistence/behavior_index.ts", "collectRows"],
@@ -42,12 +59,12 @@ const PARSE_FUNCTIONS = [
 
 const PINNED = {
   version: 2,
-  digest: "cdf49f8a035e7d9e5eeb25b4ec7cca77c2889c00413a7c2f5fc70cf7fc0837b0",
+  digest: "b00ea7bed0885743ca082e1a385706aaee69962fabe9ed481689c4dac8305dd6",
 };
 
 function functionSource(source: string, name: string): string {
   const start = source.search(
-    new RegExp(`^(export )?function ${name}\\(`, "m"),
+    new RegExp(`^(export )?(async )?function ${name}\\(`, "m"),
   );
   if (start < 0) throw new Error(`function ${name} not found`);
   const end = source.indexOf("\n}\n", start);
@@ -76,15 +93,22 @@ async function parseDigest(): Promise<string> {
   >;
   const parts: string[] = [];
   const libraries = new Set<string>();
-  for (const file of [...files].sort()) {
-    const source = await read(file);
-    parts.push(`file ${file}\n${source}`);
+  const addLibraries = (source: string) => {
     for (const specifier of extractImports(source)) {
       if (specifier.startsWith(".")) continue;
       const mapped = imports[specifier] ?? specifier;
       libraries.add(`${specifier} ${mapped} ${locked[mapped] ?? "?"}`);
     }
+  };
+  for (const file of [...files].sort()) {
+    const source = await read(file);
+    parts.push(`file ${file}\n${source}`);
+    addLibraries(source);
   }
+  // the yaml package the alias check uses is imported only here
+  addLibraries(
+    await read("src/infrastructure/persistence/definition_scan_source.ts"),
+  );
   for (const [file, name] of PARSE_FUNCTIONS) {
     parts.push(
       `function ${file} ${name}\n${functionSource(await read(file), name)}`,
@@ -111,6 +135,11 @@ Deno.test("behavior index: a change to how a definition parses into a stored sum
 });
 
 Deno.test("behavior index: functionSource takes exactly one function's text", () => {
-  const source = "function a() {\n  return 1;\n}\n\nfunction b() {\n}\n";
+  const source =
+    "function a() {\n  return 1;\n}\n\nexport async function b() {\n}\n";
   assertEquals(functionSource(source, "a"), "function a() {\n  return 1;\n}\n");
+  assertEquals(
+    functionSource(source, "b"),
+    "export async function b() {\n}\n",
+  );
 });

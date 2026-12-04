@@ -175,7 +175,7 @@ export interface ListedFileStat {
   readonly fingerprint: RecordFingerprint | undefined;
 }
 
-/** read the way readListedDefinition fingerprints the file it opens, so the two compare */
+/** stat'ed the way readListedDefinition fingerprints the file it opens, so the two compare */
 export async function statListedFile(path: string): Promise<ListedFileStat> {
   if (Deno.build.os === "windows") {
     const info = await Deno.stat(path);
