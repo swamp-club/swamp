@@ -380,3 +380,45 @@ Deno.test("rootCoverageMismatches: a root name no rule covers refuses, a synced 
     ["mystery"],
   );
 });
+
+Deno.test("compareMigration: a floor v3 does not hold back refuses where the model has data, and is a note where it has none to carry it (swamp-club#5378)", async () => {
+  const withFloors = (highWater: number) => {
+    const store = migrated();
+    const ports = portsOf(store);
+    return compareMigration(
+      {
+        ...ports,
+        async *v3Partitions() {
+          yield { ...store.v3[0], highWater: new Map([["a", highWater]]) };
+        },
+        async *v2Floors() {
+          yield {
+            path: "data/t/m1/a..version-floor",
+            partition: PARTITION,
+            name: "a",
+            floor: 7,
+          };
+          yield {
+            path: "data/t/m2/b..version-floor",
+            partition: "model--t--m2",
+            name: "b",
+            floor: 4,
+          };
+        },
+      },
+      AbortSignal.timeout(10_000),
+    );
+  };
+  const carried = await withFloors(7);
+  assertEquals(carried.mismatches, []);
+  assertEquals(
+    carried.notes.map((n) => [n.check, n.key]),
+    [["version_floor", "b"]],
+  );
+  const lost = await withFloors(2);
+  assert(!lost.ok);
+  assertEquals(
+    lost.mismatches.map((m) => [m.check, m.key, m.expected, m.actual]),
+    [["version_floor", "a", "7", "2"]],
+  );
+});

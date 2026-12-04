@@ -339,8 +339,12 @@ Deno.test("buildV3Target: no version at or below v2's next-version floor is ever
           }
         }, async (built) => {
           const verdict = await built.verify();
+          assertEquals(
+            verdict.mismatches.filter((m) => m.check === "version_floor"),
+            [],
+          );
           const flagged = new Set(
-            verdict.mismatches.filter((m) => m.check === "version_floor").map(
+            verdict.notes.filter((m) => m.check === "version_floor").map(
               (m) => `${m.partition}\0${m.key}`,
             ),
           );
@@ -357,7 +361,7 @@ Deno.test("buildV3Target: no version at or below v2's next-version floor is ever
             );
             if (highWater >= floor) continue;
             // only a model with no data to make a placeholder from drops one,
-            // and the verifier names every name it drops
+            // and the verifier notes every name it drops
             const state = await built.commitStore.partitionState(
               SOLO_NAMESPACE,
               partition,

@@ -629,7 +629,24 @@ export async function compareMigration(
     for (const { partition, name, floor, path } of mustExceed.values()) {
       const highWater = highWaterOf.get(partition)?.get(name) ?? 0;
       bump("v3.floors_checked");
-      if (highWater < floor) {
+      if (
+        highWater < floor && (highWaterOf.get(partition)?.size ?? 0) === 0
+      ) {
+        // a model with no data has nothing to carry its floor; the cut-over
+        // refuses that unless the operator accepts it
+        if (findings.notes.length < MISMATCH_LIST_CAP) {
+          findings.notes.push({
+            check: "version_floor",
+            ...(path === undefined ? {} : { path }),
+            partition,
+            key: name,
+            expected: String(floor),
+            actual: String(highWater),
+            detail:
+              "dropped: no data in the model to carry the floor, so v3 may reuse these numbers",
+          });
+        }
+      } else if (highWater < floor) {
         findings.add({
           check: "version_floor",
           ...(path === undefined ? {} : { path }),
