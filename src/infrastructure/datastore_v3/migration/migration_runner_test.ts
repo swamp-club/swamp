@@ -804,3 +804,97 @@ Deno.test("migration runner: a production store's leftovers (an empty latest, a 
     );
   });
 });
+
+async function externalLayout(
+  store: Awaited<ReturnType<typeof v2StoreFixture>>,
+): Promise<string> {
+  // the datastore moves out of the checkout; serve's control plane stays in it
+  const external = join(store.repoDir, "external-store");
+  await Deno.mkdir(external);
+  for (
+    const dir of [
+      "data",
+      "outputs",
+      "workflow-runs",
+      "workflows-evaluated",
+      "definitions-evaluated",
+      "auto-definitions",
+      "config",
+    ]
+  ) {
+    if (await exists(join(store.datastoreRoot, dir))) {
+      await Deno.rename(join(store.datastoreRoot, dir), join(external, dir));
+    }
+  }
+  return external;
+}
+
+Deno.test("migration runner: with an external datastore, serve's control plane in the checkout is listed, copied and guarded", async () => {
+  await withRepo(async (store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    const external = await externalLayout(store);
+    const setup = {
+      ...setupFor("run-1", "v3"),
+      v2Root: external,
+      layout: "external" as const,
+    };
+    await rehearseMigration(setup, { signal });
+    let scans = 0;
+    await assertRejects(
+      () =>
+        cutOverMigration(setup, {
+          signal,
+          scan: async () => {
+            if (++scans === 2) {
+              await new FileSystemControlPlaneStore(store.datastoreRoot).put(
+                "parked/late.json",
+                new TextEncoder().encode("{}"),
+              );
+            }
+            return [];
+          },
+        }),
+      MigrationRefusedError,
+      "rolled back",
+    );
+    await new FileSystemControlPlaneStore(store.datastoreRoot).delete(
+      "parked/late.json",
+    );
+    const cut = await cutOverMigration(setup, { signal, scan: noOthers });
+    assertEquals(cut.controlPlaneFiles, Object.keys(CONTROL_KEYS).length + 1);
+    assertEquals(
+      await controlPlaneOf(setup.targetPath, true),
+      await controlPlaneOf(store.datastoreRoot),
+    );
+  });
+});
+
+Deno.test("migration runner: a staging directory holding files a migration never writes is not removed", async () => {
+  await withRepo(async (_store, setupFor) => {
+    const setup = setupFor("run-1", "v3");
+    const staging = `${setup.targetPath}.migrate-v3-staging`;
+    await Deno.mkdir(staging, { recursive: true });
+    await Deno.writeTextFile(join(staging, "mine.txt"), "keep me");
+    await assertRejects(
+      () => rehearseMigration(setup, { signal: AbortSignal.timeout(120_000) }),
+      MigrationRefusedError,
+      "not removed",
+    );
+    assertEquals(await Deno.readTextFile(join(staging, "mine.txt")), "keep me");
+  });
+});
+
+Deno.test("migration runner: a revert leaves v2's own excluded files where they were", async () => {
+  await withRepo(async (store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    const setup = setupFor("run-1", "v3");
+    const indexes = (await Array.fromAsync(
+      walk(join(store.datastoreRoot, "workflow-runs"), { includeDirs: false }),
+    )).filter((e) => e.name.startsWith(".runs-index")).map((e) => e.path);
+    assertEquals(indexes.length > 0, true);
+    await rehearseMigration(setup, { signal });
+    await cutOverMigration(setup, { signal, scan: noOthers });
+    await revertMigration(store.repoDir, "run-1", { scan: noOthers });
+    for (const path of indexes) assertEquals(await exists(path), true, path);
+  });
+});

@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { dirname, join, resolve, SEPARATOR } from "@std/path";
+import { basename, dirname, join, resolve, SEPARATOR } from "@std/path";
 import { planFloorCarry, refuseDroppedFloors } from "./version_floors.ts";
 import { exists } from "@std/fs";
 import { markErrorPaths, UserError } from "../../../domain/errors.ts";
@@ -26,8 +26,9 @@ import { PartitionKey } from "../../../domain/datastore_v3/partition_key.ts";
 import { RecordKey } from "../../../domain/datastore_v3/record_key.ts";
 import {
   CONTROL_PLANE_DIR,
-  type V2Manifest,
+  V2Manifest,
   type V2ManifestCounts,
+  type V2ManifestEntry,
 } from "../../../domain/datastore_v3/migration/v2_manifest.ts";
 import { RepoPath } from "../../../domain/repo/repo_path.ts";
 import { RepoMarkerRepository } from "../../persistence/repo_marker_repository.ts";
@@ -252,13 +253,47 @@ async function writeManifest(
   await writeManifestFile(join(runDirOf(repoDir, runId), name), manifest);
 }
 
+/** names a staging copy holds; anything else means the directory is not ours */
+const STAGING_NAMES = new Set([
+  "_blobs",
+  "_control",
+  DATASTORE_FORMAT_MARKER_FILE,
+]);
+
+/** removed only when it holds nothing a v3 staging copy would not */
+async function removeOwnStaging(stagingDir: string): Promise<void> {
+  let names: string[];
+  try {
+    names = (await Array.fromAsync(Deno.readDir(stagingDir))).map((e) =>
+      e.name
+    );
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return;
+    throw error;
+  }
+  // the commit log, its WAL files and its gate's files beside it
+  const log = basename(v3SharedCommitsDbPath(stagingDir));
+  const foreign = names.filter((name) =>
+    !STAGING_NAMES.has(name) && !name.startsWith(log) &&
+    !name.startsWith(`.${log}`)
+  );
+  if (foreign.length > 0) {
+    throw markErrorPaths(
+      new MigrationRefusedError(
+        `${stagingDir} holds files a migration staging copy never has, so it is not removed. Move it away or choose another target. Nothing was changed.`,
+        foreign,
+      ),
+      [stagingDir],
+    );
+  }
+  await Deno.remove(stagingDir, { recursive: true });
+}
+
 async function rebuildStaging(
   stagingDir: string,
   build: () => Promise<void>,
 ): Promise<void> {
-  await Deno.remove(stagingDir, { recursive: true }).catch((error) => {
-    if (!(error instanceof Deno.errors.NotFound)) throw error;
-  });
+  await removeOwnStaging(stagingDir);
   await build();
 }
 
@@ -498,6 +533,76 @@ async function copyControlPlane(
   return { files: written.size, bytes };
 }
 
+/**
+ * the v2 datastore listed for the migration; with an external datastore, v2
+ * serve keeps its control plane in the checkout, so that is listed too
+ */
+async function listV2(
+  setup: MigrationSetup,
+  options: {
+    readonly v2Root?: string;
+    readonly catalogPath?: string;
+    readonly previous?: { manifest: V2Manifest; takenAtMs: number };
+    readonly signal: AbortSignal;
+  },
+) {
+  const walk = await walkV2Datastore(options.v2Root ?? setup.v2Root, {
+    catalogPath: options.catalogPath ??
+      join(setup.repoDir, ".swamp", "data", "_catalog.db"),
+    directories: DEFAULT_DATASTORE_SUBDIRS,
+    ...(options.previous !== undefined ? { previous: options.previous } : {}),
+    signal: options.signal,
+  });
+  if (setup.layout === "checkout") return walk;
+  const checkout = await walkV2Datastore(join(setup.repoDir, ".swamp"), {
+    directories: [],
+    signal: options.signal,
+  });
+  const own = new Map(walk.manifest.entries().map((e) => [e.path, e]));
+  const entries: V2ManifestEntry[] = [...walk.manifest.entries()];
+  for (const entry of checkout.manifest.entries()) {
+    if (!entry.path.startsWith(`${CONTROL_PLANE_DIR}/`)) continue;
+    const same = own.get(entry.path);
+    if (same === undefined) {
+      entries.push(entry);
+    } else if (same.sha256 !== entry.sha256) {
+      entries[entries.indexOf(same)] = {
+        path: entry.path,
+        excluded: {
+          reason: "unrecognised",
+          detail:
+            "differs between the datastore's and the checkout's control plane",
+        },
+        fingerprint: entry.fingerprint,
+      };
+    }
+  }
+  return { ...walk, manifest: V2Manifest.fromEntries(entries) };
+}
+
+/**
+ * the staging copy is renamed into place, so the target must be an ordinary
+ * directory on its parent's filesystem, never a mount point
+ */
+async function assertTargetBesideStaging(targetPath: string): Promise<void> {
+  let target: Deno.FileInfo;
+  try {
+    target = await Deno.stat(targetPath);
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return;
+    throw error;
+  }
+  const parent = await Deno.stat(dirname(targetPath));
+  if (target.dev !== null && parent.dev !== null && target.dev !== parent.dev) {
+    throw markErrorPaths(
+      new MigrationRefusedError(
+        `${targetPath} is on a different filesystem from its parent (a mount point), so the staging copy built beside it cannot be moved into it. Give a new directory inside it instead. Nothing was changed.`,
+      ),
+      [targetPath],
+    );
+  }
+}
+
 /** builds and verifies a full v3 copy while v2 keeps serving; takes no v2 lock */
 export async function rehearseMigration(
   setup: MigrationSetup,
@@ -514,6 +619,7 @@ export async function rehearseMigration(
     throw new MigrationRefusedError(stoppedPartWay(stopped));
   }
   await assertTargetFree(setup.targetPath);
+  await assertTargetBesideStaging(setup.targetPath);
   const prior = await readRun(setup.repoDir, setup.runId);
   if (prior !== undefined && prior.state !== "rehearsed") {
     throw new MigrationRefusedError(
@@ -532,23 +638,20 @@ export async function rehearseMigration(
     }
     : undefined;
   const walkStarted = performance.now();
-  const walk = await walkV2Datastore(setup.v2Root, {
-    catalogPath: join(setup.repoDir, ".swamp", "data", "_catalog.db"),
-    directories: DEFAULT_DATASTORE_SUBDIRS,
+  const walk = await listV2(setup, {
     ...(previous !== undefined ? { previous } : {}),
     signal: options.signal,
   });
   const walkMs = performance.now() - walkStarted;
   // a previous rehearsal's staging copy is rebuilt from scratch, so its space
   // is freed before the check rather than counted against it
-  await Deno.remove(stagingDir, { recursive: true }).catch((error) => {
-    if (!(error instanceof Deno.errors.NotFound)) throw error;
-  });
+  await removeOwnStaging(stagingDir);
   const movedBytes = walk.manifest.moved().reduce(
     (sum, entry) => sum + entry.fingerprint.size,
     0,
   );
-  const free = await (options.freeBytes ?? freeBytesAt)(setup.targetPath);
+  // the copy is built beside the target, on the target's parent's filesystem
+  const free = await (options.freeBytes ?? freeBytesAt)(dirname(stagingDir));
   if (free !== undefined && free < movedBytes * SPACE_FACTOR) {
     throw new MigrationRefusedError(
       `The target's disk has ${
@@ -804,7 +907,9 @@ export async function cutOverMigration(
   }
   const started = performance.now();
   const lock = await holdV2GlobalLock(setup.v2Root, undefined);
-  const stagingDir = run.stagingDir;
+  // derived, never read from the record, so a stale record cannot name a
+  // directory that is not this target's staging copy
+  const stagingDir = stagingDirOf(setup.targetPath);
   const swampDir = join(setup.repoDir, ".swamp");
   const asideDir = join(runDirOf(setup.repoDir, setup.runId), "v2");
   const moved: MovedPath[] = [];
@@ -813,9 +918,7 @@ export async function cutOverMigration(
   let switched = false;
   let done = false;
   try {
-    const walk = await walkV2Datastore(setup.v2Root, {
-      catalogPath: join(setup.repoDir, ".swamp", "data", "_catalog.db"),
-      directories: DEFAULT_DATASTORE_SUBDIRS,
+    const walk = await listV2(setup, {
       previous: { manifest: rehearsal, takenAtMs: run.rehearsal!.takenAtMs },
       signal: options.signal,
     });
@@ -870,13 +973,19 @@ export async function cutOverMigration(
         throw new CutoverStoppedForTesting();
       }
     };
-    run.state = "switching";
-    run.switching = {
+    const switching = {
       at: new Date().toISOString(),
       previousDatastore: await currentDatastoreBlock(setup.repoDir),
       cursor,
     };
-    await writeRun(setup.repoDir, run);
+    // held in memory only once on disk, so a failed write is no switch at all
+    await writeRun(setup.repoDir, {
+      ...run,
+      state: "switching",
+      switching,
+    });
+    run.state = "switching";
+    run.switching = switching;
 
     // the first change: the target appears, still without its marker, so no
     // swamp can open it before the guard has passed
@@ -909,16 +1018,15 @@ export async function cutOverMigration(
         }`,
       );
     }
-    const relistRoot = setup.layout === "checkout" ? asideDir : setup.v2Root;
     // pending rows decide exclusions as at the freeze; the checkout's catalog
     // moved aside with data/
-    const relist = await walkV2Datastore(relistRoot, {
-      catalogPath: setup.layout === "checkout"
-        ? join(asideDir, "data", "_catalog.db")
-        : join(setup.repoDir, ".swamp", "data", "_catalog.db"),
-      directories: DEFAULT_DATASTORE_SUBDIRS,
-      signal: options.signal,
-    });
+    const relist = setup.layout === "checkout"
+      ? await walkV2Datastore(asideDir, {
+        catalogPath: join(asideDir, "data", "_catalog.db"),
+        directories: DEFAULT_DATASTORE_SUBDIRS,
+        signal: options.signal,
+      })
+      : await listV2(setup, { signal: options.signal });
     // with the checkout layout the control plane is copied, not moved aside, so
     // it is re-listed where it stays
     const here = setup.layout === "checkout"
@@ -1186,13 +1294,12 @@ export async function revertMigration(
     const asideDir = join(runDirOf(repoDir, runId), "v2");
     // a died cut-over recorded no moves: every planned one whose copy is
     // aside is undone, and a path still in place is v2's own
+    const freeze = await readManifest(repoDir, runId, FREEZE_MANIFEST);
     const candidates = run.state === "switching"
-      ? plannedMoves(
-        swampDir,
-        asideDir,
-        await readManifest(repoDir, runId, FREEZE_MANIFEST),
-      )
+      ? plannedMoves(swampDir, asideDir, freeze)
       : run.cutover!.moved;
+    // v2's own files the migration left where they were stay where they are
+    const leftInPlace = new Set(freeze.excluded().map((e) => e.path));
     const moved: MovedPath[] = [];
     const movedFrom = new Set<string>();
     const inPlace = new Set<string>();
@@ -1228,7 +1335,10 @@ export async function revertMigration(
             const relative = `${dir}/${
               file.slice(from.length + 1).split(SEPARATOR).join("/")
             }`;
-            if (STAYS_LOCAL.test(relative) || inPlace.has(file)) continue;
+            if (
+              STAYS_LOCAL.test(relative) || inPlace.has(file) ||
+              leftInPlace.has(relative)
+            ) continue;
             if (finishing && !movedFrom.has(file)) continue;
             const to = join(v3SetAside, relative);
             await Deno.mkdir(dirname(to), { recursive: true });

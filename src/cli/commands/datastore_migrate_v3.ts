@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { Command } from "@cliffy/command";
-import { isAbsolute, join, resolve } from "@std/path";
+import { join, resolve } from "@std/path";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
 import {
@@ -107,11 +107,7 @@ async function migrationSetup(
     repoDir,
     v2Root,
     layout: v2Root === resolve(swampPath(repoDir)) ? "checkout" : "external",
-    targetPath: target === undefined
-      ? ""
-      : isAbsolute(target)
-      ? target
-      : resolve(repoDir, target),
+    targetPath: target === undefined ? "" : resolve(repoDir, target),
     runId,
   };
 }
