@@ -283,6 +283,8 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       "Indexes installed extension metadata; no expression is evaluated into it.",
   },
   "spawn": {
+    "src/infrastructure/datastore_v3/migration/disk_space.ts: defaultRun":
+      "Runs df with fixed arguments on a directory path to read free space; nothing else is passed in.",
     "src/infrastructure/datastore_v3/migration/v2_freeze.ts: defaultRun":
       "Runs ps with fixed arguments to list processes; nothing is passed in.",
     "src/cli/commands/app.ts: runVite":
@@ -435,8 +437,6 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
   "file-write": {
     "src/infrastructure/datastore_v3/migration/migration_runner.ts: copyControlPlane":
       "Copies serve's control plane key by key, unchanged, from the v2 datastore into the v3 datastore that replaces it; token secrets stay in a swamp datastore's _control, where serve reads them.",
-    "src/infrastructure/datastore_v3/migration/migration_runner.ts: writeManifest":
-      "Writes record paths, sizes, timestamps and sha256 digests, never a record's content.",
     "src/infrastructure/datastore_v3/migration/migration_runner.ts: writeRun":
       CONFIG_WRITE,
     "src/infrastructure/persistence/filesystem_app_catalog.ts: writeDevRegistration":

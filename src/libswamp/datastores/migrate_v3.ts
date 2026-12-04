@@ -21,6 +21,12 @@ import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 
+export interface MigrateV3Excluded {
+  readonly reason: string;
+  readonly path: string;
+  readonly detail?: string;
+}
+
 export type MigrateV3Action = "rehearse" | "cutover" | "revert" | "verify";
 
 export interface MigrateV3Counts {
@@ -33,6 +39,8 @@ export interface MigrateV3RehearseData {
   readonly runId: string;
   readonly targetPath: string;
   readonly counts: MigrateV3Counts;
+  /** every v2 file left where it is, with its reason */
+  readonly excluded: readonly MigrateV3Excluded[];
   readonly refusals: readonly string[];
   readonly versions: number;
   readonly records: number;
@@ -48,6 +56,8 @@ export interface MigrateV3CutoverData {
   readonly runId: string;
   readonly targetPath: string;
   readonly counts: MigrateV3Counts;
+  /** every v2 file left where it is, with its reason */
+  readonly excluded: readonly MigrateV3Excluded[];
   readonly versions: number;
   readonly records: number;
   readonly changedSinceRehearsal: number;
@@ -104,6 +114,8 @@ export type MigrateV3Event =
     runId: string;
     v2Root: string;
     targetPath?: string;
+    /** external: the v2 datastore lives outside the checkout */
+    external?: boolean;
   }
   | { kind: "completed"; data: MigrateV3Data }
   | { kind: "error"; error: SwampError };
@@ -113,6 +125,7 @@ export interface MigrateV3Input {
   readonly runId: string;
   readonly v2Root: string;
   readonly targetPath?: string;
+  readonly external?: boolean;
 }
 
 export interface MigrateV3Deps {
@@ -145,6 +158,7 @@ export async function* datastoreMigrateV3(
         ...(input.targetPath !== undefined
           ? { targetPath: input.targetPath }
           : {}),
+        ...(input.external ? { external: true } : {}),
       };
       switch (input.action) {
         case "rehearse":

@@ -229,6 +229,7 @@ function migrateCommand(action: MigrateV3Action) {
             runId,
             v2Root: setup?.v2Root ?? swampPath(repoDir),
             ...(setup !== undefined ? { targetPath: setup.targetPath } : {}),
+            ...(setup?.layout === "external" ? { external: true } : {}),
           }),
           createDatastoreMigrateV3Renderer(cliCtx.outputMode).handlers(),
         );

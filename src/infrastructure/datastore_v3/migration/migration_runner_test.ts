@@ -541,3 +541,20 @@ for (const step of ["installed", "moved", "switched", "marked"] as const) {
     });
   });
 }
+
+Deno.test("migration runner: a rehearsal refuses when the target's disk is short, and changes nothing", async () => {
+  await withRepo(async (_store, setupFor) => {
+    const setup = setupFor("run-1", "v3");
+    await assertRejects(
+      () =>
+        rehearseMigration(setup, {
+          signal: AbortSignal.timeout(120_000),
+          freeBytes: () => Promise.resolve(1024),
+        }),
+      MigrationRefusedError,
+      "MB free",
+    );
+    assertEquals(await exists(setup.targetPath), false);
+    assertEquals(await exists(`${setup.targetPath}.migrate-v3-staging`), false);
+  });
+});

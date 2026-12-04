@@ -39,6 +39,8 @@ import { SqliteCommitStore } from "../sqlite_commit_store.ts";
 import { v3SharedCommitsDbPath } from "../v3_datastore.ts";
 import { readModelStateDir } from "../record_path_guard.ts";
 import { walkV2Datastore } from "./v2_filesystem_source.ts";
+import { readManifestFile, writeManifestFile } from "./manifest_file.ts";
+import { freeBytesAt, SPACE_FACTOR } from "./disk_space.ts";
 import {
   V3_BUCKET_NAMESPACED_PREFIX,
   V3_BUCKET_SOLO_SEGMENT,
@@ -57,6 +59,8 @@ import {
 } from "./v2_freeze.ts";
 
 export const MIGRATION_RUNS_DIR = "migrate-v3";
+export const REHEARSAL_MANIFEST = "rehearsal.jsonl";
+export const FREEZE_MANIFEST = "freeze.jsonl";
 
 const V3_SOLO_CONTROL = [V3_BUCKET_NAMESPACED_PREFIX, V3_BUCKET_SOLO_SEGMENT];
 
@@ -132,9 +136,25 @@ export class MigrationRefusedError extends UserError {
   }
 }
 
+/** a v2 file the migration leaves where it is, and why */
+export interface ExcludedPath {
+  readonly reason: string;
+  readonly path: string;
+  readonly detail?: string;
+}
+
+function excludedOf(manifest: V2Manifest): ExcludedPath[] {
+  return manifest.excluded().map((entry) => ({
+    reason: entry.excluded!.reason,
+    path: entry.path,
+    ...(entry.excluded!.detail ? { detail: entry.excluded!.detail } : {}),
+  }));
+}
+
 export interface RehearsalReport {
   readonly runId: string;
   readonly counts: V2ManifestCounts;
+  readonly excluded: readonly ExcludedPath[];
   readonly refusals: readonly string[];
   readonly versions: number;
   readonly records: number;
@@ -148,6 +168,7 @@ export interface RehearsalReport {
 export interface CutoverReport {
   readonly runId: string;
   readonly counts: V2ManifestCounts;
+  readonly excluded: readonly ExcludedPath[];
   readonly versions: number;
   readonly records: number;
   readonly changedSinceRehearsal: number;
@@ -211,9 +232,7 @@ async function writeRun(repoDir: string, run: MigrationRunRecord) {
 }
 
 async function readManifest(repoDir: string, runId: string, name: string) {
-  return V2Manifest.fromJSON(
-    JSON.parse(await Deno.readTextFile(join(runDirOf(repoDir, runId), name))),
-  );
+  return await readManifestFile(join(runDirOf(repoDir, runId), name));
 }
 
 async function writeManifest(
@@ -222,10 +241,7 @@ async function writeManifest(
   name: string,
   manifest: V2Manifest,
 ) {
-  await Deno.writeTextFile(
-    join(runDirOf(repoDir, runId), name),
-    JSON.stringify(manifest),
-  );
+  await writeManifestFile(join(runDirOf(repoDir, runId), name), manifest);
 }
 
 async function rebuildStaging(
@@ -286,6 +302,8 @@ export const defaultMigrationVerify: MigrationVerify = async (input) => {
         commitStore,
         chunkStore: new ChunkStore(new FileSystemStorage(input.stagingDir)),
         namespace: "",
+        // the control plane is copied into staging before this runs
+        controlPlaneRoot: input.stagingDir,
       },
       ...(scratchDir !== undefined ? { materialise: { scratchDir } } : {}),
       signal: input.signal,
@@ -322,6 +340,15 @@ async function buildAndVerify(
       signal,
     });
   });
+  const control = await copyControlPlane(
+    [
+      ...new Set([
+        join(setup.v2Root, CONTROL_PLANE_DIR),
+        join(setup.repoDir, ".swamp", CONTROL_PLANE_DIR),
+      ]),
+    ],
+    stagingDir,
+  );
   const buildMs = performance.now() - buildStarted;
   const verifyStarted = performance.now();
   const mismatches = await selfCheck(manifest, built!.commitsDbPath);
@@ -345,6 +372,7 @@ async function buildAndVerify(
   }
   return {
     built: built!,
+    control,
     buildMs,
     verifyMs: performance.now() - verifyStarted,
   };
@@ -465,7 +493,11 @@ async function copyControlPlane(
 /** builds and verifies a full v3 copy while v2 keeps serving; takes no v2 lock */
 export async function rehearseMigration(
   setup: MigrationSetup,
-  options: { readonly verify?: MigrationVerify; readonly signal: AbortSignal },
+  options: {
+    readonly verify?: MigrationVerify;
+    readonly signal: AbortSignal;
+    readonly freeBytes?: (path: string) => Promise<number | undefined>;
+  },
 ): Promise<RehearsalReport> {
   assertRunId(setup.runId);
   await assertTargetFree(setup.targetPath);
@@ -481,7 +513,7 @@ export async function rehearseMigration(
       manifest: await readManifest(
         setup.repoDir,
         setup.runId,
-        "rehearsal.json",
+        REHEARSAL_MANIFEST,
       ),
       takenAtMs: prior.rehearsal.takenAtMs,
     }
@@ -494,6 +526,22 @@ export async function rehearseMigration(
     signal: options.signal,
   });
   const walkMs = performance.now() - walkStarted;
+  const movedBytes = walk.manifest.moved().reduce(
+    (sum, entry) => sum + entry.fingerprint.size,
+    0,
+  );
+  const free = await (options.freeBytes ?? freeBytesAt)(setup.targetPath);
+  if (free !== undefined && free < movedBytes * SPACE_FACTOR) {
+    throw new MigrationRefusedError(
+      `The target's disk has ${
+        Math.floor(free / 1048576)
+      } MB free; the migration needs about ${
+        Math.ceil(movedBytes * SPACE_FACTOR / 1048576)
+      } MB (${SPACE_FACTOR}× the ${
+        Math.ceil(movedBytes / 1048576)
+      } MB it moves). Free space and run rehearse again.`,
+    );
+  }
   const refusals = walk.manifest.refusals().map((entry) =>
     `${entry.path}: ${entry.excluded!.reason}${
       entry.excluded!.detail ? ` (${entry.excluded!.detail})` : ""
@@ -513,7 +561,7 @@ export async function rehearseMigration(
   await writeManifest(
     setup.repoDir,
     setup.runId,
-    "rehearsal.json",
+    REHEARSAL_MANIFEST,
     walk.manifest,
   );
   const { built, buildMs, verifyMs } = await buildAndVerify(
@@ -527,6 +575,7 @@ export async function rehearseMigration(
   return {
     runId: setup.runId,
     counts: walk.manifest.counts(),
+    excluded: excludedOf(walk.manifest),
     refusals,
     versions: built.versions,
     records: built.records,
@@ -710,7 +759,7 @@ export async function cutOverMigration(
   const rehearsal = await readManifest(
     setup.repoDir,
     setup.runId,
-    "rehearsal.json",
+    REHEARSAL_MANIFEST,
   );
   const scan = options.scan ?? scanForOtherSwampProcesses;
   const others = await scan();
@@ -760,9 +809,9 @@ export async function cutOverMigration(
         ),
       );
     }
-    await writeManifest(setup.repoDir, setup.runId, "freeze.json", freeze);
+    await writeManifest(setup.repoDir, setup.runId, FREEZE_MANIFEST, freeze);
     const delta = rehearsal.delta(freeze);
-    const { built: builtTarget } = await buildAndVerify(
+    const { built: builtTarget, control } = await buildAndVerify(
       setup,
       freeze,
       stagingDir,
@@ -778,16 +827,6 @@ export async function cutOverMigration(
     } finally {
       await built.close();
     }
-
-    const control = await copyControlPlane(
-      [
-        ...new Set([
-          join(setup.v2Root, CONTROL_PLANE_DIR),
-          join(setup.repoDir, ".swamp", CONTROL_PLANE_DIR),
-        ]),
-      ],
-      stagingDir,
-    );
 
     const stopAfter = (step: CutoverStep) => {
       if (options.stopAfterForTesting === step) {
@@ -903,6 +942,7 @@ export async function cutOverMigration(
     return {
       runId: setup.runId,
       counts: freeze.counts(),
+      excluded: excludedOf(freeze),
       versions: builtTarget.versions,
       records: builtTarget.records,
       changedSinceRehearsal: delta.added.length + delta.changed.length +
@@ -1057,7 +1097,7 @@ export async function revertMigration(
       ? plannedMoves(
         swampDir,
         asideDir,
-        await readManifest(repoDir, runId, "freeze.json"),
+        await readManifest(repoDir, runId, FREEZE_MANIFEST),
       )
       : run.cutover!.moved;
     const moved: MovedPath[] = [];

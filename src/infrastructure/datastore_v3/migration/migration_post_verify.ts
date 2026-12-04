@@ -24,10 +24,14 @@ import type {
   AfterSwitch,
   MigrationVerdict,
 } from "../../../domain/datastore_v3/migration/migration_verifier.ts";
-import { V2Manifest } from "../../../domain/datastore_v3/migration/v2_manifest.ts";
 import { FileSystemStorage } from "../../persistence/fs_datastore_storage.ts";
 import { SqliteCommitStore } from "../sqlite_commit_store.ts";
-import { type MigrationRunRecord, runDirOf } from "./migration_runner.ts";
+import {
+  FREEZE_MANIFEST,
+  type MigrationRunRecord,
+  runDirOf,
+} from "./migration_runner.ts";
+import { readManifestFile } from "./manifest_file.ts";
 import { verifyMigration } from "./migration_verify.ts";
 
 const PAGE = 500;
@@ -113,9 +117,7 @@ export async function verifySwitchedMigration(
       `Migration run ${runId} is ${run.state}, not switched: verify checks a datastore after its cut-over.`,
     );
   }
-  const manifest = V2Manifest.fromJSON(
-    JSON.parse(await Deno.readTextFile(join(runDir, "freeze.json"))),
-  );
+  const manifest = await readManifestFile(join(runDir, FREEZE_MANIFEST));
   // a checkout's v2 records were moved aside into the run at the switch
   const datastoreRoot = run.layout === "checkout"
     ? join(runDir, "v2")

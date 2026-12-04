@@ -37,6 +37,10 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
               .info`Rehearsing migration ${e.runId}: v2 at ${e.v2Root} to v3 at ${e.targetPath}; v2 keeps serving`;
             break;
           case "cutover":
+            if (e.external) {
+              logger
+                .warn`The v2 datastore at ${e.v2Root} is outside this checkout: stop every other checkout and host that uses it first; they would go on writing v2 after the switch`;
+            }
             logger
               .info`Cutting over migration ${e.runId}: v2 at ${e.v2Root} is frozen until v3 at ${e.targetPath} is verified and switched in`;
             break;

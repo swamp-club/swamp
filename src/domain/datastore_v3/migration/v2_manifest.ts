@@ -152,6 +152,7 @@ export function classifyV2Path(path: string): V2Classification {
   const segments = path.split("/");
   const top = segments[0];
   const base = segments[segments.length - 1];
+  if (base === ".DS_Store") return excluded("always_local", "a Finder file");
   if (top === CONTROL_PLANE_DIR) {
     if (base.endsWith(".tmp")) return excluded("temp");
     // v2 never namespaces its control plane: ns/ means v3 has written here
@@ -455,6 +456,11 @@ const ROOT_EXCLUSIONS: Readonly<Record<string, V2RootEntry>> = {
     kind: "excluded",
     reason: "lock",
     detail: "v2's global lock",
+  },
+  ".DS_Store": {
+    kind: "excluded",
+    reason: "always_local",
+    detail: "a Finder file",
   },
   "datastore-format.json": {
     kind: "excluded",

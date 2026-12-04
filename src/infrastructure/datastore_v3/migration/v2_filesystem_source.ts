@@ -20,6 +20,7 @@
 import { join } from "@std/path";
 import { parse as parseYaml } from "@std/yaml";
 import { DatabaseSync } from "node:sqlite";
+import { createHash } from "node:crypto";
 import { DataMetadataSchema } from "../../../domain/data/data_metadata.ts";
 import { DEFAULT_DATASTORE_SUBDIRS } from "../../../domain/datastore/datastore_config.ts";
 import { sha256Hex } from "../../persistence/config_staging.ts";
@@ -186,11 +187,18 @@ function partitionFor(
   return undefined;
 }
 
+/** streamed, so a large raw never sits whole in memory */
 async function sha256Of(
   path: string,
 ): Promise<{ sha256: string; bytes: number }> {
-  const bytes = await Deno.readFile(path);
-  return { sha256: await sha256Hex(bytes), bytes: bytes.length };
+  const hash = createHash("sha256");
+  let bytes = 0;
+  const file = await Deno.open(path, { read: true });
+  for await (const chunk of file.readable) {
+    hash.update(chunk);
+    bytes += chunk.length;
+  }
+  return { sha256: hash.digest("hex"), bytes };
 }
 
 async function linkOrText(

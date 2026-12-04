@@ -2197,6 +2197,7 @@ export {
   type MigrateV3Data,
   type MigrateV3Deps,
   type MigrateV3Event,
+  type MigrateV3Excluded,
   type MigrateV3Finding,
   type MigrateV3Input,
   type MigrateV3RehearseData,
