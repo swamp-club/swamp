@@ -20,12 +20,14 @@
 import fc from "fast-check";
 
 // Deno 2.9.8's V8 JSON.parse can misread a key holding a backslash, and asStored parses every item
-export function arbStorableJson(
-  constraints?: fc.JsonSharedConstraints,
-): fc.Arbitrary<fc.JsonValue> {
-  return fc.jsonValue(constraints).map((value) =>
+export function arbStorableJson(): fc.Arbitrary<fc.JsonValue> {
+  return fc.jsonValue().map((value) =>
     withoutBackslashKeys(value) as fc.JsonValue
   );
+}
+
+export function storableKey(key: string): string {
+  return key.replaceAll("\\", "/");
 }
 
 function withoutBackslashKeys(value: unknown): unknown {
@@ -34,6 +36,6 @@ function withoutBackslashKeys(value: unknown): unknown {
   return Object.fromEntries(
     Object.entries(value).map((
       [key, inner],
-    ) => [key.replaceAll("\\", "/"), withoutBackslashKeys(inner)]),
+    ) => [storableKey(key), withoutBackslashKeys(inner)]),
   );
 }

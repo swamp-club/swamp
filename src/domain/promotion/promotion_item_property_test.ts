@@ -25,7 +25,7 @@ import {
   PromotionItem,
   promotionItemKey,
 } from "./promotion_item.ts";
-import { arbStorableJson } from "./promotion_test_helpers.ts";
+import { arbStorableJson, storableKey } from "./promotion_test_helpers.ts";
 
 const NO_TARGETS = { behaviors: [], workflows: [] };
 
@@ -168,7 +168,7 @@ const arbSentValue = fc.letrec((tie) => ({
     arbStorableJson(),
     arbText,
     fc.array(tie("value")),
-    fc.dictionary(arbText, tie("value")),
+    fc.dictionary(arbText.map(storableKey), tie("value")),
   ),
 })).value;
 
