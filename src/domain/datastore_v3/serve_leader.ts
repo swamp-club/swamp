@@ -157,12 +157,12 @@ export function cleartextTeamRefusal(
   ) {
     return `This serve node's team address ${check.publishes} is plain http to a host that is not loopback: ` +
       "the team's peer key and the credentials followers forward to it would cross the network unencrypted. " +
-      `Set --advertise-address to an https address, or pass ${ALLOW_CLEARTEXT_ADVERTISE_FLAG} to accept the risk`;
+      `Set --advertise-address to an https address, or pass ${ALLOW_CLEARTEXT_ADVERTISE_FLAG} (serve.yaml: allow-cleartext-advertise: true) to accept the risk`;
   }
   if (check.follows !== undefined && inCleartext(check.follows)) {
     return `The serve node leading this datastore is reached at ${check.follows}, plain http to a host that is not loopback: ` +
       "this node would send it the team's peer key and its callers' credentials unencrypted. " +
-      `Give the leader an https --advertise-address, or pass ${ALLOW_CLEARTEXT_ADVERTISE_FLAG} to accept the risk`;
+      `Give the leader an https --advertise-address, or pass ${ALLOW_CLEARTEXT_ADVERTISE_FLAG} (serve.yaml: allow-cleartext-advertise: true) to accept the risk`;
   }
   return undefined;
 }

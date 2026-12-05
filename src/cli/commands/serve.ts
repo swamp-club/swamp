@@ -946,6 +946,7 @@ import {
 import {
   ADDRESS_DESCRIPTION,
   ADVERTISE_ADDRESS_DESCRIPTION,
+  ALLOW_CLEARTEXT_ADVERTISE_DESCRIPTION,
   CLUB_API_KEY_FILE_DESCRIPTION,
   DISPATCH_ENV_ALLOW_HELP,
   OAUTH_CLIENT_SECRET_FILE_DESCRIPTION,
@@ -2014,10 +2015,7 @@ export const serveCommand = new Command()
     "--advertise-address <url:string>",
     `${ADVERTISE_ADDRESS_DESCRIPTION} (env: SWAMP_SERVE_ADVERTISE_ADDRESS)`,
   )
-  .option(
-    "--allow-cleartext-advertise",
-    "Start in team mode even when this node's team address, or the leader's, is plain http to a host that is not loopback: the team's peer key and forwarded credentials then cross the network unencrypted",
-  )
+  .option("--allow-cleartext-advertise", ALLOW_CLEARTEXT_ADVERTISE_DESCRIPTION)
   .option(
     "--ca-cert <path:string>",
     `${SERVE_CA_CERT_DESCRIPTION} (env: SWAMP_CA_CERT)`,
