@@ -21,6 +21,7 @@ import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
 import { UserError } from "../errors.ts";
 import {
   advertiseAddressInCleartext,
+  cleartextTeamRefusal,
   normalizeAdvertiseAddress,
   parseServeLeader,
   retryableServeRefusal,
@@ -188,4 +189,96 @@ Deno.test("ServeNotLeaderError.afterStart: a refusal raised after the handler st
 Deno.test("ServeNotLeaderError.afterStart: a follower's in-flight forward keeps its own wording", () => {
   const forwarded = new ServeNotLeaderError(leader, false, true);
   assertEquals(ServeNotLeaderError.afterStart(forwarded), forwarded);
+});
+
+Deno.test("cleartextTeamRefusal: a team node publishing plain http off loopback is refused", () => {
+  for (
+    const address of [
+      "http://10.0.0.5:9090",
+      "http://[fd00::5]:9090",
+      "http://node-1.internal:9090",
+      "http://foo.localhost:9090",
+    ]
+  ) {
+    const refusal = cleartextTeamRefusal({
+      publishes: address,
+      teamMode: true,
+      allowCleartext: false,
+    });
+    assertStringIncludes(refusal ?? "", address);
+    assertStringIncludes(refusal ?? "", "--allow-cleartext-advertise");
+  }
+});
+
+Deno.test("cleartextTeamRefusal: loopback spellings and https are allowed", () => {
+  for (
+    const address of [
+      normalizeAdvertiseAddress("http://127.1:9090"),
+      normalizeAdvertiseAddress("http://0x7f000001:9090"),
+      normalizeAdvertiseAddress("http://[::ffff:127.0.0.1]:9090"),
+      "http://localhost:9090",
+      "http://[::1]:9090",
+      "https://node-1.internal:9090",
+    ]
+  ) {
+    assertEquals(
+      cleartextTeamRefusal({
+        publishes: address,
+        follows: address,
+        teamMode: true,
+        allowCleartext: false,
+      }),
+      undefined,
+      address,
+    );
+  }
+});
+
+Deno.test("cleartextTeamRefusal: a following node is refused for a cleartext leader", () => {
+  const refusal = cleartextTeamRefusal({
+    publishes: "https://node-2.internal:9090",
+    follows: "http://10.0.0.1:9090",
+    teamMode: true,
+    allowCleartext: false,
+  });
+  assertStringIncludes(refusal ?? "", "http://10.0.0.1:9090");
+  assertStringIncludes(refusal ?? "", "leading this datastore");
+});
+
+Deno.test("cleartextTeamRefusal: the opt-out and a solo node start as before", () => {
+  const cleartext = {
+    publishes: "http://10.0.0.5:9090",
+    follows: "http://10.0.0.1:9090",
+  };
+  assertEquals(
+    cleartextTeamRefusal({
+      ...cleartext,
+      teamMode: true,
+      allowCleartext: true,
+    }),
+    undefined,
+  );
+  assertEquals(
+    cleartextTeamRefusal({
+      ...cleartext,
+      teamMode: false,
+      allowCleartext: false,
+    }),
+    undefined,
+  );
+  assertEquals(
+    cleartextTeamRefusal({ teamMode: true, allowCleartext: false }),
+    undefined,
+  );
+});
+
+Deno.test("cleartextTeamRefusal: a leader address that does not parse is not judged", () => {
+  assertEquals(
+    cleartextTeamRefusal({
+      follows: "not a url",
+      teamMode: true,
+      allowCleartext: false,
+    }),
+    undefined,
+  );
 });

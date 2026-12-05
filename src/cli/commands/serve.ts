@@ -932,6 +932,8 @@ import {
 } from "../../serve/peer_auth.ts";
 import {
   advertiseAddressInCleartext,
+  cleartextTeamRefusal,
+  parseServeLeader,
   serializeServeLeader,
   SERVE_LEADER_KEY,
   type ServeLeader,
@@ -2013,6 +2015,10 @@ export const serveCommand = new Command()
     `${ADVERTISE_ADDRESS_DESCRIPTION} (env: SWAMP_SERVE_ADVERTISE_ADDRESS)`,
   )
   .option(
+    "--allow-cleartext-advertise",
+    "Start in team mode even when this node's team address, or the leader's, is plain http to a host that is not loopback: the team's peer key and forwarded credentials then cross the network unencrypted",
+  )
+  .option(
     "--ca-cert <path:string>",
     `${SERVE_CA_CERT_DESCRIPTION} (env: SWAMP_CA_CERT)`,
   )
@@ -2804,6 +2810,22 @@ export const serveCommand = new Command()
         : `${tlsEnabled ? "https" : "http"}://${
           host.includes(":") && !host.startsWith("[") ? `[${host}]` : host
         }:${port}`);
+    // the peer key goes to the leader's recorded address, which an older or
+    // opted-out leader may publish in clear; an unreadable record is not judged
+    if (v3Location !== undefined && v3Follows) {
+      const recorded = await v3ServeControlPlaneAt(v3Location)
+        .get(SERVE_LEADER_KEY)
+        .catch(() => null);
+      const follows = recorded === null
+        ? undefined
+        : parseServeLeader(recorded)?.address;
+      const refusal = cleartextTeamRefusal({
+        ...(follows !== undefined ? { follows } : {}),
+        teamMode: true,
+        allowCleartext: merged.allowCleartextAdvertise,
+      });
+      if (refusal !== undefined) throw new UserError(refusal);
+    }
     // serve's own model and workflow-run locks for the CLI's serve upstream, so
     // client work and serve runs exclude each other; on v3 the leases live in
     // the control plane under the writer fence so a new leader adopts them

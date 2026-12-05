@@ -2318,6 +2318,34 @@ Deno.test("resolveServeStartupSettings: refuses more than one trusted proxy hop 
   resolveServeStartupSettings(mergedServeOptions({ trustedProxyHops: 1 }));
 });
 
+Deno.test("resolveServeStartupSettings: refuses a plain-http advertise address off loopback unless allowed", () => {
+  assertThrows(
+    () =>
+      resolveServeStartupSettings(
+        mergedServeOptions({ advertiseAddress: "http://10.0.0.5:9090" }),
+      ),
+    UserError,
+    "--allow-cleartext-advertise",
+  );
+  const allowed = resolveServeStartupSettings(
+    mergedServeOptions({
+      advertiseAddress: "http://10.0.0.5:9090",
+      allowCleartextAdvertise: true,
+    }),
+  );
+  assertEquals(allowed.advertiseAddress, "http://10.0.0.5:9090");
+  for (
+    const advertiseAddress of [
+      "http://127.0.0.1:9090",
+      "http://127.1:9090",
+      "https://node-1.internal:9090",
+    ]
+  ) {
+    resolveServeStartupSettings(mergedServeOptions({ advertiseAddress }));
+  }
+  resolveServeStartupSettings(mergedServeOptions({}));
+});
+
 Deno.test("resolveServeStartupSettings: refuses a trusted proxy hop count below 1", () => {
   for (const trustedProxyHops of [0, -2]) {
     assertThrows(
