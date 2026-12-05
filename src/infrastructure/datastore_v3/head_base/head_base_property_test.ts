@@ -19,6 +19,7 @@
 
 import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
+import { DatabaseSync } from "node:sqlite";
 import fc from "fast-check";
 import type { Commit } from "../../../domain/datastore_v3/commit.ts";
 import type { CommitChange } from "../../../domain/datastore_v3/commit_store.ts";
@@ -307,6 +308,13 @@ type Action =
   | { readonly kind: "refresh"; readonly long: boolean }
   | { readonly kind: "restart" }
   | { readonly kind: "restore"; readonly at: number; readonly base: number }
+  | {
+    readonly kind: "rewind";
+    readonly at: number;
+    readonly base: number;
+    readonly forks: number;
+    readonly catchUp: boolean;
+  }
   | { readonly kind: "stream" };
 
 const fraction = fc.double({ min: 0, max: 1, noNaN: true });
@@ -341,6 +349,16 @@ const arbAction: fc.Arbitrary<Action> = fc.oneof(
     }),
     weight: 2,
   },
+  {
+    arbitrary: fc.record({
+      kind: fc.constant("rewind" as const),
+      at: fraction,
+      base: fraction,
+      forks: fc.integer({ min: 1, max: 3 }),
+      catchUp: fc.boolean(),
+    }),
+    weight: 2,
+  },
   { arbitrary: fc.record({ kind: fc.constant("stream" as const) }), weight: 3 },
 );
 const arbStep: fc.Arbitrary<Step> = fc.oneof(
@@ -370,8 +388,46 @@ async function copyOf(
   return store;
 }
 
+/** the leader's log through `at`, then saves no earlier history wrote, at least as long as the history it replaces */
+async function forkOf(
+  path: string,
+  changes: readonly CommitChange[],
+  at: number,
+  forks: number,
+  tag: string,
+): Promise<readonly CommitChange[]> {
+  const fork = SqliteCommitStore.open(path);
+  try {
+    let seq = 0;
+    for (const change of changes) {
+      if (change.cursor > at) break;
+      await fork.appendFromLeader(change);
+      if (!change.commit.txnId.startsWith("lease-")) seq = change.commit.seq;
+    }
+    const replaced = changes.filter((change) => change.cursor > at).length;
+    for (let i = 0; i < Math.max(forks, replaced); i++) {
+      seq++;
+      await fork.append(modelCommit(
+        seq,
+        [await savePut(tag, seq), versionOp(tag, seq)],
+        { fence: 1, txnId: `${tag}-${seq}` },
+      ));
+    }
+    return await fork.changesSince(0, 10_000);
+  } finally {
+    await fork.close();
+  }
+}
+
 Deno.test("head base: nothing is offered or streamed past what the follower applied, under the policy it applied, through any restore, restart, refresh or revoke", async () => {
-  const coverage = { served: 0, refused: 0, servedRevoked: 0, rolledBack: 0 };
+  const coverage = {
+    served: 0,
+    refused: 0,
+    servedRevoked: 0,
+    rolledBack: 0,
+    servedAfterRewind: 0,
+    servedAcrossRewind: 0,
+  };
   await fc.assert(
     fc.asyncProperty(
       fc.array(arbStep, { minLength: 3, maxLength: 20 }),
@@ -386,9 +442,14 @@ Deno.test("head base: nothing is offered or streamed past what the follower appl
           for (const commit of await commitsOf(steps)) {
             await leader.append(commit);
           }
-          const changes = await leader.changesSince(0, 10_000);
+          // the history the copy follows; a same-log rewind replaces it past a point
+          let changes = await leader.changesSince(0, 10_000);
           fc.pre(changes.length > 0);
-          const cursors = changes.map((change) => change.cursor);
+          let cursors = changes.map((change) => change.cursor);
+          let rewound = false;
+          // the highest bound any refresh folded under, and the rewind point it was folded across
+          let foldedTo = 0;
+          let rewoundBelow: number | undefined;
           const pick = (at: number) =>
             cursors[
               Math.min(cursors.length - 1, Math.floor(at * cursors.length))
@@ -436,6 +497,7 @@ Deno.test("head base: nothing is offered or streamed past what the follower appl
               case "refresh":
                 now += action.long ? 360_000 : 10_000;
                 await driver.refresh(new AbortController().signal);
+                foldedTo = Math.max(foldedTo, bound);
                 break;
               case "restart":
                 await driver.stop();
@@ -455,6 +517,54 @@ Deno.test("head base: nothing is offered or streamed past what the follower appl
                 bound = Math.min(bound, copyHead);
                 break;
               }
+              case "rewind": {
+                // the same log restored to an earlier point, then given another history
+                // below what a refresh folded, when one did, so the old fold runs past it
+                const below = cursors.filter((cursor) =>
+                  cursor < Math.min(copyHead, foldedTo)
+                );
+                const at = below.length > 0
+                  ? below[Math.floor(action.at * below.length)]
+                  : Math.min(copyHead, pick(action.at));
+                const tag = `fork${copies + 1}`;
+                changes = await forkOf(
+                  join(dir, `f${copies + 1}.db`),
+                  changes,
+                  at,
+                  action.forks,
+                  tag,
+                );
+                cursors = changes.map((change) => change.cursor);
+                const temp = await copyOf(
+                  join(dir, `t${++copies}.db`),
+                  changes,
+                  at,
+                  Math.min(at, pick(action.base)),
+                );
+                await temp.close();
+                const db = new DatabaseSync(join(dir, `t${copies}.db`));
+                db.prepare("UPDATE log_identity SET log_id = ? WHERE id = 1")
+                  .run(copy.logId());
+                db.close();
+                await copy.installFileFrom(join(dir, `t${copies}.db`));
+                copyHead = at;
+                bound = Math.min(bound, at);
+                rewound = true;
+                if (foldedTo > at) rewoundBelow = at;
+                if (action.catchUp) {
+                  for (const change of changes) {
+                    if (change.cursor > copyHead) {
+                      await copy.appendFromLeader(change);
+                    }
+                  }
+                  copyHead = cursors[cursors.length - 1];
+                  bound = copyHead;
+                  now += 360_000;
+                  await driver.refresh(new AbortController().signal);
+                  foldedTo = Math.max(foldedTo, bound);
+                }
+                break;
+              }
               case "stream": {
                 const filter = policy(bound);
                 const response = streamHeadBase(driver, "", "m", () => filter);
@@ -464,11 +574,15 @@ Deno.test("head base: nothing is offered or streamed past what the follower appl
                   break;
                 }
                 coverage.served++;
+                if (rewound) coverage.servedAfterRewind++;
                 if (bound >= revoke) coverage.servedRevoked++;
                 const lines = (await new Response(
                   response.body!.pipeThrough(new DecompressionStream("gzip")),
                 ).text()).trimEnd().split("\n").map((line) => JSON.parse(line));
                 const head = lines[0].manifest.head as number;
+                if (rewoundBelow !== undefined && head > rewoundBelow) {
+                  coverage.servedAcrossRewind++;
+                }
                 assert(
                   head <= bound,
                   `streamed head ${head} past bound ${bound}`,
@@ -515,6 +629,6 @@ Deno.test("head base: nothing is offered or streamed past what the follower appl
   console.error(`head base invariant coverage: ${JSON.stringify(coverage)}`);
   assert(
     coverage.served > 0 && coverage.servedRevoked > 0 &&
-      coverage.rolledBack > 0,
+      coverage.rolledBack > 0 && coverage.servedAfterRewind > 0,
   );
 });

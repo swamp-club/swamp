@@ -10235,6 +10235,15 @@ pages serve's base as before.
   (`appendFromLeader`), up to `min(copy head, commitFeed.bound())`. It is never
   fed past the commits whose policy and resolver effects the follower has
   applied.
+- **Which history a fold belongs to.** The log id is not enough: a restore keeps
+  it, even one that rolls the copy back and gives it another history. A fold
+  records the copy store it was built from, that store's file generation (which
+  moves whenever a restore replaces the file) and the `txnId` of the commit at
+  its head. A refresh that finds any of them changed, or the head commit gone,
+  drops the fold and seeds afresh. An offer, and every streamed page, refuses a
+  generation built from a file since replaced or whose head commit the copy no
+  longer holds. Any later fold or cache keyed on the copy's history follows the
+  same rule.
 - **Folding.** At most every 5 min, or every 60 s while 200 commits are pending
   (each fold copies the whole base), it folds through that head with the
   same compaction the leader runs, passing the fold's own writer fence.
