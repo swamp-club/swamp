@@ -1589,10 +1589,7 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
             if (from === to) continue;
             const dir = queuedVersionDir(queued.partition, name, from);
             if (dir === undefined) continue;
-            // kept until a retire removes it, so one the outbox holds back
-            // now is swept by a later writer, not left to the recovery;
-            // best-effort, as the landing is recorded and the outbox's row
-            // still names it
+            // best-effort: the outbox's row still names it if recording fails
             try {
               readModel.addQueuedLeftovers(queued.namespace, [{
                 partition: queued.partition.toString(),
@@ -2298,6 +2295,16 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         });
       };
       for (const found of candidates) {
+        // the landing queued it this command: a second entry counts its tries twice
+        if (
+          retiring.some((due) =>
+            due.namespace === namespace &&
+            due.partition.toString() === found.partition &&
+            due.name === found.name && due.version === found.from
+          )
+        ) {
+          continue;
+        }
         let partition: PartitionKey;
         try {
           partition = PartitionKey.parse(found.partition);
@@ -2428,16 +2435,27 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
               name: due.name,
               version: due.version,
             };
-            const tries = readModel.bumpQueuedLeftoverTries(
-              due.namespace,
-              leftover,
-            );
-            if (tries >= QUEUED_LEFTOVER_MAX_TRIES) {
-              readModel.removeQueuedLeftover(due.namespace, leftover);
+            let givenUp = false;
+            // the rest of the list still runs if the bookkeeping fails
+            try {
+              const tries = readModel.bumpQueuedLeftoverTries(
+                due.namespace,
+                leftover,
+              );
+              if (tries >= QUEUED_LEFTOVER_MAX_TRIES) {
+                readModel.removeQueuedLeftover(due.namespace, leftover);
+                givenUp = true;
+                logger
+                  .warn`Gave up removing ${due.dir}: ${tries} retires failed, though an offline write landed away from it`;
+              }
+            } catch (bookkeeping) {
               logger
-                .warn`Gave up removing ${due.dir}: ${tries} retires failed, though an offline write landed away from it`;
-            } else if (due.leftover === true) leftoversLeft = true;
-            else all = false;
+                .debug`Counting a failed retire of ${due.dir} failed: ${bookkeeping}`;
+            }
+            if (!givenUp) {
+              if (due.leftover === true) leftoversLeft = true;
+              else all = false;
+            }
           }
           retiring.shift();
           logger

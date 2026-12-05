@@ -9848,9 +9848,9 @@ twice.
   kept if an applied version or a queued entry holds the number. Once the
   retire completes, the read model's `queued_leftovers_swept:<namespace>` stops
   it for that namespace; the single key an earlier build kept counts as swept
-  for every namespace. Records pruned 8 days after a later landing, carry-less rows, or a
-  reset outbox leave nothing to find; those leftovers stay for a hand
-  cleanup.
+  for every namespace. Records pruned 8 days after a later landing, carry-less
+  rows, or a reset outbox leave nothing to find for versions an earlier build
+  left; those stay for a hand cleanup.
 - **Version directories whose every file a commit removed are swept once.** A
   member checkout can hold a version directory whose every file the read model
   records as removed by a commit (`present 0` in `materialised_keys`, such as

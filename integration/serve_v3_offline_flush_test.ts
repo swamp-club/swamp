@@ -2491,10 +2491,6 @@ interface LeftoverRun {
 }
 
 /**
- * alice queues offline under a lease, which ends; bob writes meanwhile; the
- * flush renumbers alice's versions past bob's, leaving some queued numbers free
- */
-/**
  * as days of use leave a checkout: dirty tracking started long ago and every
  * file written before the command now starting
  */
@@ -2543,6 +2539,10 @@ async function pruneLanded(repoDir: string): Promise<void> {
   assert(pruned > 0, "the outbox recorded the landing");
 }
 
+/**
+ * alice queues offline under a lease, which ends; bob writes meanwhile; the
+ * flush renumbers alice's versions past bob's, leaving some queued numbers free
+ */
 async function renumberedFlush(
   queued: number,
   bobWrites: number,
