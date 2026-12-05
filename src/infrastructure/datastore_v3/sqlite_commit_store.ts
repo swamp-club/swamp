@@ -3042,6 +3042,45 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     return Promise.resolve(keys);
   }
 
+  /** every partition the namespace holds a head for, in key order, a page at a time */
+  partitionKeys(
+    namespace: string,
+    limit: number,
+    after?: string,
+  ): Promise<readonly PartitionKey[]> {
+    if (this.#closed) return Promise.reject(closedError());
+    try {
+      requirePositive(limit, "limit");
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const rows = (after === undefined
+      ? this.#db.prepare(
+        "SELECT partition FROM partition_heads WHERE namespace = ? ORDER BY partition LIMIT ?",
+      ).all(namespace, limit)
+      : this.#db.prepare(
+        "SELECT partition FROM partition_heads WHERE namespace = ? AND partition > ? ORDER BY partition LIMIT ?",
+      ).all(namespace, after, limit)) as { partition: string }[];
+    const keys: PartitionKey[] = [];
+    for (const row of rows) {
+      try {
+        keys.push(PartitionKey.parse(row.partition));
+      } catch (error) {
+        return Promise.reject(
+          new CommitStoreCorruptError(
+            namespace,
+            row.partition,
+            0,
+            `partition_heads holds it, but it is not a partition key: ${
+              errorMessage(error)
+            }`,
+          ),
+        );
+      }
+    }
+    return Promise.resolve(keys);
+  }
+
   /** a run's partition names its workflow too, which a lock on the run lacks */
   runPartitionsOf(namespace: string, runId: string): readonly PartitionKey[] {
     this.#assertOpen();

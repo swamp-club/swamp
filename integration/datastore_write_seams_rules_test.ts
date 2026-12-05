@@ -383,6 +383,24 @@ const PINNED_MARK_CALL_SITES: readonly string[] = [
 ];
 
 const PINNED_REPO_CONSTRUCTIONS: readonly string[] = [
+  // the migration verifier reads a v2 datastore through its own repositories
+  // and writes nothing; the test fixture writes a v2 store with no unit
+  "src/infrastructure/datastore_v3/migration/migration_verify.ts: verifyMigration: FileSystemUnifiedDataRepository",
+  "src/infrastructure/datastore_v3/migration/v2_records_enumerator.ts: recordsOf: YamlDefinitionRepository",
+  "src/infrastructure/datastore_v3/migration/v2_records_enumerator.ts: recordsOf: YamlEvaluatedDefinitionRepository",
+  "src/infrastructure/datastore_v3/migration/v2_records_enumerator.ts: recordsOf: YamlEvaluatedWorkflowRepository",
+  "src/infrastructure/datastore_v3/migration/v2_records_enumerator.ts: recordsOf: YamlOutputRepository",
+  "src/infrastructure/datastore_v3/migration/v2_records_enumerator.ts: recordsOf: YamlVaultConfigRepository",
+  "src/infrastructure/datastore_v3/migration/v2_records_enumerator.ts: recordsOf: YamlWorkflowRepository",
+  "src/infrastructure/datastore_v3/migration/v2_records_enumerator.ts: recordsOf: YamlWorkflowRunRepository",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: applyRecordStep: YamlDefinitionRepository (x2)",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: applyRecordStep: YamlEvaluatedDefinitionRepository",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: applyRecordStep: YamlEvaluatedWorkflowRepository (x2)",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: applyRecordStep: YamlOutputRepository",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: applyRecordStep: YamlVaultConfigRepository",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: applyRecordStep: YamlWorkflowRepository",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: applyRecordStep: YamlWorkflowRunRepository",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: v2StoreFixture: FileSystemUnifiedDataRepository",
   "src/cli/commands/access_helpers.ts: buildModelMethodRunDeps: YamlDefinitionRepository",
   "src/cli/commands/audit.ts: recordHookEntry: JsonlAuditRepository",
   "src/cli/commands/datastore_setup.ts: nudgeVaultMigration: YamlVaultConfigRepository",
@@ -528,6 +546,23 @@ const PINNED_REPO_CONSTRUCTIONS: readonly string[] = [
 ];
 
 const PINNED_UNHOOKED_WRITERS: readonly string[] = [
+  // the migration readers pinned in PINNED_REPO_CONSTRUCTIONS
+  "src/infrastructure/datastore_v3/migration/migration_verify.ts: verifyMigration: FileSystemUnifiedDataRepository",
+  "src/infrastructure/datastore_v3/migration/v2_records_enumerator.ts: recordsOf: YamlDefinitionRepository",
+  "src/infrastructure/datastore_v3/migration/v2_records_enumerator.ts: recordsOf: YamlEvaluatedDefinitionRepository",
+  "src/infrastructure/datastore_v3/migration/v2_records_enumerator.ts: recordsOf: YamlEvaluatedWorkflowRepository",
+  "src/infrastructure/datastore_v3/migration/v2_records_enumerator.ts: recordsOf: YamlOutputRepository",
+  "src/infrastructure/datastore_v3/migration/v2_records_enumerator.ts: recordsOf: YamlVaultConfigRepository",
+  "src/infrastructure/datastore_v3/migration/v2_records_enumerator.ts: recordsOf: YamlWorkflowRepository",
+  "src/infrastructure/datastore_v3/migration/v2_records_enumerator.ts: recordsOf: YamlWorkflowRunRepository",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: applyRecordStep: YamlDefinitionRepository (x2)",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: applyRecordStep: YamlEvaluatedDefinitionRepository",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: applyRecordStep: YamlEvaluatedWorkflowRepository (x2)",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: applyRecordStep: YamlOutputRepository",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: applyRecordStep: YamlVaultConfigRepository",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: applyRecordStep: YamlWorkflowRepository",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: applyRecordStep: YamlWorkflowRunRepository",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: v2StoreFixture: FileSystemUnifiedDataRepository",
   // read only: these repositories never write
   "src/libswamp/start/start.ts: listContents: YamlDefinitionRepository",
   "src/libswamp/start/start.ts: listContents: YamlWorkflowRepository",
@@ -1515,6 +1550,11 @@ Deno.test("datastore write seams: reads of the datastore engine are pinned (swam
 const CATALOG_STORE_CONSTRUCTION = /\bnew CatalogStore\s*\(/g;
 
 const PINNED_CATALOG_STORE_CONSTRUCTIONS: readonly string[] = [
+  // v2 catalogs: a scratch one the migration verifier reads v2 through, the
+  // checkout catalog of a scratch read model, and the test fixture's
+  "src/infrastructure/datastore_v3/migration/materialised_compare.ts: compareMaterialised",
+  "src/infrastructure/datastore_v3/migration/migration_verify.ts: verifyMigration",
+  "src/infrastructure/datastore_v3/migration/v2_store_fixture.ts: v2StoreFixture",
   // The one route for a repository: catalogDbPath chooses by engine.
   "src/infrastructure/persistence/repository_factory.ts: createCatalogStore",
   // An in-memory catalog for ephemeral stores, never a repository's.

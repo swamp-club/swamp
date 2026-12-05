@@ -1,0 +1,98 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { assert, assertEquals } from "@std/assert";
+import { join } from "@std/path";
+import { v2StoreFixture } from "./v2_store_fixture.ts";
+import { walkV2Datastore } from "./v2_filesystem_source.ts";
+
+const saves = [
+  { kind: "save" as const, model: 0, name: 0, bytes: 10, keep: 10 },
+  { kind: "save" as const, model: 0, name: 0, bytes: 70_000, keep: 10 },
+  { kind: "save" as const, model: 1, name: 2, bytes: 5, keep: 10 },
+];
+
+Deno.test("walkV2Datastore: every file is classified, data gets its model partition, and the catalog is excluded", async () => {
+  await using store = await v2StoreFixture(saves);
+  const { manifest } = await walkV2Datastore(store.datastoreRoot);
+  const counts = manifest.counts();
+  assertEquals(counts.moved.data_raw, 3);
+  assertEquals(counts.moved.data_metadata, 3);
+  assertEquals(counts.moved.data_latest, 2);
+  assert(counts.excluded.catalog >= 1);
+  for (const entry of manifest.moved()) {
+    assert(entry.sha256 !== undefined, entry.path);
+    assert(entry.moved!.partition?.startsWith("model--"), entry.path);
+  }
+});
+
+Deno.test("walkV2Datastore: an incomplete version and metadata the schema refuses are excluded with their reasons", async () => {
+  await using store = await v2StoreFixture(saves);
+  const first = await walkV2Datastore(store.datastoreRoot);
+  const raw = first.manifest.moved().find((e) =>
+    e.moved!.kind === "data_raw" && e.data?.name === "state"
+  )!;
+  await Deno.remove(join(store.datastoreRoot, raw.path));
+  const metadata = first.manifest.moved().find((e) =>
+    e.moved!.kind === "data_metadata" && e.data?.name === "vpc" &&
+    e.data.version === 1
+  )!;
+  await Deno.writeTextFile(
+    join(store.datastoreRoot, metadata.path),
+    "name: vpc\n",
+  );
+  const { manifest } = await walkV2Datastore(store.datastoreRoot);
+  const state = manifest.get(raw.path.replace(/raw$/, "metadata.yaml"))!;
+  assertEquals(state.excluded?.reason, "incomplete_version");
+  assertEquals(
+    manifest.get(metadata.path)!.excluded?.reason,
+    "legacy_metadata",
+  );
+  assertEquals(
+    manifest.get(metadata.path.replace(/metadata\.yaml$/, "raw"))!.excluded
+      ?.reason,
+    "legacy_metadata",
+  );
+  // the name's latest refuses with it: v2 may resolve it to that version
+  const latest = metadata.path.replace(/\/\d+\/metadata\.yaml$/, "/latest");
+  assertEquals(manifest.get(latest)!.excluded?.reason, "legacy_metadata");
+  assertEquals(manifest.refusals().length, 3);
+});
+
+Deno.test("walkV2Datastore: a second walk reuses a large unchanged file's hash, re-reads small and changed ones, and its delta names what changed", async () => {
+  await using store = await v2StoreFixture(saves);
+  const first = await walkV2Datastore(store.datastoreRoot);
+  const old = Date.now() - 60_000;
+  for (const entry of first.manifest.entries()) {
+    await Deno.utime(join(store.datastoreRoot, entry.path), old, old)
+      .catch(() => {});
+  }
+  const settled = await walkV2Datastore(store.datastoreRoot);
+  await store.apply([{ kind: "save", model: 2, name: 1, bytes: 9, keep: 10 }]);
+  const second = await walkV2Datastore(store.datastoreRoot, {
+    previous: { manifest: settled.manifest, takenAtMs: settled.takenAtMs },
+  });
+  assert(second.filesRead < settled.filesRead + 4, `${second.filesRead}`);
+  const delta = settled.manifest.delta(second.manifest);
+  assert(
+    delta.added.some((p) => p.includes("/subnet/1/raw")),
+    delta.added.join(),
+  );
+  assertEquals(delta.removed, []);
+});

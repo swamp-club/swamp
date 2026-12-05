@@ -149,6 +149,9 @@ function isV3File(rel: string): boolean {
 
 /** The production imports of v3 code from outside it. */
 const PINNED_V3_IMPORTERS: readonly string[] = [
+  // migrate-v3 builds a v3 datastore from a v2 one; it runs only when invoked
+  "src/cli/commands/datastore_migrate_v3.ts -> src/infrastructure/datastore_v3/migration/migration_post_verify.ts",
+  "src/cli/commands/datastore_migrate_v3.ts -> src/infrastructure/datastore_v3/migration/migration_runner.ts",
   // swamp-club#3250, the shared typed staging route: type-only imports of
   // `TypedChange`, which a repository's builder returns and the commit-log
   // adapter's registered stager takes. Nothing runs v3 code through them
@@ -592,12 +595,12 @@ const CHECKPOINT = /wal_(?:auto)?checkpoint/i;
 const PINNED_V3_CHECKPOINTS: readonly string[] = [
   // A restored temp file, never replicated, checkpointed so it holds the whole
   // database before an install renames it into place.
-  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:4534",
+  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:4573",
   // Off on every open connection before this node's sidecar starts on a copy
   // a serve follower opened with the default.
-  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:4778",
+  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:4817",
   // Auto-checkpoint off on a copy Litestream replicates (swamp-club#3935).
-  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:4813",
+  "src/infrastructure/datastore_v3/sqlite_commit_store.ts:4852",
 ];
 
 Deno.test("datastore v3: no v3 code forces or tunes a WAL checkpoint", async () => {
@@ -668,6 +671,12 @@ const PINNED_FS_STORAGE_IMPORTERS: readonly string[] = [
   // swamp-club#3985: a checkout whose upstream is serve caches chunks in a
   // filesystem storage under its own .swamp/, with serve behind it.
   "src/infrastructure/datastore_v3/serve_datastore_storage.ts -> src/infrastructure/persistence/fs_datastore_storage.ts",
+  // migrate-v3 builds a filesystem v3 datastore in a staging directory and
+  // verifies its chunks there before it is installed
+  // and verify reads the switched filesystem datastore's chunks the same way
+  "src/infrastructure/datastore_v3/migration/migration_post_verify.ts -> src/infrastructure/persistence/fs_datastore_storage.ts",
+  "src/infrastructure/datastore_v3/migration/migration_runner.ts -> src/infrastructure/persistence/fs_datastore_storage.ts",
+  "src/infrastructure/datastore_v3/migration/v3_target_builder.ts -> src/infrastructure/persistence/fs_datastore_storage.ts",
 ];
 
 Deno.test("datastore v3: no production code imports the filesystem storage", async () => {
@@ -1152,6 +1161,8 @@ const PINNED_COMMITS_DB_NAMERS: readonly string[] = [
   // datastore's root commits.db to tell a v3 datastore whose marker a
   // crash lost from a v2 one; persistence may not import v3_datastore.ts.
   "src/infrastructure/persistence/datastore_format_guard.ts",
+  // a staging datastore migrate-v3 builds: no checkout copy of it exists
+  "src/infrastructure/datastore_v3/migration/v3_target_builder.ts",
 ];
 
 Deno.test("datastore v3: only v3_datastore.ts names commits.db", async () => {
@@ -1246,6 +1257,10 @@ Deno.test("datastore v3: no production code keeps a v3 extension datastore off t
 const PINNED_BUCKET_NAMESPACED_STORE_USERS: readonly string[] = [
   // Signal waits and retention watermarks, through v3BucketNamespacedStoreAt.
   "src/infrastructure/datastore_v3/v3_repo_context.ts",
+  // migrate-v3 copies v2's control plane to, and verifies it at, the path the
+  // binding's solo namespaced store reads
+  "src/infrastructure/datastore_v3/migration/migration_runner.ts",
+  "src/infrastructure/datastore_v3/migration/migration_verify.ts",
 ];
 
 Deno.test("datastore v3: a bucket datastore's namespaced records live only under ns/", async () => {

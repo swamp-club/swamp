@@ -47,6 +47,9 @@ const PINNED = [
   "src/infrastructure/datastore_v3/sqlite_commit_outbox.ts :: openOutboxDatabase",
   "src/infrastructure/datastore_v3/touched_scope_journal.ts :: TouchedScopeJournal",
   "src/infrastructure/datastore_v3/v3_datastore.ts :: v3CheckoutFilterRefusal",
+  // not commits.db: v2's catalog, opened read-only by the migration
+  "src/infrastructure/datastore_v3/migration/v2_filesystem_source.ts :: pendingVersions",
+  "src/infrastructure/datastore_v3/migration/v2_repository_enumerator.ts :: v2PendingVersions",
 ];
 
 Deno.test("datastore v3: every commits.db connection opens under its gate (swamp-club#5196)", async () => {

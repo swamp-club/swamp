@@ -76,6 +76,8 @@ export const SWAMP_OWNED_DIR_NAMES: readonly string[] = [
     "cache",
     "start",
     "pre-v3-records",
+    // the migration's run records and the v2 records it set aside
+    "migrate-v3",
     // A file: a pending managedConfig lockfile publish.
     "managed-config-lockfile-unpublished",
     "repos",

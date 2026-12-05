@@ -122,6 +122,15 @@ export const DATASTORE_ROUTES: readonly CommandRoute[] = [
         .datastoreMigrateIndexCommand,
   },
   {
+    name: "migrate-v3",
+    aliases: [],
+    hidden: false,
+    module: "src/cli/commands/datastore_migrate_v3.ts",
+    needsFullTree: false,
+    load: async () =>
+      (await import("./datastore_migrate_v3.ts")).datastoreMigrateV3Command,
+  },
+  {
     name: "catalog",
     aliases: [],
     hidden: false,

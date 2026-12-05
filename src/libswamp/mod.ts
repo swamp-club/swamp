@@ -2191,6 +2191,21 @@ export {
   type MigrateIndexResult,
 } from "./datastores/migrate_index.ts";
 export {
+  datastoreMigrateV3,
+  type MigrateV3Action,
+  type MigrateV3Counts,
+  type MigrateV3CutoverData,
+  type MigrateV3Data,
+  type MigrateV3Deps,
+  type MigrateV3Event,
+  type MigrateV3Excluded,
+  type MigrateV3Finding,
+  type MigrateV3Input,
+  type MigrateV3RehearseData,
+  type MigrateV3RevertData,
+  type MigrateV3VerifyData,
+} from "./datastores/migrate_v3.ts";
+export {
   datastoreNamespaceSet,
   type NamespaceSetData,
   type NamespaceSetDeps,
