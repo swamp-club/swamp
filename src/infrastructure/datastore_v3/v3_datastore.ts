@@ -1586,6 +1586,13 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
             if (from === to) continue;
             const dir = queuedVersionDir(queued.partition, name, from);
             if (dir === undefined) continue;
+            // kept until a retire removes it, so one the outbox holds back
+            // now is swept by a later writer, not left to the recovery
+            readModel.addQueuedLeftovers(queued.namespace, [{
+              partition: queued.partition.toString(),
+              name,
+              version: from,
+            }]);
             retiring.push({
               namespace: queued.namespace,
               partition: queued.partition,
@@ -2242,14 +2249,30 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     hasQueuedRetirements: () => retiring.length > 0,
     async queueLeftoverRetirements() {
       if (
-        sweepingLeftovers || readModel.leftoversSwept() ||
+        sweepingLeftovers ||
         datastoreProcessState().faultsForTesting?.retireNothing
       ) {
         return;
       }
-      const candidates = await outbox.renumberedAway(namespace);
+      const recorded = readModel.queuedLeftovers(namespace).map((row) => ({
+        partition: row.partition,
+        name: row.name,
+        from: row.version,
+      }));
+      const swept = readModel.leftoversSwept(namespace);
+      if (swept && recorded.length === 0) return;
+      // the outbox's rows are read once per namespace, for what an older swamp
+      // landed before it recorded leftovers itself
+      const fromOutbox = swept ? [] : await outbox.renumberedAway(namespace);
+      const seen = new Set<string>();
+      const candidates = [...recorded, ...fromOutbox].filter((found) => {
+        const key = `${found.partition}\0${found.name}\0${found.from}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
       if (candidates.length === 0) {
-        readModel.markLeftoversSwept();
+        readModel.markLeftoversSwept(namespace);
         return;
       }
       for (const found of candidates) {
@@ -2360,7 +2383,14 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           if (due.tombstoned === true) {
             readModel.setTombstonedPending(namespace, due.dir, false);
             if (removed > 0) tombstonedRemoved++;
-          } else if (due.leftover === true && removed > 0) leftoversRemoved++;
+          } else {
+            readModel.removeQueuedLeftover(due.namespace, {
+              partition: due.partition.toString(),
+              name: due.name,
+              version: due.version,
+            });
+            if (due.leftover === true && removed > 0) leftoversRemoved++;
+          }
         } catch (error) {
           if (stop.aborted) throw error;
           if (due.tombstoned === true) {
@@ -2380,7 +2410,9 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           .info`Removed ${leftoversRemoved} versions an earlier swamp left at the numbers offline writes were queued under`;
       }
       // a sweep left undone is queued again by the next writing command
-      if (sweepingLeftovers && !leftoversLeft) readModel.markLeftoversSwept();
+      if (sweepingLeftovers && !leftoversLeft) {
+        readModel.markLeftoversSwept(namespace);
+      }
       sweepingLeftovers = false;
       if (tombstonedRemoved > 0) {
         logger

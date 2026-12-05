@@ -592,3 +592,94 @@ Deno.test("ReadModelState.reset: an unreadable file's done mark goes with its re
     }
   });
 });
+
+Deno.test("ReadModelState.queuedLeftovers: kept per namespace across reopens and resets, each removed alone, and the swept flag per namespace with the older global one read as swept (swamp-club#5449)", async () => {
+  const P = modelPartition().toString();
+  await withStatePath((path) => {
+    const state = ReadModelState.open(path);
+    try {
+      state.addQueuedLeftovers("", [
+        { partition: P, name: "out", version: 3 },
+        { partition: P, name: "out", version: 4 },
+      ]);
+      state.addQueuedLeftovers("team", [
+        { partition: P, name: "out", version: 3 },
+      ]);
+      state.addQueuedLeftovers("", [{ partition: P, name: "out", version: 3 }]);
+      state.markLeftoversSwept("team");
+      state.reset(3);
+    } finally {
+      state.close();
+    }
+    const reopened = ReadModelState.open(path);
+    try {
+      assertEquals(reopened.queuedLeftovers(""), [
+        { partition: P, name: "out", version: 3 },
+        { partition: P, name: "out", version: 4 },
+      ]);
+      reopened.removeQueuedLeftover("", {
+        partition: P,
+        name: "out",
+        version: 3,
+      });
+      assertEquals(reopened.queuedLeftovers(""), [
+        { partition: P, name: "out", version: 4 },
+      ]);
+      assertEquals(reopened.queuedLeftovers("team"), [
+        { partition: P, name: "out", version: 3 },
+      ]);
+      // a reset clears the flags, so each namespace sweeps the outbox again
+      assertEquals(reopened.leftoversSwept("team"), false);
+      reopened.markLeftoversSwept("team");
+      assertEquals(reopened.leftoversSwept("team"), true);
+      assertEquals(reopened.leftoversSwept(""), false);
+    } finally {
+      reopened.close();
+    }
+    // the one flag an older swamp kept covers every namespace
+    const db = new DatabaseSync(path);
+    try {
+      db.prepare(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('queued_leftovers_swept', 1)",
+      ).run();
+    } finally {
+      db.close();
+    }
+    const legacy = ReadModelState.open(path);
+    try {
+      assertEquals(legacy.leftoversSwept(""), true);
+      assertEquals(legacy.leftoversSwept("other"), true);
+    } finally {
+      legacy.close();
+    }
+  });
+});
+
+Deno.test("ReadModelState.open: an older swamp's state at the current schema version opens with the queued leftovers table added, its version unchanged (swamp-club#5449)", async () => {
+  await withStatePath((path) => {
+    ReadModelState.open(path).close();
+    const db = new DatabaseSync(path);
+    try {
+      db.exec("DROP TABLE queued_leftovers");
+    } finally {
+      db.close();
+    }
+    const state = ReadModelState.open(path);
+    try {
+      assertEquals(state.queuedLeftovers(""), []);
+    } finally {
+      state.close();
+    }
+    const check = new DatabaseSync(path);
+    try {
+      assertEquals(
+        (check.prepare("PRAGMA user_version").get() as {
+          user_version: number;
+        }).user_version,
+        READ_MODEL_STATE_SCHEMA_VERSION,
+      );
+    } finally {
+      check.close();
+    }
+  });
+});

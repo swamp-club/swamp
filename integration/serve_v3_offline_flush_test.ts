@@ -92,9 +92,11 @@ import type { GrantSpec } from "./serve_upstream_server.ts";
 import { startProcessHost } from "./process_host.ts";
 import { keepV3WriterMarkers } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
 import {
+  COMMIT_OUTBOX_FILE,
   setV3DatastoreFaultsForTesting,
   v3CacheRoot,
 } from "../src/infrastructure/datastore_v3/v3_datastore.ts";
+import { v3CatalogPath } from "../src/infrastructure/datastore_v3/record_path_guard.ts";
 import { DatabaseSync } from "node:sqlite";
 import { swampPath } from "../src/infrastructure/persistence/paths.ts";
 import type { SqliteCommitOutbox } from "../src/infrastructure/datastore_v3/sqlite_commit_outbox.ts";
@@ -2492,6 +2494,55 @@ interface LeftoverRun {
  * alice queues offline under a lease, which ends; bob writes meanwhile; the
  * flush renumbers alice's versions past bob's, leaving some queued numbers free
  */
+/**
+ * as days of use leave a checkout: dirty tracking started long ago and every
+ * file written before the command now starting
+ */
+async function ageCheckout(repoDir: string): Promise<void> {
+  const catalog = new DatabaseSync(v3CatalogPath(repoDir));
+  try {
+    catalog.prepare(
+      "UPDATE catalog_meta SET value = '0' WHERE key = 'dirty_tracking_since'",
+    ).run();
+  } finally {
+    catalog.close();
+  }
+  const old = new Date(Date.now() - 60 * 60 * 1000);
+  const walk = async (dir: string): Promise<void> => {
+    for await (const entry of Deno.readDir(dir)) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory) await walk(path);
+      else if (entry.isFile && !/\.db(-wal|-shm)?$/.test(entry.name)) {
+        await Deno.utime(path, old, old);
+      }
+    }
+  };
+  await walk(repoDir);
+}
+
+/** as the outbox's retention does once a landing is old enough */
+async function pruneLanded(repoDir: string): Promise<void> {
+  let pruned = 0;
+  const walk = async (dir: string): Promise<void> => {
+    for await (const entry of Deno.readDir(dir)) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory) await walk(path);
+      else if (entry.name === COMMIT_OUTBOX_FILE) {
+        const outbox = new DatabaseSync(path);
+        try {
+          pruned += Number(
+            outbox.prepare("DELETE FROM outbox_landed_offline").run().changes,
+          );
+        } finally {
+          outbox.close();
+        }
+      }
+    }
+  };
+  await walk(repoDir);
+  assert(pruned > 0, "the outbox recorded the landing");
+}
+
 async function renumberedFlush(
   queued: number,
   bobWrites: number,
@@ -2504,8 +2555,25 @@ async function renumberedFlush(
     readonly abortRetire?: boolean;
     /** the landing skips the retire; the sweep then runs as named */
     readonly leftovers?: "sweep" | "held" | "unreachable";
+    /**
+     * before the recovering command, the checkout is as a real one is by
+     * then: its dirty tracking and its files older than the flush
+     */
+    readonly aged?: boolean;
+    /** the queued number the outbox still holds in the recovering command */
+    readonly stillHeld?: number;
+    /** the outbox has pruned its record of the landing by then */
+    readonly pruneLanded?: boolean;
   } = {},
-): Promise<OrphanRun & LeftoverRun & { readonly aliceAt: (string | null)[] }> {
+): Promise<
+  & OrphanRun
+  & LeftoverRun
+  & {
+    readonly aliceAt: (string | null)[];
+    readonly midway?: (string | null)[];
+  }
+> {
+  let midway: (string | null)[] | undefined;
   let result:
     | (OrphanRun & LeftoverRun & { aliceAt: (string | null)[] })
     | undefined;
@@ -2622,7 +2690,45 @@ async function renumberedFlush(
             }),
           );
         }
-        await command(scratch, alice, env, () => Promise.resolve());
+        if (options.aged === true) await ageCheckout(alice.repoDir);
+        if (options.pruneLanded === true) await pruneLanded(alice.repoDir);
+        const held = options.stillHeld === undefined
+          ? undefined
+          : queuedAs[options.stillHeld];
+        if (held !== undefined) {
+          setV3DatastoreFaultsForTesting({
+            wrapOutbox: (outbox) =>
+              new Proxy(outbox, {
+                get(target, property) {
+                  if (property === "holdsQueuedVersion") {
+                    return (
+                      _ns: string,
+                      _partition: string,
+                      _name: string,
+                      version: number,
+                    ) => Promise.resolve(version === held);
+                  }
+                  const value = Reflect.get(target, property);
+                  return typeof value === "function"
+                    ? value.bind(target)
+                    : value;
+                },
+              }) as SqliteCommitOutbox,
+          });
+        }
+        try {
+          await command(scratch, alice, env, () => Promise.resolve());
+        } finally {
+          if (held !== undefined) setV3DatastoreFaultsForTesting(undefined);
+        }
+        if (held !== undefined) {
+          midway = [];
+          for (const version of queuedAs) {
+            midway.push(await versionBy(scratch, serve, alice, env, version));
+          }
+          // the number is free now: the next writer's teardown sweeps it
+          await command(scratch, alice, env, () => Promise.resolve());
+        }
       }
       const at = async () => {
         const found: (string | null)[] = [];
@@ -2639,9 +2745,9 @@ async function renumberedFlush(
           join(swampPath(alice.repoDir), "_read_model_v3", "_read_model_v3.db"),
         );
         try {
-          state.prepare("DELETE FROM meta WHERE key = ?").run(
-            "queued_leftovers_swept",
-          );
+          state.prepare(
+            "DELETE FROM meta WHERE key = ? OR key LIKE ?",
+          ).run("queued_leftovers_swept", "queued_leftovers_swept:%");
         } finally {
           state.close();
         }
@@ -2712,6 +2818,7 @@ async function renumberedFlush(
         bob: await versionsOf(scratch, serve, bob, bobEnv),
         served: [...new Set(await servedVersions(serve))].sort((a, b) => a - b),
         aliceAt,
+        ...(midway === undefined ? {} : { midway }),
       };
     });
   });
@@ -2792,6 +2899,62 @@ Deno.test({
       offlineElsewhere: true,
       outboxHolds: true,
     });
+    assertEquals(run.alice, run.bob, JSON.stringify(run));
+  },
+});
+
+Deno.test({
+  name:
+    "serve offline: in a checkout aged as a real one is, a retirement the outbox held back is swept by the next writer, so recovery's targeted scan leaves no version at a queued number (swamp-club#5449)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const run = await renumberedFlush(2, 1, {
+      offlineElsewhere: true,
+      outboxHolds: true,
+      aged: true,
+    });
+    assertEquals(run.alice, run.bob, JSON.stringify(run));
+    assertEquals(run.aliceAt, ["bob 0", null], JSON.stringify(run));
+  },
+});
+
+Deno.test({
+  name:
+    "serve offline: versions left at queued numbers while another queued entry still holds one are retired in turn, each once the outbox lets its number go (swamp-club#5449)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const run = await renumberedFlush(3, 1, {
+      offlineElsewhere: true,
+      outboxHolds: true,
+      aged: true,
+      stillHeld: 2,
+    });
+    // queued at 2, 3 and 4; bob took 2; 4 is still held at the first sweep
+    assertEquals(
+      run.midway,
+      ["bob 0", null, "alice offline 2"],
+      JSON.stringify(run),
+    );
+    assertEquals(run.aliceAt, ["bob 0", null, null], JSON.stringify(run));
+    assertEquals(run.alice, run.bob, JSON.stringify(run));
+  },
+});
+
+Deno.test({
+  name:
+    "serve offline: a version left at a queued number is still retired after the outbox prunes its record of the landing (swamp-club#5449)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const run = await renumberedFlush(2, 1, {
+      offlineElsewhere: true,
+      outboxHolds: true,
+      aged: true,
+      pruneLanded: true,
+    });
+    assertEquals(run.aliceAt, ["bob 0", null], JSON.stringify(run));
     assertEquals(run.alice, run.bob, JSON.stringify(run));
   },
 });
