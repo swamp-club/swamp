@@ -67,6 +67,7 @@ import {
   type Client,
   dataOf,
   json,
+  refuseServeWhile,
   type Scratch,
   serveEnv,
   startProxy,
@@ -1181,64 +1182,79 @@ function startCuttableProxy(target: () => string, aOrigin: string): {
   readonly commits: ProxiedCommit[];
   down(): Promise<void>;
   up(): void;
+  close(): Promise<void>;
 } {
-  let server: Deno.HttpServer<Deno.NetAddr> | undefined;
-  let port = 0;
+  let isDown = false;
+  const reachedWhileDown: string[] = [];
   const commits: ProxiedCommit[] = [];
-  const proxy = {
-    origin: "",
-    commits,
-    async down() {
-      const running = server;
-      server = undefined;
-      await running?.shutdown();
-    },
-    up() {
-      server = Deno.serve(
-        { port, hostname: "127.0.0.1", onListen: () => {} },
-        async (request) => {
-          const url = new URL(request.url);
-          const origin = target();
-          const to = origin === aOrigin ? "a" : "b";
-          const body = request.body === null
-            ? undefined
-            : new Uint8Array(await request.arrayBuffer());
-          const headers = new Headers(request.headers);
-          headers.delete("host");
-          const response = await fetch(
-            `${origin}${url.pathname}${url.search}`,
-            {
-              method: request.method,
-              headers,
-              ...(body !== undefined
-                ? { body: body as Uint8Array<ArrayBuffer> }
-                : {}),
-            },
-          );
-          const bytes = await response.arrayBuffer();
-          if (request.method === "POST" && url.pathname.endsWith("/commits")) {
-            const reply = jsonOf(bytes);
-            const commit = reply.commit as { txnId?: string } | undefined;
-            const txnId = commit?.txnId;
-            commits.push({
-              to,
-              status: response.status,
-              ...(typeof reply.code === "string" ? { code: reply.code } : {}),
-              ...(txnId !== undefined ? { txnId } : {}),
-            });
-          }
-          return new Response(bytes, {
-            status: response.status,
-            headers: response.headers,
-          });
+  const server = Deno.serve(
+    { port: 0, hostname: "127.0.0.1", onListen: () => {} },
+    async (request) => {
+      const url = new URL(request.url);
+      if (isDown) {
+        reachedWhileDown.push(`${request.method} ${url.pathname}`);
+        return new Response("down", { status: 502 });
+      }
+      const origin = target();
+      const to = origin === aOrigin ? "a" : "b";
+      const body = request.body === null
+        ? undefined
+        : new Uint8Array(await request.arrayBuffer());
+      const headers = new Headers(request.headers);
+      headers.delete("host");
+      const response = await fetch(
+        `${origin}${url.pathname}${url.search}`,
+        {
+          method: request.method,
+          headers,
+          ...(body !== undefined
+            ? { body: body as Uint8Array<ArrayBuffer> }
+            : {}),
         },
       );
-      port = server.addr.port;
-      (proxy as { origin: string }).origin = `http://127.0.0.1:${port}`;
+      const bytes = await response.arrayBuffer();
+      if (request.method === "POST" && url.pathname.endsWith("/commits")) {
+        const reply = jsonOf(bytes);
+        const commit = reply.commit as { txnId?: string } | undefined;
+        const txnId = commit?.txnId;
+        commits.push({
+          to,
+          status: response.status,
+          ...(typeof reply.code === "string" ? { code: reply.code } : {}),
+          ...(txnId !== undefined ? { txnId } : {}),
+        });
+      }
+      return new Response(bytes, {
+        status: response.status,
+        headers: response.headers,
+      });
+    },
+  );
+  const origin = `http://127.0.0.1:${server.addr.port}`;
+  const refusal = refuseServeWhile(origin);
+  return {
+    origin,
+    commits,
+    down() {
+      isDown = true;
+      refusal.refuse();
+      return Promise.resolve();
+    },
+    up() {
+      isDown = false;
+      refusal.admit();
+    },
+    async close() {
+      refusal[Symbol.dispose]();
+      await server.shutdown();
+      // node:http chunk uploads and the WebSocket feed bypass the fetch refusal
+      assertEquals(
+        reachedWhileDown,
+        [],
+        "requests reached the proxy while down",
+      );
     },
   };
-  proxy.up();
-  return proxy;
 }
 
 Deno.test({
@@ -1370,8 +1386,11 @@ Deno.test({
           assert(stored!.fence! > aFence, report());
         });
       } finally {
-        await proxy.down();
-        modelRegistry.invalidateType(team.modelType);
+        try {
+          await proxy.close();
+        } finally {
+          modelRegistry.invalidateType(team.modelType);
+        }
       }
     });
   },

@@ -48,6 +48,7 @@ import {
   endCommand,
   json,
   MEMBER,
+  refuseServeWhile,
   type Scratch,
   type Serve,
   serveEnv,
@@ -84,50 +85,65 @@ interface Proxy {
   readonly origin: string;
   down(): Promise<void>;
   up(): void;
+  close(): Promise<void>;
 }
 
 function startProxy(target: string): Proxy {
-  let server: Deno.HttpServer<Deno.NetAddr> | undefined;
-  let port = 0;
-  const proxy: Proxy = {
-    origin: "",
-    async down() {
-      const running = server;
-      server = undefined;
-      await running?.shutdown();
-    },
-    up() {
-      server = Deno.serve(
-        { port, hostname: "127.0.0.1", onListen: () => {} },
-        async (request) => {
-          const url = new URL(request.url);
-          const body = request.body === null
-            ? undefined
-            : new Uint8Array(await request.arrayBuffer());
-          const headers = new Headers(request.headers);
-          headers.delete("host");
-          const response = await fetch(
-            `${target}${url.pathname}${url.search}`,
-            {
-              method: request.method,
-              headers,
-              ...(body !== undefined
-                ? { body: body as Uint8Array<ArrayBuffer> }
-                : {}),
-            },
-          );
-          return new Response(await response.arrayBuffer(), {
-            status: response.status,
-            headers: response.headers,
-          });
+  let isDown = false;
+  const reachedWhileDown: string[] = [];
+  const server = Deno.serve(
+    { port: 0, hostname: "127.0.0.1", onListen: () => {} },
+    async (request) => {
+      const url = new URL(request.url);
+      if (isDown) {
+        reachedWhileDown.push(`${request.method} ${url.pathname}`);
+        return new Response("down", { status: 502 });
+      }
+      const body = request.body === null
+        ? undefined
+        : new Uint8Array(await request.arrayBuffer());
+      const headers = new Headers(request.headers);
+      headers.delete("host");
+      const response = await fetch(
+        `${target}${url.pathname}${url.search}`,
+        {
+          method: request.method,
+          headers,
+          ...(body !== undefined
+            ? { body: body as Uint8Array<ArrayBuffer> }
+            : {}),
         },
       );
-      port = server.addr.port;
-      (proxy as { origin: string }).origin = `http://127.0.0.1:${port}`;
+      return new Response(await response.arrayBuffer(), {
+        status: response.status,
+        headers: response.headers,
+      });
+    },
+  );
+  const origin = `http://127.0.0.1:${server.addr.port}`;
+  const refusal = refuseServeWhile(origin);
+  return {
+    origin,
+    down() {
+      isDown = true;
+      refusal.refuse();
+      return Promise.resolve();
+    },
+    up() {
+      isDown = false;
+      refusal.admit();
+    },
+    async close() {
+      refusal[Symbol.dispose]();
+      await server.shutdown();
+      // node:http chunk uploads and the WebSocket feed bypass the fetch refusal
+      assertEquals(
+        reachedWhileDown,
+        [],
+        "requests reached the proxy while down",
+      );
     },
   };
-  proxy.up();
-  return proxy;
 }
 
 async function command<T>(
@@ -316,7 +332,7 @@ Deno.test({
         await command(scratch, bob, bobEnv, () => Promise.resolve());
         assertEquals(await keptEntries(scratch, bob, bobEnv), []);
       } finally {
-        await proxy.down();
+        await proxy.close();
       }
     });
   },
@@ -383,7 +399,7 @@ Deno.test({
           "a discarded change never lands",
         );
       } finally {
-        await proxy.down();
+        await proxy.close();
       }
     });
   },
@@ -464,7 +480,7 @@ Deno.test({
           "serve refused the forged decision",
         );
       } finally {
-        await proxy.down();
+        await proxy.close();
       }
     });
   },

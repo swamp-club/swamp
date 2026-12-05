@@ -49,6 +49,7 @@ import {
 import { HubLinkStore } from "../src/serve/federation/hub_link_store.ts";
 import { resetRateLimitState } from "../src/serve/rate_limiter.ts";
 import { startProcessHost } from "./process_host.ts";
+import { refuseServeWhile } from "./serve_upstream_fixtures.ts";
 import {
   type MemberHostMessage,
   type MemberHostRequest,
@@ -104,33 +105,47 @@ async function startHub(
     runMemberMethod: repoMemberMethodRunner({ repoDir, repoContext }),
     ...(options.now !== undefined ? { now: options.now } : {}),
   });
-  const listen = (port: number) =>
-    Deno.serve(
-      { port, hostname: "127.0.0.1", onListen: () => {} },
-      async (req, info) =>
-        await handleFederationRequest(req, {
-          hub,
-          clientAddress: info.remoteAddr.hostname,
-        }) ?? new Response("Not found", { status: 404 }),
-    );
-  let server: Deno.HttpServer<Deno.NetAddr> | undefined = listen(0);
-  const port = server.addr.port;
+  let stopped = false;
+  const reachedWhileStopped: string[] = [];
+  const server = Deno.serve(
+    { port: 0, hostname: "127.0.0.1", onListen: () => {} },
+    async (req, info) => {
+      if (stopped) {
+        reachedWhileStopped.push(`${req.method} ${new URL(req.url).pathname}`);
+        return new Response("stopped", { status: 502 });
+      }
+      return await handleFederationRequest(req, {
+        hub,
+        clientAddress: info.remoteAddr.hostname,
+      }) ?? new Response("Not found", { status: 404 });
+    },
+  );
+  const url = `http://127.0.0.1:${server.addr.port}`;
+  const refusal = refuseServeWhile(url);
   return {
     hub,
     repoContext,
-    url: `http://127.0.0.1:${port}`,
-    async stop() {
-      await server?.shutdown();
-      server = undefined;
+    url,
+    stop() {
+      stopped = true;
+      refusal.refuse();
+      return Promise.resolve();
     },
     restart() {
-      server = listen(port);
+      stopped = false;
+      refusal.admit();
     },
     async [Symbol.asyncDispose]() {
-      await server?.shutdown();
+      refusal[Symbol.dispose]();
+      await server.shutdown();
       await hub.settled();
       repoContext.catalogStore.close();
       await removeDir(repoDir);
+      assertEquals(
+        reachedWhileStopped,
+        [],
+        "requests reached the hub while stopped",
+      );
     },
   };
 }

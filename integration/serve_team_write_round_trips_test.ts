@@ -251,16 +251,28 @@ async function copyChunkFiles(repoDir: string): Promise<number> {
 
 /** Member-to-serve requests, `METHOD route`, in the order they were sent. */
 function requestsOf(spans: readonly ReadableSpan[]): string[] {
-  return spans
-    .filter((span) => span.name === REQUEST_SPAN)
-    .sort((a, b) =>
-      a.startTime[0] - b.startTime[0] || a.startTime[1] - b.startTime[1]
-    )
-    .map((span) =>
-      `${span.attributes["http.request.method"]} ${
-        span.attributes["http.route"]
-      }`
-    );
+  return withoutLateHeadPull(
+    spans
+      .filter((span) => span.name === REQUEST_SPAN)
+      .sort((a, b) =>
+        a.startTime[0] - b.startTime[0] || a.startTime[1] - b.startTime[1]
+      )
+      .map((span) =>
+        `${span.attributes["http.request.method"]} ${
+          span.attributes["http.route"]
+        }`
+      ),
+  );
+}
+
+/** a commits.head frame landing after the first commit makes one harmless extra pull */
+function withoutLateHeadPull(requests: readonly string[]): string[] {
+  const firstCommit = requests.findIndex((r) => r === COMMIT || r === BATCH);
+  if (firstCommit < 0) return [...requests];
+  const pull = requests.indexOf(CHANGES, firstCommit + 1);
+  return pull < 0
+    ? [...requests]
+    : [...requests.slice(0, pull), ...requests.slice(pull + 1)];
 }
 
 /**

@@ -768,12 +768,46 @@ export async function refuseServe<T>(
   const { result } = await withMockedFetch((request) => {
     if (new URL(request.url).origin !== origin) return realFetch(request);
     refused++;
-    throw new TypeError("fetch failed", {
-      cause: new Error(
-        `error sending request for url (${request.url}): client error ` +
-          `(Connect): tcp connect error: Connection refused`,
-      ),
-    });
+    throw refusedConnect(request.url);
   }, fn);
   return { result, refused };
+}
+
+export interface ServeRefusal extends Disposable {
+  refuse(): void;
+  admit(): void;
+}
+
+/** refuses only at fetch, so a listener keeps its port; node:http and WebSocket still reach it */
+export function refuseServeWhile(origin: string): ServeRefusal {
+  const before = globalThis.fetch;
+  let refusing = false;
+  const refusingFetch: typeof fetch = (input, init) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (refusing && new URL(url).origin === origin) {
+      return Promise.reject(refusedConnect(url));
+    }
+    return before(input, init);
+  };
+  globalThis.fetch = refusingFetch;
+  return {
+    refuse: () => refusing = true,
+    admit: () => refusing = false,
+    [Symbol.dispose]: () => {
+      if (globalThis.fetch !== refusingFetch) {
+        throw new Error("refuseServeWhile disposed out of order");
+      }
+      globalThis.fetch = before;
+    },
+  };
+}
+
+/** the error Deno's fetch gives a refused connect */
+function refusedConnect(url: string): TypeError {
+  return new TypeError("fetch failed", {
+    cause: new Error(
+      `error sending request for url (${url}): client error ` +
+        `(Connect): tcp connect error: Connection refused`,
+    ),
+  });
 }
