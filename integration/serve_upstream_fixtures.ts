@@ -778,24 +778,25 @@ export interface ServeRefusal extends Disposable {
   admit(): void;
 }
 
-/**
- * refuseServe's refusal switched on and off around a listener that keeps its
- * port, so no other test can bind the address between a down and an up
- */
+/** refuses only at fetch, so a listener keeps its port; node:http and WebSocket still reach it */
 export function refuseServeWhile(origin: string): ServeRefusal {
   const before = globalThis.fetch;
   let refusing = false;
-  globalThis.fetch = (input, init) => {
+  const refusingFetch: typeof fetch = (input, init) => {
     const url = input instanceof Request ? input.url : String(input);
     if (refusing && new URL(url).origin === origin) {
       return Promise.reject(refusedConnect(url));
     }
     return before(input, init);
   };
+  globalThis.fetch = refusingFetch;
   return {
     refuse: () => refusing = true,
     admit: () => refusing = false,
     [Symbol.dispose]: () => {
+      if (globalThis.fetch !== refusingFetch) {
+        throw new Error("refuseServeWhile disposed out of order");
+      }
       globalThis.fetch = before;
     },
   };

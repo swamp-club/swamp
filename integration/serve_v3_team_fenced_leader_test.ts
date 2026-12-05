@@ -1386,8 +1386,11 @@ Deno.test({
           assert(stored!.fence! > aFence, report());
         });
       } finally {
-        await proxy.close();
-        modelRegistry.invalidateType(team.modelType);
+        try {
+          await proxy.close();
+        } finally {
+          modelRegistry.invalidateType(team.modelType);
+        }
       }
     });
   },
