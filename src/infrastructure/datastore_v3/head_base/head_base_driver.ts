@@ -35,7 +35,7 @@ export interface HeldGeneration {
   readonly generation: FoldGeneration;
   readonly logId: string;
   /** false once a restore or a stop means it may not be streamed further */
-  stillApplied(): boolean;
+  stillApplied(): Promise<boolean>;
   release(): void;
 }
 
@@ -79,9 +79,19 @@ export interface HeadBaseDriverDeps {
   readonly now?: () => number;
 }
 
+/** which copy a fold was built from: a restore keeps the log id, so the file and head commit are named too */
+interface CopyIdentity {
+  readonly store: SqliteCommitStore;
+  readonly fileGeneration: number;
+  readonly logId: string;
+  /** the commit at the fold's head, when it appended one past its seed */
+  readonly headTxn: string | undefined;
+}
+
 interface Published {
   readonly generation: FoldGeneration;
   readonly logId: string;
+  readonly from: CopyIdentity;
   holds: number;
 }
 
@@ -94,6 +104,7 @@ export class HeadBaseDriver implements HeadBaseSource {
   readonly #deps: HeadBaseDriverDeps;
   #folder: FolderPort | undefined;
   #logId: string | undefined;
+  #from: CopyIdentity | undefined;
   #head = 0;
   #current: Published | undefined;
   readonly #retired = new Set<Published>();
@@ -130,7 +141,9 @@ export class HeadBaseDriver implements HeadBaseSource {
     return {
       generation: current.generation,
       logId: current.logId,
-      stillApplied: () => !this.#stopped && this.#stillApplied(current),
+      stillApplied: async () =>
+        !this.#stopped && this.#stillApplied(current) &&
+        await this.#stillHolds(current.from, current.generation.head),
       release: () => {
         if (released) return;
         released = true;
@@ -149,8 +162,23 @@ export class HeadBaseDriver implements HeadBaseSource {
    */
   #stillApplied(published: Published): boolean {
     const bound = this.#deps.bound();
+    const copy = this.#deps.copy();
     return bound !== undefined && published.generation.head <= bound &&
-      this.#deps.copy()?.logId() === published.logId;
+      copy === published.from.store &&
+      copy.fileGeneration() === published.from.fileGeneration &&
+      copy.logId() === published.logId;
+  }
+
+  /** the copy still holds the very commit the fold's head was taken at */
+  async #stillHolds(from: CopyIdentity, head: number): Promise<boolean> {
+    if (from.headTxn === undefined) return true;
+    let at;
+    try {
+      at = await from.store.changesSince(head - 1, 1);
+    } catch {
+      return false;
+    }
+    return at[0]?.cursor === head && at[0].commit.txnId === from.headTxn;
   }
 
   refresh(signal: AbortSignal): Promise<void> {
@@ -209,6 +237,18 @@ export class HeadBaseDriver implements HeadBaseSource {
       return;
     }
     this.#skipped(undefined);
+    // a restore keeps the log id, so the copy's file and the commit at the
+    // fold's head must also be the ones it folded, or it is built afresh
+    if (
+      this.#folder !== undefined &&
+      (copy !== this.#from?.store ||
+        copy.fileGeneration() !== this.#from.fileGeneration ||
+        !await this.#stillHolds(this.#from, this.#head))
+    ) {
+      logger
+        .info`This copy was restored under the head base's fold; it is seeded afresh`;
+      await this.#drop();
+    }
     if (this.#folder === undefined || copy.logId() !== this.#logId) {
       await this.#drop();
       await this.#seed(copy, signal);
@@ -240,6 +280,10 @@ export class HeadBaseDriver implements HeadBaseSource {
       }
       await folder.append(changes);
       this.#head = changes[changes.length - 1].cursor;
+      this.#from = {
+        ...this.#from!,
+        headTxn: changes[changes.length - 1].commit.txnId,
+      };
       appended += changes.length;
     }
     const now = (this.#deps.now ?? Date.now)();
@@ -276,7 +320,12 @@ export class HeadBaseDriver implements HeadBaseSource {
     const pending = this.#pending;
     this.#pending = 0;
     const previous = this.#current;
-    this.#current = { generation, logId: this.#logId!, holds: 0 };
+    this.#current = {
+      generation,
+      logId: this.#logId!,
+      from: this.#from!,
+      holds: 0,
+    };
     if (previous !== undefined && previous.holds === 0) this.#retire(previous);
     logger
       .info`Published head base ${generation.generation} at ${generation.head}: ${pending} commits appended, folded in ${generation.compactMs} ms, ${generation.bytes} bytes copied in ${generation.copyMs} ms`;
@@ -344,6 +393,12 @@ export class HeadBaseDriver implements HeadBaseSource {
     }
     await folder.finishSeed(point, rows);
     this.#head = point;
+    this.#from = {
+      store: copy,
+      fileGeneration: copy.fileGeneration(),
+      logId: copy.logId(),
+      headTxn: undefined,
+    };
     span.setAttributes({
       "swamp.datastore.v3.head_base.point": point,
       "swamp.datastore.v3.head_base.pages": pages,
@@ -385,6 +440,7 @@ export class HeadBaseDriver implements HeadBaseSource {
     this.#logId = undefined;
     this.#head = 0;
     this.#pending = 0;
+    this.#from = undefined;
     await folder?.close();
   }
 

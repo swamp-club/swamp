@@ -24,6 +24,7 @@ import {
   assertStringIncludes,
 } from "@std/assert";
 import { join } from "@std/path";
+import { DatabaseSync } from "node:sqlite";
 import type { Commit } from "../../../domain/datastore_v3/commit.ts";
 import { HeadBaseRefusedError } from "../../../domain/datastore_v3/head_base/head_base_manifest.ts";
 import { leaseOp } from "../../../domain/datastore_v3/op.ts";
@@ -761,6 +762,58 @@ Deno.test("streamHeadBase: a revoke applied mid-stream hides what it covers from
         mainEntries <= 600,
         `${mainEntries} revoked entries were sent after the first page`,
       );
+    } finally {
+      await driver.stop();
+      await copy.close();
+    }
+  });
+});
+
+Deno.test("HeadBaseDriver: a copy rewound within its log onto another history is never offered from the old fold, and is folded afresh", async () => {
+  await withDir(async (dir) => {
+    const copy = SqliteCommitStore.open(join(dir, "copy.db"));
+    for (let seq = 1; seq <= 12; seq++) {
+      await copy.append(await save(seq, `n${seq}`));
+    }
+    const driver = driverFor(
+      copy,
+      () => new InProcessFolder(join(dir, "fold"), ""),
+    );
+    try {
+      await driver.refresh(new AbortController().signal);
+      const before = driver.hold("probe")!;
+      before.release();
+      assertEquals(before.generation.head, copy.highWaterMark().cursor);
+
+      // the same log restored to cursor 8, then other commits at 9..12
+      const kept = (await copy.changesSince(0, 100)).slice(0, 8);
+      const temp = join(dir, "rewound.db");
+      const rewound = SqliteCommitStore.open(temp);
+      for (const change of kept) await rewound.appendFromLeader(change);
+      for (let seq = 9; seq <= 12; seq++) {
+        await rewound.append(await save(seq, `other${seq}`));
+      }
+      await rewound.close();
+      const db = new DatabaseSync(temp);
+      db.prepare("UPDATE log_identity SET log_id = ? WHERE id = 1").run(
+        copy.logId(),
+      );
+      db.close();
+      await copy.installFileFrom(temp);
+      assertEquals(copy.highWaterMark().cursor, before.generation.head);
+
+      assertEquals(
+        driver.hold("probe"),
+        undefined,
+        "the old fold is not offered over the rewound copy",
+      );
+      await driver.refresh(new AbortController().signal);
+      const lines = (await bodyText(
+        streamHeadBase(driver, "", "probe", () => undefined),
+      )).trimEnd().split("\n").map((line) => JSON.parse(line));
+      const text = JSON.stringify(lines);
+      assert(text.includes("other9"), "the new history is folded");
+      assert(!text.includes('"n9"'), "the abandoned history is gone");
     } finally {
       await driver.stop();
       await copy.close();

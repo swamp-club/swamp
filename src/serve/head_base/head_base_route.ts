@@ -132,7 +132,9 @@ export function streamHeadBase(
         do {
           // judged per page, as paged base reads are: a restore or a revoke
           // mid-stream ends it with no trailer, so nothing is installed
-          if (!held.stillApplied()) {
+          clearTimeout(idle);
+          idle = idleTimer(controller);
+          if (!await held.stillApplied()) {
             throw new Error("The head base is no longer applied on this node");
           }
           const filter = filterNow();

@@ -1278,6 +1278,11 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     });
   }
 
+  /** moves whenever the file under this store is replaced, as a restore does */
+  fileGeneration(): number {
+    return this.#generation;
+  }
+
   /**
    * The highest writer fence this store has seen (swamp-club#3359), or
    * undefined while no fenced writer has written it.
