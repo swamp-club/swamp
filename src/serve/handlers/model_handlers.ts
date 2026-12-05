@@ -818,7 +818,7 @@ async function authorizeRunInputs(
         "unauthorized",
         `Access denied: run inputs through an integration cannot read a vault (${
           shown(secret.raw)
-        }); reference the secret in the behavior definition instead`,
+        }); a secret has to be referenced in the behavior definition, by someone who may edit it`,
       );
       return false;
     }

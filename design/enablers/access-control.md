@@ -235,8 +235,10 @@ a workspace the ceiling names, `read` allows `workspace.get` and lets
 
 A `data:` entry never reaches a vault. A vault request is decided on
 `vault:<name>` as well as on `data:vault` and `data:<name>`, no ceiling can name a
-vault, and that refusal is a deny, so it wins over the data allow. A behavior
-`run` implies no read, and neither entry reaches `model.create`, `model.edit`,
+vault, and that refusal is a deny, so it wins over the data allow. Evaluate and a run
+still resolve the data references a stored definition makes, as its author wrote
+them, so a behavior entry without a `data:` entry can surface data that way. A
+behavior `run` implies no read, and neither entry reaches `model.create`, `model.edit`,
 `model.delete`, a control-plane record (decided as `admin`) or a restricted
 behavior type. A run started through a behavior entry uses the vaults its
 definition names, as any run does (see below), but its inputs may not: a

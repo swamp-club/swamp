@@ -609,8 +609,10 @@ Deno.test("ceiling: a vault expression in behavior run inputs is refused for an 
       JSON.stringify(through),
     );
     const direct = await send(ctx, "model.method.run", payload, "direct:token");
+    // the person alone passes authorization and the run starts resolving
+    assertEquals(refused(direct), false, JSON.stringify(direct));
     assert(
-      !JSON.stringify(direct).includes("cannot read a vault"),
+      JSON.stringify(direct).includes('"kind":"model_resolved"'),
       JSON.stringify(direct),
     );
     const literal = await send(ctx, "model.method.run", {
