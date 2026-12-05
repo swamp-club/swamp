@@ -33,6 +33,7 @@ import {
   type DataGetEvent,
   type DataItem,
   resolveWorkflowData,
+  unstorableDataNameNote,
   type WorkflowDataItemInfo,
 } from "./get.ts";
 import { YamlDefinitionRepository } from "../../infrastructure/persistence/yaml_definition_repository.ts";
@@ -1281,3 +1282,14 @@ for (const scope of ["model", "workflow"] as const) {
     assertEquals("logicalSize" in plain, false);
   });
 }
+
+Deno.test("unstorableDataNameNote: explains a name a Windows checkout skipped, and says nothing elsewhere (swamp-club#5450)", () => {
+  for (const name of ["host:8080", "NUL"]) {
+    assertStringIncludes(
+      unstorableDataNameNote(name, "windows") ?? "",
+      "cannot store that name as a file",
+    );
+    assertEquals(unstorableDataNameNote(name, "linux"), undefined);
+  }
+  assertEquals(unstorableDataNameNote("report", "windows"), undefined);
+});

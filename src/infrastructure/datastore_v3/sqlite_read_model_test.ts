@@ -7301,3 +7301,69 @@ Deno.test("SqliteReadModel.catchUp: the unreadable retry reads a chunk again tha
     }
   });
 });
+
+const UNSTORABLE_ON_WINDOWS = ["host:8080", "NUL"];
+
+Deno.test("SqliteReadModel: a Windows checkout skips keys Windows cannot store, keeps them indexed, and catches up past them (swamp-club#5450)", async () => {
+  await withEnv(async (env) => {
+    let seq = 1;
+    for (const name of [...UNSTORABLE_ON_WINDOWS, "ok"]) {
+      await env.append(seq++, "beta", [
+        await savePut(name, 1),
+        versionOp(name, 1),
+      ]);
+    }
+    const readModel = env.open({ os: "windows" });
+    try {
+      await readModel.catchUp(signal());
+      for (const name of UNSTORABLE_ON_WINDOWS) {
+        assertEquals(
+          await readOrAbsent(env.contentPath("beta", name, 1)),
+          undefined,
+          name,
+        );
+        assert(
+          (await liveKeys(readModel, "beta")).includes(
+            dataKey(name, 1).toString(),
+          ),
+          `${name} stays indexed`,
+        );
+      }
+      assertEquals(
+        await readOrAbsent(env.contentPath("beta", "ok", 1)),
+        "ok@1",
+      );
+    } finally {
+      await readModel.close();
+    }
+  });
+});
+
+Deno.test({
+  name:
+    "SqliteReadModel: off Windows those keys are stored as before (swamp-club#5450)",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withEnv(async (env) => {
+      let seq = 1;
+      for (const name of UNSTORABLE_ON_WINDOWS) {
+        await env.append(seq++, "beta", [
+          await savePut(name, 1),
+          versionOp(name, 1),
+        ]);
+      }
+      const readModel = env.open({ os: "linux" });
+      try {
+        await readModel.catchUp(signal());
+        for (const name of UNSTORABLE_ON_WINDOWS) {
+          assertEquals(
+            await readOrAbsent(env.contentPath("beta", name, 1)),
+            `${name}@1`,
+          );
+        }
+      } finally {
+        await readModel.close();
+      }
+    });
+  },
+});

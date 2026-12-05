@@ -810,6 +810,7 @@ export class SqliteReadModel implements ReadModel {
   readonly #chunkStore: ChunkStore;
   readonly #cacheRoot: (namespace: string) => string;
   readonly #stateDir: string;
+  readonly #os: typeof Deno.build.os;
   readonly #pageSize: number;
   readonly #recoverySliceMs: number;
   readonly #stageEntries: number;
@@ -945,6 +946,7 @@ export class SqliteReadModel implements ReadModel {
     this.#chunkStore = options.chunkStore;
     this.#cacheRoot = options.cacheRoot;
     this.#stateDir = options.stateDir;
+    this.#os = options.os ?? Deno.build.os;
     this.#pageSize = pageSize;
     this.#recoverySliceMs = options.recoverySliceMs ?? RECOVERY_SLICE_MS;
     this.#stageEntries = options.rebuildSteps?.stageEntries ??
@@ -3647,6 +3649,7 @@ export class SqliteReadModel implements ReadModel {
           RecordKey.create(key),
           this.#cacheRoot(namespace),
           this.#stateDir,
+          this.#os,
         ) !== undefined
     );
   }
@@ -4281,7 +4284,9 @@ export class SqliteReadModel implements ReadModel {
       return undefined;
     }
     const root = this.#cacheRoot(namespace);
-    if (refusedKeyReason(RecordKey.create(key), root, this.#stateDir)) {
+    if (
+      refusedKeyReason(RecordKey.create(key), root, this.#stateDir, this.#os)
+    ) {
       return undefined;
     }
     const path = join(root, ...key.split("/"));
@@ -6035,7 +6040,12 @@ export class SqliteReadModel implements ReadModel {
     const key = recordKey.toString();
     const root = this.#cacheRoot(namespace);
     const skip = (reason: string) => ({ skip: reason });
-    const refused = refusedKeyReason(recordKey, root, this.#stateDir);
+    const refused = refusedKeyReason(
+      recordKey,
+      root,
+      this.#stateDir,
+      this.#os,
+    );
     if (refused !== undefined) return skip(refused);
     assertContainedPath(key, root);
     const segments = key.split("/");

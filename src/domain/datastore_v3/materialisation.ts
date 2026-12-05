@@ -20,6 +20,11 @@
 import type { Commit } from "./commit.ts";
 import type { PutOp } from "./op.ts";
 import type { RecordKey } from "./record_key.ts";
+import {
+  describeCharacter,
+  isWindowsReservedName,
+  windowsForbiddenCharacter,
+} from "../data/data.ts";
 
 export interface KeyChange {
   readonly key: RecordKey;
@@ -105,6 +110,29 @@ export function lexicalRefusal(
   }
   if (CATALOG_DATABASE.test(segments[segments.length - 1])) {
     return "it names a catalog database";
+  }
+  return undefined;
+}
+
+/**
+ * a Windows checkout cannot create a file or directory for such a segment, so
+ * the key is skipped there rather than failing every catch-up
+ */
+export function unstorableKeyReason(
+  key: string,
+  os: typeof Deno.build.os,
+): string | undefined {
+  if (os !== "windows") return undefined;
+  for (const segment of key.split("/")) {
+    const forbidden = windowsForbiddenCharacter(segment);
+    if (forbidden !== undefined) {
+      return `its segment ${segment} contains ${
+        describeCharacter(forbidden)
+      }, which Windows does not allow in file names`;
+    }
+    if (isWindowsReservedName(segment)) {
+      return `its segment ${segment} is a device name Windows reserves`;
+    }
   }
   return undefined;
 }

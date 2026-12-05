@@ -4502,8 +4502,13 @@ catalog database (`_catalog*.db` and its side files), and it does not land in
 the state directory (`record_path_guard.ts`). That check is lexical, so
 after `assertSafePath` the read model also refuses a key whose resolved path
 lands in the state directory: a symlink already in the cache could lead
-there. A refused key is logged and not materialised, but it is still
-indexed, so the index stays exact for chunk GC.
+there. On a Windows host it also refuses a key with a segment Windows
+cannot store as a file (a character `< > : " | ? *` or a control character,
+or a reserved device name such as `NUL`), since another member can commit
+one and the write would fail every catch-up (`unstorableKeyReason`); the
+log line names which rule applied, and `data get` explains the absence. A
+refused key is logged and not materialised, but it is still indexed, so the
+index stays exact for chunk GC.
 
 **What is never projected** (swamp-club#3691). Every checkout materialises
 every namespace, and other checkouts (or an older swamp on the same
