@@ -452,3 +452,52 @@ Deno.test("HeadBaseDriver: a refresh that keeps failing reseeds after a wait tha
     }
   });
 });
+
+Deno.test("HeadBaseDriver: a fold is published at most every 5 minutes, unless 200 commits are pending", async () => {
+  await withDir(async (dir) => {
+    const copy = await filled(dir);
+    let now = 1_000_000;
+    let seq = 8;
+    const write = async (count: number) => {
+      for (let i = 0; i < count; i++) await copy.append(await save(++seq, "z"));
+    };
+    const driver = new HeadBaseDriver({
+      namespace: "",
+      copy: () => copy,
+      bound: () => copy.highWaterMark().cursor,
+      offering: () => true,
+      folder: () => new InProcessFolder(join(dir, "fold"), ""),
+      removeGeneration: (path) => Deno.remove(path).catch(() => {}),
+      now: () => now,
+    });
+    const head = () => {
+      const held = driver.hold("probe")!;
+      held.release();
+      return held.generation.head;
+    };
+    try {
+      const tick = async (ms: number) => {
+        now += ms;
+        await driver.refresh(new AbortController().signal);
+      };
+      await tick(0);
+      const first = head();
+      await write(5);
+      await tick(60_000);
+      assertEquals(head(), first, "a few commits wait for the interval");
+      await tick(240_000);
+      assertEquals(
+        head(),
+        copy.highWaterMark().cursor,
+        "published after 5 min",
+      );
+      const second = head();
+      await write(200);
+      await tick(10_000);
+      assert(head() > second, "200 pending commits publish at once");
+    } finally {
+      await driver.stop();
+      await copy.close();
+    }
+  });
+});

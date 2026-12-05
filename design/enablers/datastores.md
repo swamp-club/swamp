@@ -10173,8 +10173,9 @@ pages serve's base as before.
   `retry`: true from a follower, or from a leader with a follower subscribed to
   its commit feed; false otherwise. The generic read-refusal retry ignores 409.
 - The member asks once per catch-up:
-  - with `retry`, up to three times, each on a fresh connection the address may
-    route to another node;
+  - with `retry`, up to five times. Each 409 retires the connection it came on,
+    pooled or not, so the next ask is placed afresh: with one follower beside
+    the leader, 1 join in 32 reaches only the leader;
   - without it, or on an older serve's 404, it goes straight to the feed. So a
     team with one serve pays one request per fresh join, and never more.
 - Filesystem teams have no fed follower copy, so they never offer it.
@@ -10189,7 +10190,8 @@ pages serve's base as before.
   (`appendFromLeader`), up to `min(copy head, commitFeed.bound())`. It is never
   fed past the commits whose policy and resolver effects the follower has
   applied.
-- **Folding.** Every 60 s or 200 commits it folds through that head with the
+- **Folding.** At most every 5 min, or at once when 200 commits are pending
+  (each fold copies the whole base), it folds through that head with the
   same compaction the leader runs, passing the fold's own writer fence.
 - **Publishing.** Each fold is published as an immutable generation file, a copy
   of the closed working store. A stream holds its generation open; a superseded

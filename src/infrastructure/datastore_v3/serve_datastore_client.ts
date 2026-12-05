@@ -603,6 +603,8 @@ interface RequestSpec {
   readonly replyBytes?: number;
   /** sent over node:http with its Content-Length, never through fetch */
   readonly streamedBody?: StreamedBody;
+  /** a 409 retires the connection it came on, so the next request is placed afresh */
+  readonly freshAfterConflict?: boolean;
 }
 
 function isTimeout(error: unknown): boolean {
@@ -1880,6 +1882,7 @@ export class ServeDatastoreClient {
         method: "GET",
         path: "head-base",
         noRefusalRetry: true,
+        freshAfterConflict: true,
         bulk: true,
         replyBytes: HEAD_BASE_REPLY_BYTES,
       },
@@ -1898,7 +1901,6 @@ export class ServeDatastoreClient {
           } catch {
             // an unreadable refusal is not worth asking again for
           }
-          if (retry) this.#retireConnection();
           return { kind: "elsewhere" as const, retry };
         }
         if (!response.ok) throw await this.#refusal(response, "head-base");
@@ -2092,6 +2094,9 @@ export class ServeDatastoreClient {
         if (
           response.status === 503 && !await landedButUnconfirmed(response)
         ) {
+          this.#retireConnection(used, holder);
+        }
+        if (response.status === 409 && spec.freshAfterConflict === true) {
           this.#retireConnection(used, holder);
         }
         if (response.status === 429 && resends + 1 < this.#maxAttempts) {

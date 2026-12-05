@@ -45,8 +45,12 @@ export interface HeadBaseSource {
 
 /** entries and commits handed to the folder per message */
 export const FOLD_BATCH = 1_000;
+/**
+ * a fold copies the whole base: published at most this often unless this many
+ * commits are pending, so a quiet team rewrites hundreds of MB rarely
+ */
 export const FOLD_MIN_COMMITS = 200;
-export const FOLD_INTERVAL_MS = 60_000;
+export const FOLD_INTERVAL_MS = 300_000;
 /** a failed refresh reseeds after this, doubling per failure up to the cap */
 export const FOLD_RETRY_MS = 10_000;
 export const FOLD_RETRY_CAP_MS = 600_000;
@@ -96,6 +100,7 @@ export class HeadBaseDriver implements HeadBaseSource {
   readonly #retired = new Set<Published>();
   readonly #streaming = new Set<string>();
   #lastFold = 0;
+  #pending = 0;
   #running: Promise<void> | undefined;
   readonly #removals = new Set<Promise<void>>();
   readonly #abort = new AbortController();
@@ -215,9 +220,11 @@ export class HeadBaseDriver implements HeadBaseSource {
       appended += changes.length;
     }
     const now = (this.#deps.now ?? Date.now)();
+    this.#pending += appended;
     const behind = this.#current === undefined ||
       this.#head > this.#current.generation.head;
-    const due = this.#current === undefined || appended >= FOLD_MIN_COMMITS ||
+    const due = this.#current === undefined ||
+      this.#pending >= FOLD_MIN_COMMITS ||
       now - this.#lastFold >= FOLD_INTERVAL_MS;
     if (!behind || !due) return;
     signal.throwIfAborted();
@@ -231,7 +238,7 @@ export class HeadBaseDriver implements HeadBaseSource {
           "swamp.datastore.v3.head_base.generation": folded.generation,
           "swamp.datastore.v3.head_base.from_head": from,
           "swamp.datastore.v3.head_base.to_head": folded.head,
-          "swamp.datastore.v3.head_base.commits_appended": appended,
+          "swamp.datastore.v3.head_base.commits_appended": this.#pending,
           "swamp.datastore.v3.head_base.compact_ms": folded.compactMs,
           "swamp.datastore.v3.head_base.copy_ms": folded.copyMs,
           "swamp.datastore.v3.head_base.bytes": folded.bytes,
@@ -240,11 +247,13 @@ export class HeadBaseDriver implements HeadBaseSource {
       },
     );
     this.#lastFold = now;
+    const pending = this.#pending;
+    this.#pending = 0;
     const previous = this.#current;
     this.#current = { generation, logId: this.#logId!, holds: 0 };
     if (previous !== undefined && previous.holds === 0) this.#retire(previous);
     logger
-      .info`Published head base ${generation.generation} at ${generation.head}: ${appended} commits appended, folded in ${generation.compactMs} ms, ${generation.bytes} bytes copied in ${generation.copyMs} ms`;
+      .info`Published head base ${generation.generation} at ${generation.head}: ${pending} commits appended, folded in ${generation.compactMs} ms, ${generation.bytes} bytes copied in ${generation.copyMs} ms`;
   }
 
   #seed(copy: SqliteCommitStore, signal: AbortSignal): Promise<void> {
@@ -337,6 +346,7 @@ export class HeadBaseDriver implements HeadBaseSource {
     this.#folder = undefined;
     this.#logId = undefined;
     this.#head = 0;
+    this.#pending = 0;
     await folder?.close();
   }
 

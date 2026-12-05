@@ -175,8 +175,12 @@ export const SERVE_BASE_PAGE = 5000;
 
 export const BASE_LOAD_ATTEMPTS = 3;
 
-/** nodes asked for a head base, each on a fresh connection, before paging */
-export const HEAD_BASE_ATTEMPTS = 3;
+/**
+ * nodes asked for a head base, each on a fresh connection the address places
+ * afresh, before paging: with one follower beside the leader, 1 in 32 joins
+ * reaches only the leader
+ */
+export const HEAD_BASE_ATTEMPTS = 5;
 
 export const OBSERVED_BASE_STAGING_PREFIX = "base_staging";
 /** the one staging file a cut-off base load leaves for the next to resume */

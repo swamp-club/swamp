@@ -254,7 +254,7 @@ Deno.test({
 
 Deno.test({
   name:
-    "head base join: when no node holds a fold but followers exist, the member asks three times on fresh connections and then pages",
+    "head base join: when no node holds a fold but followers exist, the member asks five times on fresh connections and then pages",
   sanitizeOps: false,
   sanitizeResources: false,
   fn: async () => {
@@ -263,7 +263,7 @@ Deno.test({
         const joined = await join_(server, true);
         assertEquals(
           joined.requests.filter((route) => route === "head-base").length,
-          3,
+          5,
         );
         assert(joined.requests.includes("base"), "it fell back to paging");
       },
