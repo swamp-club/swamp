@@ -17,10 +17,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import fc from "fast-check";
 import type { Commit } from "../../../domain/datastore_v3/commit.ts";
+import type { CommitChange } from "../../../domain/datastore_v3/commit_store.ts";
 import type { RequiredAccess } from "../../../domain/datastore_v3/commit_authorization.ts";
 import { observedBaseEntryToJSON } from "../../../domain/datastore_v3/observed_base.ts";
 import { leaseOp } from "../../../domain/datastore_v3/op.ts";
@@ -297,5 +298,223 @@ Deno.test("head base: for any log, restore point, applied head and caller, the s
         0,
       ]],
     },
+  );
+});
+
+type Action =
+  | { readonly kind: "advance"; readonly to: number }
+  | { readonly kind: "apply"; readonly to: number }
+  | { readonly kind: "refresh"; readonly long: boolean }
+  | { readonly kind: "restart" }
+  | { readonly kind: "restore"; readonly at: number; readonly base: number }
+  | { readonly kind: "stream" };
+
+const fraction = fc.double({ min: 0, max: 1, noNaN: true });
+const arbAction: fc.Arbitrary<Action> = fc.oneof(
+  {
+    arbitrary: fc.record({
+      kind: fc.constant("advance" as const),
+      to: fraction,
+    }),
+    weight: 3,
+  },
+  {
+    arbitrary: fc.record({ kind: fc.constant("apply" as const), to: fraction }),
+    weight: 3,
+  },
+  {
+    arbitrary: fc.record({
+      kind: fc.constant("refresh" as const),
+      long: fc.boolean(),
+    }),
+    weight: 3,
+  },
+  {
+    arbitrary: fc.record({ kind: fc.constant("restart" as const) }),
+    weight: 1,
+  },
+  {
+    arbitrary: fc.record({
+      kind: fc.constant("restore" as const),
+      at: fraction,
+      base: fraction,
+    }),
+    weight: 2,
+  },
+  { arbitrary: fc.record({ kind: fc.constant("stream" as const) }), weight: 3 },
+);
+const arbStep: fc.Arbitrary<Step> = fc.oneof(
+  fc.record({
+    kind: fc.constant("save" as const),
+    name: fc.constantFrom("a", "b"),
+  }),
+  fc.record({
+    kind: fc.constant("delete" as const),
+    name: fc.constantFrom("a", "b"),
+  }),
+  fc.record({ kind: fc.constant("lease" as const) }),
+);
+
+/** a copy of the leader's log through `head`, compacted where a restore left it */
+async function copyOf(
+  path: string,
+  changes: readonly CommitChange[],
+  head: number,
+  base: number,
+): Promise<SqliteCommitStore> {
+  const store = SqliteCommitStore.open(path);
+  for (const change of changes) {
+    if (change.cursor <= head) await store.appendFromLeader(change);
+  }
+  if (base > 0) await store.compactHistory(Math.min(base, head));
+  return store;
+}
+
+Deno.test("head base: nothing is offered or streamed past what the follower applied, under the policy it applied, through any restore, restart, refresh or revoke", async () => {
+  const coverage = { served: 0, refused: 0, servedRevoked: 0, rolledBack: 0 };
+  await fc.assert(
+    fc.asyncProperty(
+      fc.array(arbStep, { minLength: 3, maxLength: 20 }),
+      fc.array(arbAction, { minLength: 6, maxLength: 24 }),
+      fraction,
+      async (steps, actions, revokeAt) => {
+        const dir = await Deno.makeTempDir({ prefix: "swamp-head-base-inv-" });
+        const leader = SqliteCommitStore.open(join(dir, "leader.db"));
+        const stores: SqliteCommitStore[] = [];
+        let driver: HeadBaseDriver | undefined;
+        try {
+          for (const commit of await commitsOf(steps)) {
+            await leader.append(commit);
+          }
+          const changes = await leader.changesSince(0, 10_000);
+          fc.pre(changes.length > 0);
+          const cursors = changes.map((change) => change.cursor);
+          const pick = (at: number) =>
+            cursors[
+              Math.min(cursors.length - 1, Math.floor(at * cursors.length))
+            ];
+          // a revoke at this cursor hides the other model once it is applied
+          const revoke = pick(revokeAt);
+          const policy = (applied: number) =>
+            filterOf(applied >= revoke ? 1 : 0);
+
+          let copies = 0;
+          let copyHead = 0;
+          let copy = await copyOf(join(dir, `c${copies}.db`), changes, 0, 0);
+          stores.push(copy);
+          let bound = 0;
+          let now = 1_000_000;
+          let folds = 0;
+          const start = () =>
+            new HeadBaseDriver({
+              namespace: "",
+              copy: () => copy,
+              bound: () => bound,
+              offering: () => true,
+              folder: () =>
+                new InProcessFolder(join(dir, `fold${folds++}`), ""),
+              removeGeneration: removeFoldGeneration,
+              now: () => now,
+            });
+          driver = start();
+
+          for (const action of actions) {
+            switch (action.kind) {
+              case "advance": {
+                const to = Math.max(copyHead, pick(action.to));
+                for (const change of changes) {
+                  if (change.cursor > copyHead && change.cursor <= to) {
+                    await copy.appendFromLeader(change);
+                  }
+                }
+                copyHead = to;
+                break;
+              }
+              case "apply":
+                bound = Math.min(copyHead, Math.max(bound, pick(action.to)));
+                break;
+              case "refresh":
+                now += action.long ? 360_000 : 10_000;
+                await driver.refresh(new AbortController().signal);
+                break;
+              case "restart":
+                await driver.stop();
+                driver = start();
+                break;
+              case "restore": {
+                // a restore may roll the copy back onto another log
+                if (pick(action.at) < copyHead) coverage.rolledBack++;
+                copyHead = pick(action.at);
+                copy = await copyOf(
+                  join(dir, `c${++copies}.db`),
+                  changes,
+                  copyHead,
+                  pick(action.base),
+                );
+                stores.push(copy);
+                bound = Math.min(bound, copyHead);
+                break;
+              }
+              case "stream": {
+                const filter = policy(bound);
+                const response = streamHeadBase(driver, "", "m", filter);
+                if (response.status === 409) {
+                  coverage.refused++;
+                  await response.body?.cancel();
+                  break;
+                }
+                coverage.served++;
+                if (bound >= revoke) coverage.servedRevoked++;
+                const lines = (await new Response(
+                  response.body!.pipeThrough(new DecompressionStream("gzip")),
+                ).text()).trimEnd().split("\n").map((line) => JSON.parse(line));
+                const head = lines[0].manifest.head as number;
+                assert(
+                  head <= bound,
+                  `streamed head ${head} past bound ${bound}`,
+                );
+                assertEquals(lines[0].manifest.logId, copy.logId());
+                const streamed = lines
+                  .filter((line) => line.entry !== undefined)
+                  .map((line) => JSON.stringify(line.entry));
+                if (bound >= revoke) {
+                  assert(
+                    !streamed.some((entry) => entry.includes(OTHER_MODEL)),
+                    "a revoked model was streamed",
+                  );
+                }
+                const reference = await copyOf(
+                  join(dir, `r${head}-${crypto.randomUUID()}.db`),
+                  changes,
+                  head,
+                  head,
+                );
+                try {
+                  assertSameBase(streamed, await projected(reference, filter));
+                } finally {
+                  await reference.close();
+                }
+                break;
+              }
+            }
+          }
+        } finally {
+          await driver?.stop();
+          for (const store of stores) await store.close();
+          await leader.close();
+          if (Deno.build.os === "windows") {
+            await Deno.remove(dir, { recursive: true }).catch(() => {});
+          } else {
+            await Deno.remove(dir, { recursive: true });
+          }
+        }
+      },
+    ),
+    { numRuns: 100 },
+  );
+  console.error(`head base invariant coverage: ${JSON.stringify(coverage)}`);
+  assert(
+    coverage.served > 0 && coverage.servedRevoked > 0 &&
+      coverage.rolledBack > 0,
   );
 });

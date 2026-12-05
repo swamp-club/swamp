@@ -116,6 +116,7 @@ export class HeadBaseDriver implements HeadBaseSource {
     const current = this.#current;
     if (
       this.#stopped || current === undefined || !this.#deps.offering() ||
+      !this.#stillApplied(current) ||
       this.#streaming.has(principal) ||
       this.#streaming.size >= HEAD_BASE_STREAMS
     ) {
@@ -137,6 +138,16 @@ export class HeadBaseDriver implements HeadBaseSource {
         }
       },
     };
+  }
+
+  /**
+   * judged again at every offer: a restore since the fold may have rolled the
+   * copy back or onto another log, and the next refresh is up to a tick away
+   */
+  #stillApplied(published: Published): boolean {
+    const bound = this.#deps.bound();
+    return bound !== undefined && published.generation.head <= bound &&
+      this.#deps.copy()?.logId() === published.logId;
   }
 
   refresh(signal: AbortSignal): Promise<void> {
