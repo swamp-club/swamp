@@ -169,6 +169,26 @@ export function cleartextTeamRefusal(
 
 export const ALLOW_CLEARTEXT_ADVERTISE_FLAG = "--allow-cleartext-advertise";
 
+/**
+ * a joining node sends the peer key to the recorded leader's address; a record
+ * that cannot be read or parsed is not judged, so an outage never stops a start
+ */
+export async function followerCleartextRefusal(
+  readRecord: () => Promise<Uint8Array | null>,
+  allowCleartext: boolean,
+): Promise<string | undefined> {
+  if (allowCleartext) return undefined;
+  const recorded = await readRecord().catch(() => null);
+  const follows = recorded === null
+    ? undefined
+    : parseServeLeader(recorded)?.address;
+  return cleartextTeamRefusal({
+    ...(follows !== undefined ? { follows } : {}),
+    teamMode: true,
+    allowCleartext,
+  });
+}
+
 /** an address that does not parse is not judged: it names no node to reach */
 function inCleartext(address: string): boolean {
   try {

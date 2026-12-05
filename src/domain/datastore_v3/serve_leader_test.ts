@@ -22,6 +22,7 @@ import { UserError } from "../errors.ts";
 import {
   advertiseAddressInCleartext,
   cleartextTeamRefusal,
+  followerCleartextRefusal,
   normalizeAdvertiseAddress,
   parseServeLeader,
   retryableServeRefusal,
@@ -280,5 +281,70 @@ Deno.test("cleartextTeamRefusal: a leader address that does not parse is not jud
       allowCleartext: false,
     }),
     undefined,
+  );
+});
+
+const recordAt = (address: string) => () =>
+  Promise.resolve(serializeServeLeader({ ...leader, address }));
+
+Deno.test("followerCleartextRefusal: a leader recorded at plain http off loopback refuses", async () => {
+  const refusal = await followerCleartextRefusal(
+    recordAt("http://10.0.0.1:9090"),
+    false,
+  );
+  assertStringIncludes(refusal ?? "", "http://10.0.0.1:9090");
+});
+
+Deno.test("followerCleartextRefusal: an https or loopback leader passes", async () => {
+  for (
+    const address of ["https://node-1.internal:9090", "http://127.0.0.1:9090"]
+  ) {
+    assertEquals(
+      await followerCleartextRefusal(recordAt(address), false),
+      undefined,
+    );
+  }
+});
+
+Deno.test("followerCleartextRefusal: no record, an unreadable one or an outage passes", async () => {
+  const { address: _, ...noAddress } = leader;
+  for (
+    const read of [
+      () => Promise.resolve(null),
+      () => Promise.resolve(new TextEncoder().encode("not json")),
+      () => Promise.resolve(serializeServeLeader(noAddress)),
+      () => Promise.reject(new Error("store unreachable")),
+    ]
+  ) {
+    assertEquals(await followerCleartextRefusal(read, false), undefined);
+  }
+});
+
+Deno.test("followerCleartextRefusal: the opt-out passes without reading the record", async () => {
+  let reads = 0;
+  const refusal = await followerCleartextRefusal(() => {
+    reads++;
+    return recordAt("http://10.0.0.1:9090")();
+  }, true);
+  assertEquals(refusal, undefined);
+  assertEquals(reads, 0);
+});
+
+Deno.test("cleartextTeamRefusal: an uppercase HTTP scheme is still plain http", () => {
+  assertStringIncludes(
+    cleartextTeamRefusal({
+      publishes: normalizeAdvertiseAddress("HTTP://10.0.0.5:9090"),
+      teamMode: true,
+      allowCleartext: false,
+    }) ?? "",
+    "http://10.0.0.5:9090",
+  );
+  assertStringIncludes(
+    cleartextTeamRefusal({
+      follows: "HTTP://10.0.0.5:9090",
+      teamMode: true,
+      allowCleartext: false,
+    }) ?? "",
+    "HTTP://10.0.0.5:9090",
   );
 });

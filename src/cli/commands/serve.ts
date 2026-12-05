@@ -932,8 +932,7 @@ import {
 } from "../../serve/peer_auth.ts";
 import {
   advertiseAddressInCleartext,
-  cleartextTeamRefusal,
-  parseServeLeader,
+  followerCleartextRefusal,
   serializeServeLeader,
   SERVE_LEADER_KEY,
   type ServeLeader,
@@ -2808,20 +2807,11 @@ export const serveCommand = new Command()
         : `${tlsEnabled ? "https" : "http"}://${
           host.includes(":") && !host.startsWith("[") ? `[${host}]` : host
         }:${port}`);
-    // the peer key goes to the leader's recorded address, which an older or
-    // opted-out leader may publish in clear; an unreadable record is not judged
     if (v3Location !== undefined && v3Follows) {
-      const recorded = await v3ServeControlPlaneAt(v3Location)
-        .get(SERVE_LEADER_KEY)
-        .catch(() => null);
-      const follows = recorded === null
-        ? undefined
-        : parseServeLeader(recorded)?.address;
-      const refusal = cleartextTeamRefusal({
-        ...(follows !== undefined ? { follows } : {}),
-        teamMode: true,
-        allowCleartext: merged.allowCleartextAdvertise,
-      });
+      const refusal = await followerCleartextRefusal(
+        () => v3ServeControlPlaneAt(v3Location).get(SERVE_LEADER_KEY),
+        merged.allowCleartextAdvertise,
+      );
       if (refusal !== undefined) throw new UserError(refusal);
     }
     // serve's own model and workflow-run locks for the CLI's serve upstream, so

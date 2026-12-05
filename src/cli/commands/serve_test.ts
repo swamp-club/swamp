@@ -2327,6 +2327,14 @@ Deno.test("resolveServeStartupSettings: refuses a plain-http advertise address o
     UserError,
     "--allow-cleartext-advertise",
   );
+  assertThrows(
+    () =>
+      resolveServeStartupSettings(
+        mergedServeOptions({ advertiseAddress: "HTTP://10.0.0.5:9090" }),
+      ),
+    UserError,
+    "--allow-cleartext-advertise",
+  );
   const allowed = resolveServeStartupSettings(
     mergedServeOptions({
       advertiseAddress: "http://10.0.0.5:9090",
