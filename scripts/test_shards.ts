@@ -435,6 +435,22 @@ async function runShard(
   };
 }
 
+// per-shard budget on a quiet machine
+export const SLOW_SHARD_SECONDS = 450;
+
+/** a shard past the bound means the weights have drifted from the suite */
+export function slowShardWarnings(
+  runs: readonly { index: number; wallMs: number }[],
+): string[] {
+  return runs.filter((run) => run.wallMs > SLOW_SHARD_SECONDS * 1000).map((
+    run,
+  ) =>
+    `shard ${run.index} took ${
+      Math.round(run.wallMs / 1000)
+    }s, over ${SLOW_SHARD_SECONDS}s: re-record ${WEIGHTS_FILE} on a quiet machine with deno task test-shards --record-weights`
+  );
+}
+
 function printSummary(runs: readonly ShardRun[], wallMs: number): void {
   const out: string[] = ["", "test-shards summary"];
   let passed = 0, failed = 0, ignored = 0;
@@ -458,6 +474,8 @@ function printSummary(runs: readonly ShardRun[], wallMs: number): void {
       Math.round(wallMs / 1000)
     }s)`,
   );
+  const slow = slowShardWarnings(runs);
+  if (slow.length > 0) out.push("", ...slow);
   for (const run of runs) {
     const ok = run.outcome.code === 0 && run.outcome.signal === null;
     if (!ok) {

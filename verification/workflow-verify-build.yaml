@@ -124,8 +124,9 @@ jobs:
               fi
               rm -rf "$TEST_TMP"
             workingDir: "/tmp/swamp-verify-build-${{ run.id }}"
-            # A stalled run fails at the cap instead of waiting to be killed.
-            timeout: 900000
+            # A stalled run fails at the cap instead of waiting to be killed; the
+            # cap leaves room for a second verify-build sharing the machine.
+            timeout: 1800000
 
   # ── Dependency Audit ─────────────────────────────────────────
   - name: deps-audit

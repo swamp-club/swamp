@@ -34,6 +34,8 @@ import {
   partition,
   shardGroups,
   shardPlan,
+  SLOW_SHARD_SECONDS,
+  slowShardWarnings,
   testConfigFrom,
   WEIGHTS_FILE,
   weightsFromLines,
@@ -346,4 +348,19 @@ Deno.test("allocateShardDirs: refuses and frees what it took when too few names 
   } finally {
     await Deno.remove(base, { recursive: true });
   }
+});
+
+Deno.test("slowShardWarnings: names each shard past the bound, and none at or under it", () => {
+  const bound = SLOW_SHARD_SECONDS * 1000;
+  assertEquals(
+    slowShardWarnings([
+      { index: 0, wallMs: bound },
+      { index: 1, wallMs: 508_000 },
+      { index: 2, wallMs: 60_000 },
+    ]),
+    [
+      `shard 1 took 508s, over ${SLOW_SHARD_SECONDS}s: re-record ${WEIGHTS_FILE} on a quiet machine with deno task test-shards --record-weights`,
+    ],
+  );
+  assertEquals(slowShardWarnings([{ index: 0, wallMs: bound }]), []);
 });
