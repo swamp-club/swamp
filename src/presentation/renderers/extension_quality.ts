@@ -243,6 +243,10 @@ class LogExtensionQualityRenderer implements ExtensionQualityRenderer {
         const passStatus = score.allPassed
           ? "all factors earned"
           : "some factors missing";
+        const { gateFailures, excludedFromArchive, registryScorable } = e.data;
+        const blocked = gateFailures.length > 0
+          ? `, push blocked by ${gateFailures.length} check(s)`
+          : "";
         if (e.data.license !== null) {
           logger.info`License: ${e.data.license}`;
         } else {
@@ -251,8 +255,19 @@ class LogExtensionQualityRenderer implements ExtensionQualityRenderer {
         if (e.data.licenseWarning) {
           logger.warn`${e.data.licenseWarning.message}`;
         }
+        // Blockers print before the rubric so a full grade never reads as
+        // ready to push.
+        if (gateFailures.length > 0) {
+          logger.error`Checks that would block a push:`;
+          for (const failure of gateFailures) {
+            logger.error`  ${failure.gate}: ${failure.message}`;
+            for (const line of gateFailureDetailLines(failure)) {
+              logger.error`      ${line}`;
+            }
+          }
+        }
         logger.info(
-          `Rubric v${score.rubricVersion} — ${score.earnedPoints}/${score.maxEarnablePoints} points (${score.percentage}%, grade ${score.grade}${provisional}, ${passStatus})`,
+          `Rubric v${score.rubricVersion} — ${score.earnedPoints}/${score.maxEarnablePoints} points (${score.percentage}%, grade ${score.grade}${provisional}, ${passStatus}${blocked})`,
         );
         const { dependencyTrustResult } = e.data;
         for (const factor of score.factors) {
@@ -334,16 +349,6 @@ class LogExtensionQualityRenderer implements ExtensionQualityRenderer {
           },
         );
         logger.info`Packaged archive: ${archiveSize} bytes`;
-        const { gateFailures, excludedFromArchive, registryScorable } = e.data;
-        if (gateFailures.length > 0) {
-          logger.error`Checks that would block a push:`;
-          for (const failure of gateFailures) {
-            logger.error`  ${failure.gate}: ${failure.message}`;
-            for (const line of gateFailureDetailLines(failure)) {
-              logger.error`      ${line}`;
-            }
-          }
-        }
         if (excludedFromArchive.length > 0) {
           logger
             .warn`The rubric above scores the archive without the ${excludedFromArchive.length} file(s) a check rejected:`;

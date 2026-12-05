@@ -604,7 +604,7 @@ Deno.test("createExtensionQualityRenderer: log prints the dependency details dir
   assertStringIncludes(lines[row + 2], "repository-verified");
 });
 
-Deno.test("createExtensionQualityRenderer: log prints the rubric, then every failed check with its details, then fails", () => {
+Deno.test("createExtensionQualityRenderer: log prints every failed check with its details before the rubric, names the block in the headline, then fails", () => {
   const renderer = createExtensionQualityRenderer("log");
   let thrown: unknown;
   const logs = capture(() => {
@@ -625,9 +625,25 @@ Deno.test("createExtensionQualityRenderer: log prints the rubric, then every fai
   const output = logs.join("\n");
   const rubricAt = output.indexOf("Rubric v3");
   const gatesAt = output.indexOf("Checks that would block a push:");
-  assert(rubricAt >= 0 && gatesAt > rubricAt, output);
-  assertStringIncludes(output, "/ext/files/.notes.md: Hidden files");
-  assertStringIncludes(output, "without the 1 file(s) a check rejected");
+  const detailAt = output.indexOf("/ext/files/.notes.md: Hidden files");
+  const excludedAt = output.indexOf("without the 1 file(s) a check rejected");
+  assert(gatesAt >= 0 && detailAt > gatesAt && rubricAt > detailAt, output);
+  assert(excludedAt > rubricAt, output);
+  assertStringIncludes(
+    output,
+    "Rubric v3 — 12/14 points (85%, grade B, +2 pending server verification: 100% (A) if the registry verifies them, some factors missing, push blocked by 1 check(s))",
+  );
+});
+
+Deno.test("createExtensionQualityRenderer: log names no push block when every check passes", () => {
+  const renderer = createExtensionQualityRenderer("log");
+  const output = capture(() =>
+    renderer.handlers().completed(completedEvent(makeScore()))
+  ).join("\n");
+  assertStringIncludes(output, "Rubric v3");
+  assert(!output.includes("push blocked"), output);
+  assert(!output.includes("Checks that would block a push:"), output);
+  assertEquals(renderer.passed(), true);
 });
 
 Deno.test("createExtensionQualityRenderer: json carries the rubric, gateFailures and registryScorable in one document, then fails", () => {
