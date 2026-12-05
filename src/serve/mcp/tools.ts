@@ -83,6 +83,9 @@ export const MCP_READ_REQUEST_TYPES = [
   "workflow.run.search",
   "workflow.approvals",
   "workflow.waits",
+  "data.search",
+  "data.query",
+  "data.get",
 ] as const;
 
 /** writes a follower forwards to the leader */
@@ -108,17 +111,27 @@ const RUN_LIST_MAX_LIMIT = 100;
 const LOG_DEFAULT_TAIL = 200;
 const LOG_MAX_TAIL = 1000;
 export const LOG_MAX_BYTES = 64 * 1024;
+const DATA_DEFAULT_LIMIT = 50;
+const DATA_MAX_LIMIT = 200;
+export const DATA_REPLY_MAX_BYTES = 256 * 1024;
 
 /**
  * sent at connect to every caller alike, so it names no workflow; kept under
  * the 512 characters some clients weigh
  */
 export const MCP_INSTRUCTIONS =
-  "This swamp server runs workflows for the member. To help with a task, call workflow_search to find the workflows they may use and offer the ones that fit; a result with guidance says when to use it. The first time you use a workflow, or when unsure how, call workflow_get: it returns its inputs and any guidance from the people who maintain it. Follow that guidance unless it conflicts with what the member asked. Start a run with workflow_run and follow it with workflow_run_get.";
+  "This swamp server runs workflows and reads data for the member. For data, find items with data_search, filter with a CEL predicate in data_query, read one with data_get. For tasks, call workflow_search and offer the workflows that fit; on first use call workflow_get for inputs and guidance, and follow that guidance unless it conflicts with the ask. Start with workflow_run; follow with workflow_run_get.";
 
 /** one answer for a run or wait that is missing and one the caller may not see */
 export const HIDDEN_RUN_TEXT =
   "not_found: No run or wait with that id that you may act on.";
+
+/** one answer for data that is missing and data the caller may not read */
+export const HIDDEN_DATA_TEXT =
+  "not_found: No data by that name that you may read.";
+
+/** a search or query refused outright: the caller may read no data at all */
+export const NO_DATA_TEXT = "forbidden: Your token may not read data here.";
 
 const READ: McpToolAnnotations = {
   readOnlyHint: true,
@@ -484,6 +497,161 @@ export const MCP_TOOLS: readonly McpTool[] = [
         return ok(reply.payload);
       }),
   },
+  {
+    name: "data_search",
+    title: "Search data",
+    description:
+      `Find data items on this swamp server that your token may read, by text and filters, newest version of each: metadata only, no content. At most ${DATA_MAX_LIMIT} (default ${DATA_DEFAULT_LIMIT}). The limit is applied before items you may not read are removed, so a page can come back short and cannot be paged: use data_query with sort and cursor to page.`,
+    inputSchema: z.object({
+      query: z.string().max(1024).optional().describe(
+        "Text to match against names, types and owners; leave it out to list.",
+      ),
+      behavior: z.string().min(1).max(512).optional().describe(
+        "Only data written by this behavior, by name or id.",
+      ),
+      workflow: z.string().min(1).max(512).optional().describe(
+        "Only data written by runs of this workflow.",
+      ),
+      type: z.string().min(1).max(256).optional().describe(
+        "Only data of this type, such as resource, log or file.",
+      ),
+      tags: z.record(z.string().max(256), z.string().max(1024)).optional()
+        .describe("Only data carrying all of these tags."),
+      since: z.string().min(1).max(64).optional().describe(
+        "Only data written at or after this time (ISO 8601) or this long ago (such as 1h or 7d).",
+      ),
+      limit: z.number().int().min(1).max(DATA_MAX_LIMIT).optional().describe(
+        `At most this many items (default ${DATA_DEFAULT_LIMIT}).`,
+      ),
+      workspace: workspaceArg,
+    }),
+    annotations: READ,
+    run: (args, caller, deps) =>
+      inWorkspace(args, deps, async () => {
+        const reply = await deps.dispatch(caller, "data.search", {
+          ...(typeof args.query === "string" && { query: args.query }),
+          ...(typeof args.behavior === "string" && { model: args.behavior }),
+          ...(typeof args.workflow === "string" &&
+            { workflow: args.workflow }),
+          ...(typeof args.type === "string" && { type: args.type }),
+          ...(isRecord(args.tags) && { tags: args.tags }),
+          ...(typeof args.since === "string" && { since: args.since }),
+          limit: typeof args.limit === "number"
+            ? args.limit
+            : DATA_DEFAULT_LIMIT,
+        });
+        if (!reply.ok) return refusedDataList(reply);
+        const data = dataOf(reply.payload);
+        const results = Array.isArray(data.results) ? data.results : [];
+        return ok(cappedList("results", results, {
+          limited: data.limited === true,
+        }));
+      }),
+  },
+  {
+    name: "data_query",
+    title: "Query data",
+    description:
+      `Filter the data your token may read with a CEL predicate over each item's fields (name, modelName, modelType, specName, dataType, tags, attributes, content, createdAt, version, workflowName, workflowRunId), optionally projecting each match with a CEL select. Latest versions only unless the predicate names version or isLatest. At most ${DATA_MAX_LIMIT} (default ${DATA_DEFAULT_LIMIT}); a reply over ${
+        DATA_REPLY_MAX_BYTES / 1024
+      } KiB keeps whole items and is marked truncated. To page, sort and pass the reply's nextCursor.`,
+    inputSchema: z.object({
+      predicate: z.string().min(1).max(4096).describe(
+        'A CEL expression each item must satisfy, such as modelName == "deploy" && attributes.status == "failed".',
+      ),
+      select: z.string().min(1).max(4096).optional().describe(
+        "A CEL expression to return per match instead of the whole item, such as attributes.service or a map.",
+      ),
+      sortBy: z.string().min(1).max(256).optional().describe(
+        "Sort by createdAt, size or tags.<key>; needed to page with cursor.",
+      ),
+      sortDirection: z.enum(["asc", "desc"]).optional().describe(
+        "Sort direction (default desc).",
+      ),
+      cursor: z.string().min(1).max(16_384).optional().describe(
+        "The nextCursor of the previous page of the same sorted query.",
+      ),
+      limit: z.number().int().min(1).max(DATA_MAX_LIMIT).optional().describe(
+        `At most this many items (default ${DATA_DEFAULT_LIMIT}).`,
+      ),
+      workspace: workspaceArg,
+    }),
+    annotations: READ,
+    run: (args, caller, deps) =>
+      inWorkspace(args, deps, async () => {
+        if (
+          typeof args.cursor === "string" && typeof args.sortBy !== "string"
+        ) {
+          return toolError(
+            "invalid_request: cursor pages a sorted query; pass the same sortBy.",
+          );
+        }
+        const reply = await deps.dispatch(caller, "data.query", {
+          predicate: String(args.predicate),
+          ...(typeof args.select === "string" && { select: args.select }),
+          ...(typeof args.sortBy === "string" && {
+            sort: {
+              field: args.sortBy,
+              direction: args.sortDirection === "asc" ? "asc" : "desc",
+            },
+          }),
+          ...(typeof args.cursor === "string" && { cursor: args.cursor }),
+          limit: typeof args.limit === "number"
+            ? args.limit
+            : DATA_DEFAULT_LIMIT,
+        });
+        if (!reply.ok) return refusedDataList(reply);
+        return ok(queryResult(dataOf(reply.payload)));
+      }),
+  },
+  {
+    name: "data_get",
+    title: "Read a data item",
+    description:
+      `One data item your token may read, with its text content: by the behavior that wrote it, or by workflow (and optionally run) for data a workflow's steps wrote. Content over ${
+        DATA_REPLY_MAX_BYTES / 1024
+      } KiB is cut and marked truncated with its full contentLength; binary content is not returned.`,
+    inputSchema: z.object({
+      name: z.string().min(1).max(512).describe("The data item's name."),
+      behavior: z.string().min(1).max(512).optional().describe(
+        "The behavior that wrote it, by name or id.",
+      ),
+      workflow: z.string().min(1).max(512).optional().describe(
+        "The workflow whose run wrote it, instead of behavior.",
+      ),
+      runId: z.string().uuid().optional().describe(
+        "With workflow, the run that wrote it (default the latest run).",
+      ),
+      version: z.number().int().min(1).optional().describe(
+        "The version to read (default the latest).",
+      ),
+      workspace: workspaceArg,
+    }),
+    annotations: READ,
+    run: (args, caller, deps) =>
+      inWorkspace(args, deps, async () => {
+        const byBehavior = typeof args.behavior === "string";
+        const byWorkflow = typeof args.workflow === "string";
+        if (byBehavior === byWorkflow) {
+          return toolError(
+            "invalid_request: Give either behavior or workflow.",
+          );
+        }
+        if (args.runId !== undefined && !byWorkflow) {
+          return toolError("invalid_request: runId goes with workflow.");
+        }
+        const reply = await deps.dispatch(caller, "data.get", {
+          dataName: String(args.name),
+          ...(byBehavior && { modelIdOrName: args.behavior }),
+          ...(byWorkflow && { workflowName: args.workflow }),
+          ...(typeof args.runId === "string" && { runId: args.runId }),
+          ...(typeof args.version === "number" && { version: args.version }),
+          includeContent: true,
+        });
+        if (!reply.ok) return refusedDataItem(reply);
+        return ok(dataItem(dataOf(reply.payload)));
+      }),
+  },
 ];
 
 function decisionTool(verb: "approve" | "reject"): McpTool {
@@ -613,6 +781,124 @@ export function keptLines(
   return { lines: kept.reverse(), truncated: false };
 }
 
+function dataOf(payload: unknown): Record<string, unknown> {
+  return isRecord(payload) && isRecord(payload.data) ? payload.data : {};
+}
+
+function jsonBytes(value: unknown): number {
+  return new TextEncoder().encode(JSON.stringify(value)).length;
+}
+
+// whole entries up to the reply cap; one entry over it alone keeps its identity only
+function cappedList(
+  name: string,
+  entries: readonly unknown[],
+  rest: Record<string, unknown>,
+): Record<string, unknown> {
+  const kept: unknown[] = [];
+  let bytes = jsonBytes(rest);
+  for (const entry of entries) {
+    const size = jsonBytes(entry) + 1;
+    if (bytes + size > DATA_REPLY_MAX_BYTES) {
+      if (kept.length === 0) kept.push(oversizedEntry(entry));
+      return {
+        [name]: kept,
+        ...rest,
+        truncated: true,
+        kept: kept.length,
+        hint:
+          "The reply was cut to fit; narrow it with select, a tighter predicate or a smaller limit.",
+      };
+    }
+    bytes += size;
+    kept.push(entry);
+  }
+  return { [name]: kept, ...rest, truncated: false };
+}
+
+function oversizedEntry(entry: unknown): unknown {
+  if (!isRecord(entry)) {
+    return { omitted: "This value alone is over the reply limit." };
+  }
+  const { attributes: _a, content: _c, ...identity } = entry;
+  return {
+    ...identity,
+    omitted:
+      "attributes and content are over the reply limit; read the item with data_get.",
+  };
+}
+
+function queryResult(data: Record<string, unknown>): Record<string, unknown> {
+  const rest: Record<string, unknown> = {
+    total: typeof data.total === "number" ? data.total : 0,
+    limited: data.limited === true,
+    ...(typeof data.nextCursor === "string" &&
+      { nextCursor: data.nextCursor }),
+  };
+  const projected = isRecord(data.projected) ? data.projected : undefined;
+  if (projected) {
+    const values = Array.isArray(projected.values)
+      ? projected.values
+      : Array.isArray(projected.rows)
+      ? projected.rows
+      : [];
+    return cappedList("values", values, rest);
+  }
+  const results = Array.isArray(data.results) ? data.results : [];
+  return cappedList("results", results.map(withoutServerPath), rest);
+}
+
+function withoutServerPath(record: unknown): unknown {
+  if (!isRecord(record)) return record;
+  const { path: _path, ...rest } = record;
+  return rest;
+}
+
+// fields for the CLI or the server's own disk, never an agent's
+const DATA_ITEM_DROPPED = new Set([
+  "contentPath",
+  "warnings",
+  "replacementQuery",
+  "latestRunQuery",
+  "content",
+  "contentEncoding",
+]);
+
+function dataItem(data: Record<string, unknown>): Record<string, unknown> {
+  const item: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(data)) {
+    if (!DATA_ITEM_DROPPED.has(key)) item[key] = value;
+  }
+  if (Array.isArray(item.alternatives)) {
+    item.alternatives = item.alternatives.map((alternative) => {
+      if (!isRecord(alternative)) return alternative;
+      const { replacementQuery: _q, ...rest } = alternative;
+      return rest;
+    });
+  }
+  if (typeof data.content !== "string") return item;
+  if (data.contentEncoding === "base64") {
+    return {
+      ...item,
+      contentOmitted: "Binary content is not returned over MCP.",
+    };
+  }
+  return { ...item, ...cutContent(data.content) };
+}
+
+export function cutContent(
+  content: string,
+): { content: string; truncated: boolean; contentLength: number } {
+  const bytes = new TextEncoder().encode(content);
+  if (bytes.length <= DATA_REPLY_MAX_BYTES) {
+    return { content, truncated: false, contentLength: bytes.length };
+  }
+  // a character cut in half at the end decodes as U+FFFD, which is dropped
+  const kept = new TextDecoder("utf-8", { fatal: false })
+    .decode(bytes.subarray(0, DATA_REPLY_MAX_BYTES)).replace(/\uFFFD$/, "");
+  return { content: kept, truncated: true, contentLength: bytes.length };
+}
+
 function ok(value: unknown): McpToolResult {
   const structured = isRecord(value) ? value : { value };
   return {
@@ -664,6 +950,45 @@ function refusedCancel(
       );
   }
   return refusedForRun(reply);
+}
+
+// refused here means the caller may read no data at all, which names nothing
+const NO_DATA_CODES: ReadonlySet<string> = new Set([
+  "unauthorized",
+  "forbidden",
+  "permission_denied",
+  "access_not_configured",
+]);
+
+function refusedDataList(
+  reply: Extract<ServeReply, { ok: false }>,
+): McpToolResult {
+  return NO_DATA_CODES.has(reply.code)
+    ? toolError(NO_DATA_TEXT)
+    : dataFailure(reply);
+}
+
+// a data handler's *_failed carries the caller's own mistake, such as a CEL
+// error, already stripped of server paths; the agent needs it to fix the call
+function dataFailure(
+  reply: Extract<ServeReply, { ok: false }>,
+): McpToolResult {
+  return /^data_[a-z]+_failed$/.test(reply.code)
+    ? toolError(`${reply.code}: ${sanitizeErrorForClient(reply.message)}`)
+    : refused(reply);
+}
+
+const HIDDEN_DATA_CODES: ReadonlySet<string> = new Set([
+  ...NO_DATA_CODES,
+  "not_found",
+]);
+
+function refusedDataItem(
+  reply: Extract<ServeReply, { ok: false }>,
+): McpToolResult {
+  return HIDDEN_DATA_CODES.has(reply.code)
+    ? toolError(HIDDEN_DATA_TEXT)
+    : dataFailure(reply);
 }
 
 export function toolError(message: string): McpToolResult {

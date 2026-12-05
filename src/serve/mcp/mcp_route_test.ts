@@ -271,6 +271,9 @@ Deno.test("mcp route: 2026-07-28 server/discover lists the version and fixed too
 });
 
 const READ_TOOLS = [
+  "data_get",
+  "data_query",
+  "data_search",
   "health",
   "workflow_approval_list",
   "workflow_get",
@@ -831,8 +834,18 @@ Deno.test("mcp route: both versions send the server instructions at connect", as
 
 Deno.test("MCP_INSTRUCTIONS: names the tools it points at, stays under 512 characters, and asks for workflow_get only on first use", () => {
   assertEquals(MCP_INSTRUCTIONS.length <= 512, true);
-  for (const tool of ["workflow_search", "workflow_get", "workflow_run"]) {
+  for (
+    const tool of [
+      "data_search",
+      "data_query",
+      "data_get",
+      "workflow_search",
+      "workflow_get",
+      "workflow_run",
+    ]
+  ) {
     assertStringIncludes(MCP_INSTRUCTIONS, tool);
   }
-  assertStringIncludes(MCP_INSTRUCTIONS, "The first time you use a workflow");
+  assertStringIncludes(MCP_INSTRUCTIONS, "offer the workflows that fit");
+  assertStringIncludes(MCP_INSTRUCTIONS, "on first use call workflow_get");
 });

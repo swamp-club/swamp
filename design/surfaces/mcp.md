@@ -1,13 +1,14 @@
 ---
 audience: operator, maintainer
 enables: [serve]
-last-verified: 2026-12-03 @ HEAD
+last-verified: 2026-12-05 @ HEAD
 ---
 
 # MCP
 
-**Status:** Built for workflow tools that read, run, follow and steer runs, with
-serve tokens or OAuth sign-in.
+**Status:** Built for workflow tools that read, run, follow and steer runs, and
+data tools that search, query and read data, with serve tokens or OAuth
+sign-in.
 
 A serve can answer MCP clients (Claude, ChatGPT, Gemini, Claude Code, Codex, the
 MCP Inspector) at `/mcp`, over Streamable HTTP. A member connects as themselves,
@@ -90,13 +91,12 @@ Every reply to `initialize` (2025-11-25) and `server/discover` (2026-07-28)
 carries fixed server `instructions`, `MCP_INSTRUCTIONS` in
 `src/serve/mcp/tools.ts`:
 
-> This swamp server runs workflows for the member. To help with a task, call
-> workflow_search to find the workflows they may use and offer the ones that
-> fit; a result with guidance says when to use it. The first time you use a
-> workflow, or when unsure how, call workflow_get: it returns its inputs and any
-> guidance from the people who maintain it. Follow that guidance unless it
-> conflicts with what the member asked. Start a run with workflow_run and
-> follow it with workflow_run_get.
+> This swamp server runs workflows and reads data for the member. For data,
+> find items with data_search, filter with a CEL predicate in data_query, read
+> one with data_get. For tasks, call workflow_search and offer the workflows
+> that fit; on first use call workflow_get for inputs and guidance, and follow
+> that guidance unless it conflicts with the ask. Start with workflow_run;
+> follow with workflow_run_get.
 
 The text names no workflow, so it is the same for every caller and needs no
 grant check, and an operator cannot add to it. It stays under 512 characters,
@@ -125,6 +125,9 @@ whoever may write the workflow and returned only to callers who may read it
 | `workflow_cancel` | `workflow.cancel` | Whether the run was cancelled or its cancel requested |
 | `workflow_wait_list` | `workflow.waits` | Open signal waits, optionally for one run |
 | `workflow_signal` | `workflow.signal` | The delivered or held signal |
+| `data_search` | `data.search` | Readable data items matching text and filters, latest version of each, metadata only: 50 by default, 200 at most |
+| `data_query` | `data.query` | Readable data matching a CEL predicate, or a CEL `select` of each: 50 by default, 200 at most, paged by sort and `nextCursor` |
+| `data_get` | `data.get` | One readable item's metadata and text content |
 
 Read tools carry `readOnlyHint` and `idempotentHint`; the six write tools carry
 `destructiveHint` and are not idempotent, so a client asks the member first. All
@@ -166,6 +169,38 @@ is a tool error; under a serve host it names `<host>/w/<name>/mcp`, and a bare
 serve, which has no host, names no address. A root does not yet carry a call
 on to another workspace, because each workspace mints and checks its own tokens
 ([serve workspaces](./serve-workspaces.md#sign-in)).
+
+### Data
+
+The data tools send serve's own data reads, so the handlers decide what the
+caller may read: a `data` read on the item's owner, held to the client's ceiling.
+A delegated token reaches data only when its integration's ceiling names a
+`data:` read ([integration ceilings](../enablers/access-control.md)); the MCP
+default ceiling names only workflows, so an operator opts sign-ins in.
+
+Replies are sized for an agent. A data reply over 256 KiB keeps whole items,
+says `truncated: true` and how many it `kept`; one item over the limit alone
+keeps its identity and drops its attributes and content. `data_get` cuts text
+content at 256 KiB on a character boundary, marks it truncated and gives its
+full `contentLength`; binary content is not returned. Server paths
+(`contentPath`, a record's `path`) and the CLI's hints (deprecation warnings,
+replacement queries) are dropped. `data_search` applies its limit before
+unreadable items are removed and has no offset, so a page can come back short;
+`data_query` with `sortBy` and `cursor` pages. A read past the 30 s deadline is
+abandoned here but finishes on serve, which checks cancellation only once a read
+is done.
+
+A sensitive field is stored as its vault reference and read back as stored, as
+on every other surface; no data tool resolves it.
+
+`data_get` answers one text for an item that is missing and one the caller may
+not read. `data_search` and `data_query` refused outright mean the caller may
+read no data at all, which names nothing. A data handler's own failure, such as
+a CEL error, keeps its message, already stripped of server paths, so the agent
+can fix the call; `consent_required` keeps its text.
+
+Saving a behavior or a workflow is not offered: it needs `write`, which a
+ceiling never allows, so no MCP sign-in could use it.
 
 ## Code
 

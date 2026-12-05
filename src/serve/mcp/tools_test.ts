@@ -21,12 +21,16 @@ import { assertEquals, assertStringIncludes } from "@std/assert";
 import { parsePrincipal } from "../../domain/access/principal.ts";
 import type { HttpCaller } from "../http_caller_auth.ts";
 import {
+  cutContent,
+  DATA_REPLY_MAX_BYTES,
+  HIDDEN_DATA_TEXT,
   HIDDEN_RUN_TEXT,
   keptLines,
   LOG_MAX_BYTES,
   MCP_TOOLS,
   type McpRequestType,
   type McpToolDeps,
+  NO_DATA_TEXT,
   type ServeReply,
 } from "./tools.ts";
 
@@ -64,8 +68,8 @@ function depsAnswering(
   };
 }
 
-Deno.test("MCP_TOOLS: fourteen tools with valid names, and only workflow_* tools write", () => {
-  assertEquals(MCP_TOOLS.length, 14);
+Deno.test("MCP_TOOLS: seventeen tools with valid names, and only workflow_* tools write", () => {
+  assertEquals(MCP_TOOLS.length, 17);
   for (const t of MCP_TOOLS) {
     assertEquals(/^[A-Za-z0-9_.-]{1,128}$/.test(t.name), true);
     assertEquals(t.annotations.openWorldHint, false);
@@ -447,4 +451,349 @@ Deno.test("workflow_resume: a refusal naming the gate the run waits at says whic
   );
   assertStringIncludes(result.content[0].text, "awaiting_approval");
   assertStringIncludes(result.content[0].text, "job main, step gate");
+});
+
+Deno.test("data_search: maps behavior to model, defaults the limit and answers metadata", async () => {
+  const deps = depsAnswering({
+    ok: true,
+    payload: {
+      data: {
+        query: "web",
+        filters: {},
+        results: [{ id: "d1", name: "web", modelName: "deploy" }],
+        total: 1,
+        limited: false,
+      },
+    },
+  });
+  const result = await tool("data_search").run(
+    { query: "web", behavior: "deploy", tags: { env: "prod" } },
+    CALLER,
+    deps,
+  );
+  assertEquals(deps.sent, [{
+    type: "data.search",
+    payload: {
+      query: "web",
+      model: "deploy",
+      tags: { env: "prod" },
+      limit: 50,
+    },
+  }]);
+  assertEquals(result.structuredContent, {
+    results: [{ id: "d1", name: "web", modelName: "deploy" }],
+    limited: false,
+    truncated: false,
+  });
+});
+
+Deno.test("data_search and data_query: the limit is capped by the schema at 200", () => {
+  for (const name of ["data_search", "data_query"]) {
+    const schema = tool(name).inputSchema;
+    const base = name === "data_query" ? { predicate: "true" } : {};
+    assertEquals(schema.safeParse({ ...base, limit: 200 }).success, true);
+    assertEquals(schema.safeParse({ ...base, limit: 201 }).success, false);
+  }
+});
+
+Deno.test("data_query: sends predicate, select, sort and cursor, and strips each record's path", async () => {
+  const deps = depsAnswering({
+    ok: true,
+    payload: {
+      data: {
+        predicate: "true",
+        results: [{ id: "d1", name: "web", path: "/srv/repo/x" }],
+        total: 1,
+        limited: true,
+        nextCursor: "c2",
+      },
+    },
+  });
+  const result = await tool("data_query").run(
+    {
+      predicate: 'modelName == "deploy"',
+      sortBy: "createdAt",
+      sortDirection: "asc",
+      cursor: "c1",
+      limit: 10,
+    },
+    CALLER,
+    deps,
+  );
+  assertEquals(deps.sent, [{
+    type: "data.query",
+    payload: {
+      predicate: 'modelName == "deploy"',
+      sort: { field: "createdAt", direction: "asc" },
+      cursor: "c1",
+      limit: 10,
+    },
+  }]);
+  assertEquals(result.structuredContent, {
+    results: [{ id: "d1", name: "web" }],
+    total: 1,
+    limited: true,
+    nextCursor: "c2",
+    truncated: false,
+  });
+});
+
+Deno.test("data_query: a cursor without sortBy is refused before serve is asked", async () => {
+  const deps = depsAnswering({ ok: true, payload: {} });
+  const result = await tool("data_query").run(
+    { predicate: "true", cursor: "c1" },
+    CALLER,
+    deps,
+  );
+  assertEquals(result.isError, true);
+  assertEquals(deps.sent.length, 0);
+});
+
+Deno.test("data_query: a projection answers its values", async () => {
+  const deps = depsAnswering({
+    ok: true,
+    payload: {
+      data: {
+        predicate: "true",
+        select: "name",
+        results: [],
+        projected: { shape: "scalar", values: ["a", "b"] },
+        total: 2,
+        limited: false,
+      },
+    },
+  });
+  const result = await tool("data_query").run(
+    { predicate: "true", select: "name" },
+    CALLER,
+    deps,
+  );
+  assertEquals(result.structuredContent?.values, ["a", "b"]);
+});
+
+Deno.test("data_query: a reply over the cap keeps whole records and is marked truncated", async () => {
+  const big = "x".repeat(DATA_REPLY_MAX_BYTES / 4);
+  const records = Array.from({ length: 6 }, (_, i) => ({
+    id: `d${i}`,
+    attributes: { big },
+  }));
+  const deps = depsAnswering({
+    ok: true,
+    payload: { data: { results: records, total: 6, limited: false } },
+  });
+  const result = await tool("data_query").run(
+    { predicate: "true" },
+    CALLER,
+    deps,
+  );
+  const content = result.structuredContent!;
+  assertEquals(content.truncated, true);
+  assertEquals(content.kept, 3);
+  assertEquals((content.results as unknown[]).length, 3);
+  assertEquals(
+    new TextEncoder().encode(JSON.stringify(content)).length <
+      DATA_REPLY_MAX_BYTES + 1024,
+    true,
+  );
+});
+
+Deno.test("data_query: a single record over the cap keeps its identity, without attributes or content", async () => {
+  const deps = depsAnswering({
+    ok: true,
+    payload: {
+      data: {
+        results: [{
+          id: "d1",
+          name: "huge",
+          attributes: { big: "x".repeat(DATA_REPLY_MAX_BYTES) },
+          content: "y",
+        }],
+        total: 1,
+        limited: false,
+      },
+    },
+  });
+  const result = await tool("data_query").run(
+    { predicate: "true" },
+    CALLER,
+    deps,
+  );
+  const [only] = result.structuredContent!.results as Record<string, unknown>[];
+  assertEquals(only.id, "d1");
+  assertEquals(only.attributes, undefined);
+  assertEquals(only.content, undefined);
+  assertStringIncludes(String(only.omitted), "data_get");
+});
+
+Deno.test("data_get: needs behavior or workflow, never both, and runId only with workflow", async () => {
+  const deps = depsAnswering({ ok: true, payload: {} });
+  for (
+    const args of [
+      { name: "x" },
+      { name: "x", behavior: "a", workflow: "b" },
+      { name: "x", behavior: "a", runId: crypto.randomUUID() },
+    ]
+  ) {
+    const result = await tool("data_get").run(args, CALLER, deps);
+    assertEquals(result.isError, true);
+  }
+  assertEquals(deps.sent.length, 0);
+});
+
+Deno.test("data_get: sends one whole data.get and drops server paths and CLI hints", async () => {
+  const deps = depsAnswering({
+    ok: true,
+    payload: {
+      data: {
+        id: "d1",
+        name: "web",
+        modelName: "deploy",
+        contentType: "application/json",
+        contentPath: "/srv/repo/.swamp/data/x",
+        content: '{"a":1}',
+        contentEncoding: "utf-8",
+        warnings: ["use data query"],
+        replacementQuery: "swamp data query ...",
+        latestRunQuery: "swamp data query ...",
+        alternatives: [{ modelName: "other", replacementQuery: "q" }],
+      },
+    },
+  });
+  const result = await tool("data_get").run(
+    { name: "web", behavior: "deploy", version: 2 },
+    CALLER,
+    deps,
+  );
+  assertEquals(deps.sent, [{
+    type: "data.get",
+    payload: {
+      dataName: "web",
+      modelIdOrName: "deploy",
+      version: 2,
+      includeContent: true,
+    },
+  }]);
+  assertEquals(result.structuredContent, {
+    id: "d1",
+    name: "web",
+    modelName: "deploy",
+    contentType: "application/json",
+    alternatives: [{ modelName: "other" }],
+    content: '{"a":1}',
+    truncated: false,
+    contentLength: 7,
+  });
+});
+
+Deno.test("data_get: binary content is not returned", async () => {
+  const deps = depsAnswering({
+    ok: true,
+    payload: {
+      data: { id: "d1", content: "AAEC", contentEncoding: "base64" },
+    },
+  });
+  const result = await tool("data_get").run(
+    { name: "img", behavior: "deploy" },
+    CALLER,
+    deps,
+  );
+  assertEquals(result.structuredContent?.content, undefined);
+  assertStringIncludes(
+    String(result.structuredContent?.contentOmitted),
+    "Binary",
+  );
+});
+
+Deno.test("cutContent: cuts at the cap on a character boundary and gives the full length", () => {
+  const text = "a".repeat(DATA_REPLY_MAX_BYTES - 1) + "é" + "tail";
+  const cut = cutContent(text);
+  assertEquals(cut.truncated, true);
+  assertEquals(cut.content, "a".repeat(DATA_REPLY_MAX_BYTES - 1));
+  assertEquals(cut.contentLength, new TextEncoder().encode(text).length);
+  assertEquals(cutContent("short"), {
+    content: "short",
+    truncated: false,
+    contentLength: 5,
+  });
+});
+
+Deno.test("data_get: refused and missing read alike; consent and other refusals keep their own text", async () => {
+  for (
+    const code of [
+      "unauthorized",
+      "forbidden",
+      "permission_denied",
+      "access_not_configured",
+      "not_found",
+    ]
+  ) {
+    const result = await tool("data_get").run(
+      { name: "x", behavior: "secret" },
+      CALLER,
+      depsAnswering({ ok: false, code, message: "data:secret is denied" }),
+    );
+    assertEquals(result.content[0].text, HIDDEN_DATA_TEXT, code);
+  }
+  const consent = await tool("data_get").run(
+    { name: "x", behavior: "b" },
+    CALLER,
+    depsAnswering({
+      ok: false,
+      code: "consent_required",
+      message: "Ask the member to connect again",
+    }),
+  );
+  assertEquals(
+    consent.content[0].text,
+    "consent_required: Ask the member to connect again",
+  );
+  const failed = await tool("data_get").run(
+    { name: "x", behavior: "b" },
+    CALLER,
+    depsAnswering({
+      ok: false,
+      code: "data_get_failed",
+      message: "Version 9 not found",
+    }),
+  );
+  assertEquals(failed.content[0].text, "data_get_failed: Version 9 not found");
+});
+
+Deno.test("data_search and data_query: a caller with no data read is told so without naming anything", async () => {
+  for (
+    const [name, args] of [
+      ["data_search", {}],
+      ["data_query", { predicate: "true" }],
+    ] as const
+  ) {
+    const result = await tool(name).run(
+      args,
+      CALLER,
+      depsAnswering({
+        ok: false,
+        code: "unauthorized",
+        message: "does not have 'read' on data:*",
+      }),
+    );
+    assertEquals(result.content[0].text, NO_DATA_TEXT, name);
+  }
+  const cel = await tool("data_query").run(
+    { predicate: "nope(" },
+    CALLER,
+    depsAnswering({
+      ok: false,
+      code: "data_query_failed",
+      message: "Syntax error at 5",
+    }),
+  );
+  assertEquals(cel.content[0].text, "data_query_failed: Syntax error at 5");
+  const server = await tool("data_query").run(
+    { predicate: "true" },
+    CALLER,
+    depsAnswering({ ok: false, code: "internal_error", message: "/srv/x" }),
+  );
+  assertEquals(
+    server.content[0].text,
+    "internal_error: The server could not answer; its log has the cause.",
+  );
 });
