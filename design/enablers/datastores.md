@@ -10190,7 +10190,7 @@ pages serve's base as before.
   (`appendFromLeader`), up to `min(copy head, commitFeed.bound())`. It is never
   fed past the commits whose policy and resolver effects the follower has
   applied.
-- **Folding.** At most every 5 min, or at once when 200 commits are pending
+- **Folding.** At most every 5 min, or every 60 s while 200 commits are pending
   (each fold copies the whole base), it folds through that head with the
   same compaction the leader runs, passing the fold's own writer fence.
 - **Publishing.** Each fold is published as an immutable generation file, a copy
@@ -10211,9 +10211,11 @@ pages serve's base as before.
 - **Fences.** The seed starts with no writer fence, and each replayed commit
   raises it to the commit's own, so commits written before the copy's
   current fence fold as the copy took them.
-- **Stopping.** On a lease take or at shutdown the driver aborts: the seed stops
-  between pages and the fold between compaction batches. It then drops its
-  folds. A leader never folds or streams.
+- **Stopping.** On a lease take the driver is abandoned: nothing more is offered
+  or folded, the seed stops between pages and the fold between compaction
+  batches, and the take never waits. A file copy in flight cannot be
+  interrupted, so it ends in the background; shutdown waits for it. A leader
+  never folds or streams.
 - **Logs.** A seed's start and end, each publish, each failure, and a skip with
   its reason, all at info, so a follower without a fold says why.
 - **Limits.** Four streams per node, one per principal.

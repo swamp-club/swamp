@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { Commit } from "../src/domain/datastore_v3/commit.ts";
 import { createIntent, modelRef } from "../src/domain/datastore_v3/intent.ts";
@@ -429,5 +429,64 @@ Deno.test({
       await driver?.stop();
       await removeTempDir(dir);
     }
+  },
+});
+
+Deno.test({
+  name:
+    "head base join: an error after the head base is installed fails the catch-up without paging over it, and the next catch-up recovers",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withHeadBaseServer(async (server) => {
+      const paged = await join_(server, false);
+      const requests: string[] = [];
+      const dir = await Deno.makeTempDir({ prefix: "swamp-head-base-join-" });
+      const state = ServeUpstreamState.open(join(dir, "serve_upstream.db"));
+      const origin = new URL(server.url).origin;
+      const client = new ServeDatastoreClient({
+        baseUrl: origin,
+        token: "alice-token",
+        fetch: (input, init) => {
+          const url = new URL(input instanceof Request ? input.url : input);
+          requests.push(url.pathname.split("/").slice(5).join("/"));
+          return fetch(input, init);
+        },
+      });
+      client.checkLog(serveLogCheck(state, origin, dir));
+      const copy = SqliteCommitStore.open(join(dir, "commits.db"), {
+        follower: true,
+      });
+      const record = state.recordBaseLoaded.bind(state);
+      let broken = true;
+      state.recordBaseLoaded = (point, heads) => {
+        if (broken) {
+          broken = false;
+          throw new Error("injected: the record after the install failed");
+        }
+        return record(point, heads);
+      };
+      const catchUp = () =>
+        new ServeCatchUp({
+          client,
+          commitStore: copy,
+          state,
+          copyDir: dir,
+          namespace: "",
+        }).catchUp(new AbortController().signal);
+      try {
+        await assertRejects(catchUp, Error, "injected");
+        assert(requests.includes("head-base"), "it installed a head base");
+        assert(!requests.includes("base"), "it never paged over it");
+        await catchUp();
+        assertEquals(state.feedCursor(), paged.cursor);
+      } finally {
+        clearServeUnreachableLatches();
+        client.close();
+        state.close();
+        await copy.close();
+        await removeTempDir(dir);
+      }
+    });
   },
 });

@@ -215,6 +215,8 @@ Deno.test("head base: for any log, restore point, applied head and caller, the s
           }
           const changes = await copy.changesSince(0, 1000);
           const cursors = changes.map((change) => change.cursor);
+          // deletes of names never saved write nothing: no history to fold
+          fc.pre(cursors.length > 0);
           const pick = (at: number) =>
             cursors[
               Math.min(cursors.length - 1, Math.floor(at * cursors.length))
@@ -282,6 +284,17 @@ Deno.test("head base: for any log, restore point, applied head and caller, the s
         }
       },
     ),
-    { numRuns: 25 },
+    {
+      numRuns: 25,
+      examples: [[
+        [{ kind: "delete", name: "a" }, { kind: "delete", name: "b" }, {
+          kind: "delete",
+          name: "c",
+        }],
+        0,
+        0,
+        0,
+      ]],
+    },
   );
 });

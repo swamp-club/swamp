@@ -10158,8 +10158,12 @@ export const serveCommand = new Command()
           serveCommitEffects?.poke();
         },
         onLead: async (stopped) => {
-          // a leader never folds or streams a head base: its commits come first
-          await stopHeadBase();
+          // a leader never folds or streams a head base, and never waits on a
+          // fold's copy in flight: that ends in the background before exit
+          if (serveHeadBase !== undefined) {
+            clearInterval(serveHeadBase.timer);
+            serveHeadBase.driver.abandon();
+          }
           if (bootLead) {
             bootLead = false;
             return;

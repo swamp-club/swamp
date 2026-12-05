@@ -1857,7 +1857,6 @@ export class ServeDatastoreClient {
     }
   }
 
-  /** read before each batch: a takeover to an older serve withdraws it */
   /** true until a reply says otherwise: an older serve's 404 costs one request */
   takesHeadBase(): boolean {
     if (this.#heardReply) return this.#takesHeadBase;
@@ -1916,6 +1915,7 @@ export class ServeDatastoreClient {
     );
   }
 
+  /** read before each batch: a takeover to an older serve withdraws it */
   takesBaseDifference(): boolean {
     return this.#heardReply
       ? this.#takesBaseDifference

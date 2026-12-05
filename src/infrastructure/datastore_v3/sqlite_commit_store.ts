@@ -4667,6 +4667,18 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     this.#gate?.release();
   }
 
+  /** this file's identity rows, for a store built from its base elsewhere */
+  fileIdentityRows(): Promise<ObservedBaseFileRows> {
+    if (this.#closed) return Promise.reject(closedError());
+    return this.#enqueue(() =>
+      Promise.resolve({
+        logId: this.logId(),
+        fence: this.#db.prepare("SELECT * FROM writer_fence").all(),
+        owner: this.#db.prepare("SELECT * FROM datastore_owner").all(),
+      })
+    );
+  }
+
   /**
    * Installs the compacted base `staging` holds in place of this follower
    * copy's content (swamp-club#4006): a copy whose cursor serve has
@@ -4691,18 +4703,6 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
    * {@link replaceContentFrom} installs a restored file: a crash leaves
    * either the old content or the new.
    */
-  /** this file's identity rows, for a store built from its base elsewhere */
-  fileIdentityRows(): Promise<ObservedBaseFileRows> {
-    if (this.#closed) return Promise.reject(closedError());
-    return this.#enqueue(() =>
-      Promise.resolve({
-        logId: this.logId(),
-        fence: this.#db.prepare("SELECT * FROM writer_fence").all(),
-        owner: this.#db.prepare("SELECT * FROM datastore_owner").all(),
-      })
-    );
-  }
-
   installObservedBase(
     staging: ObservedBaseStaging,
     point: number,

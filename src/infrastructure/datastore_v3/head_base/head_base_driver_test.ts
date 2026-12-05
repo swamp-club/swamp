@@ -453,7 +453,7 @@ Deno.test("HeadBaseDriver: a refresh that keeps failing reseeds after a wait tha
   });
 });
 
-Deno.test("HeadBaseDriver: a fold is published at most every 5 minutes, unless 200 commits are pending", async () => {
+Deno.test("HeadBaseDriver: a fold is published at most every 5 minutes, or every 60 s while 200 commits are pending", async () => {
   await withDir(async (dir) => {
     const copy = await filled(dir);
     let now = 1_000_000;
@@ -494,7 +494,55 @@ Deno.test("HeadBaseDriver: a fold is published at most every 5 minutes, unless 2
       const second = head();
       await write(200);
       await tick(10_000);
-      assert(head() > second, "200 pending commits publish at once");
+      assertEquals(head(), second, "never sooner than 60 s, however many pend");
+      await tick(50_000);
+      assert(head() > second, "200 pending commits publish once 60 s passed");
+    } finally {
+      await driver.stop();
+      await copy.close();
+    }
+  });
+});
+
+Deno.test("HeadBaseDriver: abandon returns at once while a fold's copy is in flight, and settled waits for it", async () => {
+  await withDir(async (dir) => {
+    const copy = await filled(dir);
+    let folding!: () => void;
+    const started = new Promise<void>((resolve) => folding = resolve);
+    let finish!: () => void;
+    const copying = new Promise<void>((resolve) => finish = resolve);
+    let copied = false;
+    const driver = driverFor(copy, () => {
+      const folder = new InProcessFolder(join(dir, "fold"), "");
+      return {
+        beginSeed: () => folder.beginSeed(),
+        addSeed: (entries) => folder.addSeed(entries),
+        finishSeed: (point, rows) => folder.finishSeed(point, rows),
+        append: (changes) => folder.append(changes),
+        // a copy that, like Deno.copyFile, no abort reaches
+        fold: async () => {
+          folding();
+          await copying;
+          copied = true;
+          return await folder.fold(new AbortController().signal);
+        },
+        close: () => folder.close(),
+      };
+    });
+    try {
+      const refreshing = driver.refresh(new AbortController().signal).then(
+        () => "folded",
+        () => "stopped",
+      );
+      await started;
+      driver.abandon();
+      assertEquals(driver.hold("alice"), undefined);
+      assertEquals(copied, false, "abandon did not wait for the copy");
+      finish();
+      await driver.settled();
+      assertEquals(copied, true);
+      await refreshing;
+      assertEquals(driver.hold("alice"), undefined);
     } finally {
       await driver.stop();
       await copy.close();

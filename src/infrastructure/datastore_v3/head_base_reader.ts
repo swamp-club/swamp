@@ -48,6 +48,8 @@ export const HEAD_BASE_CAPS: HeadBaseCaps = {
 /** the slack a tiny compressed body gets before the ratio applies */
 const EXPANSION_FLOOR = 1024 ** 2;
 const STAGE_BATCH = 1_000;
+/** a staged batch is also bounded by bytes, as one paged base reply is */
+const STAGE_BATCH_BYTES = 8 * 1024 ** 2;
 
 /**
  * Stages a gzipped head base into `staging` through the paged base's entry
@@ -85,6 +87,7 @@ export async function stageHeadBase(
   let hashed = 0;
   let rows = 0;
   let batch: ObservedBaseEntry[] = [];
+  let batchBytes = 0;
   let pending: Uint8Array[] = [];
   let pendingBytes = 0;
   let sawTrailer = false;
@@ -92,6 +95,7 @@ export async function stageHeadBase(
     if (batch.length === 0) return;
     staging.add(batch);
     batch = [];
+    batchBytes = 0;
   };
   const takeLine = (bytes: Uint8Array) => {
     let value: unknown;
@@ -127,7 +131,8 @@ export async function stageHeadBase(
         }`,
       );
     }
-    if (batch.length >= STAGE_BATCH) flush();
+    batchBytes += bytes.length;
+    if (batch.length >= STAGE_BATCH || batchBytes >= STAGE_BATCH_BYTES) flush();
   };
   try {
     for (;;) {

@@ -641,6 +641,7 @@ export class ServeCatchUp {
             `${OBSERVED_BASE_STAGING_PREFIX}-head-${crypto.randomUUID()}.db`,
           );
           const staging = ObservedBaseStaging.create(path, this.#namespace);
+          let installed = false;
           try {
             const read = await headBase(
               signal,
@@ -659,6 +660,7 @@ export class ServeCatchUp {
               throw new HeadBaseRefusedError("it is of another log");
             }
             await this.#commitStore.installObservedBase(staging, manifest.head);
+            installed = true;
             this.#state.recordBaseLoaded(manifest.head, staging.heads());
             span.setAttributes({
               "swamp.datastore.v3.head_base.head": manifest.head,
@@ -668,7 +670,9 @@ export class ServeCatchUp {
               .debug`Loaded serve's head base at ${manifest.head} into ${this.#copyDir}`;
             return true;
           } catch (error) {
-            if (signal.aborted) throw error;
+            // past the install, paging from 0 would read the feed over a base
+            // already in place: the command fails, and the next one reads on
+            if (signal.aborted || installed) throw error;
             span.setAttribute("swamp.datastore.v3.head_base.refused", true);
             logger
               .info`Serve's head base could not be used, so this checkout pages serve's base instead: ${error}`;

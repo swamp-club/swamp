@@ -51,6 +51,8 @@ export const FOLD_BATCH = 1_000;
  */
 export const FOLD_MIN_COMMITS = 200;
 export const FOLD_INTERVAL_MS = 300_000;
+/** however many commits are pending, folds are never closer together than this */
+export const FOLD_FLOOR_MS = 60_000;
 /** a failed refresh reseeds after this, doubling per failure up to the cap */
 export const FOLD_RETRY_MS = 10_000;
 export const FOLD_RETRY_CAP_MS = 600_000;
@@ -105,6 +107,7 @@ export class HeadBaseDriver implements HeadBaseSource {
   readonly #removals = new Set<Promise<void>>();
   readonly #abort = new AbortController();
   #stopped = false;
+  #closing: Promise<void> | undefined;
   #skip: string | undefined;
   #failures = 0;
   #failedWith: string | undefined;
@@ -203,7 +206,12 @@ export class HeadBaseDriver implements HeadBaseSource {
       await this.#drop();
       await this.#seed(copy, signal);
     }
-    const folder = this.#folder!;
+    const folder = this.#folder;
+    if (folder === undefined) {
+      logger
+        .info`The head base's seed was cut off by a change to this copy's base; it is seeded afresh on the next refresh`;
+      return;
+    }
     let appended = 0;
     while (this.#head < bound) {
       signal.throwIfAborted();
@@ -223,9 +231,10 @@ export class HeadBaseDriver implements HeadBaseSource {
     this.#pending += appended;
     const behind = this.#current === undefined ||
       this.#head > this.#current.generation.head;
+    const since = now - this.#lastFold;
     const due = this.#current === undefined ||
-      this.#pending >= FOLD_MIN_COMMITS ||
-      now - this.#lastFold >= FOLD_INTERVAL_MS;
+      (this.#pending >= FOLD_MIN_COMMITS && since >= FOLD_FLOOR_MS) ||
+      since >= FOLD_INTERVAL_MS;
     if (!behind || !due) return;
     signal.throwIfAborted();
     const from = this.#current?.generation.head ?? 0;
@@ -350,13 +359,29 @@ export class HeadBaseDriver implements HeadBaseSource {
     await folder?.close();
   }
 
-  /** on a lease take or shutdown: nothing more is offered or folded */
-  async stop(): Promise<void> {
+  /**
+   * On a lease take: nothing more is offered or folded from now, and the
+   * caller never waits. A file copy in flight cannot be interrupted, so it
+   * ends in the background; {@link settled} waits for it at shutdown.
+   */
+  abandon(): void {
     this.#stopped = true;
     // a seed stops between pages and a fold between compaction batches
     this.#abort.abort();
-    await this.#running?.catch(() => {});
-    await this.#drop();
-    await Promise.all(this.#removals);
+    this.#closing ??= (async () => {
+      await this.#running?.catch(() => {});
+      await this.#drop();
+      await Promise.all(this.#removals);
+    })();
+  }
+
+  /** once an abandoned driver's last work has ended */
+  settled(): Promise<void> {
+    return this.#closing ?? Promise.resolve();
+  }
+
+  async stop(): Promise<void> {
+    this.abandon();
+    await this.settled();
   }
 }
