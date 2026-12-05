@@ -394,6 +394,8 @@ export interface ConnectionContext {
   feedBarrier?: () => Promise<void>;
   followerCatchUp?: () => Promise<FollowerCatchUp>;
   commitFeed?: V3CommitFeedSource;
+  /** followers subscribed to this leader's commit feed, counted live */
+  peerFeedFollowers?: { count: number };
   steppingDown?: LeaderSteppingDown;
   /** the leader's: once it cannot commit, the datastore API takes no writes */
   commitHealth?: CommitHealthPort;

@@ -5869,9 +5869,21 @@ or below that seq. **There's no local fold and no local partition rebuild.**
      them.
 
   The read model writes every file eagerly today, and readers open files from
-  disk, so lazy files would be a new mechanism. Lazy files, or a join base cut
-  at serve's head, are decided only once a phase breakdown of joining is
-  measured.
+  disk, so lazy files would be a new mechanism.
+
+- **Measured breakdown of joining** (r8 team c, a fresh member's first `data
+  list`): 75 s near and 100 s far, in two serial phases.
+  - **The copy's catch-up: 26 s near, 52 s far.**
+    - Paging serve's base: 80 pages of 5,000 entries.
+    - The feed: 2,507 commits.
+    - The local install: about 13 s.
+  - **The read model: 49 s, near or far.**
+    - `load_base`: 36 s. That is staging, a 12 s net plan that exists only
+      because of the tail, and about 39 k file writes.
+    - The tail's replay: 14 s.
+  - Only paging depends on distance, and the tail overwrites half the base's
+    file writes. **A join base cut at serve's head** is the answer: see
+    **Team mode: joining from a head base**.
 
 #### Compatibility
 
@@ -10158,6 +10170,119 @@ never reads as absent.
   (`SERVE_UPSTREAM_COMMANDS`) so `--hydrate` reaches the copy that owes the
   files; without the flag it refuses a format 3 datastore as before, now
   without binding its storage.
+
+### Team mode: joining from a head base
+
+A fresh member's copy (no feed read, no base) asks serve for a **head base**
+before its first feed read: serve's base folded through a follower's applied head, sent as one
+stream. It installs that base, so it replays no retained tail, and its read
+model loads the base with no net plan and no tail. A member that cannot use one
+pages serve's base as before.
+
+**The trust model is the paged base's.**
+
+- **Filtering.** Serve filters each entry for the caller who asked, with the
+  paged base's own rule (`projectBaseEntry`, shared by both routes). A
+  partition's marks come from the fold the entries came from.
+- **Parsing.** The member parses every entry with the paged base's parser
+  (`observedBaseEntryFromJSON`), stages it in `ObservedBaseStaging`, and
+  installs it with `installObservedBase` and `recordBaseLoaded`. Partition heads
+  come only from the partition entries it was sent.
+- **What a head base carries.** No paths, no read-model rows and no catalog
+  rows: the member derives everything itself, as after a paged load.
+- **The manifest** names the format, the namespace, the log id, the head and the
+  fold generation. It names no partition, so it discloses nothing the caller
+  may not read.
+
+**The stream:** `GET head-base`.
+
+- The body is gzipped NDJSON: a manifest, the entries, and a trailer holding the
+  rows, bytes and SHA-256 of the uncompressed lines before it.
+- It is served as `application/gzip` with no `content-encoding`, so the member
+  decompresses it itself.
+- **The member's caps.** It counts compressed and decompressed bytes against a
+  64× expansion, 4 GiB, a row cap and a 16 MiB line cap, so a bomb is refused
+  before it is staged.
+- **Checks before install.** The trailer, and the manifest's log id against the
+  log id the member recorded.
+- **Staging is never resumed.** Its file is removed on any refusal, cut-off or
+  crash, and the member then pages from the start.
+
+**Where it is offered.**
+
+- `head-base` is in `x-swamp-datastore-features` on every node of a bucket team
+  alike, unless `SWAMP_SERVE_HEAD_BASE=off`. The client's flags are
+  last-writer-wins, so a per-node flag would flap.
+- A node with no current fold answers 409 `head_base_elsewhere`. That covers the
+  leader, a stale follower, and a follower still seeding. The 409 carries
+  `retry`: true from a follower, or from a leader with a follower subscribed to
+  its commit feed; false otherwise. The generic read-refusal retry ignores 409.
+- The member asks once per catch-up:
+  - with `retry`, up to five times. Each 409 retires the connection it came on,
+    pooled or not, so the next ask is placed afresh: with one follower beside
+    the leader, 1 join in 32 reaches only the leader;
+  - without it, or on an older serve's 404, it goes straight to the feed. So a
+    team with one serve pays one request per fresh join, and never more.
+- Filesystem teams have no fed follower copy, so they never offer it.
+
+**The fold** (`HeadBaseDriver`, `HeadBaseFolder`).
+
+- **Where it lives.** Each follower keeps its own fold under its copy's
+  directory (`head-base/`).
+- **Seeding.** The fold is seeded once from the copy's own base, read in pages
+  through the store serve already holds.
+- **Feeding.** It is fed the copy's commits at the leader's cursors
+  (`appendFromLeader`), up to `min(copy head, commitFeed.bound())`. It is never
+  fed past the commits whose policy and resolver effects the follower has
+  applied.
+- **Which history a fold belongs to.** The log id is not enough: a restore keeps
+  it, even one that rolls the copy back and gives it another history. A fold
+  records the copy store it was built from, that store's file generation (which
+  moves whenever a restore replaces the file) and the `txnId` of the commit at
+  its head. A refresh that finds any of them changed, or the head commit gone,
+  drops the fold and seeds afresh. An offer, and every streamed page, refuses a
+  generation built from a file since replaced or whose head commit the copy no
+  longer holds. Any later fold or cache keyed on the copy's history follows the
+  same rule.
+- **Folding.** At most every 5 min, or every 60 s while 200 commits are pending
+  (each fold copies the whole base), it folds through that head with the
+  same compaction the leader runs, passing the fold's own writer fence.
+- **Publishing.** Each fold is published as an immutable generation file, a copy
+  of the closed working store. A stream holds its generation open; a superseded
+  generation is removed when its last stream ends.
+- **Threading.** The fold runs in-process, as the leader's own compaction does:
+  in batches that yield between them. A Worker's module named by URL is not
+  in the bundled release binary, so no production Worker is started.
+- **Replay.** The fold store opens `replayed: true`, so an append applies as a
+  replay does and skips only the version-reuse check. The seed takes each
+  partition's marks as the copy stands now, ahead of its base; a version
+  recorded after the base and removed since is already "removed" in the seed.
+  The leader validated every commit, and after the replay the fold's marks
+  equal the copy's. A rule pins `replayed: true` to the fold.
+- **Back-off.** A refresh that fails drops the fold, so the next one seeds
+  afresh, after 10 s doubling to 10 min. Each distinct failure is said once, at
+  info.
+- **Fences.** The seed starts with no writer fence, and each replayed commit
+  raises it to the commit's own, so commits written before the copy's
+  current fence fold as the copy took them.
+- **Stopping.** On a lease take the driver is abandoned: nothing more is offered
+  or folded, the seed stops between pages and the fold between compaction
+  batches, and the take never waits. A file copy in flight cannot be
+  interrupted, so it ends in the background; shutdown waits for it. A leader
+  never folds or streams.
+- **Logs.** A seed's start and end, each publish, each failure, and a skip with
+  its reason, all at info, so a follower without a fold says why.
+- **Limits.** Four streams per node, one per principal.
+
+**Mixed versions.**
+
+- A new member of an older serve hears no `head-base` feature, so it pages.
+- An older member of a newer serve never asks for one.
+
+**Equality.** The reference is the per-caller base the leader would serve after
+compacting exactly through the head. A commit the caller can read only in part
+is hidden whole by the feed but shown entry by entry by a base, as after the
+leader's own compaction.
 
 ### Team mode: leader election and followers (datastore rework Phase 5)
 

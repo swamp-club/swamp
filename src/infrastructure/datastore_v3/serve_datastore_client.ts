@@ -345,6 +345,12 @@ export const COMMIT_BATCH_FEATURE = "commit-batch";
 export const MAX_BATCH_COMMITS = 16;
 
 export const BASE_DIFFERENCE_FEATURE = "base-difference";
+
+/** serve's followers may stream a base folded through their applied head */
+export const HEAD_BASE_FEATURE = "head-base";
+
+/** the reply size a head base's deadline allows for */
+const HEAD_BASE_REPLY_BYTES = 512 * 1024 ** 2;
 export const CHUNK_BATCH_FEATURE = "chunk-batch";
 
 /** serve refuses a new run record that does not name the principal it stamps */
@@ -597,6 +603,8 @@ interface RequestSpec {
   readonly replyBytes?: number;
   /** sent over node:http with its Content-Length, never through fetch */
   readonly streamedBody?: StreamedBody;
+  /** a 409 retires the connection it came on, so the next request is placed afresh */
+  readonly freshAfterConflict?: boolean;
 }
 
 function isTimeout(error: unknown): boolean {
@@ -682,6 +690,7 @@ export class ServeDatastoreClient {
   #takesStepStarts = false;
   #takesCommitBatches = false;
   #takesBaseDifference = false;
+  #takesHeadBase = false;
   #takesChunkBatch = false;
   #heardReply = false;
   #initiatorMode: ServeInitiatorMode | undefined;
@@ -1848,6 +1857,64 @@ export class ServeDatastoreClient {
     }
   }
 
+  /** true until a reply says otherwise: an older serve's 404 costs one request */
+  takesHeadBase(): boolean {
+    if (this.#heardReply) return this.#takesHeadBase;
+    const heard = this.#shared.heardFeatures.get(this.#heardKey());
+    return heard === undefined || heard.includes(HEAD_BASE_FEATURE);
+  }
+
+  /**
+   * `consume` reads the gzipped body. A node holding none answers whether
+   * another may: then the next request opens a fresh connection, which the
+   * address may route to a node that does
+   */
+  async headBase<T>(
+    signal: AbortSignal,
+    consume: (body: ReadableStream<Uint8Array>) => Promise<T>,
+  ): Promise<
+    | { readonly kind: "read"; readonly value: T }
+    | { readonly kind: "elsewhere"; readonly retry: boolean }
+  > {
+    return await this.#exchange(
+      {
+        method: "GET",
+        path: "head-base",
+        noRefusalRetry: true,
+        freshAfterConflict: true,
+        bulk: true,
+        replyBytes: HEAD_BASE_REPLY_BYTES,
+      },
+      signal,
+      async (response) => {
+        // a serve too old to name the route
+        if (response.status === 404) {
+          await response.body?.cancel();
+          return { kind: "elsewhere" as const, retry: false };
+        }
+        if (response.status === 409) {
+          let retry = false;
+          try {
+            retry = (await response.json() as { retry?: unknown }).retry ===
+              true;
+          } catch {
+            // an unreadable refusal is not worth asking again for
+          }
+          return { kind: "elsewhere" as const, retry };
+        }
+        if (!response.ok) throw await this.#refusal(response, "head-base");
+        if (
+          response.headers.get("content-type") !== "application/gzip" ||
+          response.body === null
+        ) {
+          await response.body?.cancel();
+          throw invalidReply("head-base", "a gzipped body");
+        }
+        return { kind: "read" as const, value: await consume(response.body) };
+      },
+    );
+  }
+
   /** read before each batch: a takeover to an older serve withdraws it */
   takesBaseDifference(): boolean {
     return this.#heardReply
@@ -2029,6 +2096,9 @@ export class ServeDatastoreClient {
         ) {
           this.#retireConnection(used, holder);
         }
+        if (response.status === 409 && spec.freshAfterConflict === true) {
+          this.#retireConnection(used, holder);
+        }
         if (response.status === 429 && resends + 1 < this.#maxAttempts) {
           const wait = retryAfterMs(response.headers.get("retry-after"));
           if (wait !== undefined) {
@@ -2074,6 +2144,7 @@ export class ServeDatastoreClient {
           this.#takesBaseDifference = features.includes(
             BASE_DIFFERENCE_FEATURE,
           );
+          this.#takesHeadBase = features.includes(HEAD_BASE_FEATURE);
           this.#takesChunkBatch = features.includes(CHUNK_BATCH_FEATURE);
           this.#shared.heardFeatures.set(this.#heardKey(), features);
           this.#heardReply = true;

@@ -771,6 +771,12 @@ export interface SqliteCommitStoreOptions {
    * (`integration/datastore_v3_rules_test.ts`).
    */
   readonly follower?: boolean;
+  /**
+   * A mirror of a log that validated every commit already: an append applies
+   * as a replay does, so a version its seed marks removed may be recorded
+   * again. Only serve's head-base fold opens one (`integration/head_base_rules_test.ts`).
+   */
+  readonly replayed?: boolean;
   /** for tests: called before each step of {@link SqliteCommitStore.installFileFrom}; a throw is a fault there */
   readonly installFault?: (step: InstallFileStep) => void;
   /** for tests: awaited between the pages of a paged commit read */
@@ -939,6 +945,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
   readonly #headListeners = new Set<(replaced: boolean) => void>();
   /** The leader's cursor {@link appendFromLeader} inserts its commit at. */
   #leaderCursor: number | undefined;
+  readonly #replayed: boolean;
   #queue: Promise<unknown> = Promise.resolve();
   /**
    * The appends queued since the last other queued work, not yet started:
@@ -991,9 +998,11 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     boundTxnIds: boolean,
     afterAppendWrites: ((commit: Commit) => void) | undefined,
     follower: boolean,
+    replayed: boolean,
   ) {
     this.#db = db;
     this.#follower = follower;
+    this.#replayed = replayed;
     this.#cachedPartitions = cachedPartitions;
     this.#snapshotInterval = snapshotInterval;
     this.#groupCommit = groupCommit;
@@ -1142,6 +1151,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
         options.boundTxnIds ?? true,
         options.afterAppendWrites,
         options.follower === true,
+        options.replayed === true,
       );
     } catch (error) {
       connection.close();
@@ -1266,6 +1276,11 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
         throw error;
       }
     });
+  }
+
+  /** moves whenever the file under this store is replaced, as a restore does */
+  fileGeneration(): number {
+    return this.#generation;
   }
 
   /**
@@ -2654,7 +2669,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     const before = partition.seq;
     const applied = this.#follower
       ? partition.appendObserved(commit)
-      : partition.append(commit);
+      : partition.append(commit, { replay: this.#replayed });
     if (applied.kind === "appended" && !this.#follower) {
       // After the partition's own rules, so their refusal is the one a
       // commit they refuse reports. The partition has taken the commit by
@@ -4728,6 +4743,18 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
       storeConnections.delete(key);
     }
     this.#gate?.release();
+  }
+
+  /** this file's identity rows, for a store built from its base elsewhere */
+  fileIdentityRows(): Promise<ObservedBaseFileRows> {
+    if (this.#closed) return Promise.reject(closedError());
+    return this.#enqueue(() =>
+      Promise.resolve({
+        logId: this.logId(),
+        fence: this.#db.prepare("SELECT * FROM writer_fence").all(),
+        owner: this.#db.prepare("SELECT * FROM datastore_owner").all(),
+      })
+    );
   }
 
   /**

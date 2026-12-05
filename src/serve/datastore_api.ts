@@ -187,6 +187,7 @@ import {
   BASE_DIFFERENCE_FEATURE,
   CHUNK_BATCH_FEATURE,
   COMMIT_BATCH_FEATURE,
+  HEAD_BASE_FEATURE,
   LEASE_HOLDER_FEATURE,
   LEASE_OPS_FEATURE,
   MAX_BATCH_COMMITS,
@@ -244,6 +245,14 @@ import { ServeNotLeaderError } from "../domain/datastore_v3/serve_leader.ts";
 import { holdsCurrentV3WriterLease } from "../infrastructure/datastore_v3/v3_writer_lock.ts";
 import { commitConfirmDeadlineAt } from "../infrastructure/datastore_v3/serve_request_deadlines.ts";
 import { followerBehindResponse, notLeaderResponse } from "./leader_link.ts";
+import {
+  type BaseMarksSource,
+  type BaseReadFilter,
+  projectBaseEntry,
+  projectCompactedPartition,
+} from "../infrastructure/datastore_v3/head_base/base_entry_projection.ts";
+import type { HeadBaseSource } from "../infrastructure/datastore_v3/head_base/head_base_driver.ts";
+import { streamHeadBase } from "./head_base/head_base_route.ts";
 
 const logger = getSwampLogger(["serve", "datastore-api"]);
 
@@ -410,6 +419,10 @@ export interface DatastoreApiDeps {
     sourceIp: string,
   ) => Promise<ServerTokenAuthResult>;
   readonly ledger: UploadLedger;
+  /** this node's head base, on a follower with a current fold */
+  readonly headBase?: HeadBaseSource;
+  /** the team's followers stream head bases: the same on every node */
+  readonly headBaseOffered?: boolean;
   /** The model and workflow-run locks serve holds for callers. */
   readonly locks: DatastoreLockLeases;
   /**
@@ -612,6 +625,7 @@ async function answerAuthenticated(
     const header of callerReplyHeaders(
       deps.ctx.authConfig.mode,
       authenticated.principal,
+      deps.headBaseOffered === true ? [HEAD_BASE_FEATURE] : [],
     )
   ) {
     headers.push(header);
@@ -626,6 +640,7 @@ async function answerAuthenticated(
 export function callerReplyHeaders(
   authMode: string,
   principal: string,
+  extraFeatures: readonly string[] = [],
 ): [string, string][] {
   if (authMode === "none") {
     return [[
@@ -637,6 +652,7 @@ export function callerReplyHeaders(
         COMMIT_BATCH_FEATURE,
         BASE_DIFFERENCE_FEATURE,
         CHUNK_BATCH_FEATURE,
+        ...extraFeatures,
       ].join(","),
     ]];
   }
@@ -651,6 +667,7 @@ export function callerReplyHeaders(
         COMMIT_BATCH_FEATURE,
         BASE_DIFFERENCE_FEATURE,
         CHUNK_BATCH_FEATURE,
+        ...extraFeatures,
       ].join(","),
     ],
     [SERVE_DATASTORE_PRINCIPAL_HEADER, encodeURIComponent(principal)],
@@ -736,6 +753,9 @@ function followerDatastoreRefusal(
 ): Promise<Response> | undefined {
   const gate = ctx.followerGate;
   if (gate === undefined) return undefined;
+  // the head base answers for itself: a node without a current fold, a leader
+  // or a stale follower, says 409 so the caller asks another node
+  if (route.kind === "head-base") return undefined;
   // Leases live on the leader, so listing them is the leader's to answer
   const reads = (req.method === "GET" && route.kind !== "locks") ||
     route.kind === "has" || route.kind === "chunkBatch";
@@ -895,6 +915,8 @@ async function answerDatastoreRequest(
         return req.method === "GET"
           ? await api.baseIndex()
           : methodNotAllowed("GET");
+      case "head-base":
+        return req.method === "GET" ? api.headBase() : methodNotAllowed("GET");
       case "base-partition":
         return req.method === "GET"
           ? await api.basePartition(req)
@@ -2556,65 +2578,71 @@ class DatastoreApi {
   }
 
   /**
-   * The entries to send for `entry`: none when the caller may not read it,
-   * else the entry, after its partition's when that was not sent yet.
+   * `GET head-base`: a base folded through this follower's applied head, as
+   * one stream filtered for this caller by the paged base's rule; a node with
+   * no current fold answers 409 so the caller asks another
    */
-  async #readableBaseEntry(
+  headBase(): Response {
+    return streamHeadBase(
+      this.#deps.headBase,
+      this.#namespace,
+      this.#caller.principal,
+      // fresh per page: a policy snapshot that changed mid-stream applies from
+      // the next page, as it would to the next paged base read
+      () => this.#readFilterNow(),
+      this.#deps.ctx.followerGate?.role === "follower" ||
+        (this.#deps.ctx.peerFeedFollowers?.count ?? 0) > 0,
+    );
+  }
+
+  #readFilterNow(): BaseReadFilter {
+    const readers = new Map<string, (resource: AccessResource) => boolean>();
+    return {
+      resolver: memoized(serveResolver(this.#deps.ctx, this.#v3)),
+      mayRead: (required) =>
+        required.every(({ action, resource }) => {
+          let decide = readers.get(action);
+          if (decide === undefined) {
+            decide = callerResourceDecider(
+              this.#caller.access,
+              action,
+              this.#deps.ctx,
+            );
+            readers.set(action, decide);
+          }
+          return decide(resource);
+        }),
+    };
+  }
+
+  #readableBaseEntry(
     entry: CompactedBaseEntry,
     announced: Set<string>,
   ): Promise<ObservedBaseEntry[] | undefined> {
-    if (entry.kind === "partition") {
-      const partition = PartitionKey.parse(entry.partition);
-      if (
-        !this.#mayRead(await partitionReadAccessOf(partition, this.#resolver))
-      ) {
-        return undefined;
-      }
-      const marks = await this.#compactedPartition(partition);
-      if (marks === undefined) return undefined;
-      announced.add(entry.partition);
-      return [marks];
-    }
-    const owner = entry.kind === "file"
-      ? entry.ownership.owner
-      : entry.partition;
-    const partition = PartitionKey.parse(owner);
-    const required = entry.kind === "record" || entry.kind === "file"
-      ? await baseRecordReadAccessOf(
-        partition,
-        RecordKey.create(entry.key),
-        this.#resolver,
-      )
-      : await baseDataReadAccessOf(partition, this.#resolver);
-    if (!this.#mayRead(required)) return undefined;
-    if (announced.has(owner)) return [entry];
-    announced.add(owner);
-    const marks = await this.#compactedPartition(partition);
-    return marks === undefined ? [entry] : [marks, entry];
+    return projectBaseEntry(entry, announced, this.#marksOfLiveStore(), {
+      resolver: this.#resolver,
+      mayRead: (required) => this.#mayRead(required),
+    });
   }
 
-  /**
-   * A compacted partition's entry: its compacted seq, and its data names'
-   * marks when the caller may read its data.
-   */
-  async #compactedPartition(
+  #compactedPartition(
     partition: PartitionKey,
   ): Promise<ObservedBaseEntry | undefined> {
-    const marks = await this.#v3.commitStore.compactedPartition(
+    return projectCompactedPartition(
       this.#namespace,
       partition,
+      this.#marksOfLiveStore(),
+      {
+        resolver: this.#resolver,
+        mayRead: (required) => this.#mayRead(required),
+      },
     );
-    if (marks === undefined) return undefined;
-    const names = marks.names.length > 0 &&
-        this.#mayRead(await baseDataReadAccessOf(partition, this.#resolver))
-      ? marks.names
-      : [];
+  }
+
+  #marksOfLiveStore(): BaseMarksSource {
     return {
-      kind: "partition",
-      namespace: this.#namespace,
-      partition: partition.toString(),
-      seq: marks.seq,
-      names,
+      compactedPartition: (namespace, key) =>
+        this.#v3.commitStore.compactedPartition(namespace, key),
     };
   }
 
