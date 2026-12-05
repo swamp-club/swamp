@@ -268,6 +268,7 @@ export interface ServeCatchUpReport {
 }
 
 export class ServeCatchUp {
+  #headBaseTried = false;
   readonly #client: ServeCatchUpOptions["client"];
   readonly #commitStore: ServeCatchUpOptions["commitStore"];
   readonly #state: ServeCatchUpOptions["state"];
@@ -344,6 +345,11 @@ export class ServeCatchUp {
     delivered: DeliveredCatchUp | undefined,
     maxCommits: number | undefined,
   ): Promise<ServeCatchUpReport> {
+    // a fresh copy starts from a follower's head base, so it replays no
+    // retained tail even where serve has not compacted yet
+    if (delivered === undefined && maxCommits === undefined) {
+      await this.#headBaseFirst(signal);
+    }
     const anchor = this.#state.feedAnchor();
     const overtaken = delivered !== undefined &&
         !sameRequest(delivered.requested, this.request())
@@ -500,6 +506,28 @@ export class ServeCatchUp {
     };
   }
 
+  async #headBaseFirst(signal: AbortSignal): Promise<void> {
+    if (this.#state.feedCursor() !== 0 || this.#state.basePoint() !== 0) return;
+    const key = this.#copyDir;
+    const previous = loadsInProcess.get(key);
+    let finished!: () => void;
+    const mine = new Promise<void>((resolve) => finished = resolve);
+    const chained = (previous ?? Promise.resolve()).then(() => mine);
+    loadsInProcess.set(key, chained);
+    try {
+      await previous;
+      const release = await this.#lockCopy();
+      try {
+        await this.#loadHeadBase(signal);
+      } finally {
+        await release();
+      }
+    } finally {
+      finished();
+      if (loadsInProcess.get(key) === chained) loadsInProcess.delete(key);
+    }
+  }
+
   async #loadBase(
     compacted: ServeCommitsCompactedError,
     signal: AbortSignal,
@@ -587,6 +615,9 @@ export class ServeCatchUp {
    * staging is never resumed: any interruption discards it before paging.
    */
   async #loadHeadBase(signal: AbortSignal): Promise<boolean> {
+    // asked once per catch-up: a refusal is not asked again on compaction
+    if (this.#headBaseTried) return false;
+    this.#headBaseTried = true;
     const client = this.#client;
     const headBase = client.headBase?.bind(client);
     if (
@@ -607,11 +638,19 @@ export class ServeCatchUp {
           );
           const staging = ObservedBaseStaging.create(path, this.#namespace);
           try {
-            const manifest = await headBase(
+            const read = await headBase(
               signal,
               (body) => stageHeadBase(body, this.#namespace, staging, signal),
             );
-            if (manifest === undefined) continue;
+            if (read.kind === "elsewhere") {
+              if (read.retry) continue;
+              span.setAttribute(
+                "swamp.datastore.v3.head_base.no_follower",
+                true,
+              );
+              return false;
+            }
+            const manifest = read.value;
             if (manifest.logId !== this.#state.serveLogId()) {
               throw new HeadBaseRefusedError("it is of another log");
             }

@@ -188,6 +188,7 @@ Deno.test({
 async function withHeadBaseServer(
   fn: (server: Server) => Promise<void>,
   folds = true,
+  peerFollowers?: number,
 ): Promise<void> {
   let driver: HeadBaseDriver | undefined;
   const dir = await Deno.makeTempDir({ prefix: "swamp-head-base-fold-" });
@@ -206,6 +207,7 @@ async function withHeadBaseServer(
       },
       undefined,
       {
+        ...(peerFollowers === undefined ? {} : { peerFollowers }),
         headBase: (server) => {
           driver = new HeadBaseDriver({
             namespace: server.v3.namespace,
@@ -245,7 +247,28 @@ Deno.test({
 
 Deno.test({
   name:
-    "head base join: when no node holds a fold, the member asks three times on fresh connections and then pages",
+    "head base join: when no node holds a fold but followers exist, the member asks three times on fresh connections and then pages",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withHeadBaseServer(
+      async (server) => {
+        const joined = await join_(server, true);
+        assertEquals(
+          joined.requests.filter((route) => route === "head-base").length,
+          3,
+        );
+        assert(joined.requests.includes("base"), "it fell back to paging");
+      },
+      false,
+      1,
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "head base join: a single-serve team's fresh join asks for a head base once, then reads its feed",
   sanitizeOps: false,
   sanitizeResources: false,
   fn: async () => {
@@ -253,9 +276,56 @@ Deno.test({
       const joined = await join_(server, true);
       assertEquals(
         joined.requests.filter((route) => route === "head-base").length,
-        3,
+        1,
       );
-      assert(joined.requests.includes("base"), "it fell back to paging");
     }, false);
+  },
+});
+
+Deno.test({
+  name:
+    "head base join: a fresh copy of a serve that has not compacted still starts from the head base",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    let driver: HeadBaseDriver | undefined;
+    const dir = await Deno.makeTempDir({ prefix: "swamp-head-base-fold-" });
+    try {
+      await withServer(
+        writer(),
+        async (server) => {
+          await seedHistory(server, 50);
+          await driver!.refresh(new AbortController().signal);
+          const paged = await join_(server, false);
+          const headed = await join_(server, true);
+          assert(headed.requests.includes("head-base"), "it asked first");
+          assertEquals(
+            headed.requests.filter((route) => route === "changes").length <=
+              paged.requests.filter((route) => route === "changes").length,
+            true,
+          );
+          assertEquals(headed.cursor, paged.cursor);
+          assertEquals(headed.heads, paged.heads);
+          // a paged join of an uncompacted serve holds no base, so no marks to compare
+        },
+        undefined,
+        {
+          headBase: (server) => {
+            driver = new HeadBaseDriver({
+              namespace: server.v3.namespace,
+              copy: () => server.v3.commitStore,
+              bound: () => server.v3.commitStore.highWaterMark().cursor,
+              offering: () => true,
+              folder: () => new InProcessFolder(dir, server.v3.namespace),
+              removeGeneration: removeFoldGeneration,
+            });
+            return driver;
+          },
+        },
+      );
+    } finally {
+      await driver?.stop();
+      await removeTempDir(dir);
+    }
   },
 });

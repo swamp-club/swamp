@@ -2590,6 +2590,8 @@ class DatastoreApi {
         resolver: this.#resolver,
         mayRead: (required) => this.#mayRead(required),
       },
+      this.#deps.ctx.followerGate?.role === "follower" ||
+        (this.#deps.ctx.peerFeedFollowers?.count ?? 0) > 0,
     );
   }
 

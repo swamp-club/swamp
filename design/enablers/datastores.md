@@ -10128,8 +10128,8 @@ never reads as absent.
 
 ### Team mode: joining from a head base
 
-A fresh member's copy (no feed read, no base) first asks serve for a **head
-base**: serve's base folded through a follower's applied head, sent as one
+A fresh member's copy (no feed read, no base) asks serve for a **head base**
+before its first feed read: serve's base folded through a follower's applied head, sent as one
 stream. It installs that base, so it replays no retained tail, and its read
 model loads the base with no net plan and no tail. A member that cannot use one
 pages serve's base as before.
@@ -10169,10 +10169,14 @@ pages serve's base as before.
   alike, unless `SWAMP_SERVE_HEAD_BASE=off`. The client's flags are
   last-writer-wins, so a per-node flag would flap.
 - A node with no current fold answers 409 `head_base_elsewhere`. That covers the
-  leader, a stale follower, and a follower still seeding. The generic
-  read-refusal retry ignores 409.
-- The member asks up to three times, each on a fresh connection the address may
-  route to another node, then pages.
+  leader, a stale follower, and a follower still seeding. The 409 carries
+  `retry`: true from a follower, or from a leader with a follower subscribed to
+  its commit feed; false otherwise. The generic read-refusal retry ignores 409.
+- The member asks once per catch-up:
+  - with `retry`, up to three times, each on a fresh connection the address may
+    route to another node;
+  - without it, or on an older serve's 404, it goes straight to the feed. So a
+    team with one serve pays one request per fresh join, and never more.
 - Filesystem teams have no fed follower copy, so they never offer it.
 
 **The fold** (`HeadBaseDriver`, `HeadBaseFolder`).
@@ -10190,11 +10194,17 @@ pages serve's base as before.
 - **Publishing.** Each fold is published as an immutable generation file, a copy
   of the closed working store. A stream holds its generation open; a superseded
   generation is removed when its last stream ends.
-- **Threading.** The folder runs in a Worker (`WorkerFolder`), the one
-  production Worker. The main thread reads the copy and posts batches, so the
-  Worker never opens the copy.
-- **Stopping.** On a lease take or at shutdown the driver stops, ends the Worker
-  at once and drops its folds. A leader never folds or streams.
+- **Threading.** The fold runs in-process, as the leader's own compaction does:
+  in batches that yield between them. A Worker's module named by URL is not
+  in the bundled release binary, so no production Worker is started.
+- **Fences.** The seed starts with no writer fence, and each replayed commit
+  raises it to the commit's own, so commits written before the copy's
+  current fence fold as the copy took them.
+- **Stopping.** On a lease take or at shutdown the driver aborts: the seed stops
+  between pages and the fold between compaction batches. It then drops its
+  folds. A leader never folds or streams.
+- **Logs.** A seed's start and end, each publish, each failure, and a skip with
+  its reason, all at info, so a follower without a fold says why.
 - **Limits.** Four streams per node, one per principal.
 
 **Mixed versions.**

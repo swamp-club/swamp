@@ -10088,6 +10088,7 @@ export const serveCommand = new Command()
         },
       });
       connectionCtx.commitFeed = followerPolicy.commitFeed;
+      connectionCtx.peerFeedFollowers = { count: 0 };
       serveCommitEffects = followerPolicy.effects;
       serveCommitEffects.start();
       // A follower follows the leader's commit feed, with the team's peer

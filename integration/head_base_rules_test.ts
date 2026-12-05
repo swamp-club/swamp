@@ -89,7 +89,7 @@ Deno.test("head base: the member's reader stages entries only through the paged 
 
 Deno.test("head base: the rules catch what they guard against", () => {
   assertEquals(
-    workerStarters(new Map([["a.ts", "const w = new Worker(url);"]])),
+    workerStarters(new Map([["a.ts", "const w = new " + "Worker(url);"]])),
     ["a.ts"],
   );
   assert(

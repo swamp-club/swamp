@@ -39,13 +39,15 @@ export const HEAD_BASE_CONTENT_TYPE = "application/gzip";
 /** store entries read per transaction while streaming */
 const STREAM_PAGE = 500;
 
-function elsewhere(): Response {
+/** `retry` says another node may hold one: false on a team with no follower */
+function elsewhere(retry: boolean): Response {
   return Response.json(
     {
       error: {
         code: HEAD_BASE_ELSEWHERE_CODE,
         message: "This node holds no head base; ask another",
       },
+      retry,
     },
     { status: 409 },
   );
@@ -60,9 +62,10 @@ export function streamHeadBase(
   namespace: string,
   principal: string,
   filter: BaseReadFilter | undefined,
+  followersMayHoldOne = true,
 ): Response {
   const held = source?.hold(principal);
-  if (held === undefined) return elsewhere();
+  if (held === undefined) return elsewhere(followersMayHoldOne);
   let store: SqliteCommitStore;
   try {
     store = SqliteCommitStore.open(held.generation.path);
@@ -70,7 +73,7 @@ export function streamHeadBase(
     held.release();
     logger
       .warn`Could not open head-base generation ${held.generation.generation}: ${error}`;
-    return elsewhere();
+    return elsewhere(followersMayHoldOne);
   }
   const encoder = new TextEncoder();
   const hash = createHash("sha256");

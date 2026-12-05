@@ -142,6 +142,10 @@ export async function handleCommitsSubscribe(
     return;
   }
   subscriptions.set(socket, held + 1);
+  const peer = isPeerSocket(socket);
+  if (peer && ctx.peerFeedFollowers !== undefined) {
+    ctx.peerFeedFollowers.count++;
+  }
   const access = isPeerSocket(socket)
     ? "unrestricted" as const
     : accessCallerOf(socket, principal);
@@ -180,6 +184,9 @@ export async function handleCommitsSubscribe(
     });
   } finally {
     subscriptions.set(socket, (subscriptions.get(socket) ?? 1) - 1);
+    if (peer && ctx.peerFeedFollowers !== undefined) {
+      ctx.peerFeedFollowers.count--;
+    }
   }
 }
 

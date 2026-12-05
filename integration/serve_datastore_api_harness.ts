@@ -124,6 +124,8 @@ export async function withServer(
     now?: () => number;
     /** the head base this serve streams, built over its own store */
     headBase?: (server: Server) => HeadBaseSource;
+    /** followers subscribed to this serve's commit feed, as a leader counts them */
+    peerFollowers?: number;
   } = {},
 ): Promise<void> {
   resetRateLimitState();
@@ -175,6 +177,9 @@ export async function withServer(
     };
     const ctx = {
       ...base,
+      ...(options.peerFollowers === undefined
+        ? {}
+        : { peerFeedFollowers: { count: options.peerFollowers } }),
       quarantine,
       policySnapshotLoader: Object.assign(
         Object.create(base.policySnapshotLoader ?? null),

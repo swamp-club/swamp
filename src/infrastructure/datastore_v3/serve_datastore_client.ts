@@ -1856,21 +1856,25 @@ export class ServeDatastoreClient {
   }
 
   /** read before each batch: a takeover to an older serve withdraws it */
+  /** true until a reply says otherwise: an older serve's 404 costs one request */
   takesHeadBase(): boolean {
-    return this.#heardReply
-      ? this.#takesHeadBase
-      : this.#heardFeature(HEAD_BASE_FEATURE);
+    if (this.#heardReply) return this.#takesHeadBase;
+    const heard = this.#shared.heardFeatures.get(this.#heardKey());
+    return heard === undefined || heard.includes(HEAD_BASE_FEATURE);
   }
 
   /**
-   * `consume` reads the gzipped body; undefined when the node that answered
-   * holds no head base, and the next request opens a fresh connection, which
-   * the address may route to a node that does
+   * `consume` reads the gzipped body. A node holding none answers whether
+   * another may: then the next request opens a fresh connection, which the
+   * address may route to a node that does
    */
   async headBase<T>(
     signal: AbortSignal,
     consume: (body: ReadableStream<Uint8Array>) => Promise<T>,
-  ): Promise<T | undefined> {
+  ): Promise<
+    | { readonly kind: "read"; readonly value: T }
+    | { readonly kind: "elsewhere"; readonly retry: boolean }
+  > {
     return await this.#exchange(
       {
         method: "GET",
@@ -1881,10 +1885,21 @@ export class ServeDatastoreClient {
       },
       signal,
       async (response) => {
-        if (response.status === 409) {
+        // a serve too old to name the route
+        if (response.status === 404) {
           await response.body?.cancel();
-          this.#retireConnection();
-          return undefined;
+          return { kind: "elsewhere" as const, retry: false };
+        }
+        if (response.status === 409) {
+          let retry = false;
+          try {
+            retry = (await response.json() as { retry?: unknown }).retry ===
+              true;
+          } catch {
+            // an unreadable refusal is not worth asking again for
+          }
+          if (retry) this.#retireConnection();
+          return { kind: "elsewhere" as const, retry };
         }
         if (!response.ok) throw await this.#refusal(response, "head-base");
         if (
@@ -1894,7 +1909,7 @@ export class ServeDatastoreClient {
           await response.body?.cancel();
           throw invalidReply("head-base", "a gzipped body");
         }
-        return await consume(response.body);
+        return { kind: "read" as const, value: await consume(response.body) };
       },
     );
   }
