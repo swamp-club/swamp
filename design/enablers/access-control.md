@@ -157,18 +157,26 @@ through. The audit event names the principal, the client and that grant.
 }
 ```
 
-- **Resources:** `workflow:` and `workspace:` selectors only, with a wildcard only
-  at the end. Registering or changing a ceiling refuses any other kind, behaviors
-  included, so an integration token cannot run a behavior on any transport. A
-  workflow never names a method, so a ceiling has no `methods`. An entry reaches
-  only its own kind: `workflow:*` never covers a workspace.
-- **Actions:** only `run`, `read`, `approve` and `signal`, and a `workspace:` entry
-  only `read`. `write`, `tag` and `admin` are refused: a `write` ceiling could
-  create a schedule, or a workspace, that outlives the integration. Adding an
-  action later is safe, and removing one is not.
-- **swamp-club parses ceilings too.** It refuses a `workspace:` entry until
-  swamp-club#4879 lands, so until then an app that asks to link with one is
-  refused and no delegation carries it.
+- **Resources:** `workflow:`, `workspace:`, `data:` and behavior selectors, with
+  a wildcard only at the end. A behavior entry may be written `behavior:` or
+  `model:` and is stored, compared and digested as `model:`. Registering or
+  changing a ceiling refuses `vault:` and `access:`. An entry reaches only its
+  own kind: `workflow:*` never covers a workspace, data or a behavior.
+- **Patterns match names, as written.** A `data:` pattern matches a data item's
+  owner name, as a `data:` grant does: the behavior's name, or the workflow's for
+  workflow-scope data. A behavior pattern matches the behavior's name only, never
+  its type, unlike a grant: `model:@acme/*` covers behaviors named `@acme/...`,
+  not instances of an `@acme` type. Patterns are never normalized, so the digest
+  is the bytes as written. A ceiling has no conditions and no `methods`.
+- **Actions:** only `run`, `read`, `approve` and `signal`. A `workspace:` or
+  `data:` entry allows only `read`, a behavior entry only `read` and `run`.
+  `write`, `tag` and `admin` are refused: a `write` ceiling could create a
+  schedule, a workspace or data that outlives the integration. Adding an action
+  later is safe, and removing one is not.
+- **swamp-club parses ceilings too.** An app that asks to link with an entry
+  swamp-club does not accept is refused (`unsupported_ceiling`), and no
+  delegation carries it. swamp-club accepts `data:` and behavior entries from
+  swamp-club#5431, and `workspace:` entries from swamp-club#4879.
 - **Canonical form:** order and duplicates carry no meaning. Actions are sorted and
   deduped, entries with one resource merge, and entries sort by resource, serialized
   as RFC 8785 JSON. The **ceiling digest** is `sha256:` and the lowercase hex of
@@ -196,7 +204,7 @@ ceiling itself, so a ceiling allowing only `run` does not allow approving a gate
 
 **Admin rights are not available.** Rights a person has only because they are an
 admin never pass, since the admin check is decided on `access:*`, which no ceiling
-covers. Only their explicit grants on workflows and workspaces count. A restricted command needs
+covers. Only their explicit grants on what the ceiling names count. A restricted command needs
 that admin check, so `--restricted-commands` keeps a command from every integration
 token, even for an admin person.
 
@@ -215,9 +223,25 @@ Cancelling a parent also cancels its suspended children, on workflows the ceilin
 does not name. To keep cancel away from integration tokens, list `workflow.cancel`
 in `--restricted-commands`.
 
-`read` does not reach a run's data: `data.*` needs a `data` read, which no ceiling
-allows. On a workspace the ceiling names, `read` allows `workspace.get` and lets
+`read` on a workflow does not reach a run's data: that needs a `data:` entry. On
+a workspace the ceiling names, `read` allows `workspace.get` and lets
 `workspace.list` name it; the list names nothing the caller could not get.
+
+| Entry                | Allows, where the person's grants also allow it                                                                                                                       |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `read` on `data:`    | Every read decided as data: `data.get` (contents, any version), `data.versions`, `data.list`, `data.search`, `data.query`, reports, data references in run inputs and evaluate, and, beside `read` on the behavior, an output's contents and logs (`model.output.data`, `model.output.logs`) |
+| `read` on a behavior | `model.get`, `model.search`, method descriptions, validate, evaluate, `model.output.get` and `search`, method history and its logs, usage, and behavior type lookups     |
+| `run` on a behavior  | `model.method.run`, on any method: a ceiling names no method, so it cannot narrow this                                                                               |
+
+A `data:` entry never reaches a vault. A vault request is decided on
+`vault:<name>` as well as on `data:vault` and `data:<name>`, no ceiling can name a
+vault, and that refusal is a deny, so it wins over the data allow. A behavior
+`run` implies no read, and neither entry reaches `model.create`, `model.edit`,
+`model.delete`, a control-plane record (decided as `admin`) or a restricted
+behavior type. A run started through a behavior entry uses the vaults its
+definition names, as any run does (see below), but its inputs may not: a
+`vault.get(...)` in `model.method.run` inputs is refused for an integration or
+delegated caller.
 
 ### Transports
 
@@ -244,8 +268,9 @@ see [Workflow execution context](#workflow-execution-context). A ceiling allowin
   against the principal's grants, not its integration ceiling.
 - **Vault use during a run** has no ceiling, in line with the rule that client
   conditions never narrow a run. That includes an admin person's reach to reserved
-  vaults, if a stored workflow asks for one. Workflow run inputs stay inert, so an
-  integration token cannot name a secret through them.
+  vaults, if a stored workflow asks for one. Workflow run inputs stay inert, and a
+  `vault.get(...)` in behavior run inputs is refused, so an integration token
+  cannot name a secret through them.
 - **A run already started carries on** after its integration is narrowed or revoked,
   including one suspended at a gate. Resuming one by request needs `run` under the
   caller's own ceiling, so someone else can still resume it, held to their own
@@ -629,7 +654,11 @@ ending and audit are the delegation rules above.
   integration under that ID is never taken over. Revoking the integration stops
   the app. Each sign-in asks for the entry's ceiling as the allowlist has it
   now; one wider than the integration's is refused until the operator widens
-  the integration.
+  the integration. An entry's `ceiling` and `default-ceiling` take `workflow:`,
+  `data:` and behavior entries. To let MCP apps read data, add
+  `read=data:<pattern>` there, run `swamp access integration ceiling
+  mcp-<entry>` to widen the integration, and have members sign in again, since
+  a wider ceiling needs their consent.
 - **Changing an entry reaches existing sign-ins.** Every request is held to
   both the sign-in's ceiling and the integration's live one. So when a reload
   narrows an entry's `ceiling` or `default-ceiling`, serve narrows integration
@@ -2621,7 +2650,8 @@ from the AST evaluation parses) and
   the expression stays an author's capability: a writer, holding `write` on the
   behavior or workflow, may use any vault secret in what they author. Unlike
   env, a `vault.get(...)` expression is also allowed in method run inputs to any
-  caller, since run-only callers such as CI tokens pass secrets that way; the
+  caller except an integration or delegated one, since run-only callers such as
+  CI tokens pass secrets that way; the
   value reaches the method and is masked in output. So without vault grants,
   `write` on workflows or behaviors, and `run` on a behavior whose method can
   surface its inputs, include access to the repo's vault secrets. To bound a

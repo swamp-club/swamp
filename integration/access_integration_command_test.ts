@@ -149,11 +149,19 @@ Deno.test("access integration register: refuses a bad ceiling or id before anyth
     const [args, text] of [
       [["--ceiling", "run"], "<actions>=<selector>"],
       [["--ceiling", "write=workflow:*"], "not allowed"],
-      [["--ceiling", "run=model:*"], "only workflow and workspace resources"],
+      [
+        ["--ceiling", "read=vault:*"],
+        "only workflow, workspace, data and behavior resources",
+      ],
+      [
+        ["--ceiling", "approve=behavior:*"],
+        "a behavior entry can allow only read, run",
+      ],
       [
         ["--ceiling", "run=workspace:*"],
         "a workspace entry can allow only read",
       ],
+      [["--ceiling", "run=data:*"], "a data entry can allow only read"],
     ] as const
   ) {
     await refusal(["register", "app", "--name", "A", ...args], text);

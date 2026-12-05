@@ -30,6 +30,7 @@ import {
   integrationDefinitionName,
 } from "../src/domain/models/access/integration_model.ts";
 import type { AuditEvent } from "../src/domain/serve_audit/audit_event.ts";
+import type { DelegationRecord } from "../src/domain/models/access/delegation_model.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import {
   type AccessCaller,
@@ -38,13 +39,17 @@ import {
 } from "../src/serve/handlers/shared.ts";
 import { decideRunCancel } from "../src/serve/run_cancel_authorization.ts";
 import "../src/domain/models/models.ts";
+import { createVault } from "./serve_run_vault_scope_harness.ts";
 import {
   CALLER,
   createServeCtx,
   errorFrame,
   type Frame,
   grant,
+  saveData,
   saveGatedWorkflow,
+  saveModel,
+  saveOutput,
   saveRun,
   sendRequest,
   type ServeRepo,
@@ -78,11 +83,20 @@ function ctxWith(
   repo: ServeRepo,
   grants: ReturnType<typeof grant>[],
   standing: () => Ceiling | "revoked",
-  options: { restrictedCommands?: string[] } = {},
+  options: { restrictedCommands?: string[]; consented?: Ceiling } = {},
 ): { ctx: ConnectionContext; events: AuditEvent[] } {
   const events: AuditEvent[] = [];
+  const { consented, ...rest } = options;
   const ctx = createServeCtx(repo, grants, {
-    ...options,
+    ...rest,
+    ...(consented
+      ? {
+        delegations: {
+          standingOf: () => ({ kind: "standing", ceiling: consented }),
+          recordOf: (id) => ({ integrationId: id }) as DelegationRecord,
+        },
+      }
+      : {}),
     integrations: {
       standingOf: () => {
         const now = standing();
@@ -296,6 +310,317 @@ Deno.test("ceiling: with the widest ceiling, behavior requests are refused thoug
         type,
       );
     }
+  });
+});
+
+const DATA_READ = grant({
+  actions: ["read"],
+  resource: { kind: "data", pattern: "*" },
+});
+
+const MODEL_READ = grant({
+  actions: ["read"],
+  resource: { kind: "model", pattern: "*" },
+});
+
+Deno.test("ceiling: a data entry lets an integration read only the data it names, and only where grants allow", async () => {
+  await withServeRepo(async (repo) => {
+    const teamA = await saveModel(repo, "team-a-db");
+    const teamB = await saveModel(repo, "team-b-db");
+    await saveData(repo, teamA, "a-rows");
+    await saveData(repo, teamB, "b-rows");
+    const dataCeiling = ceiling({
+      actions: ["read"],
+      resource: "data:team-a-*",
+    });
+    const { ctx } = ctxWith(repo, [DATA_READ, MODEL_READ], () => dataCeiling, {
+      consented: dataCeiling,
+    });
+    const got = await send(ctx, "data.get", {
+      modelIdOrName: "team-a-db",
+      dataName: "a-rows",
+    });
+    assertEquals(errorFrame(got), undefined, JSON.stringify(got));
+    assert(
+      refused(
+        await send(ctx, "data.get", {
+          modelIdOrName: "team-b-db",
+          dataName: "b-rows",
+        }),
+      ),
+    );
+    assert(
+      refused(await send(ctx, "data.list", { modelIdOrName: "team-b-db" })),
+    );
+    for (
+      const [type, payload] of [
+        ["data.list", { modelIdOrName: "team-a-db" }],
+        ["data.search", {}],
+        ["data.query", { predicate: "true" }],
+        ["data.versions", { modelIdOrName: "team-a-db", dataName: "a-rows" }],
+      ] as const
+    ) {
+      const frames = await send(ctx, type, payload);
+      const body = JSON.stringify(frames);
+      assertEquals(errorFrame(frames), undefined, `${type}: ${body}`);
+      assert(body.includes("a-rows"), `${type}: ${body}`);
+      assert(!body.includes("b-rows"), `${type}: ${body}`);
+    }
+    // a data entry reaches no behavior, and grants a ceiling cannot add
+    assert(
+      refused(await send(ctx, "model.get", { modelIdOrName: "team-a-db" })),
+    );
+    assert(
+      refused(
+        await send(ctx, "data.delete", {
+          modelIdOrName: "team-a-db",
+          dataName: "a-rows",
+        }),
+      ),
+    );
+    const ungranted = ctxWith(repo, [MODEL_READ], () => dataCeiling, {
+      consented: dataCeiling,
+    }).ctx;
+    assert(
+      refused(
+        await send(ungranted, "data.get", {
+          modelIdOrName: "team-a-db",
+          dataName: "a-rows",
+        }),
+      ),
+    );
+    const workflowsOnly = ctxWith(
+      repo,
+      [DATA_READ, MODEL_READ],
+      () => ceiling({ actions: ALL, resource: "workflow:*" }),
+    ).ctx;
+    assert(
+      refused(
+        await send(workflowsOnly, "data.get", {
+          modelIdOrName: "team-a-db",
+          dataName: "a-rows",
+        }),
+      ),
+    );
+    assert(refused(await send(workflowsOnly, "data.search", {})));
+  });
+});
+
+Deno.test("ceiling: a data entry reaches reports, output contents only beside a behavior entry, and a consented ceiling without it asks to link again", async () => {
+  await withServeRepo(async (repo) => {
+    const teamA = await saveModel(repo, "team-a-db");
+    await saveData(repo, teamA, "a-rows");
+    const output = await saveOutput(repo, teamA);
+    const dataCeiling = ceiling({
+      actions: ["read"],
+      resource: "data:team-a-*",
+    });
+    const { ctx } = ctxWith(repo, [DATA_READ, MODEL_READ], () => dataCeiling, {
+      consented: dataCeiling,
+    });
+    const reports = await send(ctx, "report.search", {});
+    assertEquals(errorFrame(reports), undefined, JSON.stringify(reports));
+    // output contents need both the behavior and its data
+    const both = ceiling(
+      { actions: ["read"], resource: "data:team-a-*" },
+      { actions: ["read"], resource: "behavior:team-a-*" },
+    );
+    const withBoth = ctxWith(repo, [DATA_READ, MODEL_READ], () => both, {
+      consented: both,
+    }).ctx;
+    for (const kind of ["model.output.data", "model.output.logs"]) {
+      const payload = { outputIdArg: output.id };
+      assert(refused(await send(ctx, kind, payload)), kind);
+      const frames = await send(withBoth, kind, payload);
+      assertEquals(
+        refused(frames),
+        false,
+        `${kind}: ${JSON.stringify(frames)}`,
+      );
+    }
+    // outputs are a behavior read, which this ceiling lacks
+    assert(
+      refused(
+        await send(ctx, "model.output.get", {
+          outputIdOrModelName: output.id,
+        }),
+      ),
+    );
+    const narrower = ctxWith(repo, [DATA_READ, MODEL_READ], () => dataCeiling, {
+      consented: ceiling({ actions: ALL, resource: "workflow:*" }),
+    }).ctx;
+    const linked = await send(narrower, "data.get", {
+      modelIdOrName: "team-a-db",
+      dataName: "a-rows",
+    });
+    assertEquals(
+      errorFrame(linked)?.error?.code,
+      "consent_required",
+      JSON.stringify(linked),
+    );
+  });
+});
+
+Deno.test("ceiling: a data:* entry never reaches a vault, though data grants admit the person directly", async () => {
+  await withServeRepo(async (repo) => {
+    await createVault(repo.repoDir, "prod", "s3cret-value");
+    const everyData = ceiling({ actions: ["read"], resource: "data:*" });
+    const { ctx } = ctxWith(repo, [DATA_READ], () => everyData, {
+      consented: everyData,
+    });
+    for (
+      const [type, payload] of [
+        ["vault.get", { vaultNameOrId: "prod" }],
+        ["vault.describe", { vaultNameOrId: "prod" }],
+        ["vault.list-keys", { vaultName: "prod" }],
+        ["vault.inspect", { vaultName: "prod", key: "password" }],
+        ["vault.read-secret", { vaultName: "prod", secretKey: "password" }],
+        ["vault.audit-trail", { vaultName: "prod" }],
+      ] as const
+    ) {
+      const through = await send(ctx, type, payload);
+      assert(refused(through), `${type}: ${JSON.stringify(through)}`);
+      const direct = await send(ctx, type, payload, "direct:token");
+      assertEquals(
+        errorFrame(direct),
+        undefined,
+        `${type}: ${JSON.stringify(direct)}`,
+      );
+    }
+    const listed = JSON.stringify(await send(ctx, "vault.search", {}));
+    assert(!listed.includes("prod"), listed);
+    const listedDirect = JSON.stringify(
+      await send(ctx, "vault.search", {}, "direct:token"),
+    );
+    assert(listedDirect.includes("prod"), listedDirect);
+  });
+});
+
+const MODEL_RUN = grant({
+  actions: ["read", "run", "write"],
+  resource: { kind: "model", pattern: "*" },
+});
+
+Deno.test("ceiling: a behavior entry reads and runs only the behaviors it names, and never writes or reads their data", async () => {
+  await withServeRepo(async (repo) => {
+    const teamA = await saveModel(repo, "team-a-db");
+    await saveModel(repo, "team-b-db");
+    await saveData(repo, teamA, "a-rows");
+    const output = await saveOutput(repo, teamA);
+    const behaviors = ceiling({
+      actions: ["read", "run"],
+      resource: "behavior:team-a-*",
+    });
+    const { ctx } = ctxWith(repo, [MODEL_RUN, DATA_READ], () => behaviors, {
+      consented: behaviors,
+    });
+    const type = repo.modelType.normalized;
+    for (
+      const [kind, payload] of [
+        ["model.get", { modelIdOrName: "team-a-db" }],
+        ["model.method.describe", {
+          modelIdOrName: "team-a-db",
+          methodName: "noop",
+        }],
+        ["model.output.get", { outputIdOrModelName: output.id }],
+        ["model.method.history.get", { outputIdOrModelName: "team-a-db" }],
+        ["model.validate", { modelIdOrName: "team-a-db" }],
+        ["model.type.describe", { typeArg: type }],
+      ] as const
+    ) {
+      const frames = await send(ctx, kind, payload);
+      assertEquals(
+        errorFrame(frames),
+        undefined,
+        `${kind}: ${JSON.stringify(frames)}`,
+      );
+    }
+    for (
+      const kind of [
+        "model.search",
+        "model.output.search",
+        "model.method.history.search",
+      ]
+    ) {
+      const body = JSON.stringify(await send(ctx, kind, {}));
+      assert(body.includes("team-a-db"), `${kind}: ${body}`);
+      assert(!body.includes("team-b-db"), `${kind}: ${body}`);
+    }
+    const ran = await sendRequest(
+      ctx,
+      {
+        type: "model.method.run",
+        id: crypto.randomUUID(),
+        payload: { modelIdOrName: "team-a-db", methodName: "noop" },
+      },
+      CALLER,
+      { client: CLIENT, awaitRuns: true },
+    );
+    assertEquals(errorFrame(ran), undefined, JSON.stringify(ran));
+    for (
+      const [kind, payload] of [
+        ["model.get", { modelIdOrName: "team-b-db" }],
+        ["model.method.run", {
+          modelIdOrName: "team-b-db",
+          methodName: "noop",
+        }],
+        ["model.delete", { modelIdOrName: "team-a-db" }],
+        ["model.create", { typeArg: type, name: "team-a-new" }],
+        // output contents and logs are data reads, which this ceiling lacks
+        ["model.output.data", { outputIdArg: output.id }],
+        ["model.output.logs", { outputIdArg: output.id }],
+        ["data.get", { modelIdOrName: "team-a-db", dataName: "a-rows" }],
+      ] as const
+    ) {
+      const frames = await send(ctx, kind, payload);
+      assert(refused(frames), `${kind}: ${JSON.stringify(frames)}`);
+    }
+    const readOnly = ceiling({ actions: ["read"], resource: "model:team-a-*" });
+    const reader = ctxWith(repo, [MODEL_RUN], () => readOnly, {
+      consented: readOnly,
+    }).ctx;
+    assert(
+      refused(
+        await send(reader, "model.method.run", {
+          modelIdOrName: "team-a-db",
+          methodName: "noop",
+        }),
+      ),
+    );
+  });
+});
+
+Deno.test("ceiling: a vault expression in behavior run inputs is refused for an integration token", async () => {
+  await withServeRepo(async (repo) => {
+    await saveModel(repo, "team-a-db");
+    const behaviors = ceiling({ actions: ["run"], resource: "model:team-a-*" });
+    const { ctx } = ctxWith(repo, [MODEL_RUN], () => behaviors, {
+      consented: behaviors,
+    });
+    const payload = {
+      modelIdOrName: "team-a-db",
+      methodName: "noop",
+      inputs: { value: "${{ vault.get('prod', 'password') }}" },
+    };
+    const through = await send(ctx, "model.method.run", payload);
+    assertEquals(errorFrame(through)?.error?.code, "unauthorized");
+    assert(
+      JSON.stringify(through).includes("cannot read a vault"),
+      JSON.stringify(through),
+    );
+    const direct = await send(ctx, "model.method.run", payload, "direct:token");
+    assert(
+      !JSON.stringify(direct).includes("cannot read a vault"),
+      JSON.stringify(direct),
+    );
+    const literal = await send(ctx, "model.method.run", {
+      ...payload,
+      literalInputs: true,
+    });
+    assert(
+      !JSON.stringify(literal).includes("cannot read a vault"),
+      JSON.stringify(literal),
+    );
   });
 });
 
