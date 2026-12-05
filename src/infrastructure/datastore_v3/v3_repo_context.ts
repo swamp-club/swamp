@@ -475,7 +475,11 @@ interface RepoContextState {
   readonly follows: Map<string, V3FollowInFlight>;
   followWorkForTesting: ((signal: AbortSignal) => Promise<void>) | undefined;
   copyRefreshForTesting: typeof makeV3CopyCurrent | undefined;
-  teardownTiming: { probeGraceMs: number; releaseBoundMs: number };
+  teardownTiming: {
+    probeGraceMs: number;
+    releaseBoundMs: number;
+    closingCompactionBudgetMs?: number;
+  };
 }
 
 const repoState = processRuntimeSlot<RepoContextState>(() => ({
@@ -841,7 +845,7 @@ export function v3DatastoreFor(
         const use = repoState().replications.get(datastore)?.[0];
         // this handle, not opened's: teardown has emptied it by the closing compaction
         const self = handle;
-        if (use === undefined || self === undefined) return;
+        if (use === undefined || self === undefined) return false;
         await syncAndPublish(
           datastore,
           use,
@@ -849,6 +853,7 @@ export function v3DatastoreFor(
           v3SyncDeadlineMs(),
           signal,
         );
+        return true;
       },
       assertWriterCurrent: () => {
         refuseV3FollowerWrite(config.path);
@@ -2907,7 +2912,13 @@ export const SHUTDOWN_RELEASE_BOUND_MS = 5_000;
 const TOMBSTONED_WALK_BUDGET_MS = 2_000;
 
 export function setV3TeardownTimingForTesting(
-  timing: { probeGraceMs: number; releaseBoundMs: number } | undefined,
+  timing:
+    | {
+      probeGraceMs: number;
+      releaseBoundMs: number;
+      closingCompactionBudgetMs?: number;
+    }
+    | undefined,
 ): void {
   repoState().teardownTiming = timing ?? {
     probeGraceMs: STORAGE_PROBE_GRACE_MS,
@@ -3226,7 +3237,11 @@ export async function closeV3Datastores(
           .debug`Not compacting the v3 datastore at ${handle.datastorePath} at close: its Litestream sidecar is gone`;
       }
       if (blocker !== undefined) continue;
-      await compactQuietly(handle, CLOSING_COMPACTION_BUDGET_MS);
+      await compactQuietly(
+        handle,
+        repoState().teardownTiming.closingCompactionBudgetMs ??
+          CLOSING_COMPACTION_BUDGET_MS,
+      );
     }
   });
   // one sync per datastore confirms every commit this process made,

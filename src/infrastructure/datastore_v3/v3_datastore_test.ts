@@ -40,6 +40,7 @@ import {
   assertThrows,
 } from "@std/assert";
 import { join } from "@std/path";
+import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { WorkflowRunCheckpointer } from "../persistence/workflow_run_checkpointer.ts";
 import { WorkflowRun } from "../../domain/workflows/workflow_run.ts";
@@ -2267,7 +2268,7 @@ async function trackedCheckout(
   dir: string,
   options: {
     readonly replicatedMark?: () => number | undefined;
-    readonly confirmReplicated?: (signal: AbortSignal) => Promise<void>;
+    readonly confirmReplicated?: (signal: AbortSignal) => Promise<boolean>;
     readonly clock?: () => Date;
   } = {},
 ) {
@@ -2666,7 +2667,7 @@ async function skewedCheckout(
   dir: string,
   commits: number,
   replicatedMark?: () => number | undefined,
-  confirmReplicated?: (signal: AbortSignal) => Promise<void>,
+  confirmReplicated?: (signal: AbortSignal) => Promise<boolean>,
 ) {
   let skewMs = 0;
   const checkout = await trackedCheckout(dir, {
@@ -2734,7 +2735,7 @@ Deno.test("openV3Datastore: a compaction the replicated cursor holds back from a
     const env = await skewedCheckout(dir, 5, () => mark, () => {
       confirms++;
       mark = head();
-      return Promise.resolve();
+      return Promise.resolve(true);
     });
     head = env.head;
     await using _ = env.checkout;
@@ -2756,5 +2757,54 @@ Deno.test("openV3Datastore: a replica that cannot confirm holds compaction at it
     await using _ = env.checkout;
     const point = await env.checkout.handle.commitStore.compactionPoint();
     assertEquals(await env.compact(), point);
+  });
+});
+
+Deno.test("openV3Datastore: a held compaction says why at info once per replicated cursor and reason, then only at debug (swamp-club#5375)", async () => {
+  await withTempDir(async (dir) => {
+    let failing = false;
+    const env = await skewedCheckout(
+      dir,
+      5,
+      () => -1,
+      () =>
+        failing
+          ? Promise.reject(new Error("sidecar not answering"))
+          : Promise.resolve(false),
+    );
+    await using _ = env.checkout;
+    const captured: LogRecord[] = [];
+    await configure({
+      sinks: { capture: (record: LogRecord) => captured.push(record) },
+      loggers: [
+        {
+          category: ["datastore", "v3"],
+          lowestLevel: "info",
+          sinks: ["capture"],
+        },
+        { category: ["logtape", "meta"], lowestLevel: "error", sinks: [] },
+      ],
+      reset: true,
+    });
+    try {
+      const held = () =>
+        captured
+          .map((r) => r.message.map((p) => String(p)).join(""))
+          .filter((m) => m.includes("is held at the replicated cursor"));
+      await env.compact();
+      await env.compact();
+      assertEquals(held().length, 1);
+      assertStringIncludes(held()[0], "no replication is held to confirm it");
+      failing = true;
+      await env.compact();
+      await env.compact();
+      assertEquals(held().length, 2);
+      assertStringIncludes(
+        held()[1],
+        "confirming the replica failed: sidecar not answering",
+      );
+    } finally {
+      await reset();
+    }
   });
 });

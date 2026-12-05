@@ -510,7 +510,7 @@ export interface OpenV3DatastoreOptions {
    * syncs the replica and publishes what it confirmed; a compaction the
    * replicated cursor holds back from a due run asks once before it waits
    */
-  readonly confirmReplicated?: (signal: AbortSignal) => Promise<void>;
+  readonly confirmReplicated?: (signal: AbortSignal) => Promise<boolean>;
   /**
    * a serve follower's copy: another node's sidecar replicates the lineage, so
    * the copy keeps SQLite's auto-checkpoint until this node starts one
@@ -1970,21 +1970,30 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     signal: AbortSignal,
     now: Date,
     before?: Date,
-  ): Promise<void> => {
-    if (options.confirmReplicated === undefined) return;
+  ): Promise<string> => {
+    if (options.confirmReplicated === undefined) {
+      return "the replica has not confirmed further";
+    }
     const policy = DEFAULT_COMPACTION_POLICY;
     const candidate = await commitStore.compactionStatus(
       retentionOf(policy, now, before, options.replicatedMark?.()),
     );
-    if (!withheldDue(candidate, policy, before)) return;
+    if (!withheldDue(candidate, policy, before)) {
+      return "the replica has not confirmed further";
+    }
     try {
-      await options.confirmReplicated(signal);
+      return await options.confirmReplicated(signal)
+        ? "the replica has not confirmed further"
+        : "no replication is held to confirm it";
     } catch (error) {
       if (signal.aborted) throw error;
-      logger
-        .debug`Confirming the replica of the v3 datastore at ${options.datastorePath} before compacting failed; compaction holds at the replicated cursor: ${error}`;
+      return `confirming the replica failed: ${
+        error instanceof Error ? error.message : String(error)
+      }`;
     }
   };
+  // said at info once per mark and reason, so an interval's repeats stay quiet
+  let heldSaid: string | undefined;
 
   const compactHeld = async (
     signal: AbortSignal,
@@ -1992,7 +2001,7 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     before?: Date,
     onBatch?: (totals: CompactionProgress) => void,
   ): Promise<HistoryCompactionRun> => {
-    await confirmWithheld(signal, now, before);
+    const holdReason = await confirmWithheld(signal, now, before);
     const policy = DEFAULT_COMPACTION_POLICY;
     // read once: the mark only grows, so a run folding toward it stays safe
     const replicated = options.replicatedMark?.();
@@ -2000,15 +2009,19 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
       retentionOf(policy, now, before, replicated),
     );
     const through = compactionTarget(candidate, policy, before);
-    if (candidate.withheld !== undefined) {
+    if (withheldDue(candidate, policy, before)) {
       const head = commitStore.highWaterMark().cursor;
-      if (withheldDue(candidate, policy, before)) {
+      const said = `${replicated}\0${holdReason}`;
+      if (said !== heldSaid) {
+        heldSaid = said;
         logger
-          .info`Compacting the v3 datastore at ${options.datastorePath} is held at the replicated cursor ${replicated} (head ${head}); the rest folds once the replica confirms it`;
+          .info`Compacting the v3 datastore at ${options.datastorePath} is held at the replicated cursor ${replicated} (head ${head}) because ${holdReason}; the rest folds once the replica confirms it`;
       } else {
         logger
-          .debug`Compacting the v3 datastore at ${options.datastorePath} is held at the replicated cursor ${replicated} (head ${head})`;
+          .debug`Compacting the v3 datastore at ${options.datastorePath} is still held at the replicated cursor ${replicated} (head ${head}) because ${holdReason}`;
       }
+    } else {
+      heldSaid = undefined;
     }
     if (through === undefined) return notDueRun(candidate, policy, before);
     const fence = options.writerFence?.();

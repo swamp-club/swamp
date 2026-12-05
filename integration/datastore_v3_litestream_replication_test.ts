@@ -59,7 +59,10 @@ import {
   ensureV3CopyCurrent,
   holdV3Writer,
   reportedV3Failure,
+  setV3TeardownTimingForTesting,
   startV3ReplicationUpkeep,
+  STORAGE_PROBE_GRACE_MS,
+  UNREACHABLE_RELEASE_BOUND_MS,
   v3CommandCommits,
   v3DatastoreFor,
 } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
@@ -1058,11 +1061,22 @@ Deno.test({
     "v3 replication: a command's closing compaction confirms the replica it has not yet published to, then folds what is due (swamp-club#5375)",
   ignore,
   async fn() {
-    await withReplicationEnv(async (env) => {
-      // the default policy keeps the newest 2,500 and folds at least 500
-      await writeCommand(env, 3_001);
-      const local = commitCount((await env.paths()).commitsDb);
-      assert(local < 3_001, `nothing was compacted: ${local} commits stored`);
-    }, { timings: LONG_IDLE });
+    // the confirm's sync and the fold share the closing budget, which a
+    // loaded host can spend on the sync alone
+    setV3TeardownTimingForTesting({
+      probeGraceMs: STORAGE_PROBE_GRACE_MS,
+      releaseBoundMs: UNREACHABLE_RELEASE_BOUND_MS,
+      closingCompactionBudgetMs: 60_000,
+    });
+    try {
+      await withReplicationEnv(async (env) => {
+        // the default policy keeps the newest 2,500 and folds at least 500
+        await writeCommand(env, 3_001);
+        const local = commitCount((await env.paths()).commitsDb);
+        assert(local < 3_001, `nothing was compacted: ${local} commits stored`);
+      }, { timings: LONG_IDLE });
+    } finally {
+      setV3TeardownTimingForTesting(undefined);
+    }
   },
 });

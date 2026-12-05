@@ -5405,9 +5405,15 @@ production compacted until the opt-in wired it into the writer
      opened for: teardown has emptied the open handles by then), then compacts
      what the replica confirmed. A due compaction at teardown therefore costs
      one sync more than the closing sync, up to the sync deadline; an ordinary
-     close pays nothing. A replica that cannot
-     confirm holds compaction at its mark and fails nothing; that logs at info
-     only when the hold withheld a due run. The serve read path's
+     close pays nothing. A held run says why at info, once per cursor and
+     reason: no replication is held, the confirm failed, or the replica has
+     not confirmed further. The mark is the process's `publishedMarks`, which
+     only grows and is not reset when a restore or a lineage move replaces the
+     copy. The cap relies on a restored copy's lineage holding every cursor
+     this process published, as serve's read bound already does; resetting
+     the mark on a restore would also move that bound, and is left open. A
+     replica that cannot confirm holds compaction at its mark and fails
+     nothing. The serve read path's
      `#partitionHeadShown` relies on the same rule: anything compacted was
      replicated.
    - `compactHistory(through)` runs on the single writer (solo, or the serve
@@ -5516,8 +5522,10 @@ it run before the next batch. A batch ends its turn on a time budget
   batch for 0.7 s. Past half the budget no further rebuild starts, and the
   batch keeps only the rows before the first partition left without its
   snapshot. The first rebuild always runs, so every batch folds;
-- the fold ends after the slice that spends the budget. The next batch finds
-  those partitions' snapshots already current and rebuilds none of them.
+- the fold ends after the slice that spends the budget. That slice prunes
+  compacted txnIds and removed base rows as a batch's last slice does, so a
+  run its own budget stops still prunes. The next batch finds those
+  partitions' snapshots already current and rebuilds none of them.
 
 One partition's rebuild is the floor: it is not split. `onBatch` progress
 carries the batch's `lastBatch` (duration, rows folded, rebuilds, rows carried

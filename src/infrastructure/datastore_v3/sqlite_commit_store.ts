@@ -3691,6 +3691,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     // smaller batch would.
     let expected = point;
     let next = 0;
+    let cut = false;
     this.#base.begin(now);
     while (next < rows.length) {
       if (next > 0) await turn();
@@ -3725,7 +3726,10 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
         }
         this.#base.setPoint(rows[next - 1]);
         totals.released += this.#base.finish(now - retention);
-        if (next === rows.length) {
+        // the batch's last slice prunes, a cut one too, so a run every batch of
+        // which the budget cuts still prunes
+        cut = next < rows.length && spent("fold") >= budgetMs;
+        if (next === rows.length || cut) {
           if (pruneTxnsBefore !== undefined) {
             totals.prunedTxns += this.#base.pruneTxns(pruneTxnsBefore);
           }
@@ -3745,7 +3749,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
       totals.compacted += next - from;
       expected = rows[next - 1].cursor;
       // left as a smaller batch would leave it; the next batch rebuilds none of it
-      if (next < rows.length && spent("fold") >= budgetMs) break;
+      if (cut) break;
     }
     for (let i = 0; i < next; i++) {
       totals.partitions.add(

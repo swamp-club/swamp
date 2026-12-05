@@ -2633,6 +2633,35 @@ Deno.test("SqliteCommitStore.compactHistory: the snapshots a batch writes count 
   });
 });
 
+Deno.test("SqliteCommitStore.compactHistory: a run its budget stops while the fold budget cuts every batch still prunes compacted txnIds (swamp-club#5375)", async () => {
+  await withStore(async (store, path) => {
+    await interleavedHistory(store);
+    // two looks at the run budget: the first and second batches' starts
+    await assertRejects(() =>
+      store.compactHistory(6, {
+        batchBudgetMs: 100,
+        sliceMs: 0,
+        batchElapsedMs: (phase) => phase === "fold" ? 100 : 0,
+        signal: budgetOf(2),
+        pruneTxnsBefore: new Date(Date.now() + 60_000),
+      })
+    );
+    assertEquals((await store.history()).compactedThrough, 2);
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      // all but the compaction point's own commit's
+      assertEquals(
+        (db.prepare("SELECT COUNT(*) AS n FROM compacted_txns").get() as {
+          n: number;
+        }).n,
+        1,
+      );
+    } finally {
+      db.close();
+    }
+  });
+});
+
 Deno.test("SqliteCommitStore.compactHistory: refuses a negative batch budget", async () => {
   await withStore(async (store) => {
     await interleavedHistory(store);
