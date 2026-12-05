@@ -70,6 +70,7 @@ Deno.test("serve mcp rules: only a tool that sends a write is marked as writing"
   const writers = MCP_TOOLS.filter((t) => !t.annotations.readOnlyHint)
     .map((t) => t.name).sort();
   assertEquals(writers, [
+    "behavior_run",
     "workflow_approve",
     "workflow_cancel",
     "workflow_reject",

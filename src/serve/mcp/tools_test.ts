@@ -23,7 +23,10 @@ import type { HttpCaller } from "../http_caller_auth.ts";
 import {
   cutContent,
   DATA_REPLY_MAX_BYTES,
+  HIDDEN_BEHAVIOR_TEXT,
   HIDDEN_DATA_TEXT,
+  HIDDEN_LATEST_RUN_TEXT,
+  HIDDEN_METHOD_RUN_TEXT,
   HIDDEN_RUN_TEXT,
   keptLines,
   LOG_MAX_BYTES,
@@ -68,8 +71,8 @@ function depsAnswering(
   };
 }
 
-Deno.test("MCP_TOOLS: seventeen tools with valid names, and only workflow_* tools write", () => {
-  assertEquals(MCP_TOOLS.length, 17);
+Deno.test("MCP_TOOLS: twenty-three tools with valid names, and only the run and decision tools write", () => {
+  assertEquals(MCP_TOOLS.length, 23);
   for (const t of MCP_TOOLS) {
     assertEquals(/^[A-Za-z0-9_.-]{1,128}$/.test(t.name), true);
     assertEquals(t.annotations.openWorldHint, false);
@@ -79,6 +82,7 @@ Deno.test("MCP_TOOLS: seventeen tools with valid names, and only workflow_* tool
     MCP_TOOLS.filter((t) => !t.annotations.readOnlyHint).map((t) => t.name)
       .sort(),
     [
+      "behavior_run",
       "workflow_approve",
       "workflow_cancel",
       "workflow_reject",
@@ -796,4 +800,351 @@ Deno.test("data_search and data_query: a caller with no data read is told so wit
     server.content[0].text,
     "internal_error: The server could not answer; its log has the cause.",
   );
+});
+
+function depsRouting(
+  replies: Partial<Record<McpRequestType, ServeReply>>,
+  extra: Partial<McpToolDeps> = {},
+): McpToolDeps & {
+  sent: { type: McpRequestType; payload: Record<string, unknown> }[];
+} {
+  const sent: { type: McpRequestType; payload: Record<string, unknown> }[] = [];
+  return {
+    sent,
+    dispatch: (_caller, type, payload) => {
+      sent.push({ type, payload });
+      return Promise.resolve(
+        replies[type] ?? { ok: false, code: "not_found", message: "none" },
+      );
+    },
+    health: () => Promise.resolve({ activeRuns: [] }),
+    ...extra,
+  };
+}
+
+Deno.test("behavior_search: pages serve's full list itself", async () => {
+  const results = Array.from({ length: 5 }, (_, i) => ({ name: `b${i}` }));
+  const deps = depsAnswering({
+    ok: true,
+    payload: { data: { query: "", results } },
+  });
+  const result = await tool("behavior_search").run(
+    { query: "b", limit: 2, offset: 1 },
+    CALLER,
+    deps,
+  );
+  assertEquals(deps.sent, [{ type: "model.search", payload: { query: "b" } }]);
+  assertEquals(result.structuredContent, {
+    results: [{ name: "b1" }, { name: "b2" }],
+    total: 5,
+  });
+});
+
+Deno.test("behavior_type_search: filters by query in the tool, since serve answers every type", async () => {
+  const deps = depsAnswering({
+    ok: true,
+    payload: {
+      data: {
+        query: "",
+        results: [
+          { raw: "@a/http", normalized: "@a/http" },
+          { raw: "@a/shell", normalized: "@a/shell" },
+        ],
+      },
+    },
+  });
+  const result = await tool("behavior_type_search").run(
+    { query: "HTTP" },
+    CALLER,
+    deps,
+  );
+  assertEquals(deps.sent[0].payload, {});
+  assertEquals(result.structuredContent?.results, [{
+    raw: "@a/http",
+    normalized: "@a/http",
+  }]);
+});
+
+Deno.test("behavior_get: a refused behavior reads the same as a missing one", async () => {
+  for (const code of ["unauthorized", "not_found", "access_not_configured"]) {
+    const result = await tool("behavior_get").run(
+      { behavior: "secret" },
+      CALLER,
+      depsAnswering({ ok: false, code, message: "model:secret denied" }),
+    );
+    assertEquals(result.content[0].text, HIDDEN_BEHAVIOR_TEXT, code);
+  }
+  const deps = depsAnswering({
+    ok: true,
+    payload: { data: { name: "deploy", methods: [{ name: "rollout" }] } },
+  });
+  const got = await tool("behavior_get").run(
+    { behavior: "deploy" },
+    CALLER,
+    deps,
+  );
+  assertEquals(deps.sent[0], {
+    type: "model.get",
+    payload: { modelIdOrName: "deploy" },
+  });
+  assertEquals(got.structuredContent?.methods, [{ name: "rollout" }]);
+});
+
+Deno.test("behavior_run: sends literal inputs and answers the run id with what it ran", async () => {
+  const runId = crypto.randomUUID();
+  const deps = depsAnswering({ ok: true, payload: { runId } });
+  const result = await tool("behavior_run").run(
+    { behavior: "deploy", method: "rollout", inputs: { v: "${{ x }}" } },
+    CALLER,
+    deps,
+  );
+  assertEquals(deps.sent, [{
+    type: "model.method.run",
+    payload: {
+      modelIdOrName: "deploy",
+      methodName: "rollout",
+      inputs: { v: "${{ x }}" },
+      literalInputs: true,
+    },
+  }]);
+  assertEquals(result.structuredContent, {
+    runId,
+    behavior: "deploy",
+    method: "rollout",
+  });
+});
+
+Deno.test("behavior_run: past the deadline says to read the latest run before retrying", async () => {
+  const result = await tool("behavior_run").run(
+    { behavior: "deploy", method: "rollout" },
+    CALLER,
+    depsAnswering({ ok: false, code: "still_working", message: "" }),
+  );
+  assertStringIncludes(result.content[0].text, "behavior_run_get");
+  assertStringIncludes(result.content[0].text, "deploy");
+});
+
+Deno.test("behavior_run: inputs over the action body limit are refused before serve is asked", async () => {
+  const deps = depsAnswering({ ok: true, payload: {} });
+  const result = await tool("behavior_run").run(
+    {
+      behavior: "deploy",
+      method: "rollout",
+      inputs: { big: "x".repeat(200 * 1024) },
+    },
+    CALLER,
+    deps,
+  );
+  assertEquals(result.isError, true);
+  assertEquals(deps.sent.length, 0);
+});
+
+Deno.test("behavior_run_get: reads the output by run id, or the behavior's latest", async () => {
+  const runId = crypto.randomUUID();
+  const deps = depsRouting({
+    "model.output.get": {
+      ok: true,
+      payload: { data: { id: runId, status: "succeeded" } },
+    },
+  });
+  const byRun = await tool("behavior_run_get").run({ runId }, CALLER, deps);
+  assertEquals(byRun.structuredContent, { id: runId, status: "succeeded" });
+  await tool("behavior_run_get").run({ behavior: "deploy" }, CALLER, deps);
+  assertEquals(deps.sent.map((s) => s.payload.outputIdOrModelName), [
+    runId,
+    "deploy",
+  ]);
+  const neither = await tool("behavior_run_get").run({}, CALLER, deps);
+  assertEquals(neither.isError, true);
+});
+
+Deno.test("behavior_run_get: a run still going answers running from serve's active runs", async () => {
+  const runId = crypto.randomUUID();
+  const deps = depsRouting({}, {
+    health: () =>
+      Promise.resolve({
+        activeRuns: [{ runId, kind: "method-run", resourceName: "deploy" }],
+      }),
+  });
+  const result = await tool("behavior_run_get").run({ runId }, CALLER, deps);
+  assertEquals(result.structuredContent, {
+    id: runId,
+    modelName: "deploy",
+    status: "running",
+  });
+});
+
+Deno.test("behavior_run_get: by behavior, a run still going answers before the last finished one", async () => {
+  const older = crypto.randomUUID();
+  const newer = crypto.randomUUID();
+  const deps = depsRouting({
+    "model.output.get": {
+      ok: true,
+      payload: { data: { id: crypto.randomUUID(), status: "succeeded" } },
+    },
+  }, {
+    health: () =>
+      Promise.resolve({
+        activeRuns: [
+          {
+            runId: older,
+            kind: "method-run",
+            resourceName: "deploy",
+            durationMs: 9000,
+          },
+          {
+            runId: newer,
+            kind: "method-run",
+            resourceName: "deploy",
+            durationMs: 1000,
+          },
+          {
+            runId: crypto.randomUUID(),
+            kind: "method-run",
+            resourceName: "other",
+            durationMs: 10,
+          },
+        ],
+      }),
+  });
+  const result = await tool("behavior_run_get").run(
+    { behavior: "deploy" },
+    CALLER,
+    deps,
+  );
+  assertEquals(result.structuredContent, {
+    id: newer,
+    modelName: "deploy",
+    status: "running",
+  });
+  assertEquals(deps.sent, []);
+});
+
+Deno.test("behavior_run_get: by behavior id, a run still going is found by the behavior's name", async () => {
+  const runId = crypto.randomUUID();
+  const behaviorId = crypto.randomUUID();
+  const deps = depsRouting({
+    "model.get": {
+      ok: true,
+      payload: { data: { id: behaviorId, name: "deploy" } },
+    },
+  }, {
+    health: () =>
+      Promise.resolve({
+        activeRuns: [{
+          runId,
+          kind: "method-run",
+          resourceName: "deploy",
+          durationMs: 5,
+        }],
+      }),
+  });
+  const result = await tool("behavior_run_get").run(
+    { behavior: behaviorId },
+    CALLER,
+    deps,
+  );
+  assertEquals(result.structuredContent, {
+    id: runId,
+    modelName: "deploy",
+    status: "running",
+  });
+  assertEquals(deps.sent, [{
+    type: "model.get",
+    payload: { modelIdOrName: behaviorId },
+  }]);
+});
+
+Deno.test("behavior_run_get: by behavior, a missing, refused or never-run behavior reads the same", async () => {
+  for (const code of ["not_found", "unauthorized", "forbidden"]) {
+    const result = await tool("behavior_run_get").run(
+      { behavior: "deploy" },
+      CALLER,
+      depsRouting({
+        "model.output.get": { ok: false, code, message: "x" },
+      }),
+    );
+    assertEquals(result.content[0].text, HIDDEN_LATEST_RUN_TEXT, code);
+  }
+});
+
+Deno.test("behavior_run_get: a missing and a refused run read the same, and say run alone is not enough", async () => {
+  for (const code of ["not_found", "unauthorized"]) {
+    const result = await tool("behavior_run_get").run(
+      { runId: crypto.randomUUID() },
+      CALLER,
+      depsRouting({
+        "model.output.get": { ok: false, code, message: "x" },
+      }),
+    );
+    assertEquals(result.content[0].text, HIDDEN_METHOD_RUN_TEXT, code);
+  }
+});
+
+Deno.test("behavior_run_logs: answers the run log's last lines, without its server path", async () => {
+  const runId = crypto.randomUUID();
+  const deps = depsRouting({
+    "model.method.history.logs": {
+      ok: true,
+      payload: {
+        data: { type: "log", log: { lines: ["a", "b"], path: "/srv/x.log" } },
+      },
+    },
+  });
+  const result = await tool("behavior_run_logs").run(
+    { runId, tail: 5 },
+    CALLER,
+    deps,
+  );
+  assertEquals(deps.sent, [{
+    type: "model.method.history.logs",
+    payload: { outputIdOrModelName: runId, tail: 5 },
+  }]);
+  assertEquals(result.structuredContent, {
+    runId,
+    lines: ["a", "b"],
+    truncated: false,
+  });
+});
+
+Deno.test("behavior_run_logs: a run with no log file answers no lines", async () => {
+  const runId = crypto.randomUUID();
+  const result = await tool("behavior_run_logs").run(
+    { runId },
+    CALLER,
+    depsRouting({
+      "model.method.history.logs": {
+        ok: true,
+        payload: { data: { type: "no_log_file", info: { outputId: runId } } },
+      },
+    }),
+  );
+  assertEquals(result.structuredContent?.lines, []);
+});
+
+Deno.test("behavior_run_logs: a run the token may not read stays hidden, and a running one says so", async () => {
+  const runId = crypto.randomUUID();
+  const hidden = await tool("behavior_run_logs").run(
+    { runId },
+    CALLER,
+    depsRouting({
+      "model.method.history.logs": {
+        ok: false,
+        code: "unauthorized",
+        message: "x",
+      },
+    }),
+  );
+  assertEquals(hidden.content[0].text, HIDDEN_METHOD_RUN_TEXT);
+  const running = await tool("behavior_run_logs").run(
+    { runId },
+    CALLER,
+    depsRouting({}, {
+      health: () =>
+        Promise.resolve({
+          activeRuns: [{ runId, kind: "method-run", resourceName: "deploy" }],
+        }),
+    }),
+  );
+  assertStringIncludes(running.content[0].text, "run_running");
 });

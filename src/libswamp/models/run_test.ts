@@ -400,6 +400,25 @@ Deno.test("modelMethodRun happy path yields model_resolved, evaluating, executin
   }
 });
 
+Deno.test("modelMethodRun: a given outputId becomes the run's output id", async () => {
+  const outputId = crypto.randomUUID();
+  const events = await collect(
+    modelMethodRun(
+      createLibSwampContext(),
+      createTestDeps(
+        createTestDefinition("test-model", "run"),
+        createTestModelDef("run"),
+      ),
+      { ...createTestInput("test-model", "run"), outputId },
+    ),
+  );
+  const completed = events.find((e) => e.kind === "completed");
+  assertEquals(completed?.kind, "completed");
+  if (completed?.kind === "completed") {
+    assertEquals(completed.run.outputId, outputId);
+  }
+});
+
 Deno.test("modelMethodRun: blocked execution and finalization remain visible until stream cleanup", async () => {
   const entered = Promise.withResolvers<string>();
   const release = Promise.withResolvers<void>();

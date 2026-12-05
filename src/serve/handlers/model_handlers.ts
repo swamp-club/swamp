@@ -1537,6 +1537,7 @@ export async function handleModelMethodRun(
                       literalInputs: payload.literalInputs === true,
                       dataInputPaths,
                       lastEvaluated: payload.lastEvaluated ?? false,
+                      outputId: runId,
                       runtimeTags: payload.runtimeTags,
                       typeArg: payload.typeArg,
                       definitionName: payload.definitionName,

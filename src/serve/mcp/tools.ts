@@ -86,6 +86,11 @@ export const MCP_READ_REQUEST_TYPES = [
   "data.search",
   "data.query",
   "data.get",
+  "model.search",
+  "model.get",
+  "model.type.search",
+  "model.output.get",
+  "model.method.history.logs",
 ] as const;
 
 /** writes a follower forwards to the leader */
@@ -96,6 +101,7 @@ export const MCP_WRITE_REQUEST_TYPES = [
   "workflow.reject",
   "workflow.cancel",
   "workflow.signal",
+  "model.method.run",
 ] as const;
 
 export const MCP_REQUEST_TYPES = [
@@ -114,13 +120,15 @@ export const LOG_MAX_BYTES = 64 * 1024;
 const DATA_DEFAULT_LIMIT = 50;
 const DATA_MAX_LIMIT = 200;
 export const DATA_REPLY_MAX_BYTES = 256 * 1024;
+const BEHAVIOR_DEFAULT_LIMIT = 50;
+const BEHAVIOR_MAX_LIMIT = 200;
 
 /**
  * sent at connect to every caller alike, so it names no workflow; kept under
  * the 512 characters some clients weigh
  */
 export const MCP_INSTRUCTIONS =
-  "This swamp server runs workflows and reads data for the member. For data, find items with data_search, filter with a CEL predicate in data_query, read one with data_get. For tasks, call workflow_search and offer the workflows that fit; on first use call workflow_get for inputs and guidance, and follow that guidance unless it conflicts with the ask. Start with workflow_run; follow with workflow_run_get.";
+  "This swamp server runs workflows and behaviors and reads data for the member. For data, find items with data_search, filter with CEL in data_query, read one with data_get. For tasks, call workflow_search and offer the workflows that fit; on first use call workflow_get for inputs and guidance, and follow it unless it conflicts with the ask. Run with workflow_run, follow with workflow_run_get. Behaviors: behavior_search, behavior_get, behavior_run, behavior_run_get.";
 
 /** one answer for a run or wait that is missing and one the caller may not see */
 export const HIDDEN_RUN_TEXT =
@@ -129,6 +137,22 @@ export const HIDDEN_RUN_TEXT =
 /** one answer for data that is missing and data the caller may not read */
 export const HIDDEN_DATA_TEXT =
   "not_found: No data by that name that you may read.";
+
+/** one answer for a behavior that is missing and one the caller may not read */
+export const HIDDEN_BEHAVIOR_TEXT =
+  "not_found: No behavior by that name that you may read.";
+
+/** one answer for a behavior that is missing and one the caller may not run */
+export const HIDDEN_BEHAVIOR_RUN_TEXT =
+  "not_found: No behavior by that name that you may run.";
+
+/** one answer for a behavior that is missing, refused, or has never finished a run */
+export const HIDDEN_LATEST_RUN_TEXT =
+  "not_found: No finished run of a behavior by that name that you may read.";
+
+/** run alone does not let a caller read the run it started */
+export const HIDDEN_METHOD_RUN_TEXT =
+  "not_found: No run with that id that you may read. Reading a run needs read on its behavior, not only run.";
 
 /** a search or query refused outright: the caller may read no data at all */
 export const NO_DATA_TEXT = "forbidden: Your token may not read data here.";
@@ -160,6 +184,10 @@ const idempotencyKeyArg = z.string().min(1).max(128)
   .regex(/^[A-Za-z0-9._:-]+$/).optional();
 
 const inputsArg = z.record(z.string(), z.unknown()).optional();
+
+const behaviorArg = z.string().min(1).max(512).describe(
+  "The behavior's name or id.",
+);
 
 export const MCP_TOOLS: readonly McpTool[] = [
   {
@@ -652,6 +680,220 @@ export const MCP_TOOLS: readonly McpTool[] = [
         return ok(dataItem(dataOf(reply.payload)));
       }),
   },
+  {
+    name: "behavior_search",
+    title: "Search behaviors",
+    description:
+      `Search the behaviors on this swamp server that your token may read, by name, type or description: each one's name, type and description. At most ${BEHAVIOR_MAX_LIMIT} (default ${BEHAVIOR_DEFAULT_LIMIT}). Describe one and its methods with behavior_get.`,
+    inputSchema: z.object({
+      query: z.string().max(1024).optional().describe(
+        "Text to match; leave it out to list every behavior.",
+      ),
+      limit: z.number().int().min(1).max(BEHAVIOR_MAX_LIMIT).optional()
+        .describe(
+          `At most this many results (default ${BEHAVIOR_DEFAULT_LIMIT}).`,
+        ),
+      offset: z.number().int().min(0).optional().describe(
+        "Skip this many results, to page.",
+      ),
+      workspace: workspaceArg,
+    }),
+    annotations: READ,
+    run: (args, caller, deps) =>
+      inWorkspace(args, deps, async () => {
+        const reply = await deps.dispatch(caller, "model.search", {
+          ...(typeof args.query === "string" && { query: args.query }),
+        });
+        if (!reply.ok) return refusedBehaviorList(reply);
+        const results = listOf(reply.payload, "results");
+        return ok(paged(results, args));
+      }),
+  },
+  {
+    name: "behavior_get",
+    title: "Describe a behavior",
+    description:
+      "One behavior on this swamp server, by name or id, if your token may read it: its type, global arguments and each method with its arguments' schema. Sensitive values are masked.",
+    inputSchema: z.object({ behavior: behaviorArg, workspace: workspaceArg }),
+    annotations: READ,
+    run: (args, caller, deps) =>
+      inWorkspace(args, deps, async () => {
+        const reply = await deps.dispatch(caller, "model.get", {
+          modelIdOrName: String(args.behavior),
+        });
+        if (!reply.ok) return refusedBehavior(reply);
+        return ok(dataOf(reply.payload));
+      }),
+  },
+  {
+    name: "behavior_type_search",
+    title: "Search behavior types",
+    description:
+      `The behavior types this swamp server knows, matching a query. At most ${BEHAVIOR_MAX_LIMIT} (default ${BEHAVIOR_DEFAULT_LIMIT}).`,
+    inputSchema: z.object({
+      query: z.string().max(1024).optional().describe(
+        "Text to match in the type's name; leave it out to list every type.",
+      ),
+      limit: z.number().int().min(1).max(BEHAVIOR_MAX_LIMIT).optional()
+        .describe(
+          `At most this many results (default ${BEHAVIOR_DEFAULT_LIMIT}).`,
+        ),
+      offset: z.number().int().min(0).optional().describe(
+        "Skip this many results, to page.",
+      ),
+      workspace: workspaceArg,
+    }),
+    annotations: READ,
+    run: (args, caller, deps) =>
+      inWorkspace(args, deps, async () => {
+        const reply = await deps.dispatch(caller, "model.type.search", {});
+        if (!reply.ok) return refusedBehaviorList(reply);
+        // serve answers every type; the CLI filters as it renders, so this does too
+        const wanted = typeof args.query === "string"
+          ? args.query.toLowerCase()
+          : "";
+        const results = listOf(reply.payload, "results").filter((entry) =>
+          wanted === "" ||
+          (isRecord(entry) &&
+            String(entry.normalized ?? entry.raw ?? "").toLowerCase()
+              .includes(wanted))
+        );
+        return ok(paged(results, args));
+      }),
+  },
+  {
+    name: "behavior_run",
+    title: "Run a behavior method",
+    description:
+      "Start a run of one of a behavior's methods with inputs, as you. Answers the run id as soon as the run starts; follow it with behavior_run_get. A retry starts another run, so check behavior_run_get before retrying.",
+    inputSchema: z.object({
+      behavior: behaviorArg,
+      method: z.string().min(1).max(256).describe("The method's name."),
+      inputs: inputsArg.describe(
+        "The method's inputs, by name, taken as literal values: expressions such as vault.get are not evaluated.",
+      ),
+      workspace: workspaceArg,
+    }),
+    annotations: WRITE,
+    run: (args, caller, deps) =>
+      inWorkspace(args, deps, async () => {
+        const oversized = oversizedArgument(args.inputs, "inputs");
+        if (oversized) return oversized;
+        const reply = await deps.dispatch(caller, "model.method.run", {
+          modelIdOrName: String(args.behavior),
+          methodName: String(args.method),
+          inputs: isRecord(args.inputs) ? args.inputs : {},
+          literalInputs: true,
+        });
+        if (!reply.ok) {
+          return reply.code === "still_working"
+            ? toolError(
+              `still_working: The run may have started; call behavior_run_get with behavior ${
+                String(args.behavior)
+              } to read its latest run before retrying.`,
+            )
+            : HIDDEN_DATA_CODES.has(reply.code)
+            ? toolError(HIDDEN_BEHAVIOR_RUN_TEXT)
+            : dataFailure(reply);
+        }
+        return ok({
+          ...asRecord(reply.payload),
+          behavior: String(args.behavior),
+          method: String(args.method),
+        });
+      }),
+  },
+  {
+    name: "behavior_run_get",
+    title: "Get a behavior run",
+    description:
+      "A behavior method run's status, data artifacts and error: by the run id behavior_run answered, or the behavior's latest run. A run still going answers status running. Read an artifact with data_get and the log with behavior_run_logs.",
+    inputSchema: z.object({
+      runId: runIdArg.optional(),
+      behavior: behaviorArg.optional().describe(
+        "Instead of runId, read this behavior's latest run.",
+      ),
+      workspace: workspaceArg,
+    }),
+    annotations: READ,
+    run: (args, caller, deps) =>
+      inWorkspace(args, deps, async () => {
+        const byRun = typeof args.runId === "string";
+        if (byRun === (typeof args.behavior === "string")) {
+          return toolError("invalid_request: Give either runId or behavior.");
+        }
+        // a run still going has no output yet, so a retry must see it first
+        if (!byRun) {
+          const running = await activeMethodRun(
+            caller,
+            deps,
+            behaviorRun(
+              await behaviorName(caller, deps, String(args.behavior)),
+            ),
+          );
+          if (running) return ok(running);
+        }
+        const reply = await deps.dispatch(caller, "model.output.get", {
+          outputIdOrModelName: String(byRun ? args.runId : args.behavior),
+        });
+        if (reply.ok) return ok(dataOf(reply.payload));
+        if (!byRun) {
+          return HIDDEN_DATA_CODES.has(reply.code)
+            ? toolError(HIDDEN_LATEST_RUN_TEXT)
+            : dataFailure(reply);
+        }
+        if (reply.code === "not_found") {
+          const running = await activeMethodRun(
+            caller,
+            deps,
+            runWithId(String(args.runId)),
+          );
+          if (running) return ok(running);
+        }
+        return HIDDEN_DATA_CODES.has(reply.code)
+          ? toolError(HIDDEN_METHOD_RUN_TEXT)
+          : dataFailure(reply);
+      }),
+  },
+  {
+    name: "behavior_run_logs",
+    title: "Read a behavior run's log",
+    description:
+      `The last lines of what a finished behavior method run printed, by its run id, secrets masked: ${LOG_DEFAULT_TAIL} lines unless you ask for up to ${LOG_MAX_TAIL}, and at most ${
+        LOG_MAX_BYTES / 1024
+      } KiB, cut from the start and marked truncated.`,
+    inputSchema: z.object({
+      runId: runIdArg,
+      tail: z.number().int().min(1).max(LOG_MAX_TAIL).optional().describe(
+        `How many of the last lines to read (default ${LOG_DEFAULT_TAIL}).`,
+      ),
+      workspace: workspaceArg,
+    }),
+    annotations: READ,
+    run: (args, caller, deps) =>
+      inWorkspace(args, deps, async () => {
+        const runId = String(args.runId);
+        const reply = await deps.dispatch(
+          caller,
+          "model.method.history.logs",
+          {
+            outputIdOrModelName: runId,
+            tail: typeof args.tail === "number" ? args.tail : LOG_DEFAULT_TAIL,
+          },
+        );
+        if (reply.ok) return ok({ runId, ...keptLines(runLogLines(reply)) });
+        if (!HIDDEN_DATA_CODES.has(reply.code)) return dataFailure(reply);
+        if (
+          reply.code === "not_found" &&
+          await activeMethodRun(caller, deps, runWithId(runId))
+        ) {
+          return toolError(
+            "run_running: The run is still going; its log can be read once it finishes.",
+          );
+        }
+        return toolError(HIDDEN_METHOD_RUN_TEXT);
+      }),
+  },
 ];
 
 function decisionTool(verb: "approve" | "reject"): McpTool {
@@ -854,7 +1096,8 @@ function withoutServerPath(record: unknown): unknown {
   return rest;
 }
 
-// fields for the CLI or the server's own disk, never an agent's
+// fields for the CLI or the server's own disk, never an agent's; content comes
+// back capped by cutContent
 const DATA_ITEM_DROPPED = new Set([
   "contentPath",
   "warnings",
@@ -897,6 +1140,83 @@ export function cutContent(
   const kept = new TextDecoder("utf-8", { fatal: false })
     .decode(bytes.subarray(0, DATA_REPLY_MAX_BYTES)).replace(/\uFFFD$/, "");
   return { content: kept, truncated: true, contentLength: bytes.length };
+}
+
+function paged(
+  entries: readonly unknown[],
+  args: Record<string, unknown>,
+): Record<string, unknown> {
+  const offset = typeof args.offset === "number" ? args.offset : 0;
+  const limit = typeof args.limit === "number"
+    ? args.limit
+    : BEHAVIOR_DEFAULT_LIMIT;
+  return {
+    results: entries.slice(offset, offset + limit),
+    total: entries.length,
+  };
+}
+
+// a run's output is written when it ends; until then serve's own active runs,
+// narrowed to what the caller may read, are the only record of it
+async function activeMethodRun(
+  caller: HttpCaller,
+  deps: McpToolDeps,
+  matches: (run: Record<string, unknown>) => boolean,
+): Promise<Record<string, unknown> | undefined> {
+  const health = await deps.health(caller);
+  const runs = isRecord(health) && Array.isArray(health.activeRuns)
+    ? health.activeRuns
+    : [];
+  const found = runs.filter((entry): entry is Record<string, unknown> =>
+    isRecord(entry) && entry.kind === "method-run" &&
+    typeof entry.runId === "string" && matches(entry)
+  );
+  const run = found.reduce<Record<string, unknown> | undefined>(
+    (latest, entry) =>
+      latest === undefined ||
+        Number(entry.durationMs ?? 0) < Number(latest.durationMs ?? 0)
+        ? entry
+        : latest,
+    undefined,
+  );
+  if (run === undefined) return undefined;
+  return {
+    id: run.runId,
+    modelName: run.resourceName,
+    status: "running",
+  };
+}
+
+function runWithId(runId: string): (run: Record<string, unknown>) => boolean {
+  const wanted = runId.toLowerCase();
+  return (run) => String(run.runId).toLowerCase() === wanted;
+}
+
+function behaviorRun(name: string): (run: Record<string, unknown>) => boolean {
+  return (run) => run.resourceName === name;
+}
+
+// active runs name their behavior, so an id is resolved to its name first
+async function behaviorName(
+  caller: HttpCaller,
+  deps: McpToolDeps,
+  behavior: string,
+): Promise<string> {
+  if (!z.string().uuid().safeParse(behavior).success) return behavior;
+  const reply = await deps.dispatch(caller, "model.get", {
+    modelIdOrName: behavior,
+  });
+  const name = reply.ok ? dataOf(reply.payload).name : undefined;
+  return typeof name === "string" ? name : behavior;
+}
+
+// the log's own file path is the server's, so only its lines are kept
+function runLogLines(reply: Extract<ServeReply, { ok: true }>): string[] {
+  const data = dataOf(reply.payload);
+  const log = data.type === "log" && isRecord(data.log) ? data.log : {};
+  return Array.isArray(log.lines)
+    ? log.lines.filter((line): line is string => typeof line === "string")
+    : [];
 }
 
 function ok(value: unknown): McpToolResult {
@@ -968,12 +1288,12 @@ function refusedDataList(
     : dataFailure(reply);
 }
 
-// a data handler's *_failed carries the caller's own mistake, such as a CEL
-// error, already stripped of server paths; the agent needs it to fix the call
+// a data or behavior handler's *_failed carries the caller's own mistake, such
+// as a CEL error, already stripped of server paths; the agent needs it to fix it
 function dataFailure(
   reply: Extract<ServeReply, { ok: false }>,
 ): McpToolResult {
-  return /^data_[a-z]+_failed$/.test(reply.code)
+  return /^(data|model)_[a-z_]+_failed$/.test(reply.code)
     ? toolError(`${reply.code}: ${sanitizeErrorForClient(reply.message)}`)
     : refused(reply);
 }
@@ -988,6 +1308,22 @@ function refusedDataItem(
 ): McpToolResult {
   return HIDDEN_DATA_CODES.has(reply.code)
     ? toolError(HIDDEN_DATA_TEXT)
+    : dataFailure(reply);
+}
+
+function refusedBehaviorList(
+  reply: Extract<ServeReply, { ok: false }>,
+): McpToolResult {
+  return NO_DATA_CODES.has(reply.code)
+    ? toolError("forbidden: Your token may not read behaviors here.")
+    : dataFailure(reply);
+}
+
+function refusedBehavior(
+  reply: Extract<ServeReply, { ok: false }>,
+): McpToolResult {
+  return HIDDEN_DATA_CODES.has(reply.code)
+    ? toolError(HIDDEN_BEHAVIOR_TEXT)
     : dataFailure(reply);
 }
 

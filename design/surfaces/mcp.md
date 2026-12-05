@@ -6,9 +6,9 @@ last-verified: 2026-12-05 @ HEAD
 
 # MCP
 
-**Status:** Built for workflow tools that read, run, follow and steer runs, and
-data tools that search, query and read data, with serve tokens or OAuth
-sign-in.
+**Status:** Built for workflow tools that read, run, follow and steer runs,
+data tools that search, query and read data, and behavior tools that find,
+describe and run methods, with serve tokens or OAuth sign-in.
 
 A serve can answer MCP clients (Claude, ChatGPT, Gemini, Claude Code, Codex, the
 MCP Inspector) at `/mcp`, over Streamable HTTP. A member connects as themselves,
@@ -91,12 +91,13 @@ Every reply to `initialize` (2025-11-25) and `server/discover` (2026-07-28)
 carries fixed server `instructions`, `MCP_INSTRUCTIONS` in
 `src/serve/mcp/tools.ts`:
 
-> This swamp server runs workflows and reads data for the member. For data,
-> find items with data_search, filter with a CEL predicate in data_query, read
-> one with data_get. For tasks, call workflow_search and offer the workflows
-> that fit; on first use call workflow_get for inputs and guidance, and follow
-> that guidance unless it conflicts with the ask. Start with workflow_run;
-> follow with workflow_run_get.
+> This swamp server runs workflows and behaviors and reads data for the member.
+> For data, find items with data_search, filter with CEL in data_query, read one
+> with data_get. For tasks, call workflow_search and offer the workflows that
+> fit; on first use call workflow_get for inputs and guidance, and follow it
+> unless it conflicts with the ask. Run with workflow_run, follow with
+> workflow_run_get. Behaviors: behavior_search, behavior_get, behavior_run,
+> behavior_run_get.
 
 The text names no workflow, so it is the same for every caller and needs no
 grant check, and an operator cannot add to it. It stays under 512 characters,
@@ -128,8 +129,14 @@ whoever may write the workflow and returned only to callers who may read it
 | `data_search` | `data.search` | Readable data items matching text and filters, latest version of each, metadata only: 50 by default, 200 at most |
 | `data_query` | `data.query` | Readable data matching a CEL predicate, or a CEL `select` of each: 50 by default, 200 at most, paged by sort and `nextCursor` |
 | `data_get` | `data.get` | One readable item's metadata and text content |
+| `behavior_search` | `model.search` | Readable behaviors matching `query`: 50 by default, 200 at most, paged here |
+| `behavior_get` | `model.get` | One readable behavior's type, global arguments and methods with their argument schemas, sensitive values masked |
+| `behavior_type_search` | `model.type.search` | Behavior types matching `query`, filtered and paged here |
+| `behavior_run` | `model.method.run` (`literalInputs`) | The run id, once the run has started |
+| `behavior_run_get` | `model.output.get` | A method run's status, artifacts and error, by run id or a behavior's latest |
+| `behavior_run_logs` | `model.method.history.logs` | What the run printed, secrets masked: 200 lines by default, 1000 and 64 KiB at most |
 
-Read tools carry `readOnlyHint` and `idempotentHint`; the six write tools carry
+Read tools carry `readOnlyHint` and `idempotentHint`; the seven write tools carry
 `destructiveHint` and are not idempotent, so a client asks the member first. All
 carry `openWorldHint: false`. Nothing beyond the grants and the client's
 confirmation guards a write: serve has no rule against a member deciding a gate
@@ -201,6 +208,37 @@ can fix the call; `consent_required` keeps its text.
 
 Saving a behavior or a workflow is not offered: it needs `write`, which a
 ceiling never allows, so no MCP sign-in could use it.
+
+### Behaviors
+
+The behavior tools send serve's own behavior requests, so a `model` read
+describes and lists, and a `model` run starts a method, each held to the
+client's ceiling; a delegated token reaches behaviors only when its
+integration's ceiling names them. A ceiling's run reaches every method, so
+`behavior_run` carries `destructiveHint` whatever the method does.
+
+`behavior_run` sends its inputs as literal values, so no expression in them is
+evaluated, and holds them to the 128 KiB body limit. It answers once serve
+accepts the run (`run.accepted`) with the run id and leaves the run going, as
+`workflow_run` does. Serve gives the run's output the same id, so
+`behavior_run_get` reads the result by the id `behavior_run` answered. An output
+is written when the run ends; until then `behavior_run_get` answers `running`
+from this node's active runs, narrowed to what the caller may read, so on a
+follower a run the leader holds reads as not found until its output arrives.
+A run that fails before its output exists cannot be read back once it ends.
+`behavior_run` has no idempotency key: a retry starts another run, so its
+`still_working` text points at the behavior's latest run first. Read by
+behavior, `behavior_run_get` answers the newest run of that behavior still going
+on this node before the last finished one (an id is resolved to the name active
+runs carry); a behavior that is missing, refused or
+has never finished a run answers one "no finished run" text.
+
+`behavior_run_get` and `behavior_run_logs` need `read` on the behavior;
+`run` alone starts a run but does not read it back, and the hidden-run text says
+so. A run's data artifacts are read with `data_get`, which needs a `data` read
+too. `behavior_run_logs` returns what the method printed, never the log's
+server path. As with data, a behavior handler's own failure keeps its message,
+already stripped of server paths.
 
 ## Code
 
