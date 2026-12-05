@@ -133,8 +133,8 @@ import {
   type LoadName,
   type LoadResume,
   type OwedFile,
-  ReadModelState,
   type QueuedLeftover,
+  ReadModelState,
   type RebuildReason,
   type RecordContent,
   REPLAY_PENDING,
@@ -1615,6 +1615,13 @@ export class SqliteReadModel implements ReadModel {
 
   removeQueuedLeftover(namespace: string, leftover: QueuedLeftover): void {
     this.#state.removeQueuedLeftover(namespace, leftover);
+  }
+
+  bumpQueuedLeftoverTries(
+    namespace: string,
+    leftover: QueuedLeftover,
+  ): number {
+    return this.#state.bumpQueuedLeftoverTries(namespace, leftover);
   }
 
   tombstonedVersionsSwept(namespace: string): boolean {

@@ -94,6 +94,7 @@ import { READ_MODEL_STATE_FILE } from "./sqlite_read_model.ts";
 import { writerAliveFrom } from "./commit_outbox_recovery.ts";
 import { localProcess } from "./process_identity.ts";
 import { DatabaseSync } from "node:sqlite";
+import { exists } from "@std/fs";
 import {
   COMMIT_STORE_SCHEMA_VERSION,
   openCommitsDatabase,
@@ -115,6 +116,7 @@ import {
   MODEL_ID,
   MODEL_TYPE,
   modelCommit,
+  modelPartition,
   savePut,
   versionOp,
 } from "../../domain/datastore_v3/v3_test_helpers.ts";
@@ -2807,4 +2809,101 @@ Deno.test("openV3Datastore: a held compaction says why at info once per replicat
       await reset();
     }
   });
+});
+
+/** a version file at a queued number no commit holds, and its recorded row */
+async function leftoverAt(
+  checkout: Awaited<ReturnType<typeof trackedCheckout>>,
+  version: number,
+) {
+  await checkout.engine.runRoot({}, () => checkout.save("out"));
+  const dir = join(
+    checkout.data.getDataNameDir(MODEL_TYPE, MODEL_ID, "out"),
+    String(version),
+  );
+  await Deno.mkdir(dir, { recursive: true });
+  await Deno.writeTextFile(join(dir, "raw"), "left at a queued number");
+  checkout.handle.readModel.addQueuedLeftovers(checkout.handle.namespace, [{
+    partition: modelPartition().toString(),
+    name: "out",
+    version,
+  }]);
+  return join(dir, "raw");
+}
+
+Deno.test("openV3Datastore: a version left at a queued number is not swept while the read model is incomplete, and is once a catch-up completes it (swamp-club#5449)", async () => {
+  await withTempDir(async (dir) => {
+    await using checkout = await trackedCheckout(dir);
+    const handle = checkout.handle;
+    const file = await leftoverAt(checkout, 5);
+    assert(handle.readModel.isComplete());
+    // as a reset or an interrupted rebuild leaves it: another member's version
+    // at the number may not be applied yet
+    const state = new DatabaseSync(
+      join(readModelStateDir(join(dir, "a")), "_read_model_v3.db"),
+    );
+    try {
+      state.prepare("DELETE FROM meta WHERE key = 'complete'").run();
+    } finally {
+      state.close();
+    }
+    assertEquals(handle.readModel.isComplete(), false);
+    await handle.queueLeftoverRetirements!();
+    assertEquals(handle.hasQueuedRetirements!(), false);
+    await handle.retireQueuedVersions!();
+    assert(await exists(file), "an incomplete read model sweeps nothing");
+    assertEquals(handle.readModel.queuedLeftovers(handle.namespace).length, 1);
+
+    await handle.catchUp();
+    assert(handle.readModel.isComplete());
+    await handle.queueLeftoverRetirements!();
+    assertEquals(handle.hasQueuedRetirements!(), true);
+    assertEquals(await handle.retireQueuedVersions!(), true);
+    assertEquals(await exists(file), false);
+    assertEquals(handle.readModel.queuedLeftovers(handle.namespace), []);
+  });
+});
+
+Deno.test("openV3Datastore: a recorded leftover the sweep cannot place is dropped, never retried (swamp-club#5449)", async () => {
+  await withTempDir(async (dir) => {
+    await using checkout = await trackedCheckout(dir);
+    const handle = checkout.handle;
+    await checkout.engine.runRoot({}, () => checkout.save("out"));
+    handle.readModel.addQueuedLeftovers(handle.namespace, [
+      { partition: "not a partition", name: "out", version: 2 },
+    ]);
+    await handle.queueLeftoverRetirements!();
+    assertEquals(handle.hasQueuedRetirements!(), false);
+    assertEquals(handle.readModel.queuedLeftovers(handle.namespace), []);
+  });
+});
+
+Deno.test({
+  name:
+    "openV3Datastore: a recorded leftover whose retire keeps failing is given up after three tries (swamp-club#5449)",
+  // an unreadable directory makes the retire fail; Windows has no such mode
+  ignore: Deno.build.os === "windows",
+  async fn() {
+    await withTempDir(async (dir) => {
+      await using checkout = await trackedCheckout(dir);
+      const handle = checkout.handle;
+      const file = await leftoverAt(checkout, 5);
+      const versionDir = join(file, "..");
+      await Deno.chmod(versionDir, 0o000);
+      try {
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          await handle.queueLeftoverRetirements!();
+          assertEquals(handle.hasQueuedRetirements!(), true, `try ${attempt}`);
+          await handle.retireQueuedVersions!();
+          assertEquals(
+            handle.readModel.queuedLeftovers(handle.namespace).length,
+            attempt < 3 ? 1 : 0,
+            `try ${attempt}`,
+          );
+        }
+      } finally {
+        await Deno.chmod(versionDir, 0o755);
+      }
+    });
+  },
 });

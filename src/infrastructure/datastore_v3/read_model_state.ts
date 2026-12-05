@@ -669,6 +669,7 @@ export class ReadModelState {
           partition TEXT NOT NULL,
           name TEXT NOT NULL,
           version INTEGER NOT NULL,
+          tries INTEGER NOT NULL DEFAULT 0,
           PRIMARY KEY (namespace, partition, name, version)
         ) STRICT, WITHOUT ROWID;
       `);
@@ -2032,6 +2033,20 @@ export class ReadModelState {
     return this.#db.prepare(
       "SELECT partition, name, version FROM queued_leftovers WHERE namespace = ? ORDER BY partition, name, version",
     ).all(namespace) as unknown as QueuedLeftover[];
+  }
+
+  /** how many retires of this leftover have failed, this one included */
+  bumpQueuedLeftoverTries(
+    namespace: string,
+    leftover: QueuedLeftover,
+  ): number {
+    this.#requireOpen();
+    const row = this.#db.prepare(
+      "UPDATE queued_leftovers SET tries = tries + 1 WHERE namespace = ? AND partition = ? AND name = ? AND version = ? RETURNING tries",
+    ).get(namespace, leftover.partition, leftover.name, leftover.version) as
+      | { tries: number }
+      | undefined;
+    return row?.tries ?? 0;
   }
 
   removeQueuedLeftover(namespace: string, leftover: QueuedLeftover): void {

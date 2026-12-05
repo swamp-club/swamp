@@ -9834,7 +9834,11 @@ twice.
   The table is created at open outside the migrations, so the schema version
   does not change and an older swamp still opens the state, ignoring the
   table. A reset keeps it; the outbox's `outbox_landed_offline` rows are pruned
-  8 days after a later landing, so they cannot carry the candidate alone.
+  8 days after a later landing, so they cannot carry the candidate alone. The
+  sweep waits while the read model is incomplete or a rebuild is unfinished: a
+  reset clears the versions it shows, so a member's version at the number
+  would read as a leftover. A row whose retire fails three times is given up
+  with a warning, and one the sweep cannot place is dropped.
 - **Versions earlier builds left at queued numbers are swept once.** Before
   the retire, a landing that renumbered left its files at the queued number,
   a version serve never held, so retention never removes it
