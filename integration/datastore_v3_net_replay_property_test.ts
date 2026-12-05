@@ -285,6 +285,8 @@ interface Scenario {
   readonly stray: "none" | "key" | "beside";
   readonly crashAt: number | undefined;
   readonly compactAt: number | undefined;
+  /** the tail a base's net plan needs, scaled to these short histories */
+  readonly baseNetMin: number;
 }
 
 interface Skipped {
@@ -347,6 +349,7 @@ async function runNow(scenario: Scenario, net: boolean): Promise<unknown> {
     const first = env.openReadModel({
       pageSize: scenario.pageSize,
       netReplay: net,
+      baseNetMinCommits: scenario.baseNetMin,
       writeBatch: () => new CrashAtPage(control),
     });
     try {
@@ -359,6 +362,7 @@ async function runNow(scenario: Scenario, net: boolean): Promise<unknown> {
     const next = env.openReadModel({
       pageSize: scenario.pageSize,
       netReplay: net,
+      baseNetMinCommits: scenario.baseNetMin,
     });
     try {
       await next.catchUp(AbortSignal.timeout(30_000));
@@ -399,6 +403,7 @@ Deno.test("read model: a net replay ends where a full replay of the same feed en
     baseLoads: 0,
     baseSkipped: 0,
     baseSkippedCrashed: 0,
+    baseNetBelowMin: 0,
   };
   await fc.assert(
     fc.asyncProperty(
@@ -414,6 +419,7 @@ Deno.test("read model: a net replay ends where a full replay of the same feed en
         compactAt: fc.option(fc.integer({ min: 1, max: 14 }), {
           nil: undefined,
         }),
+        baseNetMin: fc.integer({ min: 0, max: 8 }),
       }),
       async (scenario) => {
         const full = await run(scenario, false);
@@ -433,6 +439,7 @@ Deno.test("read model: a net replay ends where a full replay of the same feed en
         if (replacesMissing(scenario)) coverage.skippedMissing++;
         if (scenario.crashAt !== undefined) coverage.crashed++;
         if (skipped.loads > 0) coverage.baseLoads++;
+        if (skipped.loads > 0 && skipped.base === 0) coverage.baseNetBelowMin++;
         if (skipped.base > 0) {
           coverage.baseSkipped++;
           if (scenario.crashAt !== undefined) coverage.baseSkippedCrashed++;

@@ -344,6 +344,11 @@ function foldPath(path: string): string {
 export const TAIL_NET_MAX_COMMITS = 5_000;
 /** a shorter tail, a write's own catch-up among them, is never read twice to be netted */
 export const TAIL_NET_MIN_COMMITS = 16;
+/**
+ * a base's net plan seeds every staged file, so it costs what the base holds;
+ * a shorter tail past the base replaces too few writes to repay it
+ */
+export const BASE_NET_MIN_COMMITS = 500;
 
 export const AT_RISK_DIR = "at-risk";
 
@@ -465,6 +470,8 @@ export interface SqliteReadModelOptions {
    * recovery does; a net replay by default
    */
   readonly netReplay?: boolean;
+  /** tail commits past a base its net plan needs; {@link BASE_NET_MIN_COMMITS} */
+  readonly baseNetMinCommits?: number;
   /** inline writes a catch-up's page runs at once; 1 writes one at a time */
   readonly pooledWrites?: number;
   /** called as the page waits for its pooled writes */
@@ -832,6 +839,7 @@ export class SqliteReadModel implements ReadModel {
   readonly #syncFile: (path: string) => Promise<void>;
   readonly #atRiskCopyBytes: number;
   readonly #netReplay: boolean;
+  readonly #baseNetMinCommits: number;
   readonly #pooledWrites: number;
   readonly #onPoolDrain: (() => void) | undefined;
   readonly #follower: boolean;
@@ -975,6 +983,8 @@ export class SqliteReadModel implements ReadModel {
     this.#atRiskCopyBytes = options.atRiskCopyBytes ??
       DEFAULT_AT_RISK_COPY_BYTES;
     this.#netReplay = options.netReplay ?? true;
+    this.#baseNetMinCommits = options.baseNetMinCommits ??
+      BASE_NET_MIN_COMMITS;
     this.#pooledWrites = options.pooledWrites ?? POOLED_WRITES;
     this.#onPoolDrain = options.onPoolDrain;
     this.#follower = options.follower === true;
@@ -3457,6 +3467,15 @@ export class SqliteReadModel implements ReadModel {
    * undefined when the feed was compacted past point meanwhile: the base then
    * loads in full
    */
+  /** true when the store cannot count, so a store without the count still nets */
+  async #tailAtLeast(cursor: number, commits: number): Promise<boolean> {
+    const counted = await this.#commitStore.countChangesSince?.(
+      cursor,
+      commits,
+    );
+    return counted === undefined || counted >= commits;
+  }
+
   #planBaseNet(
     point: number,
     signal: AbortSignal,
@@ -6245,7 +6264,9 @@ export class SqliteReadModel implements ReadModel {
     if (point === undefined) return;
 
     const planStarted = performance.now();
-    if (net) this.#net = await this.#planBaseNet(point, signal);
+    if (net && await this.#tailAtLeast(point, this.#baseNetMinCommits)) {
+      this.#net = await this.#planBaseNet(point, signal);
+    }
     this.#stats?.bump(
       "base_net_plan_ms",
       Math.round(performance.now() - planStarted),
