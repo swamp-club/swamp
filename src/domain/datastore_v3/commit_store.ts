@@ -268,6 +268,11 @@ export interface CompactHistoryOptions {
   /** Commits folded per transaction. */
   readonly batchSize?: number;
   /**
+   * a batch stops taking work once it has held the store's queue this long,
+   * so an append waits about this long; `COMPACTION_BATCH_BUDGET_MS` by default
+   */
+  readonly batchBudgetMs?: number;
+  /**
    * Stops between batches, and before each partition snapshot a batch after
    * the first rebuilds.
    */
@@ -311,6 +316,16 @@ export interface CompactionProgress {
   readonly batches: number;
   readonly released: number;
   readonly partitions: number;
+  readonly lastBatch?: CompactionBatchStats;
+}
+
+/** the batch that just committed: how long it held the store's queue, and why */
+export interface CompactionBatchStats {
+  readonly durationMs: number;
+  readonly folded: number;
+  readonly rebuilds: number;
+  /** rows read but left for the next batch because the budget ran out */
+  readonly carried: number;
 }
 
 /** What {@link CommitStore.compactHistory} did. */

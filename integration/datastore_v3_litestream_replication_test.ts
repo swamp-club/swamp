@@ -1052,3 +1052,17 @@ Deno.test({
     }, { timings: OWNED_TIMINGS });
   },
 });
+
+Deno.test({
+  name:
+    "v3 replication: a command's closing compaction confirms the replica it has not yet published to, then folds what is due (swamp-club#5375)",
+  ignore,
+  async fn() {
+    await withReplicationEnv(async (env) => {
+      // the default policy keeps the newest 2,500 and folds at least 500
+      await writeCommand(env, 3_001);
+      const local = commitCount((await env.paths()).commitsDb);
+      assert(local < 3_001, `nothing was compacted: ${local} commits stored`);
+    }, { timings: LONG_IDLE });
+  },
+});

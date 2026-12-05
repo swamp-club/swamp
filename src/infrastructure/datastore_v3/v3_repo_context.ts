@@ -836,6 +836,20 @@ export function v3DatastoreFor(
         v3ReplicatesAt(config.path)
           ? repoState().publishedMarks.get(resolve(config.path)) ?? -1
           : undefined,
+      confirmReplicated: async (signal) => {
+        const datastore = resolve(config.path);
+        const use = repoState().replications.get(datastore)?.[0];
+        // this handle, not opened's: teardown has emptied it by the closing compaction
+        const self = handle;
+        if (use === undefined || self === undefined) return;
+        await syncAndPublish(
+          datastore,
+          use,
+          [self],
+          v3SyncDeadlineMs(),
+          signal,
+        );
+      },
       assertWriterCurrent: () => {
         refuseV3FollowerWrite(config.path);
         assertV3WriterCurrent(config.path);

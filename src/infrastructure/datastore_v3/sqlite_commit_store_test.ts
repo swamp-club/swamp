@@ -2527,6 +2527,123 @@ Deno.test("SqliteCommitStore.compactHistory: budgeted runs each fold at least on
   });
 });
 
+async function baseOf(store: SqliteCommitStore): Promise<unknown[]> {
+  const entries: unknown[] = [];
+  let after: string | undefined;
+  do {
+    const page = await store.readCompactedBase(after, 100);
+    entries.push(...page.entries.map((entry) => JSON.stringify(entry)));
+    after = page.next;
+  } while (after !== undefined);
+  return entries;
+}
+
+Deno.test("SqliteCommitStore.compactHistory: a batch whose rebuilds spend half its budget folds only rows of partitions it snapshotted, and the next batch rebuilds none of them (swamp-club#5375)", async () => {
+  await withStore(async (store) => {
+    await interleavedHistory(store);
+    const heard: CompactionProgress[] = [];
+    const report = await store.compactHistory(Number.MAX_SAFE_INTEGER, {
+      batchBudgetMs: 100,
+      batchElapsedMs: (phase) => phase === "rebuild" ? 100 : 0,
+      onBatch: (totals) => heard.push(totals),
+    });
+    assertEquals(heard.map((t) => t.compacted), [1, 6]);
+    assertEquals(heard.map((t) => t.partitions), [1, 2]);
+    assertEquals(
+      heard.map((t) => t.lastBatch && { ...t.lastBatch, durationMs: 0 }),
+      [
+        { durationMs: 0, folded: 1, rebuilds: 1, carried: 5 },
+        { durationMs: 0, folded: 5, rebuilds: 1, carried: 0 },
+      ],
+    );
+    assertEquals(report.point, 6);
+    await withStore(async (whole) => {
+      await interleavedHistory(whole);
+      await whole.compactHistory(Number.MAX_SAFE_INTEGER);
+      assertEquals(await baseOf(store), await baseOf(whole));
+    });
+  });
+});
+
+Deno.test("SqliteCommitStore.compactHistory: a batch whose fold spends its budget ends after the slice, and an append queued meanwhile lands before the next batch (swamp-club#5375)", async () => {
+  await withStore(async (store) => {
+    await interleavedHistory(store);
+    const heard: CompactionProgress[] = [];
+    let landed = false;
+    let append: Promise<unknown> | undefined;
+    const report = await store.compactHistory(6, {
+      batchBudgetMs: 100,
+      sliceMs: 0,
+      batchElapsedMs: (phase) => phase === "fold" ? 100 : 0,
+      onBatch: (totals) => {
+        if (totals.batches === 2) assertEquals(landed, true);
+        heard.push(totals);
+        append ??= store.append(leaseCommit(4, 1)).then(() => {
+          landed = true;
+        });
+      },
+    });
+    await append;
+    assertEquals(heard.map((t) => t.compacted), [1, 2, 3, 4, 5, 6]);
+    assertEquals(
+      heard.map((t) => t.lastBatch?.rebuilds),
+      [2, 0, 0, 0, 0, 0],
+    );
+    assertEquals(report.point, 6);
+    assertEquals(store.highWaterMark().cursor, 7);
+  });
+});
+
+Deno.test("SqliteCommitStore.compactHistory: a batch whose reads spend a quarter of its budget takes the rows read so far, at least one (swamp-club#5375)", async () => {
+  await withStore(async (store) => {
+    await interleavedHistory(store);
+    const heard: CompactionProgress[] = [];
+    await store.compactHistory(Number.MAX_SAFE_INTEGER, {
+      batchBudgetMs: 100,
+      batchElapsedMs: (phase) => phase === "read" ? 25 : 0,
+      onBatch: (totals) => heard.push(totals),
+    });
+    assertEquals(heard.map((t) => t.lastBatch?.folded), [1, 1, 1, 1, 1, 1]);
+    assertEquals((await store.history()).compactedThrough, 6);
+  });
+});
+
+Deno.test("SqliteCommitStore.compactHistory: the snapshots a batch writes count against its budget, so it stops rebuilding once they spent half (swamp-club#5375)", async () => {
+  await withStore(async (store, path) => {
+    await interleavedHistory(store);
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      const written = () =>
+        (db.prepare("SELECT COUNT(*) AS n FROM partition_snapshots").get() as {
+          n: number;
+        }).n;
+      const heard: CompactionProgress[] = [];
+      await store.compactHistory(Number.MAX_SAFE_INTEGER, {
+        batchBudgetMs: 100,
+        // each snapshot written costs 60 ms of a 100 ms budget
+        batchElapsedMs: (phase) => phase === "rebuild" ? written() * 60 : 0,
+        onBatch: (totals) => heard.push(totals),
+      });
+      assertEquals(heard[0].lastBatch?.rebuilds, 1);
+      assertEquals(heard[0].lastBatch?.folded, 1);
+      assertEquals((await store.history()).compactedThrough, 6);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+Deno.test("SqliteCommitStore.compactHistory: refuses a negative batch budget", async () => {
+  await withStore(async (store) => {
+    await interleavedHistory(store);
+    await assertRejects(
+      () => store.compactHistory(6, { batchBudgetMs: -1 }),
+      Error,
+      "batchBudgetMs",
+    );
+  });
+});
+
 Deno.test("SqliteCommitStore.compactHistory: each base row a fold writes carries the seq of the commit that wrote it", async () => {
   await withStore(async (store, path) => {
     for (let seq = 1; seq <= 3; seq++) await store.append(await save(seq));
