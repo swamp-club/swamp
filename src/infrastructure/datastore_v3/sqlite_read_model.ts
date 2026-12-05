@@ -4875,6 +4875,17 @@ export class SqliteReadModel implements ReadModel {
         // every commit again: older state may list one, and its file is the
         // checkout's own now
         if (this.#unprojected(file.namespace, file.record_key)) continue;
+        // a key this host refuses has no file to check, as apply skips it
+        if (
+          refusedKeyReason(
+            RecordKey.create(file.record_key),
+            this.#cacheRoot(file.namespace),
+            this.#stateDir,
+            this.#os,
+          ) !== undefined
+        ) {
+          continue;
+        }
         if (
           file.expect === "present" &&
           this.#owedFile(file.namespace, file.record_key) !== undefined

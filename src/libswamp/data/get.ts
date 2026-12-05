@@ -295,6 +295,8 @@ export interface DataGetDeps extends DataOwnerLookupDeps {
     version: number,
   ) => Promise<string>;
   toRelativePath: (repoDir: string, absolutePath: string) => string;
+  /** the host whose file-name rules decide which data a checkout can hold */
+  os?: typeof Deno.build.os;
   /**
    * where retention records how far it has reaped; with it, a not-found data
    * item or run says what retention has reaped
@@ -824,6 +826,19 @@ async function* modelScopedGet(
   }
 
   const { modelType } = owner;
+  // a Windows checkout skipped such a name, and may refuse even to look it up
+  const skipped = unstorableDataNameNote(dataName, deps.os ?? Deno.build.os);
+  if (skipped !== undefined) {
+    const error = notFound(
+      "Data",
+      `"${dataName}" for behavior "${modelIdOrName}"`,
+    );
+    yield {
+      kind: "error",
+      error: { ...error, message: `${error.message}. ${skipped}` },
+    };
+    return;
+  }
   const data = await deps.findDataByName(
     modelType,
     owner.modelId,
@@ -833,16 +848,12 @@ async function* modelScopedGet(
 
   if (!data) {
     const versionInfo = version ? ` (version ${version})` : "";
-    const error = notFound(
-      "Data",
-      `"${dataName}" for behavior "${modelIdOrName}"${versionInfo}`,
-    );
-    const skipped = unstorableDataNameNote(dataName, Deno.build.os);
     yield {
       kind: "error",
-      error: skipped === undefined
-        ? error
-        : { ...error, message: `${error.message}. ${skipped}` },
+      error: notFound(
+        "Data",
+        `"${dataName}" for behavior "${modelIdOrName}"${versionInfo}`,
+      ),
     };
     return;
   }
