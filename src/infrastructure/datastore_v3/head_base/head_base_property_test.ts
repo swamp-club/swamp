@@ -238,7 +238,7 @@ Deno.test("head base: for any log, restore point, applied head and caller, the s
           });
           await driver.refresh(new AbortController().signal);
           const filter = filterOf(callerKind);
-          const response = streamHeadBase(driver, "", "caller", filter);
+          const response = streamHeadBase(driver, "", "caller", () => filter);
           if (restore > bound) {
             // a base past the applied bound is never published
             assertEquals(response.status, 409);
@@ -255,7 +255,7 @@ Deno.test("head base: for any log, restore point, applied head and caller, the s
           assertSameBase(streamed, await projected(reference, filter));
 
           // and the member stages exactly those partitions' heads
-          const again = streamHeadBase(driver, "", "member", filter);
+          const again = streamHeadBase(driver, "", "member", () => filter);
           const staging = ObservedBaseStaging.create(join(dir, "s.db"), "");
           try {
             await stageHeadBase(
@@ -457,7 +457,7 @@ Deno.test("head base: nothing is offered or streamed past what the follower appl
               }
               case "stream": {
                 const filter = policy(bound);
-                const response = streamHeadBase(driver, "", "m", filter);
+                const response = streamHeadBase(driver, "", "m", () => filter);
                 if (response.status === 409) {
                   coverage.refused++;
                   await response.body?.cancel();

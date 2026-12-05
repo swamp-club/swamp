@@ -247,6 +247,7 @@ import { commitConfirmDeadlineAt } from "../infrastructure/datastore_v3/serve_re
 import { followerBehindResponse, notLeaderResponse } from "./leader_link.ts";
 import {
   type BaseMarksSource,
+  type BaseReadFilter,
   projectBaseEntry,
   projectCompactedPartition,
 } from "../infrastructure/datastore_v3/head_base/base_entry_projection.ts";
@@ -2586,13 +2587,32 @@ class DatastoreApi {
       this.#deps.headBase,
       this.#namespace,
       this.#caller.principal,
-      {
-        resolver: this.#resolver,
-        mayRead: (required) => this.#mayRead(required),
-      },
+      // fresh per page: a policy snapshot that changed mid-stream applies from
+      // the next page, as it would to the next paged base read
+      () => this.#readFilterNow(),
       this.#deps.ctx.followerGate?.role === "follower" ||
         (this.#deps.ctx.peerFeedFollowers?.count ?? 0) > 0,
     );
+  }
+
+  #readFilterNow(): BaseReadFilter {
+    const readers = new Map<string, (resource: AccessResource) => boolean>();
+    return {
+      resolver: memoized(serveResolver(this.#deps.ctx, this.#v3)),
+      mayRead: (required) =>
+        required.every(({ action, resource }) => {
+          let decide = readers.get(action);
+          if (decide === undefined) {
+            decide = callerResourceDecider(
+              this.#caller.access,
+              action,
+              this.#deps.ctx,
+            );
+            readers.set(action, decide);
+          }
+          return decide(resource);
+        }),
+    };
   }
 
   #readableBaseEntry(

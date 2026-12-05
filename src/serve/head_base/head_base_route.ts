@@ -35,6 +35,8 @@ const logger = getSwampLogger(["serve", "head-base"]);
 
 export const HEAD_BASE_ELSEWHERE_CODE = "head_base_elsewhere";
 export const HEAD_BASE_CONTENT_TYPE = "application/gzip";
+/** a stream nobody pulls from for this long gives up its slot and generation */
+export const HEAD_BASE_IDLE_MS = 60_000;
 
 const STREAM_PAGE = 500;
 
@@ -60,7 +62,7 @@ export function streamHeadBase(
   source: HeadBaseSource | undefined,
   namespace: string,
   principal: string,
-  filter: BaseReadFilter | undefined,
+  filterNow: () => BaseReadFilter | undefined,
   followersMayHoldOne = true,
 ): Response {
   const held = source?.hold(principal);
@@ -81,10 +83,12 @@ export function streamHeadBase(
   let after: string | undefined;
   let started = false;
   let done = false;
+  let idle: ReturnType<typeof setTimeout> | undefined;
   const announced = new Set<string>();
   const finish = async () => {
     if (done) return;
     done = true;
+    clearTimeout(idle);
     try {
       await store.close();
     } finally {
@@ -103,7 +107,12 @@ export function streamHeadBase(
     return text;
   };
   const body = new ReadableStream<Uint8Array<ArrayBuffer>>({
+    start(controller) {
+      idle = idleTimer(controller);
+    },
     async pull(controller) {
+      clearTimeout(idle);
+      idle = idleTimer(controller);
       try {
         if (!started) {
           started = true;
@@ -121,6 +130,12 @@ export function streamHeadBase(
         // caller may not read are passed over until one sends or the base ends
         let sentAny = false;
         do {
+          // judged per page, as paged base reads are: a restore or a revoke
+          // mid-stream ends it with no trailer, so nothing is installed
+          if (!held.stillApplied()) {
+            throw new Error("The head base is no longer applied on this node");
+          }
+          const filter = filterNow();
           const page = await store.readCompactedBase(after, STREAM_PAGE);
           for (const entry of page.entries) {
             if (entry.namespace !== namespace) continue;
@@ -159,6 +174,18 @@ export function streamHeadBase(
       await finish();
     },
   });
+  function idleTimer(
+    controller: ReadableStreamDefaultController<Uint8Array<ArrayBuffer>>,
+  ): ReturnType<typeof setTimeout> {
+    const timer = setTimeout(() => {
+      finish().then(
+        () => controller.error(new Error("The head-base reader went idle")),
+        () => {},
+      );
+    }, HEAD_BASE_IDLE_MS);
+    Deno.unrefTimer(timer as unknown as number);
+    return timer;
+  }
   return new Response(body.pipeThrough(new CompressionStream("gzip")), {
     status: 200,
     headers: { "content-type": HEAD_BASE_CONTENT_TYPE },

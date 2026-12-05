@@ -120,7 +120,7 @@ Deno.test("HeadBaseDriver: a member stages the stream at the applied head, with 
     );
     try {
       await driver.refresh(new AbortController().signal);
-      const response = streamHeadBase(driver, "", "alice", undefined);
+      const response = streamHeadBase(driver, "", "alice", () => undefined);
       assertEquals(response.status, 200);
       const staging = ObservedBaseStaging.create(
         join(dir, "staging.db"),
@@ -176,10 +176,12 @@ Deno.test("streamHeadBase: a partition the caller may not read appears nowhere i
     );
     try {
       await driver.refresh(new AbortController().signal);
-      const whole = await bodyText(streamHeadBase(driver, "", "a", undefined));
+      const whole = await bodyText(
+        streamHeadBase(driver, "", "a", () => undefined),
+      );
       assertStringIncludes(whole, OTHER_MODEL);
       const filtered = await bodyText(
-        streamHeadBase(driver, "", "b", {
+        streamHeadBase(driver, "", "b", () => ({
           resolver: {
             model: (ref) =>
               Promise.resolve({
@@ -197,7 +199,7 @@ Deno.test("streamHeadBase: a partition the caller may not read appears nowhere i
             runRecordGuarded: () => Promise.resolve(false),
           },
           mayRead: (required) => !JSON.stringify(required).includes("hidden"),
-        }),
+        })),
       );
       assert(!filtered.includes(OTHER_MODEL), "the hidden model leaked");
     } finally {
@@ -215,11 +217,20 @@ Deno.test("streamHeadBase: a node with no fold, or a principal already streaming
       () => new InProcessFolder(join(dir, "fold"), ""),
     );
     try {
-      assertEquals(streamHeadBase(driver, "", "a", undefined).status, 409);
-      assertEquals(streamHeadBase(undefined, "", "a", undefined).status, 409);
+      assertEquals(
+        streamHeadBase(driver, "", "a", () => undefined).status,
+        409,
+      );
+      assertEquals(
+        streamHeadBase(undefined, "", "a", () => undefined).status,
+        409,
+      );
       await driver.refresh(new AbortController().signal);
-      const first = streamHeadBase(driver, "", "a", undefined);
-      assertEquals(streamHeadBase(driver, "", "a", undefined).status, 409);
+      const first = streamHeadBase(driver, "", "a", () => undefined);
+      assertEquals(
+        streamHeadBase(driver, "", "a", () => undefined).status,
+        409,
+      );
       await first.body!.cancel();
     } finally {
       await driver.stop();
@@ -252,7 +263,9 @@ Deno.test("stageHeadBase: refuses a body cut short, tampered or too expanded", a
     };
     try {
       await driver.refresh(new AbortController().signal);
-      const whole = await bodyText(streamHeadBase(driver, "", "a", undefined));
+      const whole = await bodyText(
+        streamHeadBase(driver, "", "a", () => undefined),
+      );
       const lines = whole.trimEnd().split("\n");
       await assertRejects(
         async () => await stage(gz(lines.slice(0, -1).join("\n") + "\n")),
@@ -377,7 +390,8 @@ Deno.test("streamHeadBase: a commit past the applied bound is never streamed, wh
     );
     try {
       await driver.refresh(new AbortController().signal);
-      const lines = (await bodyText(streamHeadBase(driver, "", "a", undefined)))
+      const lines = (await bodyText(streamHeadBase(driver, "", "a", () =>
+        undefined)))
         .trimEnd().split("\n").map((line) => JSON.parse(line));
       assertEquals(lines[0].manifest.head, bound);
       const versions = lines
@@ -557,7 +571,7 @@ Deno.test("streamHeadBase: a caller who can read none of several store pages in 
     );
     try {
       await driver.refresh(new AbortController().signal);
-      const response = streamHeadBase(driver, "", "bob", {
+      const response = streamHeadBase(driver, "", "bob", () => ({
         resolver: {
           model: (ref) =>
             Promise.resolve({
@@ -575,7 +589,7 @@ Deno.test("streamHeadBase: a caller who can read none of several store pages in 
           runRecordGuarded: () => Promise.resolve(false),
         },
         mayRead: (required) => !JSON.stringify(required).includes("hidden"),
-      });
+      }));
       const text = await new Response(
         response.body!.pipeThrough(new DecompressionStream("gzip")),
       ).text();
@@ -584,6 +598,168 @@ Deno.test("streamHeadBase: a caller who can read none of several store pages in 
       assert(
         lines.some((line) => JSON.stringify(line).includes(OTHER_MODEL)),
         "the readable partition came through",
+      );
+    } finally {
+      await driver.stop();
+      await copy.close();
+    }
+  });
+});
+
+const hideByName = (hidden: string) => ({
+  resolver: {
+    model: (ref: { id: string }) =>
+      Promise.resolve({
+        type: MODEL_TYPE,
+        definition: Definition.create({
+          id: ref.id,
+          name: ref.id === OTHER_MODEL ? "other" : "main",
+          globalArguments: {},
+        }),
+      }),
+    definitionTags: () => Promise.resolve(undefined),
+    workflow: () => Promise.resolve(undefined),
+    keyOwner: () => Promise.resolve(undefined),
+    isRestrictedType: () => false,
+    runRecordGuarded: () => Promise.resolve(false),
+  },
+  mayRead: (required: readonly unknown[]) =>
+    !JSON.stringify(required).includes(`"${hidden}"`),
+});
+
+Deno.test("HeadBaseDriver: a restore landing between the seed's last page and its marks starts the seed over", async () => {
+  await withDir(async (dir) => {
+    const store = await filled(dir);
+    let restored = false;
+    const copy = Object.assign(Object.create(store), {
+      readCompactedBase: (after: string | undefined, limit: number) =>
+        store.readCompactedBase(after, limit),
+      // the marks are read after the page: the copy is compacted on, as an
+      // in-place restore would move it, before they are answered
+      compactedPartition: async (
+        ...args: Parameters<SqliteCommitStore["compactedPartition"]>
+      ) => {
+        if (!restored) {
+          restored = true;
+          await store.compactHistory(10);
+        }
+        return await store.compactedPartition(...args);
+      },
+      changesSince: (cursor: number, limit: number) =>
+        store.changesSince(cursor, limit),
+      logId: () => store.logId(),
+      fileIdentityRows: () => store.fileIdentityRows(),
+      compactionPoint: () => store.compactionPoint(),
+    }) as SqliteCommitStore;
+    let finished = 0;
+    const driver = driverFor(
+      copy,
+      () => {
+        const folder = new InProcessFolder(join(dir, "fold"), "");
+        return Object.assign(Object.create(folder), {
+          finishSeed: (...args: Parameters<InProcessFolder["finishSeed"]>) => {
+            finished++;
+            return folder.finishSeed(...args);
+          },
+          beginSeed: () => folder.beginSeed(),
+          addSeed: (...args: Parameters<InProcessFolder["addSeed"]>) =>
+            folder.addSeed(...args),
+          append: (...args: Parameters<InProcessFolder["append"]>) =>
+            folder.append(...args),
+          fold: (...args: Parameters<InProcessFolder["fold"]>) =>
+            folder.fold(...args),
+          close: () => folder.close(),
+        });
+      },
+      () => store.highWaterMark().cursor,
+    );
+    try {
+      await driver.refresh(new AbortController().signal);
+      assertEquals(restored, true);
+      assertEquals(finished, 0, "no seed was finished across the restore");
+      assertEquals(driver.hold("alice"), undefined);
+    } finally {
+      await driver.stop();
+      await store.close();
+    }
+  });
+});
+
+async function manySaves(dir: string): Promise<SqliteCommitStore> {
+  const copy = SqliteCommitStore.open(join(dir, "copy.db"));
+  for (let seq = 1; seq <= 600; seq++) {
+    await copy.append(await save(seq, `n${seq}`));
+  }
+  for (let seq = 1; seq <= 3; seq++) await copy.append(otherLease(seq));
+  return copy;
+}
+
+Deno.test("streamHeadBase: a stream pulled across a restore that rolls the copy back ends with no trailer", async () => {
+  await withDir(async (dir) => {
+    const copy = await manySaves(dir);
+    let bound = copy.highWaterMark().cursor;
+    const driver = driverFor(
+      copy,
+      () => new InProcessFolder(join(dir, "fold"), ""),
+      () => bound,
+    );
+    try {
+      await driver.refresh(new AbortController().signal);
+      const response = streamHeadBase(driver, "", "a", () => undefined);
+      const reader = response.body!
+        .pipeThrough(new DecompressionStream("gzip"))
+        .pipeThrough(new TextDecoderStream())
+        .getReader();
+      let text = (await reader.read()).value ?? "";
+      bound = 1;
+      let failed = false;
+      try {
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          text += value;
+        }
+      } catch {
+        failed = true;
+      }
+      assertEquals(failed, true, "the stream ended in an error");
+      assert(!text.includes('"trailer"'), "no trailer was sent");
+    } finally {
+      await driver.stop();
+      await copy.close();
+    }
+  });
+});
+
+Deno.test("streamHeadBase: a revoke applied mid-stream hides what it covers from the next page on", async () => {
+  await withDir(async (dir) => {
+    const copy = await manySaves(dir);
+    const driver = driverFor(
+      copy,
+      () => new InProcessFolder(join(dir, "fold"), ""),
+    );
+    try {
+      await driver.refresh(new AbortController().signal);
+      let pages = 0;
+      // the policy snapshot changes after the first page: main is revoked
+      const response = streamHeadBase(
+        driver,
+        "",
+        "a",
+        () => ++pages === 1 ? hideByName("nobody") : hideByName("main"),
+      );
+      const text = await new Response(
+        response.body!.pipeThrough(new DecompressionStream("gzip")),
+      ).text();
+      const lines = text.trimEnd().split("\n").map((line) => JSON.parse(line));
+      assert(lines.at(-1).trailer !== undefined, "the stream completed");
+      const mainEntries = lines.filter((line) =>
+        line.entry !== undefined && !JSON.stringify(line).includes(OTHER_MODEL)
+      ).length;
+      assert(pages > 1, "the policy was read again per page");
+      assert(
+        mainEntries <= 600,
+        `${mainEntries} revoked entries were sent after the first page`,
       );
     } finally {
       await driver.stop();

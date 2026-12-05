@@ -34,6 +34,8 @@ const logger = getSwampLogger(["serve", "head-base"]);
 export interface HeldGeneration {
   readonly generation: FoldGeneration;
   readonly logId: string;
+  /** false once a restore or a stop means it may not be streamed further */
+  stillApplied(): boolean;
   release(): void;
 }
 
@@ -128,6 +130,7 @@ export class HeadBaseDriver implements HeadBaseSource {
     return {
       generation: current.generation,
       logId: current.logId,
+      stillApplied: () => !this.#stopped && this.#stillApplied(current),
       release: () => {
         if (released) return;
         released = true;
@@ -327,7 +330,19 @@ export class HeadBaseDriver implements HeadBaseSource {
       sent += entries.length;
       after = page.next;
     } while (after !== undefined);
-    await folder.finishSeed(point, await copy.fileIdentityRows());
+    const rows = await copy.fileIdentityRows();
+    // marks and identity were read after the last page: a restore landing
+    // between them pairs this point with another's, so the seed starts over
+    if (
+      await copy.compactionPoint() !== point || copy.logId() !== this.#logId ||
+      rows.logId !== this.#logId
+    ) {
+      logger
+        .info`The head base's seed saw this copy restored mid-way; it is seeded afresh on the next refresh`;
+      await this.#drop();
+      return;
+    }
+    await folder.finishSeed(point, rows);
     this.#head = point;
     span.setAttributes({
       "swamp.datastore.v3.head_base.point": point,
