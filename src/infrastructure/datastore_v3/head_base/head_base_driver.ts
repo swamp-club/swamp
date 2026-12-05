@@ -45,10 +45,7 @@ export interface HeadBaseSource {
 
 /** entries and commits handed to the folder per message */
 export const FOLD_BATCH = 1_000;
-/**
- * a fold copies the whole base: published at most this often unless this many
- * commits are pending, so a quiet team rewrites hundreds of MB rarely
- */
+/** a fold copies the whole base, so it waits for the interval or this many commits */
 export const FOLD_MIN_COMMITS = 200;
 export const FOLD_INTERVAL_MS = 300_000;
 /** however many commits are pending, folds are never closer together than this */
@@ -71,11 +68,9 @@ export interface FolderPort {
 
 export interface HeadBaseDriverDeps {
   readonly namespace: string;
-  /** the follower's own copy, read through the store serve already holds */
   readonly copy: () => SqliteCommitStore | undefined;
   /** the last cursor whose policy and resolver effects this node applied */
   readonly bound: () => number | undefined;
-  /** a current follower, with the switch on */
   readonly offering: () => boolean;
   readonly folder: () => FolderPort;
   readonly removeGeneration: (path: string) => Promise<void>;
@@ -144,7 +139,6 @@ export class HeadBaseDriver implements HeadBaseSource {
     };
   }
 
-  /** one refresh: seeds when needed, then folds the delta once it is due */
   refresh(signal: AbortSignal): Promise<void> {
     const aborts = AbortSignal.any([signal, this.#abort.signal]);
     this.#running ??= this.#refreshOrBackOff(aborts).finally(() => {
@@ -153,10 +147,7 @@ export class HeadBaseDriver implements HeadBaseSource {
     return this.#running;
   }
 
-  /**
-   * A refresh that fails drops its fold, so the next one seeds afresh, and
-   * waits longer each time; each distinct failure is said once, at info.
-   */
+  /** a failed refresh reseeds after a growing wait, saying each distinct failure once */
   async #refreshOrBackOff(signal: AbortSignal): Promise<void> {
     const now = (this.#deps.now ?? Date.now)();
     if (now < this.#retryAt) return;
@@ -361,11 +352,7 @@ export class HeadBaseDriver implements HeadBaseSource {
     await folder?.close();
   }
 
-  /**
-   * On a lease take: nothing more is offered or folded from now, and the
-   * caller never waits. A file copy in flight cannot be interrupted, so it
-   * ends in the background; {@link settled} waits for it at shutdown.
-   */
+  /** a lease take never waits: an uninterruptible copy in flight ends after it */
   abandon(): void {
     this.#stopped = true;
     // a seed stops between pages and a fold between compaction batches

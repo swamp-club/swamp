@@ -130,7 +130,6 @@ export class HeadBaseFolder {
     this.#head = point;
   }
 
-  /** appends commits past the working head, in cursor order */
   async append(changes: readonly CommitChange[]): Promise<void> {
     const store = this.#working();
     for (const change of changes) {
@@ -144,7 +143,6 @@ export class HeadBaseFolder {
     }
   }
 
-  /** folds the working store through its head and publishes it */
   async fold(signal?: AbortSignal): Promise<FoldGeneration> {
     const store = this.#working();
     const compacting = performance.now();

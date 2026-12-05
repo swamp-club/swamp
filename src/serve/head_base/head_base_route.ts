@@ -36,7 +36,6 @@ const logger = getSwampLogger(["serve", "head-base"]);
 export const HEAD_BASE_ELSEWHERE_CODE = "head_base_elsewhere";
 export const HEAD_BASE_CONTENT_TYPE = "application/gzip";
 
-/** store entries read per transaction while streaming */
 const STREAM_PAGE = 500;
 
 /** `retry` says another node may hold one: false on a team with no follower */

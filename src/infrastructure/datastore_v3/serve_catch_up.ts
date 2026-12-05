@@ -175,11 +175,7 @@ export const SERVE_BASE_PAGE = 5000;
 
 export const BASE_LOAD_ATTEMPTS = 3;
 
-/**
- * nodes asked for a head base, each on a fresh connection the address places
- * afresh, before paging: with one follower beside the leader, 1 in 32 joins
- * reaches only the leader
- */
+/** asks, each on a fresh connection, so a single follower is still found before paging */
 export const HEAD_BASE_ATTEMPTS = 5;
 
 export const OBSERVED_BASE_STAGING_PREFIX = "base_staging";
@@ -619,11 +615,7 @@ export class ServeCatchUp {
     }
   }
 
-  /**
-   * A fresh copy asks a follower for a base folded through its applied head,
-   * so it replays no retained tail; false falls back to the paged base. Its
-   * staging is never resumed: any interruption discards it before paging.
-   */
+  /** false falls back to paging; its staging is never resumed, only discarded */
   async #loadHeadBase(signal: AbortSignal): Promise<boolean> {
     // asked once per catch-up: a refusal is not asked again on compaction
     if (this.#headBaseTried) return false;
