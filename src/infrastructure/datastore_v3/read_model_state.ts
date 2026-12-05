@@ -57,7 +57,9 @@ import {
 } from "./sqlite_migration.ts";
 import { useWalJournal } from "../persistence/sqlite_wal.ts";
 
+/** read as swept for every namespace: set by a swamp that kept one flag */
 const LEFTOVERS_SWEPT = "queued_leftovers_swept";
+const LEFTOVERS_SWEPT_IN = "queued_leftovers_swept:";
 const TOMBSTONED_SWEPT = "tombstoned_versions_swept:";
 const TOMBSTONED_WALK_AFTER = "tombstoned_walk_after:";
 const TOMBSTONED_WALK_LEFT = "tombstoned_walk_left:";
@@ -317,6 +319,12 @@ const MIGRATIONS: readonly SqliteMigration[] = [
 ];
 
 export type { FileOwnership };
+
+export interface QueuedLeftover {
+  readonly partition: string;
+  readonly name: string;
+  readonly version: number;
+}
 
 export type UnsyncedFile =
   & { readonly namespace: string; readonly record_key: string }
@@ -652,6 +660,19 @@ export class ReadModelState {
       // the batch drops, so durability is still the WAL's
       db.exec("PRAGMA temp_store=MEMORY");
       migrate(db);
+      // outside the migrations, so an older swamp still opens the state; it
+      // ignores the table. Not cleared by a reset: the outbox may prune the
+      // landed rows these were read from
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS queued_leftovers (
+          namespace TEXT NOT NULL,
+          partition TEXT NOT NULL,
+          name TEXT NOT NULL,
+          version INTEGER NOT NULL,
+          tries INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (namespace, partition, name, version)
+        ) STRICT, WITHOUT ROWID;
+      `);
       return new ReadModelState(db, options.pid ?? Deno.pid);
     } catch (error) {
       db.close();
@@ -1980,14 +2001,59 @@ export class ReadModelState {
     }[];
   }
 
-  leftoversSwept(): boolean {
+  leftoversSwept(namespace: string): boolean {
     this.#requireOpen();
-    return this.#selectMeta.get(LEFTOVERS_SWEPT) !== undefined;
+    return this.#selectMeta.get(`${LEFTOVERS_SWEPT_IN}${namespace}`) !==
+        undefined || this.#selectMeta.get(LEFTOVERS_SWEPT) !== undefined;
   }
 
-  markLeftoversSwept(): void {
+  markLeftoversSwept(namespace: string): void {
     this.#requireOpen();
-    this.#upsertMeta.run(LEFTOVERS_SWEPT, 1);
+    this.#upsertMeta.run(`${LEFTOVERS_SWEPT_IN}${namespace}`, 1);
+  }
+
+  /** versions a landing renumbered away from, until a sweep retires each */
+  addQueuedLeftovers(
+    namespace: string,
+    leftovers: readonly QueuedLeftover[],
+  ): void {
+    this.#requireOpen();
+    const insert = this.#db.prepare(
+      "INSERT OR IGNORE INTO queued_leftovers (namespace, partition, name, version) VALUES (?, ?, ?, ?)",
+    );
+    this.#transaction(() => {
+      for (const { partition, name, version } of leftovers) {
+        insert.run(namespace, partition, name, version);
+      }
+    });
+  }
+
+  queuedLeftovers(namespace: string): QueuedLeftover[] {
+    this.#requireOpen();
+    return this.#db.prepare(
+      "SELECT partition, name, version FROM queued_leftovers WHERE namespace = ? ORDER BY partition, name, version",
+    ).all(namespace) as unknown as QueuedLeftover[];
+  }
+
+  /** how many retires of this leftover have failed, this one included */
+  bumpQueuedLeftoverTries(
+    namespace: string,
+    leftover: QueuedLeftover,
+  ): number {
+    this.#requireOpen();
+    const row = this.#db.prepare(
+      "UPDATE queued_leftovers SET tries = tries + 1 WHERE namespace = ? AND partition = ? AND name = ? AND version = ? RETURNING tries",
+    ).get(namespace, leftover.partition, leftover.name, leftover.version) as
+      | { tries: number }
+      | undefined;
+    return row?.tries ?? 0;
+  }
+
+  removeQueuedLeftover(namespace: string, leftover: QueuedLeftover): void {
+    this.#requireOpen();
+    this.#db.prepare(
+      "DELETE FROM queued_leftovers WHERE namespace = ? AND partition = ? AND name = ? AND version = ?",
+    ).run(namespace, leftover.partition, leftover.name, leftover.version);
   }
 
   tombstonedVersionsSwept(namespace: string): boolean {

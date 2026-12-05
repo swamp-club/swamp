@@ -9821,9 +9821,24 @@ twice.
   Retiring removes the catalog row and the uncommitted files at the queued
   number and keeps any commit there, such as
   another member's version that took the number. Before this, the queuing
-  checkout listed a version no other member had (swamp-club#5321). A teardown
-  that keeps its writer marker leaves the sweep to the next command's
-  interrupted-writer recovery, which sweeps the data names the flush journaled.
+  checkout listed a version no other member had (swamp-club#5321). Each version
+  the landing moved is also recorded in the checkout's read-model state
+  (`queued_leftovers`, per namespace) until a retire removes it or finds a
+  version live at its number. A retire the outbox holds back, because a queued
+  entry still holds the number, keeps its row and the writer marker, and the
+  teardown sweep of a later writer retires it once the number is free
+  (swamp-club#5449). The next command's interrupted-writer recovery is not
+  enough on its own: its targeted scan keeps an unowned file written before the
+  marker's `since`, which an offline write from an earlier command always is.
+  Only its full path, taken while dirty tracking is under 2 s old, removes it.
+  The table is created at open outside the migrations, so the schema version
+  does not change and an older swamp still opens the state, ignoring the
+  table. A reset keeps it; the outbox's `outbox_landed_offline` rows are pruned
+  8 days after a later landing, so they cannot carry the candidate alone. The
+  sweep waits while the read model is incomplete or a rebuild is unfinished: a
+  reset clears the versions it shows, so a member's version at the number
+  would read as a leftover. A row whose retire fails three times is given up
+  with a warning, and one the sweep cannot place is dropped.
 - **Versions earlier builds left at queued numbers are swept once.** Before
   the retire, a landing that renumbered left its files at the queued number,
   a version serve never held, so retention never removes it
@@ -9831,10 +9846,11 @@ twice.
   with a current copy, queues for the same retire every version its own
   `outbox_landed_offline` carries show moved away (`from` ≠ `to`). Each one is
   kept if an applied version or a queued entry holds the number. Once the
-  retire completes, the read model's `queued_leftovers_swept` stops it for
-  good. Records pruned 8 days after a later landing, carry-less rows, or a
-  reset outbox leave nothing to find; those leftovers stay for a hand
-  cleanup.
+  retire completes, the read model's `queued_leftovers_swept:<namespace>` stops
+  it for that namespace; the single key an earlier build kept counts as swept
+  for every namespace. Records pruned 8 days after a later landing, carry-less
+  rows, or a reset outbox leave nothing to find for versions an earlier build
+  left; those stay for a hand cleanup.
 - **Version directories whose every file a commit removed are swept once.** A
   member checkout can hold a version directory whose every file the read model
   records as removed by a commit (`present 0` in `materialised_keys`, such as

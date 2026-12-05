@@ -1139,6 +1139,9 @@ async function foreignHistory(
 // a directory every walk keeps (a lasting hold or error) stops costing walks
 const TOMBSTONED_MAX_TRIES = 3;
 
+// failed retires only: a hold ends when the outbox lets the number go
+const QUEUED_LEFTOVER_MAX_TRIES = 3;
+
 function queuedVersionDir(
   partition: PartitionKey,
   name: string,
@@ -1586,6 +1589,17 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
             if (from === to) continue;
             const dir = queuedVersionDir(queued.partition, name, from);
             if (dir === undefined) continue;
+            // best-effort: the outbox's row still names it if recording fails
+            try {
+              readModel.addQueuedLeftovers(queued.namespace, [{
+                partition: queued.partition.toString(),
+                name,
+                version: from,
+              }]);
+            } catch (error) {
+              logger
+                .warn`Could not record version ${from} of ${name}, which an offline write landed away from, for a later sweep: ${error}`;
+            }
             retiring.push({
               namespace: queued.namespace,
               partition: queued.partition,
@@ -2242,25 +2256,67 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     hasQueuedRetirements: () => retiring.length > 0,
     async queueLeftoverRetirements() {
       if (
-        sweepingLeftovers || readModel.leftoversSwept() ||
+        sweepingLeftovers ||
         datastoreProcessState().faultsForTesting?.retireNothing
       ) {
         return;
       }
-      const candidates = await outbox.renumberedAway(namespace);
+      // an incomplete read model may not show a version another member holds
+      // at the number yet, so the retire would take it for a leftover
+      if (!readModel.isComplete() || readModel.rebuildInProgress()) return;
+      const recorded = readModel.queuedLeftovers(namespace).map((row) => ({
+        partition: row.partition,
+        name: row.name,
+        from: row.version,
+        recorded: true,
+      }));
+      const swept = readModel.leftoversSwept(namespace);
+      if (swept && recorded.length === 0) return;
+      // the outbox's rows are read once per namespace, for what an older swamp
+      // landed before it recorded leftovers itself
+      const fromOutbox = swept ? [] : await outbox.renumberedAway(namespace);
+      const seen = new Set<string>();
+      const candidates = [...recorded, ...fromOutbox].filter((found) => {
+        const key = `${found.partition}\0${found.name}\0${found.from}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
       if (candidates.length === 0) {
-        readModel.markLeftoversSwept();
+        readModel.markLeftoversSwept(namespace);
         return;
       }
+      const drop = (found: (typeof candidates)[number]) => {
+        if (!("recorded" in found)) return;
+        readModel.removeQueuedLeftover(namespace, {
+          partition: found.partition,
+          name: found.name,
+          version: found.from,
+        });
+      };
       for (const found of candidates) {
+        // the landing queued it this command: a second entry counts its tries twice
+        if (
+          retiring.some((due) =>
+            due.namespace === namespace &&
+            due.partition.toString() === found.partition &&
+            due.name === found.name && due.version === found.from
+          )
+        ) {
+          continue;
+        }
         let partition: PartitionKey;
         try {
           partition = PartitionKey.parse(found.partition);
         } catch {
+          drop(found);
           continue;
         }
         const dir = queuedVersionDir(partition, found.name, found.from);
-        if (dir === undefined) continue;
+        if (dir === undefined) {
+          drop(found);
+          continue;
+        }
         retiring.push({
           namespace,
           partition,
@@ -2360,14 +2416,47 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           if (due.tombstoned === true) {
             readModel.setTombstonedPending(namespace, due.dir, false);
             if (removed > 0) tombstonedRemoved++;
-          } else if (due.leftover === true && removed > 0) leftoversRemoved++;
+          } else {
+            readModel.removeQueuedLeftover(due.namespace, {
+              partition: due.partition.toString(),
+              name: due.name,
+              version: due.version,
+            });
+            if (due.leftover === true && removed > 0) leftoversRemoved++;
+          }
         } catch (error) {
           if (stop.aborted) throw error;
           if (due.tombstoned === true) {
             readModel.setTombstonedPending(namespace, due.dir, false);
             keepTombstoned(due.dir);
-          } else if (due.leftover === true) leftoversLeft = true;
-          else all = false;
+          } else {
+            const leftover = {
+              partition: due.partition.toString(),
+              name: due.name,
+              version: due.version,
+            };
+            let givenUp = false;
+            // the rest of the list still runs if the bookkeeping fails
+            try {
+              const tries = readModel.bumpQueuedLeftoverTries(
+                due.namespace,
+                leftover,
+              );
+              if (tries >= QUEUED_LEFTOVER_MAX_TRIES) {
+                readModel.removeQueuedLeftover(due.namespace, leftover);
+                givenUp = true;
+                logger
+                  .warn`Gave up removing ${due.dir}: ${tries} retires failed, though an offline write landed away from it`;
+              }
+            } catch (bookkeeping) {
+              logger
+                .debug`Counting a failed retire of ${due.dir} failed: ${bookkeeping}`;
+            }
+            if (!givenUp) {
+              if (due.leftover === true) leftoversLeft = true;
+              else all = false;
+            }
+          }
           retiring.shift();
           logger
             .debug`Retiring ${due.dir}, renumbered when its offline write landed, failed: ${error}`;
@@ -2380,7 +2469,9 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
           .info`Removed ${leftoversRemoved} versions an earlier swamp left at the numbers offline writes were queued under`;
       }
       // a sweep left undone is queued again by the next writing command
-      if (sweepingLeftovers && !leftoversLeft) readModel.markLeftoversSwept();
+      if (sweepingLeftovers && !leftoversLeft) {
+        readModel.markLeftoversSwept(namespace);
+      }
       sweepingLeftovers = false;
       if (tombstonedRemoved > 0) {
         logger

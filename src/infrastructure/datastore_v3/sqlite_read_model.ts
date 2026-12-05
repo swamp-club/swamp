@@ -133,6 +133,7 @@ import {
   type LoadName,
   type LoadResume,
   type OwedFile,
+  type QueuedLeftover,
   ReadModelState,
   type RebuildReason,
   type RecordContent,
@@ -1593,12 +1594,34 @@ export class SqliteReadModel implements ReadModel {
     );
   }
 
-  leftoversSwept(): boolean {
-    return this.#state.leftoversSwept();
+  leftoversSwept(namespace: string): boolean {
+    return this.#state.leftoversSwept(namespace);
   }
 
-  markLeftoversSwept(): void {
-    this.#state.markLeftoversSwept();
+  markLeftoversSwept(namespace: string): void {
+    this.#state.markLeftoversSwept(namespace);
+  }
+
+  addQueuedLeftovers(
+    namespace: string,
+    leftovers: readonly QueuedLeftover[],
+  ): void {
+    this.#state.addQueuedLeftovers(namespace, leftovers);
+  }
+
+  queuedLeftovers(namespace: string): QueuedLeftover[] {
+    return this.#state.queuedLeftovers(namespace);
+  }
+
+  removeQueuedLeftover(namespace: string, leftover: QueuedLeftover): void {
+    this.#state.removeQueuedLeftover(namespace, leftover);
+  }
+
+  bumpQueuedLeftoverTries(
+    namespace: string,
+    leftover: QueuedLeftover,
+  ): number {
+    return this.#state.bumpQueuedLeftoverTries(namespace, leftover);
   }
 
   tombstonedVersionsSwept(namespace: string): boolean {
