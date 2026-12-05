@@ -19,9 +19,10 @@
 
 import { join } from "@std/path";
 import { ChunkStore } from "../src/domain/datastore_v3/chunk_store.ts";
-import { putOp } from "../src/domain/datastore_v3/op.ts";
+import { putOp, tombstoneOp } from "../src/domain/datastore_v3/op.ts";
 import { RecordKey } from "../src/domain/datastore_v3/record_key.ts";
 import {
+  deleteVersion,
   MODEL_ID,
   MODEL_TYPE,
   modelCommit,
@@ -43,11 +44,16 @@ const POOLS = (Deno.env.get("BENCH_POOLS") ?? "16").split(",").map(Number);
 const RUNS = Number(Deno.env.get("BENCH_RUNS") ?? 3);
 // "pairs" stores a metadata.yaml beside each raw, as a real version directory holds
 const PAIRS = Deno.env.get("BENCH_SHAPE") === "pairs";
+// only the newest KEEP versions of each name stay present; the rest are
+// tombstoned, so the base holds their file rows as a real one does
+const KEEP = Number(Deno.env.get("BENCH_KEEP") ?? VERSIONS);
 const KEYS = [
   "base_files_ms",
   "base_target_ms",
   "base_sql_ms",
   "base_stage_ms",
+  "base_stage_read_ms",
+  "base_stage_write_ms",
   "base_finish_ms",
   "base_writes",
   "base_writes_owed",
@@ -84,6 +90,27 @@ try {
         );
       }
       ops.push(versionOp(`name-${n}`, version));
+    }
+    await store.append(modelCommit(++seq, ops, { fence: 1 }));
+  }
+  const metadataKey = (n: number, version: number) =>
+    RecordKey.create(
+      `data/${MODEL_TYPE.normalized}/${MODEL_ID}/name-${n}/${version}/metadata.yaml`,
+    );
+  for (let version = 1; version <= VERSIONS - KEEP; version++) {
+    const ops = [];
+    for (let n = 0; n < NAMES; n++) {
+      ops.push(deleteVersion(`name-${n}`, version));
+      if (PAIRS) {
+        ops.push(tombstoneOp({
+          intent: modelIntent({
+            kind: "data.delete",
+            name: `name-${n}`,
+            version,
+          }),
+          key: metadataKey(n, version),
+        }));
+      }
     }
     await store.append(modelCommit(++seq, ops, { fence: 1 }));
   }

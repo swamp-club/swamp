@@ -6258,9 +6258,9 @@ export class SqliteReadModel implements ReadModel {
       let pages = 0;
       do {
         signal.throwIfAborted();
-        const page = await this.#commitStore.readCompactedBase(
-          after,
-          this.#pageSize,
+        const page = await this.#time(
+          "base_stage_read",
+          () => this.#commitStore.readCompactedBase(after, this.#pageSize),
         );
         if (point !== undefined && page.point !== point) {
           logger
@@ -6273,7 +6273,11 @@ export class SqliteReadModel implements ReadModel {
         after = page.next;
         pages++;
         if (held.length >= this.#stageEntries || after === undefined) {
-          this.#state.stageBase(held, { point, next: after });
+          const checkpoint = { point, next: after };
+          this.#timeSync(
+            "base_stage_write",
+            () => this.#state.stageBase(held, checkpoint),
+          );
           held = [];
           this.#progress?.(
             "staging the base",
