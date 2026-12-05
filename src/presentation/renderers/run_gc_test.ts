@@ -156,3 +156,62 @@ Deno.test("createRunGcRenderer: json mode keeps the auto-definitions as an array
   ]);
   assertEquals(parsed.autoDefinitionsDeleted, 1);
 });
+
+Deno.test("createRunGcRenderer (log): a scoped gc says which workflow and what it leaves", async () => {
+  const lines = await captureFormatted(() => {
+    createRunGcRenderer("log").handlers().completed({
+      kind: "completed",
+      data: { ...data([], false), workflow: "reconciler" },
+    });
+  });
+  assertEquals(
+    lines[0],
+    'Run GC limited to workflow "reconciler": outputs and auto-definitions are not collected',
+  );
+});
+
+Deno.test("createRunGcRenderer (log): an unscoped gc prints no scope line", async () => {
+  const lines = await captureFormatted(() => {
+    createRunGcRenderer("log").handlers().completed({
+      kind: "completed",
+      data: data([], false),
+    });
+  });
+  assert(lines.every((line) => !line.includes("limited to workflow")));
+});
+
+Deno.test("createRunGcRenderer (json): includes workflow only when scoped", () => {
+  const logs: string[] = [];
+  const originalLog = console.log;
+  console.log = (msg: string) => logs.push(msg);
+  try {
+    const handlers = createRunGcRenderer("json").handlers();
+    handlers.completed({
+      kind: "completed",
+      data: { ...data([], true), workflow: "reconciler" },
+    });
+    handlers.completed({ kind: "completed", data: data([], true) });
+  } finally {
+    console.log = originalLog;
+  }
+  assertEquals(JSON.parse(logs[0]).workflow, "reconciler");
+  assertEquals("workflow" in JSON.parse(logs[1]), false);
+});
+
+Deno.test("renderRunGcPreview (log): a scoped preview names the workflow first", async () => {
+  const lines = await captureFormatted(() => {
+    renderRunGcPreview({
+      workflowRunsToDelete: 1,
+      workflowRunBytesReclaimable: 10,
+      outputsToDelete: 0,
+      outputBytesReclaimable: 0,
+      evaluatedSnapshotsToDelete: 0,
+      evaluatedSnapshotBytesReclaimable: 0,
+      totalBytesReclaimable: 10,
+      autoDefinitionsToDelete: 0,
+      autoDefinitions: [],
+      workflow: "reconciler",
+    }, "log");
+  });
+  assert(lines[0].startsWith('Run GC limited to workflow "reconciler"'));
+});

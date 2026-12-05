@@ -43,6 +43,7 @@ import {
   type WorkflowGuidance,
   WorkflowGuidanceSchema,
 } from "./workflow_guidance.ts";
+import { WorkflowGarbageCollectionSchema } from "./workflow_run_retention.ts";
 
 const WORKFLOW_NAME_MAX_LENGTH = 64;
 const WORKFLOW_NAME_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
@@ -136,6 +137,7 @@ export const WorkflowObjectSchema = z.object({
   autoResume: z.boolean().optional(),
   /** false leaves a run cut off by a serve restart for an operator to recover */
   autoContinue: z.boolean().optional(),
+  garbageCollection: WorkflowGarbageCollectionSchema.optional(),
   /**
    * a run is refused every vault operation on a vault not listed, whoever
    * triggers it; nested workflows intersect their list with their parent's
@@ -202,6 +204,7 @@ export interface CreateWorkflowProps {
   queueTimeout?: number;
   autoResume?: boolean;
   autoContinue?: boolean;
+  garbageCollection?: string;
   vaults?: string[];
   guidance?: WorkflowGuidance;
 }
@@ -226,6 +229,7 @@ export class Workflow {
     readonly queueTimeout: number | undefined,
     readonly autoResume: boolean | undefined,
     readonly autoContinue: boolean | undefined,
+    readonly garbageCollection: string | undefined,
     readonly vaults: readonly string[] | undefined,
     readonly guidance: Readonly<WorkflowGuidance> | undefined,
   ) {}
@@ -256,6 +260,7 @@ export class Workflow {
       queueTimeout: props.queueTimeout,
       autoResume: props.autoResume,
       autoContinue: props.autoContinue,
+      garbageCollection: props.garbageCollection,
       vaults: props.vaults,
       guidance: props.guidance,
     };
@@ -292,6 +297,7 @@ export class Workflow {
       data.queueTimeout,
       data.autoResume,
       data.autoContinue,
+      data.garbageCollection,
       data.vaults,
       frozenGuidance(data.guidance),
     );
@@ -331,6 +337,7 @@ export class Workflow {
       validated.queueTimeout,
       validated.autoResume,
       validated.autoContinue,
+      validated.garbageCollection,
       validated.vaults,
       frozenGuidance(validated.guidance),
     );
@@ -432,6 +439,7 @@ export class Workflow {
       this.queueTimeout,
       this.autoResume,
       this.autoContinue,
+      this.garbageCollection,
       this.vaults,
       undefined,
     );
@@ -457,6 +465,7 @@ export class Workflow {
       queueTimeout: this.queueTimeout,
       autoResume: this.autoResume,
       autoContinue: this.autoContinue,
+      garbageCollection: this.garbageCollection,
       vaults: this.vaults !== undefined ? [...this.vaults] : undefined,
       guidance: this.guidance !== undefined ? { ...this.guidance } : undefined,
     };

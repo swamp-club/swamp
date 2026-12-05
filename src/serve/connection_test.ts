@@ -5527,6 +5527,7 @@ Deno.test("handleMessage: server.version lists its capabilities", async () => {
     "gate-attempt",
     "data-inputs",
     "data-arguments",
+    "run-gc-workflow",
   ]);
 });
 

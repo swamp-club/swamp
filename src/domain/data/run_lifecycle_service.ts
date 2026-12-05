@@ -21,6 +21,7 @@ import type {
   RunSnapshotRepository,
   WorkflowRunRepository,
 } from "../workflows/repositories.ts";
+import type { WorkflowId } from "../workflows/workflow_id.ts";
 import type { OutputRepository } from "../models/repositories.ts";
 import { getLogger } from "@logtape/logtape";
 
@@ -52,11 +53,21 @@ export interface RunGcResult {
   outputsWouldDelete?: readonly string[];
 }
 
+/**
+ * narrows run collection: cutoffFor sets each workflow's own cutoff (undefined
+ * keeps its runs), workflowIds limits collection to those workflows
+ */
+export interface RunCollectionScope {
+  cutoffFor?: (workflowId: WorkflowId) => Date | undefined;
+  workflowIds?: ReadonlySet<string>;
+}
+
 export interface RunLifecycleService {
   gcWorkflowRuns(options: {
     retentionDays: number;
     dryRun: boolean;
     limit?: number;
+    scope?: RunCollectionScope;
   }): Promise<
     {
       deleted: number;
@@ -77,14 +88,20 @@ export interface RunLifecycleService {
     deletedRunIds: readonly string[];
     dryRun: boolean;
     snapshotRetentionDays?: number;
+    collectedOnly?: boolean;
   }): Promise<{ deleted: number; bytesReclaimed: number }>;
 
+  /**
+   * a scope with workflowIds collects only those workflows' runs and their
+   * snapshots: outputs and orphaned snapshots belong to no one workflow
+   */
   gcAll(options: {
     workflowRunRetentionDays: number;
     outputRetentionDays: number;
     dryRun: boolean;
     limit?: number;
     snapshotRetentionDays?: number;
+    scope?: RunCollectionScope;
   }): Promise<RunGcResult>;
 }
 
@@ -100,6 +117,7 @@ export class DefaultRunLifecycleService implements RunLifecycleService {
      */
     private readonly collectWaitRecords?: (
       deletedRunIds: readonly string[],
+      options?: { sweepOrphans?: boolean },
     ) => Promise<void>,
     /**
      * read only when a snapshot retention is given; absent, no snapshot of an
@@ -114,6 +132,7 @@ export class DefaultRunLifecycleService implements RunLifecycleService {
     retentionDays: number;
     dryRun: boolean;
     limit?: number;
+    scope?: RunCollectionScope;
   }): Promise<
     {
       deleted: number;
@@ -125,9 +144,11 @@ export class DefaultRunLifecycleService implements RunLifecycleService {
     const cutoffMs = Date.now() - options.retentionDays * 86_400_000;
     return await this.workflowRunRepo.deleteOlderThan(
       new Date(cutoffMs),
-      options.limit === undefined
-        ? { dryRun: options.dryRun }
-        : { dryRun: options.dryRun, limit: options.limit },
+      {
+        dryRun: options.dryRun,
+        ...(options.limit === undefined ? {} : { limit: options.limit }),
+        ...scopeOptions(options.scope),
+      },
     );
   }
 
@@ -141,6 +162,7 @@ export class DefaultRunLifecycleService implements RunLifecycleService {
     deletedRunIds: readonly string[];
     dryRun: boolean;
     snapshotRetentionDays?: number;
+    collectedOnly?: boolean;
   }): Promise<{ deleted: number; bytesReclaimed: number }> {
     const now = Date.now();
     const cutoffMs = Math.min(
@@ -151,8 +173,24 @@ export class DefaultRunLifecycleService implements RunLifecycleService {
       ? undefined
       : now - options.snapshotRetentionDays * 86_400_000;
     const collectedRuns = new Set(options.deletedRunIds);
+    if (options.collectedOnly && collectedRuns.size === 0) {
+      return { deleted: 0, bytesReclaimed: 0 };
+    }
     const snapshots = await this.runSnapshotRepo.listRunSnapshots();
     if (snapshots.length === 0) return { deleted: 0, bytesReclaimed: 0 };
+    if (options.collectedOnly) {
+      let deleted = 0;
+      let bytesReclaimed = 0;
+      for (const snapshot of snapshots) {
+        if (!collectedRuns.has(snapshot.runId)) continue;
+        if (!options.dryRun) {
+          await this.runSnapshotRepo.deleteForRun(snapshot.runId);
+        }
+        deleted++;
+        bytesReclaimed += snapshot.sizeBytes;
+      }
+      return { deleted, bytesReclaimed };
+    }
     const existingRuns = await this.listRunIds();
     // Read run statuses only when some snapshot is old enough to need one.
     const finishedRuns = snapshotCutoffMs !== undefined &&
@@ -195,9 +233,11 @@ export class DefaultRunLifecycleService implements RunLifecycleService {
   async gcWorkflowRunBatch(options: {
     cutoff: Date;
     limit: number;
+    scope?: RunCollectionScope;
   }): Promise<{ deleted: number; bytesReclaimed: number; more: boolean }> {
     const runs = await this.workflowRunRepo.deleteOlderThan(options.cutoff, {
       limit: options.limit,
+      ...scopeOptions(options.scope),
     });
     const deletedRunIds = runs.deletedRunIds ?? [];
     for (const runId of deletedRunIds) {
@@ -254,13 +294,16 @@ export class DefaultRunLifecycleService implements RunLifecycleService {
     dryRun: boolean;
     limit?: number;
     snapshotRetentionDays?: number;
+    scope?: RunCollectionScope;
   }): Promise<RunGcResult> {
+    const scoped = options.scope?.workflowIds !== undefined;
     const [[workflowRuns, snapshots], outputs] = await Promise.all([
       (async () => {
         const runs = await this.gcWorkflowRuns({
           retentionDays: options.workflowRunRetentionDays,
           dryRun: options.dryRun,
           limit: options.limit,
+          scope: options.scope,
         });
         // Runs first: the snapshot pass needs the IDs of the runs collected.
         // A failing snapshot pass must not fail a run collection that already
@@ -272,6 +315,7 @@ export class DefaultRunLifecycleService implements RunLifecycleService {
             deletedRunIds: runs.deletedRunIds ?? [],
             dryRun: options.dryRun,
             snapshotRetentionDays: options.snapshotRetentionDays,
+            collectedOnly: scoped,
           });
         } catch (error) {
           logger
@@ -279,10 +323,13 @@ export class DefaultRunLifecycleService implements RunLifecycleService {
             error instanceof Error ? error.message : String(error)
           }`;
         }
-        // As for snapshots: records left behind are swept later.
+        // As for snapshots: records left behind are swept later. A scoped gc
+        // leaves other workflows' orphaned records to an unscoped one.
         if (!options.dryRun && this.collectWaitRecords) {
           try {
-            await this.collectWaitRecords(runs.deletedRunIds ?? []);
+            await this.collectWaitRecords(runs.deletedRunIds ?? [], {
+              sweepOrphans: !scoped,
+            });
           } catch (error) {
             logger
               .warn`Signal wait record cleanup failed; leftover records are swept by a later run gc: ${
@@ -292,11 +339,18 @@ export class DefaultRunLifecycleService implements RunLifecycleService {
         }
         return [runs, snaps] as const;
       })(),
-      this.gcOutputs({
-        retentionDays: options.outputRetentionDays,
-        dryRun: options.dryRun,
-        limit: options.limit,
-      }),
+      scoped
+        ? Promise.resolve({
+          deleted: 0,
+          bytesReclaimed: 0,
+          more: false,
+          wouldDelete: undefined as readonly string[] | undefined,
+        })
+        : this.gcOutputs({
+          retentionDays: options.outputRetentionDays,
+          dryRun: options.dryRun,
+          limit: options.limit,
+        }),
     ]);
 
     return {
@@ -313,4 +367,16 @@ export class DefaultRunLifecycleService implements RunLifecycleService {
       more: (workflowRuns.more ?? false) || (outputs.more ?? false),
     };
   }
+}
+
+function scopeOptions(
+  scope: RunCollectionScope | undefined,
+): RunCollectionScope {
+  if (scope === undefined) return {};
+  return {
+    ...(scope.cutoffFor === undefined ? {} : { cutoffFor: scope.cutoffFor }),
+    ...(scope.workflowIds === undefined
+      ? {}
+      : { workflowIds: scope.workflowIds }),
+  };
 }

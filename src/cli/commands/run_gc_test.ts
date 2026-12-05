@@ -69,3 +69,23 @@ Deno.test("runGcDataFromServer: defaults the auto-definition fields for a server
   assertEquals(data.autoDefinitionsDeleted, 0);
   assertEquals(data.autoDefinitions, []);
 });
+
+Deno.test("runGcDataFromServer: keeps the workflow a scoped gc names, and drops a null one", () => {
+  const base = {
+    workflowRunsDeleted: 0,
+    workflowRunBytesReclaimed: 0,
+    outputsDeleted: 0,
+    outputBytesReclaimed: 0,
+    totalBytesReclaimed: 0,
+    dryRun: false,
+  };
+  assertEquals(
+    runGcDataFromServer({ ...base, workflow: "reconciler" }).workflow,
+    "reconciler",
+  );
+  assertEquals(
+    "workflow" in runGcDataFromServer({ ...base, workflow: null }),
+    false,
+  );
+  assertEquals("workflow" in runGcDataFromServer(base), false);
+});

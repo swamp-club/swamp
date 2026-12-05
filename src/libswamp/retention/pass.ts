@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { RunRetentionOverrides } from "../../domain/retention/run_retention.ts";
 import { getLogger } from "@logtape/logtape";
 import type {
   RetentionKind,
@@ -138,6 +139,11 @@ export interface RetentionPassOptions {
   /** limits the pass to these kinds; absent, every kind with a retention runs */
   kinds?: readonly RetentionKind[];
   /**
+   * the runs kind runs for these even with no repository run retention, but
+   * then records no watermark
+   */
+  runOverrides?: RunRetentionOverrides;
+  /**
    * Log the per-kind summary at debug rather than info. The CLI's
    * end-of-command pass sets it, so a command's own output is not followed
    * by retention lines; serve leaves it off.
@@ -154,6 +160,8 @@ export interface RetentionKindResult {
   /** data names that lost versions, for kinds whose batches report names */
   names?: number;
   complete: boolean;
+  /** workflowRuns only: the cutoff applied to each overridden workflow */
+  workflowCutoffs?: Record<string, string>;
 }
 
 export interface RetentionPassResult {
@@ -180,6 +188,7 @@ export async function runRetentionPass(
   };
 
   const started = new Set<RetentionKind>();
+  const overridesOnly = new Set<RetentionKind>();
   const shouldStop = (): RetentionPassResult["stoppedBy"] => {
     if (options.isStopping?.()) return "stopping";
     if (
@@ -199,9 +208,28 @@ export async function runRetentionPass(
         : new Set(options.kinds);
       for (const collector of deps.collectors) {
         if (only && !only.has(collector.kind)) continue;
-        const cutoff = options.policy.cutoff(collector.kind, now);
-        const retention = options.policy.durationFor(collector.kind);
-        if (!cutoff || !retention) continue;
+        const overrides = collector.kind === "workflowRuns" &&
+            options.runOverrides !== undefined &&
+            options.runOverrides.declaresAny
+          ? options.runOverrides
+          : undefined;
+        const policyCutoff = options.policy.cutoff(collector.kind, now);
+        const policyRetention = options.policy.durationFor(collector.kind);
+        const hasPolicy = policyCutoff !== undefined &&
+          policyRetention !== undefined;
+        if (!hasPolicy && overrides === undefined) continue;
+        // With only workflow overrides no repository-wide cutoff was applied,
+        // so the kind records no watermark that could claim one.
+        if (!hasPolicy) overridesOnly.add(collector.kind);
+        const workflowCutoffs = overrides === undefined
+          ? undefined
+          : workflowCutoffsOf(overrides, now, policyCutoff);
+        // Without a policy cutoff, everything removed is older than the latest
+        // overridden one.
+        const cutoff = policyCutoff ??
+          new Date(latestOf(Object.values(workflowCutoffs ?? {})));
+        if (!Number.isFinite(cutoff.getTime())) continue;
+        const retention = policyRetention ?? WORKFLOW_OVERRIDES_ONLY;
         const kindResult: RetentionKindResult = {
           kind: collector.kind,
           cutoff: cutoff.toISOString(),
@@ -209,6 +237,7 @@ export async function runRetentionPass(
           deleted: 0,
           bytesReclaimed: 0,
           complete: false,
+          ...(workflowCutoffs === undefined ? {} : { workflowCutoffs }),
         };
         result.kinds.push(kindResult);
         if (result.stoppedBy) continue;
@@ -271,7 +300,7 @@ export async function runRetentionPass(
       for (const kind of result.kinds) {
         // A kind the pass never reached keeps its previous watermark: its
         // cutoff has not been applied yet.
-        if (!started.has(kind.kind)) continue;
+        if (!started.has(kind.kind) || overridesOnly.has(kind.kind)) continue;
         const watermark: RetentionWatermark = {
           kind: kind.kind,
           cutoff: kind.cutoff,
@@ -280,6 +309,9 @@ export async function runRetentionPass(
           complete: kind.complete,
           deleted: kind.deleted,
           bytesReclaimed: kind.bytesReclaimed,
+          ...(kind.workflowCutoffs === undefined
+            ? {}
+            : { workflowCutoffs: kind.workflowCutoffs }),
         };
         try {
           await deps.watermarks.put(watermark);
@@ -344,4 +376,29 @@ function logDeclaredLimits(kind: RetentionKindResult, quiet: boolean): void {
     logger
       .info`Retention versionLimits: removed ${kind.deleted} versions beyond their declared limits from ${names} data names; more remain for the next pass`;
   }
+}
+
+/** what a runs pass with no repository run retention reports as its retention */
+const WORKFLOW_OVERRIDES_ONLY = "workflow overrides";
+
+function workflowCutoffsOf(
+  overrides: RunRetentionOverrides,
+  now: Date,
+  repoCutoff: Date | undefined,
+): Record<string, string> {
+  const repoMs = repoCutoff === undefined
+    ? undefined
+    : now.getTime() - repoCutoff.getTime();
+  const cutoffs: Record<string, string> = {};
+  for (const workflowId of overrides.workflowIds()) {
+    const cutoff = overrides.cutoffFor(workflowId, now.getTime(), repoMs);
+    if (cutoff !== undefined) cutoffs[workflowId] = cutoff.toISOString();
+  }
+  return cutoffs;
+}
+
+function latestOf(isoTimes: readonly string[]): number {
+  let latest = Number.NEGATIVE_INFINITY;
+  for (const at of isoTimes) latest = Math.max(latest, Date.parse(at));
+  return latest;
 }

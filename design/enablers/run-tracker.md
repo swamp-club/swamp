@@ -94,7 +94,7 @@ after the run ends. An interrupted row's `cancel_reason` is shown beside its
 status. An
 unsettled row is still purged once it is 90 days old, so no path that fails
 to settle it keeps it forever. `swamp run gc` removes older records on demand:
-30-day default, `--older-than`, `--dry-run`, `--server`
+30-day default, `--older-than`, `--dry-run`, `--workflow`, `--server`
 (`src/cli/commands/run_gc.ts`, protocol `run.gc`).
 
 ### Lifecycle

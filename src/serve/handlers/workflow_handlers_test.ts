@@ -3962,3 +3962,125 @@ Deno.test("handleWorkflowSearch: hasGuidance keeps only readable workflows with 
   assertEquals(names(frames[0], "guidance"), [{ description: "use wf-3" }]);
   assertEquals(frames[0].payload?.total, 3);
 });
+
+Deno.test("handleWorkflowEdit: where members forward records, shortening a workflow's run retention needs admin", async () => {
+  const editAs = async (options: {
+    forwards: boolean;
+    actions: Grant["actions"];
+    before?: string;
+    after: string;
+  }) => {
+    let outcome: { stored?: string; frames: { type: string }[] } | undefined;
+    await withWorkflowRepo(async (dir, repo) => {
+      const saved = await saveEditWorkflow(repo, "retention-wf");
+      const workflow = options.before === undefined
+        ? saved
+        : Workflow.fromData({
+          ...saved.toData(),
+          garbageCollection: options.before,
+        });
+      if (options.before !== undefined) await repo.save(workflow);
+      const ctx = workflowEditCtx(dir, repo, [
+        workflowGrant({
+          actions: options.actions,
+          resource: { kind: "workflow", pattern: "retention-wf" },
+        }),
+      ]) as unknown as { repoContext: Record<string, unknown> };
+      ctx.repoContext = {
+        ...ctx.repoContext,
+        takesForwardedRunRecords: options.forwards,
+      };
+      const socket = editSocket();
+      await handleWorkflowEdit(
+        socket,
+        ctx as unknown as ConnectionContext,
+        "req-retention",
+        {
+          workflowIdOrName: "retention-wf",
+          content: workflowYaml(workflow, {
+            garbageCollection: options.after,
+          }),
+        },
+        new AbortController(),
+        WORKFLOW_EDITOR,
+      );
+      outcome = {
+        stored: (await repo.findByName("retention-wf"))?.garbageCollection,
+        frames: sentFrames(socket),
+      };
+    });
+    assert(outcome !== undefined);
+    return outcome;
+  };
+
+  const member = await editAs({
+    forwards: true,
+    actions: ["write"],
+    after: "1m",
+  });
+  assertEquals(member.frames.map((f) => f.type), ["error"]);
+  assertEquals(member.stored, undefined);
+
+  const admin = await editAs({
+    forwards: true,
+    actions: ["write", "admin"],
+    after: "1m",
+  });
+  assertEquals(admin.frames.map((f) => f.type), ["workflow.edit"]);
+  assertEquals(admin.stored, "1m");
+
+  const shortened = await editAs({
+    forwards: true,
+    actions: ["write"],
+    before: "30d",
+    after: "7d",
+  });
+  assertEquals(shortened.stored, "30d");
+
+  const lengthened = await editAs({
+    forwards: true,
+    actions: ["write"],
+    before: "7d",
+    after: "14d",
+  });
+  assertEquals(lengthened.frames.map((f) => f.type), ["workflow.edit"]);
+  assertEquals(lengthened.stored, "14d");
+
+  const unforwarded = await editAs({
+    forwards: false,
+    actions: ["write"],
+    after: "1m",
+  });
+  assertEquals(unforwarded.frames.map((f) => f.type), ["workflow.edit"]);
+  assertEquals(unforwarded.stored, "1m");
+});
+
+Deno.test("handleWorkflowCreate: a create carries no run retention, so a member cannot set one around the edit check", async () => {
+  await withWorkflowRepo(async (dir, repo) => {
+    const ctx = workflowEditCtx(dir, repo, [
+      workflowGrant({
+        actions: ["write"],
+        resource: { kind: "workflow", pattern: "fresh-wf" },
+      }),
+    ]) as unknown as { repoContext: Record<string, unknown> };
+    ctx.repoContext = { ...ctx.repoContext, takesForwardedRunRecords: true };
+    const socket = editSocket();
+
+    await handleWorkflowCreate(
+      socket,
+      ctx as unknown as ConnectionContext,
+      "req-create-retention",
+      { name: "fresh-wf", garbageCollection: "1m" } as unknown as {
+        name: string;
+      },
+      new AbortController(),
+      WORKFLOW_EDITOR,
+    );
+
+    assertEquals(sentFrames(socket).map((f) => f.type), ["workflow.create"]);
+    assertEquals(
+      (await repo.findByName("fresh-wf"))?.garbageCollection,
+      undefined,
+    );
+  });
+});

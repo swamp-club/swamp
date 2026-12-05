@@ -36,6 +36,7 @@ import { FileSystemUnifiedDataRepository } from "../../infrastructure/persistenc
 import { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts";
 import { Data } from "../../domain/data/data.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
+import type { WorkflowRepository } from "../../domain/workflows/repositories.ts";
 
 const DAY_MS = 86_400_000;
 const NOW = new Date();
@@ -422,5 +423,44 @@ Deno.test("scanRetention: with automatic retention, an item just past its cutoff
 
     const manual = await scanRetention(sources(dir), POLICY_30D, NOW);
     assertEquals(kind(manual.kinds, "workflowRuns").overdue, 1);
+  });
+});
+
+function overridingRepo(garbageCollection: string): WorkflowRepository {
+  return {
+    findAll: () => Promise.resolve([{ id: WORKFLOW_ID, garbageCollection }]),
+  } as unknown as WorkflowRepository;
+}
+
+Deno.test("scanRetention: a workflow's own run retention decides whether its runs are overdue", async () => {
+  await withTempDir(async (dir) => {
+    await writeRun(dir, "33333333-3333-4333-8333-333333333333", {
+      status: "succeeded",
+      startedAt: OLD.toISOString(),
+      completedAt: OLD.toISOString(),
+    });
+    const twentyDays = new Date(NOW.getTime() - 20 * DAY_MS).toISOString();
+    await writeRun(dir, "44444444-4444-4444-8444-444444444444", {
+      status: "succeeded",
+      startedAt: twentyDays,
+      completedAt: twentyDays,
+    });
+
+    const longer = await scanRetention(
+      sources(dir, { workflowRepo: overridingRepo("60d") }),
+      POLICY_30D,
+      NOW,
+    );
+    assertEquals(kind(longer.kinds, "workflowRuns").overdue, 0);
+
+    const shorter = await scanRetention(
+      sources(dir, { workflowRepo: overridingRepo("14d") }),
+      POLICY_30D,
+      NOW,
+    );
+    assertEquals(kind(shorter.kinds, "workflowRuns").overdue, 2);
+
+    const inherited = await scanRetention(sources(dir), POLICY_30D, NOW);
+    assertEquals(kind(inherited.kinds, "workflowRuns").overdue, 1);
   });
 });

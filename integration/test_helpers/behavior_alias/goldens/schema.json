@@ -736,6 +736,9 @@
       "autoContinue": {
         "type": "boolean"
       },
+      "garbageCollection": {
+        "type": "string"
+      },
       "vaults": {
         "type": "array",
         "items": {

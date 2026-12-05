@@ -18,6 +18,10 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { RetentionPolicy } from "../../domain/retention/retention_policy.ts";
+import { getLogger } from "@logtape/logtape";
+import type { WorkflowRepository } from "../../domain/workflows/repositories.ts";
+import { RunRetentionOverrides } from "../../domain/retention/run_retention.ts";
+import { loadRunRetentionOverrides } from "./run_overrides.ts";
 import type {
   RetentionWatermark,
   RetentionWatermarkRepository,
@@ -33,8 +37,13 @@ import {
   runRetentionPass,
 } from "./pass.ts";
 
-export interface RepoRetentionDeps extends RetentionCollectorSources {
+const logger = getLogger(["swamp", "retention"]);
+
+export interface RepoRetentionDeps
+  extends Omit<RetentionCollectorSources, "runOverrides"> {
   watermarks?: RetentionWatermarkRepository;
+  /** read for each workflow's own run retention; absent, none applies */
+  workflowRepo?: WorkflowRepository;
   runBatch<T>(fn: () => Promise<T>): Promise<T>;
   /**
    * Runs once after the batches: v3 history compaction, catalog checkpoint.
@@ -62,7 +71,31 @@ export async function runRepoRetention(
   deps: RepoRetentionDeps,
   options: RetentionPassOptions & { policy: RetentionPolicy },
 ): Promise<RetentionPassResult> {
-  const collectors = createRetentionCollectors(deps, options.policy);
+  const runs = await runOverridesForPass(deps, options);
+  if (runs === "skip-runs" && options.kinds === undefined) {
+    options = {
+      ...options,
+      kinds: options.policy.enforcedKinds().filter((kind) =>
+        kind !== "workflowRuns"
+      ),
+    };
+  } else if (runs === "skip-runs") {
+    options = {
+      ...options,
+      kinds: options.kinds?.filter((kind) => kind !== "workflowRuns"),
+    };
+  } else if (
+    runs.declaresAny && options.kinds !== undefined &&
+    !options.kinds.includes("workflowRuns")
+  ) {
+    options = { ...options, kinds: ["workflowRuns", ...options.kinds] };
+  }
+  const runOverrides = runs === "skip-runs" ? undefined : runs;
+  const collectors = createRetentionCollectors(
+    { ...deps, runOverrides },
+    options.policy,
+  );
+  options = { ...options, runOverrides };
   return await runRetentionPass(
     {
       collectors,
@@ -73,4 +106,30 @@ export async function runRepoRetention(
     },
     options,
   );
+}
+
+/**
+ * an override that cannot be read must not let the repository retention delete
+ * a workflow's runs earlier than it asks, so runs sit this pass out
+ */
+async function runOverridesForPass(
+  deps: RepoRetentionDeps,
+  options: RetentionPassOptions,
+): Promise<RunRetentionOverrides | "skip-runs"> {
+  if (!options.policy.automatic) return RunRetentionOverrides.none();
+  try {
+    const overrides = await loadRunRetentionOverrides(deps.workflowRepo);
+    if (overrides.incomplete) {
+      logger
+        .warn`Skipped run retention this pass: a workflow definition could not be read, so its own retention is unknown`;
+      return "skip-runs";
+    }
+    return overrides;
+  } catch (error) {
+    logger
+      .warn`Skipped run retention this pass: could not read workflow retention overrides: ${
+      error instanceof Error ? error.message : String(error)
+    }`;
+    return "skip-runs";
+  }
 }

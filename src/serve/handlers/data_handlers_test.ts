@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { YamlWorkflowRepository } from "../../infrastructure/persistence/yaml_workflow_repository.ts";
 import { assertEquals } from "@std/assert";
 import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { join, SEPARATOR } from "@std/path";
@@ -104,6 +105,7 @@ Deno.test("resolveRunGcInput: request retention overrides repository retention",
     {
       dryRun: true,
       workflowRunRetentionDays: 3,
+      oneOffRetention: true,
       outputRetentionDays: 2,
     },
   );
@@ -118,6 +120,7 @@ Deno.test("resolveRunGcInput: a request retention of 0 is kept, not replaced by 
     {
       dryRun: false,
       workflowRunRetentionDays: 0,
+      oneOffRetention: true,
       outputRetentionDays: 0,
     },
   );
@@ -132,6 +135,7 @@ Deno.test("resolveRunGcInput: output policy survives a workflow-only request ove
     {
       dryRun: false,
       workflowRunRetentionDays: 3,
+      oneOffRetention: true,
       outputRetentionDays: 1,
     },
   );
@@ -172,6 +176,7 @@ Deno.test("resolveRunGcInput: a request run retention drops the snapshot retenti
     {
       dryRun: false,
       workflowRunRetentionDays: 2,
+      oneOffRetention: true,
       outputRetentionDays: 7,
     },
   );
@@ -897,5 +902,110 @@ Deno.test("handleRunGc: keeps an idle auto-definition whose model lock a run hol
     } finally {
       await lock.release();
     }
+  });
+});
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function namedWorkflow(name: string): Workflow {
+  return Workflow.create({
+    name,
+    jobs: [
+      Job.create({
+        name: "main",
+        steps: [
+          Step.create({
+            name: "write",
+            task: StepTask.model("writer", "execute"),
+          }),
+        ],
+      }),
+    ],
+  });
+}
+
+async function saveFinishedRunAged(
+  runs: YamlWorkflowRunRepository,
+  workflow: Workflow,
+  ageMs: number,
+): Promise<{ runId: string }> {
+  const base = WorkflowRun.create(workflow);
+  base.start();
+  const at = new Date(Date.now() - ageMs).toISOString();
+  const run = WorkflowRun.fromData({
+    ...base.toData(),
+    status: "succeeded",
+    startedAt: at,
+    completedAt: at,
+  });
+  await runs.save(workflow.id, run);
+  const path = runs.getPath(workflow.id, run.id);
+  const when = new Date(Date.now() - ageMs);
+  await Deno.utime(path, when, when);
+  return { runId: run.id };
+}
+
+async function createScopedGcFixture(dir: string) {
+  const { ctx } = await createSyncFixture(dir, { syncService: false });
+  const workflowRepo = new YamlWorkflowRepository(dir);
+  const target = namedWorkflow("target");
+  const other = namedWorkflow("other");
+  await workflowRepo.save(target);
+  await workflowRepo.save(other);
+  const runs = new YamlWorkflowRunRepository(dir);
+  const targetRun = await saveFinishedRunAged(runs, target, 40 * DAY_MS);
+  const otherRun = await saveFinishedRunAged(runs, other, 40 * DAY_MS);
+  const gcCtx = {
+    ...ctx,
+    repoContext: { ...ctx.repoContext, workflowRepo },
+  } as unknown as ConnectionContext;
+  return { ctx: gcCtx, runs, targetRun, otherRun };
+}
+
+Deno.test("handleRunGc: a workflow scope collects only that workflow's runs and names it in the reply", async () => {
+  await withTempDir(async (dir) => {
+    const { ctx, runs, otherRun } = await createScopedGcFixture(dir);
+    const socket = createMockSocket();
+
+    await handleRunGc(
+      socket,
+      ctx,
+      "req-run-gc-scoped",
+      { dryRun: false, workflow: "target" },
+      new AbortController(),
+      null,
+    );
+
+    const response = JSON.parse(socket.sent[0]);
+    assertEquals(response.type, "run.gc");
+    assertEquals(response.payload.data.workflow, "target");
+    assertEquals(response.payload.data.workflowRunsDeleted, 1);
+    assertEquals(await runs.listRunIds(), new Set([otherRun.runId]));
+  });
+});
+
+Deno.test("handleRunGc: an unknown workflow is refused and nothing is collected", async () => {
+  await withTempDir(async (dir) => {
+    const { ctx, runs, targetRun, otherRun } = await createScopedGcFixture(
+      dir,
+    );
+    const socket = createMockSocket();
+
+    await handleRunGc(
+      socket,
+      ctx,
+      "req-run-gc-unknown",
+      { dryRun: false, workflow: "nope" },
+      new AbortController(),
+      null,
+    );
+
+    const response = JSON.parse(socket.sent[0]);
+    assertEquals(response.type, "error");
+    assertEquals(response.error.code, "run_gc_failed");
+    assertEquals(
+      await runs.listRunIds(),
+      new Set([targetRun.runId, otherRun.runId]),
+    );
   });
 });

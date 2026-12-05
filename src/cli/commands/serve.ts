@@ -893,6 +893,7 @@ import {
   RetentionGcService,
 } from "../../serve/retention_gc_service.ts";
 import { runRepoRetention } from "../../libswamp/retention/run.ts";
+import { loadRunRetentionOverrides } from "../../libswamp/retention/run_overrides.ts";
 import type { DeclaredLimitScan } from "../../domain/data/data_lifecycle_service.ts";
 import { serveAutoDefinitionRetentionSources } from "../../serve/deps.ts";
 import { withSharedSyncGate, withSyncGate } from "../../serve/sync_gate.ts";
@@ -10544,10 +10545,13 @@ export const serveCommand = new Command()
             RepoPath.create(resolvedRepoDir),
           ))?.garbageCollection,
         ),
+      hasRunOverrides: async () =>
+        (await loadRunRetentionOverrides(repoContext.workflowRepo)).declaresAny,
       runPass: (policy, control) =>
         runRepoRetention(
           {
             repoDir: resolvedRepoDir,
+            workflowRepo: repoContext.workflowRepo,
             datastoreResolver: repoDatastoreResolver,
             markDirty: repoContext.markDirty,
             signalWaits: repoContext.signalWaits,

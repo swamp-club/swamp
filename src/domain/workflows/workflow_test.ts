@@ -1767,3 +1767,45 @@ Deno.test("Workflow.withoutGuidance: returns the same workflow when it has none"
   const workflow = Workflow.fromData(createTestWorkflowData() as WorkflowInput);
   assertEquals(workflow.withoutGuidance(), workflow);
 });
+
+Deno.test("Workflow garbageCollection: round-trips through toData", () => {
+  const workflow = Workflow.create({
+    name: "reconciler",
+    jobs: [createTestJob("main")],
+    garbageCollection: "14d",
+  });
+  assertEquals(workflow.garbageCollection, "14d");
+  const data = workflow.toData();
+  assertEquals(data.garbageCollection, "14d");
+  assertEquals(Workflow.fromData(data).garbageCollection, "14d");
+  assertEquals(workflow.withoutGuidance().garbageCollection, "14d");
+});
+
+Deno.test("Workflow garbageCollection: unset stays unset", () => {
+  const workflow = Workflow.fromData(
+    createTestWorkflowData() as unknown as WorkflowInput,
+  );
+  assertEquals(workflow.garbageCollection, undefined);
+  assertEquals(workflow.toData().garbageCollection, undefined);
+});
+
+Deno.test("Workflow garbageCollection: refuses a count, zero, a bad unit and an over-cap value", () => {
+  for (
+    const [value, message] of [
+      [10, "takes a duration like 14d"],
+      ["0d", "greater than zero"],
+      ["14x", "must be a duration"],
+      ["1001y", "at most 1000y"],
+    ] as const
+  ) {
+    const error = assertThrows(
+      () =>
+        Workflow.fromData({
+          ...createTestWorkflowData(),
+          garbageCollection: value,
+        } as unknown as WorkflowInput),
+      WorkflowSchemaError,
+    );
+    assertStringIncludes(error.message, message);
+  }
+});

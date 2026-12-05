@@ -53,6 +53,11 @@ function logAutoDefinitionList(
   logTextBlock(logger, "info", lines.join("\n"), "  ");
 }
 
+function logScope(logger: Logger, workflow: string): void {
+  logger
+    .info`Run GC limited to workflow ${workflow}: outputs and auto-definitions are not collected`;
+}
+
 class LogRunGcRenderer implements Renderer<RunGcEvent> {
   handlers(): EventHandlers<RunGcEvent> {
     const logger = getSwampLogger(["run", "gc"]);
@@ -62,6 +67,7 @@ class LogRunGcRenderer implements Renderer<RunGcEvent> {
         const total = e.data.workflowRunsDeleted + e.data.outputsDeleted +
           e.data.evaluatedSnapshotsDeleted;
         const totalBytes = formatBytes(e.data.totalBytesReclaimed);
+        if (e.data.workflow !== undefined) logScope(logger, e.data.workflow);
         if (e.data.dryRun) {
           logger
             .info`Run GC dry run: would delete ${e.data.workflowRunsDeleted} workflow run(s) (${
@@ -117,6 +123,9 @@ class JsonRunGcRenderer implements Renderer<RunGcEvent> {
             autoDefinitionsDeleted: e.data.autoDefinitionsDeleted,
             autoDefinitions: e.data.autoDefinitions,
             dryRun: e.data.dryRun,
+            ...(e.data.workflow === undefined
+              ? {}
+              : { workflow: e.data.workflow }),
           },
           null,
           2,
@@ -157,12 +166,16 @@ export function renderRunGcPreview(
         totalBytesReclaimable: preview.totalBytesReclaimable,
         autoDefinitionsToDelete: preview.autoDefinitionsToDelete,
         autoDefinitions: preview.autoDefinitions,
+        ...(preview.workflow === undefined
+          ? {}
+          : { workflow: preview.workflow }),
       },
       null,
       2,
     ));
   } else {
     const logger = getSwampLogger(["run", "gc"]);
+    if (preview.workflow !== undefined) logScope(logger, preview.workflow);
     const total = preview.workflowRunsToDelete + preview.outputsToDelete +
       preview.evaluatedSnapshotsToDelete;
     if (total > 0) {
