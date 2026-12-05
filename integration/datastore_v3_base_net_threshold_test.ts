@@ -27,7 +27,6 @@ import { BASE_NET_MIN_COMMITS } from "../src/infrastructure/datastore_v3/sqlite_
 import { withCapturedSpans } from "../src/infrastructure/tracing/span_test_helpers.ts";
 import { readTree, withV3Env } from "./datastore_v3_read_model_helpers.ts";
 
-/** a base of 10 saves, then `tail` more; whether the load net-planned, and the tree */
 async function loadWithTail(
   tail: number,
 ): Promise<{ planned: boolean; tree: unknown; full: unknown }> {

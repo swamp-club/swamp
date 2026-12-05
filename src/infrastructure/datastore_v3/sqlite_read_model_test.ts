@@ -2521,7 +2521,8 @@ for (const net of [true, false]) {
         await env.store.compactHistory(2);
         await env.append(3, "", [deleteVersion("a", 1)]);
         await env.append(4, "", [await savePut("c", 1), versionOp("c", 1)]);
-        const readModel = env.open({ netReplay: net });
+        // a two-commit tail is below the base net threshold, which this test is not about
+        const readModel = env.open({ netReplay: net, baseNetMinCommits: 0 });
         try {
           await withCapturedSpans(async (spans) => {
             await readModel.catchUp(signal());

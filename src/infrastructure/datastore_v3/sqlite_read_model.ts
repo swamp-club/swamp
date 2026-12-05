@@ -470,7 +470,6 @@ export interface SqliteReadModelOptions {
    * recovery does; a net replay by default
    */
   readonly netReplay?: boolean;
-  /** tail commits past a base its net plan needs; {@link BASE_NET_MIN_COMMITS} */
   readonly baseNetMinCommits?: number;
   /** inline writes a catch-up's page runs at once; 1 writes one at a time */
   readonly pooledWrites?: number;
@@ -3463,11 +3462,7 @@ export class SqliteReadModel implements ReadModel {
     );
   }
 
-  /**
-   * undefined when the feed was compacted past point meanwhile: the base then
-   * loads in full
-   */
-  /** true when the store cannot count, so a store without the count still nets */
+  // a store that cannot count is read as long enough, so it still nets
   async #tailAtLeast(cursor: number, commits: number): Promise<boolean> {
     const counted = await this.#commitStore.countChangesSince?.(
       cursor,
@@ -3476,6 +3471,10 @@ export class SqliteReadModel implements ReadModel {
     return counted === undefined || counted >= commits;
   }
 
+  /**
+   * undefined when the feed was compacted past point meanwhile: the base then
+   * loads in full
+   */
   #planBaseNet(
     point: number,
     signal: AbortSignal,
