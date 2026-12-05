@@ -60,6 +60,12 @@ export const OAUTH_CLIENT_SECRET_FILE_DESCRIPTION =
   "--oauth-client-id; used for this run only and never stored. Overrides " +
   "SWAMP_OAUTH_CLIENT_SECRET_FILE and SWAMP_OAUTH_CLIENT_SECRET";
 
+export const ALLOW_CLEARTEXT_ADVERTISE_DESCRIPTION =
+  "Start in team mode even when this node's team address, or the leader's, " +
+  "is plain http to a host that is not loopback: the team's peer key and " +
+  "forwarded credentials then cross the network unencrypted (serve.yaml: " +
+  "allow-cleartext-advertise)";
+
 export const ADVERTISE_ADDRESS_DESCRIPTION =
   "This node's own http(s) address, as the other serve nodes sharing its " +
   "v3 datastore reach it. Followers forward writes to the leader at this " +

@@ -932,6 +932,7 @@ import {
 } from "../../serve/peer_auth.ts";
 import {
   advertiseAddressInCleartext,
+  followerCleartextRefusal,
   serializeServeLeader,
   SERVE_LEADER_KEY,
   type ServeLeader,
@@ -944,6 +945,7 @@ import {
 import {
   ADDRESS_DESCRIPTION,
   ADVERTISE_ADDRESS_DESCRIPTION,
+  ALLOW_CLEARTEXT_ADVERTISE_DESCRIPTION,
   CLUB_API_KEY_FILE_DESCRIPTION,
   DISPATCH_ENV_ALLOW_HELP,
   OAUTH_CLIENT_SECRET_FILE_DESCRIPTION,
@@ -2012,6 +2014,7 @@ export const serveCommand = new Command()
     "--advertise-address <url:string>",
     `${ADVERTISE_ADDRESS_DESCRIPTION} (env: SWAMP_SERVE_ADVERTISE_ADDRESS)`,
   )
+  .option("--allow-cleartext-advertise", ALLOW_CLEARTEXT_ADVERTISE_DESCRIPTION)
   .option(
     "--ca-cert <path:string>",
     `${SERVE_CA_CERT_DESCRIPTION} (env: SWAMP_CA_CERT)`,
@@ -2804,6 +2807,13 @@ export const serveCommand = new Command()
         : `${tlsEnabled ? "https" : "http"}://${
           host.includes(":") && !host.startsWith("[") ? `[${host}]` : host
         }:${port}`);
+    if (v3Location !== undefined && v3Follows) {
+      const refusal = await followerCleartextRefusal(
+        () => v3ServeControlPlaneAt(v3Location).get(SERVE_LEADER_KEY),
+        merged.allowCleartextAdvertise,
+      );
+      if (refusal !== undefined) throw new UserError(refusal);
+    }
     // serve's own model and workflow-run locks for the CLI's serve upstream, so
     // client work and serve runs exclude each other; on v3 the leases live in
     // the control plane under the writer fence so a new leader adopts them

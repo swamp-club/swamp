@@ -10201,9 +10201,15 @@ recovered, marked or replicated by a follower.
   listener's (`scheme://host:port`); a wildcard or loopback bind address
   names nothing another host can reach, so the record leaves it out unless
   the node advertises one (`--advertise-address`, swamp-club#4120), which
-  the record names instead. Serve warns at start-up when the advertised
-address is plain http to a host that is not loopback: the peer key and
-forwarded credentials would cross the network unencrypted.
+  the record names instead. Serve refuses to start when the advertised
+address is plain http to a host that is not loopback, since the peer key and
+forwarded credentials would cross the network unencrypted, and a node joining
+a team refuses when the leader record names such an address (an older or
+opted-out leader). `--allow-cleartext-advertise` (serve.yaml
+`allow-cleartext-advertise`) accepts the risk, leaving a start-up warning. The
+listener's own address is never plain http off loopback: an off-loopback bind
+already requires TLS. A leader record that cannot be read at start-up is not
+judged, and a later leader is not re-checked at runtime.
 - A node takes the lead in order: it records itself, does the leader's work
   (below), and only then changes its role, which opens its request gates, so
   what it settles and sweeps on taking the lead is never work it has just

@@ -30,6 +30,7 @@ import {
   collectServeExtraArgs,
   validateServeDaemonArgs,
 } from "./serve.ts";
+import { daemonCommand } from "./serve_daemon.ts";
 import {
   daemonOAuthEnvWarnings,
   daemonStopTimeoutWarnings,
@@ -712,4 +713,40 @@ Deno.test("daemonStopTimeoutWarnings: no warning for a drain that fits, includin
 
 Deno.test("daemonStopTimeoutWarnings: never warns where launchd is not the service manager", () => {
   assertEquals(daemonStopTimeoutWarnings(600_000, "linux"), []);
+});
+
+Deno.test("collectServeExtraArgs: includes --allow-cleartext-advertise", () => {
+  assertEquals(
+    collectServeExtraArgs({ allowCleartextAdvertise: true }),
+    ["--allow-cleartext-advertise"],
+  );
+});
+
+Deno.test("validateServeDaemonArgs: a plain-http advertise address off loopback is refused unless allowed", async () => {
+  await withTempDir((repoDir) => {
+    assertThrows(
+      () =>
+        validateServeDaemonArgs(
+          enableOptions({ advertiseAddress: "http://10.0.0.5:9090" }),
+          repoDir,
+          NO_UNIT_ENV,
+        ),
+      UserError,
+      "allow-cleartext-advertise: true",
+    );
+    validateServeDaemonArgs(
+      enableOptions({
+        advertiseAddress: "http://10.0.0.5:9090",
+        allowCleartextAdvertise: true,
+      }),
+      repoDir,
+      NO_UNIT_ENV,
+    );
+    return Promise.resolve();
+  });
+});
+
+Deno.test("daemonCommand: enable declares --allow-cleartext-advertise", () => {
+  const enable = daemonCommand.getCommand("enable");
+  assert(enable?.getOption("allow-cleartext-advertise") !== undefined);
 });

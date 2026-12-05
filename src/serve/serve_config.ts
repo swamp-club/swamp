@@ -164,6 +164,7 @@ export interface ServeConfigFile {
   "grants-file"?: string;
   address?: string;
   "advertise-address"?: string;
+  "allow-cleartext-advertise"?: boolean;
   "grants-dir"?: string;
   "webhook-routes-dir"?: string;
   "webhook-routes-poll"?: string;
@@ -304,6 +305,7 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
   "grant-reload",
   "address",
   "advertise-address",
+  "allow-cleartext-advertise",
   "ws-idle-timeout",
   "queue-timeout",
   "verify-on-enroll",
@@ -849,6 +851,18 @@ function validateConfigValues(
       path,
       `Invalid trust-proxy in ${path}: expected boolean, got ${typeof raw[
         "trust-proxy"
+      ]}`,
+    );
+  }
+
+  if (
+    raw["allow-cleartext-advertise"] !== undefined &&
+    typeof raw["allow-cleartext-advertise"] !== "boolean"
+  ) {
+    throw configError(
+      path,
+      `Invalid allow-cleartext-advertise in ${path}: expected boolean, got ${typeof raw[
+        "allow-cleartext-advertise"
       ]}`,
     );
   }
@@ -1445,6 +1459,7 @@ export interface MergedServeOptions {
   grantReload: string;
   address?: string;
   advertiseAddress?: string;
+  allowCleartextAdvertise: boolean;
   webhook?: string[];
   webhookConfigs?: WebhookConfigEntry[];
   authMode: string;
@@ -1683,6 +1698,13 @@ export function mergeServeOptions(
     cliOptions.advertiseAddress as string | undefined,
     config?.["advertise-address"],
     undefined,
+  );
+
+  const allowCleartextAdvertise = resolveBoolean(
+    "allow-cleartext-advertise",
+    cliOptions.allowCleartextAdvertise as boolean,
+    config?.["allow-cleartext-advertise"],
+    false,
   );
 
   const grantsDir = resolveString(
@@ -2085,6 +2107,7 @@ export function mergeServeOptions(
     grantReload,
     ...(address !== undefined ? { address } : {}),
     ...(advertiseAddress !== undefined ? { advertiseAddress } : {}),
+    allowCleartextAdvertise,
     ...(caCert ? { caCert } : {}),
     webhook,
     webhookConfigs,

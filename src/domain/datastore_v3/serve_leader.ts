@@ -135,6 +135,69 @@ export function advertiseAddressInCleartext(address: string): boolean {
     /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host));
 }
 
+export interface CleartextTeamCheck {
+  /** the address this node publishes for its team when it leads */
+  readonly publishes?: string;
+  /** the address of the leader this node follows */
+  readonly follows?: string;
+  readonly teamMode: boolean;
+  readonly allowCleartext: boolean;
+}
+
+/**
+ * why a team-mode node must not start: it would send the team's peer key in
+ * clear, to its followers or to the leader it follows
+ */
+export function cleartextTeamRefusal(
+  check: CleartextTeamCheck,
+): string | undefined {
+  if (!check.teamMode || check.allowCleartext) return undefined;
+  if (
+    check.publishes !== undefined && inCleartext(check.publishes)
+  ) {
+    return `This serve node's team address ${check.publishes} is plain http to a host that is not loopback: ` +
+      "the team's peer key and the credentials followers forward to it would cross the network unencrypted. " +
+      `Set --advertise-address to an https address, or pass ${ALLOW_CLEARTEXT_ADVERTISE_FLAG} (serve.yaml: allow-cleartext-advertise: true) to accept the risk`;
+  }
+  if (check.follows !== undefined && inCleartext(check.follows)) {
+    return `The serve node leading this datastore is reached at ${check.follows}, plain http to a host that is not loopback: ` +
+      "this node would send it the team's peer key and its callers' credentials unencrypted. " +
+      `Give the leader an https --advertise-address, or pass ${ALLOW_CLEARTEXT_ADVERTISE_FLAG} (serve.yaml: allow-cleartext-advertise: true) to accept the risk`;
+  }
+  return undefined;
+}
+
+export const ALLOW_CLEARTEXT_ADVERTISE_FLAG = "--allow-cleartext-advertise";
+
+/**
+ * a joining node sends the peer key to the recorded leader's address; a record
+ * that cannot be read or parsed is not judged, so an outage never stops a start
+ */
+export async function followerCleartextRefusal(
+  readRecord: () => Promise<Uint8Array | null>,
+  allowCleartext: boolean,
+): Promise<string | undefined> {
+  if (allowCleartext) return undefined;
+  const recorded = await readRecord().catch(() => null);
+  const follows = recorded === null
+    ? undefined
+    : parseServeLeader(recorded)?.address;
+  return cleartextTeamRefusal({
+    ...(follows !== undefined ? { follows } : {}),
+    teamMode: true,
+    allowCleartext,
+  });
+}
+
+/** an address that does not parse is not judged: it names no node to reach */
+function inCleartext(address: string): boolean {
+  try {
+    return advertiseAddressInCleartext(address);
+  } catch {
+    return false;
+  }
+}
+
 const advertiseAddressMessage =
   "The advertise address must be this node's own http(s) origin, as the " +
   "team's other serve nodes reach it, e.g. https://node-1.internal:9090: no " +
