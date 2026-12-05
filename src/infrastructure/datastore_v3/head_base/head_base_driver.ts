@@ -24,6 +24,7 @@ import type {
   SqliteCommitStore,
 } from "../sqlite_commit_store.ts";
 import { getSwampLogger } from "../../logging/logger.ts";
+import { type Span, withSpan } from "../../tracing/tracer.ts";
 import { projectBaseEntry } from "./base_entry_projection.ts";
 import type { FoldGeneration } from "./head_base_fold.ts";
 
@@ -174,17 +175,48 @@ export class HeadBaseDriver implements HeadBaseSource {
       now - this.#lastFold >= FOLD_INTERVAL_MS;
     if (!behind || !due) return;
     signal.throwIfAborted();
-    const generation = await folder.fold();
+    const from = this.#current?.generation.head ?? 0;
+    const generation = await withSpan(
+      "swamp.datastore.v3.head_base.fold",
+      {},
+      async (span) => {
+        const folded = await folder.fold();
+        span.setAttributes({
+          "swamp.datastore.v3.head_base.generation": folded.generation,
+          "swamp.datastore.v3.head_base.from_head": from,
+          "swamp.datastore.v3.head_base.to_head": folded.head,
+          "swamp.datastore.v3.head_base.commits_appended": appended,
+          "swamp.datastore.v3.head_base.compact_ms": folded.compactMs,
+          "swamp.datastore.v3.head_base.copy_ms": folded.copyMs,
+          "swamp.datastore.v3.head_base.bytes": folded.bytes,
+        });
+        return folded;
+      },
+    );
     this.#lastFold = now;
     const previous = this.#current;
     this.#current = { generation, logId: this.#logId!, holds: 0 };
     if (previous !== undefined && previous.holds === 0) this.#retire(previous);
     logger
-      .debug`Published head base ${generation.generation} at ${generation.head}`;
+      .info`Published head base ${generation.generation} at ${generation.head}: ${appended} commits appended, folded in ${generation.compactMs} ms, ${generation.bytes} bytes copied in ${generation.copyMs} ms`;
   }
 
-  async #seed(copy: SqliteCommitStore, signal: AbortSignal): Promise<void> {
+  #seed(copy: SqliteCommitStore, signal: AbortSignal): Promise<void> {
+    return withSpan(
+      "swamp.datastore.v3.head_base.seed",
+      {},
+      (span) => this.#seedNow(copy, signal, span),
+    );
+  }
+
+  async #seedNow(
+    copy: SqliteCommitStore,
+    signal: AbortSignal,
+    span: Span,
+  ): Promise<void> {
     const folder = this.#deps.folder();
+    let pages = 0;
+    let sent = 0;
     this.#folder = folder;
     this.#logId = copy.logId();
     await folder.beginSeed();
@@ -212,10 +244,19 @@ export class HeadBaseDriver implements HeadBaseSource {
         for (const one of projected ?? []) entries.push(one);
       }
       await folder.addSeed(entries);
+      pages++;
+      sent += entries.length;
       after = page.next;
     } while (after !== undefined);
     await folder.finishSeed(point, await copy.fileIdentityRows());
     this.#head = point;
+    span.setAttributes({
+      "swamp.datastore.v3.head_base.point": point,
+      "swamp.datastore.v3.head_base.pages": pages,
+      "swamp.datastore.v3.head_base.entries": sent,
+    });
+    logger
+      .info`Seeded the head base from this copy's base at ${point}: ${sent} entries in ${pages} pages`;
   }
 
   #retire(published: Published): void {
@@ -247,9 +288,10 @@ export class HeadBaseDriver implements HeadBaseSource {
   async stop(): Promise<void> {
     this.#stopped = true;
     this.#abort.abort();
+    const running = this.#running;
     // the folder's close rejects whatever it was doing, so the refresh ends
     await this.#folder?.close();
-    await this.#running?.catch(() => {});
+    await running?.catch(() => {});
     await this.#drop();
     await Promise.all(this.#removals);
   }

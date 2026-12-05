@@ -41,6 +41,9 @@ export interface FoldGeneration {
   readonly generation: string;
   readonly path: string;
   readonly head: number;
+  readonly compactMs: number;
+  readonly copyMs: number;
+  readonly bytes: number;
 }
 
 function removeFiles(path: string): void {
@@ -133,6 +136,7 @@ export class HeadBaseFolder {
   /** folds the working store through its head and publishes it */
   async fold(signal?: AbortSignal): Promise<FoldGeneration> {
     const store = this.#working();
+    const compacting = performance.now();
     await store.compactHistory(this.#head, {
       fence: store.writerFence(),
       signal,
@@ -140,6 +144,8 @@ export class HeadBaseFolder {
     // closing checkpoints the WAL, so the copy is the whole fold
     await store.close();
     this.#store = undefined;
+    const compactMs = Math.round(performance.now() - compacting);
+    const copying = performance.now();
     const generation = `${this.#head}-${crypto.randomUUID()}`;
     const path = join(this.#dir, `${GENERATION_PREFIX}${generation}.db`);
     try {
@@ -147,7 +153,14 @@ export class HeadBaseFolder {
     } finally {
       this.#store = SqliteCommitStore.open(join(this.#dir, WORKING_FILE));
     }
-    return { generation, path, head: this.#head };
+    return {
+      generation,
+      path,
+      head: this.#head,
+      compactMs,
+      copyMs: Math.round(performance.now() - copying),
+      bytes: (await Deno.stat(path)).size,
+    };
   }
 
   async close(): Promise<void> {

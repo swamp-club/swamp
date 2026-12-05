@@ -281,3 +281,84 @@ Deno.test("stageHeadBase: refuses a body cut short, tampered or too expanded", a
     }
   });
 });
+
+Deno.test("HeadBaseDriver: a lease take mid-fold ends the Worker, and no fold is offered after", async () => {
+  await withDir(async (dir) => {
+    const copy = await filled(dir);
+    let foldStarted!: () => void;
+    const started = new Promise<void>((resolve) => foldStarted = resolve);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => release = resolve);
+    const driver = driverFor(copy, () => {
+      const worker = new WorkerFolder(join(dir, "fold"), "");
+      return {
+        beginSeed: () => worker.beginSeed(),
+        addSeed: (entries) => worker.addSeed(entries),
+        finishSeed: (point, rows) => worker.finishSeed(point, rows),
+        append: (changes) => worker.append(changes),
+        // the fold is in the Worker's hands until the take ends it
+        fold: async () => {
+          foldStarted();
+          await held;
+          return await worker.fold();
+        },
+        close: () => {
+          release();
+          return worker.close();
+        },
+      };
+    });
+    try {
+      const refreshing = driver.refresh(new AbortController().signal).then(
+        () => "folded",
+        () => "stopped",
+      );
+      await started;
+      await driver.stop();
+      assertEquals(await refreshing, "stopped");
+      assertEquals(driver.hold("alice"), undefined);
+      await driver.refresh(new AbortController().signal);
+      assertEquals(driver.hold("alice"), undefined);
+    } finally {
+      await driver.stop();
+      await copy.close();
+    }
+  });
+});
+
+Deno.test("streamHeadBase: a commit past the applied bound is never streamed, whatever the caller may read", async () => {
+  await withDir(async (dir) => {
+    const copy = SqliteCommitStore.open(join(dir, "copy.db"));
+    for (let seq = 1; seq <= 6; seq++) await copy.append(await save(seq, "a"));
+    // what a revoke at the bound would hide: written after it, not yet applied
+    const bound = copy.highWaterMark().cursor;
+    for (let seq = 7; seq <= 9; seq++) await copy.append(await save(seq, "a"));
+    await copy.append(otherLease(1));
+    const driver = driverFor(
+      copy,
+      () => new InProcessFolder(join(dir, "fold"), ""),
+      () => bound,
+    );
+    try {
+      await driver.refresh(new AbortController().signal);
+      const lines = (await bodyText(streamHeadBase(driver, "", "a", undefined)))
+        .trimEnd().split("\n").map((line) => JSON.parse(line));
+      assertEquals(lines[0].manifest.head, bound);
+      const versions = lines
+        .filter((line) => line.entry?.kind === "version")
+        .map((line) => line.entry.metadata.version as number);
+      assert(versions.length > 0, "the applied versions are streamed");
+      assert(
+        versions.every((version) => version <= 6),
+        `versions past the bound leaked: ${versions}`,
+      );
+      assert(
+        !lines.some((line) => JSON.stringify(line).includes(OTHER_MODEL)),
+        "a partition first written past the bound leaked",
+      );
+    } finally {
+      await driver.stop();
+      await copy.close();
+    }
+  });
+});
