@@ -80,6 +80,7 @@ import {
   latestOf,
   MEMBER,
   readCommand,
+  refuseServeWhile,
   type Scratch,
   type Serve,
   serveEnv,
@@ -136,61 +137,73 @@ interface OfflineProxy {
 }
 
 function startOfflineProxy(target: string): OfflineProxy {
-  let server: Deno.HttpServer<Deno.NetAddr> | undefined;
-  let port = 0;
+  let isDown = false;
+  const reachedWhileDown: string[] = [];
+  const server = Deno.serve(
+    { port: 0, hostname: "127.0.0.1", onListen: () => {} },
+    async (request) => {
+      const url = new URL(request.url);
+      if (isDown) {
+        reachedWhileDown.push(`${request.method} ${url.pathname}`);
+        return new Response("down", { status: 502 });
+      }
+      const body = request.body === null
+        ? undefined
+        : new Uint8Array(await request.arrayBuffer());
+      const forward = async () => {
+        const headers = new Headers(request.headers);
+        headers.delete("host");
+        const response = await fetch(
+          `${target}${url.pathname}${url.search}`,
+          {
+            method: request.method,
+            headers,
+            ...(body !== undefined
+              ? { body: body as Uint8Array<ArrayBuffer> }
+              : {}),
+          },
+        );
+        const replyHeaders = new Headers(response.headers);
+        if (proxy.dateShiftMs !== 0) {
+          replyHeaders.set(
+            "date",
+            new Date(Date.now() + proxy.dateShiftMs).toUTCString(),
+          );
+        }
+        return new Response(await response.arrayBuffer(), {
+          status: response.status,
+          headers: replyHeaders,
+        });
+      };
+      return await proxy.answer?.(request, forward) ?? await forward();
+    },
+  );
+  const origin = `http://127.0.0.1:${server.addr.port}`;
+  const refusal = refuseServeWhile(origin);
   const proxy: OfflineProxy = {
-    origin: "",
+    origin,
     dateShiftMs: 0,
     answer: undefined,
-    async down() {
-      const running = server;
-      server = undefined;
-      await running?.shutdown();
+    down() {
+      isDown = true;
+      refusal.refuse();
+      return Promise.resolve();
     },
     up() {
-      server = Deno.serve(
-        { port, hostname: "127.0.0.1", onListen: () => {} },
-        async (request) => {
-          const url = new URL(request.url);
-          const body = request.body === null
-            ? undefined
-            : new Uint8Array(await request.arrayBuffer());
-          const forward = async () => {
-            const headers = new Headers(request.headers);
-            headers.delete("host");
-            const response = await fetch(
-              `${target}${url.pathname}${url.search}`,
-              {
-                method: request.method,
-                headers,
-                ...(body !== undefined
-                  ? { body: body as Uint8Array<ArrayBuffer> }
-                  : {}),
-              },
-            );
-            const replyHeaders = new Headers(response.headers);
-            if (proxy.dateShiftMs !== 0) {
-              replyHeaders.set(
-                "date",
-                new Date(Date.now() + proxy.dateShiftMs).toUTCString(),
-              );
-            }
-            return new Response(await response.arrayBuffer(), {
-              status: response.status,
-              headers: replyHeaders,
-            });
-          };
-          return await proxy.answer?.(request, forward) ?? await forward();
-        },
-      );
-      port = server.addr.port;
-      (proxy as { origin: string }).origin = `http://127.0.0.1:${port}`;
+      isDown = false;
+      refusal.admit();
     },
     async close() {
-      await proxy.down();
+      refusal[Symbol.dispose]();
+      await server.shutdown();
+      // node:http chunk uploads and the WebSocket feed bypass the fetch refusal
+      assertEquals(
+        reachedWhileDown,
+        [],
+        "requests reached the proxy while down",
+      );
     },
   };
-  proxy.up();
   return proxy;
 }
 
