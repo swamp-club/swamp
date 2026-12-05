@@ -6645,12 +6645,14 @@ export class SqliteReadModel implements ReadModel {
     baseItem: (namespace: string, record_key: string) => TargetItem,
     unreadableKept: (record: StoredUnreadableRecord) => void,
   ): Promise<void> {
+    const window = this.#timeSync(
+      "base_sql",
+      () => this.#state.loadWindow(writes),
+    );
     for (const { namespace, record_key } of writes) {
       signal.throwIfAborted();
-      const content = this.#timeSync(
-        "base_sql",
-        () => this.#state.loadContent(namespace, record_key),
-      );
+      const staged = window.get(`${namespace}\0${record_key}`);
+      const content = staged?.content;
       if (content === undefined) {
         throw new Error(
           `The compacted base shows ${record_key} present but holds no record for it`,
@@ -6676,10 +6678,7 @@ export class SqliteReadModel implements ReadModel {
         continue;
       }
       const path = target.path;
-      const owner = this.#timeSync(
-        "base_sql",
-        () => this.#state.loadFile(namespace, record_key),
-      );
+      const owner = staged?.file;
       // a later commit of the tail replaces or removes this content before
       // anything reads it: its chunks are never fetched
       if (

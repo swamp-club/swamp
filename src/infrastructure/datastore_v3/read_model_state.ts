@@ -527,6 +527,7 @@ export class ReadModelState {
   readonly #selectLoadForward: StatementSync;
   readonly #selectLoadContent: StatementSync;
   readonly #selectLoadFile: StatementSync;
+  readonly #selectLoadWindow: StatementSync;
   readonly #markLoadDone: StatementSync;
   #closed = false;
   #batchOpen = false;
@@ -637,6 +638,15 @@ export class ReadModelState {
     );
     this.#selectLoadFile = db.prepare(
       "SELECT owner, mark, present FROM load_files WHERE namespace = ? AND record_key = ?",
+    );
+    this.#selectLoadWindow = db.prepare(
+      "SELECT f.namespace, f.record_key, f.owner, f.mark, f.present, " +
+        "r.record_key AS record_key_seen, r.inline, r.blob, r.access " +
+        "FROM json_each(?) AS k JOIN load_files AS f " +
+        "ON f.namespace = json_extract(k.value, '$[0]') " +
+        "AND f.record_key = json_extract(k.value, '$[1]') " +
+        "LEFT JOIN load_records AS r ON r.namespace = f.namespace " +
+        "AND r.partition = f.owner AND r.record_key = f.record_key",
     );
     this.#markLoadDone = db.prepare(
       "INSERT OR REPLACE INTO load_done (namespace, record_key, owner, mark, point, boot) " +
@@ -1584,14 +1594,39 @@ export class ReadModelState {
   ): RecordContent | undefined {
     this.#requireOpen();
     const row = this.#selectLoadContent.get(namespace, recordKey) as
-      | { inline: string | null; blob: string | null; access: string | null }
+      | ContentRow
       | undefined;
-    if (row === undefined) return undefined;
-    const access = accessOf(row.access);
-    if (row.blob !== null) {
-      return { blob: BlobRef.fromJSON(JSON.parse(row.blob)), ...access };
+    return row === undefined ? undefined : contentOf(row);
+  }
+
+  /**
+   * {@link loadContent} and {@link loadFile} for every key of a window in one
+   * read, keyed by namespace and record key joined with a NUL
+   */
+  loadWindow(keys: readonly LoadKey[]): Map<string, LoadWindowRow> {
+    this.#requireOpen();
+    const rows = this.#selectLoadWindow.all(
+      JSON.stringify(keys.map((key) => [key.namespace, key.record_key])),
+    ) as unknown as (ContentRow & {
+      namespace: string;
+      record_key: string;
+      owner: string;
+      mark: number;
+      present: number;
+      record_key_seen: number | null;
+    })[];
+    const window = new Map<string, LoadWindowRow>();
+    for (const row of rows) {
+      window.set(`${row.namespace}\0${row.record_key}`, {
+        content: row.record_key_seen === null ? undefined : contentOf(row),
+        file: {
+          owner: row.owner,
+          mark: row.mark,
+          present: row.present === 1,
+        },
+      });
     }
-    return row.inline === null ? undefined : { inline: row.inline, ...access };
+    return window;
   }
 
   stagedFiles(): StagedFile[] {
@@ -2615,6 +2650,26 @@ function accessOf(
 ): { readonly access?: FileAccess } {
   const access = readFileAccess(column ?? undefined);
   return access === undefined ? {} : { access };
+}
+
+interface ContentRow {
+  inline: string | null;
+  blob: string | null;
+  access: string | null;
+}
+
+function contentOf(row: ContentRow): RecordContent | undefined {
+  const access = accessOf(row.access);
+  if (row.blob !== null) {
+    return { blob: BlobRef.fromJSON(JSON.parse(row.blob)), ...access };
+  }
+  return row.inline === null ? undefined : { inline: row.inline, ...access };
+}
+
+/** a window key's staged content (undefined when no record backs it) and ownership */
+export interface LoadWindowRow {
+  readonly content: RecordContent | undefined;
+  readonly file: FileOwnership;
 }
 
 interface AtRiskRow {
