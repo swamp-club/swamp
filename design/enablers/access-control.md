@@ -856,14 +856,17 @@ keeps.
 When the member has no live sign-in, the token carries no collectives or IdP
 groups, so no `collective:` or `idp-group:` grant allows it anything. The lists
 the member's latest ended sign-in held still count for denies, and only for
-denies, so a deny written for a collective keeps refusing. A serve that
-restarted counts them again once the token next authenticates. They last as long
-as that record does. An ended MCP sign-in is deleted after 30 days, or after 24
-hours if nobody approved it. Login token and integration delegation records are
-kept. A member who never signed in or linked on this serve gives serve nothing
-to borrow, and collective or IdP-group denies do not reach their minted token.
-A token minted for a principal that is not the member's swamp-club sub borrows
-nothing. In token mode a minted token carries nothing, as before.
+denies, so a deny written for a collective keeps refusing. Sign-ins that ended
+at the same moment all count, their lists merged: they only reach denies, so
+merging can refuse more but never allow more. Live sources are still never
+merged. A serve that restarted counts them again once the token next
+authenticates. They last as long as that record does. An ended MCP sign-in is
+deleted after 30 days, or after 24 hours if nobody approved it. Login token and
+integration delegation records are kept. A member who never signed in or linked
+on this serve gives serve nothing to borrow, and collective or IdP-group denies
+do not reach their minted token. A token minted for a principal that is not the
+member's swamp-club sub borrows nothing. In token mode a minted token carries
+nothing, as before.
 
 Implementation: `src/domain/access/member_memberships.ts` (which source wins)
 and `src/serve/member_membership_index.ts`.

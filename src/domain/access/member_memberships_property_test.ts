@@ -73,9 +73,22 @@ Deno.test("resolveMemberMemberships: the live set is exactly one live source's s
 Deno.test("resolveMemberMemberships: the answer does not depend on source order", () => {
   fc.assert(
     fc.property(
-      fc.uniqueArray(sourceArb, {
-        maxLength: 8,
-        selector: (s) => `${s.live}:${s.kind}:${s.atMs}`,
+      // the live set is one source's, so live sources stay unique by kind and
+      // time; ended sources may tie, as they are merged
+      fc.tuple(
+        fc.uniqueArray(sourceArb.map((s) => ({ ...s, live: true })), {
+          maxLength: 4,
+          selector: (s) => `${s.kind}:${s.atMs}`,
+        }),
+        fc.array(sourceArb.map((s) => ({ ...s, live: false })), {
+          maxLength: 4,
+        }),
+      ).chain(([live, ended]) => {
+        const all = [...live, ...ended];
+        return fc.shuffledSubarray(all, {
+          minLength: all.length,
+          maxLength: all.length,
+        });
       }),
       (sources) => {
         assertEquals(
@@ -84,5 +97,31 @@ Deno.test("resolveMemberMemberships: the answer does not depend on source order"
         );
       },
     ),
+  );
+});
+
+Deno.test("resolveMemberMemberships: remembered holds every list of the latest ended sources and nothing older", () => {
+  fc.assert(
+    fc.property(fc.array(sourceArb, { maxLength: 8 }), (raw) => {
+      const sources = raw.map((s) => ({ ...s, live: false }));
+      const remembered = resolveMemberMemberships(sources).remembered;
+      if (sources.length === 0) {
+        assertEquals(remembered, undefined);
+        return;
+      }
+      assert(remembered !== undefined);
+      const latest = sources.reduce((max, s) => Math.max(max, s.atMs), 0);
+      const expected = (pick: (s: MembershipSource) => readonly string[]) =>
+        [...new Set(sources.filter((s) => s.atMs === latest).flatMap(pick))]
+          .sort();
+      assertEquals(
+        [...new Set(remembered.collectives)].sort(),
+        expected((s) => s.memberships.collectives),
+      );
+      assertEquals(
+        [...new Set(remembered.groups)].sort(),
+        expected((s) => s.memberships.groups),
+      );
+    }),
   );
 });

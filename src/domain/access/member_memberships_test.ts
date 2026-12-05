@@ -86,3 +86,47 @@ Deno.test("resolveMemberMemberships: the result does not share arrays with its i
   collectives.push("later");
   assertEquals(result.live?.collectives, ["acme"]);
 });
+
+Deno.test("resolveMemberMemberships: ended sources that ended together are merged, in any order", () => {
+  const sources = [
+    source("link", false, 100, [], ["0"]),
+    source("login", false, 100, ["b"], []),
+    source("login", false, 100, ["a"], ["0", "z"]),
+  ];
+  const expected = {
+    remembered: { collectives: ["a", "b"], groups: ["0", "z"] },
+  };
+  assertEquals(resolveMemberMemberships(sources), expected);
+  assertEquals(resolveMemberMemberships([...sources].reverse()), expected);
+});
+
+Deno.test("resolveMemberMemberships: a single latest ended source is returned as it holds them", () => {
+  assertEquals(
+    resolveMemberMemberships([
+      source("login", false, 100, ["older"]),
+      source("login", false, 200, ["z", "a"], ["g"]),
+    ]),
+    { remembered: { collectives: ["z", "a"], groups: ["g"] } },
+  );
+});
+
+Deno.test("resolveMemberMemberships: a later ended source wins over earlier ones that tied", () => {
+  assertEquals(
+    resolveMemberMemberships([
+      source("link", false, 100, ["tied-a"]),
+      source("login", false, 100, ["tied-b"]),
+      source("login", false, 200, ["latest"]),
+    ]).remembered,
+    { collectives: ["latest"], groups: [] },
+  );
+});
+
+Deno.test("resolveMemberMemberships: ended sources with an unreadable time, all at 0, are merged", () => {
+  assertEquals(
+    resolveMemberMemberships([
+      source("link", false, 0, ["c1"]),
+      source("login", false, 0, ["c2"]),
+    ]).remembered,
+    { collectives: ["c1", "c2"], groups: [] },
+  );
+});

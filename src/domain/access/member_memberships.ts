@@ -42,14 +42,15 @@ export interface MemberMemberships {
 const KIND_RANK: Record<MembershipSourceKind, number> = { link: 0, login: 1 };
 
 /**
- * a link is re-read more often than a login, so it wins; sources are never
- * merged, so a stale one cannot widen what a live one allows
+ * a link is re-read more often than a login, so it wins; live sources are never
+ * merged, so a stale one cannot widen what a live one allows. Ended sources
+ * that ended together are merged: their lists only ever add denies
  */
 export function resolveMemberMemberships(
   sources: readonly MembershipSource[],
 ): MemberMemberships {
   let live: MembershipSource | undefined;
-  let ended: MembershipSource | undefined;
+  let latestEnded: MembershipSource[] = [];
   for (const source of sources) {
     if (source.live) {
       if (
@@ -57,14 +58,30 @@ export function resolveMemberMemberships(
         KIND_RANK[source.kind] < KIND_RANK[live.kind] ||
         (source.kind === live.kind && source.atMs > live.atMs)
       ) live = source;
-    } else if (ended === undefined || source.atMs > ended.atMs) {
-      ended = source;
+    } else if (
+      latestEnded.length === 0 || source.atMs > latestEnded[0].atMs
+    ) {
+      latestEnded = [source];
+    } else if (source.atMs === latestEnded[0].atMs) {
+      latestEnded.push(source);
     }
   }
   if (live !== undefined) {
     return { live: { ...copy(live.memberships), source: live.kind } };
   }
-  return ended === undefined ? {} : { remembered: copy(ended.memberships) };
+  if (latestEnded.length === 0) return {};
+  if (latestEnded.length === 1) {
+    return { remembered: copy(latestEnded[0].memberships) };
+  }
+  return { remembered: union(latestEnded.map((s) => s.memberships)) };
+}
+
+function union(sets: readonly MembershipSet[]): MembershipSet {
+  const sorted = (values: Iterable<string>) => [...new Set(values)].sort();
+  return {
+    collectives: sorted(sets.flatMap((set) => set.collectives)),
+    groups: sorted(sets.flatMap((set) => set.groups)),
+  };
 }
 
 function copy(set: MembershipSet): MembershipSet {
