@@ -519,3 +519,141 @@ Deno.test("decide: a workflow ceiling, or a consent that names no workspace, adm
     DELEGATION_CEILING_GRANT_ID,
   );
 });
+
+function data(name: string): AccessResource {
+  return { kind: "data", name, fields: { name, ns: "", tags: {} } };
+}
+
+Deno.test("decide: a ceiling naming data admits read within the person's grants, and never write or admin", () => {
+  const consentedData: DelegationLookup = {
+    standingOf: () => ({
+      kind: "standing",
+      ceiling: ceiling(["read"], "data:team-a-*"),
+    }),
+    recordOf: () => ({ integrationId: "app" }) as DelegationRecord,
+  };
+  const s = service(
+    [ADMIN, grant(["read", "write", "admin"], "data", "*")],
+    active(ceiling(["read"], "data:team-a-*")),
+    { delegations: consentedData },
+  );
+  assertEquals(s.decide(ALICE, "read", data("team-a-db"))?.effect, "allow");
+  assertEquals(s.hasAnyGrantForKind(ALICE, "read", "data"), true);
+  assertEquals(s.hasAnyGrantForKind(ALICE, "write", "data"), false);
+  for (
+    const [action, name] of [
+      ["read", "team-b-db"],
+      ["write", "team-a-db"],
+      ["admin", "team-a-db"],
+    ] as const
+  ) {
+    const refused = s.decide(ALICE, action, data(name));
+    assertEquals(refused?.effect, "deny", `${action} ${name}`);
+    assertEquals(refused?.grantId, INTEGRATION_CEILING_GRANT_ID);
+  }
+  assertEquals(
+    s.decide(ALICE, "read", {
+      kind: "model",
+      name: "team-a-db",
+      fields: { name: "team-a-db", modelType: "x/y" },
+    })?.grantId,
+    INTEGRATION_CEILING_GRANT_ID,
+    "a data entry reaches no behavior",
+  );
+  const ungranted = service(
+    [grant(["read"], "data", "team-b-*")],
+    active(ceiling(["read"], "data:team-a-*")),
+    { delegations: consentedData },
+  );
+  assertEquals(ungranted.decide(ALICE, "read", data("team-a-db")), null);
+});
+
+Deno.test("decide: a workflow ceiling, or a consent that names no data, admits no data", () => {
+  const grants = [grant(["read"], "data", "*")];
+  const workflows = service(grants, active(ceiling(["read"], "workflow:*")));
+  assertEquals(
+    workflows.decide(ALICE, "read", data("team-a-db"))?.grantId,
+    INTEGRATION_CEILING_GRANT_ID,
+  );
+  assertEquals(workflows.hasAnyGrantForKind(ALICE, "read", "data"), false);
+  const unconsented = service(grants, active(ceiling(["read"], "data:*")));
+  assertEquals(
+    unconsented.decide(ALICE, "read", data("team-a-db"))?.grantId,
+    DELEGATION_CEILING_GRANT_ID,
+  );
+});
+
+function behavior(name: string): AccessResource {
+  return { kind: "model", name, fields: { name, modelType: "@acme/db" } };
+}
+
+Deno.test("decide: a ceiling naming a behavior admits read and run by name within the person's grants, and never write", () => {
+  const behaviors = ceiling(["read", "run"], "behavior:team-a-*");
+  const s = service(
+    [grant(["read", "run", "write"], "model", "*")],
+    active(behaviors),
+    {
+      delegations: {
+        standingOf: () => ({ kind: "standing", ceiling: behaviors }),
+        recordOf: () => ({ integrationId: "app" }) as DelegationRecord,
+      },
+    },
+  );
+  assertEquals(s.decide(ALICE, "run", behavior("team-a-db"))?.effect, "allow");
+  assertEquals(s.decide(ALICE, "read", behavior("team-a-db"))?.effect, "allow");
+  assertEquals(s.hasAnyGrantForKind(ALICE, "run", "model"), true);
+  for (
+    const [action, resource] of [
+      ["run", behavior("team-b-db")],
+      ["write", behavior("team-a-db")],
+      // matched on the name only, never on the type a grant could also match
+      ["run", behavior("@acme/db")],
+      ["read", data("team-a-db")],
+    ] as const
+  ) {
+    assertEquals(
+      s.decide(ALICE, action, resource)?.grantId,
+      INTEGRATION_CEILING_GRANT_ID,
+      `${action} ${resource.kind}:${resource.name}`,
+    );
+  }
+  const typeOnly = service(
+    [grant(["run"], "model", "@acme/*")],
+    active(ceiling(["run"], "model:@acme/*")),
+    {
+      delegations: {
+        standingOf: () => ({
+          kind: "standing",
+          ceiling: ceiling(["run"], "model:@acme/*"),
+        }),
+        recordOf: () => ({ integrationId: "app" }) as DelegationRecord,
+      },
+    },
+  );
+  assertEquals(
+    typeOnly.decide(ALICE, "run", behavior("team-a-db"))?.grantId,
+    INTEGRATION_CEILING_GRANT_ID,
+    "a type pattern reaches no behavior by its type",
+  );
+});
+
+Deno.test("decide: a data:* ceiling answers a vault resource with an explicit deny, never a null", () => {
+  const everyData = ceiling(["read"], "data:*");
+  const s = service(
+    [grant(["read"], "data", "*"), grant(["read"], "vault", "*")],
+    active(everyData),
+    {
+      delegations: {
+        standingOf: () => ({ kind: "standing", ceiling: everyData }),
+        recordOf: () => ({ integrationId: "app" }) as DelegationRecord,
+      },
+    },
+  );
+  const refused = s.decide(ALICE, "read", {
+    kind: "vault",
+    name: "prod",
+    fields: { name: "prod" },
+  });
+  assertEquals(refused?.effect, "deny");
+  assertEquals(refused?.grantId, INTEGRATION_CEILING_GRANT_ID);
+});

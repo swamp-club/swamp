@@ -191,6 +191,8 @@ import { RegistryCapacityError } from "../active_run_registry.ts";
 import { RunEventBuffer } from "../run_event_buffer.ts";
 import { deleteActiveRun, writeActiveRun } from "../active_run_tracker.ts";
 import {
+  type AccessCaller,
+  accessCallerOf,
   authorizeAnyOrReject,
   authorizeOrReject,
   authorizeRetag,
@@ -259,9 +261,13 @@ import {
   definitionRetargetSourcesChanged,
   expressionsAddedByEdit,
 } from "../../domain/expressions/expression_references.ts";
+import { containsVaultExpression } from "../../domain/expressions/expression_evaluation_service.ts";
+import { extractExpressions } from "../../domain/expressions/expression_parser.ts";
+import { isIntegrationClient } from "../../domain/access/client.ts";
 import {
   authorizeExpressionReferences,
   authorizeRunInputExpressions,
+  shown,
 } from "./expression_reference_authorization.ts";
 
 const logger = getSwampLogger(["serve", "connection"]);
@@ -798,9 +804,26 @@ async function authorizeRunInputs(
   dataPaths: readonly KeyPath[],
 ): Promise<boolean> {
   if (payload.literalInputs === true) return true;
-  const expressions = analyzeContentExpressions(
-    omitKeyPaths(payload.inputs ?? {}, dataPaths),
-  );
+  const evaluated = omitKeyPaths(payload.inputs ?? {}, dataPaths);
+  // a vault.get in inputs resolves for any other caller; a ceiling never names
+  // a vault, so a ceilinged caller must not reach one this way
+  if (isCeilinged(accessCallerOf(socket, principal))) {
+    const secret = extractExpressions(evaluated).find((e) =>
+      containsVaultExpression(e.celExpression)
+    );
+    if (secret !== undefined) {
+      sendError(
+        socket,
+        requestId,
+        "unauthorized",
+        `Access denied: run inputs through an integration cannot read a vault (${
+          shown(secret.raw)
+        }); a secret has to be referenced in the behavior definition, by someone who may edit it`,
+      );
+      return false;
+    }
+  }
+  const expressions = analyzeContentExpressions(evaluated);
   if (expressions.length === 0) return true;
   const runOn = target.run?.resource ?? target.resource;
   const refusal = await authorizeRunInputExpressions(
@@ -826,6 +849,24 @@ async function rebuildPolicyAfterRun(ctx: ConnectionContext): Promise<void> {
   else await loader.load();
 }
 
+function isCeilinged(caller: AccessCaller): boolean {
+  return isIntegrationClient(caller.client) || caller.delegation !== undefined;
+}
+
+// until direct type execution needs write for everyone, a ceiling (which never
+// allows write) must not reach the definition it creates or rewrites
+function ceilingedRunRefusal(
+  socket: WebSocket,
+  principal: Principal | null,
+  payload: ModelMethodRunPayload,
+): string | undefined {
+  if (!isCeilinged(accessCallerOf(socket, principal))) return undefined;
+  if (payload.typeArg !== undefined || payload.definitionName !== undefined) {
+    return "Access denied: a run through an integration can only run an existing behavior; running a type directly creates or changes a definition";
+  }
+  return undefined;
+}
+
 export async function handleModelMethodRun(
   socket: WebSocket,
   ctx: ConnectionContext,
@@ -835,6 +876,11 @@ export async function handleModelMethodRun(
   principal: Principal | null,
 ): Promise<void> {
   if (refusedAdmission(socket, ctx, requestId)) return;
+  const ceilinged = ceilingedRunRefusal(socket, principal, payload);
+  if (ceilinged !== undefined) {
+    sendError(socket, requestId, "unauthorized", ceilinged);
+    return;
+  }
   const registry = ctx.activeRunRegistry;
   if (!registry) {
     // assigned in the root below, which control flow analysis cannot see

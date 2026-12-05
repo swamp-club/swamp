@@ -69,22 +69,135 @@ Deno.test("Ceiling.parse: refuses write, tag and admin", () => {
   }
 });
 
-Deno.test("Ceiling.parse: refuses every resource kind but workflow and workspace, behavior included", () => {
-  for (
-    const resource of [
-      "model:*",
-      "behavior:*",
-      "data:*",
-      "vault:*",
-      "access:*",
-    ]
-  ) {
+Deno.test("Ceiling.parse: refuses vault and access resources", () => {
+  for (const resource of ["vault:*", "access:*"]) {
     assertThrows(
       () => ceiling({ actions: ["read"], resource }),
       Error,
-      "only workflow and workspace resources",
+      "only workflow, workspace, data and behavior resources",
     );
   }
+});
+
+Deno.test("Ceiling.parse: a behavior entry is spelled model:, allows read and run, and digests beside other kinds", async () => {
+  const c = ceiling(
+    { actions: ["run"], resource: "behavior:team-a-*" },
+    { actions: ["read"], resource: "model:team-a-*" },
+    { actions: ["read"], resource: "data:team-a-*" },
+  );
+  assertEquals(
+    c.canonical(),
+    '{"ceiling":[{"actions":["read"],"resource":"data:team-a-*"},{"actions":["read","run"],"resource":"model:team-a-*"}],"version":1}',
+  );
+  assertEquals(
+    await c.digest(),
+    "sha256:1f540b63fdaa20f48e318657b689c78698b2b0f4c685b3f86c8ee71470b92b84",
+  );
+  for (const action of ["approve", "signal"]) {
+    assertThrows(
+      () => ceiling({ actions: [action], resource: "behavior:team-a-*" }),
+      Error,
+      'is not allowed on "model:team-a-*"; a behavior entry can allow only read, run',
+    );
+  }
+  for (const action of ["write", "tag", "admin"]) {
+    assertThrows(
+      () => ceiling({ actions: [action], resource: "model:*" }),
+      Error,
+      "is not allowed",
+    );
+  }
+});
+
+Deno.test("Ceiling.allows: a behavior entry matches the behavior's name as written, and no other kind", () => {
+  const c = ceiling({ actions: ["read", "run"], resource: "model:@acme/*" });
+  assertEquals(c.allows("run", { kind: "model", name: "@acme/web" }), true);
+  assertEquals(c.allows("run", { kind: "model", name: "web" }), false);
+  assertEquals(c.allows("read", { kind: "data", name: "@acme/web" }), false);
+  assertEquals(
+    c.allows("run", { kind: "workflow", name: "@acme/web" }),
+    false,
+  );
+  assertEquals(
+    ceilingWithin(
+      ceiling({ actions: ["read"], resource: "model:@acme/*" }),
+      c,
+    ),
+    false,
+  );
+});
+
+Deno.test("Ceiling.parse: a data entry sorts and digests beside workflow entries", async () => {
+  const c = ceiling(
+    { actions: ["run", "read"], resource: "workflow:@acme/deploy" },
+    { actions: ["read", "read"], resource: "data:team-a-*" },
+  );
+  assertEquals(
+    c.canonical(),
+    '{"ceiling":[{"actions":["read"],"resource":"data:team-a-*"},{"actions":["read","run"],"resource":"workflow:@acme/deploy"}],"version":1}',
+  );
+  assertEquals(
+    await c.digest(),
+    "sha256:21ff2e6dfcb75c6e6cfd66a1b8e71ec36787626960eac485a2712b0088e672ee",
+  );
+});
+
+Deno.test("Ceiling.parse: a data entry allows read and nothing else", () => {
+  for (const action of ["run", "approve", "signal"]) {
+    assertThrows(
+      () => ceiling({ actions: [action], resource: "data:team-a-*" }),
+      Error,
+      'is not allowed on "data:team-a-*"; a data entry can allow only read',
+    );
+  }
+  for (const action of ["write", "tag", "admin"]) {
+    assertThrows(
+      () => ceiling({ actions: [action], resource: "data:*" }),
+      Error,
+      "is not allowed",
+    );
+  }
+});
+
+Deno.test("Ceiling.allows: a data entry reaches only data it matches, and a workflow entry no data", () => {
+  const c = ceiling(
+    { actions: ["read"], resource: "data:team-a-*" },
+    { actions: ["read", "run"], resource: "workflow:*" },
+  );
+  assertEquals(c.allows("read", { kind: "data", name: "team-a-x" }), true);
+  assertEquals(c.allows("read", { kind: "data", name: "team-b-x" }), false);
+  assertEquals(c.allows("write", { kind: "data", name: "team-a-x" }), false);
+  assertEquals(c.allows("read", { kind: "model", name: "team-a-x" }), false);
+  assertEquals(c.allowsSomewhere("read", "data"), true);
+  assertEquals(c.allowsSomewhere("write", "data"), false);
+  const workflowsOnly = ceiling({ actions: ["read"], resource: "workflow:*" });
+  assertEquals(
+    workflowsOnly.allows("read", { kind: "data", name: "team-a-x" }),
+    false,
+  );
+  assertEquals(workflowsOnly.allowsSomewhere("read", "data"), false);
+  assertEquals(c.overlaps("read", { kind: "data", pattern: "team-*" }), true);
+  assertEquals(c.overlaps("read", { kind: "data", pattern: "ops-*" }), false);
+});
+
+Deno.test("ceilingWithin: adding or widening a data entry is a widening", () => {
+  const workflows = ceiling({ actions: ["read"], resource: "workflow:*" });
+  const narrow = ceiling(
+    { actions: ["read"], resource: "workflow:*" },
+    { actions: ["read"], resource: "data:team-a-b" },
+  );
+  const wide = ceiling(
+    { actions: ["read"], resource: "workflow:*" },
+    { actions: ["read"], resource: "data:team-a-*" },
+  );
+  assertEquals(ceilingWithin(workflows, narrow), false);
+  assertEquals(ceilingWithin(narrow, wide), false);
+  assertEquals(ceilingWithin(wide, narrow), true);
+  assertEquals(ceilingWithin(narrow, workflows), true);
+  assertEquals(
+    wide.intersect(narrow).canonical(),
+    narrow.canonical(),
+  );
 });
 
 Deno.test("Ceiling.parse: refuses methods, unknown keys and an unknown version", () => {

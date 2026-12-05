@@ -34,10 +34,13 @@ export const CEILING_ACTIONS = ["approve", "read", "run", "signal"] as const;
 export type CeilingAction = typeof CEILING_ACTIONS[number];
 
 // a workspace entry allows read only: creating one would outlive the
-// integration, as a schedule would
+// integration, as a schedule would; a data entry allows read only, as writing
+// data would too; a behavior entry names no method, so run reaches every one
 const ACTIONS_BY_KIND: Readonly<
   Partial<Record<ResourceKind, readonly CeilingAction[]>>
 > = {
+  data: ["read"],
+  model: ["read", "run"],
   workflow: CEILING_ACTIONS,
   workspace: ["read"],
 };
@@ -88,7 +91,7 @@ function parseSelector(resource: string): ResourceSelector {
   const selector = parseResourceSelector(resource);
   if (ACTIONS_BY_KIND[selector.kind] === undefined) {
     throw new Error(
-      `Invalid ceiling: "${resource}" names ${selector.kind} resources; a ceiling covers only workflow and workspace resources`,
+      `Invalid ceiling: "${resource}" names ${selector.kind} resources; a ceiling covers only workflow, workspace, data and behavior resources`,
     );
   }
   return selector;
@@ -147,9 +150,9 @@ export class Ceiling {
         const allowed = ACTIONS_BY_KIND[kind]!;
         if (!allowed.includes(action)) {
           throw new Error(
-            `Invalid ceiling: action "${action}" is not allowed on "${resource}"; a ${kind} entry can allow only ${
-              allowed.join(", ")
-            }`,
+            `Invalid ceiling: action "${action}" is not allowed on "${resource}"; a ${
+              kind === "model" ? "behavior" : kind
+            } entry can allow only ${allowed.join(", ")}`,
           );
         }
         actions.add(action);

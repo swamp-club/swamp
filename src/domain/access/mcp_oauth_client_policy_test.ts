@@ -418,6 +418,50 @@ Deno.test("McpOAuthClientPolicy: the default ceiling is every workflow action", 
   );
 });
 
+Deno.test("McpOAuthClientPolicy.parse: a default or entry ceiling may name data reads and behaviors beside workflows", () => {
+  const policy = McpOAuthClientPolicy.parse({
+    "default-ceiling": {
+      version: 1,
+      ceiling: [
+        { resource: "workflow:*", actions: ["read", "run"] },
+        { resource: "data:team-a-*", actions: ["read"] },
+        { resource: "behavior:team-a-*", actions: ["read", "run"] },
+      ],
+    },
+    clients: [{
+      name: "a",
+      "redirect-uris": ["https://a.com/cb"],
+      ceiling: {
+        version: 1,
+        ceiling: [{ resource: "data:*", actions: ["read"] }],
+      },
+    }],
+  });
+  assertEquals(
+    policy.defaultCeiling.allows("read", { kind: "data", name: "team-a-db" }),
+    true,
+  );
+  assertEquals(
+    policy.defaultCeiling.allows("run", { kind: "model", name: "team-a-db" }),
+    true,
+  );
+  assertEquals(
+    policy.ceilingOf(policy.entryNamed("a")!).toDocument().ceiling,
+    [{ actions: ["read"], resource: "data:*" }],
+  );
+  assertThrows(
+    () =>
+      McpOAuthClientPolicy.parse({
+        "default-ceiling": {
+          version: 1,
+          ceiling: [{ resource: "data:*", actions: ["run"] }],
+        },
+      }),
+    Error,
+    "a data entry can allow only read",
+  );
+});
+
 Deno.test("McpOAuthClientPolicy.parse: clients replace the built-ins, builtin keeps one", () => {
   const policy = McpOAuthClientPolicy.parse({
     clients: [
@@ -596,7 +640,7 @@ Deno.test("McpOAuthClientPolicy.parse: refuses what it cannot honour", () => {
         version: 1,
         ceiling: [{ resource: "workspace:ops", actions: ["read"] }],
       },
-    }, "only workflow: entries"],
+    }, "only workflow:, data: and behavior: entries"],
     [{
       "default-ceiling": {
         version: 1,

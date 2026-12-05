@@ -12,7 +12,9 @@ serve tokens or OAuth sign-in.
 A serve can answer MCP clients (Claude, ChatGPT, Gemini, Claude Code, Codex, the
 MCP Inspector) at `/mcp`, over Streamable HTTP. A member connects as themselves,
 with a serve token or an OAuth sign-in, and reads and acts only as their grants
-and the client's ceiling allow.
+and the client's ceiling allow. A ceiling can name data reads and behaviors as
+well as workflows; see "Integrations and ceilings" in
+[access control](../enablers/access-control.md).
 
 ## Turning it on
 

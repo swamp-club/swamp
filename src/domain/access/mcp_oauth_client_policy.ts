@@ -243,7 +243,7 @@ export class McpOAuthClientPolicy {
     }
     const defaultCeiling = obj["default-ceiling"] === undefined
       ? Ceiling.parse(DEFAULT_MCP_OAUTH_CEILING_DOCUMENT)
-      : parseWorkflowCeiling(
+      : parseMcpCeiling(
         obj["default-ceiling"],
         "mcp-oauth.default-ceiling",
       );
@@ -364,7 +364,7 @@ export class McpOAuthClientPolicy {
   }
 }
 
-function parseWorkflowCeiling(raw: unknown, subject: string): Ceiling {
+function parseMcpCeiling(raw: unknown, subject: string): Ceiling {
   let ceiling: Ceiling;
   try {
     ceiling = Ceiling.parse(raw);
@@ -374,11 +374,13 @@ function parseWorkflowCeiling(raw: unknown, subject: string): Ceiling {
     );
   }
   const other = ceiling.toDocument().ceiling.find((entry) =>
-    !entry.resource.startsWith("workflow:")
+    !entry.resource.startsWith("workflow:") &&
+    !entry.resource.startsWith("data:") &&
+    !entry.resource.startsWith("model:")
   );
   if (other !== undefined) {
     throw new Error(
-      `${subject}: only workflow: entries are allowed, not "${other.resource}"`,
+      `${subject}: only workflow:, data: and behavior: entries are allowed, not "${other.resource}"`,
     );
   }
   return ceiling;
@@ -594,7 +596,7 @@ function parseEntry(raw: unknown, subject: string): McpOAuthClientEntry {
     clientIds,
     ...(preRegistered !== undefined ? { preRegistered } : {}),
     ...(obj.ceiling !== undefined
-      ? { ceiling: parseWorkflowCeiling(obj.ceiling, `${subject}.ceiling`) }
+      ? { ceiling: parseMcpCeiling(obj.ceiling, `${subject}.ceiling`) }
       : {}),
   };
 }

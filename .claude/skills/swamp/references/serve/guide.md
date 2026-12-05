@@ -311,10 +311,12 @@ swamp access reload [--server wss://...]
 
 An integration is an app an admin registers. A person's rights through it are
 their grants intersected with its ceiling, which covers `workflow:` resources
-with `run`, `read`, `approve` and `signal`, and `workspace:` resources with
-`read` only. Actions match literally, and `run` includes cancelling any run of
-that workflow. swamp-club refuses consent to a `workspace:` entry until
-swamp-club#4879 lands.
+with `run`, `read`, `approve` and `signal`, `workspace:` and `data:` resources
+with `read` only, and behaviors (`behavior:` or `model:`) with `read` and `run`.
+Patterns match names as written, never a behavior's type. Actions match
+literally: `run` includes cancelling any run of that workflow, and `run` on a
+behavior reaches every method. No entry reaches a vault. swamp-club refuses
+consent to an entry kind it does not accept yet.
 
 ```bash
 # Prints the credential once; only its hash is kept
@@ -322,7 +324,8 @@ swamp access integration register slack-bot --name 'Slack bot' \
   --ceiling 'run,read,approve=workflow:@acme/deploy' [--server wss://...]
 swamp access integration list [--server wss://...]
 swamp access integration show slack-bot [--server wss://...]
-swamp access integration ceiling slack-bot --ceiling 'read=workflow:@acme/*'
+swamp access integration ceiling slack-bot --ceiling 'read=workflow:@acme/*' \
+  --ceiling 'read=data:team-a-*' --ceiling 'read,run=behavior:team-a-*'
 swamp access integration revoke slack-bot
 ```
 

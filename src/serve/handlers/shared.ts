@@ -2361,6 +2361,8 @@ function decideVaultRequest(
     )
   ) {
     if (sameResource(resource, request.existing)) continue;
+    // no ceiling can name a vault, so an integration meets a deny here that
+    // keeps a data ceiling, which the existing check honours, from admitting it
     const decision = service.decide(accessPrincipal, request.action, resource);
     if (decision && decision.effect === "deny") {
       denied ??= {
