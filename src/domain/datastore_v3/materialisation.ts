@@ -21,8 +21,8 @@ import type { Commit } from "./commit.ts";
 import type { PutOp } from "./op.ts";
 import type { RecordKey } from "./record_key.ts";
 import {
-  describeCharacter,
-  isWindowsReservedName,
+  describeForbiddenCharacter,
+  isWindowsDeviceName,
   windowsForbiddenCharacter,
 } from "../data/data.ts";
 
@@ -127,10 +127,10 @@ export function unstorableKeyReason(
     const forbidden = windowsForbiddenCharacter(segment);
     if (forbidden !== undefined) {
       return `its segment ${segment} contains ${
-        describeCharacter(forbidden)
+        describeForbiddenCharacter(forbidden)
       }, which Windows does not allow in file names`;
     }
-    if (isWindowsReservedName(segment)) {
+    if (isWindowsDeviceName(segment)) {
       return `its segment ${segment} is a device name Windows reserves`;
     }
   }

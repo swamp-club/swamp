@@ -71,7 +71,7 @@ import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
 import { notFound, validationFailed } from "../errors.ts";
 import {
-  isWindowsReservedName,
+  isWindowsDeviceName,
   windowsForbiddenCharacter,
 } from "../../domain/data/data.ts";
 import { withReapedHint } from "../retention/reaped.ts";
@@ -826,34 +826,32 @@ async function* modelScopedGet(
   }
 
   const { modelType } = owner;
-  // a Windows checkout skipped such a name, and may refuse even to look it up
   const skipped = unstorableDataNameNote(dataName, deps.os ?? Deno.build.os);
-  if (skipped !== undefined) {
-    const error = notFound(
-      "Data",
-      `"${dataName}" for behavior "${modelIdOrName}"`,
+  let data: Awaited<ReturnType<DataGetDeps["findDataByName"]>>;
+  try {
+    data = await deps.findDataByName(
+      modelType,
+      owner.modelId,
+      dataName,
+      version,
     );
-    yield {
-      kind: "error",
-      error: { ...error, message: `${error.message}. ${skipped}` },
-    };
-    return;
+  } catch (error) {
+    // Windows may refuse even to look such a name up
+    if (skipped === undefined) throw error;
+    data = null;
   }
-  const data = await deps.findDataByName(
-    modelType,
-    owner.modelId,
-    dataName,
-    version,
-  );
 
   if (!data) {
     const versionInfo = version ? ` (version ${version})` : "";
+    const error = notFound(
+      "Data",
+      `"${dataName}" for behavior "${modelIdOrName}"${versionInfo}`,
+    );
     yield {
       kind: "error",
-      error: notFound(
-        "Data",
-        `"${dataName}" for behavior "${modelIdOrName}"${versionInfo}`,
-      ),
+      error: skipped === undefined
+        ? error
+        : { ...error, message: `${error.message}. ${skipped}` },
     };
     return;
   }
@@ -1143,9 +1141,9 @@ export function unstorableDataNameNote(
   if (os !== "windows") return undefined;
   if (
     windowsForbiddenCharacter(dataName) === undefined &&
-    !isWindowsReservedName(dataName)
+    !isWindowsDeviceName(dataName)
   ) {
     return undefined;
   }
-  return "This Windows checkout cannot store that name as a file, so its data was skipped here; read it from a Linux or macOS checkout, or with --server";
+  return "This Windows host cannot store that name as a file, so its data is not kept here; read it on a Linux or macOS host, or through a serve running on one";
 }

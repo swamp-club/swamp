@@ -24,6 +24,7 @@ import {
   findReservedTagKey,
   isReservedDataName,
   isReservedTagKey,
+  isWindowsDeviceName,
   isWindowsReservedName,
   windowsForbiddenCharacter,
 } from "./data.ts";
@@ -1099,5 +1100,14 @@ Deno.test("isWindowsReservedName: device names in any case, with or without an e
   }
   for (const name of ["console", "COM10", "nul-ish", "my.nul"]) {
     assertEquals(isWindowsReservedName(name), false, name);
+  }
+});
+
+Deno.test("isWindowsDeviceName: only a bare device name, which Windows refuses outright", () => {
+  for (const name of ["CON", "nul", "Com1", "lpt9"]) {
+    assertEquals(isWindowsDeviceName(name), true, name);
+  }
+  for (const name of ["aux.json", "LPT9.txt", "console", "COM10"]) {
+    assertEquals(isWindowsDeviceName(name), false, name);
   }
 });

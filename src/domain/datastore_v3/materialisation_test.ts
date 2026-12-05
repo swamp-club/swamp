@@ -360,6 +360,11 @@ Deno.test("unstorableKeyReason: on Windows, a segment with a forbidden character
     unstorableKeyReason("data/t/id/host-8080/1/raw", "windows"),
     undefined,
   );
+  // Windows 11 creates these, and the writer only warns about them
+  assertEquals(
+    unstorableKeyReason("data/t/id/aux.json/1/raw", "windows"),
+    undefined,
+  );
   for (const os of ["linux", "darwin"] as const) {
     assertEquals(
       unstorableKeyReason("data/t/id/host:8080/1/raw", os),
@@ -380,12 +385,13 @@ Deno.test("unstorableKeyReason (property): off Windows never; on Windows exactly
       for (const os of ["linux", "darwin"] as const) {
         assertEquals(unstorableKeyReason(key, os), undefined);
       }
+      // restated here on purpose, so the test checks the rule against itself
       const expected = segs.some((s) =>
         [...s].some((c) =>
           '<>:"|?*'.includes(c) ||
           (c.charCodeAt(0) >= 1 && c.charCodeAt(0) <= 31)
         ) ||
-        /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i.test(s)
+        /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(s)
       );
       assertEquals(unstorableKeyReason(key, "windows") !== undefined, expected);
     }),

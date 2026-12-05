@@ -123,8 +123,13 @@ export function isWindowsReservedName(name: string): boolean {
   return WINDOWS_RESERVED_NAME.test(name);
 }
 
-/** how a message names a character, spelling out a control character */
-export function describeCharacter(c: string): string {
+/** a bare device name, which no Windows version lets a file or directory take */
+export function isWindowsDeviceName(name: string): boolean {
+  return /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(name);
+}
+
+/** takes one character windowsForbiddenCharacter returned */
+export function describeForbiddenCharacter(c: string): string {
   return c < " "
     ? `the control character U+${
       c.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")
@@ -150,7 +155,7 @@ export function dataNamePortability(
     return {
       kind: os === "windows" ? "refuse" : "warn",
       problem: `contains ${
-        describeCharacter(forbidden)
+        describeForbiddenCharacter(forbidden)
       }, which Windows does not allow in file names`,
     };
   }

@@ -4504,7 +4504,7 @@ after `assertSafePath` the read model also refuses a key whose resolved path
 lands in the state directory: a symlink already in the cache could lead
 there. On a Windows host it also refuses a key with a segment Windows
 cannot store as a file (a character `< > : " | ? *` or a control character,
-or a reserved device name such as `NUL`), since another member can commit
+or a bare reserved device name such as `NUL`; `nul.json` is left to Windows), since another member can commit
 one and the write would fail every catch-up (`unstorableKeyReason`); the
 log line names which rule applied, and `data get` explains the absence. A
 refused key is logged and not materialised, but it is still indexed, so the

@@ -1294,29 +1294,58 @@ Deno.test("unstorableDataNameNote: explains a name a Windows checkout skipped, a
   assertEquals(unstorableDataNameNote("report", "windows"), undefined);
 });
 
-Deno.test("dataGet: on a Windows host, a name it cannot store is explained without reading the filesystem (swamp-club#5450)", async () => {
-  let lookups = 0;
-  const deps = makeDeps({
-    os: "windows",
-    findDataByName: () => {
-      lookups++;
-      return Promise.reject(new Error("os error 123"));
-    },
-  });
+Deno.test("dataGet: on a Windows host, a lookup Windows refuses for such a name is explained as not kept here (swamp-club#5450)", async () => {
+  for (
+    const findDataByName of [
+      () => Promise.reject(new Error("os error 123")),
+      () => Promise.resolve(null),
+    ]
+  ) {
+    const deps = makeDeps({ os: "windows", findDataByName });
+    const events = await collect<DataGetEvent>(
+      dataGet(createLibSwampContext(), deps, {
+        modelIdOrName: "my-model",
+        dataName: "host:8080",
+        includeContent: false,
+        repoDir: ".",
+      }),
+    );
+    const last = events[events.length - 1];
+    assertEquals(last.kind, "error");
+    const error = (last as Extract<DataGetEvent, { kind: "error" }>).error;
+    assertEquals(error.code, "not_found");
+    assertStringIncludes(error.message, "cannot store that name as a file");
+  }
+});
+
+Deno.test("dataGet: on a Windows host, data this host holds under a device-like name is read as usual (swamp-club#5450)", async () => {
+  const deps = makeDeps({ os: "windows" });
   const events = await collect<DataGetEvent>(
     dataGet(createLibSwampContext(), deps, {
       modelIdOrName: "my-model",
-      dataName: "host:8080",
+      dataName: "aux.json",
       includeContent: false,
       repoDir: ".",
     }),
   );
-  const last = events[events.length - 1];
-  assertEquals(last.kind, "error");
-  const error = (last as Extract<DataGetEvent, { kind: "error" }>).error;
-  assertEquals(error.code, "not_found");
-  assertStringIncludes(error.message, "cannot store that name as a file");
-  assertEquals(lookups, 0);
+  assertEquals(events[events.length - 1].kind, "completed");
+});
+
+Deno.test("dataGet: off Windows a failing lookup is not hidden (swamp-club#5450)", async () => {
+  const deps = makeDeps({
+    os: "linux",
+    findDataByName: () => Promise.reject(new Error("disk on fire")),
+  });
+  await assertRejects(() =>
+    collect<DataGetEvent>(
+      dataGet(createLibSwampContext(), deps, {
+        modelIdOrName: "my-model",
+        dataName: "host:8080",
+        includeContent: false,
+        repoDir: ".",
+      }),
+    )
+  );
 });
 
 Deno.test("dataGet: off Windows the same name is looked up as usual (swamp-club#5450)", async () => {
