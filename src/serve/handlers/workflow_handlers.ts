@@ -17,6 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_marker_repository.ts";
+import { RepoPath } from "../../domain/repo/repo_path.ts";
+import { RetentionPolicy } from "../../domain/retention/retention_policy.ts";
+import { shortensRunRetention } from "../../domain/retention/run_retention.ts";
 import { listWorkflows } from "../../domain/workflows/workflow_listing.ts";
 import { consumeStream } from "../../libswamp/stream.ts";
 import {
@@ -1173,7 +1177,10 @@ export async function handleWorkflowGet(
 
   try {
     const libCtx = handlerLibSwampContext(ctx);
-    const repoDeps = createWorkflowGetDeps(ctx.repoContext.workflowRepo);
+    const repoDeps = createWorkflowGetDeps(
+      ctx.repoContext.workflowRepo,
+      ctx.repoDir,
+    );
     const deps = {
       ...repoDeps,
       getWorkflowPath: (id: WorkflowId) => {
@@ -1191,6 +1198,7 @@ export async function handleWorkflowGet(
         expectedName: workflow.expectedName,
         withDefinition: payload.withDefinition === true &&
           !isAppRequestId(requestId),
+        withRunRetention: payload.withRunRetention === true,
       }),
       {
         resolving: () => {},
@@ -3344,6 +3352,13 @@ export async function handleWorkflowCreate(
   );
 }
 
+async function repoRetentionPolicy(repoDir: string): Promise<RetentionPolicy> {
+  const marker = await new RepoMarkerRepository().read(
+    RepoPath.create(repoDir),
+  );
+  return RetentionPolicy.fromConfig(marker?.garbageCollection);
+}
+
 /** a run file serve cannot read counts as guarded, as a forwarded delete's does */
 async function holdsGuardedRun(
   ctx: ConnectionContext,
@@ -3570,6 +3585,25 @@ export async function handleWorkflowEdit(
             // expressions and steps the edit adds are authorized against this
             // writer; those already stored are not
             authorizeContent: async (before, after) => {
+              // A shorter retention lets a forwarded first record replace a
+              // finished run sooner, so it needs admin; create takes only a
+              // name, so every retention a member sets passes through here.
+              if (
+                ctx.repoContext.takesForwardedRunRecords === true &&
+                shortensRunRetention(
+                  await repoRetentionPolicy(ctx.repoDir),
+                  before.garbageCollection,
+                  after.garbageCollection,
+                ) &&
+                !authorizeOrReject(
+                  socket,
+                  requestId,
+                  principal,
+                  "admin",
+                  workflowAccessResource(after),
+                  ctx,
+                ).allowed
+              ) return false;
               const refusal = await authorizeWorkflowEdit(
                 socketAuthority(socket, requestId, principal, ctx),
                 ctx,

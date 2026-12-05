@@ -60,6 +60,7 @@ export async function findReapedBefore(
   watermarks: RetentionWatermarkRepository | undefined,
   kind: RetentionKind,
   timeoutMs: number = REAPED_LOOKUP_TIMEOUT_MS,
+  workflowId?: string,
 ): Promise<ReapedBefore | null> {
   if (!watermarks) return null;
   try {
@@ -70,9 +71,18 @@ export async function findReapedBefore(
     );
     // Only a pass that finished has removed everything before its cutoff.
     if (!watermark || !watermark.complete) return null;
-    const cutoff = reapedBefore([watermark], kind);
+    const cutoff = reapedBefore([watermark], kind, workflowId);
     if (!cutoff) return null;
-    return { cutoff: cutoff.toISOString(), retention: watermark.retention };
+    const own = workflowId === undefined
+      ? undefined
+      : watermark.workflowCutoffs?.[workflowId.toLowerCase()];
+    const passMs = Date.parse(watermark.lastPassAt);
+    return {
+      cutoff: cutoff.toISOString(),
+      retention: own === undefined || !Number.isFinite(passMs)
+        ? watermark.retention
+        : retentionBetween(passMs, cutoff.getTime()),
+    };
   } catch (error) {
     logger.debug`Could not read the ${kind} retention watermark: ${
       error instanceof Error ? error.message : String(error)
@@ -135,11 +145,29 @@ export async function withReapedHint(
   error: SwampError,
   kind: RetentionKind,
   watermarks: RetentionWatermarkRepository | undefined,
+  workflowId?: string,
 ): Promise<SwampError> {
   if (error.code !== "not_found" || !watermarks) return error;
   return decorateNotFound(
     error,
     kind,
-    await findReapedBefore(watermarks, kind),
+    await findReapedBefore(
+      watermarks,
+      kind,
+      REAPED_LOOKUP_TIMEOUT_MS,
+      workflowId,
+    ),
   );
+}
+
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
+const DAY_MS = 24 * HOUR_MS;
+
+/** a workflow's own retention, as the pass that applied it measured it */
+function retentionBetween(passMs: number, cutoffMs: number): string {
+  const ms = passMs - cutoffMs;
+  if (ms % DAY_MS === 0) return `${ms / DAY_MS}d`;
+  if (ms % HOUR_MS === 0) return `${ms / HOUR_MS}h`;
+  return `${Math.round(ms / MINUTE_MS)}m`;
 }

@@ -288,6 +288,7 @@ async function checkRetention(
       datastoreResolver: opened.datastoreResolver,
       dataRepo: opened.repoContext.unifiedDataRepo,
       watermarks: opened.repoContext.retentionWatermarks,
+      workflowRepo: opened.repoContext.workflowRepo,
     }),
     RetentionPolicy.fromConfig(opened.marker?.garbageCollection),
     new Date(),

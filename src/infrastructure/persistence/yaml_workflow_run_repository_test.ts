@@ -6705,3 +6705,88 @@ Deno.test("markRunIndexesForRepair: a run saved while the index is parked leaves
     );
   });
 });
+
+async function saveCancelledRunId(
+  repo: YamlWorkflowRunRepository,
+  workflow: Workflow,
+): Promise<string> {
+  const run = WorkflowRun.create(workflow);
+  run.start();
+  run.endAsCancelled("test");
+  await repo.save(workflow.id, run);
+  return run.id;
+}
+
+Deno.test("YamlWorkflowRunRepository.deleteOlderThan: cutoffFor sets each workflow's cutoff, and undefined keeps its runs", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlWorkflowRunRepository(dir);
+    const target = createTestWorkflow();
+    const other = createTestWorkflow2();
+    const targetRun = await saveCancelledRunId(repo, target);
+    const otherRun = await saveCancelledRunId(repo, other);
+    const past = new Date(Date.now() - 60_000);
+    const future = new Date(Date.now() + 60_000);
+
+    const kept = await repo.deleteOlderThan(future, {
+      cutoffFor: (id) => id === target.id ? past : undefined,
+    });
+    assertEquals(kept.deletedRunIds, []);
+
+    const result = await repo.deleteOlderThan(past, {
+      cutoffFor: (id) => id === target.id ? future : undefined,
+    });
+    assertEquals(result.deletedRunIds, [targetRun]);
+    assertEquals(await repo.listRunIds(), new Set([otherRun]));
+  });
+});
+
+Deno.test("YamlWorkflowRunRepository.deleteOlderThan: a scope collects only the named workflows, on a dry run too", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlWorkflowRunRepository(dir);
+    const target = createTestWorkflow();
+    const other = createTestWorkflow2();
+    const targetRun = await saveCancelledRunId(repo, target);
+    const otherRun = await saveCancelledRunId(repo, other);
+    const running = WorkflowRun.create(target);
+    running.start();
+    await repo.save(target.id, running);
+    const cutoff = new Date(Date.now() + 60_000);
+    const scope = new Set([target.id.toUpperCase()]);
+
+    const preview = await repo.deleteOlderThan(cutoff, {
+      dryRun: true,
+      workflowIds: scope,
+    });
+    assertEquals(preview.deletedRunIds, [targetRun]);
+    assertEquals((await repo.listRunIds()).size, 3);
+
+    const result = await repo.deleteOlderThan(cutoff, { workflowIds: scope });
+    assertEquals(result.deletedRunIds, [targetRun]);
+    assertEquals(await repo.listRunIds(), new Set([otherRun, running.id]));
+  });
+});
+
+Deno.test("YamlWorkflowRunRepository.deleteOlderThan: a scoped call leaves another workflow's orphaned log", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlWorkflowRunRepository(dir);
+    const target = createTestWorkflow();
+    const other = createTestWorkflow2();
+    await saveCancelledRunId(repo, target);
+    const orphanDir = join(dir, ".swamp", "workflow-runs", other.id);
+    await ensureDir(orphanDir);
+    const orphanLog = join(
+      orphanDir,
+      `workflow-run-${crypto.randomUUID()}.log`,
+    );
+    await Deno.writeTextFile(orphanLog, "log");
+    const old = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+    await Deno.utime(orphanLog, old, old);
+    const cutoff = new Date(Date.now() + 60_000);
+
+    await repo.deleteOlderThan(cutoff, { workflowIds: new Set([target.id]) });
+    assertEquals((await Deno.stat(orphanLog)).isFile, true);
+
+    await repo.deleteOlderThan(cutoff);
+    await assertRejects(() => Deno.stat(orphanLog), Deno.errors.NotFound);
+  });
+});

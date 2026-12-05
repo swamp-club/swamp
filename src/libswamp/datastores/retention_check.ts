@@ -17,6 +17,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { WorkflowRepository } from "../../domain/workflows/repositories.ts";
+import { RunRetentionOverrides } from "../../domain/retention/run_retention.ts";
+import { loadRunRetentionOverrides } from "../retention/run_overrides.ts";
 import { join, SEPARATOR } from "@std/path";
 import { parse as parseYaml } from "@std/yaml";
 import {
@@ -122,6 +125,8 @@ export interface RetentionScanSources {
   auditDir?: string;
   watermarks?: RetentionWatermarkRepository;
   v3History?: (now: Date) => Promise<V3RetentionHistory>;
+  /** read for each workflow's own run retention; absent, none applies */
+  workflowRepo?: WorkflowRepository;
 }
 
 export function retentionScanSourcesFor(input: {
@@ -130,6 +135,7 @@ export function retentionScanSourcesFor(input: {
   datastoreResolver: DatastorePathResolver;
   dataRepo: NonNullable<RetentionScanSources["dataRepo"]>;
   watermarks?: RetentionWatermarkRepository;
+  workflowRepo?: WorkflowRepository;
 }): RetentionScanSources {
   const config = input.datastoreConfig;
   return {
@@ -137,6 +143,7 @@ export function retentionScanSourcesFor(input: {
     datastoreResolver: input.datastoreResolver,
     dataRepo: input.dataRepo,
     ...(input.watermarks ? { watermarks: input.watermarks } : {}),
+    ...(input.workflowRepo ? { workflowRepo: input.workflowRepo } : {}),
     ...(resolverEngine(input.datastoreResolver) === "v3"
       ? {
         v3History: async (now: Date) =>
@@ -261,7 +268,7 @@ async function readRunRecords(runsDir: string): Promise<RunRecord[]> {
 
 function checkRuns(
   records: readonly RunRecord[],
-  cutoffMs: number,
+  cutoffFor: (workflowId: string) => number,
 ): OverdueList {
   const list = new OverdueList();
   const byId = new Map(records.map((r) => [r.runId.toLowerCase(), r]));
@@ -271,6 +278,7 @@ function checkRuns(
 
   for (const record of records) {
     const id = `${record.workflowId}/${record.runId}`;
+    const cutoffMs = cutoffFor(record.workflowId);
     if (record.status === null) {
       if (record.mtimeMs !== undefined && record.mtimeMs < cutoffMs) {
         list.add(id, record.mtimeMs);
@@ -543,8 +551,17 @@ export async function scanRetention(
     cutoff: Date,
   ): Promise<OverdueList | null> => {
     switch (kind) {
-      case "workflowRuns":
-        return checkRuns(runRecords, cutoff.getTime());
+      case "workflowRuns": {
+        const overrides = await scanRunOverrides(sources.workflowRepo);
+        const at = nowMs - graceMs;
+        // a workflow whose runs are kept has no cutoff: nothing of it is overdue
+        return checkRuns(
+          runRecords,
+          (workflowId) =>
+            overrides.cutoffFor(workflowId, at, at - cutoff.getTime())
+              ?.getTime() ?? Number.NEGATIVE_INFINITY,
+        );
+      }
       case "evaluatedSnapshots":
         return await checkSnapshots(
           dirFor(SWAMP_SUBDIRS.workflowsEvaluated),
@@ -635,4 +652,15 @@ export async function scanRetention(
   }
 
   return summary;
+}
+
+/** a diagnostic: overrides it cannot read leave every run on the repo cutoff */
+async function scanRunOverrides(
+  workflowRepo: WorkflowRepository | undefined,
+): Promise<RunRetentionOverrides> {
+  try {
+    return await loadRunRetentionOverrides(workflowRepo);
+  } catch {
+    return RunRetentionOverrides.none();
+  }
 }

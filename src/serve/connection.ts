@@ -45,6 +45,7 @@ import {
   SERVE_CAPABILITY_HTTP_ACTIONS,
   SERVE_CAPABILITY_LITERAL_INPUTS,
   SERVE_CAPABILITY_RESUME_FROM_JOB,
+  SERVE_CAPABILITY_RUN_GC_WORKFLOW,
   SERVE_CAPABILITY_SCHEDULE_CATCH_UP,
   type ServerRequest,
 } from "./protocol.ts";
@@ -922,6 +923,7 @@ const WorkflowGetRequestSchema = z.object({
   payload: z.object({
     workflowIdOrName: z.string(),
     withDefinition: z.boolean().optional(),
+    withRunRetention: z.boolean().optional(),
   }),
 });
 
@@ -1714,6 +1716,7 @@ const RunGcRequestSchema = z.object({
     // 0 is everything older than now, as `run gc --older-than 0m` is locally
     workflowRunRetentionDays: z.number().nonnegative().optional(),
     outputRetentionDays: z.number().nonnegative().optional(),
+    workflow: z.string().min(1).max(256).optional(),
   }).optional(),
 });
 
@@ -2503,6 +2506,7 @@ export function handleMessage(
                 SERVE_CAPABILITY_GATE_ATTEMPT,
                 SERVE_CAPABILITY_DATA_INPUTS,
                 SERVE_CAPABILITY_DATA_ARGUMENTS,
+                SERVE_CAPABILITY_RUN_GC_WORKFLOW,
               ],
             },
           }),

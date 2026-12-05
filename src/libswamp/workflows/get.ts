@@ -17,6 +17,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_marker_repository.ts";
+import { RepoPath } from "../../domain/repo/repo_path.ts";
+import { RetentionPolicy } from "../../domain/retention/retention_policy.ts";
+import type { RunRetentionSource } from "../../domain/retention/run_retention.ts";
+import { effectiveRunRetentionOf } from "../retention/run_overrides.ts";
 import type { InputsSchema } from "../../domain/definitions/definition.ts";
 import type { ReportSelection } from "../../domain/reports/report_selection.ts";
 import type { TriggerConditionData } from "../../domain/workflows/trigger_condition.ts";
@@ -75,10 +80,20 @@ export interface WorkflowGetData {
   path?: string;
   /** stored, whole */
   definition?: Record<string, unknown>;
+  runRetention?: WorkflowRunRetention;
+}
+
+export interface WorkflowRunRetention {
+  duration: string;
+  source: RunRetentionSource;
+  /** false when only swamp run gc applies it */
+  enforced: boolean;
 }
 
 export interface WorkflowGetOptions extends LookupOptions {
   withDefinition?: boolean;
+  /** derived, so left out by default: get output is edited and sent back */
+  withRunRetention?: boolean;
 }
 
 export type WorkflowGetEvent =
@@ -93,17 +108,46 @@ export interface WorkflowGetDeps {
     expectedName?: string,
   ) => Promise<Workflow | null>;
   getWorkflowPath: (id: WorkflowId) => string | undefined;
+  /** absent, the reply carries no run retention */
+  runRetention?: (workflow: Workflow) => Promise<WorkflowRunRetention>;
 }
 
 export function createWorkflowGetDeps(
   workflowRepo: WorkflowRepository,
+  repoDir?: string,
 ): WorkflowGetDeps {
   return {
     findWorkflow: (idOrName) => findWorkflowByIdOrName(workflowRepo, idOrName),
     findWorkflowById: (id, expectedName) =>
       findWorkflowById(workflowRepo, id, expectedName),
     getWorkflowPath: (id) => workflowRepo.getPath(id),
+    ...(repoDir === undefined ? {} : {
+      runRetention: async (workflow) => {
+        const marker = await new RepoMarkerRepository().read(
+          RepoPath.create(repoDir),
+        );
+        const { duration, source, enforced } = await effectiveRunRetentionOf(
+          workflowRepo,
+          workflow,
+          RetentionPolicy.fromConfig(marker?.garbageCollection),
+        );
+        return { duration, source, enforced };
+      },
+    }),
   };
+}
+
+/** a hint beside the definition: failing to read it never fails the get */
+async function runRetentionOf(
+  deps: WorkflowGetDeps,
+  workflow: Workflow,
+): Promise<WorkflowRunRetention | undefined> {
+  if (!deps.runRetention) return undefined;
+  try {
+    return await deps.runRetention(workflow);
+  } catch {
+    return undefined;
+  }
 }
 
 export async function* workflowGet(
@@ -133,6 +177,9 @@ export async function* workflowGet(
       }
 
       const path = deps.getWorkflowPath(workflow.id);
+      const runRetention = options.withRunRetention
+        ? await runRetentionOf(deps, workflow)
+        : undefined;
       const data: WorkflowGetData = {
         id: workflow.id,
         name: workflow.name,
@@ -165,6 +212,7 @@ export async function* workflowGet(
         ...(options.withDefinition
           ? { definition: asStored(workflow.toData()) }
           : {}),
+        ...(runRetention === undefined ? {} : { runRetention }),
       };
 
       yield { kind: "completed", data };

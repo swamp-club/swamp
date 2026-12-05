@@ -58,6 +58,7 @@ export interface RetentionGcDeps {
   readonly budgetMs?: number;
   readonly instanceId: string;
   readPolicy(): Promise<RetentionPolicy>;
+  hasRunOverrides?(): Promise<boolean>;
   readonly watermarks?: RetentionWatermarkRepository;
   readonly mutex: GcMutex;
   runPass(
@@ -69,9 +70,8 @@ export interface RetentionGcDeps {
 }
 
 /**
- * runs the kinds policy.enforcedKinds() names; of serves sharing a datastore
- * the one claiming the hour runs its pass. A pass stops at a batch boundary on
- * shutdown, spent budget or a waiting manual gc.
+ * of serves sharing a datastore, only the one claiming the hour runs its pass;
+ * a pass stops at a batch boundary on shutdown, spent budget or a waiting manual gc
  */
 export class RetentionGcService {
   readonly #deps: RetentionGcDeps;
@@ -133,10 +133,26 @@ export class RetentionGcService {
     }
   }
 
+  /** an unreadable override adds no runs kind, so no pass deletes runs for it */
+  async #hasRunOverrides(): Promise<boolean> {
+    if (!this.#deps.hasRunOverrides) return false;
+    try {
+      return await this.#deps.hasRunOverrides();
+    } catch {
+      return false;
+    }
+  }
+
   async #sweep(): Promise<RetentionPassResult | undefined> {
     const policy = await this.#deps.readPolicy();
     // Declared version limits run without automatic; every other kind needs it.
-    const kinds = policy.enforcedKinds();
+    let kinds = policy.enforcedKinds();
+    if (
+      policy.automatic && !kinds.includes("workflowRuns") &&
+      await this.#hasRunOverrides()
+    ) {
+      kinds = ["workflowRuns", ...kinds];
+    }
     if (kinds.length === 0) return undefined;
 
     const now = this.#deps.now?.() ?? new Date();

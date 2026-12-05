@@ -1670,6 +1670,7 @@ export const RunGcReplySchema = dataOf(
     autoDefinitionsDeleted: optNum,
     autoDefinitions: z.array(z.object({ name: text, type: text })).nullish(),
     dryRun: flag,
+    workflow: text.nullish(),
   })),
 );
 

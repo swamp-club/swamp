@@ -291,6 +291,8 @@ export interface WorkflowGetPayload {
   workflowIdOrName: string;
   /** asks for the stored definition too */
   withDefinition?: boolean;
+  /** asks for the effective run retention; an older serve leaves it out */
+  withRunRetention?: boolean;
 }
 
 export interface WorkflowSearchPayload {
@@ -1862,6 +1864,13 @@ export interface WorkflowGetData {
   path?: string;
   /** With `withDefinition`. Absent from an older serve; never given to an app. */
   definition?: Record<string, unknown>;
+  /** With `withRunRetention`. Absent from an older serve. */
+  runRetention?: {
+    duration: string;
+    source: "workflow" | "repo" | "default";
+    /** false when only swamp run gc applies it */
+    enforced: boolean;
+  };
 }
 
 export interface WorkflowGetReply {
