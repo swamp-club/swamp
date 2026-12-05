@@ -704,6 +704,13 @@ export const COMPACTION_BATCH = 250;
 
 const FOLD_SLICE_MS = 50;
 
+/**
+ * a batch stops taking work once it has held the store's queue this long, so
+ * an append queued behind it waits about this long, as the chunk sweep's
+ * SWEEP_BATCH_BUDGET_MS bounds a writer's wait on a sweep batch
+ */
+export const COMPACTION_BATCH_BUDGET_MS = 1_000;
+
 /** Hashes looked up per query by `referencedChunks`. */
 const REF_LOOKUP_PAGE = 500;
 
@@ -3415,6 +3422,17 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
         ),
       );
     }
+    const replicated = retention.replicatedThrough;
+    if (
+      replicated !== undefined &&
+      (!Number.isSafeInteger(replicated) || replicated < -1)
+    ) {
+      return Promise.reject(
+        new Error(
+          `retention.replicatedThrough must be an integer of at least -1: ${replicated}`,
+        ),
+      );
+    }
     return Promise.resolve(this.#readTransaction(() => {
       const point = this.#point();
       // The newest `commits` are kept: the highest compactable cursor is the
@@ -3428,17 +3446,27 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
       const firstRecent = (this.#db.prepare(
         "SELECT MIN(cursor) AS cursor FROM commits WHERE cursor > ? AND at >= ?",
       ).get(point, retention.since) as { cursor: number | null }).cursor;
-      let through = byCount;
-      if (through !== undefined && firstRecent !== null) {
-        through = Math.min(through, firstRecent - 1);
+      let allowed = byCount;
+      if (allowed !== undefined && firstRecent !== null) {
+        allowed = Math.min(allowed, firstRecent - 1);
       }
-      if (through === undefined || through <= point) {
+      if (allowed === undefined || allowed <= point) {
         return { point, through: undefined, commits: 0 };
       }
-      const commits = (this.#db.prepare(
+      const count = this.#db.prepare(
         "SELECT COUNT(*) AS n FROM commits WHERE cursor > ? AND cursor <= ?",
-      ).get(point, through) as { n: number }).n;
-      return { point, through, commits };
+      );
+      const allowedCommits = (count.get(point, allowed) as { n: number }).n;
+      if (replicated === undefined || replicated >= allowed) {
+        return { point, through: allowed, commits: allowedCommits };
+      }
+      // counted over the capped range, so minCommits weighs only what may fold
+      const withheld = { through: allowed, commits: allowedCommits };
+      if (replicated <= point) {
+        return { point, through: undefined, commits: 0, withheld };
+      }
+      const commits = (count.get(point, replicated) as { n: number }).n;
+      return { point, through: replicated, commits, withheld };
     }));
   }
 
@@ -3476,6 +3504,12 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     }
     const batchSize = options.batchSize ?? COMPACTION_BATCH;
     requirePositive(batchSize, "batchSize");
+    const budgetMs = options.batchBudgetMs ?? COMPACTION_BATCH_BUDGET_MS;
+    if (!Number.isFinite(budgetMs) || budgetMs < 0) {
+      throw new Error(
+        `batchBudgetMs must be a non-negative number: ${budgetMs}`,
+      );
+    }
     const retention = options.releasedRetentionMs ?? DEFAULT_CHUNK_GRACE_MS;
     if (!Number.isSafeInteger(retention) || retention < 0) {
       throw new Error(
@@ -3492,7 +3526,14 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     for (;;) {
       this.#assertOpen();
       const folded = await this.#enqueue(() =>
-        this.#compactBatch(through, batchSize, retention, options, totals)
+        this.#compactBatch(
+          through,
+          batchSize,
+          budgetMs,
+          retention,
+          options,
+          totals,
+        )
       );
       if (!folded) break;
     }
@@ -3516,11 +3557,15 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
   async #compactBatch(
     through: number,
     batchSize: number,
+    budgetMs: number,
     retention: number,
     options: SqliteCompactHistoryOptions,
     totals: CompactionTotals,
   ): Promise<boolean> {
     options.signal?.throwIfAborted();
+    const started = performance.now();
+    const spent = (phase: "read" | "rebuild" | "fold") =>
+      options.batchElapsedMs?.(phase) ?? performance.now() - started;
     // Never past the last cursor assigned: a point above it would cover
     // commits not yet written. Read each turn, since appends land between.
     const last = (this.#db.prepare("SELECT MAX(cursor) AS cursor FROM commits")
@@ -3537,6 +3582,8 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     const rows: CommitRow[] = [];
     let after = point;
     while (rows.length < batchSize) {
+      // a quarter of the budget for reading, so rebuilds and the fold get the rest
+      if (rows.length > 0 && spent("read") >= budgetMs / 4) break;
       if (reading.over) await reading.next();
       const want = Math.min(REBUILD_PAGE, batchSize - rows.length);
       const read = page.all(after, target, want) as unknown as CommitRow[];
@@ -3545,40 +3592,68 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
       after = read[read.length - 1].cursor;
     }
     if (rows.length === 0) return false;
+    const read = rows.length;
     const commits: Commit[] = [];
     for (const row of rows) {
+      if (commits.length > 0 && spent("read") >= budgetMs / 4) break;
       if (reading.over) await reading.next();
       commits.push(await parseRow(row));
     }
+    rows.length = commits.length;
 
-    // Each partition's last seq in the batch becomes its compacted seq. A
-    // rebuild must never need a deleted commit, so a partition whose latest
-    // snapshot is older gets one at that seq.
+    // A partition whose snapshot is older than its last seq here gets one, so a
+    // rebuild never needs a deleted commit; in order of each partition's first
+    // row, so a batch cut short keeps the rows before the first left without.
     const lastSeq = new Map<string, Commit>();
     for (const commit of commits) {
-      totals.partitions.add(
-        cacheKeyOf(commit.namespace, commit.partition.toString()),
-      );
       lastSeq.set(
         cacheKeyOf(commit.namespace, commit.partition.toString()),
         commit,
       );
     }
-    const snapshots: {
-      namespace: string;
-      partition: string;
-      seq: number;
-      body: string;
-    }[] = [];
-    for (const commit of lastSeq.values()) {
+    const turn = () => new Promise((resolve) => setTimeout(resolve, 0));
+    // Each snapshot lands in its own transaction before any of the batch's
+    // commits is deleted, as an append's snapshot does, so a rebuild never
+    // needs a deleted commit; written as it is rebuilt, so the budget counts it.
+    const writeSnapshot = async (
+      namespace: string,
+      partition: string,
+      seq: number,
+      body: string,
+    ): Promise<void> => {
+      await turn();
+      this.#db.exec("BEGIN IMMEDIATE");
+      try {
+        if (this.#point() !== point) {
+          throw new Error(
+            "The compaction point moved during compaction: another process is writing the store",
+          );
+        }
+        this.#checkWriterFence(options.fence);
+        this.#upsertSnapshot.run(namespace, partition, seq, body);
+        this.#db.exec("COMMIT");
+      } catch (error) {
+        rollbackQuietly(this.#db);
+        this.#cache.clear();
+        throw error;
+      }
+    };
+    let rebuilds = 0;
+    let unsnapshotted: string | undefined;
+    for (const [key, commit] of lastSeq) {
       const partition = commit.partition.toString();
       const current = this.#selectSnapshot.get(commit.namespace, partition) as
         | { seq: number }
         | undefined;
       if (current !== undefined && current.seq >= commit.seq) continue;
+      // the first rebuild always runs, so every batch folds at least one row
+      if (rebuilds > 0 && spent("rebuild") >= budgetMs / 2) {
+        unsnapshotted = key;
+        break;
+      }
+      rebuilds++;
       // a rebuild costs the partition's size, so a spent budget stops before
-      // one; nothing of this batch is written yet, and the first batch of a
-      // run always finishes, so a backlog still folds run by run
+      // one; the first batch of a run always finishes, so a backlog still folds
       if (totals.batches > 0) options.signal?.throwIfAborted();
       const rebuilt = await this.#rebuild(
         commit.namespace,
@@ -3591,50 +3666,32 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
           `Partition ${partition} changed in commits.db during compaction: another process is writing the store`,
         );
       }
-      snapshots.push({
-        namespace: commit.namespace,
+      await writeSnapshot(
+        commit.namespace,
         partition,
-        seq: commit.seq,
-        body: JSON.stringify(rebuilt.snapshot()),
-      });
+        commit.seq,
+        JSON.stringify(rebuilt.snapshot()),
+      );
+    }
+    if (unsnapshotted !== undefined) {
+      const cut = commits.findIndex((commit) =>
+        cacheKeyOf(commit.namespace, commit.partition.toString()) ===
+          unsnapshotted
+      );
+      rows.length = cut;
+      commits.length = cut;
     }
 
     const now = (options.clock ?? (() => new Date()))().getTime();
     const pruneTxnsBefore = options.pruneTxnsBefore?.getTime();
     const pruneRemovedBefore = options.pruneRemovedBefore?.getTime();
     const sliceMs = options.sliceMs ?? FOLD_SLICE_MS;
-    const turn = () => new Promise((resolve) => setTimeout(resolve, 0));
-    // Each snapshot lands in its own transaction before any of the batch's
-    // commits is deleted, as an append's snapshot does, so a rebuild never
-    // needs a deleted commit.
-    for (const snapshot of snapshots) {
-      await turn();
-      this.#db.exec("BEGIN IMMEDIATE");
-      try {
-        if (this.#point() !== point) {
-          throw new Error(
-            "The compaction point moved during compaction: another process is writing the store",
-          );
-        }
-        this.#checkWriterFence(options.fence);
-        this.#upsertSnapshot.run(
-          snapshot.namespace,
-          snapshot.partition,
-          snapshot.seq,
-          snapshot.body,
-        );
-        this.#db.exec("COMMIT");
-      } catch (error) {
-        rollbackQuietly(this.#db);
-        this.#cache.clear();
-        throw error;
-      }
-    }
     // The batch then folds in transactions of about a slice each, the loop
     // turning between them; each leaves the point at its last commit, as a
     // smaller batch would.
     let expected = point;
     let next = 0;
+    let cut = false;
     this.#base.begin(now);
     while (next < rows.length) {
       if (next > 0) await turn();
@@ -3669,7 +3726,10 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
         }
         this.#base.setPoint(rows[next - 1]);
         totals.released += this.#base.finish(now - retention);
-        if (next === rows.length) {
+        // the batch's last slice prunes, a cut one too, so a run every batch of
+        // which the budget cuts still prunes
+        cut = next < rows.length && spent("fold") >= budgetMs;
+        if (next === rows.length || cut) {
           if (pruneTxnsBefore !== undefined) {
             totals.prunedTxns += this.#base.pruneTxns(pruneTxnsBefore);
           }
@@ -3688,6 +3748,13 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
       }
       totals.compacted += next - from;
       expected = rows[next - 1].cursor;
+      // left as a smaller batch would leave it; the next batch rebuilds none of it
+      if (cut) break;
+    }
+    for (let i = 0; i < next; i++) {
+      totals.partitions.add(
+        cacheKeyOf(commits[i].namespace, commits[i].partition.toString()),
+      );
     }
     totals.batches++;
     options.onBatch?.({
@@ -3696,6 +3763,12 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
       batches: totals.batches,
       released: totals.released,
       partitions: totals.partitions.size,
+      lastBatch: {
+        durationMs: performance.now() - started,
+        folded: next,
+        rebuilds,
+        carried: read - next,
+      },
     });
     return true;
   }
@@ -5092,6 +5165,8 @@ interface CompactionTestHooks {
   readonly beforeCommit?: () => void;
   /** how long one of a batch's transactions folds before the loop turns */
   readonly sliceMs?: number;
+  /** stands in for the batch's measured time, per phase of the batch */
+  readonly batchElapsedMs?: (phase: "read" | "rebuild" | "fold") => number;
 }
 
 /** {@link CompactHistoryOptions} with the SQLite store's test hooks. */

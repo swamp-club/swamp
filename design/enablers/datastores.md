@@ -5390,6 +5390,32 @@ production compacted until the opt-in wired it into the writer
      retention allows, by count and by commit `at`. Everything from the
      first commit written at or after `since` is kept, so a writer's slow
      clock never makes a newer commit compactable.
+   - **Never past the replicated cursor** (swamp-club#5375). On a
+     datastore with a Litestream replica, a takeover restores only what the
+     replica confirmed, so a commit folded before then would be lost with the
+     old leader's base. `compactHeld` reads the handle's `replicatedMark` once
+     per run and passes it as `CompactionRetention.replicatedThrough`;
+     `compactionStatus` caps the fold there and counts `minCommits` over the
+     capped range only. Whether a replica exists comes from configuration
+     (`v3ReplicatesAt`): with none, the mark is absent and nothing changes.
+     With one, the mark is the last cursor this process published, or -1
+     before it publishes. A CLI process publishes at its closing sync, after
+     the closing compaction, so a run the mark holds back from being due first
+     syncs and publishes once (`confirmReplicated`, with the handle it was
+     opened for: teardown has emptied the open handles by then), then compacts
+     what the replica confirmed. A due compaction at teardown therefore costs
+     one sync more than the closing sync, up to the sync deadline; an ordinary
+     close pays nothing. A held run says why at info, once per cursor and
+     reason: no replication is held, the confirm failed, or the replica has
+     not confirmed further. The mark is the process's `publishedMarks`, which
+     only grows and is not reset when a restore or a lineage move replaces the
+     copy. The cap relies on a restored copy's lineage holding every cursor
+     this process published, as serve's read bound already does; resetting
+     the mark on a restore would also move that bound, and is left open. A
+     replica that cannot confirm holds compaction at its mark and fails
+     nothing. The serve read path's
+     `#partitionHeadShown` relies on the same rule: anything compacted was
+     replicated.
    - `compactHistory(through)` runs on the single writer (solo, or the serve
      leader): a writing CLI command at teardown, and serve hourly
      (swamp-club#3279).
@@ -5469,24 +5495,43 @@ It also turns `chunk_refs` into a count, backfilled from the stored commits by
 #3249's rule. `_read_model_v3.db` version 3 adds the load's staging tables
 and its touched keys and names.
 
-**Batches and crashes.** `compactHistory` folds `COMPACTION_BATCH` (250)
-commits per transaction:
+**Batches and crashes.** `compactHistory` folds up to `COMPACTION_BATCH` (250)
+commits per batch:
 
-1. read and parse the rows, and rebuild the snapshots the batch needs,
-   outside the transaction;
-2. in one `BEGIN IMMEDIATE`, check the point again, fold, move the txnIds,
-   drop the references, write the snapshots, delete the rows and move the
-   point.
+1. read and parse the rows;
+2. rebuild the snapshots the batch needs, writing each in its own
+   `BEGIN IMMEDIATE` as it is rebuilt, before any of the batch's commits is
+   deleted;
+3. fold in transactions of about 50 ms each. Each one checks the point and
+   the fence again, folds, moves the txnIds, drops the references, deletes
+   the rows and moves the point to its last row, as a smaller batch would.
 
-A point or a partition that changed between the two steps means another
-process is writing the store, and the batch says so rather than report
-damage.
+A point or a partition that changed meanwhile means another process is
+writing the store, and the batch says so rather than report damage.
 
-Each batch takes its own turn on the store's queue: it reads the target and
-the point at the start of its turn, then reads, rebuilds and commits together,
-checking the point and the fence again. An append waits at most one batch, not
-the whole compaction (up to its 60 s budget). The retention pass and the
-closing compaction go through `compactHistory`, so both batch this way.
+Each batch takes its own turn on the store's queue, and appends queued during
+it run before the next batch. A batch ends its turn on a time budget
+(`COMPACTION_BATCH_BUDGET_MS`, 1 s, as the chunk sweep's
+`SWEEP_BATCH_BUDGET_MS`), so an append waits about that long, never a whole
+250-commit batch (swamp-club#5375):
+
+- reading and parsing stop at a quarter of the budget, after at least one row;
+- rebuilds go in order of each partition's first row, and a snapshot's write
+  counts against the budget as its rebuild does: on a filesystem bench of
+  8,000 commits over 2,000 partitions the writes, not the rebuilds, held a
+  batch for 0.7 s. Past half the budget no further rebuild starts, and the
+  batch keeps only the rows before the first partition left without its
+  snapshot. The first rebuild always runs, so every batch folds;
+- the fold ends after the slice that spends the budget. That slice prunes
+  compacted txnIds and removed base rows as a batch's last slice does, so a
+  run its own budget stops still prunes. The next batch finds those
+  partitions' snapshots already current and rebuilds none of them.
+
+One partition's rebuild is the floor: it is not split. `onBatch` progress
+carries the batch's `lastBatch` (duration, rows folded, rebuilds, rows carried
+to the next batch), and the compaction span records the longest batch. The
+retention pass and the closing compaction go through `compactHistory`, so both
+batch this way.
 
 A failure or a crash leaves a batch whole or absent.
 `integration/datastore_v3_compaction_test.ts` stops one with an injected

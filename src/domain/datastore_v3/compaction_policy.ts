@@ -44,6 +44,8 @@ export interface CompactionCandidate {
   readonly point: number;
   readonly through: number | undefined;
   readonly commits: number;
+  /** what retention alone allowed; present only when the replicated cursor held it lower */
+  readonly withheld?: { readonly through: number; readonly commits: number };
 }
 
 export interface CompactionRetention {
@@ -54,6 +56,11 @@ export interface CompactionRetention {
    * kept by it
    */
   readonly since: string;
+  /**
+   * the last cursor a replica confirmed; absent when nothing replicates. A
+   * takeover restores only what the replica holds, so nothing past it folds
+   */
+  readonly replicatedThrough?: number;
 }
 
 /**
@@ -79,10 +86,12 @@ export function retentionOf(
   policy: CompactionPolicy,
   now: Date,
   before?: Date,
+  replicatedThrough?: number,
 ): CompactionRetention {
   return {
     commits: before === undefined ? policy.retainCommits : 0,
     since: compactionBound(policy, now, before).toISOString(),
+    ...(replicatedThrough !== undefined ? { replicatedThrough } : {}),
   };
 }
 
@@ -98,6 +107,20 @@ export function compactionTarget(
   if (candidate.through === undefined) return undefined;
   const minCommits = before === undefined ? policy.minCommits : 1;
   return candidate.commits >= minCommits ? candidate.through : undefined;
+}
+
+/** whether retention alone would have made due a run the replicated cursor held back */
+export function withheldDue(
+  candidate: CompactionCandidate,
+  policy: CompactionPolicy,
+  before?: Date,
+): boolean {
+  if (candidate.withheld === undefined) return false;
+  return compactionTarget(
+    { point: candidate.point, ...candidate.withheld },
+    policy,
+    before,
+  ) !== undefined;
 }
 
 /**
