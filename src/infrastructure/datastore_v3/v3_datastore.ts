@@ -1992,8 +1992,6 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
     before?: Date,
     onBatch?: (totals: CompactionProgress) => void,
   ): Promise<HistoryCompactionRun> => {
-    // inside the section: a sectioned writer holds its fence only there, and a
-    // sync without the fence publishes nothing
     await confirmWithheld(signal, now, before);
     const policy = DEFAULT_COMPACTION_POLICY;
     // read once: the mark only grows, so a run folding toward it stays safe

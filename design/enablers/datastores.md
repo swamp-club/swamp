@@ -5401,9 +5401,11 @@ production compacted until the opt-in wired it into the writer
      With one, the mark is the last cursor this process published, or -1
      before it publishes. A CLI process publishes at its closing sync, after
      the closing compaction, so a run the mark holds back from being due first
-     syncs and publishes once (`confirmReplicated`), then compacts what the
-     replica confirmed. It runs inside the commit section, where a sectioned
-     writer holds the fence a publish needs. A replica that cannot
+     syncs and publishes once (`confirmReplicated`, with the handle it was
+     opened for: teardown has emptied the open handles by then), then compacts
+     what the replica confirmed. A due compaction at teardown therefore costs
+     one sync more than the closing sync, up to the sync deadline; an ordinary
+     close pays nothing. A replica that cannot
      confirm holds compaction at its mark and fails nothing; that logs at info
      only when the hold withheld a due run. The serve read path's
      `#partitionHeadShown` relies on the same rule: anything compacted was
@@ -5511,9 +5513,9 @@ it run before the next batch. A batch ends its turn on a time budget
 - rebuilds go in order of each partition's first row, and a snapshot's write
   counts against the budget as its rebuild does: on a filesystem bench of
   8,000 commits over 2,000 partitions the writes, not the rebuilds, held a
-  batch for 0.7 s. Past half the budget no further rebuild starts, and the batch keeps only the rows before the first
-  partition left without its snapshot. The first rebuild always runs, so every
-  batch folds;
+  batch for 0.7 s. Past half the budget no further rebuild starts, and the
+  batch keeps only the rows before the first partition left without its
+  snapshot. The first rebuild always runs, so every batch folds;
 - the fold ends after the slice that spends the budget. The next batch finds
   those partitions' snapshots already current and rebuilds none of them.
 

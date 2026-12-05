@@ -3601,11 +3601,9 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     }
     rows.length = commits.length;
 
-    // Each partition's last seq in the batch becomes its compacted seq. A
-    // rebuild must never need a deleted commit, so a partition whose latest
-    // snapshot is older gets one at that seq.
-    // In order of each partition's first row: a batch cut short by the budget
-    // keeps the rows before the first partition left without its snapshot.
+    // A partition whose snapshot is older than its last seq here gets one, so a
+    // rebuild never needs a deleted commit; in order of each partition's first
+    // row, so a batch cut short keeps the rows before the first left without.
     const lastSeq = new Map<string, Commit>();
     for (const commit of commits) {
       lastSeq.set(
@@ -3655,8 +3653,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
       }
       rebuilds++;
       // a rebuild costs the partition's size, so a spent budget stops before
-      // one; nothing of this batch is written yet, and the first batch of a
-      // run always finishes, so a backlog still folds run by run
+      // one; the first batch of a run always finishes, so a backlog still folds
       if (totals.batches > 0) options.signal?.throwIfAborted();
       const rebuilt = await this.#rebuild(
         commit.namespace,

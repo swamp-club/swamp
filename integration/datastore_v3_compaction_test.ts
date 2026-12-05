@@ -345,7 +345,6 @@ Deno.test("compaction: the status never passes the replicated cursor, and counts
         withheld: { through: 6, commits: 6 },
       },
     );
-    // a mark at or past what retention allows changes nothing
     assertEquals(
       await env.store.compactionStatus({
         commits: 2,

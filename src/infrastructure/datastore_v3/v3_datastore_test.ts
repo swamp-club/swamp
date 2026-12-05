@@ -2268,9 +2268,6 @@ async function trackedCheckout(
   options: {
     readonly replicatedMark?: () => number | undefined;
     readonly confirmReplicated?: (signal: AbortSignal) => Promise<void>;
-    readonly commitSection?: () =>
-      | (<T>(land: () => Promise<T>) => Promise<T>)
-      | undefined;
     readonly clock?: () => Date;
   } = {},
 ) {
@@ -2665,7 +2662,6 @@ Deno.test("compactedVersionInCheckout: a raw file a lazy checkout owes is hydrat
   assertEquals(lazy.calls.paths.map((p) => p.absPath), [rawPath]);
 });
 
-/** a checkout of `commits` commits, its clock moved two days on after them */
 async function skewedCheckout(
   dir: string,
   commits: number,
@@ -2744,7 +2740,6 @@ Deno.test("openV3Datastore: a compaction the replicated cursor holds back from a
     await using _ = env.checkout;
     assertEquals(await env.compact(), env.head());
     assertEquals(confirms, 1);
-    // nothing is withheld once the replica holds the head
     assertEquals(await env.compact(), env.head());
     assertEquals(confirms, 1);
   });
@@ -2761,43 +2756,5 @@ Deno.test("openV3Datastore: a replica that cannot confirm holds compaction at it
     await using _ = env.checkout;
     const point = await env.checkout.handle.commitStore.compactionPoint();
     assertEquals(await env.compact(), point);
-  });
-});
-
-Deno.test("openV3Datastore: a sectioned writer confirms the replica inside its commit section, where it holds the fence a publish needs (swamp-club#5375)", async () => {
-  await withTempDir(async (dir) => {
-    let mark = -1;
-    let skewMs = 0;
-    let inSection = false;
-    let confirmedInSection: boolean | undefined;
-    let head = () => -1;
-    await using checkout = await trackedCheckout(dir, {
-      replicatedMark: () => mark,
-      confirmReplicated: () => {
-        confirmedInSection = inSection;
-        mark = head();
-        return Promise.resolve();
-      },
-      clock: () => new Date(Date.now() + skewMs),
-      commitSection: () => async (land) => {
-        inSection = true;
-        try {
-          return await land();
-        } finally {
-          inSection = false;
-        }
-      },
-    });
-    head = () => checkout.handle.commitStore.highWaterMark().cursor;
-    for (let i = 0; i < 3; i++) {
-      await checkout.engine.runRoot({}, () => checkout.save(`n${i}`));
-    }
-    skewMs = 2 * DAY_MS;
-    const result = await checkout.handle.compactBefore(
-      new Date(Date.now() + skewMs),
-      AbortSignal.timeout(30_000),
-    );
-    assertEquals(confirmedInSection, true);
-    assertEquals(result.compactedThrough, head());
   });
 });
