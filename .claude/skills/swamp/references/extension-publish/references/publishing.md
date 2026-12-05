@@ -1177,16 +1177,16 @@ supported platform list, etc.) and prints per-factor results with remediation
 hints. A bundle failure prints each compilation error as push does
 (`compilationErrors` in `--json`). It runs the same gates push runs; when one
 fails (safety, fmt/lint, collectives, upgrade chain, dependency trust, review
-errors, size) it still prints the rubric, then each failure with its details,
-and exits non-zero (`gateFailures` in `--json`; `excludedFromArchive` lists
-files a check rejected and left out of the scored archive).
-`registryScorable: false` means the registry cannot resolve the extension's bare
-imports and would score its documentation factors 0. `docAnalysisError` (null
-when it ran) says why `deno doc` could not analyse the source; quality scores
-the documentation factors 0 as the registry does, and fails. When every gate
-passes, the packaged tarball is written to `.swamp/cache/packages/<hash>/` and
-reused by dry-run and push while the source tree and swamp version are
-unchanged.
+errors, size) it prints each failure with its details first, then the rubric
+with `push blocked by N check(s)` on its headline, and exits non-zero
+(`gateFailures` in `--json`; `excludedFromArchive` lists files a check rejected
+and left out of the scored archive). `registryScorable: false` means the
+registry cannot resolve the extension's bare imports and would score its
+documentation factors 0. `docAnalysisError` (null when it ran) says why
+`deno doc` could not analyse the source; quality scores the documentation
+factors 0 as the registry does, and fails. When every gate passes, the packaged
+tarball is written to `.swamp/cache/packages/<hash>/` and reused by dry-run and
+push while the source tree and swamp version are unchanged.
 
 This step is optional — skipping does not block the push. See the
 [quality rubric](../../extension/references/quality/rubric.md) for the full
