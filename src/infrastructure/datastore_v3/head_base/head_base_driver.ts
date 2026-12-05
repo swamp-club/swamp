@@ -140,8 +140,10 @@ export class HeadBaseDriver implements HeadBaseSource {
   }
 
   refresh(signal: AbortSignal): Promise<void> {
-    const aborts = AbortSignal.any([signal, this.#abort.signal]);
-    this.#running ??= this.#refreshOrBackOff(aborts).finally(() => {
+    if (this.#running !== undefined) return this.#running;
+    this.#running = this.#refreshOrBackOff(
+      AbortSignal.any([signal, this.#abort.signal]),
+    ).finally(() => {
       this.#running = undefined;
     });
     return this.#running;
@@ -196,6 +198,14 @@ export class HeadBaseDriver implements HeadBaseSource {
     if (this.#folder === undefined || copy.logId() !== this.#logId) {
       await this.#drop();
       await this.#seed(copy, signal);
+    }
+    // a seed at a base past the applied bound would stream what a revoke not
+    // yet applied hides: nothing is published until the effects catch up
+    if (this.#head > bound) {
+      this.#skipped(
+        "this copy's base is past the commits whose effects it has applied",
+      );
+      return;
     }
     const folder = this.#folder;
     if (folder === undefined) {

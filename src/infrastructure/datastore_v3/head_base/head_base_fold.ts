@@ -159,6 +159,9 @@ export class HeadBaseFolder {
     const path = join(this.#dir, `${GENERATION_PREFIX}${generation}.db`);
     try {
       await Deno.copyFile(join(this.#dir, WORKING_FILE), path);
+    } catch (error) {
+      await removeFoldGeneration(path).catch(() => {});
+      throw error;
     } finally {
       this.#store = SqliteCommitStore.open(join(this.#dir, WORKING_FILE), {
         replayed: true,

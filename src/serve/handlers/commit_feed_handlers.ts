@@ -146,7 +146,7 @@ export async function handleCommitsSubscribe(
   if (peer && ctx.peerFeedFollowers !== undefined) {
     ctx.peerFeedFollowers.count++;
   }
-  const access = isPeerSocket(socket)
+  const access = peer
     ? "unrestricted" as const
     : accessCallerOf(socket, principal);
   // a subscription's features are fixed when it starts, so read once: a

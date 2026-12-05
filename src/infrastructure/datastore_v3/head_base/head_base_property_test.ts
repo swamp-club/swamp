@@ -151,12 +151,7 @@ interface Marks {
   readonly removed?: unknown;
 }
 
-/**
- * Equal entry for entry, except a partition's data-name marks, which are read
- * as the partition stands now (as the paged base's are): never below the
- * reference's, and a name newer than the head may
- * appear, as on the paged route.
- */
+// data-name marks may run ahead of the reference: both routes read them as the partition stands now
 function assertSameBase(
   streamed: readonly string[],
   reference: readonly string[],
@@ -222,7 +217,7 @@ Deno.test("head base: for any log, restore point, applied head and caller, the s
               Math.min(cursors.length - 1, Math.floor(at * cursors.length))
             ];
           const bound = pick(boundAt);
-          const restore = Math.min(pick(restoreAt), bound);
+          const restore = pick(restoreAt);
           for (const change of changes) {
             if (change.cursor <= bound) {
               await reference.appendFromLeader(change);
@@ -243,6 +238,12 @@ Deno.test("head base: for any log, restore point, applied head and caller, the s
           await driver.refresh(new AbortController().signal);
           const filter = filterOf(callerKind);
           const response = streamHeadBase(driver, "", "caller", filter);
+          if (restore > bound) {
+            // a base past the applied bound is never published
+            assertEquals(response.status, 409);
+            await response.body?.cancel();
+            return;
+          }
           const lines = (await new Response(
             response.body!.pipeThrough(new DecompressionStream("gzip")),
           ).text()).trimEnd().split("\n").map((line) => JSON.parse(line));
