@@ -699,6 +699,8 @@ const UNBUNDLED_ARGS = [
   "--include",
   "resources/deno",
   "--include",
+  "src/infrastructure/datastore_v3/head_base/head_base_fold_worker.ts",
+  "--include",
   "packages/app-sdk",
   "--include",
   "packages/client",

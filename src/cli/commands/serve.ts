@@ -17,6 +17,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { HeadBaseDriver } from "../../infrastructure/datastore_v3/head_base/head_base_driver.ts";
+import { WorkerFolder } from "../../infrastructure/datastore_v3/head_base/head_base_folder_port.ts";
+import {
+  HEAD_BASE_FOLD_DIR,
+  HEAD_BASE_SWITCH_ENV,
+  HEAD_BASE_TICK_MS,
+  removeFoldGeneration,
+} from "../../infrastructure/datastore_v3/head_base/head_base_fold.ts";
 import { ServeBootTrace } from "../../serve/serve_boot_trace.ts";
 import { logBucketWriteRetriesAt } from "../../infrastructure/datastore_v3/bucket_write_retry.ts";
 import { IntegrationDirectory } from "../../domain/access/integration_directory.ts";
@@ -2775,6 +2783,21 @@ export const serveCommand = new Command()
     let serveLeadership: ServeLeadership | undefined;
     let stopCommitHealth: (() => void) | undefined;
     let serveFollowerFeed: FollowerFeed | undefined;
+    let serveHeadBase:
+      | { driver: HeadBaseDriver; timer: ReturnType<typeof setInterval> }
+      | undefined;
+    // the same on every node of a bucket team, so a member's client never sees
+    // the feature come and go between replies
+    const headBaseOffered = v3Location !== undefined &&
+      v3ReplicatesAt(v3Location.path) &&
+      Deno.env.get(HEAD_BASE_SWITCH_ENV) !== "off";
+    const stopHeadBase = async (): Promise<void> => {
+      const running = serveHeadBase;
+      serveHeadBase = undefined;
+      if (running === undefined) return;
+      clearInterval(running.timer);
+      await running.driver.stop();
+    };
     let serveFollowerEffectsReachNow: (() => () => boolean) | undefined;
     // the leader's timers a follower starts once it first leads; a leader that
     // loses the lead shuts down, which stops them
@@ -8277,6 +8300,10 @@ export const serveCommand = new Command()
                 ? v3DatastoreFor(resolvedRepoDir, v3Location)
                 : undefined,
               ledger: datastoreApiLedger,
+              ...(serveHeadBase !== undefined
+                ? { headBase: serveHeadBase.driver }
+                : {}),
+              headBaseOffered,
               locks: datastoreApiLocks,
               ...(v3Location !== undefined
                 ? { quarantine: datastoreQuarantine }
@@ -9377,6 +9404,7 @@ export const serveCommand = new Command()
       // a promotion in flight between its steps and aborts a follower refresh
       // before its restore is installed.
       stopCommitHealth?.();
+      await stages.run("head base", stopHeadBase);
       if (serveLeadership) {
         const leadership = serveLeadership;
         await stages.run("leadership", () => leadership.stop(), "awaited");
@@ -10129,6 +10157,8 @@ export const serveCommand = new Command()
           serveCommitEffects?.poke();
         },
         onLead: async (stopped) => {
+          // a leader never folds or streams a head base: its commits come first
+          await stopHeadBase();
           if (bootLead) {
             bootLead = false;
             return;
@@ -10202,6 +10232,33 @@ export const serveCommand = new Command()
         },
       });
       serveLeadership = leadership;
+      if (followerFeed !== undefined && headBaseOffered) {
+        const foldDir = join(
+          v3CopyDirAt(resolvedRepoDir, location),
+          HEAD_BASE_FOLD_DIR,
+        );
+        await Deno.remove(foldDir, { recursive: true }).catch(() => {});
+        const datastore = v3DatastoreFor(resolvedRepoDir, location);
+        const driver = new HeadBaseDriver({
+          namespace: datastore.namespace,
+          copy: () => datastore.commitStore,
+          bound: () => connectionCtx.commitFeed?.bound(),
+          offering: () =>
+            leadership.role === "follower" &&
+            connectionCtx.followerGate?.isStale() === false,
+          folder: () => new WorkerFolder(foldDir, datastore.namespace),
+          removeGeneration: removeFoldGeneration,
+        });
+        const refresh = new AbortController();
+        serveHeadBase = {
+          driver,
+          timer: setInterval(() => {
+            driver.refresh(refresh.signal).catch((error) => {
+              logger.warn`Could not refresh the head base: ${error}`;
+            });
+          }, HEAD_BASE_TICK_MS),
+        };
+      }
       // a leader that cannot commit steps down as a lost lead does
       const commitHealth = wireLeaderCommitHealth({
         datastorePath: resolve(location.path),

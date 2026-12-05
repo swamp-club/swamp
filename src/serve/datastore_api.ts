@@ -187,6 +187,7 @@ import {
   BASE_DIFFERENCE_FEATURE,
   CHUNK_BATCH_FEATURE,
   COMMIT_BATCH_FEATURE,
+  HEAD_BASE_FEATURE,
   LEASE_HOLDER_FEATURE,
   LEASE_OPS_FEATURE,
   MAX_BATCH_COMMITS,
@@ -248,11 +249,9 @@ import {
   type BaseMarksSource,
   projectBaseEntry,
   projectCompactedPartition,
-} from "./head_base/base_entry_projection.ts";
-import {
-  type HeadBaseSource,
-  streamHeadBase,
-} from "./head_base/head_base_route.ts";
+} from "../infrastructure/datastore_v3/head_base/base_entry_projection.ts";
+import type { HeadBaseSource } from "../infrastructure/datastore_v3/head_base/head_base_driver.ts";
+import { streamHeadBase } from "./head_base/head_base_route.ts";
 
 const logger = getSwampLogger(["serve", "datastore-api"]);
 
@@ -421,6 +420,8 @@ export interface DatastoreApiDeps {
   readonly ledger: UploadLedger;
   /** this node's head base, on a follower with a current fold */
   readonly headBase?: HeadBaseSource;
+  /** the team's followers stream head bases: the same on every node */
+  readonly headBaseOffered?: boolean;
   /** The model and workflow-run locks serve holds for callers. */
   readonly locks: DatastoreLockLeases;
   /**
@@ -623,6 +624,7 @@ async function answerAuthenticated(
     const header of callerReplyHeaders(
       deps.ctx.authConfig.mode,
       authenticated.principal,
+      deps.headBaseOffered === true ? [HEAD_BASE_FEATURE] : [],
     )
   ) {
     headers.push(header);
@@ -637,6 +639,7 @@ async function answerAuthenticated(
 export function callerReplyHeaders(
   authMode: string,
   principal: string,
+  extraFeatures: readonly string[] = [],
 ): [string, string][] {
   if (authMode === "none") {
     return [[
@@ -648,6 +651,7 @@ export function callerReplyHeaders(
         COMMIT_BATCH_FEATURE,
         BASE_DIFFERENCE_FEATURE,
         CHUNK_BATCH_FEATURE,
+        ...extraFeatures,
       ].join(","),
     ]];
   }
@@ -662,6 +666,7 @@ export function callerReplyHeaders(
         COMMIT_BATCH_FEATURE,
         BASE_DIFFERENCE_FEATURE,
         CHUNK_BATCH_FEATURE,
+        ...extraFeatures,
       ].join(","),
     ],
     [SERVE_DATASTORE_PRINCIPAL_HEADER, encodeURIComponent(principal)],

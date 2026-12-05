@@ -18,17 +18,23 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { join } from "@std/path";
-import type { CommitChange } from "../../domain/datastore_v3/commit_store.ts";
-import type { ObservedBaseEntry } from "../../domain/datastore_v3/observed_base.ts";
+import type { CommitChange } from "../../../domain/datastore_v3/commit_store.ts";
+import type { ObservedBaseEntry } from "../../../domain/datastore_v3/observed_base.ts";
 import {
   type ObservedBaseFileRows,
   ObservedBaseStaging,
   SqliteCommitStore,
-} from "../../infrastructure/datastore_v3/sqlite_commit_store.ts";
+} from "../sqlite_commit_store.ts";
 
 const WORKING_FILE = "working.db";
 const SEED_FILE = "seed.db";
 export const GENERATION_PREFIX = "gen-";
+/** the fold's directory, under the follower copy's own */
+export const HEAD_BASE_FOLD_DIR = "head-base";
+/** off withholds the head base on every node; on is the default */
+export const HEAD_BASE_SWITCH_ENV = "SWAMP_SERVE_HEAD_BASE";
+/** how often a follower checks whether a fold is due */
+export const HEAD_BASE_TICK_MS = 10_000;
 
 /** a fold published as a file that is never written again */
 export interface FoldGeneration {
@@ -45,6 +51,12 @@ function removeFiles(path: string): void {
       if (!(error instanceof Deno.errors.NotFound)) throw error;
     }
   }
+}
+
+/** a retired generation's file and its WAL beside it */
+export function removeFoldGeneration(path: string): Promise<void> {
+  removeFiles(path);
+  return Promise.resolve();
 }
 
 /**

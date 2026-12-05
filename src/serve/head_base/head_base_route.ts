@@ -28,8 +28,8 @@ import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import {
   type BaseReadFilter,
   projectBaseEntry,
-} from "./base_entry_projection.ts";
-import type { FoldGeneration } from "./head_base_fold.ts";
+} from "../../infrastructure/datastore_v3/head_base/base_entry_projection.ts";
+import type { HeadBaseSource } from "../../infrastructure/datastore_v3/head_base/head_base_driver.ts";
 
 const logger = getSwampLogger(["serve", "head-base"]);
 
@@ -38,19 +38,6 @@ export const HEAD_BASE_CONTENT_TYPE = "application/gzip";
 
 /** store entries read per transaction while streaming */
 const STREAM_PAGE = 500;
-
-/** a published fold held open for one stream; release lets it be deleted */
-export interface HeldGeneration {
-  readonly generation: FoldGeneration;
-  readonly logId: string;
-  release(): void;
-}
-
-/** what a node offers: a fold, while it follows and is current */
-export interface HeadBaseSource {
-  /** undefined when this node holds no current fold, or is at its stream cap */
-  hold(principal: string): HeldGeneration | undefined;
-}
 
 function elsewhere(): Response {
   return Response.json(

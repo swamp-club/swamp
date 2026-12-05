@@ -23,6 +23,7 @@
  * write
  */
 
+import type { HeadBaseSource } from "../src/infrastructure/datastore_v3/head_base/head_base_driver.ts";
 import { assert, assertEquals } from "@std/assert";
 import { stringify as stringifyYaml } from "@std/yaml";
 import type { Grant } from "../src/domain/models/access/grant_model.ts";
@@ -121,6 +122,8 @@ export async function withServer(
     dataPlaneRate?: RateCheck;
     /** serve's clock, in place of Date.now */
     now?: () => number;
+    /** the head base this serve streams, built over its own store */
+    headBase?: (server: Server) => HeadBaseSource;
   } = {},
 ): Promise<void> {
   resetRateLimitState();
@@ -184,6 +187,7 @@ export async function withServer(
         },
       ),
     } as ConnectionContext;
+    const headBase = options.headBase?.(server);
     const handle = async (req: Request): Promise<Response> => {
       if ((req.headers.get("upgrade") ?? "").toLowerCase() === "websocket") {
         return requestSocket(req, ctx);
@@ -200,6 +204,7 @@ export async function withServer(
         vouchLimits: options.vouchLimits,
         dataPlaneRate: options.dataPlaneRate,
         ...(options.now === undefined ? {} : { now: options.now }),
+        ...(headBase === undefined ? {} : { headBase, headBaseOffered: true }),
         authenticate: (token) => {
           const principalId = TOKENS[token];
           return Promise.resolve(

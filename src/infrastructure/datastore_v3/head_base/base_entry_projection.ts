@@ -23,14 +23,14 @@ import {
   baseRecordReadAccessOf,
   partitionReadAccessOf,
   type RequiredAccess,
-} from "../../domain/datastore_v3/commit_authorization.ts";
+} from "../../../domain/datastore_v3/commit_authorization.ts";
 import type {
   CompactedBaseEntry,
   CompactedPartitionMarks,
-} from "../../domain/datastore_v3/commit_store.ts";
-import type { ObservedBaseEntry } from "../../domain/datastore_v3/observed_base.ts";
-import { PartitionKey } from "../../domain/datastore_v3/partition_key.ts";
-import { RecordKey } from "../../domain/datastore_v3/record_key.ts";
+} from "../../../domain/datastore_v3/commit_store.ts";
+import type { ObservedBaseEntry } from "../../../domain/datastore_v3/observed_base.ts";
+import { PartitionKey } from "../../../domain/datastore_v3/partition_key.ts";
+import { RecordKey } from "../../../domain/datastore_v3/record_key.ts";
 
 /** the store a base is read from: its partitions' marks come from it too */
 export interface BaseMarksSource {

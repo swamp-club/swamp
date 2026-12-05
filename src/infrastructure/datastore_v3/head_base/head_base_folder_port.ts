@@ -17,13 +17,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import type { CommitJSON } from "../../domain/datastore_v3/commit.ts";
-import type { CommitChange } from "../../domain/datastore_v3/commit_store.ts";
+import type { CommitJSON } from "../../../domain/datastore_v3/commit.ts";
+import type { CommitChange } from "../../../domain/datastore_v3/commit_store.ts";
 import {
   type ObservedBaseEntry,
   observedBaseEntryToJSON,
-} from "../../domain/datastore_v3/observed_base.ts";
-import type { ObservedBaseFileRows } from "../../infrastructure/datastore_v3/sqlite_commit_store.ts";
+} from "../../../domain/datastore_v3/observed_base.ts";
+import type { ObservedBaseFileRows } from "../sqlite_commit_store.ts";
 import type { FolderPort } from "./head_base_driver.ts";
 import { type FoldGeneration, HeadBaseFolder } from "./head_base_fold.ts";
 

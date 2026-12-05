@@ -19,8 +19,8 @@
 
 /// <reference lib="deno.worker" />
 
-import { Commit } from "../../domain/datastore_v3/commit.ts";
-import { observedBaseEntryFromJSON } from "../../domain/datastore_v3/observed_base.ts";
+import { Commit } from "../../../domain/datastore_v3/commit.ts";
+import { observedBaseEntryFromJSON } from "../../../domain/datastore_v3/observed_base.ts";
 import { HeadBaseFolder } from "./head_base_fold.ts";
 import type { FoldRequest } from "./head_base_folder_port.ts";
 

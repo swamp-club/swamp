@@ -19,14 +19,14 @@
 
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
-import type { Commit } from "../../domain/datastore_v3/commit.ts";
-import { observedBaseEntryToJSON } from "../../domain/datastore_v3/observed_base.ts";
+import type { Commit } from "../../../domain/datastore_v3/commit.ts";
+import { observedBaseEntryToJSON } from "../../../domain/datastore_v3/observed_base.ts";
 import {
   modelCommit,
   savePut,
   versionOp,
-} from "../../domain/datastore_v3/v3_test_helpers.ts";
-import { SqliteCommitStore } from "../../infrastructure/datastore_v3/sqlite_commit_store.ts";
+} from "../../../domain/datastore_v3/v3_test_helpers.ts";
+import { SqliteCommitStore } from "../sqlite_commit_store.ts";
 import { projectBaseEntry } from "./base_entry_projection.ts";
 import { HeadBaseFolder } from "./head_base_fold.ts";
 

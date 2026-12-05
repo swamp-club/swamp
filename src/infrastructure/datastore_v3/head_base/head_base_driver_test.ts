@@ -24,25 +24,25 @@ import {
   assertStringIncludes,
 } from "@std/assert";
 import { join } from "@std/path";
-import type { Commit } from "../../domain/datastore_v3/commit.ts";
-import { HeadBaseRefusedError } from "../../domain/datastore_v3/head_base/head_base_manifest.ts";
-import { leaseOp } from "../../domain/datastore_v3/op.ts";
-import { Definition } from "../../domain/definitions/definition.ts";
-import { partitionOf } from "../../domain/datastore_v3/partition_key.ts";
+import type { Commit } from "../../../domain/datastore_v3/commit.ts";
+import { HeadBaseRefusedError } from "../../../domain/datastore_v3/head_base/head_base_manifest.ts";
+import { leaseOp } from "../../../domain/datastore_v3/op.ts";
+import { Definition } from "../../../domain/definitions/definition.ts";
+import { partitionOf } from "../../../domain/datastore_v3/partition_key.ts";
 import {
   MODEL_TYPE,
   modelCommit,
   savePut,
   versionOp,
-} from "../../domain/datastore_v3/v3_test_helpers.ts";
-import { stageHeadBase } from "../../infrastructure/datastore_v3/head_base_reader.ts";
+} from "../../../domain/datastore_v3/v3_test_helpers.ts";
+import { stageHeadBase } from "../head_base_reader.ts";
 import {
   ObservedBaseStaging,
   SqliteCommitStore,
-} from "../../infrastructure/datastore_v3/sqlite_commit_store.ts";
+} from "../sqlite_commit_store.ts";
 import { type FolderPort, HeadBaseDriver } from "./head_base_driver.ts";
 import { InProcessFolder, WorkerFolder } from "./head_base_folder_port.ts";
-import { streamHeadBase } from "./head_base_route.ts";
+import { streamHeadBase } from "../../../serve/head_base/head_base_route.ts";
 
 const OTHER_MODEL = "1e2d3c4b-5a69-4878-9a6b-5c4d3e2f1a0b";
 
@@ -90,7 +90,6 @@ async function filled(dir: string): Promise<SqliteCommitStore> {
 }
 
 function driverFor(
-  dir: string,
   copy: SqliteCommitStore,
   folder: () => FolderPort,
   bound: () => number = () => copy.highWaterMark().cursor,
@@ -121,7 +120,10 @@ for (
   Deno.test(`HeadBaseDriver (${label}): a member stages the stream at the applied head, with every partition's head`, async () => {
     await withDir(async (dir) => {
       const copy = await filled(dir);
-      const driver = driverFor(dir, copy, () => make(join(dir, "fold")));
+      const driver = driverFor(
+        copy,
+        () => make(join(dir, "fold")),
+      );
       try {
         await driver.refresh(new AbortController().signal);
         const response = streamHeadBase(driver, "", "alice", undefined);
@@ -156,7 +158,6 @@ Deno.test("HeadBaseDriver: folds only through the applied bound, never past it",
     const copy = await filled(dir);
     const bound = copy.highWaterMark().cursor - 2;
     const driver = driverFor(
-      dir,
       copy,
       () => new InProcessFolder(join(dir, "fold"), ""),
       () => bound,
@@ -177,7 +178,6 @@ Deno.test("streamHeadBase: a partition the caller may not read appears nowhere i
   await withDir(async (dir) => {
     const copy = await filled(dir);
     const driver = driverFor(
-      dir,
       copy,
       () => new InProcessFolder(join(dir, "fold"), ""),
     );
@@ -218,7 +218,6 @@ Deno.test("streamHeadBase: a node with no fold, or a principal already streaming
   await withDir(async (dir) => {
     const copy = await filled(dir);
     const driver = driverFor(
-      dir,
       copy,
       () => new InProcessFolder(join(dir, "fold"), ""),
     );
@@ -240,11 +239,10 @@ Deno.test("stageHeadBase: refuses a body cut short, tampered or too expanded", a
   await withDir(async (dir) => {
     const copy = await filled(dir);
     const driver = driverFor(
-      dir,
       copy,
       () => new InProcessFolder(join(dir, "fold"), ""),
     );
-    const gz = async (text: string) =>
+    const gz = (text: string) =>
       new Response(
         new Blob([text]).stream().pipeThrough(new CompressionStream("gzip")),
       ).body!;
@@ -264,17 +262,17 @@ Deno.test("stageHeadBase: refuses a body cut short, tampered or too expanded", a
       const whole = await bodyText(streamHeadBase(driver, "", "a", undefined));
       const lines = whole.trimEnd().split("\n");
       await assertRejects(
-        async () => await stage(await gz(lines.slice(0, -1).join("\n") + "\n")),
+        async () => await stage(gz(lines.slice(0, -1).join("\n") + "\n")),
         HeadBaseRefusedError,
       );
       // the same lines and bytes in another order: only the hash tells
       const tampered = [lines[0], lines[2], lines[1], ...lines.slice(3)];
       await assertRejects(
-        async () => await stage(await gz(tampered.join("\n") + "\n")),
+        async () => await stage(gz(tampered.join("\n") + "\n")),
         HeadBaseRefusedError,
       );
       await assertRejects(
-        async () => await stage(await gz("\n".repeat(80 * 1024 ** 2))),
+        async () => await stage(gz("\n".repeat(80 * 1024 ** 2))),
         HeadBaseRefusedError,
       );
     } finally {

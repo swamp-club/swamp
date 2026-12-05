@@ -17,18 +17,30 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import type { CommitChange } from "../../domain/datastore_v3/commit_store.ts";
-import type { ObservedBaseEntry } from "../../domain/datastore_v3/observed_base.ts";
+import type { CommitChange } from "../../../domain/datastore_v3/commit_store.ts";
+import type { ObservedBaseEntry } from "../../../domain/datastore_v3/observed_base.ts";
 import type {
   ObservedBaseFileRows,
   SqliteCommitStore,
-} from "../../infrastructure/datastore_v3/sqlite_commit_store.ts";
-import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
+} from "../sqlite_commit_store.ts";
+import { getSwampLogger } from "../../logging/logger.ts";
 import { projectBaseEntry } from "./base_entry_projection.ts";
 import type { FoldGeneration } from "./head_base_fold.ts";
-import type { HeadBaseSource, HeldGeneration } from "./head_base_route.ts";
 
 const logger = getSwampLogger(["serve", "head-base"]);
+
+/** a published fold held open for one stream; release lets it be deleted */
+export interface HeldGeneration {
+  readonly generation: FoldGeneration;
+  readonly logId: string;
+  release(): void;
+}
+
+/** what a node offers: a fold, while it follows and is current */
+export interface HeadBaseSource {
+  /** undefined when this node holds no current fold, or is at its stream cap */
+  hold(principal: string): HeldGeneration | undefined;
+}
 
 /** entries and commits handed to the folder per message */
 export const FOLD_BATCH = 1_000;
@@ -191,9 +203,13 @@ export class HeadBaseDriver implements HeadBaseSource {
       const entries: ObservedBaseEntry[] = [];
       for (const entry of page.entries) {
         if (entry.namespace !== this.#deps.namespace) continue;
-        entries.push(
-          ...(await projectBaseEntry(entry, announced, copy, undefined) ?? []),
+        const projected = await projectBaseEntry(
+          entry,
+          announced,
+          copy,
+          undefined,
         );
+        for (const one of projected ?? []) entries.push(one);
       }
       await folder.addSeed(entries);
       after = page.next;

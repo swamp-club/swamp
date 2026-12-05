@@ -70,6 +70,8 @@ import {
   type StagingProgress,
 } from "./sqlite_commit_store.ts";
 import { withSpan } from "../tracing/tracer.ts";
+import { HeadBaseRefusedError } from "../../domain/datastore_v3/head_base/head_base_manifest.ts";
+import { stageHeadBase } from "./head_base_reader.ts";
 import { acquireV3WriterLock } from "./v3_writer_lock.ts";
 
 const logger = getSwampLogger(["datastore", "v3", "serve"]);
@@ -173,6 +175,9 @@ export const SERVE_BASE_PAGE = 5000;
 
 export const BASE_LOAD_ATTEMPTS = 3;
 
+/** nodes asked for a head base, each on a fresh connection, before paging */
+export const HEAD_BASE_ATTEMPTS = 3;
+
 export const OBSERVED_BASE_STAGING_PREFIX = "base_staging";
 /** the one staging file a cut-off base load leaves for the next to resume */
 export const RESUMABLE_STAGING_FILE =
@@ -207,10 +212,12 @@ export interface ServeCopyRepairPort {
 }
 
 export interface ServeCatchUpOptions {
-  readonly client: Pick<
-    ServeDatastoreClient,
-    "baseUrl" | "changes" | "partitionCommits" | "compactedBase"
-  >;
+  readonly client:
+    & Pick<
+      ServeDatastoreClient,
+      "baseUrl" | "changes" | "partitionCommits" | "compactedBase"
+    >
+    & Partial<Pick<ServeDatastoreClient, "takesHeadBase" | "headBase">>;
   readonly commitStore: Pick<
     SqliteCommitStore,
     | "append"
@@ -227,6 +234,7 @@ export interface ServeCatchUpOptions {
     | "feedAnchor"
     | "serveHead"
     | "recordServeHead"
+    | "serveLogId"
     | "recordBaseLoaded"
     | "basePoint"
     | "repairs"
@@ -526,6 +534,7 @@ export class ServeCatchUp {
   ): Promise<void> {
     const resumable = join(this.#copyDir, RESUMABLE_STAGING_FILE);
     removeStagingFiles(this.#copyDir, RESUMABLE_STAGING_FILE);
+    if (await this.#loadHeadBase(signal)) return;
     for (let attempt = 1;; attempt++) {
       const resumed = ObservedBaseStaging.resume(
         resumable,
@@ -570,6 +579,66 @@ export class ServeCatchUp {
         );
       }
     }
+  }
+
+  /**
+   * A fresh copy asks a follower for a base folded through its applied head,
+   * so it replays no retained tail; false falls back to the paged base. Its
+   * staging is never resumed: any interruption discards it before paging.
+   */
+  async #loadHeadBase(signal: AbortSignal): Promise<boolean> {
+    const client = this.#client;
+    const headBase = client.headBase?.bind(client);
+    if (
+      headBase === undefined || client.takesHeadBase?.() !== true ||
+      this.#state.feedCursor() !== 0 || this.#state.basePoint() !== 0
+    ) {
+      return false;
+    }
+    return await withSpan(
+      "swamp.datastore.v3.serve.head_base",
+      {},
+      async (span) => {
+        for (let attempt = 1; attempt <= HEAD_BASE_ATTEMPTS; attempt++) {
+          span.setAttribute("swamp.datastore.v3.head_base.attempts", attempt);
+          const path = join(
+            this.#copyDir,
+            `${OBSERVED_BASE_STAGING_PREFIX}-head-${crypto.randomUUID()}.db`,
+          );
+          const staging = ObservedBaseStaging.create(path, this.#namespace);
+          try {
+            const manifest = await headBase(
+              signal,
+              (body) => stageHeadBase(body, this.#namespace, staging, signal),
+            );
+            if (manifest === undefined) continue;
+            if (manifest.logId !== this.#state.serveLogId()) {
+              throw new HeadBaseRefusedError("it is of another log");
+            }
+            await this.#commitStore.installObservedBase(staging, manifest.head);
+            this.#state.recordBaseLoaded(manifest.head, staging.heads());
+            span.setAttributes({
+              "swamp.datastore.v3.head_base.head": manifest.head,
+              "swamp.datastore.v3.head_base.partitions": staging.heads().length,
+            });
+            logger
+              .debug`Loaded serve's head base at ${manifest.head} into ${this.#copyDir}`;
+            return true;
+          } catch (error) {
+            if (signal.aborted) throw error;
+            span.setAttribute("swamp.datastore.v3.head_base.refused", true);
+            logger
+              .info`Serve's head base could not be used, so this checkout pages serve's base instead: ${error}`;
+            return false;
+          } finally {
+            staging.close();
+            ObservedBaseStaging.remove(path);
+          }
+        }
+        span.setAttribute("swamp.datastore.v3.head_base.elsewhere", true);
+        return false;
+      },
+    );
   }
 
   /**

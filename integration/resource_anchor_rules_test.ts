@@ -35,6 +35,8 @@ const PINNED = [
   "src/infrastructure/runtime/process_bundle_prober.ts",
   "src/infrastructure/telemetry/telemetry_sender_process.ts",
   "src/worker/dispatch_handler.ts",
+  // a Worker's module is named by URL; compile includes it explicitly
+  "src/infrastructure/datastore_v3/head_base/head_base_folder_port.ts",
   // Test support, never part of a release build.
   "src/infrastructure/testing/subprocess_harness.ts",
 ];

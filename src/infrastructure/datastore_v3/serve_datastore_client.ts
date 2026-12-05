@@ -345,6 +345,12 @@ export const COMMIT_BATCH_FEATURE = "commit-batch";
 export const MAX_BATCH_COMMITS = 16;
 
 export const BASE_DIFFERENCE_FEATURE = "base-difference";
+
+/** serve's followers may stream a base folded through their applied head */
+export const HEAD_BASE_FEATURE = "head-base";
+
+/** the reply size a head base's deadline allows for */
+const HEAD_BASE_REPLY_BYTES = 512 * 1024 ** 2;
 export const CHUNK_BATCH_FEATURE = "chunk-batch";
 
 /** serve refuses a new run record that does not name the principal it stamps */
@@ -682,6 +688,7 @@ export class ServeDatastoreClient {
   #takesStepStarts = false;
   #takesCommitBatches = false;
   #takesBaseDifference = false;
+  #takesHeadBase = false;
   #takesChunkBatch = false;
   #heardReply = false;
   #initiatorMode: ServeInitiatorMode | undefined;
@@ -1849,6 +1856,49 @@ export class ServeDatastoreClient {
   }
 
   /** read before each batch: a takeover to an older serve withdraws it */
+  takesHeadBase(): boolean {
+    return this.#heardReply
+      ? this.#takesHeadBase
+      : this.#heardFeature(HEAD_BASE_FEATURE);
+  }
+
+  /**
+   * `consume` reads the gzipped body; undefined when the node that answered
+   * holds no head base, and the next request opens a fresh connection, which
+   * the address may route to a node that does
+   */
+  async headBase<T>(
+    signal: AbortSignal,
+    consume: (body: ReadableStream<Uint8Array>) => Promise<T>,
+  ): Promise<T | undefined> {
+    return await this.#exchange(
+      {
+        method: "GET",
+        path: "head-base",
+        noRefusalRetry: true,
+        bulk: true,
+        replyBytes: HEAD_BASE_REPLY_BYTES,
+      },
+      signal,
+      async (response) => {
+        if (response.status === 409) {
+          await response.body?.cancel();
+          this.#retireConnection();
+          return undefined;
+        }
+        if (!response.ok) throw await this.#refusal(response, "head-base");
+        if (
+          response.headers.get("content-type") !== "application/gzip" ||
+          response.body === null
+        ) {
+          await response.body?.cancel();
+          throw invalidReply("head-base", "a gzipped body");
+        }
+        return await consume(response.body);
+      },
+    );
+  }
+
   takesBaseDifference(): boolean {
     return this.#heardReply
       ? this.#takesBaseDifference
@@ -2074,6 +2124,7 @@ export class ServeDatastoreClient {
           this.#takesBaseDifference = features.includes(
             BASE_DIFFERENCE_FEATURE,
           );
+          this.#takesHeadBase = features.includes(HEAD_BASE_FEATURE);
           this.#takesChunkBatch = features.includes(CHUNK_BATCH_FEATURE);
           this.#shared.heardFeatures.set(this.#heardKey(), features);
           this.#heardReply = true;
