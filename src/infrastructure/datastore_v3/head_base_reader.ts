@@ -56,19 +56,58 @@ const STAGE_BATCH_BYTES = 8 * 1024 ** 2;
  * parser. Decompressed here, not by fetch, so every byte is counted against
  * the caps before it is parsed; nothing is staged past a refused line.
  */
+/** where a head-base read spent its time, filled as it goes so a refused read reports too */
+export interface HeadBaseReadStats {
+  firstByteMs?: number;
+  compressedBytes: number;
+  expandedBytes: number;
+  rows: number;
+  stageMs: number;
+  totalMs?: number;
+}
+
+export function newHeadBaseReadStats(): HeadBaseReadStats {
+  return { compressedBytes: 0, expandedBytes: 0, rows: 0, stageMs: 0 };
+}
+
+export function headBaseReadAttributes(
+  headersMs: number,
+  stats: HeadBaseReadStats,
+): Record<string, number> {
+  const attributes: Record<string, number> = {
+    "swamp.datastore.v3.head_base.headers_ms": headersMs,
+    "swamp.datastore.v3.head_base.compressed_bytes": stats.compressedBytes,
+    "swamp.datastore.v3.head_base.expanded_bytes": stats.expandedBytes,
+    "swamp.datastore.v3.head_base.rows": stats.rows,
+    "swamp.datastore.v3.head_base.stage_ms": stats.stageMs,
+  };
+  if (stats.firstByteMs !== undefined) {
+    attributes["swamp.datastore.v3.head_base.first_byte_ms"] =
+      stats.firstByteMs;
+  }
+  if (stats.totalMs !== undefined) {
+    attributes["swamp.datastore.v3.head_base.read_ms"] = stats.totalMs;
+  }
+  return attributes;
+}
+
 export async function stageHeadBase(
   body: ReadableStream<Uint8Array>,
   namespace: string,
   staging: ObservedBaseStaging,
   signal: AbortSignal,
   caps: HeadBaseCaps = HEAD_BASE_CAPS,
+  stats: HeadBaseReadStats = newHeadBaseReadStats(),
 ): Promise<HeadBaseManifest> {
+  const started = performance.now();
   let compressed = 0;
   let expanded = 0;
   const counted = body.pipeThrough(
     new TransformStream<Uint8Array, Uint8Array>({
       transform(chunk, controller) {
+        stats.firstByteMs ??= Math.round(performance.now() - started);
         compressed += chunk.length;
+        stats.compressedBytes = compressed;
         controller.enqueue(chunk);
       },
     }),
@@ -93,7 +132,9 @@ export async function stageHeadBase(
   let sawTrailer = false;
   const flush = () => {
     if (batch.length === 0) return;
+    const adding = performance.now();
     staging.add(batch);
+    stats.stageMs += performance.now() - adding;
     batch = [];
     batchBytes = 0;
   };
@@ -119,6 +160,7 @@ export async function stageHeadBase(
       }
       return;
     }
+    stats.rows = rows + 1;
     if (++rows > caps.maxRows) {
       throw new HeadBaseRefusedError("it holds too many rows");
     }
@@ -140,6 +182,7 @@ export async function stageHeadBase(
       const { value, done } = await reader.read();
       if (done) break;
       expanded += value.length;
+      stats.expandedBytes = expanded;
       if (
         expanded > caps.maxBytes ||
         expanded > EXPANSION_FLOOR + caps.expansion * compressed
@@ -184,6 +227,8 @@ export async function stageHeadBase(
     flush();
     return order.finish(hashed, hash.digest("hex"));
   } finally {
+    stats.stageMs = Math.round(stats.stageMs);
+    stats.totalMs = Math.round(performance.now() - started);
     await reader.cancel().catch(() => {});
   }
 }

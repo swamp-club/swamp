@@ -39,6 +39,10 @@ import { removeTempDir } from "../src/infrastructure/datastore_v3/serve_upstream
 import { ServeUpstreamState } from "../src/infrastructure/datastore_v3/serve_upstream_state.ts";
 import { SqliteCommitStore } from "../src/infrastructure/datastore_v3/sqlite_commit_store.ts";
 import { HeadBaseDriver } from "../src/infrastructure/datastore_v3/head_base/head_base_driver.ts";
+import {
+  findSpan,
+  withCapturedSpans,
+} from "../src/infrastructure/tracing/span_test_helpers.ts";
 import { InProcessFolder } from "../src/infrastructure/datastore_v3/head_base/head_base_folder_port.ts";
 import { removeFoldGeneration } from "../src/infrastructure/datastore_v3/head_base/head_base_fold.ts";
 import {
@@ -486,6 +490,39 @@ Deno.test({
         state.close();
         await copy.close();
         await removeTempDir(dir);
+      }
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "head base join: the join records where its read went, for a head base installed and for one refused",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withHeadBaseServer(async (server) => {
+      for (const cut of [false, true]) {
+        await withCapturedSpans(async (spans) => {
+          await join_(server, true, cut);
+          const read = findSpan(spans, "swamp.datastore.v3.serve.head_base")
+            .attributes;
+          const number = (key: string) =>
+            read[`swamp.datastore.v3.head_base.${key}`] as number;
+          assert(number("headers_ms") >= 0, `headers_ms, cut ${cut}`);
+          assert(number("first_byte_ms") >= 0, `first_byte_ms, cut ${cut}`);
+          assert(number("compressed_bytes") > 0, `compressed, cut ${cut}`);
+          assert(number("read_ms") >= number("stage_ms"), `read, cut ${cut}`);
+          // a stream cut short may end before a whole gzip block expands
+          if (!cut) {
+            assert(number("expanded_bytes") > 0, "expanded");
+            assert(number("rows") > 0, "rows");
+          }
+          assertEquals(
+            typeof read["swamp.datastore.v3.head_base.install_ms"],
+            cut ? "undefined" : "number",
+          );
+        });
       }
     });
   },
