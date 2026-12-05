@@ -331,8 +331,7 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   "src/cli/commands/serve.ts -> src/infrastructure/datastore_v3/v3_writer_lock.ts",
   "src/presentation/output/error_output.ts -> src/domain/datastore_v3/serve_leader.ts",
   "src/serve/datastore_api.ts -> src/domain/datastore_v3/serve_leader.ts",
-  // swamp-club#5438: a follower streams a base folded through its applied
-  // head, filtered by the paged base's rule; serve starts and stops its fold
+  // a follower streams a head base filtered by the paged base's rule
   "src/serve/datastore_api.ts -> src/infrastructure/datastore_v3/head_base/base_entry_projection.ts",
   "src/serve/datastore_api.ts -> src/infrastructure/datastore_v3/head_base/head_base_driver.ts",
   "src/serve/head_base/head_base_route.ts -> src/domain/datastore_v3/head_base/head_base_manifest.ts",

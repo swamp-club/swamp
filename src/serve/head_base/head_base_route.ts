@@ -118,18 +118,29 @@ export function streamHeadBase(
           controller.enqueue(line({ manifest }, true));
           return;
         }
-        const page = await store.readCompactedBase(after, STREAM_PAGE);
-        for (const entry of page.entries) {
-          if (entry.namespace !== namespace) continue;
-          const sent = await projectBaseEntry(entry, announced, store, filter);
-          for (const one of sent ?? []) {
-            controller.enqueue(
-              line({ entry: observedBaseEntryToJSON(one) }, true),
+        // a pull that sends nothing is never called again, so pages this
+        // caller may not read are passed over until one sends or the base ends
+        let sentAny = false;
+        do {
+          const page = await store.readCompactedBase(after, STREAM_PAGE);
+          for (const entry of page.entries) {
+            if (entry.namespace !== namespace) continue;
+            const sent = await projectBaseEntry(
+              entry,
+              announced,
+              store,
+              filter,
             );
-            rows++;
+            for (const one of sent ?? []) {
+              controller.enqueue(
+                line({ entry: observedBaseEntryToJSON(one) }, true),
+              );
+              rows++;
+              sentAny = true;
+            }
           }
-        }
-        after = page.next;
+          after = page.next;
+        } while (!sentAny && after !== undefined);
         if (after === undefined) {
           controller.enqueue(
             line(

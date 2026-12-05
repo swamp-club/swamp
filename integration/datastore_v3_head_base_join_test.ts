@@ -313,7 +313,7 @@ Deno.test({
           );
           assertEquals(headed.cursor, paged.cursor);
           assertEquals(headed.heads, paged.heads);
-          // a paged join of an uncompacted serve holds no base, so no marks to compare
+          // an uncompacted serve's paged join holds no marks
         },
         undefined,
         {

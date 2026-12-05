@@ -229,6 +229,8 @@ export class HeadBaseDriver implements HeadBaseSource {
     }
     const now = (this.#deps.now ?? Date.now)();
     this.#pending += appended;
+    // a copy with no commits yet has nothing a member could install
+    if (this.#head === 0) return;
     const behind = this.#current === undefined ||
       this.#head > this.#current.generation.head;
     const since = now - this.#lastFold;
@@ -375,9 +377,10 @@ export class HeadBaseDriver implements HeadBaseSource {
     })();
   }
 
-  /** once an abandoned driver's last work has ended */
-  settled(): Promise<void> {
-    return this.#closing ?? Promise.resolve();
+  /** once an abandoned driver's last work has ended, removals a late stream started too */
+  async settled(): Promise<void> {
+    await this.#closing;
+    while (this.#removals.size > 0) await Promise.all(this.#removals);
   }
 
   async stop(): Promise<void> {

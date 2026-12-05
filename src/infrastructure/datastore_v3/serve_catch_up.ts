@@ -511,7 +511,13 @@ export class ServeCatchUp {
   }
 
   async #headBaseFirst(signal: AbortSignal): Promise<void> {
-    if (this.#state.feedCursor() !== 0 || this.#state.basePoint() !== 0) return;
+    if (
+      this.#headBaseTried || this.#client.headBase === undefined ||
+      this.#client.takesHeadBase?.() !== true ||
+      this.#state.feedCursor() !== 0 || this.#state.basePoint() !== 0
+    ) {
+      return;
+    }
     const key = this.#copyDir;
     const previous = loadsInProcess.get(key);
     let finished!: () => void;

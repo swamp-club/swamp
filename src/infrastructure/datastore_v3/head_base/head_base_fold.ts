@@ -57,9 +57,12 @@ function removeFiles(path: string): void {
 }
 
 /** a retired generation's file and its WAL beside it */
-export function removeFoldGeneration(path: string): Promise<void> {
-  removeFiles(path);
-  return Promise.resolve();
+export async function removeFoldGeneration(path: string): Promise<void> {
+  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+    await Deno.remove(path + suffix).catch((error) => {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    });
+  }
 }
 
 /**

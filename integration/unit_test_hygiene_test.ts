@@ -132,6 +132,8 @@ const PINNED_SUBPROCESS_SOCKET_TESTS: readonly string[] = [
   "src/infrastructure/datastore_v3/serve_chunk_upload_test.ts",
   "src/infrastructure/datastore_v3/serve_datastore_client_test.ts",
   "src/infrastructure/datastore_v3/serve_feed_client_test.ts",
+  // an adapter test: two port-0 nodes behind a localhost round-robin balancer
+  "src/infrastructure/datastore_v3/serve_head_base_routing_test.ts",
   "src/infrastructure/datastore_v3/serve_lock_test.ts",
   "src/infrastructure/http/extension_api_client_test.ts",
   "src/infrastructure/http/swamp_club_client_search_test.ts",

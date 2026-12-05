@@ -104,7 +104,7 @@ Deno.test("head base: the rules catch what they guard against", () => {
 
 /** production files that open a commit store with `replayed: true` */
 const PINNED_REPLAYED: readonly string[] = [
-  // swamp-club#5438: the head-base fold mirrors a log that validated every commit
+  // mirrors a log that already validated every commit
   "src/infrastructure/datastore_v3/head_base/head_base_fold.ts",
 ];
 

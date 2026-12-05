@@ -111,46 +111,40 @@ async function bodyText(response: Response): Promise<string> {
   return text;
 }
 
-for (
-  const [label, make] of [
-    ["in process", (dir: string) => new InProcessFolder(dir, "")],
-  ] as const
-) {
-  Deno.test(`HeadBaseDriver (${label}): a member stages the stream at the applied head, with every partition's head`, async () => {
-    await withDir(async (dir) => {
-      const copy = await filled(dir);
-      const driver = driverFor(
-        copy,
-        () => make(join(dir, "fold")),
+Deno.test("HeadBaseDriver: a member stages the stream at the applied head, with every partition's head", async () => {
+  await withDir(async (dir) => {
+    const copy = await filled(dir);
+    const driver = driverFor(
+      copy,
+      () => new InProcessFolder(join(dir, "fold"), ""),
+    );
+    try {
+      await driver.refresh(new AbortController().signal);
+      const response = streamHeadBase(driver, "", "alice", undefined);
+      assertEquals(response.status, 200);
+      const staging = ObservedBaseStaging.create(
+        join(dir, "staging.db"),
+        "",
       );
       try {
-        await driver.refresh(new AbortController().signal);
-        const response = streamHeadBase(driver, "", "alice", undefined);
-        assertEquals(response.status, 200);
-        const staging = ObservedBaseStaging.create(
-          join(dir, "staging.db"),
+        const manifest = await stageHeadBase(
+          response.body!,
           "",
+          staging,
+          new AbortController().signal,
         );
-        try {
-          const manifest = await stageHeadBase(
-            response.body!,
-            "",
-            staging,
-            new AbortController().signal,
-          );
-          assertEquals(manifest.head, copy.highWaterMark().cursor);
-          assertEquals(manifest.logId, copy.logId());
-          assertEquals(staging.heads().map((h) => h.seq).sort(), [8, 8]);
-        } finally {
-          staging.close();
-        }
+        assertEquals(manifest.head, copy.highWaterMark().cursor);
+        assertEquals(manifest.logId, copy.logId());
+        assertEquals(staging.heads().map((h) => h.seq).sort(), [8, 8]);
       } finally {
-        await driver.stop();
-        await copy.close();
+        staging.close();
       }
-    });
+    } finally {
+      await driver.stop();
+      await copy.close();
+    }
   });
-}
+});
 
 Deno.test("HeadBaseDriver: folds only through the applied bound, never past it", async () => {
   await withDir(async (dir) => {
@@ -543,6 +537,54 @@ Deno.test("HeadBaseDriver: abandon returns at once while a fold's copy is in fli
       assertEquals(copied, true);
       await refreshing;
       assertEquals(driver.hold("alice"), undefined);
+    } finally {
+      await driver.stop();
+      await copy.close();
+    }
+  });
+});
+
+Deno.test("streamHeadBase: a caller who can read none of several store pages in a row still gets the whole stream", async () => {
+  await withDir(async (dir) => {
+    const copy = SqliteCommitStore.open(join(dir, "copy.db"));
+    for (let seq = 1; seq <= 600; seq++) {
+      await copy.append(await save(seq, `n${seq}`));
+    }
+    for (let seq = 1; seq <= 3; seq++) await copy.append(otherLease(seq));
+    const driver = driverFor(
+      copy,
+      () => new InProcessFolder(join(dir, "fold"), ""),
+    );
+    try {
+      await driver.refresh(new AbortController().signal);
+      const response = streamHeadBase(driver, "", "bob", {
+        resolver: {
+          model: (ref) =>
+            Promise.resolve({
+              type: MODEL_TYPE,
+              definition: Definition.create({
+                id: ref.id,
+                name: ref.id === OTHER_MODEL ? "shown" : "hidden",
+                globalArguments: {},
+              }),
+            }),
+          definitionTags: () => Promise.resolve(undefined),
+          workflow: () => Promise.resolve(undefined),
+          keyOwner: () => Promise.resolve(undefined),
+          isRestrictedType: () => false,
+          runRecordGuarded: () => Promise.resolve(false),
+        },
+        mayRead: (required) => !JSON.stringify(required).includes("hidden"),
+      });
+      const text = await new Response(
+        response.body!.pipeThrough(new DecompressionStream("gzip")),
+      ).text();
+      const lines = text.trimEnd().split("\n").map((line) => JSON.parse(line));
+      assert(lines.at(-1).trailer !== undefined, "the stream ended");
+      assert(
+        lines.some((line) => JSON.stringify(line).includes(OTHER_MODEL)),
+        "the readable partition came through",
+      );
     } finally {
       await driver.stop();
       await copy.close();
