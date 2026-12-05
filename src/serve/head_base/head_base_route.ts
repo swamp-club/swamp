@@ -1,0 +1,166 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { createHash } from "node:crypto";
+import {
+  HEAD_BASE_FORMAT,
+  type HeadBaseManifest,
+} from "../../domain/datastore_v3/head_base/head_base_manifest.ts";
+import { observedBaseEntryToJSON } from "../../domain/datastore_v3/observed_base.ts";
+import { SqliteCommitStore } from "../../infrastructure/datastore_v3/sqlite_commit_store.ts";
+import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
+import {
+  type BaseReadFilter,
+  projectBaseEntry,
+} from "./base_entry_projection.ts";
+import type { FoldGeneration } from "./head_base_fold.ts";
+
+const logger = getSwampLogger(["serve", "head-base"]);
+
+export const HEAD_BASE_ELSEWHERE_CODE = "head_base_elsewhere";
+export const HEAD_BASE_CONTENT_TYPE = "application/gzip";
+
+/** store entries read per transaction while streaming */
+const STREAM_PAGE = 500;
+
+/** a published fold held open for one stream; release lets it be deleted */
+export interface HeldGeneration {
+  readonly generation: FoldGeneration;
+  readonly logId: string;
+  release(): void;
+}
+
+/** what a node offers: a fold, while it follows and is current */
+export interface HeadBaseSource {
+  /** undefined when this node holds no current fold, or is at its stream cap */
+  hold(principal: string): HeldGeneration | undefined;
+}
+
+function elsewhere(): Response {
+  return Response.json(
+    {
+      error: {
+        code: HEAD_BASE_ELSEWHERE_CODE,
+        message: "This node holds no head base; ask another",
+      },
+    },
+    { status: 409 },
+  );
+}
+
+/**
+ * One generation, filtered for this caller as the paged base is, as gzipped
+ * NDJSON: a manifest, the entries, and a trailer over the uncompressed lines.
+ */
+export function streamHeadBase(
+  source: HeadBaseSource | undefined,
+  namespace: string,
+  principal: string,
+  filter: BaseReadFilter | undefined,
+): Response {
+  const held = source?.hold(principal);
+  if (held === undefined) return elsewhere();
+  let store: SqliteCommitStore;
+  try {
+    store = SqliteCommitStore.open(held.generation.path);
+  } catch (error) {
+    held.release();
+    logger
+      .warn`Could not open head-base generation ${held.generation.generation}: ${error}`;
+    return elsewhere();
+  }
+  const encoder = new TextEncoder();
+  const hash = createHash("sha256");
+  let bytes = 0;
+  let rows = 0;
+  let after: string | undefined;
+  let started = false;
+  let done = false;
+  const announced = new Set<string>();
+  const finish = async () => {
+    if (done) return;
+    done = true;
+    try {
+      await store.close();
+    } finally {
+      held.release();
+    }
+  };
+  const line = (
+    value: unknown,
+    counted: boolean,
+  ): Uint8Array<ArrayBuffer> => {
+    const text = encoder.encode(JSON.stringify(value) + "\n");
+    if (counted) {
+      hash.update(text);
+      bytes += text.length;
+    }
+    return text;
+  };
+  const body = new ReadableStream<Uint8Array<ArrayBuffer>>({
+    async pull(controller) {
+      try {
+        if (!started) {
+          started = true;
+          const manifest: HeadBaseManifest = {
+            format: HEAD_BASE_FORMAT,
+            namespace,
+            logId: held.logId,
+            head: held.generation.head,
+            generation: held.generation.generation,
+          };
+          controller.enqueue(line({ manifest }, true));
+          return;
+        }
+        const page = await store.readCompactedBase(after, STREAM_PAGE);
+        for (const entry of page.entries) {
+          if (entry.namespace !== namespace) continue;
+          const sent = await projectBaseEntry(entry, announced, store, filter);
+          for (const one of sent ?? []) {
+            controller.enqueue(
+              line({ entry: observedBaseEntryToJSON(one) }, true),
+            );
+            rows++;
+          }
+        }
+        after = page.next;
+        if (after === undefined) {
+          controller.enqueue(
+            line(
+              { trailer: { rows, bytes, sha256: hash.digest("hex") } },
+              false,
+            ),
+          );
+          await finish();
+          controller.close();
+        }
+      } catch (error) {
+        await finish();
+        controller.error(error);
+      }
+    },
+    async cancel() {
+      await finish();
+    },
+  });
+  return new Response(body.pipeThrough(new CompressionStream("gzip")), {
+    status: 200,
+    headers: { "content-type": HEAD_BASE_CONTENT_TYPE },
+  });
+}

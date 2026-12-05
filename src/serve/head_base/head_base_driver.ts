@@ -1,0 +1,240 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import type { CommitChange } from "../../domain/datastore_v3/commit_store.ts";
+import type { ObservedBaseEntry } from "../../domain/datastore_v3/observed_base.ts";
+import type {
+  ObservedBaseFileRows,
+  SqliteCommitStore,
+} from "../../infrastructure/datastore_v3/sqlite_commit_store.ts";
+import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
+import { projectBaseEntry } from "./base_entry_projection.ts";
+import type { FoldGeneration } from "./head_base_fold.ts";
+import type { HeadBaseSource, HeldGeneration } from "./head_base_route.ts";
+
+const logger = getSwampLogger(["serve", "head-base"]);
+
+/** entries and commits handed to the folder per message */
+export const FOLD_BATCH = 1_000;
+export const FOLD_MIN_COMMITS = 200;
+export const FOLD_INTERVAL_MS = 60_000;
+/** streams one node serves at once, and one per principal */
+export const HEAD_BASE_STREAMS = 4;
+
+/** the folder, wherever it runs: in a Worker in serve, in-process in tests */
+export interface FolderPort {
+  beginSeed(): Promise<void>;
+  addSeed(entries: readonly ObservedBaseEntry[]): Promise<void>;
+  finishSeed(point: number, rows: ObservedBaseFileRows): Promise<void>;
+  append(changes: readonly CommitChange[]): Promise<void>;
+  fold(): Promise<FoldGeneration>;
+  close(): Promise<void>;
+}
+
+export interface HeadBaseDriverDeps {
+  readonly namespace: string;
+  /** the follower's own copy, read through the store serve already holds */
+  readonly copy: () => SqliteCommitStore | undefined;
+  /** the last cursor whose policy and resolver effects this node applied */
+  readonly bound: () => number | undefined;
+  /** a current follower, with the switch on */
+  readonly offering: () => boolean;
+  readonly folder: () => FolderPort;
+  readonly removeGeneration: (path: string) => Promise<void>;
+  readonly now?: () => number;
+}
+
+interface Published {
+  readonly generation: FoldGeneration;
+  readonly logId: string;
+  holds: number;
+}
+
+/**
+ * Keeps one follower's head base current: seeds its folder from the copy's
+ * own base, feeds it commits through the applied bound, folds, and publishes
+ * each fold as a generation that streams hold until they end.
+ */
+export class HeadBaseDriver implements HeadBaseSource {
+  readonly #deps: HeadBaseDriverDeps;
+  #folder: FolderPort | undefined;
+  #logId: string | undefined;
+  #head = 0;
+  #current: Published | undefined;
+  readonly #retired = new Set<Published>();
+  readonly #streaming = new Set<string>();
+  #lastFold = 0;
+  #running: Promise<void> | undefined;
+  readonly #removals = new Set<Promise<void>>();
+  readonly #abort = new AbortController();
+  #stopped = false;
+
+  constructor(deps: HeadBaseDriverDeps) {
+    this.#deps = deps;
+  }
+
+  hold(principal: string): HeldGeneration | undefined {
+    const current = this.#current;
+    if (
+      this.#stopped || current === undefined || !this.#deps.offering() ||
+      this.#streaming.has(principal) ||
+      this.#streaming.size >= HEAD_BASE_STREAMS
+    ) {
+      return undefined;
+    }
+    current.holds++;
+    this.#streaming.add(principal);
+    let released = false;
+    return {
+      generation: current.generation,
+      logId: current.logId,
+      release: () => {
+        if (released) return;
+        released = true;
+        current.holds--;
+        this.#streaming.delete(principal);
+        if (current !== this.#current && current.holds === 0) {
+          this.#retire(current);
+        }
+      },
+    };
+  }
+
+  /** one refresh: seeds when needed, then folds the delta once it is due */
+  refresh(signal: AbortSignal): Promise<void> {
+    this.#running ??= this.#refresh(
+      AbortSignal.any([signal, this.#abort.signal]),
+    ).finally(() => {
+      this.#running = undefined;
+    });
+    return this.#running;
+  }
+
+  async #refresh(signal: AbortSignal): Promise<void> {
+    if (this.#stopped) return;
+    if (!this.#deps.offering()) {
+      await this.#drop();
+      return;
+    }
+    const copy = this.#deps.copy();
+    const bound = this.#deps.bound();
+    if (copy === undefined || bound === undefined) return;
+    if (this.#folder === undefined || copy.logId() !== this.#logId) {
+      await this.#drop();
+      await this.#seed(copy, signal);
+    }
+    const folder = this.#folder!;
+    let appended = 0;
+    while (this.#head < bound) {
+      signal.throwIfAborted();
+      const changes = (await copy.changesSince(this.#head, FOLD_BATCH))
+        .filter((change) => change.cursor <= bound);
+      if (changes.length === 0) break;
+      // a restore swapped the copy's lineage between reads: seed again next time
+      if (copy.logId() !== this.#logId) {
+        await this.#drop();
+        return;
+      }
+      await folder.append(changes);
+      this.#head = changes[changes.length - 1].cursor;
+      appended += changes.length;
+    }
+    const now = (this.#deps.now ?? Date.now)();
+    const behind = this.#current === undefined ||
+      this.#head > this.#current.generation.head;
+    const due = this.#current === undefined || appended >= FOLD_MIN_COMMITS ||
+      now - this.#lastFold >= FOLD_INTERVAL_MS;
+    if (!behind || !due) return;
+    signal.throwIfAborted();
+    const generation = await folder.fold();
+    this.#lastFold = now;
+    const previous = this.#current;
+    this.#current = { generation, logId: this.#logId!, holds: 0 };
+    if (previous !== undefined && previous.holds === 0) this.#retire(previous);
+    logger
+      .debug`Published head base ${generation.generation} at ${generation.head}`;
+  }
+
+  async #seed(copy: SqliteCommitStore, signal: AbortSignal): Promise<void> {
+    const folder = this.#deps.folder();
+    this.#folder = folder;
+    this.#logId = copy.logId();
+    await folder.beginSeed();
+    const announced = new Set<string>();
+    let after: string | undefined;
+    let point: number | undefined;
+    do {
+      signal.throwIfAborted();
+      const page = await copy.readCompactedBase(after, FOLD_BATCH);
+      if (point !== undefined && page.point !== point) {
+        // the copy was compacted or restored mid-seed: begin again next time
+        await this.#drop();
+        return;
+      }
+      point = page.point;
+      const entries: ObservedBaseEntry[] = [];
+      for (const entry of page.entries) {
+        if (entry.namespace !== this.#deps.namespace) continue;
+        entries.push(
+          ...(await projectBaseEntry(entry, announced, copy, undefined) ?? []),
+        );
+      }
+      await folder.addSeed(entries);
+      after = page.next;
+    } while (after !== undefined);
+    await folder.finishSeed(point, await copy.fileIdentityRows());
+    this.#head = point;
+  }
+
+  #retire(published: Published): void {
+    this.#retired.add(published);
+    const removal = this.#deps.removeGeneration(published.generation.path)
+      .catch((error) => {
+        logger
+          .warn`Could not remove head base ${published.generation.generation}: ${error}`;
+      })
+      .finally(() => {
+        this.#retired.delete(published);
+        this.#removals.delete(removal);
+      });
+    this.#removals.add(removal);
+  }
+
+  async #drop(): Promise<void> {
+    const current = this.#current;
+    this.#current = undefined;
+    if (current !== undefined && current.holds === 0) this.#retire(current);
+    const folder = this.#folder;
+    this.#folder = undefined;
+    this.#logId = undefined;
+    this.#head = 0;
+    await folder?.close();
+  }
+
+  /** on a lease take or shutdown: nothing more is offered or folded */
+  async stop(): Promise<void> {
+    this.#stopped = true;
+    this.#abort.abort();
+    // the folder's close rejects whatever it was doing, so the refresh ends
+    await this.#folder?.close();
+    await this.#running?.catch(() => {});
+    await this.#drop();
+    await Promise.all(this.#removals);
+  }
+}

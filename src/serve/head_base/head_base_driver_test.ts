@@ -1,0 +1,285 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
+import { join } from "@std/path";
+import type { Commit } from "../../domain/datastore_v3/commit.ts";
+import { HeadBaseRefusedError } from "../../domain/datastore_v3/head_base/head_base_manifest.ts";
+import { leaseOp } from "../../domain/datastore_v3/op.ts";
+import { Definition } from "../../domain/definitions/definition.ts";
+import { partitionOf } from "../../domain/datastore_v3/partition_key.ts";
+import {
+  MODEL_TYPE,
+  modelCommit,
+  savePut,
+  versionOp,
+} from "../../domain/datastore_v3/v3_test_helpers.ts";
+import { stageHeadBase } from "../../infrastructure/datastore_v3/head_base_reader.ts";
+import {
+  ObservedBaseStaging,
+  SqliteCommitStore,
+} from "../../infrastructure/datastore_v3/sqlite_commit_store.ts";
+import { type FolderPort, HeadBaseDriver } from "./head_base_driver.ts";
+import { InProcessFolder, WorkerFolder } from "./head_base_folder_port.ts";
+import { streamHeadBase } from "./head_base_route.ts";
+
+const OTHER_MODEL = "1e2d3c4b-5a69-4878-9a6b-5c4d3e2f1a0b";
+
+async function save(seq: number, name: string): Promise<Commit> {
+  return modelCommit(
+    seq,
+    [await savePut(name, seq), versionOp(name, seq)],
+    { fence: 1, txnId: `txn-${name}-${seq}` },
+  );
+}
+
+function otherLease(seq: number): Commit {
+  return modelCommit(seq, [leaseOp({ holder: "serve", fence: 1 })], {
+    partition: partitionOf({
+      kind: "model",
+      type: MODEL_TYPE,
+      id: OTHER_MODEL,
+    }),
+    fence: 1,
+    txnId: `lease-${seq}`,
+  });
+}
+
+async function withDir(fn: (dir: string) => Promise<void>): Promise<void> {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-head-base-driver-" });
+  try {
+    await fn(dir);
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+}
+
+async function filled(dir: string): Promise<SqliteCommitStore> {
+  const copy = SqliteCommitStore.open(join(dir, "copy.db"));
+  for (let seq = 1; seq <= 8; seq++) {
+    await copy.append(await save(seq, `n${seq % 3}`));
+    await copy.append(otherLease(seq));
+  }
+  await copy.compactHistory(6);
+  return copy;
+}
+
+function driverFor(
+  dir: string,
+  copy: SqliteCommitStore,
+  folder: () => FolderPort,
+  bound: () => number = () => copy.highWaterMark().cursor,
+): HeadBaseDriver {
+  return new HeadBaseDriver({
+    namespace: "",
+    copy: () => copy,
+    bound,
+    offering: () => true,
+    folder,
+    removeGeneration: (path) => Deno.remove(path).catch(() => {}),
+  });
+}
+
+async function bodyText(response: Response): Promise<string> {
+  const text = await new Response(
+    response.body!.pipeThrough(new DecompressionStream("gzip")),
+  ).text();
+  return text;
+}
+
+for (
+  const [label, make] of [
+    ["in process", (dir: string) => new InProcessFolder(dir, "")],
+    ["in a Worker", (dir: string) => new WorkerFolder(dir, "")],
+  ] as const
+) {
+  Deno.test(`HeadBaseDriver (${label}): a member stages the stream at the applied head, with every partition's head`, async () => {
+    await withDir(async (dir) => {
+      const copy = await filled(dir);
+      const driver = driverFor(dir, copy, () => make(join(dir, "fold")));
+      try {
+        await driver.refresh(new AbortController().signal);
+        const response = streamHeadBase(driver, "", "alice", undefined);
+        assertEquals(response.status, 200);
+        const staging = ObservedBaseStaging.create(
+          join(dir, "staging.db"),
+          "",
+        );
+        try {
+          const manifest = await stageHeadBase(
+            response.body!,
+            "",
+            staging,
+            new AbortController().signal,
+          );
+          assertEquals(manifest.head, copy.highWaterMark().cursor);
+          assertEquals(manifest.logId, copy.logId());
+          assertEquals(staging.heads().map((h) => h.seq).sort(), [8, 8]);
+        } finally {
+          staging.close();
+        }
+      } finally {
+        await driver.stop();
+        await copy.close();
+      }
+    });
+  });
+}
+
+Deno.test("HeadBaseDriver: folds only through the applied bound, never past it", async () => {
+  await withDir(async (dir) => {
+    const copy = await filled(dir);
+    const bound = copy.highWaterMark().cursor - 2;
+    const driver = driverFor(
+      dir,
+      copy,
+      () => new InProcessFolder(join(dir, "fold"), ""),
+      () => bound,
+    );
+    try {
+      await driver.refresh(new AbortController().signal);
+      const held = driver.hold("alice")!;
+      assertEquals(held.generation.head, bound);
+      held.release();
+    } finally {
+      await driver.stop();
+      await copy.close();
+    }
+  });
+});
+
+Deno.test("streamHeadBase: a partition the caller may not read appears nowhere in the reply", async () => {
+  await withDir(async (dir) => {
+    const copy = await filled(dir);
+    const driver = driverFor(
+      dir,
+      copy,
+      () => new InProcessFolder(join(dir, "fold"), ""),
+    );
+    try {
+      await driver.refresh(new AbortController().signal);
+      const whole = await bodyText(streamHeadBase(driver, "", "a", undefined));
+      assertStringIncludes(whole, OTHER_MODEL);
+      const filtered = await bodyText(
+        streamHeadBase(driver, "", "b", {
+          resolver: {
+            model: (ref) =>
+              Promise.resolve({
+                type: MODEL_TYPE,
+                definition: Definition.create({
+                  id: ref.id,
+                  name: ref.id === OTHER_MODEL ? "hidden" : "shown",
+                  globalArguments: {},
+                }),
+              }),
+            definitionTags: () => Promise.resolve(undefined),
+            workflow: () => Promise.resolve(undefined),
+            keyOwner: () => Promise.resolve(undefined),
+            isRestrictedType: () => false,
+            runRecordGuarded: () => Promise.resolve(false),
+          },
+          mayRead: (required) => !JSON.stringify(required).includes("hidden"),
+        }),
+      );
+      assert(!filtered.includes(OTHER_MODEL), "the hidden model leaked");
+    } finally {
+      await driver.stop();
+      await copy.close();
+    }
+  });
+});
+
+Deno.test("streamHeadBase: a node with no fold, or a principal already streaming, answers 409", async () => {
+  await withDir(async (dir) => {
+    const copy = await filled(dir);
+    const driver = driverFor(
+      dir,
+      copy,
+      () => new InProcessFolder(join(dir, "fold"), ""),
+    );
+    try {
+      assertEquals(streamHeadBase(driver, "", "a", undefined).status, 409);
+      assertEquals(streamHeadBase(undefined, "", "a", undefined).status, 409);
+      await driver.refresh(new AbortController().signal);
+      const first = streamHeadBase(driver, "", "a", undefined);
+      assertEquals(streamHeadBase(driver, "", "a", undefined).status, 409);
+      await first.body!.cancel();
+    } finally {
+      await driver.stop();
+      await copy.close();
+    }
+  });
+});
+
+Deno.test("stageHeadBase: refuses a body cut short, tampered or too expanded", async () => {
+  await withDir(async (dir) => {
+    const copy = await filled(dir);
+    const driver = driverFor(
+      dir,
+      copy,
+      () => new InProcessFolder(join(dir, "fold"), ""),
+    );
+    const gz = async (text: string) =>
+      new Response(
+        new Blob([text]).stream().pipeThrough(new CompressionStream("gzip")),
+      ).body!;
+    const stage = async (body: ReadableStream<Uint8Array>) => {
+      const staging = ObservedBaseStaging.create(
+        join(dir, `s-${crypto.randomUUID()}.db`),
+        "",
+      );
+      try {
+        await stageHeadBase(body, "", staging, new AbortController().signal);
+      } finally {
+        staging.close();
+      }
+    };
+    try {
+      await driver.refresh(new AbortController().signal);
+      const whole = await bodyText(streamHeadBase(driver, "", "a", undefined));
+      const lines = whole.trimEnd().split("\n");
+      await assertRejects(
+        async () => await stage(await gz(lines.slice(0, -1).join("\n") + "\n")),
+        HeadBaseRefusedError,
+      );
+      // the same lines and bytes in another order: only the hash tells
+      const tampered = [lines[0], lines[2], lines[1], ...lines.slice(3)];
+      await assertRejects(
+        async () => await stage(await gz(tampered.join("\n") + "\n")),
+        HeadBaseRefusedError,
+      );
+      await assertRejects(
+        async () => await stage(await gz("\n".repeat(80 * 1024 ** 2))),
+        HeadBaseRefusedError,
+      );
+    } finally {
+      await driver.stop();
+      await copy.close();
+    }
+  });
+});
