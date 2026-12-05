@@ -435,8 +435,7 @@ async function runShard(
   };
 }
 
-// the per-shard budget on a quiet machine; two concurrent verify-builds take
-// about 2.8x as long, which run-tests' timeout in workflow-verify-build.yaml allows
+// per-shard budget on a quiet machine
 export const SLOW_SHARD_SECONDS = 450;
 
 /** a shard past the bound means the weights have drifted from the suite */
