@@ -19,7 +19,14 @@
 
 import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
-import { PartitionKey } from "../src/domain/datastore_v3/partition_key.ts";
+import { Commit } from "../src/domain/datastore_v3/commit.ts";
+import { createIntent, modelRef } from "../src/domain/datastore_v3/intent.ts";
+import { tombstoneOp } from "../src/domain/datastore_v3/op.ts";
+import {
+  PartitionKey,
+  partitionOf,
+} from "../src/domain/datastore_v3/partition_key.ts";
+import { RecordKey } from "../src/domain/datastore_v3/record_key.ts";
 import {
   ServeCatchUp,
   serveLogCheck,
@@ -315,6 +322,101 @@ Deno.test({
               namespace: server.v3.namespace,
               copy: () => server.v3.commitStore,
               bound: () => server.v3.commitStore.highWaterMark().cursor,
+              offering: () => true,
+              folder: () => new InProcessFolder(dir, server.v3.namespace),
+              removeGeneration: removeFoldGeneration,
+            });
+            return driver;
+          },
+        },
+      );
+    } finally {
+      await driver?.stop();
+      await removeTempDir(dir);
+    }
+  },
+});
+
+/** removes `versions` of seedHistory's name, one commit each, after its seqs */
+async function removeSeeded(
+  server: Server,
+  fromSeq: number,
+  versions: readonly number[],
+): Promise<void> {
+  const type = server.modelType.normalized;
+  const partition = partitionOf({
+    kind: "model",
+    type: server.modelType,
+    id: server.model.id,
+  });
+  const fence = server.v3.commitStore.writerFence();
+  let seq = fromSeq;
+  for (const version of versions) {
+    await server.v3.commitStore.append(Commit.create({
+      seq: ++seq,
+      partition,
+      namespace: server.v3.namespace,
+      txnId: crypto.randomUUID(),
+      writer: { host: "host-a", pid: 4242, instance: "cli-1" },
+      at: "2026-11-04T00:00:00.000Z",
+      ...(fence === undefined ? {} : { fence }),
+      ops: [
+        tombstoneOp({
+          intent: createIntent({
+            kind: "data.delete",
+            model: modelRef(server.modelType, server.model.id),
+            name: "seeded",
+            version,
+          }),
+          key: RecordKey.create(
+            `data/${type}/${server.model.id}/seeded/${version}/metadata.yaml`,
+          ),
+        }),
+      ],
+    }));
+  }
+  await server.v3.catchUp();
+}
+
+Deno.test({
+  name:
+    "head base join: a member that installs a fold whose marks run ahead of its head, then reads the removals past it, holds what a paged join holds",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    let driver: HeadBaseDriver | undefined;
+    let bound = 0;
+    const dir = await Deno.makeTempDir({ prefix: "swamp-head-base-fold-" });
+    try {
+      await withServer(
+        writer(),
+        async (server) => {
+          await seedHistory(server, 300);
+          const store = server.v3.commitStore;
+          const fence = store.writerFence();
+          await store.compactHistory(120, {
+            ...(fence !== undefined ? { fence } : {}),
+          });
+          bound = store.highWaterMark().cursor;
+          // past the fold's head: the copy's live marks already hold these
+          await removeSeeded(server, 300, [250, 251, 252, 290]);
+          await driver!.refresh(new AbortController().signal);
+          assertEquals(driver!.hold("probe")?.generation.head, bound);
+
+          const paged = await join_(server, false);
+          const headed = await join_(server, true);
+          assert(headed.requests.includes("head-base"), "it installed one");
+          assertEquals(headed.cursor, paged.cursor);
+          assertEquals(headed.heads, paged.heads);
+          assertEquals(headed.marks, paged.marks);
+        },
+        undefined,
+        {
+          headBase: (server) => {
+            driver = new HeadBaseDriver({
+              namespace: server.v3.namespace,
+              copy: () => server.v3.commitStore,
+              bound: () => bound,
               offering: () => true,
               folder: () => new InProcessFolder(dir, server.v3.namespace),
               removeGeneration: removeFoldGeneration,

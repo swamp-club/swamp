@@ -10254,9 +10254,8 @@ export const serveCommand = new Command()
         serveHeadBase = {
           driver,
           timer: setInterval(() => {
-            driver.refresh(refresh.signal).catch((error) => {
-              logger.info`The head base could not be refreshed: ${error}`;
-            });
+            // a failure is the driver's to say and back off from; only a stop ends here
+            driver.refresh(refresh.signal).catch(() => {});
           }, HEAD_BASE_TICK_MS),
         };
       }

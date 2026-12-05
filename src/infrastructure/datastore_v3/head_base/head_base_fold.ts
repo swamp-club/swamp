@@ -121,7 +121,9 @@ export class HeadBaseFolder {
       join(this.#dir, SEED_FILE),
       join(this.#dir, WORKING_FILE),
     );
-    this.#store = SqliteCommitStore.open(join(this.#dir, WORKING_FILE));
+    this.#store = SqliteCommitStore.open(join(this.#dir, WORKING_FILE), {
+      replayed: true,
+    });
     this.#head = point;
   }
 
@@ -157,7 +159,9 @@ export class HeadBaseFolder {
     try {
       await Deno.copyFile(join(this.#dir, WORKING_FILE), path);
     } finally {
-      this.#store = SqliteCommitStore.open(join(this.#dir, WORKING_FILE));
+      this.#store = SqliteCommitStore.open(join(this.#dir, WORKING_FILE), {
+        replayed: true,
+      });
     }
     return {
       generation,

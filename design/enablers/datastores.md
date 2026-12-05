@@ -10197,6 +10197,15 @@ pages serve's base as before.
 - **Threading.** The fold runs in-process, as the leader's own compaction does:
   in batches that yield between them. A Worker's module named by URL is not
   in the bundled release binary, so no production Worker is started.
+- **Replay.** The fold store opens `replayed: true`, so an append applies as a
+  replay does and skips only the version-reuse check. The seed takes each
+  partition's marks as the copy stands now, ahead of its base; a version
+  recorded after the base and removed since is already "removed" in the seed.
+  The leader validated every commit, and after the replay the fold's marks
+  equal the copy's. A rule pins `replayed: true` to the fold.
+- **Back-off.** A refresh that fails drops the fold, so the next one seeds
+  afresh, after 10 s doubling to 10 min. Each distinct failure is said once, at
+  info.
 - **Fences.** The seed starts with no writer fence, and each replayed commit
   raises it to the commit's own, so commits written before the copy's
   current fence fold as the copy took them.

@@ -101,3 +101,26 @@ Deno.test("head base: the rules catch what they guard against", () => {
     ).length > 0,
   );
 });
+
+/** production files that open a commit store with `replayed: true` */
+const PINNED_REPLAYED: readonly string[] = [
+  // swamp-club#5438: the head-base fold mirrors a log that validated every commit
+  "src/infrastructure/datastore_v3/head_base/head_base_fold.ts",
+];
+
+Deno.test("head base: only the fold opens a commit store that appends as a replay", async () => {
+  const opens: string[] = [];
+  for await (const path of productionSourceFiles(SRC_DIR)) {
+    const source = await Deno.readTextFile(path);
+    if (/SqliteCommitStore\.open\([^;]*?\breplayed:\s*true\b/s.test(source)) {
+      opens.push(repoRelative(path));
+    }
+  }
+  assertPinnedSet(
+    opens.sort(),
+    PINNED_REPLAYED,
+    "commit stores opened to append as a replay",
+    "A replayed store skips the version-reuse check: open one only to mirror " +
+      "a log that already validated every commit, and pin it here.",
+  );
+});

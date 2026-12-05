@@ -404,3 +404,51 @@ Deno.test("streamHeadBase: a commit past the applied bound is never streamed, wh
     }
   });
 });
+
+Deno.test("HeadBaseDriver: a refresh that keeps failing reseeds after a wait that doubles, never every tick", async () => {
+  await withDir(async (dir) => {
+    const copy = await filled(dir);
+    let now = 1_000_000;
+    let seeds = 0;
+    const driver = new HeadBaseDriver({
+      namespace: "",
+      copy: () => copy,
+      bound: () => copy.highWaterMark().cursor,
+      offering: () => true,
+      folder: () => {
+        seeds++;
+        const folder = new InProcessFolder(join(dir, `fold-${seeds}`), "");
+        return {
+          beginSeed: () => folder.beginSeed(),
+          addSeed: (entries) => folder.addSeed(entries),
+          finishSeed: (point, rows) => folder.finishSeed(point, rows),
+          append: () => Promise.reject(new Error("the copy diverged")),
+          fold: (signal) => folder.fold(signal),
+          close: () => folder.close(),
+        };
+      },
+      removeGeneration: (path) => Deno.remove(path).catch(() => {}),
+      now: () => now,
+    });
+    try {
+      const tick = (ms: number) => {
+        now += ms;
+        return driver.refresh(new AbortController().signal);
+      };
+      await tick(0);
+      assertEquals(seeds, 1);
+      await tick(5_000);
+      assertEquals(seeds, 1, "no reseed inside the first wait");
+      await tick(5_000);
+      assertEquals(seeds, 2, "reseeded once the first 10 s passed");
+      await tick(10_000);
+      assertEquals(seeds, 2, "the second wait is 20 s");
+      await tick(10_000);
+      assertEquals(seeds, 3);
+      assertEquals(driver.hold("alice"), undefined);
+    } finally {
+      await driver.stop();
+      await copy.close();
+    }
+  });
+});

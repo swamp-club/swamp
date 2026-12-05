@@ -22,6 +22,7 @@ import { join } from "@std/path";
 import type { Commit } from "../../../domain/datastore_v3/commit.ts";
 import { observedBaseEntryToJSON } from "../../../domain/datastore_v3/observed_base.ts";
 import {
+  deleteVersion,
   modelCommit,
   savePut,
   versionOp,
@@ -218,6 +219,42 @@ Deno.test("HeadBaseFolder: a seed replays commits written under older fences tha
     } finally {
       await folder.close();
       await copy.close();
+    }
+  });
+});
+
+Deno.test("HeadBaseFolder: a seed whose copy's live marks are ahead of its base replays a version recorded and removed after the seed point", async () => {
+  await withDir(async (dir) => {
+    const copy = SqliteCommitStore.open(join(dir, "copy.db"));
+    const reference = SqliteCommitStore.open(join(dir, "reference.db"));
+    const folder = new HeadBaseFolder(join(dir, "fold"), "");
+    try {
+      await copy.append(await save(1, "a"));
+      await copy.append(await save(2, "b"));
+      const point = copy.highWaterMark().cursor;
+      // after the seed point: a@3 is recorded, then removed
+      await copy.append(await save(3, "a"));
+      await copy.append(
+        modelCommit(4, [deleteVersion("a", 3)], { fence: 1, txnId: "rm-a-3" }),
+      );
+      for (const change of await copy.changesSince(0, 100)) {
+        await reference.appendFromLeader(change);
+      }
+      await copy.compactHistory(point);
+      // the copy's live marks now say a@3 is removed; its base is at point
+      await seedFrom(copy, folder);
+      const published = await folder.fold();
+      await reference.compactHistory(copy.highWaterMark().cursor);
+      const fold = SqliteCommitStore.open(published.path);
+      try {
+        assertEquals(await wholeBase(fold), await wholeBase(reference));
+      } finally {
+        await fold.close();
+      }
+    } finally {
+      await folder.close();
+      await copy.close();
+      await reference.close();
     }
   });
 });

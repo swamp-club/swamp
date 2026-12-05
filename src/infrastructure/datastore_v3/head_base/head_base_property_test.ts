@@ -26,6 +26,7 @@ import { observedBaseEntryToJSON } from "../../../domain/datastore_v3/observed_b
 import { leaseOp } from "../../../domain/datastore_v3/op.ts";
 import { partitionOf } from "../../../domain/datastore_v3/partition_key.ts";
 import {
+  deleteVersion,
   MODEL_TYPE,
   modelCommit,
   savePut,
@@ -48,7 +49,10 @@ import { removeFoldGeneration } from "./head_base_fold.ts";
 
 const OTHER_MODEL = "1e2d3c4b-5a69-4878-9a6b-5c4d3e2f1a0b";
 
-type Step = { kind: "save"; name: string } | { kind: "lease" };
+type Step =
+  | { kind: "save"; name: string }
+  | { kind: "delete"; name: string }
+  | { kind: "lease" };
 
 /** each caller a filter: the whole base, the other model hidden, all data hidden */
 function filterOf(kind: number): BaseReadFilter | undefined {
@@ -82,14 +86,26 @@ async function commitsOf(steps: readonly Step[]): Promise<Commit[]> {
   const commits: Commit[] = [];
   let main = 0;
   let other = 0;
+  const live = new Map<string, number[]>();
   for (const step of steps) {
-    if (step.kind === "save") {
+    if (step.kind === "delete") {
+      // removes the name's newest live version, when it has one
+      const versions = live.get(step.name) ?? [];
+      const version = versions.pop();
+      if (version === undefined) continue;
+      main++;
+      commits.push(modelCommit(main, [deleteVersion(step.name, version)], {
+        fence: 1,
+        txnId: `delete-${main}`,
+      }));
+    } else if (step.kind === "save") {
       main++;
       commits.push(modelCommit(
         main,
         [await savePut(step.name, main), versionOp(step.name, main)],
         { fence: 1, txnId: `save-${main}` },
       ));
+      live.set(step.name, [...(live.get(step.name) ?? []), main]);
     } else {
       other++;
       commits.push(
@@ -175,6 +191,10 @@ Deno.test("head base: for any log, restore point, applied head and caller, the s
         fc.oneof(
           fc.record({
             kind: fc.constant("save" as const),
+            name: fc.constantFrom("a", "b", "c"),
+          }),
+          fc.record({
+            kind: fc.constant("delete" as const),
             name: fc.constantFrom("a", "b", "c"),
           }),
           fc.record({ kind: fc.constant("lease" as const) }),

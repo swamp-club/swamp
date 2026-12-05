@@ -47,6 +47,9 @@ export interface HeadBaseSource {
 export const FOLD_BATCH = 1_000;
 export const FOLD_MIN_COMMITS = 200;
 export const FOLD_INTERVAL_MS = 60_000;
+/** a failed refresh reseeds after this, doubling per failure up to the cap */
+export const FOLD_RETRY_MS = 10_000;
+export const FOLD_RETRY_CAP_MS = 600_000;
 /** streams one node serves at once, and one per principal */
 export const HEAD_BASE_STREAMS = 4;
 
@@ -98,6 +101,9 @@ export class HeadBaseDriver implements HeadBaseSource {
   readonly #abort = new AbortController();
   #stopped = false;
   #skip: string | undefined;
+  #failures = 0;
+  #failedWith: string | undefined;
+  #retryAt = 0;
 
   constructor(deps: HeadBaseDriverDeps) {
     this.#deps = deps;
@@ -132,12 +138,46 @@ export class HeadBaseDriver implements HeadBaseSource {
 
   /** one refresh: seeds when needed, then folds the delta once it is due */
   refresh(signal: AbortSignal): Promise<void> {
-    this.#running ??= this.#refresh(
-      AbortSignal.any([signal, this.#abort.signal]),
-    ).finally(() => {
+    const aborts = AbortSignal.any([signal, this.#abort.signal]);
+    this.#running ??= this.#refreshOrBackOff(aborts).finally(() => {
       this.#running = undefined;
     });
     return this.#running;
+  }
+
+  /**
+   * A refresh that fails drops its fold, so the next one seeds afresh, and
+   * waits longer each time; each distinct failure is said once, at info.
+   */
+  async #refreshOrBackOff(signal: AbortSignal): Promise<void> {
+    const now = (this.#deps.now ?? Date.now)();
+    if (now < this.#retryAt) return;
+    try {
+      await this.#refresh(signal);
+      if (this.#failures > 0) {
+        logger
+          .info`The head base is folded again after ${this.#failures} failed refreshes`;
+      }
+      this.#failures = 0;
+      this.#failedWith = undefined;
+    } catch (error) {
+      if (signal.aborted) throw error;
+      this.#failures++;
+      const wait = Math.min(
+        FOLD_RETRY_MS * 2 ** (this.#failures - 1),
+        FOLD_RETRY_CAP_MS,
+      );
+      this.#retryAt = now + wait;
+      const message = error instanceof Error ? error.message : String(error);
+      if (message !== this.#failedWith) {
+        this.#failedWith = message;
+        logger
+          .info`The head base could not be refreshed (${this.#failures} failures so far); it is seeded afresh in ${
+          Math.round(wait / 1000)
+        } s: ${message}`;
+      }
+      await this.#drop();
+    }
   }
 
   async #refresh(signal: AbortSignal): Promise<void> {
