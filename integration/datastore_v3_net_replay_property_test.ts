@@ -458,6 +458,5 @@ Deno.test("read model: a net replay ends where a full replay of the same feed en
     { numRuns: 150 },
   );
   console.error(`net replay property coverage: ${JSON.stringify(coverage)}`);
-  // the branch below the base net threshold ran
   assert(coverage.baseNetBelowMin > 0);
 });

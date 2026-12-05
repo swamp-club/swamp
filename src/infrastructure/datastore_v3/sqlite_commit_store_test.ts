@@ -3191,7 +3191,6 @@ Deno.test({
         }[step];
         assertEquals([outcome, closedByFault], expected, step);
 
-        // the next command opens the copy: the base is there, or it installs it
         const next = SqliteCommitStore.open(path, { follower: true });
         try {
           if (await next.compactionPoint() === 0) {
