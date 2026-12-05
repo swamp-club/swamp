@@ -110,7 +110,9 @@ export class HeadBaseFolder {
     }
     this.#staging = undefined;
     try {
-      staging.finish(point, rows);
+      // no fence yet: the copy's is newer than the commits replayed after the
+      // seed, and append raises it to each commit's as the copy saw them
+      staging.finish(point, { ...rows, fence: [] });
     } finally {
       staging.close();
     }
@@ -128,6 +130,10 @@ export class HeadBaseFolder {
     const store = this.#working();
     for (const change of changes) {
       if (change.cursor <= this.#head) continue;
+      const fence = change.commit.fence;
+      if (fence !== undefined && fence > (store.writerFence() ?? 0)) {
+        await store.raiseWriterFence(fence);
+      }
       await store.appendFromLeader(change);
       this.#head = change.cursor;
     }

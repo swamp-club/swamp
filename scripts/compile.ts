@@ -644,9 +644,6 @@ export function compileArgs(
     ".claude/skills",
     "--include",
     "resources/deno",
-    // a Worker's module is loaded by URL at run time, so it is named here
-    "--include",
-    "src/infrastructure/datastore_v3/head_base/head_base_fold_worker.ts",
     // swamp app init copies these into a new app
     "--include",
     "packages/app-sdk",

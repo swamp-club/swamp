@@ -192,3 +192,32 @@ Deno.test("HeadBaseFolder: a published generation is never written again by a la
     }
   });
 });
+
+Deno.test("HeadBaseFolder: a seed replays commits written under older fences than the copy's own", async () => {
+  await withDir(async (dir) => {
+    const copy = SqliteCommitStore.open(join(dir, "copy.db"));
+    const folder = new HeadBaseFolder(join(dir, "fold"), "");
+    try {
+      for (let seq = 1; seq <= 2; seq++) {
+        await copy.append(await save(seq, "a"));
+      }
+      // serve took the lease after the CLI wrote: the copy's fence is ahead
+      await copy.raiseWriterFence(5);
+      for (let seq = 3; seq <= 4; seq++) {
+        await copy.append(
+          modelCommit(
+            seq,
+            [await savePut("a", seq), versionOp("a", seq)],
+            { fence: 5, txnId: `txn-taken-${seq}` },
+          ),
+        );
+      }
+      await seedFrom(copy, folder);
+      const published = await folder.fold();
+      assertEquals(published.head, copy.highWaterMark().cursor);
+    } finally {
+      await folder.close();
+      await copy.close();
+    }
+  });
+});

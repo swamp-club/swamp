@@ -50,13 +50,13 @@ export const FOLD_INTERVAL_MS = 60_000;
 /** streams one node serves at once, and one per principal */
 export const HEAD_BASE_STREAMS = 4;
 
-/** the folder, wherever it runs: in a Worker in serve, in-process in tests */
+/** the folder; a fold is aborted between its compaction batches */
 export interface FolderPort {
   beginSeed(): Promise<void>;
   addSeed(entries: readonly ObservedBaseEntry[]): Promise<void>;
   finishSeed(point: number, rows: ObservedBaseFileRows): Promise<void>;
   append(changes: readonly CommitChange[]): Promise<void>;
-  fold(): Promise<FoldGeneration>;
+  fold(signal: AbortSignal): Promise<FoldGeneration>;
   close(): Promise<void>;
 }
 
@@ -97,6 +97,7 @@ export class HeadBaseDriver implements HeadBaseSource {
   readonly #removals = new Set<Promise<void>>();
   readonly #abort = new AbortController();
   #stopped = false;
+  #skip: string | undefined;
 
   constructor(deps: HeadBaseDriverDeps) {
     this.#deps = deps;
@@ -142,12 +143,17 @@ export class HeadBaseDriver implements HeadBaseSource {
   async #refresh(signal: AbortSignal): Promise<void> {
     if (this.#stopped) return;
     if (!this.#deps.offering()) {
+      this.#skipped("this node is not a current follower");
       await this.#drop();
       return;
     }
     const copy = this.#deps.copy();
     const bound = this.#deps.bound();
-    if (copy === undefined || bound === undefined) return;
+    if (copy === undefined || bound === undefined) {
+      this.#skipped("its copy or applied bound is not known yet");
+      return;
+    }
+    this.#skipped(undefined);
     if (this.#folder === undefined || copy.logId() !== this.#logId) {
       await this.#drop();
       await this.#seed(copy, signal);
@@ -180,7 +186,7 @@ export class HeadBaseDriver implements HeadBaseSource {
       "swamp.datastore.v3.head_base.fold",
       {},
       async (span) => {
-        const folded = await folder.fold();
+        const folded = await folder.fold(signal);
         span.setAttributes({
           "swamp.datastore.v3.head_base.generation": folded.generation,
           "swamp.datastore.v3.head_base.from_head": from,
@@ -214,6 +220,7 @@ export class HeadBaseDriver implements HeadBaseSource {
     signal: AbortSignal,
     span: Span,
   ): Promise<void> {
+    logger.info`Seeding the head base from this copy's base`;
     const folder = this.#deps.folder();
     let pages = 0;
     let sent = 0;
@@ -259,6 +266,15 @@ export class HeadBaseDriver implements HeadBaseSource {
       .info`Seeded the head base from this copy's base at ${point}: ${sent} entries in ${pages} pages`;
   }
 
+  /** said once per change of reason, so a head base never goes missing silently */
+  #skipped(reason: string | undefined): void {
+    if (reason === this.#skip) return;
+    this.#skip = reason;
+    if (reason !== undefined) {
+      logger.info`No head base is folded on this node: ${reason}`;
+    }
+  }
+
   #retire(published: Published): void {
     this.#retired.add(published);
     const removal = this.#deps.removeGeneration(published.generation.path)
@@ -287,11 +303,9 @@ export class HeadBaseDriver implements HeadBaseSource {
   /** on a lease take or shutdown: nothing more is offered or folded */
   async stop(): Promise<void> {
     this.#stopped = true;
+    // a seed stops between pages and a fold between compaction batches
     this.#abort.abort();
-    const running = this.#running;
-    // the folder's close rejects whatever it was doing, so the refresh ends
-    await this.#folder?.close();
-    await running?.catch(() => {});
+    await this.#running?.catch(() => {});
     await this.#drop();
     await Promise.all(this.#removals);
   }

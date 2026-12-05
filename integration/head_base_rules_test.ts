@@ -30,10 +30,7 @@ import {
 const READER = join(SRC_DIR, "infrastructure/datastore_v3/head_base_reader.ts");
 
 /** production files that start a Worker, each with its reason */
-const PINNED_WORKERS: readonly string[] = [
-  // swamp-club#5438: a follower's head-base fold, off serve's event loop
-  "src/infrastructure/datastore_v3/head_base/head_base_folder_port.ts",
-];
+const PINNED_WORKERS: readonly string[] = [];
 
 export function workerStarters(
   files: ReadonlyMap<string, string>,
@@ -80,8 +77,9 @@ Deno.test("head base: only the pinned production files start a Worker", async ()
     workerStarters(files),
     PINNED_WORKERS,
     "production Worker starts",
-    "A production Worker must be named in scripts/compile.ts's includes, " +
-      "terminated on shutdown, and pinned here with its reason.",
+    "The release binary is bundled, and a Worker's module named by URL is " +
+      "not in the bundle: run the work in-process, or bundle it as its own " +
+      "entry and pin it here with its reason.",
   );
 });
 

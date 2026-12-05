@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { HeadBaseDriver } from "../../infrastructure/datastore_v3/head_base/head_base_driver.ts";
-import { WorkerFolder } from "../../infrastructure/datastore_v3/head_base/head_base_folder_port.ts";
+import { InProcessFolder } from "../../infrastructure/datastore_v3/head_base/head_base_folder_port.ts";
 import {
   HEAD_BASE_FOLD_DIR,
   HEAD_BASE_SWITCH_ENV,
@@ -10246,7 +10246,7 @@ export const serveCommand = new Command()
           offering: () =>
             leadership.role === "follower" &&
             connectionCtx.followerGate?.isStale() === false,
-          folder: () => new WorkerFolder(foldDir, datastore.namespace),
+          folder: () => new InProcessFolder(foldDir, datastore.namespace),
           removeGeneration: removeFoldGeneration,
         });
         const refresh = new AbortController();
@@ -10254,7 +10254,7 @@ export const serveCommand = new Command()
           driver,
           timer: setInterval(() => {
             driver.refresh(refresh.signal).catch((error) => {
-              logger.warn`Could not refresh the head base: ${error}`;
+              logger.info`The head base could not be refreshed: ${error}`;
             });
           }, HEAD_BASE_TICK_MS),
         };

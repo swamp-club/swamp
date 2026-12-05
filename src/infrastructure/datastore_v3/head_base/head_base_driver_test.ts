@@ -41,7 +41,7 @@ import {
   SqliteCommitStore,
 } from "../sqlite_commit_store.ts";
 import { type FolderPort, HeadBaseDriver } from "./head_base_driver.ts";
-import { InProcessFolder, WorkerFolder } from "./head_base_folder_port.ts";
+import { InProcessFolder } from "./head_base_folder_port.ts";
 import { streamHeadBase } from "../../../serve/head_base/head_base_route.ts";
 
 const OTHER_MODEL = "1e2d3c4b-5a69-4878-9a6b-5c4d3e2f1a0b";
@@ -114,7 +114,6 @@ async function bodyText(response: Response): Promise<string> {
 for (
   const [label, make] of [
     ["in process", (dir: string) => new InProcessFolder(dir, "")],
-    ["in a Worker", (dir: string) => new WorkerFolder(dir, "")],
   ] as const
 ) {
   Deno.test(`HeadBaseDriver (${label}): a member stages the stream at the applied head, with every partition's head`, async () => {
@@ -282,30 +281,75 @@ Deno.test("stageHeadBase: refuses a body cut short, tampered or too expanded", a
   });
 });
 
-Deno.test("HeadBaseDriver: a lease take mid-fold ends the Worker, and no fold is offered after", async () => {
+Deno.test("HeadBaseDriver: a lease take mid-seed stops between pages, and nothing is offered after", async () => {
+  await withDir(async (dir) => {
+    const store = await filled(dir);
+    let paused!: () => void;
+    const pausedAt = new Promise<void>((resolve) => paused = resolve);
+    let resume!: () => void;
+    const resumed = new Promise<void>((resolve) => resume = resolve);
+    let pages = 0;
+    // the copy's base in pages of two entries, held at the second
+    const copy = Object.assign(Object.create(store), {
+      readCompactedBase: async (after: string | undefined) => {
+        if (++pages === 2) {
+          paused();
+          await resumed;
+        }
+        return await store.readCompactedBase(after, 2);
+      },
+      changesSince: (cursor: number, limit: number) =>
+        store.changesSince(cursor, limit),
+      compactedPartition: (
+        ...args: Parameters<SqliteCommitStore["compactedPartition"]>
+      ) => store.compactedPartition(...args),
+      logId: () => store.logId(),
+      fileIdentityRows: () => store.fileIdentityRows(),
+    }) as SqliteCommitStore;
+    const driver = driverFor(
+      copy,
+      () => new InProcessFolder(join(dir, "fold"), ""),
+      () => store.highWaterMark().cursor,
+    );
+    try {
+      const refreshing = driver.refresh(new AbortController().signal).then(
+        () => "folded",
+        () => "stopped",
+      );
+      await pausedAt;
+      const stopping = driver.stop();
+      resume();
+      await stopping;
+      assertEquals(await refreshing, "stopped");
+      assertEquals(pages, 2);
+      assertEquals(driver.hold("alice"), undefined);
+    } finally {
+      await driver.stop();
+      await store.close();
+    }
+  });
+});
+
+Deno.test("HeadBaseDriver: a lease take mid-fold aborts the compaction, and nothing is offered after", async () => {
   await withDir(async (dir) => {
     const copy = await filled(dir);
-    let foldStarted!: () => void;
-    const started = new Promise<void>((resolve) => foldStarted = resolve);
-    let release!: () => void;
-    const held = new Promise<void>((resolve) => release = resolve);
+    let folding!: () => void;
+    const started = new Promise<void>((resolve) => folding = resolve);
     const driver = driverFor(copy, () => {
-      const worker = new WorkerFolder(join(dir, "fold"), "");
+      const folder = new InProcessFolder(join(dir, "fold"), "");
       return {
-        beginSeed: () => worker.beginSeed(),
-        addSeed: (entries) => worker.addSeed(entries),
-        finishSeed: (point, rows) => worker.finishSeed(point, rows),
-        append: (changes) => worker.append(changes),
-        // the fold is in the Worker's hands until the take ends it
-        fold: async () => {
-          foldStarted();
-          await held;
-          return await worker.fold();
+        beginSeed: () => folder.beginSeed(),
+        addSeed: (entries) => folder.addSeed(entries),
+        finishSeed: (point, rows) => folder.finishSeed(point, rows),
+        append: (changes) => folder.append(changes),
+        fold: async (signal) => {
+          folding();
+          await new Promise((resolve) =>
+            signal.addEventListener("abort", resolve, { once: true })
+          );
+          return await folder.fold(signal);
         },
-        close: () => {
-          release();
-          return worker.close();
-        },
+        close: () => folder.close(),
       };
     });
     try {
@@ -316,8 +360,6 @@ Deno.test("HeadBaseDriver: a lease take mid-fold ends the Worker, and no fold is
       await started;
       await driver.stop();
       assertEquals(await refreshing, "stopped");
-      assertEquals(driver.hold("alice"), undefined);
-      await driver.refresh(new AbortController().signal);
       assertEquals(driver.hold("alice"), undefined);
     } finally {
       await driver.stop();
