@@ -347,13 +347,15 @@ export interface ResolveServeUpstreamOptions {
 }
 
 /**
- * the token comes only from sources bound to the address, so a token meant for
- * one server is never sent to another; no token is not an error: serve with
- * `--auth-mode none` needs none and others answer 401 with the login hint
+ * whether serve is the upstream, decided without reading any credential, so a
+ * path that must not sign in still agrees with resolveServeUpstream
  */
-export async function resolveServeUpstream(
-  opts: ResolveServeUpstreamOptions,
-): Promise<ServeUpstreamTarget | undefined> {
+export function serveUpstreamAddress(
+  opts: Pick<
+    ResolveServeUpstreamOptions,
+    "engine" | "commandPath" | "markerServerAddress"
+  >,
+): ServeUpstreamTarget | undefined {
   if (opts.engine !== "v3") return undefined;
   if (!serveUpstreamAppliesTo(opts.commandPath)) return undefined;
 
@@ -364,7 +366,19 @@ export async function resolveServeUpstream(
 
   // Validates and normalizes the address before any credential lookup, so
   // an invalid one fails without its value echoed.
-  const addressOnly = ServeUpstreamTarget.create({ serverUrl: address });
+  return ServeUpstreamTarget.create({ serverUrl: address });
+}
+
+/**
+ * the token comes only from sources bound to the address, so a token meant for
+ * one server is never sent to another; no token is not an error: serve with
+ * `--auth-mode none` needs none and others answer 401 with the login hint
+ */
+export async function resolveServeUpstream(
+  opts: ResolveServeUpstreamOptions,
+): Promise<ServeUpstreamTarget | undefined> {
+  const addressOnly = serveUpstreamAddress(opts);
+  if (addressOnly === undefined) return undefined;
   const key = addressOnly.serverUrl;
 
   let token = await boundTokenFileToken(key);

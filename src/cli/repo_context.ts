@@ -30,6 +30,7 @@ import {
 } from "../infrastructure/datastore_v3/serve_upstream_binding.ts";
 import {
   resolveServeUpstream,
+  serveUpstreamAddress,
   serveUpstreamCommandPath,
 } from "./serve_upstream.ts";
 import { noteRetentionCandidate } from "./retention_candidate.ts";
@@ -582,15 +583,19 @@ export async function ensureManagedConfigBase(
       registerManagedConfig(repoDir, true, configBase, true);
       return true;
     }
+    // a member's datastore path names serve's storage, absent here: resolve as the full open does
+    const upstream = serveUpstreamAddressOf(marker);
     const datastoreConfig = await resolveDatastoreConfig(
       marker,
       undefined,
       repoDir,
-      { autoResolve: options?.autoResolve },
+      serveUpstreamConfigOptions(repoDir, upstream) ??
+        { autoResolve: options?.autoResolve },
     );
     const resolver = new DefaultDatastorePathResolver(
       repoDir,
       datastoreConfig,
+      upstream !== undefined ? { engine: "v3" } : {},
     );
     const configBase = resolver.resolvePath("config");
     registerManagedConfig(repoDir, true, configBase, true);
@@ -813,17 +818,32 @@ export function markerSaysV3(marker: RepoMarkerData | null): boolean {
   }
 }
 
-export async function serveUpstreamOf(
-  marker: RepoMarkerData | null,
-): Promise<ServeUpstreamTarget | undefined> {
+function serveUpstreamRequestOf(marker: RepoMarkerData | null) {
   if (!markerSaysV3(marker)) return undefined;
-  return await resolveServeUpstream({
-    engine: "v3",
+  return {
+    engine: "v3" as const,
     commandPath: serveUpstreamCommandPath(),
     ...(marker?.serverAddress !== undefined
       ? { markerServerAddress: marker.serverAddress }
       : {}),
-  });
+  };
+}
+
+export async function serveUpstreamOf(
+  marker: RepoMarkerData | null,
+): Promise<ServeUpstreamTarget | undefined> {
+  const request = serveUpstreamRequestOf(marker);
+  return request === undefined
+    ? undefined
+    : await resolveServeUpstream(request);
+}
+
+/** serveUpstreamOf's decision without its credential lookup */
+function serveUpstreamAddressOf(
+  marker: RepoMarkerData | null,
+): ServeUpstreamTarget | undefined {
+  const request = serveUpstreamRequestOf(marker);
+  return request === undefined ? undefined : serveUpstreamAddress(request);
 }
 
 /** the serve a team member's checkout writes through, from its marker alone */
