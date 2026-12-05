@@ -96,6 +96,7 @@ const WORKFLOW_CHANGES: Fields = {
   writes: true,
   autoResume: true,
   autoContinue: false,
+  garbageCollection: "14d",
   vaults: ["main"],
   target: "w1",
   labels: { pool: "b" },

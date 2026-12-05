@@ -72,6 +72,9 @@ export const SERVE_CAPABILITY_HTTP_ACTIONS = "http-actions";
 /** an older serve ignores suspendedAt, deciding whichever attempt now waits */
 export const SERVE_CAPABILITY_GATE_ATTEMPT = "gate-attempt";
 
+/** an older serve drops run.gc's workflow and collects every workflow's runs */
+export const SERVE_CAPABILITY_RUN_GC_WORKFLOW = "run-gc-workflow";
+
 /** the HTTP route for client reads too large for a WebSocket frame */
 export const SERVE_REQUEST_PATH = "/api/v1/request";
 
@@ -674,6 +677,8 @@ export interface WorkflowGetPayload {
   workflowIdOrName: string;
   /** asks for the stored definition too */
   withDefinition?: boolean;
+  /** asks for the effective run retention; an older serve leaves it out */
+  withRunRetention?: boolean;
 }
 
 export interface WorkflowHistoryGetPayload {
@@ -1136,6 +1141,8 @@ export interface RunGcPayload {
   dryRun?: boolean;
   workflowRunRetentionDays?: number;
   outputRetentionDays?: number;
+  /** a workflow name or ID: collects only that workflow's runs */
+  workflow?: string;
 }
 
 export type ClusterInstancesPayload = Record<string, never>;

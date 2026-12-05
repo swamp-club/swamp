@@ -461,3 +461,83 @@ Deno.test("SqliteCommitStore: after compactions the chunk counts equal the store
     }
   }
 });
+
+Deno.test("SqliteCommitStore: the compaction status never passes the replicated cursor, whatever the retention or the writers' clocks (swamp-club#5375)", async () => {
+  const dir = await Deno.makeTempDir({
+    prefix: "swamp-replicated-cap-property-",
+  });
+  const base = Date.parse("2026-10-11T00:00:00.000Z");
+  const hour = 60 * 60 * 1000;
+  try {
+    await fc.assert(
+      fc.asyncProperty(
+        // each commit's stamp, hours off a shared clock: ahead or behind
+        fc.array(fc.integer({ min: -72, max: 72 }), {
+          minLength: 1,
+          maxLength: 12,
+        }),
+        fc.integer({ min: 0, max: 14 }),
+        fc.integer({ min: -96, max: 96 }),
+        fc.option(fc.integer({ min: -1, max: 14 }), { nil: undefined }),
+        fc.integer({ min: 0, max: 14 }),
+        async (skews, keep, sinceHours, mark, firstFold) => {
+          const store = SqliteCommitStore.open(
+            join(dir, `${crypto.randomUUID()}.db`),
+          );
+          try {
+            for (const [i, skew] of skews.entries()) {
+              await store.append(
+                modelCommit(i + 1, [await savePut("a", i + 1)], {
+                  txnId: crypto.randomUUID(),
+                  at: new Date(base + i * 1000 + skew * hour).toISOString(),
+                }),
+              );
+            }
+            const head = store.highWaterMark().cursor;
+            const folded = Math.min(firstFold, head);
+            if (folded > 0) await store.compactHistory(folded);
+            const since = new Date(base + sinceHours * hour).toISOString();
+            const uncapped = await store.compactionStatus({
+              commits: keep,
+              since,
+            });
+            const capped = await store.compactionStatus({
+              commits: keep,
+              since,
+              ...(mark !== undefined ? { replicatedThrough: mark } : {}),
+            });
+            if (mark === undefined || uncapped.through === undefined) {
+              assertEquals(capped, uncapped);
+              return;
+            }
+            if (mark >= uncapped.through) {
+              assertEquals(capped, uncapped);
+              return;
+            }
+            assertEquals(capped.withheld, {
+              through: uncapped.through,
+              commits: uncapped.commits,
+            });
+            if (capped.through !== undefined) {
+              assertEquals(capped.through, mark);
+              await store.compactHistory(capped.through);
+            }
+            assertEquals(
+              await store.compactionPoint() <= Math.max(folded, mark),
+              true,
+            );
+          } finally {
+            await store.close();
+          }
+        },
+      ),
+      { numRuns: 150 },
+    );
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+});

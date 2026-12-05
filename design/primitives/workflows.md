@@ -2615,6 +2615,52 @@ under the workflow's own lock (model type `workflow`, the workflow's id), so
 overlapping runs, by one member or several, take consecutive report versions
 instead of one being refused as a rewrite of a version already live.
 
+## Run Retention
+
+A workflow can keep its own run history for longer or shorter than the
+repository's `garbageCollection.workflowRuns` (swamp-club#5372):
+
+```yaml
+garbageCollection: 14d  # this workflow's finished runs, run logs, snapshots and wait records
+```
+
+- **Value**: a duration only (`m`, `h`, `d`, `w`, `mo`, `y`), positive and at
+  most `1000y` (`src/domain/workflows/workflow_run_retention.ts`). A count is
+  refused. It covers run history, never method outputs, which follow their
+  method's `outputLifetime`.
+- **Precedence** (`effectiveRunRetention`,
+  `src/domain/retention/run_retention.ts`): `--older-than`, then the workflow's
+  own value, then the repository's `workflowRuns`, then `retention`, then the
+  30-day `run gc` default. Copied definitions sharing an ID apply the longest
+  of their values.
+- **Who applies it**: `swamp run gc` always; automatic passes only with
+  `garbageCollection.automatic: true`. With `automatic` on and no repository
+  run retention, a pass collects only the workflows that set their own.
+- **Unreadable definitions**: a workflow file that cannot be read and whose
+  text names `garbageCollection` may declare a longer retention, so its runs
+  are kept while the ID its text names can be found; when no ID can be found,
+  an automatic pass skips runs for that pass and `run gc` warns (`scanOwned`,
+  `RunRetentionOverrides`). A broken file that never names the key changes
+  nothing.
+- **CLI end of command**: with `automatic` on and no repository retention, the
+  repository is opened for a pass only when some workflow file names
+  `garbageCollection` (`mayDeclareRunOverrides`).
+- **Extensions**: a pulled extension's workflow inherits the repository value;
+  its own `garbageCollection` is not applied, since the operator cannot edit it.
+- **Serve**: where members forward run records, an edit that leaves a shorter
+  retention in force than before needs `admin` on the workflow, as a `run gc`
+  with a caller's own cutoff does. Removing an override longer than what then
+  applies counts; "in force" is the value `run gc` applies, its 30-day default
+  included. `workflow.create` takes only a name, so every retention a member
+  sets reaches serve through an edit. Definitions that reach serve as repository
+  files (a git pull, a shared datastore) are trusted as repository content, as
+  every other field is.
+- **Seen in**: the dashboard's workflow page, through serve's `workflow.get`
+  with `withRunRetention` (`runRetention`: duration, source of `workflow`,
+  `repo` or `default`, and whether an automatic pass enforces it). It is
+  derived, so `swamp workflow get` leaves it out: its output is edited and
+  sent back to `workflow edit`, which refuses keys a definition does not have.
+
 Workflows are YAML files in the repository's top-level `workflows/` directory,
 named `workflows/workflow-{name}.yaml` and validated with Zod. Legacy
 `workflow-{uuid}.yaml` files are also supported. Run output is stored in the

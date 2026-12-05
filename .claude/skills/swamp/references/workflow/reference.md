@@ -842,6 +842,26 @@ jobs:
         }
 ```
 
+## Run Retention
+
+Set `garbageCollection: <duration>` on a workflow to keep its finished runs
+(records, logs, snapshots, wait records) for a different time than the repo's
+`.swamp.yaml` `garbageCollection.workflowRuns`. It is a duration only, never a
+count, and never covers method outputs.
+
+```yaml
+name: ups-reconcile
+garbageCollection: 14d # this workflow keeps 14 days; others keep the repo's 30d
+```
+
+- `swamp run gc` applies it; automatic passes apply it with
+  `garbageCollection.automatic: true`. `--older-than` overrides it.
+- A pulled extension's workflow ignores its own value and inherits the repo's.
+- The dashboard's workflow page shows the run retention in force and whether it
+  is the workflow's own or inherited.
+- `swamp run gc --workflow <name> --dry-run` previews one workflow's runs past
+  its retention; without `--dry-run` it collects only those.
+
 ## Allow Failure
 
 Steps can be marked with `allowFailure: true` so their failure does not fail the

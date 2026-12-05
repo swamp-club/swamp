@@ -306,6 +306,78 @@ Deno.test("compaction: the status keeps the newest commits and those written rec
   });
 });
 
+Deno.test("compaction: the status never passes the replicated cursor, and counts only what it may fold (swamp-club#5375)", async () => {
+  await withV3Env(async (env) => {
+    for (let seq = 1; seq <= 6; seq++) {
+      await env.store.append(
+        commitOf({
+          seq,
+          partition: PARTITION,
+          namespace: "",
+          ops: [await savePut("a", seq), versionOp("a", seq)],
+        }),
+      );
+    }
+    const since = "2026-10-12T00:00:00.000Z";
+    assertEquals(
+      await env.store.compactionStatus({
+        commits: 0,
+        since,
+        replicatedThrough: 2,
+      }),
+      {
+        point: 0,
+        through: 2,
+        commits: 2,
+        withheld: { through: 6, commits: 6 },
+      },
+    );
+    assertEquals(
+      await env.store.compactionStatus({
+        commits: 0,
+        since,
+        replicatedThrough: -1,
+      }),
+      {
+        point: 0,
+        through: undefined,
+        commits: 0,
+        withheld: { through: 6, commits: 6 },
+      },
+    );
+    assertEquals(
+      await env.store.compactionStatus({
+        commits: 2,
+        since,
+        replicatedThrough: 6,
+      }),
+      { point: 0, through: 4, commits: 4 },
+    );
+    await env.store.compactHistory(2);
+    assertEquals(
+      await env.store.compactionStatus({
+        commits: 0,
+        since,
+        replicatedThrough: 2,
+      }),
+      {
+        point: 2,
+        through: undefined,
+        commits: 0,
+        withheld: { through: 6, commits: 4 },
+      },
+    );
+    for (const replicatedThrough of [-2, 1.5, Number.NaN]) {
+      await assertRejects(
+        () =>
+          env.store.compactionStatus({ commits: 0, since, replicatedThrough }),
+        Error,
+        "retention.replicatedThrough",
+      );
+    }
+  });
+});
+
 async function ageChunks(env: V3Env): Promise<void> {
   for await (
     const entry of walk(join(env.dir, "datastore", "_blobs"), {

@@ -24,6 +24,7 @@ import { canonicalJson } from "../expressions/expression_references.ts";
 import { Workflow, type WorkflowInput } from "../workflows/workflow.ts";
 import { ItemDigest } from "./item_digest.ts";
 import { PromotionItem } from "./promotion_item.ts";
+import { arbStorableJson } from "./promotion_test_helpers.ts";
 
 const NO_TARGETS = { behaviors: [], workflows: [] };
 
@@ -36,9 +37,9 @@ const arbBehavior = fc.record({
   version: fc.integer({ min: 1, max: 1000 }),
   description: fc.string(),
   tags: fc.dictionary(arbName, fc.string(), { maxKeys: 4 }),
-  globalArguments: fc.record({ a: fc.jsonValue(), b: fc.jsonValue() }),
+  globalArguments: fc.record({ a: arbStorableJson(), b: arbStorableJson() }),
   methods: fc.record({
-    run: fc.record({ arguments: fc.record({ c: fc.jsonValue() }) }),
+    run: fc.record({ arguments: fc.record({ c: arbStorableJson() }) }),
   }),
 }, { requiredKeys: ["id", "name", "version"] });
 
@@ -58,7 +59,7 @@ const arbWorkflow = fc.record({
             type: fc.constant("behavior"),
             behavior: arbName,
             methodName: arbName,
-            inputs: fc.record({ d: fc.jsonValue() }),
+            inputs: fc.record({ d: arbStorableJson() }),
           }),
         }),
         { minLength: 1, maxLength: 3 },
@@ -136,8 +137,8 @@ Deno.test("ItemDigest property: two arguments have one digest only when they are
     fc.property(
       arbBehavior,
       arbWorkflow,
-      fc.jsonValue(),
-      fc.jsonValue(),
+      arbStorableJson(),
+      arbStorableJson(),
       (behavior, workflow, a, b) => {
         const same = canonicalJson(a) === canonicalJson(b);
         const argument = (value: unknown) =>

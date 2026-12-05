@@ -38,7 +38,10 @@ import { atomicWriteTextFile } from "./atomic_write.ts";
 import { isIoError } from "./io_errors.ts";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
 import { processRuntimeSlot } from "../runtime/process_runtime.ts";
-import type { WorkflowRepository } from "../../domain/workflows/repositories.ts";
+import type {
+  OwnedWorkflowScan,
+  WorkflowRepository,
+} from "../../domain/workflows/repositories.ts";
 import { assertSafePath } from "./safe_path.ts";
 import { readDirSorted } from "./sorted_dir_entries.ts";
 import {
@@ -123,6 +126,8 @@ function namingWorkflowFile(error: unknown, path: string): unknown {
     ? markErrorPaths(error.inFile(basename(path)), [path])
     : error;
 }
+
+const WORKFLOW_ID_LINE = /^id:\s*["']?([0-9a-fA-F-]{36})["']?\s*$/m;
 
 export class YamlWorkflowRepository implements WorkflowRepository {
   private readonly baseDir: string;
@@ -283,6 +288,19 @@ export class YamlWorkflowRepository implements WorkflowRepository {
     return this.readAll();
   }
 
+  async scanOwned(): Promise<OwnedWorkflowScan> {
+    const unreadable: OwnedWorkflowScan["unreadable"] = [];
+    const workflows = await this.readAll(undefined, (path, content) => {
+      // a file whose text never names the key cannot declare a retention
+      if (content !== undefined && !content.includes("garbageCollection")) {
+        return;
+      }
+      const id = content?.match(WORKFLOW_ID_LINE)?.[1]?.toLowerCase();
+      unreadable.push(id === undefined ? { path } : { path, id });
+    });
+    return { workflows, unreadable };
+  }
+
   async findAllListings(): Promise<WorkflowListing[]> {
     return (await this.scanListings()).map((l) => l.listing);
   }
@@ -374,6 +392,7 @@ export class YamlWorkflowRepository implements WorkflowRepository {
 
   private async readAll(
     mayMatch?: (content: string) => boolean,
+    onUnreadable?: (path: string, content: string | undefined) => void,
   ): Promise<Workflow[]> {
     const dir = this.getWorkflowsDir();
     const workflows: Workflow[] = [];
@@ -382,8 +401,9 @@ export class YamlWorkflowRepository implements WorkflowRepository {
       for (const entry of await readDirSorted(dir)) {
         if (entry.isFile && isPrimaryWorkflowFileName(entry.name)) {
           const path = join(dir, entry.name);
+          let content: string | undefined;
           try {
-            const content = await Deno.readTextFile(path);
+            content = await Deno.readTextFile(path);
             if (mayMatch && !mayMatch(content)) continue;
             const data = parseYaml(content) as WorkflowData | null;
             if (!data) continue;
@@ -392,6 +412,7 @@ export class YamlWorkflowRepository implements WorkflowRepository {
             workflows.push(workflow);
           } catch (error) {
             this.skipUnreadable(path, error);
+            onUnreadable?.(path, content);
           }
         }
       }

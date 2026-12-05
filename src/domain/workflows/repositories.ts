@@ -25,6 +25,12 @@ import type { WorkflowRun } from "./workflow_run.ts";
 import type { RunWriteFence } from "./run_write_fence.ts";
 import type { StepStart } from "./step_start.ts";
 
+export interface OwnedWorkflowScan {
+  workflows: Workflow[];
+  /** id is what the file's text names, when it names one */
+  unreadable: { path: string; id?: string }[];
+}
+
 export interface WorkflowRepository {
   findById(id: WorkflowId): Promise<Workflow | null>;
 
@@ -39,6 +45,15 @@ export interface WorkflowRepository {
   findAllById?(id: WorkflowId): Promise<Workflow[]>;
 
   findAllListings?(): Promise<WorkflowListing[]>;
+
+  /**
+   * the repository's own workflows, without those pulled extensions supply, and
+   * each unreadable file that may declare a garbageCollection; absent, findAll
+   * returns only the repository's own and none was passed over
+   */
+  scanOwned?(): Promise<OwnedWorkflowScan>;
+
+  findOwnedByName?(name: string): Promise<Workflow | null>;
 
   getWritePath?(workflow: Workflow): string;
 
@@ -136,10 +151,19 @@ export interface WorkflowRunRepository {
 
   deleteAllByWorkflowId(workflowId: WorkflowId): Promise<number>;
 
-  /** running and suspended runs are never deleted regardless of age */
+  /**
+   * running and suspended runs are never deleted regardless of age; cutoffFor
+   * replaces cutoff for each workflow, and undefined from it keeps that
+   * workflow's runs
+   */
   deleteOlderThan(
     cutoff: Date,
-    options?: { dryRun?: boolean; limit?: number },
+    options?: {
+      dryRun?: boolean;
+      limit?: number;
+      cutoffFor?: (workflowId: WorkflowId) => Date | undefined;
+      workflowIds?: ReadonlySet<string>;
+    },
   ): Promise<
     {
       deleted: number;

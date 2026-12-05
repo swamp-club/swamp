@@ -245,3 +245,58 @@ Deno.test("workflowGet: a workflow without guidance has no guidance key", async 
   >;
   assertEquals("guidance" in completed.data, false);
 });
+
+Deno.test("workflowGet: carries the workflow's effective run retention when it can be read", async () => {
+  const deps: WorkflowGetDeps = {
+    ...makeDeps({ workflow: testWorkflow }),
+    runRetention: () =>
+      Promise.resolve({ duration: "14d", source: "workflow", enforced: true }),
+  };
+  const events = await collect<WorkflowGetEvent>(
+    workflowGet(createLibSwampContext(), deps, "my-workflow", {
+      withRunRetention: true,
+    }),
+  );
+  const done = events[1] as Extract<WorkflowGetEvent, { kind: "completed" }>;
+  assertEquals(done.data.runRetention, {
+    duration: "14d",
+    source: "workflow",
+    enforced: true,
+  });
+});
+
+Deno.test("workflowGet: a run retention it cannot read is left out, never failing the get", async () => {
+  const deps: WorkflowGetDeps = {
+    ...makeDeps({ workflow: testWorkflow }),
+    runRetention: () => Promise.reject(new Error("unreadable .swamp.yaml")),
+  };
+  const events = await collect<WorkflowGetEvent>(
+    workflowGet(createLibSwampContext(), deps, "my-workflow", {
+      withRunRetention: true,
+    }),
+  );
+  const done = events[1] as Extract<WorkflowGetEvent, { kind: "completed" }>;
+  assertEquals(done.kind, "completed");
+  assertEquals("runRetention" in done.data, false);
+});
+
+Deno.test("workflowGet: leaves the run retention out unless asked, so get output can be edited and sent back", async () => {
+  let asked = false;
+  const deps: WorkflowGetDeps = {
+    ...makeDeps({ workflow: testWorkflow }),
+    runRetention: () => {
+      asked = true;
+      return Promise.resolve({
+        duration: "14d",
+        source: "workflow",
+        enforced: true,
+      });
+    },
+  };
+  const events = await collect<WorkflowGetEvent>(
+    workflowGet(createLibSwampContext(), deps, "my-workflow"),
+  );
+  const done = events[1] as Extract<WorkflowGetEvent, { kind: "completed" }>;
+  assertEquals("runRetention" in done.data, false);
+  assertEquals(asked, false);
+});

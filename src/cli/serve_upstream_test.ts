@@ -26,6 +26,7 @@ import {
 import { join } from "@std/path";
 import {
   resolveServeUpstream,
+  serveUpstreamAddress,
   serveUpstreamAppliesTo,
   serveUpstreamRunsLocally,
 } from "./serve_upstream.ts";
@@ -81,6 +82,99 @@ async function writeTokenFile(dir: string, token: string): Promise<string> {
   await Deno.writeTextFile(path, `${token}\n`);
   return path;
 }
+
+Deno.test("serveUpstreamAddress: decides from the engine, the command and the address, the environment first", async () => {
+  await withTemp(async (dir) => {
+    const env = {
+      ...UNSET_ENV,
+      SWAMP_SERVER_TOKEN_FILE: join(dir, "absent-token"),
+      SWAMP_CONFIG_DIR: join(dir, "absent-config"),
+    };
+    await withMockedEnv(env, () => {
+      const marker = "http://marker.test:9090";
+      assertEquals(
+        serveUpstreamAddress({
+          engine: "v2",
+          commandPath: ["extension", "pull"],
+          markerServerAddress: marker,
+        }),
+        undefined,
+      );
+      assertEquals(
+        serveUpstreamAddress({
+          engine: "v3",
+          commandPath: ["serve"],
+          markerServerAddress: marker,
+        }),
+        undefined,
+      );
+      assertEquals(
+        serveUpstreamAddress({
+          engine: "v3",
+          commandPath: ["extension", "pull"],
+          markerServerAddress: marker,
+        })?.serverUrl,
+        marker,
+      );
+      return Promise.resolve();
+    });
+    await withMockedEnv(
+      { ...env, SWAMP_SERVE_URL: "http://env.test:9090" },
+      () => {
+        assertEquals(
+          serveUpstreamAddress({
+            engine: "v3",
+            commandPath: ["extension", "pull"],
+            markerServerAddress: "http://marker.test:9090",
+          })?.serverUrl,
+          "http://env.test:9090",
+        );
+        return Promise.resolve();
+      },
+    );
+  });
+});
+
+Deno.test("serveUpstreamAddress: a marker-only command ignores the environment's serve", async () => {
+  await withMockedEnv(
+    { ...UNSET_ENV, SWAMP_SERVE_URL: "http://env.test:9090" },
+    () => {
+      const commandPath = ["workspace", "promote"];
+      assertEquals(
+        serveUpstreamAddress({ engine: "v3", commandPath }),
+        undefined,
+      );
+      assertEquals(
+        serveUpstreamAddress({
+          engine: "v3",
+          commandPath,
+          markerServerAddress: "http://marker.test:9090",
+        })?.serverUrl,
+        "http://marker.test:9090",
+      );
+      return Promise.resolve();
+    },
+  );
+});
+
+Deno.test("serveUpstreamAddress: an invalid address is refused without echoing it", () => {
+  resetMarkerServerAddress();
+  return withMockedEnv(UNSET_ENV, () => {
+    let caught: unknown;
+    try {
+      serveUpstreamAddress({
+        engine: "v3",
+        commandPath: ["workspace", "promote"],
+        markerServerAddress: "ftp://secret-host.test",
+      });
+    } catch (error) {
+      caught = error;
+    }
+    assert(caught instanceof Error);
+    assert(!caught.message.includes("secret-host"), caught.message);
+    return Promise.resolve();
+  });
+});
 
 Deno.test("resolveServeUpstream: no serve address gives no upstream", async () => {
   resetMarkerServerAddress();

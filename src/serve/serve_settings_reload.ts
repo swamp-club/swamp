@@ -85,6 +85,11 @@ export const SETTING_CATALOGUE = {
     "advertise-address",
     `${NEW_PROCESS}: peers learned it at startup`,
   ),
+  allowCleartextAdvertise: restart(
+    "allow-cleartext-advertise",
+    "allow-cleartext-advertise",
+    `${NEW_PROCESS}: it is checked at startup`,
+  ),
   authMode: restart(
     "auth.mode",
     "auth-mode",

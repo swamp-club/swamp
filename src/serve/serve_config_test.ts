@@ -3975,3 +3975,45 @@ Deno.test("mergeServeOptions: trusted-proxy-hops defaults to 1, takes the file's
     3,
   );
 });
+
+Deno.test("loadServeConfig: allow-cleartext-advertise must be a boolean", () => {
+  withTempDir((dir) => {
+    writeConfig(dir, { "allow-cleartext-advertise": "yes" });
+    assertThrows(
+      () => loadServeConfig(undefined, dir),
+      Error,
+      "Invalid allow-cleartext-advertise",
+    );
+  });
+  withTempDir((dir) => {
+    writeConfig(dir, { "allow-cleartext-advertise": true });
+    assertEquals(
+      loadServeConfig(undefined, dir)?.["allow-cleartext-advertise"],
+      true,
+    );
+  });
+});
+
+Deno.test("mergeServeOptions: allow-cleartext-advertise defaults to false, takes the file's value, and an explicit flag wins", () => {
+  const envLookup = () => undefined;
+  assertEquals(
+    mergeServeOptions(null, { port: 9090 }, new Set(), envLookup)
+      .allowCleartextAdvertise,
+    false,
+  );
+  const config: ServeConfigFile = { "allow-cleartext-advertise": true };
+  assertEquals(
+    mergeServeOptions(config, { port: 9090 }, new Set(), envLookup)
+      .allowCleartextAdvertise,
+    true,
+  );
+  assertEquals(
+    mergeServeOptions(
+      config,
+      { port: 9090, allowCleartextAdvertise: false },
+      new Set(["allow-cleartext-advertise"]),
+      envLookup,
+    ).allowCleartextAdvertise,
+    false,
+  );
+});

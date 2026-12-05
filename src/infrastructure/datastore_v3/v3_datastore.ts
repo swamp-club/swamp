@@ -101,6 +101,7 @@ import {
   type HistoryCompactionRun,
   notDueRun,
   retentionOf,
+  withheldDue,
 } from "../../domain/datastore_v3/compaction_policy.ts";
 import type { WorkflowRunRepository } from "../../domain/workflows/repositories.ts";
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
@@ -505,6 +506,11 @@ export interface OpenV3DatastoreOptions {
    * that does not replicate, whose landed commits are already durable
    */
   readonly replicatedMark?: () => number | undefined;
+  /**
+   * syncs the replica and publishes what it confirmed; a compaction the
+   * replicated cursor holds back from a due run asks once before it waits
+   */
+  readonly confirmReplicated?: (signal: AbortSignal) => Promise<boolean>;
   /**
    * a serve follower's copy: another node's sidecar replicates the lineage, so
    * the copy keeps SQLite's auto-checkpoint until this node starts one
@@ -1958,25 +1964,84 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
       : section(() => compactHeld(signal, now, before, onBatch));
   };
 
+  // a CLI process publishes at its closing sync, after the closing compaction,
+  // so a mark this process never published would otherwise hold every run
+  const confirmWithheld = async (
+    signal: AbortSignal,
+    now: Date,
+    before?: Date,
+  ): Promise<string> => {
+    if (options.confirmReplicated === undefined) {
+      return "the replica has not confirmed further";
+    }
+    const policy = DEFAULT_COMPACTION_POLICY;
+    const candidate = await commitStore.compactionStatus(
+      retentionOf(policy, now, before, options.replicatedMark?.()),
+    );
+    if (!withheldDue(candidate, policy, before)) {
+      return "the replica has not confirmed further";
+    }
+    try {
+      return await options.confirmReplicated(signal)
+        ? "the replica has not confirmed further"
+        : "no replication is held to confirm it";
+    } catch (error) {
+      if (signal.aborted) throw error;
+      return `confirming the replica failed: ${
+        error instanceof Error ? error.message : String(error)
+      }`;
+    }
+  };
+  // said at info once per mark and reason, so an interval's repeats stay quiet
+  let heldSaid: string | undefined;
+
   const compactHeld = async (
     signal: AbortSignal,
     now: Date,
     before?: Date,
     onBatch?: (totals: CompactionProgress) => void,
   ): Promise<HistoryCompactionRun> => {
+    const holdReason = await confirmWithheld(signal, now, before);
     const policy = DEFAULT_COMPACTION_POLICY;
+    // read once: the mark only grows, so a run folding toward it stays safe
+    const replicated = options.replicatedMark?.();
     const candidate = await commitStore.compactionStatus(
-      retentionOf(policy, now, before),
+      retentionOf(policy, now, before, replicated),
     );
     const through = compactionTarget(candidate, policy, before);
+    if (withheldDue(candidate, policy, before)) {
+      const head = commitStore.highWaterMark().cursor;
+      const said = `${replicated}\0${holdReason}`;
+      if (said !== heldSaid) {
+        heldSaid = said;
+        logger
+          .info`Compacting the v3 datastore at ${options.datastorePath} is held at the replicated cursor ${replicated} (head ${head}) because ${holdReason}; the rest folds once the replica confirms it`;
+      } else {
+        logger
+          .debug`Compacting the v3 datastore at ${options.datastorePath} is still held at the replicated cursor ${replicated} (head ${head}) because ${holdReason}`;
+      }
+    } else {
+      heldSaid = undefined;
+    }
     if (through === undefined) return notDueRun(candidate, policy, before);
     const fence = options.writerFence?.();
     return await withSpan("swamp.datastore.v3.compact", {}, async (span) => {
+      let longestBatchMs = 0;
+      let rebuilds = 0;
       const report = await commitStore.compactHistory(through, {
         signal,
         clock,
         ...(fence !== undefined ? { fence } : {}),
-        ...(onBatch !== undefined ? { onBatch } : {}),
+        onBatch: (totals) => {
+          if (totals.lastBatch !== undefined) {
+            longestBatchMs = Math.max(
+              longestBatchMs,
+              totals.lastBatch.durationMs,
+            );
+            rebuilds += totals.lastBatch.rebuilds;
+          }
+          onBatch?.(totals);
+        },
         // No retry, from a unit or the outbox, is older than the bound.
         pruneTxnsBefore: new Date(now.getTime() - COMPACTED_TXN_RETENTION_MS),
         pruneRemovedBefore: new Date(now.getTime() - policy.retainMs),
@@ -1987,6 +2052,11 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
         report.partitions ?? 0,
       );
       span.setAttribute("swamp.datastore.v3.compact.batches", report.batches);
+      span.setAttribute(
+        "swamp.datastore.v3.compact.longest_batch_ms",
+        Math.round(longestBatchMs),
+      );
+      span.setAttribute("swamp.datastore.v3.compact.rebuilds", rebuilds);
       return { due: true, report };
     });
   };

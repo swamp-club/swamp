@@ -48,6 +48,7 @@ function service(
     watermarks?: ControlPlaneRetentionWatermarkRepository;
     instanceId?: string;
     runPass?: (control: RetentionPassControl) => Promise<RetentionPassResult>;
+    hasRunOverrides?: () => Promise<boolean>;
   } = {},
 ): RetentionGcService {
   const passes = options.passes ?? [];
@@ -57,6 +58,9 @@ function service(
     mutex: options.mutex ?? new GcMutex(),
     watermarks: options.watermarks,
     readPolicy: () => Promise.resolve(RetentionPolicy.fromConfig(config)),
+    ...(options.hasRunOverrides
+      ? { hasRunOverrides: options.hasRunOverrides }
+      : {}),
     runPass: (_policy, control) => {
       passes.push(passes.length);
       return options.runPass?.(control) ?? Promise.resolve(passResult());
@@ -241,4 +245,34 @@ Deno.test("RetentionGcService.dispose: aborts the signal a running pass was hand
   await svc.dispose();
   assertEquals(given?.aborted, true);
   assertEquals((await pass)?.complete, true);
+});
+
+Deno.test("RetentionGcService.runOnce: a workflow's own retention adds the runs kind only with automatic on", async () => {
+  const kinds: (readonly string[])[] = [];
+  const record = (control: RetentionPassControl) => {
+    kinds.push(control.kinds);
+    return Promise.resolve(passResult());
+  };
+  const overrides = () => Promise.resolve(true);
+  await service({ automatic: true, versionLimits: false }, {
+    runPass: record,
+    hasRunOverrides: overrides,
+  }).runOnce();
+  await service({ retention: "30d", versionLimits: false }, {
+    runPass: record,
+    hasRunOverrides: overrides,
+  }).runOnce();
+  assertEquals(kinds, [["workflowRuns"]]);
+});
+
+Deno.test("RetentionGcService.runOnce: overrides it cannot read add no runs kind", async () => {
+  const passes: number[] = [];
+  assertEquals(
+    await service({ automatic: true, versionLimits: false }, {
+      passes,
+      hasRunOverrides: () => Promise.reject(new Error("unreadable workflows")),
+    }).runOnce(),
+    undefined,
+  );
+  assertEquals(passes, []);
 });

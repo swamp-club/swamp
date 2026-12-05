@@ -690,3 +690,74 @@ Deno.test("gcAll: passes the snapshot retention to the snapshot pass, and a dry 
   assertEquals(result.snapshotBytesReclaimed, 100);
   assertEquals(snapshotRepo.deletedRunIds, []);
 });
+
+Deno.test("gcAll: a workflow scope passes through, leaves outputs and orphaned snapshots, and takes the collected runs' snapshots", async () => {
+  const workflowRunRepo = createMockWorkflowRunRepo({
+    deleted: 1,
+    bytesReclaimed: 10,
+    deletedRunIds: ["collected"],
+  });
+  let passedScope: ReadonlySet<string> | undefined;
+  const deleteOlderThan = workflowRunRepo.deleteOlderThan;
+  workflowRunRepo.deleteOlderThan = (cutoff, options) => {
+    passedScope = options?.workflowIds;
+    return deleteOlderThan(cutoff, options);
+  };
+  const outputRepo = createMockOutputRepo({ deleted: 9, bytesReclaimed: 9 });
+  const old = new Date(Date.now() - 365 * 24 * 60 * 60 * 1000);
+  const snapshots = createMockSnapshotRepo([
+    { runId: "collected", modifiedAt: old, sizeBytes: 4 },
+    { runId: "orphan", modifiedAt: old, sizeBytes: 8 },
+  ]);
+  const service = new DefaultRunLifecycleService(
+    workflowRunRepo,
+    outputRepo,
+    snapshots,
+    () => Promise.resolve(new Set()),
+  );
+  const scope = new Set(["wf-a"]);
+
+  const result = await service.gcAll({
+    workflowRunRetentionDays: 14,
+    outputRetentionDays: 14,
+    dryRun: false,
+    scope: { workflowIds: scope },
+  });
+
+  assertEquals(passedScope, scope);
+  assertEquals(result.outputsDeleted, 0);
+  assertEquals(outputRepo.lastDryRun, undefined);
+  assertEquals(result.snapshotsDeleted, 1);
+  assertEquals(snapshots.deletedRunIds, ["collected"]);
+});
+
+Deno.test("gcAll: a workflow scope removes its runs' wait records but sweeps no other workflow's orphans", async () => {
+  const calls: { ids: readonly string[]; sweepOrphans?: boolean }[] = [];
+  const service = new DefaultRunLifecycleService(
+    createMockWorkflowRunRepo({
+      deleted: 1,
+      bytesReclaimed: 1,
+      deletedRunIds: ["collected"],
+    }),
+    createMockOutputRepo(),
+    createMockSnapshotRepo(),
+    () => Promise.resolve(new Set()),
+    (ids, options) => {
+      calls.push({ ids, sweepOrphans: options?.sweepOrphans });
+      return Promise.resolve();
+    },
+  );
+  const base = {
+    workflowRunRetentionDays: 14,
+    outputRetentionDays: 14,
+    dryRun: false,
+  };
+
+  await service.gcAll({ ...base, scope: { workflowIds: new Set(["wf-a"]) } });
+  await service.gcAll(base);
+
+  assertEquals(calls, [
+    { ids: ["collected"], sweepOrphans: false },
+    { ids: ["collected"], sweepOrphans: true },
+  ]);
+});

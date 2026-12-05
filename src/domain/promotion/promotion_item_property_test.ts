@@ -25,6 +25,7 @@ import {
   PromotionItem,
   promotionItemKey,
 } from "./promotion_item.ts";
+import { arbStorableJson, storableKey } from "./promotion_test_helpers.ts";
 
 const NO_TARGETS = { behaviors: [], workflows: [] };
 
@@ -36,14 +37,14 @@ const arbBehavior = fc.record({
   version: fc.integer({ min: 1, max: 1000 }),
   typeVersion: fc.option(fc.constantFrom("2026.01.02.1"), { nil: undefined }),
   description: fc.option(fc.string(), { nil: undefined }),
-  globalArguments: fc.record({ value: fc.jsonValue() }),
+  globalArguments: fc.record({ value: arbStorableJson() }),
 }).map((data) => PromotionItem.behavior("command/shell", data));
 
 const arbWorkflow = fc.record({
   id: fc.uuid({ version: 4 }),
   name: arbName,
   behavior: arbName,
-  input: fc.jsonValue(),
+  input: arbStorableJson(),
 }).map(({ id, name, behavior, input }) => {
   const result = PromotionItem.workflow({
     id,
@@ -164,10 +165,10 @@ const arbText = fc.oneof(
 const arbSentValue = fc.letrec((tie) => ({
   value: fc.oneof(
     { depthSize: "small" },
-    fc.jsonValue(),
+    arbStorableJson(),
     arbText,
     fc.array(tie("value")),
-    fc.dictionary(arbText, tie("value")),
+    fc.dictionary(arbText.map(storableKey), tie("value")),
   ),
 })).value;
 

@@ -60,6 +60,7 @@ import {
   requestServerParts,
   requestServerResponse,
   requireGateAttemptCheck,
+  requireRunGcWorkflowScope,
   resetEnvCaCertsForTesting,
   resetImplicitServeRouting,
   resetMarkerServerAddress,
@@ -6002,6 +6003,50 @@ Deno.test("workspaceSignInGap: names why no credential can sign in to a workspac
       await Deno.remove(configDir, { recursive: true }).catch(() => {});
     } else {
       await Deno.remove(configDir, { recursive: true });
+    }
+  }
+});
+
+Deno.test("requireRunGcWorkflowScope: refuses a serve that would collect every workflow, and passes one that scopes", async () => {
+  for (
+    const [capabilities, refused] of [
+      [["gate-attempt"], true],
+      [undefined, true],
+      [["run-gc-workflow"], false],
+    ] as const
+  ) {
+    const server = Deno.serve(
+      { port: 0, hostname: "127.0.0.1", onListen: () => {} },
+      (req) => {
+        const { socket, response } = Deno.upgradeWebSocket(req);
+        socket.onmessage = (event) => {
+          const { id, payload } = JSON.parse(event.data as string);
+          assertEquals(payload, { leader: true });
+          socket.send(JSON.stringify({
+            type: "server.version",
+            id,
+            payload: {
+              version: "1",
+              ...(capabilities ? { capabilities } : {}),
+            },
+          }));
+        };
+        return response;
+      },
+    );
+    try {
+      const target = { server: `ws://127.0.0.1:${server.addr.port}` };
+      if (refused) {
+        await assertRejects(
+          () => requireRunGcWorkflowScope(target),
+          UserError,
+          "would collect every workflow's runs",
+        );
+      } else {
+        await requireRunGcWorkflowScope(target);
+      }
+    } finally {
+      await server.shutdown();
     }
   }
 });

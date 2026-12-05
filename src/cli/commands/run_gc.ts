@@ -27,7 +27,10 @@ import {
   type RunGcData,
   runGcInputFromPolicy,
   runGcPreview,
+  runGcWorkflowNotFoundMessage,
 } from "../../libswamp/data/run_gc.ts";
+import { findWorkflowByIdOrName } from "../../domain/workflows/workflow_lookup.ts";
+import { UserError } from "../../domain/errors.ts";
 import { parseDuration } from "../../libswamp/data/search.ts";
 import {
   createRunGcRenderer,
@@ -48,6 +51,7 @@ import { runInCoordinatorRoot } from "../coordinator_root.ts";
 import { promptConfirmation } from "../prompt_helpers.ts";
 import {
   requestServerResponse,
+  requireRunGcWorkflowScope,
   resolveServerTokenFromOptions,
   resolveServeUrl,
   withRemoteOptions,
@@ -68,6 +72,10 @@ export const runGcCommand = withRemoteOptions(
     .example("Run GC with default 30-day retention", "swamp run gc --force")
     .example("Delete runs older than 7 days", "swamp run gc --older-than 7d")
     .example(
+      "Preview one workflow's runs past its retention",
+      "swamp run gc --workflow ups-reconcile --dry-run",
+    )
+    .example(
       "Run non-interactively in JSON mode (no prompt, structured output)",
       "swamp run gc --json --older-than 14d",
     )
@@ -80,7 +88,11 @@ export const runGcCommand = withRemoteOptions(
     .option("-f, --force", "Skip confirmation prompt (alias for --yes)")
     .option(
       "--older-than <duration:string>",
-      `Retention period for runs and outputs. Units: m=minutes, h=hours, d=days, w=weeks, mo=months, y=years (e.g. 7d, 2w, 1mo). Overrides .swamp.yaml garbageCollection except autoDefinitions, which only .swamp.yaml sets; default: ${DEFAULT_WORKFLOW_RUN_RETENTION_DAYS}d`,
+      `Retention period for runs and outputs. Units: m=minutes, h=hours, d=days, w=weeks, mo=months, y=years (e.g. 7d, 2w, 1mo). Overrides .swamp.yaml garbageCollection and each workflow's own garbageCollection, except autoDefinitions, which only .swamp.yaml sets; default: ${DEFAULT_WORKFLOW_RUN_RETENTION_DAYS}d`,
+    )
+    .option(
+      "--workflow <workflow:string>",
+      "Collect only this workflow's runs, run logs, snapshots and wait records (name or ID); outputs and auto-definitions are left alone",
     ),
 ).action(async function (options: AnyOptions) {
   const cliCtx = createContext(options as GlobalOptions, ["run", "gc"]);
@@ -95,14 +107,21 @@ export const runGcCommand = withRemoteOptions(
       server,
       options,
     );
+    const workflow = options.workflow as string | undefined;
+    if (workflow !== undefined) {
+      await requireRunGcWorkflowScope({ server, token });
+    }
     const response = await requestServerResponse<RunGcResponse>(
       { server, token },
       {
         type: "run.gc",
-        payload: retentionDays === undefined ? { dryRun: !!options.dryRun } : {
+        payload: {
           dryRun: !!options.dryRun,
-          workflowRunRetentionDays: retentionDays,
-          outputRetentionDays: retentionDays,
+          ...(retentionDays === undefined ? {} : {
+            workflowRunRetentionDays: retentionDays,
+            outputRetentionDays: retentionDays,
+          }),
+          ...(workflow === undefined ? {} : { workflow }),
         },
       },
       RunGcReplySchema,
@@ -134,13 +153,29 @@ export const runGcCommand = withRemoteOptions(
       repoContext.signalWaits,
       repoContext.continuationClaims?.store,
       autoDefinitionRetentionSourcesOf(repoContext),
+      repoContext.workflowRepo,
     );
 
-    const gcInput = runGcInputFromPolicy(
-      !!options.dryRun,
-      marker?.garbageCollection,
-      retentionDays,
-    );
+    const workflowArg = options.workflow as string | undefined;
+    const workflow = workflowArg === undefined
+      ? undefined
+      : await findWorkflowByIdOrName(repoContext.workflowRepo, workflowArg);
+    if (workflowArg !== undefined && !workflow) {
+      throw new UserError(
+        runGcWorkflowNotFoundMessage(workflowArg),
+        "workflow_not_found",
+      );
+    }
+    const gcInput = {
+      ...runGcInputFromPolicy(
+        !!options.dryRun,
+        marker?.garbageCollection,
+        retentionDays,
+      ),
+      ...(workflow
+        ? { workflow: { id: workflow.id, name: workflow.name } }
+        : {}),
+    };
 
     if (
       cliCtx.outputMode === "log" && !options.yes && !options.force &&
@@ -179,9 +214,10 @@ export const runGcCommand = withRemoteOptions(
  * renderer never prints undefined or NaN.
  */
 export function runGcDataFromServer(data: Record<string, unknown>): RunGcData {
-  const result = data as unknown as RunGcData;
+  const { workflow, ...result } = data as unknown as RunGcData;
   return {
     ...result,
+    ...(typeof workflow === "string" ? { workflow } : {}),
     evaluatedSnapshotsDeleted: result.evaluatedSnapshotsDeleted ?? 0,
     evaluatedSnapshotBytesReclaimed: result.evaluatedSnapshotBytesReclaimed ??
       0,

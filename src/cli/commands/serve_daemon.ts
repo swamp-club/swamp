@@ -40,6 +40,7 @@ import { requireAuthenticated, requireScope } from "../auth_context.ts";
 import {
   ADDRESS_DESCRIPTION,
   ADVERTISE_ADDRESS_DESCRIPTION,
+  ALLOW_CLEARTEXT_ADVERTISE_DESCRIPTION,
   CLUB_API_KEY_FILE_DESCRIPTION,
   DISPATCH_ENV_ALLOW_HELP,
   RESERVED_WORKER_LABELS_HELP,
@@ -87,6 +88,7 @@ const daemonEnableCommand = new Command()
     ADDRESS_DESCRIPTION,
   )
   .option("--advertise-address <url:string>", ADVERTISE_ADDRESS_DESCRIPTION)
+  .option("--allow-cleartext-advertise", ALLOW_CLEARTEXT_ADVERTISE_DESCRIPTION)
   .option("--ca-cert <path:string>", SERVE_CA_CERT_DESCRIPTION)
   .option("--no-schedule", "Disable scheduled workflow execution")
   .option(

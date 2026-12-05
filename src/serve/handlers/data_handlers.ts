@@ -50,6 +50,7 @@ import {
   type RunGcGarbageCollectionPolicy,
   type RunGcInput,
   runGcRetentionFromPolicy,
+  runGcWorkflowNotFoundMessage,
 } from "../../libswamp/data/run_gc.ts";
 import { serveAutoDefinitionRetentionSources } from "../deps.ts";
 import {
@@ -129,7 +130,10 @@ import type {
   LatestWorkflowRunResolver,
   ModelReferenceResolver,
 } from "../../domain/data/data_query_service.ts";
-import { latestRunForWorkflow } from "../../domain/workflows/workflow_lookup.ts";
+import {
+  findWorkflowByIdOrName,
+  latestRunForWorkflow,
+} from "../../domain/workflows/workflow_lookup.ts";
 import { UserError } from "../../domain/errors.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
 import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_marker_repository.ts";
@@ -156,6 +160,9 @@ export function resolveRunGcInput(
   return {
     dryRun: payload?.dryRun ?? false,
     workflowRunRetentionDays,
+    ...(payload?.workflowRunRetentionDays === undefined
+      ? {}
+      : { oneOffRetention: true }),
     outputRetentionDays: payload?.outputRetentionDays ??
       configuredRetention.outputRetentionDays ?? DEFAULT_OUTPUT_RETENTION_DAYS,
     ...(evaluatedSnapshotRetentionDays === undefined
@@ -1588,15 +1595,34 @@ export async function handleRunGc(
             ctx.repoContext,
             ctx.datastoreConfig,
           ),
+          ctx.repoContext.workflowRepo,
         );
 
         const marker = await new RepoMarkerRepository().read(
           RepoPath.create(ctx.repoDir),
         );
-        const gcInput = resolveRunGcInput(
-          payload,
-          marker?.garbageCollection,
-        );
+        // resolved once: the ID found here is the one collected and reported
+        const workflow = payload?.workflow === undefined
+          ? undefined
+          : await findWorkflowByIdOrName(
+            ctx.repoContext.workflowRepo,
+            payload.workflow,
+          );
+        if (payload?.workflow !== undefined && !workflow) {
+          sendError(
+            socket,
+            requestId,
+            "run_gc_failed",
+            runGcWorkflowNotFoundMessage(payload.workflow),
+          );
+          return;
+        }
+        const gcInput = {
+          ...resolveRunGcInput(payload, marker?.garbageCollection),
+          ...(workflow
+            ? { workflow: { id: workflow.id, name: workflow.name } }
+            : {}),
+        };
 
         let result: Record<string, unknown> | undefined;
         await consumeStream(

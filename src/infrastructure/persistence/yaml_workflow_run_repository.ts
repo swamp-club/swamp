@@ -257,6 +257,29 @@ function workflowOfRunsDir(runsDir: string): Record<string, string> {
   return { "workflow.id": basename(runsDir) };
 }
 
+type DeleteOlderThanOptions = NonNullable<
+  Parameters<WorkflowRunRepository["deleteOlderThan"]>[1]
+>;
+
+/** a workflow outside the scope, or with no cutoff, is left alone */
+function directoryCutoff(
+  cutoffMs: number,
+  options: DeleteOlderThanOptions | undefined,
+): (workflowId: string) => number | undefined {
+  const scope = options?.workflowIds === undefined
+    ? undefined
+    : new Set([...options.workflowIds].map((id) => id.toLowerCase()));
+  return (workflowId) => {
+    if (scope !== undefined && !scope.has(workflowId.toLowerCase())) {
+      return undefined;
+    }
+    const ms = options?.cutoffFor === undefined
+      ? cutoffMs
+      : options.cutoffFor(workflowId as WorkflowId)?.getTime();
+    return ms !== undefined && Number.isFinite(ms) ? ms : undefined;
+  };
+}
+
 export class YamlWorkflowRunRepository implements WorkflowRunRepository {
   private readonly baseDir: string;
 
@@ -1511,7 +1534,7 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
 
   async deleteOlderThan(
     cutoff: Date,
-    options?: { dryRun?: boolean; limit?: number },
+    options?: DeleteOlderThanOptions,
   ): Promise<
     {
       deleted: number;
@@ -1567,9 +1590,10 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
       return false;
     };
     const cutoffMs = cutoff.getTime();
+    const dirCutoff = directoryCutoff(cutoffMs, options);
     // An unrepresentable cutoff (a retention too long for a date) is NaN,
     // against which every age check fails: delete nothing rather than all.
-    if (!Number.isFinite(cutoffMs)) {
+    if (options?.cutoffFor === undefined && !Number.isFinite(cutoffMs)) {
       return { deleted: 0, bytesReclaimed: 0, deletedRunIds: [], more: false };
     }
     let deleted = 0;
@@ -1610,6 +1634,8 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
       scan: for (const entry of await listDirEntries(this.baseDir)) {
         if (!entry.isDirectory) continue;
         const workflowId = entry.name as WorkflowId;
+        const dirCutoffMs = dirCutoff(workflowId);
+        if (dirCutoffMs === undefined) continue;
         const dir = this.getRunsDir(workflowId);
 
         try {
@@ -1626,7 +1652,7 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
             try {
               const stat = await Deno.stat(yamlPath);
               const mtimeMs = stat.mtime?.getTime();
-              if (mtimeMs !== undefined && mtimeMs >= cutoffMs) continue;
+              if (mtimeMs !== undefined && mtimeMs >= dirCutoffMs) continue;
 
               const content = await Deno.readTextFile(yamlPath);
               const data = parseYaml(content) as WorkflowRunData | null;
@@ -1682,7 +1708,7 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
               const timestamp = completedAt ?? startedAt;
               if (
                 timestamp === undefined || Number.isNaN(timestamp) ||
-                timestamp >= cutoffMs
+                timestamp >= dirCutoffMs
               ) continue;
               // Read a parent only for a child old enough to collect.
               if (await keepForParent(data)) continue;
@@ -1747,7 +1773,7 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
     // this batch deleted are already removed with them.
     if (!more) {
       bytesReclaimed += await this.sweepOrphanLogs(
-        cutoffMs,
+        dirCutoff,
         options?.dryRun ?? false,
         localLogDirs,
       );
@@ -1813,15 +1839,18 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
    * checked keeps its log
    */
   private async sweepOrphanLogs(
-    cutoffMs: number,
+    dirCutoff: (workflowId: string) => number | undefined,
     dryRun: boolean,
     localLogDirs: Map<string, string>,
   ): Promise<number> {
     const localRoot = this.getLocalRunsDir();
-    const thresholdMs = Math.min(cutoffMs, Date.now() - ORPHAN_LOG_MIN_AGE_MS);
+    const minAgeMs = Date.now() - ORPHAN_LOG_MIN_AGE_MS;
     let bytes = 0;
     for (const entry of await listDirEntries(localRoot)) {
       if (!entry.isDirectory) continue;
+      const dirCutoffMs = dirCutoff(entry.name);
+      if (dirCutoffMs === undefined) continue;
+      const thresholdMs = Math.min(dirCutoffMs, minAgeMs);
       const localDir = join(localRoot, entry.name);
       const storeDir = join(this.baseDir, entry.name);
       for (const fileEntry of await listDirEntries(localDir)) {

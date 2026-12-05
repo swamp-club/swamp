@@ -1711,9 +1711,15 @@ export {
   type RunGcPreview,
   runGcPreview,
   runGcRetentionFromPolicy,
+  runGcWorkflowNotFoundMessage,
 } from "./data/run_gc.ts";
 
 export { type RepoRetentionDeps, runRepoRetention } from "./retention/run.ts";
+export {
+  effectiveRunRetentionOf,
+  loadRunRetentionOverrides,
+  mayDeclareRunOverrides,
+} from "./retention/run_overrides.ts";
 export {
   AUTO_DEFINITION_RETENTION_LOCK_WAIT_MS,
   type AutoDefinitionRetentionSources,

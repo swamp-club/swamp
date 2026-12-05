@@ -39,6 +39,8 @@ import {
   createAutoDefinitionReaper,
 } from "./auto_definitions.ts";
 
+import type { RunRetentionOverrides } from "../../domain/retention/run_retention.ts";
+
 const DAY_MS = 86_400_000;
 
 const OUTPUT_BATCH_MULTIPLIER = 10;
@@ -71,6 +73,8 @@ export interface RetentionCollectorSources {
   declaredLimitPassCap?: number;
   /** without it the autoDefinitions kind is left alone */
   autoDefinitions?: AutoDefinitionRetentionSources;
+  /** each workflow's own run retention; absent, every run has the repo's */
+  runOverrides?: RunRetentionOverrides;
   now?: () => number;
 }
 
@@ -120,8 +124,24 @@ export function createRetentionCollectors(
   return [
     {
       kind: "workflowRuns",
-      collectBatch: (cutoff, limit) =>
-        runs.gcWorkflowRunBatch({ cutoff, limit }),
+      collectBatch: (cutoff, limit) => {
+        const overrides = sources.runOverrides;
+        if (overrides === undefined || overrides.isEmpty) {
+          return runs.gcWorkflowRunBatch({ cutoff, limit });
+        }
+        // Without a repository run retention only overridden workflows have a
+        // cutoff; the cutoff given is then never applied.
+        const repoMs = policy.retentionMs("workflowRuns");
+        const at = now();
+        return runs.gcWorkflowRunBatch({
+          cutoff,
+          limit,
+          scope: {
+            cutoffFor: (workflowId) =>
+              overrides.cutoffFor(workflowId, at, repoMs),
+          },
+        });
+      },
     },
     {
       kind: "evaluatedSnapshots",

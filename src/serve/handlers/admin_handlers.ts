@@ -2063,6 +2063,7 @@ export async function handleDoctorDatastores(
             datastoreResolver: ctx.datastoreResolver,
             dataRepo: ctx.repoContext.unifiedDataRepo,
             watermarks: ctx.repoContext.retentionWatermarks,
+            workflowRepo: ctx.repoContext.workflowRepo,
           }),
           RetentionPolicy.fromConfig(
             (await new RepoMarkerRepository().read(RepoPath.create(repoDir)))

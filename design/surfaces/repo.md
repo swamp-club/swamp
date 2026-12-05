@@ -255,8 +255,17 @@ handles `.swamp/data/` (versioned data with lifetime/version policies).
   Measured on a filesystem datastore on macOS for swamp-club#3535: 220 old
   runs beside 20,000 kept ones take about 7 seconds; 98,000 runs and 137,000
   outputs take about 150 seconds.
+- **Per-workflow retention**: a workflow's own `garbageCollection` replaces
+  the run retention for its runs (see
+  [Run Retention](../primitives/workflows.md#run-retention)); `--older-than`
+  overrides it too.
+- **One workflow**: `--workflow <name|id>` collects only that workflow's
+  runs, their logs, snapshots and wait records, and leaves outputs,
+  auto-definitions and orphaned snapshots alone. A serve without the
+  `run-gc-workflow` capability would drop the scope, so `--server` refuses
+  to send it there.
 - **Flags**: `--dry-run`, `--force`, `--older-than <duration>` (uses
-  `parseDuration`; units m, h, d, w, mo, y).
+  `parseDuration`; units m, h, d, w, mo, y), `--workflow <name|id>`.
 - **Automatic**: with `garbageCollection.automatic: true` the same
   collectors run on their own; see [Retention](#retention).
 
@@ -295,7 +304,10 @@ garbageCollection:
   `data: 6m` keeps six minutes of data, not six months. Leave a key unset
   to keep that kind forever.
 - **Precedence** (`RetentionPolicy`, `src/domain/retention/`): a one-off
-  override (`--older-than`), then the kind's key, then `retention`. A kind
+  override (`--older-than`), then the kind's key, then `retention`. For
+  runs, a workflow's own `garbageCollection` comes before the kind's key; the
+  `workflowRuns` watermark then records each such workflow's cutoff
+  (`workflowCutoffs`) so its reaped-before hint and doctor's check use it. A kind
   with none of these is never reaped automatically; the manual commands keep
   their built-in defaults.
 - **Validation** (`checkRetentionConfig`): as before, `.swamp.yaml` is

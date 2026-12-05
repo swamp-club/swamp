@@ -1161,3 +1161,33 @@ Deno.test("YamlWorkflowRepository.findById reads an edited definition at once, a
     assertEquals((await repo.findById(workflow.id))!.description, "edited");
   });
 });
+
+Deno.test("YamlWorkflowRepository.scanOwned: names each unreadable file that may declare a retention, with the ID its text gives", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlWorkflowRepository(dir);
+    const good = createTestWorkflow("good");
+    await repo.save(good);
+    const workflowsDir = dirname(repo.getPath(good.id));
+    const brokenId = crypto.randomUUID().toUpperCase();
+    await Deno.writeTextFile(
+      join(workflowsDir, "workflow-broken.yaml"),
+      `id: ${brokenId}\nname: broken\ngarbageCollection: 365d\njobs: oops\n`,
+    );
+    await Deno.writeTextFile(
+      join(workflowsDir, "workflow-garbled.yaml"),
+      "{ not: [valid yaml, garbageCollection\n",
+    );
+    await Deno.writeTextFile(
+      join(workflowsDir, "workflow-unrelated.yaml"),
+      `id: ${crypto.randomUUID()}\nname: unrelated\njobs: oops\n`,
+    );
+
+    const scan = await repo.scanOwned();
+
+    assertEquals(scan.workflows.map((w) => w.name), ["good"]);
+    assertEquals(
+      scan.unreadable.map(({ id }) => id ?? null).sort(),
+      [brokenId.toLowerCase(), null].sort(),
+    );
+  });
+});

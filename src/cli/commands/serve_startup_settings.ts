@@ -57,7 +57,10 @@ import {
 import { SHUTDOWN_AFTER_DRAIN_MAX_MS } from "../../serve/shutdown_deadline.ts";
 import { LAUNCHD_MAX_EXIT_TIMEOUT_SECONDS } from "../../infrastructure/daemon/launchd_job.ts";
 import { DEFAULT_CONTINUATION_SWEEP_INTERVAL_MS } from "../../serve/continuation_sweep_service.ts";
-import { normalizeAdvertiseAddress } from "../../domain/datastore_v3/serve_leader.ts";
+import {
+  cleartextTeamRefusal,
+  normalizeAdvertiseAddress,
+} from "../../domain/datastore_v3/serve_leader.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -232,6 +235,9 @@ export function collectServeExtraArgs(options: AnyOptions): string[] {
   }
   if (options.trustProxy) {
     args.push("--trust-proxy");
+  }
+  if (options.allowCleartextAdvertise) {
+    args.push("--allow-cleartext-advertise");
   }
   if (options.trustedProxyHops !== undefined) {
     args.push("--trusted-proxy-hops", String(options.trustedProxyHops));
@@ -659,6 +665,13 @@ export function resolveServeStartupSettings(
   const advertiseAddress = merged.advertiseAddress === undefined
     ? undefined
     : normalizeAdvertiseAddress(merged.advertiseAddress);
+  // an advertise address declares a team: refused before the repository opens
+  const cleartextRefusal = cleartextTeamRefusal({
+    ...(advertiseAddress !== undefined ? { publishes: advertiseAddress } : {}),
+    teamMode: advertiseAddress !== undefined,
+    allowCleartext: merged.allowCleartextAdvertise,
+  });
+  if (cleartextRefusal !== undefined) throw new UserError(cleartextRefusal);
 
   const wsIdleTimeoutRaw = merged.wsIdleTimeout;
   let wsIdleTimeoutSeconds: number | undefined;
