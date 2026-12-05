@@ -43,6 +43,7 @@ import type {
   WhoamiResponse,
 } from "../infrastructure/http/swamp_club_client.ts";
 import {
+  generateTestPostQuantumKey,
   generateTestSigningKey,
   type MintedProof,
   mintTestProof,
@@ -51,6 +52,7 @@ import {
   trustedKeysFor,
 } from "../domain/auth/proof_test_helpers.ts";
 import type { TrustedSigningKeys } from "../domain/auth/trusted_signing_keys.ts";
+import { verifyPostQuantumSignature } from "../domain/auth/proof_verifier.ts";
 
 const NOW = 1_800_000_000;
 const DAY = 86_400;
@@ -1379,5 +1381,48 @@ Deno.test("runAuthGate: a proof for another key lends no scopes", async () => {
     const outcome = await runAuthGate(h.deps({ answer: verifiedWith() }));
     assert(outcome.kind === "pass");
     assertEquals(outcome.proofScopes, undefined);
+  });
+});
+
+Deno.test("gate passes: a dual-signed proof keeps its pq through the nested and orchestrator passes", async () => {
+  await withHarness(async (h) => {
+    const ml = await generateTestPostQuantumKey();
+    const trusted = trustedKeysFor(h.key, ml);
+    const minted = await mintTestProof(h.key, "parent_key", {
+      iat: NOW - DAY,
+      exp: NOW + 13 * DAY,
+      pq: ml,
+    });
+
+    const nestedValue = formatNestedGatePass({
+      parentPid: PARENT_PID,
+      proof: minted.proof,
+      signature: minted.signature,
+    });
+    assertEquals(parseNestedGatePass(nestedValue)?.proof, minted.proof);
+    const nested = await runAuthGate(
+      h.deps({
+        credential: null,
+        trustedKeys: trusted,
+        nested: nestedFrom(minted),
+      }),
+    );
+    assert(nested.kind === "pass" && nested.handoff);
+    assertEquals(
+      await verifyPostQuantumSignature(nested.handoff.proof, trusted),
+      "verified",
+    );
+
+    const admission = await admitOrchestratorPass(
+      trusted,
+      orchestratorPass(minted),
+      NOW,
+    );
+    assert(admission.kind === "pass");
+    assertEquals(admission.handoff.proof, minted.proof);
+    assertEquals(
+      await verifyPostQuantumSignature(admission.handoff.proof, trusted),
+      "verified",
+    );
   });
 });

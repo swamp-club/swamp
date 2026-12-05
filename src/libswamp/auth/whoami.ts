@@ -37,6 +37,11 @@ import {
 } from "../../infrastructure/persistence/auth_repository.ts";
 import { resolveApiKey } from "../../infrastructure/persistence/api_key_source.ts";
 import { AuthVerificationRepository } from "../../infrastructure/persistence/auth_verification_repository.ts";
+import {
+  type PostQuantumStatus,
+  verifyPostQuantumSignature,
+} from "../../domain/auth/proof_verifier.ts";
+import type { TrustedSigningKeys } from "../../domain/auth/trusted_signing_keys.ts";
 import type { LibSwampContext } from "../context.ts";
 import {
   cancelled,
@@ -78,6 +83,8 @@ export interface WhoamiIdentity {
   collectiveSlug?: string;
   scopes?: string[];
   fingerprint?: string;
+  /** the proof's ML-DSA-65 signature only; it never decides access */
+  postQuantumSignature?: PostQuantumStatus;
 }
 
 export type AuthWhoamiEvent =
@@ -95,10 +102,12 @@ export interface AuthDeps {
     signal: AbortSignal,
   ) => Promise<WhoamiResponse>;
   serverUrlOverride?: string;
+  trustedKeys?: TrustedSigningKeys;
 }
 
 export interface CreateAuthDepsOptions {
   serverUrlOverride?: string;
+  trustedKeys?: TrustedSigningKeys;
   repo?: AuthRepositoryOptions;
   identity?: ClientIdentity;
 }
@@ -125,6 +134,7 @@ export function createAuthDeps(options: CreateAuthDepsOptions = {}): AuthDeps {
       return client.whoami(apiKey, signal);
     },
     serverUrlOverride: options.serverUrlOverride,
+    trustedKeys: options.trustedKeys,
   };
 }
 
@@ -237,6 +247,13 @@ export async function* whoami(
       await verificationRepo.clearFailOpen().catch(() => {});
     }
 
+    const postQuantumSignature = response.verificationProof && deps.trustedKeys
+      ? await verifyPostQuantumSignature(
+        response.verificationProof,
+        deps.trustedKeys,
+      )
+      : undefined;
+
     const collectives = getCollectives(response);
     const entitlements = entitlementsOf(response);
     const fingerprint = await keyFingerprint(credentials.apiKey);
@@ -271,6 +288,7 @@ export async function* whoami(
           }
           : {}),
         fingerprint,
+        ...(postQuantumSignature ? { postQuantumSignature } : {}),
       },
     };
   } catch (error: unknown) {

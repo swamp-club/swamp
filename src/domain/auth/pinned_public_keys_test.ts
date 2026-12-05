@@ -22,7 +22,10 @@ import {
   PINNED_PUBLIC_KEYS,
   SUPPORTED_SIGNING_ALGORITHMS,
 } from "./pinned_public_keys.ts";
-import { base64urlDecode } from "./verification_proof.ts";
+import {
+  base64urlDecode,
+  importPostQuantumPublicKey,
+} from "./verification_proof.ts";
 
 Deno.test("PINNED_PUBLIC_KEYS: is never empty", () => {
   assert(PINNED_PUBLIC_KEYS.length > 0, "no proof could ever verify");
@@ -47,6 +50,17 @@ Deno.test("PINNED_PUBLIC_KEYS: every Ed25519 key is a raw 32-byte public key", a
       ["verify"],
     );
     assertEquals(key.algorithm.name, "Ed25519");
+  }
+});
+
+Deno.test("PINNED_PUBLIC_KEYS: every ML-DSA-65 key is a raw 1952-byte public key", async () => {
+  const pqKeys = PINNED_PUBLIC_KEYS.filter((k) => k.alg === "ML-DSA-65");
+  assert(pqKeys.length > 0, "no post-quantum key is pinned");
+  for (const pinned of pqKeys) {
+    const bytes = base64urlDecode(pinned.key);
+    assertEquals(bytes.length, 1952);
+    const key = await importPostQuantumPublicKey(bytes);
+    assertEquals(key.algorithm.name, "ML-DSA-65");
   }
 });
 

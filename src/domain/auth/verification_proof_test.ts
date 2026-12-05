@@ -23,6 +23,7 @@ import {
   base64urlEncode,
   canonicalJson,
   computeProofFingerprint,
+  parsePostQuantumField,
   parseProofPayload,
 } from "./verification_proof.ts";
 
@@ -137,4 +138,48 @@ Deno.test("parseProofPayload: accepts payload with optional exp", () => {
   });
   const result = parseProofPayload(json);
   assertEquals(result?.exp, 1727209600);
+});
+
+Deno.test("parseProofPayload: leaves pq unchecked, whatever its type", () => {
+  for (const pq of ["k.sig", 42, null, ["k", "sig"]]) {
+    const json = JSON.stringify({
+      fpr: "abc",
+      iat: 1726000000,
+      kid: "k1",
+      org: [],
+      pq,
+      scopes: [],
+      sub: "user-1",
+    });
+    assertEquals(parseProofPayload(json)?.pq, pq);
+  }
+});
+
+Deno.test("parsePostQuantumField: splits at the first dot", () => {
+  assertEquals(parsePostQuantumField("6b132cee80b08ddf2874e2f3.AbC-_9"), {
+    kid: "6b132cee80b08ddf2874e2f3",
+    signature: "AbC-_9",
+  });
+  assertEquals(parsePostQuantumField("kid.sig.more"), {
+    kid: "kid",
+    signature: "sig.more",
+  });
+});
+
+Deno.test("parsePostQuantumField: refuses a value that is not kid.signature", () => {
+  for (
+    const value of [
+      undefined,
+      null,
+      42,
+      ["kid", "sig"],
+      "",
+      "no-dot",
+      ".sig",
+      "kid.",
+      ".",
+    ]
+  ) {
+    assertEquals(parsePostQuantumField(value), undefined, String(value));
+  }
 });

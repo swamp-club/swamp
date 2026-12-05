@@ -58,6 +58,16 @@ Deno.test("trusted keys: production builds TrustedSigningKeys only from the pinn
   );
 });
 
+Deno.test("trusted keys: only the gate wiring and whoami take the pinned keys", async () => {
+  assertPinnedSet(
+    await filesMatching(/\bpinnedTrustedKeys\s*\(/),
+    ["src/cli/auth_gate.ts", "src/cli/commands/auth_whoami.ts"],
+    "pinnedTrustedKeys() call sites",
+    "Take the trusted keys from AuthGateDeps.trustedKeys; a new caller of " +
+      "pinnedTrustedKeys() chooses trust outside the gate wiring.",
+  );
+});
+
 Deno.test("trusted keys: only the verifier and TrustedSigningKeys import the pinned key list", async () => {
   assertPinnedSet(
     await collectImportEdges(

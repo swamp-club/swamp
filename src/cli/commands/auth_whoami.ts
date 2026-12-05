@@ -25,6 +25,7 @@ import { createLibSwampContext } from "../../libswamp/context.ts";
 import { createAuthWhoamiRenderer } from "../../presentation/renderers/auth_whoami.ts";
 import { loadIdentity } from "../load_identity.ts";
 import { resolveServeUrl } from "../remote_run.ts";
+import { pinnedTrustedKeys } from "../auth_gate.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -37,7 +38,11 @@ export const authWhoamiCommand = new Command()
       "serverUrl: the swamp-club site you are signed in to (SWAMP_CLUB_URL, " +
       "set with 'swamp auth login --club').\n" +
       "effectiveServeUrl (Serve: in log output): the 'swamp serve' orchestrator " +
-      "SWAMP_SERVE_URL or SWAMP_SERVER_URL routes commands to, when set.",
+      "SWAMP_SERVE_URL or SWAMP_SERVER_URL routes commands to, when set.\n" +
+      "postQuantumSignature (Post-quantum signature: in log output): whether " +
+      "the proof's ML-DSA-65 signature verified (verified, absent, " +
+      "unknown-kid, invalid or unsupported); reported only, it never " +
+      "decides access.",
   )
   .example("Show current identity", "swamp auth whoami")
   .example("Show current identity (alias)", "swamp auth status")
@@ -50,6 +55,7 @@ export const authWhoamiCommand = new Command()
     const deps = createAuthDeps({
       serverUrlOverride: Deno.env.get("SWAMP_CLUB_URL"),
       identity,
+      trustedKeys: pinnedTrustedKeys(),
     });
 
     const effectiveServeUrl = resolveServeUrl(undefined);

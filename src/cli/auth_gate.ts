@@ -703,6 +703,11 @@ export async function runProofRefresh(
   };
 }
 
+/** the keys every proof check trusts; the one place a build chooses them */
+export function pinnedTrustedKeys(): TrustedSigningKeys {
+  return TrustedSigningKeys.pinned();
+}
+
 /**
  * with liveChecks false (hook mode, which must stay fast and never touch the
  * network) every live check reports swamp-club unreachable, so only a locally
@@ -734,7 +739,7 @@ export function createAuthGateDeps(
         : null;
     },
     verificationRepo: new AuthVerificationRepository(),
-    trustedKeys: TrustedSigningKeys.pinned(),
+    trustedKeys: pinnedTrustedKeys(),
     verifyIdentity: async (credential, signal) => {
       if (!options.liveChecks) {
         return { outcome: { kind: "unreachable", reason: "hook mode" } };

@@ -883,3 +883,29 @@ Deno.test("JsonAuthWhoamiRenderer - an Admin identity serializes exactly as befo
   );
   assertEquals("planName" in JSON.parse(output), false);
 });
+
+Deno.test("LogAuthWhoamiRenderer - shows the post-quantum signature status after the fingerprint", () => {
+  const output = captureLog(
+    {
+      ...makeIdentity(),
+      fingerprint: "abcd1234abcd1234",
+      postQuantumSignature: "verified",
+    },
+    "log",
+  );
+  assertEquals(
+    output,
+    "alice (alice@example.com) on https://club.example.com\n" +
+      "Fingerprint: abcd1234abcd1234\n" +
+      "Post-quantum signature: verified",
+  );
+});
+
+Deno.test("JsonAuthWhoamiRenderer - includes postQuantumSignature only when reported", () => {
+  const reported = JSON.parse(
+    captureLog({ ...makeIdentity(), postQuantumSignature: "absent" }, "json"),
+  );
+  assertEquals(reported.postQuantumSignature, "absent");
+  const omitted = JSON.parse(captureLog(makeIdentity(), "json"));
+  assertEquals("postQuantumSignature" in omitted, false);
+});

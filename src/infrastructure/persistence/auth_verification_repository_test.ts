@@ -21,6 +21,17 @@ import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { withMockedEnv } from "./path_test_helpers.ts";
 import { AuthVerificationRepository } from "./auth_verification_repository.ts";
+import {
+  generateTestPostQuantumKey,
+  generateTestSigningKey,
+  mintTestProof,
+  toSigninToken,
+  trustedKeysFor,
+} from "../../domain/auth/proof_test_helpers.ts";
+import {
+  verifyPostQuantumSignature,
+  verifyProofSignature,
+} from "../../domain/auth/proof_verifier.ts";
 
 async function withTempDir(
   fn: (dir: string) => Promise<void>,
@@ -283,5 +294,54 @@ Deno.test("AuthVerificationRepository: writes create a missing config dir", asyn
     });
     await other.save("{}", "s", []);
     assertEquals((await other.loadCandidates()).length, 1);
+  });
+});
+
+Deno.test("AuthVerificationRepository: a dual-signed proof keeps its pq in the file and in a signin token", async () => {
+  await withTempDir(async (dir) => {
+    const ed = await generateTestSigningKey();
+    const ml = await generateTestPostQuantumKey();
+    const trusted = trustedKeysFor(ed, ml);
+    const fileProof = await mintTestProof(ed, "swamp_file_key", {
+      iat: 1_800_000_000,
+      exp: 1_800_086_400,
+      pq: ml,
+    });
+    const tokenProof = await mintTestProof(ed, "swamp_token_key", {
+      iat: 1_800_000_000,
+      pq: ml,
+    });
+    const repo = new AuthVerificationRepository({
+      configDir: dir,
+      getSigninToken: () => toSigninToken(tokenProof),
+    });
+    await repo.save(
+      fileProof.proof,
+      fileProof.signature,
+      fileProof.publicKeys,
+    );
+
+    const candidates = await repo.loadCandidates();
+    assertEquals(
+      candidates.map((c) => c.verification.proof),
+      [tokenProof.proof, fileProof.proof],
+    );
+    for (const { verification: candidate } of candidates) {
+      assertEquals(
+        (await verifyProofSignature(
+          candidate.proof,
+          candidate.signature,
+          trusted,
+          {
+            now: 1_800_000_000,
+          },
+        )).valid,
+        true,
+      );
+      assertEquals(
+        await verifyPostQuantumSignature(candidate.proof, trusted),
+        "verified",
+      );
+    }
   });
 });
