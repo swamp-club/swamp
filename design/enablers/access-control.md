@@ -231,7 +231,7 @@ a workspace the ceiling names, `read` allows `workspace.get` and lets
 | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `read` on `data:`    | Every read decided as data: `data.get` (contents, any version), `data.versions`, `data.list`, `data.search`, `data.query`, reports, data references in run inputs and evaluate, and, beside `read` on the behavior, an output's contents and logs (`model.output.data`, `model.output.logs`) |
 | `read` on a behavior | `model.get`, `model.search`, method descriptions, validate, evaluate, `model.output.get` and `search`, method history and its logs, usage, and behavior type lookups     |
-| `run` on a behavior  | `model.method.run`, on any method: a ceiling names no method, so it cannot narrow this                                                                               |
+| `run` on a behavior  | `model.method.run` on an existing behavior, any method: a ceiling names no method, so it cannot narrow this. Never direct type execution                                   |
 
 A `data:` entry never reaches a vault. A vault request is decided on
 `vault:<name>` as well as on `data:vault` and `data:<name>`, no ceiling can name a
@@ -243,7 +243,14 @@ behavior `run` implies no read, and neither entry reaches `model.create`, `model
 behavior type. A run started through a behavior entry uses the vaults its
 definition names, as any run does (see below), but its inputs may not: a
 `vault.get(...)` in `model.method.run` inputs is refused for an integration or
-delegated caller.
+delegated caller. A definition that builds a vault reference from its inputs
+(`vault.get(inputs.vault, inputs.key)`) still hands the choice of secret to anyone
+who may run it, integration or not; write definitions that name their secrets.
+
+An integration or delegated caller's run is refused when it names a type or a
+definition (`typeArg`, `definitionName`): direct type execution creates or
+rewrites a definition, a write no ceiling allows, though today it is decided as
+`run` for every other caller.
 
 ### Transports
 

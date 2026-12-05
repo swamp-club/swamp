@@ -636,3 +636,24 @@ Deno.test("decide: a ceiling naming a behavior admits read and run by name withi
     "a type pattern reaches no behavior by its type",
   );
 });
+
+Deno.test("decide: a data:* ceiling answers a vault resource with an explicit deny, never a null", () => {
+  const everyData = ceiling(["read"], "data:*");
+  const s = service(
+    [grant(["read"], "data", "*"), grant(["read"], "vault", "*")],
+    active(everyData),
+    {
+      delegations: {
+        standingOf: () => ({ kind: "standing", ceiling: everyData }),
+        recordOf: () => ({ integrationId: "app" }) as DelegationRecord,
+      },
+    },
+  );
+  const refused = s.decide(ALICE, "read", {
+    kind: "vault",
+    name: "prod",
+    fields: { name: "prod" },
+  });
+  assertEquals(refused?.effect, "deny");
+  assertEquals(refused?.grantId, INTEGRATION_CEILING_GRANT_ID);
+});

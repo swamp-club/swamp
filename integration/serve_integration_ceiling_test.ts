@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { Ceiling } from "../src/domain/access/ceiling.ts";
 import {
   INTEGRATION_CEILING_GRANT_ID,
@@ -622,6 +622,56 @@ Deno.test("ceiling: a vault expression in behavior run inputs is refused for an 
     assert(
       !JSON.stringify(literal).includes("cannot read a vault"),
       JSON.stringify(literal),
+    );
+  });
+});
+
+Deno.test("ceiling: a behavior run entry cannot run a type directly, even under behavior:*", async () => {
+  await withServeRepo(async (repo) => {
+    await saveModel(repo, "team-a-db");
+    const every = ceiling({ actions: ["read", "run"], resource: "behavior:*" });
+    const { ctx } = ctxWith(repo, [MODEL_RUN], () => every, {
+      consented: every,
+    });
+    const type = repo.modelType.normalized;
+    for (
+      const [label, payload, message] of [
+        ["direct type execution", {
+          modelIdOrName: "team-a-new",
+          typeArg: type,
+          definitionName: "team-a-new",
+          methodName: "noop",
+        }, "can only run an existing behavior"],
+        ["definitionName alone", {
+          modelIdOrName: "team-a-db",
+          definitionName: "team-a-db",
+          methodName: "noop",
+        }, "can only run an existing behavior"],
+      ] as const
+    ) {
+      const through = await send(ctx, "model.method.run", payload);
+      assertEquals(errorFrame(through)?.error?.code, "unauthorized", label);
+      assert(JSON.stringify(through).includes(message), label);
+    }
+    const created = await send(
+      ctx,
+      "model.get",
+      { modelIdOrName: "team-a-new" },
+      "direct:token",
+    );
+    assertStringIncludes(
+      JSON.stringify(created),
+      "Behavior not found: team-a-new",
+    );
+    const direct = await send(ctx, "model.method.run", {
+      modelIdOrName: "team-a-new",
+      typeArg: type,
+      definitionName: "team-a-new",
+      methodName: "noop",
+    }, "direct:token");
+    assert(
+      !JSON.stringify(direct).includes("can only run an existing behavior"),
+      JSON.stringify(direct),
     );
   });
 });
