@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
 import fc from "fast-check";
@@ -295,6 +295,7 @@ interface Skipped {
   removals: number;
   base: number;
   loads: number;
+  plans: number;
 }
 
 function skippedIn(spans: readonly ReadableSpan[]): Skipped {
@@ -314,6 +315,10 @@ function skippedIn(spans: readonly ReadableSpan[]): Skipped {
     loads:
       spans.filter((span) =>
         span.name === "swamp.datastore.v3.readmodel.load_base"
+      ).length,
+    plans:
+      spans.filter((span) =>
+        span.name === "swamp.datastore.v3.readmodel.base_net_plan"
       ).length,
   };
 }
@@ -429,6 +434,7 @@ Deno.test("read model: a net replay ends where a full replay of the same feed en
           removals: 0,
           base: 0,
           loads: 0,
+          plans: 0,
         };
         const net = await run(scenario, true, skipped);
         assertEquals(net, full);
@@ -439,7 +445,7 @@ Deno.test("read model: a net replay ends where a full replay of the same feed en
         if (replacesMissing(scenario)) coverage.skippedMissing++;
         if (scenario.crashAt !== undefined) coverage.crashed++;
         if (skipped.loads > 0) coverage.baseLoads++;
-        if (skipped.loads > 0 && skipped.base === 0) coverage.baseNetBelowMin++;
+        if (skipped.loads > skipped.plans) coverage.baseNetBelowMin++;
         if (skipped.base > 0) {
           coverage.baseSkipped++;
           if (scenario.crashAt !== undefined) coverage.baseSkippedCrashed++;
@@ -452,4 +458,6 @@ Deno.test("read model: a net replay ends where a full replay of the same feed en
     { numRuns: 150 },
   );
   console.error(`net replay property coverage: ${JSON.stringify(coverage)}`);
+  // the branch below the base net threshold ran
+  assert(coverage.baseNetBelowMin > 0);
 });
