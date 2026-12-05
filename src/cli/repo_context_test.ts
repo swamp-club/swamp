@@ -4919,6 +4919,145 @@ Deno.test("ensureManagedConfigBase: an unloadable datastore leaves the fallback 
   );
 });
 
+async function writeMemberMarker(
+  dir: string,
+  datastore: RepoMarkerData["datastore"],
+): Promise<RepoMarkerData> {
+  await initializeRepo(dir);
+  const repoPath = RepoPath.create(dir);
+  const markers = new RepoMarkerRepository();
+  const marker = await markers.read(repoPath);
+  const member: RepoMarkerData = {
+    ...marker!,
+    datastore,
+    serverAddress: "http://serve.test:9090",
+  };
+  await markers.write(repoPath, member);
+  return member;
+}
+
+function memberEnv(dir: string): Record<string, string | undefined> {
+  return {
+    SWAMP_SERVE_URL: undefined,
+    SWAMP_SERVER_URL: undefined,
+    SWAMP_SERVER_TOKEN: undefined,
+    SWAMP_SERVER_TOKEN_FILE: undefined,
+    SWAMP_DATASTORE: undefined,
+    SWAMP_CONFIG_DIR: join(dir, "config"),
+  };
+}
+
+async function fullOpenConfigBase(dir: string): Promise<string> {
+  const { datastoreConfig } = await resolveDatastoreForRepo(dir);
+  return new DefaultDatastorePathResolver(dir, datastoreConfig).resolvePath(
+    "config",
+  );
+}
+
+for (
+  const [label, outsidePath] of [
+    ["a missing", (base: string) => join(base, "missing", ".swamp")],
+    ["an empty", (base: string) => join(base, "outside-empty")],
+  ] as const
+) {
+  Deno.test(`ensureManagedConfigBase: a team member checkout with ${label} datastore path outside it keeps the lockfile in the full open's config base`, async () => {
+    await withTempDir(async (base) => {
+      const dir = join(base, "member");
+      await ensureDir(dir);
+      const path = outsidePath(base);
+      if (label === "an empty") await ensureDir(path);
+      const marker = await writeMemberMarker(dir, {
+        type: "filesystem",
+        path,
+        format: 3,
+        managedConfig: true,
+      });
+      setServeUpstreamCommandPath(["extension", "pull"]);
+      try {
+        await withMockedEnv(memberEnv(base), async () => {
+          assertEquals(await ensureManagedConfigBase(dir, marker), true);
+          const { lockfilePath } = resolveManagedConfigPaths(dir, marker);
+          const configBase = await fullOpenConfigBase(dir);
+          assertPathEquals(configBase, join(dir, ".swamp", "config"));
+          assertPathEquals(
+            lockfilePath,
+            join(configBase, "upstream_extensions.json"),
+          );
+        });
+      } finally {
+        resetServeUpstreamCommandPath();
+      }
+      await flushDatastoreSync();
+    });
+  });
+}
+
+Deno.test("ensureManagedConfigBase: a format-3 checkout with a serve address under SWAMP_DATASTORE keeps the override's config base", async () => {
+  await withTempDir(async (base) => {
+    const dir = join(base, "member");
+    await ensureDir(dir);
+    const marker = await writeMemberMarker(dir, {
+      type: "filesystem",
+      path: join(base, "missing", ".swamp"),
+      format: 3,
+      managedConfig: true,
+    });
+    const override = join(base, "override-store");
+    setServeUpstreamCommandPath(["extension", "pull"]);
+    try {
+      await withMockedEnv(
+        { ...memberEnv(base), SWAMP_DATASTORE: `filesystem:${override}` },
+        async () => {
+          assertEquals(await ensureManagedConfigBase(dir, marker), true);
+          const { lockfilePath } = resolveManagedConfigPaths(dir, marker);
+          assertPathEquals(
+            lockfilePath,
+            join(override, "config", "upstream_extensions.json"),
+          );
+        },
+      );
+    } finally {
+      resetServeUpstreamCommandPath();
+    }
+    await flushDatastoreSync();
+  });
+});
+
+Deno.test("ensureManagedConfigBase: a format-3 checkout without a serve address keeps its datastore's config base", async () => {
+  await withTempDir(async (base) => {
+    const dir = join(base, "solo");
+    await ensureDir(dir);
+    const store = join(base, "missing", ".swamp");
+    await initializeRepo(dir);
+    const repoPath = RepoPath.create(dir);
+    const markers = new RepoMarkerRepository();
+    const marker: RepoMarkerData = {
+      ...(await markers.read(repoPath))!,
+      datastore: {
+        type: "filesystem",
+        path: store,
+        format: 3,
+        managedConfig: true,
+      },
+    };
+    await markers.write(repoPath, marker);
+    setServeUpstreamCommandPath(["extension", "pull"]);
+    try {
+      await withMockedEnv(memberEnv(base), async () => {
+        assertEquals(await ensureManagedConfigBase(dir, marker), true);
+        const { lockfilePath } = resolveManagedConfigPaths(dir, marker);
+        assertPathEquals(
+          lockfilePath,
+          join(store, "config", "upstream_extensions.json"),
+        );
+      });
+    } finally {
+      resetServeUpstreamCommandPath();
+    }
+    await flushDatastoreSync();
+  });
+});
+
 Deno.test("assertManagedConfigWritable: throws a typed error for an unresolved extension datastore", async () => {
   const repo = resolve(`/repo-guard-${crypto.randomUUID()}`);
   const type = `@t${crypto.randomUUID().slice(0, 8)}/ds`;
