@@ -70,6 +70,7 @@ import { metadata as fixtureMetadata } from "../../domain/datastore_v3/v3_test_h
 import {
   COMMIT_STORE_SCHEMA_VERSION,
   CommitStoreTruncateRefusedError,
+  type InstallFileStep,
   ObservedBaseStaging,
   readDatastoreOwnerStrict,
   RUN_PARTITIONS_SQL,
@@ -2991,4 +2992,231 @@ Deno.test("SqliteCommitStore.open: the run-tail index is made without raising th
     );
     return Promise.resolve();
   });
+});
+
+Deno.test("SqliteCommitStore.installObservedBase: a copy holding nothing takes the staged base whole by rename, and reads it back", async () => {
+  await withTempDir(async (dir) => {
+    const path = join(dir, "commits.db");
+    const store = SqliteCommitStore.open(path, { follower: true });
+    try {
+      const logId = store.logId();
+      const staging = await stageBase(dir, 7, [{ name: "a", highWater: 9 }], [
+        3,
+      ]);
+      let method;
+      try {
+        method = await store.installObservedBase(staging, 4);
+      } finally {
+        staging.close();
+      }
+      assertEquals(
+        method,
+        Deno.build.os === "windows" ? "rows" : "rename",
+      );
+      assertEquals(store.logId(), logId);
+      assertEquals(await store.compactionPoint(), 4);
+      const page = await store.readCompactedBase(undefined, 100);
+      assertEquals(page.entries.some((entry) => entry.kind === "record"), true);
+    } finally {
+      await store.close();
+    }
+  });
+});
+
+Deno.test("SqliteCommitStore.installObservedBase: a copy that holds a commit keeps the row copy", async () => {
+  await withTempDir(async (dir) => {
+    const store = SqliteCommitStore.open(join(dir, "commits.db"), {
+      follower: true,
+    });
+    try {
+      await store.append(await save(1));
+      const staging = await stageBase(dir, 7, [{ name: "a", highWater: 9 }]);
+      try {
+        assertEquals(await store.installObservedBase(staging, 4), "rows");
+      } finally {
+        staging.close();
+      }
+    } finally {
+      await store.close();
+    }
+  });
+});
+
+Deno.test("SqliteCommitStore.installObservedBase: another connection to the copy, as a racing command holds one, keeps the row copy", async () => {
+  await withTempDir(async (dir) => {
+    const path = join(dir, "commits.db");
+    const store = SqliteCommitStore.open(path, { follower: true });
+    const racer = SqliteCommitStore.open(path, { follower: true });
+    try {
+      const staging = await stageBase(dir, 7, [{ name: "a", highWater: 9 }]);
+      try {
+        assertEquals(await store.installObservedBase(staging, 4), "rows");
+      } finally {
+        staging.close();
+      }
+      assertEquals(await racer.compactionPoint(), 4);
+    } finally {
+      await racer.close();
+      await store.close();
+    }
+  });
+});
+
+function stagingTables(path: string): string[] {
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    return (db.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('staging_progress', 'staging_partitions') ORDER BY name",
+    ).all() as { name: string }[]).map((row) => row.name);
+  } finally {
+    db.close();
+  }
+}
+
+Deno.test({
+  name:
+    "SqliteCommitStore.installObservedBase: a rename install leaves none of the staging file's own tables in the copy",
+  ignore: Deno.build.os === "windows",
+  async fn() {
+    await withTempDir(async (dir) => {
+      const path = join(dir, "commits.db");
+      const store = SqliteCommitStore.open(path, { follower: true });
+      const staging = await stageBase(dir, 7, [{ name: "a", highWater: 9 }]);
+      try {
+        assertEquals(stagingTables(staging.path).length > 0, true);
+        assertEquals(await store.installObservedBase(staging, 4), "rename");
+      } finally {
+        staging.close();
+        await store.close();
+      }
+      assertEquals(stagingTables(path), []);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "SqliteCommitStore.installObservedBase: a commit another process lands after the staging is finished keeps the row copy",
+  ignore: Deno.build.os === "windows",
+  async fn() {
+    await withTempDir(async (dir) => {
+      const source = join(dir, "source.db");
+      const writer = SqliteCommitStore.open(source);
+      await writer.append(await save(1));
+      await writer.close();
+      const reader = new DatabaseSync(source, { readOnly: true });
+      const row = reader.prepare("SELECT * FROM commits").get() as Record<
+        string,
+        string | number | Uint8Array | null
+      >;
+      reader.close();
+
+      const path = join(dir, "commits.db");
+      let landed = false;
+      const store = SqliteCommitStore.open(path, {
+        follower: true,
+        // after finish, before the exclusive hold: as another process's write
+        installFault: (step) => {
+          if (step !== "prepare") return;
+          const other = new DatabaseSync(path);
+          try {
+            const columns = Object.keys(row);
+            other.prepare(
+              `INSERT INTO commits (${columns.join(", ")}) VALUES (${
+                columns.map(() => "?").join(", ")
+              })`,
+            ).run(...columns.map((column) => row[column]));
+          } finally {
+            other.close();
+          }
+          landed = true;
+        },
+      });
+      const staging = await stageBase(dir, 7, [{ name: "a", highWater: 9 }]);
+      try {
+        assertEquals(await store.installObservedBase(staging, 4), "rows");
+        assertEquals(landed, true);
+        assertEquals(await store.compactionPoint(), 4);
+      } finally {
+        staging.close();
+        await store.close();
+      }
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "SqliteCommitStore.installObservedBase: a fault at any install step leaves the empty copy or the staged base whole, and the next command installs or reads it",
+  ignore: Deno.build.os === "windows",
+  async fn() {
+    const steps: readonly InstallFileStep[] = [
+      "prepare",
+      "close",
+      "rename",
+      "sync",
+      "reopen",
+    ];
+    await withTempDir(async (dir) => {
+      for (const step of steps) {
+        const path = join(dir, `${step}.db`);
+        const store = SqliteCommitStore.open(path, {
+          follower: true,
+          installFault: (at) => {
+            if (at === step) throw new Error(`fault at ${at}`);
+          },
+        });
+        await Deno.mkdir(join(dir, step));
+        const staging = await stageBase(join(dir, step), 7, [{
+          name: "a",
+          highWater: 9,
+        }]);
+        let outcome: string;
+        try {
+          outcome = await store.installObservedBase(staging, 4);
+        } catch (error) {
+          outcome = (error as Error).message;
+        } finally {
+          staging.close();
+        }
+        const closedByFault = store.closed;
+        await store.close();
+        assertEquals(storeConnectionsAt(path).length, 0, step);
+        const expected = {
+          prepare: ["fault at prepare", false],
+          close: ["fault at close", true],
+          rename: ["rows", false],
+          sync: ["fault at sync", true],
+          reopen: ["fault at reopen", true],
+        }[step];
+        assertEquals([outcome, closedByFault], expected, step);
+
+        const next = SqliteCommitStore.open(path, { follower: true });
+        try {
+          if (await next.compactionPoint() === 0) {
+            await Deno.mkdir(join(dir, `${step}-again`));
+            const again = await stageBase(join(dir, `${step}-again`), 7, [{
+              name: "a",
+              highWater: 9,
+            }]);
+            try {
+              await next.installObservedBase(again, 4);
+            } finally {
+              again.close();
+            }
+          }
+          assertEquals(await next.compactionPoint(), 4, step);
+          const page = await next.readCompactedBase(undefined, 100);
+          assertEquals(
+            page.entries.some((entry) => entry.kind === "record"),
+            true,
+            step,
+          );
+        } finally {
+          await next.close();
+        }
+        assertEquals(stagingTables(path), [], step);
+      }
+    });
+  },
 });

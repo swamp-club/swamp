@@ -4609,6 +4609,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
   #installFile(
     temp: string,
     writerFence: number | undefined,
+    renameOnlyIf?: () => boolean,
   ): FileInstallMethod {
     const rows = (): FileInstallMethod => {
       this.#replaceContent(temp, writerFence);
@@ -4624,9 +4625,12 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     if (!this.#prepareInstall(temp, key, writerFence)) return rows();
     if (storeConnections.get(key)?.size !== 1) return rows();
     if (!gate.tryExclusive()) return rows();
-    let swapped: boolean;
+    let swapped = false;
     try {
-      swapped = this.#swapFile(temp, key, gate);
+      // judged under the exclusive hold, so no writer lands between it and the swap
+      if (renameOnlyIf === undefined || renameOnlyIf()) {
+        swapped = this.#swapFile(temp, key, gate);
+      }
     } finally {
       if (!gate.released) gate.shared();
     }
@@ -4652,6 +4656,10 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
       }).user_version;
       // the rows path migrates an older file and refuses a newer one
       if (version !== COMMIT_STORE_SCHEMA_VERSION) return false;
+      // a staging file goes in whole, so its own tables must not
+      db.exec(
+        "DROP TABLE IF EXISTS staging_progress; DROP TABLE IF EXISTS staging_partitions",
+      );
       if (writerFence !== undefined) {
         db.prepare(
           "INSERT INTO writer_fence (id, fence) VALUES (1, ?) " +
@@ -4784,7 +4792,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
   installObservedBase(
     staging: ObservedBaseStaging,
     point: number,
-  ): Promise<void> {
+  ): Promise<FileInstallMethod> {
     if (this.#closed) return Promise.reject(closedError());
     if (!this.#follower) {
       return Promise.reject(
@@ -4811,8 +4819,20 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
         fence: this.#db.prepare("SELECT * FROM writer_fence").all(),
         owner: this.#db.prepare("SELECT * FROM datastore_owner").all(),
       });
-      this.#replaceContent(staging.path);
+      // a copy holding nothing takes the staged file whole: the staging is
+      // this process's own, built by the base-entry parser, never wire bytes
+      staging.close();
+      return this.#installFile(
+        staging.path,
+        undefined,
+        () => this.#holdsNothing(),
+      );
     }).finally(() => this.#notifyHeadMoved(true));
+  }
+
+  #holdsNothing(): boolean {
+    return this.#point() === 0 &&
+      this.#db.prepare("SELECT 1 FROM commits LIMIT 1").get() === undefined;
   }
 
   #replaceContent(path: string, writerFence?: number): void {
@@ -6662,7 +6682,7 @@ export interface StagingProgress {
   readonly pages: number;
 }
 
-// staging-only tables: an install copies the store's own tables, never these
+// staging-only tables: a row install skips them and a rename install drops them
 const STAGING_PROGRESS_SCHEMA = `
   CREATE TABLE IF NOT EXISTS staging_progress (
     id INTEGER PRIMARY KEY CHECK (id = 1),
