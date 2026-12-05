@@ -657,8 +657,12 @@ export class ServeCatchUp {
             if (manifest.logId !== this.#state.serveLogId()) {
               throw new HeadBaseRefusedError("it is of another log");
             }
-            await this.#commitStore.installObservedBase(staging, manifest.head);
+            const method = await this.#commitStore.installObservedBase(
+              staging,
+              manifest.head,
+            );
             installed = true;
+            span.setAttribute("swamp.datastore.v3.head_base.install", method);
             this.#state.recordBaseLoaded(manifest.head, staging.heads());
             span.setAttributes({
               "swamp.datastore.v3.head_base.head": manifest.head,

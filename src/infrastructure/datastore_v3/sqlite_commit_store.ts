@@ -4609,6 +4609,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
   #installFile(
     temp: string,
     writerFence: number | undefined,
+    renameOnlyIf?: () => boolean,
   ): FileInstallMethod {
     const rows = (): FileInstallMethod => {
       this.#replaceContent(temp, writerFence);
@@ -4626,6 +4627,11 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     if (!gate.tryExclusive()) return rows();
     let swapped: boolean;
     try {
+      // judged under the exclusive hold, so no writer lands between it and the swap
+      if (renameOnlyIf !== undefined && !renameOnlyIf()) {
+        gate.shared();
+        return rows();
+      }
       swapped = this.#swapFile(temp, key, gate);
     } finally {
       if (!gate.released) gate.shared();
@@ -4784,7 +4790,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
   installObservedBase(
     staging: ObservedBaseStaging,
     point: number,
-  ): Promise<void> {
+  ): Promise<FileInstallMethod> {
     if (this.#closed) return Promise.reject(closedError());
     if (!this.#follower) {
       return Promise.reject(
@@ -4811,8 +4817,20 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
         fence: this.#db.prepare("SELECT * FROM writer_fence").all(),
         owner: this.#db.prepare("SELECT * FROM datastore_owner").all(),
       });
-      this.#replaceContent(staging.path);
+      // a copy holding nothing takes the staged file whole: the staging is
+      // this process's own, built by the base-entry parser, never wire bytes
+      staging.close();
+      return this.#installFile(
+        staging.path,
+        undefined,
+        () => this.#holdsNothing(),
+      );
     }).finally(() => this.#notifyHeadMoved(true));
+  }
+
+  #holdsNothing(): boolean {
+    return this.#point() === 0 &&
+      this.#db.prepare("SELECT 1 FROM commits LIMIT 1").get() === undefined;
   }
 
   #replaceContent(path: string, writerFence?: number): void {

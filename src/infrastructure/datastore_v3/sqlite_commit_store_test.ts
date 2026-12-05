@@ -2992,3 +2992,71 @@ Deno.test("SqliteCommitStore.open: the run-tail index is made without raising th
     return Promise.resolve();
   });
 });
+
+Deno.test("SqliteCommitStore.installObservedBase: a copy holding nothing takes the staged base whole by rename, and reads it back", async () => {
+  await withTempDir(async (dir) => {
+    const path = join(dir, "commits.db");
+    const store = SqliteCommitStore.open(path, { follower: true });
+    try {
+      const logId = store.logId();
+      const staging = await stageBase(dir, 7, [{ name: "a", highWater: 9 }], [
+        3,
+      ]);
+      let method;
+      try {
+        method = await store.installObservedBase(staging, 4);
+      } finally {
+        staging.close();
+      }
+      assertEquals(
+        method,
+        Deno.build.os === "windows" ? "rows" : "rename",
+      );
+      assertEquals(store.logId(), logId);
+      assertEquals(await store.compactionPoint(), 4);
+      const page = await store.readCompactedBase(undefined, 100);
+      assertEquals(page.entries.some((entry) => entry.kind === "record"), true);
+    } finally {
+      await store.close();
+    }
+  });
+});
+
+Deno.test("SqliteCommitStore.installObservedBase: a copy that holds a commit keeps the row copy", async () => {
+  await withTempDir(async (dir) => {
+    const store = SqliteCommitStore.open(join(dir, "commits.db"), {
+      follower: true,
+    });
+    try {
+      await store.append(await save(1));
+      const staging = await stageBase(dir, 7, [{ name: "a", highWater: 9 }]);
+      try {
+        assertEquals(await store.installObservedBase(staging, 4), "rows");
+      } finally {
+        staging.close();
+      }
+    } finally {
+      await store.close();
+    }
+  });
+});
+
+Deno.test("SqliteCommitStore.installObservedBase: another connection to the copy, as a racing command holds one, keeps the row copy", async () => {
+  await withTempDir(async (dir) => {
+    const path = join(dir, "commits.db");
+    const store = SqliteCommitStore.open(path, { follower: true });
+    const racer = SqliteCommitStore.open(path, { follower: true });
+    try {
+      const staging = await stageBase(dir, 7, [{ name: "a", highWater: 9 }]);
+      try {
+        assertEquals(await store.installObservedBase(staging, 4), "rows");
+      } finally {
+        staging.close();
+      }
+      assertEquals(await racer.compactionPoint(), 4);
+    } finally {
+      await racer.close();
+      await store.close();
+    }
+  });
+});
