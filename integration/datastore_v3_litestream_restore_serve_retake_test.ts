@@ -83,12 +83,16 @@ Deno.test({
       );
       // started before the stall, which a slow Worker load could outlast
       const other = await world.machine("other");
+      // asked before the stall: a stalled serve answers only once its overdue
+      // upkeep may already have restored past the lock
+      const lockPath = await serve.send({ kind: "restoreLock" }) as string;
       const paused = serve.send({ kind: "pause", ms: STALL_MS });
       await other.send({ kind: "write", commits: 2, close: true });
-      const lock = await Deno.open(
-        await serve.send({ kind: "restoreLock" }) as string,
-        { read: true, write: true, create: true },
-      );
+      const lock = await Deno.open(lockPath, {
+        read: true,
+        write: true,
+        create: true,
+      });
       await lock.lock(true);
       try {
         await paused;
