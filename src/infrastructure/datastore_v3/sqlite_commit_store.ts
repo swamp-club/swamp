@@ -1955,7 +1955,6 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     }
   }
 
-  /** installPartitionBase for many partitions in one transaction */
   installPartitionBases(
     installs: readonly PartitionBaseInstall[],
   ): Promise<PartitionInstallOutcome[]> {

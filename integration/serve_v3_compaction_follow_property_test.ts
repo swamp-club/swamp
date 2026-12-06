@@ -164,7 +164,6 @@ const arbRun = fc.record({
     maxLength: 6,
   }),
   keep: fc.integer({ min: 0, max: 3 }),
-  // each command's budget, and the fake cost of a read and of an install
   // each command fits one read and one install at the dearest cost
   budgets: fc.array(fc.integer({ min: 400, max: 1_000 }), {
     minLength: 1,
@@ -265,8 +264,8 @@ Deno.test("ServeCompactionFollower: a copy that follows in batches across comman
             if (report.deferred === 0 && report.installed === 0) break;
             assert(commands < 500, `no end after ${commands} commands`);
           }
-          // the point is left out: with every commit folded it stays where the
-          // last install left it, which install order decides alike on both paths
+          // the point is left out: with every commit folded it rests where the
+          // last install left it, which install order alone decides
           assertEquals(copyStateOf(lazyPath), copyStateOf(eagerPath));
         } finally {
           await serve.close();

@@ -337,7 +337,7 @@ export class ServeCompactionFollower {
       refused += batched.refused;
       deferred += batched.deferred;
       rows += batched.rows;
-      // what a failed batch left is tried one at a time, as before batches
+      // what a failed batch left is tried one partition at a time
       const rest = candidates.filter((candidate) => candidate.mode !== "whole");
       candidates.length = 0;
       for (const candidate of batched.retry) candidates.push(candidate);
@@ -510,7 +510,7 @@ export class ServeCompactionFollower {
         }
         logger
           .debug`Reading ${batch.length} partitions' bases failed; the rest are read one at a time: ${error}`;
-        // a refusing serve is read as it was before batches
+        // a refusing serve falls back to one partition at a time
         for (const candidate of batch) result.retry.push(candidate);
         for (const candidate of whole.slice(i)) result.retry.push(candidate);
         break;

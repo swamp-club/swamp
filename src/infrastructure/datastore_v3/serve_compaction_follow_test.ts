@@ -788,7 +788,7 @@ Deno.test("ServeCompactionFollower.follow: against a serve that takes base-parti
     { length: 300 },
     (_, i) => entry(`p${String(i).padStart(3, "0")}`, 9),
   );
-  // the r8 costs: a round trip of about 200 ms, an install of about 130 ms each
+  // a slow round trip and a slow install, so one budget fits only a few
   const single = follower({ partitions, fetchMs: 200, installMs: 130 });
   const one = await single.follower.follow(1_000, () => 0);
   const batched = follower({
@@ -851,8 +851,7 @@ Deno.test("ServeCompactionFollower.follow: a batch is sized by its partitions' r
     batch: { readMs: 10, installMs: 0, installMsPerRow: 0.2 },
   });
   const report = await f.follower.follow(1_000, () => 0);
-  // each install of a 1,000-row partition costs 200 ms here: no batch holds
-  // more than the budget left can take
+  // no batch holds more than the budget left can take
   assert(
     f.batchInstallMs.every((ms) => ms <= 1_000),
     JSON.stringify(f.batchInstallMs),

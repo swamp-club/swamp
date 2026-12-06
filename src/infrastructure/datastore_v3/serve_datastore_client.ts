@@ -346,7 +346,6 @@ export const MAX_BATCH_COMMITS = 16;
 
 export const BASE_DIFFERENCE_FEATURE = "base-difference";
 
-/** serve reads many partitions' bases in one `POST base/partitions` */
 export const BASE_PARTITIONS_FEATURE = "base-partitions";
 
 export type ServePartitionBaseOutcome =
@@ -360,7 +359,6 @@ export type ServePartitionBaseOutcome =
     readonly outcome: "gone" | "too-large" | "not-found" | "deferred";
   };
 
-/** the most partitions one `POST base/partitions` names */
 export const MAX_BASE_PARTITIONS = 256;
 
 /** serve's followers may stream a base folded through their applied head */
