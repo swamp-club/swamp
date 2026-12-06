@@ -130,6 +130,7 @@ import {
   ServeUpstreamError,
 } from "../infrastructure/datastore_v3/serve_upstream_errors.ts";
 import {
+  MAX_PARTITION_KEY_LENGTH,
   PartitionKey,
   partitionOf,
 } from "../domain/datastore_v3/partition_key.ts";
@@ -185,11 +186,13 @@ import type {
 import {
   AUTHORIZE_ONLY_FEATURE,
   BASE_DIFFERENCE_FEATURE,
+  BASE_PARTITIONS_FEATURE,
   CHUNK_BATCH_FEATURE,
   COMMIT_BATCH_FEATURE,
   HEAD_BASE_FEATURE,
   LEASE_HOLDER_FEATURE,
   LEASE_OPS_FEATURE,
+  MAX_BASE_PARTITIONS,
   MAX_BATCH_COMMITS,
   RUN_INITIATOR_FEATURE,
   SERVE_DATASTORE_ACCESS_HEADER,
@@ -651,6 +654,7 @@ export function callerReplyHeaders(
         AUTHORIZE_ONLY_FEATURE,
         COMMIT_BATCH_FEATURE,
         BASE_DIFFERENCE_FEATURE,
+        BASE_PARTITIONS_FEATURE,
         CHUNK_BATCH_FEATURE,
         ...extraFeatures,
       ].join(","),
@@ -666,6 +670,7 @@ export function callerReplyHeaders(
         AUTHORIZE_ONLY_FEATURE,
         COMMIT_BATCH_FEATURE,
         BASE_DIFFERENCE_FEATURE,
+        BASE_PARTITIONS_FEATURE,
         CHUNK_BATCH_FEATURE,
         ...extraFeatures,
       ].join(","),
@@ -737,6 +742,13 @@ function readerFeatures(req: Request): ReaderFeatures {
   };
 }
 
+/** POSTed only because their request is a list: reads, never writes */
+const POST_READS: ReadonlySet<DatastoreRoute["kind"]> = new Set([
+  "has",
+  "chunkBatch",
+  "base-partitions",
+]);
+
 /**
  * The reply a serve follower gives a datastore API request it does not
  * answer itself: a write is the leader's reply to it, forwarded with the
@@ -758,14 +770,13 @@ function followerDatastoreRefusal(
   if (route.kind === "head-base") return undefined;
   // Leases live on the leader, so listing them is the leader's to answer
   const reads = (req.method === "GET" && route.kind !== "locks") ||
-    route.kind === "has" || route.kind === "chunkBatch";
+    POST_READS.has(route.kind);
   if (gate.role === "leader") {
     // never sent on: a leader that may have been taken over neither answers
     // from its copy nor changes it; one that cannot commit sends writers on to
     // the leader that takes over
     return gate.leadUnconfirmed?.() === true ||
-        (req.method !== "GET" && route.kind !== "has" &&
-          route.kind !== "chunkBatch" &&
+        (req.method !== "GET" && !POST_READS.has(route.kind) &&
           ctx.commitHealth?.cannotCommit() !== undefined)
       ? Promise.resolve(
         notLeaderResponse(new ServeNotLeaderError(undefined), false),
@@ -921,6 +932,10 @@ async function answerDatastoreRequest(
         return req.method === "GET"
           ? await api.basePartition(req)
           : methodNotAllowed("GET");
+      case "base-partitions":
+        return req.method === "POST"
+          ? await api.basePartitions(req)
+          : methodNotAllowed("POST");
       case "locks":
         return req.method === "POST"
           ? await api.acquireLock(req)
@@ -959,8 +974,7 @@ async function answerDatastoreRequest(
           : methodNotAllowed("GET");
     }
   } catch (error) {
-    const writes = req.method !== "GET" && route.kind !== "has" &&
-      route.kind !== "chunkBatch";
+    const writes = req.method !== "GET" && !POST_READS.has(route.kind);
     if (writes) ctx.commitHealth?.recordFailure(error);
     return (writes ? storageFailureResponse(error, ctx) : undefined) ??
       datastoreErrorResponse(error);
@@ -2464,29 +2478,181 @@ class DatastoreApi {
         "limit must be a positive integer",
       );
     }
-    if (!await this.#mayReadAnyOf(partition)) {
-      return failure(404, "not_found", "No such compacted partition");
+    const read = await this.#partitionBase(partition, since, limit);
+    switch (read.kind) {
+      case "not-found":
+        return failure(404, "not_found", "No such compacted partition");
+      case "gone":
+        return failure(
+          410,
+          "difference_gone",
+          "The partition's removals before this seq were forgotten; read its whole base",
+        );
+      case "too-large":
+        return failure(
+          413,
+          "partition_base_too_large",
+          "The partition's base or difference is larger than the limit",
+        );
+      case "invalid-base":
+        return failure(
+          500,
+          "invalid_base",
+          "Serve's compacted base holds a removed record key it cannot read",
+        );
+      case "read":
+        return Response.json(read.reply);
     }
+  }
+
+  /**
+   * `POST base/partitions` with `{"partitions": [{"partition", "since"?}],
+   * "limit"?}`: each partition as `GET base/partition` reads it, its access
+   * judged as it is read; what the row limit leaves is `deferred`
+   */
+  async basePartitions(req: Request): Promise<Response> {
+    // room for every partition's key at the longest a key may be
+    const body = await readJson(
+      req,
+      MAX_BASE_PARTITIONS * (MAX_PARTITION_KEY_LENGTH + 64),
+    ) as
+      | { partitions?: unknown; limit?: unknown }
+      | undefined;
+    const asked = body?.partitions;
+    const limit = body?.limit === undefined
+      ? MAX_PARTITION_BASE_ROWS
+      : typeof body.limit === "number" && Number.isSafeInteger(body.limit) &&
+          body.limit > 0
+      ? body.limit
+      : undefined;
+    const requests: { partition: PartitionKey; since?: number }[] = [];
+    if (
+      limit !== undefined && Array.isArray(asked) &&
+      asked.length <= MAX_BASE_PARTITIONS
+    ) {
+      for (const item of asked) {
+        const since = (item as { since?: unknown })?.since;
+        if (
+          since !== undefined &&
+          !(typeof since === "number" && Number.isSafeInteger(since) &&
+            since >= 0)
+        ) {
+          break;
+        }
+        try {
+          requests.push({
+            partition: PartitionKey.parse(
+              String((item as { partition?: unknown })?.partition ?? ""),
+            ),
+            ...(since === undefined ? {} : { since }),
+          });
+        } catch {
+          break;
+        }
+      }
+    }
+    if (
+      limit === undefined || !Array.isArray(asked) ||
+      requests.length !== asked.length
+    ) {
+      return failure(
+        400,
+        "invalid_request",
+        `Body must be {"partitions": [{"partition", "since"?}], "limit"?} with at most ${MAX_BASE_PARTITIONS} partitions`,
+      );
+    }
+    let left = Math.min(limit, MAX_PARTITION_BASE_ROWS);
+    const partitions: Record<string, unknown>[] = [];
+    const timing = { storeMs: 0 };
+    let invalid = false;
+    await withSpan("swamp.serve.datastore.base_partitions", {
+      "swamp.serve.datastore.base_partitions.asked": requests.length,
+    }, async (span) => {
+      const started = performance.now();
+      for (const { partition, since } of requests) {
+        const name = partition.toString();
+        if (left <= 0) {
+          partitions.push({ partition: name, outcome: "deferred" });
+          continue;
+        }
+        const read = await this.#partitionBase(partition, since, left, timing);
+        switch (read.kind) {
+          case "read":
+            left -= read.rows;
+            partitions.push({
+              partition: name,
+              outcome: "read",
+              ...read.reply,
+            });
+            break;
+          case "too-large":
+            // too large for what this reply has left, not for a reply of its own
+            partitions.push({
+              partition: name,
+              outcome: left < MAX_PARTITION_BASE_ROWS
+                ? "deferred"
+                : "too-large",
+            });
+            break;
+          case "invalid-base":
+            invalid = true;
+            return;
+          default:
+            partitions.push({ partition: name, outcome: read.kind });
+        }
+      }
+      // the store's reads apart from judging what the caller may read
+      span.setAttributes({
+        "swamp.serve.datastore.base_partitions.rows":
+          Math.min(limit, MAX_PARTITION_BASE_ROWS) - left,
+        "swamp.serve.datastore.base_partitions.store_ms": Math.round(
+          timing.storeMs,
+        ),
+        "swamp.serve.datastore.base_partitions.judge_ms": Math.round(
+          performance.now() - started - timing.storeMs,
+        ),
+      });
+    });
+    if (invalid) {
+      return failure(
+        500,
+        "invalid_base",
+        "Serve's compacted base holds a removed record key it cannot read",
+      );
+    }
+    return Response.json({ partitions });
+  }
+
+  /** one partition's base as the caller may read it, judged as it is read */
+  async #partitionBase(
+    partition: PartitionKey,
+    since: number | undefined,
+    limit: number,
+    timing?: { storeMs: number },
+  ): Promise<
+    | { kind: "not-found" | "gone" | "too-large" | "invalid-base" }
+    | {
+      kind: "read";
+      rows: number;
+      reply: {
+        seq: number;
+        horizon: number;
+        entries: Record<string, unknown>[];
+        removed: unknown[];
+      };
+    }
+  > {
+    if (!await this.#mayReadAnyOf(partition)) return { kind: "not-found" };
+    const reading = performance.now();
     const read = await this.#v3.commitStore.readBaseOfPartition(
       this.#namespace,
       partition.toString(),
       since,
       Math.min(limit, MAX_PARTITION_BASE_ROWS),
     );
-    if (read === "gone") {
-      return failure(
-        410,
-        "difference_gone",
-        "The partition's removals before this seq were forgotten; read its whole base",
-      );
-    }
-    if (read === "too-large") {
-      return failure(
-        413,
-        "partition_base_too_large",
-        "The partition's base or difference is larger than the limit",
-      );
-    }
+    if (timing !== undefined) timing.storeMs += performance.now() - reading;
+    if (read === "gone") return { kind: "gone" };
+    if (read === "too-large") return { kind: "too-large" };
     const announced = new Set<string>([partition.toString()]);
     const marks = await this.#compactedPartition(partition);
     const entries: Record<string, unknown>[] = marks === undefined
@@ -2510,20 +2676,15 @@ class DatastoreApi {
           )
           : dataAccess;
       } catch {
-        return failure(
-          500,
-          "invalid_base",
-          "Serve's compacted base holds a removed record key it cannot read",
-        );
+        return { kind: "invalid-base" };
       }
       if (this.#mayRead(required)) removed.push(removal);
     }
-    return Response.json({
-      seq: read.seq,
-      horizon: read.horizon,
-      entries,
-      removed,
-    });
+    return {
+      kind: "read",
+      rows: read.entries.length + read.removed.length,
+      reply: { seq: read.seq, horizon: read.horizon, entries, removed },
+    };
   }
 
   /** `GET base/partition?partition=P&paged=1[&after=T]`: P's whole base, a page at a time */

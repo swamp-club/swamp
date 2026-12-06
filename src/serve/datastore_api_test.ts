@@ -269,6 +269,7 @@ Deno.test("callerReplyHeaders: a token serve names the caller's principal, encod
       "authorize-only",
       "commit-batch",
       "base-difference",
+      "base-partitions",
       "chunk-batch",
     ],
   );
@@ -287,6 +288,7 @@ Deno.test("callerReplyHeaders: a serve without authentication names no principal
       "authorize-only",
       "commit-batch",
       "base-difference",
+      "base-partitions",
       "chunk-batch",
     ],
   );
@@ -321,6 +323,14 @@ Deno.test("matchDatastoreRoute: the base index and a partition's base are their 
   assertEquals(
     resolveHttpRoute("/api/v1/datastore/ns/base/partition"),
     "/api/v1/datastore/{namespace}/base/partition",
+  );
+  assertEquals(matchDatastoreRoute("/api/v1/datastore/ns/base/partitions"), {
+    kind: "base-partitions",
+    namespace: "ns",
+  });
+  assertEquals(
+    resolveHttpRoute("/api/v1/datastore/ns/base/partitions"),
+    "/api/v1/datastore/{namespace}/base/partitions",
   );
 });
 

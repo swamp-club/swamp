@@ -117,7 +117,7 @@ import {
   RUN_PARTITION_RANGE,
 } from "../../domain/datastore_v3/partition_key.ts";
 import { forwardedCommitClass } from "../../domain/datastore_v3/forwarded_commit_class.ts";
-import { withSyncSpan } from "../tracing/tracer.ts";
+import { withSpan, withSyncSpan } from "../tracing/tracer.ts";
 import type { RecordKey } from "../../domain/datastore_v3/record_key.ts";
 import type { ObservedBaseEntry } from "../../domain/datastore_v3/observed_base.ts";
 import { VersionRanges } from "../../domain/datastore_v3/version_ranges.ts";
@@ -1955,6 +1955,22 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     }
   }
 
+  installPartitionBases(
+    installs: readonly PartitionBaseInstall[],
+  ): Promise<PartitionInstallOutcome[]> {
+    if (this.#closed) return Promise.reject(closedError());
+    if (!this.#follower) {
+      return Promise.reject(
+        new Error(
+          "Internal error: only a serve-mode copy installs serve's base by partition",
+        ),
+      );
+    }
+    return this.#enqueue(() => this.#installPartitions(installs)).finally(() =>
+      this.#notifyHeadMoved(true)
+    );
+  }
+
   /** never folds past what the read model applied or the copy's own head */
   installPartitionBase(
     install: PartitionBaseInstall,
@@ -1975,6 +1991,80 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
   async #installPartition(
     install: PartitionBaseInstall,
   ): Promise<PartitionInstallOutcome> {
+    const prepared = await this.#prepareBaseInstall(install);
+    if ("kind" in prepared) return prepared;
+    const { namespace, partition } = install;
+    this.#db.exec("BEGIN IMMEDIATE");
+    try {
+      const outcome = this.#applyInstall(prepared);
+      this.#db.exec("COMMIT");
+      this.#cache.delete(cacheKeyOf(namespace, partition));
+      return outcome;
+    } catch (error) {
+      rollbackQuietly(this.#db);
+      this.#cache.delete(cacheKeyOf(namespace, partition));
+      throw error;
+    }
+  }
+
+  /**
+   * every install prepared first, then all applied in one transaction: one
+   * that fails rolls back the batch, which the caller installs one by one
+   */
+  async #installPartitions(
+    installs: readonly PartitionBaseInstall[],
+  ): Promise<PartitionInstallOutcome[]> {
+    const outcomes: (PartitionInstallOutcome | undefined)[] = [];
+    const prepared: { at: number; prepared: PreparedInstall }[] = [];
+    const partitions = {
+      "swamp.datastore.v3.follow.partitions": installs.length,
+    };
+    await withSpan(
+      "swamp.datastore.v3.follow.prepare",
+      partitions,
+      async () => {
+        for (const install of installs) {
+          const ready = await this.#prepareBaseInstall(install);
+          if ("kind" in ready) outcomes.push(ready);
+          else {
+            outcomes.push(undefined);
+            prepared.push({ at: outcomes.length - 1, prepared: ready });
+          }
+        }
+      },
+    );
+    if (prepared.length > 0) {
+      // the wait for the copy's write lock, apart from the writes
+      withSyncSpan(
+        "swamp.datastore.v3.follow.begin",
+        partitions,
+        () => this.#db.exec("BEGIN IMMEDIATE"),
+      );
+      try {
+        withSyncSpan("swamp.datastore.v3.follow.apply", partitions, () => {
+          for (const { at, prepared: one } of prepared) {
+            outcomes[at] = this.#applyInstall(one);
+          }
+          this.#db.exec("COMMIT");
+        });
+      } catch (error) {
+        rollbackQuietly(this.#db);
+        throw error;
+      } finally {
+        for (const { prepared: one } of prepared) {
+          this.#cache.delete(
+            cacheKeyOf(one.install.namespace, one.install.partition),
+          );
+        }
+      }
+    }
+    return outcomes as PartitionInstallOutcome[];
+  }
+
+  /** the reads and the rebuild an install needs, outside its transaction */
+  async #prepareBaseInstall(
+    install: PartitionBaseInstall,
+  ): Promise<PreparedInstall | PartitionInstallOutcome> {
     const { namespace, partition, seq } = install;
     const key = PartitionKey.parse(partition);
     const compacted = this.#compactedSeq(namespace, partition);
@@ -2011,137 +2101,134 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     }
     const removing = await this.#foldable(namespace, partition, through);
     const mark = this.#markBelowLater(namespace, partition, seq);
+    return { install, key, compacted, snapshot, removing, mark };
+  }
 
-    this.#db.exec("BEGIN IMMEDIATE");
-    try {
-      if (this.#compactedSeq(namespace, partition) !== compacted) {
-        throw new Error(
-          `Partition ${partition} was compacted during its base install: another process is writing the store`,
-        );
-      }
-      const base = this.#base;
-      base.begin(Date.now());
-      let written = 0;
-      if (install.mode === "whole") {
-        for (
-          const row of this.#db.prepare(
-            "SELECT record_key FROM base_records WHERE namespace = ? AND partition = ?",
-          ).all(namespace, partition) as { record_key: string }[]
-        ) {
-          base.deleteRecord(namespace, partition, row.record_key);
-        }
-        for (
-          const table of ["base_versions", "base_catalog", "base_forwards"]
-        ) {
-          this.#db.prepare(
-            `DELETE FROM ${table} WHERE namespace = ? AND partition = ?`,
-          ).run(namespace, partition);
-        }
-        this.#db.prepare(
-          "DELETE FROM base_files WHERE namespace = ? AND owner = ?",
-        ).run(namespace, partition);
-      } else {
-        for (const removal of install.removed) {
-          written++;
-          if (removal.section === "record") {
-            base.deleteRecord(namespace, partition, removal.key);
-            continue;
-          }
-          if (removal.section === "forward") {
-            this.#db.prepare(
-              "DELETE FROM base_forwards WHERE namespace = ? AND partition = ? AND name = ?",
-            ).run(namespace, partition, removal.key);
-            continue;
-          }
-          const split = removal.key.indexOf("/");
-          const version = Number(removal.key.slice(0, split));
-          const name = removal.key.slice(split + 1);
-          this.#db.prepare(
-            `DELETE FROM ${
-              removal.section === "version" ? "base_versions" : "base_catalog"
-            } WHERE namespace = ? AND partition = ? AND name = ? AND version = ?`,
-          ).run(namespace, partition, name, version);
-        }
-      }
-      for (const entry of install.entries) {
-        if (entry.namespace !== namespace) {
-          throw new Error(
-            `A base entry of namespace ${entry.namespace} is not this copy's`,
-          );
-        }
-        if (entry.kind !== "file" && entry.partition !== partition) {
-          throw new Error(
-            `A base entry of partition ${entry.partition} came in the install of ${partition}`,
-          );
-        }
-        written++;
-        switch (entry.kind) {
-          case "partition":
-            break;
-          case "record":
-            base.putRecord(namespace, partition, entry.key, entry.record);
-            break;
-          case "version":
-            this.#db.prepare(
-              "INSERT OR REPLACE INTO base_versions (namespace, partition, name, version, metadata) VALUES (?, ?, ?, ?, ?)",
-            ).run(
-              namespace,
-              partition,
-              entry.version.metadata.name,
-              entry.version.version,
-              JSON.stringify(entry.version.metadata),
-            );
-            break;
-          case "catalog-row":
-            this.#db.prepare(
-              "INSERT OR REPLACE INTO base_catalog (namespace, partition, name, version) VALUES (?, ?, ?, ?)",
-            ).run(
-              namespace,
-              partition,
-              entry.metadata.name,
-              entry.metadata.version,
-            );
-            break;
-          case "forward":
-            this.#db.prepare(
-              "INSERT OR REPLACE INTO base_forwards (namespace, partition, name, renamed_to) VALUES (?, ?, ?, ?)",
-            ).run(namespace, partition, entry.name, entry.to);
-            break;
-          case "file":
-            if (entry.ownership.owner !== partition) {
-              throw new Error(
-                `A file owned by ${entry.ownership.owner} came in the install of ${partition}`,
-              );
-            }
-            base.setFileOwnership(namespace, entry.key, {
-              ...entry.ownership,
-              mark,
-            });
-            break;
-        }
-      }
-      if (snapshot !== undefined) {
-        this.#upsertSnapshot.run(
-          namespace,
-          partition,
-          snapshot.seq,
-          snapshot.body,
-        );
-      }
-      this.#finishInstall(base, namespace, partition, seq, removing);
-      this.#assertChunkCounts(namespace, base.touched);
-      this.#db.exec("COMMIT");
-      this.#cache.delete(cacheKeyOf(namespace, partition));
-      return {
-        kind: "installed",
-        rows: written,
-        commitsRemoved: removing.rows.length,
-      };
-    } catch (error) {
-      rollbackQuietly(this.#db);
-      this.#cache.delete(cacheKeyOf(namespace, partition));
-      throw error;
+  /** inside the caller's transaction */
+  #applyInstall(prepared: PreparedInstall): PartitionInstallOutcome {
+    const { install, compacted, snapshot, removing, mark } = prepared;
+    const { namespace, partition, seq } = install;
+    if (this.#compactedSeq(namespace, partition) !== compacted) {
+      throw new Error(
+        `Partition ${partition} was compacted during its base install: another process is writing the store`,
+      );
     }
+    const base = this.#base;
+    base.begin(Date.now());
+    let written = 0;
+    if (install.mode === "whole") {
+      for (
+        const row of this.#db.prepare(
+          "SELECT record_key FROM base_records WHERE namespace = ? AND partition = ?",
+        ).all(namespace, partition) as { record_key: string }[]
+      ) {
+        base.deleteRecord(namespace, partition, row.record_key);
+      }
+      for (
+        const table of ["base_versions", "base_catalog", "base_forwards"]
+      ) {
+        this.#db.prepare(
+          `DELETE FROM ${table} WHERE namespace = ? AND partition = ?`,
+        ).run(namespace, partition);
+      }
+      this.#db.prepare(
+        "DELETE FROM base_files WHERE namespace = ? AND owner = ?",
+      ).run(namespace, partition);
+    } else {
+      for (const removal of install.removed) {
+        written++;
+        if (removal.section === "record") {
+          base.deleteRecord(namespace, partition, removal.key);
+          continue;
+        }
+        if (removal.section === "forward") {
+          this.#db.prepare(
+            "DELETE FROM base_forwards WHERE namespace = ? AND partition = ? AND name = ?",
+          ).run(namespace, partition, removal.key);
+          continue;
+        }
+        const split = removal.key.indexOf("/");
+        const version = Number(removal.key.slice(0, split));
+        const name = removal.key.slice(split + 1);
+        this.#db.prepare(
+          `DELETE FROM ${
+            removal.section === "version" ? "base_versions" : "base_catalog"
+          } WHERE namespace = ? AND partition = ? AND name = ? AND version = ?`,
+        ).run(namespace, partition, name, version);
+      }
+    }
+    for (const entry of install.entries) {
+      if (entry.namespace !== namespace) {
+        throw new Error(
+          `A base entry of namespace ${entry.namespace} is not this copy's`,
+        );
+      }
+      if (entry.kind !== "file" && entry.partition !== partition) {
+        throw new Error(
+          `A base entry of partition ${entry.partition} came in the install of ${partition}`,
+        );
+      }
+      written++;
+      switch (entry.kind) {
+        case "partition":
+          break;
+        case "record":
+          base.putRecord(namespace, partition, entry.key, entry.record);
+          break;
+        case "version":
+          this.#db.prepare(
+            "INSERT OR REPLACE INTO base_versions (namespace, partition, name, version, metadata) VALUES (?, ?, ?, ?, ?)",
+          ).run(
+            namespace,
+            partition,
+            entry.version.metadata.name,
+            entry.version.version,
+            JSON.stringify(entry.version.metadata),
+          );
+          break;
+        case "catalog-row":
+          this.#db.prepare(
+            "INSERT OR REPLACE INTO base_catalog (namespace, partition, name, version) VALUES (?, ?, ?, ?)",
+          ).run(
+            namespace,
+            partition,
+            entry.metadata.name,
+            entry.metadata.version,
+          );
+          break;
+        case "forward":
+          this.#db.prepare(
+            "INSERT OR REPLACE INTO base_forwards (namespace, partition, name, renamed_to) VALUES (?, ?, ?, ?)",
+          ).run(namespace, partition, entry.name, entry.to);
+          break;
+        case "file":
+          if (entry.ownership.owner !== partition) {
+            throw new Error(
+              `A file owned by ${entry.ownership.owner} came in the install of ${partition}`,
+            );
+          }
+          base.setFileOwnership(namespace, entry.key, {
+            ...entry.ownership,
+            mark,
+          });
+          break;
+      }
+    }
+    if (snapshot !== undefined) {
+      this.#upsertSnapshot.run(
+        namespace,
+        partition,
+        snapshot.seq,
+        snapshot.body,
+      );
+    }
+    this.#finishInstall(base, namespace, partition, seq, removing);
+    this.#assertChunkCounts(namespace, base.touched);
+    return {
+      kind: "installed",
+      rows: written,
+      commitsRemoved: removing.rows.length,
+    };
   }
 
   /**
@@ -5214,6 +5301,15 @@ interface CompactionTestHooks {
   readonly sliceMs?: number;
   /** stands in for the batch's measured time, per phase of the batch */
   readonly batchElapsedMs?: (phase: "read" | "rebuild" | "fold") => number;
+}
+
+interface PreparedInstall {
+  readonly install: PartitionBaseInstall;
+  readonly key: PartitionKey;
+  readonly compacted: number;
+  readonly snapshot: { seq: number; body: string } | undefined;
+  readonly removing: { rows: CommitRow[]; commits: Commit[] };
+  readonly mark: number;
 }
 
 /** {@link CompactHistoryOptions} with the SQLite store's test hooks. */

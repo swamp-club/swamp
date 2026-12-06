@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import type { BaseIndexEntry } from "../../domain/datastore_v3/commit_store.ts";
 import type {
   PartitionBaseInstall,
@@ -68,6 +68,12 @@ interface Fixture {
   /** a difference read fails */
   differenceThrows?: boolean;
   differenceError?: () => Error;
+  /** this partition's install throws, as one that fails its checks does */
+  installRefuses?: (partition: string) => boolean;
+  /** serve's seq on each staging page, as a fold moves it */
+  pageSeq?: () => number;
+  /** a difference of this partition is answered 413, after the fetch's cost */
+  differenceTooLarge?: (partition: string) => boolean;
   /** a page of this size cannot arrive within the budget */
   pageAborts?: (limit: number) => boolean;
   /** milliseconds the fake clock advances while the base index arrives */
@@ -77,6 +83,20 @@ interface Fixture {
   indexError?: () => Error;
   baseIndexDeadlineMs?: number;
   rebuilding?: () => boolean;
+  /** serve takes base-partitions, at these fake costs */
+  batch?: {
+    readonly takes?: () => boolean;
+    /** milliseconds the fake clock advances per batch read */
+    readonly readMs?: number;
+    /** milliseconds the fake clock advances per partition a batch installs */
+    readonly installMs?: number;
+    /** the batch install throws, as a racing compaction makes it */
+    readonly installFails?: boolean;
+    /** milliseconds the fake clock advances per row a batch installs */
+    readonly installMsPerRow?: number;
+    /** the batch read throws, as a stale follower's refusal does */
+    readonly readFails?: boolean;
+  };
 }
 
 function delayed(ms: number, signal: AbortSignal): Promise<void> {
@@ -128,6 +148,9 @@ function follower(fixture: Fixture) {
   const limits: (number | undefined)[] = [];
   let followState: { checkedAt: number; idle: boolean } | undefined;
   const pagesAsked: number[] = [];
+  const batches: number[] = [];
+  const batchInstallMs: number[] = [];
+  const positionsNow = new Map(fixture.positions ?? []);
   let indexAsked = 0;
   const options: ServeCompactionFollowerOptions = {
     client: {
@@ -150,11 +173,37 @@ function follower(fixture: Fixture) {
           );
         }
         now += fixture.fetchMs ?? 0;
+        if (since !== undefined && fixture.differenceTooLarge?.(partition)) {
+          return Promise.reject(
+            new ServeReplyTooLargeError(
+              413,
+              "base/partition",
+              64 * 1024 * 1024,
+            ),
+          );
+        }
         return Promise.resolve(
           fixture.reads?.get(partition) ??
             { seq: 10, horizon: 0, entries: [], removed: [] },
         );
       },
+      ...(fixture.batch === undefined ? {} : {
+        takesBasePartitions: fixture.batch.takes ?? (() => true),
+        basePartitions: (partitions) => {
+          batches.push(partitions.length);
+          if (fixture.batch?.readFails) {
+            return Promise.reject(
+              new ServeUpstreamError(503, "not_leader", "a stale follower"),
+            );
+          }
+          now += fixture.batch?.readMs ?? 0;
+          return Promise.resolve(partitions.map(({ partition }) => ({
+            partition,
+            outcome: "read" as const,
+            base: { seq: 10, horizon: 0, entries: [], removed: [] },
+          })));
+        },
+      }),
       basePartitionPage: (_partition, after, _ns, signal, limit) => {
         pagesAsked.push(limit ?? 0);
         if (fixture.pageError !== undefined) {
@@ -166,7 +215,7 @@ function follower(fixture: Fixture) {
         const page = after === undefined ? 1 : Number(after);
         now += fixture.pageMs ?? 1;
         return Promise.resolve({
-          seq: 10,
+          seq: fixture.pageSeq?.() ?? 10,
           entries: [],
           next: page < (fixture.pages ?? 1) ? String(page + 1) : undefined,
         });
@@ -175,10 +224,42 @@ function follower(fixture: Fixture) {
     commitStore: {
       foldableCommits: () =>
         Promise.resolve(fixture.foldable ?? FOLLOW_COMPACTION_THRESHOLD),
-      basePositions: () => Promise.resolve(fixture.positions ?? new Map()),
+      basePositions: () => Promise.resolve(positionsNow),
+      ...(fixture.batch === undefined ? {} : {
+        installPartitionBases: (
+          many: readonly PartitionBaseInstall[],
+        ): Promise<PartitionInstallOutcome[]> => {
+          if (fixture.batch?.installFails) {
+            return Promise.reject(
+              new Error("the compaction point moved during the install"),
+            );
+          }
+          const rowsOf = (partition: string) =>
+            fixture.partitions.find((p) => p.partition === partition)?.rows ??
+              0;
+          const spent = (fixture.batch?.installMs ?? 1) * many.length +
+            many.reduce(
+              (sum, one) =>
+                sum + rowsOf(one.partition) *
+                  (fixture.batch?.installMsPerRow ?? 0),
+              0,
+            );
+          batchInstallMs.push(spent);
+          now += spent;
+          installs.push(...many);
+          return Promise.resolve(many.map(() => ({
+            kind: "installed" as const,
+            rows: 1,
+            commitsRemoved: 1,
+          })));
+        },
+      }),
       installPartitionBase: (
         install,
       ): Promise<PartitionInstallOutcome> => {
+        if (fixture.installRefuses?.(install.partition)) {
+          return Promise.reject(new Error("chunk counts drifted"));
+        }
         installs.push(install);
         now += fixture.installMs ?? 1;
         return Promise.resolve({
@@ -259,6 +340,13 @@ function follower(fixture: Fixture) {
     pageLimits,
     pagesAsked,
     limits,
+    batches,
+    batchInstallMs,
+    seeInstalled: (installed: readonly string[]) => {
+      for (const partition of installed) {
+        positionsNow.set(partition, { compacted: 10 });
+      }
+    },
     seeStaging: (value: typeof staging) => {
       staging = value;
     },
@@ -398,20 +486,24 @@ Deno.test("ServeCompactionFollower.follow: a partition whose difference serve fo
   assertEquals(report.deferred, 1);
 });
 
-Deno.test("ServeCompactionFollower.follow: a write that no longer fits once its fetch has taken its time is left for the next command", async () => {
+Deno.test("ServeCompactionFollower.follow: a difference that no longer fits once its fetch has taken its time is installed past the budget, and the next is left for the next command (swamp-club#5451)", async () => {
   const hot = WHOLE_INSTALL_MAX_ROWS + 1;
   const removed = Array.from({ length: 2_000 }, (_, i) => ({
     section: "record" as const,
     key: `k${i}`,
   }));
-  const { follower: f, installs } = follower({
-    partitions: [entry("hot", hot)],
-    positions: new Map([["hot", { compacted: 7, source: 7 }]]),
+  const { follower: f, installs, asked } = follower({
+    partitions: [entry("hot", hot), entry("hotter", hot + 1)],
+    positions: new Map([
+      ["hot", { compacted: 7, source: 7 }],
+      ["hotter", { compacted: 7, source: 7 }],
+    ]),
     reads: new Map([["hot", { seq: 10, horizon: 0, entries: [], removed }]]),
     fetchMs: 900,
   });
   const report = await f.follow(1_000, () => 0);
-  assertEquals(installs, []);
+  assertEquals(installs.map((install) => install.partition), ["hot"]);
+  assertEquals(asked.map((one) => one.partition), ["hot"]);
   assertEquals(report.deferred, 1);
 });
 
@@ -711,4 +803,249 @@ Deno.test("ServeCompactionFollower.follow: installs nothing, and asks serve noth
   assertEquals(run.released(), 0, "the copy's lock was never taken");
   rebuilding = false;
   assertEquals((await run.follower.follow(1_000, () => 0)).installed, 1);
+});
+
+Deno.test("ServeCompactionFollower.follow: against a serve that takes base-partitions, a backlog of small partitions is read many to a request and installed together, far more within one budget (swamp-club#5451)", async () => {
+  const partitions = Array.from(
+    { length: 300 },
+    (_, i) => entry(`p${String(i).padStart(3, "0")}`, 9),
+  );
+  // a slow round trip and a slow install, so one budget fits only a few
+  const single = follower({ partitions, fetchMs: 200, installMs: 130 });
+  const one = await single.follower.follow(1_000, () => 0);
+  const batched = follower({
+    partitions,
+    fetchMs: 200,
+    installMs: 130,
+    batch: { readMs: 200, installMs: 2 },
+  });
+  const many = await batched.follower.follow(1_000, () => 0);
+  assert(one.installed <= 4, JSON.stringify(one));
+  // a first batch of 4 measures; each next grows at most fourfold, as the
+  // budget left fits
+  assertEquals(batched.batches, [4, 16, 64, 16]);
+  assertEquals(many.installed, 100, JSON.stringify(many));
+  assertEquals(many.deferred, 200);
+  assertEquals(batched.asked, [], "no partition is read alone");
+  let commands = 1;
+  for (let left = many.deferred; left > 0; commands++) {
+    batched.seeInstalled(batched.installs.map((i) => i.partition));
+    left = (await batched.follower.follow(1_000, () => 0)).deferred;
+  }
+  assertEquals(commands, 3, "the backlog clears in three commands");
+  assertEquals(new Set(batched.installs.map((i) => i.partition)).size, 300);
+});
+
+Deno.test("ServeCompactionFollower.follow: a serve that does not take base-partitions is read one partition at a time, as before (swamp-club#5451)", async () => {
+  const f = follower({
+    partitions: [entry("a", 1), entry("b", 1)],
+    batch: { takes: () => false },
+  });
+  const report = await f.follower.follow(1_000, () => 0);
+  assertEquals(report.installed, 2);
+  assertEquals(f.batches, []);
+  assertEquals(f.asked.map((a) => a.partition).sort(), ["a", "b"]);
+});
+
+Deno.test("ServeCompactionFollower.follow: a batch whose install fails is installed one partition at a time in the same command, from the reads it already made (swamp-club#5451)", async () => {
+  const f = follower({
+    partitions: [entry("a", 1), entry("b", 1), entry("c", 1)],
+    batch: { installFails: true },
+  });
+  const report = await f.follower.follow(1_000, () => 0);
+  assertEquals(f.batches, [3]);
+  assertEquals(report.installed, 3, JSON.stringify(report));
+  assertEquals(f.installs.map((i) => i.partition).sort(), ["a", "b", "c"]);
+  assertEquals(f.asked, []);
+});
+
+Deno.test("ServeCompactionFollower.follow: one partition whose install is refused fails its batch, and is refused alone while the rest install (swamp-club#5451)", async () => {
+  const f = follower({
+    partitions: [entry("a", 1), entry("b", 1), entry("c", 1)],
+    batch: { installFails: true },
+    installRefuses: (partition) => partition === "b",
+  });
+  const report = await f.follower.follow(1_000, () => 0);
+  assertEquals(f.installs.map((i) => i.partition).sort(), ["a", "c"]);
+  assertEquals(report.refused, 1);
+  assertEquals(f.asked, []);
+});
+
+Deno.test("ServeCompactionFollower.follow: a batch is sized by its partitions' rows, so a batch of large ones stays within the budget the small ones measured (swamp-club#5451)", async () => {
+  // four tiny partitions measure a cheap install, then the large ones follow
+  const partitions = [
+    ...Array.from({ length: 4 }, (_, i) => entry(`a${i}`, 1)),
+    ...Array.from(
+      { length: 300 },
+      (_, i) => entry(`b${String(i).padStart(3, "0")}`, WHOLE_INSTALL_MAX_ROWS),
+    ),
+  ];
+  const f = follower({
+    partitions,
+    batch: { readMs: 10, installMs: 0, installMsPerRow: 0.2 },
+  });
+  const report = await f.follower.follow(1_000, () => 0);
+  // no batch holds more than the budget left can take
+  assert(
+    f.batchInstallMs.every((ms) => ms <= 1_000),
+    JSON.stringify(f.batchInstallMs),
+  );
+  assert(report.budgetUsedMs <= 1_000 + 200, JSON.stringify(report));
+});
+
+Deno.test("ServeCompactionFollower.follow: a batch read serve refuses ends the batches, and the rest are read one at a time (swamp-club#5451)", async () => {
+  const f = follower({
+    partitions: [entry("a", 1), entry("b", 1), entry("c", 1)],
+    batch: { readFails: true },
+  });
+  const report = await f.follower.follow(1_000, () => 0);
+  assertEquals(f.batches, [3]);
+  assertEquals(report.installed, 3, JSON.stringify(report));
+  assertEquals(report.refused, 0);
+  assertEquals(f.asked.map((a) => a.partition).sort(), ["a", "b", "c"]);
+});
+
+Deno.test("ServeCompactionFollower.follow: at a far member's costs, every command makes progress on hot partitions whose differences are too large or fit only a whole budget (swamp-club#5451)", async () => {
+  const hot = ["hot-a", "hot-b", "hot-c", "hot-d", "hot-e"];
+  const difference = (n: number): ServePartitionBase => ({
+    seq: 10,
+    horizon: 0,
+    entries: Array.from({ length: n }, () => ({}) as never),
+    removed: [],
+  });
+  const fixture = follower({
+    partitions: hot.map((partition, i) => entry(partition, 5_000 + i)),
+    positions: new Map(hot.map((p) => [p, { compacted: 7, source: 7 }])),
+    // fits one budget, never what is left after its own read
+    reads: new Map([["hot-a", difference(12_000)], [
+      "hot-b",
+      difference(12_000),
+    ]]),
+    differenceTooLarge: (partition) => !["hot-a", "hot-b"].includes(partition),
+    fetchMs: 430,
+    pageMs: 430,
+    pages: 2,
+  });
+  const done = new Set<string>();
+  for (let command = 1; done.size < hot.length; command++) {
+    assert(command <= 20, `${[...done]} after 20 commands`);
+    const before = fixture.installs.length + fixture.swapped.length;
+    const report = await fixture.follower.follow(1_000, () => 10);
+    const progress = report.installed + report.staged + report.bootstrapped +
+      report.refused;
+    assert(progress > 0, `command ${command} made no progress`);
+    for (const install of fixture.installs) done.add(install.partition);
+    for (const partition of fixture.swapped) done.add(partition);
+    fixture.seeInstalled([...done]);
+    fixture.advanceWall(IDLE_RECHECK_MS);
+    assert(fixture.installs.length + fixture.swapped.length >= before);
+  }
+});
+
+Deno.test("ServeCompactionFollower.follow: a staging under way goes before the reads, so whole partitions cannot spend the budget it needs (swamp-club#5451)", async () => {
+  const run = follower({
+    partitions: [
+      entry("hot", WHOLE_INSTALL_MAX_ROWS + 1),
+      entry("w1", 1),
+      entry("w2", 1),
+      entry("w3", 1),
+    ],
+    // one read leaves less than a page
+    fetchMs: 900,
+    pageMs: 100,
+    pages: 3,
+  });
+  run.seeStaging({
+    partition: "hot",
+    seq: 10,
+    next: "2",
+    complete: false,
+    rows: 1,
+  });
+  const report = await run.follower.follow(1_000, () => 10);
+  assert(report.staged > 0, JSON.stringify(report));
+});
+
+Deno.test("ServeCompactionFollower.follow: a staging whose partition serve folded again restarts from serve's new base, never installing the old one (swamp-club#5451)", async () => {
+  const run = follower({
+    partitions: [entry("hot", WHOLE_INSTALL_MAX_ROWS + 1)],
+    pages: 2,
+  });
+  run.seeStaging({
+    partition: "hot",
+    seq: 9,
+    next: "2",
+    complete: false,
+    rows: 1,
+  });
+  await run.follower.follow(1_000, () => 10);
+  assertEquals(run.swapped, ["hot"]);
+  assertEquals(run.pagesAsked.length, 3);
+});
+
+Deno.test("ServeCompactionFollower.follow: a read that comes back too large teaches the command its cost, so no read starts that the budget left cannot pay (swamp-club#5451)", async () => {
+  const run = follower({
+    partitions: [
+      entry("hot", WHOLE_INSTALL_MAX_ROWS + 1),
+      entry("d1", WHOLE_INSTALL_MAX_ROWS + 2),
+      entry("d2", WHOLE_INSTALL_MAX_ROWS + 3),
+    ],
+    positions: new Map([
+      ["d1", { compacted: 7, source: 7 }],
+      ["d2", { compacted: 7, source: 7 }],
+    ]),
+    differenceTooLarge: () => true,
+    fetchMs: 600,
+  });
+  // a complete staging swaps first, so the 413 after it waits for the next command
+  run.seeStaging({ partition: "hot", seq: 10, complete: true, rows: 1 });
+  const report = await run.follower.follow(1_000, () => 10);
+  assertEquals(run.swapped, ["hot"]);
+  assertEquals(run.asked.map((one) => one.partition), ["d1"]);
+  assertEquals(report.deferred, 2);
+});
+
+Deno.test("ServeCompactionFollower.follow: a staging that serve's folds restart every command leaves half the budget, so the partitions behind it still install (swamp-club#5451)", async () => {
+  let seq = 10;
+  const run = follower({
+    partitions: [
+      entry("hot", WHOLE_INSTALL_MAX_ROWS + 1),
+      entry("w1", 1),
+      entry("w2", 1),
+    ],
+    pageMs: 250,
+    pages: 10,
+    pageSeq: () => seq,
+    fetchMs: 100,
+  });
+  run.seeStaging({
+    partition: "hot",
+    seq: 9,
+    next: "2",
+    complete: false,
+    rows: 1,
+  });
+  for (let command = 0; command < 2; command++) {
+    seq++;
+    await run.follower.follow(1_000, () => 10);
+    run.seeInstalled(run.installs.map((install) => install.partition));
+    run.advanceWall(IDLE_RECHECK_MS);
+  }
+  assertEquals(
+    run.installs.map((install) => install.partition).sort(),
+    ["w1", "w2"],
+  );
+});
+
+Deno.test("ServeCompactionFollower.follow: a staging page cut short on a small leftover budget keeps its page size (swamp-club#5451)", async () => {
+  const run = follower({
+    partitions: [entry("d", WHOLE_INSTALL_MAX_ROWS + 1)],
+    positions: new Map([["d", { compacted: 7, source: 7 }]]),
+    differenceTooLarge: () => true,
+    pageAborts: () => true,
+    fetchMs: 50,
+  });
+  await run.follower.follow(100, () => 10);
+  assertEquals(run.pagesAsked.length, 1);
+  assertEquals(run.pageLimits.get("d"), undefined);
 });

@@ -5653,7 +5653,15 @@ or below that seq. **There's no local fold and no local partition rebuild.**
   - `GET base/partition?partition=P&since=S`: P's rows with `changed_seq > S`
     and its removals after S. 410 below the horizon, 413 past the row limit;
   - `GET base/partition?partition=P&paged=1[&after=T]`: P's whole base a page
-    at a time, for a partition too large to read at once.
+    at a time, for a partition too large to read at once;
+  - `POST base/partitions` with `{"partitions": [{"partition", "since"?}],
+    "limit"?}` (at most 256, rows capped as one `base/partition`): each
+    partition as `base/partition` reads it, through the same per-partition
+    reader, so its access is judged as it is read and an unreadable one is
+    `not-found`. One the reply has no rows left for is `deferred`. It is a
+    read sent as a POST only because its request is a list, so a follower
+    answers it and it never counts as a write. Advertised as
+    `base-partitions` (swamp-club#5451).
 - **The copy** records, per partition, whether its base came from serve and at
   which seq.
   - A difference applies only to a base that came from serve. Equality holds by
@@ -5713,14 +5721,35 @@ or below that seq. **There's no local fold and no local partition rebuild.**
   - A behind copy's read model applies the difference by name, using targeted
     recovery's restore and catalog steps scoped to the reinstalled partitions.
 - **When it runs:**
-  - **A caught-up copy:** in the success teardown, after the datastore sync
-    and before the datastores close. It is capped at 1 s, installs only, and
-    is skipped when another process holds the copy's writer lock, so it is not
-    the unbounded exit fold the exit path once ran. One partition per
-    transaction; the budget stops it only between partitions, and it never
-    starts a partition whose estimated cost exceeds what is left. It runs
-    when the copy holds at least 2,500 foldable commits (above their
-    partition's compacted seq) and serve names `base-difference`.
+  - **A caught-up copy:** in the success teardown, after the datastore sync and
+    before the datastores close. It is capped at 1 s, installs only, and is
+    skipped when another process holds the copy's writer lock, so it is not the
+    unbounded exit fold the exit path once ran. Against a serve that names
+    `base-partitions`, the whole (small) partitions are read many to a request
+    and installed in one transaction per batch: each partition is prepared (its
+    checks and rebuild) before the transaction, then all are applied in it, so
+    the writer section never spans the read. A first batch of 4 measures the
+    cost; each later batch holds what the budget left fits at that cost. A batch
+    whose install fails rolls back whole, and its partitions are installed one
+    at a time from the same reads, so a partition whose install is refused is
+    refused alone and the batch is not read again. One partition at a time fit
+    3–4 into the 1 s budget on r8 (a read of about 200 ms and an install of
+    about 130 ms each), leaving about 970 of a fold's partitions deferred, so
+    every command paid the whole second. Batched, r8's near member drained a
+    218-partition backlog at 4 a command (about 125 ms a partition in the batch
+    read and again in the batch install, against about 1 ms locally at 80 k
+    commits, M), then followed each later fold within a command and was idle in
+    between (follow p50 922 → 4 ms). Spans split that per-partition cost: the
+    copy's `follow.prepare`, `follow.begin` (the wait for its write lock) and
+    `follow.apply` under `follow.install_batch`, and serve's
+    `swamp.serve.datastore.base_partitions` with its store reads (`store_ms`)
+    apart from judging access (`judge_ms`). Otherwise one partition per
+    transaction; the budget stops it only between partitions (or batches), and
+    it never starts one whose estimated cost exceeds what is left. Following
+    stays at the command's end: the CLI has no window after its exit, and a
+    detached follower would hold the copy's writer lock while the next command
+    waits for it. It runs when the copy holds at least 2,500 foldable commits
+    (above their partition's compacted seq) and serve names `base-difference`.
   - An active member has about 100-160 partitions an hour (M), and about 750
     changed rows an hour per hot partition (M: distinct keys over 5 h). That's
     tens of ms (I).
@@ -5735,17 +5764,36 @@ or below that seq. **There's no local fold and no local partition rebuild.**
     swapped in by one set-based transaction, so no reader sees half of it,
     and only when the swap's estimated cost fits the budget left (160 k rows
     swapped in about 165 ms locally, M; the estimate pads that about three
-    times for slower disks). A complete staging swaps first, before any other
-    install, so it gets the whole budget. One partition is staged at a time;
+    times for slower disks). A staging under way, complete or not, goes first,
+    before any read, so reads cannot spend the budget it needs: r8's far member
+    showed a staging left until after the reads never got a page. While other
+    partitions wait, an incomplete staging's pages leave half the budget to
+    them, since a fold of the staged partition restarts it and could otherwise
+    take every budget; a complete staging's swap gets the whole budget. One
+    partition is staged at a time;
     serve moving to a new seq mid-staging starts it over, and a swap that is
     refused clears its staging so it never blocks the next partition.
   - **A difference that cannot be installed at a tail** (serve has forgotten
     its removals, or it is too large for a whole 1 s budget, by serve's 413,
     by its size, by the reply's byte limit, or by a read that had most of a
     budget and still did not arrive) is staged and swapped in whole instead,
-    never deferred for good. A passing failure to read a difference (a 5xx, a
-    reset) is refused for that command only and keeps the difference path.
-  - **A staging page that fails with most of a budget still left** halves its
+    never deferred for good. Its staging starts in the same command, and its
+    first page is fetched even when the read that found it spent the budget:
+    left for a later command, the same read would spend that budget again. A
+    passing failure to read a difference (a 5xx, a reset) is refused for that
+    command only and keeps the difference path.
+  - **A read already paid for is installed**, even past what the budget has
+    left, when its install fits one whole budget; the next partition then waits.
+    Dropped, the same read would be repeated by every command: on r8 a far
+    member spent about 1 s a command for an hour that way, reading the same hot
+    differences (about 430 ms each) and installing none. So a command overruns
+    its budget by about one install or one staging page, and **every command
+    with a backlog either moves it on (an install, a staged page, a swap or a
+    refusal) or asks serve nothing.** Each read's cost, used or not, raises the
+    cost the command expects of the next, so no read starts that the budget left
+    cannot pay.
+  - **A staging page that fails with at least half of a full 1 s budget** (a
+    small leftover budget's end says nothing about the page) halves its
     page size for the next command (down to 50 entries), remembered per
     partition until it is swapped in; a page cut short by the end of a budget
     keeps its size. **Serve refusing a page** (a 4xx, such as a token from

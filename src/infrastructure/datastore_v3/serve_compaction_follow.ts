@@ -21,10 +21,14 @@ import type { BaseIndexEntry } from "../../domain/datastore_v3/commit_store.ts";
 import { getSwampLogger } from "../logging/logger.ts";
 import { withSpan } from "../tracing/tracer.ts";
 import type {
+  PartitionBaseInstall,
   PartitionInstallOutcome,
   SqliteCommitStore,
 } from "./sqlite_commit_store.ts";
-import type { ServeDatastoreClient } from "./serve_datastore_client.ts";
+import {
+  MAX_BASE_PARTITIONS,
+  type ServeDatastoreClient,
+} from "./serve_datastore_client.ts";
 import { acquireV3WriterLock, V3WriterBusyError } from "./v3_writer_lock.ts";
 import {
   ServeReplyTooLargeError,
@@ -62,29 +66,37 @@ const MIN_STAGE_PAGE_ENTRIES = 50;
 /** a page limit of 0 marks a partition whose swap no tail budget fits */
 const TOO_BIG_TO_SWAP = 0;
 const FIRST_PAGE_MS = 150;
+/** a first batch only measures: a larger one could outrun the budget unseen */
+const FIRST_BATCH_PARTITIONS = 4;
 
 export interface ServeCompactionFollowerOptions {
-  readonly client: Pick<
-    ServeDatastoreClient,
-    | "baseIndex"
-    | "basePartition"
-    | "basePartitionPage"
-    | "takesBaseDifference"
-  >;
-  readonly commitStore: Pick<
-    SqliteCommitStore,
-    | "basePositions"
-    | "foldableCommits"
-    | "installPartitionBase"
-    | "stagedPartition"
-    | "stagePartitionPage"
-    | "clearStagedPartition"
-    | "installStagedPartition"
-    | "stagingPageLimit"
-    | "setStagingPageLimit"
-    | "followState"
-    | "setFollowState"
-  >;
+  readonly client:
+    & Pick<
+      ServeDatastoreClient,
+      | "baseIndex"
+      | "basePartition"
+      | "basePartitionPage"
+      | "takesBaseDifference"
+    >
+    & Partial<
+      Pick<ServeDatastoreClient, "basePartitions" | "takesBasePartitions">
+    >;
+  readonly commitStore:
+    & Pick<
+      SqliteCommitStore,
+      | "basePositions"
+      | "foldableCommits"
+      | "installPartitionBase"
+      | "stagedPartition"
+      | "stagePartitionPage"
+      | "clearStagedPartition"
+      | "installStagedPartition"
+      | "stagingPageLimit"
+      | "setStagingPageLimit"
+      | "followState"
+      | "setFollowState"
+    >
+    & Partial<Pick<SqliteCommitStore, "installPartitionBases">>;
   readonly copyDir: string;
   readonly namespace: string;
   /** takes the copy's writer lock without waiting; throws V3WriterBusyError when held */
@@ -265,6 +277,8 @@ export class ServeCompactionFollower {
     let deferred = 0;
     let waiting = 0;
     let rerouted = 0;
+    // partitions to stage that a staging begun in the loop left untried
+    let unstarted = 0;
     for (const entry of index.partitions) {
       const local = positions.get(entry.partition);
       if (entry.seq <= (local?.compacted ?? 0)) continue;
@@ -291,15 +305,17 @@ export class ServeCompactionFollower {
       }
     }
     const left = () => budgetMs - (this.#clock() - started);
-    // a complete staging is the one swap that needs most of a budget: first
-    const swapFirst = staging?.complete === true;
-    const first = swapFirst
+    // a staging under way goes first, so the reads after it cannot starve it;
+    // its pages leave half the budget to the others, as a refold restarts it
+    let first = staging !== undefined
       ? await this.#bootstrap(
         bootstrap,
         left,
         budgetMs,
         signal,
         readModelCursor,
+        false,
+        staging.complete || candidates.length === 0 ? 0 : budgetMs / 2,
       )
       : undefined;
     // small partitions first: most of them, cheapest each
@@ -310,6 +326,27 @@ export class ServeCompactionFollower {
     let skipped = 0;
     let refused = 0;
     let rows = 0;
+    if (
+      this.#client.takesBasePartitions?.() === true &&
+      this.#commitStore.installPartitionBases !== undefined
+    ) {
+      const batched = await this.#installBatched(
+        candidates.filter((candidate) => candidate.mode === "whole"),
+        left,
+        signal,
+        readModelCursor,
+      );
+      installed += batched.installed;
+      skipped += batched.skipped;
+      refused += batched.refused;
+      deferred += batched.deferred;
+      rows += batched.rows;
+      // what a failed batch left is tried one partition at a time
+      const rest = candidates.filter((candidate) => candidate.mode !== "whole");
+      candidates.length = 0;
+      for (const candidate of batched.retry) candidates.push(candidate);
+      for (const candidate of rest) candidates.push(candidate);
+    }
     for (let i = 0; i < candidates.length; i++) {
       const candidate = candidates[i];
       if (
@@ -320,7 +357,8 @@ export class ServeCompactionFollower {
       }
       if (
         candidate.mode === "whole" &&
-        msPerPartition + candidate.entry.rows * msPerRow > left()
+          msPerPartition + candidate.entry.rows * msPerRow > left() ||
+        candidate.mode === "difference" && msPerPartition > left()
       ) {
         deferred++;
         continue;
@@ -350,13 +388,28 @@ export class ServeCompactionFollower {
         outcome = "refused";
       }
       const spent = this.#clock() - t0;
+      if (outcome === "deferred" || outcome === "staged-instead") {
+        msPerPartition = Math.max(msPerPartition, spent);
+      }
       if (outcome === "deferred") {
         deferred++;
         continue;
       }
       if (outcome === "staged-instead") {
-        bootstrap.push(candidate.entry);
-        rerouted++;
+        if (first !== undefined) {
+          rerouted++;
+          continue;
+        }
+        // staged now: left to the end of the loop, its staging would get no budget
+        first = await this.#bootstrap(
+          [candidate.entry],
+          left,
+          budgetMs,
+          signal,
+          readModelCursor,
+          true,
+        );
+        unstarted = bootstrap.length;
         continue;
       }
       if (outcome === "refused") {
@@ -387,8 +440,9 @@ export class ServeCompactionFollower {
     return {
       outcome: "followed",
       installed: installed + boot.bootstrapped,
-      // a swap ran first, so what fell back to staging after it waits for the next command
-      deferred: deferred + boot.deferred + (first === undefined ? 0 : rerouted),
+      // one staging a command: what fell back to staging after it waits for the next
+      deferred: deferred + boot.deferred +
+        (first === undefined ? 0 : rerouted + unstarted),
       skipped,
       refused: refused + boot.refused,
       rows: rows + boot.rows,
@@ -397,6 +451,165 @@ export class ServeCompactionFollower {
       waiting: waiting + boot.waiting,
       budgetUsedMs: this.#clock() - started,
     };
+  }
+
+  /**
+   * whole partitions read many to a request and installed in one transaction
+   * each batch, sized by what the budget left fits at the cost measured so far
+   */
+  async #installBatched(
+    whole: readonly Candidate[],
+    left: () => number,
+    signal: AbortSignal,
+    readModelCursor: () => number,
+  ): Promise<{
+    installed: number;
+    skipped: number;
+    refused: number;
+    deferred: number;
+    rows: number;
+    retry: Candidate[];
+  }> {
+    const result = {
+      installed: 0,
+      skipped: 0,
+      refused: 0,
+      deferred: 0,
+      rows: 0,
+      retry: [] as Candidate[],
+    };
+    // assumed until a batch is measured, then the dearest measured so far
+    let measured = false;
+    let msPerRequest = FIRST_PARTITION_MS;
+    let msPerItem = FIRST_PARTITION_MS;
+    let msPerRow = FIRST_ROW_MS;
+    // a batch grows from what the last one measured, never past four times it
+    let most = FIRST_BATCH_PARTITIONS;
+    let i = 0;
+    while (i < whole.length) {
+      if (
+        signal.aborted || this.#client.takesBasePartitions?.() !== true
+      ) {
+        result.deferred += whole.length - i;
+        break;
+      }
+      // sized by rows, as one partition at a time is: an install cannot be cut
+      // short, so a batch only takes what the budget left fits
+      let cost = msPerRequest;
+      const batch: Candidate[] = [];
+      while (
+        i + batch.length < whole.length && batch.length < most &&
+        batch.length < MAX_BASE_PARTITIONS
+      ) {
+        const next = whole[i + batch.length];
+        // the dearer of what an item and what its rows cost: a measure taken on
+        // small partitions must not cheapen a large one
+        const more = measured
+          ? Math.max(msPerItem, next.entry.rows * msPerRow)
+          : msPerItem + next.entry.rows * msPerRow;
+        if (cost + more > left()) break;
+        cost += more;
+        batch.push(next);
+      }
+      if (batch.length === 0) {
+        result.deferred += whole.length - i;
+        break;
+      }
+      i += batch.length;
+      const t0 = this.#clock();
+      let reads;
+      try {
+        reads = await this.#client.basePartitions!(
+          batch.map((candidate) => ({ partition: candidate.entry.partition })),
+          this.#namespace,
+          signal,
+        );
+      } catch (error) {
+        if (signal.aborted) {
+          result.deferred += whole.length - i + batch.length;
+          break;
+        }
+        logger
+          .debug`Reading ${batch.length} partitions' bases failed; the rest are read one at a time: ${error}`;
+        // a refusing serve falls back to one partition at a time
+        for (const candidate of batch) result.retry.push(candidate);
+        for (const candidate of whole.slice(i)) result.retry.push(candidate);
+        break;
+      }
+      const t1 = this.#clock();
+      msPerRequest = measured ? Math.max(msPerRequest, t1 - t0) : t1 - t0;
+      const installs: {
+        candidate: Candidate;
+        install: PartitionBaseInstall;
+      }[] = [];
+      for (const [at, read] of reads.entries()) {
+        if (read.outcome === "read") {
+          installs.push({
+            candidate: batch[at],
+            install: {
+              namespace: this.#namespace,
+              partition: read.partition,
+              seq: read.base.seq,
+              entries: read.base.entries,
+              removed: read.base.removed,
+              mode: "whole",
+              readModelCursor: readModelCursor(),
+            },
+          });
+        } else if (read.outcome === "not-found") result.refused++;
+        else result.deferred++;
+      }
+      most = batch.length * 4;
+      if (installs.length === 0) continue;
+      let outcomes: PartitionInstallOutcome[];
+      try {
+        outcomes = await withSpan("swamp.datastore.v3.follow.install_batch", {
+          "swamp.datastore.v3.follow.partitions": installs.length,
+        }, () =>
+          this.#commitStore.installPartitionBases!(
+            installs.map((one) => one.install),
+          ));
+      } catch (error) {
+        logger
+          .debug`Installing ${installs.length} partitions' bases together failed; they are installed one at a time: ${error}`;
+        // from the reads already paid for: one partition refusing is refused alone
+        for (const one of installs) {
+          try {
+            const outcome = await this.#commitStore.installPartitionBase(
+              one.install,
+            );
+            if (outcome.kind === "skipped") result.skipped++;
+            else {
+              result.installed++;
+              result.rows += outcome.rows;
+            }
+          } catch (alone) {
+            logger
+              .debug`Left partition ${one.install.partition} of the copy as it was: ${alone}`;
+            result.refused++;
+          }
+        }
+        continue;
+      }
+      const spent = this.#clock() - t1;
+      const rows = installs.reduce(
+        (sum, one) => sum + one.candidate.entry.rows,
+        0,
+      );
+      const rowCost = rows > 0 ? spent / rows : msPerRow;
+      const itemCost = spent / installs.length;
+      msPerRow = measured ? Math.max(msPerRow, rowCost) : rowCost;
+      msPerItem = measured ? Math.max(msPerItem, itemCost) : itemCost;
+      measured = true;
+      for (const outcome of outcomes) {
+        if (outcome.kind === "skipped") result.skipped++;
+        else {
+          result.installed++;
+          result.rows += outcome.rows;
+        }
+      }
+    }
+    return result;
   }
 
   /**
@@ -409,6 +622,8 @@ export class ServeCompactionFollower {
     budgetMs: number,
     signal: AbortSignal,
     readModelCursor: () => number,
+    startsAnyway = false,
+    reserved = 0,
   ): Promise<
     {
       staged: number;
@@ -463,8 +678,10 @@ export class ServeCompactionFollower {
         STAGE_PAGE_ENTRIES;
     try {
       while (staged?.complete !== true) {
+        // a staging found only after its read spent the budget takes one page past it
+        const overrun = startsAnyway && result.staged === 0;
         if (
-          left() < pageMs || signal.aborted ||
+          (!overrun && (left() - reserved < pageMs || signal.aborted)) ||
           !this.#client.takesBaseDifference()
         ) {
           result.deferred++;
@@ -472,12 +689,12 @@ export class ServeCompactionFollower {
         }
         const t0 = this.#clock();
         fetchingPage = true;
-        pageStartLeft = left();
+        pageStartLeft = overrun ? budgetMs : left();
         const page = await this.#client.basePartitionPage(
           target,
           after,
           this.#namespace,
-          signal,
+          overrun ? AbortSignal.timeout(Math.max(1, budgetMs)) : signal,
           pageEntries,
         );
         fetchingPage = false;
@@ -561,7 +778,8 @@ export class ServeCompactionFollower {
       }
       if (fetchingPage) {
         // only a page that had most of a budget and still failed is too big
-        if (pageStartLeft >= budgetMs / 2) {
+        // a full budget's half, not a small leftover's: a page cut short there says nothing
+        if (pageStartLeft >= FOLLOW_COMPACTION_BUDGET_MS / 2) {
           await this.#commitStore.setStagingPageLimit(
             this.#namespace,
             target,
@@ -635,7 +853,8 @@ export class ServeCompactionFollower {
       // never fits one command's budget: staged, it does
       return "staged-instead";
     }
-    if (!fits(size, budget.left())) return "deferred";
+    // a read already paid for is installed past the budget left: dropped, it is read again
+    if (!fits(size, FOLLOW_COMPACTION_BUDGET_MS)) return "deferred";
     return await withSpan("swamp.datastore.v3.follow.install", {
       "swamp.datastore.v3.follow.partition": candidate.entry.partition,
       "swamp.datastore.v3.follow.mode": candidate.mode,
