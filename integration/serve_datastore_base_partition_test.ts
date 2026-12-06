@@ -27,6 +27,7 @@ import {
 } from "../src/infrastructure/datastore_v3/serve_datastore_client.ts";
 import type { Grant } from "../src/domain/models/access/grant_model.ts";
 import { grant } from "./serve_request_harness.ts";
+import { withCapturedSpans } from "../src/infrastructure/tracing/span_test_helpers.ts";
 import {
   commitBody,
   dataMetadata,
@@ -560,6 +561,44 @@ Deno.test({
       // one row left after nothing read: neither fits, and neither is too large
       // for a request of its own
       assertEquals(results.map((r) => r.outcome), ["deferred", "deferred"]);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "datastore base partitions: one span a request counts what it was asked and read, and splits the store's reads from judging access (swamp-club#5451)",
+  ...options,
+  fn: async () => {
+    await withServer(writer(), async (server) => {
+      const { web, secret } = partitionKeys(server);
+      await commit(server, saveOps(server, "vpc", 1));
+      await commit(server, saveOps(server, "db", 1, SECRET_ID), SECRET_ID);
+      await compactAll(server);
+      await withCapturedSpans(async (spans) => {
+        const response = await fetch(`${server.url}/base/partitions`, {
+          method: "POST",
+          headers: {
+            authorization: "Bearer alice-token",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            partitions: [{ partition: web }, { partition: secret }],
+          }),
+        });
+        await response.body?.cancel();
+        assertEquals(response.status, 200);
+        const span = spans.find((one) =>
+          one.name === "swamp.serve.datastore.base_partitions"
+        );
+        assert(span !== undefined, spans.map((one) => one.name).join(", "));
+        const attribute = (key: string) =>
+          span.attributes[`swamp.serve.datastore.base_partitions.${key}`];
+        assertEquals(attribute("asked"), 2);
+        assert((attribute("rows") as number) > 0);
+        assertEquals(typeof attribute("store_ms"), "number");
+        assertEquals(typeof attribute("judge_ms"), "number");
+      });
     });
   },
 });

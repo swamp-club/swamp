@@ -277,6 +277,8 @@ export class ServeCompactionFollower {
     let deferred = 0;
     let waiting = 0;
     let rerouted = 0;
+    // partitions to stage that a staging begun in the loop left untried
+    let unstarted = 0;
     for (const entry of index.partitions) {
       const local = positions.get(entry.partition);
       if (entry.seq <= (local?.compacted ?? 0)) continue;
@@ -303,9 +305,8 @@ export class ServeCompactionFollower {
       }
     }
     const left = () => budgetMs - (this.#clock() - started);
-    // a complete staging is the one swap that needs most of a budget: first
-    const swapFirst = staging?.complete === true;
-    const first = swapFirst
+    // a staging under way goes first, so the reads after it cannot starve it
+    let first = staging !== undefined
       ? await this.#bootstrap(
         bootstrap,
         left,
@@ -353,7 +354,8 @@ export class ServeCompactionFollower {
       }
       if (
         candidate.mode === "whole" &&
-        msPerPartition + candidate.entry.rows * msPerRow > left()
+          msPerPartition + candidate.entry.rows * msPerRow > left() ||
+        candidate.mode === "difference" && msPerPartition > left()
       ) {
         deferred++;
         continue;
@@ -383,13 +385,28 @@ export class ServeCompactionFollower {
         outcome = "refused";
       }
       const spent = this.#clock() - t0;
+      if (outcome === "deferred" || outcome === "staged-instead") {
+        msPerPartition = Math.max(msPerPartition, spent);
+      }
       if (outcome === "deferred") {
         deferred++;
         continue;
       }
       if (outcome === "staged-instead") {
-        bootstrap.push(candidate.entry);
-        rerouted++;
+        if (first !== undefined) {
+          rerouted++;
+          continue;
+        }
+        // staged now: left to the end of the loop, its staging would get no budget
+        first = await this.#bootstrap(
+          [candidate.entry],
+          left,
+          budgetMs,
+          signal,
+          readModelCursor,
+          true,
+        );
+        unstarted = bootstrap.length;
         continue;
       }
       if (outcome === "refused") {
@@ -420,8 +437,9 @@ export class ServeCompactionFollower {
     return {
       outcome: "followed",
       installed: installed + boot.bootstrapped,
-      // a swap ran first, so what fell back to staging after it waits for the next command
-      deferred: deferred + boot.deferred + (first === undefined ? 0 : rerouted),
+      // one staging a command: what fell back to staging after it waits for the next
+      deferred: deferred + boot.deferred +
+        (first === undefined ? 0 : rerouted + unstarted),
       skipped,
       refused: refused + boot.refused,
       rows: rows + boot.rows,
@@ -585,6 +603,7 @@ export class ServeCompactionFollower {
     budgetMs: number,
     signal: AbortSignal,
     readModelCursor: () => number,
+    startsAnyway = false,
   ): Promise<
     {
       staged: number;
@@ -639,8 +658,10 @@ export class ServeCompactionFollower {
         STAGE_PAGE_ENTRIES;
     try {
       while (staged?.complete !== true) {
+        // a staging found only after its read spent the budget takes one page past it
+        const overrun = startsAnyway && result.staged === 0;
         if (
-          left() < pageMs || signal.aborted ||
+          (!overrun && (left() < pageMs || signal.aborted)) ||
           !this.#client.takesBaseDifference()
         ) {
           result.deferred++;
@@ -648,12 +669,12 @@ export class ServeCompactionFollower {
         }
         const t0 = this.#clock();
         fetchingPage = true;
-        pageStartLeft = left();
+        pageStartLeft = overrun ? budgetMs : left();
         const page = await this.#client.basePartitionPage(
           target,
           after,
           this.#namespace,
-          signal,
+          overrun ? AbortSignal.timeout(Math.max(1, budgetMs)) : signal,
           pageEntries,
         );
         fetchingPage = false;
@@ -811,7 +832,8 @@ export class ServeCompactionFollower {
       // never fits one command's budget: staged, it does
       return "staged-instead";
     }
-    if (!fits(size, budget.left())) return "deferred";
+    // a read already paid for is installed past the budget left: dropped, it is read again
+    if (!fits(size, FOLLOW_COMPACTION_BUDGET_MS)) return "deferred";
     return await withSpan("swamp.datastore.v3.follow.install", {
       "swamp.datastore.v3.follow.partition": candidate.entry.partition,
       "swamp.datastore.v3.follow.mode": candidate.mode,

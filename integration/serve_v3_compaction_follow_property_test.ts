@@ -34,8 +34,10 @@ import {
   FOLLOW_COMPACTION_THRESHOLD,
   ServeCompactionFollower,
   type ServeCompactionFollowerOptions,
+  WHOLE_INSTALL_MAX_ROWS,
 } from "../src/infrastructure/datastore_v3/serve_compaction_follow.ts";
 import type { ServePartitionBaseOutcome } from "../src/infrastructure/datastore_v3/serve_datastore_client.ts";
+import { ServeReplyTooLargeError } from "../src/infrastructure/datastore_v3/serve_upstream_errors.ts";
 import { SqliteCommitStore } from "../src/infrastructure/datastore_v3/sqlite_commit_store.ts";
 
 function rows(path: string, sql: string): Record<string, unknown>[] {
@@ -73,6 +75,14 @@ function copyStateOf(path: string): unknown {
   };
 }
 
+interface Serving {
+  /** index rows above WHOLE_INSTALL_MAX_ROWS, so the copy reads it as hot */
+  readonly hot?: ReadonlySet<string>;
+  /** a difference larger than this is answered 413 */
+  readonly tooLargeAbove?: number;
+  readonly requests?: { count: number };
+}
+
 /** serve's own store, read in process as its routes read it */
 function clientOf(
   serve: SqliteCommitStore,
@@ -80,10 +90,23 @@ function clientOf(
   cost: () => number,
   advance: (ms: number) => void,
   refuses: () => boolean = () => false,
+  serving: Serving = {},
 ): ServeCompactionFollowerOptions["client"] {
-  const read = async (partition: string) => {
-    const base = await serve.readBaseOfPartition("", partition, undefined, 1e5);
+  const asked = () => {
+    if (serving.requests !== undefined) serving.requests.count++;
+  };
+  const read = async (partition: string, since?: number, limit = 1e5) => {
+    const base = await serve.readBaseOfPartition("", partition, since, limit);
+    if (base === "too-large" && since !== undefined) {
+      throw new ServeReplyTooLargeError(413, "base/partition", 1);
+    }
     if (typeof base === "string") return base;
+    if (
+      since !== undefined && serving.tooLargeAbove !== undefined &&
+      base.entries.length + base.removed.length > serving.tooLargeAbove
+    ) {
+      throw new ServeReplyTooLargeError(413, "base/partition", 1);
+    }
     return {
       seq: base.seq,
       horizon: base.horizon,
@@ -95,17 +118,36 @@ function clientOf(
     takesBaseDifference: () => true,
     baseIndex: async () => ({
       point: await serve.compactionPoint(),
-      partitions: await serve.readBaseIndex(""),
+      partitions: (await serve.readBaseIndex("")).map((entry) =>
+        serving.hot?.has(entry.partition)
+          ? { ...entry, rows: WHOLE_INSTALL_MAX_ROWS + 1 + entry.rows }
+          : entry
+      ),
     }),
-    basePartition: (partition) => {
+    basePartition: (partition, since, _ns, _signal, limit) => {
+      asked();
       advance(cost());
-      return read(partition);
+      return read(partition, since, limit);
     },
-    basePartitionPage: () => Promise.reject(new Error("no partition is hot")),
+    basePartitionPage: (partition, after, _ns, _signal, limit) => {
+      asked();
+      advance(cost());
+      return serve.readBaseOfPartitionPage(
+        "",
+        partition,
+        after,
+        limit ?? 2_000,
+      ) as Promise<{
+        seq: number;
+        entries: ObservedBaseEntry[];
+        next: string | undefined;
+      }>;
+    },
     ...(batches
       ? {
         takesBasePartitions: () => true,
         basePartitions: async (partitions) => {
+          asked();
           advance(cost());
           if (refuses()) throw new Error("serve refused the batch");
           const outcomes: ServePartitionBaseOutcome[] = [];
@@ -169,13 +211,18 @@ const arbRun = fc.record({
     minLength: 1,
     maxLength: 8,
   }),
-  costs: fc.array(fc.integer({ min: 0, max: 150 }), {
+  // as slow as a far member's round trip
+  costs: fc.array(fc.integer({ min: 0, max: 600 }), {
     minLength: 1,
     maxLength: 12,
   }),
   // each batch read refused, or batch install failing, in turn
   refusals: fc.array(fc.boolean(), { minLength: 1, maxLength: 8 }),
   failures: fc.array(fc.boolean(), { minLength: 1, maxLength: 8 }),
+  // saves after a first fold the copies followed, so the second reads differences
+  later: fc.integer({ min: 0, max: 20 }),
+  hot: fc.array(fc.boolean(), { minLength: 1, maxLength: 8 }),
+  tooLargeAbove: fc.option(fc.integer({ min: 0, max: 40 }), { nil: undefined }),
 });
 
 Deno.test("ServeCompactionFollower: a copy that follows in batches across commands, at any budgets and costs, ends as one that follows eagerly in one pass (swamp-club#5451)", async () => {
@@ -219,9 +266,6 @@ Deno.test("ServeCompactionFollower: a copy that follows in batches across comman
               );
             }
           }
-          const head = serve.highWaterMark().cursor;
-          await serve.compactHistory(Math.max(1, head - run.keep));
-
           let now = 0;
           const advance = (ms: number) => {
             now += ms;
@@ -234,25 +278,82 @@ Deno.test("ServeCompactionFollower: a copy that follows in batches across comman
             clock: () => now,
             readModelRebuilding: () => false,
           };
-          await new ServeCompactionFollower({
-            ...common,
-            client: clientOf(serve, false, free, advance),
-            commitStore: storeOf(eager, free, advance),
-            now: () => 0,
-          }).follow(1e9, () => Number.MAX_SAFE_INTEGER);
+          // one unbounded budget a pass; a pass stages one hot partition at most
+          const eagerly = async (
+            copy: SqliteCommitStore,
+            serving?: Serving,
+          ) => {
+            let wallEager = 0;
+            for (let pass = 0; pass < 100; pass++) {
+              const report = await new ServeCompactionFollower({
+                ...common,
+                client: clientOf(
+                  serve,
+                  false,
+                  free,
+                  advance,
+                  undefined,
+                  serving,
+                ),
+                commitStore: storeOf(copy, free, advance),
+                now: () => (wallEager += 3_600_000),
+              }).follow(1e9, () => Number.MAX_SAFE_INTEGER);
+              if (report.deferred === 0 && report.staged === 0) return;
+            }
+            throw new Error("the eager copy never finished following");
+          };
+          if (run.later > 0) {
+            await serve.compactHistory(serve.highWaterMark().cursor);
+            await eagerly(eager);
+            await eagerly(lazy);
+            for (let v = run.saves + 1; v <= run.saves + run.later; v++) {
+              await all(
+                modelCommit(v, [await savePut("a", v), versionOp("a", v)], {
+                  fence: 1,
+                  txnId: `save-${v}`,
+                }),
+              );
+            }
+          }
+          const head = serve.highWaterMark().cursor;
+          await serve.compactHistory(Math.max(1, head - run.keep));
+          const partitions = (await serve.readBaseIndex("")).map((e) =>
+            e.partition
+          ).sort();
+          // routed alike on both paths: a staged swap keeps commits a whole install drops
+          const hot = new Set(
+            partitions.filter((_, i) => run.hot[i % run.hot.length]),
+          );
+          await eagerly(eager, { hot, tooLargeAbove: run.tooLargeAbove });
+          const requests = { count: 0 };
 
           let look = 0;
           const cost = () => run.costs[look++ % run.costs.length];
           let refusal = 0;
           let failure = 0;
-          const refuses = () => run.refusals[refusal++ % run.refusals.length];
-          const fails = () => run.failures[failure++ % run.failures.length];
+          let injected = 0;
+          const refuses = () => {
+            const refused = run.refusals[refusal++ % run.refusals.length];
+            if (refused) injected++;
+            return refused;
+          };
+          const fails = () => {
+            const failed = run.failures[failure++ % run.failures.length];
+            if (failed) injected++;
+            return failed;
+          };
           let wall = 0;
           let commands = 0;
           for (;;) {
+            const injectedBefore = injected;
+            requests.count = 0;
             const report = await new ServeCompactionFollower({
               ...common,
-              client: clientOf(serve, true, cost, advance, refuses),
+              client: clientOf(serve, true, cost, advance, refuses, {
+                hot,
+                tooLargeAbove: run.tooLargeAbove,
+                requests,
+              }),
               commitStore: storeOf(lazy, cost, advance, fails),
               // never within the idle recheck, so each command asks
               now: () => (wall += 3_600_000),
@@ -261,7 +362,22 @@ Deno.test("ServeCompactionFollower: a copy that follows in batches across comman
               () => Number.MAX_SAFE_INTEGER,
             );
             commands++;
-            if (report.deferred === 0 && report.installed === 0) break;
+            // a command with a backlog moves it on, or asks serve nothing
+            const progress = report.installed + report.staged +
+              report.bootstrapped + report.refused;
+            assert(
+              progress > 0 || requests.count === 0 ||
+                injected > injectedBefore,
+              `command ${commands} spent ${requests.count} requests and made no progress: ${
+                JSON.stringify(report)
+              }`,
+            );
+            if (
+              report.deferred === 0 && report.installed === 0 &&
+              report.staged === 0 && report.bootstrapped === 0
+            ) {
+              break;
+            }
             assert(commands < 500, `no end after ${commands} commands`);
           }
           // the point is left out: with every commit folded it rests where the

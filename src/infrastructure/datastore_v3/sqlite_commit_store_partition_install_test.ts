@@ -33,6 +33,7 @@ import {
   versionOp,
 } from "../../domain/datastore_v3/v3_test_helpers.ts";
 import { SqliteCommitOutbox } from "./sqlite_commit_outbox.ts";
+import { withCapturedSpans } from "../tracing/span_test_helpers.ts";
 import { COMMIT_OUTBOX_FILE } from "./v3_datastore.ts";
 import {
   CommitStoreTruncateRefusedError,
@@ -731,5 +732,31 @@ Deno.test("SqliteCommitStore.installPartitionBases: one install that fails rolls
     assertEquals(wholeBaseOf(paths.copies[0]), before);
     // and the good one alone still installs
     assertEquals((await copy.installPartitionBase(good)).kind, "installed");
+  });
+});
+
+Deno.test("SqliteCommitStore.installPartitionBases: the prepares, the wait for the write lock and the writes each have a span naming the batch's size (swamp-club#5451)", async () => {
+  await withTwoPartitions(async (serve, [copy], _paths, other) => {
+    const installs = [
+      await wholeInstallOf(serve, PARTITION),
+      await wholeInstallOf(serve, other),
+    ];
+    await withCapturedSpans(async (spans) => {
+      await copy.installPartitionBases(installs);
+      for (
+        const name of [
+          "swamp.datastore.v3.follow.prepare",
+          "swamp.datastore.v3.follow.begin",
+          "swamp.datastore.v3.follow.apply",
+        ]
+      ) {
+        const found = spans.filter((span) => span.name === name);
+        assertEquals(found.length, 1, name);
+        assertEquals(
+          found[0].attributes["swamp.datastore.v3.follow.partitions"],
+          2,
+        );
+      }
+    });
   });
 });

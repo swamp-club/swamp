@@ -68,6 +68,8 @@ interface Fixture {
   /** a difference read fails */
   differenceThrows?: boolean;
   differenceError?: () => Error;
+  /** a difference of this partition is answered 413, after the fetch's cost */
+  differenceTooLarge?: (partition: string) => boolean;
   /** a page of this size cannot arrive within the budget */
   pageAborts?: (limit: number) => boolean;
   /** milliseconds the fake clock advances while the base index arrives */
@@ -167,6 +169,15 @@ function follower(fixture: Fixture) {
           );
         }
         now += fixture.fetchMs ?? 0;
+        if (since !== undefined && fixture.differenceTooLarge?.(partition)) {
+          return Promise.reject(
+            new ServeReplyTooLargeError(
+              413,
+              "base/partition",
+              64 * 1024 * 1024,
+            ),
+          );
+        }
         return Promise.resolve(
           fixture.reads?.get(partition) ??
             { seq: 10, horizon: 0, entries: [], removed: [] },
@@ -468,20 +479,24 @@ Deno.test("ServeCompactionFollower.follow: a partition whose difference serve fo
   assertEquals(report.deferred, 1);
 });
 
-Deno.test("ServeCompactionFollower.follow: a write that no longer fits once its fetch has taken its time is left for the next command", async () => {
+Deno.test("ServeCompactionFollower.follow: a difference that no longer fits once its fetch has taken its time is installed past the budget, and the next is left for the next command (swamp-club#5451)", async () => {
   const hot = WHOLE_INSTALL_MAX_ROWS + 1;
   const removed = Array.from({ length: 2_000 }, (_, i) => ({
     section: "record" as const,
     key: `k${i}`,
   }));
-  const { follower: f, installs } = follower({
-    partitions: [entry("hot", hot)],
-    positions: new Map([["hot", { compacted: 7, source: 7 }]]),
+  const { follower: f, installs, asked } = follower({
+    partitions: [entry("hot", hot), entry("hotter", hot + 1)],
+    positions: new Map([
+      ["hot", { compacted: 7, source: 7 }],
+      ["hotter", { compacted: 7, source: 7 }],
+    ]),
     reads: new Map([["hot", { seq: 10, horizon: 0, entries: [], removed }]]),
     fetchMs: 900,
   });
   const report = await f.follow(1_000, () => 0);
-  assertEquals(installs, []);
+  assertEquals(installs.map((install) => install.partition), ["hot"]);
+  assertEquals(asked.map((one) => one.partition), ["hot"]);
   assertEquals(report.deferred, 1);
 });
 
@@ -869,4 +884,104 @@ Deno.test("ServeCompactionFollower.follow: a batch read serve refuses ends the b
   assertEquals(report.installed, 3, JSON.stringify(report));
   assertEquals(report.refused, 0);
   assertEquals(f.asked.map((a) => a.partition).sort(), ["a", "b", "c"]);
+});
+
+Deno.test("ServeCompactionFollower.follow: at a far member's costs, every command makes progress on hot partitions whose differences are too large or fit only a whole budget (swamp-club#5451)", async () => {
+  const hot = ["hot-a", "hot-b", "hot-c", "hot-d", "hot-e"];
+  const difference = (n: number): ServePartitionBase => ({
+    seq: 10,
+    horizon: 0,
+    entries: Array.from({ length: n }, () => ({}) as never),
+    removed: [],
+  });
+  const fixture = follower({
+    partitions: hot.map((partition, i) => entry(partition, 5_000 + i)),
+    positions: new Map(hot.map((p) => [p, { compacted: 7, source: 7 }])),
+    // fits one budget, never what is left after its own read
+    reads: new Map([["hot-a", difference(12_000)], [
+      "hot-b",
+      difference(12_000),
+    ]]),
+    differenceTooLarge: (partition) => !["hot-a", "hot-b"].includes(partition),
+    fetchMs: 430,
+    pageMs: 430,
+    pages: 2,
+  });
+  const done = new Set<string>();
+  for (let command = 1; done.size < hot.length; command++) {
+    assert(command <= 20, `${[...done]} after 20 commands`);
+    const before = fixture.installs.length + fixture.swapped.length;
+    const report = await fixture.follower.follow(1_000, () => 10);
+    const progress = report.installed + report.staged + report.bootstrapped +
+      report.refused;
+    assert(progress > 0, `command ${command} made no progress`);
+    for (const install of fixture.installs) done.add(install.partition);
+    for (const partition of fixture.swapped) done.add(partition);
+    fixture.seeInstalled([...done]);
+    fixture.advanceWall(IDLE_RECHECK_MS);
+    assert(fixture.installs.length + fixture.swapped.length >= before);
+  }
+});
+
+Deno.test("ServeCompactionFollower.follow: a staging under way goes before the reads, so whole partitions cannot spend the budget it needs (swamp-club#5451)", async () => {
+  const run = follower({
+    partitions: [
+      entry("hot", WHOLE_INSTALL_MAX_ROWS + 1),
+      entry("w1", 1),
+      entry("w2", 1),
+      entry("w3", 1),
+    ],
+    // one read leaves less than a page
+    fetchMs: 900,
+    pageMs: 100,
+    pages: 3,
+  });
+  run.seeStaging({
+    partition: "hot",
+    seq: 10,
+    next: "2",
+    complete: false,
+    rows: 1,
+  });
+  const report = await run.follower.follow(1_000, () => 10);
+  assert(report.staged > 0, JSON.stringify(report));
+});
+
+Deno.test("ServeCompactionFollower.follow: a staging whose partition serve folded again restarts from serve's new base, never installing the old one (swamp-club#5451)", async () => {
+  const run = follower({
+    partitions: [entry("hot", WHOLE_INSTALL_MAX_ROWS + 1)],
+    pages: 2,
+  });
+  run.seeStaging({
+    partition: "hot",
+    seq: 9,
+    next: "2",
+    complete: false,
+    rows: 1,
+  });
+  await run.follower.follow(1_000, () => 10);
+  assertEquals(run.swapped, ["hot"]);
+  assertEquals(run.pagesAsked.length, 3);
+});
+
+Deno.test("ServeCompactionFollower.follow: a read that comes back too large teaches the command its cost, so no read starts that the budget left cannot pay (swamp-club#5451)", async () => {
+  const run = follower({
+    partitions: [
+      entry("hot", WHOLE_INSTALL_MAX_ROWS + 1),
+      entry("d1", WHOLE_INSTALL_MAX_ROWS + 2),
+      entry("d2", WHOLE_INSTALL_MAX_ROWS + 3),
+    ],
+    positions: new Map([
+      ["d1", { compacted: 7, source: 7 }],
+      ["d2", { compacted: 7, source: 7 }],
+    ]),
+    differenceTooLarge: () => true,
+    fetchMs: 600,
+  });
+  // a complete staging swaps first, so the 413 after it waits for the next command
+  run.seeStaging({ partition: "hot", seq: 10, complete: true, rows: 1 });
+  const report = await run.follower.follow(1_000, () => 10);
+  assertEquals(run.swapped, ["hot"]);
+  assertEquals(run.asked.map((one) => one.partition), ["d1"]);
+  assertEquals(report.deferred, 2);
 });

@@ -117,7 +117,7 @@ import {
   RUN_PARTITION_RANGE,
 } from "../../domain/datastore_v3/partition_key.ts";
 import { forwardedCommitClass } from "../../domain/datastore_v3/forwarded_commit_class.ts";
-import { withSyncSpan } from "../tracing/tracer.ts";
+import { withSpan, withSyncSpan } from "../tracing/tracer.ts";
 import type { RecordKey } from "../../domain/datastore_v3/record_key.ts";
 import type { ObservedBaseEntry } from "../../domain/datastore_v3/observed_base.ts";
 import { VersionRanges } from "../../domain/datastore_v3/version_ranges.ts";
@@ -2016,21 +2016,37 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
   ): Promise<PartitionInstallOutcome[]> {
     const outcomes: (PartitionInstallOutcome | undefined)[] = [];
     const prepared: { at: number; prepared: PreparedInstall }[] = [];
-    for (const install of installs) {
-      const ready = await this.#prepareBaseInstall(install);
-      if ("kind" in ready) outcomes.push(ready);
-      else {
-        outcomes.push(undefined);
-        prepared.push({ at: outcomes.length - 1, prepared: ready });
-      }
-    }
-    if (prepared.length > 0) {
-      this.#db.exec("BEGIN IMMEDIATE");
-      try {
-        for (const { at, prepared: one } of prepared) {
-          outcomes[at] = this.#applyInstall(one);
+    const partitions = {
+      "swamp.datastore.v3.follow.partitions": installs.length,
+    };
+    await withSpan(
+      "swamp.datastore.v3.follow.prepare",
+      partitions,
+      async () => {
+        for (const install of installs) {
+          const ready = await this.#prepareBaseInstall(install);
+          if ("kind" in ready) outcomes.push(ready);
+          else {
+            outcomes.push(undefined);
+            prepared.push({ at: outcomes.length - 1, prepared: ready });
+          }
         }
-        this.#db.exec("COMMIT");
+      },
+    );
+    if (prepared.length > 0) {
+      // the wait for the copy's write lock, apart from the writes
+      withSyncSpan(
+        "swamp.datastore.v3.follow.begin",
+        partitions,
+        () => this.#db.exec("BEGIN IMMEDIATE"),
+      );
+      try {
+        withSyncSpan("swamp.datastore.v3.follow.apply", partitions, () => {
+          for (const { at, prepared: one } of prepared) {
+            outcomes[at] = this.#applyInstall(one);
+          }
+          this.#db.exec("COMMIT");
+        });
       } catch (error) {
         rollbackQuietly(this.#db);
         throw error;

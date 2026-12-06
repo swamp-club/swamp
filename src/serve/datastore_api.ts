@@ -2563,34 +2563,62 @@ class DatastoreApi {
     }
     let left = Math.min(limit, MAX_PARTITION_BASE_ROWS);
     const partitions: Record<string, unknown>[] = [];
-    for (const { partition, since } of requests) {
-      const name = partition.toString();
-      if (left <= 0) {
-        partitions.push({ partition: name, outcome: "deferred" });
-        continue;
+    const timing = { storeMs: 0 };
+    let invalid = false;
+    await withSpan("swamp.serve.datastore.base_partitions", {
+      "swamp.serve.datastore.base_partitions.asked": requests.length,
+    }, async (span) => {
+      const started = performance.now();
+      for (const { partition, since } of requests) {
+        const name = partition.toString();
+        if (left <= 0) {
+          partitions.push({ partition: name, outcome: "deferred" });
+          continue;
+        }
+        const read = await this.#partitionBase(partition, since, left, timing);
+        switch (read.kind) {
+          case "read":
+            left -= read.rows;
+            partitions.push({
+              partition: name,
+              outcome: "read",
+              ...read.reply,
+            });
+            break;
+          case "too-large":
+            // too large for what this reply has left, not for a reply of its own
+            partitions.push({
+              partition: name,
+              outcome: left < MAX_PARTITION_BASE_ROWS
+                ? "deferred"
+                : "too-large",
+            });
+            break;
+          case "invalid-base":
+            invalid = true;
+            return;
+          default:
+            partitions.push({ partition: name, outcome: read.kind });
+        }
       }
-      const read = await this.#partitionBase(partition, since, left);
-      switch (read.kind) {
-        case "read":
-          left -= read.rows;
-          partitions.push({ partition: name, outcome: "read", ...read.reply });
-          break;
-        case "too-large":
-          // too large for what this reply has left, not for a reply of its own
-          partitions.push({
-            partition: name,
-            outcome: left < MAX_PARTITION_BASE_ROWS ? "deferred" : "too-large",
-          });
-          break;
-        case "invalid-base":
-          return failure(
-            500,
-            "invalid_base",
-            "Serve's compacted base holds a removed record key it cannot read",
-          );
-        default:
-          partitions.push({ partition: name, outcome: read.kind });
-      }
+      // the store's reads apart from judging what the caller may read
+      span.setAttributes({
+        "swamp.serve.datastore.base_partitions.rows":
+          Math.min(limit, MAX_PARTITION_BASE_ROWS) - left,
+        "swamp.serve.datastore.base_partitions.store_ms": Math.round(
+          timing.storeMs,
+        ),
+        "swamp.serve.datastore.base_partitions.judge_ms": Math.round(
+          performance.now() - started - timing.storeMs,
+        ),
+      });
+    });
+    if (invalid) {
+      return failure(
+        500,
+        "invalid_base",
+        "Serve's compacted base holds a removed record key it cannot read",
+      );
     }
     return Response.json({ partitions });
   }
@@ -2600,6 +2628,7 @@ class DatastoreApi {
     partition: PartitionKey,
     since: number | undefined,
     limit: number,
+    timing?: { storeMs: number },
   ): Promise<
     | { kind: "not-found" | "gone" | "too-large" | "invalid-base" }
     | {
@@ -2614,12 +2643,14 @@ class DatastoreApi {
     }
   > {
     if (!await this.#mayReadAnyOf(partition)) return { kind: "not-found" };
+    const reading = performance.now();
     const read = await this.#v3.commitStore.readBaseOfPartition(
       this.#namespace,
       partition.toString(),
       since,
       Math.min(limit, MAX_PARTITION_BASE_ROWS),
     );
+    if (timing !== undefined) timing.storeMs += performance.now() - reading;
     if (read === "gone") return { kind: "gone" };
     if (read === "too-large") return { kind: "too-large" };
     const announced = new Set<string>([partition.toString()]);
