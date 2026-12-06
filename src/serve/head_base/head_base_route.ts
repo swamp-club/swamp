@@ -85,10 +85,26 @@ export function streamHeadBase(
   let done = false;
   let idle: ReturnType<typeof setTimeout> | undefined;
   const announced = new Set<string>();
+  const opened = performance.now();
+  let producing = 0;
+  let pages = 0;
+  let pulled: number | undefined;
+  let pulling: number | undefined;
+  let waiting = 0;
   const finish = async () => {
     if (done) return;
     done = true;
     clearTimeout(idle);
+    const now = performance.now();
+    if (pulling !== undefined) {
+      producing += now - pulling;
+      pulling = undefined;
+    }
+    const total = Math.round(now - opened);
+    logger
+      .info`Streamed head base ${held.generation.generation} to ${principal}: ${rows} rows, ${bytes} bytes in ${pages} pages over ${total} ms, ${
+      Math.round(producing)
+    } ms producing and ${Math.round(waiting)} ms waiting on the reader`;
     try {
       await store.close();
     } finally {
@@ -113,6 +129,8 @@ export function streamHeadBase(
     async pull(controller) {
       clearTimeout(idle);
       idle = idleTimer(controller);
+      pulling = performance.now();
+      if (pulled !== undefined) waiting += pulling - pulled;
       try {
         if (!started) {
           started = true;
@@ -139,6 +157,7 @@ export function streamHeadBase(
           }
           const filter = filterNow();
           const page = await store.readCompactedBase(after, STREAM_PAGE);
+          pages++;
           for (const entry of page.entries) {
             if (entry.namespace !== namespace) continue;
             const sent = await projectBaseEntry(
@@ -170,6 +189,10 @@ export function streamHeadBase(
       } catch (error) {
         await finish();
         controller.error(error);
+      } finally {
+        pulled = performance.now();
+        if (pulling !== undefined) producing += pulled - pulling;
+        pulling = undefined;
       }
     },
     async cancel() {

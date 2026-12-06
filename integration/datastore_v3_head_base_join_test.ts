@@ -513,6 +513,8 @@ Deno.test({
           assert(number("first_byte_ms") >= 0, `first_byte_ms, cut ${cut}`);
           assert(number("compressed_bytes") > 0, `compressed, cut ${cut}`);
           assert(number("read_ms") >= number("stage_ms"), `read, cut ${cut}`);
+          assert(number("wait_ms") >= 0, `wait, cut ${cut}`);
+          assert(number("parse_ms") >= 0, `parse, cut ${cut}`);
           // a stream cut short may end before a whole gzip block expands
           if (!cut) {
             assert(number("expanded_bytes") > 0, "expanded");

@@ -63,11 +63,22 @@ export interface HeadBaseReadStats {
   expandedBytes: number;
   rows: number;
   stageMs: number;
+  /** blocked on the next chunk: the transfer and its gunzip */
+  waitMs: number;
+  /** splitting, hashing and checking lines, staging excluded */
+  parseMs: number;
   totalMs?: number;
 }
 
 export function newHeadBaseReadStats(): HeadBaseReadStats {
-  return { compressedBytes: 0, expandedBytes: 0, rows: 0, stageMs: 0 };
+  return {
+    compressedBytes: 0,
+    expandedBytes: 0,
+    rows: 0,
+    stageMs: 0,
+    waitMs: 0,
+    parseMs: 0,
+  };
 }
 
 export function headBaseReadAttributes(
@@ -80,6 +91,8 @@ export function headBaseReadAttributes(
     "swamp.datastore.v3.head_base.expanded_bytes": stats.expandedBytes,
     "swamp.datastore.v3.head_base.rows": stats.rows,
     "swamp.datastore.v3.head_base.stage_ms": stats.stageMs,
+    "swamp.datastore.v3.head_base.wait_ms": stats.waitMs,
+    "swamp.datastore.v3.head_base.parse_ms": stats.parseMs,
   };
   if (stats.firstByteMs !== undefined) {
     attributes["swamp.datastore.v3.head_base.first_byte_ms"] =
@@ -179,8 +192,12 @@ export async function stageHeadBase(
   try {
     for (;;) {
       signal.throwIfAborted();
+      const waiting = performance.now();
       const { value, done } = await reader.read();
+      const parsing = performance.now();
+      stats.waitMs += parsing - waiting;
       if (done) break;
+      const stagedBefore = stats.stageMs;
       expanded += value.length;
       stats.expandedBytes = expanded;
       if (
@@ -220,6 +237,8 @@ export async function stageHeadBase(
         }
         pending.push(rest);
       }
+      stats.parseMs += performance.now() - parsing -
+        (stats.stageMs - stagedBefore);
     }
     if (pendingBytes > 0 || !sawTrailer) {
       throw new HeadBaseRefusedError("it was cut short");
@@ -228,6 +247,8 @@ export async function stageHeadBase(
     return order.finish(hashed, hash.digest("hex"));
   } finally {
     stats.stageMs = Math.round(stats.stageMs);
+    stats.waitMs = Math.round(stats.waitMs);
+    stats.parseMs = Math.round(stats.parseMs);
     stats.totalMs = Math.round(performance.now() - started);
     await reader.cancel().catch(() => {});
   }
