@@ -1955,7 +1955,6 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     }
   }
 
-  /** never folds past what the read model applied or the copy's own head */
   /** installPartitionBase for many partitions in one transaction */
   installPartitionBases(
     installs: readonly PartitionBaseInstall[],
@@ -1973,6 +1972,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     );
   }
 
+  /** never folds past what the read model applied or the copy's own head */
   installPartitionBase(
     install: PartitionBaseInstall,
   ): Promise<PartitionInstallOutcome> {
@@ -5288,7 +5288,6 @@ interface CompactionTestHooks {
   readonly batchElapsedMs?: (phase: "read" | "rebuild" | "fold") => number;
 }
 
-/** {@link CompactHistoryOptions} with the SQLite store's test hooks. */
 interface PreparedInstall {
   readonly install: PartitionBaseInstall;
   readonly key: PartitionKey;
@@ -5298,6 +5297,7 @@ interface PreparedInstall {
   readonly mark: number;
 }
 
+/** {@link CompactHistoryOptions} with the SQLite store's test hooks. */
 export type SqliteCompactHistoryOptions =
   & CompactHistoryOptions
   & CompactionTestHooks;

@@ -130,6 +130,7 @@ import {
   ServeUpstreamError,
 } from "../infrastructure/datastore_v3/serve_upstream_errors.ts";
 import {
+  MAX_PARTITION_KEY_LENGTH,
   PartitionKey,
   partitionOf,
 } from "../domain/datastore_v3/partition_key.ts";
@@ -2510,7 +2511,11 @@ class DatastoreApi {
    * judged as it is read; what the row limit leaves is `deferred`
    */
   async basePartitions(req: Request): Promise<Response> {
-    const body = await readJson(req, 256 * 1024) as
+    // room for every partition's key at the longest a key may be
+    const body = await readJson(
+      req,
+      MAX_BASE_PARTITIONS * (MAX_PARTITION_KEY_LENGTH + 64),
+    ) as
       | { partitions?: unknown; limit?: unknown }
       | undefined;
     const asked = body?.partitions;

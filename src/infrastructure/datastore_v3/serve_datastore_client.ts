@@ -634,13 +634,14 @@ function isTimeout(error: unknown): boolean {
  */
 export function answersWithoutConfirm(method: string, path: string): boolean {
   return method === "GET" || path === "chunks/has" ||
-    path === "chunks/batch" || path === "locks" || path.startsWith("locks/");
+    path === "chunks/batch" || path === "base/partitions" ||
+    path === "locks" || path.startsWith("locks/");
 }
 
 /** safe to send again on a fresh connection: serve changes nothing for it */
 function isReadSpec(spec: RequestSpec): boolean {
   return spec.method === "GET" || spec.path === "chunks/has" ||
-    spec.path === "chunks/batch";
+    spec.path === "chunks/batch" || spec.path === "base/partitions";
 }
 
 /**

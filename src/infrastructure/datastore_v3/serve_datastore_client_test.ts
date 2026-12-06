@@ -3185,3 +3185,34 @@ Deno.test("ServeDatastoreClient.acquireLock: a grant's waitedMs is passed on whe
     assertEquals(reply.waitedMs, expected, `waitedMs ${waitedMs}`);
   }
 });
+
+Deno.test("ServeDatastoreClient.basePartitions: a read, so a stale follower's refusal is ridden out and the batch then answered, as a chunk batch is (swamp-club#5451)", async () => {
+  clearServeUnreachableLatches();
+  const partition = modelPartition().toString();
+  const { client, requests } = clientWith(
+    (_req, call) =>
+      call === 1
+        ? Response.json(
+          { code: SERVE_FOLLOWER_BEHIND_CODE, message: "behind" },
+          { status: 503, headers: { "Retry-After": "0" } },
+        )
+        : Response.json({
+          partitions: [{
+            partition,
+            outcome: "read",
+            seq: 3,
+            horizon: 0,
+            entries: [],
+            removed: [],
+          }],
+        }),
+    { readRefusalBudgetMs: 5_000 },
+  );
+  const results = await client.basePartitions([{ partition }], "", signal());
+  assertEquals(requests.length, 2);
+  assertEquals(results, [{
+    partition,
+    outcome: "read",
+    base: { seq: 3, horizon: 0, entries: [], removed: [] },
+  }]);
+});

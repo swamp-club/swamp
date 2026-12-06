@@ -457,21 +457,43 @@ export class ServeCompactionFollower {
       rows: 0,
       retry: [] as Candidate[],
     };
+    // assumed until a batch is measured, then the dearest measured so far
+    let measured = false;
     let msPerRequest = FIRST_PARTITION_MS;
-    let msPerItem: number | undefined;
+    let msPerItem = FIRST_PARTITION_MS;
+    let msPerRow = FIRST_ROW_MS;
+    // a batch grows from what the last one measured, never past four times it
+    let most = FIRST_BATCH_PARTITIONS;
     let i = 0;
     while (i < whole.length) {
-      const room = msPerItem === undefined
-        ? FIRST_BATCH_PARTITIONS
-        : Math.floor((left() - msPerRequest) / msPerItem);
       if (
-        left() <= msPerRequest || room < 1 || signal.aborted ||
-        this.#client.takesBasePartitions?.() !== true
+        signal.aborted || this.#client.takesBasePartitions?.() !== true
       ) {
         result.deferred += whole.length - i;
         break;
       }
-      const batch = whole.slice(i, i + Math.min(room, MAX_BASE_PARTITIONS));
+      // sized by rows, as one partition at a time is: an install cannot be cut
+      // short, so a batch only takes what the budget left fits
+      let cost = msPerRequest;
+      const batch: Candidate[] = [];
+      while (
+        i + batch.length < whole.length && batch.length < most &&
+        batch.length < MAX_BASE_PARTITIONS
+      ) {
+        const next = whole[i + batch.length];
+        // the dearer of what an item and what its rows cost: a measure taken on
+        // small partitions must not cheapen a large one
+        const more = measured
+          ? Math.max(msPerItem, next.entry.rows * msPerRow)
+          : msPerItem + next.entry.rows * msPerRow;
+        if (cost + more > left()) break;
+        cost += more;
+        batch.push(next);
+      }
+      if (batch.length === 0) {
+        result.deferred += whole.length - i;
+        break;
+      }
       i += batch.length;
       const t0 = this.#clock();
       let reads;
@@ -487,12 +509,14 @@ export class ServeCompactionFollower {
           break;
         }
         logger
-          .debug`Reading ${batch.length} partitions' bases failed; the next command asks again: ${error}`;
-        result.refused += batch.length;
-        continue;
+          .debug`Reading ${batch.length} partitions' bases failed; the rest are read one at a time: ${error}`;
+        // a refusing serve is read as it was before batches
+        for (const candidate of batch) result.retry.push(candidate);
+        for (const candidate of whole.slice(i)) result.retry.push(candidate);
+        break;
       }
       const t1 = this.#clock();
-      msPerRequest = Math.max(msPerRequest, t1 - t0);
+      msPerRequest = measured ? Math.max(msPerRequest, t1 - t0) : t1 - t0;
       const installs: {
         candidate: Candidate;
         install: PartitionBaseInstall;
@@ -514,6 +538,7 @@ export class ServeCompactionFollower {
         } else if (read.outcome === "not-found") result.refused++;
         else result.deferred++;
       }
+      most = batch.length * 4;
       if (installs.length === 0) continue;
       let outcomes: PartitionInstallOutcome[];
       try {
@@ -529,10 +554,16 @@ export class ServeCompactionFollower {
         for (const one of installs) result.retry.push(one.candidate);
         continue;
       }
-      msPerItem = Math.max(
-        msPerItem ?? 0,
-        (this.#clock() - t1) / installs.length,
+      const spent = this.#clock() - t1;
+      const rows = installs.reduce(
+        (sum, one) => sum + one.candidate.entry.rows,
+        0,
       );
+      const rowCost = rows > 0 ? spent / rows : msPerRow;
+      const itemCost = spent / installs.length;
+      msPerRow = measured ? Math.max(msPerRow, rowCost) : rowCost;
+      msPerItem = measured ? Math.max(msPerItem, itemCost) : itemCost;
+      measured = true;
       for (const outcome of outcomes) {
         if (outcome.kind === "skipped") result.skipped++;
         else {
