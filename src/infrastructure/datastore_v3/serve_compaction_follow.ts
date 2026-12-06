@@ -21,10 +21,14 @@ import type { BaseIndexEntry } from "../../domain/datastore_v3/commit_store.ts";
 import { getSwampLogger } from "../logging/logger.ts";
 import { withSpan } from "../tracing/tracer.ts";
 import type {
+  PartitionBaseInstall,
   PartitionInstallOutcome,
   SqliteCommitStore,
 } from "./sqlite_commit_store.ts";
-import type { ServeDatastoreClient } from "./serve_datastore_client.ts";
+import {
+  MAX_BASE_PARTITIONS,
+  type ServeDatastoreClient,
+} from "./serve_datastore_client.ts";
 import { acquireV3WriterLock, V3WriterBusyError } from "./v3_writer_lock.ts";
 import {
   ServeReplyTooLargeError,
@@ -62,29 +66,37 @@ const MIN_STAGE_PAGE_ENTRIES = 50;
 /** a page limit of 0 marks a partition whose swap no tail budget fits */
 const TOO_BIG_TO_SWAP = 0;
 const FIRST_PAGE_MS = 150;
+/** a first batch only measures: a larger one could outrun the budget unseen */
+const FIRST_BATCH_PARTITIONS = 4;
 
 export interface ServeCompactionFollowerOptions {
-  readonly client: Pick<
-    ServeDatastoreClient,
-    | "baseIndex"
-    | "basePartition"
-    | "basePartitionPage"
-    | "takesBaseDifference"
-  >;
-  readonly commitStore: Pick<
-    SqliteCommitStore,
-    | "basePositions"
-    | "foldableCommits"
-    | "installPartitionBase"
-    | "stagedPartition"
-    | "stagePartitionPage"
-    | "clearStagedPartition"
-    | "installStagedPartition"
-    | "stagingPageLimit"
-    | "setStagingPageLimit"
-    | "followState"
-    | "setFollowState"
-  >;
+  readonly client:
+    & Pick<
+      ServeDatastoreClient,
+      | "baseIndex"
+      | "basePartition"
+      | "basePartitionPage"
+      | "takesBaseDifference"
+    >
+    & Partial<
+      Pick<ServeDatastoreClient, "basePartitions" | "takesBasePartitions">
+    >;
+  readonly commitStore:
+    & Pick<
+      SqliteCommitStore,
+      | "basePositions"
+      | "foldableCommits"
+      | "installPartitionBase"
+      | "stagedPartition"
+      | "stagePartitionPage"
+      | "clearStagedPartition"
+      | "installStagedPartition"
+      | "stagingPageLimit"
+      | "setStagingPageLimit"
+      | "followState"
+      | "setFollowState"
+    >
+    & Partial<Pick<SqliteCommitStore, "installPartitionBases">>;
   readonly copyDir: string;
   readonly namespace: string;
   /** takes the copy's writer lock without waiting; throws V3WriterBusyError when held */
@@ -310,6 +322,27 @@ export class ServeCompactionFollower {
     let skipped = 0;
     let refused = 0;
     let rows = 0;
+    if (
+      this.#client.takesBasePartitions?.() === true &&
+      this.#commitStore.installPartitionBases !== undefined
+    ) {
+      const batched = await this.#installBatched(
+        candidates.filter((candidate) => candidate.mode === "whole"),
+        left,
+        signal,
+        readModelCursor,
+      );
+      installed += batched.installed;
+      skipped += batched.skipped;
+      refused += batched.refused;
+      deferred += batched.deferred;
+      rows += batched.rows;
+      // what a failed batch left is tried one at a time, as before batches
+      const rest = candidates.filter((candidate) => candidate.mode !== "whole");
+      candidates.length = 0;
+      for (const candidate of batched.retry) candidates.push(candidate);
+      for (const candidate of rest) candidates.push(candidate);
+    }
     for (let i = 0; i < candidates.length; i++) {
       const candidate = candidates[i];
       if (
@@ -397,6 +430,118 @@ export class ServeCompactionFollower {
       waiting: waiting + boot.waiting,
       budgetUsedMs: this.#clock() - started,
     };
+  }
+
+  /**
+   * whole partitions read many to a request and installed in one transaction
+   * each batch, sized by what the budget left fits at the cost measured so far
+   */
+  async #installBatched(
+    whole: readonly Candidate[],
+    left: () => number,
+    signal: AbortSignal,
+    readModelCursor: () => number,
+  ): Promise<{
+    installed: number;
+    skipped: number;
+    refused: number;
+    deferred: number;
+    rows: number;
+    retry: Candidate[];
+  }> {
+    const result = {
+      installed: 0,
+      skipped: 0,
+      refused: 0,
+      deferred: 0,
+      rows: 0,
+      retry: [] as Candidate[],
+    };
+    let msPerRequest = FIRST_PARTITION_MS;
+    let msPerItem: number | undefined;
+    let i = 0;
+    while (i < whole.length) {
+      const room = msPerItem === undefined
+        ? FIRST_BATCH_PARTITIONS
+        : Math.floor((left() - msPerRequest) / msPerItem);
+      if (
+        left() <= msPerRequest || room < 1 || signal.aborted ||
+        this.#client.takesBasePartitions?.() !== true
+      ) {
+        result.deferred += whole.length - i;
+        break;
+      }
+      const batch = whole.slice(i, i + Math.min(room, MAX_BASE_PARTITIONS));
+      i += batch.length;
+      const t0 = this.#clock();
+      let reads;
+      try {
+        reads = await this.#client.basePartitions!(
+          batch.map((candidate) => ({ partition: candidate.entry.partition })),
+          this.#namespace,
+          signal,
+        );
+      } catch (error) {
+        if (signal.aborted) {
+          result.deferred += whole.length - i + batch.length;
+          break;
+        }
+        logger
+          .debug`Reading ${batch.length} partitions' bases failed; the next command asks again: ${error}`;
+        result.refused += batch.length;
+        continue;
+      }
+      const t1 = this.#clock();
+      msPerRequest = Math.max(msPerRequest, t1 - t0);
+      const installs: {
+        candidate: Candidate;
+        install: PartitionBaseInstall;
+      }[] = [];
+      for (const [at, read] of reads.entries()) {
+        if (read.outcome === "read") {
+          installs.push({
+            candidate: batch[at],
+            install: {
+              namespace: this.#namespace,
+              partition: read.partition,
+              seq: read.base.seq,
+              entries: read.base.entries,
+              removed: read.base.removed,
+              mode: "whole",
+              readModelCursor: readModelCursor(),
+            },
+          });
+        } else if (read.outcome === "not-found") result.refused++;
+        else result.deferred++;
+      }
+      if (installs.length === 0) continue;
+      let outcomes: PartitionInstallOutcome[];
+      try {
+        outcomes = await withSpan("swamp.datastore.v3.follow.install_batch", {
+          "swamp.datastore.v3.follow.partitions": installs.length,
+        }, () =>
+          this.#commitStore.installPartitionBases!(
+            installs.map((one) => one.install),
+          ));
+      } catch (error) {
+        logger
+          .debug`Installing ${installs.length} partitions' bases together failed; they are installed one at a time: ${error}`;
+        for (const one of installs) result.retry.push(one.candidate);
+        continue;
+      }
+      msPerItem = Math.max(
+        msPerItem ?? 0,
+        (this.#clock() - t1) / installs.length,
+      );
+      for (const outcome of outcomes) {
+        if (outcome.kind === "skipped") result.skipped++;
+        else {
+          result.installed++;
+          result.rows += outcome.rows;
+        }
+      }
+    }
+    return result;
   }
 
   /**

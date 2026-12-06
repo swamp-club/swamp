@@ -22,6 +22,7 @@ import { stringify as stringifyYaml } from "@std/yaml";
 import { partitionOf } from "../src/domain/datastore_v3/partition_key.ts";
 import {
   BASE_DIFFERENCE_FEATURE,
+  BASE_PARTITIONS_FEATURE,
   SERVE_DATASTORE_FEATURES_HEADER,
 } from "../src/infrastructure/datastore_v3/serve_datastore_client.ts";
 import type { Grant } from "../src/domain/models/access/grant_model.ts";
@@ -405,6 +406,160 @@ Deno.test({
         0,
         "a commit with a record bob may not read is withheld whole",
       );
+    });
+  },
+});
+
+async function postBatch(
+  server: Server,
+  token: string,
+  partitions: { partition: string; since?: number }[],
+): Promise<
+  { status: number; json: Record<string, unknown>; features: string }
+> {
+  const response = await fetch(`${server.url}/base/partitions`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${token}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ partitions }),
+  });
+  return {
+    status: response.status,
+    json: await response.json(),
+    features: response.headers.get(SERVE_DATASTORE_FEATURES_HEADER) ?? "",
+  };
+}
+
+Deno.test({
+  name:
+    "datastore base partitions: each partition of a batch reads as base/partition reads it for the same caller, its access judged alike, an unreadable one not found (swamp-club#5451)",
+  ...options,
+  fn: async () => {
+    await withServer([...writer(), ...bobReadsWebData()], async (server) => {
+      const { web, secret } = partitionKeys(server);
+      const type = server.modelType.normalized;
+      const output =
+        `outputs/${type}/create/${server.model.id}-2026-01-01T00-00-00-000Z.yaml`;
+      const outputIntent = (kind: string) => ({
+        kind,
+        model: { type, id: server.model.id },
+        outputId: "o",
+      });
+      await commit(server, [
+        ...saveOps(server, "vpc", 1),
+        {
+          kind: "put",
+          intent: outputIntent("output.save"),
+          key: output,
+          inline: btoa("x"),
+        },
+      ]);
+      await commit(server, saveOps(server, "db", 1, SECRET_ID), SECRET_ID);
+      await compactAll(server);
+      const first = (await getJson(partitionUrl(server, web), "alice-token"))
+        .json.seq as number;
+      await commit(server, [
+        {
+          kind: "tombstone",
+          intent: outputIntent("output.delete"),
+          key: output,
+        },
+        ...deleteOps(server, "vpc", 1),
+        ...saveOps(server, "vpc", 2),
+      ]);
+      await compactAll(server);
+
+      const asked = [
+        { partition: web },
+        { partition: web, since: first },
+        { partition: secret },
+      ];
+      for (const token of ["alice-token", "bob-token"]) {
+        const batch = await postBatch(server, token, asked);
+        assertEquals(batch.status, 200, JSON.stringify(batch.json));
+        assert(batch.features.split(",").includes(BASE_PARTITIONS_FEATURE));
+        const results = batch.json.partitions as Record<string, unknown>[];
+        assertEquals(results.length, asked.length);
+        for (const [i, one] of asked.entries()) {
+          const single = await getJson(
+            partitionUrl(server, one.partition, one.since),
+            token,
+          );
+          const { partition, outcome, ...read } = results[i];
+          assertEquals(partition, one.partition);
+          if (single.status === 404) {
+            assertEquals(outcome, "not-found", `${token} ${i}`);
+          } else {
+            assertEquals(single.status, 200);
+            assertEquals(outcome, "read", `${token} ${i}`);
+            assertEquals(read, single.json, `${token} ${i}`);
+          }
+        }
+      }
+      // the parity is not vacuous: bob is refused one partition and a removal
+      const bob = (await postBatch(server, "bob-token", asked)).json
+        .partitions as Record<string, unknown>[];
+      assertEquals(bob[2].outcome, "not-found");
+      assertEquals(
+        (bob[1].removed as { key: string }[]).some((r) => r.key === output),
+        false,
+      );
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "datastore base partitions: a malformed or oversized request is refused, and what the row limit leaves is deferred (swamp-club#5451)",
+  ...options,
+  fn: async () => {
+    await withServer(writer(), async (server) => {
+      const { web, secret } = partitionKeys(server);
+      await commit(server, saveOps(server, "vpc", 1));
+      await commit(server, saveOps(server, "db", 1, SECRET_ID), SECRET_ID);
+      await compactAll(server);
+      for (
+        const body of [
+          {},
+          { partitions: "x" },
+          { partitions: [{ partition: "not a key" }] },
+          { partitions: [{ partition: web, since: -1 }] },
+          { partitions: [{ partition: web }], limit: 0 },
+          {
+            partitions: Array.from({ length: 257 }, () => ({ partition: web })),
+          },
+        ]
+      ) {
+        const response = await fetch(`${server.url}/base/partitions`, {
+          method: "POST",
+          headers: {
+            authorization: "Bearer alice-token",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify(body),
+        });
+        await response.body?.cancel();
+        assertEquals(response.status, 400, JSON.stringify(body).slice(0, 80));
+      }
+      const response = await fetch(`${server.url}/base/partitions`, {
+        method: "POST",
+        headers: {
+          authorization: "Bearer alice-token",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          partitions: [{ partition: web }, { partition: secret }],
+          limit: 1,
+        }),
+      });
+      const results = (await response.json()).partitions as {
+        outcome: string;
+      }[];
+      // one row left after nothing read: neither fits, and neither is too large
+      // for a request of its own
+      assertEquals(results.map((r) => r.outcome), ["deferred", "deferred"]);
     });
   },
 });

@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import type { BaseIndexEntry } from "../../domain/datastore_v3/commit_store.ts";
 import type {
   PartitionBaseInstall,
@@ -77,6 +77,16 @@ interface Fixture {
   indexError?: () => Error;
   baseIndexDeadlineMs?: number;
   rebuilding?: () => boolean;
+  /** serve takes base-partitions, at these fake costs */
+  batch?: {
+    readonly takes?: () => boolean;
+    /** milliseconds the fake clock advances per batch read */
+    readonly readMs?: number;
+    /** milliseconds the fake clock advances per partition a batch installs */
+    readonly installMs?: number;
+    /** the batch install throws, as a racing compaction makes it */
+    readonly installFails?: boolean;
+  };
 }
 
 function delayed(ms: number, signal: AbortSignal): Promise<void> {
@@ -128,6 +138,8 @@ function follower(fixture: Fixture) {
   const limits: (number | undefined)[] = [];
   let followState: { checkedAt: number; idle: boolean } | undefined;
   const pagesAsked: number[] = [];
+  const batches: number[] = [];
+  const positionsNow = new Map(fixture.positions ?? []);
   let indexAsked = 0;
   const options: ServeCompactionFollowerOptions = {
     client: {
@@ -155,6 +167,18 @@ function follower(fixture: Fixture) {
             { seq: 10, horizon: 0, entries: [], removed: [] },
         );
       },
+      ...(fixture.batch === undefined ? {} : {
+        takesBasePartitions: fixture.batch.takes ?? (() => true),
+        basePartitions: (partitions) => {
+          batches.push(partitions.length);
+          now += fixture.batch?.readMs ?? 0;
+          return Promise.resolve(partitions.map(({ partition }) => ({
+            partition,
+            outcome: "read" as const,
+            base: { seq: 10, horizon: 0, entries: [], removed: [] },
+          })));
+        },
+      }),
       basePartitionPage: (_partition, after, _ns, signal, limit) => {
         pagesAsked.push(limit ?? 0);
         if (fixture.pageError !== undefined) {
@@ -175,7 +199,25 @@ function follower(fixture: Fixture) {
     commitStore: {
       foldableCommits: () =>
         Promise.resolve(fixture.foldable ?? FOLLOW_COMPACTION_THRESHOLD),
-      basePositions: () => Promise.resolve(fixture.positions ?? new Map()),
+      basePositions: () => Promise.resolve(positionsNow),
+      ...(fixture.batch === undefined ? {} : {
+        installPartitionBases: (
+          many: readonly PartitionBaseInstall[],
+        ): Promise<PartitionInstallOutcome[]> => {
+          if (fixture.batch?.installFails) {
+            return Promise.reject(
+              new Error("the compaction point moved during the install"),
+            );
+          }
+          now += (fixture.batch?.installMs ?? 1) * many.length;
+          installs.push(...many);
+          return Promise.resolve(many.map(() => ({
+            kind: "installed" as const,
+            rows: 1,
+            commitsRemoved: 1,
+          })));
+        },
+      }),
       installPartitionBase: (
         install,
       ): Promise<PartitionInstallOutcome> => {
@@ -259,6 +301,12 @@ function follower(fixture: Fixture) {
     pageLimits,
     pagesAsked,
     limits,
+    batches,
+    seeInstalled: (installed: readonly string[]) => {
+      for (const partition of installed) {
+        positionsNow.set(partition, { compacted: 10 });
+      }
+    },
     seeStaging: (value: typeof staging) => {
       staging = value;
     },
@@ -711,4 +759,55 @@ Deno.test("ServeCompactionFollower.follow: installs nothing, and asks serve noth
   assertEquals(run.released(), 0, "the copy's lock was never taken");
   rebuilding = false;
   assertEquals((await run.follower.follow(1_000, () => 0)).installed, 1);
+});
+
+Deno.test("ServeCompactionFollower.follow: against a serve that takes base-partitions, a backlog of small partitions is read many to a request and installed together, far more within one budget (swamp-club#5451)", async () => {
+  const partitions = Array.from(
+    { length: 300 },
+    (_, i) => entry(`p${String(i).padStart(3, "0")}`, 9),
+  );
+  // the r8 costs: a round trip of about 200 ms, an install of about 130 ms each
+  const single = follower({ partitions, fetchMs: 200, installMs: 130 });
+  const one = await single.follower.follow(1_000, () => 0);
+  const batched = follower({
+    partitions,
+    fetchMs: 200,
+    installMs: 130,
+    batch: { readMs: 200, installMs: 2 },
+  });
+  const many = await batched.follower.follow(1_000, () => 0);
+  assert(one.installed <= 4, JSON.stringify(one));
+  // a first batch of 4 measures the cost; the next fills what the budget left
+  assertEquals(batched.batches, [4, 256]);
+  assertEquals(many.installed, 260, JSON.stringify(many));
+  assertEquals(many.deferred, 40);
+  assertEquals(batched.asked, [], "no partition is read alone");
+  // the next command takes the rest
+  batched.seeInstalled(batched.installs.map((i) => i.partition));
+  const rest = await batched.follower.follow(1_000, () => 0);
+  assertEquals(rest.installed, 40, JSON.stringify(rest));
+  assertEquals(rest.deferred, 0);
+});
+
+Deno.test("ServeCompactionFollower.follow: a serve that does not take base-partitions is read one partition at a time, as before (swamp-club#5451)", async () => {
+  const f = follower({
+    partitions: [entry("a", 1), entry("b", 1)],
+    batch: { takes: () => false },
+  });
+  const report = await f.follower.follow(1_000, () => 0);
+  assertEquals(report.installed, 2);
+  assertEquals(f.batches, []);
+  assertEquals(f.asked.map((a) => a.partition).sort(), ["a", "b"]);
+});
+
+Deno.test("ServeCompactionFollower.follow: a batch whose install fails is installed one partition at a time in the same command (swamp-club#5451)", async () => {
+  const f = follower({
+    partitions: [entry("a", 1), entry("b", 1), entry("c", 1)],
+    batch: { installFails: true },
+  });
+  const report = await f.follower.follow(1_000, () => 0);
+  assertEquals(f.batches, [3]);
+  assertEquals(report.installed, 3, JSON.stringify(report));
+  assertEquals(f.installs.map((i) => i.partition).sort(), ["a", "b", "c"]);
+  assertEquals(f.asked.map((a) => a.partition).sort(), ["a", "b", "c"]);
 });

@@ -596,3 +596,140 @@ Deno.test("SqliteCommitStore.installPartitionBase: a whole install below the cop
     );
   }, { snapshotInterval: 4 });
 });
+
+/** every base table, every partition: what installs leave behind */
+function wholeBaseOf(path: string): unknown {
+  return {
+    records: rows(
+      path,
+      "SELECT partition, record_key, sha256, inline, blob FROM base_records ORDER BY partition, record_key",
+    ),
+    versions: rows(
+      path,
+      "SELECT partition, name, version, metadata FROM base_versions ORDER BY partition, name, version",
+    ),
+    catalog: rows(
+      path,
+      "SELECT partition, name, version FROM base_catalog ORDER BY partition, name, version",
+    ),
+    files: rows(
+      path,
+      "SELECT record_key, owner, present FROM base_files ORDER BY record_key",
+    ),
+    seqs: rows(
+      path,
+      "SELECT partition, seq FROM compacted_partitions ORDER BY partition",
+    ),
+    commits: rows(path, "SELECT partition, seq FROM commits ORDER BY cursor"),
+    snapshots: rows(
+      path,
+      "SELECT partition, seq FROM partition_snapshots ORDER BY partition",
+    ),
+  };
+}
+
+/** serve and two copies holding a model partition and a lease-only one */
+async function withTwoPartitions(
+  fn: (
+    serve: SqliteCommitStore,
+    copies: [SqliteCommitStore, SqliteCommitStore],
+    paths: { copies: [string, string] },
+    other: string,
+  ) => Promise<void>,
+): Promise<void> {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-partition-installs-" });
+  const serve = SqliteCommitStore.open(join(dir, "serve.db"));
+  const copyPaths: [string, string] = [
+    join(dir, "copy-a.db"),
+    join(dir, "copy-b.db"),
+  ];
+  const copies: [SqliteCommitStore, SqliteCommitStore] = [
+    SqliteCommitStore.open(copyPaths[0], { follower: true }),
+    SqliteCommitStore.open(copyPaths[1], { follower: true }),
+  ];
+  const other = partitionOf({
+    kind: "config",
+    definitionKind: "model",
+    name: "z",
+  });
+  try {
+    const all = async (commit: Commit) => {
+      await serve.append(commit);
+      for (const copy of copies) await copy.append(commit);
+    };
+    for (let seq = 1; seq <= 4; seq++) await all(await save("a", seq, seq));
+    for (let seq = 1; seq <= 3; seq++) {
+      await all(
+        modelCommit(seq, [leaseOp({ holder: "serve", fence: seq })], {
+          partition: other,
+          fence: seq,
+          txnId: `lease-${seq}`,
+        }),
+      );
+    }
+    await serve.compactHistory(serve.highWaterMark().cursor - 1);
+    await fn(serve, copies, { copies: copyPaths }, other.toString());
+  } finally {
+    await serve.close();
+    for (const copy of copies) await copy.close();
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+}
+
+async function wholeInstallOf(
+  serve: SqliteCommitStore,
+  partition: string,
+): Promise<PartitionBaseInstall> {
+  const read = await serve.readBaseOfPartition("", partition, undefined, 1e5);
+  if (typeof read === "string") throw new Error(`base read ${read}`);
+  return {
+    namespace: "",
+    partition,
+    seq: read.seq,
+    entries: read.entries as ObservedBaseEntry[],
+    removed: read.removed,
+    mode: "whole",
+    readModelCursor: Number.MAX_SAFE_INTEGER,
+  };
+}
+
+Deno.test("SqliteCommitStore.installPartitionBases: partitions installed together leave the copy as installing them one at a time does (swamp-club#5451)", async () => {
+  await withTwoPartitions(async (serve, [batched, single], paths, other) => {
+    const installs = [
+      await wholeInstallOf(serve, PARTITION),
+      await wholeInstallOf(serve, other),
+    ];
+    const together = await batched.installPartitionBases(installs);
+    const apart = [];
+    for (const install of installs) {
+      apart.push(await single.installPartitionBase(install));
+    }
+    assertEquals(together, apart);
+    assertEquals(together.map((o) => o.kind), ["installed", "installed"]);
+    assertEquals(wholeBaseOf(paths.copies[0]), wholeBaseOf(paths.copies[1]));
+    assertEquals(
+      await batched.compactionPoint(),
+      await single.compactionPoint(),
+    );
+  });
+});
+
+Deno.test("SqliteCommitStore.installPartitionBases: one install that fails rolls the batch back, leaving every partition as it was (swamp-club#5451)", async () => {
+  await withTwoPartitions(async (serve, [copy], paths, other) => {
+    const before = wholeBaseOf(paths.copies[0]);
+    const good = await wholeInstallOf(serve, PARTITION);
+    const bad = await wholeInstallOf(serve, other);
+    // an entry of another partition is refused inside the transaction
+    const refused: PartitionBaseInstall = {
+      ...bad,
+      entries: [
+        ...bad.entries,
+        ...good.entries.filter((e) => e.kind === "record"),
+      ],
+    };
+    await assertRejects(() => copy.installPartitionBases([good, refused]));
+    assertEquals(wholeBaseOf(paths.copies[0]), before);
+    // and the good one alone still installs
+    assertEquals((await copy.installPartitionBase(good)).kind, "installed");
+  });
+});

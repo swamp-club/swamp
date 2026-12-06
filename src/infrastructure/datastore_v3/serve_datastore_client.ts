@@ -346,6 +346,23 @@ export const MAX_BATCH_COMMITS = 16;
 
 export const BASE_DIFFERENCE_FEATURE = "base-difference";
 
+/** serve reads many partitions' bases in one `POST base/partitions` */
+export const BASE_PARTITIONS_FEATURE = "base-partitions";
+
+export type ServePartitionBaseOutcome =
+  | {
+    readonly partition: string;
+    readonly outcome: "read";
+    readonly base: ServePartitionBase;
+  }
+  | {
+    readonly partition: string;
+    readonly outcome: "gone" | "too-large" | "not-found" | "deferred";
+  };
+
+/** the most partitions one `POST base/partitions` names */
+export const MAX_BASE_PARTITIONS = 256;
+
 /** serve's followers may stream a base folded through their applied head */
 export const HEAD_BASE_FEATURE = "head-base";
 
@@ -692,6 +709,7 @@ export class ServeDatastoreClient {
   #takesBaseDifference = false;
   #takesHeadBase = false;
   #takesChunkBatch = false;
+  #takesBasePartitions = false;
   #heardReply = false;
   #initiatorMode: ServeInitiatorMode | undefined;
 
@@ -1141,43 +1159,68 @@ export class ServeDatastoreClient {
       }
       throw error;
     }
+    return partitionBaseOf(body, namespace, "base/partition");
+  }
+
+  /**
+   * many partitions' bases in one request, each read and refused as
+   * basePartition's; `deferred` is one the reply had no rows left for
+   */
+  async basePartitions(
+    partitions: readonly {
+      readonly partition: string;
+      readonly since?: number;
+    }[],
+    namespace: string,
+    signal: AbortSignal,
+    limit?: number,
+  ): Promise<ServePartitionBaseOutcome[]> {
+    const body = await this.#json(
+      {
+        method: "POST",
+        path: "base/partitions",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          partitions,
+          ...(limit === undefined ? {} : { limit }),
+        }),
+      },
+      signal,
+      SERVE_PAGE_MAX_BYTES,
+    );
     if (
-      !isSeq(body.seq) || !isSeq(body.horizon) ||
-      !Array.isArray(body.entries) || !Array.isArray(body.removed)
+      !Array.isArray(body.partitions) ||
+      body.partitions.length !== partitions.length
     ) {
-      throw invalidReply("base/partition", "seq, horizon, entries and removed");
+      throw invalidReply("base/partitions", "one result per partition");
     }
-    const removed: BaseRemoval[] = [];
-    for (const item of body.removed as unknown[]) {
-      const r = item as Record<string, unknown>;
+    return (body.partitions as unknown[]).map((item, i) => {
+      const result = item as Record<string, unknown>;
       if (
-        typeof r !== "object" || r === null || typeof r.key !== "string" ||
-        !["record", "version", "catalog", "forward"].includes(
-          r.section as string,
-        )
+        typeof result !== "object" || result === null ||
+        result.partition !== partitions[i].partition
       ) {
-        throw invalidReply("base/partition", "removals");
+        throw invalidReply("base/partitions", "results in the order asked");
       }
-      removed.push({
-        section: r.section as BaseRemoval["section"],
-        key: r.key,
-      });
-    }
-    let entries: ObservedBaseEntry[];
-    try {
-      entries = body.entries.map((entry) =>
-        observedBaseEntryFromJSON(entry, namespace)
-      );
-    } catch (error) {
-      throw new ServeUpstreamError(
-        200,
-        "invalid_response",
-        `Serve's reply to base/partition holds an entry this copy refuses: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-    }
-    return { seq: body.seq, horizon: body.horizon, entries, removed };
+      switch (result.outcome) {
+        case "read":
+          return {
+            partition: partitions[i].partition,
+            outcome: "read" as const,
+            base: partitionBaseOf(result, namespace, "base/partitions"),
+          };
+        case "gone":
+        case "too-large":
+        case "not-found":
+        case "deferred":
+          return {
+            partition: partitions[i].partition,
+            outcome: result.outcome,
+          };
+        default:
+          throw invalidReply("base/partitions", "an outcome");
+      }
+    });
   }
 
   /** one page of a partition's whole base; serve's seq for it on every page */
@@ -1922,6 +1965,13 @@ export class ServeDatastoreClient {
       : this.#heardFeature(BASE_DIFFERENCE_FEATURE);
   }
 
+  /** read before each batch: a takeover to an older serve withdraws it */
+  takesBasePartitions(): boolean {
+    return this.#heardReply
+      ? this.#takesBasePartitions
+      : this.#heardFeature(BASE_PARTITIONS_FEATURE);
+  }
+
   /** read before each batch read: a takeover to an older serve withdraws it */
   takesChunkBatch(): boolean {
     return this.#heardReply
@@ -2146,6 +2196,9 @@ export class ServeDatastoreClient {
           );
           this.#takesHeadBase = features.includes(HEAD_BASE_FEATURE);
           this.#takesChunkBatch = features.includes(CHUNK_BATCH_FEATURE);
+          this.#takesBasePartitions = features.includes(
+            BASE_PARTITIONS_FEATURE,
+          );
           this.#shared.heardFeatures.set(this.#heardKey(), features);
           this.#heardReply = true;
           this.#initiatorMode = initiatorModeOf(
@@ -2823,4 +2876,49 @@ export class ChunkBatchUnsupportedError extends Error {
     super(`Serve at ${serveUrl} does not answer batch chunk reads`);
     this.name = "ChunkBatchUnsupportedError";
   }
+}
+
+/** a partition's base as serve sent it, refused whole on any entry this copy refuses */
+function partitionBaseOf(
+  body: Record<string, unknown>,
+  namespace: string,
+  route: string,
+): ServePartitionBase {
+  if (
+    !isSeq(body.seq) || !isSeq(body.horizon) ||
+    !Array.isArray(body.entries) || !Array.isArray(body.removed)
+  ) {
+    throw invalidReply(route, "seq, horizon, entries and removed");
+  }
+  const removed: BaseRemoval[] = [];
+  for (const item of body.removed as unknown[]) {
+    const r = item as Record<string, unknown>;
+    if (
+      typeof r !== "object" || r === null || typeof r.key !== "string" ||
+      !["record", "version", "catalog", "forward"].includes(
+        r.section as string,
+      )
+    ) {
+      throw invalidReply(route, "removals");
+    }
+    removed.push({
+      section: r.section as BaseRemoval["section"],
+      key: r.key,
+    });
+  }
+  let entries: ObservedBaseEntry[];
+  try {
+    entries = body.entries.map((entry) =>
+      observedBaseEntryFromJSON(entry, namespace)
+    );
+  } catch (error) {
+    throw new ServeUpstreamError(
+      200,
+      "invalid_response",
+      `Serve's reply to ${route} holds an entry this copy refuses: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+  return { seq: body.seq, horizon: body.horizon, entries, removed };
 }

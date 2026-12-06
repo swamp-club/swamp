@@ -5653,7 +5653,15 @@ or below that seq. **There's no local fold and no local partition rebuild.**
   - `GET base/partition?partition=P&since=S`: P's rows with `changed_seq > S`
     and its removals after S. 410 below the horizon, 413 past the row limit;
   - `GET base/partition?partition=P&paged=1[&after=T]`: P's whole base a page
-    at a time, for a partition too large to read at once.
+    at a time, for a partition too large to read at once;
+  - `POST base/partitions` with `{"partitions": [{"partition", "since"?}],
+    "limit"?}` (at most 256, rows capped as one `base/partition`): each
+    partition as `base/partition` reads it, through the same per-partition
+    reader, so its access is judged as it is read and an unreadable one is
+    `not-found`. One the reply has no rows left for is `deferred`. It is a
+    read sent as a POST only because its request is a list, so a follower
+    answers it and it never counts as a write. Advertised as
+    `base-partitions` (swamp-club#5451).
 - **The copy** records, per partition, whether its base came from serve and at
   which seq.
   - A difference applies only to a base that came from serve. Equality holds by
@@ -5716,9 +5724,23 @@ or below that seq. **There's no local fold and no local partition rebuild.**
   - **A caught-up copy:** in the success teardown, after the datastore sync
     and before the datastores close. It is capped at 1 s, installs only, and
     is skipped when another process holds the copy's writer lock, so it is not
-    the unbounded exit fold the exit path once ran. One partition per
-    transaction; the budget stops it only between partitions, and it never
-    starts a partition whose estimated cost exceeds what is left. It runs
+    the unbounded exit fold the exit path once ran. Against a serve that
+    names `base-partitions`, the whole (small) partitions are read many to a
+    request and installed in one transaction per batch: each partition is
+    prepared (its checks and rebuild) before the transaction, then all are
+    applied in it, so the writer section never spans the read. A first batch
+    of 4 measures the cost; each later batch holds what the budget left fits
+    at that cost. A batch whose install fails rolls back whole, and its
+    partitions are installed one at a time. One partition at a time fit 3–4
+    into the 1 s budget on r8 (a read of about 200 ms and an install of about
+    130 ms each), leaving about 970 of a fold's partitions deferred, so every
+    command paid the whole second; batched, a fold's backlog clears within a
+    few commands and the follower is idle until the next. Otherwise one
+    partition per transaction; the budget stops it only between partitions
+    (or batches), and it never starts one whose estimated cost exceeds what is
+    left. Following stays at the command's end: the CLI has no window after
+    its exit, and a detached follower would hold the copy's writer lock while
+    the next command waits for it. It runs
     when the copy holds at least 2,500 foldable commits (above their
     partition's compacted seq) and serve names `base-difference`.
   - An active member has about 100-160 partitions an hour (M), and about 750
