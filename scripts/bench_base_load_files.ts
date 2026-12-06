@@ -37,7 +37,6 @@ import { FileSystemStorage } from "../src/infrastructure/persistence/fs_datastor
 import { swampPath } from "../src/infrastructure/persistence/paths.ts";
 import { withCapturedSpans } from "../src/infrastructure/tracing/span_test_helpers.ts";
 
-// shaped like a gate-2 join: about 46k base writes over 116 names
 const NAMES = Number(Deno.env.get("BENCH_NAMES") ?? 116);
 const VERSIONS = Number(Deno.env.get("BENCH_VERSIONS") ?? 200);
 const POOLS = (Deno.env.get("BENCH_POOLS") ?? "16").split(",").map(Number);

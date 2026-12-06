@@ -51,11 +51,6 @@ const STAGE_BATCH = 10_000;
 /** a staged batch is also bounded by bytes, as one paged base reply is */
 const STAGE_BATCH_BYTES = 8 * 1024 ** 2;
 
-/**
- * Stages a gzipped head base into `staging` through the paged base's entry
- * parser. Decompressed here, not by fetch, so every byte is counted against
- * the caps before it is parsed; nothing is staged past a refused line.
- */
 /** where a head-base read spent its time, filled as it goes so a refused read reports too */
 export interface HeadBaseReadStats {
   firstByteMs?: number;
@@ -104,6 +99,11 @@ export function headBaseReadAttributes(
   return attributes;
 }
 
+/**
+ * Stages a gzipped head base into `staging` through the paged base's entry
+ * parser. Decompressed here, not by fetch, so every byte is counted against
+ * the caps before it is parsed; nothing is staged past a refused line.
+ */
 export async function stageHeadBase(
   body: ReadableStream<Uint8Array>,
   namespace: string,
