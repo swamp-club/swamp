@@ -47,7 +47,7 @@ export const HEAD_BASE_CAPS: HeadBaseCaps = {
 
 /** the slack a tiny compressed body gets before the ratio applies */
 const EXPANSION_FLOOR = 1024 ** 2;
-const STAGE_BATCH = 1_000;
+const STAGE_BATCH = 10_000;
 /** a staged batch is also bounded by bytes, as one paged base reply is */
 const STAGE_BATCH_BYTES = 8 * 1024 ** 2;
 
