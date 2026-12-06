@@ -146,3 +146,23 @@ Deno.test("observedBaseEntryFromJSON: refuses any field, kind or value serve doe
     );
   }
 });
+
+Deno.test("observedBaseEntryFromJSON: a partition read before is read the same again, and one refused is refused every time", () => {
+  const file = (owner: string) => ({
+    kind: "file",
+    namespace: "",
+    key: KEY,
+    owner,
+    mark: 1,
+    present: true,
+  });
+  for (let read = 0; read < 3; read++) {
+    const entry = observedBaseEntryFromJSON(file(PARTITION), "");
+    assertEquals(entry.kind === "file" && entry.ownership.owner, PARTITION);
+    assertThrows(
+      () => observedBaseEntryFromJSON(file("model--not-a-partition"), ""),
+      ObservedBaseEntryError,
+      "partition",
+    );
+  }
+});

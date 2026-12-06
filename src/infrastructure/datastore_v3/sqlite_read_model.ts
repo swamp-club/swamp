@@ -132,6 +132,7 @@ import {
   type LoadKey,
   type LoadName,
   type LoadResume,
+  type LoadWindowRow,
   type OwedFile,
   type QueuedLeftover,
   ReadModelState,
@@ -5030,21 +5031,17 @@ export class SqliteReadModel implements ReadModel {
 
   async #prefetchBaseChunks(
     writes: readonly { namespace: string; record_key: string }[],
+    staged: ReadonlyMap<string, LoadWindowRow>,
     signal: AbortSignal,
   ): Promise<void> {
     const byNamespace = new Map<string, BlobRef[]>();
     for (const { namespace, record_key } of writes) {
-      const content = this.#timeSync(
-        "base_sql",
-        () => this.#state.loadContent(namespace, record_key),
-      );
+      const row = staged.get(`${namespace}\0${record_key}`);
+      const content = row?.content;
       if (content === undefined || !("blob" in content)) continue;
       if (content.blob.legacyKey !== undefined) continue;
       if (unprojectedReason(namespace, record_key, this.#checkout)) continue;
-      const owner = this.#timeSync(
-        "base_sql",
-        () => this.#state.loadFile(namespace, record_key),
-      );
+      const owner = row?.file;
       if (
         owner !== undefined &&
         (this.#net?.skipsWrite(namespace, record_key, owner.mark) === true ||
@@ -6258,9 +6255,9 @@ export class SqliteReadModel implements ReadModel {
       let pages = 0;
       do {
         signal.throwIfAborted();
-        const page = await this.#commitStore.readCompactedBase(
-          after,
-          this.#pageSize,
+        const page = await this.#time(
+          "base_stage_read",
+          () => this.#commitStore.readCompactedBase(after, this.#pageSize),
         );
         if (point !== undefined && page.point !== point) {
           logger
@@ -6273,7 +6270,11 @@ export class SqliteReadModel implements ReadModel {
         after = page.next;
         pages++;
         if (held.length >= this.#stageEntries || after === undefined) {
-          this.#state.stageBase(held, { point, next: after });
+          const checkpoint = { point, next: after };
+          this.#timeSync(
+            "base_stage_write",
+            () => this.#state.stageBase(held, checkpoint),
+          );
           held = [];
           this.#progress?.(
             "staging the base",
@@ -6600,7 +6601,11 @@ export class SqliteReadModel implements ReadModel {
     // what it wrote rather than spending its time fetching for every file
     for (let start = 0; start < writes.length; start += this.#writeWindow) {
       const window = writes.slice(start, start + this.#writeWindow);
-      await this.#prefetchBaseChunks(window, signal);
+      const staged = this.#timeSync(
+        "base_sql",
+        () => this.#state.loadWindow(window),
+      );
+      await this.#prefetchBaseChunks(window, staged, signal);
       this.#targets = this.#lookahead(
         () =>
           window.map(({ namespace, record_key }) => ({
@@ -6612,6 +6617,7 @@ export class SqliteReadModel implements ReadModel {
       try {
         await this.#loadWrites(
           window,
+          staged,
           batch,
           signal,
           unreadable,
@@ -6632,6 +6638,7 @@ export class SqliteReadModel implements ReadModel {
 
   async #loadWrites(
     writes: readonly LoadKey[],
+    staged: ReadonlyMap<string, LoadWindowRow>,
     batch: DurableWriteBatch,
     signal: AbortSignal,
     unreadable: StoredUnreadableRecord[],
@@ -6643,10 +6650,8 @@ export class SqliteReadModel implements ReadModel {
   ): Promise<void> {
     for (const { namespace, record_key } of writes) {
       signal.throwIfAborted();
-      const content = this.#timeSync(
-        "base_sql",
-        () => this.#state.loadContent(namespace, record_key),
-      );
+      const row = staged.get(`${namespace}\0${record_key}`);
+      const content = row?.content;
       if (content === undefined) {
         throw new Error(
           `The compacted base shows ${record_key} present but holds no record for it`,
@@ -6672,10 +6677,7 @@ export class SqliteReadModel implements ReadModel {
         continue;
       }
       const path = target.path;
-      const owner = this.#timeSync(
-        "base_sql",
-        () => this.#state.loadFile(namespace, record_key),
-      );
+      const owner = row?.file;
       // a later commit of the tail replaces or removes this content before
       // anything reads it: its chunks are never fetched
       if (

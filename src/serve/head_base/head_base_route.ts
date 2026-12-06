@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { PartitionKey } from "../../domain/datastore_v3/partition_key.ts";
 import { createHash } from "node:crypto";
 import {
   HEAD_BASE_FORMAT,
@@ -85,26 +86,45 @@ export function streamHeadBase(
   let done = false;
   let idle: ReturnType<typeof setTimeout> | undefined;
   const announced = new Set<string>();
+  const partitions = new Map<string, PartitionKey>();
+  const opened = performance.now();
+  let producing = 0;
+  let pages = 0;
+  let pulled: number | undefined;
+  let pulling: number | undefined;
+  let waiting = 0;
   const finish = async () => {
     if (done) return;
     done = true;
     clearTimeout(idle);
+    const now = performance.now();
+    if (pulling !== undefined) {
+      producing += now - pulling;
+      pulling = undefined;
+    }
+    const total = Math.round(now - opened);
+    logger
+      .info`Streamed head base ${held.generation.generation} to ${principal}: ${rows} rows, ${bytes} bytes in ${pages} pages over ${total} ms, ${
+      Math.round(producing)
+    } ms producing and ${Math.round(waiting)} ms waiting on the reader`;
     try {
       await store.close();
     } finally {
       held.release();
     }
   };
+  const counted = (text: string): Uint8Array<ArrayBuffer> => {
+    const encoded = encoder.encode(text);
+    hash.update(encoded);
+    bytes += encoded.length;
+    return encoded;
+  };
   const line = (
     value: unknown,
-    counted: boolean,
+    count: boolean,
   ): Uint8Array<ArrayBuffer> => {
-    const text = encoder.encode(JSON.stringify(value) + "\n");
-    if (counted) {
-      hash.update(text);
-      bytes += text.length;
-    }
-    return text;
+    const text = JSON.stringify(value) + "\n";
+    return count ? counted(text) : encoder.encode(text);
   };
   const body = new ReadableStream<Uint8Array<ArrayBuffer>>({
     start(controller) {
@@ -113,6 +133,8 @@ export function streamHeadBase(
     async pull(controller) {
       clearTimeout(idle);
       idle = idleTimer(controller);
+      pulling = performance.now();
+      if (pulled !== undefined) waiting += pulling - pulled;
       try {
         if (!started) {
           started = true;
@@ -138,7 +160,11 @@ export function streamHeadBase(
             throw new Error("The head base is no longer applied on this node");
           }
           const filter = filterNow();
+          // decisions hold only under the filter they were made with
+          const cache = { partitions, decisions: new Map<string, boolean>() };
           const page = await store.readCompactedBase(after, STREAM_PAGE);
+          pages++;
+          let text = "";
           for (const entry of page.entries) {
             if (entry.namespace !== namespace) continue;
             const sent = await projectBaseEntry(
@@ -146,18 +172,23 @@ export function streamHeadBase(
               announced,
               store,
               filter,
+              cache,
             );
             for (const one of sent ?? []) {
-              controller.enqueue(
-                line({ entry: observedBaseEntryToJSON(one) }, true),
-              );
+              text += JSON.stringify({ entry: observedBaseEntryToJSON(one) }) +
+                "\n";
               rows++;
               sentAny = true;
             }
           }
+          if (text !== "") controller.enqueue(counted(text));
           after = page.next;
         } while (!sentAny && after !== undefined);
         if (after === undefined) {
+          // a restore during the last page leaves the stream without a trailer
+          if (!await held.stillApplied()) {
+            throw new Error("The head base is no longer applied on this node");
+          }
           controller.enqueue(
             line(
               { trailer: { rows, bytes, sha256: hash.digest("hex") } },
@@ -170,6 +201,10 @@ export function streamHeadBase(
       } catch (error) {
         await finish();
         controller.error(error);
+      } finally {
+        pulled = performance.now();
+        if (pulling !== undefined) producing += pulled - pulling;
+        pulling = undefined;
       }
     },
     async cancel() {

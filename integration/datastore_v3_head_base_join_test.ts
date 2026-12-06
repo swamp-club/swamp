@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertNotEquals,
+  assertRejects,
+} from "@std/assert";
 import { join } from "@std/path";
 import { Commit } from "../src/domain/datastore_v3/commit.ts";
 import { createIntent, modelRef } from "../src/domain/datastore_v3/intent.ts";
@@ -39,6 +44,10 @@ import { removeTempDir } from "../src/infrastructure/datastore_v3/serve_upstream
 import { ServeUpstreamState } from "../src/infrastructure/datastore_v3/serve_upstream_state.ts";
 import { SqliteCommitStore } from "../src/infrastructure/datastore_v3/sqlite_commit_store.ts";
 import { HeadBaseDriver } from "../src/infrastructure/datastore_v3/head_base/head_base_driver.ts";
+import {
+  findSpan,
+  withCapturedSpans,
+} from "../src/infrastructure/tracing/span_test_helpers.ts";
 import { InProcessFolder } from "../src/infrastructure/datastore_v3/head_base/head_base_folder_port.ts";
 import { removeFoldGeneration } from "../src/infrastructure/datastore_v3/head_base/head_base_fold.ts";
 import {
@@ -47,6 +56,8 @@ import {
   withServer,
   writer,
 } from "./serve_datastore_api_harness.ts";
+import type { Grant } from "../src/domain/models/access/grant_model.ts";
+import { grant } from "./serve_request_harness.ts";
 
 /** the reply's body ends after its first chunk, as a dropped connection does */
 async function cutShort(reply: Promise<Response>): Promise<Response> {
@@ -196,12 +207,13 @@ async function withHeadBaseServer(
   fn: (server: Server) => Promise<void>,
   folds = true,
   peerFollowers?: number,
+  grants: Grant[] = writer(),
 ): Promise<void> {
   let driver: HeadBaseDriver | undefined;
   const dir = await Deno.makeTempDir({ prefix: "swamp-head-base-fold-" });
   try {
     await withServer(
-      writer(),
+      grants,
       async (server) => {
         await seedHistory(server, 300);
         const store = server.v3.commitStore;
@@ -488,5 +500,78 @@ Deno.test({
         await removeTempDir(dir);
       }
     });
+  },
+});
+
+Deno.test({
+  name:
+    "head base join: the join records where its read went, for a head base installed and for one refused",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withHeadBaseServer(async (server) => {
+      for (const cut of [false, true]) {
+        await withCapturedSpans(async (spans) => {
+          await join_(server, true, cut);
+          const read = findSpan(spans, "swamp.datastore.v3.serve.head_base")
+            .attributes;
+          const number = (key: string) =>
+            read[`swamp.datastore.v3.head_base.${key}`] as number;
+          assert(number("headers_ms") >= 0, `headers_ms, cut ${cut}`);
+          assert(number("first_byte_ms") >= 0, `first_byte_ms, cut ${cut}`);
+          assert(number("compressed_bytes") > 0, `compressed, cut ${cut}`);
+          assert(number("read_ms") >= number("stage_ms"), `read, cut ${cut}`);
+          assert(number("wait_ms") >= 0, `wait, cut ${cut}`);
+          assert(number("parse_ms") >= 0, `parse, cut ${cut}`);
+          // a stream cut short may end before a whole gzip block expands
+          if (!cut) {
+            assert(number("expanded_bytes") > 0, "expanded");
+            assert(number("rows") > 0, "rows");
+          }
+          assertEquals(
+            typeof read["swamp.datastore.v3.head_base.install_ms"],
+            cut ? "undefined" : "number",
+          );
+        });
+      }
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "head base join: an admin with an explicit deny on a model's data gets none of it, as a paged join gets none",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const denied = [
+      ...writer(),
+      grant({
+        effect: "deny",
+        actions: ["read"],
+        resource: { kind: "data", pattern: "*" },
+      }),
+    ];
+    let whole: Joined | undefined;
+    await withHeadBaseServer(async (server) => {
+      whole = await join_(server, true);
+    });
+    await withHeadBaseServer(
+      async (server) => {
+        const headed = await join_(server, true);
+        const paged = await join_(server, false);
+        assert(
+          headed.requests.includes("head-base"),
+          "it asked for a head base",
+        );
+        assert(!headed.requests.includes("base"), "it did not page");
+        assertEquals(headed.marks, paged.marks);
+        assertEquals(headed.marks, []);
+      },
+      true,
+      undefined,
+      denied,
+    );
+    assertNotEquals(whole!.marks, [], "an admin with no deny reads the data");
   },
 });

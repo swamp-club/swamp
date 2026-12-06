@@ -769,6 +769,54 @@ Deno.test("streamHeadBase: a revoke applied mid-stream hides what it covers from
   });
 });
 
+Deno.test("streamHeadBase: a grant applied mid-stream shows what it covers from the next page on, with no decision kept from the earlier policy", async () => {
+  await withDir(async (dir) => {
+    const copy = await manySaves(dir);
+    const driver = driverFor(
+      copy,
+      () => new InProcessFolder(join(dir, "fold"), ""),
+    );
+    try {
+      await driver.refresh(new AbortController().signal);
+      let pages = 0;
+      const mainOf = async (filterNow: () => ReturnType<typeof hideByName>) => {
+        const response = streamHeadBase(driver, "", "a", filterNow);
+        const text = await new Response(
+          response.body!.pipeThrough(new DecompressionStream("gzip")),
+        ).text();
+        const lines = text.trimEnd().split("\n").map((line) =>
+          JSON.parse(line)
+        );
+        assert(lines.at(-1).trailer !== undefined, "the stream completed");
+        return lines.filter((line) =>
+          line.entry !== undefined &&
+          !JSON.stringify(line).includes(OTHER_MODEL)
+        ).length;
+      };
+      const whole = await mainOf(() => hideByName("nobody"));
+      // main is hidden on the first page only, which holds at most a page of it
+      const granted = await mainOf(() =>
+        ++pages === 1 ? hideByName("main") : hideByName("nobody")
+      );
+      assert(pages > 2, "the policy was read again per page");
+      let firstPages = 0;
+      const firstOnly = await mainOf(() =>
+        ++firstPages === 1 ? hideByName("nobody") : hideByName("main")
+      );
+      // one page holds at most 500 entries, so a policy kept past it shows
+      assert(firstOnly <= 500, `${firstOnly} main entries after its revoke`);
+      assertEquals(
+        granted + firstOnly,
+        whole + 1,
+        "every main entry past the first page, and main's partition line once more",
+      );
+    } finally {
+      await driver.stop();
+      await copy.close();
+    }
+  });
+});
+
 Deno.test("HeadBaseDriver: a copy rewound within its log onto another history is never offered from the old fold, and is folded afresh", async () => {
   await withDir(async (dir) => {
     const copy = SqliteCommitStore.open(join(dir, "copy.db"));

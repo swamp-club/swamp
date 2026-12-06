@@ -264,13 +264,25 @@ function only(json: Record<string, unknown>, fields: readonly string[]): void {
   }
 }
 
+// keyed by the raw text, so a hit is exactly a parse that already succeeded
+const canonicalPartitions = new Map<string, string>();
+const CANONICAL_PARTITIONS_MAX = 4_096;
+
 function partitionOf(raw: unknown): string {
   if (typeof raw !== "string") fail("a partition must be a string");
+  const known = canonicalPartitions.get(raw as string);
+  if (known !== undefined) return known;
+  let canonical: string;
   try {
-    return PartitionKey.parse(raw as string).toString();
+    canonical = PartitionKey.parse(raw as string).toString();
   } catch {
     return fail(`not a partition key: ${JSON.stringify(raw)}`);
   }
+  if (canonicalPartitions.size >= CANONICAL_PARTITIONS_MAX) {
+    canonicalPartitions.clear();
+  }
+  canonicalPartitions.set(raw as string, canonical);
+  return canonical;
 }
 
 function keyOf(raw: unknown): string {

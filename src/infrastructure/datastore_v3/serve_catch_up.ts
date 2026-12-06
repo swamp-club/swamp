@@ -71,7 +71,11 @@ import {
 } from "./sqlite_commit_store.ts";
 import { withSpan } from "../tracing/tracer.ts";
 import { HeadBaseRefusedError } from "../../domain/datastore_v3/head_base/head_base_manifest.ts";
-import { stageHeadBase } from "./head_base_reader.ts";
+import {
+  headBaseReadAttributes,
+  newHeadBaseReadStats,
+  stageHeadBase,
+} from "./head_base_reader.ts";
 import { acquireV3WriterLock } from "./v3_writer_lock.ts";
 
 const logger = getSwampLogger(["datastore", "v3", "serve"]);
@@ -640,10 +644,23 @@ export class ServeCatchUp {
           );
           const staging = ObservedBaseStaging.create(path, this.#namespace);
           let installed = false;
+          const asked = performance.now();
+          const stats = newHeadBaseReadStats();
+          let headersMs: number | undefined;
           try {
             const read = await headBase(
               signal,
-              (body) => stageHeadBase(body, this.#namespace, staging, signal),
+              (body) => {
+                headersMs = Math.round(performance.now() - asked);
+                return stageHeadBase(
+                  body,
+                  this.#namespace,
+                  staging,
+                  signal,
+                  undefined,
+                  stats,
+                );
+              },
             );
             if (read.kind === "elsewhere") {
               if (read.retry) continue;
@@ -657,11 +674,16 @@ export class ServeCatchUp {
             if (manifest.logId !== this.#state.serveLogId()) {
               throw new HeadBaseRefusedError("it is of another log");
             }
+            const installing = performance.now();
             const method = await this.#commitStore.installObservedBase(
               staging,
               manifest.head,
             );
             installed = true;
+            span.setAttribute(
+              "swamp.datastore.v3.head_base.install_ms",
+              Math.round(performance.now() - installing),
+            );
             span.setAttribute("swamp.datastore.v3.head_base.install", method);
             this.#state.recordBaseLoaded(manifest.head, staging.heads());
             span.setAttributes({
@@ -680,6 +702,9 @@ export class ServeCatchUp {
               .info`Serve's head base could not be used, so this checkout pages serve's base instead: ${error}`;
             return false;
           } finally {
+            if (headersMs !== undefined) {
+              span.setAttributes(headBaseReadAttributes(headersMs, stats));
+            }
             staging.close();
             ObservedBaseStaging.remove(path);
           }
