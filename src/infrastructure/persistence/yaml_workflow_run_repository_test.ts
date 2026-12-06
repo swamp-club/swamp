@@ -34,6 +34,7 @@ import { YamlWorkflowRunRepository } from "./yaml_workflow_run_repository.ts";
 import { SCAN_CONCURRENCY, SEARCH_SCAN_SHARE } from "./scan_permits.ts";
 import {
   compactRunIndex,
+  dropRunIndexEntries,
   getIndexPath,
   INDEX_COMPACTION_FLOOR_BYTES,
   INDEX_SCHEMA_VERSION,
@@ -1729,6 +1730,40 @@ Deno.test("findSummariesByStatus: rebuilds stale index", async () => {
     );
     assertEquals(suspended.length, 1);
     assertEquals(suspended[0].id, run2.id);
+  });
+});
+
+Deno.test("findSummariesByStatus: a pulled run is not left out when a save lands between the listing and the index read", async () => {
+  await withTempDir(async (dir) => {
+    const writer = new YamlWorkflowRunRepository(dir);
+    const reader = new YamlWorkflowRunRepository(dir);
+    const workflow = createTestWorkflow();
+    const runsDir = join(dir, ".swamp", "workflow-runs", workflow.id);
+    const suspend = async () => {
+      const run = WorkflowRun.create(workflow);
+      run.start();
+      run.suspend();
+      await writer.save(workflow.id, run);
+      return run;
+    };
+    const suspendedIds = async () =>
+      (await reader.findSummariesByStatus(workflow.id, "suspended"))
+        .map((s) => s.id).sort();
+
+    const pulled = await suspend();
+    assertEquals(await suspendedIds(), [pulled.id]);
+    await dropRunIndexEntries(dir, [
+      `workflow-runs/${workflow.id}/workflow-run-${pulled.id}.yaml`,
+    ]);
+    const saved = await suspend();
+    // the reader lists the records before the save writes its record, and
+    // reads the index after the save appends its line
+    const record = join(runsDir, `workflow-run-${saved.id}.yaml`);
+    await Deno.rename(record, `${record}.unlisted`);
+    await suspendedIds();
+    await Deno.rename(`${record}.unlisted`, record);
+
+    assertEquals(await suspendedIds(), [pulled.id, saved.id].sort());
   });
 });
 

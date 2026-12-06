@@ -4274,7 +4274,9 @@ holds the whole `RunStartKey` (lookup, salt, fingerprint) and decides, since the
 in no run view. Adding it needed no schema version, as an older entry holds no key. A save updates
 the index of the repository it is made in, so records another repository
 writes to a shared datastore reach this index only through the checks below. A read trusts the index while it lists as many
-runs as there are records. When the counts differ, it stats every record, in
+runs as there are records. It is followed or kept as a snapshot only when it
+lists every record by name: a line a datastore pull dropped, and a save landing
+between the listing and the index read, can make the counts agree. When the counts differ, it stats every record, in
 the index queue, against the fingerprint its entry was built from. It reads
 only the records the index does not list or whose file changed since their
 entry was written, and drops the entries of records that are gone. A new run

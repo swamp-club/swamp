@@ -727,6 +727,25 @@ export function countYamlRunFiles(entries: Deno.DirEntry[]): number {
   return count;
 }
 
+/**
+ * equal counts alone can hide a dropped line behind a save that landed between
+ * the listing and the index read
+ */
+export function listsEveryRecord(
+  entries: WorkflowRunIndex,
+  dirEntries: Deno.DirEntry[],
+): boolean {
+  for (const entry of dirEntries) {
+    if (!isYamlRunFile(entry)) continue;
+    const runId = entry.name.slice(
+      RUN_FILE_PREFIX.length,
+      entry.name.length - RUN_FILE_SUFFIX.length,
+    );
+    if (!Object.hasOwn(entries, runId)) return false;
+  }
+  return true;
+}
+
 export async function listDirEntries(
   dir: string,
 ): Promise<Deno.DirEntry[]> {
