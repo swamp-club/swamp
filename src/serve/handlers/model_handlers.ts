@@ -733,6 +733,29 @@ function resolvedRunAllowed(
     }, ctx);
 }
 
+// a direct run that creates or changes its definition is decided as
+// model.create and model.edit are, whatever run allowed
+function definitionSaveAllowed(
+  socket: WebSocket,
+  requestId: string,
+  principal: Principal | null,
+  found: DefinitionLookupResult,
+  ctx: ConnectionContext,
+): boolean {
+  const resource = modelAccessResource(found);
+  return isAdminOnlyModelType(
+      undefined,
+      found.type.normalized,
+      ctx.authConfig.restrictedModelTypes,
+    )
+    ? isAuthorized(socket, requestId, principal, "admin", {
+      kind: "access",
+      name: "*",
+      fields: resource.fields,
+    }, ctx)
+    : isAuthorized(socket, requestId, principal, "write", resource, ctx);
+}
+
 /**
  * the places in the inputs that are data: the caller's dataInputKeys and values
  * for arguments the type marks data. The run is handed exactly these, so what
@@ -853,8 +876,8 @@ function isCeilinged(caller: AccessCaller): boolean {
   return isIntegrationClient(caller.client) || caller.delegation !== undefined;
 }
 
-// until direct type execution needs write for everyone, a ceiling (which never
-// allows write) must not reach the definition it creates or rewrites
+// a ceiling names behaviors, never types, so it cannot vouch for running a type
+// directly even when the run would save nothing
 function ceilingedRunRefusal(
   socket: WebSocket,
   principal: Principal | null,
@@ -1139,6 +1162,14 @@ export async function handleModelMethodRun(
                           principal,
                           payload.methodName,
                           found,
+                          ctx,
+                        ),
+                      authorizeDefinitionSave: (type, definition) =>
+                        definitionSaveAllowed(
+                          socket,
+                          requestId,
+                          principal,
+                          { definition, type },
                           ctx,
                         ),
                       skipAllReports: payload.skipAllReports ||
@@ -1524,6 +1555,14 @@ export async function handleModelMethodRun(
                           principal,
                           payload.methodName,
                           found,
+                          ctx,
+                        ),
+                      authorizeDefinitionSave: (type, definition) =>
+                        definitionSaveAllowed(
+                          socket,
+                          requestId,
+                          principal,
+                          { definition, type },
                           ctx,
                         ),
                       skipAllReports: payload.skipAllReports ||

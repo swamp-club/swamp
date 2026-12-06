@@ -2311,6 +2311,157 @@ Deno.test("modelMethodRun: direct execution refuses a definition created again a
   assertEquals(events.some((event) => event.kind === "executing"), false);
 });
 
+function guardedSaveFixture(existing: Definition | null) {
+  const nsType = ModelType.create("@myorg/save-guarded-model");
+  const modelDef: ModelDefinition = {
+    type: nsType,
+    version: "2026.01.01.1",
+    globalArguments: z.object({ region: z.string() }),
+    methods: {
+      run: {
+        description: "Test method",
+        arguments: z.object({}),
+        execute: () => Promise.resolve({ dataHandles: [] }),
+      },
+    },
+  };
+  const saved: string[] = [];
+  const deps: ModelMethodRunDeps = {
+    ...createTestDeps(null, undefined),
+    lookupDefinition: (name: string) =>
+      Promise.resolve(
+        existing && name === "my-instance"
+          ? { definition: existing, type: nsType }
+          : null,
+      ),
+    getModelDef: (type) => {
+      const key = typeof type === "string"
+        ? ModelType.create(type).normalized
+        : type.normalized;
+      return key === nsType.normalized ? modelDef : undefined;
+    },
+    createAndSaveDefinition: (_type, def) => {
+      saved.push(def.id);
+      return Promise.resolve();
+    },
+    getDefinitionPath: (_type, id) => `/tmp/auto/${id}.yaml`,
+  };
+  return { deps, saved };
+}
+
+async function runGuarded(
+  deps: ModelMethodRunDeps,
+  region: string,
+  allow: boolean,
+) {
+  const asked: boolean[] = [];
+  const events = await collect(
+    modelMethodRun(createLibSwampContext(), deps, {
+      modelIdOrName: "my-instance",
+      methodName: "run",
+      inputs: { region },
+      lastEvaluated: false,
+      typeArg: "@myorg/save-guarded-model",
+      definitionName: "my-instance",
+      authorizeDefinitionSave: (_type, _definition, created) => {
+        asked.push(created);
+        return allow;
+      },
+    }),
+  );
+  return { events, asked };
+}
+
+Deno.test("modelMethodRun: direct execution refuses creating a definition the caller may not save", async () => {
+  const { deps, saved } = guardedSaveFixture(null);
+  const { events, asked } = await runGuarded(deps, "eu", false);
+  assertEquals(asked, [true]);
+  assertEquals(saved, []);
+  const last = events[events.length - 1];
+  assertEquals(last.kind, "error");
+  if (last.kind === "error") {
+    assertEquals(last.error.code, "unauthorized");
+    assertStringIncludes(last.error.message, "would create");
+    assertStringIncludes(last.error.message, "my-instance");
+  }
+  assertEquals(events.some((event) => event.kind === "auto_created"), false);
+  assertEquals(events.some((event) => event.kind === "executing"), false);
+});
+
+Deno.test("modelMethodRun: direct execution refuses changing global arguments the caller may not save", async () => {
+  const existing = Definition.create({
+    name: "my-instance",
+    globalArguments: { region: "us" },
+  });
+  const { deps, saved } = guardedSaveFixture(existing);
+  const { events, asked } = await runGuarded(deps, "eu-secret-value", false);
+  assertEquals(asked, [false]);
+  assertEquals(saved, []);
+  const last = events[events.length - 1];
+  assertEquals(last.kind, "error");
+  if (last.kind === "error") {
+    assertEquals(last.error.code, "unauthorized");
+    assertStringIncludes(last.error.message, "would change the global");
+    assertEquals(last.error.message.includes("eu-secret-value"), false);
+  }
+  assertEquals(events.some((event) => event.kind === "executing"), false);
+});
+
+Deno.test("modelMethodRun: direct execution asks nothing when it saves nothing", async () => {
+  const existing = Definition.create({
+    name: "my-instance",
+    globalArguments: { region: "us" },
+  });
+  const { deps, saved } = guardedSaveFixture(existing);
+  const { events, asked } = await runGuarded(deps, "us", false);
+  assertEquals(asked, []);
+  assertEquals(saved, []);
+  assertEquals(events.some((event) => event.kind === "error"), false);
+  assertEquals(events.some((event) => event.kind === "completed"), true);
+});
+
+Deno.test("modelMethodRun: direct execution saves what the caller may save", async () => {
+  const { deps, saved } = guardedSaveFixture(null);
+  const { events, asked } = await runGuarded(deps, "eu", true);
+  assertEquals(asked, [true]);
+  assertEquals(saved.length, 1);
+  assertEquals(events.some((event) => event.kind === "auto_created"), true);
+  assertEquals(events.some((event) => event.kind === "completed"), true);
+});
+
+Deno.test("modelMethodRun: direct execution asks before changing a definition a concurrent run created", async () => {
+  const lockDir = await Deno.makeTempDir();
+  try {
+    // the first lookup finds nothing; the recheck under the lock finds the
+    // definition a concurrent run created with other global arguments
+    const winner = Definition.create({
+      name: "my-instance",
+      globalArguments: { region: "us" },
+    });
+    const { deps, saved } = guardedSaveFixture(null);
+    let lookups = 0;
+    const nsType = ModelType.create("@myorg/save-guarded-model");
+    const raced: ModelMethodRunDeps = {
+      ...deps,
+      autoDefinitionsDir: lockDir,
+      lookupDefinition: () =>
+        Promise.resolve(
+          ++lookups === 1 ? null : { definition: winner, type: nsType },
+        ),
+    };
+    const { events, asked } = await runGuarded(raced, "eu", false);
+    assertEquals(asked, [false]);
+    assertEquals(saved, []);
+    const last = events[events.length - 1];
+    assertEquals(last.kind, "error");
+    if (last.kind === "error") {
+      assertEquals(last.error.code, "unauthorized");
+    }
+  } finally {
+    await Deno.remove(lockDir, { recursive: true }).catch(() => {});
+  }
+});
+
 function writtenNames(
   told: readonly [readonly WrittenVersion[], string][],
 ): [string[], string][] {
