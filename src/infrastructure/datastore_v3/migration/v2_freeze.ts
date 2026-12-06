@@ -25,8 +25,13 @@ import { FileLock, readLockFileState } from "../../persistence/file_lock.ts";
 export interface ProcessRow {
   readonly pid: number;
   readonly ppid: number;
-  readonly uid: number;
+  /** absent on Windows, which names no uid without an owner query per process */
+  readonly uid?: number;
   readonly args: string;
+  /** the executable's file name, when the listing gives it apart from args */
+  readonly exe?: string;
+  /** ms since the epoch, when the listing gives it */
+  readonly startedAt?: number;
 }
 
 export class FreezeRefusedError extends UserError {
@@ -42,11 +47,15 @@ const NOT_A_WRITER = /telemetry_sender/;
  * by the executable, not the text of its arguments: a shell whose script
  * mentions swamp is not a writer, and the swamp it starts is its own row
  */
-function isSwampProcess(args: string): boolean {
-  const argv0 = args.split(/\s+/)[0] ?? "";
-  const name = argv0.slice(argv0.lastIndexOf("/") + 1);
+function isSwampProcess(row: ProcessRow): boolean {
+  const argv0 = row.exe ?? row.args.split(/\s+/)[0] ?? "";
+  let name = argv0.slice(
+    Math.max(argv0.lastIndexOf("/"), argv0.lastIndexOf("\\")) + 1,
+  );
+  // a Windows executable name carries .exe and is matched without case
+  if (row.exe !== undefined) name = name.toLowerCase().replace(/\.exe$/, "");
   if (name.startsWith("swamp")) return true;
-  return name === "deno" && /\s\S*main\.ts(\s|$)/.test(args);
+  return name === "deno" && /\s\S*main\.ts(\s|$)/.test(row.args);
 }
 
 export function parseProcessTable(output: string): ProcessRow[] {
@@ -65,6 +74,45 @@ export function parseProcessTable(output: string): ProcessRow[] {
   return rows;
 }
 
+/** PowerShell's Win32_Process rows; anything unreadable gives no rows */
+export function parseWindowsProcessList(json: string): ProcessRow[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(json);
+  } catch {
+    return [];
+  }
+  const items = Array.isArray(parsed) ? parsed : [parsed];
+  const rows: ProcessRow[] = [];
+  for (const item of items) {
+    if (typeof item !== "object" || item === null) continue;
+    const r = item as Record<string, unknown>;
+    if (
+      typeof r.ProcessId !== "number" || typeof r.ParentProcessId !== "number"
+    ) {
+      continue;
+    }
+    const startedAt = windowsCreationTime(r.CreationDate);
+    rows.push({
+      pid: r.ProcessId,
+      ppid: r.ParentProcessId,
+      args: typeof r.CommandLine === "string" ? r.CommandLine.trim() : "",
+      exe: typeof r.Name === "string" ? r.Name : "",
+      ...(startedAt !== undefined ? { startedAt } : {}),
+    });
+  }
+  return rows;
+}
+
+/** Windows PowerShell writes a date as \/Date(ms)\/, PowerShell 7 as ISO text */
+function windowsCreationTime(value: unknown): number | undefined {
+  if (typeof value !== "string") return undefined;
+  const legacy = /Date\((-?\d+)/.exec(value);
+  if (legacy !== null) return Number(legacy[1]);
+  const parsed = Date.parse(value);
+  return Number.isNaN(parsed) ? undefined : parsed;
+}
+
 /** every swamp process but this one, its ancestors and its descendants */
 export function otherSwampProcesses(
   rows: readonly ProcessRow[],
@@ -72,9 +120,15 @@ export function otherSwampProcesses(
 ): ProcessRow[] {
   const byPid = new Map(rows.map((row) => [row.pid, row]));
   const mine = new Set<number>([selfPid]);
+  // Windows keeps a dead parent's pid, which a later process may reuse
+  const isParentOf = (parent: ProcessRow | undefined, child: ProcessRow) =>
+    parent !== undefined &&
+    !(parent.startedAt !== undefined && child.startedAt !== undefined &&
+      parent.startedAt > child.startedAt);
   for (
     let at = byPid.get(selfPid);
-    at !== undefined && at.ppid > 0 && !mine.has(at.ppid);
+    at !== undefined && at.ppid > 0 && !mine.has(at.ppid) &&
+    (byPid.get(at.ppid) === undefined || isParentOf(byPid.get(at.ppid), at));
     at = byPid.get(at.ppid)
   ) {
     mine.add(at.ppid);
@@ -93,7 +147,7 @@ export function otherSwampProcesses(
     }
   }
   return rows.filter((row) =>
-    !mine.has(row.pid) && isSwampProcess(row.args) &&
+    !mine.has(row.pid) && isSwampProcess(row) &&
     !NOT_A_WRITER.test(row.args)
   );
 }
@@ -103,35 +157,90 @@ export function otherSwampProcesses(
  * no row for this process refuses rather than reporting nothing running
  */
 export async function scanForOtherSwampProcesses(
-  run: (
-    cmd: string,
-    args: string[],
-  ) => Promise<{ code: number; stdout: string }> = defaultRun,
+  run: ProcessListRunner = defaultRun,
+  options: ProcessScanOptions = {},
 ): Promise<ProcessRow[]> {
+  const windows = (options.os ?? Deno.build.os) === "windows";
+  const refuse = (detail: string) =>
+    new FreezeRefusedError(
+      `Could not list processes to check no other swamp is running: ${detail}. Nothing was changed.`,
+    );
+  let cmd = "ps";
+  let args = ["-A", "-o", "pid=,ppid=,uid=,args="];
+  if (windows) {
+    const systemRoot = (options.env ?? ((k) => Deno.env.get(k)))(
+      "SystemRoot",
+    ) || "C:\\Windows";
+    cmd = `${systemRoot}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`;
+    if (!(await (options.isFile ?? isFile)(cmd))) {
+      throw refuse(`${cmd} is missing`);
+    }
+    args = ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_PROCESS_QUERY];
+  }
+  const timeoutMs = options.timeoutMs ?? PROCESS_LIST_TIMEOUT_MS;
   let result: { code: number; stdout: string };
   try {
-    result = await run("ps", ["-A", "-o", "pid=,ppid=,uid=,args="]);
+    result = await run(cmd, args, AbortSignal.timeout(timeoutMs));
   } catch (error) {
-    throw new FreezeRefusedError(
-      `Could not list processes to check no other swamp is running: ${
-        error instanceof Error ? error.message : String(error)
-      }. Nothing was changed.`,
+    throw refuse(
+      error instanceof DOMException && error.name === "TimeoutError"
+        ? `listing took longer than ${timeoutMs} ms`
+        : error instanceof Error
+        ? error.message
+        : String(error),
     );
   }
-  const rows = result.code === 0 ? parseProcessTable(result.stdout) : [];
+  const rows = result.code !== 0
+    ? []
+    : windows
+    ? parseWindowsProcessList(result.stdout)
+    : parseProcessTable(result.stdout);
   if (rows.length === 0 || !rows.some((row) => row.pid === Deno.pid)) {
     throw new FreezeRefusedError(
-      "Could not list processes to check no other swamp is running (ps gave no usable table). Nothing was changed.",
+      `Could not list processes to check no other swamp is running (${
+        windows ? "PowerShell" : "ps"
+      } gave no usable table). Nothing was changed.`,
     );
   }
   return otherSwampProcesses(rows, Deno.pid);
 }
 
-async function defaultRun(cmd: string, args: string[]) {
+export type ProcessListRunner = (
+  cmd: string,
+  args: string[],
+  signal: AbortSignal,
+) => Promise<{ code: number; stdout: string }>;
+
+export interface ProcessScanOptions {
+  readonly os?: typeof Deno.build.os;
+  readonly env?: (name: string) => string | undefined;
+  readonly isFile?: (path: string) => Promise<boolean>;
+  readonly timeoutMs?: number;
+}
+
+/** CIM can be slow on a busy host, but a scan must not hang a cut-over */
+const PROCESS_LIST_TIMEOUT_MS = 30_000;
+
+const WINDOWS_PROCESS_QUERY =
+  "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; " +
+  "Get-CimInstance Win32_Process | " +
+  "Select-Object ProcessId,ParentProcessId,Name,CommandLine,CreationDate | " +
+  "ConvertTo-Json -Compress";
+
+async function isFile(path: string): Promise<boolean> {
+  try {
+    return (await Deno.stat(path)).isFile;
+  } catch {
+    return false;
+  }
+}
+
+async function defaultRun(cmd: string, args: string[], signal: AbortSignal) {
   const output = await new Deno.Command(cmd, {
     args,
     stdout: "piped",
     stderr: "null",
+    signal,
   }).output();
   return { code: output.code, stdout: new TextDecoder().decode(output.stdout) };
 }
@@ -196,7 +305,11 @@ export async function heldV2Locks(
 }
 
 export function describeProcesses(rows: readonly ProcessRow[]): string {
-  return rows.map((row) => `pid ${row.pid} (uid ${row.uid}): ${row.args}`)
+  return rows.map((row) =>
+    `pid ${row.pid}${row.uid !== undefined ? ` (uid ${row.uid})` : ""}: ${
+      row.args || row.exe || "?"
+    }`
+  )
     .join("; ");
 }
 

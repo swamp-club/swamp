@@ -112,7 +112,12 @@ async function migrationSetup(
   };
 }
 
-function migrateCommand(action: MigrateV3Action) {
+export interface MigrateV3Seams {
+  /** stands in for the other-swamp process scan of cutover and revert */
+  readonly scan?: NonNullable<Parameters<typeof cutOverMigration>[1]["scan"]>;
+}
+
+function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
   const description = {
     rehearse:
       "Build and verify a full v3 copy of the v2 datastore while v2 keeps serving; repeat to bring it up to date",
@@ -178,6 +183,7 @@ function migrateCommand(action: MigrateV3Action) {
         cutover: (signal) =>
           cutOverMigration(setup!, {
             signal,
+            ...(seams.scan !== undefined ? { scan: seams.scan } : {}),
             acceptDroppedFloors: options.acceptDroppedFloors === true,
             setAsideEmpty: options.setAsideEmpty === true,
           }),
@@ -207,7 +213,11 @@ function migrateCommand(action: MigrateV3Action) {
           };
         },
         revert: async () => {
-          const report = await revertMigration(repoDir, runId);
+          const report = await revertMigration(
+            repoDir,
+            runId,
+            seams.scan !== undefined ? { scan: seams.scan } : {},
+          );
           return {
             runId: report.runId,
             restored: report.restored.length,
@@ -255,15 +265,19 @@ function migrateCommand(action: MigrateV3Action) {
     });
 }
 
-export const datastoreMigrateV3Command = new Command()
-  .name("migrate-v3")
-  .description(
-    "Move a filesystem v2 datastore to v3 with its full history: rehearse, then cut over in a short write freeze, and revert if needed",
-  )
-  .action(function () {
-    this.showHelp();
-  })
-  .command("rehearse", migrateCommand("rehearse"))
-  .command("cutover", migrateCommand("cutover"))
-  .command("revert", migrateCommand("revert"))
-  .command("verify", migrateCommand("verify"));
+export function createDatastoreMigrateV3Command(seams: MigrateV3Seams = {}) {
+  return new Command()
+    .name("migrate-v3")
+    .description(
+      "Move a filesystem v2 datastore to v3 with its full history: rehearse, then cut over in a short write freeze, and revert if needed",
+    )
+    .action(function () {
+      this.showHelp();
+    })
+    .command("rehearse", migrateCommand("rehearse", seams))
+    .command("cutover", migrateCommand("cutover", seams))
+    .command("revert", migrateCommand("revert", seams))
+    .command("verify", migrateCommand("verify", seams));
+}
+
+export const datastoreMigrateV3Command = createDatastoreMigrateV3Command();

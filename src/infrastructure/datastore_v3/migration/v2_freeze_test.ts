@@ -19,9 +19,11 @@
 
 import { assertEquals, assertRejects } from "@std/assert";
 import {
+  describeProcesses,
   FreezeRefusedError,
   otherSwampProcesses,
   parseProcessTable,
+  parseWindowsProcessList,
   scanForOtherSwampProcesses,
 } from "./v2_freeze.ts";
 
@@ -68,8 +70,237 @@ Deno.test("scanForOtherSwampProcesses: refuses when ps fails, gives no table, or
   );
 });
 
-Deno.test("scanForOtherSwampProcesses: the real ps lists this process", async () => {
-  if (Deno.build.os === "windows") return;
+Deno.test("scanForOtherSwampProcesses: the real listing (ps, or PowerShell on Windows) lists this process", async () => {
   const others = await scanForOtherSwampProcesses();
   assertEquals(others.some((row) => row.pid === Deno.pid), false);
+});
+
+// Win32_Process as Windows PowerShell 5.1 prints it (dates as \/Date(ms)\/)
+const WINDOWS_LIST = JSON.stringify([
+  {
+    ProcessId: 4,
+    ParentProcessId: 0,
+    Name: "System",
+    CommandLine: null,
+    CreationDate: "/Date(1000)/",
+  },
+  {
+    ProcessId: 1000,
+    ParentProcessId: 4,
+    Name: "explorer.exe",
+    CommandLine: "C:\\Windows\\Explorer.EXE",
+    CreationDate: "/Date(2000)/",
+  },
+  {
+    ProcessId: 2000,
+    ParentProcessId: 1000,
+    Name: "pwsh.exe",
+    CommandLine: '"C:\\Program Files\\PowerShell\\7\\pwsh.exe"',
+    CreationDate: "/Date(3000)/",
+  },
+  {
+    ProcessId: 3000,
+    ParentProcessId: 2000,
+    Name: "swamp.exe",
+    CommandLine:
+      '"C:\\Program Files\\swamp\\swamp.exe" datastore migrate-v3 cutover',
+    CreationDate: "/Date(4000)/",
+  },
+  {
+    ProcessId: 3001,
+    ParentProcessId: 3000,
+    Name: "powershell.exe",
+    CommandLine: "powershell.exe -NoProfile -Command Get-CimInstance",
+    CreationDate: "/Date(4100)/",
+  },
+  {
+    ProcessId: 3100,
+    ParentProcessId: 1000,
+    Name: "SWAMP.EXE",
+    CommandLine: '"C:\\Program Files\\swamp\\SWAMP.EXE" serve --port 9090',
+    CreationDate: "/Date(3500)/",
+  },
+  {
+    ProcessId: 3200,
+    ParentProcessId: 1000,
+    Name: "deno.exe",
+    CommandLine:
+      '"C:\\Users\\u\\.deno\\bin\\deno.exe" run -A C:\\src\\swamp\\main.ts data list',
+    CreationDate: "/Date(3600)/",
+  },
+  {
+    ProcessId: 3300,
+    ParentProcessId: 1000,
+    Name: "powershell.exe",
+    CommandLine: "powershell.exe -File C:\\scripts\\swamp-backup.ps1",
+    CreationDate: "/Date(3700)/",
+  },
+  {
+    ProcessId: 3400,
+    ParentProcessId: 4,
+    Name: "swamp.exe",
+    CommandLine: null,
+    CreationDate: "/Date(3800)/",
+  },
+  {
+    ProcessId: 3500,
+    ParentProcessId: 3000,
+    Name: "swamp.exe",
+    CommandLine: "swamp.exe telemetry_sender --flush",
+    CreationDate: "/Date(4200)/",
+  },
+]);
+
+Deno.test("parseWindowsProcessList: reads Win32_Process JSON, quoted paths and unreadable command lines included (swamp-club#5459)", () => {
+  const rows = parseWindowsProcessList(WINDOWS_LIST);
+  assertEquals(rows.length, 10);
+  assertEquals(rows[3], {
+    pid: 3000,
+    ppid: 2000,
+    args: '"C:\\Program Files\\swamp\\swamp.exe" datastore migrate-v3 cutover',
+    exe: "swamp.exe",
+    startedAt: 4000,
+  });
+  assertEquals(rows[8].args, "");
+  assertEquals(
+    parseWindowsProcessList(
+      '{"ProcessId":7,"ParentProcessId":1,"Name":"swamp.exe","CommandLine":"swamp serve","CreationDate":"2026-12-06T10:00:00Z"}',
+    ),
+    [{
+      pid: 7,
+      ppid: 1,
+      args: "swamp serve",
+      exe: "swamp.exe",
+      startedAt: Date.parse("2026-12-06T10:00:00Z"),
+    }],
+  );
+  assertEquals(parseWindowsProcessList("not json"), []);
+  assertEquals(parseWindowsProcessList('[{"Name":"x"}]'), []);
+});
+
+Deno.test("otherSwampProcesses: on Windows finds swamp.exe in any case, a deno dev build and an unreadable swamp.exe, never this one, its ancestors, its children or a script that mentions swamp (swamp-club#5459)", () => {
+  const found = otherSwampProcesses(parseWindowsProcessList(WINDOWS_LIST), 3000)
+    .map((row) => row.pid);
+  assertEquals(found, [3100, 3200, 3400]);
+});
+
+Deno.test("otherSwampProcesses: a dead parent's pid reused by a later swamp is not taken for an ancestor (swamp-club#5459)", () => {
+  const rows = parseWindowsProcessList(JSON.stringify([
+    {
+      ProcessId: 3000,
+      ParentProcessId: 2000,
+      Name: "swamp.exe",
+      CommandLine: "swamp.exe datastore migrate-v3 cutover",
+      CreationDate: "/Date(4000)/",
+    },
+    {
+      ProcessId: 2000,
+      ParentProcessId: 1000,
+      Name: "swamp.exe",
+      CommandLine: "swamp.exe serve",
+      CreationDate: "/Date(5000)/",
+    },
+  ]));
+  assertEquals(otherSwampProcesses(rows, 3000).map((row) => row.pid), [2000]);
+});
+
+Deno.test("describeProcesses: names a uid only when the listing has one (swamp-club#5459)", () => {
+  assertEquals(
+    describeProcesses([{ pid: 1, ppid: 0, uid: 501, args: "swamp serve" }]),
+    "pid 1 (uid 501): swamp serve",
+  );
+  assertEquals(
+    describeProcesses([{ pid: 2, ppid: 0, args: "", exe: "swamp.exe" }]),
+    "pid 2: swamp.exe",
+  );
+});
+
+Deno.test("scanForOtherSwampProcesses: on Windows runs PowerShell under SystemRoot and reads its JSON (swamp-club#5459)", async () => {
+  let ran: { cmd: string; args: string[] } | undefined;
+  const others = await scanForOtherSwampProcesses(
+    (cmd, args) => {
+      ran = { cmd, args };
+      return Promise.resolve({
+        code: 0,
+        stdout: JSON.stringify([
+          {
+            ProcessId: Deno.pid,
+            ParentProcessId: 1,
+            Name: "deno.exe",
+            CommandLine: "deno test",
+            CreationDate: "/Date(2)/",
+          },
+          {
+            ProcessId: 1,
+            ParentProcessId: 0,
+            Name: "explorer.exe",
+            CommandLine: "explorer",
+            CreationDate: "/Date(1)/",
+          },
+          {
+            ProcessId: 9,
+            ParentProcessId: 1,
+            Name: "swamp.exe",
+            CommandLine: "swamp serve",
+            CreationDate: "/Date(3)/",
+          },
+        ]),
+      });
+    },
+    {
+      os: "windows",
+      env: () => "D:\\Win",
+      isFile: () => Promise.resolve(true),
+    },
+  );
+  assertEquals(
+    ran?.cmd,
+    "D:\\Win\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+  );
+  assertEquals(ran?.args.slice(0, 3), [
+    "-NoProfile",
+    "-NonInteractive",
+    "-Command",
+  ]);
+  assertEquals(others.map((row) => row.pid), [9]);
+});
+
+Deno.test("scanForOtherSwampProcesses: on Windows falls back to C:\\Windows, and refuses when PowerShell is missing (swamp-club#5459)", async () => {
+  const checked: string[] = [];
+  await assertRejects(
+    () =>
+      scanForOtherSwampProcesses(
+        () => Promise.reject(new Error("must not run")),
+        {
+          os: "windows",
+          env: () => undefined,
+          isFile: (path) => {
+            checked.push(path);
+            return Promise.resolve(false);
+          },
+        },
+      ),
+    FreezeRefusedError,
+    "is missing",
+  );
+  assertEquals(checked, [
+    "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+  ]);
+});
+
+Deno.test("scanForOtherSwampProcesses: a listing that does not answer in time refuses (swamp-club#5459)", async () => {
+  await assertRejects(
+    () =>
+      scanForOtherSwampProcesses(
+        (_cmd, _args, signal) =>
+          new Promise((_resolve, reject) => {
+            signal.addEventListener("abort", () => reject(signal.reason), {
+              once: true,
+            });
+          }),
+        { os: "linux", timeoutMs: 20 },
+      ),
+    FreezeRefusedError,
+    "longer than 20 ms",
+  );
 });
