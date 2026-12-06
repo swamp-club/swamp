@@ -566,6 +566,19 @@ Deno.test("ceiling: a behavior entry reads and runs only the behaviors it names,
         }],
         ["model.delete", { modelIdOrName: "team-a-db" }],
         ["model.create", { typeArg: type, name: "team-a-new" }],
+        // running a type directly, whether it would save a definition or not
+        ["model.method.run", {
+          modelIdOrName: "team-a-db",
+          methodName: "noop",
+          typeArg: type,
+          definitionName: "team-a-db",
+        }],
+        ["model.method.run", {
+          modelIdOrName: "team-a-new",
+          methodName: "noop",
+          typeArg: type,
+          definitionName: "team-a-new",
+        }],
         // output contents and logs are data reads, which this ceiling lacks
         ["model.output.data", { outputIdArg: output.id }],
         ["model.output.logs", { outputIdArg: output.id }],
