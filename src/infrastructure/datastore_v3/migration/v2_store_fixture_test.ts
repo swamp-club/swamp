@@ -55,3 +55,16 @@ Deno.test("v2StoreFixture: v2's own writers lay out versions, appends, deletions
   assertEquals(await exists(join(gced, "1")), false, "GC kept only the last");
   assert(await exists(join(gced, "2", "raw")));
 });
+
+Deno.test("v2StoreFixture: holds no catalog connection open between steps, so a cut-over can move .swamp/data on Windows (swamp-club#5453)", async () => {
+  await using store = await v2StoreFixture([
+    { kind: "save", model: 0, name: 0, bytes: 10, keep: 10 },
+  ]);
+  const catalog = join(store.datastoreRoot, "data", "_catalog.db");
+  // SQLite removes a WAL database's side files when its last connection closes
+  assertEquals(await exists(`${catalog}-wal`), false);
+  assertEquals(await exists(`${catalog}-shm`), false);
+  await store.apply([{ kind: "save", model: 0, name: 0, bytes: 20, keep: 10 }]);
+  assertEquals(await exists(`${catalog}-wal`), false);
+  assertEquals(await exists(`${catalog}-shm`), false);
+});

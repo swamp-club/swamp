@@ -88,7 +88,10 @@ async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
 
 function baseChildEnv(): Record<string, string> {
   const env: Record<string, string> = {};
-  for (const key of ["HOME", "PATH", "USER", "TMPDIR", "TMP", "TEMP"]) {
+  // a Windows child without SystemRoot cannot open a socket
+  for (
+    const key of ["HOME", "PATH", "USER", "TMPDIR", "TMP", "TEMP", "SystemRoot"]
+  ) {
     const value = Deno.env.get(key);
     if (value !== undefined) env[key] = value;
   }
