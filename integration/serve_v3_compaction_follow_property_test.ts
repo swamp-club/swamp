@@ -223,6 +223,8 @@ const arbRun = fc.record({
   later: fc.integer({ min: 0, max: 20 }),
   hot: fc.array(fc.boolean(), { minLength: 1, maxLength: 8 }),
   tooLargeAbove: fc.option(fc.integer({ min: 0, max: 40 }), { nil: undefined }),
+  // serve folds a new save before these lazy commands, restarting any staging
+  refolds: fc.array(fc.boolean(), { maxLength: 5 }),
 });
 
 Deno.test("ServeCompactionFollower: a copy that follows in batches across commands, at any budgets and costs, ends as one that follows eagerly in one pass (swamp-club#5451)", async () => {
@@ -279,11 +281,12 @@ Deno.test("ServeCompactionFollower: a copy that follows in batches across comman
             readModelRebuilding: () => false,
           };
           // one unbounded budget a pass; a pass stages one hot partition at most
+          // one clock across the eager passes, so a later pass is never recently idle
+          let wallEager = 0;
           const eagerly = async (
             copy: SqliteCommitStore,
             serving?: Serving,
           ) => {
-            let wallEager = 0;
             for (let pass = 0; pass < 100; pass++) {
               const report = await new ServeCompactionFollower({
                 ...common,
@@ -344,7 +347,21 @@ Deno.test("ServeCompactionFollower: a copy that follows in batches across comman
           };
           let wall = 0;
           let commands = 0;
+          let next = run.saves + run.later + 1;
           for (;;) {
+            if (run.refolds[commands]) {
+              await all(
+                modelCommit(next, [
+                  await savePut("a", next),
+                  versionOp("a", next),
+                ], {
+                  fence: 1,
+                  txnId: `save-${next}`,
+                }),
+              );
+              next++;
+              await serve.compactHistory(serve.highWaterMark().cursor);
+            }
             const injectedBefore = injected;
             requests.count = 0;
             const report = await new ServeCompactionFollower({
@@ -373,6 +390,7 @@ Deno.test("ServeCompactionFollower: a copy that follows in batches across comman
               }`,
             );
             if (
+              commands >= run.refolds.length &&
               report.deferred === 0 && report.installed === 0 &&
               report.staged === 0 && report.bootstrapped === 0
             ) {
@@ -380,6 +398,8 @@ Deno.test("ServeCompactionFollower: a copy that follows in batches across comman
             }
             assert(commands < 500, `no end after ${commands} commands`);
           }
+          // the eager copy takes the folds made during the lazy loop in one pass
+          await eagerly(eager, { hot, tooLargeAbove: run.tooLargeAbove });
           // the point is left out: with every commit folded it rests where the
           // last install left it, which install order alone decides
           assertEquals(copyStateOf(lazyPath), copyStateOf(eagerPath));

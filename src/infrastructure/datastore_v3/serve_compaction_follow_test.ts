@@ -68,6 +68,10 @@ interface Fixture {
   /** a difference read fails */
   differenceThrows?: boolean;
   differenceError?: () => Error;
+  /** this partition's install throws, as one that fails its checks does */
+  installRefuses?: (partition: string) => boolean;
+  /** serve's seq on each staging page, as a fold moves it */
+  pageSeq?: () => number;
   /** a difference of this partition is answered 413, after the fetch's cost */
   differenceTooLarge?: (partition: string) => boolean;
   /** a page of this size cannot arrive within the budget */
@@ -211,7 +215,7 @@ function follower(fixture: Fixture) {
         const page = after === undefined ? 1 : Number(after);
         now += fixture.pageMs ?? 1;
         return Promise.resolve({
-          seq: 10,
+          seq: fixture.pageSeq?.() ?? 10,
           entries: [],
           next: page < (fixture.pages ?? 1) ? String(page + 1) : undefined,
         });
@@ -253,6 +257,9 @@ function follower(fixture: Fixture) {
       installPartitionBase: (
         install,
       ): Promise<PartitionInstallOutcome> => {
+        if (fixture.installRefuses?.(install.partition)) {
+          return Promise.reject(new Error("chunk counts drifted"));
+        }
         installs.push(install);
         now += fixture.installMs ?? 1;
         return Promise.resolve({
@@ -840,7 +847,7 @@ Deno.test("ServeCompactionFollower.follow: a serve that does not take base-parti
   assertEquals(f.asked.map((a) => a.partition).sort(), ["a", "b"]);
 });
 
-Deno.test("ServeCompactionFollower.follow: a batch whose install fails is installed one partition at a time in the same command (swamp-club#5451)", async () => {
+Deno.test("ServeCompactionFollower.follow: a batch whose install fails is installed one partition at a time in the same command, from the reads it already made (swamp-club#5451)", async () => {
   const f = follower({
     partitions: [entry("a", 1), entry("b", 1), entry("c", 1)],
     batch: { installFails: true },
@@ -849,7 +856,19 @@ Deno.test("ServeCompactionFollower.follow: a batch whose install fails is instal
   assertEquals(f.batches, [3]);
   assertEquals(report.installed, 3, JSON.stringify(report));
   assertEquals(f.installs.map((i) => i.partition).sort(), ["a", "b", "c"]);
-  assertEquals(f.asked.map((a) => a.partition).sort(), ["a", "b", "c"]);
+  assertEquals(f.asked, []);
+});
+
+Deno.test("ServeCompactionFollower.follow: one partition whose install is refused fails its batch, and is refused alone while the rest install (swamp-club#5451)", async () => {
+  const f = follower({
+    partitions: [entry("a", 1), entry("b", 1), entry("c", 1)],
+    batch: { installFails: true },
+    installRefuses: (partition) => partition === "b",
+  });
+  const report = await f.follower.follow(1_000, () => 0);
+  assertEquals(f.installs.map((i) => i.partition).sort(), ["a", "c"]);
+  assertEquals(report.refused, 1);
+  assertEquals(f.asked, []);
 });
 
 Deno.test("ServeCompactionFollower.follow: a batch is sized by its partitions' rows, so a batch of large ones stays within the budget the small ones measured (swamp-club#5451)", async () => {
@@ -984,4 +1003,49 @@ Deno.test("ServeCompactionFollower.follow: a read that comes back too large teac
   assertEquals(run.swapped, ["hot"]);
   assertEquals(run.asked.map((one) => one.partition), ["d1"]);
   assertEquals(report.deferred, 2);
+});
+
+Deno.test("ServeCompactionFollower.follow: a staging that serve's folds restart every command leaves half the budget, so the partitions behind it still install (swamp-club#5451)", async () => {
+  let seq = 10;
+  const run = follower({
+    partitions: [
+      entry("hot", WHOLE_INSTALL_MAX_ROWS + 1),
+      entry("w1", 1),
+      entry("w2", 1),
+    ],
+    pageMs: 250,
+    pages: 10,
+    pageSeq: () => seq,
+    fetchMs: 100,
+  });
+  run.seeStaging({
+    partition: "hot",
+    seq: 9,
+    next: "2",
+    complete: false,
+    rows: 1,
+  });
+  for (let command = 0; command < 2; command++) {
+    seq++;
+    await run.follower.follow(1_000, () => 10);
+    run.seeInstalled(run.installs.map((install) => install.partition));
+    run.advanceWall(IDLE_RECHECK_MS);
+  }
+  assertEquals(
+    run.installs.map((install) => install.partition).sort(),
+    ["w1", "w2"],
+  );
+});
+
+Deno.test("ServeCompactionFollower.follow: a staging page cut short on a small leftover budget keeps its page size (swamp-club#5451)", async () => {
+  const run = follower({
+    partitions: [entry("d", WHOLE_INSTALL_MAX_ROWS + 1)],
+    positions: new Map([["d", { compacted: 7, source: 7 }]]),
+    differenceTooLarge: () => true,
+    pageAborts: () => true,
+    fetchMs: 50,
+  });
+  await run.follower.follow(100, () => 10);
+  assertEquals(run.pagesAsked.length, 1);
+  assertEquals(run.pageLimits.get("d"), undefined);
 });

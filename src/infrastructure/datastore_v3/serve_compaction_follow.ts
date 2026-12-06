@@ -305,7 +305,8 @@ export class ServeCompactionFollower {
       }
     }
     const left = () => budgetMs - (this.#clock() - started);
-    // a staging under way goes first, so the reads after it cannot starve it
+    // a staging under way goes first, so the reads after it cannot starve it;
+    // its pages leave half the budget to the others, as a refold restarts it
     let first = staging !== undefined
       ? await this.#bootstrap(
         bootstrap,
@@ -313,6 +314,8 @@ export class ServeCompactionFollower {
         budgetMs,
         signal,
         readModelCursor,
+        false,
+        staging.complete || candidates.length === 0 ? 0 : budgetMs / 2,
       )
       : undefined;
     // small partitions first: most of them, cheapest each
@@ -569,7 +572,23 @@ export class ServeCompactionFollower {
       } catch (error) {
         logger
           .debug`Installing ${installs.length} partitions' bases together failed; they are installed one at a time: ${error}`;
-        for (const one of installs) result.retry.push(one.candidate);
+        // from the reads already paid for: one partition refusing is refused alone
+        for (const one of installs) {
+          try {
+            const outcome = await this.#commitStore.installPartitionBase(
+              one.install,
+            );
+            if (outcome.kind === "skipped") result.skipped++;
+            else {
+              result.installed++;
+              result.rows += outcome.rows;
+            }
+          } catch (alone) {
+            logger
+              .debug`Left partition ${one.install.partition} of the copy as it was: ${alone}`;
+            result.refused++;
+          }
+        }
         continue;
       }
       const spent = this.#clock() - t1;
@@ -604,6 +623,7 @@ export class ServeCompactionFollower {
     signal: AbortSignal,
     readModelCursor: () => number,
     startsAnyway = false,
+    reserved = 0,
   ): Promise<
     {
       staged: number;
@@ -661,7 +681,7 @@ export class ServeCompactionFollower {
         // a staging found only after its read spent the budget takes one page past it
         const overrun = startsAnyway && result.staged === 0;
         if (
-          (!overrun && (left() < pageMs || signal.aborted)) ||
+          (!overrun && (left() - reserved < pageMs || signal.aborted)) ||
           !this.#client.takesBaseDifference()
         ) {
           result.deferred++;
@@ -758,7 +778,8 @@ export class ServeCompactionFollower {
       }
       if (fetchingPage) {
         // only a page that had most of a budget and still failed is too big
-        if (pageStartLeft >= budgetMs / 2) {
+        // a full budget's half, not a small leftover's: a page cut short there says nothing
+        if (pageStartLeft >= FOLLOW_COMPACTION_BUDGET_MS / 2) {
           await this.#commitStore.setStagingPageLimit(
             this.#namespace,
             target,
