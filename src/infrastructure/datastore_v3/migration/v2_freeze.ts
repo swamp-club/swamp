@@ -55,7 +55,7 @@ function isSwampProcess(row: ProcessRow): boolean {
   // a Windows executable name carries .exe and is matched without case
   if (row.exe !== undefined) name = name.toLowerCase().replace(/\.exe$/, "");
   if (name.startsWith("swamp")) return true;
-  return name === "deno" && /\s\S*main\.ts(\s|$)/.test(row.args);
+  return name === "deno" && /[\s"\\/]main\.ts"?(\s|$)/.test(row.args);
 }
 
 export function parseProcessTable(output: string): ProcessRow[] {
@@ -139,8 +139,12 @@ export function otherSwampProcesses(
   }
   const queue = [selfPid];
   while (queue.length > 0) {
-    for (const child of children.get(queue.pop()!) ?? []) {
-      if (!mine.has(child)) {
+    const parent = queue.pop()!;
+    for (const child of children.get(parent) ?? []) {
+      // a child that started before this pid did belongs to its dead holder
+      if (
+        !mine.has(child) && isParentOf(byPid.get(parent), byPid.get(child)!)
+      ) {
         mine.add(child);
         queue.push(child);
       }
@@ -157,6 +161,14 @@ export function otherSwampProcesses(
  * no row for this process refuses rather than reporting nothing running
  */
 export async function scanForOtherSwampProcesses(
+  run: ProcessListRunner = defaultRun,
+  options: ProcessScanOptions = {},
+): Promise<ProcessRow[]> {
+  return otherSwampProcesses(await listProcessRows(run, options), Deno.pid);
+}
+
+/** every process, with a row for this one, or a refusal */
+export async function listProcessRows(
   run: ProcessListRunner = defaultRun,
   options: ProcessScanOptions = {},
 ): Promise<ProcessRow[]> {
@@ -178,18 +190,17 @@ export async function scanForOtherSwampProcesses(
     args = ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_PROCESS_QUERY];
   }
   const timeoutMs = options.timeoutMs ?? PROCESS_LIST_TIMEOUT_MS;
+  const signal = AbortSignal.timeout(timeoutMs);
+  const tooSlow = `listing took longer than ${timeoutMs} ms`;
   let result: { code: number; stdout: string };
   try {
-    result = await run(cmd, args, AbortSignal.timeout(timeoutMs));
+    result = await run(cmd, args, signal);
   } catch (error) {
-    throw refuse(
-      error instanceof DOMException && error.name === "TimeoutError"
-        ? `listing took longer than ${timeoutMs} ms`
-        : error instanceof Error
-        ? error.message
-        : String(error),
-    );
+    if (signal.aborted) throw refuse(tooSlow);
+    throw refuse(error instanceof Error ? error.message : String(error));
   }
+  // a child killed by the signal exits non-zero rather than throwing
+  if (signal.aborted) throw refuse(tooSlow);
   const rows = result.code !== 0
     ? []
     : windows
@@ -202,7 +213,7 @@ export async function scanForOtherSwampProcesses(
       } gave no usable table). Nothing was changed.`,
     );
   }
-  return otherSwampProcesses(rows, Deno.pid);
+  return rows;
 }
 
 export type ProcessListRunner = (

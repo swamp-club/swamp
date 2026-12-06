@@ -21,6 +21,7 @@ import { assertEquals, assertRejects } from "@std/assert";
 import {
   describeProcesses,
   FreezeRefusedError,
+  listProcessRows,
   otherSwampProcesses,
   parseProcessTable,
   parseWindowsProcessList,
@@ -73,6 +74,12 @@ Deno.test("scanForOtherSwampProcesses: refuses when ps fails, gives no table, or
 Deno.test("scanForOtherSwampProcesses: the real listing (ps, or PowerShell on Windows) lists this process", async () => {
   const others = await scanForOtherSwampProcesses();
   assertEquals(others.some((row) => row.pid === Deno.pid), false);
+  const self = (await listProcessRows()).find((row) => row.pid === Deno.pid);
+  assertEquals(self !== undefined, true);
+  // without a start time the pid-reuse guard would switch off unseen
+  if (Deno.build.os === "windows") {
+    assertEquals(typeof self?.startedAt, "number");
+  }
 });
 
 // Win32_Process as Windows PowerShell 5.1 prints it (dates as \/Date(ms)\/)
@@ -297,6 +304,80 @@ Deno.test("scanForOtherSwampProcesses: a listing that does not answer in time re
             signal.addEventListener("abort", () => reject(signal.reason), {
               once: true,
             });
+          }),
+        { os: "linux", timeoutMs: 20 },
+      ),
+    FreezeRefusedError,
+    "longer than 20 ms",
+  );
+});
+
+Deno.test("otherSwampProcesses: an orphan whose dead parent's pid this process now holds is not taken for a child (swamp-club#5459)", () => {
+  const rows = parseWindowsProcessList(JSON.stringify([
+    {
+      ProcessId: 5000,
+      ParentProcessId: 1000,
+      Name: "swamp.exe",
+      CommandLine: "swamp.exe datastore migrate-v3 cutover",
+      CreationDate: "/Date(9000)/",
+    },
+    {
+      ProcessId: 6000,
+      ParentProcessId: 5000,
+      Name: "swamp.exe",
+      CommandLine: "swamp.exe serve",
+      CreationDate: "/Date(1000)/",
+    },
+    {
+      ProcessId: 7000,
+      ParentProcessId: 5000,
+      Name: "powershell.exe",
+      CommandLine: "powershell.exe -Command Get-CimInstance",
+      CreationDate: "/Date(9100)/",
+    },
+  ]));
+  assertEquals(otherSwampProcesses(rows, 5000).map((row) => row.pid), [6000]);
+});
+
+Deno.test("otherSwampProcesses: a deno dev build whose main.ts path is quoted is swamp (swamp-club#5459)", () => {
+  const rows = parseWindowsProcessList(JSON.stringify([
+    {
+      ProcessId: 1,
+      ParentProcessId: 0,
+      Name: "explorer.exe",
+      CommandLine: "explorer",
+      CreationDate: "/Date(1)/",
+    },
+    {
+      ProcessId: 2,
+      ParentProcessId: 1,
+      Name: "deno.exe",
+      CommandLine:
+        '"C:\\Users\\u\\.deno\\bin\\deno.exe" run -A "C:\\My Src\\swamp\\main.ts" serve',
+      CreationDate: "/Date(2)/",
+    },
+    {
+      ProcessId: 3,
+      ParentProcessId: 1,
+      Name: "deno.exe",
+      CommandLine: '"C:\\deno.exe" run -A "C:\\src\\notmain.ts"',
+      CreationDate: "/Date(3)/",
+    },
+  ]));
+  assertEquals(otherSwampProcesses(rows, 999).map((row) => row.pid), [2]);
+});
+
+Deno.test("scanForOtherSwampProcesses: a listing killed by the timeout refuses as too slow, not as an empty table (swamp-club#5459)", async () => {
+  await assertRejects(
+    () =>
+      scanForOtherSwampProcesses(
+        (_cmd, _args, signal) =>
+          new Promise((resolve) => {
+            signal.addEventListener(
+              "abort",
+              () => resolve({ code: 1, stdout: "" }),
+              { once: true },
+            );
           }),
         { os: "linux", timeoutMs: 20 },
       ),
