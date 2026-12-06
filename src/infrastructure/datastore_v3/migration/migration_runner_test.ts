@@ -1023,6 +1023,8 @@ async function filesOf(root: string): Promise<Record<string, string>> {
       continue;
     }
     const bytes = await Deno.readFile(entry.path);
+    // a read-only reader leaves an empty -wal behind; one holding pages is data
+    if (rel.endsWith("-wal") && bytes.length === 0) continue;
     out[rel] = Array.from(
       new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
       (b) => b.toString(16).padStart(2, "0"),

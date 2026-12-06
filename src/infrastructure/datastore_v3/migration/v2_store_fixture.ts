@@ -138,8 +138,6 @@ export async function v2StoreFixture(
   const repoDir = await Deno.makeTempDir({ prefix: "swamp-v2-fixture-" });
   const datastoreRoot = swampPath(repoDir);
   await Deno.mkdir(join(datastoreRoot, "data"), { recursive: true });
-  const catalog = new CatalogStore(join(datastoreRoot, "data", "_catalog.db"));
-  const repo = new FileSystemUnifiedDataRepository(repoDir, undefined, catalog);
   let salt = 0;
   const workflows = new Map<number, Workflow>();
   const definitionOf = (model: number) => {
@@ -157,7 +155,25 @@ export async function v2StoreFixture(
     type: TYPES[step.model % TYPES.length],
     modelId: MODEL_IDS[step.model % MODEL_IDS.length],
   });
+  // a connection only while steps run: Windows refuses to move .swamp/data
+  // while a handle under it is open
   const apply = async (more: readonly V2StoreStep[]) => {
+    const catalog = new CatalogStore(
+      join(datastoreRoot, "data", "_catalog.db"),
+    );
+    try {
+      await applySteps(
+        more,
+        new FileSystemUnifiedDataRepository(repoDir, undefined, catalog),
+      );
+    } finally {
+      catalog.close();
+    }
+  };
+  const applySteps = async (
+    more: readonly V2StoreStep[],
+    repo: FileSystemUnifiedDataRepository,
+  ) => {
     for (const step of more) {
       const { type, modelId } = target("model" in step ? step : { model: 0 });
       const name = "name" in step ? NAMES[step.name % NAMES.length] : "";
@@ -221,7 +237,9 @@ export async function v2StoreFixture(
             const latest = versions[versions.length - 1];
             if (latest === undefined) break;
             await Deno.remove(join(dir, "latest")).catch(() => {});
-            await Deno.symlink(String(latest), join(dir, "latest"));
+            await Deno.symlink(String(latest), join(dir, "latest"), {
+              type: "dir",
+            });
             break;
           }
         }
@@ -240,7 +258,6 @@ export async function v2StoreFixture(
     modelIds: MODEL_IDS,
     apply,
     async [Symbol.asyncDispose]() {
-      catalog.close();
       await Deno.remove(repoDir, { recursive: true }).catch((error) => {
         if (Deno.build.os !== "windows") throw error;
       });

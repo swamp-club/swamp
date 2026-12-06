@@ -284,6 +284,11 @@ async function treeUnder(
   return tree;
 }
 
+/** a native path ends with a forward-slash key, whatever the separator */
+function endsWithKey(path: string, key: string): boolean {
+  return path.replaceAll("\\", "/").endsWith(key);
+}
+
 /** a batch that refuses to let go of one path once, failing the removal that asks */
 class FailingReleaseBatch extends DurableWriteBatch {
   armed: string | undefined;
@@ -294,7 +299,7 @@ class FailingReleaseBatch extends DurableWriteBatch {
   }
 
   override async release(path: string): Promise<void> {
-    if (this.armed !== undefined && path.endsWith(this.armed)) {
+    if (this.armed !== undefined && endsWithKey(path, this.armed)) {
       this.armed = undefined;
       this.failed++;
       throw new Error(`refused to release ${path}`);
@@ -446,4 +451,10 @@ Deno.test("SqliteReadModel.catchUp: a page whose pooled removal fails rolls back
   );
   // vacuous unless some pooled removal failed
   assertEquals(failed > 0, true);
+});
+
+Deno.test("endsWithKey: a Windows path ends with the forward-slash key (swamp-club#5453)", () => {
+  assertEquals(endsWithKey("C:\\repo\\.swamp\\a\\a", "a/a"), true);
+  assertEquals(endsWithKey("/repo/.swamp/a/a", "a/a"), true);
+  assertEquals(endsWithKey("C:\\repo\\.swamp\\b\\a", "a/a"), false);
 });
