@@ -34,6 +34,7 @@ import {
   indexQueueGeneration,
   isIndexStale,
   isRacyStat,
+  listsEveryRecord,
   needsCompaction,
   readRunIndex,
   readRunIndexHeader,
@@ -200,6 +201,48 @@ Deno.test("countYamlRunFiles: counts only matching files", () => {
     },
   ];
   assertEquals(countYamlRunFiles(entries), 2);
+});
+
+function fileEntry(name: string): Deno.DirEntry {
+  return { name, isFile: true, isDirectory: false, isSymlink: false };
+}
+
+function suspendedEntry() {
+  return {
+    status: "suspended",
+    workflowId: "wf",
+    workflowName: "wf",
+    tags: {},
+    inputs: {},
+  };
+}
+
+Deno.test("listsEveryRecord: true when every run record has an entry, whatever else is listed", () => {
+  const entry = suspendedEntry();
+  assertEquals(
+    listsEveryRecord({ abc: entry, def: entry }, [
+      fileEntry("workflow-run-abc.yaml"),
+      fileEntry("workflow-run-def.yaml"),
+      fileEntry("workflow-run-abc.log"),
+      fileEntry(".runs-index.json"),
+    ]),
+    true,
+  );
+});
+
+Deno.test("listsEveryRecord: false when a record has no entry, even with as many entries as records", () => {
+  const entry = suspendedEntry();
+  assertEquals(
+    listsEveryRecord({ abc: entry, xyz: entry }, [
+      fileEntry("workflow-run-abc.yaml"),
+      fileEntry("workflow-run-def.yaml"),
+    ]),
+    false,
+  );
+  assertEquals(
+    listsEveryRecord({}, [fileEntry("workflow-run-__proto__.yaml")]),
+    false,
+  );
 });
 
 Deno.test("isIndexStale: detects count mismatch", () => {

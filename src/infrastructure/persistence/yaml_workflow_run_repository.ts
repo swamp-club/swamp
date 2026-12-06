@@ -71,6 +71,7 @@ import {
   isRacyStat,
   isYamlRunFile,
   listDirEntries,
+  listsEveryRecord,
   needsCompaction,
   type ReadIndexResult,
   readRunIndex,
@@ -2240,6 +2241,10 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
       return await this.repairIndex(runsDir, indexDir, signal);
     }
 
+    // not stale: a record named for another body id would repair every read
+    if (!listsEveryRecord(result.entries, entries)) {
+      return { entries: result.entries, inStep: false };
+    }
     return {
       entries: result.entries,
       inStep: true,
