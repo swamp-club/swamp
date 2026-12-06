@@ -799,9 +799,16 @@ Deno.test("streamHeadBase: a grant applied mid-stream shows what it covers from 
         ++pages === 1 ? hideByName("main") : hideByName("nobody")
       );
       assert(pages > 2, "the policy was read again per page");
-      assert(
-        granted >= whole - 500,
-        `only ${granted} of ${whole} main entries were sent once granted`,
+      let firstPages = 0;
+      const firstOnly = await mainOf(() =>
+        ++firstPages === 1 ? hideByName("nobody") : hideByName("main")
+      );
+      // one page holds at most 500 entries, so a policy kept past it shows
+      assert(firstOnly <= 500, `${firstOnly} main entries after its revoke`);
+      assertEquals(
+        granted + firstOnly,
+        whole + 1,
+        "every main entry past the first page, and main's partition line once more",
       );
     } finally {
       await driver.stop();

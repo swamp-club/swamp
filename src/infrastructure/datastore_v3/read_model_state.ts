@@ -1613,7 +1613,7 @@ export class ReadModelState {
       owner: string;
       mark: number;
       present: number;
-      record_key_seen: number | null;
+      record_key_seen: string | null;
     })[];
     const window = new Map<string, LoadWindowRow>();
     for (const row of rows) {

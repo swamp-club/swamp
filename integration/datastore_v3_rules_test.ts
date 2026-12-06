@@ -336,6 +336,7 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   "src/serve/datastore_api.ts -> src/infrastructure/datastore_v3/head_base/head_base_driver.ts",
   "src/serve/head_base/head_base_route.ts -> src/domain/datastore_v3/head_base/head_base_manifest.ts",
   "src/serve/head_base/head_base_route.ts -> src/domain/datastore_v3/observed_base.ts",
+  "src/serve/head_base/head_base_route.ts -> src/domain/datastore_v3/partition_key.ts",
   "src/serve/head_base/head_base_route.ts -> src/infrastructure/datastore_v3/head_base/base_entry_projection.ts",
   "src/serve/head_base/head_base_route.ts -> src/infrastructure/datastore_v3/head_base/head_base_driver.ts",
   "src/serve/head_base/head_base_route.ts -> src/infrastructure/datastore_v3/sqlite_commit_store.ts",

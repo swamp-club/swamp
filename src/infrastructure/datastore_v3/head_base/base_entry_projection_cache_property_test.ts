@@ -23,6 +23,7 @@ import type { RequiredAccess } from "../../../domain/datastore_v3/commit_authori
 import type { CompactedBaseEntry } from "../../../domain/datastore_v3/commit_store.ts";
 import { observedBaseEntryToJSON } from "../../../domain/datastore_v3/observed_base.ts";
 import { partitionOf } from "../../../domain/datastore_v3/partition_key.ts";
+import { ModelType } from "../../../domain/models/model_type.ts";
 import {
   metadata,
   MODEL_TYPE,
@@ -40,31 +41,62 @@ const MODELS = [
   "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b",
   "1e2d3c4b-5a69-4878-9a6b-5c4d3e2f1a0b",
 ];
+const RUN = "2b3c4d5e-6f70-4182-93a4-b5c6d7e8f901";
 const type = MODEL_TYPE.normalized;
 
-function partitionKeyOf(model: number): string {
-  return partitionOf({ kind: "model", type: MODEL_TYPE, id: MODELS[model] })
-    .toString();
-}
-
-// one partition can hold records of every kind, which access is judged by
-function keyOf(model: number, kind: number): string {
-  const id = MODELS[model];
-  switch (kind) {
-    case 0:
-      return `data/${type}/${id}/name-a/1/raw`;
-    case 1:
-      return `outputs/${type}/create/${id}-2026-01-01T00-00-00-000Z.yaml`;
-    case 2:
-      return `definitions-evaluated/${type}/${id}.yaml`;
-    default:
-      return `misc/${id}.txt`;
-  }
-}
+// every partition kind, each with keys whose required access can differ
+const PARTITIONS: readonly { partition: string; keys: readonly string[] }[] = [
+  ...MODELS.map((id) => ({
+    partition: partitionOf({ kind: "model", type: MODEL_TYPE, id })
+      .toString(),
+    keys: [
+      `data/${type}/${id}/name-a/1/raw`,
+      `outputs/${type}/create/${id}-2026-01-01T00-00-00-000Z.yaml`,
+      `definitions-evaluated/${type}/${id}.yaml`,
+      `misc/${id}.txt`,
+    ],
+  })),
+  {
+    partition: partitionOf({
+      kind: "model",
+      type: ModelType.create("swamp/worker"),
+      id: MODELS[0],
+    }).toString(),
+    keys: [`data/swamp/worker/${MODELS[0]}/name-a/1/raw`, `misc/w.txt`],
+  },
+  {
+    partition: partitionOf({ kind: "run", workflowId: RUN, runId: RUN })
+      .toString(),
+    keys: [`workflow-runs/${RUN}/${RUN}.yaml`, `misc/r.txt`],
+  },
+  {
+    partition: partitionOf({ kind: "lockfile" }).toString(),
+    keys: ["misc/lock.json"],
+  },
+  {
+    partition: partitionOf({
+      kind: "config",
+      definitionKind: "model",
+      name: "web",
+    }).toString(),
+    keys: [
+      `config/models/${type}/web.yaml`,
+      `config/models/swamp/worker/web.yaml`,
+      `config/models/@swamp/grant/${MODELS[0]}.yaml`,
+    ],
+  },
+  {
+    partition: partitionOf({ kind: "definition", id: MODELS[0] }).toString(),
+    keys: [
+      `auto-definitions/${type}/${MODELS[0]}.yaml`,
+      `auto-definitions/swamp/worker/${MODELS[0]}.yaml`,
+    ],
+  },
+];
 
 const arbEntry = fc.record({
-  model: fc.nat(MODELS.length - 1),
-  kind: fc.nat(3),
+  partition: fc.nat(PARTITIONS.length - 1),
+  key: fc.nat(3),
   shape: fc.constantFrom(
     "record" as const,
     "file" as const,
@@ -73,10 +105,14 @@ const arbEntry = fc.record({
 });
 
 function entryOf(
-  item: { model: number; kind: number; shape: "record" | "file" | "version" },
+  item: {
+    partition: number;
+    key: number;
+    shape: "record" | "file" | "version";
+  },
 ): CompactedBaseEntry {
-  const partition = partitionKeyOf(item.model);
-  const key = keyOf(item.model, item.kind);
+  const { partition, keys } = PARTITIONS[item.partition];
+  const key = keys[item.key % keys.length];
   switch (item.shape) {
     case "record":
       return {
@@ -106,7 +142,16 @@ function entryOf(
   }
 }
 
-const HIDES = ['"data"', '"model"', '"admin"', MODELS[1], "never"];
+const HIDES = [
+  '"data"',
+  '"model"',
+  '"admin"',
+  MODELS[1],
+  "worker",
+  "web",
+  "workflow",
+  "never",
+];
 
 function filterHiding(token: string): BaseReadFilter {
   return {
@@ -167,7 +212,7 @@ Deno.test("projectBaseEntry: a stream's cache of decisions under one filter chan
         }
       },
     ),
-    { numRuns: 300 },
+    { numRuns: 500 },
   );
   assert(hidden > 0, "some entries were hidden from the caller");
 });

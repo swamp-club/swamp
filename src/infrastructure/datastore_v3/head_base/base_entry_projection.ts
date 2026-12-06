@@ -73,11 +73,6 @@ export async function projectCompactedPartition(
 }
 
 /**
- * The entries to send for `entry`: none when the caller may not read it, else
- * the entry, after its partition's when that was not sent yet. Every mark is
- * read from `marks`, the store the entry itself came from.
- */
-/**
  * what a stream may reuse across entries: parsed partition keys for its whole
  * life, and access decisions only for as long as the one filter they were made under
  */
@@ -111,6 +106,11 @@ function decisionKey(
   }
 }
 
+/**
+ * The entries to send for `entry`: none when the caller may not read it, else
+ * the entry, after its partition's when that was not sent yet. Every mark is
+ * read from `marks`, the store the entry itself came from.
+ */
 export async function projectBaseEntry(
   entry: CompactedBaseEntry,
   announced: Set<string>,
