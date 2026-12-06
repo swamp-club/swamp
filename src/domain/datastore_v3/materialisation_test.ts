@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assert, assertEquals } from "@std/assert";
+import fc from "fast-check";
 import {
   decideFile,
   finalKeyStates,
@@ -26,6 +27,7 @@ import {
   lexicalRefusal,
   type NetReplayPlan,
   NetReplayPlanner,
+  unstorableKeyReason,
 } from "./materialisation.ts";
 import type { PutOp } from "./op.ts";
 import { RecordKey } from "./record_key.ts";
@@ -347,4 +349,51 @@ Deno.test("NetReplayPlanner.finishInSlices: pausing between keys gives the plan 
     ),
   });
   assertEquals(decisions(sliced.p), decisions(whole.p));
+});
+
+Deno.test("unstorableKeyReason: on Windows, a segment with a forbidden character or a device name says which rule applied (swamp-club#5450)", () => {
+  const colon = unstorableKeyReason("data/t/id/host:8080/1/raw", "windows");
+  assert(colon?.includes("host:8080") && colon.includes("':'"), colon);
+  const device = unstorableKeyReason("data/t/id/NUL/latest", "windows");
+  assert(device?.includes("NUL") && device.includes("device name"), device);
+  assertEquals(
+    unstorableKeyReason("data/t/id/host-8080/1/raw", "windows"),
+    undefined,
+  );
+  // Windows 11 creates these, and the writer only warns about them
+  assertEquals(
+    unstorableKeyReason("data/t/id/aux.json/1/raw", "windows"),
+    undefined,
+  );
+  for (const os of ["linux", "darwin"] as const) {
+    assertEquals(
+      unstorableKeyReason("data/t/id/host:8080/1/raw", os),
+      undefined,
+    );
+    assertEquals(unstorableKeyReason("data/t/id/NUL/latest", os), undefined);
+  }
+});
+
+Deno.test("unstorableKeyReason (property): off Windows never; on Windows exactly when a segment has a forbidden character or is a device name", () => {
+  const segment = fc.oneof(
+    fc.string({ minLength: 1, maxLength: 8 }).filter((s) => !s.includes("/")),
+    fc.constantFrom("CON", "nul", "Com3", "lpt1.txt", "a:b", "x?y"),
+  );
+  fc.assert(
+    fc.property(fc.array(segment, { minLength: 1, maxLength: 6 }), (segs) => {
+      const key = segs.join("/");
+      for (const os of ["linux", "darwin"] as const) {
+        assertEquals(unstorableKeyReason(key, os), undefined);
+      }
+      // restated here on purpose, so the test checks the rule against itself
+      const expected = segs.some((s) =>
+        [...s].some((c) =>
+          '<>:"|?*'.includes(c) ||
+          (c.charCodeAt(0) >= 1 && c.charCodeAt(0) <= 31)
+        ) ||
+        /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(s)
+      );
+      assertEquals(unstorableKeyReason(key, "windows") !== undefined, expected);
+    }),
+  );
 });

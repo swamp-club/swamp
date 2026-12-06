@@ -24,6 +24,9 @@ import {
   findReservedTagKey,
   isReservedDataName,
   isReservedTagKey,
+  isWindowsDeviceName,
+  isWindowsReservedName,
+  windowsForbiddenCharacter,
 } from "./data.ts";
 import type { OwnerDefinition } from "./data_metadata.ts";
 
@@ -1080,5 +1083,31 @@ Deno.test("dataNamePortability: ordinary names are ok on every os", () => {
     for (const os of ["linux", "darwin", "windows"] as const) {
       assertEquals(dataNamePortability(name, os), { kind: "ok" }, name);
     }
+  }
+});
+
+Deno.test("windowsForbiddenCharacter: finds the first character Windows refuses in a file name", () => {
+  for (const c of ["<", ">", ":", '"', "|", "?", "*", "\u0001", "\u001f"]) {
+    assertEquals(windowsForbiddenCharacter(`a${c}b`), c);
+  }
+  assertEquals(windowsForbiddenCharacter("host:8080|x"), ":");
+  assertEquals(windowsForbiddenCharacter("report-2026.json"), undefined);
+});
+
+Deno.test("isWindowsReservedName: device names in any case, with or without an extension", () => {
+  for (const name of ["CON", "nul", "Com1", "LPT9.txt", "aux.tar.gz"]) {
+    assertEquals(isWindowsReservedName(name), true, name);
+  }
+  for (const name of ["console", "COM10", "nul-ish", "my.nul"]) {
+    assertEquals(isWindowsReservedName(name), false, name);
+  }
+});
+
+Deno.test("isWindowsDeviceName: only a bare device name, which Windows refuses outright", () => {
+  for (const name of ["CON", "nul", "Com1", "lpt9"]) {
+    assertEquals(isWindowsDeviceName(name), true, name);
+  }
+  for (const name of ["aux.json", "LPT9.txt", "console", "COM10"]) {
+    assertEquals(isWindowsDeviceName(name), false, name);
   }
 });

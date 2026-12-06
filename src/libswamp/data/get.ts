@@ -70,6 +70,10 @@ import type { CatalogStore } from "../../infrastructure/persistence/catalog_stor
 import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
 import { notFound, validationFailed } from "../errors.ts";
+import {
+  isWindowsDeviceName,
+  windowsForbiddenCharacter,
+} from "../../domain/data/data.ts";
 import { withReapedHint } from "../retention/reaped.ts";
 import type { RetentionWatermarkRepository } from "../../domain/retention/retention_watermark.ts";
 
@@ -291,6 +295,8 @@ export interface DataGetDeps extends DataOwnerLookupDeps {
     version: number,
   ) => Promise<string>;
   toRelativePath: (repoDir: string, absolutePath: string) => string;
+  /** the host whose file-name rules decide which data a checkout can hold */
+  os?: typeof Deno.build.os;
   /**
    * where retention records how far it has reaped; with it, a not-found data
    * item or run says what retention has reaped
@@ -820,21 +826,32 @@ async function* modelScopedGet(
   }
 
   const { modelType } = owner;
-  const data = await deps.findDataByName(
-    modelType,
-    owner.modelId,
-    dataName,
-    version,
-  );
+  const skipped = unstorableDataNameNote(dataName, deps.os ?? Deno.build.os);
+  let data: Awaited<ReturnType<DataGetDeps["findDataByName"]>>;
+  try {
+    data = await deps.findDataByName(
+      modelType,
+      owner.modelId,
+      dataName,
+      version,
+    );
+  } catch (error) {
+    // Windows may refuse even to look such a name up
+    if (skipped === undefined) throw error;
+    data = null;
+  }
 
   if (!data) {
     const versionInfo = version ? ` (version ${version})` : "";
+    const error = notFound(
+      "Data",
+      `"${dataName}" for behavior "${modelIdOrName}"${versionInfo}`,
+    );
     yield {
       kind: "error",
-      error: notFound(
-        "Data",
-        `"${dataName}" for behavior "${modelIdOrName}"${versionInfo}`,
-      ),
+      error: skipped === undefined
+        ? error
+        : { ...error, message: `${error.message}. ${skipped}` },
     };
     return;
   }
@@ -1111,4 +1128,22 @@ function matchesPin(
     location.item.modelType.normalized === pin.modelType &&
     location.item.modelId === pin.modelId &&
     location.item.data.version === pin.version;
+}
+
+/**
+ * a Windows checkout skips data whose name it cannot store as a file, so its
+ * absence there is not the data being missing
+ */
+export function unstorableDataNameNote(
+  dataName: string,
+  os: typeof Deno.build.os,
+): string | undefined {
+  if (os !== "windows") return undefined;
+  if (
+    windowsForbiddenCharacter(dataName) === undefined &&
+    !isWindowsDeviceName(dataName)
+  ) {
+    return undefined;
+  }
+  return "This Windows host cannot store that name as a file, so its data is not kept here; read it on a Linux or macOS host, or through a serve running on one";
 }

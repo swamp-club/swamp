@@ -7301,3 +7301,117 @@ Deno.test("SqliteReadModel.catchUp: the unreadable retry reads a chunk again tha
     }
   });
 });
+
+const UNSTORABLE_ON_WINDOWS = ["host:8080", "NUL"];
+
+/** Windows may refuse even to look up such a path, which is still no file */
+async function unstorableFileOrAbsent(
+  path: string,
+): Promise<string | undefined> {
+  try {
+    return await readOrAbsent(path);
+  } catch (error) {
+    if (Deno.build.os === "windows") return undefined;
+    throw error;
+  }
+}
+
+Deno.test("SqliteReadModel: a Windows checkout skips keys Windows cannot store, keeps them indexed, and catches up past them (swamp-club#5450)", async () => {
+  await withEnv(async (env) => {
+    let seq = 1;
+    for (const name of [...UNSTORABLE_ON_WINDOWS, "ok"]) {
+      await env.append(seq++, "beta", [
+        await savePut(name, 1),
+        versionOp(name, 1),
+      ]);
+    }
+    const readModel = env.open({ os: "windows" });
+    try {
+      await readModel.catchUp(signal());
+      for (const name of UNSTORABLE_ON_WINDOWS) {
+        assertEquals(
+          await unstorableFileOrAbsent(env.contentPath("beta", name, 1)),
+          undefined,
+          name,
+        );
+        assert(
+          (await liveKeys(readModel, "beta")).includes(
+            dataKey(name, 1).toString(),
+          ),
+          `${name} stays indexed`,
+        );
+      }
+      assertEquals(
+        await readOrAbsent(env.contentPath("beta", "ok", 1)),
+        "ok@1",
+      );
+    } finally {
+      await readModel.close();
+    }
+  });
+});
+
+Deno.test({
+  name:
+    "SqliteReadModel: off Windows those keys are stored as before (swamp-club#5450)",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withEnv(async (env) => {
+      let seq = 1;
+      for (const name of UNSTORABLE_ON_WINDOWS) {
+        await env.append(seq++, "beta", [
+          await savePut(name, 1),
+          versionOp(name, 1),
+        ]);
+      }
+      const readModel = env.open({ os: "linux" });
+      try {
+        await readModel.catchUp(signal());
+        for (const name of UNSTORABLE_ON_WINDOWS) {
+          assertEquals(
+            await readOrAbsent(env.contentPath("beta", name, 1)),
+            `${name}@1`,
+          );
+        }
+      } finally {
+        await readModel.close();
+      }
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "SqliteReadModel: the reboot check skips a listed key this Windows host cannot store, rather than applying every commit again (swamp-club#5450)",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withEnv(async (env) => {
+      await env.append(1, "", [
+        await savePut("host:8080", 1),
+        versionOp("host:8080", 1),
+      ]);
+      let readModel = env.open({
+        os: "linux",
+        bootIdentity: () => Promise.resolve("boot-1"),
+      });
+      try {
+        await readModel.catchUp(signal());
+      } finally {
+        await readModel.close();
+      }
+      readModel = env.open({
+        os: "windows",
+        bootIdentity: () => Promise.resolve("boot-2"),
+      });
+      try {
+        assertEquals(
+          (await readModel.catchUp(signal())).applied,
+          0,
+          "the state is not reset",
+        );
+      } finally {
+        await readModel.close();
+      }
+    });
+  },
+});

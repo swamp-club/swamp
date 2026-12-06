@@ -112,6 +112,31 @@ const WINDOWS_FORBIDDEN_CHARACTERS = '<>:"|?*';
 
 const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
 
+/** the first character the Windows file API refuses in a file name */
+export function windowsForbiddenCharacter(name: string): string | undefined {
+  return [...name].find((c) =>
+    WINDOWS_FORBIDDEN_CHARACTERS.includes(c) || (c > "\0" && c < " ")
+  );
+}
+
+export function isWindowsReservedName(name: string): boolean {
+  return WINDOWS_RESERVED_NAME.test(name);
+}
+
+/** a bare device name, which no Windows version lets a file or directory take */
+export function isWindowsDeviceName(name: string): boolean {
+  return /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(name);
+}
+
+/** takes one character windowsForbiddenCharacter returned */
+export function describeForbiddenCharacter(c: string): string {
+  return c < " "
+    ? `the control character U+${
+      c.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")
+    }`
+    : `'${c}'`;
+}
+
 export type DataNamePortability =
   | { kind: "ok" }
   | { kind: "warn" | "refuse"; problem: string };
@@ -125,21 +150,16 @@ export function dataNamePortability(
   name: string,
   os: typeof Deno.build.os,
 ): DataNamePortability {
-  const forbidden = [...name].find((c) =>
-    WINDOWS_FORBIDDEN_CHARACTERS.includes(c) || (c > "\0" && c < " ")
-  );
+  const forbidden = windowsForbiddenCharacter(name);
   if (forbidden !== undefined) {
-    const shown = forbidden < " "
-      ? `the control character U+${
-        forbidden.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")
-      }`
-      : `'${forbidden}'`;
     return {
       kind: os === "windows" ? "refuse" : "warn",
-      problem: `contains ${shown}, which Windows does not allow in file names`,
+      problem: `contains ${
+        describeForbiddenCharacter(forbidden)
+      }, which Windows does not allow in file names`,
     };
   }
-  if (WINDOWS_RESERVED_NAME.test(name)) {
+  if (isWindowsReservedName(name)) {
     return { kind: "warn", problem: "is a device name Windows reserves" };
   }
   if (name.endsWith(".")) {
