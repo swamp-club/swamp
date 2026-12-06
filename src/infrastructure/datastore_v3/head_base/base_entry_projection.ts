@@ -29,6 +29,7 @@ import type {
   CompactedPartitionMarks,
 } from "../../../domain/datastore_v3/commit_store.ts";
 import type { ObservedBaseEntry } from "../../../domain/datastore_v3/observed_base.ts";
+import { modelRecordKind } from "../../../domain/datastore_v3/intent_key_paths.ts";
 import { PartitionKey } from "../../../domain/datastore_v3/partition_key.ts";
 import { RecordKey } from "../../../domain/datastore_v3/record_key.ts";
 
@@ -76,11 +77,46 @@ export async function projectCompactedPartition(
  * the entry, after its partition's when that was not sent yet. Every mark is
  * read from `marks`, the store the entry itself came from.
  */
+/**
+ * what a stream may reuse across entries: parsed partition keys for its whole
+ * life, and access decisions only for as long as the one filter they were made under
+ */
+export interface ProjectionCache {
+  readonly partitions: Map<string, PartitionKey>;
+  readonly decisions: Map<string, boolean>;
+}
+
+// the inputs a non-partition entry's required access is computed from, or
+// undefined where the key itself decides it (config and definition partitions)
+function decisionKey(
+  entry: CompactedBaseEntry,
+  owner: string,
+  partition: PartitionKey,
+): string | undefined {
+  if (entry.kind !== "record" && entry.kind !== "file") return `data\0${owner}`;
+  const identity = partition.identity;
+  switch (identity.kind) {
+    case "model":
+      return `record\0${owner}\0${
+        modelRecordKind(
+          { type: identity.type, id: identity.id },
+          RecordKey.create(entry.key),
+        ) ?? "none"
+      }`;
+    case "run":
+    case "lockfile":
+      return `record\0${owner}`;
+    default:
+      return undefined;
+  }
+}
+
 export async function projectBaseEntry(
   entry: CompactedBaseEntry,
   announced: Set<string>,
   marks: BaseMarksSource,
   filter: BaseReadFilter | undefined,
+  cache?: ProjectionCache,
 ): Promise<ObservedBaseEntry[] | undefined> {
   if (entry.kind === "partition") {
     const partition = PartitionKey.parse(entry.partition);
@@ -101,16 +137,28 @@ export async function projectBaseEntry(
     return [found];
   }
   const owner = entry.kind === "file" ? entry.ownership.owner : entry.partition;
-  const partition = PartitionKey.parse(owner);
+  let partition = cache?.partitions.get(owner);
+  if (partition === undefined) {
+    partition = PartitionKey.parse(owner);
+    cache?.partitions.set(owner, partition);
+  }
   if (filter !== undefined) {
-    const required = entry.kind === "record" || entry.kind === "file"
-      ? await baseRecordReadAccessOf(
-        partition,
-        RecordKey.create(entry.key),
-        filter.resolver,
-      )
-      : await baseDataReadAccessOf(partition, filter.resolver);
-    if (!filter.mayRead(required)) return undefined;
+    const key = cache === undefined
+      ? undefined
+      : decisionKey(entry, owner, partition);
+    let readable = key === undefined ? undefined : cache?.decisions.get(key);
+    if (readable === undefined) {
+      const required = entry.kind === "record" || entry.kind === "file"
+        ? await baseRecordReadAccessOf(
+          partition,
+          RecordKey.create(entry.key),
+          filter.resolver,
+        )
+        : await baseDataReadAccessOf(partition, filter.resolver);
+      readable = filter.mayRead(required);
+      if (key !== undefined) cache?.decisions.set(key, readable);
+    }
+    if (!readable) return undefined;
   }
   if (announced.has(owner)) return [entry];
   announced.add(owner);

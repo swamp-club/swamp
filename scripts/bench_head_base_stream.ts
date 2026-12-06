@@ -37,6 +37,9 @@ import {
   ObservedBaseStaging,
   SqliteCommitStore,
 } from "../src/infrastructure/datastore_v3/sqlite_commit_store.ts";
+import { Definition } from "../src/domain/definitions/definition.ts";
+import type { BaseReadFilter } from "../src/infrastructure/datastore_v3/head_base/base_entry_projection.ts";
+import { memoized } from "../src/serve/commit_read_filter.ts";
 import { streamHeadBase } from "../src/serve/head_base/head_base_route.ts";
 
 // the follower's stream and the member's read of it, each timed alone
@@ -44,6 +47,33 @@ const NAMES = Number(Deno.env.get("BENCH_NAMES") ?? 116);
 const VERSIONS = Number(Deno.env.get("BENCH_VERSIONS") ?? 1400);
 const KEEP = Number(Deno.env.get("BENCH_KEEP") ?? 200);
 const RUNS = Number(Deno.env.get("BENCH_RUNS") ?? 3);
+// "real" streams as serve does for any caller: a fresh filter per page, a
+// resolver lookup and an access decision per entry; "none" skips both
+const FILTERED = (Deno.env.get("BENCH_FILTER") ?? "real") === "real";
+
+// a fresh one per page, as serve's filterNow() gives
+function filterNow(): BaseReadFilter | undefined {
+  if (!FILTERED) return undefined;
+  return {
+    resolver: memoized({
+      model: (ref) =>
+        Promise.resolve({
+          type: MODEL_TYPE,
+          definition: Definition.create({
+            id: ref.id,
+            name: "bench",
+            globalArguments: {},
+          }),
+        }),
+      definitionTags: () => Promise.resolve(undefined),
+      workflow: () => Promise.resolve(undefined),
+      keyOwner: () => Promise.resolve(undefined),
+      isRestrictedType: () => false,
+      runRecordGuarded: () => Promise.resolve(false),
+    }),
+    mayRead: (required) => required.length >= 0,
+  };
+}
 
 const dir = await Deno.makeTempDir({ prefix: "swamp-head-base-stream-" });
 try {
@@ -105,7 +135,7 @@ try {
   try {
     for (let run = 1; run <= RUNS; run++) {
       const produced = performance.now();
-      const response = streamHeadBase(source, "", "bench", () => undefined);
+      const response = streamHeadBase(source, "", "bench", filterNow);
       const gz = new Uint8Array(await response.arrayBuffer());
       const produceMs = Math.round(performance.now() - produced);
 
@@ -128,10 +158,10 @@ try {
       }
       const consumeMs = Math.round(performance.now() - consumed);
       console.log(JSON.stringify({
+        filter: FILTERED ? "real" : "none",
         run,
         produceMs,
         consumeMs,
-        compressedBytes: gz.length,
         ...stats,
       }));
     }
