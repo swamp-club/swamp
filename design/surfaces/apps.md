@@ -231,7 +231,8 @@ entry must list the methods it may run: any other is refused with
 `delete`. The method lists are part of the capability key, so changing one sends
 the app back for review. An app that
 sends `typeArg` makes a direct run: the type must be the pinned one, and the run
-may create the behavior or set its global arguments, as the viewer could.
+may create the behavior or set its global arguments only where the viewer has
+`write` on it.
 
 `run.attach` follows a run's live events, which history reads already expose
 once the run ends. Serve still requires the viewer's own `run` grant on the

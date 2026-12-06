@@ -248,9 +248,10 @@ delegated caller. A definition that builds a vault reference from its inputs
 who may run it, integration or not; write definitions that name their secrets.
 
 An integration or delegated caller's run is refused when it names a type or a
-definition (`typeArg`, `definitionName`): direct type execution creates or
-rewrites a definition, a write no ceiling allows, though today it is decided as
-`run` for every other caller.
+definition (`typeArg`, `definitionName`), even when the run would save nothing:
+a ceiling names behaviors, never types, so it cannot vouch for the type. A run
+that would save its definition needs `write` as well (see
+[Actions](#actions)), which no ceiling allows.
 
 ### Transports
 
@@ -1380,6 +1381,22 @@ whose `name` differs from the stored one unless the request sets
 `allowRename`, and refuse a name another behavior or workflow holds even then
 (swamp-club#3302). `allowRename` states the client's intent and grants
 nothing: the edited name is still authorized as below.
+
+**Running a type directly**: `model.method.run` with a type and a definition
+name needs `run` on the requested name, the type and the definition. When the
+run would create that definition, or change its stored global arguments, it
+also needs `write` on the definition, decided as `model.create` and
+`model.edit` are (`admin` on `access:*` for a restricted or control-plane
+type). The check is made where the definition is saved, so a run that adopts
+an existing definition unchanged needs only `run`, and a definition a
+concurrent run created is judged as it is found. A refusal fails the run with
+code `unauthorized` and nothing saved.
+
+**Saving an evaluation**: `model.evaluate` saves the evaluated definition a
+`--last-evaluated` run replays only for a caller who may `run` the behavior,
+not one who needs `write`. Every run saves that evaluation as well, from the
+stored definition and current data, so the caller supplies none of its content
+and an evaluate saves nothing a run of the same behavior would not.
 
 **Restricted behavior types**: a behavior whose stored type is listed in
 `--restricted-model-types` needs `admin` on `access:*` to be created, run,

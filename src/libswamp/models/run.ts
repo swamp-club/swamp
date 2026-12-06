@@ -413,6 +413,16 @@ export interface ModelMethodRunInput {
   authorizeResolvedDefinition?: (
     found: { definition: Definition; type: ModelType },
   ) => boolean;
+  /**
+   * called before a direct type execution saves its definition, whether
+   * creating it or changing its global arguments; a refusal fails the run
+   * unauthorized with nothing written
+   */
+  authorizeDefinitionSave?: (
+    type: ModelType,
+    definition: Definition,
+    created: boolean,
+  ) => boolean;
   runtimeTags?: Record<string, string>;
   skipCheckNames?: string[];
   skipCheckLabels?: string[];
@@ -576,57 +586,85 @@ export async function* modelMethodRun(
                 return;
               }
 
-              const result = await inPrepare(resolveOrCreateDefinition)(
-                {
-                  lookupDefinition: input.expectedDefinitionId === undefined
-                    ? deps.lookupDefinition
-                    : async (name) => {
-                      const found = await deps.lookupDefinition(name);
-                      // Adopt only a definition created since a check that
-                      // found none (a concurrent run), if the caller may run
-                      // it; one renamed or deleted since is refused.
-                      const adoptable = input.expectedDefinitionId === null &&
-                        found !== null &&
-                        input.authorizeResolvedDefinition?.(found) === true;
-                      if (
-                        (found?.definition.id ?? null) !==
-                          input.expectedDefinitionId &&
-                        !adoptable
-                      ) {
-                        throw wordedUserError(
-                          wordedText((w) =>
-                            `${w.Noun} ${name} changed while the request was being ` +
-                            `authorized; run it again`
-                          ),
-                        );
-                      }
+              const lookupDefinition = input.expectedDefinitionId === undefined
+                ? deps.lookupDefinition
+                : async (name: string) => {
+                  const found = await deps.lookupDefinition(name);
+                  // Adopt only a definition created since a check that
+                  // found none (a concurrent run), if the caller may run
+                  // it; one renamed or deleted since is refused.
+                  const adoptable = input.expectedDefinitionId === null &&
+                    found !== null &&
+                    input.authorizeResolvedDefinition?.(found) === true;
+                  if (
+                    (found?.definition.id ?? null) !==
+                      input.expectedDefinitionId &&
+                    !adoptable
+                  ) {
+                    throw wordedUserError(
+                      wordedText((w) =>
+                        `${w.Noun} ${name} changed while the request was being ` +
+                        `authorized; run it again`
+                      ),
+                    );
+                  }
+                  return found;
+                };
+              // a save of a definition no lookup returned is a create
+              const lookedUp = new Set<string>();
+              const authorizeSave = input.authorizeDefinitionSave;
+              const save = deps.createAndSaveDefinition;
+              const definitionName = input.definitionName;
+              let result: Awaited<ReturnType<typeof resolveOrCreateDefinition>>;
+              try {
+                result = await inPrepare(resolveOrCreateDefinition)(
+                  {
+                    lookupDefinition: async (name) => {
+                      const found = await lookupDefinition(name);
+                      if (found) lookedUp.add(found.definition.id);
                       return found;
                     },
-                  getModelDef: deps.getModelDef,
-                  saveDefinition: deps.createAndSaveDefinition,
-                  getDefinitionPath: deps.getDefinitionPath,
-                },
-                typeArg,
-                input.definitionName,
-                input.methodName,
-                input.inputs,
-                resolvedType,
-                resolvedModelDef,
-                undefined,
-                deps.autoDefinitionsDir,
-                // Inputs are typed by the operator running the command, unless
-                // the caller marked them as data.
-                input.literalInputs ? new Set() : "unrestricted",
-                undefined,
-                input.literalInputs
-                  ? {
-                    inputs: ProvenanceMap.data(),
-                    globalArgs: ProvenanceMap.data(),
-                  }
-                  : callerDataMap.isAuthored
-                  ? undefined
-                  : { inputs: callerDataMap, globalArgs: callerDataMap },
-              );
+                    getModelDef: deps.getModelDef,
+                    saveDefinition: authorizeSave === undefined
+                      ? save
+                      : async (type, definition) => {
+                        const created = !lookedUp.has(definition.id);
+                        if (!authorizeSave(type, definition, created)) {
+                          throw new DefinitionSaveRefused(
+                            definitionName,
+                            created,
+                          );
+                        }
+                        await save(type, definition);
+                      },
+                    getDefinitionPath: deps.getDefinitionPath,
+                  },
+                  typeArg,
+                  input.definitionName,
+                  input.methodName,
+                  input.inputs,
+                  resolvedType,
+                  resolvedModelDef,
+                  undefined,
+                  deps.autoDefinitionsDir,
+                  // Inputs are typed by the operator running the command, unless
+                  // the caller marked them as data.
+                  input.literalInputs ? new Set() : "unrestricted",
+                  undefined,
+                  input.literalInputs
+                    ? {
+                      inputs: ProvenanceMap.data(),
+                      globalArgs: ProvenanceMap.data(),
+                    }
+                    : callerDataMap.isAuthored
+                    ? undefined
+                    : { inputs: callerDataMap, globalArgs: callerDataMap },
+                );
+              } catch (error) {
+                if (!(error instanceof DefinitionSaveRefused)) throw error;
+                yield prepareFailed({ kind: "error", error: error.refusal });
+                return;
+              }
 
               if (!result.ok) {
                 yield prepareFailed({ kind: "error", error: result.error });
@@ -2119,6 +2157,25 @@ export function definitionChangedUnderLock(idOrName: string): SwampError {
       `while this run waited for its lock: run it again`
     ),
   );
+}
+
+// names the definition as the caller sent it: run does not imply read
+class DefinitionSaveRefused extends Error {
+  readonly refusal: SwampError;
+  constructor(definitionName: string, created: boolean) {
+    const refusal = wordedSwampError(
+      "unauthorized",
+      wordedText((w) =>
+        created
+          ? `Access denied: running a type directly would create ${w.noun} ` +
+            `${definitionName}, which needs write on it`
+          : `Access denied: running a type directly would change the global ` +
+            `arguments of ${w.noun} ${definitionName}, which needs write on it`
+      ),
+    );
+    super(refusal.message);
+    this.refusal = refusal;
+  }
 }
 
 export function unknownModelType(type: string): SwampError {
