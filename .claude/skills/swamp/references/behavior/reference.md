@@ -292,7 +292,7 @@ step, the check covers only the declared inputs that the definition reads as
 other fields, but not other methods), from step inputs or workflow inputs; an
 input nothing reads is not checked, and neither is an author's own unresolved
 expression or a vault secret. A string joining supplied data to such an
-expression fails a `pattern`, length, `enum` or `const`, since it cannot be
+expression fails any constraint beyond `type: string`, since it cannot be
 checked until it resolves. The step delivers the value as given, so a numeric
 string passes a `number` or `integer` input only when it is exactly a finite
 number's text (`3`, not `3.0`, `0x5` or `NaN`; `3.9` passes `number` but not

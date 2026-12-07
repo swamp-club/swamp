@@ -869,9 +869,8 @@ function abortReason(signal: AbortSignal): string {
   return signal.reason instanceof Error ? signal.reason.message : "aborted";
 }
 
-// per leaf: one resolved later (the author's own text, a secret, an opaque
-// object) is skipped, and one joining supplied data to such text is marked so
-// a string constraint on it fails closed
+// per leaf: one resolved later (authored text, a secret, an opaque object)
+// becomes a stand-in, and data joined to such text a mixed one that fails closed
 function inputsForCheck(
   inputs: Record<string, unknown>,
   provenance: ProvenanceMap,
@@ -924,7 +923,7 @@ function inputsForCheck(
   );
 }
 
-/** the inputs a run of methodName reads; a dynamic read reads them all */
+// a dynamic read reads every input
 function definitionInputsRead(
   definition: Definition,
   methodName: string,

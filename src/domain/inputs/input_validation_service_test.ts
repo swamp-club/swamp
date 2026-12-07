@@ -1051,7 +1051,7 @@ Deno.test("InputValidationService.validate refuses NaN and Infinity for a number
   assertEquals(validationService.validate({ loose: NaN }, schema).valid, true);
 });
 
-Deno.test("InputValidationService.validate skips an unresolved value and refuses a mixed one only where a string constraint applies", () => {
+Deno.test("InputValidationService.validate skips an unresolved value and refuses a mixed one wherever a constraint applies", () => {
   const schema: InputsSchema = {
     properties: {
       branch: { type: "string", pattern: "^[a-z]+$" },
@@ -1073,5 +1073,52 @@ Deno.test("InputValidationService.validate skips an unresolved value and refuses
     { branch: MIXED_INPUT, mode: MIXED_INPUT, count: MIXED_INPUT },
     schema,
   );
-  assertEquals(mixed.errors.map((e) => e.path), ["branch", "mode"]);
+  assertEquals(mixed.errors.map((e) => e.path), [
+    "branch",
+    "mode",
+    "count",
+  ]);
+});
+
+Deno.test("InputValidationService.validate lets stand-ins pass an enclosing container's comparisons only when unresolved", () => {
+  const schema: InputsSchema = {
+    properties: {
+      names: { type: "array", uniqueItems: true, items: { type: "string" } },
+      fixed: { type: "object", const: { a: "x" } },
+    },
+  };
+  assertEquals(
+    validationService.validate({
+      names: [UNRESOLVED_INPUT, UNRESOLVED_INPUT, "a"],
+      fixed: { a: UNRESOLVED_INPUT },
+    }, schema).valid,
+    true,
+  );
+  assertEquals(
+    validationService.validate({ names: ["a", UNRESOLVED_INPUT, "a"] }, schema)
+      .errors.map((e) => e.message),
+    ["names must have unique items"],
+  );
+  assertEquals(
+    validationService.validate({ fixed: { a: MIXED_INPUT } }, schema).errors
+      .map((e) => e.path),
+    ["fixed"],
+  );
+});
+
+Deno.test("InputValidationService.validate refuses a mixed value for a non-string type or a numeric bound", () => {
+  const schema: InputsSchema = {
+    properties: {
+      count: { type: "integer" },
+      loose: { maximum: 5 },
+      free: {},
+    },
+  };
+  assertEquals(
+    validationService.validate(
+      { count: MIXED_INPUT, loose: MIXED_INPUT, free: MIXED_INPUT },
+      schema,
+    ).errors.map((e) => e.path),
+    ["count", "loose"],
+  );
 });

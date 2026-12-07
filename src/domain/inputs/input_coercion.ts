@@ -22,9 +22,7 @@ import type {
   JsonSchemaProperty,
 } from "../definitions/definition.ts";
 
-// exact, for a caller that delivers the value as given: a numeric input takes
-// only a finite number's text, a string input reads a number or boolean as
-// text, and JSON is never parsed for an array or object input
+// exact: the caller delivers the value as given, so convert only what loses nothing
 export function coerceInputTypes(
   inputs: Record<string, unknown>,
   schema?: InputsSchema,

@@ -598,10 +598,10 @@ and `exclusiveMaximum`; a value that breaks one is refused before any step runs.
 - A nested workflow step checks the values it forwards against the child's
   schema before the child starts, except leaves that are expressions the parent
   wrote (the child resolves those); their siblings are still checked, and a
-  string joining data to such an expression fails a `pattern`, length, `enum` or
-  `const`. A JSON string is not parsed for an `array` or `object` child input.
-  The child receives the values as forwarded, so a numeric string passes a
-  `number` or `integer` input only when it is exactly a finite number's text
+  string joining data to such an expression fails any constraint beyond
+  `type: string`. A JSON string is not parsed for an `array` or `object` child
+  input. The child receives the values as forwarded, so a numeric string passes
+  a `number` or `integer` input only when it is exactly a finite number's text
   (`3`, not `3.0`, `0x5`, `1e0` or `NaN`; `3.9` passes `number` but not
   `integer`). The child's `required` list is not checked there.
 - A `number` input, or one with a numeric bound, refuses `NaN` and the

@@ -200,12 +200,14 @@ export class InputValidationService {
 
     if (value === UNRESOLVED_INPUT) return errors;
     if (value === MIXED_INPUT) {
-      if (MIXED_REFUSING_KEYWORDS.some((key) => schema[key] !== undefined)) {
-        errors.push({
-          path,
-          message: `${path} cannot be checked here: it joins supplied data ` +
-            `with text that is resolved later`,
-        });
+      // joined text always resolves to a string, so only a string with no
+      // value constraint can be passed unseen
+      const typed = schema.type !== undefined && schema.type !== "string";
+      if (
+        typed ||
+        MIXED_REFUSING_KEYWORDS.some((key) => schema[key] !== undefined)
+      ) {
+        errors.push(mixedInputError(path));
       }
       return errors;
     }
@@ -228,7 +230,13 @@ export class InputValidationService {
       }
     }
 
-    if (schema.enum && schema.enum.length > 0) {
+    const standIn = standInWithin(value);
+    if (
+      standIn === MIXED_INPUT &&
+      (schema.enum !== undefined || schema.const !== undefined)
+    ) {
+      errors.push(mixedInputError(path));
+    } else if (standIn === undefined && schema.enum && schema.enum.length > 0) {
       if (!schema.enum.includes(value)) {
         const allowedValues = schema.enum
           .map((v) => typeof v === "string" ? `"${v}"` : String(v))
@@ -240,7 +248,10 @@ export class InputValidationService {
       }
     }
 
-    if (schema.const !== undefined && !jsonEqual(value, schema.const)) {
+    if (
+      standIn === undefined && schema.const !== undefined &&
+      !jsonEqual(value, schema.const)
+    ) {
       errors.push({
         path,
         message: `${path} must be ${describeConst(schema)}`,
@@ -446,9 +457,9 @@ export class InputValidationService {
 
     const uniqueItems = schema.uniqueItems as boolean | undefined;
     if (uniqueItems) {
-      const stringified = value.map((v) => JSON.stringify(v));
-      const unique = new Set(stringified);
-      if (unique.size !== value.length) {
+      const known = value.filter((v) => standInWithin(v) === undefined);
+      const unique = new Set(known.map((v) => JSON.stringify(v)));
+      if (unique.size !== known.length) {
         errors.push({
           path,
           message: `${path} must have unique items`,
@@ -542,13 +553,39 @@ export class InputValidationService {
 
 export const STRING_KEYWORDS = ["minLength", "maxLength", "pattern"] as const;
 
-/** stands in for a value resolved after the check, which no keyword judges */
+/** stands in for a value resolved after the check; it passes every keyword */
 export const UNRESOLVED_INPUT: unique symbol = Symbol("unresolved input");
 
 /** stands in for supplied data joined to text resolved after the check */
 export const MIXED_INPUT: unique symbol = Symbol("mixed input");
 
-const MIXED_REFUSING_KEYWORDS = [...STRING_KEYWORDS, "enum", "const"];
+function mixedInputError(path: string): InputValidationError {
+  return {
+    path,
+    message: `${path} cannot be checked here: it joins supplied data with ` +
+      `text that is resolved later`,
+  };
+}
+
+// a container's own comparisons cannot see a stand-in's final value: a mixed
+// one is refused by them, an unresolved one skips them
+function standInWithin(
+  value: unknown,
+): typeof MIXED_INPUT | typeof UNRESOLVED_INPUT | undefined {
+  let found: typeof UNRESOLVED_INPUT | undefined;
+  const pending: unknown[] = [value];
+  while (pending.length > 0) {
+    const next = pending.pop();
+    if (next === MIXED_INPUT) return MIXED_INPUT;
+    if (next === UNRESOLVED_INPUT) found = UNRESOLVED_INPUT;
+    else if (Array.isArray(next)) {
+      for (const item of next) pending.push(item);
+    } else if (typeof next === "object" && next !== null) {
+      for (const item of Object.values(next)) pending.push(item);
+    }
+  }
+  return found;
+}
 
 export const NUMBER_KEYWORDS = [
   "minimum",
@@ -556,6 +593,13 @@ export const NUMBER_KEYWORDS = [
   "exclusiveMinimum",
   "exclusiveMaximum",
 ] as const;
+
+const MIXED_REFUSING_KEYWORDS = [
+  ...STRING_KEYWORDS,
+  ...NUMBER_KEYWORDS,
+  "enum",
+  "const",
+];
 
 const PATTERN_CACHE_LIMIT = 256;
 const compiledPatterns = new Map<string, RegExp | null>();

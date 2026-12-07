@@ -157,10 +157,11 @@ declared input nothing reads is not checked.
 
 Both handoffs judge each leaf of a value on its own. A leaf that is an
 expression the author wrote, at a position no data filled, or a registered
-vault secret, is resolved later and skipped; its siblings are still checked. A
-string that joins supplied data to such text cannot be checked before it
-resolves, so it fails a `pattern`, length, `enum` or `const` on its property and
-passes any other. Authored expression text that arrived inside data is checked
+vault secret, is resolved later and skipped, including by an enclosing
+`uniqueItems`, `enum` or `const`; its siblings are still checked. A string that
+joins supplied data to such text cannot be checked before it resolves, so it
+fails any non-string `type`, string or numeric keyword, `enum` or `const` on its
+property or an enclosing one, and passes only a bare `string`. Authored expression text that arrived inside data is checked
 as text. The `behavior validate` authoring check (`Input schema`) does not gate a
 step or a run.
 
