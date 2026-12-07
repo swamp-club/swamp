@@ -5878,6 +5878,9 @@ const FORWARDED_FOR_FRESHNESS: ReadonlySet<string> = new Set([
   "worker.token.reveal",
   "access.integration.list",
   "access.delegation.list",
+  // so every viewer reads the leader's checkout
+  "file.read",
+  "file.list",
 ]);
 
 Deno.test("READ_REQUEST_TYPES: no request serve treats as a write is called a read", () => {

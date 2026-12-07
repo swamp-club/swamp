@@ -47,6 +47,8 @@ export const SDK_FILES: Readonly<Record<string, readonly string[]>> = {
     "mock_host.ts",
     "mod.ts",
     "react.tsx",
+    "repo_files.ts",
+    "repo_files_client.ts",
     "run_state.ts",
     "theme.css",
     "vite.ts",

@@ -44,6 +44,7 @@ const descriptor = (name: string) => ({
   capabilities: ["runs:read" as const],
   run: [],
   methods: [],
+  files: [],
 });
 
 const installed = (name: string): InstalledApp => ({

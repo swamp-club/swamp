@@ -52,6 +52,8 @@ export interface AppInfo {
     readonly type: string;
     readonly methods: readonly string[];
   }[];
+  /** The `files:` patterns; absent from hosts older than platform 1.8. */
+  readonly files?: readonly string[];
   /** True on the local dashboard, where runs are refused. */
   readonly local: boolean;
 }

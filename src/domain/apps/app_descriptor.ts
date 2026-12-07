@@ -21,6 +21,11 @@ import { parse as parseYaml } from "@std/yaml";
 import { z } from "zod";
 import { isAppCapability } from "@swamp-club/app-sdk/capabilities";
 import { BRIDGE_VERSION } from "@swamp-club/app-sdk/bridge";
+import {
+  FILES_CAPABILITY,
+  FILES_MAX_PATTERNS,
+  patternProblem,
+} from "@swamp-club/app-sdk/repo_files";
 import { markErrorPaths, UserError } from "../errors.ts";
 import { PlatformFieldSchema } from "./app_platform.ts";
 
@@ -89,6 +94,11 @@ const MethodGrantSchema = z.strictObject({
   methods: entry.methods ?? [],
 }));
 
+const FilePatternSchema = z.string().superRefine((pattern, ctx) => {
+  const problem = patternProblem(pattern);
+  if (problem !== null) ctx.addIssue({ code: "custom", message: problem });
+});
+
 function descriptorSchema(acceptsCapability: (value: string) => boolean) {
   return z.strictObject({
     name: AppNameSchema,
@@ -106,6 +116,27 @@ function descriptorSchema(acceptsCapability: (value: string) => boolean) {
         new Set(methods.map((m) => m.behavior)).size === methods.length,
       "methods lists a behavior more than once",
     ),
+    files: z.array(FilePatternSchema).max(FILES_MAX_PATTERNS).default([])
+      .refine(
+        (files) => new Set(files).size === files.length,
+        "files lists a pattern more than once",
+      ),
+  }).superRefine((descriptor, ctx) => {
+    const asks = descriptor.capabilities.includes(FILES_CAPABILITY);
+    if (asks && descriptor.files.length === 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["files"],
+        message:
+          'files:read needs a files: list of the paths it may read, e.g. files: ["docs/**"]',
+      });
+    } else if (!asks && descriptor.files.length > 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["capabilities"],
+        message: "files: needs files:read in capabilities",
+      });
+    }
   });
 }
 
@@ -153,10 +184,15 @@ export function capabilityKey(
       type: string;
       methods: readonly string[];
     }[];
+    readonly files?: readonly string[];
   },
   origin: "extension" | "source" | "local",
 ): string {
   const sorted = (values: readonly string[]) => [...new Set(values)].sort();
+  // only when present: an empty files key would void every stored approval
+  const files = descriptor.files !== undefined && descriptor.files.length > 0
+    ? { files: sorted(descriptor.files) }
+    : {};
   return JSON.stringify({
     origin,
     capabilities: sorted(descriptor.capabilities),
@@ -167,6 +203,7 @@ export function capabilityKey(
         JSON.stringify([behavior, type, sorted(methods)])
       ),
     ),
+    ...files,
   });
 }
 

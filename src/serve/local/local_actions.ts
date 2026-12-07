@@ -57,6 +57,8 @@ export const FORWARDED_READS: ReadonlySet<string> = new Set([
   "data.versions",
   "datastore.status",
   "extension.list",
+  "file.list",
+  "file.read",
   "model.get",
   "model.output.search",
   "model.usage.summary",

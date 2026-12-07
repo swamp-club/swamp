@@ -102,6 +102,19 @@ has been delivered. `start()` rejects with an `AudioRecordError` (`status`:
 method inputs and data.
 
 ```ts
+useRepoFile(path, { as?, pollMs? }); // { file, loading, error, refetch }, needs files:read
+useRepoFiles(patterns?); // { files, truncated, loading, error, refetch }
+```
+
+`file.kind` is `text` (`file.text`) or, with `as: "bytes"`, `bytes`
+(`file.bytes`, a `Uint8Array`); `file.digest` is the sha-256. `pollMs` (at
+least 1000) re-reads with `ifDigest`, keeping `file` while it is unchanged; it
+is off by default because serve audits each read. Outside React,
+`readRepoFile(client, path, { as?, ifDigest? })` (which may return
+`kind: "unchanged"`) and `listRepoFiles(client, { patterns? })` come from
+`@swamp-club/app-sdk`.
+
+```ts
 useHealth<T>(); // the shared health snapshot (untyped), needs health:read
 useTheme(); // { mode, tokens }
 ```
@@ -127,6 +140,8 @@ compile. Each needs the capability shown.
 | `workflow.search`, `workflow.get` | `catalog:read` | workflow definitions and declared inputs                                                                                              |
 | `model.search`, `model.get`       | `catalog:read` | behavior definitions                                                                                                                  |
 | `worker.list`                     | `workers:read` |                                                                                                                                       |
+| `file.read`                       | `files:read`   | `{ path, encoding?: "text" \| "bytes", ifDigest? }`; the path must match a `files:` pattern                                           |
+| `file.list`                       | `files:read`   | `{ patterns? }`: some of the app's own `files:` patterns, all when left out; reply `files[]` and `truncated`                          |
 | `server.version`                  | none           | serve's version and capabilities                                                                                                      |
 
 Predicate fields (`modelName`, `specName`, `version`, `tags.<k>`,
@@ -166,6 +181,8 @@ const host = createMockHost({
     }],
   },
   responses: { "data.query": { data: { results: [], total: 0 } } },
+  // with files:read and files: in app, answers file.read and file.list
+  // files: { "theme/a.css": "body{}", "theme/f.woff2": new Uint8Array([0]) },
   // a function of the payload works too: (p) => ({ … })
   streams: {
     "model.method.run": [
@@ -212,7 +229,11 @@ instead. To see the UI, run `swamp app dev`, or pass a mock host's port to
 
 | Code / message                                  | Cause                                                                        |
 | ----------------------------------------------- | ---------------------------------------------------------------------------- |
-| `app_capability_denied`                         | the request, workflow or behavior is not in `app.yaml`                       |
+| `app_capability_denied`                         | the request, workflow, behavior or file path is not in `app.yaml`            |
+| `file_refused`                                  | the path leaves the repo, is excluded, or a symlink points out or into .git  |
+| `file_not_found`, `file_not_text`               | no such file; not UTF-8 (read it with `as: "bytes"`)                         |
+| `file_too_large`                                | over 2 MiB: a read is refused, never cut                                     |
+| `unauthorized` on `file.*`                      | under serve the viewer lacks `read` on `access:swamp/repo-files`             |
 | `too_many_requests`                             | more than 100 requests in flight from the app (serve's per-connection limit) |
 | `not_available_locally`                         | a run, method run or stream the local dashboard does not serve               |
 | `method_type_mismatch`                          | the behavior's type is not the one pinned under `methods:`                   |

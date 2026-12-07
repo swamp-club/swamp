@@ -64,10 +64,10 @@ Set `platform:` to the newest minor whose API the app uses: `1` covers
 `useRequest`, `useWorkflowRun`, `useSwamp` (with `navigate`) and the kit;
 `useMethodRun` needs `"1.1"`, `useDataChanges` `"1.2"`, `toast` `"1.3"`, the d3
 interaction and format modules `"1.4"`, `federation:read` `"1.6"`, the
-`microphone` capability and `useAudioRecorder` `"1.7"`. `swamp app init` writes
-the minor of the swamp running it and `swamp app build` warns when the line is
-missing; an older swamp than the app needs refuses it rather than failing at
-load.
+`microphone` capability and `useAudioRecorder` `"1.7"`, `files:read` and
+`useRepoFile` `"1.8"`. `swamp app init` writes the minor of the swamp running it
+and `swamp app build` warns when the line is missing; an older swamp than the
+app needs refuses it rather than failing at load.
 
 | Capability     | Allows                                                                                                    |
 | -------------- | --------------------------------------------------------------------------------------------------------- |
@@ -77,6 +77,7 @@ load.
 | `health:read`  | `useHealth()`                                                                                             |
 | `workers:read` | `worker.list`                                                                                             |
 | `microphone`   | `useAudioRecorder()`: the dashboard records for the app (platform `"1.7"`)                                |
+| `files:read`   | `file.read`, `file.list` for repository paths the `files:` patterns match (platform `"1.8"`)              |
 | `run: [names]` | `workflow.run` for exactly those workflows                                                                |
 | `methods:`     | `model.method.run` of exactly the listed methods, on those behaviors, only while each has the pinned type |
 
@@ -165,6 +166,35 @@ new Audio(URL.createObjectURL(clip.blob)).play();
   capability, or the viewer refused), `unsupported` (an older dashboard, or one
   not on HTTPS or localhost) or `error`.
 
+## Read repository files
+
+```yaml
+platform: "1.8"
+capabilities: [files:read]
+files: ["factories/**/*.yaml", "theme/**"] # relative to the repo root
+```
+
+```tsx
+import { useRepoFile, useRepoFiles } from "@swamp-club/app-sdk/react";
+const { file } = useRepoFile("factories/team.yaml"); // file?.text, file?.digest
+const font = useRepoFile("theme/inter.woff2", { as: "bytes" }); // font.file?.bytes
+const { files, truncated } = useRepoFiles(["theme/**"]); // path, size, mtime
+```
+
+- `*` and `?` stay in one segment, `**` spans folders. Changing a pattern sends
+  the app back for review.
+- Always refused: `.git`, `.swamp*` (including `.swamp.yaml`), root `vaults/`,
+  `.env*`, keys and certificates, paths leaving the repo, and symlinks that
+  point out or into `.git`. The list is a floor: never write a pattern that
+  covers a secret.
+- 2 MiB per read; text must be UTF-8, else read `as: "bytes"`. Load a font with
+  `new FontFace(name, bytes)` (the CSP blocks font URLs outside the app).
+- Poll with `useRepoFile(path, { pollMs: 5000 })`: it sends the last `digest` as
+  `ifDigest`, so an unchanged file costs no content. Off by default; serve
+  audits each read.
+- The viewer needs `read` on `access:swamp/repo-files` under serve; the local
+  dashboard needs nothing.
+
 ## Test
 
 ```ts
@@ -173,6 +203,7 @@ const host = createMockHost({
   app: { capabilities: ["data:read"] }, // refuses what this grant would
   responses: { "data.query": { data: { results: [], total: 0 } } },
   streams: { "workflow.run": [{ kind: "job_started", jobId: "build" }] },
+  // files: { "theme/a.css": "body{}" }, with files:read and files: in app
 });
 const { client } = await connectApp({}, host.port);
 ```

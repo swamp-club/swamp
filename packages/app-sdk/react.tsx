@@ -65,6 +65,12 @@ import {
   type RecordedAudio,
 } from "./audio.ts";
 import type { BridgeTransport } from "./bridge_transport.ts";
+import {
+  readRepoFile,
+  type RepoBytesFile,
+  type RepoTextFile,
+} from "./repo_files_client.ts";
+import type { FileListEntry } from "../client/protocol.ts";
 import { connectApp } from "./connect.ts";
 
 interface SwampAppValue {
@@ -308,6 +314,114 @@ export function useRequest<K extends AppRequestType>(
 
   const refetch = useCallback(() => setAttempt((n) => n + 1), []);
   return { data, loading, error, refetch };
+}
+
+export interface UseRepoFile<F> {
+  /** The latest content read; kept while a poll finds it unchanged. */
+  readonly file: F | null;
+  readonly loading: boolean;
+  readonly error: string | null;
+  refetch(): void;
+}
+
+export interface UseRepoFileOptions {
+  readonly as?: "text" | "bytes";
+  /**
+   * Re-reads this often, sending `ifDigest` so an unchanged file costs no
+   * content. Off by default: serve audits every read. At least 1000.
+   */
+  readonly pollMs?: number;
+}
+
+/** Reads a repository file a `files:` pattern matches; null holds the read back. */
+export function useRepoFile(
+  path: string | null,
+  options?: UseRepoFileOptions & { readonly as?: "text" },
+): UseRepoFile<RepoTextFile>;
+export function useRepoFile(
+  path: string | null,
+  options: UseRepoFileOptions & { readonly as: "bytes" },
+): UseRepoFile<RepoBytesFile>;
+export function useRepoFile(
+  path: string | null,
+  options: UseRepoFileOptions = {},
+): UseRepoFile<RepoTextFile | RepoBytesFile> {
+  const { client, connected } = useSwamp();
+  const as = options.as ?? "text";
+  const pollMs = options.pollMs === undefined
+    ? undefined
+    : Math.max(1000, options.pollMs);
+  const [file, setFile] = useState<RepoTextFile | RepoBytesFile | null>(null);
+  const [loading, setLoading] = useState(path !== null);
+  const [error, setError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    if (path === null) {
+      setFile(null);
+      setLoading(false);
+      return;
+    }
+    if (!connected) return;
+    let current = true;
+    let digest: string | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // never rejects: every failure lands in error
+    const load = async (first: boolean): Promise<void> => {
+      try {
+        const got = await readRepoFile(client, path, { as, ifDigest: digest });
+        if (!current) return;
+        if (got.kind !== "unchanged") {
+          digest = got.digest;
+          setFile(got);
+        }
+        setError(null);
+      } catch (reason) {
+        if (current) {
+          setError(reason instanceof Error ? reason.message : String(reason));
+        }
+      } finally {
+        if (current && first) setLoading(false);
+        if (current && pollMs !== undefined) {
+          timer = setTimeout(() => void load(false), pollMs);
+        }
+      }
+    };
+    setLoading(true);
+    setFile(null);
+    void load(true);
+    return () => {
+      current = false;
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [client, connected, path, as, pollMs, attempt]);
+
+  const refetch = useCallback(() => setAttempt((n) => n + 1), []);
+  return { file, loading, error, refetch };
+}
+
+export interface UseRepoFiles {
+  readonly files: readonly FileListEntry[];
+  /** A cap stopped the listing: narrow the patterns. */
+  readonly truncated: boolean;
+  readonly loading: boolean;
+  readonly error: string | null;
+  refetch(): void;
+}
+
+/** Lists the files the app's own `files:` patterns match, or only the ones named. */
+export function useRepoFiles(patterns?: readonly string[]): UseRepoFiles {
+  const { data, loading, error, refetch } = useRequest(
+    "file.list",
+    patterns === undefined ? undefined : { patterns: [...patterns] },
+  );
+  return {
+    files: data?.data.files ?? [],
+    truncated: data?.data.truncated ?? false,
+    loading,
+    error,
+    refetch,
+  };
 }
 
 export interface UseWorkflowRun {

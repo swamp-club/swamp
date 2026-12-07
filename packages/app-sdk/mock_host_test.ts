@@ -22,6 +22,7 @@ import { appBridgeConformanceSuite } from "../testing/app_bridge_conformance.ts"
 import { APP_READY_MESSAGE } from "./bridge.ts";
 import { connectApp, createAppConnector } from "./connect.ts";
 import { createMockHost } from "./mock_host.ts";
+import { listRepoFiles, readRepoFile } from "./repo_files_client.ts";
 
 appBridgeConformanceSuite({
   name: "mock host",
@@ -31,6 +32,7 @@ appBridgeConformanceSuite({
         capabilities: grant.capabilities,
         run: grant.run,
         methods: grant.methods ?? [],
+        files: grant.files ?? [],
       },
       responses,
     }).port,
@@ -148,4 +150,74 @@ Deno.test("createMockHost: a stream still keeps the app's capabilities", async (
     refused = (error as { code?: string }).code ?? "";
   }
   assertEquals(refused, "app_capability_denied");
+});
+
+const FILES_HOST = () =>
+  createMockHost({
+    app: { capabilities: ["files:read"], files: ["theme/**", "docs/*.md"] },
+    files: {
+      "theme/a.css": "body{}",
+      "theme/f.woff2": new Uint8Array([0, 255, 1]),
+      "theme/latin1.txt": new Uint8Array([0xff, 0xfe]),
+      "docs/a.md": "# a",
+      "docs/deep/b.md": "# b",
+      "README.md": "# repo",
+      "theme/.env": "SECRET=1",
+    },
+  });
+
+async function codeOf(promise: Promise<unknown>): Promise<string> {
+  try {
+    await promise;
+    return "none";
+  } catch (error) {
+    return (error as { code?: string }).code ?? "unknown";
+  }
+}
+
+Deno.test("createMockHost: files answers readRepoFile as text, bytes and unchanged", async () => {
+  const { client } = await connectApp({}, FILES_HOST().port);
+  const text = await readRepoFile(client, "theme/a.css");
+  assertEquals(text.kind, "text");
+  assertEquals(text.text, "body{}");
+  const bytes = await readRepoFile(client, "theme/f.woff2", { as: "bytes" });
+  assertEquals([...bytes.bytes], [0, 255, 1]);
+  const again = await readRepoFile(client, "theme/a.css", {
+    ifDigest: text.digest,
+  });
+  assertEquals(again.kind, "unchanged");
+});
+
+Deno.test("createMockHost: files refuses as the broker and serve do", async () => {
+  const { client } = await connectApp({}, FILES_HOST().port);
+  assertEquals(
+    await codeOf(readRepoFile(client, "README.md")),
+    "app_capability_denied",
+  );
+  assertEquals(
+    await codeOf(readRepoFile(client, "theme/.env")),
+    "app_capability_denied",
+  );
+  assertEquals(
+    await codeOf(readRepoFile(client, "theme/none.css")),
+    "file_not_found",
+  );
+  assertEquals(
+    await codeOf(readRepoFile(client, "theme/latin1.txt")),
+    "file_not_text",
+  );
+});
+
+Deno.test("createMockHost: files lists only matches of the app's patterns", async () => {
+  const { client } = await connectApp({}, FILES_HOST().port);
+  const all = await listRepoFiles(client);
+  assertEquals(all.files.map((f) => f.path), [
+    "docs/a.md",
+    "theme/a.css",
+    "theme/f.woff2",
+    "theme/latin1.txt",
+  ]);
+  assertEquals(all.truncated, false);
+  const docs = await listRepoFiles(client, { patterns: ["docs/*.md"] });
+  assertEquals(docs.files.map((f) => f.path), ["docs/a.md"]);
 });

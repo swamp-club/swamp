@@ -67,6 +67,7 @@ function setup(
     capabilities: string[];
     run: string[];
     methods?: { behavior: string; type: string; methods: string[] }[];
+    files?: string[];
   },
   overrides: Partial<BrokerHost> = {},
 ) {
@@ -118,6 +119,7 @@ appBridgeConformanceSuite({
         capabilities: grant.capabilities,
         run: grant.run,
         methods: grant.methods ?? [],
+        files: grant.files ?? [],
       },
       theme: { mode: "light", tokens: {} },
       connected: true,
@@ -808,4 +810,46 @@ Deno.test("AppBroker: hiding the dashboard ends the recording; closing releases 
   assertEquals(other.live, 1);
   closed.broker.close();
   assertEquals(other.live, 0);
+});
+
+Deno.test("AppBroker: a file read goes to serve as only the checked path and its options", async () => {
+  const { sent, post } = setup({
+    capabilities: ["files:read"],
+    run: [],
+    files: ["theme/**"],
+  });
+  await post({
+    type: "file.read",
+    id: "r",
+    payload: { path: "theme/a.css", encoding: "bytes", sneaky: "x" },
+  });
+  assertEquals(sent.length, 1);
+  assertEquals(sent[0].frame.type, "file.read");
+  assertEquals(sent[0].frame.payload, {
+    path: "theme/a.css",
+    encoding: "bytes",
+  });
+});
+
+Deno.test("AppBroker: a listing with no patterns asks serve for the app's own", async () => {
+  const { sent, post } = setup({
+    capabilities: ["files:read"],
+    run: [],
+    files: ["theme/**", "docs/*.md"],
+  });
+  await post({ type: "file.list", id: "l" });
+  assertEquals(sent[0].frame.payload, {
+    patterns: ["theme/**", "docs/*.md"],
+  });
+});
+
+Deno.test("AppBroker: a refused file read never reaches serve", async () => {
+  const { sent, post, framesFor } = setup({
+    capabilities: ["files:read"],
+    run: [],
+    files: ["theme/**"],
+  });
+  await post({ type: "file.read", id: "n", payload: { path: ".env" } });
+  assertEquals(sent.length, 0);
+  assertEquals(framesFor("n")[0].error?.code, "app_capability_denied");
 });

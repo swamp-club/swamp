@@ -71,6 +71,9 @@ export const FOLLOWER_FORWARDED_REQUESTS: ReadonlySet<string> = new Set([
   // control-plane writes, ordered by the leader's federation transitions
   "federation.token.create",
   "federation.token.revoke",
+  // so every viewer reads the leader's checkout, whichever node they reached
+  "file.read",
+  "file.list",
 ]);
 
 /**

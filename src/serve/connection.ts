@@ -30,6 +30,15 @@ import {
 } from "./handlers/app_handlers.ts";
 import { z } from "zod";
 import { TokenLabelsSchema } from "../domain/models/worker/enrollment_token_model.ts";
+import {
+  FILE_PATH_MAX_LENGTH,
+  FILE_PATTERN_MAX_LENGTH,
+  FILES_MAX_PATTERNS,
+} from "@swamp-club/app-sdk/repo_files";
+import {
+  handleFileList,
+  handleFileRead,
+} from "./handlers/repo_file_handlers.ts";
 import { principalToString } from "../domain/access/principal.ts";
 import {
   type ControlRecording,
@@ -1157,6 +1166,25 @@ const VaultAnnotateRequestSchema = z.object({
   }),
 });
 
+const FileReadRequestSchema = z.object({
+  type: z.literal("file.read"),
+  id: z.string().min(1).max(256),
+  payload: z.object({
+    path: z.string().min(1).max(FILE_PATH_MAX_LENGTH),
+    encoding: z.enum(["text", "bytes"]).optional(),
+    ifDigest: z.string().min(1).max(128).optional(),
+  }),
+});
+
+const FileListRequestSchema = z.object({
+  type: z.literal("file.list"),
+  id: z.string().min(1).max(256),
+  payload: z.object({
+    patterns: z.array(z.string().min(1).max(FILE_PATTERN_MAX_LENGTH))
+      .min(1).max(FILES_MAX_PATTERNS).optional(),
+  }).optional(),
+});
+
 const WorkerListRequestSchema = z.object({
   type: z.literal("worker.list"),
   id: z.string().min(1).max(256),
@@ -1899,6 +1927,8 @@ const ServerRequestSchema = z.discriminatedUnion("type", [
   VaultSearchRequestSchema,
   VaultAnnotateRequestSchema,
   WorkerListRequestSchema,
+  FileReadRequestSchema,
+  FileListRequestSchema,
   WorkerQueueListRequestSchema,
   WorkerLeaseListRequestSchema,
   WorkerVerifyRequestSchema,
@@ -3947,6 +3977,32 @@ export function handleMessage(
             ))
         ),
         auditOpts("secrets", "vault", request.payload?.vaultName ?? "*"),
+      );
+      break;
+    case "file.read":
+      task = audited(
+        handleFileRead(
+          socket,
+          ctx,
+          request.id,
+          controller,
+          principal,
+          request.payload,
+        ),
+        auditOpts("data", "repo-files", request.payload.path),
+      );
+      break;
+    case "file.list":
+      task = audited(
+        handleFileList(
+          socket,
+          ctx,
+          request.id,
+          controller,
+          principal,
+          request.payload,
+        ),
+        auditOpts("data", "repo-files", "*"),
       );
       break;
     case "worker.list":
