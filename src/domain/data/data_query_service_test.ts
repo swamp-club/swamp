@@ -7151,9 +7151,9 @@ Deno.test("DataQueryService.refreshTypes: re-reads only the given types and keep
     sample();
     return findByName(type, modelId, dataName, version);
   };
-  const upsert = catalog.upsertNamesRecomputingFlags.bind(catalog);
-  catalog.upsertNamesRecomputingFlags = (rows) => {
-    upsert(rows);
+  const commit = catalog.removeVanishedAndUpsert.bind(catalog);
+  catalog.removeVanishedAndUpsert = (candidates, stillGone, rows) => {
+    commit(candidates, stillGone, rows);
     committed = true;
     sample();
   };
@@ -7195,8 +7195,19 @@ Deno.test("DataQueryService: a reader that does not wait for a backfill never se
   using _cleanup = cleanupOnDispose(catalog, dir);
   writeTypeData(dir, "test-model", 1, 2);
   // a newer version the walk cannot see: written through after the walk read
-  // the name, or held only remotely
+  // the name, so its metadata is on disk but its marker has not moved yet
   catalog.upsert(makeRow({ data_name: "d-0", version: 5, id: "newer" }));
+  const newer = join(
+    dir,
+    ".swamp",
+    "data",
+    "test-model",
+    "model-001",
+    "d-0",
+    "5",
+  );
+  ensureDirSync(newer);
+  Deno.writeTextFileSync(join(newer, "metadata.yaml"), "");
   catalog.invalidate();
 
   let mostLatest = 0;
@@ -7914,4 +7925,225 @@ Deno.test("DataQueryService.refreshModels: answers false and writes nothing on a
   );
   assertEquals(t.catalog.count(), 0);
   assertEquals(t.work.globalWalks, 0);
+});
+
+// rows a peer's catalog kept for versions a pull deleted
+function seedStaleRows(catalog: CatalogStore, versions: number[]): void {
+  for (const version of versions) {
+    catalog.upsert(makeRow({
+      version,
+      id: `00000000-0000-1000-8000-00000000010${version}`,
+      is_latest: version === Math.max(...versions) ? 1 : 0,
+    }));
+  }
+}
+
+const REBUILDS = [
+  {
+    name: "async",
+    run: (service: DataQueryService) => service.ensurePopulated(),
+  },
+  {
+    name: "sync",
+    run: (service: DataQueryService) => {
+      service.querySync('name == "my-data"');
+      return Promise.resolve();
+    },
+  },
+] as const;
+
+function vanishedRowsFixture(prefix: string) {
+  const dir = Deno.makeTempDirSync({ prefix });
+  const catalog = new CatalogStore(join(dir, ".swamp", "data", "_catalog.db"));
+  const service = (localCacheComplete: boolean) =>
+    new DataQueryService(
+      catalog,
+      new FileSystemUnifiedDataRepository(dir, undefined, catalog),
+      { localCacheComplete },
+    );
+  return { dir, catalog, service };
+}
+
+for (const rebuild of REBUILDS) {
+  Deno.test(`DataQueryService ${rebuild.name} backfill: a walked name's rows above its marker that a pull deleted are removed on a lazy cache, and its on-disk version is latest`, async () => {
+    const { dir, catalog, service } = vanishedRowsFixture(
+      "swamp-vanished-above-",
+    );
+    using _cleanup = cleanupOnDispose(catalog, dir);
+    seedStaleRows(catalog, [1, 2, 3]);
+    // the item was deleted and written again: only a new v1 is on disk
+    writeBackfillVersions(dir, [1], { marker: 1 });
+
+    await rebuild.run(service(false));
+
+    assertEquals(backfilledRows(catalog), ["1:1"]);
+    assertEquals(catalog.isPopulated(), true);
+  });
+
+  Deno.test(`DataQueryService ${rebuild.name} backfill: with a complete cache, a name with nothing on disk loses its rows; a lazy cache keeps them`, async () => {
+    for (const complete of [true, false]) {
+      const { dir, catalog, service } = vanishedRowsFixture(
+        "swamp-vanished-gone-",
+      );
+      using _cleanup = cleanupOnDispose(catalog, dir);
+      seedStaleRows(catalog, [1, 2]);
+      catalog.upsert(makeRow({
+        namespace: "infra",
+        data_name: "other-data",
+        id: "00000000-0000-1000-8000-000000000201",
+      }));
+
+      await rebuild.run(service(complete));
+
+      assertEquals(backfilledRows(catalog), complete ? [] : ["1:0", "2:1"]);
+      // another namespace's rows are never this repository's to remove
+      assertEquals(
+        [...catalog.iterate()].filter((r) => r.namespace === "infra").length,
+        1,
+      );
+      assertEquals(catalog.isPopulated(), true);
+    }
+  });
+
+  Deno.test(`DataQueryService ${rebuild.name} backfill: a walked name's row at or below its marker with no metadata is removed only from a complete cache`, async () => {
+    for (const complete of [true, false]) {
+      const { dir, catalog, service } = vanishedRowsFixture(
+        "swamp-vanished-below-",
+      );
+      using _cleanup = cleanupOnDispose(catalog, dir);
+      seedStaleRows(catalog, [1]);
+      writeBackfillVersions(dir, [2, 3], { marker: 3 });
+
+      await rebuild.run(service(complete));
+
+      assertEquals(
+        backfilledRows(catalog),
+        complete ? ["2:0", "3:1"] : ["1:0", "2:0", "3:1"],
+      );
+    }
+  });
+
+  Deno.test(`DataQueryService ${rebuild.name} backfill: a row whose metadata is on disk is kept though the walk skips it`, async () => {
+    const { dir, catalog, service } = vanishedRowsFixture(
+      "swamp-vanished-kept-",
+    );
+    using _cleanup = cleanupOnDispose(catalog, dir);
+    // v4 is above the marker (a write in flight), with its metadata written
+    writeBackfillVersions(dir, [1, 2, 3, 4], { marker: 3, withoutRaw: [4] });
+    catalog.upsert(makeRow({
+      version: 4,
+      id: "00000000-0000-1000-8000-000000000104",
+      is_latest: 0,
+    }));
+
+    await rebuild.run(service(true));
+
+    assertEquals(
+      [...catalog.iterate()].filter((r) => r.data_name === "my-data")
+        .map((r) => r.version).sort(),
+      [1, 2, 3, 4],
+    );
+  });
+}
+
+Deno.test("DataQueryService: a backfill on a complete cache keeps an in-flight deferred write's pending row, so a later delete never promotes it", async () => {
+  const dir = Deno.makeTempDirSync({ prefix: "swamp-vanished-pending-" });
+  const catalog = new CatalogStore(join(dir, ".swamp", "data", "_catalog.db"));
+  using _cleanup = cleanupOnDispose(catalog, dir);
+  const dataRepo = new FileSystemUnifiedDataRepository(dir, undefined, catalog);
+  const service = new DataQueryService(catalog, dataRepo, {
+    localCacheComplete: true,
+  });
+  const type = ModelType.create("test/model");
+  const data = Data.create({
+    name: "out",
+    contentType: "text/plain",
+    lifetime: "infinite",
+    garbageCollection: 100,
+    tags: { type: "resource", modelName: "writer" },
+    ownerDefinition: { ownerType: "model-method", ownerRef: "test/model:run" },
+  });
+  const bytes = new TextEncoder().encode("x");
+  await dataRepo.save(type, "m1", data, bytes);
+  await dataRepo.save(type, "m1", data, bytes);
+  const inFlight = await dataRepo.allocateVersion(type, "m1", data, {
+    deferred: true,
+  });
+
+  catalog.invalidate();
+  await service.ensurePopulated();
+
+  const pending = () =>
+    [...catalog.iterate()].filter((r) => r.is_pending === 1).map((r) =>
+      r.version
+    );
+  assertEquals(pending(), [inFlight.version]);
+  await dataRepo.delete(type, "m1", "out", 2);
+  const marker = Deno.readTextFileSync(
+    join(dirname(dataRepo.getPath(type, "m1", "out", 1)), "latest"),
+  ).trim();
+  assertEquals(marker, "1");
+  assertEquals(pending(), [inFlight.version]);
+});
+
+Deno.test({
+  name:
+    "DataQueryService: a row whose metadata cannot be read for a reason other than its absence is kept",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    const { dir, catalog, service } = vanishedRowsFixture(
+      "swamp-vanished-unreadable-",
+    );
+    using _cleanup = cleanupOnDispose(catalog, dir);
+    seedStaleRows(catalog, [1, 2]);
+    writeBackfillVersions(dir, [1], { marker: 1 });
+    const nameDir = join(
+      dir,
+      ".swamp",
+      "data",
+      "test-model",
+      "model-001",
+      "my-data",
+    );
+    // the stale v2 row's directory exists but cannot be searched
+    ensureDirSync(join(nameDir, "2"));
+    Deno.chmodSync(join(nameDir, "2"), 0o000);
+    try {
+      await service(true).ensurePopulated();
+      assertEquals(
+        [...catalog.iterate()].some((r) =>
+          r.data_name === "my-data" && r.version === 2
+        ),
+        true,
+      );
+    } finally {
+      Deno.chmodSync(join(nameDir, "2"), 0o755);
+    }
+  },
+});
+
+Deno.test("DataQueryService.refreshTypes: removes a refreshed type's rows a pull deleted, in the transaction that upserts it, and leaves other types alone", async () => {
+  const { dir, catalog, service } = vanishedRowsFixture(
+    "swamp-vanished-refresh-",
+  );
+  using _cleanup = cleanupOnDispose(catalog, dir);
+  writeBackfillVersions(dir, [1], { marker: 1 });
+  const query = service(true);
+  await query.ensurePopulated();
+  seedStaleRows(catalog, [2, 3]);
+  catalog.upsert(makeRow({
+    type_normalized: "other-model",
+    data_name: "other-data",
+    id: "00000000-0000-1000-8000-000000000301",
+  }));
+
+  await query.refreshTypes([ModelType.create("test-model")]);
+
+  assertEquals(backfilledRows(catalog), ["1:1"]);
+  assertEquals(
+    [...catalog.iterate()].filter((r) => r.type_normalized === "other-model")
+      .length,
+    1,
+  );
+  assertEquals(catalog.isPopulated(), true);
 });

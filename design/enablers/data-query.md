@@ -807,6 +807,34 @@ incomplete on purpose: data lives in the remote datastore and is fetched on
 demand. Under the old destructive replace, a walk gap meant data loss in the
 catalog. Under additive upsert, a walk gap does nothing to the rows it misses.
 
+Rows a pull deleted are the exception. Before it commits, a full backfill
+removes its namespace's published rows that the walk did not produce and whose
+`metadata.yaml` is not on disk (a stat that fails for any reason but NotFound
+keeps the row). It removes such a row only in two cases. The first is a row
+above its name's latest marker, which the walk read, on any cache: the marker
+only moves forward, and delete, rename and GC lower it only after removing the
+versions above. The second is any such row when the local cache is complete
+(`DataQueryService` option `localCacheComplete`). `repo_context` treats a
+custom datastore configured with `hydrationStrategy: lazy` as incomplete,
+unless its sync service is available and has neither `hydrateFile` nor the
+`lazyHydration` capability. Every other datastore counts as complete. Without
+the removal, a peer's catalog kept the deleted versions after a pull. Queries
+returned them as rows with no file, and a data item written again under the
+same model id (a behavior rewriting data `data delete` removed, or a
+re-registered integration) stayed hidden behind the stale highest version
+(swamp-club#5475).
+
+`CatalogStore.removeVanishedRows` re-checks each row inside its write
+transaction. The row must still be published (a deferred write's pending row is
+never removed), must still carry the id selected (so a save that reused the
+version number is kept), and must still have no metadata. It then recomputes
+the touched names' latest flags and leaves the generation, the populated flag
+and rename forwards alone. The full backfill removes in name-aligned slices, as
+it commits. `refreshTypes`, which serve's access and integration pollers use on
+a populated catalog, removes and upserts in one transaction
+(`removeVanishedAndUpsert`). A behavior refresh after a lock pull already
+replaces that behavior's rows (`replaceModelRows`).
+
 The cost is that rows whose files were moved or removed by hand (a behavior
 type moved to another namespace, say) outlive any backfill, and queries return
 them next to the moved data. `swamp doctor datastores` reports them as catalog

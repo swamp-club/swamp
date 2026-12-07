@@ -298,6 +298,8 @@ export interface RepositoryFactoryConfig {
    * hydrated yet
    */
   filterStaleRows?: boolean;
+  /** see DataQueryServiceOptions.localCacheComplete */
+  localCacheComplete?: boolean;
   /**
    * set only for v3; the factory gives the context its own hook when markDirty
    * is absent and marks it requireUnit, so a write outside a commit-log unit is
@@ -500,6 +502,7 @@ export function createRepositoryContext(
   const dataQueryService = new DataQueryService(catalogStore, unifiedDataRepo, {
     filterStaleRows: config.filterStaleRows ?? true,
     backfill: config.catalogStore === undefined,
+    localCacheComplete: config.localCacheComplete ?? false,
   });
   const outputRepo = new YamlOutputRepository(
     repoDir,

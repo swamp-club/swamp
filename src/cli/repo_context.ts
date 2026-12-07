@@ -918,6 +918,26 @@ export async function v3LocationOf(
     : location;
 }
 
+/**
+ * a lazy cache may lack what the datastore holds, unless its sync service is
+ * at hand and provably pulls everything (no hydrateFile, no lazyHydration)
+ */
+export function localCacheComplete(
+  config: DatastoreConfig,
+  syncService:
+    | Pick<DatastoreSyncService, "hydrateFile" | "capabilities">
+    | undefined,
+): boolean {
+  if (
+    !isCustomDatastoreConfig(config) || config.hydrationStrategy !== "lazy"
+  ) {
+    return true;
+  }
+  if (syncService === undefined) return false;
+  return syncService.hydrateFile === undefined &&
+    syncService.capabilities?.().lazyHydration !== true;
+}
+
 /** a filesystem config carries none, so its checkout's marker says */
 function hydrationStrategyOf(
   resolution: {
@@ -1251,6 +1271,10 @@ export async function requireInitializedRepoReadOnly(
     autoGc: marker?.autoGc === true,
     filterStaleRows: !isCustomDatastoreConfig(datastoreConfig) ||
       v3 !== undefined,
+    localCacheComplete: localCacheComplete(
+      datastoreConfig,
+      readOnlySyncService,
+    ),
     ...v3Factory,
     ...factoryConfig,
   });
@@ -1622,6 +1646,7 @@ export function requireInitializedRepo(
       autoGc: marker?.autoGc === true,
       filterStaleRows: !isCustomDatastoreConfig(datastoreConfig) ||
         v3 !== undefined,
+      localCacheComplete: localCacheComplete(datastoreConfig, syncService),
       ...v3Factory,
       ...factoryConfig,
     });
@@ -1836,6 +1861,7 @@ export async function requireInitializedRepoUnlocked(
     autoGc: marker?.autoGc === true,
     filterStaleRows: !isCustomDatastoreConfig(datastoreConfig) ||
       v3 !== undefined,
+    localCacheComplete: localCacheComplete(datastoreConfig, syncService),
     ...v3Factory,
     ...factoryConfig,
   });
