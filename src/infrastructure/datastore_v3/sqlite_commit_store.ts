@@ -584,6 +584,15 @@ const RUN_TAIL_INDEX = `
     ON partition_heads (namespace, substr(partition, -36));
 `;
 
+/**
+ * outside the migrations, as RUN_TAIL_INDEX is, and never built at open, being
+ * slow on a large store. Its queries say +namespace, or the planner takes the key
+ */
+export const BASE_FILES_OWNER_INDEX = `
+  CREATE INDEX IF NOT EXISTS base_files_by_owner
+    ON base_files (owner, namespace, record_key);
+`;
+
 /** The owner row of `db` (swamp-club#4063), undefined when it holds none. */
 function readOwner(db: DatabaseSync): DatastoreOwner | undefined {
   const row = db.prepare(
@@ -1292,6 +1301,32 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     return this.#storedWriterFence();
   }
 
+  hasBaseFilesOwnerIndex(): boolean {
+    this.#assertOpen();
+    return this.#db.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'base_files_by_owner'",
+    ).get() !== undefined;
+  }
+
+  /**
+   * true when this call built it: slow on a large store, so the caller picks
+   * when. `build` runs on a connection of its own while the store's queue is
+   * held, so this process's writes wait in it rather than on SQLite's busy timeout.
+   */
+  ensureBaseFilesOwnerIndex(
+    build?: (path: string) => Promise<void>,
+  ): Promise<boolean> {
+    if (this.#closed) return Promise.reject(closedError());
+    return this.#enqueue(async () => {
+      if (this.hasBaseFilesOwnerIndex()) return false;
+      const path = this.#connectionKey;
+      if (build === undefined || path === undefined) {
+        this.#db.exec(BASE_FILES_OWNER_INDEX);
+      } else await build(path);
+      return true;
+    });
+  }
+
   /**
    * Records that the writer holding `fence` has taken over: from now on a
    * commit naming a lower fence, or none, is refused. Runs in its own write
@@ -1898,7 +1933,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
           "SELECT ?, ?, name, renamed_to FROM staged_forwards",
       ).run(...scope);
       this.#db.prepare(
-        "DELETE FROM base_files WHERE namespace = ? AND owner = ?",
+        "DELETE FROM base_files WHERE +namespace = ? AND owner = ?",
       ).run(...scope);
       this.#db.prepare(
         "INSERT OR REPLACE INTO base_files (namespace, record_key, owner, mark, present) " +
@@ -2132,7 +2167,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
         ).run(namespace, partition);
       }
       this.#db.prepare(
-        "DELETE FROM base_files WHERE namespace = ? AND owner = ?",
+        "DELETE FROM base_files WHERE +namespace = ? AND owner = ?",
       ).run(namespace, partition);
     } else {
       for (const removal of install.removed) {
@@ -2309,10 +2344,11 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     folding: readonly CommitRow[],
   ): void {
     const current = this.#point();
+    // nothing at or below the point is unfolded: the history-only commits there are skipped
     const unfolded = this.#db.prepare(
-      "SELECT MIN(c.cursor) AS cursor FROM commits AS c WHERE NOT EXISTS (SELECT 1 FROM compacted_partitions AS p " +
+      "SELECT MIN(c.cursor) AS cursor FROM commits AS c WHERE c.cursor > ? AND NOT EXISTS (SELECT 1 FROM compacted_partitions AS p " +
         "WHERE p.namespace = c.namespace AND p.partition = c.partition AND p.seq >= c.seq)",
-    ).get() as { cursor: number | null };
+    ).get(current) as { cursor: number | null };
     const highest = (this.#db.prepare(
       "SELECT MAX(cursor) AS cursor FROM commits",
     ).get() as { cursor: number | null }).cursor ?? current;
@@ -6226,6 +6262,7 @@ class SqliteCompactedBase implements CompactedBaseWriter {
     while (section < BASE_SECTIONS.length) {
       const { table, join, keys, entry } = BASE_SECTIONS[section];
       const owner = table === "base_files" ? "owner" : "partition";
+      const scope = table === "base_files" ? "+t.namespace" : "t.namespace";
       const order = keys.map((k) => `t.${k}`).join(", ");
       const from = key === undefined
         ? ""
@@ -6234,7 +6271,7 @@ class SqliteCompactedBase implements CompactedBaseWriter {
       const rows = this.#db.prepare(
         `SELECT ${columns} FROM ${table} AS t ${
           join ?? ""
-        } WHERE t.namespace = ? AND t.${owner} = ?${from} ORDER BY ${order} LIMIT ?`,
+        } WHERE ${scope} = ? AND t.${owner} = ?${from} ORDER BY ${order} LIMIT ?`,
       ).all(
         namespace,
         partition,
@@ -6284,11 +6321,12 @@ class SqliteCompactedBase implements CompactedBaseWriter {
     for (const { table, join, keys, entry } of BASE_SECTIONS) {
       if (table === "compacted_partitions") continue;
       const owner = table === "base_files" ? "owner" : "partition";
+      const scope = table === "base_files" ? "+t.namespace" : "t.namespace";
       const columns = join === undefined ? "t.*" : "t.*, v.metadata";
       const rows = this.#db.prepare(
         `SELECT ${columns} FROM ${table} AS t ${
           join ?? ""
-        } WHERE t.namespace = ? AND t.${owner} = ?${changed} ORDER BY ${
+        } WHERE ${scope} = ? AND t.${owner} = ?${changed} ORDER BY ${
           keys.map((k) => `t.${k}`).join(", ")
         } LIMIT ?`,
       ).all(...args(namespace, partition), room()) as Record<string, unknown>[];
@@ -6467,6 +6505,8 @@ export class ObservedBaseStaging {
     const connection = openCommitsDatabase(path);
     try {
       connection.db.exec(STAGING_PROGRESS_SCHEMA);
+      // built while empty, so the copy a fresh load renames into place has it
+      connection.db.exec(BASE_FILES_OWNER_INDEX);
     } catch (error) {
       connection.close();
       throw error;
