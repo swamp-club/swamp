@@ -299,13 +299,17 @@ export function missingMigrationReadMembers(
   );
 }
 
-/** what the sync recorded when it last wrote or checked a cached file */
+/**
+ * trusted only by identity: readVersion equal to the listed version, else an md5
+ * candidate equal to the bytes' MD5, else fetched; mtime and size never trust,
+ * they only qualify the record, which counts while they equal the file's stat
+ */
 export interface LocalFileRecord {
   readonly mtime: string;
   readonly size: number;
   /** the version the download returned; absent for files older extensions wrote */
   readonly readVersion?: string;
-  /** false when the record was seeded from size and mtime, never hashed */
+  /** false when the record was seeded from size and mtime, never hashed: it vouches for nothing */
   readonly sha256Verified: boolean;
 }
 

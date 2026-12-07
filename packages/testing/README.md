@@ -575,6 +575,9 @@ once per case, pulls on both caches, then runs:
 | `local-sync-state-file-record`        | A pulled file's record equals its own stat, and its `readVersion` is the listed object's version                                                                                      |
 | `local-sync-state-writes-nothing`     | `localSyncState` and `isInternalPath` create, rewrite and remove no cache file (paths, bytes, mtime and inode)                                                                        |
 | `internal-paths`                      | Pushed data is not internal, and every other file the sync created in the cache is                                                                                                    |
+| `remote-index-version-changes`        | Rewriting a key changes its listed version, and the version an older download read no longer matches                                                                                  |
+| `remote-index-reads-the-listing`      | An object replaced behind the index shows its new size, version and md5: they come from the listing, not the index                                                                    |
+| `local-sync-state-persists`           | A new service on the same cache reads the same download records                                                                                                                       |
 | `remote-index-object-keys-namespaced` | A moved namespace's object is fetched by its key with the namespace option, and a root-key object by its root key without it                                                          |
 
 The suite marks before it writes or deletes, as swamp core does. Counts may
@@ -609,7 +612,9 @@ a reason:
   same name plus `-namespaced`. Further, a case is skipped when the fixture
   lacks the hook it needs: `remoteWrites` (every mutating backend call so far)
   for `read-only-methods-make-no-writes`, `removeRemoteObject` for
-  `remote-index-reports-missing-object`, and `putRootKeyObject` for
+  `remote-index-reports-missing-object`, `replaceRemoteObject` for
+  `remote-index-reads-the-listing`, `reconnectSecond` (a new service on
+  `second.cacheDir`) for `local-sync-state-persists`, and `putRootKeyObject` for
   `remote-index-object-keys-namespaced`;
 - `remote-index-matches-push-monolith` and
   `remote-index-reports-missing-object-monolith` unless the options give a

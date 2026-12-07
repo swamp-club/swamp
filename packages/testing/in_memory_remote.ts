@@ -1228,6 +1228,16 @@ export function createInMemoryRemote(
     };
 
     const loadSidecar = () => sidecars.get(key);
+    /** Forgets the download record of a cache-relative path. */
+    const dropRecord = (rel: string): void => {
+      const records = fileRecords.get(key);
+      if (records === undefined) return;
+      records.delete(
+        namespace !== undefined && rel.startsWith(`${namespace}/`)
+          ? rel.slice(namespace.length + 1)
+          : rel,
+      );
+    };
     const ensureSidecar = (): Sidecar => {
       let sidecar = sidecars.get(key);
       if (!sidecar) {
@@ -1360,6 +1370,7 @@ export function createInMemoryRemote(
           }
         }
         removed.push(rel);
+        dropRecord(rel);
       }
       return removed;
     }
@@ -1637,6 +1648,7 @@ export function createInMemoryRemote(
           try {
             await Deno.remove(join(cacheDir, ...rel.split("/")));
             removed.push(rel);
+            dropRecord(rel);
           } catch (error) {
             if (!(error instanceof Deno.errors.NotFound)) throw error;
           }
@@ -1681,6 +1693,14 @@ export function createInMemoryRemote(
 
     function markDirty(options?: DatastoreSyncOptions): Promise<void> {
       const relPath = options?.relPath;
+      // A local edit's bytes are not what any download read.
+      if (relPath) {
+        const rel = toCacheRelative(relPath);
+        if (rel === undefined) fileRecords.delete(key);
+        else dropRecord(rel);
+      } else {
+        fileRecords.delete(key);
+      }
       const sidecar = ensureSidecar();
       const markBulk = (overflow: boolean) => markBulkOn(sidecar, overflow);
       // Without generations a repeated mark leaves no trace.

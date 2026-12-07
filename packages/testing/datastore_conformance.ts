@@ -633,6 +633,19 @@ export interface SyncServiceRoundTripFixture {
    * (an emulator, or an S3-compatible store), so the comparison is skipped.
    */
   md5?: "content-digest" | "not-digest";
+  /**
+   * Overwrites the object at a bucket key with other bytes, leaving its index
+   * entry, as a writer racing a push or a lost index commit does.
+   */
+  replaceRemoteObject?: (
+    objectKey: string,
+    bytes: Uint8Array,
+  ) => void | Promise<void>;
+  /**
+   * A new service on `second.cacheDir`, as the next command on that machine
+   * opens one, to show what the cache persisted.
+   */
+  reconnectSecond?: () => DatastoreSyncService;
   /** Releases the backend and the cache directories. */
   cleanup: () => Promise<void>;
 }
@@ -1822,12 +1835,17 @@ async function treeState(dir: string): Promise<Map<string, string>> {
       }
       const path = join(dir, ...child.split("/"));
       const stat = await Deno.stat(path);
-      // Windows reports no inode, so a rewrite there shows only in mtime.
+      // Windows reports no inode or change time, so a rewrite there shows
+      // only in mtime; elsewhere ctime also catches an in-place rewrite.
+      const bytes = await Deno.readFile(path);
       state.set(
         child,
-        `${
-          digest("sha256", await Deno.readFile(path))
-        } ${stat.mtime?.getTime()} ${stat.ino ?? "-"}`,
+        [
+          digest("sha256", bytes),
+          stat.mtime?.getTime(),
+          stat.ino ?? "-",
+          stat.ctime?.getTime() ?? "-",
+        ].join(" "),
       );
     }
   };
@@ -2071,12 +2089,13 @@ function migrationReadCases(namespaced: boolean): RoundTripCase[] {
         );
         const read = migrationReadOf(fixture.second.service)!;
         const before = await treeState(fixture.second.cacheDir);
+        await remoteEntries(read, namespaced ? fixture.namespace : undefined);
         await read.localSyncState(nsOptions(fixture));
         for (const path of before.keys()) read.isInternalPath(path);
         assertEquals(
           await treeState(fixture.second.cacheDir),
           before,
-          "localSyncState() and isInternalPath() must not create, rewrite or remove a cache file",
+          "readRemoteIndex(), localSyncState() and isInternalPath() must not create, rewrite or remove a cache file",
         );
       },
     },
@@ -2106,6 +2125,119 @@ function migrationReadCases(namespaced: boolean): RoundTripCase[] {
           );
         }
         assertEquals(read.isInternalPath(relPath), false, "pushed data");
+      },
+    },
+    {
+      name: `remote-index-version-changes${suffix}`,
+      namespaced,
+      skip: skipBase,
+      run: async (fixture) => {
+        const pushed = await pushOne(fixture, "version");
+        assertChanged(
+          await fixture.second.service.pullChanged(nsOptions(fixture)),
+          "second pullChanged()",
+        );
+        const read = migrationReadOf(fixture.second.service)!;
+        const ns = namespaced ? fixture.namespace : undefined;
+        const before = (await remoteEntries(read, ns)).get(pushed.relPath)
+          ?.object?.version;
+        assertExists(before, "the pushed object has a version");
+        const readVersion = (await read.localSyncState(nsOptions(fixture)))
+          .fileRecord(pushed.relPath)?.readVersion;
+        // The same key rewritten with other bytes: its version must move.
+        await fixture.first.service.markDirty({
+          relPath: pushed.rel,
+          ...(ns === undefined ? {} : { namespace: ns }),
+        });
+        await writeLocal(
+          fixture.first.cacheDir,
+          pushed.rel,
+          sampleBytes("version-rewritten"),
+        );
+        assertChanged(
+          await fixture.first.service.pushChanged(nsOptions(fixture)),
+          "first pushChanged() of a rewrite",
+        );
+        const after = (await remoteEntries(read, ns)).get(pushed.relPath)
+          ?.object?.version;
+        assertExists(after, "the rewritten object has a version");
+        assertEquals(
+          after === before,
+          false,
+          "a rewrite must change the object's version (a generation, never a metageneration)",
+        );
+        if (readVersion !== undefined) {
+          assertEquals(
+            readVersion === after,
+            false,
+            "the version an older download read must no longer match",
+          );
+        }
+      },
+    },
+    {
+      name: `remote-index-reads-the-listing${suffix}`,
+      namespaced,
+      skip: (fixture) =>
+        skipBase(fixture) ??
+          (fixture.replaceRemoteObject
+            ? undefined
+            : "the fixture cannot replace an object"),
+      run: async (fixture) => {
+        const pushed = await pushOne(fixture, "listing");
+        const read = migrationReadOf(fixture.second.service)!;
+        const ns = namespaced ? fixture.namespace : undefined;
+        const before = (await remoteEntries(read, ns)).get(pushed.relPath);
+        assertExists(before?.object, "the pushed object is listed");
+        const other = new Uint8Array([...pushed.bytes, 0x01, 0x02]);
+        await fixture.replaceRemoteObject!(before.objectKey, other);
+        const after = (await remoteEntries(read, ns)).get(pushed.relPath);
+        assertExists(after?.object, "the replaced object is listed");
+        assertEquals(
+          after.object.size,
+          other.length,
+          "the object's size must come from the listing, not the index",
+        );
+        assertEquals(
+          after.object.version === before.object.version,
+          false,
+          "the object's version must come from the listing, not the index",
+        );
+        const wantsMd5 = fixture.md5 === "content-digest" ||
+          (fixture.md5 === undefined && after.object.md5 !== undefined);
+        if (wantsMd5) {
+          assertEquals(
+            after.object.md5,
+            digest("md5", other),
+            "the object's md5 must come from the listing, not the index",
+          );
+        }
+      },
+    },
+    {
+      name: `local-sync-state-persists${suffix}`,
+      namespaced,
+      skip: (fixture) =>
+        skipBase(fixture) ??
+          (fixture.reconnectSecond
+            ? undefined
+            : "the fixture cannot reconnect a service on the same cache"),
+      run: async (fixture) => {
+        const { relPath } = await pushOne(fixture, "persists");
+        assertChanged(
+          await fixture.second.service.pullChanged(nsOptions(fixture)),
+          "second pullChanged()",
+        );
+        const record = (await migrationReadOf(fixture.second.service)!
+          .localSyncState(nsOptions(fixture))).fileRecord(relPath);
+        assertExists(record, `a pulled file has a record: ${relPath}`);
+        const fresh = migrationReadOf(fixture.reconnectSecond!());
+        assertExists(fresh, "the reconnected service has the members");
+        assertEquals(
+          (await fresh.localSyncState(nsOptions(fixture))).fileRecord(relPath),
+          record,
+          "a new service on the same cache must read the same record",
+        );
       },
     },
     ...(namespaced

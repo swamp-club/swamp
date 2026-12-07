@@ -258,6 +258,10 @@ function inMemoryRemoteFactory(
       putRootKeyObject: (namespace, relPath, bytes) =>
         remote.putRootKeyObject(namespace, relPath, bytes),
       md5: "content-digest",
+      replaceRemoteObject: (objectKey, bytes) =>
+        remote.storeObject(objectKey, bytes),
+      reconnectSecond: () =>
+        remote.connect(secondCache, { instance: "second" }),
       cleanup: () => removeTempDir(dir),
     };
     return breakFixture ? breakFixture(fixture) : fixture;
@@ -274,6 +278,9 @@ function MIGRATION_READ_CASE_NAMES(namespaced: boolean): string[] {
     "local-sync-state-file-record",
     "local-sync-state-writes-nothing",
     "internal-paths",
+    "remote-index-version-changes",
+    "remote-index-reads-the-listing",
+    "local-sync-state-persists",
   ].map((name) => `${name}${suffix}`);
 }
 
@@ -1097,10 +1104,15 @@ const BROKEN_IMPLEMENTATIONS: BrokenImplementation[] = [
     bug:
       "a namespace's root-key entry reports the namespaced key, which holds no object",
     breakFixture: (fixture) =>
-      withRemoteIndex(fixture, "second", (entry) => ({
-        ...entry,
-        objectKey: `conformance-ns/${entry.relPath}`,
-      })),
+      withRemoteIndex(
+        fixture,
+        "second",
+        (entry) =>
+          entry.objectKey === entry.relPath
+            ? { ...entry, objectKey: `conformance-ns/${entry.relPath}` }
+            : entry,
+        true,
+      ),
   },
   {
     caseName: "remote-index-matches-push-monolith",
@@ -1298,6 +1310,76 @@ function migrationReadBreaks(namespaced: boolean): BrokenImplementation[] {
             service.isInternalPath!(relPath),
         });
       },
+    },
+    {
+      caseName: `remote-index-version-changes${suffix}`,
+      bug:
+        "the version is a constant, as a GCS metageneration is for every fresh object",
+      breakFixture: (fixture) => {
+        const listed = withRemoteIndex(
+          fixture,
+          "second",
+          (entry) =>
+            entry.object === undefined
+              ? entry
+              : { ...entry, object: { ...entry.object, version: "1" } },
+          namespaced,
+        );
+        const { service } = listed.second;
+        return {
+          ...listed,
+          second: {
+            ...listed.second,
+            service: {
+              ...service,
+              localSyncState: async (options) => {
+                const state = await service.localSyncState!(options);
+                if (!breaks(options)) return state;
+                return {
+                  ...state,
+                  fileRecord: (relPath: string) => {
+                    const record = state.fileRecord(relPath);
+                    return record && { ...record, readVersion: "1" };
+                  },
+                };
+              },
+            },
+          },
+        };
+      },
+    },
+    {
+      caseName: `remote-index-reads-the-listing${suffix}`,
+      bug: "the object's size is taken from the index entry, not the listing",
+      breakFixture: (fixture) =>
+        withRemoteIndex(
+          fixture,
+          "second",
+          (entry) =>
+            entry.object === undefined
+              ? entry
+              : { ...entry, object: { ...entry.object, size: entry.size } },
+          namespaced,
+        ),
+    },
+    {
+      caseName: `local-sync-state-persists${suffix}`,
+      bug: "the download records live only in the service that made them",
+      breakFixture: (fixture) => ({
+        ...fixture,
+        reconnectSecond: () => {
+          const service = fixture.reconnectSecond!();
+          return {
+            ...service,
+            localSyncState: async (options) => {
+              const state = await service.localSyncState!(options);
+              return breaks(options)
+                ? { ...state, fileRecord: () => undefined }
+                : state;
+            },
+          };
+        },
+      }),
     },
   ];
 }

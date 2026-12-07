@@ -297,13 +297,21 @@ export interface LocalSyncState {
   fileRecord(relPath: string): LocalFileRecord | undefined;
 }
 
-/** What the sync recorded when it last wrote or checked a cached file. */
+/**
+ * What the sync recorded when it last downloaded a cached file. A cached file
+ * is trusted against the listing only by identity, in this order: its
+ * `readVersion` equals the listed version; else the listed `md5` candidate
+ * equals the MD5 of its bytes; else it is fetched. `mtime` and `size` are
+ * never trust: they only qualify the record, which counts only while they
+ * equal the file's current stat. A local edit or a pull that removes the file
+ * drops its record.
+ */
 export interface LocalFileRecord {
   readonly mtime: string;
   readonly size: number;
   /** The version the download returned; absent for files older extensions wrote. */
   readonly readVersion?: string;
-  /** False when the record was seeded from size and mtime, never hashed. */
+  /** False when the record was seeded from size and mtime, never hashed: it vouches for nothing. */
   readonly sha256Verified: boolean;
 }
 
