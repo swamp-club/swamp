@@ -19,6 +19,7 @@
 
 import { assertEquals } from "@std/assert";
 import {
+  joinQueryArguments,
   printQueryFilter,
   printQueryTerm,
   printTagFilter,
@@ -91,4 +92,23 @@ Deno.test("printQueryFilter and printTagFilter: quote values that need it", () =
   assertEquals(printQueryFilter("uses:", "a b"), 'uses:"a b"');
   assertEquals(printTagFilter({ key: "a=b", value: "c d" }), 'tag:"a=b"="c d"');
   assertEquals(printTagFilter({ key: "team" }), "tag:team");
+});
+
+Deno.test("joinQueryArguments: a part holding whitespace stays one term", () => {
+  const text = joinQueryArguments(["deploy", "web tier", "tag:team=platform"]);
+  assertEquals(text, 'deploy "web tier" tag:team=platform');
+  assertEquals(splitQueryTokens(text, PREFIXES), [
+    { kind: "term", text: "deploy" },
+    { kind: "term", text: "web tier" },
+    { kind: "tag", filter: { key: "team", value: "platform" } },
+  ]);
+});
+
+Deno.test("joinQueryArguments: one part is the whole query, unchanged", () => {
+  assertEquals(joinQueryArguments(["deploy prod"]), "deploy prod");
+  assertEquals(
+    joinQueryArguments(['deploy "web tier"']),
+    'deploy "web tier"',
+  );
+  assertEquals(joinQueryArguments([]), "");
 });

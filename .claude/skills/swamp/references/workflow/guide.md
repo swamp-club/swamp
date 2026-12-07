@@ -124,6 +124,11 @@ search:
 | `uses:web-server`   | workflows whose steps name that behavior, nested workflow, or type |
 | `uses:@swamp/aws`   | a type or any type below it (`@swamp/aws/ec2`)                     |
 
+The query may span several arguments (`swamp workflow search deploy "web tier"`
+keeps the phrase). A single argument is the whole query, so
+`swamp workflow search "web tier"` is two words; write `'"web tier"'` for the
+phrase alone.
+
 `uses:` reads steps one level deep and skips a reference written as an
 expression; such a result has `dynamicReferences: true`, so check it with
 `swamp workflow get`. `type:` is plain text here. Results carry `tags`,

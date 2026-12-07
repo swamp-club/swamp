@@ -68,11 +68,8 @@ export interface WorkflowSearchInput {
   query?: string;
 }
 
-/**
- * workflowSearch returns every workflow, since the interactive picker widens
- * its query. Applying this to its own output changes nothing, so the remote
- * CLI may filter a reply serve already filtered.
- */
+// workflowSearch returns every workflow, since the interactive picker widens its query;
+// this is idempotent, since the remote CLI filters a reply serve already filtered
 export function filterWorkflowSearchItems(
   items: readonly WorkflowSearchItem[],
   queryText: string | undefined,

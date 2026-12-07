@@ -102,10 +102,7 @@ function tagFilterOf(rest: readonly TokenChar[]): TagFilter | undefined {
   return undefined;
 }
 
-/**
- * Never throws. A prefix the caller does not pass, or one with an empty value,
- * reads as free text; tag: is a filter only when the caller passes it.
- */
+/** Never throws. A prefix the caller does not pass, or one with an empty value, reads as free text. */
 export function splitQueryTokens(
   text: string,
   prefixes: readonly string[],
@@ -142,6 +139,15 @@ function needsQuote(text: string): boolean {
 
 function printValue(text: string): string {
   return needsQuote(text) ? quote(text) : text;
+}
+
+/**
+ * One part is the whole query, as typed in one shell argument. Of several, a
+ * part with whitespace lost the quotes that grouped it, so it is quoted again.
+ */
+export function joinQueryArguments(parts: readonly string[]): string {
+  if (parts.length === 1) return parts[0];
+  return parts.map((part) => /\s/.test(part) ? quote(part) : part).join(" ");
 }
 
 export function printQueryTerm(

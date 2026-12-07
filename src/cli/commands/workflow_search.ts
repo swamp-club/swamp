@@ -37,6 +37,7 @@ import {
   resolveRepoDir,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
+import { joinQueryArguments } from "../../domain/models/query_tokens.ts";
 import { createCurrentWorkspaceLookup } from "../../libswamp/workspace/current_workspace.ts";
 import type { WorkflowRepository } from "../../domain/workflows/repositories.ts";
 import {
@@ -69,9 +70,12 @@ function createWorkflowFetchPreview(
 
 export async function workflowSearchAction(
   options: AnyOptions,
-  query?: string,
+  ...queryParts: string[]
 ): Promise<void> {
   const ctx = createContext(options as GlobalOptions, ["workflow", "search"]);
+  const query = queryParts.length > 0
+    ? joinQueryArguments(queryParts)
+    : undefined;
 
   const server = resolveServeUrl(options.server as string | undefined);
   if (server) {
@@ -162,12 +166,12 @@ export const workflowSearchCommand = withRemoteOptions(
       "Every word must match; quote a phrase",
       'swamp workflow search deploy "web tier"',
     )
-    .example("Filter by tag", "swamp workflow search tag:team=platform")
+    .example("Filter by tag", "swamp workflow search deploy tag:team=platform")
     .example(
       "Workflows whose steps call a behavior, type or workflow",
       "swamp workflow search uses:@swamp/aws/ec2",
     )
-    .arguments("[query:string]")
+    .arguments("[...query:string]")
     .option(
       "--repo-dir <dir:string>",
       "Repository directory (env: SWAMP_REPO_DIR)",

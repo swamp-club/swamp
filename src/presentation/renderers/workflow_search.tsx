@@ -77,10 +77,7 @@ function workflowPickerLabel(item: WorkflowSearchItem): string {
   return `${item.name} ${item.id} ${item.description ?? ""}`;
 }
 
-/**
- * The picker's match: filters always hold, word matches come first, then fuzzy
- * matches over name, id and description, so a typo still finds its workflow.
- */
+// fuzzy matches follow word matches so a typo still finds its workflow
 export function matchWorkflowPickerItems(
   items: readonly WorkflowSearchItem[],
   queryText: string,
@@ -98,6 +95,13 @@ export function matchWorkflowPickerItems(
     { selector: workflowPickerLabel },
   ).find(query.terms.join(" ")).map((r) => r.item);
   return [...words, ...fuzzy];
+}
+
+function formatUses(item: WorkflowSearchItem): string {
+  const refs = item.references;
+  if (!refs) return "";
+  return [...refs.definitions, ...refs.types, ...refs.workflows].map(esc)
+    .join(", ");
 }
 
 function formatTags(tags: Readonly<Record<string, string>> | undefined) {
@@ -252,6 +256,12 @@ function renderWorkflowPreview(
         <Text key="tags" dimColor wrap="truncate-end">{`tags: ${tags}`}</Text>,
       );
     }
+    const uses = formatUses(item);
+    if (uses) {
+      lines.push(
+        <Text key="uses" dimColor wrap="truncate-end">{`uses: ${uses}`}</Text>,
+      );
+    }
     if (item.dynamicReferences) {
       lines.push(
         <Text key="dynamic" dimColor wrap="truncate-end">
@@ -291,6 +301,8 @@ function renderWorkflowScrollback(
     const lines = [`${esc(item.name)} (${item.jobCount} jobs)`];
     const tags = formatTags(item.tags);
     if (tags) lines.push(`${INDENT_2}tags: ${tags}`);
+    const uses = formatUses(item);
+    if (uses) lines.push(`${INDENT_2}uses: ${uses}`);
     if (item.dynamicReferences) {
       lines.push(`${INDENT_2}${DYNAMIC_REFERENCES_NOTE}`);
     }

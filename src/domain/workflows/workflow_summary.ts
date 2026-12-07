@@ -21,10 +21,9 @@ import { containsExpression } from "../expressions/expression_parser.ts";
 import type { BehaviorWorkspace } from "../models/behavior_summary.ts";
 import { ModelType } from "../models/model_type.ts";
 import { workflowStepTargets } from "./step_targets.ts";
-// type-only: the cross-workspace scan must not load workflow.ts
 import type { Workflow } from "./workflow.ts";
 
-/** What a workflow's steps name directly, one level deep, as written. */
+/** What a workflow's steps name directly, one level deep. */
 export interface WorkflowReferences {
   readonly definitions: readonly string[];
   /** normalized */
@@ -32,7 +31,7 @@ export interface WorkflowReferences {
   readonly workflows: readonly string[];
 }
 
-/** Never holds inputs, global arguments, expressions or step bodies. */
+/** Never holds inputs, global arguments or step bodies. */
 export interface WorkflowSummary {
   /** absent for a current repo that is not registered */
   readonly workspace?: BehaviorWorkspace;

@@ -92,7 +92,7 @@ Deno.test("createWorkflowSearchRenderer: json mode ignores interactive false", a
   assertEquals(JSON.parse(remote[0]).results[0].name, "deploy");
 });
 
-Deno.test("createWorkflowSearchRenderer: non-interactive log shows tags and run-time references", async () => {
+Deno.test("createWorkflowSearchRenderer: non-interactive log shows tags, what a workflow uses and run-time references", async () => {
   const renderer = createWorkflowSearchRenderer("log", undefined, {
     interactive: false,
   });
@@ -105,6 +105,11 @@ Deno.test("createWorkflowSearchRenderer: non-interactive log shows tags and run-
           {
             ...workflow("deploy"),
             tags: { env: "prod" },
+            references: {
+              definitions: ["web-server"],
+              types: ["@swamp/aws/ec2"],
+              workflows: ["notify"],
+            },
             dynamicReferences: true,
           },
           { ...workflow("other"), tags: { env: "dev" } },
@@ -113,7 +118,7 @@ Deno.test("createWorkflowSearchRenderer: non-interactive log shows tags and run-
     })
   );
   assertEquals(lines, [
-    "deploy (1 jobs)\n  tags: env=prod\n  uses references decided at run time",
+    "deploy (1 jobs)\n  tags: env=prod\n  uses: web-server, @swamp/aws/ec2, notify\n  uses references decided at run time",
     "",
     "workflows: 1",
   ]);
@@ -159,7 +164,7 @@ Deno.test("matchWorkflowPickerItems: filters hold for fuzzy matches too", () => 
 Deno.test("matchWorkflowPickerItems: re-parses the query on each keystroke", () => {
   const typed = "uses:web-server";
   const seen = [...typed].map((_, i) => picked(typed.slice(0, i + 1)));
-  // "uses:" with no value is still free text, so nothing narrows until a value follows
+  // "uses:" with no value is a search term, not a filter
   assertEquals(seen[4], picked("uses:"));
   assertEquals(seen[5], []);
   assertEquals(seen[seen.length - 1], ["deploy-web"]);
