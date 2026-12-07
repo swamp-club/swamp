@@ -84,7 +84,10 @@ Deno.test("BehaviorSearchResults: groups rows under each workspace with its fold
       { workspace: "billing", brokenFiles: 0, matched: 1 },
     ],
   }));
-  assertStringIncludes(html, "2 behaviors in 2 workspaces");
+  assertStringIncludes(
+    html,
+    "2 behaviors in 2 workspaces for <code>s3</code>",
+  );
   assertStringIncludes(html, 'aria-label="Workspace misty-heron"');
   assertStringIncludes(html, "/ws/misty-heron");
   assertStringIncludes(html, "nightly-backup");
@@ -189,6 +192,10 @@ Deno.test("BehaviorSearchResults: says so when nothing matches", () => {
   assertStringIncludes(html, "No behaviors match");
   assertStringIncludes(html, "<code>s3</code>");
   assertStringIncludes(html, "0 behaviors in 0 workspaces");
+  assertEquals(
+    render(reply({ query: "" })).includes("workspaces for"),
+    false,
+  );
 });
 
 // Static rendering runs no effects, so the client is never called.

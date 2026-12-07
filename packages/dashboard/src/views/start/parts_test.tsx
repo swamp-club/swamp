@@ -111,7 +111,7 @@ Deno.test("LaunchFailureNote: renders nothing without a failure", () => {
 
 Deno.test("WorkspaceTabs: two tabs, the chosen one selected and focusable, each naming its panel", () => {
   const html = renderToStaticMarkup(
-    <WorkspaceTabs tab="behaviors" onChange={() => {}} />,
+    <WorkspaceTabs tab="behaviors" onChange={() => {}} searchMounted />,
   );
   assertStringIncludes(html, 'role="tablist"');
   assertStringIncludes(
@@ -124,4 +124,16 @@ Deno.test("WorkspaceTabs: two tabs, the chosen one selected and focusable, each 
   );
   assertStringIncludes(html, ">Workspaces</button>");
   assertStringIncludes(html, ">Search behaviors</button>");
+});
+
+Deno.test("WorkspaceTabs: the search tab names no panel before the panel first mounts", () => {
+  const html = renderToStaticMarkup(
+    <WorkspaceTabs
+      tab="workspaces"
+      onChange={() => {}}
+      searchMounted={false}
+    />,
+  );
+  assertStringIncludes(html, 'aria-controls="start-panel-workspaces"');
+  assertEquals(html.includes('aria-controls="start-panel-behaviors"'), false);
 });

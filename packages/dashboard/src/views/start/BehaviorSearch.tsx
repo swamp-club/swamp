@@ -64,6 +64,13 @@ export function BehaviorSearchResults(
     <div className="start-search-results">
       <p className="start-search-count" role="status">
         {resultCountLine(reply)}
+        {reply.query
+          ? (
+            <>
+              {" "}for <code>{reply.query}</code>
+            </>
+          )
+          : null}
       </p>
       {groups.length === 0 && (
         <p className="start-search-empty">
@@ -205,6 +212,7 @@ export function BehaviorSearchPanel(
       if (latest.isLatest(token)) setReply(next);
     } catch (err) {
       if (latest.isLatest(token) && !isCancelledSearch(err)) {
+        setReply(null);
         setError(errorMessage(err, "Couldn't search your workspaces."));
       }
     } finally {

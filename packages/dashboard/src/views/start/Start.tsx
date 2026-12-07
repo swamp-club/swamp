@@ -1741,7 +1741,13 @@ function WorkspaceScreen({ status, client, onStatus }: ScreenProps) {
             backSlot={pastBackSlot}
           />
         )}
-        tabs={tabsShown && <WorkspaceTabs tab={tab} onChange={chooseTab} />}
+        tabs={tabsShown && (
+          <WorkspaceTabs
+            tab={tab}
+            onChange={chooseTab}
+            searchMounted={searchSeen}
+          />
+        )}
         workspaces={!pastOpen && list !== null && (
           <form
             ref={formRef}

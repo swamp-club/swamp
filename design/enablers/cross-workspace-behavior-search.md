@@ -571,10 +571,10 @@ version has rebuilt.
 2. `BehaviorIndex`, with its FTS5 table, behind the same port.
 3. The start page's
    [Search behaviors](../surfaces/start.md#search-behaviors) tab searches
-   through `start.behaviors.search` on the start socket. It is one user on their own machine searching their own registry,
-   the same trust as `--all-workspaces`, so it checks no per-workspace access
-   rules. Only `swamp start` serves it; see
-   [swamp start](../surfaces/start.md#security).
+   through `start.behaviors.search` on the start socket. It is one user on
+   their own machine searching their own registry, the same trust as
+   `--all-workspaces`, so it checks no per-workspace access rules. Only
+   `swamp start` serves it; see [swamp start](../surfaces/start.md#security).
 4. A host-level `behavior.search` for serve and MCP. It checks each
    workspace's access rules before returning that workspace's results. This
    needs its own pass with [access control](./access-control.md). This doc does

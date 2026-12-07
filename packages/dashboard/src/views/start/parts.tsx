@@ -122,9 +122,11 @@ export const workspacePanelId = (tab: WorkspaceTab) => `start-panel-${tab}`;
 
 /** The workspace list and behavior search, side by side over one card. */
 export function WorkspaceTabs(
-  { tab, onChange }: {
+  { tab, onChange, searchMounted }: {
     tab: WorkspaceTab;
     onChange: (tab: WorkspaceTab) => void;
+    /** The search panel mounts on its first visit; until then nothing to name. */
+    searchMounted: boolean;
   },
 ) {
   return (
@@ -136,7 +138,9 @@ export function WorkspaceTabs(
           role="tab"
           id={workspaceTabId(key)}
           aria-selected={tab === key}
-          aria-controls={workspacePanelId(key)}
+          aria-controls={key === "behaviors" && !searchMounted
+            ? undefined
+            : workspacePanelId(key)}
           tabIndex={tab === key ? 0 : -1}
           className={`start-tab${tab === key ? " start-tab-active" : ""}`}
           onClick={() => onChange(key)}
