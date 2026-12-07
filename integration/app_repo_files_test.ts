@@ -132,7 +132,7 @@ Deno.test("file.list: lists matches of the patterns sent, never an excluded file
       .map((f) => f.path);
     assertEquals(files.includes("theme/a.css"), true);
     assertEquals(
-      files.some((p) => p === ".env" || p.startsWith(".swamp/")),
+      files.some((p) => p === ".env" || p.startsWith(".swamp")),
       false,
     );
   });

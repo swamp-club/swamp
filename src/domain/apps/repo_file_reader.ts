@@ -89,11 +89,7 @@ function isNotFound(error: unknown): boolean {
     error instanceof Deno.errors.NotADirectory;
 }
 
-/**
- * Where a checked repo path really is, or why it is never served: the
- * resolved target must stay inside the repo and pass the exclusions itself,
- * so a symlink never reaches out or into .git.
- */
+/** the resolved target is checked again, so a symlink never reaches out or into .git */
 async function resolveInside(
   rootReal: string,
   path: string,
@@ -143,8 +139,8 @@ async function readCapped(
   file: Deno.FsFile,
   size: number,
 ): Promise<Uint8Array<ArrayBuffer>> {
-  // one byte past the cap, so a file that grew since the stat is still refused
-  const buffer = new Uint8Array(Math.min(size, FILE_READ_MAX_BYTES) + 1);
+  // one byte past the stated size, so a file that grew since the stat is seen
+  const buffer = new Uint8Array(size + 1);
   let filled = 0;
   while (filled < buffer.length) {
     const read = await file.read(buffer.subarray(filled));
@@ -161,7 +157,6 @@ function tooLarge(path: string, size: number): RepoFileError {
   );
 }
 
-/** Reads one repository file a caller may see, as text or bytes. */
 export async function readRepoFile(
   repoDir: string,
   input: RepoFileReadInput,
@@ -169,6 +164,7 @@ export async function readRepoFile(
   const path = checkedPath(input.path);
   const encoding = input.encoding ?? "text";
   const rootReal = await Deno.realPath(repoDir);
+  const target = join(rootReal, ...path.split("/"));
   const { real } = await resolveInside(rootReal, path);
   // stat before opening: opening a FIFO would block until a writer came
   const before = await Deno.stat(real);
@@ -178,18 +174,20 @@ export async function readRepoFile(
   if (before.size > FILE_READ_MAX_BYTES) throw tooLarge(path, before.size);
   using file = await Deno.open(real, { read: true });
   const opened = await file.stat();
-  if (
-    !opened.isFile ||
-    (before.ino !== null && opened.ino !== null &&
-      (before.ino !== opened.ino || before.dev !== opened.dev))
-  ) {
-    throw new RepoFileError(
+  const changed = () =>
+    new RepoFileError(
       "file_refused",
       `${path} changed while it was being read.`,
     );
-  }
+  // a folder swapped for a symlink after the first resolve resolves elsewhere now
+  if (
+    !opened.isFile || (await Deno.realPath(target)) !== real ||
+    (before.ino !== null && opened.ino !== null &&
+      (before.ino !== opened.ino || before.dev !== opened.dev))
+  ) throw changed();
+  if (opened.size > FILE_READ_MAX_BYTES) throw tooLarge(path, opened.size);
   const bytes = await readCapped(file, opened.size);
-  if (bytes.length > FILE_READ_MAX_BYTES) throw tooLarge(path, bytes.length);
+  if (bytes.length > opened.size) throw changed();
   const digest = await sha256Hex(bytes);
   const base = {
     path,
@@ -259,9 +257,8 @@ function startFolders(patterns: readonly string[]): string[] {
 }
 
 /**
- * Lists the files the patterns match, sorted, without walking into an
- * excluded or symlinked folder; a symlinked file is listed only when its
- * target could be read.
+ * Never walks into an excluded or symlinked folder; a symlinked file is listed
+ * only when its target is inside the repo and not excluded.
  */
 export async function listRepoFiles(
   repoDir: string,
@@ -279,11 +276,18 @@ export async function listRepoFiles(
     const dir = pending.pop()!;
     if (!(await isRealFolder(rootReal, dir))) continue;
     const entries: Deno.DirEntry[] = [];
+    // stops at the visit cap while reading, so a huge folder is never held whole
     for await (
       const entry of Deno.readDir(
         dir === "" ? rootReal : join(rootReal, ...dir.split("/")),
       )
-    ) entries.push(entry);
+    ) {
+      if (visited + entries.length >= FILE_LIST_MAX_VISITED) {
+        truncated = true;
+        break;
+      }
+      entries.push(entry);
+    }
     // sorted, so where a cap cuts the walk does not depend on the filesystem
     entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
     const subfolders: string[] = [];

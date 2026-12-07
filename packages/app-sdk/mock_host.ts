@@ -368,7 +368,7 @@ export function createMockHost(options: MockHostOptions = {}): {
       // the payload serve gets is the one the broker rewrites to
       const sent = decideFileRequest(app.files ?? [], type, payload);
       if (!sent.allowed) return;
-      answerFile(files, type, sent.payload).then(
+      void answerFile(files, type, sent.payload).then(
         (answer) =>
           "error" in answer
             ? reply({ type: "error", id, error: answer.error })

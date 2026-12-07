@@ -309,7 +309,8 @@ files:
   the patterns and sends serve only that path, so serve reads what was
   authorized. `file.list` names some of the app's own patterns, or all of them
   when it names none.
-- Never served, whatever the patterns say: any `.git` or `.swamp` segment, the
+- Never served, whatever the patterns say: any `.git` segment, any segment
+  starting `.swamp` (so `.swamp.yaml`, which can hold a datastore token), the
   repo root's `vaults/`, and secret-looking names in any segment (`.env`,
   `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*` and the other SSH
   keys, `.npmrc`, `.netrc`, `.pgpass`). Names are compared without case, since
@@ -332,8 +333,9 @@ files:
   a match answers `unchanged` with no content, which is how an app polls. There
   is no change feed. A listing returns path, size and mtime, sorted, and stops
   with `truncated` at 5,000 files or 50,000 entries looked at. It never walks
-  into an excluded or symlinked folder, and lists a symlinked file only when it
-  could be read. One connection has at most 8 file requests in flight.
+  into an excluded or symlinked folder, and lists a symlinked file only when its
+  target is inside the repo and not excluded. One connection has at most 8 file
+  requests in flight.
 - Serve needs `read` on `access:swamp/repo-files`. Behavior and workflow grants
   do not cover it, because a raw file would get round a deny on one behavior.
   An admin has it through `access:*`, and so does anyone granted `read` on

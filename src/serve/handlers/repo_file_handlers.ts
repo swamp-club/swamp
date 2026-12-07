@@ -41,7 +41,7 @@ export const REPO_FILES_RESOURCE: AccessResource = {
   fields: {},
 };
 
-// each read may hold the cap in memory, so one connection gets a few at once
+// a read may hold the cap in memory, so one connection gets a few at once
 const readsInFlight = new WeakMap<WebSocket, number>();
 
 async function withReadSlot(
@@ -55,7 +55,7 @@ async function withReadSlot(
       socket,
       requestId,
       "too_many_requests",
-      `At most ${FILE_READS_IN_FLIGHT} file reads may be in flight on one connection.`,
+      `At most ${FILE_READS_IN_FLIGHT} file requests may be in flight on one connection.`,
     );
     return;
   }

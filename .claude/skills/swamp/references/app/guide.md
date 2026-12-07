@@ -183,9 +183,10 @@ const { files, truncated } = useRepoFiles(["theme/**"]); // path, size, mtime
 
 - `*` and `?` stay in one segment, `**` spans folders. Changing a pattern sends
   the app back for review.
-- Always refused: `.git`, `.swamp`, root `vaults/`, `.env*`, keys and
-  certificates, paths leaving the repo, and symlinks that point out or into
-  `.git`. The list is a floor: never write a pattern that covers a secret.
+- Always refused: `.git`, `.swamp*` (including `.swamp.yaml`), root `vaults/`,
+  `.env*`, keys and certificates, paths leaving the repo, and symlinks that
+  point out or into `.git`. The list is a floor: never write a pattern that
+  covers a secret.
 - 2 MiB per read; text must be UTF-8, else read `as: "bytes"`. Load a font with
   `new FontFace(name, bytes)` (the CSP blocks font URLs outside the app).
 - Poll with `useRepoFile(path, { pollMs: 5000 })`: it sends the last `digest` as

@@ -219,3 +219,34 @@ Deno.test("decideFileRequest: a listing names only the app's own patterns, all o
   );
   assertEquals(decideFileRequest([], "file.list", {}).allowed, false);
 });
+
+Deno.test("matchesPattern: a segment of many wildcards matches in linear time", () => {
+  const pattern = "*?".repeat(100);
+  const name = "repo_file_reader_property_test_long.ts";
+  // a backtracking regex would not return here for hours
+  assert(!matchesPattern(name, pattern));
+  assert(matchesPattern("x".repeat(100), pattern));
+  assert(!matchesPattern("a".repeat(40) + "c", "*a*a*a*a*a*a*a*a*a*a*b"));
+});
+
+Deno.test("matchesPattern: stars and question marks match like a shell glob", () => {
+  assert(matchesPattern("abc.md", "a*c.md"));
+  assert(matchesPattern("ac.md", "a*c.md"));
+  assert(!matchesPattern("abd.md", "a*c.md"));
+  assert(matchesPattern("a.b.c", "*.*.*"));
+  assert(!matchesPattern("a.b", "*.*.*"));
+  assert(matchesPattern("x", "*"));
+  assert(!matchesPattern("xy", "?"));
+});
+
+Deno.test("excludedReason: .swamp.yaml and other .swamp names are never served", () => {
+  for (
+    const path of [
+      ".swamp.yaml",
+      ".swamp-sources.yaml",
+      "app/.swamp-platform/x",
+    ]
+  ) {
+    assert(excludedReason(path) !== null, path);
+  }
+});

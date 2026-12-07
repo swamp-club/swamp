@@ -31,7 +31,7 @@ export const FILE_LIST_MAX_VISITED = 50_000;
 export const FILES_MAX_PATTERNS = 50;
 export const FILE_PATTERN_MAX_LENGTH = 200;
 export const FILE_PATH_MAX_LENGTH = 1024;
-/** Reads one connection may have in flight; each holds up to the cap in memory. */
+/** File requests one connection may have in flight; a read holds up to the cap in memory. */
 export const FILE_READS_IN_FLIGHT = 8;
 
 export type RepoPathCheck =
@@ -102,8 +102,9 @@ const SECRET_NAMES: readonly RegExp[] = [
  */
 export function excludedReason(path: string): string | null {
   const segments = path.toLowerCase().split("/");
-  if (segments.some((s) => s === ".git" || s === ".swamp")) {
-    return "Files under .git and .swamp are never served.";
+  // .swamp.yaml can hold a datastore token typed in directly
+  if (segments.some((s) => s === ".git" || s.startsWith(".swamp"))) {
+    return "Files under .git, and .swamp files and folders, are never served.";
   }
   if (segments[0] === "vaults") {
     return "Files under vaults/ are never served.";
@@ -155,21 +156,36 @@ export function patternProblem(pattern: unknown): string | null {
   return null;
 }
 
-function segmentRegExp(segment: string): RegExp {
-  let source = "";
-  for (const char of segment) {
-    if (char === "*") source += "[^/]*";
-    else if (char === "?") source += "[^/]";
-    else source += char.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+// two pointers with the last star saved, so a crafted pattern costs at most
+// its length times the name's, never a backtracking regex's exponential time
+function matchesSegment(name: string, glob: string): boolean {
+  let n = 0;
+  let g = 0;
+  let star = -1;
+  let resume = 0;
+  while (n < name.length) {
+    if (g < glob.length && (glob[g] === "?" || glob[g] === name[n])) {
+      n++;
+      g++;
+    } else if (g < glob.length && glob[g] === "*") {
+      star = g++;
+      resume = n;
+    } else if (star !== -1) {
+      g = star + 1;
+      n = ++resume;
+    } else {
+      return false;
+    }
   }
-  return new RegExp(`^${source}$`);
+  while (g < glob.length && glob[g] === "*") g++;
+  return g === glob.length;
 }
 
 /** `*` and `?` stay within a segment; `**` spans any number of them, none included. */
 export function matchesPattern(path: string, pattern: string): boolean {
   const parts = path.split("/");
   const globs = pattern.split("/");
-  const compiled = globs.map((g) => g === "**" ? null : segmentRegExp(g));
+
   // memoised over (glob, part) so repeated ** stays polynomial
   const memo = new Map<number, boolean>();
   const match = (gi: number, pi: number): boolean => {
@@ -179,10 +195,10 @@ export function matchesPattern(path: string, pattern: string): boolean {
     let result: boolean;
     if (gi === globs.length) {
       result = pi === parts.length;
-    } else if (compiled[gi] === null) {
+    } else if (globs[gi] === "**") {
       result = match(gi + 1, pi) || (pi < parts.length && match(gi, pi + 1));
     } else {
-      result = pi < parts.length && compiled[gi]!.test(parts[pi]) &&
+      result = pi < parts.length && matchesSegment(parts[pi], globs[gi]) &&
         match(gi + 1, pi + 1);
     }
     memo.set(key, result);
@@ -206,7 +222,7 @@ export function patternReachesBelow(dir: string, pattern: string): boolean {
   for (let i = 0; i < parts.length; i++) {
     if (i >= globs.length - 1) return globs[i] === "**";
     if (globs[i] === "**") return true;
-    if (!segmentRegExp(globs[i]).test(parts[i])) return false;
+    if (!matchesSegment(parts[i], globs[i])) return false;
   }
   return true;
 }

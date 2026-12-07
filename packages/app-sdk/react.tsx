@@ -357,7 +357,12 @@ export function useRepoFile(
   const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
-    if (path === null || !connected) return;
+    if (path === null) {
+      setFile(null);
+      setLoading(false);
+      return;
+    }
+    if (!connected) return;
     let current = true;
     let digest: string | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
