@@ -110,6 +110,7 @@ export const CAPABILITY_PLATFORM: Readonly<
   "federation:read": { major: 1, minor: 6 },
   "microphone": { major: 1, minor: 7 },
   "files:read": { major: 1, minor: 8 },
+  "clipboard:write": { major: 1, minor: 9 },
 };
 
 function covers(

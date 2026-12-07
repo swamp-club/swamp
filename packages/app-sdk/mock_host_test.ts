@@ -41,6 +41,13 @@ appBridgeConformanceSuite({
       app: { capabilities: grant.capabilities, run: grant.run },
       audio: {},
     }).port,
+  startClipboard: (grant, { personAction }) => {
+    const host = createMockHost({
+      app: { capabilities: grant.capabilities, run: grant.run },
+      clipboard: { personAction },
+    });
+    return { port: host.port, copied: () => host.copied };
+  },
 });
 
 Deno.test("connectApp: a SwampClient runs over the mock host", async () => {
@@ -220,4 +227,10 @@ Deno.test("createMockHost: files lists only matches of the app's patterns", asyn
   assertEquals(all.truncated, false);
   const docs = await listRepoFiles(client, { patterns: ["docs/*.md"] });
   assertEquals(docs.files.map((f) => f.path), ["docs/a.md"]);
+});
+
+Deno.test("createMockHost: without clipboard it plays a dashboard that cannot copy", async () => {
+  const host = createMockHost({ app: { capabilities: ["clipboard:write"] } });
+  const { session } = await connectApp({}, host.port);
+  assertEquals(session.features, []);
 });

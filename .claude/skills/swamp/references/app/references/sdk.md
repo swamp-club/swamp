@@ -10,11 +10,11 @@
 
 ## Imports
 
-| Specifier                   | Holds                                                                                                                                                                                     |
-| --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `@swamp-club/app-sdk/react` | `SwampAppProvider`, `useSwamp`, `useRequest`, `useWorkflowRun`, `useMethodRun`, `useDataChanges`, `useAudioRecorder`, `useHealth`, `useTheme`, and their result types (`UseWorkflowRun`…) |
-| `@swamp-club/app-sdk`       | every protocol type (`DataRecord`, `WorkflowRunSearchItem`…), `createMockHost`, `connectApp`, `runClock`, `runReducer`, `methodRunReducer`, `SwampClientError`                            |
-| `@swamp-club/ui`            | the shadcn kit (`Button`, `Card`, `Table`, `Tabs`, `Dialog`, `Select`, `Sidebar`…), `Toaster` and `toast` (platform `"1.3"`), `cn`, `useIsMobile`                                         |
+| Specifier                   | Holds                                                                                                                                                                                                    |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@swamp-club/app-sdk/react` | `SwampAppProvider`, `useSwamp`, `useRequest`, `useWorkflowRun`, `useMethodRun`, `useDataChanges`, `useAudioRecorder`, `useCopyText`, `useHealth`, `useTheme`, and their result types (`UseWorkflowRun`…) |
+| `@swamp-club/app-sdk`       | every protocol type (`DataRecord`, `WorkflowRunSearchItem`…), `createMockHost`, `connectApp`, `runClock`, `runReducer`, `methodRunReducer`, `SwampClientError`                                           |
+| `@swamp-club/ui`            | the shadcn kit (`Button`, `Card`, `Table`, `Tabs`, `Dialog`, `Select`, `Sidebar`…), `Toaster` and `toast` (platform `"1.3"`), `cn`, `useIsMobile`                                                        |
 
 Types resolve from `.swamp-platform/` through the scaffold's `tsconfig.json`
 paths; run `bunx tsc --noEmit` to type-check. Import platform types with
@@ -100,6 +100,19 @@ has been delivered. `start()` rejects with an `AudioRecordError` (`status`:
 `new AudioRecorder(channel)` does the same. `blobToBase64(blob)` and
 `base64ToBlob(text, mimeType)` (from `@swamp-club/app-sdk`) carry clips through
 method inputs and data.
+
+```ts
+useCopyText({ resetMs }); // { supported, status, error, copy(text) } — platform "1.9"
+```
+
+The dashboard copies for the app; needs `clipboard:write`. Call `copy(text)`
+from a click or key handler: it posts before its first await, and the host
+refuses a copy no click or key press in the app came just before (`no_action`).
+It resolves `true` when copied, or `false` with `error` a `ClipboardWriteError`
+whose `code` is `denied`, `no_action`, `too_large` (over 1,048,576 characters),
+`unsupported` or `failed`. `status` is `idle`, `copied` (for `resetMs`, 2000 by
+default) or `error`. Outside React, `copyText(channel, text)` (from
+`@swamp-club/app-sdk`) resolves or rejects the same way.
 
 ```ts
 useRepoFile(path, { as?, pollMs? }); // { file, loading, error, refetch }, needs files:read
@@ -219,6 +232,13 @@ For `data.subscribe`, each entry is a page
 recording: an app with `microphone` gets `bytes` back on stop, and `outcome`
 (`denied`, `unsupported`, `error`) fails every recording instead. Without
 `audio` it plays a dashboard that cannot record.
+
+`clipboard: { personAction?, outcome? }` makes the mock host offer copying with
+the dashboard's rules, and `host.copied` lists what it copied.
+`personAction:
+false` refuses every copy as `no_action`; `outcome: "failed"`
+plays a browser that refuses the write. Without `clipboard` it plays a dashboard
+that cannot copy.
 
 Render tests of kit components are not supported (the kit is types only under
 `bun test`); test logic modules and reducers (`runReducer`, `methodRunReducer`)

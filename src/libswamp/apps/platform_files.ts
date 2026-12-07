@@ -40,6 +40,7 @@ export const SDK_FILES: Readonly<Record<string, readonly string[]>> = {
     "bridge.ts",
     "bridge_transport.ts",
     "capabilities.ts",
+    "clipboard.ts",
     "connect.ts",
     "data_changes.ts",
     "headers.ts",

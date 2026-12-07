@@ -69,6 +69,11 @@ export {
   type BridgeFeature,
   type BridgeFrame,
   type BridgePort,
+  CLIPBOARD_MAX_CHARS,
+  CLIPBOARD_WRITE_FEATURE,
+  type ClipboardWrite,
+  type ClipboardWriteOutcome,
+  type ClipboardWriteResult,
   type HostMessage,
   isAppMessage,
 } from "./bridge.ts";
@@ -83,6 +88,14 @@ export {
   recordAudio,
   type RecordedAudio,
 } from "./audio.ts";
+export {
+  CLIPBOARD_CAPABILITY,
+  type ClipboardChannel,
+  type ClipboardDecision,
+  ClipboardWriteError,
+  copyText,
+  decideClipboardWrite,
+} from "./clipboard.ts";
 export {
   type BridgeListeners,
   type BridgeSession,
@@ -117,6 +130,7 @@ export {
 export {
   createMockHost,
   type MockAudio,
+  type MockClipboard,
   type MockFiles,
   type MockHostOptions,
   type MockStreamEvent,

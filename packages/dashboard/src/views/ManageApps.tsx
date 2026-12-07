@@ -107,6 +107,12 @@ export function AppRow(
           versions with the same capabilities.
         </p>
       )}
+      {needsApproval && app.capabilities.includes("clipboard:write") && (
+        <p className="app-warning">
+          It can put text it chooses on the clipboard when someone clicks or
+          types in it; what it copies may differ from what it shows.
+        </p>
+      )}
       {needsApproval && app.capabilities.includes("files:read") && (
         <p className="app-warning">
           It can read every repository file its files: patterns match, apart

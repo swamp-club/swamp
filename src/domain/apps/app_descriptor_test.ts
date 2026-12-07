@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertThrows } from "@std/assert";
+import { assertEquals, assertNotEquals, assertThrows } from "@std/assert";
 import { UserError } from "../errors.ts";
 import {
   appCollective,
@@ -404,4 +404,22 @@ Deno.test("capabilityKey: a changed pattern sends the app back for review; reord
   assertEquals(key(["a/**", "b/*"]), key(["b/*", "a/**"]));
   assertEquals(key(["a/**"]) === key(["a/**", "b/*"]), false);
   assertEquals(key(["a/**"]) === key(["a/*"]), false);
+});
+
+Deno.test("parseAppDescriptor: accepts the clipboard:write capability", () => {
+  const descriptor = parseAppDescriptor(
+    VALID.replace("[runs:read]", "[runs:read, clipboard:write]"),
+    "app.yaml",
+  );
+  assertEquals(descriptor.capabilities, ["runs:read", "clipboard:write"]);
+});
+
+Deno.test("capabilityKey: asking for clipboard:write sends an approved app back for review", () => {
+  assertNotEquals(
+    capabilityKey({ capabilities: ["runs:read"], run: [] }, "local"),
+    capabilityKey(
+      { capabilities: ["runs:read", "clipboard:write"], run: [] },
+      "local",
+    ),
+  );
 });

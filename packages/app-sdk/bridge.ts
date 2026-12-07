@@ -76,7 +76,8 @@ export type HostMessage =
   | { readonly kind: "visibility"; readonly visible: boolean }
   | { readonly kind: "path"; readonly path: string }
   | AudioRecordState
-  | AudioRecordResult;
+  | AudioRecordResult
+  | ClipboardWriteResult;
 
 export type AppMessage =
   | { readonly kind: "frame"; readonly frame: BridgeFrame }
@@ -84,12 +85,43 @@ export type AppMessage =
   | { readonly kind: "health-unsubscribe" }
   | { readonly kind: "navigate"; readonly path: string }
   | AudioRecordStart
-  | { readonly kind: "audio-record-stop"; readonly id: string };
+  | { readonly kind: "audio-record-stop"; readonly id: string }
+  | ClipboardWrite;
 
 /** The host records from the microphone for an app granted `microphone`. */
 export const AUDIO_RECORD_FEATURE = "audio-record";
 
-export type BridgeFeature = typeof AUDIO_RECORD_FEATURE;
+/** The host writes text to the clipboard for an app granted `clipboard:write`. */
+export const CLIPBOARD_WRITE_FEATURE = "clipboard-write";
+
+export type BridgeFeature =
+  | typeof AUDIO_RECORD_FEATURE
+  | typeof CLIPBOARD_WRITE_FEATURE;
+
+/** The most text one copy may carry, in UTF-16 code units. */
+export const CLIPBOARD_MAX_CHARS = 1024 * 1024;
+
+export interface ClipboardWrite {
+  readonly kind: "clipboard-write";
+  readonly id: string;
+  readonly text: string;
+}
+
+/** `no_action` means no click or key press in the app came just before the copy. */
+export type ClipboardWriteOutcome =
+  | "copied"
+  | "denied"
+  | "no_action"
+  | "too_large"
+  | "unsupported"
+  | "failed";
+
+export interface ClipboardWriteResult {
+  readonly kind: "clipboard-write-result";
+  readonly id: string;
+  readonly outcome: ClipboardWriteOutcome;
+  readonly reason?: string;
+}
 
 /** The host's ceilings on one recording; an app may ask for less time, never more. */
 export const AUDIO_MAX_SECONDS = 300;
@@ -154,6 +186,11 @@ export function isAppMessage(value: unknown): value is AppMessage {
   if (kind === "health-subscribe" || kind === "health-unsubscribe") return true;
   if (kind === "navigate") {
     return typeof (value as { path?: unknown }).path === "string";
+  }
+  if (kind === "clipboard-write") {
+    // length is the broker's call, so an oversized copy is answered, not dropped
+    const { id, text } = value as { id?: unknown; text?: unknown };
+    return isMessageId(id) && typeof text === "string";
   }
   if (kind === "audio-record-stop") {
     return isMessageId((value as { id?: unknown }).id);

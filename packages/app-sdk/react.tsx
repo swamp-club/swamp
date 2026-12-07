@@ -57,7 +57,14 @@ import {
   type AudioRecordState,
   type AudioRecordStatus,
   type BridgePort,
+  CLIPBOARD_WRITE_FEATURE,
+  type ClipboardWriteResult,
 } from "./bridge.ts";
+import {
+  type ClipboardChannel,
+  ClipboardWriteError,
+  copyText,
+} from "./clipboard.ts";
 import {
   type AudioChannel,
   AudioRecorder,
@@ -91,6 +98,8 @@ interface SwampAppValue {
   subscribeHealth(): () => void;
   /** Recording through the dashboard, for an app granted `microphone`. */
   readonly audio: AudioChannel;
+  /** Copying through the dashboard, for an app granted `clipboard:write`. */
+  readonly clipboard: ClipboardChannel;
 }
 
 /** A request whose payload serve treats as optional may leave it out. */
@@ -135,6 +144,7 @@ export function SwampAppProvider(
       transport: BridgeTransport;
       app: AppInfo;
       recordsAudio: boolean;
+      copiesText: boolean;
     } | null
   >(null);
   const [error, setError] = useState<string | null>(null);
@@ -146,6 +156,9 @@ export function SwampAppProvider(
   const subscribers = useRef(0);
   const audioListeners = useRef(
     new Set<(message: AudioRecordState | AudioRecordResult) => void>(),
+  );
+  const clipboardListeners = useRef(
+    new Set<(message: ClipboardWriteResult) => void>(),
   );
 
   useEffect(() => {
@@ -162,6 +175,11 @@ export function SwampAppProvider(
       onAudio: (message) => {
         for (const listener of [...audioListeners.current]) listener(message);
       },
+      onClipboard: (message) => {
+        for (const listener of [...clipboardListeners.current]) {
+          listener(message);
+        }
+      },
     }, port).then(({ client, session, transport }) => {
       if (!active) return;
       applyTheme(session.theme);
@@ -173,6 +191,7 @@ export function SwampAppProvider(
         transport,
         app: session.app,
         recordsAudio: session.features.includes(AUDIO_RECORD_FEATURE),
+        copiesText: session.features.includes(CLIPBOARD_WRITE_FEATURE),
       });
     }).catch((reason: unknown) => {
       if (active) {
@@ -221,6 +240,16 @@ export function SwampAppProvider(
     },
   }), [transport, recordsAudio]);
 
+  const copiesText = state?.copiesText ?? false;
+  const clipboard = useMemo<ClipboardChannel>(() => ({
+    supported: copiesText,
+    post: (message) => transport?.post(message),
+    listen: (listener) => {
+      clipboardListeners.current.add(listener);
+      return () => clipboardListeners.current.delete(listener);
+    },
+  }), [transport, copiesText]);
+
   if (error !== null) return <p role="alert">{error}</p>;
   if (state === null) return <>{fallback}</>;
   return (
@@ -237,6 +266,7 @@ export function SwampAppProvider(
         navigate,
         subscribeHealth,
         audio,
+        clipboard,
       }}
     >
       {children}
@@ -698,4 +728,58 @@ export function useAudioRecorder(): UseAudioRecorder {
   const stop = useCallback(() => recorder.stop(), [recorder]);
 
   return { supported: audio.supported, status, level, error, start, stop };
+}
+
+export interface UseCopyText {
+  /** False when this dashboard cannot copy for apps. */
+  readonly supported: boolean;
+  /** `copied` for `resetMs` after a copy, then `idle` again. */
+  readonly status: "idle" | "copied" | "error";
+  readonly error: ClipboardWriteError | null;
+  /** Call from a click or key handler; resolves false when nothing was copied. */
+  copy(text: string): Promise<boolean>;
+}
+
+/** Copies through the dashboard, for an app granted `clipboard:write`. */
+export function useCopyText(
+  { resetMs = 2000 }: { readonly resetMs?: number } = {},
+): UseCopyText {
+  const { clipboard } = useSwamp();
+  const [status, setStatus] = useState<UseCopyText["status"]>("idle");
+  const [error, setError] = useState<ClipboardWriteError | null>(null);
+  // only the latest copy() may move the hook's state
+  const latest = useRef(0);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  useEffect(() => () => clearTimeout(timer.current), []);
+
+  const copy = useCallback(async (text: string) => {
+    const mine = ++latest.current;
+    clearTimeout(timer.current);
+    // posted before the first await, inside the person's action
+    const done = copyText(clipboard, text);
+    try {
+      await done;
+      if (latest.current === mine) {
+        setError(null);
+        setStatus("copied");
+        timer.current = setTimeout(() => {
+          if (latest.current === mine) setStatus("idle");
+        }, resetMs);
+      }
+      return true;
+    } catch (reason) {
+      if (latest.current === mine) {
+        setError(
+          reason instanceof ClipboardWriteError
+            ? reason
+            : new ClipboardWriteError("failed", String(reason)),
+        );
+        setStatus("error");
+      }
+      return false;
+    }
+  }, [clipboard, resetMs]);
+
+  return { supported: clipboard.supported, status, error, copy };
 }

@@ -268,3 +268,15 @@ Deno.test("decideAppRequest: patterns without files:read let nothing through", (
   );
   assertEquals(decideAppRequest(grant, "file.list", {}).allowed, false);
 });
+
+Deno.test("isAppCapability: clipboard:write is a device capability that lets no serve request through", () => {
+  assertEquals(isAppDeviceCapability("clipboard:write"), true);
+  assertEquals(isAppReadCapability("clipboard:write"), false);
+  assertEquals(isAppCapability("clipboard:write"), true);
+  assertEquals(isAppCapability("clipboard:read"), false);
+  const grant = { capabilities: ["clipboard:write"], run: [], methods: [] };
+  for (const type of exposedRequestTypes()) {
+    if (type === "server.version") continue;
+    assertEquals(decideAppRequest(grant, type, {}).allowed, false, type);
+  }
+});

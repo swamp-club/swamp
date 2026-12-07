@@ -38,7 +38,10 @@ export const APP_READ_CAPABILITIES = [
 export type AppReadCapability = typeof APP_READ_CAPABILITIES[number];
 
 /** A browser device the dashboard uses for an app; none maps to a serve request. */
-export const APP_DEVICE_CAPABILITIES = ["microphone"] as const;
+export const APP_DEVICE_CAPABILITIES = [
+  "microphone",
+  "clipboard:write",
+] as const;
 
 export type AppDeviceCapability = typeof APP_DEVICE_CAPABILITIES[number];
 

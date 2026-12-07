@@ -140,6 +140,36 @@ Deno.test("appApprovePrompt: warns that a microphone app can record whenever it 
   assert(!plain.includes("record audio"));
 });
 
+Deno.test("appApprovePrompt: warns that a clipboard:write app chooses what it copies", () => {
+  const app = {
+    name: "@acme/studio",
+    title: "Studio",
+    state: "pending" as const,
+    origin: "local" as const,
+    built: true,
+    dev: false,
+    platform: "1.9",
+    capabilities: ["clipboard:write"],
+    run: [],
+    files: [],
+    methods: [],
+    capabilityKey: "k",
+  };
+  const text = stripAnsiCode(appApprovePrompt(app).details.join("\n"));
+  assert(text.includes("Asks for: clipboard:write"));
+  assert(
+    text.includes(
+      "It can put text it chooses on the clipboard when someone clicks or types in it; what it copies may differ from what it shows.",
+    ),
+  );
+  const plain = stripAnsiCode(
+    appApprovePrompt({ ...app, capabilities: ["runs:read"] }).details.join(
+      "\n",
+    ),
+  );
+  assert(!plain.includes("clipboard"));
+});
+
 Deno.test("renderAppApproveCancelled: json mode says nothing was approved", () => {
   const out = captured(() => renderAppApproveCancelled("json", "@acme/cost"));
   assertEquals(JSON.parse(out), { name: "@acme/cost", approved: false });

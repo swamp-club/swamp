@@ -65,21 +65,23 @@ Set `platform:` to the newest minor whose API the app uses: `1` covers
 `useMethodRun` needs `"1.1"`, `useDataChanges` `"1.2"`, `toast` `"1.3"`, the d3
 interaction and format modules `"1.4"`, `federation:read` `"1.6"`, the
 `microphone` capability and `useAudioRecorder` `"1.7"`, `files:read` and
-`useRepoFile` `"1.8"`. `swamp app init` writes the minor of the swamp running it
-and `swamp app build` warns when the line is missing; an older swamp than the
-app needs refuses it rather than failing at load.
+`useRepoFile` `"1.8"`, `clipboard:write` and `useCopyText` `"1.9"`.
+`swamp app init` writes the minor of the swamp running it and `swamp app build`
+warns when the line is missing; an older swamp than the app needs refuses it
+rather than failing at load.
 
-| Capability     | Allows                                                                                                    |
-| -------------- | --------------------------------------------------------------------------------------------------------- |
-| `runs:read`    | `workflow.run.search`, `workflow.run.summary`, `workflow.history.*`, `model.usage.summary`, `run.attach`  |
-| `data:read`    | `data.get`, `data.query`, `data.search`, `data.versions`, `model.output.search`, `data.subscribe`         |
-| `catalog:read` | `workflow.search`, `workflow.get`, `model.search`, `model.get`                                            |
-| `health:read`  | `useHealth()`                                                                                             |
-| `workers:read` | `worker.list`                                                                                             |
-| `microphone`   | `useAudioRecorder()`: the dashboard records for the app (platform `"1.7"`)                                |
-| `files:read`   | `file.read`, `file.list` for repository paths the `files:` patterns match (platform `"1.8"`)              |
-| `run: [names]` | `workflow.run` for exactly those workflows                                                                |
-| `methods:`     | `model.method.run` of exactly the listed methods, on those behaviors, only while each has the pinned type |
+| Capability        | Allows                                                                                                    |
+| ----------------- | --------------------------------------------------------------------------------------------------------- |
+| `runs:read`       | `workflow.run.search`, `workflow.run.summary`, `workflow.history.*`, `model.usage.summary`, `run.attach`  |
+| `data:read`       | `data.get`, `data.query`, `data.search`, `data.versions`, `model.output.search`, `data.subscribe`         |
+| `catalog:read`    | `workflow.search`, `workflow.get`, `model.search`, `model.get`                                            |
+| `health:read`     | `useHealth()`                                                                                             |
+| `workers:read`    | `worker.list`                                                                                             |
+| `microphone`      | `useAudioRecorder()`: the dashboard records for the app (platform `"1.7"`)                                |
+| `files:read`      | `file.read`, `file.list` for repository paths the `files:` patterns match (platform `"1.8"`)              |
+| `clipboard:write` | `useCopyText()`: the dashboard copies text for the app after a click or key press (platform `"1.9"`)      |
+| `run: [names]`    | `workflow.run` for exactly those workflows                                                                |
+| `methods:`        | `model.method.run` of exactly the listed methods, on those behaviors, only while each has the pinned type |
 
 A request outside them is refused with `app_capability_denied`. Vault, access,
 audit and app-management requests are never available. Ask for the fewest: a new
@@ -165,6 +167,30 @@ new Audio(URL.createObjectURL(clip.blob)).play();
 - `start()` rejects with an `AudioRecordError` whose `status` is `denied` (no
   capability, or the viewer refused), `unsupported` (an older dashboard, or one
   not on HTTPS or localhost) or `error`.
+
+## Copy to the clipboard
+
+The frame cannot write the clipboard itself, so the dashboard copies for it. It
+needs `clipboard:write` in `capabilities:` and platform `"1.9"`.
+
+```tsx
+import { useCopyText } from "@swamp-club/app-sdk/react";
+
+const { copy, status, error, supported } = useCopyText();
+<Button onClick={() => copy(reference)}>
+  {status === "copied" ? "Copied" : "Copy reference"}
+</Button>;
+```
+
+- Call `copy()` straight from a click or key handler. A copy with no click or
+  key press in the app just before it (on load, on a timer, after a long await)
+  is refused as `no_action`.
+- Plain text only, up to 1,048,576 characters. Reading the clipboard is not
+  offered.
+- `copy()` resolves `true`, or `false` with `error.code` set: `denied` (no
+  capability), `no_action`, `too_large`, `unsupported` (an older dashboard) or
+  `failed` (the browser refused). `status` is `copied` for two seconds
+  (`useCopyText({ resetMs })`), then `idle`.
 
 ## Read repository files
 
