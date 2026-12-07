@@ -45,6 +45,7 @@ interface HostMessage {
   readonly status?: string;
   readonly audio?: ArrayBuffer;
   readonly ended?: string;
+  readonly outcome?: string;
 }
 
 export interface AppBridgePort {
@@ -61,6 +62,17 @@ export interface AppBridgeConformanceHarness {
   ): AppBridgePort;
   /** Starts a host that offers recording, whose microphone grants at once and returns bytes on stop. */
   startRecording?(grant: AppBridgeGrant): AppBridgePort;
+  /** Starts a host that offers copying; `personAction` is whether a click or key press came just before each copy. */
+  startClipboard?(
+    grant: AppBridgeGrant,
+    options: { readonly personAction: boolean },
+  ): AppBridgeClipboardHost;
+}
+
+export interface AppBridgeClipboardHost {
+  readonly port: AppBridgePort;
+  /** Each text the host wrote to its clipboard, oldest first. */
+  copied(): readonly string[];
 }
 
 interface Session {
@@ -278,6 +290,77 @@ export function appBridgeConformanceSuite(
       data: { files: [], truncated: false },
     });
   });
+
+  const startClipboard = harness.startClipboard;
+  if (startClipboard !== undefined) {
+    const settleCopy = async () => {
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+    };
+    const outcomes = (session: Session, id: string) =>
+      session.received.flatMap((message) =>
+        message.kind === "clipboard-write-result" && message.id === id
+          ? [message.outcome]
+          : []
+      );
+    const copy = (session: Session, id: string, text: string) =>
+      session.port.postMessage({ kind: "clipboard-write", id, text });
+
+    test("offers copying in its init message", async () => {
+      const host = startClipboard({ capabilities: [], run: [] }, {
+        personAction: true,
+      });
+      const session = open(host.port);
+      await settleCopy();
+      assert(session.received[0]?.features?.includes("clipboard-write"));
+    });
+
+    test("copies for an app with clipboard:write after a person's action", async () => {
+      const host = startClipboard(
+        { capabilities: ["clipboard:write"], run: [] },
+        { personAction: true },
+      );
+      const session = open(host.port);
+      copy(session, "c1", "stage:design");
+      await settleCopy();
+      assertEquals(outcomes(session, "c1"), ["copied"]);
+      assertEquals(host.copied(), ["stage:design"]);
+    });
+
+    test("refuses to copy for an app without clipboard:write", async () => {
+      const host = startClipboard({ capabilities: ["data:read"], run: [] }, {
+        personAction: true,
+      });
+      const session = open(host.port);
+      copy(session, "c1", "x");
+      await settleCopy();
+      assertEquals(outcomes(session, "c1"), ["denied"]);
+      assertEquals(host.copied(), []);
+    });
+
+    test("refuses a copy no person's action came before", async () => {
+      const host = startClipboard(
+        { capabilities: ["clipboard:write"], run: [] },
+        { personAction: false },
+      );
+      const session = open(host.port);
+      copy(session, "c1", "x");
+      await settleCopy();
+      assertEquals(outcomes(session, "c1"), ["no_action"]);
+      assertEquals(host.copied(), []);
+    });
+
+    test("refuses a copy over the size cap", async () => {
+      const host = startClipboard(
+        { capabilities: ["clipboard:write"], run: [] },
+        { personAction: true },
+      );
+      const session = open(host.port);
+      copy(session, "c1", "x".repeat(1024 * 1024 + 1));
+      await settleCopy();
+      assertEquals(outcomes(session, "c1"), ["too_large"]);
+      assertEquals(host.copied(), []);
+    });
+  }
 
   const startRecording = harness.startRecording;
   if (startRecording === undefined) return;

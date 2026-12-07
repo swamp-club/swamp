@@ -100,6 +100,15 @@ Deno.test("AppRow: warns before enabling an app that can record", () => {
   assert(!render(pending).includes("record audio"));
 });
 
+Deno.test("AppRow: warns before enabling an app that can copy", () => {
+  const pending = { ...APP, state: "pending" as const };
+  assertStringIncludes(
+    render({ ...pending, capabilities: ["clipboard:write"] }),
+    "what it copies may differ from what it shows",
+  );
+  assert(!render(pending).includes("clipboard"));
+});
+
 Deno.test("AppRow: shows files: patterns and warns before enabling an app that reads files", () => {
   const pending = {
     ...APP,

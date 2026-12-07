@@ -27,8 +27,11 @@ import type {
 import {
   AUDIO_RECORD_FEATURE,
   BRIDGE_VERSION,
+  type BridgeFeature,
+  CLIPBOARD_WRITE_FEATURE,
   isAppMessage,
 } from "./bridge.ts";
+import { decideClipboardWrite } from "./clipboard.ts";
 import {
   CANCEL_REQUEST,
   decideAppRequest,
@@ -148,10 +151,20 @@ export interface MockAudio {
   readonly outcome?: "denied" | "unsupported" | "error";
 }
 
+/** What the mock host's clipboard does when an app copies. */
+export interface MockClipboard {
+  /** Whether a person's click or key press came just before each copy; true by default. */
+  readonly personAction?: boolean;
+  /** Fails every allowed copy this way, as a browser that refuses the write. */
+  readonly outcome?: "failed";
+}
+
 export interface MockHostOptions {
   readonly app?: Partial<AppInfo>;
   /** Offers recording, as a dashboard does; leave unset to play an older host. */
   readonly audio?: MockAudio;
+  /** Offers copying, as a dashboard does; leave unset to play an older host. */
+  readonly clipboard?: MockClipboard;
   readonly theme?: AppTheme;
   /** Answers file.read and file.list with serve's rules, for an app given `files:read` and `files:`. */
   readonly files?: MockFiles;
@@ -224,6 +237,8 @@ export function createMockHost(options: MockHostOptions = {}): {
   readonly port: BridgePort;
   sendTheme(theme: AppTheme): void;
   sendHealth(snapshot: unknown): void;
+  /** Each text the mock host copied, oldest first. */
+  readonly copied: readonly string[];
 } {
   const [appPort, hostPort] = pair();
   const app: AppInfo = {
@@ -275,9 +290,41 @@ export function createMockHost(options: MockHostOptions = {}): {
 
   const recording = new Set<string>();
   const finishing = new Set<string>();
+  const copied: string[] = [];
   hostPort.onmessage = (event) => {
     const message = event.data;
     if (!isAppMessage(message)) return;
+    if (message.kind === "clipboard-write") {
+      const clipboard = options.clipboard;
+      if (clipboard === undefined) return;
+      const { id } = message;
+      const decision = decideClipboardWrite(
+        app,
+        message.text,
+        clipboard.personAction ?? true,
+      );
+      if (!decision.allowed) {
+        post({
+          kind: "clipboard-write-result",
+          id,
+          outcome: decision.outcome,
+          reason: decision.reason,
+        });
+        return;
+      }
+      if (clipboard.outcome !== undefined) {
+        post({
+          kind: "clipboard-write-result",
+          id,
+          outcome: clipboard.outcome,
+          reason: `Mock copy ${clipboard.outcome}.`,
+        });
+        return;
+      }
+      copied.push(message.text);
+      post({ kind: "clipboard-write-result", id, outcome: "copied" });
+      return;
+    }
     if (message.kind === "audio-record-start") {
       const audio = options.audio;
       if (audio === undefined) return;
@@ -422,7 +469,12 @@ export function createMockHost(options: MockHostOptions = {}): {
     theme: options.theme ?? DEFAULT_THEME,
     connected: true,
     path: "/",
-    features: options.audio === undefined ? [] : [AUDIO_RECORD_FEATURE],
+    features: [
+      ...(options.audio === undefined ? [] : [AUDIO_RECORD_FEATURE] as const),
+      ...(options.clipboard === undefined
+        ? []
+        : [CLIPBOARD_WRITE_FEATURE] as const),
+    ] satisfies BridgeFeature[],
   });
 
   return {
@@ -430,5 +482,6 @@ export function createMockHost(options: MockHostOptions = {}): {
     sendTheme: (theme) => post({ kind: "theme", theme }),
     sendHealth: (snapshot) =>
       post({ kind: "health", snapshot: healthForGrant(app, snapshot) }),
+    copied,
   };
 }

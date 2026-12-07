@@ -190,6 +190,7 @@ would make the host close the first port and StrictMode mounts twice.
 - Sends only the fields an app may choose on a run, so it cannot skip checks or
   claim locks, and tags the run with `swamp.app`.
 - Records audio for an app granted `microphone` (see [Audio](#audio)).
+- Copies text for an app granted `clipboard:write` (see [Clipboard](#clipboard)).
 - Sends a file request on as only the checked path, or the app's own patterns
   (see [Repository files](#repository-files)).
 - Closing closes the socket, which ends what was in flight.
@@ -206,6 +207,7 @@ would make the host close the first port and StrictMode mounts twice.
 | `federation:read` | `federation.member.list`, `federation.member.get`; see below |
 | `microphone` | No request: the dashboard records for the app; see [Audio](#audio) |
 | `files:read` | `file.read` and `file.list`, for paths its `files:` patterns match; see [Repository files](#repository-files) |
+| `clipboard:write` | No request: the dashboard copies text for the app; see [Clipboard](#clipboard) |
 | `run:` list | `workflow.run` for the named workflows |
 | `methods:` list | `model.method.run` of the listed method names, on the named behaviors, of the named type |
 
@@ -281,6 +283,40 @@ the frame carries no `allow` attribute.
 
 A clip reaches a behavior as base64 in a method input, and the behavior writes
 it with `createFileWriter`. There is no streaming and no upload path.
+
+## Clipboard
+
+The frame's opaque origin cannot use the Clipboard API, so the dashboard copies
+for the app with its own `copyText`
+(`packages/dashboard/src/components/clipboard.ts`). The broker takes a
+`HostClipboard` (`packages/dashboard/src/apps/host_clipboard.ts`); the frame
+still carries no `allow` attribute.
+
+- The host's `init` lists `features: ["clipboard-write"]`; an older dashboard
+  sends none, so the SDK rejects a copy as `unsupported` at once.
+- The app sends `clipboard-write` with an id and the text; the host answers one
+  `clipboard-write-result` with an `outcome`: `copied`, `denied`, `no_action`,
+  `too_large` or `failed`. `decideClipboardWrite`
+  (`packages/app-sdk/clipboard.ts`) decides for the broker and the mock host
+  alike.
+- A copy needs a person's click or key press in that app. A click in a frame
+  activates its ancestors, so the dashboard reads its own
+  `navigator.userActivation.isActive`, and requires the app's frame to be the
+  dashboard's focused element, so a click elsewhere on the dashboard does not
+  count. Both are read when the request arrives. A token from the app would
+  prove nothing, since the app writes its own messages. A browser without
+  `userActivation` refuses an unactivated write itself. Chromium does not:
+  it writes without activation, so the broker's check is the gate.
+- Activation lasts about five seconds and a write does not use it up, so one
+  click allows a few copies in that time, each still needing focus in the frame.
+- Text only, at most `CLIPBOARD_MAX_CHARS` (1,048,576 UTF-16 code units); a
+  longer copy is `too_large` and nothing is written. Reading the clipboard is not
+  offered.
+- The app chooses the text, so what it copies can differ from what it shows;
+  the approval says so.
+- Loopback http and TLS serve use the Clipboard API. Plain-http serve on another
+  host falls back to a selected textarea and the copy command, which takes focus;
+  the dashboard hands it back to the frame. A refused write is `failed`.
 
 ## Repository files
 
@@ -483,6 +519,11 @@ Platform 1.8 adds the `files:read` capability, `readRepoFile()` and
 given `pollMs`, since serve audits each read) and `useRepoFiles()`;
 `createMockHost` takes `files` and answers with serve's rules.
 
+Platform 1.9 adds the `clipboard:write` capability, `copyText()` and
+`ClipboardWriteError`, and `useCopyText()` (whose `status` is `copied` for
+`resetMs`, two seconds by default); `createMockHost` takes `clipboard` and
+records what it copied in `copied`.
+
 ## The app platform
 
 Swamp serves what apps share, so it moves with the server instead of being frozen
@@ -601,6 +642,7 @@ each app's audited dependencies.
 | The route keeps its security rules | `src/serve/app_assets_test.ts` |
 | `Origin: null` is refused | `src/serve/origin_test.ts` |
 | The recorder's grant check, ceilings and release | `packages/dashboard/src/apps/host_recorder_test.ts` |
+| A copy needs the grant, the cap, and a person's action in that frame | `packages/app-sdk/clipboard_test.ts`, `packages/dashboard/src/apps/host_clipboard_test.ts` |
 | A device capability reaches no request, and the frame is delegated no feature | `integration/app_capability_rules_test.ts` |
 | Approvals hold across instances | `integration/apps_test.ts` |
 | Paths, patterns and exclusions agree everywhere | `packages/app-sdk/repo_files_test.ts`, `repo_files_property_test.ts` |
