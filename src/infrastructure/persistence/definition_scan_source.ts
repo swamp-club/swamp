@@ -405,8 +405,6 @@ export interface WorkspaceScan {
   readonly result: WorkspaceBehaviors;
   /** set once the folder resolved and stat'ed, whether or not the workspace was then skipped */
   readonly realFolder?: string;
-  /** the signal aborted before the scan finished; the result describes nothing */
-  readonly stopped?: true;
 }
 
 /** the live scan's walk, limits and per-file rules around any reader; never throws */
@@ -449,9 +447,8 @@ export async function scanWorkspace(
     limit?: WorkspaceScanLimit,
   ): WorkspaceScan => ({ result: skip(reason, limit), realFolder });
   const stopped = (): WorkspaceScan => ({
-    result: skip("unreadable"),
+    result: { kind: "stopped", workspace },
     realFolder,
-    stopped: true,
   });
 
   try {

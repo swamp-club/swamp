@@ -908,7 +908,7 @@ function countingReader(reads: string[], onRead: () => void = () => {}) {
   };
 }
 
-Deno.test("scanWorkspace: stops between files once its signal aborts, and reports stopped", async () => {
+Deno.test("scanWorkspace: stops between files once its signal aborts, and returns stopped", async () => {
   await withTempDir(async (dir) => {
     await repoWithThree(dir);
     const controller = new AbortController();
@@ -920,7 +920,10 @@ Deno.test("scanWorkspace: stops between files once its signal aborts, and report
       controller.signal,
     );
     assertEquals(reads.length, 1);
-    assertEquals(scan.stopped, true);
+    assertEquals(scan.result, {
+      kind: "stopped",
+      workspace: { name: "infra", folder: dir },
+    });
   });
 });
 
@@ -935,7 +938,10 @@ Deno.test("scanWorkspace: an already aborted signal reads no file", async () => 
       AbortSignal.abort(),
     );
     assertEquals(reads, []);
-    assertEquals(scan.stopped, true);
+    assertEquals(scan.result, {
+      kind: "stopped",
+      workspace: { name: "infra", folder: dir },
+    });
   });
 });
 
@@ -950,7 +956,6 @@ Deno.test("scanWorkspace: a signal that never aborts changes nothing", async () 
       new AbortController().signal,
     );
     assertEquals(reads.length, 3);
-    assertEquals(scan.stopped, undefined);
     assertEquals(names(scan.result), ["a", "b", "c"]);
   });
 });

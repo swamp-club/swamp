@@ -193,10 +193,7 @@ function namedByEveryWorkspaceFilter(
   return query.workspaces.every((w) => w.toLowerCase() === name);
 }
 
-type ScanOutcome =
-  | WorkspaceBehaviors
-  | { readonly kind: "timed_out" }
-  | { readonly kind: "stopped" };
+type ScanOutcome = WorkspaceBehaviors | { readonly kind: "timed_out" };
 
 async function scanWithTimeout(
   ctx: LibSwampContext,
@@ -211,7 +208,7 @@ async function scanWithTimeout(
   });
   let onStop: (() => void) | undefined;
   const stopped = new Promise<ScanOutcome>((resolve) => {
-    onStop = () => resolve({ kind: "stopped" });
+    onStop = () => resolve({ kind: "stopped", workspace });
     if (stop.aborted) onStop();
     else stop.addEventListener("abort", onStop, { once: true });
   });
@@ -350,6 +347,7 @@ export async function* crossWorkspaceBehaviorSearch(
             inFlight.values(),
           );
           inFlight.delete(slot);
+          // a source stops only once its signal aborts, which means the search stopped
           if (outcome.kind === "stopped" || ctx.signal.aborted) break;
 
           if (outcome.kind === "scanned") {

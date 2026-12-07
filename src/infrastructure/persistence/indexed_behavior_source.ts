@@ -173,7 +173,7 @@ export class IndexedBehaviorSource
     }, signal);
 
     // a stopped scan saw only part of the folder, so it must not change rows
-    if (scan.stopped) return scan.result;
+    if (scan.result.kind === "stopped") return scan.result;
     const { result, realFolder } = scan;
     const registered = resolve(workspace.folder);
     if (realFolder !== undefined) this.#resolved.set(registered, realFolder);

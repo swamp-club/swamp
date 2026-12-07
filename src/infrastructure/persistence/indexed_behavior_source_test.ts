@@ -590,8 +590,9 @@ Deno.test("IndexedBehaviorSource: a scan stopped by its signal changes no rows",
 
     const { source, reads } = harness(dataDir);
     using _ = source;
-    await source.summaries(workspace, AbortSignal.abort());
+    const result = await source.summaries(workspace, AbortSignal.abort());
 
+    assertEquals(result, { kind: "stopped", workspace });
     assertEquals(reads, []);
     assertEquals(indexedFiles(dataDir, repo), before);
   });

@@ -137,11 +137,12 @@ filters of one kind:
 
 A port, `WorkspaceBehaviorSource`
 (`src/domain/models/workspace_behavior_source.ts`), gives
-`summaries(workspace, signal?)`: either the workspace's summaries with a count
-of its broken files, or a skip with a reason. It never throws for a workspace it
-cannot read. Once the signal aborts, the scan stops between files and its result
-is never used; the index adapter then changes no rows, since the scan saw only
-part of the folder. Two adapters implement it.
+`summaries(workspace, signal?)`: the workspace's summaries with a count of its
+broken files, a skip with a reason, or `stopped`. It never throws for a
+workspace it cannot read. Once the signal aborts, the scan stops between files
+and answers `stopped`, a kind of its own so it can never be read as a skip; the
+index adapter then changes no rows, since the scan saw only part of the folder.
+Two adapters implement it.
 
 **`DefinitionScanSource`** walks the workspace's definitions live. It reads
 `models/` and leaves out auto-definitions, as today's search does. It can't use
