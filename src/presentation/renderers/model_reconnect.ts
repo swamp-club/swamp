@@ -80,7 +80,6 @@ class LogModelReconnectRenderer implements Renderer<ModelReconnectEvent> {
           });
           return;
         }
-        // a plan not already previewed is logged with the result
         if (
           this.shownPlan === undefined ||
           this.shownPlan.target.id !== data.target.id ||

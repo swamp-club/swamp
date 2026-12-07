@@ -1694,7 +1694,6 @@ export class CatalogStore {
     }));
   }
 
-  /** the owner's latest, non-deleted version of each data name */
   latestOwnerVersions(
     typeNormalized: string,
     modelId: string,

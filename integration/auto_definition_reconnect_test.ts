@@ -99,7 +99,7 @@ async function open<T>(
   }
 }
 
-/** writes under the behavior's lock, whose release pushes what changed */
+/** writes under the behavior's lock and pushes before releasing it */
 async function underLock(
   ctx: Opened,
   modelId: string,
