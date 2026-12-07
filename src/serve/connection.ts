@@ -571,7 +571,8 @@ const ModelSearchRequestSchema = z.object({
   type: z.literal("model.search"),
   id: z.string().min(1).max(256),
   payload: z.object({
-    query: z.string().optional(),
+    // matching costs behaviors x terms x fields, so the term count is bounded here
+    query: z.string().max(1024).optional(),
     includeInternal: z.boolean().optional(),
   }).optional(),
 });
