@@ -474,44 +474,46 @@ async function refuseRunningServe(
         );
       }
       if (bytes === null) continue;
-      const heartbeat = parseHeartbeat(bytes);
-      if (heartbeat === undefined) {
+      const fresh = serveHeartbeatFresh(bytes, now);
+      if (fresh === undefined) {
         throw new FreezeRefusedError(
           `The v2 serve heartbeat ${key} is not readable, so a running serve can't be ` +
             "ruled out. Remove it once no serve runs and migrate again. Nothing was changed.",
         );
       }
-      if (heartbeat.stopped) continue;
-      if (now - heartbeat.at <= heartbeat.staleMs) {
+      if (fresh) {
         throw new FreezeRefusedError(
-          `A v2 serve is running (heartbeat ${key}, last at ${
-            new Date(heartbeat.at).toISOString()
-          }). Stop it and migrate again. Nothing was changed.`,
+          `A v2 serve is running (heartbeat ${key}). Stop it and migrate ` +
+            "again. Nothing was changed.",
         );
       }
     }
   }
 }
 
-function parseHeartbeat(
+/**
+ * serve's own rule for a heartbeat record: a stopped one is dead, any other is
+ * live until its staleTtlMs (90 s when unnamed) passes; undefined when the
+ * record can't be read, which refuses rather than assuming no serve
+ */
+export function serveHeartbeatFresh(
   bytes: Uint8Array,
-): { at: number; staleMs: number; stopped: boolean } | undefined {
+  now: number,
+): boolean | undefined {
+  let record;
   try {
-    const record = JSON.parse(new TextDecoder().decode(bytes));
-    if (typeof record !== "object" || record === null) return undefined;
-    if (typeof record.stoppedAt === "string") {
-      return { at: 0, staleMs: 0, stopped: true };
-    }
-    const at = new Date(record.heartbeatAt).getTime();
-    if (!Number.isFinite(at)) return undefined;
-    const staleMs =
-      typeof record.staleTtlMs === "number" && record.staleTtlMs > 0
-        ? record.staleTtlMs
-        : SERVE_HEARTBEAT_STALE_MS;
-    return { at, staleMs, stopped: false };
+    record = JSON.parse(new TextDecoder().decode(bytes));
   } catch {
     return undefined;
   }
+  if (typeof record !== "object" || record === null) return undefined;
+  if (typeof record.stoppedAt === "string") return false;
+  const at = new Date(record.heartbeatAt).getTime();
+  if (!Number.isFinite(at)) return undefined;
+  const staleMs = typeof record.staleTtlMs === "number" && record.staleTtlMs > 0
+    ? record.staleTtlMs
+    : SERVE_HEARTBEAT_STALE_MS;
+  return now - at <= staleMs;
 }
 
 async function readMarker(

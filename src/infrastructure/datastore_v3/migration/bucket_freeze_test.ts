@@ -30,7 +30,12 @@ import {
   type FreezeControlPlane,
   holdBucketFreeze,
   MIGRATING_MIN_READER_FORMAT,
+  serveHeartbeatFresh,
 } from "./bucket_freeze.ts";
+import {
+  DEFAULT_STALE_TTL_MS as SERVE_DEFAULT_STALE_TTL_MS,
+  InstanceHeartbeatService,
+} from "../../../serve/instance_heartbeat.ts";
 import { FreezeRefusedError } from "./v2_freeze.ts";
 
 const MARKER = "datastore-format";
@@ -459,4 +464,46 @@ Deno.test("BucketFreeze.signal: the periodic check aborts it once the lock is ta
       await thief.release();
     }
   });
+});
+
+Deno.test("serveHeartbeatFresh: judges a heartbeat as serve itself does, so a change to serve's rule shows here (swamp-club#5506)", () => {
+  assertEquals(SERVE_DEFAULT_STALE_TTL_MS, 90_000);
+  const now = Date.now();
+  const cases: Record<string, unknown>[] = [
+    { heartbeatAt: new Date(now - 10_000).toISOString() },
+    { heartbeatAt: new Date(now - 89_000).toISOString() },
+    { heartbeatAt: new Date(now - 91_000).toISOString() },
+    { heartbeatAt: new Date(now - 200_000).toISOString(), staleTtlMs: 300_000 },
+    { heartbeatAt: new Date(now - 20_000).toISOString(), staleTtlMs: 15_000 },
+    {
+      heartbeatAt: new Date(now).toISOString(),
+      stoppedAt: new Date(now).toISOString(),
+    },
+  ];
+  for (const fields of cases) {
+    const bytes = new TextEncoder().encode(JSON.stringify({
+      instanceId: "serve-1",
+      hostname: "r8",
+      pid: 1,
+      startedAt: new Date(now - 300_000).toISOString(),
+      ...fields,
+    }));
+    const record = InstanceHeartbeatService.parseRecord(bytes)!;
+    const serveSays = !InstanceHeartbeatService.isStale(
+      record,
+      record.staleTtlMs ?? SERVE_DEFAULT_STALE_TTL_MS,
+    );
+    assertEquals(
+      serveHeartbeatFresh(bytes, now),
+      serveSays,
+      JSON.stringify(fields),
+    );
+  }
+  // a record serve can't read is never taken as no serve
+  for (const text of ["not json", "[]", '{"heartbeatAt":"never"}']) {
+    assertEquals(
+      serveHeartbeatFresh(new TextEncoder().encode(text), now),
+      undefined,
+    );
+  }
 });
