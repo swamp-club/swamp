@@ -579,6 +579,12 @@ once per case, pulls on both caches, then runs:
 | `remote-index-reads-the-listing`      | An object replaced behind the index shows its new size, version and md5: they come from the listing, not the index                                                                    |
 | `local-sync-state-persists`           | A new service on the same cache reads the same download records                                                                                                                       |
 | `remote-index-object-keys-namespaced` | A moved namespace's object is fetched by its key with the namespace option, and a root-key object by its root key without it                                                          |
+| `control-plane-read-scopes`           | A solo `readControlPlane` returns the root plane's keys and bytes and no candidates; a namespaced one returns the namespace's keys, never root keys as its own                        |
+| `control-plane-read-never-binds`      | On a fresh service, reading one namespace's plane leaves a pull of another namespace free to run                                                                                      |
+| `control-plane-read-makes-no-writes`  | `readControlPlane` writes nothing to the remote or the cache                                                                                                                          |
+| `control-plane-versions-move`         | A rewritten control-plane key reads with a new version                                                                                                                                |
+| `control-plane-candidates-not-merged` | Root candidates are listed apart from the namespace's own keys, datastore-wide keys in neither; when any are listed, the root key a move would carry is among them                    |
+| `index-versions-move`                 | When `readRemoteIndex` offers `indexVersions`, every version is non-empty and a push moves at least one                                                                               |
 
 The suite marks before it writes or deletes, as swamp core does. Counts may
 resolve to `void` everywhere.
@@ -616,9 +622,16 @@ a reason:
   `remote-index-reads-the-listing`, `reconnectSecond` (a new service on
   `second.cacheDir`) for `local-sync-state-persists`, and `putRootKeyObject` for
   `remote-index-object-keys-namespaced`;
-- `remote-index-matches-push-monolith` and
-  `remote-index-reports-missing-object-monolith` unless the options give a
-  `monolithFactory`, whose backend keeps a monolith index.
+- the `control-plane-*` cases unless the second service has `readControlPlane`,
+  the fixture has `putControlPlaneObject` (control-plane objects stored out of
+  band, without binding a service) and names a namespace; and
+  `control-plane-read-never-binds` without `reconnectSecond`,
+  `control-plane-read-makes-no-writes` without `remoteWrites`;
+- `remote-index-matches-push-monolith`,
+  `remote-index-reports-missing-object-monolith` and
+  `control-plane-candidates-not-merged-monolith` unless the options give a
+  `monolithFactory`, whose backend keeps a monolith index (S3 and GCS list root
+  candidates only for a namespace with a monolith index).
 
 The fixture's `md5` says what `readRemoteIndex`'s `md5` means on its backend.
 Absent, an `md5` is compared only when it is a candidate (exactly 32 lowercase

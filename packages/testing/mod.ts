@@ -146,7 +146,11 @@ export type {
 } from "./datastore_test_context.ts";
 
 export type {
+  ControlPlaneCandidate,
+  ControlPlaneEntry,
   ControlPlaneReadOptions,
+  ControlPlaneSnapshot,
+  ControlPlaneSnapshotOptions,
   ControlPlaneStore,
   DatastoreControlPlaneStore,
   DatastoreHealthResult,

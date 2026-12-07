@@ -228,6 +228,42 @@ export interface DatastoreSyncService {
 
   /** for a namespace-relative path: true when it is the sync's own bookkeeping, not data */
   isInternalPath?(relPath: string): boolean;
+
+  /**
+   * never binds the service and writes nothing; root candidates are listed
+   * apart, unjudged, since whether they moved lives only in a cache's sidecar
+   */
+  readControlPlane?(
+    options?: ControlPlaneSnapshotOptions,
+  ): Promise<ControlPlaneSnapshot>;
+}
+
+export interface ControlPlaneSnapshotOptions extends RemoteIndexOptions {
+  /** keys under these prefixes are neither read nor listed */
+  readonly skipPrefixes?: readonly string[];
+}
+
+/** a namespace's control plane, and the root keys a move would carry to it */
+export interface ControlPlaneSnapshot {
+  readonly own: AsyncIterable<ControlPlaneEntry>;
+  /** empty for a solo read, or when the move's own guard does not hold */
+  readonly rootCandidates: readonly ControlPlaneCandidate[];
+}
+
+export interface ControlPlaneEntry {
+  /** relative to the control plane, without _control/ */
+  readonly key: string;
+  readonly objectKey: string;
+  /** from the read that returned these bytes */
+  readonly version: string;
+  readonly bytes: Uint8Array;
+}
+
+export interface ControlPlaneCandidate {
+  /** relative to the control plane, without _control/ */
+  readonly key: string;
+  readonly objectKey: string;
+  readonly version: string;
 }
 
 export interface RemoteIndexOptions {
@@ -240,6 +276,8 @@ export interface RemoteIndexSnapshot {
   /** the index's commit sequence or ETag, compared with the cache's own */
   readonly fingerprint: string;
   readonly entries: AsyncIterable<RemoteIndexEntry>;
+  /** each index object the read used, by key; its key set moves with the layout */
+  readonly indexVersions?: Readonly<Record<string, string>>;
 }
 
 export interface RemoteIndexEntry {
@@ -270,6 +308,8 @@ export interface LocalSyncState {
   readonly lazy: boolean;
   readonly peerDeleted: readonly string[];
   readonly dataKeyMigrated?: boolean;
+  /** this cache moved the namespace's root control plane; absent is unknown */
+  readonly controlPlaneKeysMigrated?: boolean;
   /** the remote fingerprint at the last sync, when the cache recorded one */
   readonly fingerprint?: string;
   /** a snapshot taken when localSyncState was called */

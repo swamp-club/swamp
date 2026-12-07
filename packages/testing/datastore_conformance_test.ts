@@ -18,6 +18,10 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type {
+  ControlPlaneEntry,
+  ControlPlaneSnapshot,
+  ControlPlaneSnapshotOptions,
+  DatastoreSyncService,
   RemoteIndexEntry,
   RemoteIndexOptions,
 } from "./datastore_types.ts";
@@ -236,7 +240,10 @@ function inMemoryRemoteFactory(
     const secondCache = join(dir, "second");
     await Deno.mkdir(firstCache);
     await Deno.mkdir(secondCache);
-    const remote = createInMemoryRemote(remoteOptions);
+    const remote = createInMemoryRemote({
+      controlPlane: true,
+      ...remoteOptions,
+    });
     const fixture: InMemoryRoundTripFixture = {
       first: {
         service: remote.connect(firstCache, { instance: "first" }),
@@ -262,6 +269,8 @@ function inMemoryRemoteFactory(
         remote.storeObject(objectKey, bytes),
       reconnectSecond: () =>
         remote.connect(secondCache, { instance: "second" }),
+      putControlPlaneObject: (namespace, key, bytes) =>
+        remote.seedControlPlane(key, bytes, { namespace }),
       cleanup: () => removeTempDir(dir),
     };
     return breakFixture ? breakFixture(fixture) : fixture;
@@ -284,10 +293,21 @@ function MIGRATION_READ_CASE_NAMES(namespaced: boolean): string[] {
   ].map((name) => `${name}${suffix}`);
 }
 
+/** The control-plane read and index-version cases. */
+const CONTROL_PLANE_CASE_NAMES = [
+  "control-plane-read-scopes",
+  "control-plane-read-never-binds",
+  "control-plane-read-makes-no-writes",
+  "control-plane-versions-move",
+  "control-plane-candidates-not-merged",
+  "index-versions-move",
+];
+
 /** The remote-index cases run again on a monolith index. */
 const MONOLITH = [
   "remote-index-matches-push-monolith",
   "remote-index-reports-missing-object-monolith",
+  "control-plane-candidates-not-merged-monolith",
 ];
 
 /** Gives the in-memory remote's monolith index to the monolith cases. */
@@ -322,6 +342,7 @@ const ALL_ROUND_TRIP_CASES = [
   ...MIGRATION_READ_CASE_NAMES(false),
   ...MIGRATION_READ_CASE_NAMES(true),
   "remote-index-object-keys-namespaced",
+  ...CONTROL_PLANE_CASE_NAMES,
   ...MONOLITH,
 ];
 
@@ -468,6 +489,9 @@ Deno.test("assertSyncServiceRoundTripConformance: skips fetch-content-namespace 
     ...UNDECLARED,
     ...MIGRATION_READ_CASE_NAMES(true),
     "remote-index-object-keys-namespaced",
+    ...CONTROL_PLANE_CASE_NAMES.filter((name) =>
+      name !== "index-versions-move"
+    ),
     ...MONOLITH,
   ]);
   assertEquals(result.passed.includes("fetch-content"), true);
@@ -1114,6 +1138,7 @@ const BROKEN_IMPLEMENTATIONS: BrokenImplementation[] = [
         true,
       ),
   },
+  ...controlPlaneBreaks(),
   {
     caseName: "remote-index-matches-push-monolith",
     bug: "on a monolith index the offered md5 is not the bytes' MD5",
@@ -1134,6 +1159,33 @@ const BROKEN_IMPLEMENTATIONS: BrokenImplementation[] = [
         { monolithIndex: true },
         true,
         (fixture) => withRemoteIndex(fixture, "second", inventObject),
+      ),
+    },
+    breakFixture: (fixture) => fixture,
+  },
+  {
+    caseName: "control-plane-candidates-not-merged-monolith",
+    bug:
+      "readControlPlane merges the root candidates into the namespace's own keys",
+    options: {
+      monolithFactory: inMemoryRemoteFactory(
+        { monolithIndex: true },
+        true,
+        (fixture) =>
+          withControlPlane(fixture, async (read, options) => {
+            const snapshot = await read(options);
+            const own: ControlPlaneEntry[] = [];
+            for await (const entry of snapshot.own) own.push(entry);
+            for (const candidate of snapshot.rootCandidates) {
+              own.push({ ...candidate, bytes: new Uint8Array() });
+            }
+            return {
+              own: (async function* () {
+                yield* own;
+              })(),
+              rootCandidates: snapshot.rootCandidates,
+            };
+          }),
       ),
     },
     breakFixture: (fixture) => fixture,
@@ -1177,6 +1229,127 @@ const inventObject = (entry: RemoteIndexEntry): RemoteIndexEntry => ({
   ...entry,
   object: entry.object ?? { size: entry.size, version: "invented" },
 });
+
+type ReadControlPlane = NonNullable<DatastoreSyncService["readControlPlane"]>;
+
+/** The second service with `readControlPlane` replaced by `change`. */
+function withControlPlane(
+  fixture: InMemoryRoundTripFixture,
+  change: (
+    read: ReadControlPlane,
+    options?: ControlPlaneSnapshotOptions,
+  ) => Promise<ControlPlaneSnapshot>,
+): SyncServiceRoundTripFixture {
+  const service = fixture.second.service;
+  const read = service.readControlPlane!.bind(service) as ReadControlPlane;
+  return withSecond(fixture, {
+    ...service,
+    readControlPlane: (options?: ControlPlaneSnapshotOptions) =>
+      change(read, options),
+  });
+}
+
+/** The breaks for the control-plane read and index-version cases, in order. */
+function controlPlaneBreaks(): BrokenImplementation[] {
+  return [
+    {
+      caseName: "control-plane-read-scopes",
+      bug: "readControlPlane ignores the namespace and reads the root plane",
+      breakFixture: (fixture) => withControlPlane(fixture, (read) => read()),
+    },
+    {
+      caseName: "control-plane-read-never-binds",
+      bug: "readControlPlane binds the service to the namespace it reads",
+      breakFixture: (fixture) => {
+        const reconnect = fixture.reconnectSecond!;
+        return {
+          ...fixture,
+          reconnectSecond: () => {
+            const service = reconnect() as InMemorySyncService;
+            const read = service.readControlPlane!.bind(service);
+            return {
+              ...service,
+              readControlPlane: async (
+                options?: ControlPlaneSnapshotOptions,
+              ) => {
+                // the store binds an unbound service, as S3's does
+                await service.controlPlaneStore!().list("");
+                return await read(options);
+              },
+            };
+          },
+        };
+      },
+    },
+    {
+      caseName: "control-plane-read-makes-no-writes",
+      bug: "readControlPlane writes a control-plane record",
+      breakFixture: (fixture) =>
+        withControlPlane(fixture, async (read, options) => {
+          await fixture.second.service.controlPlaneStore!().put(
+            "conformance/written",
+            new Uint8Array([1]),
+          );
+          return await read(options);
+        }),
+    },
+    {
+      caseName: "control-plane-versions-move",
+      bug: "readControlPlane gives every key the same version",
+      breakFixture: (fixture) =>
+        withControlPlane(fixture, async (read, options) => {
+          const snapshot = await read(options);
+          return {
+            own: (async function* () {
+              for await (const entry of snapshot.own) {
+                yield { ...entry, version: "1" };
+              }
+            })(),
+            rootCandidates: snapshot.rootCandidates,
+          };
+        }),
+    },
+    {
+      caseName: "control-plane-candidates-not-merged",
+      bug: "readControlPlane lists the namespace's own keys as root candidates",
+      breakFixture: (fixture) =>
+        withControlPlane(fixture, async (read, options) => {
+          // only on a namespaced read, so control-plane-read-scopes passes first
+          if (options?.namespace === undefined) return await read(options);
+          const snapshot = await read(options);
+          const own: ControlPlaneEntry[] = [];
+          for await (const entry of snapshot.own) own.push(entry);
+          return {
+            own: (async function* () {
+              yield* own;
+            })(),
+            rootCandidates: [
+              ...snapshot.rootCandidates,
+              ...own.map(({ key, objectKey, version }) => ({
+                key,
+                objectKey,
+                version,
+              })),
+            ],
+          };
+        }),
+    },
+    {
+      caseName: "index-versions-move",
+      bug: "readRemoteIndex reports index versions that never move",
+      breakFixture: (fixture) => {
+        const service = fixture.second.service;
+        return withSecond(fixture, {
+          ...service,
+          readRemoteIndex: async (options?: RemoteIndexOptions) => ({
+            ...(await service.readRemoteIndex!(options)),
+            indexVersions: { "index": "1" },
+          }),
+        });
+      },
+    },
+  ];
+}
 
 /** The breaks for the read-only migration members, for both namespace forms. */
 function migrationReadBreaks(namespaced: boolean): BrokenImplementation[] {

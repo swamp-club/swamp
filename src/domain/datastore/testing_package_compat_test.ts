@@ -129,7 +129,15 @@ function _checkDatastoreSyncServiceFields(sync: TestingDatastoreSyncService) {
     sync.isInternalPath;
   const _testingIsInternalPath: TestingDatastoreSyncService["isInternalPath"] =
     ({} as CanonicalDatastoreSyncService).isInternalPath;
+  const _readControlPlane: CanonicalDatastoreSyncService["readControlPlane"] =
+    sync.readControlPlane;
+  const _testingReadControlPlane:
+    TestingDatastoreSyncService["readControlPlane"] = (
+      {} as CanonicalDatastoreSyncService
+    ).readControlPlane;
   void [
+    _readControlPlane,
+    _testingReadControlPlane,
     _readRemoteIndex,
     _testingReadRemoteIndex,
     _localSyncState,

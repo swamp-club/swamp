@@ -173,6 +173,10 @@
 import { createHash } from "node:crypto";
 import { dirname, join, normalize } from "@std/path";
 import type {
+  ControlPlaneCandidate,
+  ControlPlaneEntry,
+  ControlPlaneSnapshot,
+  ControlPlaneSnapshotOptions,
   ControlPlaneStore,
   DatastoreStorage,
   DatastoreSyncOptions,
@@ -508,6 +512,16 @@ export interface ConnectOptions {
    * that predates them would.
    */
   migrationRead?: boolean;
+  /**
+   * Whether the service has `readControlPlane`. Default true when the
+   * remote has a control plane; false leaves it out.
+   */
+  controlPlaneRead?: boolean;
+  /**
+   * What `localSyncState` reports as `controlPlaneKeysMigrated`; absent
+   * leaves it out, as a provider that does not record it would.
+   */
+  controlPlaneKeysMigrated?: boolean;
 }
 
 /** A remote datastore shared by any number of simulated machines. */
@@ -958,8 +972,24 @@ export function createInMemoryRemote(
   // Control-plane records, keyed `_control/<key>` or
   // `<namespace>/_control/<key>` as the extensions store them.
   const controlRecords = new Map<string, Uint8Array>();
+  // Each record's version, moved by every write and delete as an ETag would.
+  const controlVersions = new Map<string, number>();
+  let controlSeq = 0;
+  const setControl = (fullKey: string, data: Uint8Array): void => {
+    controlRecords.set(fullKey, data);
+    controlVersions.set(fullKey, ++controlSeq);
+  };
+  const deleteControl = (fullKey: string): void => {
+    controlRecords.delete(fullKey);
+    controlVersions.set(fullKey, ++controlSeq);
+  };
   const controlKey = (namespace: string | undefined, key: string) =>
     namespace ? `${namespace}/_control/${key}` : `_control/${key}`;
+  // The writer lease, the lineage and the format marker stay at the root
+  // whatever the namespace, as the extensions' move leaves them.
+  const isDatastoreWideControlKey = (key: string) =>
+    key.startsWith("writer/") || key.startsWith("lineage/") ||
+    key === "datastore-format";
   const rateLimit = options?.mutationRateLimit;
   const lastMutation = new Map<string, number>();
   const mutationLog: InMemoryMutationRecord[] = [];
@@ -1942,7 +1972,7 @@ export function createInMemoryRemote(
             reach();
             const fullKey = controlKey(namespace, key);
             mutate(fullKey);
-            controlRecords.set(fullKey, data.slice());
+            setControl(fullKey, data.slice());
             written(fullKey);
             return Promise.resolve();
           } catch (error) {
@@ -1955,7 +1985,7 @@ export function createInMemoryRemote(
             const fullKey = controlKey(namespace, key);
             if (controlRecords.has(fullKey)) return Promise.resolve(false);
             mutate(fullKey);
-            controlRecords.set(fullKey, data.slice());
+            setControl(fullKey, data.slice());
             written(fullKey);
             return Promise.resolve(true);
           } catch (error) {
@@ -1967,7 +1997,7 @@ export function createInMemoryRemote(
             reach();
             const fullKey = controlKey(namespace, key);
             mutate(fullKey);
-            controlRecords.delete(fullKey);
+            deleteControl(fullKey);
             record({
               instance,
               op: "controlPlane",
@@ -2040,6 +2070,11 @@ export function createInMemoryRemote(
         }
         return Promise.resolve({
           fingerprint: String(commitSeq),
+          // One index object, at one global sequence: another namespace's
+          // push moves it too, which only errs toward a refusal.
+          indexVersions: {
+            [`${prefix}.datastore-index.json`]: String(commitSeq),
+          },
           entries: (async function* () {
             yield* entries;
           })(),
@@ -2061,11 +2096,66 @@ export function createInMemoryRemote(
         dirtyPathsOverflowed: sidecar?.overflowed ?? false,
         lazy: false,
         peerDeleted: [...(peerDeletedKeys.get(key) ?? [])].sort(),
+        ...(connectOptions?.controlPlaneKeysMigrated === undefined ? {} : {
+          controlPlaneKeysMigrated: connectOptions.controlPlaneKeysMigrated,
+        }),
         ...(sidecar?.commitSeq === undefined
           ? {}
           : { fingerprint: String(sidecar.commitSeq) }),
         fileRecord: (relPath) => records.get(relPath),
       });
+    }
+
+    /**
+     * Models the `readControlPlane` contract: reads only, never binds. Root
+     * candidates follow the extensions' move guard, which needs a monolith.
+     */
+    function readControlPlane(
+      options?: ControlPlaneSnapshotOptions,
+    ): Promise<ControlPlaneSnapshot> {
+      try {
+        options?.signal?.throwIfAborted();
+        checkReachable("controlPlane", instance);
+        const ns = options?.namespace || undefined;
+        const skip = options?.skipPrefixes ?? [];
+        const kept = (key: string) =>
+          !skip.some((prefix) => key.startsWith(prefix));
+        const prefix = controlKey(ns, "");
+        const own: ControlPlaneEntry[] = [];
+        for (const [fullKey, bytes] of [...controlRecords].sort()) {
+          if (!fullKey.startsWith(prefix)) continue;
+          const key = fullKey.slice(prefix.length);
+          if (!kept(key)) continue;
+          reads.push({ instance, key: fullKey });
+          own.push({
+            key,
+            objectKey: fullKey,
+            version: String(controlVersions.get(fullKey)),
+            bytes: bytes.slice(),
+          });
+        }
+        const rootPrefix = controlKey(undefined, "");
+        const rootCandidates: ControlPlaneCandidate[] = ns === undefined ||
+            !monolithIndex
+          ? []
+          : [...controlRecords.keys()].sort()
+            .filter((fullKey) => fullKey.startsWith(rootPrefix))
+            .map((fullKey) => fullKey.slice(rootPrefix.length))
+            .filter((key) => kept(key) && !isDatastoreWideControlKey(key))
+            .map((key) => ({
+              key,
+              objectKey: `${rootPrefix}${key}`,
+              version: String(controlVersions.get(`${rootPrefix}${key}`)),
+            }));
+        return Promise.resolve({
+          own: (async function* () {
+            yield* own;
+          })(),
+          rootCandidates,
+        });
+      } catch (error) {
+        return Promise.reject(error);
+      }
     }
 
     return {
@@ -2086,6 +2176,9 @@ export function createInMemoryRemote(
         ? {}
         : { repairUnpushedFiles }),
       ...(controlPlane ? { controlPlaneStore } : {}),
+      ...(controlPlane && connectOptions?.controlPlaneRead !== false
+        ? { readControlPlane }
+        : {}),
     };
   }
 
@@ -2113,7 +2206,7 @@ export function createInMemoryRemote(
           reach();
           const fullKey = controlKey(undefined, key);
           mutate(fullKey);
-          controlRecords.set(fullKey, data.slice());
+          setControl(fullKey, data.slice());
           record({
             instance,
             op: "controlPlane",
@@ -2131,7 +2224,7 @@ export function createInMemoryRemote(
           const fullKey = controlKey(undefined, key);
           if (controlRecords.has(fullKey)) return Promise.resolve(false);
           mutate(fullKey);
-          controlRecords.set(fullKey, data.slice());
+          setControl(fullKey, data.slice());
           record({
             instance,
             op: "controlPlane",
@@ -2148,7 +2241,7 @@ export function createInMemoryRemote(
           reach();
           const fullKey = controlKey(undefined, key);
           mutate(fullKey);
-          controlRecords.delete(fullKey);
+          deleteControl(fullKey);
           record({
             instance,
             op: "controlPlane",
@@ -2250,7 +2343,7 @@ export function createInMemoryRemote(
       if (!controlPlane) {
         throw new Error("seedControlPlane needs the controlPlane option");
       }
-      controlRecords.set(controlKey(seedOptions?.namespace, key), data.slice());
+      setControl(controlKey(seedOptions?.namespace, key), data.slice());
     },
     controlPlaneRecords: () =>
       new Map([...controlRecords].map(([k, v]) => [k, v.slice()])),
