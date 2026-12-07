@@ -94,8 +94,10 @@ interface Fixture {
     readonly installFails?: boolean;
     /** milliseconds the fake clock advances per row a batch installs */
     readonly installMsPerRow?: number;
-    /** the batch read throws, as a stale follower's refusal does */
-    readonly readFails?: boolean;
+    /** the batch read throws, after its cost, as a stale follower's refusal does */
+    readonly readFails?: boolean | (() => boolean);
+    /** real milliseconds a batch read takes, abandoned when its signal aborts */
+    readonly readDelayMs?: number;
   };
 }
 
@@ -147,6 +149,7 @@ function follower(fixture: Fixture) {
   const pageLimits = new Map<string, number>();
   const limits: (number | undefined)[] = [];
   let followState: { checkedAt: number; idle: boolean } | undefined;
+  let batchRefused = false;
   const pagesAsked: number[] = [];
   const batches: number[] = [];
   const batchInstallMs: number[] = [];
@@ -189,19 +192,21 @@ function follower(fixture: Fixture) {
       },
       ...(fixture.batch === undefined ? {} : {
         takesBasePartitions: fixture.batch.takes ?? (() => true),
-        basePartitions: (partitions) => {
+        basePartitions: async (partitions, _ns, signal) => {
           batches.push(partitions.length);
-          if (fixture.batch?.readFails) {
-            return Promise.reject(
-              new ServeUpstreamError(503, "not_leader", "a stale follower"),
-            );
+          if (fixture.batch?.readDelayMs !== undefined) {
+            await delayed(fixture.batch.readDelayMs, signal);
           }
           now += fixture.batch?.readMs ?? 0;
-          return Promise.resolve(partitions.map(({ partition }) => ({
+          const fails = fixture.batch?.readFails;
+          if (typeof fails === "function" ? fails() : fails) {
+            throw new ServeUpstreamError(503, "not_leader", "a stale follower");
+          }
+          return partitions.map(({ partition }) => ({
             partition,
             outcome: "read" as const,
             base: { seq: 10, horizon: 0, entries: [], removed: [] },
-          })));
+          }));
         },
       }),
       basePartitionPage: (_partition, after, _ns, signal, limit) => {
@@ -287,6 +292,11 @@ function follower(fixture: Fixture) {
         followState = { checkedAt, idle };
         return Promise.resolve();
       },
+      batchReadRefused: () => Promise.resolve(batchRefused),
+      setBatchReadRefused: (_ns, refused) => {
+        batchRefused = refused;
+        return Promise.resolve();
+      },
       stagingPageLimit: (_ns, partition) =>
         Promise.resolve(pageLimits.get(partition)),
       setStagingPageLimit: (_ns, partition, entries) => {
@@ -342,6 +352,7 @@ function follower(fixture: Fixture) {
     limits,
     batches,
     batchInstallMs,
+    batchRefused: () => batchRefused,
     seeInstalled: (installed: readonly string[]) => {
       for (const partition of installed) {
         positionsNow.set(partition, { compacted: 10 });
@@ -903,6 +914,59 @@ Deno.test("ServeCompactionFollower.follow: a batch read serve refuses ends the b
   assertEquals(report.installed, 3, JSON.stringify(report));
   assertEquals(report.refused, 0);
   assertEquals(f.asked.map((a) => a.partition).sort(), ["a", "b", "c"]);
+});
+
+Deno.test("ServeCompactionFollower.follow: a serve that refuses every batch read at nearly a whole budget is read one at a time every other command, so the backlog still clears (swamp-club#5489)", async () => {
+  const f = follower({
+    partitions: [entry("a", 1), entry("b", 1), entry("c", 1)],
+    // a refused batch leaves too little for even one partition in its command
+    batch: { readFails: true, readMs: 980 },
+    fetchMs: 980,
+  });
+  const installed: number[] = [];
+  for (let command = 1; f.installs.length < 3; command++) {
+    assert(command <= 6, `${f.installs.length} installed after 6 commands`);
+    const report = await f.follower.follow(1_000, () => 0);
+    installed.push(report.installed);
+    assertEquals(f.batchRefused(), command % 2 === 1, `command ${command}`);
+    f.seeInstalled(f.installs.map((i) => i.partition));
+  }
+  assertEquals(installed, [0, 1, 0, 1, 0, 1]);
+  assertEquals(f.batches, [3, 2, 1]);
+  assertEquals(f.asked.map((a) => a.partition), ["a", "b", "c"]);
+});
+
+Deno.test("ServeCompactionFollower.follow: a serve that refused one batch read is batched again after one command read one at a time (swamp-club#5489)", async () => {
+  let refusals = 1;
+  const f = follower({
+    partitions: [entry("a", 1), entry("b", 1), entry("c", 1)],
+    batch: { readFails: () => refusals-- > 0, readMs: 980 },
+    fetchMs: 980,
+  });
+  assertEquals((await f.follower.follow(1_000, () => 0)).installed, 0);
+  assert(f.batchRefused());
+  assertEquals((await f.follower.follow(1_000, () => 0)).installed, 1);
+  assert(!f.batchRefused());
+  f.seeInstalled(f.installs.map((i) => i.partition));
+  assertEquals((await f.follower.follow(1_000, () => 0)).installed, 2);
+  assertEquals(f.batches, [3, 2]);
+  assertEquals(f.asked.map((a) => a.partition), ["a"]);
+  assert(!f.batchRefused());
+});
+
+Deno.test("ServeCompactionFollower.follow: a batch read the budget cuts short is not a refusal, so the next command batches again (swamp-club#5489)", async () => {
+  const f = follower({
+    partitions: [entry("a", 1), entry("b", 1)],
+    batch: { readDelayMs: 1_000 },
+  });
+  // room for a batch's estimate, never for its real read
+  const report = await f.follower.follow(100, () => 0);
+  assertEquals(report.installed, 0);
+  assertEquals(report.deferred, 2);
+  assert(!f.batchRefused());
+  await f.follower.follow(100, () => 0);
+  assertEquals(f.batches, [2, 2]);
+  assertEquals(f.asked, []);
 });
 
 Deno.test("ServeCompactionFollower.follow: at a far member's costs, every command makes progress on hot partitions whose differences are too large or fit only a whole budget (swamp-club#5451)", async () => {

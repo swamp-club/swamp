@@ -902,7 +902,10 @@ function allTables(path: string): Record<string, unknown> {
     ).all() as { name: string }[]).map((row) => row.name);
     const rows: Record<string, unknown> = {};
     for (const table of tables) {
-      rows[table] = db.prepare(`SELECT * FROM "${table}" ORDER BY 1, 2`).all();
+      const columns = db.prepare(`PRAGMA table_info("${table}")`).all().length;
+      const order = Array.from({ length: columns }, (_, i) => i + 1).join(", ");
+      rows[table] = db.prepare(`SELECT * FROM "${table}" ORDER BY ${order}`)
+        .all();
     }
     return rows;
   } finally {
@@ -2991,6 +2994,45 @@ Deno.test("SqliteCommitStore.open: the run-tail index is made without raising th
       14,
     );
     return Promise.resolve();
+  });
+});
+
+Deno.test("SqliteCommitStore.setBatchReadRefused: a refused batch read is remembered per namespace until cleared, and refused once closed (swamp-club#5489)", async () => {
+  await withTempDir(async (dir) => {
+    const store = SqliteCommitStore.open(join(dir, "commits.db"), {
+      follower: true,
+    });
+    assertEquals(await store.batchReadRefused("ns"), false);
+    await store.setBatchReadRefused("ns", true);
+    await store.setBatchReadRefused("ns", true);
+    assertEquals(await store.batchReadRefused("ns"), true);
+    assertEquals(await store.batchReadRefused("other"), false);
+    await store.setBatchReadRefused("ns", false);
+    assertEquals(await store.batchReadRefused("ns"), false);
+    await store.close();
+    await assertRejects(() => store.batchReadRefused("ns"));
+    await assertRejects(() => store.setBatchReadRefused("ns", true));
+  });
+});
+
+Deno.test("SqliteCommitStore.open: the refused-batch table is made without raising the schema, on a schema-14 file that lacks it (swamp-club#5489)", async () => {
+  await withTempDir(async (dir) => {
+    const path = join(dir, "commits.db");
+    await SqliteCommitStore.open(path).close();
+    const db = new DatabaseSync(path);
+    try {
+      db.exec("DROP TABLE follow_batch_refused");
+    } finally {
+      db.close();
+    }
+    const store = SqliteCommitStore.open(path);
+    try {
+      await store.setBatchReadRefused("", true);
+      assertEquals(await store.batchReadRefused(""), true);
+    } finally {
+      await store.close();
+    }
+    assertEquals(rawRows(path, "PRAGMA user_version")[0].user_version, 14);
   });
 });
 

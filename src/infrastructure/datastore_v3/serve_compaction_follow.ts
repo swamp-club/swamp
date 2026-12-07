@@ -95,6 +95,8 @@ export interface ServeCompactionFollowerOptions {
       | "setStagingPageLimit"
       | "followState"
       | "setFollowState"
+      | "batchReadRefused"
+      | "setBatchReadRefused"
     >
     & Partial<Pick<SqliteCommitStore, "installPartitionBases">>;
   readonly copyDir: string;
@@ -326,7 +328,11 @@ export class ServeCompactionFollower {
     let skipped = 0;
     let refused = 0;
     let rows = 0;
-    if (
+    // a refused batch can spend a whole budget, so the next command reads one at a time
+    const singly = await this.#commitStore.batchReadRefused(this.#namespace);
+    if (singly) {
+      await this.#commitStore.setBatchReadRefused(this.#namespace, false);
+    } else if (
       this.#client.takesBasePartitions?.() === true &&
       this.#commitStore.installPartitionBases !== undefined
     ) {
@@ -341,6 +347,9 @@ export class ServeCompactionFollower {
       refused += batched.refused;
       deferred += batched.deferred;
       rows += batched.rows;
+      if (batched.readRefused) {
+        await this.#commitStore.setBatchReadRefused(this.#namespace, true);
+      }
       // what a failed batch left is tried one partition at a time
       const rest = candidates.filter((candidate) => candidate.mode !== "whole");
       candidates.length = 0;
@@ -469,6 +478,7 @@ export class ServeCompactionFollower {
     deferred: number;
     rows: number;
     retry: Candidate[];
+    readRefused: boolean;
   }> {
     const result = {
       installed: 0,
@@ -477,6 +487,7 @@ export class ServeCompactionFollower {
       deferred: 0,
       rows: 0,
       retry: [] as Candidate[],
+      readRefused: false,
     };
     // assumed until a batch is measured, then the dearest measured so far
     let measured = false;
@@ -532,6 +543,7 @@ export class ServeCompactionFollower {
         logger
           .debug`Reading ${batch.length} partitions' bases failed; the rest are read one at a time: ${error}`;
         // a refusing serve falls back to one partition at a time
+        result.readRefused = true;
         for (const candidate of batch) result.retry.push(candidate);
         for (const candidate of whole.slice(i)) result.retry.push(candidate);
         break;
