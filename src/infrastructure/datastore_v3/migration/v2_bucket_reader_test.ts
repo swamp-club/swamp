@@ -570,7 +570,7 @@ Deno.test("readV2BucketTree: an abort leaves no fetch still writing once the rea
       pending++;
       try {
         // The first fetch aborts and returns at once; a later one is still in
-        // flight, for several event-loop turns, when the loop sees the abort.
+        // flight when the loop sees the abort.
         if (controller.signal.aborted) {
           for (let turn = 0; turn < 5; turn++) {
             await new Promise((resolve) => setTimeout(resolve, 0));

@@ -44,7 +44,6 @@ const SKIPPED_CONTROL_PREFIXES = [
 const MD5_CANDIDATE = /^[0-9a-f]{32}$/;
 const MAX_LISTED_PATHS = 50;
 
-/** One reason the reader will not build a tree, with the paths it names. */
 export class V2BucketReadRefusedError extends UserError {
   readonly paths: readonly string[];
 
@@ -130,11 +129,7 @@ interface Counts {
   edited: string[];
 }
 
-/**
- * Builds a verified v2 tree in `scratchDir` from the remote, reusing a cached
- * file only when its identity is proven (the recorded version, or an exact
- * MD5) and fetching the rest. Writes nothing to the cache or the remote.
- */
+/** writes nothing to the cache or the remote */
 export async function readV2BucketTree(
   options: ReadV2BucketTreeOptions,
 ): Promise<V2BucketTree> {
@@ -506,7 +501,7 @@ async function classifyCacheFiles(
   return dropped.sort();
 }
 
-/** regular files under the cache root, namespace directories left out */
+/** files and symlinks under the cache root, namespace directories left out */
 async function* walkCache(
   root: string,
 ): AsyncGenerator<{ rel: string; info: Deno.FileInfo }> {
@@ -559,7 +554,6 @@ function recordMatches(
     record.mtime === info.mtime.toISOString() && record.size === info.size;
 }
 
-/** places every working-set entry, fetching within a byte budget */
 async function placeEntries(
   options: ReadV2BucketTreeOptions,
   scratch: string,
