@@ -5797,30 +5797,37 @@ or below that seq. **There's no local fold and no local partition rebuild.**
     cost the command expects of the next, so no read starts that the budget left
     cannot pay.
   - **Per-partition cost is index lookups, not scans** (swamp-club#5460). r8's
-    stores hold about 820 k file rows; every per-partition base read and
-    install looked a partition's files up by owner with no index on it, a
-    walk of every file row (43–50 ms a query locally, about 120 ms a partition
-    on r8). `base_files_by_owner (owner, namespace, record_key)` answers it in
-    microseconds. Without statistics, which a store never has, SQLite keeps
-    the primary key over the new index, so the owner queries say
-    `+namespace`, and a test asserts each plan. The index is outside the
-    migrations, as the run-tail index is, so `user_version` does not change
-    and older binaries open and maintain it. It is never built at open: a
-    large store takes seconds (about 3.4 s cold locally). serve builds it once
-    before `leadership.start`, after the boot hold, and a member's follow
-    builds it once per existing copy on the first command with partitions to
-    install, which defers its work (`indexing`): a one-time cost per copy
-    after the upgrade, outside the 1.5 s follow bar. Both build in a Worker on
-    a connection of their own while the store's queue is held, so the event
-    loop keeps renewing leases and the process's own writes wait in the queue
-    rather than on SQLite's busy timeout. The Worker's connection turns
-    auto-checkpoint off, as every connection to a replicated store must. A
-    failed build leaves a marker beside `commits.db`, so later commands leave
-    the index alone for an hour rather than each paying for a failing build.
-    Every query is correct without the index, at today's cost. An install also moves the compaction point by
+    stores hold about 820 k file rows; every per-partition base read and install
+    looked a partition's files up by owner with no index on it, a walk of every
+    file row (43–50 ms a query locally, about 120 ms a partition on r8).
+    `base_files_by_owner (owner, namespace, record_key)` answers it in
+    microseconds. Without statistics, which a store never has, SQLite keeps the
+    primary key over the new index, so the owner queries say `+namespace`, and a
+    test asserts each plan. The index is outside the migrations, as the run-tail
+    index is, so `user_version` does not change and older binaries open and
+    maintain it. It is never built at open: a large store takes seconds (about
+    3.4 s cold locally). serve builds it once before `leadership.start`, after
+    the boot hold, and a member's follow builds it once per existing copy on the
+    first command with partitions to install, which defers its work
+    (`indexing`): a one-time cost per copy after the upgrade, outside the 1.5 s
+    follow bar. Both build in a Worker on a connection of their own while the
+    store's queue is held, so the event loop keeps renewing leases and the
+    process's own writes wait in the queue rather than on SQLite's busy timeout.
+    The Worker's connection turns auto-checkpoint off, as every connection to a
+    replicated store must, and opens under the commits.db gate, held shared from
+    the main thread for the Worker's life. A failed build leaves a marker beside
+    `commits.db`, so later commands leave the index alone for an hour rather
+    than each paying for a failing build; a store closed under the build leaves
+    none. A file that replaces a store by rename carries the index or leaves it
+    to the next build: a fresh copy's base load stages into a file created with
+    it (about 0.7 s more per 810 k file rows locally, what building it
+    afterwards costs, spread across the load's pages), and a restore takes the
+    replica's, which has it once the leader has built it; a serve whose restore
+    predates that builds it at its next start. Every query is correct without
+    the index, at today's cost. An install also moves the compaction point by
     searching unfolded commits only above it, since none lies at or below it;
-    the unbounded search walked every history-only commit (about 400 ms cold
-    on a real copy).
+    the unbounded search walked every history-only commit (about 400 ms cold on
+    a real copy).
   - **A staging page that fails with at least half of a full 1 s budget** (a
     small leftover budget's end says nothing about the page) halves its
     page size for the next command (down to 50 entries), remembered per

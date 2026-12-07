@@ -27,6 +27,7 @@ import { leaseOp } from "../../domain/datastore_v3/op.ts";
 import { partitionOf } from "../../domain/datastore_v3/partition_key.ts";
 import {
   modelCommit,
+  modelPartition,
   savePut,
   versionOp,
 } from "../../domain/datastore_v3/v3_test_helpers.ts";
@@ -37,9 +38,11 @@ import {
   failedBuildMarkerPath,
 } from "./base_files_owner_index.ts";
 import {
+  ObservedBaseStaging,
   type PartitionBaseInstall,
   SqliteCommitStore,
 } from "./sqlite_commit_store.ts";
+import { CommitsDbGate } from "./commits_db_gate.ts";
 
 async function withDir(fn: (dir: string) => Promise<void>): Promise<void> {
   const dir = await Deno.makeTempDir({ prefix: "swamp-owner-index-" });
@@ -492,5 +495,86 @@ Deno.test("buildBaseFilesOwnerIndexOffThread: on a replicated store the build le
     } finally {
       await store.close();
     }
+  });
+});
+
+Deno.test("SqliteCommitStore.installObservedBase: a fresh copy's load renames in a file that has the owner index (swamp-club#5460)", async () => {
+  await withDir(async (dir) => {
+    const copy = SqliteCommitStore.open(join(dir, "copy.db"), {
+      follower: true,
+    });
+    try {
+      const staging = ObservedBaseStaging.create(join(dir, "staging.db"), "");
+      const put = await savePut("a", 1);
+      const partition = modelPartition().toString();
+      staging.add([
+        { kind: "partition", namespace: "", partition, seq: 3, names: [] },
+        {
+          kind: "record",
+          namespace: "",
+          partition,
+          key: put.key.toString(),
+          record: { sha256: put.sha256, content: { inline: btoa("a@1") } },
+        },
+      ]);
+      assertEquals(await copy.installObservedBase(staging, 1), "rename");
+      assertEquals(copy.hasBaseFilesOwnerIndex(), true);
+    } finally {
+      await copy.close();
+    }
+  });
+});
+
+Deno.test("SqliteCommitStore.installFileFrom: a restored file without the owner index leaves it for the next build, which finds it missing (swamp-club#5460)", async () => {
+  await withDir(async (dir) => {
+    const { serve } = await seeded(dir, 0);
+    const restored = join(dir, "restored.db");
+    try {
+      await serve.ensureBaseFilesOwnerIndex();
+      // a replica taken before any build: the same store, without the index
+      const plain = SqliteCommitStore.open(join(dir, "plain.db"));
+      await plain.close();
+      await Deno.copyFile(join(dir, "plain.db"), restored);
+      await serve.installFileFrom(restored);
+      assertEquals(serve.hasBaseFilesOwnerIndex(), false);
+      assertEquals(await serve.ensureBaseFilesOwnerIndex(), true);
+    } finally {
+      await serve.close();
+    }
+  });
+});
+
+Deno.test("buildBaseFilesOwnerIndexOffThread: holds the commits.db gate shared until the build ends, so no install swaps the file under it (swamp-club#5460)", async () => {
+  await withDir(async (dir) => {
+    const path = join(dir, "gated.db");
+    await SqliteCommitStore.open(path).close();
+    const building = buildBaseFilesOwnerIndexOffThread(path);
+    const other = CommitsDbGate.holdShared(path, false)!;
+    try {
+      assertEquals(other.tryExclusive(), false);
+      await building;
+      assertEquals(other.tryExclusive(), true);
+    } finally {
+      other.release();
+    }
+  });
+});
+
+Deno.test("ensureV3BaseFilesOwnerIndex: a store closed under the build leaves no failure marker (swamp-club#5460)", async () => {
+  await withDir(async (dir) => {
+    const commitsDb = join(dir, "commits.db");
+    const built = await ensureV3BaseFilesOwnerIndex({
+      ensureBaseFilesOwnerIndex: () =>
+        Promise.reject(new Error("Commit store is closed")),
+      closed: true,
+    }, commitsDb);
+    assertEquals(built, false);
+    assertEquals(
+      await Deno.stat(failedBuildMarkerPath(commitsDb)).then(
+        () => true,
+        () => false,
+      ),
+      false,
+    );
   });
 });

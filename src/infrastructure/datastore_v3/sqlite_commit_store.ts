@@ -6505,6 +6505,8 @@ export class ObservedBaseStaging {
     const connection = openCommitsDatabase(path);
     try {
       connection.db.exec(STAGING_PROGRESS_SCHEMA);
+      // built while empty, so the copy a fresh load renames into place has it
+      connection.db.exec(BASE_FILES_OWNER_INDEX);
     } catch (error) {
       connection.close();
       throw error;

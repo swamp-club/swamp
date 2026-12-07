@@ -19,6 +19,7 @@
 
 import { basename, dirname, join } from "@std/path";
 import { getSwampLogger } from "../logging/logger.ts";
+import { CommitsDbGate } from "./commits_db_gate.ts";
 import { withSpan } from "../tracing/tracer.ts";
 import {
   BASE_FILES_OWNER_INDEX,
@@ -67,6 +68,8 @@ export function failedBuildMarkerPath(commitsDb: string): string {
 export async function buildBaseFilesOwnerIndexOffThread(
   path: string,
 ): Promise<void> {
+  // the Worker's connection opens under it, as every commits.db connection does
+  const gate = CommitsDbGate.holdShared(path, false);
   const url = URL.createObjectURL(
     new Blob([WORKER_SOURCE], { type: "application/javascript" }),
   );
@@ -94,6 +97,7 @@ export async function buildBaseFilesOwnerIndexOffThread(
   } finally {
     worker.terminate();
     URL.revokeObjectURL(url);
+    gate?.release();
   }
 }
 
@@ -102,7 +106,7 @@ export async function buildBaseFilesOwnerIndexOffThread(
  * left for the next start, since every query is correct without it.
  */
 export async function ensureV3BaseFilesOwnerIndex(
-  store: Pick<SqliteCommitStore, "ensureBaseFilesOwnerIndex">,
+  store: Pick<SqliteCommitStore, "ensureBaseFilesOwnerIndex" | "closed">,
   commitsDb: string,
   options: {
     readonly build?: (path: string) => Promise<void>;
@@ -133,10 +137,13 @@ export async function ensureV3BaseFilesOwnerIndex(
     if (failedAt !== undefined) await Deno.remove(marker).catch(() => {});
     return built;
   } catch (error) {
-    // a build that fails late would cost every command its seconds again
-    await Deno.writeTextFile(marker, "").catch(() => {});
-    const at = new Date(now());
-    await Deno.utime(marker, at, at).catch(() => {});
+    // a build that fails late would cost every command its seconds again; a
+    // store closed under it says nothing about the build
+    if (!store.closed) {
+      await Deno.writeTextFile(marker, "").catch(() => {});
+      const at = new Date(now());
+      await Deno.utime(marker, at, at).catch(() => {});
+    }
     logger
       .warn`Building the datastore's base files owner index failed; base reads walk every file, and the build is tried again in an hour: ${error}`;
     return false;

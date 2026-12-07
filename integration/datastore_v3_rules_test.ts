@@ -607,7 +607,7 @@ const CHECKPOINT = /wal_(?:auto)?checkpoint/i;
 const PINNED_V3_CHECKPOINTS: readonly string[] = [
   // Auto-checkpoint off on the Worker's own connection building an index on a
   // store Litestream may replicate.
-  "src/infrastructure/datastore_v3/base_files_owner_index.ts:39",
+  "src/infrastructure/datastore_v3/base_files_owner_index.ts:40",
   // A restored temp file, never replicated, checkpointed so it holds the whole
   // database before an install renames it into place.
   "src/infrastructure/datastore_v3/sqlite_commit_store.ts:4792",
