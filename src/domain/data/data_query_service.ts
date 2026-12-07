@@ -18,12 +18,14 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { getLogger } from "@logtape/logtape";
+import { join } from "@std/path";
 import { Environment } from "cel-js";
 import { coerceBigIntsShared } from "../../infrastructure/cel/cel_evaluator.ts";
 import type {
   CatalogRow,
   CatalogSortOrder,
   CatalogStore,
+  PublishedRowRef,
 } from "../../infrastructure/persistence/catalog_store.ts";
 import { UserError } from "../errors.ts";
 import {
@@ -218,14 +220,19 @@ function yieldToEventLoop(): Promise<void> {
   return new Promise<void>((resolve) => setTimeout(resolve, 0));
 }
 
+type NamedRow = Pick<
+  CatalogRow,
+  "namespace" | "type_normalized" | "model_id" | "data_name"
+>;
+
 /** rows of one data name are contiguous, as collectRows produces them */
-export function nameAlignedChunks(
-  rows: readonly CatalogRow[],
+export function nameAlignedChunks<T extends NamedRow>(
+  rows: readonly T[],
   size: number,
-): CatalogRow[][] {
-  const chunks: CatalogRow[][] = [];
-  let chunk: CatalogRow[] = [];
-  let previous: CatalogRow | undefined;
+): T[][] {
+  const chunks: T[][] = [];
+  let chunk: T[] = [];
+  let previous: T | undefined;
   for (const row of rows) {
     const sameName = previous !== undefined &&
       previous.namespace === row.namespace &&
@@ -354,7 +361,7 @@ interface ProjectedContent {
   contentEncoding: ContentEncoding | null;
 }
 
-function catalogRowKey(row: CatalogRow): string {
+function catalogRowKey(row: NamedRow & { version: number }): string {
   return [
     row.namespace,
     row.type_normalized,
@@ -371,6 +378,17 @@ export interface DataQueryServiceOptions {
    * the context catches up and marks populated before any query
    */
   backfill?: boolean;
+  /**
+   * the local cache holds every file the datastore does (no lazy hydration),
+   * so a rebuild may drop a row whose metadata is gone; without it only rows
+   * above a walked name's latest marker are dropped
+   */
+  localCacheComplete?: boolean;
+}
+
+function nameKeyOf(row: NamedRow): string {
+  return [row.namespace, row.type_normalized, row.model_id, row.data_name]
+    .join("\0");
 }
 
 export function createQueryEnvironment(): Environment {
@@ -408,6 +426,7 @@ export class DataQueryService {
   private readonly foreignContentCache = new Map<string, Uint8Array>();
   private readonly filterStaleRows: boolean;
   private readonly backfill: boolean;
+  private readonly localCacheComplete: boolean;
 
   constructor(
     private readonly catalogStore: CatalogStore,
@@ -416,6 +435,7 @@ export class DataQueryService {
   ) {
     this.filterStaleRows = options?.filterStaleRows ?? false;
     this.backfill = options?.backfill ?? true;
+    this.localCacheComplete = options?.localCacheComplete ?? false;
     this.queryEnv = createQueryEnvironment();
   }
 
@@ -2181,21 +2201,105 @@ export class DataQueryService {
       await yieldToEventLoop();
     }
 
+    const vanished = this.vanishedCandidates(
+      rows,
+      this.#latestMarkers(allData),
+    );
+    for (const slice of nameAlignedChunks(vanished, BACKFILL_CHUNK_ROWS)) {
+      this.catalogStore.removeVanishedRows(slice, this.#metadataGone);
+      await yieldToEventLoop();
+    }
     await this.commitRows(rows);
     this.recordRenameForwards(renames);
     this.catalogStore.markPopulated(generation);
   }
 
+  /**
+   * published rows of this namespace the walk did not produce that may have
+   * vanished: any of them when the cache is complete, else only those above a
+   * walked name's latest marker, which only moves forward
+   */
+  private vanishedCandidates(
+    walked: readonly CatalogRow[],
+    markers: ReadonlyMap<string, number>,
+    types?: readonly string[],
+  ): PublishedRowRef[] {
+    const produced = new Set(walked.map(catalogRowKey));
+    return this.catalogStore.listPublishedRows(this.dataRepo.namespace, types)
+      .filter((row) => {
+        if (produced.has(catalogRowKey(row))) return false;
+        if (!this.localCacheComplete) {
+          const marker = markers.get(nameKeyOf(row));
+          if (marker === undefined || row.version <= marker) return false;
+        }
+        // checked before the write lock too, so the lock is held only for rows
+        // already gone; the removal checks each again inside its transaction
+        return this.#metadataGone(row);
+      })
+      .sort((a, b) => {
+        // code units: collation may ignore the separator and interleave names
+        const x = nameKeyOf(a);
+        const y = nameKeyOf(b);
+        return x < y ? -1 : x > y ? 1 : 0;
+      });
+  }
+
+  #latestMarkers(
+    items: readonly { data: Data; modelType: ModelType; modelId: string }[],
+  ): Map<string, number> {
+    const namespace = this.dataRepo.namespace;
+    return new Map(items.map(({ data, modelType, modelId }) => [
+      nameKeyOf({
+        namespace,
+        type_normalized: modelType.normalized,
+        model_id: modelId,
+        data_name: data.name,
+      }),
+      data.version,
+    ]));
+  }
+
+  // only NotFound is gone: an unreadable cache keeps its rows
+  readonly #metadataGone = (row: PublishedRowRef): boolean => {
+    try {
+      Deno.statSync(
+        join(
+          this.dataRepo.getPath(
+            ModelType.create(row.type_normalized),
+            row.model_id,
+            row.data_name,
+            row.version,
+          ),
+          "metadata.yaml",
+        ),
+      );
+      return false;
+    } catch (error) {
+      return error instanceof Deno.errors.NotFound;
+    }
+  };
+
   // rename forwards are not recorded: access records are never renamed
   async refreshTypes(types: readonly ModelType[]): Promise<void> {
     if (!this.backfill || !this.catalogStore.isPopulated()) return;
     const rows: CatalogRow[] = [];
+    const found: { data: Data; modelType: ModelType; modelId: string }[] = [];
     for (const type of types) {
-      await this.collectRows(await this.dataRepo.findAllForType(type), rows);
+      const items = await this.dataRepo.findAllForType(type);
+      for (const item of items) found.push(item);
+      await this.collectRows(items, rows);
     }
     // one transaction: the catalog is populated, so a reader between an
     // upsert and its flag pass would see two latest rows for one name
-    this.catalogStore.upsertNamesRecomputingFlags(rows);
+    this.catalogStore.removeVanishedAndUpsert(
+      this.vanishedCandidates(
+        rows,
+        this.#latestMarkers(found),
+        types.map((type) => type.normalized),
+      ),
+      this.#metadataGone,
+      rows,
+    );
   }
 
   /**
@@ -2355,6 +2459,10 @@ export class DataQueryService {
         }
       }
     }
+    this.catalogStore.removeVanishedRows(
+      this.vanishedCandidates(rows, this.#latestMarkers(allData)),
+      this.#metadataGone,
+    );
     this.catalogStore.bulkUpsert(rows, computeLatestFlags);
     this.catalogStore.enforceUniqueLatest(computeLatestFlags);
     this.recordRenameForwards(renames);
