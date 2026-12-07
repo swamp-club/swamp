@@ -18,10 +18,10 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 /** @jsxRuntime automatic */
 /** @jsxImportSource react */
-import { assert, assertStringIncludes } from "@std/assert";
+import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { AppEntry } from "../apps/app_types.ts";
-import { AppRow } from "./ManageApps.tsx";
+import type { AppEntry, AppListReply } from "../apps/app_types.ts";
+import { AppRow, launchableNames } from "./ManageApps.tsx";
 
 const APP: AppEntry = {
   name: "@acme/cost",
@@ -32,15 +32,21 @@ const APP: AppEntry = {
   dev: false,
   capabilities: [],
   run: [],
+  files: [],
   methods: [],
   capabilityKey: "k",
   platform: "1.4",
 };
 
-function render(app: AppEntry, canManage = true): string {
+function render(
+  app: AppEntry,
+  canManage = true,
+  launchable = false,
+): string {
   return renderToStaticMarkup(
     <AppRow
       app={app}
+      launchable={launchable}
       canManage={canManage}
       busy={false}
       onApprove={() => {}}
@@ -97,4 +103,79 @@ Deno.test("AppRow: warns before enabling an app that can record", () => {
     "record audio whenever it is open",
   );
   assert(!render(pending).includes("record audio"));
+});
+
+Deno.test("AppRow: warns before enabling an app that can copy", () => {
+  const pending = { ...APP, state: "pending" as const };
+  assertStringIncludes(
+    render({ ...pending, capabilities: ["clipboard:write"] }),
+    "what it copies may differ from what it shows",
+  );
+  assert(!render(pending).includes("clipboard"));
+});
+
+Deno.test("AppRow: shows files: patterns and warns before enabling an app that reads files", () => {
+  const pending = {
+    ...APP,
+    state: "pending" as const,
+    capabilities: ["files:read"],
+    files: ["theme/**"],
+  };
+  const html = render(pending);
+  assertStringIncludes(html, "files: theme/**");
+  assertStringIncludes(html, "check no secret");
+  assert(
+    !render({ ...APP, state: "pending" as const }).includes("check no secret"),
+  );
+});
+
+Deno.test("AppRow: links a launchable app's title to its page in a new tab", () => {
+  const html = render(APP, true, true);
+  assertStringIncludes(html, 'href="/apps/@acme/cost"');
+  assertStringIncludes(html, 'target="_blank"');
+  assertStringIncludes(html, 'rel="noopener"');
+  assert(!html.includes("noreferrer"));
+  assertStringIncludes(html, ">Disable<");
+});
+
+Deno.test("AppRow: leaves the title unlinked for an app the viewer cannot launch", () => {
+  assert(!render(APP).includes("<a "));
+});
+
+Deno.test("AppRow: a reviewer who cannot manage gets the link without Enable or Disable", () => {
+  const html = render(APP, false, true);
+  assertStringIncludes(html, 'href="/apps/@acme/cost"');
+  assert(!html.includes(">Disable<"));
+  assert(!html.includes(">Enable<"));
+});
+
+function reply(
+  apps: AppEntry[],
+  openable?: string[],
+): AppListReply {
+  return {
+    data: { apps, problems: [] },
+    canManage: openable === undefined,
+    canReview: true,
+    ...(openable === undefined ? {} : { openable }),
+  };
+}
+
+Deno.test("launchableNames: only enabled, built apps this server can open", () => {
+  const names = launchableNames(reply([
+    APP,
+    { ...APP, name: "@acme/pending", state: "pending" },
+    { ...APP, name: "@acme/changed", state: "changed" },
+    { ...APP, name: "@acme/unbuilt", built: false },
+    { ...APP, name: "@acme/old", platformProblem: "Upgrade swamp." },
+  ]));
+  assertEquals([...names], ["@acme/cost"]);
+});
+
+Deno.test("launchableNames: a reviewer who cannot manage launches only openable apps", () => {
+  const apps = [APP, { ...APP, name: "@acme/also" }];
+  assertEquals([...launchableNames(reply(apps, ["@acme/also"]))], [
+    "@acme/also",
+  ]);
+  assertEquals([...launchableNames(reply(apps, []))], []);
 });

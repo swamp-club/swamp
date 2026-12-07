@@ -105,7 +105,8 @@ async function withLinkedRepo(
     );
     await Deno.writeTextFile(
       join(real, "workflows", "deploy.yaml"),
-      'name: "@test/deploy"\njobs: {}\n',
+      `id: ${crypto.randomUUID()}\nname: "@test/deploy"\n` +
+        "jobs:\n  - name: main\n    steps:\n      - name: echo\n        task:\n          type: model_method\n          modelIdOrName: echo\n          methodName: run\n",
     );
     await Deno.writeTextFile(
       join(real, "manifest.yaml"),

@@ -30,6 +30,8 @@ import type { MigrateIndexResult } from "../../domain/datastore/datastore_sync_s
 import { runBoundedSync } from "../../infrastructure/persistence/datastore_sync_coordinator.ts";
 import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
+import { UserError } from "../../domain/errors.ts";
+import { summarizeSyncError } from "../../infrastructure/persistence/sync_error_diagnostic.ts";
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 
 export type { MigrateIndexResult };
@@ -181,7 +183,25 @@ export async function* datastoreMigrateIndex(
 
       yield { kind: "migrating" };
 
-      const result = await deps.migrateIndex();
+      let result: MigrateIndexResult;
+      try {
+        result = await deps.migrateIndex();
+      } catch (error) {
+        // a datastore extension throws its own errors, formatted as pull and
+        // push format them rather than escaping as a crash
+        yield {
+          kind: "error",
+          error: {
+            code: "migrate_index_failed",
+            message: error instanceof UserError
+              ? error.message
+              : summarizeSyncError("migrate-index", validation.type, error)
+                .summary,
+            ...(error instanceof Error ? { cause: error } : {}),
+          },
+        };
+        return;
+      }
       yield {
         kind: "completed",
         data: {

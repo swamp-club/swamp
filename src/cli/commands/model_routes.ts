@@ -99,6 +99,19 @@ const del: SharedRoute = {
   },
 };
 
+const reconnect: SharedRoute = {
+  name: "reconnect",
+  aliases: [],
+  hidden: false,
+  module: "src/cli/commands/model_reconnect.ts",
+  build: async (surface) => {
+    const m = await import("./model_reconnect.ts");
+    return m.createModelReconnectCommand(
+      bySurface(surface, m.BEHAVIOR_RECONNECT_SYNTAX, m.MODEL_RECONNECT_SYNTAX),
+    );
+  },
+};
+
 const validate: SharedRoute = {
   name: "validate",
   aliases: [],
@@ -250,6 +263,7 @@ export const BEHAVIOR_ROUTES: readonly CommandRoute[] = bind("behavior", [
   get,
   edit,
   del,
+  reconnect,
   validate,
   evaluate,
   search,
@@ -269,6 +283,7 @@ export const MODEL_ROUTES: readonly CommandRoute[] = bind("model", [
   evaluate,
   get,
   lease,
+  reconnect,
   search,
   validate,
   method,

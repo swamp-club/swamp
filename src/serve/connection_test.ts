@@ -3963,6 +3963,53 @@ Deno.test("validateServerRequest: data.query rejects predicate over 4096 chars",
   assertStringIncludes(result as string, "predicate");
 });
 
+Deno.test("validateServerRequest: model.search refuses a query over 1024 chars", () => {
+  const result = validateServerRequest({
+    type: "model.search",
+    id: "req-1",
+    payload: { query: "a ".repeat(512) + "a" },
+  });
+  assertEquals(typeof result, "string");
+  assertStringIncludes(result as string, "query");
+});
+
+Deno.test("validateServerRequest: model.search accepts a 1024-char query and no payload", () => {
+  for (
+    const input of [
+      {
+        type: "model.search",
+        id: "req-1",
+        payload: { query: "a".repeat(1024) },
+      },
+      { type: "model.search", id: "req-1" },
+    ]
+  ) {
+    assertEquals(typeof validateServerRequest(input), "object");
+  }
+});
+
+Deno.test("handleMessage answers an over-length model.search query with invalid_request", () => {
+  const mock = createMockSocket();
+  const active = new Map<string, AbortController>();
+
+  handleMessage(
+    mock as unknown as WebSocket,
+    stubCtx,
+    active,
+    makeEvent(JSON.stringify({
+      type: "model.search",
+      id: "req-long",
+      payload: { query: "a".repeat(1025) },
+    })),
+  );
+
+  assertEquals(mock.sent.length, 1);
+  const msg = parseSent(mock);
+  assertEquals(msg.type, "error");
+  assertEquals(msg.id, "req-long");
+  assertEquals((msg.error as Record<string, unknown>).code, "invalid_request");
+});
+
 Deno.test("validateServerRequest: data.query rejects limit over 10000", () => {
   const input = {
     type: "data.query",
@@ -6009,4 +6056,18 @@ Deno.test("handleRunAttach: a parked run serve refused is not retried for, since
 
   assertEquals(sent.some((frame) => frame.type === "run.elsewhere"), false);
   assertEquals((sent[0].error as Record<string, unknown>).code, "not_found");
+});
+
+Deno.test("validateServerRequest: workflow.search takes a query of up to 1024 characters", () => {
+  const search = (query: string) =>
+    validateServerRequest({
+      type: "workflow.search",
+      id: "req-1",
+      payload: { query },
+    });
+  const accepted = search("a ".repeat(512));
+  assertEquals(typeof accepted, "object");
+  const refused = search("a ".repeat(512) + "a");
+  assertEquals(typeof refused, "string");
+  assertStringIncludes(refused as string, "query");
 });

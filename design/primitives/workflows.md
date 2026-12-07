@@ -2915,6 +2915,62 @@ Implementation: `src/domain/workflows/workflow_guidance.ts`, carried by
 `Workflow` in `src/domain/workflows/workflow.ts` and left out by
 `Workflow.withoutGuidance()` before expressions are read.
 
+### Searching Workflows
+
+`swamp workflow search`, serve's `workflow.search` and the `/mcp`
+`workflow_search` tool take the same query language as behavior search, on the
+same tokenizer (`src/domain/models/query_tokens.ts`):
+
+```
+swamp workflow search deploy "web tier" tag:team=platform
+swamp workflow search uses:@swamp/aws/ec2
+```
+
+On the CLI the query may span several arguments, joined with spaces
+(`workflowQueryTextOf`). An argument that already reads as one token with its
+quotes closed, such as `'"web tier"'` or `'tag:tier="web tier"'`, is kept as
+typed. Any other argument is quoted again: a `tag:`, `workspace:` or `uses:`
+argument quotes only its value, so `tag:tier="web tier"` typed bare stays a
+filter, and the rest become one phrase, so a stray `"` stays inside its own
+argument. A single argument is taken as the whole query, unchanged, so
+`swamp workflow search "web tier"` is two terms, where the old substring match
+read it as one.
+
+- Every free-text term must be a case-insensitive substring of the workflow's
+  id, name, description or a tag value. Quotes keep words together, and a
+  backslash escapes a quote inside them.
+- `tag:k=v` and `tag:k` match a tag, ignoring case.
+- `workspace:name` holds only in a repo registered under that name.
+- `uses:x` holds when a step names `x` directly: a definition or nested
+  workflow by name (ignoring case), or a type or a type above it, with
+  `type:`'s normalization and prefix rule from behavior search.
+- `type:` is free text, since a workflow has no type. A filter with an empty
+  value is free text too.
+
+`uses:` reads each step's static reference, one level deep, through
+`workflowStepTargets`. A reference that holds an expression cannot be resolved
+without running the workflow, so it is not recorded: the result sets
+`dynamicReferences: true`, and the CLI notes that the workflow "uses references
+decided at run time". Nested workflows are not followed, and a step that names
+its definition by id is not found by `uses:<name>`.
+
+Each result carries `tags`, `references` (`definitions`, `types` normalized,
+`workflows`), `dynamicReferences`, and `workspace`, the repo's registered name
+and never its folder. `workflowSearch` returns every workflow and the caller
+filters with `filterWorkflowSearchItems`, since the picker widens its query as
+the user types. Filtering a filtered list changes nothing, so the CLI's
+`--server` path filters serve's reply again safely. An older serve's results
+carry none of the new fields and read as empty, so a filter query against it
+matches nothing; an older CLI against a newer serve filters the reply with the
+old substring match. serve matches before access checks and paging, so `total`
+counts matches, and refuses a query over 1024 characters, as `/mcp` does.
+
+Implementation: `WorkflowQuery` in `src/domain/workflows/workflow_query.ts`,
+`WorkflowSummary` in `workflow_summary.ts`, `matchWorkflow` in
+`workflow_match.ts`. See
+[cross-workspace workflow search](../enablers/cross-workspace-workflow-search.md)
+for searching other workspaces.
+
 ### Workflow Triggers
 
 A workflow can declare an optional `trigger` object holding trigger

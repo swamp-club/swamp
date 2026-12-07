@@ -61,7 +61,8 @@ export function coerceInputTypes(
             result[key] = num;
           }
         } else if (!Number.isNaN(num)) {
-          result[key] = propSchema.type === "integer" ? Math.trunc(num) : num;
+          // never truncated: a fractional value must reach validation and fail
+          result[key] = num;
         }
         break;
       }

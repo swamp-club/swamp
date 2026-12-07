@@ -21,6 +21,7 @@ import { bold, cyan, dim, yellow } from "@std/fmt/colors";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import type { MethodDescribeData } from "../../libswamp/types/schema_helpers.ts";
 import type { ModelGetData, ModelGetEvent } from "../../libswamp/models/get.ts";
+import type { SwampError } from "../../libswamp/errors.ts";
 import type { Renderer } from "../renderer.ts";
 import type { OutputMode } from "../output/output.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
@@ -258,10 +259,20 @@ class LogModelGetRenderer implements Renderer<ModelGetEvent> {
         writeOutput(lines.join("\n"));
       },
       error: (e) => {
-        throw carryModelWording(e.error, new UserError(e.error.message));
+        throw getError(e.error);
       },
     };
   }
+}
+
+// only behavior_orphaned carries its code: the not-found envelope stays codeless
+function getError(error: SwampError): UserError {
+  return carryModelWording(
+    error,
+    error.code === "behavior_orphaned"
+      ? new UserError(error.message, error.code)
+      : new UserError(error.message),
+  );
 }
 
 class JsonModelGetRenderer implements Renderer<ModelGetEvent> {
@@ -272,7 +283,7 @@ class JsonModelGetRenderer implements Renderer<ModelGetEvent> {
         console.log(JSON.stringify(e.data, null, 2));
       },
       error: (e) => {
-        throw carryModelWording(e.error, new UserError(e.error.message));
+        throw getError(e.error);
       },
     };
   }

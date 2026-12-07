@@ -41,6 +41,8 @@ const EXPOSED_TO_APPS = [
   "data.versions",
   "federation.member.get",
   "federation.member.list",
+  "file.list",
+  "file.read",
   "model.get",
   "model.method.run",
   "model.output.search",
@@ -148,13 +150,17 @@ Deno.test("app capabilities: the dashboard frame takes its sandbox from APP_SAND
   assert(!/allow-scripts/.test(text), "AppFrame spells out sandbox tokens");
 });
 
+Deno.test("app capabilities: the device capabilities are exactly these; the dashboard acts for each", () => {
+  assertEquals([...APP_DEVICE_CAPABILITIES], ["microphone", "clipboard:write"]);
+});
+
 Deno.test("app capabilities: a device capability reaches no serve request", () => {
   for (const capability of APP_DEVICE_CAPABILITIES) {
     assertEquals(Object.hasOwn(CAPABILITY_REQUESTS, capability), false);
   }
 });
 
-Deno.test("app capabilities: the frame is delegated no browser feature; the dashboard records for it", async () => {
+Deno.test("app capabilities: the frame is delegated no browser feature; the dashboard records and copies for it", async () => {
   const text = await Deno.readTextFile(
     join(ROOT, "packages/dashboard/src/apps/AppFrame.tsx"),
   );

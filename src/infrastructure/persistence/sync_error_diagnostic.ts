@@ -22,7 +22,7 @@
  * errors; extracts standard metadata fields without depending on any SDK
  */
 
-export type SyncOperation = "pull" | "push";
+export type SyncOperation = "pull" | "push" | "migrate-index";
 
 const MESSAGE_PREVIEW_LIMIT = 2000;
 

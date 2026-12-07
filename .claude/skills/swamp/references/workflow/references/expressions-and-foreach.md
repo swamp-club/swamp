@@ -337,7 +337,10 @@ through with `literal()`:
 `${{ inputs.env }} alert on ${{ literal('{{host.name}}') }}`. `literal()` also
 carries vendor text that looks like a swamp expression, such as GitHub Actions
 `${{ literal('${{ inputs.version }}') }}`, through a step's `inputs` unchanged
-and without warnings.
+and without warnings. A `${{` built from `literal()` or any CEL string, such as
+`${{ literal('${{') }} inputs.version }}`, also reaches the method as text: it
+is never joined into an expression, even where the workflow writes the same
+expression elsewhere.
 
 ### Environment Variables
 

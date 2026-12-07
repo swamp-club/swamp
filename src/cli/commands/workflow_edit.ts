@@ -35,6 +35,7 @@ import {
   workflowSearch,
   type WorkflowSearchDeps,
 } from "../../libswamp/workflows/search.ts";
+import { createCurrentWorkspaceLookup } from "../../libswamp/workspace/current_workspace.ts";
 import { createWorkflowSearchRenderer } from "../../presentation/renderers/workflow_search.tsx";
 import { createWorkflowEditRenderer } from "../../presentation/renderers/workflow_edit.ts";
 import {
@@ -150,6 +151,7 @@ export const workflowEditCommand = withRemoteOptions(
 
       const searchDeps: WorkflowSearchDeps = {
         findAllWorkflows: () => repoContext.workflowRepo.findAll(),
+        currentWorkspace: createCurrentWorkspaceLookup(repoDir),
       };
 
       const searchRenderer = createWorkflowSearchRenderer(cliCtx.outputMode);

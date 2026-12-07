@@ -36,6 +36,8 @@ import {
 } from "../client/serve_socket.ts";
 import { AppBroker } from "./broker.ts";
 import { browserAudioMedia } from "./audio_media.ts";
+import { frameClipboard } from "./host_clipboard.ts";
+import { copyText } from "../components/clipboard.ts";
 import {
   AppConnection,
   type AppConnectionDeps,
@@ -139,12 +141,19 @@ export function AppFrame({ name, path, health, onNavigate }: AppFrameProps) {
             capabilities: launch.capabilities,
             run: launch.run,
             methods: launch.methods,
+            files: launch.files,
             local,
           },
           theme: readAppTheme(),
           connected: connection.connected,
           path: now.path,
           audio: { media: browserAudioMedia, timers: browserTimers },
+          clipboard: frameClipboard({
+            frame: () => frameRef.current,
+            activeElement: () => document.activeElement,
+            userActivation: () => navigator.userActivation,
+            copy: copyText,
+          }),
           host: {
             sendFrame: (out, onFrame) => connection.sendFrame(out, onFrame),
             isHttpRead: (type) => HTTP_REQUEST_TYPES.has(type),

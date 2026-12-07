@@ -190,6 +190,9 @@ would make the host close the first port and StrictMode mounts twice.
 - Sends only the fields an app may choose on a run, so it cannot skip checks or
   claim locks, and tags the run with `swamp.app`.
 - Records audio for an app granted `microphone` (see [Audio](#audio)).
+- Copies text for an app granted `clipboard:write` (see [Clipboard](#clipboard)).
+- Sends a file request on as only the checked path, or the app's own patterns
+  (see [Repository files](#repository-files)).
 - Closing closes the socket, which ends what was in flight.
 
 ## Capabilities
@@ -203,6 +206,8 @@ would make the host close the first port and StrictMode mounts twice.
 | `workers:read` | `worker.list`, and the workers in the health stream |
 | `federation:read` | `federation.member.list`, `federation.member.get`; see below |
 | `microphone` | No request: the dashboard records for the app; see [Audio](#audio) |
+| `files:read` | `file.read` and `file.list`, for paths its `files:` patterns match; see [Repository files](#repository-files) |
+| `clipboard:write` | No request: the dashboard copies text for the app; see [Clipboard](#clipboard) |
 | `run:` list | `workflow.run` for the named workflows |
 | `methods:` list | `model.method.run` of the listed method names, on the named behaviors, of the named type |
 
@@ -278,6 +283,110 @@ the frame carries no `allow` attribute.
 
 A clip reaches a behavior as base64 in a method input, and the behavior writes
 it with `createFileWriter`. There is no streaming and no upload path.
+
+## Clipboard
+
+The frame's opaque origin cannot use the Clipboard API, so the dashboard copies
+for the app with its own `copyText`
+(`packages/dashboard/src/components/clipboard.ts`). The broker takes a
+`HostClipboard` (`packages/dashboard/src/apps/host_clipboard.ts`); the frame
+still carries no `allow` attribute.
+
+- The host's `init` lists `features: ["clipboard-write"]`; an older dashboard
+  sends none, so the SDK rejects a copy as `unsupported` at once.
+- The app sends `clipboard-write` with an id and the text; the host answers one
+  `clipboard-write-result` with an `outcome`: `copied`, `denied`, `no_action`,
+  `too_large` or `failed`. `decideClipboardWrite`
+  (`packages/app-sdk/clipboard.ts`) decides for the broker and the mock host
+  alike.
+- A copy needs a person's click or key press in that app. A click in a frame
+  activates its ancestors, so the dashboard reads its own
+  `navigator.userActivation.isActive`, and requires the app's frame to be the
+  dashboard's focused element, so a click elsewhere on the dashboard does not
+  count. Both are read when the request arrives. A token from the app would
+  prove nothing, since the app writes its own messages. A browser without
+  `userActivation` refuses an unactivated write itself. Chromium does not:
+  it writes without activation, so the broker's check is the gate.
+- Activation lasts about five seconds and a write does not use it up, so one
+  click allows a few copies in that time, each still needing focus in the frame.
+- Text only, at most `CLIPBOARD_MAX_CHARS` (1,048,576 UTF-16 code units); a
+  longer copy is `too_large` and nothing is written. Reading the clipboard is not
+  offered.
+- The app chooses the text, so what it copies can differ from what it shows;
+  the approval says so.
+- Loopback http and TLS serve use the Clipboard API. Plain-http serve on another
+  host falls back to a selected textarea and the copy command, which takes focus;
+  the dashboard hands it back to the frame. A refused write is `failed`.
+
+## Repository files
+
+An app that declares `files:read` reads the repository files its `files:`
+patterns match, as text or bytes:
+
+```yaml
+platform: "1.8"
+capabilities: [catalog:read, files:read]
+files:
+  - "factories/**/*.yaml"
+  - "theme/**"
+```
+
+- Patterns are relative to the repo root. `*` and `?` stay within a segment,
+  and `**` is a whole segment that spans any number of them. `files:` without
+  `files:read`, `files:read` without `files:`, an absolute or `..` pattern,
+  `[`, `{` or `!`, and a pattern whose literal part is excluded are all refused
+  when `app.yaml` is read. The patterns join the capability key only when there
+  are some, so an app approved before `files:` existed keeps its key, and
+  changing one sends the app back for review. Approval lists each pattern.
+- One module, `packages/app-sdk/repo_files.ts`, decides what a path may look
+  like, what a pattern matches and what is excluded. The broker, the mock host,
+  `app.yaml` parsing and serve all import it. A path that is not already in its
+  one spelling is refused, never rewritten. The broker checks the path against
+  the patterns and sends serve only that path, so serve reads what was
+  authorized. `file.list` names some of the app's own patterns, or all of them
+  when it names none.
+- Never served, whatever the patterns say: any `.git` segment, any segment
+  starting `.swamp` (so `.swamp.yaml`, which can hold a datastore token), the
+  repo root's `vaults/`, and secret-looking names in any segment (`.env`,
+  `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*` and the other SSH
+  keys, `.npmrc`, `.netrc`, `.pgpass`). Names are compared without case, since
+  macOS and Windows open `.GIT/config` as `.git/config`. A segment ending in a
+  dot or space, holding a colon, backslash or control character, or shaped like
+  an 8.3 short name (`GIT~1`) is refused, as other spellings of a file on
+  Windows. The list is a floor, not a scanner: the patterns, and the operator
+  who approves them, decide what else is readable, and `.gitignore` is not
+  consulted.
+- Serve (`RepoFileReader`, `src/domain/apps/repo_file_reader.ts`) resolves the
+  path's real target. The target must stay inside the repo's real root and pass
+  the exclusions itself, so a symlink inside the repo is followed but never one
+  that leaves it or lands in `.git`. A symlink in a declared folder can show an
+  undeclared file elsewhere in the repo. Only regular files are read, after a
+  stat (opening a FIFO would block) and a check that the opened file is the one
+  stated. Refusals name the requested path, never a host path.
+- A read is capped at 2 MiB (`FILE_READ_MAX_BYTES`) and refused above it, not
+  cut. Text must be UTF-8; bytes travel as base64 and reach the app as a
+  `Uint8Array`. Each read returns a sha-256 `digest`; sent back as `ifDigest`,
+  a match answers `unchanged` with no content, which is how an app polls. There
+  is no change feed. A listing returns path, size and mtime, sorted, and stops
+  with `truncated` at 5,000 files or 50,000 entries looked at. It never walks
+  into an excluded or symlinked folder, and lists a symlinked file only when its
+  target is inside the repo and not excluded. Serve runs 8 file requests at a
+  time per connection and queues the rest, since each read may hold the cap in
+  memory.
+- Serve needs `read` on `access:swamp/repo-files`. Behavior and workflow grants
+  do not cover it, because a raw file would get round a deny on one behavior.
+  An admin has it through `access:*`, and so does anyone granted `read` on
+  `access:*`. The local dashboard's child runs with no auth, so it reads. The
+  requests are ordinary serve requests: any client holding the grant reads any
+  file that is not excluded, with no patterns, and every read is audited like
+  `data.get`.
+- The repo is serve's own `--repo-dir`: its checkout or workspace folder, never
+  a developer's tree. A follower forwards both requests to the leader, so every
+  viewer reads the leader's checkout. Under managed config, definitions and
+  workflows live in the datastore, so `models/**` in a checkout may not be what
+  serve runs.
+- The requests travel on the socket, not the HTTP route, which only follower
+  reads may use. The local dashboard forwards them to its child.
 
 ## Approval
 
@@ -405,6 +514,16 @@ Platform 1.7 adds the `microphone` capability, `useAudioRecorder()` over
 `AudioRecorder` and `recordAudio()`, and `blobToBase64` and `base64ToBlob`;
 `createMockHost` takes `audio` to play a recording host.
 
+Platform 1.8 adds the `files:read` capability, `readRepoFile()` and
+`listRepoFiles()`, and `useRepoFile()` (which polls with `ifDigest` only when
+given `pollMs`, since serve audits each read) and `useRepoFiles()`;
+`createMockHost` takes `files` and answers with serve's rules.
+
+Platform 1.9 adds the `clipboard:write` capability, `copyText()` and
+`ClipboardWriteError`, and `useCopyText()` (whose `status` is `copied` for
+`resetMs`, two seconds by default); `createMockHost` takes `clipboard` and
+records what it copied in `copied`.
+
 ## The app platform
 
 Swamp serves what apps share, so it moves with the server instead of being frozen
@@ -523,8 +642,12 @@ each app's audited dependencies.
 | The route keeps its security rules | `src/serve/app_assets_test.ts` |
 | `Origin: null` is refused | `src/serve/origin_test.ts` |
 | The recorder's grant check, ceilings and release | `packages/dashboard/src/apps/host_recorder_test.ts` |
+| A copy needs the grant, the cap, and a person's action in that frame | `packages/app-sdk/clipboard_test.ts`, `packages/dashboard/src/apps/host_clipboard_test.ts` |
 | A device capability reaches no request, and the frame is delegated no feature | `integration/app_capability_rules_test.ts` |
 | Approvals hold across instances | `integration/apps_test.ts` |
+| Paths, patterns and exclusions agree everywhere | `packages/app-sdk/repo_files_test.ts`, `repo_files_property_test.ts` |
+| Serve refuses escapes, exclusions and symlinks out | `src/domain/apps/repo_file_reader_test.ts` |
+| File requests need the grant, and queue past 8 at once | `integration/app_repo_files_test.ts` |
 
 ## Not yet
 

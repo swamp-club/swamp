@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertThrows } from "@std/assert";
+import { assertEquals, assertNotEquals, assertThrows } from "@std/assert";
 import { UserError } from "../errors.ts";
 import {
   appCollective,
@@ -308,5 +308,118 @@ Deno.test("parseAppDescriptor: an unknown federation capability is still refused
       ),
     UserError,
     "Unknown capability",
+  );
+});
+
+const FILES_APP = `
+name: "@acme/studio"
+title: Studio
+bridge: 1
+platform: "1.8"
+capabilities: [catalog:read, files:read]
+files:
+  - "factories/**/*.yaml"
+  - "theme/**"
+`;
+
+Deno.test("parseAppDescriptor: reads files:read with its files: patterns", () => {
+  const descriptor = parseAppDescriptor(FILES_APP, "app.yaml");
+  assertEquals(descriptor.files, ["factories/**/*.yaml", "theme/**"]);
+});
+
+Deno.test("parseAppDescriptor: an app without files: reads as none", () => {
+  assertEquals(parseAppDescriptor(VALID, "app.yaml").files, []);
+});
+
+Deno.test("parseAppDescriptor: files: needs files:read, and files:read needs files:", () => {
+  assertThrows(
+    () =>
+      parseAppDescriptor(
+        FILES_APP.replace(", files:read]", "]"),
+        "app.yaml",
+      ),
+    UserError,
+    "files: needs files:read in capabilities",
+  );
+  assertThrows(
+    () =>
+      parseAppDescriptor(
+        FILES_APP.replace(/files:\n( {2}- .*\n)+/, ""),
+        "app.yaml",
+      ),
+    UserError,
+    "files:read needs a files: list",
+  );
+});
+
+Deno.test("parseAppDescriptor: refuses escaping, excluded and repeated patterns", () => {
+  for (
+    const [pattern, message] of [
+      ["../**", "segment"],
+      ["/etc/**", "relative to the repository root"],
+      [".git/**", "matches only excluded files"],
+      ["vaults/**", "matches only excluded files"],
+      ["docs/[ab].md", "only *, ** and ?"],
+    ]
+  ) {
+    assertThrows(
+      () =>
+        parseAppDescriptor(
+          FILES_APP.replace('"theme/**"', JSON.stringify(pattern)),
+          "app.yaml",
+        ),
+      UserError,
+      message,
+    );
+  }
+  assertThrows(
+    () =>
+      parseAppDescriptor(
+        FILES_APP.replace('"theme/**"', '"factories/**/*.yaml"'),
+        "app.yaml",
+      ),
+    UserError,
+    "files lists a pattern more than once",
+  );
+});
+
+Deno.test("capabilityKey: an app without files keeps the key it had before files: existed", () => {
+  assertEquals(
+    capabilityKey({ capabilities: ["data:read"], run: [], files: [] }, "local"),
+    JSON.stringify({
+      origin: "local",
+      capabilities: ["data:read"],
+      run: [],
+      methods: [],
+    }),
+  );
+});
+
+Deno.test("capabilityKey: a changed pattern sends the app back for review; reordering does not", () => {
+  const key = (files: string[]) =>
+    capabilityKey(
+      { capabilities: ["files:read"], run: [], files },
+      "local",
+    );
+  assertEquals(key(["a/**", "b/*"]), key(["b/*", "a/**"]));
+  assertEquals(key(["a/**"]) === key(["a/**", "b/*"]), false);
+  assertEquals(key(["a/**"]) === key(["a/*"]), false);
+});
+
+Deno.test("parseAppDescriptor: accepts the clipboard:write capability", () => {
+  const descriptor = parseAppDescriptor(
+    VALID.replace("[runs:read]", "[runs:read, clipboard:write]"),
+    "app.yaml",
+  );
+  assertEquals(descriptor.capabilities, ["runs:read", "clipboard:write"]);
+});
+
+Deno.test("capabilityKey: asking for clipboard:write sends an approved app back for review", () => {
+  assertNotEquals(
+    capabilityKey({ capabilities: ["runs:read"], run: [] }, "local"),
+    capabilityKey(
+      { capabilities: ["runs:read", "clipboard:write"], run: [] },
+      "local",
+    ),
   );
 });

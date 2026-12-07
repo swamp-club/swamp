@@ -33,6 +33,7 @@ const entry = (over: Partial<AppEntry>): AppEntry => ({
   dev: false,
   capabilities: [],
   run: [],
+  files: [],
   methods: [],
   capabilityKey: "k",
   platform: "1",
@@ -68,6 +69,7 @@ Deno.test("capabilityLabels: names what a run may start", () => {
     capabilityLabels({
       capabilities: ["runs:read"],
       run: ["@a/nightly"],
+      files: [],
       methods: [{
         behavior: "plan",
         type: "@a/plan",

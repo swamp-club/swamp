@@ -58,8 +58,10 @@ export const WHOLE_INSTALL_MAX_ROWS = 1_000;
 /** until this run has measured one, a partition is assumed to cost this much */
 const FIRST_PARTITION_MS = 25;
 const FIRST_ROW_MS = 0.05;
-/** a staged swap is set-based SQL; padded for slower disks than a laptop's */
-const SWAP_MS_PER_ROW = 0.003;
+/** fits a swap to a budget; never decides a refusal, which MAX_SWAP_ROWS does */
+const SWAP_MS_PER_ROW = 0.075;
+/** larger stagings wait for the copy's next full base load instead of swapping */
+const MAX_SWAP_ROWS = 333_333;
 /** a page's first size; one that cannot arrive within a budget halves for next time */
 export const STAGE_PAGE_ENTRIES = 2_000;
 const MIN_STAGE_PAGE_ENTRIES = 50;
@@ -95,6 +97,8 @@ export interface ServeCompactionFollowerOptions {
       | "setStagingPageLimit"
       | "followState"
       | "setFollowState"
+      | "batchReadRefused"
+      | "setBatchReadRefused"
     >
     & Partial<Pick<SqliteCommitStore, "installPartitionBases">>;
   readonly copyDir: string;
@@ -107,6 +111,8 @@ export interface ServeCompactionFollowerOptions {
   readonly baseIndexDeadlineMs?: number;
   /** a rebuild replaces the read model the installs are judged against */
   readonly readModelRebuilding: () => boolean;
+  /** builds base_files' owner index when the copy lacks it; true when it built */
+  readonly ensureOwnerIndex?: () => Promise<boolean>;
 }
 
 export interface FollowCompactionReport {
@@ -117,6 +123,7 @@ export interface FollowCompactionReport {
     | "busy"
     | "rebuilding"
     | "index-unavailable"
+    | "indexing"
     | "followed";
   readonly installed: number;
   readonly deferred: number;
@@ -148,6 +155,7 @@ export class ServeCompactionFollower {
   readonly #now: () => number;
   readonly #baseIndexDeadlineMs: number;
   readonly #readModelRebuilding: () => boolean;
+  readonly #ensureOwnerIndex: (() => Promise<boolean>) | undefined;
 
   constructor(options: ServeCompactionFollowerOptions) {
     this.#client = options.client;
@@ -160,6 +168,7 @@ export class ServeCompactionFollower {
     this.#baseIndexDeadlineMs = options.baseIndexDeadlineMs ??
       BASE_INDEX_DEADLINE_MS;
     this.#readModelRebuilding = options.readModelRebuilding;
+    this.#ensureOwnerIndex = options.ensureOwnerIndex;
   }
 
   follow(
@@ -304,6 +313,24 @@ export class ServeCompactionFollower {
         bootstrap.push(entry);
       }
     }
+    if (
+      candidates.length + bootstrap.length > 0 &&
+      await this.#ensureOwnerIndex?.() === true
+    ) {
+      // once per copy: this command's budget went on the index, so its work waits
+      return {
+        outcome: "indexing",
+        installed: 0,
+        deferred: candidates.length + bootstrap.length,
+        skipped: 0,
+        refused: 0,
+        rows: 0,
+        staged: 0,
+        bootstrapped: 0,
+        waiting,
+        budgetUsedMs: this.#clock() - started,
+      };
+    }
     const left = () => budgetMs - (this.#clock() - started);
     // a staging under way goes first, so the reads after it cannot starve it;
     // its pages leave half the budget to the others, as a refold restarts it
@@ -316,6 +343,7 @@ export class ServeCompactionFollower {
         readModelCursor,
         false,
         staging.complete || candidates.length === 0 ? 0 : budgetMs / 2,
+        staging.complete,
       )
       : undefined;
     // small partitions first: most of them, cheapest each
@@ -326,7 +354,11 @@ export class ServeCompactionFollower {
     let skipped = 0;
     let refused = 0;
     let rows = 0;
-    if (
+    // a refused batch may have spent the last budget: read one at a time
+    const singly = await this.#commitStore.batchReadRefused(this.#namespace);
+    if (singly) {
+      await this.#commitStore.setBatchReadRefused(this.#namespace, false);
+    } else if (
       this.#client.takesBasePartitions?.() === true &&
       this.#commitStore.installPartitionBases !== undefined
     ) {
@@ -341,6 +373,9 @@ export class ServeCompactionFollower {
       refused += batched.refused;
       deferred += batched.deferred;
       rows += batched.rows;
+      if (batched.readRefused) {
+        await this.#commitStore.setBatchReadRefused(this.#namespace, true);
+      }
       // what a failed batch left is tried one partition at a time
       const rest = candidates.filter((candidate) => candidate.mode !== "whole");
       candidates.length = 0;
@@ -469,6 +504,7 @@ export class ServeCompactionFollower {
     deferred: number;
     rows: number;
     retry: Candidate[];
+    readRefused: boolean;
   }> {
     const result = {
       installed: 0,
@@ -477,6 +513,7 @@ export class ServeCompactionFollower {
       deferred: 0,
       rows: 0,
       retry: [] as Candidate[],
+      readRefused: false,
     };
     // assumed until a batch is measured, then the dearest measured so far
     let measured = false;
@@ -532,6 +569,7 @@ export class ServeCompactionFollower {
         logger
           .debug`Reading ${batch.length} partitions' bases failed; the rest are read one at a time: ${error}`;
         // a refusing serve falls back to one partition at a time
+        result.readRefused = true;
         for (const candidate of batch) result.retry.push(candidate);
         for (const candidate of whole.slice(i)) result.retry.push(candidate);
         break;
@@ -624,6 +662,7 @@ export class ServeCompactionFollower {
     readModelCursor: () => number,
     startsAnyway = false,
     reserved = 0,
+    swapsAnyway = false,
   ): Promise<
     {
       staged: number;
@@ -723,7 +762,7 @@ export class ServeCompactionFollower {
         after = page.next;
         staged = await this.#commitStore.stagedPartition();
       }
-      if (staged.rows * SWAP_MS_PER_ROW > FOLLOW_COMPACTION_BUDGET_MS) {
+      if (staged.rows > MAX_SWAP_ROWS) {
         await this.#commitStore.clearStagedPartition();
         await this.#commitStore.setStagingPageLimit(
           this.#namespace,
@@ -733,7 +772,12 @@ export class ServeCompactionFollower {
         result.refused++;
         return result;
       }
-      if (staged.rows * SWAP_MS_PER_ROW > left()) {
+      const estimate = staged.rows * SWAP_MS_PER_ROW;
+      // one no budget fits runs only as the first work of a command given a whole one
+      const runsPastBudget = swapsAnyway &&
+        estimate > FOLLOW_COMPACTION_BUDGET_MS &&
+        budgetMs >= FOLLOW_COMPACTION_BUDGET_MS;
+      if (estimate > left() && !runsPastBudget) {
         result.deferred++;
         return result;
       }
@@ -893,8 +937,10 @@ export async function followEachWithin(
 ): Promise<void> {
   const clock = deps.clock ?? (() => performance.now());
   const started = clock();
+  let followed = false;
   for (const handle of handles) {
-    const left = budgetMs - (clock() - started);
+    // the first copy followed gets the whole budget, as its first work may need it
+    const left = followed ? budgetMs - (clock() - started) : budgetMs;
     if (left <= 0) return;
     if (
       handle.followServeCompaction === undefined ||
@@ -903,6 +949,7 @@ export async function followEachWithin(
     ) {
       continue;
     }
+    followed = true;
     try {
       await handle.followServeCompaction(left);
     } catch (error) {

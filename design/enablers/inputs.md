@@ -172,8 +172,9 @@ only where it is the exact text of a finite number (`3` or `3.9`, not `3.0`,
 number or boolean meets a `string` input as its text. A JSON string is not
 parsed for an `array` or `object` input, so it fails that type. Any other numeric
 string fails a `number` or `integer` type (`3.9` passes `number` but not
-`integer`), so the value checked is the value delivered. Top-level runs still
-use the looser coercion, which truncates a fractional value for an `integer`.
+`integer`), so the value checked is the value delivered. Top-level runs deliver
+the coerced value, so they use a looser coercion that also converts forms such
+as `3.0`, `0x5` or `" 4"`.
 
 A default written as an expression is resolved later, so every check (a run,
 a nested handoff, and `validate`'s default check) skips each of its strings that

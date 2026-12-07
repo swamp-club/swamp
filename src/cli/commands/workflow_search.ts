@@ -37,6 +37,8 @@ import {
   resolveRepoDir,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
+import { workflowQueryTextOf } from "../../domain/workflows/workflow_query.ts";
+import { createCurrentWorkspaceLookup } from "../../libswamp/workspace/current_workspace.ts";
 import type { WorkflowRepository } from "../../domain/workflows/repositories.ts";
 import {
   requestServerResponse,
@@ -68,9 +70,12 @@ function createWorkflowFetchPreview(
 
 export async function workflowSearchAction(
   options: AnyOptions,
-  query?: string,
+  ...queryParts: string[]
 ): Promise<void> {
   const ctx = createContext(options as GlobalOptions, ["workflow", "search"]);
+  const query = queryParts.length > 0
+    ? workflowQueryTextOf(queryParts)
+    : undefined;
 
   const server = resolveServeUrl(options.server as string | undefined);
   if (server) {
@@ -102,14 +107,16 @@ export async function workflowSearchAction(
   const libCtx = createLibSwampContext();
   ctx.logger.debug`Searching workflows with query: ${query ?? "(none)"}`;
 
+  const repoDir = resolveRepoDir(options.repoDir);
   const { repoContext } = await requireInitializedRepoReadOnly({
-    repoDir: resolveRepoDir(options.repoDir),
+    repoDir,
     outputMode: effectiveMode,
   });
   const repo = repoContext.workflowRepo;
 
   const deps: WorkflowSearchDeps = {
     findAllWorkflows: () => repo.findAll(),
+    currentWorkspace: createCurrentWorkspaceLookup(repoDir),
   };
 
   const fetchPreview = effectiveMode === "log"
@@ -130,7 +137,6 @@ export async function workflowSearchAction(
 
     if (action === "run") {
       ctx.logger.debug`Running workflow: ${selected.name}`;
-      const repoDir = resolveRepoDir(options.repoDir);
       const cmd = new Deno.Command(Deno.execPath(), {
         args: ["workflow", "run", selected.name, "--repo-dir", repoDir],
         stdin: "inherit",
@@ -156,7 +162,16 @@ export const workflowSearchCommand = withRemoteOptions(
     .description("Search for workflows")
     .example("Browse all workflows", "swamp workflow search")
     .example("Search by keyword", "swamp workflow search deploy")
-    .arguments("[query:string]")
+    .example(
+      "Every word must match; quote a phrase",
+      'swamp workflow search deploy "web tier"',
+    )
+    .example("Filter by tag", "swamp workflow search deploy tag:team=platform")
+    .example(
+      "Workflows whose steps call a behavior, type or workflow",
+      "swamp workflow search uses:@swamp/aws/ec2",
+    )
+    .arguments("[...query:string]")
     .option(
       "--repo-dir <dir:string>",
       "Repository directory (env: SWAMP_REPO_DIR)",

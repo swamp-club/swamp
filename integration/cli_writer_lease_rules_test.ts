@@ -59,6 +59,8 @@ const PINNED = [
   "src/cli/commands/model_create.ts :: createModelCreateCommand",
   "src/cli/commands/model_delete.ts :: createModelDeleteCommand",
   "src/cli/commands/model_edit.ts :: createModelEditCommand",
+  // writes only on v2; it refuses a v3 datastore before opening it
+  "src/cli/commands/model_reconnect.ts :: createModelReconnectCommand",
   // Saves the evaluated definition.
   "src/cli/commands/model_evaluate.ts :: createModelEvaluateCommand",
   "src/cli/commands/model_method_run.ts :: createModelMethodRunCommand",

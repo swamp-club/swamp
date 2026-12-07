@@ -542,32 +542,50 @@ Litestream would; its `removePath` deletes two objects per listing page.
 Holds a `DatastoreSyncService` to the `markDirty` contract, delete propagation
 and two-phase push. The factory returns two services bound to two different
 cache directories on **one** fresh backend, plus a cleanup. The suite calls it
-once per case (twenty-one fixtures), pulls on both caches, then runs:
+once per case, pulls on both caches, then runs:
 
-| Case                                | Asserts                                                                                                                                                                               |
-| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `round-trip`                        | A path-marked file pushed by `first` pulls on `second` with identical bytes                                                                                                           |
-| `push-deletes`                      | A marked path that is absent on disk deletes the remote file                                                                                                                          |
-| `pull-deletes`                      | A pull removes a local file the remote deleted                                                                                                                                        |
-| `bulk-mark`                         | A bare `markDirty()` pushes every changed file                                                                                                                                        |
-| `failed-push-retry`                 | A failed push leaves the path dirty, and the next push uploads it                                                                                                                     |
-| `two-phase`                         | `preparePush` publishes nothing and keeps dirty; `commitPush` publishes and clears                                                                                                    |
-| `pull-nothing-new`                  | A pull with nothing new returns 0 or void and leaves bytes and mtimes alone                                                                                                           |
-| `forward-slash-paths`               | A forward-slash `relPath` lands at the native path                                                                                                                                    |
-| `fetch-content`                     | `fetchContent` returns the remote's bytes or `null`, rejects a `..` or absolute path, and leaves the cache and a pending push alone                                                   |
-| `fetch-content-error`               | A `fetchContent` that cannot read the remote rejects, never resolving to `null`                                                                                                       |
-| `fetch-content-namespace`           | A cache-relative path that starts with the namespace is read without the namespace being added again                                                                                  |
-| `mark-between-prepare-and-commit`   | A path marked after `preparePush` stays dirty through `commitPush`, and the next push sends it                                                                                        |
-| `remark-between-prepare-and-commit` | A prepared path marked and rewritten before `commitPush` stays dirty, and the next push sends its new bytes                                                                           |
-| `bulk-between-prepare-and-commit`   | A bare `markDirty()` after `preparePush` stays set through `commitPush`, and the next push sends a later write                                                                        |
-| `vanish-during-walk`                | A marked directory holding an entry the push cannot stat (a dangling symlink) still pushes its changes and deletes none of its other files remotely                                   |
-| `clear-dirty`                       | A directory mark `clearDirty` dropped makes the next push delete and send nothing, and a mark made after it is still pushed                                                           |
-| `repair-unpushed`                   | A file written into the cache without a mark is reported by a `repairUnpushedFiles` dry run and uploaded by a real run                                                                |
-| `repair-unpushed-keeps-pending`     | A recorded delete is reported as pending, survives `repairUnpushedFiles`, and is applied by the next push                                                                             |
-| `repair-unpushed-keeps-fingerprint` | After a real `repairUnpushedFiles`, the next pull still receives a peer's commit made before it                                                                                       |
-| `repair-unpushed-classifies`        | A local edit is `locallyModified`, a stale copy is not, a peer's change is `remoteMovedOn`, a peer's delete is neither reported nor brought back, and a real run uploads none of them |
-| `repair-unpushed-peer-deleted`      | An edited copy a pull kept after a peer deleted its key is `peerDeleted`, never unpushed, and is never uploaded                                                                       |
-| `repair-unpushed-already-present`   | A local file whose key a peer pushed with other bytes is `alreadyPresent`, and the peer's bytes stay                                                                                  |
+| Case                                  | Asserts                                                                                                                                                                                          |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `round-trip`                          | A path-marked file pushed by `first` pulls on `second` with identical bytes                                                                                                                      |
+| `push-deletes`                        | A marked path that is absent on disk deletes the remote file                                                                                                                                     |
+| `pull-deletes`                        | A pull removes a local file the remote deleted                                                                                                                                                   |
+| `bulk-mark`                           | A bare `markDirty()` pushes every changed file                                                                                                                                                   |
+| `failed-push-retry`                   | A failed push leaves the path dirty, and the next push uploads it                                                                                                                                |
+| `two-phase`                           | `preparePush` publishes nothing and keeps dirty; `commitPush` publishes and clears                                                                                                               |
+| `pull-nothing-new`                    | A pull with nothing new returns 0 or void and leaves bytes and mtimes alone                                                                                                                      |
+| `forward-slash-paths`                 | A forward-slash `relPath` lands at the native path                                                                                                                                               |
+| `fetch-content`                       | `fetchContent` returns the remote's bytes or `null`, rejects a `..` or absolute path, and leaves the cache and a pending push alone                                                              |
+| `fetch-content-error`                 | A `fetchContent` that cannot read the remote rejects, never resolving to `null`                                                                                                                  |
+| `fetch-content-namespace`             | A cache-relative path that starts with the namespace is read without the namespace being added again                                                                                             |
+| `mark-between-prepare-and-commit`     | A path marked after `preparePush` stays dirty through `commitPush`, and the next push sends it                                                                                                   |
+| `remark-between-prepare-and-commit`   | A prepared path marked and rewritten before `commitPush` stays dirty, and the next push sends its new bytes                                                                                      |
+| `bulk-between-prepare-and-commit`     | A bare `markDirty()` after `preparePush` stays set through `commitPush`, and the next push sends a later write                                                                                   |
+| `vanish-during-walk`                  | A marked directory holding an entry the push cannot stat (a dangling symlink) still pushes its changes and deletes none of its other files remotely                                              |
+| `clear-dirty`                         | A directory mark `clearDirty` dropped makes the next push delete and send nothing, and a mark made after it is still pushed                                                                      |
+| `repair-unpushed`                     | A file written into the cache without a mark is reported by a `repairUnpushedFiles` dry run and uploaded by a real run                                                                           |
+| `repair-unpushed-keeps-pending`       | A recorded delete is reported as pending, survives `repairUnpushedFiles`, and is applied by the next push                                                                                        |
+| `repair-unpushed-keeps-fingerprint`   | After a real `repairUnpushedFiles`, the next pull still receives a peer's commit made before it                                                                                                  |
+| `repair-unpushed-classifies`          | A local edit is `locallyModified`, a stale copy is not, a peer's change is `remoteMovedOn`, a peer's delete is neither reported nor brought back, and a real run uploads none of them            |
+| `repair-unpushed-peer-deleted`        | An edited copy a pull kept after a peer deleted its key is `peerDeleted`, never unpushed, and is never uploaded                                                                                  |
+| `repair-unpushed-already-present`     | A local file whose key a peer pushed with other bytes is `alreadyPresent`, and the peer's bytes stay                                                                                             |
+| `read-only-methods-make-no-writes`    | `readRemoteIndex`, `fetchContent` on every entry, `localSyncState` and `isInternalPath` make no remote write                                                                                     |
+| `remote-index-matches-push`           | Each pushed file has an entry with its size and sha256, and an object with its size and a version; an offered `md5` is the bytes' MD5                                                            |
+| `remote-index-reports-missing-object` | An entry whose object was removed out of band reports no object, and the other entries keep theirs                                                                                               |
+| `local-sync-state-dirty`              | A marked, unpushed write reports `dirty`, and the cache reports clean after its push                                                                                                             |
+| `local-sync-state-file-record`        | A pulled file's record equals its own stat, and its `readVersion` is the listed object's version                                                                                                 |
+| `local-sync-state-writes-nothing`     | `localSyncState` and `isInternalPath` create, rewrite and remove no cache file (paths, bytes, mtime and inode)                                                                                   |
+| `internal-paths`                      | Pushed data is not internal, and every other file the sync created in the cache is                                                                                                               |
+| `remote-index-version-changes`        | Rewriting a key changes its listed version, and the version an older download read no longer matches                                                                                             |
+| `remote-index-reads-the-listing`      | An object replaced behind the index shows its new size, version and md5: they come from the listing, not the index                                                                               |
+| `local-sync-state-persists`           | A new service on the same cache reads the same download records                                                                                                                                  |
+| `remote-index-object-keys-namespaced` | A moved namespace's object is fetched by its key with the namespace option, and a root-key object by its root key without it                                                                     |
+| `control-plane-read-scopes`           | A solo `readControlPlane` returns the root plane's keys and bytes and no candidates; a namespaced one returns the namespace's keys, never root keys as its own                                   |
+| `control-plane-read-never-binds`      | On a fresh service, reading one namespace's plane leaves a pull of another namespace free to run                                                                                                 |
+| `control-plane-read-makes-no-writes`  | `readControlPlane` writes nothing to the remote or the cache                                                                                                                                     |
+| `control-plane-read-skips`            | Keys under `skipPrefixes` are neither read nor listed as candidates                                                                                                                              |
+| `control-plane-versions-move`         | A rewritten control-plane key reads with a new version                                                                                                                                           |
+| `control-plane-candidates-not-merged` | Root candidates are listed apart from the namespace's own keys, datastore-wide keys in neither; when any are listed, the root key a move would carry is among them, with the root object's bytes |
+| `index-versions-move`                 | When `readRemoteIndex` offers `indexVersions`, every version is non-empty and a push moves at least one                                                                                          |
 
 The suite marks before it writes or deletes, as swamp core does. Counts may
 resolve to `void` everywhere.
@@ -594,7 +612,35 @@ a reason:
   Mode;
 - `clear-dirty` when `first.service` has no `clearDirty`;
 - every `repair-unpushed` case when `first.service` has no
-  `repairUnpushedFiles`.
+  `repairUnpushedFiles`;
+- the read-only migration cases (from `read-only-methods-make-no-writes` to
+  `internal-paths`) when the service has no `readRemoteIndex`, `localSyncState`
+  and `isInternalPath`. Each also runs with the fixture's `namespace` under the
+  same name plus `-namespaced`. Further, a case is skipped when the fixture
+  lacks the hook it needs: `remoteWrites` (every mutating backend call so far)
+  for `read-only-methods-make-no-writes`, `removeRemoteObject` for
+  `remote-index-reports-missing-object`, `replaceRemoteObject` for
+  `remote-index-reads-the-listing`, `reconnectSecond` (a new service on
+  `second.cacheDir`) for `local-sync-state-persists`, and `putRootKeyObject` for
+  `remote-index-object-keys-namespaced`;
+- the `control-plane-*` cases unless the second service has `readControlPlane`,
+  the fixture has `putControlPlaneObject` (control-plane objects stored out of
+  band, without binding a service) and names a namespace; and
+  `control-plane-read-never-binds` without `reconnectSecond`,
+  `control-plane-read-makes-no-writes` without `remoteWrites`;
+- `remote-index-matches-push-monolith`,
+  `remote-index-reports-missing-object-monolith` and
+  `control-plane-candidates-not-merged-monolith` unless the options give a
+  `monolithFactory`, whose backend keeps a monolith index (S3 and GCS list root
+  candidates only for a namespace with a monolith index).
+
+The fixture's `md5` says what `readRemoteIndex`'s `md5` means on its backend.
+Absent, an `md5` is compared only when it is a candidate (exactly 32 lowercase
+hex). `"content-digest"` requires every entry for a pushed file to carry the
+bytes' MD5, a promise that the push path writes such small files with one plain
+PUT. `"not-digest"` is for a backend whose 32-hex tags are not MD5s, such as an
+emulator or an S3-compatible store, and skips the comparison. A malformed `md5`
+fails any case that reads the index.
 
 A failing case rejects with an error that names it, such as
 `sync round-trip case "push-deletes" failed: ...`.

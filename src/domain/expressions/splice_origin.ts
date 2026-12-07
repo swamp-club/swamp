@@ -24,9 +24,11 @@ import {
 } from "./cel_grammar.ts";
 import {
   AUTHORED_ORIGIN,
+  delimiterDataMap,
   extractExpressions,
   readSetMap,
   type SpliceOrigin,
+  valueHoldsDelimiter,
 } from "./expression_parser.ts";
 import { scanExpressions } from "./expression_scanner.ts";
 import {
@@ -201,23 +203,25 @@ function literalOutputRaws(celExpression: string): Set<string> {
   return raws;
 }
 
+const EVERY_OCCURRENCE = () => true;
+
 /**
- * a direct binding read carries that binding's map; any computation is data
- * except occurrences authored in the bindings it read (whole roots) or its own
- * text. literal() output is always data.
+ * a value only adds data: a built `${{` stays authored only if a binding the
+ * expression reads holds that raw text, never via its own text or literal()
  */
 export function spliceOrigin(
   celExpression: string,
   context: object | undefined,
   value: unknown,
 ): SpliceOrigin {
-  // Decided from where the value came from, never from what it holds: a
-  // fragment of expression syntax from data (`${{ env.X` here, ` }}` in the
-  // next splice) must stay data so the pieces cannot join into an expression
-  // that reads as authored.
   const access = staticAccessPath(celExpression);
   if (access) {
-    const map = bindingMapAt(context, access.root, access.segments);
+    // data fragments stay data, or two splices could join into an authored one
+    const bound = bindingMapAt(context, access.root, access.segments);
+    if (bound.isAuthored && !valueHoldsDelimiter(value)) return AUTHORED_ORIGIN;
+    const map = bound.isWholeData
+      ? bound
+      : bound.union(delimiterDataMap(value, EVERY_OCCURRENCE, bound));
     if (map.isAuthored) return AUTHORED_ORIGIN;
     const authoredRaws = new Set<string>();
     authoredRawsIn(value, map, authoredRaws);
@@ -240,14 +244,19 @@ export function spliceOrigin(
     if (!map.isAuthored) readsData = true;
   }
   const produced = literalOutputRaws(celExpression);
-  if (!readsData && produced.size === 0) return AUTHORED_ORIGIN;
-  const authoredRaws = new Set<string>(
-    extractExpressions(celExpression).map((e) => e.raw),
-  );
+  // a whole expression from literal() keeps the whole value data, so the shell
+  // model still passes that text as one quoted value
+  const wholeValue = readsData || produced.size > 0;
+  if (!wholeValue && !valueHoldsDelimiter(value)) return AUTHORED_ORIGIN;
+  const authoredRaws = new Set<string>();
   const ctx = context as Record<string, unknown> | undefined;
   for (const [root, map] of rootMaps) {
     authoredRawsIn(ctx?.[root], map, authoredRaws);
   }
   for (const raw of produced) authoredRaws.delete(raw);
+  if (!wholeValue) {
+    const map = delimiterDataMap(value, (raw) => authoredRaws.has(raw));
+    return map.isAuthored ? AUTHORED_ORIGIN : { map, authoredRaws };
+  }
   return { map: readSetMap(value, authoredRaws), authoredRaws };
 }

@@ -51,8 +51,14 @@ import {
   useAction,
   useHandOff,
   useLaunch,
+  workspacePanelId,
   WorkspaceSections,
+  type WorkspaceTab,
+  workspaceTabId,
+  WorkspaceTabs,
 } from "./parts.tsx";
+import { BehaviorSearchPanel } from "./BehaviorSearch.tsx";
+import { showSearchTabs } from "./behavior_search.ts";
 import {
   PastSessionsHero,
   PastSessionsPanel,
@@ -1378,10 +1384,33 @@ function WorkspaceScreen({ status, client, onStatus }: ScreenProps) {
     null,
   );
   const closePast = useCallback(() => setPastOpen(false), []);
+  const [tab, setTab] = useState<WorkspaceTab>("workspaces");
+  // Mounted from the first visit on, hidden while the tabs are, so its query
+  // and results outlive a tab switch, a form or the past-sessions panel.
+  const [searchSeen, setSearchSeen] = useState(false);
+  const chooseTab = (next: WorkspaceTab) => {
+    setTab(next);
+    if (next === "behaviors") setSearchSeen(true);
+  };
+  const closeSearch = useCallback(() => setTab("workspaces"), []);
+  const tabsShown = showSearchTabs({
+    listLoaded: list !== null,
+    workspaces: existing.length,
+    firstRun,
+    formOpen: formOverList,
+    pastOpen,
+  });
+  const searchOpen = tabsShown && tab === "behaviors";
   useNavReport(
     false,
     busy,
-    pastOpen ? closePast : formOverList ? cancelForm : null,
+    pastOpen
+      ? closePast
+      : formOverList
+      ? cancelForm
+      : searchOpen
+      ? closeSearch
+      : null,
     pastOpen,
   );
   const now = new Date();
@@ -1712,11 +1741,24 @@ function WorkspaceScreen({ status, client, onStatus }: ScreenProps) {
             backSlot={pastBackSlot}
           />
         )}
+        tabs={tabsShown && (
+          <WorkspaceTabs
+            tab={tab}
+            onChange={chooseTab}
+            searchMounted={searchSeen}
+          />
+        )}
         workspaces={!pastOpen && list !== null && (
           <form
             ref={formRef}
             className={`start-workspace-form${firstRun ? " start-panel" : ""}`}
             onSubmit={submit}
+            role={tabsShown ? "tabpanel" : undefined}
+            id={tabsShown ? workspacePanelId("workspaces") : undefined}
+            aria-labelledby={tabsShown
+              ? workspaceTabId("workspaces")
+              : undefined}
+            hidden={searchOpen}
           >
             {firstRun
               ? (
@@ -1840,6 +1882,21 @@ function WorkspaceScreen({ status, client, onStatus }: ScreenProps) {
               </p>
             )}
           </form>
+        )}
+        search={searchSeen && existing.length > 0 && (
+          <div
+            role="tabpanel"
+            id={workspacePanelId("behaviors")}
+            aria-labelledby={workspaceTabId("behaviors")}
+            hidden={!searchOpen}
+          >
+            <BehaviorSearchPanel
+              client={client}
+              workspaces={existing.map((w) => w.name)}
+              disabled={busy}
+              onOpen={open}
+            />
+          </div>
         )}
         after={!pastOpen && list !== null && firstRun && <FirstRunSteps />}
       />

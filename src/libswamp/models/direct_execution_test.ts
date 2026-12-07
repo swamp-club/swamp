@@ -2203,3 +2203,168 @@ Deno.test("resolveOrCreateDefinition: concurrent first runs of an integration re
   ]);
   assertEquals(idOf(three) === idOf(four), false);
 });
+
+Deno.test("resolveOrCreateDefinition: refuses to create a name whose data is recorded under an id no definition holds", async () => {
+  const modelDef = createTestModelDef(undefined, { run: z.object({}) });
+  const resolvedType = ModelType.create("test/model");
+  let saved = false;
+  const asked: string[] = [];
+
+  const result = await resolveOrCreateDefinition(
+    {
+      lookupDefinition: () => Promise.resolve(null),
+      getModelDef: () => modelDef,
+      saveDefinition: () => {
+        saved = true;
+        return Promise.resolve();
+      },
+      getDefinitionPath: (_type, id) => `/tmp/${id}.yaml`,
+      findOrphanedOwners: (name, type) => {
+        asked.push(`${type.normalized}/${name}`);
+        return Promise.resolve([{
+          modelType: "test/model",
+          modelId: "46407732-d828-4573-a35b-d95c86faa7ef",
+          modelName: "item-1",
+        }]);
+      },
+    },
+    "test/model",
+    "item-1",
+    "run",
+    {},
+    resolvedType,
+    modelDef,
+  );
+
+  assertEquals(result.ok, false);
+  if (!result.ok) {
+    assertEquals(result.error.code, "behavior_orphaned");
+    assertStringIncludes(
+      result.error.message,
+      "46407732-d828-4573-a35b-d95c86faa7ef",
+    );
+    assertStringIncludes(result.error.message, "reconnect item-1");
+  }
+  assertEquals(saved, false);
+  assertEquals(asked, ["test/model/item-1"]);
+});
+
+Deno.test("resolveOrCreateDefinition: creates when no orphaned data is recorded under the name", async () => {
+  const modelDef = createTestModelDef(undefined, { run: z.object({}) });
+  let saved = false;
+
+  const result = await resolveOrCreateDefinition(
+    {
+      lookupDefinition: () => Promise.resolve(null),
+      getModelDef: () => modelDef,
+      saveDefinition: () => {
+        saved = true;
+        return Promise.resolve();
+      },
+      getDefinitionPath: (_type, id) => `/tmp/${id}.yaml`,
+      findOrphanedOwners: () => Promise.resolve([]),
+    },
+    "test/model",
+    "item-2",
+    "run",
+    {},
+    ModelType.create("test/model"),
+    modelDef,
+  );
+
+  assertEquals(result.ok, true);
+  assertEquals(saved, true);
+});
+
+Deno.test("resolveOrCreateDefinition: an existing definition is adopted without asking about orphaned data", async () => {
+  const modelDef = createTestModelDef(undefined, { run: z.object({}) });
+  const resolvedType = ModelType.create("test/model");
+  const existing = Definition.create({ name: "item-3", type: "test/model" });
+  let asked = false;
+
+  const result = await resolveOrCreateDefinition(
+    {
+      lookupDefinition: () =>
+        Promise.resolve({ definition: existing, type: resolvedType }),
+      getModelDef: () => modelDef,
+      saveDefinition: () => Promise.resolve(),
+      getDefinitionPath: (_type, id) => `/tmp/${id}.yaml`,
+      findOrphanedOwners: () => {
+        asked = true;
+        return Promise.resolve([]);
+      },
+    },
+    "test/model",
+    "item-3",
+    "run",
+    {},
+    resolvedType,
+    modelDef,
+  );
+
+  assertEquals(result.ok, true);
+  if (result.ok) assertEquals(result.definition.id, existing.id);
+  assertEquals(asked, false);
+});
+
+Deno.test("resolveOrCreateDefinition: on a datastore where reconnect refuses, the orphan refusal names only data prune", async () => {
+  const modelDef = createTestModelDef(undefined, { run: z.object({}) });
+  const result = await resolveOrCreateDefinition(
+    {
+      lookupDefinition: () => Promise.resolve(null),
+      getModelDef: () => modelDef,
+      saveDefinition: () => Promise.resolve(),
+      getDefinitionPath: (_type, id) => `/tmp/${id}.yaml`,
+      orphansReconnectable: false,
+      findOrphanedOwners: () =>
+        Promise.resolve([{
+          modelType: "test/model",
+          modelId: "46407732-d828-4573-a35b-d95c86faa7ef",
+          modelName: "item-1",
+        }]),
+    },
+    "test/model",
+    "item-1",
+    "run",
+    {},
+    ModelType.create("test/model"),
+    modelDef,
+  );
+  assertEquals(result.ok, false);
+  if (!result.ok) {
+    assertEquals(result.error.code, "behavior_orphaned");
+    assertEquals(result.error.message.includes("reconnect"), false);
+    assertStringIncludes(result.error.message, "'swamp data prune'");
+  }
+});
+
+Deno.test("resolveOrCreateDefinition: a lookup that could not reach the datastore refuses without suggesting a prune", async () => {
+  const modelDef = createTestModelDef(undefined, { run: z.object({}) });
+  const result = await resolveOrCreateDefinition(
+    {
+      lookupDefinition: () => Promise.resolve(null),
+      getModelDef: () => modelDef,
+      saveDefinition: () => Promise.resolve(),
+      getDefinitionPath: (_type, id) => `/tmp/${id}.yaml`,
+      datastoreUnchecked: () => true,
+      findOrphanedOwners: () =>
+        Promise.resolve([{
+          modelType: "test/model",
+          modelId: "46407732-d828-4573-a35b-d95c86faa7ef",
+          modelName: "item-1",
+        }]),
+    },
+    "test/model",
+    "item-1",
+    "run",
+    {},
+    ModelType.create("test/model"),
+    modelDef,
+  );
+  assertEquals(result.ok, false);
+  if (!result.ok) {
+    assertEquals(result.error.code, "behavior_orphaned");
+    assertEquals(result.error.message.includes("prune"), false);
+    assertStringIncludes(result.error.message, "could not reach the datastore");
+  }
+});

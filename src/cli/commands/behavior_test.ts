@@ -128,6 +128,7 @@ Deno.test("behaviorCommand: has the full behavior command set and no method leve
     "get",
     "edit",
     "delete",
+    "reconnect",
     "validate",
     "evaluate",
     "search",
@@ -285,7 +286,8 @@ Deno.test("behaviorRunCommand: describes the run in behavior words, otherwise as
       )
       .replaceAll("holds the model lock", "holds the behavior lock")
       .replace("No model matches", "No behavior matches")
-      .replace("The model does not define", "The behavior does not define"),
+      .replace("The model does not define", "The behavior does not define")
+      .replace("'swamp model reconnect'", "'swamp behavior reconnect'"),
   );
   assertStringIncludes(behaviorRunCommand.getDescription(), "model_not_found");
 });
@@ -328,6 +330,7 @@ Deno.test("behaviorCommand: the CLI schema lists the full subtree", () => {
       "get",
       "edit",
       "delete",
+      "reconnect",
       "validate",
       "evaluate",
       "search",

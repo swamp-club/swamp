@@ -27,6 +27,7 @@ import {
   type BehaviorWorkspace,
   createBehaviorSummary,
 } from "../../domain/models/behavior_summary.ts";
+import { lookUpCurrentWorkspace } from "../workspace/current_workspace.ts";
 
 export interface ModelSearchItem {
   id: string;
@@ -98,20 +99,6 @@ export function filterModelSearchItems(
   );
 }
 
-async function lookUpWorkspace(
-  ctx: LibSwampContext,
-  deps: ModelSearchDeps,
-): Promise<BehaviorWorkspace | undefined> {
-  if (!deps.currentWorkspace) return undefined;
-  try {
-    return await deps.currentWorkspace();
-  } catch (error) {
-    // a broken registry never fails a search; the repo reads as unregistered
-    ctx.logger.debug`Workspace lookup failed: ${String(error)}`;
-    return undefined;
-  }
-}
-
 export async function* modelSearch(
   ctx: LibSwampContext,
   deps: ModelSearchDeps,
@@ -125,7 +112,7 @@ export async function* modelSearch(
 
       const [allResults, workspace] = await Promise.all([
         deps.findAllGlobal(),
-        lookUpWorkspace(ctx, deps),
+        lookUpCurrentWorkspace(ctx, deps.currentWorkspace),
       ]);
       const visible = input.includeInternal || !deps.isInternalType
         ? allResults

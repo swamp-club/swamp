@@ -26,9 +26,11 @@ import {
 import { UserError } from "../errors.ts";
 import {
   DatastorePushFailedError,
+  type DatastoreSyncService,
   DataVersionConflictError,
   HydrateContractViolationError,
   isUnpublishedDataError,
+  missingMigrationReadMembers,
   ModelLockLostError,
   SyncTimeoutError,
   toPushFailure,
@@ -291,4 +293,41 @@ Deno.test("toPushFailure: wraps an untyped error and keeps a typed refusal", () 
   assertEquals(toPushFailure(lost), lost);
 
   assertInstanceOf(toPushFailure("a string"), DatastorePushFailedError);
+});
+
+Deno.test("missingMigrationReadMembers: names each member a migration from the cache needs and the service lacks", () => {
+  const base = {
+    pullChanged: () => Promise.resolve(),
+    pushChanged: () => Promise.resolve(),
+    markDirty: () => Promise.resolve(),
+  };
+  assertEquals(missingMigrationReadMembers(base), [
+    "readRemoteIndex",
+    "localSyncState",
+    "isInternalPath",
+    "fetchContent",
+    "controlPlaneStore",
+  ]);
+  const complete: DatastoreSyncService = {
+    ...base,
+    readRemoteIndex: () =>
+      Promise.resolve({ fingerprint: "1", entries: (async function* () {})() }),
+    localSyncState: () =>
+      Promise.resolve({
+        dirty: false,
+        dirtyPaths: [],
+        dirtyPathsOverflowed: false,
+        lazy: false,
+        peerDeleted: [],
+        fileRecord: () => undefined,
+      }),
+    isInternalPath: () => false,
+    fetchContent: () => Promise.resolve(null),
+    controlPlaneStore: () => ({}) as never,
+  };
+  assertEquals(missingMigrationReadMembers(complete), []);
+  assertEquals(
+    missingMigrationReadMembers({ ...complete, localSyncState: undefined }),
+    ["localSyncState"],
+  );
 });

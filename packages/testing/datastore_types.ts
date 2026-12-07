@@ -223,6 +223,158 @@ export interface DatastoreSyncService {
    * true.
    */
   controlPlaneStore?(): ControlPlaneStore;
+  /**
+   * Read the remote index and, joined to it, the object listing. Must issue
+   * no write of any kind, local or remote, and must throw rather than repair
+   * an unreadable index, including a listed shard that is missing (error
+   * code `index_shard_missing`). The index it reports is consistent only
+   * while the caller holds the datastore lock: without it, a writer's
+   * half-applied commit can show, so the fingerprint and entries are
+   * advisory. The lock does not freeze the objects themselves.
+   */
+  readRemoteIndex?(options?: RemoteIndexOptions): Promise<RemoteIndexSnapshot>;
+  /**
+   * Report the cache's own sync records as they stand. Must parse them
+   * directly and write nothing, not even a rewrite with the same bytes.
+   */
+  localSyncState?(options?: RemoteIndexOptions): Promise<LocalSyncState>;
+  /**
+   * Whether a namespace-relative path is the sync's own bookkeeping rather
+   * than data.
+   */
+  isInternalPath?(relPath: string): boolean;
+  /**
+   * Read a namespace's control plane (solo: the root plane). Must never bind
+   * the service and must issue no write. `own` holds the namespace's keys with
+   * their bytes, each version taken from the read that returned them.
+   * `rootCandidates` holds, read but never judged, the root
+   * `_control/` keys the provider's own root-to-namespace move would carry to
+   * this namespace (datastore-wide keys excluded, and only while the move's
+   * guard holds); whether they already moved lives only in a cache's sidecar
+   * (`LocalSyncState.controlPlaneKeysMigrated`), so they are never merged in.
+   */
+  readControlPlane?(
+    options?: ControlPlaneSnapshotOptions,
+  ): Promise<ControlPlaneSnapshot>;
+}
+
+/** Options for `readControlPlane`. */
+export interface ControlPlaneSnapshotOptions extends RemoteIndexOptions {
+  /** Keys under these prefixes are neither read nor listed. */
+  readonly skipPrefixes?: readonly string[];
+}
+
+/** A namespace's control plane and the root keys a move would carry to it. */
+export interface ControlPlaneSnapshot {
+  readonly own: AsyncIterable<ControlPlaneEntry>;
+  /** Empty for a solo read, or when the move's own guard does not hold. */
+  readonly rootCandidates: readonly ControlPlaneCandidate[];
+}
+
+/** One control-plane key and its bytes. */
+export interface ControlPlaneEntry {
+  /** Relative to the control plane, without `_control/`. */
+  readonly key: string;
+  readonly objectKey: string;
+  /** From the read that returned `bytes`. */
+  readonly version: string;
+  readonly bytes: Uint8Array;
+}
+
+/** A root control-plane key a move would carry to a namespace. */
+export interface ControlPlaneCandidate {
+  /** Relative to the control plane, without `_control/`. */
+  readonly key: string;
+  readonly objectKey: string;
+  /** From the read that returned `bytes`. */
+  readonly version: string;
+  /** The root object's own bytes, never the namespace's copy. */
+  readonly bytes: Uint8Array;
+}
+
+/** Options for {@link DatastoreSyncService.readRemoteIndex}. */
+export interface RemoteIndexOptions {
+  readonly namespace?: string;
+  readonly signal?: AbortSignal;
+}
+
+/** The remote index and the object listing joined to it, as one read saw them. */
+export interface RemoteIndexSnapshot {
+  /** The index's commit sequence or ETag, compared with the cache's own. */
+  readonly fingerprint: string;
+  readonly entries: AsyncIterable<RemoteIndexEntry>;
+  /**
+   * Each index object the read used (the meta and listed shards, or the
+   * monolith and any v1 meta), keyed by object key, with the version read.
+   * Its key set changes with the index layout, so compare the whole map.
+   */
+  readonly indexVersions?: Readonly<Record<string, string>>;
+}
+
+/** One index entry and the object the listing holds for it. */
+export interface RemoteIndexEntry {
+  /** Namespace-relative, as the cache holds it. */
+  readonly relPath: string;
+  /** The bucket key; a root key for a namespace whose data has not moved. */
+  readonly objectKey: string;
+  readonly size: number;
+  readonly sha256?: string;
+  /** Absent when the listing holds no object for the entry. */
+  readonly object?: RemoteObjectState;
+}
+
+/** An object as the listing reports it. */
+export interface RemoteObjectState {
+  readonly size: number;
+  /** The listing's raw ETag or generation, compared only as a raw string. */
+  readonly version: string;
+  /**
+   * A digest candidate, offered only as exactly 32 lowercase hex. Equality
+   * with the MD5 of local bytes proves them; anything else means fetch. This
+   * holds for S3-compatible stores (MinIO, R2 and others) whose ETags are not
+   * MD5s: such a value can only match by collision.
+   */
+  readonly md5?: string;
+}
+
+/** The cache's own sync records. */
+export interface LocalSyncState {
+  /** Unpushed work of any kind, a whole-cache invalidation included. */
+  readonly dirty: boolean;
+  readonly dirtyPaths: readonly string[];
+  readonly dirtyPathsOverflowed: boolean;
+  /** Some content was never downloaded. */
+  readonly lazy: boolean;
+  readonly peerDeleted: readonly string[];
+  readonly dataKeyMigrated?: boolean;
+  /**
+   * Whether this cache moved the asked namespace's root control plane under
+   * that namespace. Absent when the provider does not record it, read as
+   * unknown.
+   */
+  readonly controlPlaneKeysMigrated?: boolean;
+  /** The remote fingerprint at the last sync, when the cache recorded one. */
+  readonly fingerprint?: string;
+  /** A snapshot taken when `localSyncState` was called. */
+  fileRecord(relPath: string): LocalFileRecord | undefined;
+}
+
+/**
+ * What the sync recorded when it last downloaded a cached file. A cached file
+ * is trusted against the listing only by identity, in this order: its
+ * `readVersion` equals the listed version; else the listed `md5` candidate
+ * equals the MD5 of its bytes; else it is fetched. `mtime` and `size` are
+ * never trust: they only qualify the record, which counts only while they
+ * equal the file's current stat, so a record a local edit left behind is
+ * never trusted.
+ */
+export interface LocalFileRecord {
+  readonly mtime: string;
+  readonly size: number;
+  /** The version the download returned; absent for files older extensions wrote. */
+  readonly readVersion?: string;
+  /** False when the record was seeded from size and mtime, never hashed: it vouches for nothing. */
+  readonly sha256Verified: boolean;
 }
 
 /**

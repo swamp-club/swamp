@@ -20,6 +20,7 @@
 // deno-lint-ignore verbatim-module-syntax
 import React from "react";
 import { Box, Text } from "ink";
+import { Fzf, type FzfResultItem } from "fzf";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import {
   filterWorkflowSearchItems as filterWorkflows,
@@ -40,6 +41,10 @@ import {
 import { renderInteractivePicker } from "./components/search_picker.tsx";
 import { renderMarkdownToTerminal } from "../markdown_renderer.ts";
 import { createSearchListRenderer } from "./search_result_list.ts";
+import {
+  parseWorkflowQuery,
+  printWorkflowQuery,
+} from "../../domain/workflows/workflow_query.ts";
 
 export interface WorkflowPreviewDetail {
   yaml: string;
@@ -58,6 +63,50 @@ export interface WorkflowSearchRendererResult {
 export interface WorkflowSearchRenderer
   extends SearchRenderer<WorkflowSearchEvent, WorkflowSearchItem> {
   selectedAction(): string | undefined;
+}
+
+const FzfOf = Fzf as unknown as new <T>(
+  items: readonly T[],
+  options: { selector: (item: T) => string },
+) => { find(query: string): FzfResultItem<T>[] };
+
+const INDENT_2 = "  ";
+const DYNAMIC_REFERENCES_NOTE = "uses references decided at run time";
+
+function workflowPickerLabel(item: WorkflowSearchItem): string {
+  return `${item.name} ${item.id} ${item.description ?? ""}`;
+}
+
+// fuzzy matches follow word matches so a dropped letter still finds its workflow
+export function matchWorkflowPickerItems(
+  items: readonly WorkflowSearchItem[],
+  queryText: string,
+): WorkflowSearchItem[] {
+  const query = parseWorkflowQuery(queryText);
+  const candidates = filterWorkflows(
+    items,
+    printWorkflowQuery({ ...query, terms: [] }),
+  );
+  if (query.terms.length === 0) return candidates;
+  const words = filterWorkflows(candidates, queryText);
+  const matched = new Set(words);
+  const fuzzy = new FzfOf(
+    candidates.filter((item) => !matched.has(item)),
+    { selector: workflowPickerLabel },
+  ).find(query.terms.join(" ")).map((r) => r.item);
+  return [...words, ...fuzzy];
+}
+
+function formatUses(item: WorkflowSearchItem): string {
+  const refs = item.references;
+  if (!refs) return "";
+  return [...refs.definitions, ...refs.types, ...refs.workflows].map(esc)
+    .join(", ");
+}
+
+function formatTags(tags: Readonly<Record<string, string>> | undefined) {
+  return Object.entries(tags ?? {}).map(([k, v]) => `${esc(k)}=${esc(v)}`)
+    .join(", ");
 }
 
 class JsonWorkflowSearchRenderer implements WorkflowSearchRenderer {
@@ -116,7 +165,7 @@ class InkWorkflowSearchRenderer implements WorkflowSearchRenderer {
         >(
           e.data.results,
           e.data.query,
-          (item) => `${item.name} ${item.id} ${item.description ?? ""}`,
+          workflowPickerLabel,
           renderWorkflowResultLine,
           renderWorkflowPreview,
           renderWorkflowScrollback,
@@ -124,6 +173,7 @@ class InkWorkflowSearchRenderer implements WorkflowSearchRenderer {
           {
             fetchPreview: this.fetchPreview,
             previewKeyFn: (item) => item.id,
+            match: matchWorkflowPickerItems,
             actions: [
               { key: "r", label: "Run", action: "run" },
             ],
@@ -200,6 +250,25 @@ function renderWorkflowPreview(
         {`${item.jobCount} jobs`}
       </Text>,
     );
+    const tags = formatTags(item.tags);
+    if (tags) {
+      lines.push(
+        <Text key="tags" dimColor wrap="truncate-end">{`tags: ${tags}`}</Text>,
+      );
+    }
+    const uses = formatUses(item);
+    if (uses) {
+      lines.push(
+        <Text key="uses" dimColor wrap="truncate-end">{`uses: ${uses}`}</Text>,
+      );
+    }
+    if (item.dynamicReferences) {
+      lines.push(
+        <Text key="dynamic" dimColor wrap="truncate-end">
+          {DYNAMIC_REFERENCES_NOTE}
+        </Text>,
+      );
+    }
     return (
       <Box flexDirection="column" marginLeft={1} width={innerWidth}>
         {lines}
@@ -229,7 +298,15 @@ function renderWorkflowScrollback(
   detail: WorkflowPreviewDetail | undefined,
 ): string {
   if (!detail) {
-    return `${esc(item.name)} (${item.jobCount} jobs)`;
+    const lines = [`${esc(item.name)} (${item.jobCount} jobs)`];
+    const tags = formatTags(item.tags);
+    if (tags) lines.push(`${INDENT_2}tags: ${tags}`);
+    const uses = formatUses(item);
+    if (uses) lines.push(`${INDENT_2}uses: ${uses}`);
+    if (item.dynamicReferences) {
+      lines.push(`${INDENT_2}${DYNAMIC_REFERENCES_NOTE}`);
+    }
+    return lines.join("\n");
   }
 
   return renderMarkdownToTerminal(

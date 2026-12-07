@@ -42,10 +42,12 @@ function stateLabel(app: AppSummary): string {
 }
 
 function grantLine(
-  app: Pick<AppSummary, "capabilities" | "run" | "methods">,
+  app: Pick<AppSummary, "capabilities" | "run" | "methods" | "files">,
 ): string {
   const parts = [
     ...app.capabilities.map(safe),
+    // an older serve sends no files
+    ...(app.files ?? []).map((pattern) => `files: ${safe(pattern)}`),
     ...app.run.map((name) => `run: ${safe(name)}`),
     ...app.methods.map((method) =>
       `methods of ${safe(method.behavior)} (${safe(method.type)}): [${
@@ -62,6 +64,16 @@ function grantWarnings(app: Pick<AppSummary, "capabilities">): string[] {
     ...(app.capabilities.includes("microphone")
       ? [
         "It can record audio whenever it is open, and approval covers later versions with the same capabilities.",
+      ]
+      : []),
+    ...(app.capabilities.includes("clipboard:write")
+      ? [
+        "It can put text it chooses on the clipboard when someone clicks or types in it; what it copies may differ from what it shows.",
+      ]
+      : []),
+    ...(app.capabilities.includes("files:read")
+      ? [
+        "It can read every repository file its files: patterns match, apart from .git, .swamp, vaults/ and secret-looking files; check no secret file matches.",
       ]
       : []),
   ];

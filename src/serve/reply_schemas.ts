@@ -1075,6 +1075,8 @@ const appGrants = {
   capabilities: texts,
   run: texts,
   methods: z.array(z.object({ behavior: text, type: text, methods: texts })),
+  // an older serve sends no files
+  files: texts.default([]),
 };
 
 export const AppListReplySchema = dataOf(
@@ -2417,6 +2419,14 @@ export const WorkflowSearchReplySchema = dataOf(
       name: text,
       description: optText,
       jobCount: num,
+      tags: textMap.optional(),
+      references: z.object({
+        definitions: z.array(text),
+        types: z.array(text),
+        workflows: z.array(text),
+      }).optional(),
+      dynamicReferences: z.boolean().optional(),
+      workspace: z.string().optional(),
     })),
   })),
 );

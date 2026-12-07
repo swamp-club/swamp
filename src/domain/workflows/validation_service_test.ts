@@ -3636,6 +3636,79 @@ Deno.test("fails literal() output a run would refuse to save in a direct step's 
   }
 });
 
+Deno.test("fails swamp expression text a constant builds in a direct step's globalArgs", async () => {
+  for (
+    const value of [
+      "${{ literal('${{') }} inputs.version }}",
+      "${{ '${{ inputs.version }}' }}",
+      "${{ '$' + '{{ inputs.version }}' }}",
+      "${{ literal('$') }}{{ inputs.version }}",
+    ]
+  ) {
+    const results = await service.validate(foreignTextWorkflow(
+      StepTask.directExecution("command/shell", "emit-model", "execute", {}, {
+        env: { V: value },
+      }),
+    ));
+    assertEquals(results.filter((r) => !r.passed).map((r) => r.error), [
+      "globalArgs.env.V holds expression text a constant built that a run refuses to save in the step's definition:\n" +
+      "  globalArgs.env.V: ${{ inputs.version }} (reads a swamp namespace)\n" +
+      "A global argument stores another system's expression text as text, and refuses swamp's own expressions. " +
+      "Pass the value as a step input for a method argument instead",
+    ], value);
+  }
+});
+
+Deno.test("passes a constant delimiter beside an expression that reads a binding in a direct step's globalArgs", async () => {
+  const results = await service.validate(foreignTextWorkflow(
+    StepTask.directExecution("command/shell", "emit-model", "execute", {}, {
+      env: { V: "${{ literal('${{') }}${{ inputs.x }}" },
+    }),
+  ));
+  assertEquals(
+    results.filter((r) => !r.passed && r.error?.includes("constant built")),
+    [],
+  );
+});
+
+Deno.test("passes a constant delimiter beside a constant that fails to evaluate in a direct step's globalArgs", async () => {
+  const results = await service.validate(foreignTextWorkflow(
+    StepTask.directExecution("command/shell", "emit-model", "execute", {}, {
+      env: { V: "${{ literal('${{') }}${{ int('x') }}" },
+    }),
+  ));
+  assertEquals(
+    results.filter((r) => !r.passed && r.error?.includes("constant built")),
+    [],
+  );
+});
+
+Deno.test("reports literal() output in a whole-field record of a direct step's globalArgs once", async () => {
+  const results = await service.validate(foreignTextWorkflow(
+    StepTask.directExecution("command/shell", "emit-model", "execute", {}, {
+      env: "${{ {'V': literal('${{ inputs.version }}')} }}",
+    }),
+  ));
+  assertEquals(results.filter((r) => !r.passed).length, 1);
+});
+
+Deno.test("passes another system's expression text a constant builds in a direct step's globalArgs", async () => {
+  for (
+    const value of [
+      "${{ literal('${{') }} github.sha }}",
+      "${{ '${{ github.sha }}' }}",
+      "${{ literal('$') }}{{ github.sha }}",
+    ]
+  ) {
+    const results = await service.validate(foreignTextWorkflow(
+      StepTask.directExecution("command/shell", "emit-model", "execute", {}, {
+        env: { V: value },
+      }),
+    ));
+    assertEquals(results.filter((r) => !r.passed), [], value);
+  }
+});
+
 Deno.test("passes literal() output of another system's text in a direct step's globalArgs, whatever it would evaluate to", async () => {
   for (
     const produced of [

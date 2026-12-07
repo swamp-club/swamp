@@ -136,3 +136,37 @@ Deno.test("declaredPlatformProblem: a capability it does not know is left to the
     null,
   );
 });
+
+Deno.test("declaredPlatformProblem: files:read needs platform 1.8", () => {
+  assertEquals(
+    declaredPlatformProblem({
+      platform: { major: 1, minor: 7 },
+      capabilities: ["files:read"],
+    }),
+    'It asks for files:read, added in app platform 1.8, but app.yaml declares platform 1.7. Set platform: "1.8" in app.yaml.',
+  );
+  assertEquals(
+    declaredPlatformProblem({
+      platform: { major: 1, minor: 8 },
+      capabilities: ["files:read"],
+    }),
+    null,
+  );
+});
+
+Deno.test("declaredPlatformProblem: clipboard:write needs platform 1.9", () => {
+  assertEquals(
+    declaredPlatformProblem({
+      platform: { major: 1, minor: 8 },
+      capabilities: ["clipboard:write"],
+    }),
+    'It asks for clipboard:write, added in app platform 1.9, but app.yaml declares platform 1.8. Set platform: "1.9" in app.yaml.',
+  );
+  assertEquals(
+    declaredPlatformProblem({
+      platform: { major: 1, minor: 9 },
+      capabilities: ["clipboard:write"],
+    }),
+    null,
+  );
+});

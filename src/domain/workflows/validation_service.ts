@@ -59,10 +59,17 @@ import {
 } from "./reserved_workflow_tags.ts";
 
 import {
+  AUTHORED_ORIGIN,
   containsExpression,
   extractExpressions,
   isAssertExprPath,
+  replaceExpressionsTracked,
+  type SpliceOrigin,
 } from "../expressions/expression_parser.ts";
+import type { ExpressionLocation } from "../expressions/expression.ts";
+import { evaluateConstant } from "../expressions/expression_evaluation_service.ts";
+import { isAtOrUnder, ProvenanceMap } from "../expressions/provenance_map.ts";
+import { spliceOrigin } from "../expressions/splice_origin.ts";
 import type { SecretMisuseFinding } from "../models/validation_service.ts";
 import { freeRoots, literalCallTexts } from "../expressions/cel_grammar.ts";
 import {
@@ -72,6 +79,45 @@ import {
 } from "../expressions/swamp_namespaces.ts";
 
 const STORED_DATA_ROOTS = ["data", "model", "file"];
+
+/** splices as a run does; data-range text is saved only as foreign text */
+function constantSpliceOccurrences(
+  globalArgs: Record<string, unknown>,
+): ExpressionLocation[] {
+  const values = new Map<string, unknown>();
+  const origins = new Map<string, SpliceOrigin>();
+  const unspliced = new Set<string>();
+  for (const expr of extractExpressions(globalArgs)) {
+    if (values.has(expr.raw)) continue;
+    if (freeRoots(expr.celExpression)?.size !== 0) {
+      unspliced.add(expr.raw);
+      continue;
+    }
+    let value: unknown;
+    try {
+      value = evaluateConstant(expr.celExpression);
+    } catch {
+      unspliced.add(expr.raw);
+      continue;
+    }
+    values.set(expr.raw, value);
+    origins.set(expr.raw, spliceOrigin(expr.celExpression, {}, value));
+  }
+  if (values.size === 0) return [];
+  const { data, provenance } = replaceExpressionsTracked(
+    globalArgs,
+    values,
+    ProvenanceMap.authored(),
+    (raw) => origins.get(raw) ?? AUTHORED_ORIGIN,
+  );
+  return extractExpressions(data).filter((expr) =>
+    (expr.start === undefined || expr.end === undefined
+      ? provenance.hasDataAtOrBelow(expr.path)
+      : provenance.overlapsData(expr.path, expr.start, expr.end)) &&
+    // its end depends on a value validation never evaluates
+    ![...unspliced].some((raw) => raw !== expr.raw && expr.raw.includes(raw))
+  );
+}
 
 export class WorkflowValidationResult {
   private constructor(
@@ -405,23 +451,44 @@ export class DefaultWorkflowValidationService
           taskData?.type !== "model_method" || !taskData.modelType ||
           typeof taskData.globalArgs !== "object"
         ) continue;
+        const reported: [string, string][] = [];
+        const refuse = (
+          path: string,
+          raw: string,
+          reason: string,
+          by: string,
+        ) => {
+          reported.push([path, raw]);
+          results.push(WorkflowValidationResult.fail(
+            `Task expressions in job '${job.name}' step '${step.name}'`,
+            `globalArgs.${path} holds ${by} that a run refuses to save in the step's definition:\n${
+              refusedOccurrenceLine(`globalArgs.${path}`, raw, reason)
+            }\nA global argument stores another system's expression text as text, and refuses swamp's own expressions. Pass the value as a step input for a method argument instead`,
+          ));
+        };
         for (const authored of extractExpressions(taskData.globalArgs)) {
           if (!authored.celExpression.includes("literal")) continue;
           const produced = literalCallTexts(authored.celExpression) ?? [];
           for (const expr of produced.flatMap((t) => extractExpressions(t))) {
             const reason = storedTextRefusal(expr.celExpression);
             if (reason === undefined) continue;
-            results.push(WorkflowValidationResult.fail(
-              `Task expressions in job '${job.name}' step '${step.name}'`,
-              `globalArgs.${authored.path} holds literal() output that a run refuses to save in the step's definition:\n${
-                refusedOccurrenceLine(
-                  `globalArgs.${authored.path}`,
-                  expr.raw,
-                  reason,
-                )
-              }\nA global argument stores another system's expression text as text, and refuses swamp's own expressions. Pass the value as a step input for a method argument instead`,
-            ));
+            refuse(authored.path, expr.raw, reason, "literal() output");
           }
+        }
+        for (const expr of constantSpliceOccurrences(taskData.globalArgs)) {
+          if (
+            reported.some(([path, raw]) =>
+              raw === expr.raw && isAtOrUnder(expr.path, path)
+            )
+          ) continue;
+          const reason = storedTextRefusal(expr.celExpression);
+          if (reason === undefined) continue;
+          refuse(
+            expr.path,
+            expr.raw,
+            reason,
+            "expression text a constant built",
+          );
         }
       }
     }

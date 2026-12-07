@@ -19,6 +19,7 @@
 
 import { assertEquals } from "@std/assert";
 import { coerceInputTypes } from "./input_coercion.ts";
+import { InputValidationService } from "./input_validation_service.ts";
 import type { InputsSchema } from "../definitions/definition.ts";
 
 Deno.test("coerceInputTypes: coerces string to number", () => {
@@ -31,7 +32,7 @@ Deno.test("coerceInputTypes: coerces string to number", () => {
   assertEquals(result, { replicas: 3.5 });
 });
 
-Deno.test("coerceInputTypes: coerces string to integer (truncates)", () => {
+Deno.test("coerceInputTypes: coerces string to integer", () => {
   const schema: InputsSchema = {
     properties: {
       count: { type: "integer" },
@@ -39,6 +40,28 @@ Deno.test("coerceInputTypes: coerces string to integer (truncates)", () => {
   };
   const result = coerceInputTypes({ count: "7" }, schema);
   assertEquals(result, { count: 7 });
+});
+
+Deno.test("coerceInputTypes: keeps a fractional integer input fractional", () => {
+  const schema: InputsSchema = {
+    properties: {
+      count: { type: "integer" },
+    },
+  };
+  const result = coerceInputTypes({ count: "1.9" }, schema);
+  assertEquals(result, { count: 1.9 });
+});
+
+Deno.test("coerceInputTypes: a fractional integer input fails validation", () => {
+  const schema: InputsSchema = {
+    properties: {
+      count: { type: "integer" },
+    },
+  };
+  const coerced = coerceInputTypes({ count: "1.9" }, schema);
+  const result = new InputValidationService().validate(coerced, schema);
+  assertEquals(result.valid, false);
+  assertEquals(result.errors[0].message, "count must be an integer");
 });
 
 Deno.test("coerceInputTypes: coerces string to boolean", () => {
@@ -232,7 +255,6 @@ Deno.test("coerceInputTypes: exact converts only a string that is its number's o
 Deno.test("coerceInputTypes: exact never truncates a fractional value for an integer", () => {
   const schema: InputsSchema = { properties: { i: { type: "integer" } } };
   assertEquals(coerceInputTypes({ i: "3.9" }, schema, { exact: true }).i, 3.9);
-  assertEquals(coerceInputTypes({ i: "3.9" }, schema).i, 3);
 });
 
 Deno.test("coerceInputTypes: exact leaves NaN and Infinity as strings", () => {
