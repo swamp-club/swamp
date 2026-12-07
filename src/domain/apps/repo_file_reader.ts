@@ -80,7 +80,10 @@ export class RepoFileError extends Error {
 
 function toRepoRelative(rootReal: string, real: string): string | null {
   const rel = relative(rootReal, real);
-  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return null;
+  if (
+    rel === "" || rel === ".." || rel.startsWith(`..${SEPARATOR}`) ||
+    isAbsolute(rel)
+  ) return null;
   return rel.split(SEPARATOR).join("/");
 }
 
@@ -288,7 +291,7 @@ export async function listRepoFiles(
       }
       entries.push(entry);
     }
-    // sorted, so where a cap cuts the walk does not depend on the filesystem
+    // sorted, so a folder read in full is walked in the same order everywhere
     entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
     const subfolders: string[] = [];
     for (const entry of entries) {

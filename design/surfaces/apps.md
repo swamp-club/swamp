@@ -334,8 +334,9 @@ files:
   is no change feed. A listing returns path, size and mtime, sorted, and stops
   with `truncated` at 5,000 files or 50,000 entries looked at. It never walks
   into an excluded or symlinked folder, and lists a symlinked file only when its
-  target is inside the repo and not excluded. One connection has at most 8 file
-  requests in flight.
+  target is inside the repo and not excluded. Serve runs 8 file requests at a
+  time per connection and queues the rest, since each read may hold the cap in
+  memory.
 - Serve needs `read` on `access:swamp/repo-files`. Behavior and workflow grants
   do not cover it, because a raw file would get round a deny on one behavior.
   An admin has it through `access:*`, and so does anyone granted `read` on
@@ -604,7 +605,7 @@ each app's audited dependencies.
 | Approvals hold across instances | `integration/apps_test.ts` |
 | Paths, patterns and exclusions agree everywhere | `packages/app-sdk/repo_files_test.ts`, `repo_files_property_test.ts` |
 | Serve refuses escapes, exclusions and symlinks out | `src/domain/apps/repo_file_reader_test.ts` |
-| File requests need the grant, and 8 in flight at most | `integration/app_repo_files_test.ts` |
+| File requests need the grant, and queue past 8 at once | `integration/app_repo_files_test.ts` |
 
 ## Not yet
 

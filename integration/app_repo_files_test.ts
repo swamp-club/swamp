@@ -138,7 +138,7 @@ Deno.test("file.list: lists matches of the patterns sent, never an excluded file
   });
 });
 
-Deno.test("file.read: a connection gets at most FILE_READS_IN_FLIGHT reads at once", async () => {
+Deno.test("file.read: reads past FILE_READS_IN_FLIGHT on one connection wait their turn, never refused", async () => {
   await withServeRepo(async (repo) => {
     await seed(repo);
     const ctx = createServeCtx(repo);
@@ -148,9 +148,8 @@ Deno.test("file.read: a connection gets at most FILE_READS_IN_FLIGHT reads at on
       send: (data: string) => sent.push(data),
       close() {},
     } as unknown as WebSocket;
-    // each call takes its slot before its first await, so all start together
     const reads = Array.from(
-      { length: FILE_READS_IN_FLIGHT + 1 },
+      { length: FILE_READS_IN_FLIGHT * 2 + 1 },
       (_, i) =>
         handleFileRead(socket, ctx, `r${i}`, new AbortController(), CALLER, {
           path: "theme/a.css",
@@ -158,21 +157,10 @@ Deno.test("file.read: a connection gets at most FILE_READS_IN_FLIGHT reads at on
     );
     await Promise.all(reads);
     const frames = sent.map((raw) => JSON.parse(raw) as Frame);
-    assertEquals(
-      frames.filter((f) => f.error?.code === "too_many_requests").length,
-      1,
-    );
+    assertEquals(frames.filter((f) => f.type === "error").length, 0);
     assertEquals(
       frames.filter((f) => f.type === "file.read").length,
-      FILE_READS_IN_FLIGHT,
-    );
-    // the slots are given back
-    await handleFileRead(socket, ctx, "after", new AbortController(), CALLER, {
-      path: "theme/a.css",
-    });
-    assertEquals(
-      (JSON.parse(sent[sent.length - 1]) as Frame).type,
-      "file.read",
+      FILE_READS_IN_FLIGHT * 2 + 1,
     );
   });
 });

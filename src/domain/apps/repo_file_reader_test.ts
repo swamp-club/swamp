@@ -281,3 +281,11 @@ Deno.test("listRepoFiles: stops at the entry cap and says so", async () => {
     assertEquals(listed.files[0].path, "many/f00000");
   });
 });
+
+Deno.test("readRepoFile: a root file whose name starts with .. is inside the repo", async () => {
+  await withRepo(async (repo) => {
+    await Deno.writeTextFile(join(repo, "..notes.md"), "notes");
+    const data = await readRepoFile(repo, { path: "..notes.md" });
+    assertEquals(data.content, "notes");
+  });
+});

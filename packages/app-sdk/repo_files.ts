@@ -31,7 +31,7 @@ export const FILE_LIST_MAX_VISITED = 50_000;
 export const FILES_MAX_PATTERNS = 50;
 export const FILE_PATTERN_MAX_LENGTH = 200;
 export const FILE_PATH_MAX_LENGTH = 1024;
-/** File requests one connection may have in flight; a read holds up to the cap in memory. */
+/** File requests serve runs at once per connection; more wait their turn. */
 export const FILE_READS_IN_FLIGHT = 8;
 
 export type RepoPathCheck =

@@ -41,29 +41,36 @@ export const REPO_FILES_RESOURCE: AccessResource = {
   fields: {},
 };
 
-// a read may hold the cap in memory, so one connection gets a few at once
-const readsInFlight = new WeakMap<WebSocket, number>();
+interface ReadSlots {
+  held: number;
+  readonly waiting: (() => void)[];
+}
+
+// a read may hold the cap in memory, so one connection runs a few at once and
+// queues the rest; serve's per-connection request limit bounds the queue
+const readSlots = new WeakMap<WebSocket, ReadSlots>();
 
 async function withReadSlot(
   socket: WebSocket,
-  requestId: string,
   work: () => Promise<void>,
 ): Promise<void> {
-  const held = readsInFlight.get(socket) ?? 0;
-  if (held >= FILE_READS_IN_FLIGHT) {
-    sendError(
-      socket,
-      requestId,
-      "too_many_requests",
-      `At most ${FILE_READS_IN_FLIGHT} file requests may be in flight on one connection.`,
-    );
-    return;
+  let slots = readSlots.get(socket);
+  if (slots === undefined) {
+    slots = { held: 0, waiting: [] };
+    readSlots.set(socket, slots);
   }
-  readsInFlight.set(socket, held + 1);
+  if (slots.held >= FILE_READS_IN_FLIGHT) {
+    await new Promise<void>((resolve) => slots.waiting.push(resolve));
+  } else {
+    slots.held++;
+  }
   try {
     await work();
   } finally {
-    readsInFlight.set(socket, (readsInFlight.get(socket) ?? 1) - 1);
+    // the slot passes straight to the next waiter, so held never dips
+    const next = slots.waiting.shift();
+    if (next !== undefined) next();
+    else slots.held--;
   }
 }
 
@@ -98,7 +105,11 @@ export async function handleFileRead(
       ctx,
     ).allowed
   ) return;
-  await withReadSlot(socket, requestId, async () => {
+  await withReadSlot(socket, async () => {
+    if (controller.signal.aborted) {
+      sendError(socket, requestId, "cancelled", "Operation was cancelled");
+      return;
+    }
     try {
       const data = await readRepoFile(ctx.repoDir, payload);
       if (controller.signal.aborted) {
@@ -130,7 +141,11 @@ export async function handleFileList(
       ctx,
     ).allowed
   ) return;
-  await withReadSlot(socket, requestId, async () => {
+  await withReadSlot(socket, async () => {
+    if (controller.signal.aborted) {
+      sendError(socket, requestId, "cancelled", "Operation was cancelled");
+      return;
+    }
     try {
       const data = await listRepoFiles(ctx.repoDir, {
         patterns: payload?.patterns,

@@ -189,7 +189,7 @@ export function capabilityKey(
   origin: "extension" | "source" | "local",
 ): string {
   const sorted = (values: readonly string[]) => [...new Set(values)].sort();
-  // only when present, so an app approved before files: existed keeps its key
+  // only when present: an empty files key would void every stored approval
   const files = descriptor.files !== undefined && descriptor.files.length > 0
     ? { files: sorted(descriptor.files) }
     : {};
