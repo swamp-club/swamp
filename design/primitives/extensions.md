@@ -248,8 +248,9 @@ parsing and the account gate) leaves exactly one document on stdout.
 `extension quality` packages through the same prepare phase, on a cache hit
 too, but skips the registry checks and makes no registry call. It runs the
 local gates in `collect` mode (`localGates`): each failed gate (content
-collectives, the additionalFiles allowlist, safety, dependency trust,
-skills, fmt/lint, upgrade chain, review errors, archive size) is recorded
+collectives, the additionalFiles allowlist, safety, source syntax, workflow
+schema, dependency trust, skills, fmt/lint, upgrade chain, review errors,
+archive size) is recorded
 instead of thrown, files a check rejected (hidden, symlink, disallowed type,
 oversized, unreadable, disallowed additionalFiles) are left out of the
 archive (never copied into it), and the rubric is scored and printed beside
@@ -257,6 +258,13 @@ the failures. Rejected files are also left out of every later gate, since
 fmt, lint and review would read a symlink's target and quote it. Such an
 archive is never cached or uploaded. A push enforces: the first failure
 throws.
+
+The workflow schema gate loads every packaged workflow through
+`Workflow.fromData` and refuses one that does not parse or fails the schema,
+naming the file and the failing key. It checks against the pushing binary's
+schema only, so a key a newer swamp added (such as `guidance`) passes even
+though an older swamp refuses it; serve logs each extension workflow it
+cannot load once, naming the file and the reason.
 
 The rubric runs `deno doc` on the archive as the registry does, with the
 author's config stripped. When the source does not resolve (a bare import

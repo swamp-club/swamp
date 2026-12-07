@@ -3681,6 +3681,135 @@ Deno.test("extensionPushPrepare: a module deno info cannot load because it does 
   });
 });
 
+const VALID_WORKFLOW = `id: 6f1c0d4e-1b7a-4c2e-9a51-3c7b0b1e2a11
+name: "@test/deploy"
+guidance:
+  description: Deploy the service.
+  body: Run it after the build passes.
+jobs:
+  - name: main
+    steps:
+      - name: echo
+        task:
+          type: model_method
+          modelIdOrName: echo-model
+          methodName: run
+`;
+
+const UNKNOWN_KEY_WORKFLOW = VALID_WORKFLOW.replace(
+  "guidance:",
+  "bogusKey: hello\nguidance:",
+);
+
+async function withWorkflowFixture(
+  workflows: Record<string, string>,
+  fn: (dir: string, input: ExtensionPushPrepareInput) => Promise<void>,
+): Promise<void> {
+  await withCollectFixture({}, async (dir, input) => {
+    await Deno.mkdir(join(dir, "workflows"));
+    const workflowFiles = [];
+    for (const [name, content] of Object.entries(workflows)) {
+      const sourcePath = join(dir, "workflows", name);
+      await Deno.writeTextFile(sourcePath, content);
+      workflowFiles.push({ sourcePath, archiveName: name });
+    }
+    await fn(dir, { ...input, workflowFiles });
+  });
+}
+
+Deno.test("extensionPushPrepare: a workflow with an unknown key fails the push naming the file and key", async () => {
+  await withWorkflowFixture(
+    { "deploy.yaml": UNKNOWN_KEY_WORKFLOW },
+    async (_dir, input) => {
+      const error = await assertRejects(() =>
+        extensionPushPrepare(ctx, makePrepareDeps(), {
+          ...input,
+          localGates: "enforce",
+        })
+      );
+      const message = (error as Error).message;
+      assertStringIncludes(message, `${join("workflows", "deploy.yaml")}: `);
+      assertStringIncludes(message, "Unknown key 'bogusKey'");
+    },
+  );
+});
+
+Deno.test("extensionPushPrepare: a workflow whose YAML does not parse fails the push by name", async () => {
+  await withWorkflowFixture(
+    { "deploy.yaml": "jobs: [\n" },
+    async (_dir, input) => {
+      const error = await assertRejects(() =>
+        extensionPushPrepare(ctx, makePrepareDeps(), {
+          ...input,
+          localGates: "enforce",
+        })
+      );
+      assertStringIncludes(
+        (error as Error).message,
+        `${join("workflows", "deploy.yaml")}: `,
+      );
+    },
+  );
+});
+
+Deno.test("extensionPushPrepare: an empty workflow file fails the workflow-schema gate by name", async () => {
+  await withWorkflowFixture({ "empty.yaml": "" }, async (_dir, input) => {
+    const result = await extensionPushPrepare(ctx, makePrepareDeps(), input);
+    assertEquals(result.gateFailures.map((f) => f.gate), ["workflow-schema"]);
+    assertStringIncludes(
+      result.gateFailures[0].message,
+      `${join("workflows", "empty.yaml")}: `,
+    );
+  });
+});
+
+Deno.test("extensionPushPrepare: a valid workflow using guidance passes the workflow-schema gate and is packaged", async () => {
+  await withWorkflowFixture(
+    { "deploy.yaml": VALID_WORKFLOW },
+    async (_dir, input) => {
+      const result = await extensionPushPrepare(ctx, makePrepareDeps(), input);
+      assertEquals(result.gateFailures, []);
+      const entries = await archiveEntries(result.archiveBytes);
+      assertEquals(entries.includes("extension/workflows/deploy.yaml"), true);
+    },
+  );
+});
+
+Deno.test("extensionPushPrepare: collect mode records the workflow-schema gate and leaves the invalid workflow out of the archive", async () => {
+  await withWorkflowFixture(
+    { "deploy.yaml": VALID_WORKFLOW, "broken.yaml": UNKNOWN_KEY_WORKFLOW },
+    async (_dir, input) => {
+      const result = await extensionPushPrepare(ctx, makePrepareDeps(), input);
+      assertEquals(result.gateFailures.map((f) => f.gate), [
+        "workflow-schema",
+      ]);
+      assertStringIncludes(
+        result.gateFailures[0].message,
+        `${join("workflows", "broken.yaml")}: `,
+      );
+      const entries = await archiveEntries(result.archiveBytes);
+      assertEquals(entries.includes("extension/workflows/deploy.yaml"), true);
+      assertEquals(entries.includes("extension/workflows/broken.yaml"), false);
+    },
+  );
+});
+
+Deno.test("extensionPushPrepare: a symlinked workflow is left to the safety gate, never read by the workflow-schema gate", async () => {
+  await withWorkflowFixture(
+    { "linked.yaml": UNKNOWN_KEY_WORKFLOW },
+    async (_dir, input) => {
+      const linked = input.workflowFiles[0].sourcePath;
+      const result = await extensionPushPrepare(ctx, makePrepareDeps(), {
+        ...input,
+        symlinkedPaths: new Map([[linked, linked]]),
+      });
+      const gates = result.gateFailures.map((f) => f.gate);
+      assertEquals(gates.includes("safety"), true);
+      assertEquals(gates.includes("workflow-schema"), false);
+    },
+  );
+});
+
 Deno.test("extensionPushPrepare: a bundle the import scan cannot read fails as a swamp bug", async () => {
   await withCollectFixture({}, async (_dir, input) => {
     const deps = makePrepareDeps({
