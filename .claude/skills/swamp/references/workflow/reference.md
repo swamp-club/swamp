@@ -598,8 +598,11 @@ and `exclusiveMaximum`; a value that breaks one is refused before any step runs.
   schema before the child starts, except values that are expressions the parent
   wrote (the child resolves those). The child receives the values as forwarded,
   so a numeric string passes a `number` or `integer` input only when it is
-  exactly its number's text (`3`, not `3.9`, `0x5` or `1e0`). The child's
-  `required` list is not checked there.
+  exactly a finite number's text (`3`, not `3.0`, `0x5`, `1e0` or `NaN`; `3.9`
+  passes `number` but not `integer`). The child's `required` list is not checked
+  there.
+- A `number` input, or one with a numeric bound, refuses `NaN` and the
+  infinities (YAML `.nan`, `.inf`).
 
 ```yaml
 inputs:

@@ -142,7 +142,6 @@ export class InputValidationService {
     return errors;
   }
 
-  /** one value against one property's schema, as a supplied input is checked */
   validateValue(
     path: string,
     value: unknown,
@@ -312,6 +311,12 @@ export class InputValidationService {
     value: number,
     schema: JsonSchemaProperty,
   ): InputValidationError[] {
+    // every bound comparison is false for NaN, so it would pass them all
+    const bounded = schema.type === "number" ||
+      NUMBER_KEYWORDS.some((keyword) => schema[keyword] !== undefined);
+    if (bounded && !Number.isFinite(value)) {
+      return [{ path, message: `${path} must be a finite number` }];
+    }
     const malformed = malformedKeyword(path, schema, NUMBER_KEYWORDS);
     if (malformed) return [malformed];
     const declared = schema as {
@@ -535,11 +540,8 @@ export const NUMBER_KEYWORDS = [
 const PATTERN_CACHE_LIMIT = 256;
 const compiledPatterns = new Map<string, RegExp | null>();
 
-/**
- * null for a pattern that compiles neither with the u flag nor without it; the
- * fallback keeps patterns written for non-unicode engines, such as one with an
- * escaped hyphen, from refusing every value
- */
+// null when neither form compiles; the plain fallback keeps patterns written
+// for non-unicode engines, such as an escaped hyphen, from refusing every value
 export function compileInputPattern(pattern: string): RegExp | null {
   const cached = compiledPatterns.get(pattern);
   if (cached !== undefined) return cached;
@@ -557,10 +559,7 @@ export function compileInputPattern(pattern: string): RegExp | null {
   return compiled;
 }
 
-/**
- * why a keyword's own value cannot be applied, or undefined when it can; a
- * keyword that cannot be applied refuses every value rather than none
- */
+/** a keyword that cannot be applied fails closed for values of its type */
 export function keywordValueProblem(
   keyword: string,
   value: unknown,
@@ -634,7 +633,7 @@ function describeConst(schema: JsonSchemaProperty): string {
   const value = schema.const;
   if (typeof value === "string") return `"${value}"`;
   if (typeof value !== "object" || value === null) return String(value);
-  return "the value its schema fixes";
+  return "the const value in its input schema";
 }
 
 function declaredProperty(

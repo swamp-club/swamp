@@ -160,9 +160,16 @@ authored expression text that arrived inside data is checked as text. The
 run.
 
 Both handoffs deliver the values as given, so a string is coerced for the check
-only where it is the exact text of its number (`3`, not `3.0`, `3.9`, `0x5` or
-`1e0`) or a JSON value for an array or object input. Any other numeric string
-fails a `number` or `integer` type, so the value checked is the value delivered.
+only where it is the exact text of a finite number (`3` or `3.9`, not `3.0`,
+`0x5`, `1e0`, `NaN` or `Infinity`) or a JSON value for an array or object input,
+and a number or boolean meets a `string` input as its text. Any other numeric
+string fails a `number` or `integer` type (`3.9` passes `number` but not
+`integer`), so the value checked is the value delivered. Top-level runs still
+use the looser coercion, which truncates a fractional value for an `integer`.
+
+A `number` input, or one with a numeric bound, refuses `NaN` and the
+infinities, which no bound comparison would catch (YAML `.nan` and `.inf` parse
+to them).
 
 `workflow validate` and `behavior validate` run `inputSchemaIssues`
 (`src/domain/inputs/input_schema_issues.ts`). It fails a pattern that does not

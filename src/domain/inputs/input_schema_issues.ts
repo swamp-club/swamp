@@ -77,11 +77,6 @@ const CONTAINER_KEYWORDS: ReadonlyMap<string, string> = new Map([
   ["additionalProperties", "object"],
 ]);
 
-/**
- * what InputValidationService would refuse or silently skip in an inputs
- * schema: errors make every value fail, warnings name keywords no value is
- * ever checked against
- */
 export function inputSchemaIssues(schema: InputsSchema): InputSchemaIssues {
   const issues: InputSchemaIssues = { errors: [], warnings: [] };
   const properties = isPlainObject(schema.properties)
@@ -151,8 +146,8 @@ function collectIssues(
       if (type === undefined) {
         issues.warnings.push({
           path: `${path}.${key}`,
-          message: `${key} applies only to ${scalarType} values, and with no ` +
-            `type a value of any other type skips it: declare type: ${scalarType}`,
+          message: `${key} is checked only on ${scalarType} values; declare ` +
+            `type: ${scalarType} so other types do not skip it`,
         });
       } else if (!applies) {
         issues.warnings.push({
@@ -172,7 +167,7 @@ function collectIssues(
     }
   }
 
-  // a malformed keyword already fails every value, the default included
+  // skip the default so a malformed keyword is not reported twice
   if (!malformed && property.default !== undefined) {
     const errors = new InputValidationService().validateValue(
       "default",

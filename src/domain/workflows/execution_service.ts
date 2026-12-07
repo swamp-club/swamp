@@ -863,13 +863,8 @@ function abortReason(signal: AbortSignal): string {
   return signal.reason instanceof Error ? signal.reason.message : "aborted";
 }
 
-/**
- * the entries of inputs a handoff can judge now: a value whose every
- * expression is authored, at a position data never filled, is resolved later,
- * and a registered secret is plaintext only at delivery; both are left to the
- * point that sees them. Authorship is judged per occurrence, so authored text
- * copied into a data value is still checked as text.
- */
+// skips registered secrets and wholly authored expressions; authorship is per
+// occurrence, so the same text arriving as data is still checked
 function checkableInputs(
   inputs: Record<string, unknown>,
   provenance: ProvenanceMap,
@@ -2490,7 +2485,7 @@ export class DefaultStepExecutor implements StepExecutor {
       });
 
       // the inputs this method's run reads, checked against the definition's
-      // own schema as behavior run checks them; an unread name is not its own
+      // own schema; an input it never reads is not this step's to refuse
       const definitionInputs = originalDefinition.inputs;
       if (definitionInputs) {
         const validationService = new InputValidationService();

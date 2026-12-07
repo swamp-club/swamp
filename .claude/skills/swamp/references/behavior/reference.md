@@ -286,15 +286,17 @@ Inputs are checked against the same keywords as workflow inputs (`type`, `enum`,
 `const`, `pattern`, `minLength`, `maxLength`, `minimum`, `maximum`,
 `exclusiveMinimum`, `exclusiveMaximum`, and the array and object keywords)
 before the method runs, whether it runs through `behavior run` or a workflow
-step. In a step, the check covers the declared inputs that the global arguments
-or the step's method arguments read as `inputs.<name>`, from step inputs or
-workflow inputs. The step delivers the value as given, so a numeric string
-passes a `number` or `integer` input only when it is exactly its number's text
-(`3`, not `3.9` or `0x5`). An input nothing reads is not checked, and neither is
-an author's own unresolved expression or a vault secret. See the workflow
-reference's Enforced Keywords. `behavior validate` fails a pattern that does not
-compile or a default its own property refuses, and warns on keywords that are
-not enforced.
+step. `behavior run` checks every input it is given, with defaults applied. In a
+step, the check covers only the declared inputs that the global arguments or the
+step's method arguments read as `inputs.<name>`, from step inputs or workflow
+inputs; an input nothing reads is not checked, and neither is an author's own
+unresolved expression or a vault secret. The step delivers the value as given,
+so a numeric string passes a `number` or `integer` input only when it is exactly
+a finite number's text (`3`, not `3.0`, `0x5` or `NaN`; `3.9` passes `number`
+but not `integer`), and a number or boolean meets a `string` input as its text.
+See the workflow reference's Enforced Keywords. `behavior validate` fails a
+pattern that does not compile, a malformed bound or a default its own property
+refuses, and warns on keywords that are not enforced.
 
 **Factory pattern:** Use inputs to create multiple instances from one behavior
 definition — for **data reuse** (same schema, different parameters) and

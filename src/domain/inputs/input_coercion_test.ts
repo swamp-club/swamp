@@ -234,3 +234,29 @@ Deno.test("coerceInputTypes: exact never truncates a fractional value for an int
   assertEquals(coerceInputTypes({ i: "3.9" }, schema, { exact: true }).i, 3.9);
   assertEquals(coerceInputTypes({ i: "3.9" }, schema).i, 3);
 });
+
+Deno.test("coerceInputTypes: exact leaves NaN and Infinity as strings", () => {
+  const schema: InputsSchema = { properties: { n: { type: "number" } } };
+  for (const text of ["NaN", "Infinity", "-Infinity"]) {
+    assertEquals(
+      coerceInputTypes({ n: text }, schema, { exact: true }).n,
+      text,
+      text,
+    );
+  }
+});
+
+Deno.test("coerceInputTypes: exact checks a number or boolean against a string input as its text", () => {
+  const schema: InputsSchema = {
+    properties: { s: { type: "string" }, n: { type: "number" } },
+  };
+  assertEquals(
+    coerceInputTypes({ s: 3, n: 4 }, schema, { exact: true }),
+    { s: "3", n: 4 },
+  );
+  assertEquals(
+    coerceInputTypes({ s: true }, schema, { exact: true }).s,
+    "true",
+  );
+  assertEquals(coerceInputTypes({ s: 3 }, schema).s, 3);
+});

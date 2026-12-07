@@ -143,12 +143,12 @@ Deno.test("inputSchemaIssues: string and numeric keywords on an untyped property
     {
       path: "inputs.branch.pattern",
       message:
-        "pattern applies only to string values, and with no type a value of any other type skips it: declare type: string",
+        "pattern is checked only on string values; declare type: string so other types do not skip it",
     },
     {
       path: "inputs.n.maximum",
       message:
-        "maximum applies only to number values, and with no type a value of any other type skips it: declare type: number",
+        "maximum is checked only on number values; declare type: number so other types do not skip it",
     },
   ]);
 });

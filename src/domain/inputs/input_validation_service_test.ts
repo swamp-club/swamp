@@ -963,7 +963,10 @@ Deno.test("InputValidationService.validate checks const on scalars and objects",
   assertEquals(
     validationService.validate({ config: { a: [1, { b: false }] } }, schema)
       .errors,
-    [{ path: "config", message: "config must be the value its schema fixes" }],
+    [{
+      path: "config",
+      message: "config must be the const value in its input schema",
+    }],
   );
 });
 
@@ -1022,4 +1025,24 @@ Deno.test("InputValidationService.validate stops at the first input that breaks 
     );
     assertEquals(result.errors.map((e) => e.path), ["sha"]);
   });
+});
+
+Deno.test("InputValidationService.validate refuses NaN and Infinity for a number input, which no bound comparison would catch", () => {
+  const schema: InputsSchema = {
+    properties: {
+      rate: { type: "number", minimum: 1, maximum: 5 },
+      open: { type: "number" },
+      loose: {},
+    },
+  };
+  for (const value of [NaN, Infinity, -Infinity]) {
+    assertEquals(validationService.validate({ rate: value }, schema).errors, [
+      { path: "rate", message: "rate must be a finite number" },
+    ]);
+  }
+  assertEquals(
+    validationService.validate({ open: Infinity }, schema).errors,
+    [{ path: "open", message: "open must be a finite number" }],
+  );
+  assertEquals(validationService.validate({ loose: NaN }, schema).valid, true);
 });

@@ -2062,6 +2062,16 @@ Deno.test("workflow step: a fractional string forwarded to an integer child inpu
   assertEquals(childRan, false);
 });
 
+Deno.test("workflow step: NaN forwarded to a bounded number child input fails the handoff", async () => {
+  const { failures, childRan } = await runNestedHandoff(
+    { properties: { rate: { type: "number", minimum: 1, maximum: 5 } } },
+    { rate: "NaN" },
+  );
+  assertEquals(failures.length, 1);
+  assertStringIncludes(failures[0].error!, "rate must be a number");
+  assertEquals(childRan, false);
+});
+
 Deno.test("workflow step: a coerced value that breaks the child's bound still fails the handoff", async () => {
   const { failures, childRan } = await runNestedHandoff(typedChildInputs, {
     count: "0",
@@ -4569,6 +4579,40 @@ Deno.test({
 
 Deno.test({
   name:
+    "DefaultStepExecutor: a number from a workflow input meets the behavior's string input as its text",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const definition = (pattern: string) => ({
+      name: "replicated",
+      inputs: {
+        properties: { replicas: { type: "string" as const, pattern } },
+      },
+      methods: {
+        execute: { arguments: { value: "${{ string(inputs.replicas) }}" } },
+      },
+    });
+    const received = await runDefinitionStep(
+      definition("^[0-9]+$"),
+      "execute",
+      undefined,
+      { replicas: 3 },
+    );
+    assertEquals(received, [{ value: "3" }]);
+    const error = await assertRejects(() =>
+      runDefinitionStep(definition("^[a-z]+$"), "execute", undefined, {
+        replicas: 3,
+      })
+    );
+    assertStringIncludes(
+      (error as Error).message,
+      "replicas must match the pattern ^[a-z]+$",
+    );
+  },
+});
+
+Deno.test({
+  name:
     "DefaultStepExecutor: a numeric string that is not exactly its number fails the behavior's integer input, since the string is what is delivered",
   sanitizeResources: false,
   sanitizeOps: false,
@@ -4619,7 +4663,7 @@ Deno.test({
 
 Deno.test({
   name:
-    "DefaultStepExecutor: an authoring problem in an input the step does not use does not fail the step, as it does not fail behavior run",
+    "DefaultStepExecutor: an authoring problem in an input the step does not read does not fail the step",
   sanitizeResources: false,
   sanitizeOps: false,
   fn: async () => {
