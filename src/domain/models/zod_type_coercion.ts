@@ -414,9 +414,8 @@ export function parseGlobalArgumentsLeniently(
 }
 
 /**
- * one issue per field absent from args whose schema refuses undefined; a key
- * present with any value (an unresolved expression included) is not missing,
- * and a schema without an object shape reports nothing
+ * the issues of each field absent from args whose schema refuses undefined; a
+ * present key is never missing, and a schema without an object shape reports none
  */
 export function missingRequiredGlobalArgumentIssues(
   schema: z.ZodTypeAny,

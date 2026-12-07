@@ -350,11 +350,7 @@ export interface ModelValidationOptions {
    * fail. Ignored for an undefined method.
    */
   method?: string;
-  /**
-   * asked only when a required global argument is absent; true fails Global
-   * arguments for it. Absent, missing fields pass, as a run's lenient check
-   * lets ephemeral instances through
-   */
+  /** asked only when a required field is absent; true fails Global arguments for it */
   requireGlobalArguments?: () => Promise<boolean>;
 }
 
@@ -1026,8 +1022,8 @@ export class DefaultModelValidationService implements ModelValidationService {
     }
     const coerced = coerceMethodArgs(staticArgs, globalArgsSchema);
     // lenient: validate provided fields, don't require missing ones, since
-    // direct execution and steps create ephemeral instances; missing ones fail
-    // only when the caller asked. Failures are described as a run's refusal is.
+    // direct execution and steps create ephemeral instances. Failures are
+    // described as a run's refusal is.
     let result: ReturnType<typeof parseGlobalArgumentsLeniently>;
     try {
       result = parseGlobalArgumentsLeniently(globalArgsSchema, coerced);

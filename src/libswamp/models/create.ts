@@ -297,9 +297,7 @@ export async function* modelCreate(
           }
         }
 
-        // warned, not refused: the documented flow creates first and fills in
-        // global arguments by editing the file, and behavior validate fails
-        // until they are set
+        // warned, not refused: create-then-edit is the documented flow
         const missingGlobalArguments = modelDef?.globalArguments
           ? [
             ...new Set(
