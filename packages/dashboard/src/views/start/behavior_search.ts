@@ -176,20 +176,26 @@ export function showSearchTabs(
     !view.formOpen && !view.pastOpen;
 }
 
-/** Only the newest request's reply is used, and none after `dispose`. */
+/** Only the newest request's reply is used, and none while detached. */
 export class LatestRequest {
   #current = 0;
-  #disposed = false;
+  #attached = true;
 
   next(): number {
     return ++this.#current;
   }
 
   isLatest(token: number): boolean {
-    return !this.#disposed && token === this.#current;
+    return this.#attached && token === this.#current;
   }
 
-  dispose(): void {
-    this.#disposed = true;
+  // Effects attach on setup and detach on cleanup: StrictMode runs a cleanup
+  // and a second setup on one instance, so detaching must not be final.
+  attach(): void {
+    this.#attached = true;
+  }
+
+  detach(): void {
+    this.#attached = false;
   }
 }

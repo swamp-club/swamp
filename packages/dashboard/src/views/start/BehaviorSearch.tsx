@@ -186,7 +186,10 @@ export function BehaviorSearchPanel(
   const [searching, setSearching] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [latest] = useState(() => new LatestRequest());
-  useEffect(() => () => latest.dispose(), [latest]);
+  useEffect(() => {
+    latest.attach();
+    return () => latest.detach();
+  }, [latest]);
   // A pick the registry no longer holds falls back to every workspace.
   const workspace = workspaces.includes(picked) ? picked : "";
 
@@ -245,7 +248,12 @@ export function BehaviorSearchPanel(
           className="start-search-select"
           aria-label="Workspace to search"
           value={workspace}
-          onChange={(e) => setPicked(e.target.value)}
+          onChange={(e) => {
+            const next = e.target.value;
+            setPicked(next);
+            // A typed query searches again on its own once typing pauses.
+            if (reply !== null && query.trim() === "") void search(query, next);
+          }}
         >
           <option value="">All workspaces</option>
           {workspaces.map((name) => (

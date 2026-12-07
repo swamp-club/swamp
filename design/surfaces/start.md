@@ -253,8 +253,10 @@ Once at least one workspace exists, the workspace list sits under two tabs:
 **Workspaces** (the list as before) and **Search behaviors**. The tabs are not
 shown on first run, while the New or Import form is open, or while the
 past-sessions panel is open. Back from the search tab returns to the
-Workspaces tab. The search panel stays mounted after its first visit, so the
-query and results survive switching tabs and the list's refresh.
+Workspaces tab. The search panel stays mounted after its first visit, hidden
+while the tabs are, so the query and results survive switching tabs, opening a
+form or the past-sessions panel, and the list's refresh. Changing the
+workspace pick searches again.
 
 The panel sends `start.behaviors.search` with the CLI query syntax (free text
 plus `type:`, `tag:` and `workspace:` filters) and an optional single

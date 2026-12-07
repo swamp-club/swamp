@@ -19,7 +19,10 @@
 
 import { assert, assertEquals } from "@std/assert";
 import type { CrossWorkspaceSkipReason } from "../../../../../src/libswamp/workspace/cross_workspace_search.ts";
-import type { StartBehaviorSearchReply } from "../../../../../src/serve/start/start_behavior_search.ts";
+import {
+  START_SEARCH_QUERY_MAX,
+  type StartBehaviorSearchReply,
+} from "../../../../../src/serve/start/start_behavior_search.ts";
 import { RequestError } from "../../client/stream.ts";
 import {
   brokenFileLines,
@@ -28,6 +31,7 @@ import {
   isCancelledSearch,
   LatestRequest,
   resultCountLine,
+  SEARCH_QUERY_MAX,
   searchPayload,
   type SearchReply,
   type SearchResult,
@@ -73,6 +77,10 @@ function reply(extra: Partial<SearchReply> = {}): SearchReply {
 Deno.test("behavior_search: the copied reply and skip-reason types match core", () => {
   assert(replyMatches);
   assert(reasonsMatch);
+});
+
+Deno.test("SEARCH_QUERY_MAX: matches the server's query limit", () => {
+  assertEquals(SEARCH_QUERY_MAX, START_SEARCH_QUERY_MAX);
 });
 
 Deno.test("searchPayload: trims the query and sends a workspace only when one is picked", () => {
@@ -188,13 +196,17 @@ Deno.test("showSearchTabs: only over a loaded, non-empty list with no form or pa
   assertEquals(showSearchTabs({ ...view, pastOpen: true }), false);
 });
 
-Deno.test("LatestRequest: an older token is stale, and nothing is latest after dispose", () => {
+Deno.test("LatestRequest: an older token is stale, nothing is latest while detached, and attaching again restores it", () => {
   const latest = new LatestRequest();
   const first = latest.next();
   assert(latest.isLatest(first));
   const second = latest.next();
   assertEquals(latest.isLatest(first), false);
   assert(latest.isLatest(second));
-  latest.dispose();
+  latest.detach();
   assertEquals(latest.isLatest(second), false);
+  // StrictMode's cleanup then setup on the same instance
+  latest.attach();
+  assert(latest.isLatest(second));
+  assert(latest.isLatest(latest.next()));
 });

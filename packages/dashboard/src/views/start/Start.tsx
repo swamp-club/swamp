@@ -1385,7 +1385,8 @@ function WorkspaceScreen({ status, client, onStatus }: ScreenProps) {
   );
   const closePast = useCallback(() => setPastOpen(false), []);
   const [tab, setTab] = useState<WorkspaceTab>("workspaces");
-  // Mounted from the first visit on, so its query and results outlive a tab switch.
+  // Mounted from the first visit on, hidden while the tabs are, so its query
+  // and results outlive a tab switch, a form or the past-sessions panel.
   const [searchSeen, setSearchSeen] = useState(false);
   const chooseTab = (next: WorkspaceTab) => {
     setTab(next);
@@ -1876,7 +1877,7 @@ function WorkspaceScreen({ status, client, onStatus }: ScreenProps) {
             )}
           </form>
         )}
-        search={tabsShown && searchSeen && (
+        search={searchSeen && existing.length > 0 && (
           <div
             role="tabpanel"
             id={workspacePanelId("behaviors")}
