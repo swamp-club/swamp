@@ -247,15 +247,35 @@ function makeSearchCtx(
   runsPerWorkflow = 1,
   workflowCount = 5,
   guided: readonly number[] = [],
+  decorate: (i: number) => Record<string, unknown> = () => ({}),
 ): ConnectionContext {
-  const workflows = Array.from({ length: workflowCount }, (_, i) => ({
-    id: crypto.randomUUID(),
-    name: `wf-${i}`,
-    jobs: [{ steps: Array.from({ length: i + 1 }, () => ({})) }],
-    ...(guided.includes(i) &&
-      { guidance: { description: `use wf-${i}`, body: "body" } }),
-  }));
+  const workflows = Array.from(
+    { length: workflowCount },
+    (_, i) =>
+      Workflow.fromData(
+        {
+          id: crypto.randomUUID(),
+          name: `wf-${i}`,
+          version: 1,
+          jobs: [{
+            name: "main",
+            steps: Array.from({ length: i + 1 }, (_, k) => ({
+              name: `s${k}`,
+              task: { type: "manual_approval", prompt: "go?" },
+            })),
+          }],
+          ...(guided.includes(i) &&
+            { guidance: { description: `use wf-${i}`, body: "body" } }),
+          ...decorate(i),
+        } as unknown as Parameters<typeof Workflow.fromData>[0],
+      ),
+  );
   const ctx: Record<string, unknown> = {
+    repoDir: join(
+      Deno.cwd(),
+      "unregistered-repo-for-search",
+      crypto.randomUUID(),
+    ),
     authConfig: { ...searchAuthBase, mode: grants ? "token" : "none" },
     repoContext: {
       workflowRepo: {
@@ -346,6 +366,105 @@ Deno.test("handleWorkflowSearch: pages after authorization so hidden workflows d
 
   assertEquals(names(frames[0], "name"), ["wf-0", "wf-2"]);
   assertEquals(frames[0].payload?.total, 3);
+});
+
+const QUERY_DECOR: Record<number, Record<string, unknown>> = {
+  0: { description: "Deploy the web tier", tags: { team: "platform" } },
+  1: {
+    description: "Deploy the database",
+    jobs: [{
+      name: "main",
+      steps: [{
+        name: "make",
+        task: {
+          type: "model_method",
+          modelIdOrName: "db-server",
+          methodName: "create",
+        },
+      }],
+    }],
+  },
+  2: { description: "Back up the web tier" },
+  3: {
+    description: "Deploy web caches",
+    jobs: [{
+      name: "main",
+      steps: [{
+        name: "make",
+        task: {
+          type: "model_method",
+          modelIdOrName: "db-server",
+          methodName: "warm",
+        },
+      }],
+    }],
+  },
+};
+
+async function searchFor(
+  payload: Record<string, unknown>,
+  grants?: Grant[],
+): Promise<SentFrame> {
+  const { socket, frames } = makeSearchSocket();
+  await handleWorkflowSearch(
+    socket,
+    makeSearchCtx(grants, 1, 5, [], (i) => QUERY_DECOR[i] ?? {}),
+    "req-q",
+    new AbortController(),
+    grants ? searchPrincipal : null,
+    payload,
+  );
+  assertEquals(frames.length, 1);
+  return frames[0];
+}
+
+Deno.test("handleWorkflowSearch: a multi-word query needs every word, in any order", async () => {
+  const frame = await searchFor({ query: "web deploy" });
+  assertEquals(names(frame, "name"), ["wf-0", "wf-3"]);
+  assertEquals(frame.payload?.total, 2);
+});
+
+Deno.test("handleWorkflowSearch: a quoted term matches as one phrase", async () => {
+  const frame = await searchFor({ query: '"the web tier"' });
+  assertEquals(names(frame, "name"), ["wf-0", "wf-2"]);
+  assertEquals(
+    names(await searchFor({ query: '"web the"' }), "name"),
+    [],
+  );
+});
+
+Deno.test("handleWorkflowSearch: uses: and tag: filter, and results carry references and tags", async () => {
+  const frame = await searchFor({ query: "uses:db-server" });
+  assertEquals(names(frame, "name"), ["wf-1", "wf-3"]);
+  assertEquals(names(frame, "references")[0], {
+    definitions: ["db-server"],
+    types: [],
+    workflows: [],
+  });
+  const tagged = await searchFor({ query: "tag:team=platform" });
+  assertEquals(names(tagged, "name"), ["wf-0"]);
+  assertEquals(names(tagged, "tags"), [{ team: "platform" }]);
+});
+
+Deno.test("handleWorkflowSearch: total counts matches the reader may see, before paging", async () => {
+  const frame = await searchFor(
+    { query: "uses:db-server deploy", offset: 0, limit: 1 },
+    [readGrant("g1", "wf-1"), readGrant("g3", "wf-3")],
+  );
+  assertEquals(names(frame, "name"), ["wf-1"]);
+  assertEquals(frame.payload?.total, 2);
+  const hidden = await searchFor(
+    { query: "uses:db-server" },
+    [readGrant("g1", "wf-1")],
+  );
+  assertEquals(names(hidden, "name"), ["wf-1"]);
+  assertEquals(hidden.payload?.total, 1);
+});
+
+Deno.test("handleWorkflowSearch: workspace: matches nothing in an unregistered repo", async () => {
+  const frame = await searchFor({ query: "workspace:anything" });
+  assertEquals(names(frame, "name"), []);
+  assertEquals(frame.payload?.total, 0);
 });
 
 Deno.test("handleWorkflowRunSearch: pages newest-first runs and reports total beside data", async () => {

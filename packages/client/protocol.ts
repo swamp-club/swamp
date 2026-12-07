@@ -1905,6 +1905,13 @@ export interface WorkflowSearchItem {
   trigger?: { schedule?: string; inputs?: Record<string, unknown> };
   /** The body comes from workflow.get. */
   guidance?: { description: string };
+  tags?: Record<string, string>;
+  /** What the steps name directly, one level deep; types are normalized. */
+  references?: { definitions: string[]; types: string[]; workflows: string[] };
+  /** A step reference held an expression, so it is not in references. */
+  dynamicReferences?: boolean;
+  /** the serve's repo's registered workspace name; never its folder */
+  workspace?: string;
 }
 
 export interface WorkflowSearchData {

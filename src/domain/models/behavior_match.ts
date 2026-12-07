@@ -36,7 +36,11 @@ function matchesTerms(terms: readonly string[], summary: BehaviorSummary) {
   });
 }
 
-function matchesType(value: string, normalizedType: string): boolean {
+/** value names the type or a type above it, as type: and uses: read it */
+export function matchesTypeFilter(
+  value: string,
+  normalizedType: string,
+): boolean {
   const wanted = ModelType.normalize(value);
   if (wanted.length === 0) return false;
   return normalizedType === wanted || normalizedType.startsWith(`${wanted}/`);
@@ -59,7 +63,7 @@ export function matchBehavior(
   if (!matchesTerms(query.terms, summary)) return false;
   if (query.types.length > 0) {
     const normalizedType = ModelType.normalize(summary.type);
-    if (!query.types.every((t) => matchesType(t, normalizedType))) {
+    if (!query.types.every((t) => matchesTypeFilter(t, normalizedType))) {
       return false;
     }
   }

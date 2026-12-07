@@ -6010,3 +6010,17 @@ Deno.test("handleRunAttach: a parked run serve refused is not retried for, since
   assertEquals(sent.some((frame) => frame.type === "run.elsewhere"), false);
   assertEquals((sent[0].error as Record<string, unknown>).code, "not_found");
 });
+
+Deno.test("validateServerRequest: workflow.search takes a query of up to 1024 characters", () => {
+  const search = (query: string) =>
+    validateServerRequest({
+      type: "workflow.search",
+      id: "req-1",
+      payload: { query },
+    });
+  const accepted = search("a ".repeat(512));
+  assertEquals(typeof accepted, "object");
+  const refused = search("a ".repeat(512) + "a");
+  assertEquals(typeof refused, "string");
+  assertStringIncludes(refused as string, "query");
+});

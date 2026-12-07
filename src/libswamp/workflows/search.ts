@@ -21,6 +21,17 @@ import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
 
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
+import type { BehaviorWorkspace } from "../../domain/models/behavior_summary.ts";
+import type { Workflow } from "../../domain/workflows/workflow.ts";
+import { matchWorkflow } from "../../domain/workflows/workflow_match.ts";
+import { parseWorkflowQuery } from "../../domain/workflows/workflow_query.ts";
+import {
+  createWorkflowSummary,
+  workflowSummaryOf,
+} from "../../domain/workflows/workflow_summary.ts";
+import { lookUpCurrentWorkspace } from "../workspace/current_workspace.ts";
+
+// tags, references, dynamicReferences and workspace are absent from an older serve's reply
 export interface WorkflowSearchItem {
   id: string;
   name: string;
@@ -31,6 +42,11 @@ export interface WorkflowSearchItem {
   trigger?: { schedule?: string; inputs?: Record<string, unknown> };
   /** the body comes from workflow get */
   guidance?: { description: string };
+  tags?: Record<string, string>;
+  references?: { definitions: string[]; types: string[]; workflows: string[] };
+  dynamicReferences?: boolean;
+  /** the current repo's registered name; never its folder */
+  workspace?: string;
 }
 
 export interface WorkflowSearchData {
@@ -44,38 +60,48 @@ export type WorkflowSearchEvent =
   | { kind: "error"; error: SwampError };
 
 export interface WorkflowSearchDeps {
-  findAllWorkflows(): Promise<
-    Array<{
-      id: string;
-      name: string;
-      description?: string;
-      jobs: ReadonlyArray<{ readonly steps: readonly unknown[] }>;
-      inputs?: { properties?: Record<string, unknown> };
-      trigger?: { schedule?: string; inputs?: Record<string, unknown> };
-      guidance?: { readonly description: string };
-    }>
-  >;
+  findAllWorkflows(): Promise<readonly Workflow[]>;
+  currentWorkspace?: () => Promise<BehaviorWorkspace | undefined>;
 }
 
 export interface WorkflowSearchInput {
   query?: string;
 }
 
-// workflowSearch returns every workflow, since the interactive picker widens its query
-export function filterWorkflowSearchItems<
-  T extends { id: string; name: string; description?: string },
->(items: readonly T[], query: string | undefined): T[] {
-  if (!query) return [...items];
-  const lowerQuery = query.toLowerCase();
-  return items.filter((w) =>
-    w.name.toLowerCase().includes(lowerQuery) ||
-    w.id.toLowerCase().includes(lowerQuery) ||
-    (w.description ?? "").toLowerCase().includes(lowerQuery)
+/**
+ * workflowSearch returns every workflow, since the interactive picker widens
+ * its query. Applying this to its own output changes nothing, so the remote
+ * CLI may filter a reply serve already filtered.
+ */
+export function filterWorkflowSearchItems(
+  items: readonly WorkflowSearchItem[],
+  queryText: string | undefined,
+): WorkflowSearchItem[] {
+  const query = parseWorkflowQuery(queryText ?? "");
+  return items.filter((item) =>
+    matchWorkflow(
+      query,
+      createWorkflowSummary({
+        // matchWorkflow reads only the workspace name
+        ...(item.workspace !== undefined
+          ? { workspace: { name: item.workspace, folder: "" } }
+          : {}),
+        id: item.id,
+        name: item.name,
+        ...(item.description !== undefined
+          ? { description: item.description }
+          : {}),
+        tags: item.tags ?? {},
+        ...(item.references !== undefined
+          ? { references: item.references }
+          : {}),
+      }),
+    )
   );
 }
 
 export async function* workflowSearch(
-  _ctx: LibSwampContext,
+  ctx: LibSwampContext,
   deps: WorkflowSearchDeps,
   input: WorkflowSearchInput,
 ): AsyncGenerator<WorkflowSearchEvent> {
@@ -85,18 +111,32 @@ export async function* workflowSearch(
     (async function* () {
       yield { kind: "resolving" };
 
-      const allWorkflows = await deps.findAllWorkflows();
-      const results: WorkflowSearchItem[] = allWorkflows.map((w) => ({
-        id: w.id,
-        name: w.name,
-        description: w.description,
-        jobCount: w.jobs.length,
-        stepCount: w.jobs.reduce((n, j) => n + j.steps.length, 0),
-        hasInputs: Object.keys(w.inputs?.properties ?? {}).length > 0,
-        trigger: w.trigger,
-        ...(w.guidance !== undefined &&
-          { guidance: { description: w.guidance.description } }),
-      }));
+      const [allWorkflows, workspace] = await Promise.all([
+        deps.findAllWorkflows(),
+        lookUpCurrentWorkspace(ctx, deps.currentWorkspace),
+      ]);
+      const results: WorkflowSearchItem[] = allWorkflows.map((w) => {
+        const summary = workflowSummaryOf(w);
+        return {
+          id: w.id,
+          name: w.name,
+          description: w.description,
+          jobCount: summary.jobCount,
+          stepCount: summary.stepCount,
+          hasInputs: Object.keys(w.inputs?.properties ?? {}).length > 0,
+          trigger: w.trigger,
+          ...(w.guidance !== undefined &&
+            { guidance: { description: w.guidance.description } }),
+          tags: { ...summary.tags },
+          references: {
+            definitions: [...summary.references.definitions],
+            types: [...summary.references.types],
+            workflows: [...summary.references.workflows],
+          },
+          dynamicReferences: summary.dynamicReferences,
+          ...(workspace !== undefined ? { workspace: workspace.name } : {}),
+        };
+      });
 
       yield {
         kind: "completed",

@@ -20,47 +20,88 @@
 import { assertEquals } from "@std/assert";
 import { collect } from "../testing.ts";
 import { createLibSwampContext } from "../context.ts";
+import { Workflow } from "../../domain/workflows/workflow.ts";
 import {
   filterWorkflowSearchItems,
   workflowSearch,
   type WorkflowSearchDeps,
   type WorkflowSearchEvent,
+  type WorkflowSearchItem,
 } from "./search.ts";
+
+const APPROVAL = {
+  name: "ok",
+  task: { type: "manual_approval", prompt: "go?" },
+};
+
+function workflowOf(data: Record<string, unknown>): Workflow {
+  return Workflow.fromData(
+    {
+      id: crypto.randomUUID(),
+      version: 1,
+      jobs: [{ name: "main", steps: [APPROVAL] }],
+      ...data,
+    } as unknown as Parameters<typeof Workflow.fromData>[0],
+  );
+}
+
+const DEPLOY = workflowOf({
+  name: "deploy",
+  description: "Deploy to production",
+  tags: { env: "prod" },
+  jobs: [
+    {
+      name: "build",
+      steps: [
+        {
+          name: "make",
+          task: {
+            type: "model_method",
+            modelIdOrName: "builder",
+            methodName: "run",
+          },
+        },
+        {
+          name: "ship",
+          task: {
+            type: "model_method",
+            modelType: "@swamp/aws/ec2",
+            modelName: "web",
+            methodName: "create",
+          },
+        },
+      ],
+    },
+    {
+      name: "tell",
+      steps: [{
+        name: "notify",
+        task: { type: "workflow", workflowIdOrName: "notify-slack" },
+      }],
+    },
+  ],
+  inputs: { properties: { target: { type: "string", default: "prod" } } },
+  trigger: { schedule: "0 8 * * 1-5" },
+});
+
+const TEST = workflowOf({ name: "test" });
 
 function makeDeps(
   overrides: Partial<WorkflowSearchDeps> = {},
 ): WorkflowSearchDeps {
   return {
-    findAllWorkflows: () =>
-      Promise.resolve([
-        {
-          id: "wf-1",
-          name: "deploy",
-          description: "Deploy to production",
-          jobs: [{ steps: [{}, {}] }, { steps: [{}] }],
-          inputs: {
-            properties: {
-              target: { type: "string", default: "prod" },
-            },
-          },
-          trigger: { schedule: "0 8 * * 1-5" },
-        },
-        {
-          id: "wf-2",
-          name: "test",
-          jobs: [{ steps: [] }],
-        },
-      ]),
+    findAllWorkflows: () => Promise.resolve([DEPLOY, TEST]),
     ...overrides,
   };
 }
 
-Deno.test("workflowSearch: returns all workflows with no query", async () => {
-  const deps = makeDeps();
+async function completedOf(
+  deps: WorkflowSearchDeps,
+  query?: string,
+): Promise<{ query: string; results: WorkflowSearchItem[] }> {
   const events = await collect<WorkflowSearchEvent>(
-    workflowSearch(createLibSwampContext(), deps, {}),
+    workflowSearch(createLibSwampContext(), deps, { query }),
   );
-
   assertEquals(events.length, 2);
   assertEquals(events[0], { kind: "resolving" });
   const completed = events[1] as Extract<
@@ -68,113 +109,185 @@ Deno.test("workflowSearch: returns all workflows with no query", async () => {
     { kind: "completed" }
   >;
   assertEquals(completed.kind, "completed");
-  assertEquals(completed.data.query, "");
-  assertEquals(completed.data.results.length, 2);
-  assertEquals(completed.data.results[0].id, "wf-1");
-  assertEquals(completed.data.results[0].name, "deploy");
-  assertEquals(completed.data.results[0].description, "Deploy to production");
-  assertEquals(completed.data.results[0].jobCount, 2);
-  assertEquals(completed.data.results[0].stepCount, 3);
-  assertEquals(completed.data.results[0].hasInputs, true);
-  assertEquals(completed.data.results[0].trigger, { schedule: "0 8 * * 1-5" });
-  assertEquals(completed.data.results[1].id, "wf-2");
-  assertEquals(completed.data.results[1].name, "test");
-  assertEquals(completed.data.results[1].description, undefined);
-  assertEquals(completed.data.results[1].jobCount, 1);
-  assertEquals(completed.data.results[1].stepCount, 0);
-  assertEquals(completed.data.results[1].hasInputs, false);
-  assertEquals(completed.data.results[1].trigger, undefined);
+  return completed.data;
+}
+
+Deno.test("workflowSearch: returns all workflows with no query", async () => {
+  const data = await completedOf(makeDeps());
+  assertEquals(data.query, "");
+  assertEquals(data.results.length, 2);
+  const [deploy, test] = data.results;
+  assertEquals(deploy.id, DEPLOY.id);
+  assertEquals(deploy.name, "deploy");
+  assertEquals(deploy.description, "Deploy to production");
+  assertEquals(deploy.jobCount, 2);
+  assertEquals(deploy.stepCount, 3);
+  assertEquals(deploy.hasInputs, true);
+  assertEquals(deploy.trigger?.schedule, "0 8 * * 1-5");
+  assertEquals(test.name, "test");
+  assertEquals(test.description, undefined);
+  assertEquals(test.jobCount, 1);
+  assertEquals(test.stepCount, 1);
+  assertEquals(test.hasInputs, false);
+  assertEquals(test.trigger, undefined);
 });
 
-Deno.test("workflowSearch: passes query through in data", async () => {
-  const deps = makeDeps();
-  const events = await collect<WorkflowSearchEvent>(
-    workflowSearch(createLibSwampContext(), deps, { query: "deploy" }),
-  );
+Deno.test("workflowSearch: a result carries tags, static references and dynamicReferences", async () => {
+  const [deploy, test] = (await completedOf(makeDeps())).results;
+  assertEquals(deploy.tags, { env: "prod" });
+  assertEquals(deploy.references, {
+    definitions: ["builder"],
+    types: ["@swamp/aws/ec2"],
+    workflows: ["notify-slack"],
+  });
+  assertEquals(deploy.dynamicReferences, false);
+  assertEquals(test.tags, {});
+  assertEquals(test.references, {
+    definitions: [],
+    types: [],
+    workflows: [],
+  });
+});
 
-  assertEquals(events.length, 2);
-  const completed = events[1] as Extract<
-    WorkflowSearchEvent,
-    { kind: "completed" }
-  >;
-  assertEquals(completed.data.query, "deploy");
-  assertEquals(completed.data.results.length, 2);
+Deno.test("workflowSearch: passes the query through and still returns every workflow", async () => {
+  const data = await completedOf(makeDeps(), "deploy");
+  assertEquals(data.query, "deploy");
+  assertEquals(data.results.length, 2);
 });
 
 Deno.test("workflowSearch: returns empty results when no workflows exist", async () => {
-  const deps = makeDeps({
-    findAllWorkflows: () => Promise.resolve([]),
-  });
-  const events = await collect<WorkflowSearchEvent>(
-    workflowSearch(createLibSwampContext(), deps, { query: "foo" }),
+  const data = await completedOf(
+    makeDeps({ findAllWorkflows: () => Promise.resolve([]) }),
+    "foo",
   );
-
-  assertEquals(events.length, 2);
-  const completed = events[1] as Extract<
-    WorkflowSearchEvent,
-    { kind: "completed" }
-  >;
-  assertEquals(completed.data.results.length, 0);
+  assertEquals(data.results.length, 0);
 });
 
-Deno.test("filterWorkflowSearchItems: matches name, id or description, ignoring case", () => {
-  const items = [
-    { id: "id-1", name: "Deploy", description: "ships the app" },
-    { id: "id-2", name: "backup", description: "Nightly DUMP" },
-    { id: "abc-3", name: "report" },
-  ];
-  assertEquals(filterWorkflowSearchItems(items, "deploy").map((w) => w.id), [
-    "id-1",
-  ]);
-  assertEquals(filterWorkflowSearchItems(items, "dump").map((w) => w.id), [
-    "id-2",
-  ]);
-  assertEquals(filterWorkflowSearchItems(items, "ABC").map((w) => w.id), [
-    "abc-3",
-  ]);
-});
-
-Deno.test("filterWorkflowSearchItems: a query that matches nothing returns nothing", () => {
+Deno.test("workflowSearch: a registered repo names its workspace on each result, never its folder", async () => {
+  const data = await completedOf(makeDeps({
+    currentWorkspace: () =>
+      Promise.resolve({ name: "infra", folder: "/secret/path" }),
+  }));
+  assertEquals(data.results.map((r) => r.workspace), ["infra", "infra"]);
+  assertEquals(JSON.stringify(data).includes("/secret/path"), false);
   assertEquals(
-    filterWorkflowSearchItems([{ id: "id-1", name: "deploy" }], "zzqx-nomatch"),
-    [],
+    filterWorkflowSearchItems(data.results, "workspace:infra").length,
+    2,
   );
 });
 
-Deno.test("filterWorkflowSearchItems: no query or an empty one returns every item", () => {
-  const items = [{ id: "id-1", name: "deploy" }, {
-    id: "id-2",
-    name: "backup",
-  }];
-  assertEquals(filterWorkflowSearchItems(items, undefined), items);
-  assertEquals(filterWorkflowSearchItems(items, ""), items);
+Deno.test("workflowSearch: an unregistered repo or a failing lookup leaves workspace off", async () => {
+  for (
+    const currentWorkspace of [
+      () => Promise.resolve(undefined),
+      () => Promise.reject(new Error("registry unreadable")),
+      undefined,
+    ]
+  ) {
+    const data = await completedOf(
+      makeDeps(currentWorkspace ? { currentWorkspace } : {}),
+    );
+    assertEquals(data.results.map((r) => "workspace" in r), [false, false]);
+    assertEquals(
+      filterWorkflowSearchItems(data.results, "workspace:infra"),
+      [],
+    );
+  }
 });
 
 Deno.test("workflowSearch: a result carries its guidance description, never the body", async () => {
   const deps = makeDeps({
     findAllWorkflows: () =>
       Promise.resolve([
-        {
-          id: "wf-1",
+        workflowOf({
           name: "rollback",
-          jobs: [{ steps: [{}] }],
           guidance: {
             description: "Use when rolling back.",
             body: "secret-sounding body text",
-          } as { readonly description: string },
-        },
-        { id: "wf-2", name: "plain", jobs: [{ steps: [{}] }] },
+          },
+        }),
+        workflowOf({ name: "plain" }),
       ]),
   });
-  const events = await collect<WorkflowSearchEvent>(
-    workflowSearch(createLibSwampContext(), deps, {}),
-  );
-  const completed = events[1] as Extract<
-    WorkflowSearchEvent,
-    { kind: "completed" }
-  >;
-  const [guided, plain] = completed.data.results;
+  const [guided, plain] = (await completedOf(deps)).results;
   assertEquals(guided.guidance, { description: "Use when rolling back." });
-  assertEquals(JSON.stringify(guided).includes("body"), false);
+  assertEquals(JSON.stringify(guided).includes("secret-sounding"), false);
   assertEquals("guidance" in plain, false);
+});
+
+function item(partial: Partial<WorkflowSearchItem>): WorkflowSearchItem {
+  return {
+    id: "id",
+    name: "name",
+    jobCount: 1,
+    stepCount: 1,
+    hasInputs: false,
+    ...partial,
+  };
+}
+
+const ITEMS = [
+  item({
+    id: "id-1",
+    name: "Deploy",
+    description: "ships the app to prod",
+    tags: { team: "platform" },
+    references: {
+      definitions: ["web-server"],
+      types: ["@swamp/aws/ec2"],
+      workflows: ["notify"],
+    },
+  }),
+  item({ id: "id-2", name: "backup", description: "Nightly DUMP" }),
+  item({ id: "abc-3", name: "report" }),
+];
+
+function ids(query: string | undefined): string[] {
+  return filterWorkflowSearchItems(ITEMS, query).map((w) => w.id);
+}
+
+Deno.test("filterWorkflowSearchItems: matches name, id, description or a tag value, ignoring case", () => {
+  assertEquals(ids("deploy"), ["id-1"]);
+  assertEquals(ids("dump"), ["id-2"]);
+  assertEquals(ids("ABC"), ["abc-3"]);
+  assertEquals(ids("platform"), ["id-1"]);
+});
+
+Deno.test("filterWorkflowSearchItems: every word must match, and quotes keep words together", () => {
+  assertEquals(ids("deploy prod"), ["id-1"]);
+  assertEquals(ids("prod deploy"), ["id-1"]);
+  assertEquals(ids("deploy nightly"), []);
+  assertEquals(ids('"app to prod"'), ["id-1"]);
+  assertEquals(ids('"prod app"'), []);
+});
+
+Deno.test("filterWorkflowSearchItems: tag and uses filters", () => {
+  assertEquals(ids("tag:team=platform"), ["id-1"]);
+  assertEquals(ids("tag:team"), ["id-1"]);
+  assertEquals(ids("uses:web-server"), ["id-1"]);
+  assertEquals(ids("uses:@swamp/aws"), ["id-1"]);
+  assertEquals(ids("uses:notify"), ["id-1"]);
+  assertEquals(ids("uses:other"), []);
+});
+
+Deno.test("filterWorkflowSearchItems: an item without tags or references, as from an older serve, reads as empty", () => {
+  assertEquals(ids("tag:team"), ["id-1"]);
+  assertEquals(ids("uses:anything"), []);
+  assertEquals(ids("report"), ["abc-3"]);
+});
+
+Deno.test("filterWorkflowSearchItems: a query that matches nothing returns nothing", () => {
+  assertEquals(ids("zzqx-nomatch"), []);
+});
+
+Deno.test("filterWorkflowSearchItems: no query or an empty one returns every item", () => {
+  assertEquals(filterWorkflowSearchItems(ITEMS, undefined), ITEMS);
+  assertEquals(filterWorkflowSearchItems(ITEMS, ""), ITEMS);
+});
+
+Deno.test("filterWorkflowSearchItems: filtering its own output changes nothing", () => {
+  for (const query of ["deploy prod", "uses:@swamp/aws", "tag:team", "x"]) {
+    const once = filterWorkflowSearchItems(ITEMS, query);
+    assertEquals(filterWorkflowSearchItems(once, query), once);
+  }
 });

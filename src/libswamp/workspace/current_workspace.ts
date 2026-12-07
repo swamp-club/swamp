@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { resolve } from "@std/path";
+import type { LibSwampContext } from "../context.ts";
 import type { BehaviorWorkspace } from "../../domain/models/behavior_summary.ts";
 import type { WorkspaceRegistryRepository } from "../../domain/workspace/workspace_registry.ts";
 import { WorkspaceRegistryFileRepository } from "../../infrastructure/persistence/workspace_registry_file_repository.ts";
@@ -45,4 +46,18 @@ export function createCurrentWorkspaceLookup(
 ): () => Promise<BehaviorWorkspace | undefined> {
   return () =>
     findCurrentWorkspace(new WorkspaceRegistryFileRepository(), repoDir);
+}
+
+/** a lookup that throws reads as an unregistered repo, so a search never fails on it */
+export async function lookUpCurrentWorkspace(
+  ctx: LibSwampContext,
+  lookup: (() => Promise<BehaviorWorkspace | undefined>) | undefined,
+): Promise<BehaviorWorkspace | undefined> {
+  if (!lookup) return undefined;
+  try {
+    return await lookup();
+  } catch (error) {
+    ctx.logger.debug`Workspace lookup failed: ${String(error)}`;
+    return undefined;
+  }
 }
