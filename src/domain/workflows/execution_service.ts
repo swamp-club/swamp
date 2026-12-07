@@ -988,7 +988,6 @@ export interface StepExecutionContext {
   jobName: string;
   stepName: string;
   repoDir: string;
-  pulledExtensionsRoot?: string;
   signal: AbortSignal;
   expressionContext?: ExpressionContext;
   workflowRun?: WorkflowRun;
@@ -1763,7 +1762,6 @@ export class DefaultStepExecutor implements StepExecutor {
         },
         evaluationService: invocationEvaluator,
         repoDir: ctx.repoDir,
-        pulledExtensionsRoot: ctx.pulledExtensionsRoot,
       });
     }
 
@@ -7637,7 +7635,6 @@ export class WorkflowExecutionService {
           jobName: job.name,
           stepName,
           repoDir: this.repoDir,
-          pulledExtensionsRoot: this.pulledExtensionsRoot,
           signal: options.signal ?? new AbortController().signal,
           ...(this.eventBus !== undefined ? { eventBus: this.eventBus } : {}),
           expressionContext: stepExprContext,

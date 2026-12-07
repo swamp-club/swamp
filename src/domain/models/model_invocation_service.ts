@@ -17,13 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { join, resolve, SEPARATOR } from "@std/path";
 import { getLogger } from "@logtape/logtape";
 import { Definition } from "../definitions/definition.ts";
-import {
-  extensionDependencyName,
-  parseExtensionManifest,
-} from "../extensions/extension_manifest.ts";
 import type {
   DataHandle,
   InvocationTracking,
@@ -106,6 +101,13 @@ function wordedFailure(
   };
 }
 
+function notInstalledHint(type: string): string {
+  if (!ModelType.isUserNamespace(type)) return "";
+  return " Install the extension that provides it, and list that extension " +
+    "under dependencies in the calling extension's manifest.yaml so a pull " +
+    "installs it.";
+}
+
 /** a workflow step's lock hook satisfies this, so steps hand in their own */
 export interface NestedRunLockResult {
   /** pushes the given versions under the lock, then releases it */
@@ -140,7 +142,6 @@ export interface ModelInvocationServiceDeps {
     | "secretLoader"
   >;
   repoDir: string;
-  pulledExtensionsRoot?: string;
 }
 
 function isRunModelByType(
@@ -381,12 +382,6 @@ export class ModelInvocationService {
         },
       };
     }
-
-    const authError = await this.#checkAuthorization(
-      callerContext,
-      modelDef,
-    );
-    if (authError) return authError;
 
     callerContext.onEvent?.({
       type: "nested_model_invocation",
@@ -742,7 +737,8 @@ export class ModelInvocationService {
     );
     if (!modelDef) {
       return wordedFailure((w) =>
-        `${w.Noun} type "${lookup.type}" not found for definition "${options.definition}".`
+        `${w.Noun} type "${lookup.type}" not found for definition "${options.definition}".` +
+        notInstalledHint(lookup.type.normalized)
       );
     }
 
@@ -764,7 +760,8 @@ export class ModelInvocationService {
     );
     if (!modelDef) {
       return wordedFailure((w) =>
-        `${w.Noun} type "${options.modelType}" not found.`
+        `${w.Noun} type "${options.modelType}" not found.` +
+        notInstalledHint(options.modelType)
       );
     }
 
@@ -837,102 +834,6 @@ export class ModelInvocationService {
       // a target that cannot be built refuses as a failed lookup would
       const message = error instanceof Error ? error.message : String(error);
       return { ok: false, error: { message } };
-    }
-  }
-
-  async #checkAuthorization(
-    callerContext: MethodContext,
-    targetModelDef: ModelDefinition,
-  ): Promise<RunModelResult | null> {
-    const callerModelDef = modelRegistry.get(callerContext.modelType);
-    if (!callerModelDef) return null;
-
-    if (!callerModelDef.extensionName) return null;
-
-    const targetType = targetModelDef.type.normalized;
-    if (!ModelType.isUserNamespace(targetType)) return null;
-
-    if (targetModelDef.extensionName === callerModelDef.extensionName) {
-      return null;
-    }
-
-    const callerDeps = await this.#loadExtensionDependencies(
-      callerModelDef.extensionName,
-    );
-    if (!callerDeps) {
-      logger
-        .warn`Authorization: could not load manifest for extension ${callerModelDef.extensionName} — rejecting cross-extension runModel call (fail-closed)`;
-      return {
-        ok: false,
-        error: {
-          message:
-            `Cannot verify dependencies for extension "${callerModelDef.extensionName}" — ` +
-            `manifest could not be loaded. Ensure the extension is properly installed.`,
-        },
-      };
-    }
-
-    const targetExtension = targetModelDef.extensionName;
-    if (!targetExtension) return null;
-
-    if (callerDeps.includes(targetExtension)) return null;
-
-    const callerCollective = ModelType.getUserNamespace(
-      callerModelDef.type.normalized,
-    );
-    const targetCollective = ModelType.getUserNamespace(targetType);
-    if (
-      callerCollective && targetCollective &&
-      callerCollective === targetCollective
-    ) {
-      return null;
-    }
-
-    return wordedFailure((w) =>
-      `Extension "${callerModelDef.extensionName}" cannot invoke ${w.noun} type ` +
-      `"${targetType}" from extension "${targetExtension}" — add ` +
-      `"${targetExtension}" to dependencies in manifest.yaml.`
-    );
-  }
-
-  #manifestCache = new Map<string, string[]>();
-
-  async #loadExtensionDependencies(
-    extensionName: string,
-  ): Promise<string[] | null> {
-    const cached = this.#manifestCache.get(extensionName);
-    if (cached) return cached;
-
-    if (
-      extensionName.includes("..") ||
-      extensionName.includes("\0") ||
-      extensionName.includes("\\")
-    ) {
-      return null;
-    }
-
-    try {
-      const pulledRoot = this.#deps.pulledExtensionsRoot ?? join(
-        this.#deps.repoDir,
-        ".swamp",
-        "pulled-extensions",
-      );
-      const manifestPath = join(
-        pulledRoot,
-        extensionName,
-        "manifest.yaml",
-      );
-      const resolved = resolve(manifestPath);
-      if (!resolved.startsWith(resolve(pulledRoot) + SEPARATOR)) {
-        return null;
-      }
-      const content = await Deno.readTextFile(manifestPath);
-      const manifest = parseExtensionManifest(content);
-      const names = manifest.dependencies.map(extensionDependencyName);
-      this.#manifestCache.set(extensionName, names);
-      return names;
-    } catch {
-      return null;
     }
   }
 }

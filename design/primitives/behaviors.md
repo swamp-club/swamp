@@ -620,11 +620,15 @@ vault, a missing key, a failed expression in the invoked method's arguments —
 the call returns `{ ok: false }`. Resolved sensitive values are registered with
 the caller's run redactor.
 
-**Runtime authorization:** Extension behaviors must declare dependencies in
-`manifest.yaml` to invoke behaviors from other extensions. Built-in types and
-user-authored behaviors are unrestricted, and same-extension calls are always
-allowed. Unauthorized calls return `{ ok: false }` with an actionable error
-message.
+**Runtime authorization:** A behavior may call any installed behavior, from
+any extension or collective, with no manifest declaration. Extension code
+already runs in the swamp process with its permissions, so a manifest rule would
+bind only well-behaved callers. The bounds are the caller's vault access scope,
+serve's step grants under `--steps-require-explicit-grant` (each `runModel`
+call is judged against the run's triggering principal), cycle detection and the
+depth and breadth limits. Manifest `dependencies` only make a pull install the
+extensions a caller needs; a call to a collective type that is not installed
+returns `{ ok: false }` with a hint to install it and declare it.
 
 **Remote execution:** `context.runModel()` is not available on remote workers.
 Behaviors that need it should run locally or use a workflow for orchestration.

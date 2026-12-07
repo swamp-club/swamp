@@ -841,7 +841,8 @@ check rejects, since it refuses any tar entry containing `..` or starting with
 - `labels`: categorization labels (e.g., `["aws", "kubernetes"]`), at most
   `MAX_LABELS = 20` (`src/domain/extensions/extension_manifest.ts`).
 - `dependencies`: extension names (`@collective/name`) this extension needs.
-  They are pulled automatically.
+  They are pulled automatically. They grant nothing at runtime:
+  `context.runModel()` may call any installed behavior.
 
 A pulled manifest is another author's, so `parseExtensionManifest` bounds it
 before it parses anything (swamp-club#3862). The file may be at most

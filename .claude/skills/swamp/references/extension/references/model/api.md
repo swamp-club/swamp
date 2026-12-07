@@ -503,9 +503,10 @@ for (const r of [result, created]) {
   returns `{ ok: false }`.
 - The target's data belongs to the target definition, not the caller. The
   caller's vault secrets do not propagate.
-- **Authorization:** to call a behavior type from another extension, list that
-  extension under `dependencies` in your `manifest.yaml`. Same-extension,
-  built-in and user-authored behavior types need no declaration.
+- **Other extensions:** any installed behavior type can be called, from any
+  extension. List the target's extension under `dependencies` in your
+  `manifest.yaml` so pulling yours installs it; a type that is not installed
+  returns `{ ok: false }`.
 - **Limits:** 10 nested levels, 100 `runModel` calls per top-level execution,
   and cycles are rejected.
 - **Locking:** the call takes the target behavior's lock first, so it waits for
