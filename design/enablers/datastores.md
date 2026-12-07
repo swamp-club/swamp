@@ -7125,6 +7125,71 @@ from the built log and compares the trees. A file v2's repository hides behind
 another of the same id (a renamed definition) moves byte for byte and is a
 note.
 
+### Freezing a v2 bucket datastore for its move to v3
+
+A bucket's writers run on many machines, so the filesystem freeze's process
+scan and `FileLock` reach too little. `holdBucketFreeze`
+(`datastore_v3/migration/bucket_freeze.ts`, swamp-club#5506) is the
+cross-machine fence for the bucket migration; nothing calls it from the CLI
+yet.
+
+- **Before any lock**, it refuses:
+  - an extension older than `V3_BUCKET_MIN_EXTENSION_VERSION`, or one without
+    the v3 hooks;
+  - another swamp process on this machine (the filesystem freeze's scan);
+  - any fresh v2 serve heartbeat in the control plane. A store that can't be
+    read refuses too: a running serve is never assumed away.
+- **Then** it takes the v2 global lock, and the namespace's, through
+  `provider.createLock` with a 15-minute TTL in the lock's body, which waiters
+  honour. It refuses, releasing that lock, if any per-model lock the caller
+  names is held.
+- **Then** it hands the caller the lock's nonce (`onNonce`), so the run record
+  holds it first. Only then does it write a migration marker to
+  `_control/datastore-format`: `{format: 2, minReaderFormat: 1000, writtenBy,
+  migrating: {startedAt, host, nonce}}`, whose nonce is the global lock's.
+  - `minReaderFormat` sits above every reader's formats, so core's guard and
+    each extension's sync gate refuse the datastore for the whole window.
+  - Both parsers ignore the `migrating` field.
+- **`assertHeld(step)`**, before the seed, the switch and the release, refuses
+  unless:
+  - each lock still names this hold (holder, host, pid and nonce);
+  - the marker still carries this nonce;
+  - no v2 serve heartbeat is fresh.
+
+  A check every TTL/6 does the same. The first failure aborts `freeze.signal`,
+  which the reader takes as its signal.
+- **`release()`** puts back exactly the bytes the marker replaced (or deletes
+  it). `release({ marker: "moved", movedTo })` writes the moved marker in its
+  place, under the lock, so v2 goes from migrating to moved without opening.
+  - Either way, a lock goes only while it still names this hold, so a taken
+    lock is never removed from its new holder.
+  - `await using` releases on success, refusal, error and abort.
+
+**The margin.** The S3 and GCS locks, like core's `FileLock`, renew every
+TTL/3. A main thread blocked for about ten minutes can therefore let the lock
+lapse, and the next check turns that into a refusal. So the steps that run under
+the freeze (S3) keep every synchronous step well under ten minutes. Root
+`_control/` writes never take the v2 lock (`coversRootControl: false`), so the
+late-write check (S5) compares the control plane too.
+
+**What stops each v2 writer while the freeze holds.** No write is lost: each is
+refused, can't write, or lands before the switch, where the late-write check
+refuses the switch and leaves v2 the source of truth.
+
+| writer | stopped by |
+|---|---|
+| A guard-bearing CLI or CI job started after the marker | Core's guard (`minReaderFormat` above its formats) and the extension's sync gate (`minReaderFormat` of 3 or more) refuse it before any write. If its marker read fails open, it falls to the next row. |
+| A guard-bearing CLI or CI job already past its guard, or an old binary | It waits for the global lock and times out, so it can't write the index. A data upload made before the lock is an unindexed object the reader ignores. A delete made before the lock is caught by the late-write check, which refuses the switch. |
+| A v2 serve running when the freeze starts | Its heartbeat is fresh, so the freeze refuses. |
+| A v2 serve started during the freeze | A guard-bearing serve refuses to start. An old one is seen at the next check, which refuses. Its GC, startup push, API and control-plane writes in between are caught by the late-write check. |
+| A hand-written object or control-plane key | The late-write check refuses the switch. |
+
+**After a crash.** The marker stays, failing closed: every guard-bearing client
+refuses the datastore. `swamp datastore migrate-v3 revert` clears it. By hand,
+`clearMigrationMarker(store, nonce)`, given the nonce from the run record,
+removes a migrating or moved marker only while it carries that nonce, never
+another run's.
+
 ### v3 on S3 and GCS (datastore rework Phase 4E)
 
 swamp-club#3534 creates v3 datastores on buckets in solo mode: one writer at

@@ -121,6 +121,10 @@ const GUARDED_PINNED = [
   "src/infrastructure/datastore_v3/v3_repo_context.ts:v3RetentionHistory",
   // datastore compact --history, after requireInitializedRepo's guard
   "src/infrastructure/datastore_v3/v3_repo_context.ts:compactV3HistoryNow",
+  // the bucket migration's freeze: its caller resolved the v2 datastore behind
+  // the guard, and the freeze's own marker refuses v2 clients
+  "src/infrastructure/datastore_v3/migration/bucket_freeze.ts:refuseHeldModelLocks",
+  "src/infrastructure/datastore_v3/migration/bucket_freeze.ts:takeLock",
   "src/infrastructure/datastore_v3/v3_config_adoption.ts:planV3ConfigAdoption",
   "src/serve/handlers/admin_handlers.ts:handleDatastoreStatus",
   "src/cli/commands/datastore_lock.ts:datastoreLockReleaseCommand (x2)",
