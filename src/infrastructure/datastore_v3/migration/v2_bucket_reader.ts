@@ -865,10 +865,7 @@ interface PlaneEntry {
   readonly version?: string;
 }
 
-/**
- * The control plane to copy, read before any write so a refusal leaves the
- * scratch empty, with the root candidates it left behind for the freeze point.
- */
+/** read before any write, so a refusal leaves the scratch empty */
 async function readPlane(
   service: DatastoreSyncService,
   namespace: string | undefined,
@@ -915,12 +912,7 @@ async function readPlane(
   return { entries, ignored };
 }
 
-/**
- * Root candidates against the namespace's own keys. Moved: one that differs or
- * is missing from own is a late root write and refuses. Not moved: a conflict
- * refuses first, since telling the operator to push would let the move
- * overwrite. Returns the candidates a confirmed move leaves behind.
- */
+/** a conflict refuses before the unmoved push remedy, which would overwrite the namespace's copy */
 function judgeCandidates(
   candidates: readonly ControlPlaneCandidate[],
   own: readonly PlaneEntry[],
