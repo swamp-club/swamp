@@ -211,7 +211,6 @@ Deno.test("SqliteCommitStore: every query of a partition's file rows by owner, o
         [join(dir, "copy-0.db"), installed.filter(byOwner)],
         [join(dir, "copy-1.db"), swapped.filter(byOwner)],
       ];
-      // the reads of all three sections and both DELETEs
       assert(checks.every(([, sql]) => sql.length > 0), JSON.stringify(checks));
       for (const [path, statements] of checks) {
         for (const sql of statements) {
@@ -337,16 +336,15 @@ Deno.test("ensureV3BaseFilesOwnerIndex: a build that fails is left for an hour, 
         false,
       );
       assertEquals(serve.hasBaseFilesOwnerIndex(), false);
-      // and the store still serves every write and read
       await serve.append(
         modelCommit(7, [await savePut("a7", 7), versionOp("a7", 7)], {
           fence: 1,
           txnId: "save-7",
         }),
       );
-      // the next try waits out the backoff, then builds and forgets the failure
       const marker = failedBuildMarkerPath(join(dir, "serve.db"));
       assert(await Deno.stat(marker).then(() => true, () => false));
+      // within the backoff nothing is tried; past it the build runs and forgets the failure
       assertEquals(
         await ensureV3BaseFilesOwnerIndex(serve, join(dir, "serve.db")),
         false,

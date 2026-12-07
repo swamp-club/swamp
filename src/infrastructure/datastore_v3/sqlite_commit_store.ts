@@ -585,8 +585,8 @@ const RUN_TAIL_INDEX = `
 `;
 
 /**
- * outside the migrations, as RUN_TAIL_INDEX is, and never built at open: a large
- * store takes seconds. Its queries say +namespace, or the planner takes the key
+ * outside the migrations, as RUN_TAIL_INDEX is, and never built at open, being
+ * slow on a large store. Its queries say +namespace, or the planner takes the key
  */
 export const BASE_FILES_OWNER_INDEX = `
   CREATE INDEX IF NOT EXISTS base_files_by_owner
@@ -1309,7 +1309,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
   }
 
   /**
-   * true when this call built it: seconds on a large store, so the caller picks
+   * true when this call built it: slow on a large store, so the caller picks
    * when. `build` runs on a connection of its own while the store's queue is
    * held, so this process's writes wait in it rather than on SQLite's busy timeout.
    */

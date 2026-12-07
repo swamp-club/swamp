@@ -545,7 +545,6 @@ interface V3FollowInFlight {
   readonly startedAt: number;
 }
 
-/** the directory this checkout's copy of the datastore, and its sidecar's files, live in */
 /** serve's own store, once per store and off this thread; see base_files_owner_index.ts */
 export function ensureV3BaseFilesOwnerIndexAt(
   repoDir: string,
@@ -557,6 +556,7 @@ export function ensureV3BaseFilesOwnerIndexAt(
   );
 }
 
+/** the directory this checkout's copy of the datastore, and its sidecar's files, live in */
 export function v3CopyDirAt(
   repoDir: string,
   config: V3DatastoreConfig,

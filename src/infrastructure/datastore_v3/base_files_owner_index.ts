@@ -52,7 +52,6 @@ self.onmessage = (event) => {
 
 // as every commits.db connection waits on another process's write
 const BUILD_BUSY_TIMEOUT_MS = 5_000;
-/** after a failed build, later commands leave the index alone this long */
 export const FAILED_BUILD_BACKOFF_MS = 60 * 60 * 1000;
 
 /** beside commits.db, as its gate file is: never a database file Litestream ships */
@@ -60,11 +59,7 @@ export function failedBuildMarkerPath(commitsDb: string): string {
   return join(dirname(commitsDb), `.${basename(commitsDb)}.owner-index-failed`);
 }
 
-/**
- * Builds base_files' owner index on a connection of its own in a Worker: a
- * large store takes seconds, and the caller's event loop keeps renewing its
- * leases meanwhile.
- */
+/** slow on a large store, so the caller's event loop keeps renewing its leases meanwhile */
 export async function buildBaseFilesOwnerIndexOffThread(
   path: string,
 ): Promise<void> {
@@ -102,8 +97,8 @@ export async function buildBaseFilesOwnerIndexOffThread(
 }
 
 /**
- * Builds the index once, off the caller's thread; a failure is logged and
- * left for the next start, since every query is correct without it.
+ * a failure is logged and retried after FAILED_BUILD_BACKOFF_MS; every query
+ * is correct without the index
  */
 export async function ensureV3BaseFilesOwnerIndex(
   store: Pick<SqliteCommitStore, "ensureBaseFilesOwnerIndex" | "closed">,
