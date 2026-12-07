@@ -252,11 +252,11 @@ or local package.json code), and `secret-safe-docs`: README, manifest
 description and describe strings keep secrets in a vault
 (`${{ vault.get(<vault>, <key>) }}`).
 
-Run `swamp extension quality manifest.yaml --json` for a local self-check; add
-`--isolated` to run `deno doc` without the local cache and credentials, as the
-registry does. Dependency trust is evaluated automatically — npm dependencies
-are audited against OSV.dev advisories and trust signals (downloads, license,
-recency, maintainer count). HIGH/CRITICAL vulnerabilities block push.
+Run `swamp extension quality manifest.yaml --json` for a local self-check; it
+measures documentation from the archive's own source, as the registry does.
+Dependency trust is evaluated automatically — npm dependencies are audited
+against OSV.dev advisories and trust signals (downloads, license, recency,
+maintainer count). HIGH/CRITICAL vulnerabilities block push.
 
 See [references/quality/rubric.md](references/quality/rubric.md) for the full
 rubric and [references/quality/templates.md](references/quality/templates.md)

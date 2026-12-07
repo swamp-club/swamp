@@ -27,14 +27,8 @@
 export {
   type AnalysisFactors,
   computeAnalysisFactors,
-  countExports,
   countFencedCodeBlocks,
-  countSlowTypeDiagnostics,
-  type DocNode,
-  type DocOutput,
   hasFencedCodeBlock,
-  hasModuleDoc,
-  SLOW_TYPE_CODES,
 } from "./analysis.ts";
 export {
   type ParsedVcsUrl,

@@ -21,9 +21,9 @@ import { assertEquals } from "@std/assert";
 import archive from "./archive_layout.json" with { type: "json" };
 import secretDocs from "./secret_docs.json" with { type: "json" };
 import spdx from "./spdx.json" with { type: "json" };
+import documentation from "./documentation.json" with { type: "json" };
+import { measureDocumentation } from "../documentation/mod.ts";
 import {
-  denoDocJsonArgs,
-  denoDocLintArgs,
   EntrypointEscapesRootError,
   entrypointPaths,
   findManifestRoot,
@@ -99,10 +99,22 @@ for (const v of archive.manifestRoots) {
   });
 }
 
-Deno.test("archive vectors: deno doc arguments", () => {
-  assertEquals(denoDocJsonArgs(["models/a.ts"]), archive.denoDoc.json);
-  assertEquals(denoDocLintArgs(["models/a.ts"]), archive.denoDoc.lint);
-});
+for (const v of documentation.cases) {
+  Deno.test(`documentation vectors: ${v.name}`, async () => {
+    const files = v.files as Record<string, string>;
+    const actual = await measureDocumentation(
+      v.entrypoints,
+      (path) =>
+        Promise.resolve(Object.hasOwn(files, path) ? files[path] : null),
+    );
+    assertEquals(
+      actual.failure === null
+        ? actual
+        : { failure: actual.failure.split(":")[0] },
+      v.expect,
+    );
+  });
+}
 
 for (const v of secretDocs.detection) {
   Deno.test(`secret-docs vectors: detects ${v.name}`, () => {

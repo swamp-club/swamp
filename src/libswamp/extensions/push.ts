@@ -1936,9 +1936,8 @@ export function bareImportResolverFor(
 }
 
 export function bareSpecifiersMessage(names: string[]): string {
-  return "Extension has bare imports that ship as written, which the " +
-    "registry's scorer cannot resolve, so it would score the documentation " +
-    "factors 0: " +
+  return "Extension has bare imports that ship as written, which nothing " +
+    "reading the published source can resolve: " +
     `${names.map((n) => JSON.stringify(n)).join(", ")}. Push rewrites a ` +
     "bare import only when the project's Deno config (deno.json or " +
     "deno.jsonc imports, an importMap file, a scope covering the module, " +
@@ -2198,9 +2197,7 @@ export async function runQualityFindings(
   }
   const reviewRulesResult = await deps.checkReviewRules(reviewInput);
 
-  // the server-side scorer cannot resolve bare imports that ship as written;
-  // push rewrites those Deno resolves or an installed package.json dependency
-  // covers, so only the rest count.
+  // only bare imports push cannot rewrite count: the archive ships no config to resolve them
   const sourceFiles = [
     ...input.allModelFiles,
     ...input.allVaultFiles,

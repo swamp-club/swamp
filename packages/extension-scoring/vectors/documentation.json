@@ -1,0 +1,428 @@
+{
+  "about": "Source files in, documentation measurement out. A failure is compared up to its first colon, so the parser's wording may change. Cases without a note match deno doc 2.9.8.",
+  "cases": [
+    {
+      "name": "a module doc needs an @module tag line",
+      "entrypoints": [
+        "models/a.ts",
+        "models/b.ts"
+      ],
+      "files": {
+        "models/a.ts": "/**\n * The extension.\n * @module\n */\n/** The model. */\nexport const model = {};\n",
+        "models/b.ts": "/** Leading doc without a tag. */\nimport { x } from \"./c.ts\";\nexport const model = x;\n",
+        "models/c.ts": "export const x = 1;\n"
+      },
+      "expect": {
+        "entrypoints": [
+          {
+            "path": "models/a.ts",
+            "hasModuleDoc": true,
+            "exportedSymbols": 1,
+            "documentedSymbols": 1
+          },
+          {
+            "path": "models/b.ts",
+            "hasModuleDoc": false,
+            "exportedSymbols": 1,
+            "documentedSymbols": 0
+          }
+        ],
+        "failure": null
+      }
+    },
+    {
+      "name": "an @module comment later in the file is the module doc and documents the next declaration",
+      "entrypoints": [
+        "models/a.ts"
+      ],
+      "files": {
+        "models/a.ts": "export const a = 1;\n/**\n * The extension.\n * @module\n */\nexport const b = 2;\n"
+      },
+      "expect": {
+        "entrypoints": [
+          {
+            "path": "models/a.ts",
+            "hasModuleDoc": true,
+            "exportedSymbols": 2,
+            "documentedSymbols": 1
+          }
+        ],
+        "failure": null
+      }
+    },
+    {
+      "name": "a module doc with only tags has no description",
+      "entrypoints": [
+        "models/a.ts"
+      ],
+      "files": {
+        "models/a.ts": "/** @module */\nexport const a = 1;\n"
+      },
+      "expect": {
+        "entrypoints": [
+          {
+            "path": "models/a.ts",
+            "hasModuleDoc": false,
+            "exportedSymbols": 1,
+            "documentedSymbols": 0
+          }
+        ],
+        "failure": null
+      }
+    },
+    {
+      "name": "the last JSDoc before a statement documents it, past blank lines and line comments",
+      "entrypoints": [
+        "models/a.ts"
+      ],
+      "files": {
+        "models/a.ts": "/** blank */\n\nexport const a = 1;\n/** line */\n// interloper\nexport const b = 2;\n/** two */ /** three */\nexport const c = 3;\n/* plain */\nexport const d = 4;\nexport /** inner */ const e = 5;\n/** tags follow\n * @deprecated\n */\nexport const f = 6;\n/**\n * @deprecated\n */\nexport const g = 7;\n"
+      },
+      "expect": {
+        "entrypoints": [
+          {
+            "path": "models/a.ts",
+            "hasModuleDoc": false,
+            "exportedSymbols": 7,
+            "documentedSymbols": 4
+          }
+        ],
+        "failure": null
+      }
+    },
+    {
+      "name": "a line holding three backticks opens or closes a code block, and a tag inside one is text",
+      "entrypoints": [
+        "models/a.ts",
+        "models/b.ts"
+      ],
+      "files": {
+        "models/a.ts": "/**\n * Title.\n *\n * Inline ``` a ``` b.\n *\n * @module\n */\nexport const a = 1;\n",
+        "models/b.ts": "/**\n * Title.\n *\n * ```ts\n * x\n * ```\n *\n * @module\n */\nexport const b = 1;\n"
+      },
+      "expect": {
+        "entrypoints": [
+          {
+            "path": "models/a.ts",
+            "hasModuleDoc": false,
+            "exportedSymbols": 1,
+            "documentedSymbols": 1
+          },
+          {
+            "path": "models/b.ts",
+            "hasModuleDoc": true,
+            "exportedSymbols": 1,
+            "documentedSymbols": 1
+          }
+        ],
+        "failure": null
+      }
+    },
+    {
+      "name": "each overload signature and the implementation count",
+      "entrypoints": [
+        "models/a.ts"
+      ],
+      "files": {
+        "models/a.ts": "/** one */\nexport function f(a: string): string;\nexport function f(a: number): number;\n/** impl */\nexport function f(a: unknown): unknown { return a; }\n"
+      },
+      "expect": {
+        "entrypoints": [
+          {
+            "path": "models/a.ts",
+            "hasModuleDoc": false,
+            "exportedSymbols": 3,
+            "documentedSymbols": 2
+          }
+        ],
+        "failure": null
+      }
+    },
+    {
+      "name": "every declarator in one statement shares its JSDoc",
+      "entrypoints": [
+        "models/a.ts"
+      ],
+      "files": {
+        "models/a.ts": "/** shared */\nexport const a = 1, b = 2;\n"
+      },
+      "expect": {
+        "entrypoints": [
+          {
+            "path": "models/a.ts",
+            "hasModuleDoc": false,
+            "exportedSymbols": 2,
+            "documentedSymbols": 2
+          }
+        ],
+        "failure": null
+      }
+    },
+    {
+      "name": "each declaration kind counts once",
+      "entrypoints": [
+        "models/a.ts"
+      ],
+      "files": {
+        "models/a.ts": "/** C */\nexport abstract class C {}\n/** I */\nexport interface I { a: string }\nexport type T = string;\n/** E */\nexport enum E { A }\n/** N */\nexport namespace N { export const z = 1; }\n/** d */\nexport declare function d(): void;\n"
+      },
+      "expect": {
+        "entrypoints": [
+          {
+            "path": "models/a.ts",
+            "hasModuleDoc": false,
+            "exportedSymbols": 6,
+            "documentedSymbols": 5
+          }
+        ],
+        "failure": null
+      }
+    },
+    {
+      "name": "export of a local name takes the declaration's JSDoc, not the export statement's",
+      "entrypoints": [
+        "models/a.ts"
+      ],
+      "files": {
+        "models/a.ts": "/** stmt */\nexport { loc as renamed };\n/** local */\nconst loc = 1;\nconst bare = 2;\n/** stmt */\nexport { bare };\n"
+      },
+      "expect": {
+        "entrypoints": [
+          {
+            "path": "models/a.ts",
+            "hasModuleDoc": false,
+            "exportedSymbols": 2,
+            "documentedSymbols": 1
+          }
+        ],
+        "failure": null
+      }
+    },
+    {
+      "name": "export default of a name takes that declaration's JSDoc; of anything else, its own",
+      "entrypoints": [
+        "models/a.ts",
+        "models/b.ts",
+        "models/c.ts"
+      ],
+      "files": {
+        "models/a.ts": "/** model */\nconst model = {};\n/** stmt */\nexport default model;\n",
+        "models/b.ts": "/** expr */\nexport default { a: 1 };\n",
+        "models/c.ts": "/** fn */\nexport default function () {}\n"
+      },
+      "expect": {
+        "entrypoints": [
+          {
+            "path": "models/a.ts",
+            "hasModuleDoc": false,
+            "exportedSymbols": 1,
+            "documentedSymbols": 1
+          },
+          {
+            "path": "models/b.ts",
+            "hasModuleDoc": false,
+            "exportedSymbols": 1,
+            "documentedSymbols": 1
+          },
+          {
+            "path": "models/c.ts",
+            "hasModuleDoc": false,
+            "exportedSymbols": 1,
+            "documentedSymbols": 1
+          }
+        ],
+        "failure": null
+      }
+    },
+    {
+      "name": "re-exports inside the archive are followed to their declarations",
+      "note": "deno doc counts a second export of the same declaration (here imported, again x) as an undocumented reference",
+      "entrypoints": [
+        "models/a.ts"
+      ],
+      "files": {
+        "models/a.ts": "export { x } from \"./_lib/c.ts\";\nexport { y as z } from \"./_lib/c.ts\";\nexport type { I } from \"./_lib/c.ts\";\nimport { x as imported } from \"./_lib/c.ts\";\nexport { imported };\n",
+        "models/_lib/c.ts": "/** x */\nexport const x = 1;\nexport const y = 2;\n/** I */\nexport interface I { a: string }\n"
+      },
+      "expect": {
+        "entrypoints": [
+          {
+            "path": "models/a.ts",
+            "hasModuleDoc": false,
+            "exportedSymbols": 4,
+            "documentedSymbols": 3
+          }
+        ],
+        "failure": null
+      }
+    },
+    {
+      "name": "export * follows the module, leaves out default and yields to local names",
+      "entrypoints": [
+        "models/a.ts"
+      ],
+      "files": {
+        "models/a.ts": "export * from \"./_lib/c.ts\";\n/** local wins */\nexport const x = 5;\n",
+        "models/_lib/c.ts": "export const x = 1;\n/** y */\nexport const y = 2;\nexport default 3;\n"
+      },
+      "expect": {
+        "entrypoints": [
+          {
+            "path": "models/a.ts",
+            "hasModuleDoc": false,
+            "exportedSymbols": 2,
+            "documentedSymbols": 2
+          }
+        ],
+        "failure": null
+      }
+    },
+    {
+      "name": "a re-export cycle terminates",
+      "entrypoints": [
+        "models/a.ts"
+      ],
+      "files": {
+        "models/a.ts": "export * from \"./b.ts\";\n/** a */\nexport const a = 1;\n",
+        "models/b.ts": "export * from \"./a.ts\";\n/** b */\nexport const b = 2;\n"
+      },
+      "expect": {
+        "entrypoints": [
+          {
+            "path": "models/a.ts",
+            "hasModuleDoc": false,
+            "exportedSymbols": 2,
+            "documentedSymbols": 2
+          }
+        ],
+        "failure": null
+      }
+    },
+    {
+      "name": "namespace exports count one undocumented symbol",
+      "entrypoints": [
+        "models/a.ts"
+      ],
+      "files": {
+        "models/a.ts": "import * as ns from \"./c.ts\";\nexport { ns };\nexport * as ns2 from \"./c.ts\";\n",
+        "models/c.ts": "/** x */\nexport const x = 1;\n"
+      },
+      "expect": {
+        "entrypoints": [
+          {
+            "path": "models/a.ts",
+            "hasModuleDoc": false,
+            "exportedSymbols": 2,
+            "documentedSymbols": 0
+          }
+        ],
+        "failure": null
+      }
+    },
+    {
+      "name": "re-exports from npm, jsr, URLs and bare names are never followed",
+      "note": "deno doc follows these into the dependency",
+      "entrypoints": [
+        "models/a.ts"
+      ],
+      "files": {
+        "models/a.ts": "export * from \"npm:zod@3.23.8\";\nexport { z } from \"jsr:@std/z@1\";\nexport * from \"https://example.com/m.ts\";\nexport { b } from \"zod\";\n/** own */\nexport const own = 1;\n"
+      },
+      "expect": {
+        "entrypoints": [
+          {
+            "path": "models/a.ts",
+            "hasModuleDoc": false,
+            "exportedSymbols": 3,
+            "documentedSymbols": 1
+          }
+        ],
+        "failure": null
+      }
+    },
+    {
+      "name": "a missing or escaping re-export target counts like a dependency",
+      "note": "deno doc fails the whole analysis on a missing module",
+      "entrypoints": [
+        "models/a.ts"
+      ],
+      "files": {
+        "models/a.ts": "export { gone } from \"./gone.ts\";\nexport * from \"./also-gone.ts\";\nexport { up } from \"../../../outside.ts\";\n"
+      },
+      "expect": {
+        "entrypoints": [
+          {
+            "path": "models/a.ts",
+            "hasModuleDoc": false,
+            "exportedSymbols": 2,
+            "documentedSymbols": 0
+          }
+        ],
+        "failure": null
+      }
+    },
+    {
+      "name": "an entrypoint that does not parse fails the measurement",
+      "entrypoints": [
+        "models/a.ts"
+      ],
+      "files": {
+        "models/a.ts": "export const = ;\n"
+      },
+      "expect": {
+        "failure": "Could not parse models/a.ts"
+      }
+    },
+    {
+      "name": "a missing entrypoint fails the measurement",
+      "entrypoints": [
+        "models/a.ts"
+      ],
+      "files": {},
+      "expect": {
+        "failure": "Could not read models/a.ts."
+      }
+    },
+    {
+      "name": "a TSX entrypoint parses with JSX",
+      "entrypoints": [
+        "models/a.tsx"
+      ],
+      "files": {
+        "models/a.tsx": "/**\n * The extension.\n * @module\n */\n/** view */\nexport const v = <div />;\n"
+      },
+      "expect": {
+        "entrypoints": [
+          {
+            "path": "models/a.tsx",
+            "hasModuleDoc": true,
+            "exportedSymbols": 1,
+            "documentedSymbols": 1
+          }
+        ],
+        "failure": null
+      }
+    },
+    {
+      "name": "decorators, import attributes and using parse",
+      "entrypoints": [
+        "models/a.ts"
+      ],
+      "files": {
+        "models/a.ts": "import data from \"./d.json\" with { type: \"json\" };\nfunction dec(_t: unknown) {}\n/** K */\n@dec\nexport class K {}\nexport function f() { using r = { [Symbol.dispose]() {} }; return data; }\n",
+        "models/d.json": "{}"
+      },
+      "expect": {
+        "entrypoints": [
+          {
+            "path": "models/a.ts",
+            "hasModuleDoc": false,
+            "exportedSymbols": 2,
+            "documentedSymbols": 1
+          }
+        ],
+        "failure": null
+      }
+    }
+  ]
+}

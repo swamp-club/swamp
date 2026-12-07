@@ -319,9 +319,9 @@ Deno.test(
       assertEquals(onWire.additionalFiles, ["README.md"]);
 
       const entrypoints = collectEntrypoints(extRoot, extRoot, manifest);
-      assertEquals(entrypoints, [join(extRoot, "models", "echo.ts")]);
+      assertEquals(entrypoints, ["models/echo.ts"]);
       for (const ep of entrypoints) {
-        await Deno.stat(ep);
+        await Deno.stat(join(extRoot, ...ep.split("/")));
       }
     } finally {
       await Deno.remove(src, { recursive: true });
@@ -685,10 +685,8 @@ Deno.test(
       // the scorer prefixes every entry with its kind directory, as the
       // registry does, so it analyses the file where the archive put it
       const entrypoints = collectEntrypoints(extRoot, extRoot, manifest);
-      assertEquals(entrypoints, [
-        join(extRoot, "models", "models", "project.ts"),
-      ]);
-      await Deno.stat(entrypoints[0]);
+      assertEquals(entrypoints, ["models/models/project.ts"]);
+      await Deno.stat(join(extRoot, ...entrypoints[0].split("/")));
     } finally {
       await Deno.remove(src, { recursive: true }).catch(() => {});
       await Deno.remove(dst, { recursive: true }).catch(() => {});

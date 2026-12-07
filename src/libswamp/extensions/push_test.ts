@@ -2385,9 +2385,8 @@ Deno.test("extensionPushPrepare: the bare-specifiers finding names only the bare
     assertEquals(bare[0].severity, "medium");
     assertEquals(
       bare[0].message,
-      "Extension has bare imports that ship as written, which the " +
-        "registry's scorer cannot resolve, so it would score the " +
-        'documentation factors 0: "lodash". Push rewrites a bare import only when the ' +
+      "Extension has bare imports that ship as written, which nothing " +
+        'reading the published source can resolve: "lodash". Push rewrites a bare import only when the ' +
         "project's Deno config (deno.json or deno.jsonc imports, an " +
         "importMap file, a scope covering the module, or a workspace root's " +
         "imports) resolves it to an npm:, jsr:, node: or URL specifier, or, " +

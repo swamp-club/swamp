@@ -18,9 +18,9 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 /**
- * What the scorer reads from an extension archive and how it runs
- * `deno doc` over it. Pure: the caller lists directories, reads files and
- * runs the subprocess; these decide which names count and in which order.
+ * What the scorer reads from an extension archive. Pure: the caller lists
+ * directories and reads files; these decide which names count and in which
+ * order.
  *
  * @module
  */
@@ -70,59 +70,7 @@ export function presentInOrder(
   return accepted.filter((name) => names.has(name));
 }
 
-/** Config files removed from the manifest root before `deno doc` runs. */
-export const STRIPPED_CONFIG_FILES: readonly string[] = [
-  "deno.json",
-  "deno.jsonc",
-  "deno.lock",
-  "package.json",
-  "package-lock.json",
-  ".npmrc",
-];
-
-/** Directories removed from the manifest root before `deno doc` runs. */
-export const STRIPPED_CONFIG_DIRS: readonly string[] = ["node_modules"];
-
-/** The deno.json written at the manifest root so `deno doc` resolves npm and jsr imports alike everywhere. */
-export const CONTROLLED_DENO_JSON: string = JSON.stringify(
-  { nodeModulesDir: "auto" },
-  null,
-  2,
-) + "\n";
-
-/** Hosts `deno doc` may fetch imports from. */
-export const DENO_DOC_IMPORT_HOSTS: readonly string[] = [
-  "deno.land:443",
-  "jsr.io:443",
-  "esm.sh:443",
-  "raw.esm.sh:443",
-  "cdn.jsdelivr.net:443",
-  "raw.githubusercontent.com:443",
-  "gist.githubusercontent.com:443",
-  "registry.npmjs.org:443",
-];
-
-/** Arguments for `deno doc --json` over the entrypoints. */
-export function denoDocJsonArgs(entrypoints: readonly string[]): string[] {
-  return [
-    "doc",
-    `--allow-import=${DENO_DOC_IMPORT_HOSTS.join(",")}`,
-    "--json",
-    ...entrypoints,
-  ];
-}
-
-/** Arguments for `deno doc --lint` over the entrypoints. */
-export function denoDocLintArgs(entrypoints: readonly string[]): string[] {
-  return [
-    "doc",
-    `--allow-import=${DENO_DOC_IMPORT_HOSTS.join(",")}`,
-    "--lint",
-    ...entrypoints,
-  ];
-}
-
-/** Manifest fields whose entries `deno doc` analyses. */
+/** Manifest fields whose entries the documentation measure reads. */
 export const ENTRYPOINT_FIELDS = [
   "models",
   "drivers",

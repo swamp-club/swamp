@@ -312,8 +312,6 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       TOOLING,
     "src/domain/extensions/extension_quality_checker.ts: checkExtensionQuality":
       TOOLING,
-    "src/domain/extensions/extension_rubric_scorer.ts: createRubricScoreDeps":
-      TOOLING,
     "src/domain/models/bundle.ts: bundleExtension": TOOLING,
     "src/infrastructure/daemon/has_systemctl.ts: hasSystemctl": TOOLING,
     "src/infrastructure/daemon/launchd_job.ts: launchctl": TOOLING,

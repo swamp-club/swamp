@@ -125,15 +125,15 @@ export const RULE_CATALOG: readonly RuleCatalogEntry[] = [
     remediation:
       "Add a sibling <name>_test.ts covering the success and failure paths.",
   },
-  // not acceptable: the registry cannot score the extension however the author
-  // justifies it, and the fix is mechanical
+  // not acceptable: the published source cannot resolve the import however the
+  // author justifies it, and the fix is mechanical
   {
     id: "bare-specifiers",
     severity: "warning",
     scope: "extension",
     acceptable: false,
     remediation:
-      "Map each bare name in the deno.json imports to an explicit npm:, jsr:, node: or URL specifier (such as npm:zod@4), or, in a package.json project, declare it as an npm registry dependency and install it in node_modules; push writes the specifier in its place in the shipped source. Or write the specifier in the source yourself, so the registry scorer can resolve imports. Swamp's lint never applies no-import-prefix, so deno.json needs no exclude for it.",
+      "Map each bare name in the deno.json imports to an explicit npm:, jsr:, node: or URL specifier (such as npm:zod@4), or, in a package.json project, declare it as an npm registry dependency and install it in node_modules; push writes the specifier in its place in the shipped source. Or write the specifier in the source yourself, so the published source resolves its imports. Swamp's lint never applies no-import-prefix, so deno.json needs no exclude for it.",
   },
   // not acceptable: pull refuses a config, lock or package file in an archive,
   // so push always leaves it out
