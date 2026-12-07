@@ -215,6 +215,98 @@ export interface DatastoreSyncService {
   migrateMonolithToShards?(
     options?: DatastoreSyncOptions,
   ): Promise<MigrateIndexResult>;
+
+  /**
+   * issues no write of any kind, local or remote; throws rather than repairs
+   * an unreadable index, a listed shard that is missing included (code
+   * index_shard_missing)
+   */
+  readRemoteIndex?(options?: RemoteIndexOptions): Promise<RemoteIndexSnapshot>;
+
+  /** parses the cache's own records as they stand; writes nothing */
+  localSyncState?(options?: RemoteIndexOptions): Promise<LocalSyncState>;
+
+  /** for a namespace-relative path: true when it is the sync's own bookkeeping, not data */
+  isInternalPath?(relPath: string): boolean;
+}
+
+export interface RemoteIndexOptions {
+  readonly namespace?: string;
+  readonly signal?: AbortSignal;
+}
+
+/** the remote index and, joined to it, the object listing, as one read saw them */
+export interface RemoteIndexSnapshot {
+  /** the index's commit sequence or ETag, compared with the cache's own */
+  readonly fingerprint: string;
+  readonly entries: AsyncIterable<RemoteIndexEntry>;
+}
+
+export interface RemoteIndexEntry {
+  /** namespace-relative, as the cache holds it */
+  readonly relPath: string;
+  /** the bucket key; a root key for a namespace whose data has not moved */
+  readonly objectKey: string;
+  readonly size: number;
+  readonly sha256?: string;
+  /** absent when the listing holds no object for the entry */
+  readonly object?: RemoteObjectState;
+}
+
+export interface RemoteObjectState {
+  readonly size: number;
+  /** the listing's raw ETag or generation, compared only as a raw string */
+  readonly version: string;
+  /**
+   * a digest candidate, offered only as exactly 32 lowercase hex: equality
+   * with the MD5 of local bytes proves them, and anything else means fetch.
+   * This holds for S3-compatible stores whose ETags are not MD5s: such a
+   * value can only match by collision
+   */
+  readonly md5?: string;
+}
+
+export interface LocalSyncState {
+  /** unpushed work of any kind, a whole-cache invalidation included */
+  readonly dirty: boolean;
+  readonly dirtyPaths: readonly string[];
+  readonly dirtyPathsOverflowed: boolean;
+  /** some content was never downloaded */
+  readonly lazy: boolean;
+  readonly peerDeleted: readonly string[];
+  readonly dataKeyMigrated?: boolean;
+  /** the remote fingerprint at the last sync, when the cache recorded one */
+  readonly fingerprint?: string;
+  /** a snapshot taken when localSyncState was called */
+  fileRecord(relPath: string): LocalFileRecord | undefined;
+}
+
+/** the members migrating a v2 datastore from its cache needs, in the order checked */
+export const MIGRATION_READ_MEMBERS = [
+  "readRemoteIndex",
+  "localSyncState",
+  "isInternalPath",
+  "fetchContent",
+  "controlPlaneStore",
+] as const;
+
+/** the members a sync service lacks for a migration from its cache; empty when it has them all */
+export function missingMigrationReadMembers(
+  service: DatastoreSyncService,
+): string[] {
+  return MIGRATION_READ_MEMBERS.filter((member) =>
+    typeof service[member] !== "function"
+  );
+}
+
+/** what the sync recorded when it last wrote or checked a cached file */
+export interface LocalFileRecord {
+  readonly mtime: string;
+  readonly size: number;
+  /** the version the download returned; absent for files older extensions wrote */
+  readonly readVersion?: string;
+  /** false when the record was seeded from size and mtime, never hashed */
+  readonly sha256Verified: boolean;
 }
 
 export interface NamespaceContaminationSummary {

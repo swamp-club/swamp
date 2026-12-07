@@ -223,6 +223,88 @@ export interface DatastoreSyncService {
    * true.
    */
   controlPlaneStore?(): ControlPlaneStore;
+  /**
+   * Read the remote index and, joined to it, the object listing. Must issue
+   * no write of any kind, local or remote, and must throw rather than repair
+   * an unreadable index, including a listed shard that is missing (error
+   * code `index_shard_missing`).
+   */
+  readRemoteIndex?(options?: RemoteIndexOptions): Promise<RemoteIndexSnapshot>;
+  /**
+   * Report the cache's own sync records as they stand. Must parse them
+   * directly and write nothing, not even a rewrite with the same bytes.
+   */
+  localSyncState?(options?: RemoteIndexOptions): Promise<LocalSyncState>;
+  /**
+   * Whether a namespace-relative path is the sync's own bookkeeping rather
+   * than data.
+   */
+  isInternalPath?(relPath: string): boolean;
+}
+
+/** Options for {@link DatastoreSyncService.readRemoteIndex}. */
+export interface RemoteIndexOptions {
+  readonly namespace?: string;
+  readonly signal?: AbortSignal;
+}
+
+/** The remote index and the object listing joined to it, as one read saw them. */
+export interface RemoteIndexSnapshot {
+  /** The index's commit sequence or ETag, compared with the cache's own. */
+  readonly fingerprint: string;
+  readonly entries: AsyncIterable<RemoteIndexEntry>;
+}
+
+/** One index entry and the object the listing holds for it. */
+export interface RemoteIndexEntry {
+  /** Namespace-relative, as the cache holds it. */
+  readonly relPath: string;
+  /** The bucket key; a root key for a namespace whose data has not moved. */
+  readonly objectKey: string;
+  readonly size: number;
+  readonly sha256?: string;
+  /** Absent when the listing holds no object for the entry. */
+  readonly object?: RemoteObjectState;
+}
+
+/** An object as the listing reports it. */
+export interface RemoteObjectState {
+  readonly size: number;
+  /** The listing's raw ETag or generation, compared only as a raw string. */
+  readonly version: string;
+  /**
+   * A digest candidate, offered only as exactly 32 lowercase hex. Equality
+   * with the MD5 of local bytes proves them; anything else means fetch. This
+   * holds for S3-compatible stores (MinIO, R2 and others) whose ETags are not
+   * MD5s: such a value can only match by collision.
+   */
+  readonly md5?: string;
+}
+
+/** The cache's own sync records. */
+export interface LocalSyncState {
+  /** Unpushed work of any kind, a whole-cache invalidation included. */
+  readonly dirty: boolean;
+  readonly dirtyPaths: readonly string[];
+  readonly dirtyPathsOverflowed: boolean;
+  /** Some content was never downloaded. */
+  readonly lazy: boolean;
+  readonly peerDeleted: readonly string[];
+  readonly dataKeyMigrated?: boolean;
+  /** The remote fingerprint at the last sync, when the cache recorded one. */
+  readonly fingerprint?: string;
+  /** A snapshot taken when `localSyncState` was called. */
+  fileRecord(relPath: string): LocalFileRecord | undefined;
+}
+
+/** What the sync recorded when it last wrote or checked a cached file. */
+export interface LocalFileRecord {
+  readonly mtime: string;
+  readonly size: number;
+  /** The version the download returned; absent for files older extensions wrote. */
+  readonly readVersion?: string;
+  /** False when the record was seeded from size and mtime, never hashed. */
+  readonly sha256Verified: boolean;
 }
 
 /**
