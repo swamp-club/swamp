@@ -6997,7 +6997,9 @@ switches back.
   keeps serving and no v2 lock is taken. Repeat it to bring the copy up to
   date.
 - **Cut-over** refuses while any other swamp process runs or any v2 lock is
-  held, then holds v2's global lock. Inside the freeze it lists v2 again,
+  held, then holds v2's global lock. Processes are listed with `ps` on Linux
+  and macOS and with PowerShell's `Win32_Process` on Windows, under a timeout;
+  a listing that fails, hangs or cannot see this process refuses. Inside the freeze it lists v2 again,
   rebuilds, and verifies; any mismatch refuses before anything changes. It
   then installs the target without its format marker, moves the checkout's v2
   record files aside (default layout), copies serve's control plane into the
