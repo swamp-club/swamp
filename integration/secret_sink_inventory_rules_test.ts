@@ -275,6 +275,8 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       READ_ONLY_DB,
     "src/infrastructure/datastore_v3/v3_datastore.ts: v3CheckoutFilterRefusal":
       READ_ONLY_DB,
+    "src/infrastructure/datastore_v3/base_files_owner_index.ts: WORKER_SOURCE":
+      "Builds an index over rows already stored; it writes no value of its own.",
     "src/infrastructure/datastore_v3/migration/v2_filesystem_source.ts: pendingVersions":
       READ_ONLY_DB,
     "src/infrastructure/datastore_v3/migration/v2_repository_enumerator.ts: v2PendingVersions":

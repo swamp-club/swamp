@@ -23,6 +23,7 @@
  * the process's hold on the writer lock
  */
 
+import { ensureV3BaseFilesOwnerIndex } from "./base_files_owner_index.ts";
 import { clearServeUnreachableLatches } from "./serve_datastore_client.ts";
 import { bindRenewalUnanswered } from "./explicit_model_leases.ts";
 import { dirname, join, resolve } from "@std/path";
@@ -545,6 +546,16 @@ interface V3FollowInFlight {
 }
 
 /** the directory this checkout's copy of the datastore, and its sidecar's files, live in */
+/** serve's own store, once per store and off this thread; see base_files_owner_index.ts */
+export function ensureV3BaseFilesOwnerIndexAt(
+  repoDir: string,
+  config: V3DatastoreConfig,
+): Promise<boolean> {
+  return ensureV3BaseFilesOwnerIndex(
+    v3DatastoreFor(repoDir, config).commitStore,
+  );
+}
+
 export function v3CopyDirAt(
   repoDir: string,
   config: V3DatastoreConfig,

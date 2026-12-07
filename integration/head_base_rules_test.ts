@@ -30,7 +30,11 @@ import {
 const READER = join(SRC_DIR, "infrastructure/datastore_v3/head_base_reader.ts");
 
 /** production files that start a Worker, each with its reason */
-const PINNED_WORKERS: readonly string[] = [];
+const PINNED_WORKERS: readonly string[] = [
+  // its source is a string in the module, so the bundle carries it; it builds
+  // an index that takes seconds, off the thread that renews serve's lease
+  "src/infrastructure/datastore_v3/base_files_owner_index.ts",
+];
 
 export function workerStarters(
   files: ReadonlyMap<string, string>,

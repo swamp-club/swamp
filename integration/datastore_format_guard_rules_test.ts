@@ -106,6 +106,7 @@ const GUARDED_PINNED = [
   // runs only on a handle the command opened behind the guard
   "src/infrastructure/datastore_v3/serve_compaction_follow.ts:ServeCompactionFollower",
   "src/infrastructure/datastore_v3/v3_repo_context.ts:ensureV3CopyCurrentNow",
+  "src/infrastructure/datastore_v3/v3_repo_context.ts:ensureV3BaseFilesOwnerIndexAt",
   "src/infrastructure/datastore_v3/v3_repo_context.ts:startV3ReplicationUpkeep",
   "src/infrastructure/datastore_v3/v3_repo_context.ts:recoverAndMarkTraced",
   "src/infrastructure/datastore_v3/v3_repo_context.ts:refuseUnlessOwner",

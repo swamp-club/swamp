@@ -5762,9 +5762,13 @@ or below that seq. **There's no local fold and no local partition rebuild.**
     into the copy's staging tables, at command tails within their budget and
     resumed by the next command from a stored page marker. Once staged, it is
     swapped in by one set-based transaction, so no reader sees half of it,
-    and only when the swap's estimated cost fits the budget left (160 k rows
-    swapped in about 165 ms locally, M; the estimate pads that about three
-    times for slower disks). A staging under way, complete or not, goes first,
+    and only when the swap's estimated cost fits the budget left
+    (`SWAP_MS_PER_ROW`, measured on r8: a 7,044-row swap of a real copy took
+    about 100 ms locally once its file rows were indexed, and r8 runs about
+    five times slower). A complete staging whose swap no budget fits, under the
+    row cap below, swaps anyway as the first work of a command given a whole
+    budget: such a swap is not budget-bounded once started, and its span is
+    the one follow span allowed past about 1.5 s. A staging under way, complete or not, goes first,
     before any read, so reads cannot spend the budget it needs: r8's far member
     showed a staging left until after the reads never got a page. While other
     partitions wait, an incomplete staging's pages leave half the budget to
@@ -5792,14 +5796,37 @@ or below that seq. **There's no local fold and no local partition rebuild.**
     refusal) or asks serve nothing.** Each read's cost, used or not, raises the
     cost the command expects of the next, so no read starts that the budget left
     cannot pay.
+  - **Per-partition cost is index lookups, not scans** (swamp-club#5460). r8's
+    stores hold about 820 k file rows; every per-partition base read and
+    install looked a partition's files up by owner with no index on it, a
+    walk of every file row (43–50 ms a query locally, about 120 ms a partition
+    on r8). `base_files_by_owner (owner, namespace, record_key)` answers it in
+    microseconds. Without statistics, which a store never has, SQLite keeps
+    the primary key over the new index, so the owner queries say
+    `+namespace`, and a test asserts each plan. The index is outside the
+    migrations, as the run-tail index is, so `user_version` does not change
+    and older binaries open and maintain it. It is never built at open: a
+    large store takes seconds (about 3.4 s cold locally). serve builds it once
+    before `leadership.start`, after the boot hold, and a member's follow
+    builds it once per existing copy on the first command with partitions to
+    install, which defers its work (`indexing`): a one-time cost per copy
+    after the upgrade, outside the 1.5 s follow bar. Both build in a Worker on
+    a connection of their own while the store's queue is held, so the event
+    loop keeps renewing leases and the process's own writes wait in the queue
+    rather than on SQLite's busy timeout. Every query is correct without the
+    index, at today's cost. An install also moves the compaction point by
+    searching unfolded commits only above it, since none lies at or below it;
+    the unbounded search walked every history-only commit (about 400 ms cold
+    on a real copy).
   - **A staging page that fails with at least half of a full 1 s budget** (a
     small leftover budget's end says nothing about the page) halves its
     page size for the next command (down to 50 entries), remembered per
     partition until it is swapped in; a page cut short by the end of a budget
     keeps its size. **Serve refusing a page** (a 4xx, such as a token from
     before a takeover) clears the staging, which starts over.
-  - **A staged partition whose swap no single budget could fit** (above about
-    330 k rows at the padded estimate) is refused, its staging cleared, and the
+  - **A staged partition above the swap row cap** (`MAX_SWAP_ROWS`, about
+    333 k rows; a cap of rows, not of the estimate, so an accurate estimate
+    does not park smaller partitions) is refused, its staging cleared, and the
     partition marked to wait for the copy's next full base load. That load
     records it as serve-sourced, after which it follows by difference, and the
     mark goes with the rest of the copy's content. The next hot partition is

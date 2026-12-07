@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { ensureV3BaseFilesOwnerIndex } from "./base_files_owner_index.ts";
 import type { PendingWrites } from "../../domain/datastore_v3/pending_writes.ts";
 import { withSpan, withSyncSpan } from "../tracing/tracer.ts";
 import {
@@ -2158,6 +2159,7 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
             copyDir: dirname(commitsDbPath),
             namespace,
             readModelRebuilding: () => readModel.rebuildInProgress(),
+            ensureOwnerIndex: () => ensureV3BaseFilesOwnerIndex(commitStore),
           }).follow(budgetMs, () => readModel.cursor()),
         goOfflineOnUnreachable: (error: unknown) => goOfflineOn(error),
         serveHasReadFeed: () => serveState?.hasReadFeed() === true,
