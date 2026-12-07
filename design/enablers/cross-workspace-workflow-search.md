@@ -1,0 +1,228 @@
+---
+audience: maintainer
+enables: [workflows, behaviors, serve]
+last-verified: 2026-12-07 @ 4af52b3c1
+---
+
+# Cross-workspace workflow search
+
+**Status:** Proposed, not started. It follows
+[cross-workspace behavior search](./cross-workspace-behavior-search.md), which
+left workflows out and named its port per primitive so this could follow.
+Phases 1 to 3 are swamp-club#5482, swamp-club#5483 and swamp-club#5484.
+
+`swamp workflow search` sees only the repo it runs in, and matches a substring of
+a workflow's name, id or description (`filterWorkflowSearchItems` in
+`src/libswamp/workflows/search.ts`). A user with many registered workspaces
+cannot ask which of them already has a workflow for a job, or which workflows
+run a given behavior. This doc adds both, on the CLI and on the start page,
+with the trust, limits and index the behavior search already has.
+
+## What the user sees
+
+```
+swamp workflow search deploy --all-workspaces
+swamp workflow search uses:@swamp/aws/s3 --workspace misty-heron
+```
+
+The picker, JSON and footer work as `behavior search --all-workspaces` does:
+results grouped by workspace, an `(untrusted)` marker, skipped workspaces with
+their reasons, and the count of files a scan could not read. Without either
+flag, `workflow search` searches the current repo as today, through the new
+matcher.
+
+On the start page, the **Search behaviors** tab becomes **Search**, with an
+All / Behaviors / Workflows choice beside the workspace picker. Results stay
+grouped by workspace; inside a group, behaviors and workflows are separate
+lists. A workflow row shows its name, description, tags, "3 jobs, 7 steps" and
+what it uses. Open, the stale-workspace guard and text-only rendering are
+unchanged (see [swamp start](../surfaces/start.md#search-behaviors)).
+
+## Domain
+
+- **`WorkflowQuery`** is a value object: free-text terms and the `tag:k=v`,
+  `tag:k`, `workspace:` and `uses:` filters. It shares `BehaviorQuery`'s
+  tokenizer (quotes, escapes, a half-typed quote, empty values read as free
+  text), so the two languages can never drift apart on how a query splits.
+  Each query declares which filter names it knows; `type:` is free text in a
+  workflow query, since a workflow has no type.
+- **`WorkflowSummary`** is a value object: the workspace name and real folder,
+  and the workflow's id, name, description, tags, job count, step count and
+  its static references (below). It never holds inputs, global arguments,
+  expressions or step bodies.
+- **`matchWorkflow(query, summary)`** is a pure function. A summary matches
+  when every free-text term is a case-insensitive substring of its id, name,
+  description or a tag value, and every filter holds.
+
+`matchWorkflow` replaces `filterWorkflowSearchItems` everywhere it is called:
+`workflow search` itself, serve's current-repo workflow search
+(`src/serve/handlers/workflow_handlers.ts`), and the interactive picker
+(`src/presentation/renderers/workflow_search.tsx`), which parses the typed text
+as a `WorkflowQuery` on each keystroke, as the behavior picker does with
+`parseBehaviorQuery`. Today the whole query is one lowercase substring, so the
+move changes what a current-repo search returns, for the CLI and serve alike:
+
+- `deploy prod` is two terms that must both match, not the literal text;
+- quotes and escapes are parsed;
+- `tag:`, `workspace:` and `uses:` tokens are filters, not text;
+- a term also matches tag values, so `WorkflowSearchItem` gains `tags`.
+
+Serve's access checks are untouched: the matcher only narrows what they
+already let through.
+
+Trust stays with `WorkspaceRegistry` and is joined at search time, as for
+behaviors.
+
+### What a workflow uses
+
+A summary records each step's static reference, one level deep, read with
+`workflowStepTargets` (`src/domain/workflows/step_targets.ts`), so the list of
+reference fields lives in one place:
+
+- **definitions**: a `model` target's `modelIdOrName` (a `behavior` field is
+  already normalized to it);
+- **types**: a `direct` target's `modelType`;
+- **workflows**: a `workflow` target's `workflowIdOrName`.
+
+A reference for which `containsExpression` holds cannot be resolved without
+running the workflow. It is not recorded; the summary sets
+`dynamicReferences: true` instead, and the results mark the workflow "uses
+references decided at run time".
+
+`uses:x` holds when x equals a recorded definition or workflow name
+(case-insensitive), or names a recorded type or a type above it, with
+`type:`'s normalization and prefix rule from the behavior query. Nested
+workflows are not expanded: a scan reads files one at a time, and following a
+name into another file would make one result depend on several files' rows.
+`uses:` therefore answers "which workflows call this directly".
+
+## Reading another workspace
+
+A port, `WorkspaceWorkflowSource`, gives `summaries(workspace, signal?)`: the
+workspace's workflow summaries with a broken-file count, a skip with a reason,
+or `stopped`. Its contract is `WorkspaceBehaviorSource`'s, with the same skip
+reasons, including `managed_config` until a managed workspace's config folder
+is searched.
+
+`scanWorkspace` grows to walk `workflows/` beside `models/` in one pass, with
+the same file rules (`.yaml` files and file symlinks, sorted, nothing followed
+out of the repo) and returns both kinds. Both ports read that one walk, and a
+search that asks for both kinds walks each workspace once. The limits apply to
+the combined walk; phase 1 re-measures them with workflows included.
+
+Each workflow file is parsed by a new `parseWorkflowText`, in its own module for
+the reason `parseDefinitionText` is: the import closure of
+`yaml_workflow_repository.ts` reaches the extension loader, which a scan must
+never load. It builds a domain `Workflow` from `WorkflowSchema`
+(`src/domain/workflows/workflow.ts`, which imports only domain modules), so
+`workflowStepTargets` applies to it unchanged. `YamlWorkflowRepository` calls the same parser, so a file reads the
+same in both places. Extension-provided workflows are not searched, since a
+scan never loads extensions.
+
+## The index
+
+`BehaviorIndex` gains a workflows table in the same SQLite file, keyed and
+healed by file stat exactly as behavior rows are, with an FTS5 trigram table
+over id, name, description and tag values. Static references go in a child
+table so `uses:` is answered by equality or a `value/` prefix on a plain
+column. Adding the table bumps the index's parse version, so every row is
+rebuilt once. `BehaviorIndex` keeps its name in phase 2, though it then holds
+workflows too: a rename touches every caller of the index and is a change of
+its own.
+
+## Application service
+
+`crossWorkspaceWorkflowSearch`, in its own file beside
+`src/libswamp/workspace/cross_workspace_search.ts` and sharing its registry
+and timeout helpers, mirrors `crossWorkspaceBehaviorSearch`: the same
+registry read, per-workspace timeout, cancellation and `scanned`/`skipped`
+reply. A search for both kinds runs one walk per workspace and splits its
+result, so the start page's combined search costs one scan, not two.
+
+## Start page
+
+`start.behaviors.search` becomes `start.search`, with
+`kinds: ("behaviors" | "workflows")[]` (default both) beside `query` and
+`workspaces`. The reply carries `behaviors` and `workflows` result lists, each
+capped and with its own total, and one `scanned` and `skipped`. The page is the
+request's only client and ships in the same binary, so the rename needs no
+compatibility path. Sign-in, the one-search-per-socket slot, cancellation and
+shutdown are unchanged, so a behavior search and a workflow search never race
+for the slot. Query syntax per kind: the page sends one query string, and the
+server parses it once per kind; a filter one kind does not know is free text
+for that kind.
+
+The security note carries over: every value is rendered as text, and no result
+text reaches a task, brief or launch prompt.
+
+## Phases
+
+1. Domain, scan and CLI: `WorkflowQuery` on the shared tokenizer,
+   `WorkflowSummary` with static references, `matchWorkflow`,
+   `parseWorkflowText`, the combined walk with re-measured limits,
+   `WorkspaceWorkflowSource` over the live scan, the application service, and
+   `workflow search --all-workspaces` / `--workspace`. Current-repo workflow
+   search moves onto `matchWorkflow`. (swamp-club#5482)
+2. The index: the workflows table, references table, FTS5 and parse-version
+   bump, behind the same port. (swamp-club#5483)
+3. The start page: `start.search` with `kinds`, and the page's Search tab with
+   the kind choice and workflow rows. (swamp-club#5484)
+4. Serve and MCP join the behavior search's own phase 4, behind access
+   control. No separate work is planned here.
+
+## Tests each phase adds
+
+- **Property tests.** `WorkflowQuery` prints and parses back to itself, and
+  splits any input exactly as `BehaviorQuery` does. `matchWorkflow` never gains
+  results when a filter is added, and its results don't depend on input order.
+  A `WorkflowSummary` never holds an expression: generated workflows with
+  `${{` in every reference field produce no references and set
+  `dynamicReferences`. In phase 2, an index-backed search returns what a live
+  scan returns.
+- **Unit tests.** `uses:` by name, by type prefix and by nested workflow name;
+  a workflow `parseWorkflowText` rejects counts as broken and is never logged
+  one by one; the combined walk stops between files on abort and answers
+  `stopped` for both kinds.
+- **Integration tests.** A temp registry with workflows in several workspaces,
+  a missing folder and a managed config: results, scanned and skipped. In
+  phase 3, `start.search` for each kind and both, and a hostile workflow name
+  and description returned verbatim.
+- **Architecture rules.** `parseWorkflowText` and the scan never import the
+  extension loader or the workflow repository.
+- **UAT.** `workflow search --all-workspaces` in `swamp-uat`, and an
+  adversarial test for a workspace whose `workflows/` holds a symlink out of
+  the repo.
+
+## Why
+
+- **One tokenizer, two filter sets.** Users type the same syntax in both
+  searches; a filter that means nothing for workflows, `type:`, reads as text
+  rather than failing.
+- **Static references only.** `uses:` must be answerable from one file's row.
+  Expressions and nested expansion need the run's context, so the result says
+  so rather than guessing.
+- **One walk, two ports.** The ports stay per primitive, as the behavior doc
+  promised, while a combined search reads each folder once.
+- **One request with `kinds`.** One scan pass, one cancellation slot and one
+  reply, instead of two requests racing for the socket's single slot.
+
+## Known limits
+
+- `uses:` does not follow nested workflows or resolve expressions.
+- `uses:` compares the recorded reference as written. `modelIdOrName` may hold
+  a definition's id, and resolving an id to a name would need another file's
+  row, so `uses:<name>` misses a step that names its definition by id.
+- Workflows from extensions are not searched.
+- A managed-config workspace is skipped, as for behaviors.
+
+## Where the code will live
+
+| Layer          | Path                                                                                   |
+| -------------- | -------------------------------------------------------------------------------------- |
+| Domain         | `src/domain/workflows/workflow_query.ts`, `workflow_summary.ts`, `workflow_match.ts`, `workspace_workflow_source.ts`; the tokenizer moves out of `src/domain/models/behavior_query.ts` into `src/domain/models/query_tokens.ts` |
+| Infrastructure | `definition_scan_source.ts` (combined walk), `workflow_file_parse.ts`, `behavior_index.ts` (workflows table) |
+| Application    | `src/libswamp/workspace/cross_workspace_workflow_search.ts`, beside `cross_workspace_search.ts` |
+| CLI            | `src/cli/commands/workflow_search.ts`, `src/presentation/renderers/workflow_search.tsx` |
+| Serve          | `src/serve/handlers/workflow_handlers.ts` (current-repo search moves onto `matchWorkflow`) |
+| Server         | `src/serve/start/start_server.ts`, `start_behavior_search.ts` becomes `start_search.ts` |
+| Browser        | `packages/dashboard/src/views/start/BehaviorSearch.tsx`, `behavior_search.ts`          |

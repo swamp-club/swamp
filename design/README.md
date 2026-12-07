@@ -84,6 +84,7 @@ Write in plain English:
 | [datastores](./enablers/datastores.md)                     | data                                | To be split: operator view / sync contract / locking                 |
 | [output-summary-index](./enablers/output-summary-index.md) | behaviors, serve                    | History reads answered from a derived, checkout-local index          |
 | [cross-workspace-behavior-search](./enablers/cross-workspace-behavior-search.md) | behaviors, serve                    | `behavior search` across every registered workspace, through an index |
+| [cross-workspace-workflow-search](./enablers/cross-workspace-workflow-search.md) | workflows, behaviors, serve         | Proposed: `workflow search` across registered workspaces, with `uses:` |
 | [datastore-litestream](./enablers/datastore-litestream.md) | data                                | v3 `commits.db` replication: sidecar, outbox sync rule, fences       |
 | [remote-execution](./enablers/remote-execution.md)         | serve                               | Workers, leases, runners, data plane; serve protocol to be extracted |
 | [reports](./enablers/reports.md)                           | behaviors, workflows                |                                                                      |
