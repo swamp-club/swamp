@@ -2926,10 +2926,13 @@ swamp workflow search deploy "web tier" tag:team=platform
 swamp workflow search uses:@swamp/aws/ec2
 ```
 
-On the CLI the query may span several arguments, joined with spaces; an
-argument holding whitespace lost its quotes to the shell, so it is quoted again
-as one term. A single argument is taken as the whole query, unchanged, so
-`swamp workflow search "web tier"` is two terms, as it was before.
+On the CLI the query may span several arguments, joined with spaces
+(`workflowQueryTextOf`). An argument that already reads as one token, such as
+`'"web tier"'` or `'tag:tier="web tier"'`, is kept as typed. One the shell split
+from its quotes is quoted again: a `tag:`, `workspace:` or `uses:` argument
+quotes only its value, so `tag:tier="web tier"` typed bare stays a filter, and
+any other becomes one phrase. A single argument is taken as the whole query,
+unchanged, so `swamp workflow search "web tier"` is two terms, as it was before.
 
 - Every free-text term must be a case-insensitive substring of the workflow's
   id, name, description or a tag value. Quotes keep words together, and a

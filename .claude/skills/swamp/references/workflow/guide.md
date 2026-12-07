@@ -124,8 +124,9 @@ search:
 | `uses:web-server`   | workflows whose steps name that behavior, nested workflow, or type |
 | `uses:@swamp/aws`   | a type or any type below it (`@swamp/aws/ec2`)                     |
 
-The query may span several arguments (`swamp workflow search deploy "web tier"`
-keeps the phrase). A single argument is the whole query, so
+The query may span several arguments, quoted as you would type them:
+`swamp workflow search deploy "web tier" tag:tier="web tier"` keeps the phrase
+and the filter value. A single argument is the whole query, so
 `swamp workflow search "web tier"` is two words; write `'"web tier"'` for the
 phrase alone.
 

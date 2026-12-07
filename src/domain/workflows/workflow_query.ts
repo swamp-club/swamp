@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import {
+  joinQueryArguments,
   printQueryFilter,
   printQueryTerm,
   printTagFilter,
@@ -68,4 +69,9 @@ export function printWorkflowQuery(query: WorkflowQuery): string {
     ...query.workspaces.map((w) => printQueryFilter(WORKSPACE_PREFIX, w)),
     ...query.uses.map((u) => printQueryFilter(USES_PREFIX, u)),
   ].join(" ");
+}
+
+/** Rebuilds the query text from CLI arguments the shell has already split. */
+export function workflowQueryTextOf(args: readonly string[]): string {
+  return joinQueryArguments(args, FILTER_PREFIXES);
 }

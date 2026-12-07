@@ -37,7 +37,7 @@ import {
   resolveRepoDir,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
-import { joinQueryArguments } from "../../domain/models/query_tokens.ts";
+import { workflowQueryTextOf } from "../../domain/workflows/workflow_query.ts";
 import { createCurrentWorkspaceLookup } from "../../libswamp/workspace/current_workspace.ts";
 import type { WorkflowRepository } from "../../domain/workflows/repositories.ts";
 import {
@@ -74,7 +74,7 @@ export async function workflowSearchAction(
 ): Promise<void> {
   const ctx = createContext(options as GlobalOptions, ["workflow", "search"]);
   const query = queryParts.length > 0
-    ? joinQueryArguments(queryParts)
+    ? workflowQueryTextOf(queryParts)
     : undefined;
 
   const server = resolveServeUrl(options.server as string | undefined);

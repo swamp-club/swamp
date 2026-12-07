@@ -141,13 +141,38 @@ function printValue(text: string): string {
   return needsQuote(text) ? quote(text) : text;
 }
 
+// The shell stripped the quotes that grouped this part, so a filter keeps its
+// prefix and quotes only its value; any other part becomes one phrase.
+function requoteArgument(part: string, prefixes: readonly string[]): string {
+  const prefix = prefixes.find((p) => part.startsWith(p));
+  const rest = prefix === undefined ? "" : part.slice(prefix.length);
+  if (prefix === undefined || rest.length === 0 || /^\s/.test(rest)) {
+    return quote(part);
+  }
+  if (prefix !== TAG_PREFIX) return printQueryFilter(prefix, rest);
+  const eq = rest.indexOf("=");
+  if (eq === -1) return printTagFilter({ key: rest });
+  if (eq > 0 && eq < rest.length - 1) {
+    return printTagFilter({
+      key: rest.slice(0, eq),
+      value: rest.slice(eq + 1),
+    });
+  }
+  return quote(part);
+}
+
 /**
  * One part is the whole query, as typed in one shell argument. Of several, a
- * part with whitespace lost the quotes that grouped it, so it is quoted again.
+ * part that already reads as one token keeps the user's own quoting.
  */
-export function joinQueryArguments(parts: readonly string[]): string {
+export function joinQueryArguments(
+  parts: readonly string[],
+  prefixes: readonly string[],
+): string {
   if (parts.length === 1) return parts[0];
-  return parts.map((part) => /\s/.test(part) ? quote(part) : part).join(" ");
+  return parts.map((part) =>
+    scan(part).length <= 1 ? part : requoteArgument(part, prefixes)
+  ).join(" ");
 }
 
 export function printQueryTerm(

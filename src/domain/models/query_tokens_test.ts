@@ -94,21 +94,60 @@ Deno.test("printQueryFilter and printTagFilter: quote values that need it", () =
   assertEquals(printTagFilter({ key: "team" }), "tag:team");
 });
 
-Deno.test("joinQueryArguments: a part holding whitespace stays one term", () => {
-  const text = joinQueryArguments(["deploy", "web tier", "tag:team=platform"]);
+Deno.test("joinQueryArguments: a part the shell split is quoted again as one term", () => {
+  const text = joinQueryArguments(
+    ["deploy", "web tier", "tag:team=platform"],
+    PREFIXES,
+  );
   assertEquals(text, 'deploy "web tier" tag:team=platform');
-  assertEquals(splitQueryTokens(text, PREFIXES), [
-    { kind: "term", text: "deploy" },
-    { kind: "term", text: "web tier" },
-    { kind: "tag", filter: { key: "team", value: "platform" } },
-  ]);
+});
+
+Deno.test("joinQueryArguments: a split filter quotes only its value", () => {
+  assertEquals(
+    joinQueryArguments(["deploy", "tag:tier=web tier"], PREFIXES),
+    'deploy tag:tier="web tier"',
+  );
+  assertEquals(
+    joinQueryArguments(["deploy", "uses:my thing"], PREFIXES),
+    'deploy uses:"my thing"',
+  );
+  assertEquals(
+    joinQueryArguments(["deploy", "tag:a b"], PREFIXES),
+    'deploy tag:"a b"',
+  );
+});
+
+Deno.test("joinQueryArguments: a part that already reads as one token is kept as typed", () => {
+  assertEquals(
+    joinQueryArguments(["deploy", 'tag:tier="web tier"'], PREFIXES),
+    'deploy tag:tier="web tier"',
+  );
+  assertEquals(
+    joinQueryArguments(["deploy", '"web tier"'], PREFIXES),
+    'deploy "web tier"',
+  );
+});
+
+Deno.test("joinQueryArguments: a split part with an unknown or empty prefix is one phrase", () => {
+  assertEquals(
+    joinQueryArguments(["a", "type:x y"], PREFIXES),
+    'a "type:x y"',
+  );
+  assertEquals(
+    joinQueryArguments(["a", "uses: x"], PREFIXES),
+    'a "uses: x"',
+  );
+  assertEquals(
+    joinQueryArguments(["a", "tag:=x y"], PREFIXES),
+    'a "tag:=x y"',
+  );
 });
 
 Deno.test("joinQueryArguments: one part is the whole query, unchanged", () => {
-  assertEquals(joinQueryArguments(["deploy prod"]), "deploy prod");
+  assertEquals(joinQueryArguments(["deploy prod"], PREFIXES), "deploy prod");
   assertEquals(
-    joinQueryArguments(['deploy "web tier"']),
+    joinQueryArguments(['deploy "web tier"'], PREFIXES),
     'deploy "web tier"',
   );
-  assertEquals(joinQueryArguments([]), "");
+  assertEquals(joinQueryArguments([], PREFIXES), "");
 });

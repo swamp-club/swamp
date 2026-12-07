@@ -23,6 +23,7 @@ import {
   parseWorkflowQuery,
   printWorkflowQuery,
   type WorkflowQuery,
+  workflowQueryTextOf,
 } from "./workflow_query.ts";
 
 function query(partial: Partial<WorkflowQuery>): WorkflowQuery {
@@ -66,4 +67,33 @@ Deno.test("printWorkflowQuery: quotes a term that would read as a filter", () =>
   const q = query({ terms: ["uses:x", "type:y", "a b"], uses: ["c d"] });
   assertEquals(printWorkflowQuery(q), '"uses:x" type:y "a b" uses:"c d"');
   assertEquals(parseWorkflowQuery(printWorkflowQuery(q)), q);
+});
+
+function fromArgs(args: string[]): WorkflowQuery {
+  return parseWorkflowQuery(workflowQueryTextOf(args));
+}
+
+Deno.test("workflowQueryTextOf: a filter value or phrase with a space survives however it was quoted", () => {
+  const tier = query({
+    terms: ["deploy"],
+    tags: [{ key: "tier", value: "web tier" }],
+  });
+  // deploy tag:tier="web tier", after the shell strips the quotes
+  assertEquals(fromArgs(["deploy", "tag:tier=web tier"]), tier);
+  // deploy 'tag:tier="web tier"'
+  assertEquals(fromArgs(["deploy", 'tag:tier="web tier"']), tier);
+  const phrase = query({ terms: ["deploy", "web tier"] });
+  assertEquals(fromArgs(["deploy", '"web tier"']), phrase);
+  assertEquals(fromArgs(["deploy", "web tier"]), phrase);
+  assertEquals(
+    fromArgs(["deploy", "uses:my thing"]),
+    query({ terms: ["deploy"], uses: ["my thing"] }),
+  );
+});
+
+Deno.test("workflowQueryTextOf: type: is not a workflow filter, so a split type: part is one phrase", () => {
+  assertEquals(
+    fromArgs(["a", "type:x y"]),
+    query({ terms: ["a", "type:x y"] }),
+  );
 });

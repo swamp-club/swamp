@@ -24,6 +24,7 @@ import {
   parseWorkflowQuery,
   printWorkflowQuery,
   type WorkflowQuery,
+  workflowQueryTextOf,
 } from "./workflow_query.ts";
 
 // Biased toward the characters the quoting rules exist for.
@@ -93,6 +94,106 @@ Deno.test("parseWorkflowQuery: splits any text into the same tokens as parseBeha
         assertEquals(workflow.uses, []);
       }
     }),
+    { numRuns: 1000 },
+  );
+});
+
+// A value as a user types it: words and spaces, no quotes or backslashes.
+const spacedValue = fc.tuple(
+  fc.stringOf(fc.constantFrom("a", "b", "-", "/", "@", "."), {
+    minLength: 1,
+    maxLength: 4,
+  }),
+  fc.array(
+    fc.stringOf(fc.constantFrom("a", "b", "-", "/", "@", ".", "="), {
+      minLength: 1,
+      maxLength: 4,
+    }),
+    { maxLength: 2 },
+  ),
+).map(([first, rest]) => [first, ...rest].join(" "));
+
+type Component =
+  | { kind: "term"; value: string }
+  | { kind: "tag"; key: string; value: string }
+  | { kind: "workspace"; value: string }
+  | { kind: "uses"; value: string };
+
+const tagKey = fc.stringOf(fc.constantFrom("a", "b", "-"), {
+  minLength: 1,
+  maxLength: 4,
+});
+
+const component: fc.Arbitrary<Component> = fc.oneof(
+  spacedValue.filter((v) =>
+    !["tag:", "workspace:", "uses:"].some((p) => v.startsWith(p))
+  ).map((value) => ({ kind: "term" as const, value })),
+  fc.tuple(tagKey, spacedValue).map(([key, value]) => ({
+    kind: "tag" as const,
+    key,
+    value,
+  })),
+  spacedValue.map((value) => ({ kind: "workspace" as const, value })),
+  spacedValue.map((value) => ({ kind: "uses" as const, value })),
+);
+
+function queryOf(c: Component): WorkflowQuery {
+  switch (c.kind) {
+    case "term":
+      return { terms: [c.value], tags: [], workspaces: [], uses: [] };
+    case "tag":
+      return {
+        terms: [],
+        tags: [{ key: c.key, value: c.value }],
+        workspaces: [],
+        uses: [],
+      };
+    case "workspace":
+      return { terms: [], tags: [], workspaces: [c.value], uses: [] };
+    case "uses":
+      return { terms: [], tags: [], workspaces: [], uses: [c.value] };
+  }
+}
+
+// what the shell hands over for the component typed with its value quoted
+function shellArgument(c: Component): string {
+  switch (c.kind) {
+    case "term":
+      return c.value;
+    case "tag":
+      return `tag:${c.key}=${c.value}`;
+    case "workspace":
+      return `workspace:${c.value}`;
+    case "uses":
+      return `uses:${c.value}`;
+  }
+}
+
+function merged(components: readonly Component[]): WorkflowQuery {
+  const parts = components.map(queryOf);
+  return {
+    terms: parts.flatMap((q) => q.terms),
+    tags: parts.flatMap((q) => q.tags),
+    workspaces: parts.flatMap((q) => q.workspaces),
+    uses: parts.flatMap((q) => q.uses),
+  };
+}
+
+Deno.test("workflowQueryTextOf: several arguments mean what they meant typed, quoted or as the shell split them", () => {
+  fc.assert(
+    fc.property(
+      fc.array(component, { minLength: 2, maxLength: 5 }),
+      fc.array(fc.boolean(), { minLength: 5, maxLength: 5 }),
+      (components, quotedByUser) => {
+        const args = components.map((c, i) =>
+          quotedByUser[i] ? printWorkflowQuery(queryOf(c)) : shellArgument(c)
+        );
+        assertEquals(
+          parseWorkflowQuery(workflowQueryTextOf(args)),
+          merged(components),
+        );
+      },
+    ),
     { numRuns: 1000 },
   );
 });
