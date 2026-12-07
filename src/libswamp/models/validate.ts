@@ -293,6 +293,10 @@ export function createModelValidateDeps(
         {
           refuseLiteralSensitiveGlobals: true,
           method: options?.method,
+          // an auto-definition is direct execution's ephemeral instance, which
+          // a run fills only with the global arguments it was given
+          requireGlobalArguments: async () =>
+            !(await definitionRepo.isAutoDefinition(definition, type)),
           diagnoseSecretMisuse: (expression, location, embedded) =>
             diagnoseSecretMisuse(expression, location, embedded).map((
               finding,

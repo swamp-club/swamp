@@ -850,3 +850,100 @@ Deno.test("modelCreate: under the untrusted policy global arguments stop at the 
     restore();
   }
 });
+
+function requiredGlobalsDeps(
+  saved: { globalArguments?: Record<string, unknown> },
+): ModelCreateDeps {
+  return makeDeps({
+    getModelDef: () => ({
+      type: { normalized: "@acme/proxmox" },
+      version: "2026.12.05.1",
+      globalArguments: z.object({
+        host: z.string(),
+        user: z.string(),
+        port: z.number().default(8006),
+      }),
+      methods: {},
+      resources: {},
+    } as unknown as ModelDefinition),
+    createAndSave: (_type, _name, _version, globalArguments) => {
+      saved.globalArguments = globalArguments;
+      return Promise.resolve({
+        id: "def-1",
+        name: "pve",
+      } as unknown as Awaited<
+        ReturnType<ModelCreateDeps["createAndSave"]>
+      >);
+    },
+  });
+}
+
+Deno.test("modelCreate: with no global arguments on a type that requires some, creates and names the missing ones without pinning defaults", async () => {
+  const saved: { globalArguments?: Record<string, unknown> } = {};
+  const events = await collect<ModelCreateEvent>(
+    modelCreate(createLibSwampContext(), requiredGlobalsDeps(saved), {
+      typeArg: "@acme/proxmox",
+      name: "pve",
+    }),
+  );
+  const completed = events[events.length - 1] as Extract<
+    ModelCreateEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(completed.kind, "completed");
+  assertEquals(completed.data.missingGlobalArguments, ["host", "user"]);
+  assertEquals(saved.globalArguments, undefined);
+});
+
+Deno.test("modelCreate: a partial literal global argument set is still refused", async () => {
+  const events = await collect<ModelCreateEvent>(
+    modelCreate(createLibSwampContext(), requiredGlobalsDeps({}), {
+      typeArg: "@acme/proxmox",
+      name: "pve",
+      globalArguments: { user: "root" },
+    }),
+  );
+  const last = events[events.length - 1] as Extract<
+    ModelCreateEvent,
+    { kind: "error" }
+  >;
+  assertEquals(last.kind, "error");
+  assertStringIncludes(
+    last.error.message,
+    "host: Invalid input: expected string, received undefined",
+  );
+});
+
+Deno.test("modelCreate: an expression-bearing global argument set names the absent required ones", async () => {
+  const saved: { globalArguments?: Record<string, unknown> } = {};
+  const events = await collect<ModelCreateEvent>(
+    modelCreate(createLibSwampContext(), requiredGlobalsDeps(saved), {
+      typeArg: "@acme/proxmox",
+      name: "pve",
+      globalArguments: { user: "${{ inputs.user }}" },
+    }),
+  );
+  const completed = events[events.length - 1] as Extract<
+    ModelCreateEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(completed.kind, "completed");
+  assertEquals(completed.data.missingGlobalArguments, ["host"]);
+  assertEquals(saved.globalArguments, { user: "${{ inputs.user }}" });
+});
+
+Deno.test("modelCreate: a complete global argument set reports nothing missing", async () => {
+  const events = await collect<ModelCreateEvent>(
+    modelCreate(createLibSwampContext(), requiredGlobalsDeps({}), {
+      typeArg: "@acme/proxmox",
+      name: "pve",
+      globalArguments: { host: "pve.local", user: "root" },
+    }),
+  );
+  const completed = events[events.length - 1] as Extract<
+    ModelCreateEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(completed.kind, "completed");
+  assertEquals("missingGlobalArguments" in completed.data, false);
+});

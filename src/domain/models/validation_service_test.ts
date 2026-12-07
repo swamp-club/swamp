@@ -4703,3 +4703,132 @@ Deno.test("validateModel: a union method schema's discriminator filled by an exp
   );
   assertEquals(result?.passed, true, result?.error);
 });
+
+const requiredGlobalsModel: ModelDefinition = defineModel({
+  type: ModelType.create("test/required-globals"),
+  version: "2026.12.05.1",
+  globalArguments: z.object({
+    host: z.string(),
+    user: z.string(),
+    port: z.number().default(8006),
+  }),
+  methods: {
+    listVms: {
+      description: "List every VM",
+      arguments: z.object({}),
+      execute: () => Promise.resolve({ dataHandles: [] }),
+    },
+  },
+});
+
+function globalArgumentsResult(results: ValidationResult[]) {
+  return results.find((r) => r.name === "Global arguments");
+}
+
+Deno.test("validateModel: requireGlobalArguments fails Global arguments for an absent required field", async () => {
+  const definition = Definition.create({
+    name: "pve",
+    globalArguments: { user: "root@pam" },
+  });
+  const { results } = await new DefaultModelValidationService().validateModel(
+    definition,
+    requiredGlobalsModel,
+    undefined,
+    undefined,
+    { requireGlobalArguments: () => Promise.resolve(true) },
+  );
+  const result = globalArgumentsResult(results);
+  assertEquals(result?.passed, false);
+  assertStringIncludes(
+    result?.error ?? "",
+    'Invalid input: expected string, received undefined at "host"',
+  );
+  assertEquals((result?.error ?? "").includes("port"), false);
+});
+
+Deno.test("validateModel: without requireGlobalArguments an absent required field passes, as the workflow step pre-flight needs", async () => {
+  const definition = Definition.create({ name: "pve", globalArguments: {} });
+  const { results } = await new DefaultModelValidationService().validateModel(
+    definition,
+    requiredGlobalsModel,
+  );
+  assertEquals(globalArgumentsResult(results)?.passed, true);
+});
+
+Deno.test("validateModel: requireGlobalArguments is not asked when nothing required is missing, and a false answer passes", async () => {
+  const service = new DefaultModelValidationService();
+  let asked = 0;
+  const complete = Definition.create({
+    name: "pve",
+    globalArguments: { host: "pve.local", user: "root@pam" },
+  });
+  const { results } = await service.validateModel(
+    complete,
+    requiredGlobalsModel,
+    undefined,
+    undefined,
+    {
+      requireGlobalArguments: () => {
+        asked++;
+        return Promise.resolve(true);
+      },
+    },
+  );
+  assertEquals(globalArgumentsResult(results)?.passed, true);
+  assertEquals(asked, 0);
+
+  const partial = Definition.create({ name: "pve", globalArguments: {} });
+  const declined = await service.validateModel(
+    partial,
+    requiredGlobalsModel,
+    undefined,
+    undefined,
+    {
+      requireGlobalArguments: () => {
+        asked++;
+        return Promise.resolve(false);
+      },
+    },
+  );
+  assertEquals(globalArgumentsResult(declined.results)?.passed, true);
+  assertEquals(asked, 1);
+});
+
+Deno.test("validateModel: requireGlobalArguments reports an absent required field when another field holds an expression", async () => {
+  const definition = Definition.create({
+    name: "pve",
+    globalArguments: { user: "${{ inputs.user }}" },
+  });
+  const { results } = await new DefaultModelValidationService().validateModel(
+    definition,
+    requiredGlobalsModel,
+    undefined,
+    undefined,
+    { requireGlobalArguments: () => Promise.resolve(true) },
+  );
+  const result = globalArgumentsResult(results);
+  assertEquals(result?.passed, false);
+  assertStringIncludes(result?.error ?? "", '"host"');
+  assertEquals((result?.error ?? "").includes('"user"'), false);
+});
+
+Deno.test("validateModel: requireGlobalArguments reports absent and invalid fields together under one item", async () => {
+  const definition = Definition.create({
+    name: "pve",
+    globalArguments: { user: 5 },
+  });
+  const { results } = await new DefaultModelValidationService().validateModel(
+    definition,
+    requiredGlobalsModel,
+    undefined,
+    undefined,
+    { requireGlobalArguments: () => Promise.resolve(true) },
+  );
+  assertEquals(
+    results.filter((r) => r.name === "Global arguments").length,
+    1,
+  );
+  const error = globalArgumentsResult(results)?.error ?? "";
+  assertStringIncludes(error, '"host"');
+  assertStringIncludes(error, "expected string, received number");
+});

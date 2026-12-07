@@ -199,6 +199,14 @@ throws fails the Global arguments item. Arguments holding a swamp expression are
 not upgraded in validation: the run upgrades their evaluated values, and the
 schema check skips them until then (swamp-club#3196).
 
+Only `swamp behavior validate` requires every required global argument: a field
+absent from a definition in `models/` that has no default and is not optional
+fails the Global arguments item, even when other fields hold expressions. An
+auto-definition is exempt, and so are the check before a workflow step and the
+method run itself, which stay lenient so direct type execution can make
+instances with only some global arguments (the `requireGlobalArguments` option
+of `ModelValidationOptions`).
+
 That save happens on whichever method runs first, including one that only reads.
 It changes the definition file and nothing else about it, and the run logs it.
 `YamlDefinitionRepository.save()` keeps the file's own text wherever its value
@@ -388,6 +396,11 @@ Use this to manage values in the definition file. Global arguments live in the
 YAML, are edited with `behavior edit`, and are version-controlled in git. Good
 for static configuration that rarely changes, definitions with CEL expressions
 in global arguments, and definitions shared across several workflow steps.
+
+`behavior create` refuses a partial set of literal global arguments, but a
+create with none, or with some holding expressions, succeeds and reports the
+required fields still absent as `missingGlobalArguments`, so the file can be
+filled in afterwards; `behavior validate` fails until they are set.
 
 These definitions live in the repository's top-level `models/` directory, under
 a directory for the normalized type. The file is `<name>.yaml` when the name is

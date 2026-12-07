@@ -47,6 +47,8 @@ shared definitions referenced across multiple workflows.
 - **Never write a definition YAML file from scratch** — always use
   `swamp behavior create <type> <name> --json` first, then edit the scaffold at
   the returned `path`, preserving the assigned `id`.
+- **Fill every key in `missingGlobalArguments`** from the create output before
+  running methods — `swamp behavior validate` fails until each is set.
 - **Never modify the `id` field** in an existing definition file.
 - **Verify CLI syntax**: Always run `swamp help behavior create` to confirm
   exact flags before creating — the output is structured JSON.

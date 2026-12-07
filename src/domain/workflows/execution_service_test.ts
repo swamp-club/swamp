@@ -29194,3 +29194,75 @@ Deno.test("WorkflowExecutionService: runs a workflow whose guidance holds expres
     }
   });
 });
+
+Deno.test({
+  name:
+    "DefaultStepExecutor: a step runs when its stored definition lacks a required global argument, as the pre-flight check stays lenient",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const { z } = await import("zod");
+    const { modelRegistry } = await import("../models/model.ts");
+    const { initializeLogging } = await import(
+      "../../infrastructure/logging/logger.ts"
+    );
+    await initializeLogging({});
+
+    const received: Record<string, unknown>[] = [];
+    await withTempDir(async (tempDir) => {
+      const modelType = ModelType.create(
+        `@test/required-globals-${crypto.randomUUID().slice(0, 8)}`,
+      );
+      modelRegistry.register({
+        type: modelType,
+        version: "2026.12.05.1",
+        globalArguments: z.object({ host: z.string(), user: z.string() }),
+        resources: {},
+        methods: {
+          listVms: {
+            description: "records the global arguments it receives",
+            arguments: z.object({}),
+            execute: (_args: unknown, context: { globalArgs: unknown }) => {
+              received.push({ ...(context.globalArgs as object) });
+              return Promise.resolve({});
+            },
+          },
+        },
+      });
+
+      const catalogStore = new CatalogStore(join(tempDir, "_catalog.db"));
+      try {
+        const definition = Definition.create({
+          name: "pve",
+          type: modelType.normalized,
+          globalArguments: { user: "root@pam" },
+        });
+        await new YamlDefinitionRepository(tempDir).save(
+          modelType,
+          definition,
+        );
+        const step = Step.create({
+          name: "step",
+          task: StepTask.model(definition.name, "listVms"),
+        });
+        await new DefaultStepExecutor().execute(step, {
+          sensitiveValues: new RunSensitiveValues(),
+          workflowId: createWorkflowId(crypto.randomUUID()),
+          workflowRunId: crypto.randomUUID(),
+          workflowName: "wf",
+          jobName: "job",
+          stepName: "step",
+          repoDir: tempDir,
+          signal: new AbortController().signal,
+          step,
+          catalogStore,
+          authoredExpressions: new Set(),
+          expressionContext: { model: {}, env: {}, inputs: {} },
+        });
+      } finally {
+        catalogStore.close();
+      }
+    });
+    assertEquals(received, [{ user: "root@pam" }]);
+  },
+});

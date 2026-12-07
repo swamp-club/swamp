@@ -71,6 +71,7 @@ import {
   coerceMethodArgs,
   getObjectShape,
   isRecordSchema,
+  missingRequiredGlobalArgumentIssues,
   parseGlobalArgumentsLeniently,
 } from "./zod_type_coercion.ts";
 import {
@@ -349,6 +350,8 @@ export interface ModelValidationOptions {
    * fail. Ignored for an undefined method.
    */
   method?: string;
+  /** asked only when a required field is absent; true fails Global arguments for it */
+  requireGlobalArguments?: () => Promise<boolean>;
 }
 
 export interface SecretMisuseFinding {
@@ -542,7 +545,11 @@ export class DefaultModelValidationService implements ModelValidationService {
       : [];
     const globalArgsResult = upgrade.failure
       ? Promise.resolve(upgrade.failure)
-      : this.validateGlobalArguments(upgrade.definition, modelDef);
+      : this.validateGlobalArguments(
+        upgrade.definition,
+        modelDef,
+        options?.requireGlobalArguments,
+      );
     const method = options?.method !== undefined &&
         Object.hasOwn(modelDef.methods, options.method)
       ? options.method
@@ -951,12 +958,24 @@ export class DefaultModelValidationService implements ModelValidationService {
     );
   }
 
-  private validateGlobalArguments(
+  private async validateGlobalArguments(
     definition: Definition,
     modelDef: ModelDefinition,
+    requireGlobalArguments?: () => Promise<boolean>,
   ): Promise<ValidationResult> {
     if (!modelDef.globalArguments) {
-      return Promise.resolve(ValidationResult.pass("Global arguments"));
+      return ValidationResult.pass("Global arguments");
+    }
+    const globalArgsSchema = modelDef.globalArguments;
+    let missing = missingRequiredGlobalArgumentIssues(
+      globalArgsSchema,
+      definition.globalArguments,
+    );
+    if (
+      missing.length > 0 &&
+      !(requireGlobalArguments && await requireGlobalArguments())
+    ) {
+      missing = [];
     }
 
     // Strip fields that contain expressions - they will be validated after evaluation.
@@ -968,19 +987,24 @@ export class DefaultModelValidationService implements ModelValidationService {
       containsSwampExpression,
     );
 
-    // If any fields were stripped (contain expressions), skip schema validation entirely.
-    // Expression paths are validated separately, and full schema validation will happen
-    // at runtime when the evaluated definition is executed.
+    // With any field stripped, values are checked at run time once evaluated;
+    // only absent required fields can be reported now.
     const totalFields = Object.keys(definition.globalArguments).length;
     const staticFields = Object.keys(staticArgs).length;
     if (staticFields < totalFields) {
-      return Promise.resolve(ValidationResult.pass("Global arguments"));
+      return missing.length > 0
+        ? ValidationResult.fail(
+          "Global arguments",
+          formatZodError({
+            issues: maskRefusedIssues(globalArgsSchema, staticArgs, missing),
+          }),
+        )
+        : ValidationResult.pass("Global arguments");
     }
 
     // All fields are static — reject unknown keys explicitly so the check
     // also catches schemas wrapped in .refine()/.transform() (no .strict()
     // available on ZodEffects) and is not bypassed by prototype-chain keys.
-    const globalArgsSchema = modelDef.globalArguments;
     const shape = getObjectShape(globalArgsSchema);
     if (shape) {
       const unknownKeys = Object.keys(staticArgs).filter(
@@ -988,37 +1012,36 @@ export class DefaultModelValidationService implements ModelValidationService {
       );
       if (unknownKeys.length > 0) {
         const validKeys = Object.keys(shape).join(", ");
-        return Promise.resolve(ValidationResult.fail(
+        return ValidationResult.fail(
           "Global arguments",
           `Unknown global argument(s): ${
             unknownKeys.join(", ")
           }. Valid arguments are: ${validKeys || "none"}`,
-        ));
+        );
       }
     }
     const coerced = coerceMethodArgs(staticArgs, globalArgsSchema);
     // lenient: validate provided fields, don't require missing ones, since
-    // direct execution and steps create ephemeral instances (create has its own
-    // strict check). Failures are described as a run's refusal is.
+    // direct execution and steps create ephemeral instances. Failures are
+    // described as a run's refusal is.
     let result: ReturnType<typeof parseGlobalArgumentsLeniently>;
     try {
       result = parseGlobalArgumentsLeniently(globalArgsSchema, coerced);
     } catch (error) {
-      return Promise.resolve(ValidationResult.fail(
+      return ValidationResult.fail(
         "Global arguments",
         schemaThrowMessage(error, globalArgsSchema, "Global arguments"),
-      ));
+      );
     }
-    return Promise.resolve(
-      result.success
-        ? ValidationResult.pass("Global arguments")
-        : ValidationResult.fail(
-          "Global arguments",
-          formatZodError({
-            issues: maskRefusedIssues(globalArgsSchema, coerced, result.issues),
-          }),
-        ),
-    );
+    const issues = [...missing, ...(result.success ? [] : result.issues)];
+    return issues.length === 0
+      ? ValidationResult.pass("Global arguments")
+      : ValidationResult.fail(
+        "Global arguments",
+        formatZodError({
+          issues: maskRefusedIssues(globalArgsSchema, coerced, issues),
+        }),
+      );
   }
 
   private validateMethodArguments(

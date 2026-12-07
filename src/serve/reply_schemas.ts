@@ -1844,6 +1844,7 @@ export const ModelCreateReplySchema = dataOf(
     version: optText,
     globalArguments: modelJsonSchema.nullish(),
     methods: z.array(modelMethod).nullish(),
+    missingGlobalArguments: texts.nullish(),
   })),
 );
 
