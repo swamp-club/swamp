@@ -33,7 +33,12 @@ import {
   relative,
   SEPARATOR,
 } from "@std/path";
-import { stringify as stringifyYaml } from "@std/yaml";
+import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
+import {
+  Workflow,
+  type WorkflowInput,
+} from "../../domain/workflows/workflow.ts";
+import { WorkflowSchemaError } from "../../domain/workflows/workflow_schema_error.ts";
 import {
   createTarGz,
   extractTarGz,
@@ -327,6 +332,7 @@ export type LocalGate =
   | "apps"
   | "safety"
   | "source-syntax"
+  | "workflow-schema"
   | "dependency-trust"
   | "skills"
   | "fmt-lint"
@@ -1337,6 +1343,44 @@ export async function extensionPushPrepare(
   }
   if (unparsed.length > 0) {
     failGate("source-syntax", validationFailed(unparsed.join("\n")));
+  }
+
+  // checked against this binary's schema only: a workflow it accepts can still
+  // carry a key an older swamp refuses
+  const invalidWorkflows: string[] = [];
+  for (const wf of input.workflowFiles) {
+    if (rejectedFiles.has(wf.sourcePath) || symlinked.has(wf.sourcePath)) {
+      continue;
+    }
+    const name = relative(input.repoDir, wf.sourcePath);
+    let text: string;
+    try {
+      text = await Deno.readTextFile(wf.sourcePath);
+    } catch {
+      continue;
+    }
+    try {
+      Workflow.fromData(parseYaml(text) as WorkflowInput);
+    } catch (error) {
+      rejectedFiles.add(wf.sourcePath);
+      invalidWorkflows.push(
+        error instanceof WorkflowSchemaError
+          ? error.inFile(name).message
+          : `${name}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+      );
+    }
+  }
+  if (invalidWorkflows.length > 0) {
+    failGate(
+      "workflow-schema",
+      validationFailed(
+        `Extension workflows fail the workflow schema; fix them and try again:\n${
+          invalidWorkflows.join("\n")
+        }`,
+      ),
+    );
   }
 
   // a rejected file (only collect mode gets here) is left out of later gates

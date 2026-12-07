@@ -523,7 +523,22 @@ Deno.test(
         recursive: true,
       });
       const wfPath = join(extDir, "extensions", "workflows", "deploy.yaml");
-      await Deno.writeTextFile(wfPath, "name: deploy\njobs: {}");
+      await Deno.writeTextFile(
+        wfPath,
+        [
+          `id: ${crypto.randomUUID()}`,
+          "name: deploy",
+          "jobs:",
+          "  - name: main",
+          "    steps:",
+          "      - name: echo",
+          "        task:",
+          "          type: model_method",
+          "          modelIdOrName: echo",
+          "          methodName: run",
+          "",
+        ].join("\n"),
+      );
 
       const wfRealPath = await Deno.realPath(wfPath);
 
