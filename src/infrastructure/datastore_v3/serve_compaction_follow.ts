@@ -328,7 +328,7 @@ export class ServeCompactionFollower {
     let skipped = 0;
     let refused = 0;
     let rows = 0;
-    // a refused batch can spend a whole budget, so the next command reads one at a time
+    // a refused batch may have spent the last budget: read one at a time
     const singly = await this.#commitStore.batchReadRefused(this.#namespace);
     if (singly) {
       await this.#commitStore.setBatchReadRefused(this.#namespace, false);

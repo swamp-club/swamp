@@ -584,7 +584,7 @@ const RUN_TAIL_INDEX = `
     ON partition_heads (namespace, substr(partition, -36));
 `;
 
-/** a namespace whose last batch read serve refused; outside the migrations, as above */
+/** a namespace whose last batch read serve refused; outside the migrations, so no schema bump */
 const FOLLOW_BATCH_REFUSED = `
   CREATE TABLE IF NOT EXISTS follow_batch_refused (
     namespace TEXT PRIMARY KEY

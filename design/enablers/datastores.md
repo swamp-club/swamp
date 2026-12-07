@@ -5737,10 +5737,9 @@ or below that seq. **There's no local fold and no local partition rebuild.**
     records the refusal, so the next command reads one at a time from the
     start: a refusal that spent the budget would otherwise defer the backlog at
     every command. A serve that refused once is batched again the command
-    after. One partition at a time fit
-    3–4 into the 1 s budget on r8 (a read of about 200 ms and an install of
-    about 130 ms each), leaving about 970 of a fold's partitions deferred, so
-    every command paid the whole second. Batched, r8's near member drained a
+    after. One partition at a time fit 3–4 into the 1 s budget on r8 (a read of
+    about 200 ms and an install of about 130 ms each), leaving about 970 of a
+    fold's partitions deferred, so every command paid the whole second. Batched, r8's near member drained a
     218-partition backlog at 4 a command (about 125 ms a partition in the batch
     read and again in the batch install, against about 1 ms locally at 80 k
     commits, M), then followed each later fold within a command and was idle in
