@@ -492,8 +492,6 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
             reportRegistry.ensureLoaded(),
           ]);
 
-          // a v2 synced checkout publishes the definition a run creates, which
-          // no lock covered, so another checkout finds it under the same id
           let createsUnlocked = false;
           let datastoreUnchecked = false;
           let created: { modelType: string; modelId: string } | undefined;
@@ -670,6 +668,8 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
               },
             );
           }
+          // a v2 synced checkout publishes the definition a run creates, which
+          // no lock covered, so another checkout finds it under the same id
           createsUnlocked = !preResult &&
             repoContext.recoverAutoDefinition !== undefined;
           let modelLocks: ModelLockResult | undefined;

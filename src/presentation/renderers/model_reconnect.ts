@@ -80,8 +80,7 @@ class LogModelReconnectRenderer implements Renderer<ModelReconnectEvent> {
           });
           return;
         }
-        // planned again under the lock: a binding moved since the preview
-        // is shown again
+        // a plan not already previewed is logged with the result
         if (
           this.shownPlan === undefined ||
           this.shownPlan.target.id !== data.target.id ||
