@@ -20,9 +20,10 @@
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { autoDefinitionRecovery } from "./auto_definition_recovery.ts";
-import type {
-  DatastoreSyncOptions,
-  DatastoreSyncService,
+import {
+  type DatastoreSyncOptions,
+  type DatastoreSyncService,
+  SyncTimeoutError,
 } from "../domain/datastore/datastore_sync_service.ts";
 import type { DatastoreConfig } from "../domain/datastore/datastore_config.ts";
 import { ModelType } from "../domain/models/model_type.ts";
@@ -93,7 +94,7 @@ Deno.test("autoDefinitionRecovery: fetches the one file a typed, filename-safe n
     name: "item-1",
   });
 
-  assertEquals(changed, true);
+  assertEquals(changed, "changed");
   assertEquals(hydrated.length, 1);
   assertPathEquals(
     hydrated[0],
@@ -103,7 +104,9 @@ Deno.test("autoDefinitionRecovery: fetches the one file a typed, filename-safe n
 });
 
 Deno.test("autoDefinitionRecovery: a name file the datastore lacks falls back to a pull, for a binding stored under its id", async () => {
-  for (const [pulled, changed] of [[3, true], [0, false]] as const) {
+  for (
+    const [pulled, changed] of [[3, "changed"], [0, "unchanged"]] as const
+  ) {
     const { service, pulls } = recordingSync(pulled);
     const recover = autoDefinitionRecovery(
       service,
@@ -120,7 +123,7 @@ Deno.test("autoDefinitionRecovery: a name file the datastore lacks falls back to
   }
 });
 
-Deno.test("autoDefinitionRecovery: a datastore that cannot be reached reads as no change", async () => {
+Deno.test("autoDefinitionRecovery: a datastore that cannot be reached reads as unreachable", async () => {
   const service: DatastoreSyncService = {
     pullChanged: () => Promise.reject(new Error("connection refused")),
     pushChanged: () => Promise.resolve(0),
@@ -140,7 +143,7 @@ Deno.test("autoDefinitionRecovery: a datastore that cannot be reached reads as n
     )!;
     assertEquals(
       await recover({ type: ModelType.create("command/shell"), name: "x" }),
-      false,
+      "unreachable",
     );
   }
 });
@@ -165,7 +168,7 @@ Deno.test("autoDefinitionRecovery: pulls auto-definitions for an id, an untyped 
       AUTO_DEFS,
       hydrate,
     )!;
-    assertEquals(await recover(target), true);
+    assertEquals(await recover(target), "changed");
     assertEquals(pulls, [{
       signal: undefined,
       subdirs: ["auto-definitions"],
@@ -185,7 +188,7 @@ Deno.test("autoDefinitionRecovery: a pull that changed nothing reads as no chang
   )!;
   assertEquals(
     await recover({ type: ModelType.create("command/shell"), name: "item-1" }),
-    false,
+    "unchanged",
   );
 });
 
@@ -199,7 +202,22 @@ Deno.test("autoDefinitionRecovery: a fetch that throws still falls back to the p
   )!;
   assertEquals(
     await recover({ type: ModelType.create("command/shell"), name: "x" }),
-    true,
+    "changed",
   );
   assertEquals(pulls.length, 1);
+});
+
+Deno.test("autoDefinitionRecovery: a fetch that times out is unreachable without spending a pull's budget too", async () => {
+  const { service, pulls } = recordingSync(2);
+  const recover = autoDefinitionRecovery(
+    service,
+    customConfig(),
+    AUTO_DEFS,
+    () => Promise.reject(new SyncTimeoutError("@test/remote", "pull", 10)),
+  )!;
+  assertEquals(
+    await recover({ type: ModelType.create("command/shell"), name: "x" }),
+    "unreachable",
+  );
+  assertEquals(pulls, []);
 });

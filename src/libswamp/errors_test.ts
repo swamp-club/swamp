@@ -279,3 +279,25 @@ Deno.test("behaviorOrphaned: names reconnect where it works, only data prune whe
   );
   assertEquals(byId.message.includes("reconnect"), false);
 });
+
+Deno.test("behaviorOrphaned: when the datastore could not be checked, nothing that deletes data is suggested", () => {
+  const error = behaviorOrphaned(
+    "item-1",
+    [{
+      modelType: "command/shell",
+      modelId: "46407732-d828-4573-a35b-d95c86faa7ef",
+      modelName: "item-1",
+    }],
+    true,
+    true,
+  );
+  assertEquals(error.code, "behavior_orphaned");
+  assertEquals(error.message.includes("prune"), false);
+  assertEquals(error.message.includes("reconnect"), false);
+  assertEquals(
+    error.message.endsWith(
+      "This checkout could not reach the datastore, so the definition may be there: run the command again once the datastore is reachable.",
+    ),
+    true,
+  );
+});

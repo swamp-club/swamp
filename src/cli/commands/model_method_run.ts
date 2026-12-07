@@ -495,6 +495,7 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
           // a v2 synced checkout publishes the definition a run creates, which
           // no lock covered, so another checkout finds it under the same id
           let createsUnlocked = false;
+          let datastoreUnchecked = false;
           let created: { modelType: string; modelId: string } | undefined;
           const deps: ModelMethodRunDeps = {
             repoDir,
@@ -609,6 +610,7 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
               ? repoContext.autoDefinitionsDir
               : undefined,
             orphansReconnectable: repoContext.commitLog === undefined,
+            datastoreUnchecked: () => datastoreUnchecked,
             findOrphanedOwners: isDirectExecution
               ? orphanedOwnersFinder(
                 repoContext.definitionRepo,
@@ -664,6 +666,9 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
               modelIdOrName,
               repoContext.recoverAutoDefinition,
               directType,
+              () => {
+                datastoreUnchecked = true;
+              },
             );
           }
           createsUnlocked = !preResult &&

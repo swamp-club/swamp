@@ -283,3 +283,32 @@ Deno.test("modelReconnect: a restore that fails too keeps the save's own error",
   assertEquals(message, "save failed");
   assertEquals(attempts, 2);
 });
+
+Deno.test("modelReconnect: a binding that changed since the preview is refused, writing nothing", async () => {
+  const f = fake({ current: shadow(), owners: [owner(REAL), owner(SHADOW)] });
+  const event = (await collect(
+    modelReconnect(createLibSwampContext(), f.deps, {
+      name: "item-1",
+      id: REAL,
+      write: true,
+      expectedCurrentId: OTHER,
+    }),
+  ))[0];
+  assertEquals(event.kind, "error");
+  if (event.kind === "error") {
+    assertEquals(event.error.code, "reconnect_refused");
+    assertStringIncludes(event.error.message, SHADOW);
+  }
+  assertEquals(f.saved, []);
+  assertEquals(f.deleted, []);
+
+  const same = (await collect(
+    modelReconnect(createLibSwampContext(), f.deps, {
+      name: "item-1",
+      id: REAL,
+      write: true,
+      expectedCurrentId: SHADOW,
+    }),
+  ))[0];
+  assertEquals(same.kind, "completed");
+});

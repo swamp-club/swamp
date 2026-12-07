@@ -86,6 +86,7 @@ export function createDirectTypeResolver(
     // a definition this checkout lacks may be on the datastore; asked once,
     // the re-check under the create lock reads only the local copy
     let recover = repoContext.recoverAutoDefinition;
+    let unchecked = false;
     const lookupDefinition = (name: string) => {
       const once = recover;
       recover = undefined;
@@ -94,6 +95,9 @@ export function createDirectTypeResolver(
         name,
         once,
         resolvedType,
+        () => {
+          unchecked = true;
+        },
       );
     };
     const autoDefRepo = new YamlDefinitionRepository(
@@ -111,6 +115,7 @@ export function createDirectTypeResolver(
         getDefinitionPath: (type, id) =>
           autoDefRepo.getPath(type, id as DefinitionId),
         orphansReconnectable: repoContext.commitLog === undefined,
+        datastoreUnchecked: () => unchecked,
         findOrphanedOwners: repoContext.unifiedDataRepo === undefined
           ? undefined
           : orphanedOwnersFinder(

@@ -23,9 +23,10 @@ import {
   isCustomDatastoreConfig,
   resolveSyncTimeoutMs,
 } from "../domain/datastore/datastore_config.ts";
-import type {
-  DatastoreSyncService,
-  HydrateFileHook,
+import {
+  type DatastoreSyncService,
+  type HydrateFileHook,
+  SyncTimeoutError,
 } from "../domain/datastore/datastore_sync_service.ts";
 import { isFilenameSafeDefinitionName } from "../domain/definitions/definition.ts";
 import type { AutoDefinitionRecovery } from "../domain/models/model_lookup.ts";
@@ -48,7 +49,7 @@ export function autoDefinitionRecovery(
     return undefined;
   }
   const timeoutMs = resolveSyncTimeoutMs(config);
-  const pull = async (): Promise<boolean> => {
+  const pull = async (): Promise<"changed" | "unchanged"> => {
     const pulled = await runBoundedSync(
       config.type,
       "pull",
@@ -60,7 +61,7 @@ export function autoDefinitionRecovery(
           ...(config.namespace ? { namespace: config.namespace } : {}),
         }),
     );
-    return pulled !== 0;
+    return pulled !== 0 ? "changed" : "unchanged";
   };
   return async ({ type, name }) => {
     const logger = getSwampLogger(["datastore", "sync"]);
@@ -85,9 +86,11 @@ export function autoDefinitionRecovery(
               (signal) => hydrate(path, { signal }),
             )
           ) {
-            return true;
+            return "changed";
           }
         } catch (error) {
+          // a timeout would only cost the pull a second full budget
+          if (error instanceof SyncTimeoutError) throw error;
           logger.debug`Fetching ${name} failed, pulling instead: ${error}`;
         }
       }
@@ -104,7 +107,7 @@ export function autoDefinitionRecovery(
           error: error instanceof Error ? error.message : String(error),
         },
       );
-      return false;
+      return "unreachable";
     }
   };
 }

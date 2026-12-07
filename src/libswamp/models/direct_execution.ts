@@ -99,6 +99,8 @@ export interface DirectExecutionDeps {
   getDefinitionPath: (type: ModelType, id: string) => string;
   /** false on a v3 datastore, where reconnect refuses */
   orphansReconnectable?: boolean;
+  /** true once the lookup could not reach the datastore */
+  datastoreUnchecked?: () => boolean;
   /** absent where no catalog is at hand; a create then checks nothing */
   findOrphanedOwners?: (
     name: string,
@@ -584,6 +586,7 @@ export async function resolveOrCreateDefinition(
           definitionName,
           orphaned,
           deps.orphansReconnectable,
+          deps.datastoreUnchecked?.(),
         ),
       };
     }

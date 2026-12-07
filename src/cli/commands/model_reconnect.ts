@@ -244,6 +244,7 @@ export function createModelReconnectCommand(syntax: CommandSyntax) {
               name,
               id: plan.target.id,
               write: true,
+              expectedCurrentId: plan.current?.id ?? null,
             }),
             renderer.handlers(),
           );

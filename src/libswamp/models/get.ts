@@ -105,6 +105,7 @@ export interface ModelGetDeps {
     idOrName: string,
   ) => Promise<readonly RecordedDataOwner[]>;
   orphansReconnectable?: boolean;
+  datastoreUnchecked?: () => boolean;
 }
 
 export async function createModelGetDeps(
@@ -126,13 +127,20 @@ export async function createModelGetDeps(
     );
     return { ...result, autoCreated };
   };
+  let unchecked = false;
+  const onUnreachable = () => {
+    unchecked = true;
+  };
   return {
+    datastoreUnchecked: () => unchecked,
     lookupDefinition: async (idOrName) =>
       withAutoCreated(
         await findDefinitionByIdOrNameRecovering(
           definitionRepo,
           idOrName,
           options.recover,
+          undefined,
+          onUnreachable,
         ),
       ),
     lookupDefinitionById: async (id, expectedName) => {
@@ -141,9 +149,10 @@ export async function createModelGetDeps(
         id,
         expectedName,
       );
-      if (found || !options.recover || !(await options.recover({}))) {
-        return withAutoCreated(found);
-      }
+      if (found || !options.recover) return withAutoCreated(found);
+      const outcome = await options.recover({});
+      if (outcome === "unreachable") onUnreachable();
+      if (outcome !== "changed") return withAutoCreated(found);
       return withAutoCreated(
         await findDefinitionByIdGlobal(definitionRepo, id, expectedName),
       );
@@ -210,6 +219,7 @@ export async function* modelGet(
               modelIdOrName,
               orphaned,
               deps.orphansReconnectable,
+              deps.datastoreUnchecked?.(),
             )
             : behaviorNotFound(modelIdOrName),
         };

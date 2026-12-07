@@ -827,7 +827,7 @@ Deno.test("findDefinitionByIdOrNameRecovering: a miss asks the datastore once an
       async (target) => {
         asked.push({ type: target.type?.normalized, name: target.name });
         await remote.save(type, definition);
-        return true;
+        return "changed" as const;
       },
       type,
     );
@@ -851,7 +851,7 @@ Deno.test("findDefinitionByIdOrNameRecovering: an id is asked about without a na
       "46407732-d828-4573-a35b-d95c86faa7ef",
       (target) => {
         asked.push(target);
-        return Promise.resolve(false);
+        return Promise.resolve("unchanged" as const);
       },
     );
     assertEquals(found, null);
@@ -876,7 +876,7 @@ Deno.test("findDefinitionByIdOrNameRecovering: a hit or no recovery never asks t
     let asked = false;
     const recover = () => {
       asked = true;
-      return Promise.resolve(true);
+      return Promise.resolve("changed" as const);
     };
     assertEquals(
       (await findDefinitionByIdOrNameRecovering(repo, "here", recover))
@@ -888,5 +888,26 @@ Deno.test("findDefinitionByIdOrNameRecovering: a hit or no recovery never asks t
       null,
     );
     assertEquals(asked, false);
+  });
+});
+
+Deno.test("findDefinitionByIdOrNameRecovering: an unreachable datastore is reported, and the miss stands", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      join(dir, "models"),
+      join(dir, "auto-definitions"),
+    );
+    let reported = 0;
+    const found = await findDefinitionByIdOrNameRecovering(
+      repo,
+      "item-1",
+      () => Promise.resolve("unreachable" as const),
+      ModelType.create("command/shell"),
+      () => reported++,
+    );
+    assertEquals(found, null);
+    assertEquals(reported, 1);
   });
 });

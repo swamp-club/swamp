@@ -2337,3 +2337,34 @@ Deno.test("resolveOrCreateDefinition: on a datastore where reconnect refuses, th
     assertStringIncludes(result.error.message, "'swamp data prune'");
   }
 });
+
+Deno.test("resolveOrCreateDefinition: a lookup that could not reach the datastore refuses without suggesting a prune", async () => {
+  const modelDef = createTestModelDef(undefined, { run: z.object({}) });
+  const result = await resolveOrCreateDefinition(
+    {
+      lookupDefinition: () => Promise.resolve(null),
+      getModelDef: () => modelDef,
+      saveDefinition: () => Promise.resolve(),
+      getDefinitionPath: (_type, id) => `/tmp/${id}.yaml`,
+      datastoreUnchecked: () => true,
+      findOrphanedOwners: () =>
+        Promise.resolve([{
+          modelType: "test/model",
+          modelId: "46407732-d828-4573-a35b-d95c86faa7ef",
+          modelName: "item-1",
+        }]),
+    },
+    "test/model",
+    "item-1",
+    "run",
+    {},
+    ModelType.create("test/model"),
+    modelDef,
+  );
+  assertEquals(result.ok, false);
+  if (!result.ok) {
+    assertEquals(result.error.code, "behavior_orphaned");
+    assertEquals(result.error.message.includes("prune"), false);
+    assertStringIncludes(result.error.message, "could not reach the datastore");
+  }
+});

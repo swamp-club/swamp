@@ -132,6 +132,9 @@ export function behaviorOrphaned(
   owners: readonly { modelType: string; modelId: string; modelName: string }[],
   // reconnect refuses a v3 datastore, so there only the prune is named
   reconnectable = true,
+  // the definition may be on a datastore this checkout could not reach, so
+  // nothing that deletes data is suggested
+  datastoreUnchecked = false,
 ): SwampError {
   const byId = owners.some((o) => o.modelId === idOrName);
   const name = owners[0]?.modelName ?? idOrName;
@@ -144,14 +147,21 @@ export function behaviorOrphaned(
           `${name} (${owners[0].modelType}) is recorded under it. `
         : `No ${w.noun} definition is named ${idOrName}, but its data is ` +
           `recorded under ${listed}, which no definition holds. `) +
-      (reconnectable
+      (datastoreUnchecked
+        ? `This checkout could not reach the datastore, so the definition ` +
+          `may be there: run the command again once the datastore is reachable.`
+        : reconnectable
         ? `Run 'swamp ${w.noun} reconnect ${name}${
           owners.length > 1 ? " --id <id>" : ""
         }' to bind the name to that id, or 'swamp data prune' to delete ` +
           `that data and start afresh.`
         : `Run 'swamp data prune' to delete that data and start afresh.`)
     ),
-    { idOrName, owners: owners.map((o) => ({ ...o })) },
+    {
+      idOrName,
+      owners: owners.map((o) => ({ ...o })),
+      ...(datastoreUnchecked ? { datastoreUnchecked } : {}),
+    },
   );
 }
 

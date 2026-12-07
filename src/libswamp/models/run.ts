@@ -363,6 +363,7 @@ export interface ModelMethodRunDeps {
   /** a create of a name whose data has no definition is refused */
   findOrphanedOwners?: DirectExecutionDeps["findOrphanedOwners"];
   orphansReconnectable?: boolean;
+  datastoreUnchecked?: DirectExecutionDeps["datastoreUnchecked"];
   runTracker?: RunTrackerRepository;
   eventBus?: EventBus;
   workflowRepo?:
@@ -648,6 +649,7 @@ export async function* modelMethodRun(
                     getDefinitionPath: deps.getDefinitionPath,
                     findOrphanedOwners: deps.findOrphanedOwners,
                     orphansReconnectable: deps.orphansReconnectable,
+                    datastoreUnchecked: deps.datastoreUnchecked,
                   },
                   typeArg,
                   input.definitionName,

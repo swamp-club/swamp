@@ -213,7 +213,11 @@ export async function modelReconnectPlan(
 export async function* modelReconnect(
   ctx: LibSwampContext,
   deps: ModelReconnectDeps,
-  input: ModelReconnectInput & { write: boolean },
+  input: ModelReconnectInput & {
+    write: boolean;
+    /** the binding the caller previewed and locked; another one is refused */
+    expectedCurrentId?: string | null;
+  },
 ): AsyncIterable<ModelReconnectEvent> {
   let planned: Awaited<ReturnType<typeof modelReconnectPlan>>;
   try {
@@ -226,6 +230,24 @@ export async function* modelReconnect(
     throw error;
   }
   const { plan, definition, replaced } = planned;
+  const currentId = plan.current?.id ?? null;
+  if (
+    input.expectedCurrentId !== undefined &&
+    currentId !== input.expectedCurrentId
+  ) {
+    yield {
+      kind: "error",
+      error: reconnectRefused(
+        "reconnect_refused",
+        `${plan.name} is now bound to ${
+          currentId ?? "no definition"
+        }, not the ${
+          input.expectedCurrentId ?? "missing binding"
+        } shown before; run reconnect again to see the new plan.`,
+      ),
+    };
+    return;
+  }
   if (!input.write || plan.alreadyConnected) {
     yield { kind: "completed", data: { ...plan, written: false } };
     return;

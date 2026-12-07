@@ -953,7 +953,9 @@ that reads only the cache would treat the name as new.
   looks again (`findDefinitionByIdOrNameRecovering`). A name file the
   datastore lacks falls back to the pull, since an older swamp may have stored
   the binding under its id. A datastore that cannot be reached is a warning,
-  not a failure: the local answer stands. The fetch reads only the
+  not a failure: the local answer stands, a timed-out fetch skips the pull,
+  and an orphan refusal that follows names no step that deletes data, since
+  the definition may be on the datastore. The fetch reads only the
   requested type's directory, so a name the datastore holds under another
   type is still created anew, as it was on a cache miss before. `behavior run`'s
   pre-lookup, workflow steps that create a definition and `behavior get` (by
@@ -979,7 +981,9 @@ that reads only the cache would treat the name as new.
   pulls, then binds the name to an id that holds data recorded under that name
   and type and that no definition holds, keeping the current binding's body
   with the id swapped (never the evaluated copy, which holds resolved values).
-  It writes under the target's behavior lock, whose push carries the binding,
+  It writes under the behavior locks of the target and of the binding it
+  replaces, refusing if that binding is no longer the one previewed; the push
+  carries the binding,
   so every checkout's next sync takes the real id. The shadow's own data is
   left for `swamp data prune`. It refuses a v3 datastore before opening it:
   a v3 lookup never creates a shadow, and v3's identity rule forbids a create
