@@ -1266,12 +1266,16 @@ export async function extensionPushPrepare(
     ...input.workflowFiles.map((wf) => wf.sourcePath),
     ...input.additionalFilePaths,
   ];
+  // an include: entry can name a file an entry point already imports; a second
+  // scan would double its findings and leave its acceptance reported stale.
   const allFiles = [
-    ...qualityFiles,
-    ...Object.values(input.dataFilesByKind ?? {}).flat(),
-    ...input.includeFilePaths,
-    ...input.binaryFilePaths,
-    ...(sidecar ? [sidecar.path] : []),
+    ...new Set([
+      ...qualityFiles,
+      ...Object.values(input.dataFilesByKind ?? {}).flat(),
+      ...input.includeFilePaths,
+      ...input.binaryFilePaths,
+      ...(sidecar ? [sidecar.path] : []),
+    ]),
   ];
   const binaryExemptSet = new Set(input.binaryFilePaths);
   // a file with a symlink on its path is refused by the symlink rule without
