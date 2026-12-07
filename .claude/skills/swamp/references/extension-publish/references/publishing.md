@@ -373,12 +373,12 @@ it bundled. `swamp extension quality` and `swamp extension push` report the same
 `bare-specifiers` warning for each bare import that ships as written; fix it by
 adding an imports entry for the name to the Deno config, declaring and
 installing it as a `package.json` dependency, or writing the specifier inline.
-Quality still prints the rubric but fails, because the registry cannot resolve
-the import and would score the documentation factors 0; push warns. A push also
-fails when an import-map target it would write holds a quote, backslash,
-backtick, line break or `${`. The finding cannot be accepted. Swamp's lint never
-applies Deno's `no-import-prefix` rule, so a `deno.json` needs no exclude for
-the `npm:`/`jsr:` form.
+Quality still prints the rubric but fails, because nothing reading the published
+source can resolve the import; push warns. A push also fails when an import-map
+target it would write holds a quote, backslash, backtick, line break or `${`.
+The finding cannot be accepted. Swamp's lint never applies Deno's
+`no-import-prefix` rule, so a `deno.json` needs no exclude for the `npm:`/`jsr:`
+form.
 
 - All imports must be static top-level imports — dynamic `import()` calls are
   rejected during push
