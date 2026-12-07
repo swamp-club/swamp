@@ -151,3 +151,30 @@ Deno.test("joinQueryArguments: one part is the whole query, unchanged", () => {
   );
   assertEquals(joinQueryArguments([], PREFIXES), "");
 });
+
+Deno.test("joinQueryArguments: a part with an unclosed quote is quoted again, so it cannot swallow the parts after it", () => {
+  const text = joinQueryArguments(['say"hi', "deploy", "uses:x"], PREFIXES);
+  assertEquals(text, '"say\\"hi" deploy uses:x');
+  assertEquals(splitQueryTokens(text, PREFIXES), [
+    { kind: "term", text: 'say"hi' },
+    { kind: "term", text: "deploy" },
+    { kind: "filter", prefix: "uses:", value: "x" },
+  ]);
+  assertEquals(
+    splitQueryTokens(
+      joinQueryArguments(['tag:a="b', "deploy"], PREFIXES),
+      PREFIXES,
+    ),
+    [
+      { kind: "tag", filter: { key: "a", value: '"b' } },
+      { kind: "term", text: "deploy" },
+    ],
+  );
+});
+
+Deno.test("joinQueryArguments: an escaped quote inside a closed quote is balanced and kept as typed", () => {
+  assertEquals(
+    joinQueryArguments(['"a\\"b"', "deploy"], PREFIXES),
+    '"a\\"b" deploy',
+  );
+});

@@ -41,7 +41,9 @@ function isSpace(ch: string): boolean {
 }
 
 // One pass over the text: the query may come from a remote client.
-function scan(text: string): TokenChar[][] {
+function scan(
+  text: string,
+): { tokens: TokenChar[][]; unclosedQuote: boolean } {
   const tokens: TokenChar[][] = [];
   let current: TokenChar[] | undefined;
   let inQuote = false;
@@ -73,7 +75,7 @@ function scan(text: string): TokenChar[][] {
     }
   }
   if (current) tokens.push(current);
-  return tokens;
+  return { tokens, unclosedQuote: inQuote };
 }
 
 function textOf(chars: readonly TokenChar[]): string {
@@ -108,7 +110,7 @@ export function splitQueryTokens(
   prefixes: readonly string[],
 ): QueryToken[] {
   const tokens: QueryToken[] = [];
-  for (const chars of scan(text)) {
+  for (const chars of scan(text).tokens) {
     if (chars.length === 0) continue;
     const prefix = prefixes.find((p) => hasUnquotedPrefix(chars, p));
     if (prefix === TAG_PREFIX) {
@@ -161,6 +163,12 @@ function requoteArgument(part: string, prefixes: readonly string[]): string {
   return quote(part);
 }
 
+// an unclosed quote would run on into the arguments joined after this one
+function readsAsOneToken(part: string): boolean {
+  const { tokens, unclosedQuote } = scan(part);
+  return tokens.length <= 1 && !unclosedQuote;
+}
+
 /**
  * One part is the whole query, as typed in one shell argument. Of several, a
  * part that already reads as one token keeps the user's own quoting.
@@ -171,7 +179,7 @@ export function joinQueryArguments(
 ): string {
   if (parts.length === 1) return parts[0];
   return parts.map((part) =>
-    scan(part).length <= 1 ? part : requoteArgument(part, prefixes)
+    readsAsOneToken(part) ? part : requoteArgument(part, prefixes)
   ).join(" ");
 }
 

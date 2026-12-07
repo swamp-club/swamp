@@ -197,3 +197,28 @@ Deno.test("workflowQueryTextOf: several arguments mean what they meant typed, qu
     { numRuns: 1000 },
   );
 });
+
+function tokenCount(query: WorkflowQuery): number {
+  return query.terms.length + query.tags.length + query.workspaces.length +
+    query.uses.length;
+}
+
+Deno.test("workflowQueryTextOf: no argument, however its quotes fall, swallows the arguments after it", () => {
+  fc.assert(
+    fc.property(
+      fc.array(fc.stringOf(awkwardChar, { minLength: 1, maxLength: 8 }), {
+        minLength: 2,
+        maxLength: 5,
+      }),
+      (args) => {
+        // each argument alone beside a plain word, minus that word
+        const alone = args.map((a) =>
+          tokenCount(parseWorkflowQuery(workflowQueryTextOf([a, "z"]))) - 1
+        );
+        const together = parseWorkflowQuery(workflowQueryTextOf(args));
+        assertEquals(tokenCount(together), alone.reduce((n, c) => n + c, 0));
+      },
+    ),
+    { numRuns: 2000 },
+  );
+});

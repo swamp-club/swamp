@@ -97,3 +97,17 @@ Deno.test("workflowQueryTextOf: type: is not a workflow filter, so a split type:
     query({ terms: ["a", "type:x y"] }),
   );
 });
+
+Deno.test("workflowQueryTextOf: a stray double quote in one argument stays in that argument", () => {
+  assertEquals(
+    fromArgs(['say"hi', "deploy", "tag:env=prod"]),
+    query({
+      terms: ['say"hi', "deploy"],
+      tags: [{ key: "env", value: "prod" }],
+    }),
+  );
+  assertEquals(
+    fromArgs(['"web', "tier", "uses:db"]),
+    query({ terms: ['"web', "tier"], uses: ["db"] }),
+  );
+});
