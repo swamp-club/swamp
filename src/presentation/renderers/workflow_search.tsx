@@ -77,7 +77,7 @@ function workflowPickerLabel(item: WorkflowSearchItem): string {
   return `${item.name} ${item.id} ${item.description ?? ""}`;
 }
 
-// fuzzy matches follow word matches so a typo still finds its workflow
+// fuzzy matches follow word matches so a dropped letter still finds its workflow
 export function matchWorkflowPickerItems(
   items: readonly WorkflowSearchItem[],
   queryText: string,

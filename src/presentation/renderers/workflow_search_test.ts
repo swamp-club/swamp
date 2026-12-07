@@ -165,7 +165,14 @@ Deno.test("matchWorkflowPickerItems: re-parses the query on each keystroke", () 
   const typed = "uses:web-server";
   const seen = [...typed].map((_, i) => picked(typed.slice(0, i + 1)));
   // "uses:" with no value is a search term, not a filter
-  assertEquals(seen[4], picked("uses:"));
+  assertEquals(seen[4], []);
+  assertEquals(
+    matchWorkflowPickerItems(
+      [{ ...workflow("notes"), description: "what uses: means" }],
+      "uses:",
+    ).map((item) => item.name),
+    ["notes"],
+  );
   assertEquals(seen[5], []);
   assertEquals(seen[seen.length - 1], ["deploy-web"]);
 });

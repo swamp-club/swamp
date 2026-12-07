@@ -143,8 +143,7 @@ function printValue(text: string): string {
   return needsQuote(text) ? quote(text) : text;
 }
 
-// The shell stripped the quotes that grouped this part, so a filter keeps its
-// prefix and quotes only its value; any other part becomes one phrase.
+// a split filter stays a filter; any other part becomes one phrase
 function requoteArgument(part: string, prefixes: readonly string[]): string {
   const prefix = prefixes.find((p) => part.startsWith(p));
   const rest = prefix === undefined ? "" : part.slice(prefix.length);
@@ -169,10 +168,7 @@ function readsAsOneToken(part: string): boolean {
   return tokens.length <= 1 && !unclosedQuote;
 }
 
-/**
- * One part is the whole query, as typed in one shell argument. Of several, a
- * part that already reads as one token keeps the user's own quoting.
- */
+/** A lone part is the whole query, so its quoting is never rewritten. */
 export function joinQueryArguments(
   parts: readonly string[],
   prefixes: readonly string[],

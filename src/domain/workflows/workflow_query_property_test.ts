@@ -211,7 +211,7 @@ Deno.test("workflowQueryTextOf: no argument, however its quotes fall, swallows t
         maxLength: 5,
       }),
       (args) => {
-        // each argument alone beside a plain word, minus that word
+        // paired with a word because a single argument is taken verbatim
         const alone = args.map((a) =>
           tokenCount(parseWorkflowQuery(workflowQueryTextOf([a, "z"]))) - 1
         );
