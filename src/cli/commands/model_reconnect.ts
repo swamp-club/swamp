@@ -212,7 +212,13 @@ export function createModelReconnectCommand(syntax: CommandSyntax) {
 
       const lockResult = await acquireModelLocks(
         datastoreConfig,
-        [{ modelType: plan.type, modelId: plan.target.id }],
+        // the shadow's too: a run holding it could push the old binding back
+        [
+          { modelType: plan.type, modelId: plan.target.id },
+          ...(plan.current
+            ? [{ modelType: plan.type, modelId: plan.current.id }]
+            : []),
+        ],
         repoDir,
         syncService,
         repoContext.catalogStore,

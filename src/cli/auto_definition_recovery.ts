@@ -74,16 +74,21 @@ export function autoDefinitionRecovery(
           `${name}.yaml`,
         );
         logger.debug`Fetching ${name} (${type.normalized}) from ${config.type}`;
-        // an older swamp may have stored it under its id
-        if (
-          await runBoundedSync(
-            config.type,
-            "pull",
-            timeoutMs,
-            (signal) => hydrate(path, { signal }),
-          )
-        ) {
-          return true;
+        // an older swamp may have stored it under its id, and an extension
+        // whose fetch fails may still pull
+        try {
+          if (
+            await runBoundedSync(
+              config.type,
+              "pull",
+              timeoutMs,
+              (signal) => hydrate(path, { signal }),
+            )
+          ) {
+            return true;
+          }
+        } catch (error) {
+          logger.debug`Fetching ${name} failed, pulling instead: ${error}`;
         }
       }
       logger.debug`Pulling ${AUTO_DEFINITIONS_SUBDIR} from ${config.type}`;

@@ -240,7 +240,14 @@ export async function* modelReconnect(
     await deps.saveDefinition(type, definition);
   } catch (error) {
     // the name keeps the binding it had rather than none
-    if (replaced) await deps.saveDefinition(type, replaced);
+    if (replaced) {
+      try {
+        await deps.saveDefinition(type, replaced);
+      } catch (restoreError) {
+        ctx.logger
+          .error`${plan.name} is bound to no definition: restoring ${replaced.id} failed: ${restoreError}`;
+      }
+    }
     throw error;
   }
   yield { kind: "completed", data: { ...plan, written: true } };

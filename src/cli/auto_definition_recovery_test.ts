@@ -188,3 +188,18 @@ Deno.test("autoDefinitionRecovery: a pull that changed nothing reads as no chang
     false,
   );
 });
+
+Deno.test("autoDefinitionRecovery: a fetch that throws still falls back to the pull", async () => {
+  const { service, pulls } = recordingSync(2);
+  const recover = autoDefinitionRecovery(
+    service,
+    customConfig(),
+    AUTO_DEFS,
+    () => Promise.reject(new Error("reported success but wrote nothing")),
+  )!;
+  assertEquals(
+    await recover({ type: ModelType.create("command/shell"), name: "x" }),
+    true,
+  );
+  assertEquals(pulls.length, 1);
+});

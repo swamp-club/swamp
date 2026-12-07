@@ -264,3 +264,22 @@ Deno.test("modelReconnect: an id a renamed behavior still holds is no candidate"
     assertEquals(none.error.code, "reconnect_nothing_to_do");
   }
 });
+
+Deno.test("modelReconnect: a restore that fails too keeps the save's own error", async () => {
+  const f = fake({ current: shadow(), owners: [owner(REAL), owner(SHADOW)] });
+  let attempts = 0;
+  f.deps.saveDefinition = (_type, definition) => {
+    attempts++;
+    return Promise.reject(
+      new Error(definition.id === REAL ? "save failed" : "restore failed"),
+    );
+  };
+  let message = "";
+  try {
+    await run(f, { name: "item-1", write: true });
+  } catch (error) {
+    message = (error as Error).message;
+  }
+  assertEquals(message, "save failed");
+  assertEquals(attempts, 2);
+});
