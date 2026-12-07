@@ -526,24 +526,52 @@ Deno.test("readV2BucketTree: a namespaced source reads its cache under the names
   assert(freezePoint.indexVersions !== undefined);
 });
 
-Deno.test("readV2BucketTree: unmoved root control-plane keys refuse with the push to run, unless this cache moved them", async () => {
+Deno.test("readV2BucketTree: unmoved root control-plane keys refuse with the push to run, even when they match the namespace's copy", async () => {
   await using w = await world({ remote: { monolithIndex: true } });
   await w.push(DATA, NS);
   await w.reader.pullChanged({ namespace: NS });
   w.remote.seedControlPlane("schedules/root", encode("root"));
+  w.remote.seedControlPlane("schedules/same", encode("same"));
+  w.remote.seedControlPlane("schedules/same", encode("same"), {
+    namespace: NS,
+  });
   const err = await assertRejects(
     () => w.read({ namespace: NS }),
     V2BucketReadRefusedError,
   );
   assertEquals(err.code, "control_plane_unmoved");
-  assertEquals(err.paths, ["_control/schedules/root"]);
+  assertEquals(err.paths, [
+    "_control/schedules/root",
+    "_control/schedules/same",
+  ]);
   assert(err.message.includes("swamp datastore sync --push"));
-  await Deno.remove(w.scratch, { recursive: true });
-  const moved = await w.read({
+});
+
+Deno.test("readV2BucketTree: after a confirmed move, a matching root copy is left out but frozen, and a root key the namespace lacks refuses", async () => {
+  await using w = await world({ remote: { monolithIndex: true } });
+  await w.push(DATA, NS);
+  await w.reader.pullChanged({ namespace: NS });
+  w.remote.seedControlPlane("schedules/same", encode("same"));
+  w.remote.seedControlPlane("schedules/same", encode("same"), {
     namespace: NS,
-    service: withState(w, () => ({ controlPlaneKeysMigrated: true })),
   });
-  assertEquals(moved.report.controlPlaneFiles, 0);
+  const moved = () => withState(w, () => ({ controlPlaneKeysMigrated: true }));
+  const { report, freezePoint } = await w.read({
+    namespace: NS,
+    service: moved(),
+  });
+  assertEquals(report.controlPlaneFiles, 1);
+  assertEquals(Object.keys(freezePoint.rootControlPlane ?? {}), [
+    "_control/schedules/same",
+  ]);
+  await Deno.remove(w.scratch, { recursive: true });
+  w.remote.seedControlPlane("schedules/late", encode("late"));
+  const err = await assertRejects(
+    () => w.read({ namespace: NS, service: moved() }),
+    V2BucketReadRefusedError,
+  );
+  assertEquals(err.code, "control_plane_root_after_move");
+  assertEquals(err.paths, ["_control/schedules/late"]);
 });
 
 Deno.test("readV2BucketTree: a root key that differs from the namespace's copy refuses as a conflict, never with the push remedy", async () => {
@@ -733,4 +761,39 @@ Deno.test("readV2BucketTree: a symlinked cache file refuses, naming it", async (
   const err = await assertRejects(() => w.read(), V2BucketReadRefusedError);
   assertEquals(err.code, "cache_symlink");
   assertEquals(err.paths, ["data/m/link"]);
+});
+
+Deno.test("readV2BucketTree: serve-owned control-plane keys stay out even when the provider ignores the skip prefixes", async () => {
+  await using w = await world();
+  await w.push(DATA, NS);
+  await w.reader.pullChanged({ namespace: NS });
+  w.remote.seedControlPlane("heartbeats/serve-1", encode("beat"), {
+    namespace: NS,
+  });
+  w.remote.seedControlPlane("schedules/a", encode("a"), { namespace: NS });
+  const base = w.service();
+  const service = w.service({
+    readControlPlane: (options) =>
+      base.readControlPlane!({ ...options, skipPrefixes: [] }),
+  });
+  const { freezePoint } = await w.read({ namespace: NS, service });
+  assertEquals(Object.keys(freezePoint.controlPlane), ["schedules/a"]);
+});
+
+Deno.test("readV2BucketTree: a coded refusal from readControlPlane refuses with its code", async () => {
+  await using w = await world();
+  await w.push(DATA, NS);
+  await w.reader.pullChanged({ namespace: NS });
+  const coded = Object.assign(new Error("versions gone"), {
+    code: "versions_unavailable",
+  });
+  const err = await assertRejects(
+    () =>
+      w.read({
+        namespace: NS,
+        service: w.service({ readControlPlane: () => Promise.reject(coded) }),
+      }),
+    V2BucketReadRefusedError,
+  );
+  assertEquals(err.code, "versions_unavailable");
 });

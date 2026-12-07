@@ -247,7 +247,7 @@ export interface DatastoreSyncService {
    * Read a namespace's control plane (solo: the root plane). Must never bind
    * the service and must issue no write. `own` holds the namespace's keys with
    * their bytes, each version taken from the read that returned them.
-   * `rootCandidates` lists, without reading or judging them, the root
+   * `rootCandidates` holds, read but never judged, the root
    * `_control/` keys the provider's own root-to-namespace move would carry to
    * this namespace (datastore-wide keys excluded, and only while the move's
    * guard holds); whether they already moved lives only in a cache's sidecar
@@ -286,7 +286,10 @@ export interface ControlPlaneCandidate {
   /** Relative to the control plane, without `_control/`. */
   readonly key: string;
   readonly objectKey: string;
+  /** From the read that returned `bytes`. */
   readonly version: string;
+  /** The root object's own bytes, never the namespace's copy. */
+  readonly bytes: Uint8Array;
 }
 
 /** Options for {@link DatastoreSyncService.readRemoteIndex}. */
@@ -345,8 +348,9 @@ export interface LocalSyncState {
   readonly peerDeleted: readonly string[];
   readonly dataKeyMigrated?: boolean;
   /**
-   * Whether this cache moved the namespace's root control plane under the
-   * namespace. Absent when the provider does not record it, read as unknown.
+   * Whether this cache moved the asked namespace's root control plane under
+   * that namespace. Absent when the provider does not record it, read as
+   * unknown.
    */
   readonly controlPlaneKeysMigrated?: boolean;
   /** The remote fingerprint at the last sync, when the cache recorded one. */

@@ -230,8 +230,8 @@ export interface DatastoreSyncService {
   isInternalPath?(relPath: string): boolean;
 
   /**
-   * never binds the service and writes nothing; root candidates are listed
-   * apart, unjudged, since whether they moved lives only in a cache's sidecar
+   * never binds the service and writes nothing; root candidates are read but
+   * kept apart, unjudged, since whether they moved lives only in a cache's sidecar
    */
   readControlPlane?(
     options?: ControlPlaneSnapshotOptions,
@@ -264,6 +264,8 @@ export interface ControlPlaneCandidate {
   readonly key: string;
   readonly objectKey: string;
   readonly version: string;
+  /** the root object's own bytes, never the namespace's copy */
+  readonly bytes: Uint8Array;
 }
 
 export interface RemoteIndexOptions {
@@ -308,7 +310,7 @@ export interface LocalSyncState {
   readonly lazy: boolean;
   readonly peerDeleted: readonly string[];
   readonly dataKeyMigrated?: boolean;
-  /** this cache moved the namespace's root control plane; absent is unknown */
+  /** this cache moved the asked namespace's root control plane; absent is unknown */
   readonly controlPlaneKeysMigrated?: boolean;
   /** the remote fingerprint at the last sync, when the cache recorded one */
   readonly fingerprint?: string;

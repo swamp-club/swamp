@@ -102,6 +102,10 @@ export interface V2BucketFreezePoint {
   >;
   /** the index objects the read used; compare the whole map, keys included */
   readonly indexVersions?: Readonly<Record<string, string>>;
+  /** root keys a confirmed move left behind, outside the namespace's lock */
+  readonly rootControlPlane?: Readonly<
+    Record<string, { readonly sha256: string; readonly version: string }>
+  >;
 }
 
 export interface V2BucketReadReport {
@@ -216,7 +220,7 @@ export async function readV2BucketTree(
     );
   }
 
-  const controlPlane = await writePlane(plane, scratch);
+  const controlPlane = await writePlane(plane.entries, scratch);
   return {
     report: {
       mode,
@@ -242,6 +246,14 @@ export async function readV2BucketTree(
         ...(e.object ? { version: e.object.version } : {}),
       })).sort((a, b) => a.relPath < b.relPath ? -1 : 1),
       controlPlane,
+      ...(plane.ignored.length === 0 ? {} : {
+        rootControlPlane: Object.fromEntries(
+          plane.ignored.map((c) => [c.objectKey, {
+            sha256: createHash("sha256").update(c.bytes).digest("hex"),
+            version: c.version,
+          }]),
+        ),
+      }),
       ...(snapshot.indexVersions === undefined
         ? {}
         : { indexVersions: snapshot.indexVersions }),
@@ -855,62 +867,72 @@ interface PlaneEntry {
 
 /**
  * The control plane to copy, read before any write so a refusal leaves the
- * scratch empty: root candidates count only once this cache has moved them.
+ * scratch empty, with the root candidates it left behind for the freeze point.
  */
 async function readPlane(
   service: DatastoreSyncService,
   namespace: string | undefined,
   state: LocalSyncState | undefined,
   signal: AbortSignal | undefined,
-): Promise<PlaneEntry[]> {
+): Promise<{ entries: PlaneEntry[]; ignored: ControlPlaneCandidate[] }> {
+  // Re-applied here: a provider that reads too much must not widen the tree.
+  const kept = (key: string) =>
+    key !== DATASTORE_FORMAT_MARKER_KEY &&
+    !SKIPPED_CONTROL_PREFIXES.some((prefix) => key.startsWith(prefix));
   const entries: PlaneEntry[] = [];
+  let ignored: ControlPlaneCandidate[] = [];
   if (typeof service.readControlPlane === "function") {
-    const snapshot = await service.readControlPlane({
-      namespace,
-      signal,
-      skipPrefixes: SKIPPED_CONTROL_PREFIXES,
-    });
-    for await (const entry of snapshot.own) {
-      if (entry.key === DATASTORE_FORMAT_MARKER_KEY) continue;
-      entries.push(entry);
+    let candidates: ControlPlaneCandidate[];
+    try {
+      const snapshot = await service.readControlPlane({
+        namespace,
+        signal,
+        skipPrefixes: SKIPPED_CONTROL_PREFIXES,
+      });
+      for await (const entry of snapshot.own) {
+        if (kept(entry.key)) entries.push(entry);
+      }
+      candidates = snapshot.rootCandidates.filter((c) => kept(c.key));
+    } catch (error) {
+      throw remoteRefusal(error);
     }
-    if (
-      snapshot.rootCandidates.length > 0 &&
-      state?.controlPlaneKeysMigrated !== true
-    ) {
-      await refuseCandidates(service, snapshot.rootCandidates, entries, signal);
+    if (candidates.length > 0) {
+      ignored = judgeCandidates(
+        candidates,
+        entries,
+        state?.controlPlaneKeysMigrated === true,
+      );
     }
   } else {
     const source = service.controlPlaneStore!();
     for (const key of (await source.list("")).sort()) {
-      if (
-        key === DATASTORE_FORMAT_MARKER_KEY ||
-        SKIPPED_CONTROL_PREFIXES.some((prefix) => key.startsWith(prefix))
-      ) {
-        continue;
-      }
+      if (!kept(key)) continue;
       const bytes = await source.get(key);
       if (bytes !== null) entries.push({ key, bytes });
     }
   }
   refuseUnsupportedKeys(entries.map((e) => e.key));
-  return entries;
+  return { entries, ignored };
 }
 
-/** a conflict first: telling the operator to push would let the move overwrite */
-async function refuseCandidates(
-  service: DatastoreSyncService,
+/**
+ * Root candidates against the namespace's own keys. Moved: one that differs or
+ * is missing from own is a late root write and refuses. Not moved: a conflict
+ * refuses first, since telling the operator to push would let the move
+ * overwrite. Returns the candidates a confirmed move leaves behind.
+ */
+function judgeCandidates(
   candidates: readonly ControlPlaneCandidate[],
   own: readonly PlaneEntry[],
-  signal: AbortSignal | undefined,
-): Promise<never> {
+  moved: boolean,
+): ControlPlaneCandidate[] {
   const ownByKey = new Map(own.map((e) => [e.key, e]));
   const conflicts: string[] = [];
+  const missing: string[] = [];
   for (const candidate of candidates) {
     const mine = ownByKey.get(candidate.key);
-    if (mine === undefined) continue;
-    const root = await service.fetchContent!(candidate.objectKey, { signal });
-    if (root === null || !sameBytes(root, mine.bytes)) {
+    if (mine === undefined) missing.push(candidate.objectKey);
+    else if (!sameBytes(candidate.bytes, mine.bytes)) {
       conflicts.push(`${candidate.objectKey} / _control/${candidate.key}`);
     }
   }
@@ -921,11 +943,21 @@ async function refuseCandidates(
       conflicts.sort(),
     );
   }
-  throw new V2BucketReadRefusedError(
-    "control_plane_unmoved",
-    "This namespace's control plane has root keys its sync has not moved; before the window, run 'swamp datastore sync --push' for this namespace with a datastore extension release that offers readControlPlane, then retry",
-    candidates.map((c) => c.objectKey).sort(),
-  );
+  if (moved && missing.length > 0) {
+    throw new V2BucketReadRefusedError(
+      "control_plane_root_after_move",
+      "Root control-plane keys appeared after this namespace's control plane was moved, as a writer on an older extension leaves them; move or remove them, then retry",
+      missing.sort(),
+    );
+  }
+  if (!moved) {
+    throw new V2BucketReadRefusedError(
+      "control_plane_unmoved",
+      "This namespace's control plane has root keys its sync has not moved; before the window, run 'swamp datastore sync --push' for this namespace with a datastore extension release that offers readControlPlane, then retry",
+      candidates.map((c) => c.objectKey).sort(),
+    );
+  }
+  return [...candidates];
 }
 
 function sameBytes(a: Uint8Array, b: Uint8Array): boolean {

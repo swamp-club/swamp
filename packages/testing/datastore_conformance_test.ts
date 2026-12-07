@@ -298,6 +298,7 @@ const CONTROL_PLANE_CASE_NAMES = [
   "control-plane-read-scopes",
   "control-plane-read-never-binds",
   "control-plane-read-makes-no-writes",
+  "control-plane-read-skips",
   "control-plane-versions-move",
   "control-plane-candidates-not-merged",
   "index-versions-move",
@@ -1294,6 +1295,17 @@ function controlPlaneBreaks(): BrokenImplementation[] {
         }),
     },
     {
+      caseName: "control-plane-read-skips",
+      bug: "readControlPlane reads keys under skipPrefixes",
+      breakFixture: (fixture) =>
+        withControlPlane(fixture, (read, options) =>
+          read(
+            options === undefined
+              ? undefined
+              : { namespace: options.namespace, signal: options.signal },
+          )),
+    },
+    {
       caseName: "control-plane-versions-move",
       bug: "readControlPlane gives every key the same version",
       breakFixture: (fixture) =>
@@ -1325,10 +1337,11 @@ function controlPlaneBreaks(): BrokenImplementation[] {
             })(),
             rootCandidates: [
               ...snapshot.rootCandidates,
-              ...own.map(({ key, objectKey, version }) => ({
+              ...own.map(({ key, objectKey, version, bytes }) => ({
                 key,
                 objectKey,
                 version,
+                bytes,
               })),
             ],
           };

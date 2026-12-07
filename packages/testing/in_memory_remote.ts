@@ -518,10 +518,12 @@ export interface ConnectOptions {
    */
   controlPlaneRead?: boolean;
   /**
-   * What `localSyncState` reports as `controlPlaneKeysMigrated`; absent
-   * leaves it out, as a provider that does not record it would.
+   * The namespaces whose root control plane this cache moved:
+   * `localSyncState` reports `controlPlaneKeysMigrated` for the namespace
+   * asked from it. Absent leaves the field out, as a provider that does not
+   * record it would.
    */
-  controlPlaneKeysMigrated?: boolean;
+  controlPlaneKeysMigrated?: readonly string[];
 }
 
 /** A remote datastore shared by any number of simulated machines. */
@@ -2097,7 +2099,10 @@ export function createInMemoryRemote(
         lazy: false,
         peerDeleted: [...(peerDeletedKeys.get(key) ?? [])].sort(),
         ...(connectOptions?.controlPlaneKeysMigrated === undefined ? {} : {
-          controlPlaneKeysMigrated: connectOptions.controlPlaneKeysMigrated,
+          controlPlaneKeysMigrated: _options?.namespace !== undefined &&
+            connectOptions.controlPlaneKeysMigrated.includes(
+              _options.namespace,
+            ),
         }),
         ...(sidecar?.commitSeq === undefined
           ? {}
@@ -2142,11 +2147,16 @@ export function createInMemoryRemote(
             .filter((fullKey) => fullKey.startsWith(rootPrefix))
             .map((fullKey) => fullKey.slice(rootPrefix.length))
             .filter((key) => kept(key) && !isDatastoreWideControlKey(key))
-            .map((key) => ({
-              key,
-              objectKey: `${rootPrefix}${key}`,
-              version: String(controlVersions.get(`${rootPrefix}${key}`)),
-            }));
+            .map((key) => {
+              const objectKey = `${rootPrefix}${key}`;
+              reads.push({ instance, key: objectKey });
+              return {
+                key,
+                objectKey,
+                version: String(controlVersions.get(objectKey)),
+                bytes: controlRecords.get(objectKey)!.slice(),
+              };
+            });
         return Promise.resolve({
           own: (async function* () {
             yield* own;

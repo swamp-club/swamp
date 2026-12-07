@@ -2021,6 +2021,37 @@ function controlPlaneReadCases(): RoundTripCase[] {
       },
     },
     {
+      name: "control-plane-read-skips",
+      skip: skipBase,
+      run: async (fixture) => {
+        const ns = fixture.namespace!;
+        await fixture.putControlPlaneObject!(ns, "skipped/key", encode("skip"));
+        await fixture.putControlPlaneObject!(ns, "kept/key", encode("keep"));
+        const read = controlPlaneReadOf(fixture.second.service)!;
+        const snapshot = await read({
+          namespace: ns,
+          skipPrefixes: ["skipped/"],
+        });
+        const keys: string[] = [];
+        for await (const entry of snapshot.own) keys.push(entry.key);
+        assertEquals(
+          keys.includes("kept/key"),
+          true,
+          "a key outside skipPrefixes is read",
+        );
+        assertEquals(
+          keys.includes("skipped/key"),
+          false,
+          "a key under skipPrefixes is never read",
+        );
+        assertEquals(
+          snapshot.rootCandidates.some((c) => c.key.startsWith("skipped/")),
+          false,
+          "no candidate under skipPrefixes is listed",
+        );
+      },
+    },
+    {
       name: "control-plane-versions-move",
       skip: skipBase,
       run: async (fixture) => {
@@ -2095,6 +2126,11 @@ function controlPlaneReadCases(): RoundTripCase[] {
         if (candidates.size > 0) {
           const candidate = candidates.get("conformance/candidate");
           assertExists(candidate, "the root key a move would carry is listed");
+          assertEquals(
+            new TextDecoder().decode(candidate.bytes),
+            "root",
+            "a candidate carries the root object's bytes, never the namespace's copy",
+          );
           assertEquals(
             typeof candidate.version === "string" && candidate.version !== "",
             true,
