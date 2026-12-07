@@ -78,10 +78,7 @@ export interface RubricScore {
   allPassed: boolean;
   provisionalPoints: number;
   maxClientEarnablePoints: number;
-  /**
-   * Why an entrypoint could not be read or parsed, or null when every one
-   * could. When set, the documentation factors score 0.
-   */
+  /** Why documentation could not be measured, or null; when set, the documentation factors score 0. */
   docAnalysisError: string | null;
 }
 

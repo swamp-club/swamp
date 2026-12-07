@@ -52,7 +52,7 @@ export interface EntrypointDocumentation {
 /** The documentation measured over every entrypoint. */
 export interface DocumentationMeasurement {
   entrypoints: EntrypointDocumentation[];
-  /** Why an entrypoint could not be read or parsed, or null; when set, documentation scores 0. */
+  /** Why documentation could not be measured, or null; when set, documentation scores 0. */
   failure: string | null;
 }
 

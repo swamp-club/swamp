@@ -281,7 +281,6 @@ export async function* extensionQuality(
         ctx.logger.debug`Cache put: ${archiveBytes.length} bytes at ${hash}`;
       }
 
-      // bare imports ship as written; the published source has no config to resolve them
       const registryScorable = !prepared.reviewRulesResult.warnings.some((w) =>
         w.ruleId === "bare-specifiers"
       );

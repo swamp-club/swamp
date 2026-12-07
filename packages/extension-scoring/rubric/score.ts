@@ -119,8 +119,7 @@ export interface RubricInputs {
   platforms: readonly string[];
   repository: RepositoryEvidence;
   /**
-   * Why the documentation measure could not read or parse an entrypoint,
-   * or null when it could.
+   * Why documentation could not be measured, or null when it was.
    * Only the remediation text reads it; the analysis already scores the
    * documentation factors 0.
    */
