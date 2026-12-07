@@ -2220,6 +2220,23 @@ Deno.test("workflow step: parent-authored items pass the child's uniqueItems, wh
   assertEquals(childRan, true);
 });
 
+Deno.test("workflow step: a child default written as an expression is left for the child to resolve, not checked as text", async () => {
+  const { failures, childRan } = await runNestedHandoff(
+    {
+      properties: {
+        branch: {
+          type: "string",
+          pattern: "^[a-z]+$",
+          default: "${{ env.BRANCH }}",
+        },
+      },
+    },
+    {},
+  );
+  assertEquals(failures, []);
+  assertEquals(childRan, true);
+});
+
 Deno.test("workflow step: a JSON string for an array child input is not parsed for the check, since the child receives the string", async () => {
   const { failures, childRan } = await runNestedHandoff(
     {

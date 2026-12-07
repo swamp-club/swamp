@@ -1129,3 +1129,39 @@ Deno.test("InputValidationService.validate refuses a mixed value for a non-strin
     ["count", "loose"],
   );
 });
+
+const holds = (text: string) => text.includes("${{");
+
+Deno.test("InputValidationService.defaultsForCheck stands in for a default's expression text, which applyDefaults delivers as written", () => {
+  const schema: InputsSchema = {
+    properties: {
+      branch: { type: "string", pattern: "^[a-z]+$", default: "${{ 'main' }}" },
+      tags: { type: "array", default: ["a", "x-${{ env.T }}"] },
+      plain: { type: "string", default: "UPPER" },
+    },
+  };
+  assertEquals(
+    validationService.defaultsForCheck({ plain: "low" }, schema, holds),
+    {
+      plain: "low",
+      branch: UNRESOLVED_INPUT,
+      tags: ["a", UNRESOLVED_INPUT],
+    },
+  );
+  assertEquals(
+    validationService.validate(
+      validationService.defaultsForCheck({}, schema, holds),
+      {
+        properties: {
+          ...schema.properties,
+          plain: { type: "string", pattern: "^[a-z]+$", default: "UPPER" },
+        },
+      },
+    ).errors.map((e) => e.path),
+    ["plain"],
+  );
+  assertEquals(
+    validationService.applyDefaults({}, schema).branch,
+    "${{ 'main' }}",
+  );
+});

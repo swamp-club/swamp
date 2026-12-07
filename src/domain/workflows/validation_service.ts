@@ -1096,7 +1096,10 @@ export class DefaultWorkflowValidationService
   private validateInputSchema(workflow: Workflow): WorkflowValidationResult[] {
     if (!workflow.inputs) return [];
     const name = "Input schema";
-    const { errors, warnings } = inputSchemaIssues(workflow.inputs);
+    const { errors, warnings } = inputSchemaIssues(
+      workflow.inputs,
+      containsExpression,
+    );
     const results = warnings.map((issue) =>
       WorkflowValidationResult.warning(name, `${issue.path}: ${issue.message}`)
     );

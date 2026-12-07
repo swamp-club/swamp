@@ -30,6 +30,7 @@ import { DefinitionSchema } from "../definitions/definition.ts";
 import type { DefinitionRepository } from "../definitions/repositories.ts";
 import type { DataQueryService } from "../data/data_query_service.ts";
 import {
+  containsExpression,
   dataAccessorAlternation,
   extractExpressions,
   stripExpressionFields,
@@ -641,7 +642,7 @@ export class DefaultModelValidationService implements ModelValidationService {
     validations.push(this.validateTags(definition, modelDef));
 
     const inputIssues = options?.checkInputSchema && definition.inputs
-      ? inputSchemaIssues(definition.inputs)
+      ? inputSchemaIssues(definition.inputs, containsExpression)
       : undefined;
     if (inputIssues) {
       validations.push(Promise.resolve(

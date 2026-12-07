@@ -606,6 +606,8 @@ and `exclusiveMaximum`; a value that breaks one is refused before any step runs.
   `integer`). The child's `required` list is not checked there.
 - A `number` input, or one with a numeric bound, refuses `NaN` and the
   infinities (YAML `.nan`, `.inf`).
+- A default written as an expression (`default: "${{ env.BRANCH }}"`) is not
+  checked as its text; the keywords apply to values a caller supplies.
 
 ```yaml
 inputs:

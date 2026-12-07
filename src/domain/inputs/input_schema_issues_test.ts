@@ -20,6 +20,10 @@
 import { assertEquals } from "@std/assert";
 import { inputSchemaIssues } from "./input_schema_issues.ts";
 import type { InputsSchema } from "../definitions/definition.ts";
+import { containsExpression } from "../expressions/expression_parser.ts";
+
+const issuesOf = (schema: InputsSchema) =>
+  inputSchemaIssues(schema, containsExpression);
 
 function paths(issues: { path: string }[]): string[] {
   return issues.map((issue) => issue.path);
@@ -45,11 +49,11 @@ Deno.test("inputSchemaIssues: a schema using only enforced keywords and annotati
     },
     required: ["sha"],
   };
-  assertEquals(inputSchemaIssues(schema), { errors: [], warnings: [] });
+  assertEquals(issuesOf(schema), { errors: [], warnings: [] });
 });
 
 Deno.test("inputSchemaIssues: a pattern that does not compile or is not a string is an error", () => {
-  const { errors } = inputSchemaIssues({
+  const { errors } = issuesOf({
     properties: {
       a: { type: "string", pattern: "([a-z]" },
       b: { type: "string", pattern: 5 },
@@ -66,7 +70,7 @@ Deno.test("inputSchemaIssues: a pattern that does not compile or is not a string
 });
 
 Deno.test("inputSchemaIssues: a malformed length or numeric bound is an error", () => {
-  const { errors } = inputSchemaIssues({
+  const { errors } = issuesOf({
     properties: {
       a: { type: "string", minLength: -1, maxLength: 1.5 },
       b: { type: "number", minimum: "0", exclusiveMinimum: "1" },
@@ -81,7 +85,7 @@ Deno.test("inputSchemaIssues: a malformed length or numeric bound is an error", 
 });
 
 Deno.test("inputSchemaIssues: accepts the draft-4 boolean exclusive bounds, and warns when there is no bound to apply them to", () => {
-  const { errors, warnings } = inputSchemaIssues({
+  const { errors, warnings } = issuesOf({
     properties: {
       a: { type: "number", minimum: 0, exclusiveMinimum: true },
       b: { type: "number", exclusiveMaximum: true },
@@ -95,7 +99,7 @@ Deno.test("inputSchemaIssues: accepts the draft-4 boolean exclusive bounds, and 
 });
 
 Deno.test("inputSchemaIssues: a default its own property refuses is an error", () => {
-  const { errors } = inputSchemaIssues({
+  const { errors } = issuesOf({
     properties: {
       branch: { type: "string", pattern: "^[a-z]+$", default: "Main" },
       fine: { type: "string", pattern: "^[a-z]+$", default: "main" },
@@ -109,14 +113,14 @@ Deno.test("inputSchemaIssues: a default its own property refuses is an error", (
 });
 
 Deno.test("inputSchemaIssues: a malformed keyword is reported once, not again through the default", () => {
-  const { errors } = inputSchemaIssues({
+  const { errors } = issuesOf({
     properties: { a: { type: "string", pattern: "(", default: "x" } },
   });
   assertEquals(paths(errors), ["inputs.a.pattern"]);
 });
 
 Deno.test("inputSchemaIssues: an unenforced validation keyword is a warning", () => {
-  const { errors, warnings } = inputSchemaIssues({
+  const { errors, warnings } = issuesOf({
     properties: {
       email: { type: "string", format: "email" },
       choice: { oneOf: [{ type: "string" }, { type: "number" }] },
@@ -136,7 +140,7 @@ Deno.test("inputSchemaIssues: an unenforced validation keyword is a warning", ()
 });
 
 Deno.test("inputSchemaIssues: string and numeric keywords on an untyped property warn", () => {
-  const { warnings } = inputSchemaIssues({
+  const { warnings } = issuesOf({
     properties: { branch: { pattern: "^[a-z]+$" }, n: { maximum: 3 } },
   });
   assertEquals(warnings, [
@@ -154,7 +158,7 @@ Deno.test("inputSchemaIssues: string and numeric keywords on an untyped property
 });
 
 Deno.test("inputSchemaIssues: a keyword beside a type it never applies to warns", () => {
-  const { warnings } = inputSchemaIssues({
+  const { warnings } = issuesOf({
     properties: {
       n: { type: "number", pattern: "^1" },
       s: { type: "string", items: { type: "string" } },
@@ -174,7 +178,7 @@ Deno.test("inputSchemaIssues: a keyword beside a type it never applies to warns"
 });
 
 Deno.test("inputSchemaIssues: walks nested properties, items and additionalProperties", () => {
-  const { errors, warnings } = inputSchemaIssues({
+  const { errors, warnings } = issuesOf({
     properties: {
       target: {
         type: "object",
@@ -194,8 +198,24 @@ Deno.test("inputSchemaIssues: walks nested properties, items and additionalPrope
 });
 
 Deno.test("inputSchemaIssues: reads the flat form, a bare map of properties", () => {
-  const { errors } = inputSchemaIssues({
+  const { errors } = issuesOf({
     sha: { type: "string", pattern: "(" },
   } as InputsSchema);
   assertEquals(paths(errors), ["inputs.sha.pattern"]);
+});
+
+Deno.test("inputSchemaIssues: a default written as an expression is not checked as its text", () => {
+  assertEquals(
+    issuesOf({
+      properties: {
+        branch: {
+          type: "string",
+          pattern: "^[a-z]+$",
+          maxLength: 8,
+          default: "${{ env.BRANCH }}",
+        },
+      },
+    }).errors,
+    [],
+  );
 });

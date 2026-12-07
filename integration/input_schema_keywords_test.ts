@@ -370,3 +370,95 @@ Deno.test("input schema keywords: a workflow input sharing a name with a behavio
     assertEquals(executions, ["fixed"]);
   });
 });
+
+const AUTHORED_DEFAULT: InputsSchema = {
+  properties: {
+    branch: {
+      type: "string",
+      pattern: "^[a-z]+$",
+      maxLength: 8,
+      default: "${{ 'main' }}",
+    },
+  },
+};
+
+function defaultedWorkflow(name: string): Workflow {
+  return Workflow.create({
+    name,
+    inputs: AUTHORED_DEFAULT,
+    jobs: [Job.create({
+      name: "main",
+      steps: [Step.create({
+        name: "record",
+        task: StepTask.model("plain", "run", {
+          value: "${{ inputs.branch }}",
+        }),
+      })],
+    })],
+  });
+}
+
+Deno.test("input schema keywords: an expression default is resolved before its pattern applies, at workflow run and a nested handoff", async () => {
+  await withRepo(async (dir, repo, executions) => {
+    const deps = await createWorkflowRunDeps(dir, repo, {
+      type: "filesystem",
+      path: join(dir, ".swamp"),
+    });
+    const child = defaultedWorkflow(`child-${crypto.randomUUID()}`);
+    await repo.workflowRepo.save(child);
+    const direct = await collect(
+      workflowRun(createLibSwampContext(), deps, {
+        workflowIdOrName: child.name,
+      }),
+    );
+    assertEquals(direct.at(-1)?.kind, "completed", JSON.stringify(direct));
+    assertEquals(executions, ["main"]);
+
+    const parent = Workflow.create({
+      name: `parent-${crypto.randomUUID()}`,
+      jobs: [Job.create({
+        name: "main",
+        steps: [Step.create({
+          name: "call-child",
+          task: StepTask.workflow(child.name, {}),
+        })],
+      })],
+    });
+    await repo.workflowRepo.save(parent);
+    const nested = await collect(
+      workflowRun(createLibSwampContext(), deps, {
+        workflowIdOrName: parent.name,
+      }),
+    );
+    assertEquals(nested.at(-1)?.kind, "completed", JSON.stringify(nested));
+    assertEquals(executions, ["main", "main"]);
+  });
+});
+
+Deno.test("input schema keywords: an expression default is not refused as its text at behavior run", async () => {
+  await withRepo(async (dir, repo, executions) => {
+    const type = (await repo.definitionRepo.findByNameGlobal("plain"))!.type;
+    await repo.definitionRepo.save(
+      type,
+      Definition.create({
+        name: "defaulted",
+        type: type.normalized,
+        inputs: AUTHORED_DEFAULT,
+        methods: { run: { arguments: { value: "${{ inputs.branch }}" } } },
+      }),
+    );
+    const deps = await createModelMethodRunDeps(dir, repo, {
+      directExecution: true,
+    });
+    const events = await collect(
+      modelMethodRun(createLibSwampContext(), deps, {
+        modelIdOrName: "defaulted",
+        methodName: "run",
+        inputs: {},
+        lastEvaluated: false,
+      }),
+    );
+    assertEquals(events.at(-1)?.kind, "completed", JSON.stringify(events));
+    assertEquals(executions.length, 1);
+  });
+});

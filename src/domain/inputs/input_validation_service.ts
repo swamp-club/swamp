@@ -191,6 +191,23 @@ export class InputValidationService {
     return result;
   }
 
+  /** applyDefaults for a check: a default's expression is resolved later */
+  defaultsForCheck(
+    inputs: Record<string, unknown>,
+    schema: InputsSchema,
+    holdsExpression: (text: string) => boolean,
+  ): Record<string, unknown> {
+    const properties = schema.properties ?? schema;
+    const result = { ...inputs };
+    for (const [key, propSchema] of Object.entries(properties)) {
+      const prop = propSchema as JsonSchemaProperty;
+      if (prop.default !== undefined && !(key in result)) {
+        result[key] = authoredTextForCheck(prop.default, holdsExpression);
+      }
+    }
+    return result;
+  }
+
   private validateProperty(
     path: string,
     value: unknown,
@@ -563,6 +580,28 @@ export const UNRESOLVED_INPUT: unique symbol = Symbol("unresolved input");
 
 /** stands in for supplied data joined to text resolved after the check */
 export const MIXED_INPUT: unique symbol = Symbol("mixed input");
+
+/** an author's value with each string holding an expression as a stand-in */
+export function authoredTextForCheck(
+  value: unknown,
+  holdsExpression: (text: string) => boolean,
+): unknown {
+  if (typeof value === "string") {
+    return holdsExpression(value) ? UNRESOLVED_INPUT : value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => authoredTextForCheck(item, holdsExpression));
+  }
+  if (typeof value === "object" && value !== null) {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [
+        key,
+        authoredTextForCheck(item, holdsExpression),
+      ]),
+    );
+  }
+  return value;
+}
 
 function mixedInputError(path: string): InputValidationError {
   return {

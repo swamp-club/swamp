@@ -22,6 +22,7 @@ import type {
   JsonSchemaProperty,
 } from "../definitions/definition.ts";
 import {
+  authoredTextForCheck,
   InputValidationService,
   keywordValueProblem,
   NUMBER_KEYWORDS,
@@ -77,19 +78,23 @@ const CONTAINER_KEYWORDS: ReadonlyMap<string, string> = new Map([
   ["additionalProperties", "object"],
 ]);
 
-export function inputSchemaIssues(schema: InputsSchema): InputSchemaIssues {
+export function inputSchemaIssues(
+  schema: InputsSchema,
+  holdsExpression: (text: string) => boolean,
+): InputSchemaIssues {
   const issues: InputSchemaIssues = { errors: [], warnings: [] };
   const properties = isPlainObject(schema.properties)
     ? schema.properties
     : schema;
   for (const [name, property] of Object.entries(properties)) {
-    collectIssues(property, `inputs.${name}`, issues);
+    collectIssues(property, `inputs.${name}`, issues, holdsExpression);
   }
   if (isPlainObject(schema.properties)) {
     collectIssues(
       schema.additionalProperties,
       "inputs.additionalProperties",
       issues,
+      holdsExpression,
     );
   }
   return issues;
@@ -99,6 +104,7 @@ function collectIssues(
   node: unknown,
   path: string,
   issues: InputSchemaIssues,
+  holdsExpression: (text: string) => boolean,
 ): void {
   if (!isPlainObject(node)) return;
   const property = node as JsonSchemaProperty;
@@ -171,7 +177,7 @@ function collectIssues(
   if (!malformed && property.default !== undefined) {
     const errors = new InputValidationService().validateValue(
       "default",
-      property.default,
+      authoredTextForCheck(property.default, holdsExpression),
       property,
     );
     if (errors.length > 0) {
@@ -186,14 +192,20 @@ function collectIssues(
 
   if (isPlainObject(property.properties)) {
     for (const [name, child] of Object.entries(property.properties)) {
-      collectIssues(child, `${path}.properties.${name}`, issues);
+      collectIssues(
+        child,
+        `${path}.properties.${name}`,
+        issues,
+        holdsExpression,
+      );
     }
   }
-  collectIssues(property.items, `${path}.items`, issues);
+  collectIssues(property.items, `${path}.items`, issues, holdsExpression);
   collectIssues(
     property.additionalProperties,
     `${path}.additionalProperties`,
     issues,
+    holdsExpression,
   );
 }
 

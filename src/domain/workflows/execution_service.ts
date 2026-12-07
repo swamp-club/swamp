@@ -356,6 +356,7 @@ import {
   replayInputs,
 } from "./persisted_workflow.ts";
 import {
+  containsExpression,
   extractCelExpression,
   extractExpressions,
   replaceExpressions,
@@ -8589,7 +8590,11 @@ export class WorkflowExecutionService {
         : [];
       if (supplied && mismatches.length === 0) {
         const settled = inputsForCheck(
-          validationService.applyDefaults(supplied, childWorkflow.inputs),
+          validationService.defaultsForCheck(
+            supplied,
+            childWorkflow.inputs,
+            containsExpression,
+          ),
           inputsProvenance,
           inheritedExpressions,
         );

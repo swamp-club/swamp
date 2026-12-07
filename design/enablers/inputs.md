@@ -175,6 +175,10 @@ string fails a `number` or `integer` type (`3.9` passes `number` but not
 `integer`), so the value checked is the value delivered. Top-level runs still
 use the looser coercion, which truncates a fractional value for an `integer`.
 
+A default written as an expression is resolved later, so every check (a run,
+a nested handoff, and `validate`'s default check) skips each of its strings that
+holds an expression.
+
 A `number` input, or one with a numeric bound, refuses `NaN` and the
 infinities, which no bound comparison would catch (YAML `.nan` and `.inf` parse
 to them).
