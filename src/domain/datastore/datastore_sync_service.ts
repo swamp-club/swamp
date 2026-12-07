@@ -257,12 +257,7 @@ export interface RemoteObjectState {
   readonly size: number;
   /** the listing's raw ETag or generation, compared only as a raw string */
   readonly version: string;
-  /**
-   * a digest candidate, offered only as exactly 32 lowercase hex: equality
-   * with the MD5 of local bytes proves them, and anything else means fetch.
-   * This holds for S3-compatible stores whose ETags are not MD5s: such a
-   * value can only match by collision
-   */
+  /** 32 lowercase hex or absent; proves local bytes only by equality, so a non-MD5 ETag just fetches */
   readonly md5?: string;
 }
 
@@ -290,7 +285,7 @@ export const MIGRATION_READ_MEMBERS = [
   "controlPlaneStore",
 ] as const;
 
-/** the members a sync service lacks for a migration from its cache; empty when it has them all */
+/** empty when the service has them all */
 export function missingMigrationReadMembers(
   service: DatastoreSyncService,
 ): string[] {
