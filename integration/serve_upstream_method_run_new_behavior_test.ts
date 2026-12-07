@@ -215,7 +215,6 @@ Deno.test({
         ]),
         undefined,
       );
-      // its data lands under the definition the other member saved, leased
       const landed = await dataCommitsOf(serve, id);
       assertEquals(landed.length, 1, JSON.stringify(await serve.log()));
       assert(landed[0].leaseFence !== undefined, JSON.stringify(landed[0]));
