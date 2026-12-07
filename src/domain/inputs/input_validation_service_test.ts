@@ -1104,6 +1104,13 @@ Deno.test("InputValidationService.validate lets stand-ins pass an enclosing cont
       .map((e) => e.path),
     ["fixed"],
   );
+  assertEquals(
+    validationService.validate({ names: ["a", MIXED_INPUT] }, schema).errors
+      .map((e) => e.message),
+    [
+      "names cannot be checked here: it joins supplied data with text that is resolved later",
+    ],
+  );
 });
 
 Deno.test("InputValidationService.validate refuses a mixed value for a non-string type or a numeric bound", () => {

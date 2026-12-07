@@ -161,8 +161,9 @@ vault secret, is resolved later and skipped, including by an enclosing
 `uniqueItems`, `enum` or `const`; its siblings are still checked. A string that
 joins supplied data to such text cannot be checked before it resolves, so it
 fails any non-string `type`, string or numeric keyword, `enum` or `const` on its
-property or an enclosing one, and passes only a bare `string`. Authored expression text that arrived inside data is checked
-as text. The `behavior validate` authoring check (`Input schema`) does not gate a
+property, and an enclosing `uniqueItems`, `enum` or `const`; it passes only a
+bare `string`. Authored expression text that arrived inside data is checked as
+text. The `behavior validate` authoring check (`Input schema`) does not gate a
 step or a run.
 
 Both handoffs deliver the values as given, so a string is coerced for the check

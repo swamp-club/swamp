@@ -870,7 +870,8 @@ function abortReason(signal: AbortSignal): string {
 }
 
 // per leaf: one resolved later (authored text, a secret, an opaque object)
-// becomes a stand-in, and data joined to such text a mixed one that fails closed
+// becomes a stand-in; data joined to such text becomes a mixed one, refused
+// wherever a value constraint applies
 function inputsForCheck(
   inputs: Record<string, unknown>,
   provenance: ProvenanceMap,

@@ -230,7 +230,9 @@ export class InputValidationService {
       }
     }
 
-    const standIn = standInWithin(value);
+    const standIn = schema.enum !== undefined || schema.const !== undefined
+      ? standInWithin(value)
+      : undefined;
     if (
       standIn === MIXED_INPUT &&
       (schema.enum !== undefined || schema.const !== undefined)
@@ -457,9 +459,12 @@ export class InputValidationService {
 
     const uniqueItems = schema.uniqueItems as boolean | undefined;
     if (uniqueItems) {
-      const known = value.filter((v) => standInWithin(v) === undefined);
+      const standIns = value.map(standInWithin);
+      const known = value.filter((_, i) => standIns[i] === undefined);
       const unique = new Set(known.map((v) => JSON.stringify(v)));
-      if (unique.size !== known.length) {
+      if (standIns.includes(MIXED_INPUT)) {
+        errors.push(mixedInputError(path));
+      } else if (unique.size !== known.length) {
         errors.push({
           path,
           message: `${path} must have unique items`,
@@ -567,8 +572,8 @@ function mixedInputError(path: string): InputValidationError {
   };
 }
 
-// a container's own comparisons cannot see a stand-in's final value: a mixed
-// one is refused by them, an unresolved one skips them
+// enum, const and uniqueItems cannot see a stand-in's final value: a mixed one
+// is refused by them, an unresolved one skips them
 function standInWithin(
   value: unknown,
 ): typeof MIXED_INPUT | typeof UNRESOLVED_INPUT | undefined {
