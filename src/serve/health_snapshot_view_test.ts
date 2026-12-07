@@ -60,6 +60,7 @@ function snapshot(): HealthSnapshot {
         runId: "r3",
         kind: "method-run",
         resourceName: "echo-model",
+        methodName: "echo",
         durationMs: 5,
         principalId: "user:carol",
       },
@@ -229,6 +230,7 @@ Deno.test("healthSnapshotFor: keeps what the reader may read, without run princi
     view.activeRuns.map((run) => [run.runId, run.principalId]),
     [["r1", null], ["r3", null]],
   );
+  assertEquals(view.activeRuns[1].methodName, "echo");
   assertEquals(
     view.scheduling.schedules.map((s) => s.workflowName),
     ["nightly"],

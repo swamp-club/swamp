@@ -768,8 +768,7 @@ A caller acting through an integration or a delegation is held to its ceiling,
 which can name a workspace for `read` only: it may get a workspace its ceiling
 and grants reach, and its `list` names only those, but it never creates,
 suspends, resumes or deletes one, as a ceiling never carries `write` or `admin`.
-swamp-club refuses a workspace entry in a consented ceiling until
-swamp-club#4879 lands, so until then no delegation carries one.
+A consented ceiling can carry a workspace entry, which allows only `read`.
 `swamp access can-i` answers for the kind as the requests do, except that it
 lists grants and so shows nothing for a root admin's fallback. A token-mode
 root creates as an `oauth` one does, and its creator reaches the new workspace

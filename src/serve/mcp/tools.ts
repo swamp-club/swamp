@@ -573,7 +573,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
         const results = Array.isArray(data.results) ? data.results : [];
         return ok(cappedList("results", results, {
           limited: data.limited === true,
-        }));
+        }, DATA_SEARCH_HINT));
       }),
   },
   {
@@ -836,7 +836,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
         const reply = await deps.dispatch(caller, "model.output.get", {
           outputIdOrModelName: String(byRun ? args.runId : args.behavior),
         });
-        if (reply.ok) return ok(dataOf(reply.payload));
+        if (reply.ok) return ok(withoutStack(dataOf(reply.payload)));
         if (!byRun) {
           return HIDDEN_DATA_CODES.has(reply.code)
             ? toolError(HIDDEN_LATEST_RUN_TEXT)
@@ -1036,6 +1036,7 @@ function cappedList(
   name: string,
   entries: readonly unknown[],
   rest: Record<string, unknown>,
+  hint: string,
 ): Record<string, unknown> {
   const kept: unknown[] = [];
   let bytes = jsonBytes(rest);
@@ -1048,8 +1049,7 @@ function cappedList(
         ...rest,
         truncated: true,
         kept: kept.length,
-        hint:
-          "The reply was cut to fit; narrow it with select, a tighter predicate or a smaller limit.",
+        hint,
       };
     }
     bytes += size;
@@ -1057,6 +1057,11 @@ function cappedList(
   }
   return { [name]: kept, ...rest, truncated: false };
 }
+
+const DATA_QUERY_HINT =
+  "The reply was cut to fit; narrow it with select, a tighter predicate or a smaller limit.";
+const DATA_SEARCH_HINT =
+  "The reply was cut to fit; narrow it with a tighter query, behavior, workflow, type, tags or since, or a smaller limit.";
 
 function oversizedEntry(entry: unknown): unknown {
   if (!isRecord(entry)) {
@@ -1084,10 +1089,24 @@ function queryResult(data: Record<string, unknown>): Record<string, unknown> {
       : Array.isArray(projected.rows)
       ? projected.rows
       : [];
-    return cappedList("values", values, rest);
+    return cappedList("values", values, rest, DATA_QUERY_HINT);
   }
   const results = Array.isArray(data.results) ? data.results : [];
-  return cappedList("results", results.map(withoutServerPath), rest);
+  return cappedList(
+    "results",
+    results.map(withoutServerPath),
+    rest,
+    DATA_QUERY_HINT,
+  );
+}
+
+// a stack names files inside serve's own binary; the message is what an app needs
+function withoutStack(
+  output: Record<string, unknown>,
+): Record<string, unknown> {
+  if (!isRecord(output.error) || !("stack" in output.error)) return output;
+  const { stack: _stack, ...error } = output.error;
+  return { ...output, error };
 }
 
 function withoutServerPath(record: unknown): unknown {
@@ -1183,6 +1202,8 @@ async function activeMethodRun(
   return {
     id: run.runId,
     modelName: run.resourceName,
+    ...(typeof run.methodName === "string" &&
+      { methodName: run.methodName }),
     status: "running",
   };
 }

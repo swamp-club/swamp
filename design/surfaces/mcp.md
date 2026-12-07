@@ -223,9 +223,12 @@ accepts the run (`run.accepted`) with the run id and leaves the run going, as
 `workflow_run` does. Serve gives the run's output the same id, so
 `behavior_run_get` reads the result by the id `behavior_run` answered. An output
 is written when the run ends; until then `behavior_run_get` answers `running`
-from this node's active runs, narrowed to what the caller may read, so on a
-follower a run the leader holds reads as not found until its output arrives.
+with the behavior and method from this node's active runs, narrowed to what the
+caller may read, so on a follower a run the leader holds reads as not found
+until its output arrives.
 A run that fails before its output exists cannot be read back once it ends.
+A failed run's reply keeps its error message and drops the stack, which names
+files inside serve's own binary.
 `behavior_run` has no idempotency key: a retry starts another run, so its
 `still_working` text points at the behavior's latest run first. Read by
 behavior, `behavior_run_get` answers the newest run of that behavior still going
