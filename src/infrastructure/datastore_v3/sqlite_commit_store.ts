@@ -593,6 +593,13 @@ export const BASE_FILES_OWNER_INDEX = `
     ON base_files (owner, namespace, record_key);
 `;
 
+/** a namespace whose last batch read serve refused; outside the migrations, so no schema bump */
+const FOLLOW_BATCH_REFUSED = `
+  CREATE TABLE IF NOT EXISTS follow_batch_refused (
+    namespace TEXT PRIMARY KEY
+  ) STRICT, WITHOUT ROWID;
+`;
+
 /** The owner row of `db` (swamp-club#4063), undefined when it holds none. */
 function readOwner(db: DatabaseSync): DatastoreOwner | undefined {
   const row = db.prepare(
@@ -4109,6 +4116,28 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     });
   }
 
+  /** whether serve refused this copy's last batch read of its bases */
+  batchReadRefused(namespace: string): Promise<boolean> {
+    if (this.#closed) return Promise.reject(closedError());
+    return Promise.resolve(
+      this.#db.prepare(
+        "SELECT 1 AS refused FROM follow_batch_refused WHERE namespace = ?",
+      ).get(namespace) !== undefined,
+    );
+  }
+
+  setBatchReadRefused(namespace: string, refused: boolean): Promise<void> {
+    if (this.#closed) return Promise.reject(closedError());
+    return this.#enqueue(() => {
+      this.#db.prepare(
+        refused
+          ? "INSERT OR REPLACE INTO follow_batch_refused (namespace) VALUES (?)"
+          : "DELETE FROM follow_batch_refused WHERE namespace = ?",
+      ).run(namespace);
+      return Promise.resolve();
+    });
+  }
+
   /**
    * One partition's base, or its difference since `since`: "gone" when
    * `since` is below the partition's horizon, "too-large" past `limit` rows.
@@ -5095,6 +5124,7 @@ export function openCommitsDatabase(
     if (options.replicated === true) db.exec("PRAGMA wal_autocheckpoint=0");
     migrate(db);
     db.exec(RUN_TAIL_INDEX);
+    db.exec(FOLLOW_BATCH_REFUSED);
     return connection;
   } catch (error) {
     connection.close();

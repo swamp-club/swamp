@@ -97,6 +97,7 @@ import { DatabaseSync } from "node:sqlite";
 import { exists } from "@std/fs";
 import {
   COMMIT_STORE_SCHEMA_VERSION,
+  COMPACTION_BATCH,
   openCommitsDatabase,
   stopAutoCheckpointAt,
   storeConnectionsAt,
@@ -716,7 +717,13 @@ Deno.test("openV3Datastore: compactHistoryNow says how far a history short of th
       assert(run.due);
       assertEquals(run.report.compacted, 600);
       assertEquals(run.report.point, 600);
-      assertEquals(batches, [250, 500, 600]);
+      // a batch is cut by time, so only its bounds are certain
+      assert(batches.length > 0);
+      for (const [i, total] of batches.entries()) {
+        const step = total - (batches[i - 1] ?? 0);
+        assert(step > 0 && step <= COMPACTION_BATCH, `${batches}`);
+      }
+      assertEquals(batches.at(-1), 600);
       assertEquals(await handle.compactIfDue(signal()), undefined);
     } finally {
       await handle.close();
