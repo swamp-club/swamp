@@ -481,3 +481,70 @@ Deno.test("effectiveTokenState: live states past expiry display as expired", () 
   assertEquals(effectiveTokenState("revoked", past, NOW), "revoked");
   assertEquals(effectiveTokenState("expired", future, NOW), "expired");
 });
+
+function workerRecord(
+  modelId: string,
+  overrides?: Record<string, unknown>,
+): DataRecord {
+  return {
+    ...makeRecord(
+      `worker-pool`,
+      "state-main",
+      workerAttributes("pool", overrides),
+    ),
+    id: `${modelId}-state-main`,
+    modelId,
+    modelType: "swamp/worker",
+  };
+}
+
+async function listedWorkers(deps: WorkerListDeps) {
+  const events = await collect<WorkerListEvent>(
+    workerList(createLibSwampContext(), deps, { includeDisconnected: true }),
+  );
+  const completed = events.find((e) => e.kind === "completed");
+  if (completed?.kind !== "completed") throw new Error("no completed event");
+  return completed.data.workers;
+}
+
+Deno.test("workerList: a record under another id than the definition holding its name is left out", async () => {
+  const looked: string[] = [];
+  const workers = await listedWorkers({
+    ...makeDeps([
+      workerRecord("def-peer", { instanceUuid: "gone" }),
+      workerRecord("def-named", { instanceUuid: "live" }),
+    ]),
+    namedDefinitionId: (definitionName) => {
+      looked.push(definitionName);
+      return Promise.resolve("def-named");
+    },
+  });
+  assertEquals(workers.map((w) => w.instanceUuid), ["live"]);
+  assertEquals(looked, ["worker-pool"]);
+});
+
+Deno.test("workerList: a record whose name no definition holds is still listed", async () => {
+  const workers = await listedWorkers({
+    ...makeDeps([workerRecord("def-gone")]),
+    namedDefinitionId: () => Promise.resolve(null),
+  });
+  assertEquals(workers.length, 1);
+});
+
+Deno.test("workerList: without a definition lookup every record is listed", async () => {
+  const workers = await listedWorkers(
+    makeDeps([
+      workerRecord("def-peer", { instanceUuid: "gone" }),
+      workerRecord("def-named", { instanceUuid: "live" }),
+    ]),
+  );
+  assertEquals(workers.length, 2);
+});
+
+Deno.test("workerList: a failed definition lookup lists the record", async () => {
+  const workers = await listedWorkers({
+    ...makeDeps([workerRecord("def-peer")]),
+    namedDefinitionId: () => Promise.reject(new Error("unreadable definition")),
+  });
+  assertEquals(workers.length, 1);
+});

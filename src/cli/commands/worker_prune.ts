@@ -206,6 +206,7 @@ export const workerPruneCommand = withRemoteOptions(
           status: s.status,
           tokenName: s.tokenName,
           disconnectedAt: s.disconnectedAt,
+          lastSeenAt: s.lastSeenAt,
         }];
       });
     },

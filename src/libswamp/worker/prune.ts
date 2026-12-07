@@ -39,6 +39,7 @@ export interface PrunableWorker {
   readonly status: string;
   readonly tokenName: string;
   readonly disconnectedAt: string | undefined;
+  readonly lastSeenAt?: string;
 }
 
 export interface PrunableToken {
@@ -114,22 +115,70 @@ export interface WorkerPruneDeps {
   now?: () => number;
 }
 
+type PruneSkipReason =
+  | "live"
+  | "not_disconnected"
+  | "no_disconnect_time"
+  | "within_grace"
+  | "no_last_seen"
+  | "named_unrecorded";
+
 function pruneSkipReason(
   worker: PrunableWorker,
   gracePeriodMs: number,
   nowMs: number,
   isLive: ((name: string) => boolean) | undefined,
-):
-  | "live"
-  | "not_disconnected"
-  | "no_disconnect_time"
-  | "within_grace"
-  | undefined {
+): PruneSkipReason | undefined {
   if (isLive?.(worker.name) === true) return "live";
   if (worker.status !== "disconnected") return "not_disconnected";
   if (!worker.disconnectedAt) return "no_disconnect_time";
   const disconnectedMs = Date.parse(worker.disconnectedAt);
   return (nowMs - disconnectedMs) >= gracePeriodMs ? undefined : "within_grace";
+}
+
+// a peer's orphan is never written again, so it goes once unseen for the grace
+// period whatever it says, but only while the named definition holds a record
+// of the name, so a live worker is never left without one
+async function eligibility(
+  deps: WorkerPruneDeps,
+  worker: PrunableWorker,
+  recordedDefinitionIds: ReadonlySet<string>,
+  gracePeriodMs: number,
+  nowMs: number,
+): Promise<{ reason: PruneSkipReason | undefined; peer: boolean }> {
+  let named: string | null | undefined;
+  if (deps.findDefinitionId && deps.deleteOrphanRecord) {
+    // a failed lookup leaves the record to the ordinary rules
+    named = await deps.findDefinitionId(worker.definitionName).catch(() =>
+      undefined
+    );
+  }
+  const ordinary = pruneSkipReason(
+    worker,
+    gracePeriodMs,
+    nowMs,
+    deps.isLive?.bind(deps),
+  );
+  if (
+    ordinary === undefined || named === undefined || named === null ||
+    named === worker.definitionId
+  ) {
+    return { reason: ordinary, peer: false };
+  }
+  if (!recordedDefinitionIds.has(named)) {
+    return { reason: "named_unrecorded", peer: true };
+  }
+  let seenMs: number | undefined;
+  for (const at of [worker.lastSeenAt, worker.disconnectedAt]) {
+    if (at === undefined) continue;
+    const ms = Date.parse(at);
+    if (seenMs === undefined || ms > seenMs) seenMs = ms;
+  }
+  if (seenMs === undefined) return { reason: "no_last_seen", peer: true };
+  return {
+    reason: nowMs - seenMs >= gracePeriodMs ? undefined : "within_grace",
+    peer: true,
+  };
 }
 
 export async function* workerPrune(
@@ -187,21 +236,29 @@ async function* pruneStages(
     return;
   }
 
+  // a record let through only as a peer's orphan may be deleted only as one
+  const eligibleAsPeer = new Set<PrunableWorker>();
   const prunable = await observeDiagnosticPhase(
     "eligibility",
     {},
-    ({ tally }) => {
+    async ({ tally }) => {
       tally.add("considered", allWorkers.length);
-      return Promise.resolve(allWorkers.filter((w) => {
-        const reason = pruneSkipReason(
+      const eligible: PrunableWorker[] = [];
+      const recorded = new Set(allWorkers.map((w) => w.definitionId));
+      for (const w of allWorkers) {
+        const { reason, peer } = await eligibility(
+          deps,
           w,
+          recorded,
           input.gracePeriodMs,
           nowMs,
-          deps.isLive?.bind(deps),
         );
         tally.add(reason ? `skipped_${reason}` : "eligible");
-        return reason === undefined;
-      }));
+        if (reason !== undefined) continue;
+        eligible.push(w);
+        if (peer) eligibleAsPeer.add(w);
+      }
+      return eligible;
     },
   );
 
@@ -229,7 +286,7 @@ async function* pruneStages(
       "swamp.diagnostic.sequential": true,
       "swamp.diagnostic.batch_size": prunable.length,
     },
-    (phase) => deleteWorkers(deps, prunable, phase),
+    (phase) => deleteWorkers(deps, prunable, eligibleAsPeer, phase),
   );
 
   const cleanup = yield* withGeneratorDiagnosticPhase(
@@ -269,6 +326,7 @@ function recordPass(
 async function* deleteWorkers(
   deps: WorkerPruneDeps,
   prunable: PrunableWorker[],
+  eligibleAsPeer: ReadonlySet<PrunableWorker>,
   phase: DiagnosticPhaseHandle,
 ): AsyncGenerator<
   WorkerPruneEvent,
@@ -279,10 +337,22 @@ async function* deleteWorkers(
   const affectedTokens = new Set<string>();
 
   for (const worker of prunable) {
+    let orphan: "none" | "peer" | "unnamed" | undefined;
+    let lookupError: unknown;
+    try {
+      orphan = await orphanRecord(deps, worker);
+    } catch (error) {
+      lookupError = error;
+    }
+    // the name moved since eligibility, so the ordinary rules never ran on it
+    if (eligibleAsPeer.has(worker) && orphan !== "peer") {
+      phase.tally.add("skipped_no_longer_peer");
+      continue;
+    }
     yield { kind: "deleting_worker" as const, name: worker.name };
     phase.tally.add("attempted");
     try {
-      const orphan = await orphanRecord(deps, worker);
+      if (orphan === undefined) throw lookupError;
       if (orphan !== "none") {
         await deps.deleteOrphanRecord!(worker.definitionId);
         workersDeleted++;
