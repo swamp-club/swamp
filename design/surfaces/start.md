@@ -1,6 +1,6 @@
 ---
 audience: maintainer
-last-verified: 2026-10-23 @ 9a065cc6
+last-verified: 2026-12-07 @ 925d4e2f9
 ---
 
 # swamp start
@@ -254,7 +254,7 @@ behavior and a first run.
 | Domain         | `src/domain/start/` — `StartTask`, `StartSession`, harness table, brief, launcher scripts, `TerminalLauncher` and `ProcessLister` ports, terminal order, `AgentSessionFinder` port |
 | Infrastructure | `start_session_file_repository.ts`, `start_server_record.ts`, `process/terminal/terminal_launcher.ts`, `process/terminal/process_list.ts`, `process/agent_sessions/codex_session_finder.ts`, `process/start_instance_probe.ts` |
 | Application    | `src/libswamp/start/start.ts` (exported from `libswamp/mod.ts`)   |
-| Server         | `src/serve/start/start_server.ts`; shares `src/serve/dashboard_assets.ts` and `src/serve/origin.ts` with `swamp serve` |
+| Server         | `src/serve/start/start_server.ts`, `start_behavior_search.ts` (the search reply); shares `src/serve/dashboard_assets.ts` and `src/serve/origin.ts` with `swamp serve` |
 | CLI            | `src/cli/commands/start.ts`, `src/presentation/renderers/start.ts` |
 | Browser        | `packages/dashboard/src/views/start/`, mounted before `SwampProvider` |
 
@@ -327,6 +327,18 @@ behavior and a first run.
   `trustConfirmed`.
 - `GET /start/ping` reports liveness only; it carries no workspace or
   account data.
+- `start.behaviors.search` runs the
+  [cross-workspace search](../enablers/cross-workspace-behavior-search.md)
+  over the user's own registry, with the trust of `swamp behavior search
+  --all-workspaces`: no per-workspace access checks. It reads other
+  workspaces only through the bounded, YAML-only scan, and opens no repo
+  context and loads no extensions. It needs sign-in on every request but runs
+  outside the command queue, so a slow scan never holds up a launch. A newer
+  search on a socket cancels that socket's older one, and closing the socket
+  or shutting down cancels it as well; shutdown waits for it before closing the
+  behavior index. The reply returns definition text unescaped, caps results at
+  500, and carries the total. Rendering it as text is the page's job.
+  `swamp dashboard` never reaches it, since its start socket answers 404.
 - Swamp passes folder trust to a harness only through a documented mechanism
   (Cursor's `--trust`, Codex's `-c projects={"<ws>"={trust_level="trusted"}}`,
   an inline table because Codex splits a `-c` key at every dot, quoted or

@@ -1,7 +1,7 @@
 ---
 audience: maintainer
 enables: [behaviors, serve]
-last-verified: 2026-12-04 @ f274dc0d7
+last-verified: 2026-12-07 @ 925d4e2f9
 ---
 
 # Cross-workspace behavior search
@@ -11,8 +11,10 @@ last-verified: 2026-12-04 @ f274dc0d7
 live scan (`DefinitionScanSource`) with measured limits, the application service,
 the CLI flags, and `BehaviorIndex`, which a cross-workspace search now reads
 through (`IndexedBehaviorSource`). FTS5 narrowing is built but not on the CLI
-path; see [Text matching with FTS5](#text-matching-with-fts5). Phase 3 is not
-started.
+path; see [Text matching with FTS5](#text-matching-with-fts5). Phase 3 is under
+way: the start socket's `start.behaviors.search` request is built
+(swamp-club#5426), and the start page's search view is not
+(swamp-club#5467). Phase 4 is not started.
 
 `swamp behavior search` sees only the repo it runs in. A user with many
 registered workspaces cannot ask which of them already has a behavior for a task
@@ -36,7 +38,7 @@ workspaces, and none of them counts as current. CLI startup leaves the current
 repo alone as well: it sets up no extension loaders and reconciles no extension
 catalog for it. An explicit `--repo-dir` is refused with these flags.
 `SWAMP_REPO_DIR` is ignored rather than refused, because agents and shells
-export it. `--server` is refused with these flags until phase 3. `--all` keeps
+export it. `--server` is refused with these flags until phase 4. `--all` keeps
 its meaning: include internal types.
 
 Log output groups results by workspace. The interactive picker gains a workspace
@@ -511,7 +513,7 @@ returns. That holds only if FTS5's candidates always include every row
 The CLI search does not call `candidatesFor`. Every listed file needs a stat
 against its row whatever the query, since a changed file may now match, so
 narrowing would save only parsing the rows that do not match. The interactive
-picker also always sends an empty query. `candidatesFor` is kept for phase 3's
+picker also always sends an empty query. `candidatesFor` is kept for phase 4's
 host-level search.
 
 Query text never reaches FTS5 as syntax. Each term is bound as a quoted FTS5
@@ -559,8 +561,13 @@ version has rebuilt.
    `matchBehavior`. Measure on a realistic setup, around 20 repos with a few
    hundred definitions each, and set the scan limits from it.
 2. `BehaviorIndex`, with its FTS5 table, behind the same port.
-3. A host-level `behavior.search` for serve, MCP and the start page. It checks
-   each workspace's access rules before returning that workspace's results. This
+3. The start page searches through `start.behaviors.search` on the start
+   socket. It is one user on their own machine searching their own registry,
+   the same trust as `--all-workspaces`, so it checks no per-workspace access
+   rules. Only `swamp start` serves it; see
+   [swamp start](../surfaces/start.md#security).
+4. A host-level `behavior.search` for serve and MCP. It checks each
+   workspace's access rules before returning that workspace's results. This
    needs its own pass with [access control](./access-control.md). This doc does
    not settle it.
 
@@ -652,3 +659,4 @@ adversarial test for an oversized imported repo.
 | Application    | `crossWorkspaceBehaviorSearch` in `src/libswamp/workspace/`                                                                                                                    |
 | CLI            | `src/cli/commands/model_search.ts`, `src/presentation/renderers/model_search.tsx`                                                                                              |
 | Serve          | `handleModelSearch` in `src/serve/handlers/model_handlers.ts`                                                                                                                  |
+| Start page     | `start.behaviors.search` in `src/serve/start/start_server.ts`, its reply in `src/serve/start/start_behavior_search.ts`                                                         |

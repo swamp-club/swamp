@@ -31,6 +31,8 @@ import {
   startListWorkspaces,
   startPrepare,
 } from "../../libswamp/start/start.ts";
+import { createCrossWorkspaceSearchDeps } from "../../libswamp/workspace/cross_workspace_search.ts";
+import { modelRegistry } from "../../domain/models/model.ts";
 import {
   createStartRenderer,
   type PageReach,
@@ -386,6 +388,16 @@ export async function runStart(
     // repo it serves.
     startPage: fixed === null,
     idleStop: fixed === null,
+    ...(fixed === null
+      ? {
+        behaviorSearch: () =>
+          createCrossWorkspaceSearchDeps({
+            configDir: deps.configDir,
+            dataDir: deps.dataDir,
+            isInternalType: (type) => modelRegistry.isInternal(type),
+          }),
+      }
+      : {}),
     port: served.port,
     listenHost,
     trustedHosts,
