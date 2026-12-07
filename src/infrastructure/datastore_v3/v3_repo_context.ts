@@ -553,6 +553,7 @@ export function ensureV3BaseFilesOwnerIndexAt(
 ): Promise<boolean> {
   return ensureV3BaseFilesOwnerIndex(
     v3DatastoreFor(repoDir, config).commitStore,
+    v3CommitsDbPath(config.path, repoDir),
   );
 }
 

@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { basename, dirname, join } from "@std/path";
 import { getSwampLogger } from "../logging/logger.ts";
 import { withSpan } from "../tracing/tracer.ts";
 import {
@@ -34,6 +35,9 @@ self.onmessage = (event) => {
     const db = new DatabaseSync(event.data.path);
     try {
       db.exec("PRAGMA busy_timeout=" + event.data.busyTimeoutMs);
+      // a replicated copy is checkpointed by Litestream alone
+      db.exec("PRAGMA wal_autocheckpoint=0");
+      db.exec("PRAGMA synchronous=FULL");
       db.exec(event.data.sql);
     } finally {
       db.close();
@@ -45,8 +49,15 @@ self.onmessage = (event) => {
 };
 `;
 
-// another process's write in flight is waited out, never failed on
-const BUILD_BUSY_TIMEOUT_MS = 60_000;
+// as every commits.db connection waits on another process's write
+const BUILD_BUSY_TIMEOUT_MS = 5_000;
+/** after a failed build, later commands leave the index alone this long */
+export const FAILED_BUILD_BACKOFF_MS = 60 * 60 * 1000;
+
+/** beside commits.db, as its gate file is: never a database file Litestream ships */
+export function failedBuildMarkerPath(commitsDb: string): string {
+  return join(dirname(commitsDb), `.${basename(commitsDb)}.owner-index-failed`);
+}
 
 /**
  * Builds base_files' owner index on a connection of its own in a Worker: a
@@ -92,8 +103,22 @@ export async function buildBaseFilesOwnerIndexOffThread(
  */
 export async function ensureV3BaseFilesOwnerIndex(
   store: Pick<SqliteCommitStore, "ensureBaseFilesOwnerIndex">,
-  build: (path: string) => Promise<void> = buildBaseFilesOwnerIndexOffThread,
+  commitsDb: string,
+  options: {
+    readonly build?: (path: string) => Promise<void>;
+    readonly now?: () => number;
+  } = {},
 ): Promise<boolean> {
+  const build = options.build ?? buildBaseFilesOwnerIndexOffThread;
+  const now = options.now ?? Date.now;
+  const marker = failedBuildMarkerPath(commitsDb);
+  const failedAt = await Deno.stat(marker).then(
+    (info) => info.mtime?.getTime(),
+    () => undefined,
+  );
+  if (failedAt !== undefined && now() - failedAt < FAILED_BUILD_BACKOFF_MS) {
+    return false;
+  }
   try {
     const built = await withSpan(
       "swamp.datastore.v3.base_files_owner_index",
@@ -105,10 +130,15 @@ export async function ensureV3BaseFilesOwnerIndex(
       },
     );
     if (built) logger.info`Built the datastore's base files owner index`;
+    if (failedAt !== undefined) await Deno.remove(marker).catch(() => {});
     return built;
   } catch (error) {
+    // a build that fails late would cost every command its seconds again
+    await Deno.writeTextFile(marker, "").catch(() => {});
+    const at = new Date(now());
+    await Deno.utime(marker, at, at).catch(() => {});
     logger
-      .warn`Building the datastore's base files owner index failed; base reads walk every file until a later start builds it: ${error}`;
+      .warn`Building the datastore's base files owner index failed; base reads walk every file, and the build is tried again in an hour: ${error}`;
     return false;
   }
 }

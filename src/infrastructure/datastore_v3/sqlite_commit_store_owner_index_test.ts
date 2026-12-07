@@ -33,6 +33,8 @@ import {
 import {
   buildBaseFilesOwnerIndexOffThread,
   ensureV3BaseFilesOwnerIndex,
+  FAILED_BUILD_BACKOFF_MS,
+  failedBuildMarkerPath,
 } from "./base_files_owner_index.ts";
 import {
   type PartitionBaseInstall,
@@ -321,15 +323,14 @@ Deno.test("SqliteCommitStore.ensureBaseFilesOwnerIndex: builds once, on the stor
   });
 });
 
-Deno.test("ensureV3BaseFilesOwnerIndex: a build that fails is left for later, never failing its caller (swamp-club#5460)", async () => {
+Deno.test("ensureV3BaseFilesOwnerIndex: a build that fails is left for an hour, never failing its caller nor retried by every command (swamp-club#5460)", async () => {
   await withDir(async (dir) => {
-    const { serve, copies: [] } = await seeded(dir, 0);
+    const { serve } = await seeded(dir, 0);
     try {
       assertEquals(
-        await ensureV3BaseFilesOwnerIndex(
-          serve,
-          () => Promise.reject(new Error("disk full")),
-        ),
+        await ensureV3BaseFilesOwnerIndex(serve, join(dir, "serve.db"), {
+          build: () => Promise.reject(new Error("disk full")),
+        }),
         false,
       );
       assertEquals(serve.hasBaseFilesOwnerIndex(), false);
@@ -340,7 +341,24 @@ Deno.test("ensureV3BaseFilesOwnerIndex: a build that fails is left for later, ne
           txnId: "save-7",
         }),
       );
-      assertEquals(await ensureV3BaseFilesOwnerIndex(serve), true);
+      // the next try waits out the backoff, then builds and forgets the failure
+      const marker = failedBuildMarkerPath(join(dir, "serve.db"));
+      assert(await Deno.stat(marker).then(() => true, () => false));
+      assertEquals(
+        await ensureV3BaseFilesOwnerIndex(serve, join(dir, "serve.db")),
+        false,
+      );
+      assertEquals(serve.hasBaseFilesOwnerIndex(), false);
+      assertEquals(
+        await ensureV3BaseFilesOwnerIndex(serve, join(dir, "serve.db"), {
+          now: () => Date.now() + FAILED_BUILD_BACKOFF_MS + 1,
+        }),
+        true,
+      );
+      assertEquals(
+        await Deno.stat(marker).then(() => true, () => false),
+        false,
+      );
     } finally {
       await serve.close();
     }
@@ -438,5 +456,41 @@ Deno.test("SqliteCommitStore: an install moves the compaction point to just belo
       ),
       { numRuns: 40 },
     );
+  });
+});
+
+Deno.test("buildBaseFilesOwnerIndexOffThread: on a replicated store the build leaves its pages in the WAL, never checkpointing them itself (swamp-club#5460)", async () => {
+  await withDir(async (dir) => {
+    const path = join(dir, "replicated.db");
+    const store = SqliteCommitStore.open(path, { replicated: true });
+    try {
+      const db = new DatabaseSync(path);
+      try {
+        db.exec("PRAGMA wal_autocheckpoint=0");
+        const insert = db.prepare(
+          "INSERT INTO base_files (namespace, record_key, owner, mark, present) VALUES ('', ?, ?, 0, 1)",
+        );
+        db.exec("BEGIN");
+        for (let i = 0; i < 60_000; i++) {
+          insert.run(
+            `data/${String(i).padStart(8, "0")}/raw`,
+            `owner-${i % 500}`,
+          );
+        }
+        db.exec("COMMIT");
+      } finally {
+        db.close();
+      }
+      const before = (await Deno.stat(path)).size;
+      assertEquals(
+        await store.ensureBaseFilesOwnerIndex(
+          buildBaseFilesOwnerIndexOffThread,
+        ),
+        true,
+      );
+      assertEquals((await Deno.stat(path)).size, before);
+    } finally {
+      await store.close();
+    }
   });
 });

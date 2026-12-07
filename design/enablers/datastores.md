@@ -5813,8 +5813,11 @@ or below that seq. **There's no local fold and no local partition rebuild.**
     after the upgrade, outside the 1.5 s follow bar. Both build in a Worker on
     a connection of their own while the store's queue is held, so the event
     loop keeps renewing leases and the process's own writes wait in the queue
-    rather than on SQLite's busy timeout. Every query is correct without the
-    index, at today's cost. An install also moves the compaction point by
+    rather than on SQLite's busy timeout. The Worker's connection turns
+    auto-checkpoint off, as every connection to a replicated store must. A
+    failed build leaves a marker beside `commits.db`, so later commands leave
+    the index alone for an hour rather than each paying for a failing build.
+    Every query is correct without the index, at today's cost. An install also moves the compaction point by
     searching unfolded commits only above it, since none lies at or below it;
     the unbounded search walked every history-only commit (about 400 ms cold
     on a real copy).

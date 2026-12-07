@@ -2159,7 +2159,8 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
             copyDir: dirname(commitsDbPath),
             namespace,
             readModelRebuilding: () => readModel.rebuildInProgress(),
-            ensureOwnerIndex: () => ensureV3BaseFilesOwnerIndex(commitStore),
+            ensureOwnerIndex: () =>
+              ensureV3BaseFilesOwnerIndex(commitStore, commitsDbPath),
           }).follow(budgetMs, () => readModel.cursor()),
         goOfflineOnUnreachable: (error: unknown) => goOfflineOn(error),
         serveHasReadFeed: () => serveState?.hasReadFeed() === true,

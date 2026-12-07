@@ -439,6 +439,8 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
     "src/serve/sync_gate.ts: runGated": VALUE_FREE_STATUS,
   },
   "file-write": {
+    "src/infrastructure/datastore_v3/base_files_owner_index.ts: ensureV3BaseFilesOwnerIndex":
+      "Writes an empty marker file whose mtime records a failed index build; no content at all.",
     "src/infrastructure/datastore_v3/migration/empty_set_aside.ts: applyEmptySetAside":
       "Writes a latest marker's version number, never a value derived from an expression.",
     "src/infrastructure/datastore_v3/migration/empty_set_aside.ts: restoreEmptySetAside":
