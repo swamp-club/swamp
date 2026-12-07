@@ -19,6 +19,7 @@
 
 import { assertEquals } from "@std/assert";
 import { collect } from "../testing.ts";
+import { UserError } from "../../domain/errors.ts";
 import { createLibSwampContext } from "../context.ts";
 import {
   datastoreMigrateIndex,
@@ -138,4 +139,47 @@ Deno.test("datastoreMigrateIndex: empty partitions on fresh datastore", async ()
   >;
   assertEquals(completed.data.partitions, []);
   assertEquals(completed.data.commitSeq, 1);
+});
+
+Deno.test("datastoreMigrateIndex: an extension's coded error is a formatted error event, not a crash (swamp-club#5487)", async () => {
+  const refusal = Object.assign(
+    new Error("[s3-sync] _meta.json (commitSeq 6) lists 1 index shard(s)"),
+    { name: "IndexShardMissingError", code: "index_shard_missing" },
+  );
+  const events = await collect<MigrateIndexEvent>(
+    datastoreMigrateIndex(
+      createLibSwampContext(),
+      makeDeps({
+        validateMigrationSupport: () =>
+          Promise.resolve({ supported: true, type: "@swamp/s3-datastore" }),
+        migrateIndex: () => Promise.reject(refusal),
+      }),
+    ),
+  );
+  assertEquals(events.map((e) => e.kind), ["migrating", "error"]);
+  const error = (events[1] as Extract<MigrateIndexEvent, { kind: "error" }>)
+    .error;
+  assertEquals(error.code, "migrate_index_failed");
+  assertEquals(
+    error.message,
+    "@swamp/s3-datastore migrate-index failed (code=index_shard_missing): [s3-sync] _meta.json (commitSeq 6) lists 1 index shard(s)",
+  );
+});
+
+Deno.test("datastoreMigrateIndex: a user error keeps its own message (swamp-club#5487)", async () => {
+  const events = await collect<MigrateIndexEvent>(
+    datastoreMigrateIndex(
+      createLibSwampContext(),
+      makeDeps({
+        migrateIndex: () =>
+          Promise.reject(new UserError("timed out after 30s")),
+      }),
+    ),
+  );
+  const last = events[events.length - 1] as Extract<
+    MigrateIndexEvent,
+    { kind: "error" }
+  >;
+  assertEquals(last.kind, "error");
+  assertEquals(last.error.message, "timed out after 30s");
 });
