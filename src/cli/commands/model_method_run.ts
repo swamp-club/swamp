@@ -614,8 +614,7 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
             findOrphanedOwners: isDirectExecution
               ? orphanedOwnersFinder(
                 repoContext.definitionRepo,
-                repoContext.catalogStore,
-                repoContext.unifiedDataRepo,
+                repoContext.dataQueryService,
               )
               : undefined,
             runTracker,

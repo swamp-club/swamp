@@ -22,7 +22,10 @@ import {
   Definition,
   type DefinitionId,
 } from "../../domain/definitions/definition.ts";
-import type { RecordedDataOwner } from "../../domain/data/data_query_service.ts";
+import type {
+  DataQueryService,
+  RecordedDataOwner,
+} from "../../domain/data/data_query_service.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
 import { modelRegistry } from "../../domain/models/model.ts";
 import {
@@ -30,9 +33,7 @@ import {
   findDefinitionByIdOrName,
 } from "../../domain/models/model_lookup.ts";
 import type { UnifiedDataRepository } from "../../domain/data/repositories.ts";
-import type { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts";
 import type { YamlDefinitionRepository } from "../../infrastructure/persistence/yaml_definition_repository.ts";
-import { recordedOwnerFinder } from "../data/recorded_owner.ts";
 import type { LibSwampContext } from "../context.ts";
 import { isSwampError, type SwampError, validationFailed } from "../errors.ts";
 
@@ -279,10 +280,9 @@ export async function createModelReconnectDeps(repos: {
   definitionRepo: YamlDefinitionRepository;
   autoDefinitionRepo: YamlDefinitionRepository;
   dataRepo: UnifiedDataRepository;
-  catalogStore: CatalogStore;
+  dataQueryService: DataQueryService;
 }): Promise<ModelReconnectDeps> {
   await modelRegistry.ensureLoaded();
-  const recorded = recordedOwnerFinder(repos.catalogStore, repos.dataRepo);
   return {
     lookupDefinition: (name) =>
       findDefinitionByIdOrName(repos.definitionRepo, name),
@@ -290,7 +290,8 @@ export async function createModelReconnectDeps(repos: {
       (await findDefinitionByIdGlobal(repos.definitionRepo, id)) !== null,
     isAutoDefinition: (definition, type) =>
       repos.definitionRepo.isAutoDefinition(definition, type),
-    findRecordedOwners: async (name) => recorded ? await recorded(name) : [],
+    findRecordedOwners: (name) =>
+      repos.dataQueryService.findRecordedOwnersWithData(name),
     countData: async (type, id) =>
       (await repos.dataRepo.findAllForModel(type, id)).length,
     typeVersion: async (type) => {

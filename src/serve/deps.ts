@@ -226,8 +226,7 @@ export async function createWorkflowRunDeps(
             orphansReconnectable: repoContext.commitLog === undefined,
             findOrphanedOwners: orphanedOwnersFinder(
               repoContext.definitionRepo,
-              repoContext.catalogStore,
-              repoContext.unifiedDataRepo,
+              repoContext.dataQueryService,
             ),
           },
           typeArg,

@@ -439,6 +439,42 @@ export class DataQueryService {
     }));
   }
 
+  /**
+   * recorded owners a query would still return data for: where stale rows are
+   * filtered, an owner whose files a clone sharing the datastore deleted is
+   * no owner; content the datastore may still owe keeps its owner
+   */
+  async findRecordedOwnersWithData(
+    idOrName: string,
+  ): Promise<RecordedDataOwner[]> {
+    const owners = await this.findRecordedOwners(idOrName);
+    if (!this.filterStaleRows || this.dataRepo.contentMayBeOwed?.() === true) {
+      return owners;
+    }
+    return owners.filter((owner) => {
+      const type = ModelType.create(owner.modelType);
+      return this.catalogStore.latestOwnerVersions(
+        owner.modelType,
+        owner.modelId,
+        this.dataRepo.namespace,
+      ).some((row) => {
+        try {
+          Deno.statSync(
+            this.dataRepo.getContentPath(
+              type,
+              owner.modelId,
+              row.data_name,
+              row.version,
+            ),
+          );
+          return true;
+        } catch {
+          return false;
+        }
+      });
+    });
+  }
+
   async findRecordedNames(
     modelType: string,
     modelId: string,

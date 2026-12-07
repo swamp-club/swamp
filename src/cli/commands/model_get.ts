@@ -127,8 +127,7 @@ export function createModelGetCommand(syntax: CommandSyntax) {
         orphansReconnectable: repoContext.commitLog === undefined,
         findOrphanedOwners: orphanedOwnersFinder(
           repoContext.definitionRepo,
-          repoContext.catalogStore,
-          repoContext.unifiedDataRepo,
+          repoContext.dataQueryService,
         ),
       });
 

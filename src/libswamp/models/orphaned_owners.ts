@@ -18,12 +18,12 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { DefinitionRepository } from "../../domain/definitions/repositories.ts";
-import type { RecordedDataOwner } from "../../domain/data/data_query_service.ts";
+import type {
+  DataQueryService,
+  RecordedDataOwner,
+} from "../../domain/data/data_query_service.ts";
 import { findDefinitionByIdGlobal } from "../../domain/models/model_lookup.ts";
 import type { ModelType } from "../../domain/models/model_type.ts";
-import type { UnifiedDataRepository } from "../../domain/data/repositories.ts";
-import type { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts";
-import { recordedOwnerFinder } from "../data/recorded_owner.ts";
 
 export type RecordedOwnersLookup = (
   idOrName: string,
@@ -52,20 +52,21 @@ export async function findOrphanedOwners(
   return orphaned;
 }
 
-/** absent without a catalog: only the catalog records data's former names */
+/**
+ * absent without a catalog: only the catalog records data's former names; an
+ * owner counts only while a query would still return its data
+ */
 export function orphanedOwnersFinder(
   definitionRepo: DefinitionRepository,
-  catalogStore: CatalogStore | undefined,
-  dataRepo: UnifiedDataRepository,
+  dataQueryService: DataQueryService | undefined,
 ):
   | ((name: string, type?: ModelType) => Promise<RecordedDataOwner[]>)
   | undefined {
-  const recorded = recordedOwnerFinder(catalogStore, dataRepo);
-  if (!recorded) return undefined;
+  if (!dataQueryService) return undefined;
   return (idOrName, type) =>
     findOrphanedOwners(
       definitionRepo,
-      (key) => recorded(key),
+      (key) => dataQueryService.findRecordedOwnersWithData(key),
       idOrName,
       type?.normalized,
     );

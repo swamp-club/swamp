@@ -62,7 +62,7 @@ export function createDirectTypeResolver(
       | "recoverAutoDefinition"
     >
     & Partial<
-      Pick<RepositoryContext, "catalogStore" | "unifiedDataRepo" | "commitLog">
+      Pick<RepositoryContext, "dataQueryService" | "commitLog">
     >,
 ): DirectTypeResolver {
   return async (
@@ -116,13 +116,10 @@ export function createDirectTypeResolver(
           autoDefRepo.getPath(type, id as DefinitionId),
         orphansReconnectable: repoContext.commitLog === undefined,
         datastoreUnchecked: () => unchecked,
-        findOrphanedOwners: repoContext.unifiedDataRepo === undefined
-          ? undefined
-          : orphanedOwnersFinder(
-            repoContext.definitionRepo,
-            repoContext.catalogStore,
-            repoContext.unifiedDataRepo,
-          ),
+        findOrphanedOwners: orphanedOwnersFinder(
+          repoContext.definitionRepo,
+          repoContext.dataQueryService,
+        ),
       },
       typeArg,
       defName,

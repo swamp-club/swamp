@@ -157,7 +157,7 @@ async function reconnect(ctx: Opened, name: string, id?: string) {
     definitionRepo: ctx.repoContext.definitionRepo,
     autoDefinitionRepo: ctx.repoContext.autoDefinitionRepo,
     dataRepo: ctx.repoContext.unifiedDataRepo,
-    catalogStore: ctx.repoContext.catalogStore,
+    dataQueryService: ctx.repoContext.dataQueryService,
   });
   let events: Awaited<ReturnType<typeof collect>> = [];
   const target = id ??
@@ -308,8 +308,7 @@ Deno.test("auto-definition reconnect: a binding never pushed (a pruned worktree'
             getDefinitionPath: (_type, id) => id,
             findOrphanedOwners: orphanedOwnersFinder(
               ctx.repoContext.definitionRepo,
-              ctx.repoContext.catalogStore,
-              ctx.repoContext.unifiedDataRepo,
+              ctx.repoContext.dataQueryService,
             ),
           },
           TYPE.normalized,

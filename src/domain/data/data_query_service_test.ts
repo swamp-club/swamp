@@ -7272,6 +7272,53 @@ Deno.test("DataQueryService.findRecordedOwners: returns the owners the catalog r
   assertEquals(await service.findRecordedOwners("orphan", "absent"), []);
 });
 
+Deno.test("DataQueryService.findRecordedOwnersWithData: drops an owner whose files are gone only where stale rows are filtered and nothing is owed", async () => {
+  const dir = Deno.makeTempDirSync({ prefix: "swamp-query-owners-" });
+  const catalog = new CatalogStore(join(dir, ".swamp", "data", "_catalog.db"));
+  using _cleanup = cleanupOnDispose(catalog, dir);
+  catalog.markPopulated();
+  const dataRepo = new FileSystemUnifiedDataRepository(dir, undefined, catalog);
+  catalog.upsert(makeRow({ model_name: "target", model_id: "id-deleted" }));
+  catalog.upsert(
+    makeRow({
+      model_name: "target",
+      model_id: "id-live",
+      id: "00000000-0000-1000-8000-000000000002",
+    }),
+  );
+  const livePath = join(
+    dir,
+    ".swamp",
+    "data",
+    "test-model",
+    "id-live",
+    "my-data",
+    "1",
+  );
+  ensureDirSync(livePath);
+  Deno.writeTextFileSync(join(livePath, "raw"), "{}");
+  const ids = async (service: DataQueryService) =>
+    (await service.findRecordedOwnersWithData("target")).map((o) => o.modelId);
+
+  assertEquals(
+    await ids(
+      new DataQueryService(catalog, dataRepo, { filterStaleRows: true }),
+    ),
+    ["id-live"],
+  );
+  assertEquals(await ids(new DataQueryService(catalog, dataRepo)), [
+    "id-deleted",
+    "id-live",
+  ]);
+  dataRepo.contentMayBeOwed = () => true;
+  assertEquals(
+    await ids(
+      new DataQueryService(catalog, dataRepo, { filterStaleRows: true }),
+    ),
+    ["id-deleted", "id-live"],
+  );
+});
+
 // past V8's maximum string length; zero pages stay unmapped until touched,
 // and TextDecoder refuses the length before reading a byte
 function oversizedContent(): Uint8Array {

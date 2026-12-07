@@ -162,7 +162,7 @@ export function createModelReconnectCommand(syntax: CommandSyntax) {
         definitionRepo: repoContext.definitionRepo,
         autoDefinitionRepo: repoContext.autoDefinitionRepo,
         dataRepo: repoContext.unifiedDataRepo,
-        catalogStore: repoContext.catalogStore,
+        dataQueryService: repoContext.dataQueryService,
       });
       const input = {
         name,
