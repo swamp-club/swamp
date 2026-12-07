@@ -21,13 +21,17 @@ import { dirname, join, relative, SEPARATOR } from "@std/path";
 import { createHash } from "node:crypto";
 import { UserError } from "../../../domain/errors.ts";
 import {
+  type ControlPlaneCandidate,
   type DatastoreSyncService,
   type LocalSyncState,
   missingMigrationReadMembers,
   type RemoteIndexEntry,
 } from "../../../domain/datastore/datastore_sync_service.ts";
 import { DATASTORE_FORMAT_MARKER_KEY } from "../../../domain/datastore/datastore_format.ts";
-import { DEFAULT_DATASTORE_SUBDIRS } from "../../../domain/datastore/datastore_config.ts";
+import {
+  ALWAYS_LOCAL_SUBDIRS,
+  DEFAULT_DATASTORE_SUBDIRS,
+} from "../../../domain/datastore/datastore_config.ts";
 import { classifyV2RootName } from "../../../domain/datastore_v3/migration/v2_manifest.ts";
 import { WRITER_LEASE_PREFIX } from "../../../domain/datastore_v3/writer_lease.ts";
 import { LINEAGE_PREFIX } from "../litestream/lineage_registry.ts";
@@ -92,7 +96,16 @@ export interface V2BucketFreezePoint {
   readonly mode: "authoritative" | "rehearsal";
   readonly fingerprint: string;
   readonly entries: readonly FrozenEntry[];
-  readonly controlPlane: Readonly<Record<string, string>>;
+  /** each copied key's sha256, and its version when the provider read one */
+  readonly controlPlane: Readonly<
+    Record<string, { readonly sha256: string; readonly version?: string }>
+  >;
+  /** the index objects the read used; compare the whole map, keys included */
+  readonly indexVersions?: Readonly<Record<string, string>>;
+  /** root keys a confirmed move left behind, outside the namespace's lock */
+  readonly rootControlPlane?: Readonly<
+    Record<string, { readonly sha256: string; readonly version: string }>
+  >;
 }
 
 export interface V2BucketReadReport {
@@ -144,12 +157,14 @@ export async function readV2BucketTree(
       }`,
     );
   }
-  if (namespace !== undefined) {
+  if (
+    namespace !== undefined && typeof service.readControlPlane !== "function"
+  ) {
     throw new V2BucketReadRefusedError(
       "namespaced_source_unsupported",
       `Namespace ${
         JSON.stringify(namespace)
-      } cannot be migrated yet: its control plane needs a namespace-aware read-only provider member (readControlPlane), which this provider contract does not have`,
+      } cannot be migrated with this datastore extension: its control plane needs readControlPlane; update the extension, then retry`,
     );
   }
   const cache = options.source === "full-read" ? undefined : options.source;
@@ -169,8 +184,14 @@ export async function readV2BucketTree(
     .filter((e) => e.object === undefined).map((e) => e.relPath).sort();
   await refuseUnmigratablePaths(working, scratch);
 
-  const droppedFromCache = cache && state
-    ? await classifyCacheFiles(service, state, cache.cacheRoot, entries)
+  const plane = await readPlane(service, namespace, state, signal);
+  const cacheDir = cache === undefined
+    ? undefined
+    : namespace === undefined
+    ? cache.cacheRoot
+    : join(cache.cacheRoot, namespace);
+  const droppedFromCache = cacheDir !== undefined && state
+    ? await classifyCacheFiles(service, state, cacheDir, entries, namespace)
     : [];
 
   const counts: Counts = {
@@ -187,7 +208,7 @@ export async function readV2BucketTree(
     options,
     scratch,
     working,
-    cache?.cacheRoot,
+    cacheDir,
     state,
     counts,
   );
@@ -199,7 +220,7 @@ export async function readV2BucketTree(
     );
   }
 
-  const controlPlane = await copyControlPlane(service, scratch);
+  const controlPlane = await writePlane(plane.entries, scratch);
   return {
     report: {
       mode,
@@ -225,6 +246,17 @@ export async function readV2BucketTree(
         ...(e.object ? { version: e.object.version } : {}),
       })).sort((a, b) => a.relPath < b.relPath ? -1 : 1),
       controlPlane,
+      ...(plane.ignored.length === 0 ? {} : {
+        rootControlPlane: Object.fromEntries(
+          plane.ignored.map((c) => [c.objectKey, {
+            sha256: createHash("sha256").update(c.bytes).digest("hex"),
+            version: c.version,
+          }]),
+        ),
+      }),
+      ...(snapshot.indexVersions === undefined
+        ? {}
+        : { indexVersions: snapshot.indexVersions }),
     },
   };
 }
@@ -339,12 +371,24 @@ async function readSnapshot(
   service: DatastoreSyncService,
   namespace: string | undefined,
   signal: AbortSignal | undefined,
-): Promise<{ fingerprint: string; entries: RemoteIndexEntry[] }> {
+): Promise<
+  {
+    fingerprint: string;
+    entries: RemoteIndexEntry[];
+    indexVersions?: Readonly<Record<string, string>>;
+  }
+> {
   try {
     const snapshot = await service.readRemoteIndex!({ namespace, signal });
     const entries: RemoteIndexEntry[] = [];
     for await (const entry of snapshot.entries) entries.push(entry);
-    return { fingerprint: snapshot.fingerprint, entries };
+    return {
+      fingerprint: snapshot.fingerprint,
+      entries,
+      ...(snapshot.indexVersions === undefined
+        ? {}
+        : { indexVersions: snapshot.indexVersions }),
+    };
   } catch (error) {
     throw remoteRefusal(error);
   }
@@ -454,6 +498,7 @@ async function classifyCacheFiles(
   state: LocalSyncState,
   cacheRoot: string,
   entries: ReadonlyMap<string, RemoteIndexEntry>,
+  namespace: string | undefined,
 ): Promise<string[]> {
   const peerDeleted = new Set(state.peerDeleted);
   const dropped: string[] = [];
@@ -461,7 +506,9 @@ async function classifyCacheFiles(
   const lost: string[] = [];
   const symlinks: string[] = [];
   for await (const { rel, info } of walkCache(cacheRoot)) {
-    if (service.isInternalPath!(rel)) continue;
+    if (service.isInternalPath!(rel) || isStrayNamespacePath(rel, namespace)) {
+      continue;
+    }
     if (info.isSymlink) {
       symlinks.push(rel);
       continue;
@@ -542,6 +589,21 @@ async function exists(path: string): Promise<boolean> {
     if (error instanceof Deno.errors.NotFound) return false;
     throw error;
   }
+}
+
+/**
+ * a doubled <ns>/<ns>/data/ copy an old hydrate left, which push skips; a
+ * namespace named like a layout directory makes the path ambiguous, so never
+ */
+function isStrayNamespacePath(rel: string, namespace: string | undefined) {
+  if (
+    namespace === undefined ||
+    (DEFAULT_DATASTORE_SUBDIRS as readonly string[]).includes(namespace) ||
+    (ALWAYS_LOCAL_SUBDIRS as readonly string[]).includes(namespace)
+  ) {
+    return false;
+  }
+  return rel.startsWith(`${namespace}/data/`);
 }
 
 function recordMatches(
@@ -797,25 +859,134 @@ async function writeAtomic(path: string, bytes: Uint8Array): Promise<void> {
   }
 }
 
-/** the root control plane, minus what a running serve owns; solo sources only */
-async function copyControlPlane(
+interface PlaneEntry {
+  readonly key: string;
+  readonly bytes: Uint8Array;
+  readonly version?: string;
+}
+
+/** read before any write, so a refusal leaves the scratch empty */
+async function readPlane(
   service: DatastoreSyncService,
-  scratch: string,
-): Promise<Record<string, string>> {
-  const source = service.controlPlaneStore!();
-  const target = new FileSystemControlPlaneStore(scratch);
-  const copied: Record<string, string> = {};
-  for (const key of (await source.list("")).sort()) {
-    if (
-      key === DATASTORE_FORMAT_MARKER_KEY ||
-      SKIPPED_CONTROL_PREFIXES.some((prefix) => key.startsWith(prefix))
-    ) {
-      continue;
+  namespace: string | undefined,
+  state: LocalSyncState | undefined,
+  signal: AbortSignal | undefined,
+): Promise<{ entries: PlaneEntry[]; ignored: ControlPlaneCandidate[] }> {
+  // Re-applied here: a provider that reads too much must not widen the tree.
+  const kept = (key: string) =>
+    key !== DATASTORE_FORMAT_MARKER_KEY &&
+    !SKIPPED_CONTROL_PREFIXES.some((prefix) => key.startsWith(prefix));
+  const entries: PlaneEntry[] = [];
+  let ignored: ControlPlaneCandidate[] = [];
+  if (typeof service.readControlPlane === "function") {
+    let candidates: ControlPlaneCandidate[];
+    try {
+      const snapshot = await service.readControlPlane({
+        namespace,
+        signal,
+        skipPrefixes: SKIPPED_CONTROL_PREFIXES,
+      });
+      for await (const entry of snapshot.own) {
+        if (kept(entry.key)) entries.push(entry);
+      }
+      candidates = snapshot.rootCandidates.filter((c) => kept(c.key));
+    } catch (error) {
+      throw remoteRefusal(error);
     }
-    const bytes = await source.get(key);
-    if (bytes === null) continue;
-    await target.put(key, bytes);
-    copied[key] = createHash("sha256").update(bytes).digest("hex");
+    if (candidates.length > 0) {
+      ignored = judgeCandidates(
+        candidates,
+        entries,
+        state?.controlPlaneKeysMigrated === true,
+      );
+    }
+  } else {
+    const source = service.controlPlaneStore!();
+    for (const key of (await source.list("")).sort()) {
+      if (!kept(key)) continue;
+      const bytes = await source.get(key);
+      if (bytes !== null) entries.push({ key, bytes });
+    }
+  }
+  refuseUnsupportedKeys(entries.map((e) => e.key));
+  return { entries, ignored };
+}
+
+/** a conflict refuses before the unmoved push remedy, which would overwrite the namespace's copy */
+function judgeCandidates(
+  candidates: readonly ControlPlaneCandidate[],
+  own: readonly PlaneEntry[],
+  moved: boolean,
+): ControlPlaneCandidate[] {
+  const ownByKey = new Map(own.map((e) => [e.key, e]));
+  const conflicts: string[] = [];
+  const missing: string[] = [];
+  for (const candidate of candidates) {
+    const mine = ownByKey.get(candidate.key);
+    if (mine === undefined) missing.push(candidate.objectKey);
+    else if (!sameBytes(candidate.bytes, mine.bytes)) {
+      conflicts.push(`${candidate.objectKey} / _control/${candidate.key}`);
+    }
+  }
+  if (conflicts.length > 0) {
+    throw new V2BucketReadRefusedError(
+      "control_plane_conflict",
+      "Control-plane keys differ between the root and the namespace, and a move would overwrite the namespace's copy; decide which is right and remove the other, then retry",
+      conflicts.sort(),
+    );
+  }
+  if (moved && missing.length > 0) {
+    throw new V2BucketReadRefusedError(
+      "control_plane_root_after_move",
+      "Root control-plane keys appeared after this namespace's control plane was moved, as a writer on an older extension leaves them; move or remove them, then retry",
+      missing.sort(),
+    );
+  }
+  if (!moved) {
+    throw new V2BucketReadRefusedError(
+      "control_plane_unmoved",
+      "This namespace's control plane has root keys its sync has not moved; before the window, run 'swamp datastore sync --push' for this namespace with a datastore extension release that offers readControlPlane, then retry",
+      candidates.map((c) => c.objectKey).sort(),
+    );
+  }
+  return [...candidates];
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  return a.length === b.length && a.every((byte, i) => byte === b[i]);
+}
+
+/** keys FileSystemControlPlaneStore cannot hold, or would hide from the pipeline */
+function refuseUnsupportedKeys(keys: readonly string[]): void {
+  const all = new Set(keys);
+  const bad = keys.filter((key) =>
+    key.endsWith(".tmp") || key.startsWith("/") || key.endsWith("/") ||
+    key.split("/").some((seg) => seg === "" || seg === "." || seg === "..") ||
+    [...all].some((other) => other.startsWith(`${key}/`))
+  );
+  if (bad.length > 0) {
+    throw new V2BucketReadRefusedError(
+      "control_plane_key_unsupported",
+      "Control-plane keys cannot be laid out as files in the tree",
+      bad.sort(),
+    );
+  }
+}
+
+async function writePlane(
+  entries: readonly PlaneEntry[],
+  scratch: string,
+): Promise<
+  Record<string, { sha256: string; version?: string }>
+> {
+  const target = new FileSystemControlPlaneStore(scratch);
+  const copied: Record<string, { sha256: string; version?: string }> = {};
+  for (const entry of [...entries].sort((a, b) => a.key < b.key ? -1 : 1)) {
+    await target.put(entry.key, entry.bytes);
+    copied[entry.key] = {
+      sha256: createHash("sha256").update(entry.bytes).digest("hex"),
+      ...(entry.version === undefined ? {} : { version: entry.version }),
+    };
   }
   return copied;
 }

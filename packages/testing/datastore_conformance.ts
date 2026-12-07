@@ -22,11 +22,14 @@ import {
   assertEquals,
   assertExists,
   AssertionError,
+  assertNotEquals,
   assertRejects,
 } from "jsr:@std/assert@1.0.19";
 import { createHash } from "node:crypto";
 import { dirname, join, resolve } from "@std/path";
 import type {
+  ControlPlaneCandidate,
+  ControlPlaneEntry,
   DatastoreProvider,
   DatastoreSyncService,
   DatastoreVerifier,
@@ -646,6 +649,16 @@ export interface SyncServiceRoundTripFixture {
    * opens one, to show what the cache persisted.
    */
   reconnectSecond?: () => DatastoreSyncService;
+  /**
+   * Stores a control-plane object at `_control/<key>`, or under
+   * `<namespace>/_control/<key>`, out of band and without binding a
+   * service. Without it the control-plane read cases are skipped.
+   */
+  putControlPlaneObject?: (
+    namespace: string | undefined,
+    key: string,
+    bytes: Uint8Array,
+  ) => void | Promise<void>;
   /** Releases the backend and the cache directories. */
   cleanup: () => Promise<void>;
 }
@@ -1762,6 +1775,7 @@ const ROUND_TRIP_CASES: readonly RoundTripCase[] = [
   },
   ...migrationReadCases(false),
   ...migrationReadCases(true),
+  ...controlPlaneReadCases(),
 ];
 
 const NO_MIGRATION_READ =
@@ -1857,6 +1871,310 @@ async function treeState(dir: string): Promise<Map<string, string>> {
  * The cases for the read-only members a migration from the cache uses,
  * without a namespace or, named `…-namespaced`, with the fixture's.
  */
+const NO_CONTROL_PLANE_READ =
+  "second.service has no readControlPlane, or the fixture cannot place control-plane objects";
+
+type ControlPlaneRead = NonNullable<DatastoreSyncService["readControlPlane"]>;
+
+function controlPlaneReadOf(
+  service: DatastoreSyncService,
+): ControlPlaneRead | undefined {
+  const read = service.readControlPlane;
+  return typeof read === "function" ? read.bind(service) : undefined;
+}
+
+/** The own entries and candidates of one read, by key. */
+async function controlPlaneOf(
+  read: ControlPlaneRead,
+  namespace: string | undefined,
+): Promise<{
+  own: Map<string, ControlPlaneEntry>;
+  candidates: Map<string, ControlPlaneCandidate>;
+}> {
+  const snapshot = await read(
+    namespace === undefined ? undefined : { namespace },
+  );
+  const own = new Map<string, ControlPlaneEntry>();
+  for await (const entry of snapshot.own) {
+    assertEquals(
+      typeof entry.version === "string" && entry.version !== "",
+      true,
+      `readControlPlane() must give ${entry.key} a version`,
+    );
+    own.set(entry.key, entry);
+  }
+  return {
+    own,
+    candidates: new Map(snapshot.rootCandidates.map((c) => [c.key, c])),
+  };
+}
+
+function controlPlaneReadCases(): RoundTripCase[] {
+  const skipBase = (
+    fixture: SyncServiceRoundTripFixture,
+  ): string | undefined => {
+    if (
+      !controlPlaneReadOf(fixture.second.service) ||
+      !fixture.putControlPlaneObject
+    ) {
+      return NO_CONTROL_PLANE_READ;
+    }
+    if (!fixture.namespace) return "the fixture names no namespace";
+    return undefined;
+  };
+  const encode = (text: string) => new TextEncoder().encode(text);
+  return [
+    {
+      name: "control-plane-read-scopes",
+      skip: skipBase,
+      run: async (fixture) => {
+        const ns = fixture.namespace!;
+        await fixture.putControlPlaneObject!(
+          undefined,
+          "conformance/root",
+          encode("root"),
+        );
+        await fixture.putControlPlaneObject!(
+          ns,
+          "conformance/own",
+          encode("own"),
+        );
+        const read = controlPlaneReadOf(fixture.second.service)!;
+        const solo = await controlPlaneOf(read, undefined);
+        assertEquals(
+          new TextDecoder().decode(solo.own.get("conformance/root")?.bytes),
+          "root",
+          "a solo read returns the root plane's keys with their bytes",
+        );
+        assertEquals(
+          solo.own.has("conformance/own"),
+          false,
+          "a solo read never returns a namespace's keys",
+        );
+        assertEquals(
+          solo.candidates.size,
+          0,
+          "a solo read lists no root candidates",
+        );
+        const scoped = await controlPlaneOf(read, ns);
+        assertEquals(
+          new TextDecoder().decode(scoped.own.get("conformance/own")?.bytes),
+          "own",
+          "a namespaced read returns the namespace's keys with their bytes",
+        );
+        assertEquals(
+          scoped.own.has("conformance/root"),
+          false,
+          "a namespaced read never returns root keys as its own",
+        );
+      },
+    },
+    {
+      name: "control-plane-read-never-binds",
+      skip: (fixture) =>
+        skipBase(fixture) ??
+          (fixture.reconnectSecond
+            ? undefined
+            : "the fixture cannot reconnect a service on the same cache"),
+      run: async (fixture) => {
+        const ns = fixture.namespace!;
+        const scopedFirst = fixture.reconnectSecond!();
+        await controlPlaneReadOf(scopedFirst)!({ namespace: ns });
+        await scopedFirst.pullChanged();
+        const soloFirst = fixture.reconnectSecond!();
+        await controlPlaneReadOf(soloFirst)!();
+        await soloFirst.pullChanged({ namespace: ns });
+      },
+    },
+    {
+      name: "control-plane-read-makes-no-writes",
+      skip: (fixture) =>
+        skipBase(fixture) ??
+          (fixture.remoteWrites ? undefined : "the fixture counts no writes"),
+      run: async (fixture) => {
+        const ns = fixture.namespace!;
+        await fixture.putControlPlaneObject!(
+          ns,
+          "conformance/own",
+          encode("own"),
+        );
+        await fixture.putControlPlaneObject!(
+          undefined,
+          "conformance/root",
+          encode("root"),
+        );
+        const before = fixture.remoteWrites!();
+        const tree = await treeState(fixture.second.cacheDir);
+        const read = controlPlaneReadOf(fixture.second.service)!;
+        await controlPlaneOf(read, undefined);
+        await controlPlaneOf(read, ns);
+        assertEquals(
+          fixture.remoteWrites!(),
+          before,
+          "readControlPlane() wrote to the remote",
+        );
+        assertEquals(
+          await treeState(fixture.second.cacheDir),
+          tree,
+          "readControlPlane() changed the cache",
+        );
+      },
+    },
+    {
+      name: "control-plane-read-skips",
+      skip: skipBase,
+      run: async (fixture) => {
+        const ns = fixture.namespace!;
+        await fixture.putControlPlaneObject!(ns, "skipped/key", encode("skip"));
+        await fixture.putControlPlaneObject!(ns, "kept/key", encode("keep"));
+        const read = controlPlaneReadOf(fixture.second.service)!;
+        const snapshot = await read({
+          namespace: ns,
+          skipPrefixes: ["skipped/"],
+        });
+        const keys: string[] = [];
+        for await (const entry of snapshot.own) keys.push(entry.key);
+        assertEquals(
+          keys.includes("kept/key"),
+          true,
+          "a key outside skipPrefixes is read",
+        );
+        assertEquals(
+          keys.includes("skipped/key"),
+          false,
+          "a key under skipPrefixes is never read",
+        );
+        assertEquals(
+          snapshot.rootCandidates.some((c) => c.key.startsWith("skipped/")),
+          false,
+          "no candidate under skipPrefixes is listed",
+        );
+      },
+    },
+    {
+      name: "control-plane-versions-move",
+      skip: skipBase,
+      run: async (fixture) => {
+        const ns = fixture.namespace!;
+        const read = controlPlaneReadOf(fixture.second.service)!;
+        await fixture.putControlPlaneObject!(
+          ns,
+          "conformance/moving",
+          encode("one"),
+        );
+        const before = (await controlPlaneOf(read, ns)).own.get(
+          "conformance/moving",
+        );
+        await fixture.putControlPlaneObject!(
+          ns,
+          "conformance/moving",
+          encode("two"),
+        );
+        const after = (await controlPlaneOf(read, ns)).own.get(
+          "conformance/moving",
+        );
+        assertExists(before);
+        assertExists(after);
+        assertNotEquals(
+          after.version,
+          before.version,
+          "a rewritten key must read with a new version",
+        );
+      },
+    },
+    {
+      name: "control-plane-candidates-not-merged",
+      skip: skipBase,
+      run: async (fixture) => {
+        const ns = fixture.namespace!;
+        await fixture.putControlPlaneObject!(
+          undefined,
+          "conformance/candidate",
+          encode("root"),
+        );
+        await fixture.putControlPlaneObject!(
+          undefined,
+          "writer/conformance",
+          encode("lease"),
+        );
+        await fixture.putControlPlaneObject!(
+          ns,
+          "conformance/own",
+          encode("own"),
+        );
+        const { own, candidates } = await controlPlaneOf(
+          controlPlaneReadOf(fixture.second.service)!,
+          ns,
+        );
+        assertEquals(
+          own.has("conformance/candidate"),
+          false,
+          "a root candidate is never merged into own",
+        );
+        assertEquals(
+          candidates.has("conformance/own"),
+          false,
+          "a namespace's own key is never a root candidate",
+        );
+        assertEquals(
+          own.has("writer/conformance") || candidates.has("writer/conformance"),
+          false,
+          "a datastore-wide key is neither own nor a candidate",
+        );
+        // Candidates exist only where the provider's move guard holds (a
+        // monolith index, for the S3 and GCS datastores).
+        if (candidates.size > 0) {
+          const candidate = candidates.get("conformance/candidate");
+          assertExists(candidate, "the root key a move would carry is listed");
+          assertEquals(
+            new TextDecoder().decode(candidate.bytes),
+            "root",
+            "a candidate carries the root object's bytes, never the namespace's copy",
+          );
+          assertEquals(
+            typeof candidate.version === "string" && candidate.version !== "",
+            true,
+            "a candidate carries a version",
+          );
+        }
+      },
+    },
+    {
+      name: "index-versions-move",
+      skip: (fixture) =>
+        migrationReadOf(fixture.second.service) ? undefined : NO_MIGRATION_READ,
+      run: async (fixture) => {
+        const read = migrationReadOf(fixture.second.service)!;
+        const versionsOf = async () =>
+          (await read.readRemoteIndex()).indexVersions;
+        const relPath = `${ROOT}/index-versions/raw`;
+        const push = async (label: string) => {
+          await fixture.first.service.markDirty({ relPath });
+          await writeLocal(fixture.first.cacheDir, relPath, sampleBytes(label));
+          await fixture.first.service.pushChanged();
+        };
+        await push("one");
+        const before = await versionsOf();
+        if (before === undefined) return;
+        for (const [key, version] of Object.entries(before)) {
+          assertEquals(
+            version !== "",
+            true,
+            `indexVersions gives ${key} an empty version`,
+          );
+        }
+        await push("two");
+        const after = (await versionsOf()) ?? {};
+        assertNotEquals(
+          after,
+          before,
+          "a push must move at least one index object's version",
+        );
+      },
+    },
+  ];
+}
+
 function migrationReadCases(namespaced: boolean): RoundTripCase[] {
   const suffix = namespaced ? "-namespaced" : "";
   const skipBase = (
@@ -2291,6 +2609,7 @@ function migrationReadCases(namespaced: boolean): RoundTripCase[] {
 const MONOLITH_CASES = new Set([
   "remote-index-matches-push",
   "remote-index-reports-missing-object",
+  "control-plane-candidates-not-merged",
 ]);
 
 /**
