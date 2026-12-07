@@ -102,19 +102,47 @@ Deno.test("autoDefinitionRecovery: fetches the one file a typed, filename-safe n
   assertEquals(pulls, []);
 });
 
-Deno.test("autoDefinitionRecovery: a file the datastore lacks reads as no change", async () => {
-  const { service } = recordingSync(5);
-  const recover = autoDefinitionRecovery(
-    service,
-    customConfig(),
-    AUTO_DEFS,
-    () => Promise.resolve(false),
-  )!;
+Deno.test("autoDefinitionRecovery: a name file the datastore lacks falls back to a pull, for a binding stored under its id", async () => {
+  for (const [pulled, changed] of [[3, true], [0, false]] as const) {
+    const { service, pulls } = recordingSync(pulled);
+    const recover = autoDefinitionRecovery(
+      service,
+      customConfig(),
+      AUTO_DEFS,
+      () => Promise.resolve(false),
+    )!;
+    assertEquals(
+      await recover({ type: ModelType.create("command/shell"), name: "x" }),
+      changed,
+    );
+    assertEquals(pulls.length, 1);
+    assertEquals(pulls[0].subdirs, ["auto-definitions"]);
+  }
+});
 
-  assertEquals(
-    await recover({ type: ModelType.create("command/shell"), name: "x" }),
-    false,
-  );
+Deno.test("autoDefinitionRecovery: a datastore that cannot be reached reads as no change", async () => {
+  const service: DatastoreSyncService = {
+    pullChanged: () => Promise.reject(new Error("connection refused")),
+    pushChanged: () => Promise.resolve(0),
+    markDirty: () => Promise.resolve(),
+  };
+  for (
+    const hydrate of [
+      undefined,
+      () => Promise.reject(new Error("connection refused")),
+    ]
+  ) {
+    const recover = autoDefinitionRecovery(
+      service,
+      customConfig(),
+      AUTO_DEFS,
+      hydrate,
+    )!;
+    assertEquals(
+      await recover({ type: ModelType.create("command/shell"), name: "x" }),
+      false,
+    );
+  }
 });
 
 Deno.test("autoDefinitionRecovery: pulls auto-definitions for an id, an untyped name or a name stored under its id", async () => {

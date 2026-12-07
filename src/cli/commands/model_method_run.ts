@@ -946,6 +946,20 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
                       }
                     }
                   } catch (error) {
+                    // a run that changed things must not be told to run again:
+                    // the next run of the behavior takes its lock and pushes
+                    if (publishTo === undefined) {
+                      publishLogger.warn(
+                        "The definition this run created ({model}) and its data were not published to the datastore, so they stay on this host until the next run of it publishes them: {error}",
+                        {
+                          model: `${target.modelType}/${target.modelId}`,
+                          error: error instanceof Error
+                            ? error.message
+                            : String(error),
+                        },
+                      );
+                      return;
+                    }
                     // Another clone wrote the same version while this run was
                     // unlocked; the work is done, so a read or list run does
                     // not fail over it.

@@ -48,25 +48,7 @@ export function autoDefinitionRecovery(
     return undefined;
   }
   const timeoutMs = resolveSyncTimeoutMs(config);
-  return async ({ type, name }) => {
-    const logger = getSwampLogger(["datastore", "sync"]);
-    // a name outside the filename-safe rule is stored under its id, so only
-    // a pull can bring it
-    if (hydrate && type && name && isFilenameSafeDefinitionName(name)) {
-      const path = join(
-        autoDefinitionsDir,
-        type.toDirectoryPath(),
-        `${name}.yaml`,
-      );
-      logger.debug`Fetching ${name} (${type.normalized}) from ${config.type}`;
-      return await runBoundedSync(
-        config.type,
-        "pull",
-        timeoutMs,
-        (signal) => hydrate(path, { signal }),
-      );
-    }
-    logger.debug`Pulling ${AUTO_DEFINITIONS_SUBDIR} from ${config.type}`;
+  const pull = async (): Promise<boolean> => {
     const pulled = await runBoundedSync(
       config.type,
       "pull",
@@ -79,5 +61,45 @@ export function autoDefinitionRecovery(
         }),
     );
     return pulled !== 0;
+  };
+  return async ({ type, name }) => {
+    const logger = getSwampLogger(["datastore", "sync"]);
+    try {
+      // a name outside the filename-safe rule is stored under its id, so only
+      // a pull can bring it
+      if (hydrate && type && name && isFilenameSafeDefinitionName(name)) {
+        const path = join(
+          autoDefinitionsDir,
+          type.toDirectoryPath(),
+          `${name}.yaml`,
+        );
+        logger.debug`Fetching ${name} (${type.normalized}) from ${config.type}`;
+        // an older swamp may have stored it under its id
+        if (
+          await runBoundedSync(
+            config.type,
+            "pull",
+            timeoutMs,
+            (signal) => hydrate(path, { signal }),
+          )
+        ) {
+          return true;
+        }
+      }
+      logger.debug`Pulling ${AUTO_DEFINITIONS_SUBDIR} from ${config.type}`;
+      return await pull();
+    } catch (error) {
+      // best effort: a datastore that cannot be reached leaves the local
+      // answer standing, and the caller is told what that risks
+      logger.warn(
+        "Could not check {datastore} for {target}, so the answer comes from this checkout's copy alone; a definition created now may duplicate one another checkout holds: {error}",
+        {
+          datastore: config.type,
+          target: name ?? "the definition",
+          error: error instanceof Error ? error.message : String(error),
+        },
+      );
+      return false;
+    }
   };
 }

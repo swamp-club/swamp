@@ -950,7 +950,10 @@ that reads only the cache would treat the name as new.
   `auto-definitions/<type>/<name>.yaml` through the extension's `hydrateFile`
   (when the type is known, the name is filename-safe and the extension
   implements it), otherwise pulls `auto-definitions` with `subdirs`, then
-  looks again (`findDefinitionByIdOrNameRecovering`). The fetch reads only the
+  looks again (`findDefinitionByIdOrNameRecovering`). A name file the
+  datastore lacks falls back to the pull, since an older swamp may have stored
+  the binding under its id. A datastore that cannot be reached is a warning,
+  not a failure: the local answer stands. The fetch reads only the
   requested type's directory, so a name the datastore holds under another
   type is still created anew, as it was on a cache miss before. `behavior run`'s
   pre-lookup, workflow steps that create a definition and `behavior get` (by
@@ -967,7 +970,9 @@ that reads only the cache would treat the name as new.
 - **A first run publishes**: a direct run whose definition did not exist takes
   no behavior lock before it runs. On a v2 synced checkout it takes the
   publish lock afterwards for the definition it created, so the binding and
-  the run's data are pushed rather than left in the cache. Two checkouts
+  the run's data are pushed rather than left in the cache. A publish that
+  fails is a warning, never advice to run again (the method may have changed
+  things); the next run of the behavior takes its lock and pushes. Two checkouts
   creating one new name within the window between the fetch and the push can
   still both create one; the later push wins.
 - **Repair** (`swamp behavior reconnect <name> [--id] [--yes]`, `src/libswamp/models/reconnect.ts`):

@@ -97,7 +97,11 @@ export async function modelReconnectPlan(
   ctx: LibSwampContext,
   deps: ModelReconnectDeps,
   input: ModelReconnectInput,
-): Promise<{ plan: ModelReconnectPlan; definition: Definition }> {
+): Promise<{
+  plan: ModelReconnectPlan;
+  definition: Definition;
+  replaced: Definition | null;
+}> {
   const { name } = input;
   const current = await deps.lookupDefinition(name);
   if (
@@ -124,9 +128,16 @@ export async function modelReconnectPlan(
       );
     }
   } else {
-    const candidates = owners.filter((owner) =>
-      owner.modelId !== current?.definition.id
-    );
+    const candidates: RecordedDataOwner[] = [];
+    for (const owner of owners) {
+      // a renamed behavior keeps its id: its data is no orphan of this name
+      if (
+        owner.modelId !== current?.definition.id &&
+        !(await deps.definitionHoldsId(owner.modelId))
+      ) {
+        candidates.push(owner);
+      }
+    }
     if (candidates.length === 0) {
       throw reconnectRefused(
         "reconnect_nothing_to_do",
@@ -196,7 +207,7 @@ export async function modelReconnectPlan(
     alreadyConnected,
     source,
   };
-  return { plan, definition };
+  return { plan, definition, replaced: current?.definition ?? null };
 }
 
 export async function* modelReconnect(
@@ -214,22 +225,24 @@ export async function* modelReconnect(
     }
     throw error;
   }
-  const { plan, definition } = planned;
+  const { plan, definition, replaced } = planned;
   if (!input.write || plan.alreadyConnected) {
     yield { kind: "completed", data: { ...plan, written: false } };
     return;
   }
   const type = ModelType.create(plan.type);
-  if (plan.current) {
+  if (replaced) {
     // a name outside the filename-safe rule is stored under its id, which the
     // save would not overwrite
-    await deps.deleteDefinition(
-      type,
-      createDefinitionId(plan.current.id),
-      plan.name,
-    );
+    await deps.deleteDefinition(type, replaced.id, plan.name);
   }
-  await deps.saveDefinition(type, definition);
+  try {
+    await deps.saveDefinition(type, definition);
+  } catch (error) {
+    // the name keeps the binding it had rather than none
+    if (replaced) await deps.saveDefinition(type, replaced);
+    throw error;
+  }
   yield { kind: "completed", data: { ...plan, written: true } };
 }
 

@@ -175,7 +175,7 @@ Deno.test("modelReconnect: an id another definition holds is refused", async () 
     owners: [owner(REAL)],
     heldIds: [REAL],
   });
-  const event = await run(f, { name: "item-1", write: true });
+  const event = await run(f, { name: "item-1", id: REAL, write: true });
   assertEquals(event.kind, "error");
   if (event.kind === "error") {
     assertEquals(event.error.code, "reconnect_refused");
@@ -220,4 +220,47 @@ Deno.test("modelReconnect: a name already bound to the chosen id writes nothing"
   assertEquals(event.data.alreadyConnected, true);
   assertEquals(event.data.written, false);
   assertEquals(f.saved, []);
+});
+
+Deno.test("modelReconnect: a save that fails puts the replaced binding back", async () => {
+  const f = fake({ current: shadow(), owners: [owner(REAL), owner(SHADOW)] });
+  let attempts = 0;
+  f.deps.saveDefinition = (_type, definition) => {
+    attempts++;
+    if (definition.id === REAL) return Promise.reject(new Error("disk full"));
+    f.saved.push(definition);
+    return Promise.resolve();
+  };
+  let failed = false;
+  try {
+    await run(f, { name: "item-1", write: true });
+  } catch (error) {
+    failed = (error as Error).message === "disk full";
+  }
+  assertEquals(failed, true);
+  assertEquals(attempts, 2);
+  assertEquals(f.saved.map((d) => d.id), [SHADOW]);
+  assertEquals(f.saved[0].globalArguments, { tracker: "t-1" });
+});
+
+Deno.test("modelReconnect: an id a renamed behavior still holds is no candidate", async () => {
+  const f = fake({
+    current: shadow(),
+    owners: [owner(REAL), owner(OTHER)],
+    heldIds: [OTHER],
+  });
+  const event = await run(f, { name: "item-1", write: false });
+  assertEquals(event.kind, "completed");
+  if (event.kind === "completed") assertEquals(event.data.target.id, REAL);
+
+  const held = fake({
+    current: shadow(),
+    owners: [owner(OTHER)],
+    heldIds: [OTHER],
+  });
+  const none = await run(held, { name: "item-1", write: false });
+  assertEquals(none.kind, "error");
+  if (none.kind === "error") {
+    assertEquals(none.error.code, "reconnect_nothing_to_do");
+  }
 });
