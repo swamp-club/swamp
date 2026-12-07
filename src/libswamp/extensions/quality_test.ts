@@ -602,7 +602,7 @@ Deno.test("extensionQuality: a listing over the registry's model limit is a regi
 const BARE_IMPORT_MODEL_SOURCE =
   'import { z } from "zod";\nexport const schema = z.string();\n';
 
-Deno.test("extensionQuality: bare import specifiers are scored locally but reported as unscorable by the registry", async () => {
+Deno.test("extensionQuality: bare import specifiers are scored, and reported as unresolvable in the published source", async () => {
   await withQualityFixture(
     BARE_IMPORT_MODEL_SOURCE,
     async (repoDir, cacheRoot) => {
@@ -619,7 +619,10 @@ Deno.test("extensionQuality: bare import specifiers are scored locally but repor
       );
       assert(bare !== undefined, "bare-specifiers finding must be reported");
       assertStringIncludes(bare.message, '"zod"');
-      assertStringIncludes(bare.message, "documentation factors 0");
+      assertStringIncludes(
+        bare.message,
+        "nothing reading the published source can resolve",
+      );
     },
   );
 });
