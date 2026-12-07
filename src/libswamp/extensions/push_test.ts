@@ -57,6 +57,7 @@ import {
   listTarGzEntries,
 } from "../../infrastructure/archive/tar_archive.ts";
 import { keyFingerprint } from "../../domain/auth/auth_credentials.ts";
+import { analyzeExtensionSafety } from "../../domain/extensions/extension_safety_analyzer.ts";
 import { emptyArchiveIndex } from "./extension_tree_index_test_helpers.ts";
 import type {
   ExtensionKindDir,
@@ -2141,6 +2142,49 @@ Deno.test("extensionPushPrepare: an inline acceptance covers a safety warning on
     assertEquals(result.acceptances.accepted.length, 1);
     assertEquals(result.acceptances.accepted[0].ruleId, "deno-command");
     assertEquals(result.acceptances.accepted[0].line, 3);
+  });
+});
+
+Deno.test("extensionPushPrepare: an imported file also listed under include is scanned once, so its inline acceptance is not stale", async () => {
+  await withAcceptanceFixture({}, async (dir) => {
+    await Deno.mkdir(join(dir, "models", "_lib"));
+    const runner = join(dir, "models", "_lib", "runner.ts");
+    await Deno.writeTextFile(
+      runner,
+      [
+        "export function run(cmd: string, args: string[]) {",
+        "  // swamp-quality-ignore deno-command: argv only, no shell",
+        "  return new Deno.Command(cmd, { args });",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    const entry = join(dir, "models", "a.ts");
+    await Deno.writeTextFile(
+      entry,
+      'import { run } from "./_lib/runner.ts";\nexport const go = run;\n',
+    );
+    const input = acceptanceInput(dir, [entry, runner]);
+    const result = await extensionPushPrepare(
+      ctx,
+      makePrepareDeps({ analyzeExtensionSafety }),
+      {
+        ...input,
+        modelEntryPoints: [entry],
+        includeFilePaths: [runner],
+      },
+    );
+    assertEquals(result.safetyWarnings, []);
+    assertEquals(
+      result.acceptances.accepted.map((a) => [a.ruleId, a.line]),
+      [["deno-command", 3]],
+    );
+    assertEquals(
+      result.reviewRulesResult.warnings.filter((w) =>
+        w.ruleId === "stale-acceptance"
+      ),
+      [],
+    );
   });
 });
 
