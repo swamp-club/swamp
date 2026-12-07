@@ -72,6 +72,7 @@ const descriptor = {
   capabilities: ["runs:read" as const],
   run: [],
   methods: [],
+  files: [],
 };
 
 async function setup(

@@ -1558,6 +1558,7 @@ resource, so a grant can hand out one right without `access:*`:
 | `access:swamp/apps/<name>`      | List and open that app                                                           | —                                                  |
 | `access:swamp/federation`       | List and get members                                                             | Join tokens and member removal                     |
 | `access:swamp/extension-update` | —                                                                                | `extension.update` without `admin` on `model`      |
+| `access:swamp/repo-files`       | `file.read`, `file.list`: any repository file outside the fixed exclusions       | —                                                  |
 | `access:swamp/<record type>`    | Decided as `admin`                                                               | That control-plane record type                     |
 
 Minting, revealing, rotating and revoking tokens, `worker.queue.list`,

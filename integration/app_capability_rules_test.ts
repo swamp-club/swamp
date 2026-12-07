@@ -41,6 +41,8 @@ const EXPOSED_TO_APPS = [
   "data.versions",
   "federation.member.get",
   "federation.member.list",
+  "file.list",
+  "file.read",
   "model.get",
   "model.method.run",
   "model.output.search",

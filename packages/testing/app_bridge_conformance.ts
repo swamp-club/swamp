@@ -27,6 +27,7 @@ export interface AppBridgeGrant {
     readonly type: string;
     readonly methods: readonly string[];
   }[];
+  readonly files?: readonly string[];
 }
 
 interface BridgeFrame {
@@ -218,6 +219,64 @@ export function appBridgeConformanceSuite(
       payload: { modelIdOrName: "board", methodName: "delete" },
     });
     assertEquals((await reply).error?.code, "app_capability_denied");
+  });
+
+  test("reads a file its files: patterns match", async () => {
+    const session = open(
+      harness.start(
+        { capabilities: ["files:read"], run: [], files: ["theme/**"] },
+        { "file.read": { data: { path: "theme/a.css" } } },
+      ),
+    );
+    const reply = session.reply("h");
+    session.send({
+      type: "file.read",
+      id: "h",
+      payload: { path: "theme/a.css" },
+    });
+    assertEquals((await reply).payload, { data: { path: "theme/a.css" } });
+  });
+
+  for (
+    const [label, grant, path] of [
+      ["a path no pattern matches", ["theme/**"], "README.md"],
+      ["an excluded path, even under **", ["**"], ".git/config"],
+      ["a path that leaves the repo", ["**"], "theme/../../etc/passwd"],
+      ["any path without files:read", [], "theme/a.css"],
+    ] as const
+  ) {
+    test(`refuses to read ${label}`, async () => {
+      const session = open(
+        harness.start(
+          {
+            capabilities: grant.length === 0 ? [] : ["files:read"],
+            run: [],
+            files: grant,
+          },
+          { "file.read": { data: {} } },
+        ),
+      );
+      const reply = session.reply("i");
+      session.send({ type: "file.read", id: "i", payload: { path } });
+      assertEquals((await reply).error?.code, "app_capability_denied");
+    });
+  }
+
+  test("lists only its own files: patterns", async () => {
+    const session = open(
+      harness.start(
+        { capabilities: ["files:read"], run: [], files: ["theme/**"] },
+        { "file.list": { data: { files: [], truncated: false } } },
+      ),
+    );
+    const refused = session.reply("j");
+    session.send({ type: "file.list", id: "j", payload: { patterns: ["**"] } });
+    assertEquals((await refused).error?.code, "app_capability_denied");
+    const listed = session.reply("k");
+    session.send({ type: "file.list", id: "k" });
+    assertEquals((await listed).payload, {
+      data: { files: [], truncated: false },
+    });
   });
 
   const startRecording = harness.startRecording;

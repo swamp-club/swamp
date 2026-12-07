@@ -226,3 +226,45 @@ Deno.test("decideAppRequest: microphone lets no serve request through", () => {
     assertEquals(decideAppRequest(grant, type, {}).allowed, false, type);
   }
 });
+
+Deno.test("decideAppRequest: files:read lets a read through only for a path its patterns match", () => {
+  const grant = {
+    capabilities: ["files:read"],
+    run: [],
+    methods: [],
+    files: ["theme/**"],
+  };
+  assertEquals(
+    decideAppRequest(grant, "file.read", { path: "theme/a.css" }),
+    { allowed: true },
+  );
+  assertEquals(
+    decideAppRequest(grant, "file.read", { path: "README.md" }).allowed,
+    false,
+  );
+  assertEquals(
+    decideAppRequest(grant, "file.list", { patterns: ["theme/**"] }),
+    { allowed: true },
+  );
+  assertEquals(
+    decideAppRequest(grant, "file.list", { patterns: ["**"] }).allowed,
+    false,
+  );
+});
+
+Deno.test("decideAppRequest: patterns without files:read let nothing through", () => {
+  const grant = {
+    capabilities: ["data:read"],
+    run: [],
+    methods: [],
+    files: ["**"],
+  };
+  assertEquals(
+    decideAppRequest(grant, "file.read", { path: "README.md" }),
+    {
+      allowed: false,
+      reason: "This app has no capability that allows file.read.",
+    },
+  );
+  assertEquals(decideAppRequest(grant, "file.list", {}).allowed, false);
+});

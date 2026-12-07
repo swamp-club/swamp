@@ -190,6 +190,8 @@ would make the host close the first port and StrictMode mounts twice.
 - Sends only the fields an app may choose on a run, so it cannot skip checks or
   claim locks, and tags the run with `swamp.app`.
 - Records audio for an app granted `microphone` (see [Audio](#audio)).
+- Sends a file request on as only the checked path, or the app's own patterns
+  (see [Repository files](#repository-files)).
 - Closing closes the socket, which ends what was in flight.
 
 ## Capabilities
@@ -203,6 +205,7 @@ would make the host close the first port and StrictMode mounts twice.
 | `workers:read` | `worker.list`, and the workers in the health stream |
 | `federation:read` | `federation.member.list`, `federation.member.get`; see below |
 | `microphone` | No request: the dashboard records for the app; see [Audio](#audio) |
+| `files:read` | `file.read` and `file.list`, for paths its `files:` patterns match; see [Repository files](#repository-files) |
 | `run:` list | `workflow.run` for the named workflows |
 | `methods:` list | `model.method.run` of the listed method names, on the named behaviors, of the named type |
 
@@ -278,6 +281,73 @@ the frame carries no `allow` attribute.
 
 A clip reaches a behavior as base64 in a method input, and the behavior writes
 it with `createFileWriter`. There is no streaming and no upload path.
+
+## Repository files
+
+An app that declares `files:read` reads the repository files its `files:`
+patterns match, as text or bytes:
+
+```yaml
+platform: "1.8"
+capabilities: [catalog:read, files:read]
+files:
+  - "factories/**/*.yaml"
+  - "theme/**"
+```
+
+- Patterns are relative to the repo root. `*` and `?` stay within a segment,
+  and `**` is a whole segment that spans any number of them. `files:` without
+  `files:read`, `files:read` without `files:`, an absolute or `..` pattern,
+  `[`, `{` or `!`, and a pattern whose literal part is excluded are all refused
+  when `app.yaml` is read. The patterns join the capability key only when there
+  are some, so an app approved before `files:` existed keeps its key, and
+  changing one sends the app back for review. Approval lists each pattern.
+- One module, `packages/app-sdk/repo_files.ts`, decides what a path may look
+  like, what a pattern matches and what is excluded. The broker, the mock host,
+  `app.yaml` parsing and serve all import it. A path that is not already in its
+  one spelling is refused, never rewritten. The broker checks the path against
+  the patterns and sends serve only that path, so serve reads what was
+  authorized. `file.list` names some of the app's own patterns, or all of them
+  when it names none.
+- Never served, whatever the patterns say: any `.git` or `.swamp` segment, the
+  repo root's `vaults/`, and secret-looking names in any segment (`.env`,
+  `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*` and the other SSH
+  keys, `.npmrc`, `.netrc`, `.pgpass`). Names are compared without case, since
+  macOS and Windows open `.GIT/config` as `.git/config`. A segment ending in a
+  dot or space, holding a colon, backslash or control character, or shaped like
+  an 8.3 short name (`GIT~1`) is refused, as other spellings of a file on
+  Windows. The list is a floor, not a scanner: the patterns, and the operator
+  who approves them, decide what else is readable, and `.gitignore` is not
+  consulted.
+- Serve (`RepoFileReader`, `src/domain/apps/repo_file_reader.ts`) resolves the
+  path's real target. The target must stay inside the repo's real root and pass
+  the exclusions itself, so a symlink inside the repo is followed but never one
+  that leaves it or lands in `.git`. A symlink in a declared folder can show an
+  undeclared file elsewhere in the repo. Only regular files are read, after a
+  stat (opening a FIFO would block) and a check that the opened file is the one
+  stated. Refusals name the requested path, never a host path.
+- A read is capped at 2 MiB (`FILE_READ_MAX_BYTES`) and refused above it, not
+  cut. Text must be UTF-8; bytes travel as base64 and reach the app as a
+  `Uint8Array`. Each read returns a sha-256 `digest`; sent back as `ifDigest`,
+  a match answers `unchanged` with no content, which is how an app polls. There
+  is no change feed. A listing returns path, size and mtime, sorted, and stops
+  with `truncated` at 5,000 files or 50,000 entries looked at. It never walks
+  into an excluded or symlinked folder, and lists a symlinked file only when it
+  could be read. One connection has at most 8 file requests in flight.
+- Serve needs `read` on `access:swamp/repo-files`. Behavior and workflow grants
+  do not cover it, because a raw file would get round a deny on one behavior.
+  An admin has it through `access:*`, and so does anyone granted `read` on
+  `access:*`. The local dashboard's child runs with no auth, so it reads. The
+  requests are ordinary serve requests: any client holding the grant reads any
+  file that is not excluded, with no patterns, and every read is audited like
+  `data.get`.
+- The repo is serve's own `--repo-dir`: its checkout or workspace folder, never
+  a developer's tree. A follower forwards both requests to the leader, so every
+  viewer reads the leader's checkout. Under managed config, definitions and
+  workflows live in the datastore, so `models/**` in a checkout may not be what
+  serve runs.
+- The requests travel on the socket, not the HTTP route, which only follower
+  reads may use. The local dashboard forwards them to its child.
 
 ## Approval
 
@@ -405,6 +475,11 @@ Platform 1.7 adds the `microphone` capability, `useAudioRecorder()` over
 `AudioRecorder` and `recordAudio()`, and `blobToBase64` and `base64ToBlob`;
 `createMockHost` takes `audio` to play a recording host.
 
+Platform 1.8 adds the `files:read` capability, `readRepoFile()` and
+`listRepoFiles()`, and `useRepoFile()` (which polls with `ifDigest` only when
+given `pollMs`, since serve audits each read) and `useRepoFiles()`;
+`createMockHost` takes `files` and answers with serve's rules.
+
 ## The app platform
 
 Swamp serves what apps share, so it moves with the server instead of being frozen
@@ -525,6 +600,9 @@ each app's audited dependencies.
 | The recorder's grant check, ceilings and release | `packages/dashboard/src/apps/host_recorder_test.ts` |
 | A device capability reaches no request, and the frame is delegated no feature | `integration/app_capability_rules_test.ts` |
 | Approvals hold across instances | `integration/apps_test.ts` |
+| Paths, patterns and exclusions agree everywhere | `packages/app-sdk/repo_files_test.ts`, `repo_files_property_test.ts` |
+| Serve refuses escapes, exclusions and symlinks out | `src/domain/apps/repo_file_reader_test.ts` |
+| File requests need the grant, and 8 in flight at most | `integration/app_repo_files_test.ts` |
 
 ## Not yet
 

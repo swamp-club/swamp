@@ -17,6 +17,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  decideFileRequest,
+  FILE_LIST_REQUEST,
+  FILE_READ_REQUEST,
+  FILES_CAPABILITY,
+} from "./repo_files.ts";
+
 /** A read an app can ask an operator for. */
 export const APP_READ_CAPABILITIES = [
   "runs:read",
@@ -25,6 +32,7 @@ export const APP_READ_CAPABILITIES = [
   "health:read",
   "workers:read",
   "federation:read",
+  "files:read",
 ] as const;
 
 export type AppReadCapability = typeof APP_READ_CAPABILITIES[number];
@@ -77,6 +85,8 @@ export const CAPABILITY_REQUESTS: Readonly<
   "health:read": [],
   "workers:read": ["worker.list"],
   "federation:read": ["federation.member.list", "federation.member.get"],
+  // only paths the app's files: patterns match; see decideFileRequest
+  "files:read": [FILE_READ_REQUEST, FILE_LIST_REQUEST],
 };
 
 /** The one write an app can be granted, for the workflows it names. */
@@ -102,6 +112,8 @@ export interface AppGrant {
   readonly capabilities: readonly string[];
   readonly run: readonly string[];
   readonly methods: readonly AppMethodGrant[];
+  /** The `files:` patterns; absent reads as none. */
+  readonly files?: readonly string[];
 }
 
 /**
@@ -224,6 +236,16 @@ export function decideAppRequest(
 ): RequestDecision {
   if (ALWAYS_ALLOWED_REQUESTS.includes(type)) return { allowed: true };
   if (type === METHOD_REQUEST) return decideMethod(grant, payload);
+  if (type === FILE_READ_REQUEST || type === FILE_LIST_REQUEST) {
+    if (!grant.capabilities.includes(FILES_CAPABILITY)) {
+      return {
+        allowed: false,
+        reason: `This app has no capability that allows ${type}.`,
+      };
+    }
+    const decision = decideFileRequest(grant.files ?? [], type, payload);
+    return decision.allowed ? { allowed: true } : decision;
+  }
   if (type === RUN_REQUEST) {
     const { inputs } = (payload ?? {}) as { inputs?: unknown };
     if (holdsExpression(inputs)) {

@@ -35,6 +35,11 @@ import {
   type HostMessage,
   isAppMessage,
 } from "../../../app-sdk/bridge.ts";
+import {
+  decideFileRequest,
+  FILE_LIST_REQUEST,
+  FILE_READ_REQUEST,
+} from "../../../app-sdk/repo_files.ts";
 import { endsRequest } from "../../../client/stream.ts";
 import type { Timers } from "../client/connection.ts";
 import { type AudioMedia, HostRecorder } from "./host_recorder.ts";
@@ -103,6 +108,7 @@ export class AppBroker {
       capabilities: options.app.capabilities,
       run: options.app.run,
       methods: options.app.methods,
+      files: options.app.files ?? [],
     };
     this.#recorder = options.audio === undefined ? null : new HostRecorder(
       options.audio.media,
@@ -298,6 +304,15 @@ export class AppBroker {
   /** Only what an app may choose about a run; checks and locks stay as set. */
   #outboundPayload(frame: BridgeFrame): unknown {
     if (frame.type === METHOD_REQUEST) return this.#methodPayload(frame);
+    // serve reads exactly the checked path, or the patterns, that were allowed
+    if (frame.type === FILE_READ_REQUEST || frame.type === FILE_LIST_REQUEST) {
+      const decision = decideFileRequest(
+        this.#grant.files ?? [],
+        frame.type,
+        frame.payload,
+      );
+      return decision.allowed ? decision.payload : {};
+    }
     // the dashboard reads one reply; a reply in parts is for swamp's own CLI
     if (frame.type === "data.query" || frame.type === "data.get") {
       return without("inParts", frame.payload);

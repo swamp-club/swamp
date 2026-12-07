@@ -594,6 +594,20 @@ export interface VaultAnnotatePayload {
 
 // ── Server admin ─────────────────────────────────────────────────────────
 
+/** Needs `files:read`, and a `files:` pattern matching the path. */
+export interface FileReadPayload {
+  path: string;
+  /** "text" (the default) must be UTF-8; "bytes" comes back as base64. */
+  encoding?: "text" | "bytes";
+  /** When it matches the file's digest, the reply carries no content. */
+  ifDigest?: string;
+}
+
+export interface FileListPayload {
+  /** Leave out for all of the app's own `files:` patterns. */
+  patterns?: string[];
+}
+
 export interface WorkerListPayload {
   showAll?: boolean;
   /** Also return workers that disconnected within this many ms (max 24h). */
@@ -890,6 +904,8 @@ export type ServerRequest =
   | { type: "data.subscribe"; id: string; payload: DataSubscribePayload }
   // Server admin
   | { type: "worker.list"; id: string; payload?: WorkerListPayload }
+  | { type: "file.read"; id: string; payload: FileReadPayload }
+  | { type: "file.list"; id: string; payload?: FileListPayload }
   | {
     type: "federation.member.list";
     id: string;
@@ -1149,6 +1165,8 @@ export type ServerMessage =
   | { type: "run.interrupted"; id: string; payload: RunInterruptedReply }
   // Server admin responses
   | { type: "worker.list"; id: string; payload: DataResponse }
+  | { type: "file.read"; id: string; payload: FileReadReply }
+  | { type: "file.list"; id: string; payload: FileListReply }
   | {
     type: "federation.member.list";
     id: string;
@@ -2250,6 +2268,42 @@ export interface WorkerListReply {
   data: WorkerListData;
 }
 
+// file.read, file.list
+
+export interface FileReadData {
+  path: string;
+  size: number;
+  /** ISO time, or null where the filesystem keeps none. */
+  mtime: string | null;
+  /** sha-256 of the bytes, in hex. */
+  digest: string;
+  encoding: "text" | "bytes";
+  /** True when `ifDigest` matched; there is no content then. */
+  unchanged: boolean;
+  /** UTF-8 text, or base64 bytes. */
+  content?: string;
+}
+
+export interface FileReadReply {
+  data: FileReadData;
+}
+
+export interface FileListEntry {
+  path: string;
+  size: number;
+  mtime: string | null;
+}
+
+export interface FileListData {
+  files: FileListEntry[];
+  /** A cap stopped the listing: narrow the patterns. */
+  truncated: boolean;
+}
+
+export interface FileListReply {
+  data: FileListData;
+}
+
 // federation.member.list, federation.member.get (a hub only)
 
 /** What a running serve last reported; never part of the member's record history. */
@@ -2449,6 +2503,13 @@ export interface AppRequestMap {
   "federation.member.get": {
     payload: FederationMemberGetPayload;
     reply: FederationMemberGetReply;
+  };
+  /** Needs `files:read`; the path must match a `files:` pattern. */
+  "file.read": { payload: FileReadPayload; reply: FileReadReply };
+  /** Needs `files:read`; lists only the app's own patterns. */
+  "file.list": {
+    payload: FileListPayload | undefined;
+    reply: FileListReply;
   };
   "server.version": {
     payload: ServerVersionPayload | undefined;

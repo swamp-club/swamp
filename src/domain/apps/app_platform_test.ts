@@ -136,3 +136,20 @@ Deno.test("declaredPlatformProblem: a capability it does not know is left to the
     null,
   );
 });
+
+Deno.test("declaredPlatformProblem: files:read needs platform 1.8", () => {
+  assertEquals(
+    declaredPlatformProblem({
+      platform: { major: 1, minor: 7 },
+      capabilities: ["files:read"],
+    }),
+    'It asks for files:read, added in app platform 1.8, but app.yaml declares platform 1.7. Set platform: "1.8" in app.yaml.',
+  );
+  assertEquals(
+    declaredPlatformProblem({
+      platform: { major: 1, minor: 8 },
+      capabilities: ["files:read"],
+    }),
+    null,
+  );
+});

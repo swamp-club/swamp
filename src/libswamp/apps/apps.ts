@@ -76,6 +76,8 @@ export interface AppSummary {
   readonly capabilities: readonly string[];
   readonly run: readonly string[];
   readonly methods: readonly AppMethod[];
+  /** Repository paths it may read, as `app.yaml`'s `files:` patterns. */
+  readonly files: readonly string[];
   /** What `approve` must be sent, so an operator approves what they saw. */
   readonly capabilityKey: string;
   readonly approvedBy?: string;
@@ -124,6 +126,7 @@ async function summarize(
     capabilities: app.descriptor.capabilities,
     run: app.descriptor.run,
     methods: app.descriptor.methods,
+    files: app.descriptor.files,
     capabilityKey: key,
     ...(approval !== null
       ? { approvedBy: approval.approvedBy, approvedAt: approval.approvedAt }
@@ -176,6 +179,7 @@ export interface AppApproveData {
   readonly capabilities: readonly string[];
   readonly run: readonly string[];
   readonly methods: readonly AppMethod[];
+  readonly files: readonly string[];
   readonly capabilityKey: string;
   readonly approvedBy: string;
   readonly approvedAt: string;
@@ -238,6 +242,7 @@ export async function* appApprove(
           capabilities: app.descriptor.capabilities,
           run: app.descriptor.run,
           methods: app.descriptor.methods,
+          files: app.descriptor.files,
           capabilityKey: key,
           approvedBy: input.approvedBy,
           approvedAt,
@@ -289,6 +294,7 @@ export interface AppLaunchData {
   readonly capabilities: readonly string[];
   readonly run: readonly string[];
   readonly methods: readonly AppMethod[];
+  readonly files: readonly string[];
 }
 
 export type AppLaunchEvent =
@@ -317,6 +323,7 @@ export async function* appLaunch(
         capabilities: app.descriptor.capabilities,
         run: app.descriptor.run,
         methods: app.descriptor.methods,
+        files: app.descriptor.files,
       };
       if (app.devUrl !== undefined) {
         yield { kind: "completed", data: { ...shared, url: app.devUrl } };

@@ -139,6 +139,7 @@ export function AppFrame({ name, path, health, onNavigate }: AppFrameProps) {
             capabilities: launch.capabilities,
             run: launch.run,
             methods: launch.methods,
+            files: launch.files,
             local,
           },
           theme: readAppTheme(),

@@ -32,6 +32,7 @@ const APP: AppEntry = {
   dev: false,
   capabilities: [],
   run: [],
+  files: [],
   methods: [],
   capabilityKey: "k",
   platform: "1.4",
@@ -97,4 +98,19 @@ Deno.test("AppRow: warns before enabling an app that can record", () => {
     "record audio whenever it is open",
   );
   assert(!render(pending).includes("record audio"));
+});
+
+Deno.test("AppRow: shows files: patterns and warns before enabling an app that reads files", () => {
+  const pending = {
+    ...APP,
+    state: "pending" as const,
+    capabilities: ["files:read"],
+    files: ["theme/**"],
+  };
+  const html = render(pending);
+  assertStringIncludes(html, "files: theme/**");
+  assertStringIncludes(html, "check no secret");
+  assert(
+    !render({ ...APP, state: "pending" as const }).includes("check no secret"),
+  );
 });

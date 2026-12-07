@@ -34,6 +34,109 @@ import {
   decideAppRequest,
   healthForGrant,
 } from "./capabilities.ts";
+import {
+  checkRepoPath,
+  decideFileRequest,
+  excludedReason,
+  FILE_LIST_MAX_ENTRIES,
+  FILE_LIST_REQUEST,
+  FILE_READ_MAX_BYTES,
+  FILE_READ_REQUEST,
+  matchesAnyPattern,
+} from "./repo_files.ts";
+
+/** Repository files by path, as text or bytes, for an app with `files:read`. */
+export type MockFiles = Readonly<Record<string, string | Uint8Array>>;
+
+interface MockFileError {
+  readonly code: string;
+  readonly message: string;
+}
+
+async function hexDigest(bytes: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", bytes.slice());
+  return [...new Uint8Array(digest)]
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function toBase64(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+/** Serve's answer to an allowed file request, played from `files`. */
+async function answerFile(
+  files: MockFiles,
+  type: string,
+  payload: Record<string, unknown>,
+): Promise<{ payload: unknown } | { error: MockFileError }> {
+  if (type === FILE_LIST_REQUEST) {
+    const patterns = payload.patterns as string[];
+    const matched = Object.keys(files)
+      .filter((path) =>
+        checkRepoPath(path).ok && excludedReason(path) === null &&
+        matchesAnyPattern(path, patterns)
+      )
+      .sort();
+    const listed = matched.slice(0, FILE_LIST_MAX_ENTRIES).map((path) => {
+      const content = files[path];
+      const size = typeof content === "string"
+        ? new TextEncoder().encode(content).length
+        : content.length;
+      return { path, size, mtime: null };
+    });
+    return {
+      payload: {
+        data: { files: listed, truncated: matched.length > listed.length },
+      },
+    };
+  }
+  const path = payload.path as string;
+  if (!Object.hasOwn(files, path)) {
+    return {
+      error: { code: "file_not_found", message: `${path} does not exist.` },
+    };
+  }
+  const content = files[path];
+  const bytes = typeof content === "string"
+    ? new TextEncoder().encode(content)
+    : content;
+  if (bytes.length > FILE_READ_MAX_BYTES) {
+    return {
+      error: {
+        code: "file_too_large",
+        message:
+          `${path} is ${bytes.length} bytes; a read is capped at ${FILE_READ_MAX_BYTES} bytes.`,
+      },
+    };
+  }
+  const encoding = payload.encoding === "bytes" ? "bytes" : "text";
+  const digest = await hexDigest(bytes);
+  const facts = { path, size: bytes.length, mtime: null, digest, encoding };
+  if (payload.ifDigest === digest) {
+    return { payload: { data: { ...facts, unchanged: true } } };
+  }
+  if (encoding === "bytes") {
+    return {
+      payload: {
+        data: { ...facts, unchanged: false, content: toBase64(bytes) },
+      },
+    };
+  }
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return { payload: { data: { ...facts, unchanged: false, content: text } } };
+  } catch {
+    return {
+      error: {
+        code: "file_not_text",
+        message: `${path} is not UTF-8 text; read it with encoding: "bytes".`,
+      },
+    };
+  }
+}
 
 /** What the mock host's microphone does when an app with `microphone` records. */
 export interface MockAudio {
@@ -50,6 +153,8 @@ export interface MockHostOptions {
   /** Offers recording, as a dashboard does; leave unset to play an older host. */
   readonly audio?: MockAudio;
   readonly theme?: AppTheme;
+  /** Answers file.read and file.list with serve's rules, for an app given `files:read` and `files:`. */
+  readonly files?: MockFiles;
   /** Replies by request type: a payload, or a function of the request. */
   readonly responses?: Readonly<
     Record<string, unknown | ((payload: unknown) => unknown)>
@@ -127,6 +232,7 @@ export function createMockHost(options: MockHostOptions = {}): {
     capabilities: [],
     run: [],
     methods: [],
+    files: [],
     local: false,
     ...options.app,
   };
@@ -252,6 +358,31 @@ export function createMockHost(options: MockHostOptions = {}): {
         id,
         error: { code: "app_capability_denied", message: decision.reason },
       });
+      return;
+    }
+    const files = options.files;
+    if (
+      files !== undefined &&
+      (type === FILE_READ_REQUEST || type === FILE_LIST_REQUEST)
+    ) {
+      // the payload serve gets is the one the broker rewrites to
+      const sent = decideFileRequest(app.files ?? [], type, payload);
+      if (!sent.allowed) return;
+      answerFile(files, type, sent.payload).then(
+        (answer) =>
+          "error" in answer
+            ? reply({ type: "error", id, error: answer.error })
+            : reply({ type, id, payload: answer.payload }),
+        (error: unknown) =>
+          reply({
+            type: "error",
+            id,
+            error: {
+              code: "mock_file_failed",
+              message: error instanceof Error ? error.message : String(error),
+            },
+          }),
+      );
       return;
     }
     const stream = options.streams?.[type];

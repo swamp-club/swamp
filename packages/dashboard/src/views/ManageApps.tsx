@@ -107,6 +107,13 @@ export function AppRow(
           versions with the same capabilities.
         </p>
       )}
+      {needsApproval && app.capabilities.includes("files:read") && (
+        <p className="app-warning">
+          It can read every repository file its files: patterns match, apart
+          from .git, .swamp, vaults/ and secret-looking files; check no secret
+          file matches.
+        </p>
+      )}
     </div>
   );
 }

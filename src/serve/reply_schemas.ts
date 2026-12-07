@@ -1075,6 +1075,8 @@ const appGrants = {
   capabilities: texts,
   run: texts,
   methods: z.array(z.object({ behavior: text, type: text, methods: texts })),
+  // an older serve sends no files
+  files: texts.default([]),
 };
 
 export const AppListReplySchema = dataOf(
