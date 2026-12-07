@@ -142,6 +142,15 @@ export class InputValidationService {
     return errors;
   }
 
+  /** one value against one property's schema, as a supplied input is checked */
+  validateValue(
+    path: string,
+    value: unknown,
+    schema: JsonSchemaProperty,
+  ): InputValidationError[] {
+    return this.validateProperty(path, value, schema);
+  }
+
   declaresInput(key: string, schema: InputsSchema): boolean {
     return declaredProperty(schema, key) !== undefined;
   }
@@ -220,6 +229,25 @@ export class InputValidationService {
       }
     }
 
+    if (schema.const !== undefined && !jsonEqual(value, schema.const)) {
+      errors.push({
+        path,
+        message: `${path} must be ${describeConst(schema)}`,
+      });
+    }
+
+    if (typeof value === "string") {
+      for (const error of this.validateString(path, value, schema)) {
+        errors.push(error);
+      }
+    }
+
+    if (typeof value === "number") {
+      for (const error of this.validateNumber(path, value, schema)) {
+        errors.push(error);
+      }
+    }
+
     if (schema.type === "array" && Array.isArray(value)) {
       const arrayErrors = this.validateArray(path, value, schema);
       for (const error of arrayErrors) errors.push(error);
@@ -236,6 +264,106 @@ export class InputValidationService {
       for (const error of objectErrors) errors.push(error);
     }
 
+    return errors;
+  }
+
+  // a length failure returns before the pattern runs, so an overlong value
+  // never reaches an author's regex
+  private validateString(
+    path: string,
+    value: string,
+    schema: JsonSchemaProperty,
+  ): InputValidationError[] {
+    const malformed = malformedKeyword(path, schema, STRING_KEYWORDS);
+    if (malformed) return [malformed];
+    const { minLength, maxLength, pattern } = schema as {
+      minLength?: number;
+      maxLength?: number;
+      pattern?: string;
+    };
+    if (minLength !== undefined || maxLength !== undefined) {
+      const length = codePointLength(value);
+      if (minLength !== undefined && length < minLength) {
+        return [{
+          path,
+          message: `${path} must be at least ${minLength} character${
+            minLength === 1 ? "" : "s"
+          } long`,
+        }];
+      }
+      if (maxLength !== undefined && length > maxLength) {
+        return [{
+          path,
+          message: `${path} must be at most ${maxLength} character${
+            maxLength === 1 ? "" : "s"
+          } long`,
+        }];
+      }
+    }
+    const regex = pattern === undefined ? null : compileInputPattern(pattern);
+    if (regex && !regex.test(value)) {
+      return [{ path, message: `${path} must match the pattern ${pattern}` }];
+    }
+    return [];
+  }
+
+  private validateNumber(
+    path: string,
+    value: number,
+    schema: JsonSchemaProperty,
+  ): InputValidationError[] {
+    const malformed = malformedKeyword(path, schema, NUMBER_KEYWORDS);
+    if (malformed) return [malformed];
+    const declared = schema as {
+      minimum?: number;
+      maximum?: number;
+      exclusiveMinimum?: number | boolean;
+      exclusiveMaximum?: number | boolean;
+    };
+    // the draft-4 boolean form makes minimum or maximum itself exclusive
+    const bounds = {
+      minimum: declared.exclusiveMinimum === true
+        ? undefined
+        : declared.minimum,
+      exclusiveMinimum: typeof declared.exclusiveMinimum === "boolean"
+        ? declared.exclusiveMinimum ? declared.minimum : undefined
+        : declared.exclusiveMinimum,
+      maximum: declared.exclusiveMaximum === true
+        ? undefined
+        : declared.maximum,
+      exclusiveMaximum: typeof declared.exclusiveMaximum === "boolean"
+        ? declared.exclusiveMaximum ? declared.maximum : undefined
+        : declared.exclusiveMaximum,
+    };
+    const errors: InputValidationError[] = [];
+    if (bounds.minimum !== undefined && value < bounds.minimum) {
+      errors.push({
+        path,
+        message: `${path} must be at least ${bounds.minimum}`,
+      });
+    }
+    if (
+      bounds.exclusiveMinimum !== undefined && value <= bounds.exclusiveMinimum
+    ) {
+      errors.push({
+        path,
+        message: `${path} must be greater than ${bounds.exclusiveMinimum}`,
+      });
+    }
+    if (bounds.maximum !== undefined && value > bounds.maximum) {
+      errors.push({
+        path,
+        message: `${path} must be at most ${bounds.maximum}`,
+      });
+    }
+    if (
+      bounds.exclusiveMaximum !== undefined && value >= bounds.exclusiveMaximum
+    ) {
+      errors.push({
+        path,
+        message: `${path} must be less than ${bounds.exclusiveMaximum}`,
+      });
+    }
     return errors;
   }
 
@@ -393,6 +521,120 @@ export class InputValidationService {
 
     return errors;
   }
+}
+
+export const STRING_KEYWORDS = ["minLength", "maxLength", "pattern"] as const;
+
+export const NUMBER_KEYWORDS = [
+  "minimum",
+  "maximum",
+  "exclusiveMinimum",
+  "exclusiveMaximum",
+] as const;
+
+const PATTERN_CACHE_LIMIT = 256;
+const compiledPatterns = new Map<string, RegExp | null>();
+
+/**
+ * null for a pattern that compiles neither with the u flag nor without it; the
+ * fallback keeps patterns written for non-unicode engines, such as one with an
+ * escaped hyphen, from refusing every value
+ */
+export function compileInputPattern(pattern: string): RegExp | null {
+  const cached = compiledPatterns.get(pattern);
+  if (cached !== undefined) return cached;
+  let compiled: RegExp | null = null;
+  for (const flags of ["u", ""]) {
+    try {
+      compiled = new RegExp(pattern, flags);
+      break;
+    } catch {
+      // the next form, or null when neither compiles
+    }
+  }
+  if (compiledPatterns.size >= PATTERN_CACHE_LIMIT) compiledPatterns.clear();
+  compiledPatterns.set(pattern, compiled);
+  return compiled;
+}
+
+/**
+ * why a keyword's own value cannot be applied, or undefined when it can; a
+ * keyword that cannot be applied refuses every value rather than none
+ */
+export function keywordValueProblem(
+  keyword: string,
+  value: unknown,
+): string | undefined {
+  if (keyword === "pattern") {
+    if (typeof value !== "string") return "must be a string";
+    return compileInputPattern(value) === null
+      ? "is not a valid regular expression, with or without the u flag"
+      : undefined;
+  }
+  if (
+    (keyword === "exclusiveMinimum" || keyword === "exclusiveMaximum") &&
+    typeof value === "boolean"
+  ) {
+    return undefined;
+  }
+  if (keyword === "minLength" || keyword === "maxLength") {
+    return Number.isInteger(value) && (value as number) >= 0
+      ? undefined
+      : "must be a non-negative integer";
+  }
+  return typeof value === "number" && Number.isFinite(value)
+    ? undefined
+    : "must be a number";
+}
+
+function malformedKeyword(
+  path: string,
+  schema: JsonSchemaProperty,
+  keywords: readonly string[],
+): InputValidationError | undefined {
+  for (const keyword of keywords) {
+    if (!Object.hasOwn(schema, keyword) || schema[keyword] === undefined) {
+      continue;
+    }
+    const problem = keywordValueProblem(keyword, schema[keyword]);
+    if (problem) {
+      return {
+        path,
+        message:
+          `${path} cannot be checked: its schema's ${keyword} ${problem}`,
+      };
+    }
+  }
+  return undefined;
+}
+
+function codePointLength(value: string): number {
+  let length = 0;
+  for (const _ of value) length++;
+  return length;
+}
+
+function jsonEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== "object" || typeof b !== "object" || !a || !b) return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((v, i) => jsonEqual(v, b[i]));
+  }
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length &&
+    keys.every((key) =>
+      Object.hasOwn(right, key) && jsonEqual(left[key], right[key])
+    );
+}
+
+function describeConst(schema: JsonSchemaProperty): string {
+  const value = schema.const;
+  if (typeof value === "string") return `"${value}"`;
+  if (typeof value !== "object" || value === null) return String(value);
+  return "the value its schema fixes";
 }
 
 function declaredProperty(

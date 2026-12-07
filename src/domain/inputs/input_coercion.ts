@@ -22,9 +22,16 @@ import type {
   JsonSchemaProperty,
 } from "../definitions/definition.ts";
 
+/**
+ * exact keeps a numeric string a string unless it is the canonical text of its
+ * number, for a check whose caller then delivers the original string: the
+ * value checked must be the value delivered, so 3.9, 0x5 and 1e0 stay strings
+ * and fail an integer or number type rather than pass as another number
+ */
 export function coerceInputTypes(
   inputs: Record<string, unknown>,
   schema?: InputsSchema,
+  options: { exact?: boolean } = {},
 ): Record<string, unknown> {
   const properties = schema?.properties ?? schema;
   if (!properties) {
@@ -47,7 +54,9 @@ export function coerceInputTypes(
       case "number":
       case "integer": {
         const num = Number(value);
-        if (!Number.isNaN(num)) {
+        if (options.exact) {
+          if (String(num) === value) result[key] = num;
+        } else if (!Number.isNaN(num)) {
           result[key] = propSchema.type === "integer" ? Math.trunc(num) : num;
         }
         break;

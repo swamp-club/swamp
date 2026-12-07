@@ -47,6 +47,7 @@ import {
 import { buildExpandedStepGraph } from "./expanded_step_graph.ts";
 import { coerceToSuffix } from "./data_suffix.ts";
 import { coerceInputTypes } from "../inputs/input_coercion.ts";
+import { secretOccurrencesOf } from "../vaults/secret_occurrences.ts";
 import { deepMerge } from "../inputs/input_merge.ts";
 import { InputValidationService } from "../inputs/input_validation_service.ts";
 import {
@@ -860,6 +861,75 @@ function holdsSignalWait(workflow: Workflow): boolean {
 
 function abortReason(signal: AbortSignal): string {
   return signal.reason instanceof Error ? signal.reason.message : "aborted";
+}
+
+/**
+ * the entries of inputs a handoff can judge now: a value whose every
+ * expression is authored, at a position data never filled, is resolved later,
+ * and a registered secret is plaintext only at delivery; both are left to the
+ * point that sees them. Authorship is judged per occurrence, so authored text
+ * copied into a data value is still checked as text.
+ */
+function checkableInputs(
+  inputs: Record<string, unknown>,
+  provenance: ProvenanceMap,
+  authored: ReadonlySet<string>,
+  isSecret: (text: string) => boolean = () => false,
+): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(inputs).filter(([key, value]) => {
+      if (holdsOpaqueValue(value, isSecret)) return false;
+      const at = provenance.subtree(keySegment(key));
+      const expressions = extractExpressions(value);
+      return expressions.length === 0 ||
+        !expressions.every((expr) =>
+          authored.has(expr.raw) &&
+          !(expr.start !== undefined && expr.end !== undefined
+            ? at.overlapsData(expr.path, expr.start, expr.end)
+            : at.hasDataAtOrBelow(expr.path))
+        );
+    }),
+  );
+}
+
+/** the inputs a run of methodName reads; a dynamic read reads them all */
+function definitionInputsRead(
+  definition: Definition,
+  methodName: string,
+): { names: Set<string>; all: boolean } {
+  const names = new Set<string>();
+  let all = false;
+  for (
+    const expr of extractExpressions([
+      definition.globalArguments,
+      definition.getMethodArguments(methodName),
+    ])
+  ) {
+    const read = inputNamesRead(expr.celExpression);
+    if (read.opaque) all = true;
+    for (const name of read.names) names.add(name);
+  }
+  return { names, all };
+}
+
+function holdsOpaqueValue(
+  value: unknown,
+  isSecret: (text: string) => boolean,
+): boolean {
+  const pending = [value];
+  while (pending.length > 0) {
+    const next = pending.pop();
+    if (typeof next === "string") {
+      if (isSecret(next)) return true;
+    } else if (Array.isArray(next)) {
+      for (const item of next) pending.push(item);
+    } else if (typeof next === "object" && next !== null) {
+      const prototype = Object.getPrototypeOf(next);
+      if (prototype !== Object.prototype && prototype !== null) return true;
+      for (const item of Object.values(next)) pending.push(item);
+    }
+  }
+  return false;
 }
 
 /**
@@ -2418,6 +2488,40 @@ export class DefaultStepExecutor implements StepExecutor {
       attachBindingProvenance(ctx.expressionContext, {
         inputs: inputsProvenance,
       });
+
+      // the inputs this method's run reads, checked against the definition's
+      // own schema as behavior run checks them; an unread name is not its own
+      const definitionInputs = originalDefinition.inputs;
+      if (definitionInputs) {
+        const validationService = new InputValidationService();
+        const secrets = secretOccurrencesOf(stepSecretBag.registry);
+        const read = definitionInputsRead(originalDefinition, task.methodName);
+        const declared = Object.fromEntries(
+          Object.entries(ctx.expressionContext.inputs).filter(([key]) =>
+            (read.all || read.names.has(key)) &&
+            validationService.declaresInput(key, definitionInputs)
+          ),
+        );
+        const { errors } = validationService.validateProvided(
+          coerceInputTypes(
+            checkableInputs(
+              declared,
+              inputsProvenance,
+              stepInputAuthored(),
+              (text) => secrets.occurrencesIn(text).length > 0,
+            ),
+            definitionInputs,
+            { exact: true },
+          ),
+          definitionInputs,
+        );
+        if (errors.length > 0) {
+          throw new Error(
+            `Inputs for behavior "${originalDefinition.name}" do not match its input schema: ` +
+              errors.map((e) => e.message).join("; "),
+          );
+        }
+      }
 
       ({
         definition: evaluatedDefinition,
@@ -8464,17 +8568,28 @@ export class WorkflowExecutionService {
     }));
     if (childWorkflow?.inputs) {
       const validationService = new InputValidationService();
-      const undeclared = typeof evaluatedInputs === "object" &&
+      const supplied = typeof evaluatedInputs === "object" &&
           evaluatedInputs !== null && !Array.isArray(evaluatedInputs)
-        ? validationService.undeclaredInputs(
-          evaluatedInputs,
-          childWorkflow.inputs,
-        )
+        ? evaluatedInputs
+        : undefined;
+      let mismatches = supplied
+        ? validationService.undeclaredInputs(supplied, childWorkflow.inputs)
         : [];
-      if (undeclared.length > 0) {
+      if (supplied && mismatches.length === 0) {
+        const settled = checkableInputs(
+          validationService.applyDefaults(supplied, childWorkflow.inputs),
+          inputsProvenance,
+          inheritedExpressions,
+        );
+        mismatches = validationService.validateProvided(
+          coerceInputTypes(settled, childWorkflow.inputs, { exact: true }),
+          childWorkflow.inputs,
+        ).errors;
+      }
+      if (mismatches.length > 0) {
         const errorMessage =
           `Inputs for workflow "${childWorkflow.name}" do not match its input schema: ` +
-          undeclared.map((e) => e.message).join("; ");
+          mismatches.map((e) => e.message).join("; ");
         stepRun.fail(errorMessage);
         if (allowFailure) {
           stepRun.markAllowedFailure();

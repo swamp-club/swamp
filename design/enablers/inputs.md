@@ -128,6 +128,53 @@ time. Any input without a default is required. Input names must be valid CEL
 identifiers: a hyphenated name such as `environment-one` parses as subtraction
 inside `${{ }}`.
 
+## Validation Keywords
+
+`InputValidationService` (`src/domain/inputs/input_validation_service.ts`)
+enforces `type`, `enum`, `const`, `required`, `properties`,
+`additionalProperties`, `items`, `minItems`, `maxItems`, `uniqueItems`,
+`minLength`, `maxLength`, `pattern`, `minimum`, `maximum`, `exclusiveMinimum`
+and `exclusiveMaximum`. A value that breaks one is refused before any step or
+method runs. `pattern` is ECMA-262, compiled with the `u` flag, or without it
+when only that compiles (an escaped hyphen, `\-`, is an error under `u`). It
+matches anywhere in the value, so anchor it with `^...$`. Lengths count
+Unicode code points. A length failure skips the pattern, so pair `pattern` with
+`maxLength` on any input a remote caller can set: a regex cannot be
+interrupted.
+
+As in JSON Schema, the string keywords apply only to strings and the numeric
+bounds only to numbers, so declare `type` beside them. The draft-4 boolean
+`exclusiveMinimum: true` makes `minimum` exclusive (likewise for the maximum). A
+pattern that compiles neither with nor without `u`, or a malformed bound,
+refuses every value.
+
+A workflow step that runs a behavior checks the declared inputs that the
+definition's global arguments or the step's method arguments read as
+`inputs.<name>` (step inputs over workflow inputs) against the definition's
+schema before the method runs. A read through a dynamic key
+counts as reading every declared input; a declared input nothing reads is not
+checked. An expression the author wrote, at a position no data filled, is left
+for evaluation, and a value holding a registered vault secret is left unchecked;
+authored expression text that arrived inside data is checked as text. The
+`behavior validate` authoring check (`Input schema`) does not gate a step or a
+run.
+
+Both handoffs deliver the values as given, so a string is coerced for the check
+only where it is the exact text of its number (`3`, not `3.0`, `3.9`, `0x5` or
+`1e0`) or a JSON value for an array or object input. Any other numeric string
+fails a `number` or `integer` type, so the value checked is the value delivered.
+
+`workflow validate` and `behavior validate` run `inputSchemaIssues`
+(`src/domain/inputs/input_schema_issues.ts`). It fails a pattern that does not
+compile, a malformed bound, or a `default` its own property refuses. It warns
+on validation keywords that are not enforced (`format`, `multipleOf`, `oneOf`
+and the like) and on string or numeric keywords on a property with no `type`.
+
+A nested workflow step validates the values it passes to its child before the
+child starts, and the child receives the values as forwarded. A value whose every expression the
+parent authored is skipped, since the child resolves it. The child's `required`
+list is not checked at that handoff.
+
 ## Iteration
 
 An input can be an array or a hash. A CEL expression can then iterate over it to

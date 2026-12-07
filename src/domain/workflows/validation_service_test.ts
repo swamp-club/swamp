@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertStringIncludes } from "@std/assert";
+import type { InputsSchema } from "../definitions/definition.ts";
 import {
   DefaultWorkflowValidationService,
   type MethodResolution,
@@ -4522,4 +4523,76 @@ Deno.test("validateStepInputs: another type's step keeps its inherited placement
     results.find((r) => r.name.startsWith("Placement for")),
     undefined,
   );
+});
+
+function inputSchemaWorkflow(inputs: InputsSchema): Workflow {
+  return Workflow.create({
+    name: "input-schema",
+    inputs,
+    jobs: [
+      Job.create({
+        name: "main",
+        steps: [
+          Step.create({
+            name: "collect",
+            task: StepTask.model("test-model", "run"),
+          }),
+        ],
+      }),
+    ],
+  });
+}
+
+async function inputSchemaResults(workflow: Workflow) {
+  return (await service.validate(workflow)).filter((r) =>
+    r.name === "Input schema"
+  );
+}
+
+Deno.test("validate: Input schema passes for enforced keywords and is absent without inputs", async () => {
+  const results = await inputSchemaResults(inputSchemaWorkflow({
+    properties: { sha: { type: "string", pattern: "^[0-9a-f]{40}$" } },
+  }));
+  assertEquals(results.map((r) => [r.passed, r.warning]), [[true, false]]);
+  const none = Workflow.create({
+    name: "no-inputs",
+    jobs: [
+      Job.create({
+        name: "main",
+        steps: [
+          Step.create({
+            name: "collect",
+            task: StepTask.model("test-model", "run"),
+          }),
+        ],
+      }),
+    ],
+  });
+  assertEquals(await inputSchemaResults(none), []);
+});
+
+Deno.test("validate: Input schema fails a pattern that does not compile and a default its schema refuses", async () => {
+  const [result] = await inputSchemaResults(inputSchemaWorkflow({
+    properties: {
+      branch: { type: "string", pattern: "([a-z]" },
+      sha: { type: "string", pattern: "^[0-9a-f]+$", default: "XYZ" },
+    },
+  }));
+  assertEquals(result.passed, false);
+  assertStringIncludes(
+    result.error ?? "",
+    "inputs.branch.pattern: pattern is not a valid regular expression",
+  );
+  assertStringIncludes(result.error ?? "", "inputs.sha.default:");
+});
+
+Deno.test("validate: Input schema warns on a keyword that is not enforced", async () => {
+  const results = await inputSchemaResults(inputSchemaWorkflow({
+    properties: { email: { type: "string", format: "email" } },
+  }));
+  assertEquals(results.map((r) => [r.passed, r.warning]), [
+    [true, false],
+    [true, true],
+  ]);
+  assertStringIncludes(results[1].error ?? "", "inputs.email.format");
 });

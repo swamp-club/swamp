@@ -781,3 +781,245 @@ Deno.test("InputValidationService.declaresInput matches own declared inputs only
     false,
   );
 });
+
+const stringRules: InputsSchema = {
+  properties: {
+    sha: { type: "string", pattern: "^[0-9a-f]{40}$" },
+    branch: { type: "string", pattern: "\\.\\." },
+    label: { type: "string", minLength: 2, maxLength: 3 },
+  },
+};
+
+Deno.test("InputValidationService.validate refuses a string that does not match its pattern", () => {
+  const result = validationService.validate({ sha: "deadbeef" }, stringRules);
+  assertEquals(result.errors, [
+    { path: "sha", message: "sha must match the pattern ^[0-9a-f]{40}$" },
+  ]);
+  assertEquals(
+    validationService.validate({ sha: "a".repeat(40) }, stringRules).valid,
+    true,
+  );
+});
+
+Deno.test("InputValidationService.validate matches a pattern anywhere in the value, as JSON Schema does", () => {
+  assertEquals(
+    validationService.validate({ branch: "x..y" }, stringRules).valid,
+    true,
+  );
+  assertEquals(
+    validationService.validate({ branch: "x.y" }, stringRules).valid,
+    false,
+  );
+});
+
+Deno.test("InputValidationService.validate compiles a pattern with the unicode flag", () => {
+  const schema: InputsSchema = {
+    properties: { emoji: { type: "string", pattern: "^\\p{Emoji}$" } },
+  };
+  assertEquals(validationService.validate({ emoji: "🦆" }, schema).valid, true);
+  assertEquals(validationService.validate({ emoji: "d" }, schema).valid, false);
+});
+
+Deno.test("InputValidationService.validate enforces a pattern that compiles only without the unicode flag", () => {
+  const schema: InputsSchema = {
+    properties: { phone: { type: "string", pattern: "^\\d{3}\\-\\d{4}$" } },
+  };
+  assertEquals(
+    validationService.validate({ phone: "555-1234" }, schema).valid,
+    true,
+  );
+  assertEquals(
+    validationService.validate({ phone: "5551234" }, schema).errors,
+    [
+      {
+        path: "phone",
+        message: "phone must match the pattern ^\\d{3}\\-\\d{4}$",
+      },
+    ],
+  );
+});
+
+Deno.test("InputValidationService.validate refuses every value when the pattern does not compile", () => {
+  const schema: InputsSchema = {
+    properties: { name: { type: "string", pattern: "([a-z]" } },
+  };
+  const result = validationService.validate({ name: "abc" }, schema);
+  assertEquals(result.errors, [{
+    path: "name",
+    message:
+      "name cannot be checked: its schema's pattern is not a valid regular expression, with or without the u flag",
+  }]);
+});
+
+Deno.test("InputValidationService.validate counts minLength and maxLength in code points", () => {
+  assertEquals(
+    validationService.validate({ label: "a" }, stringRules).errors,
+    [{ path: "label", message: "label must be at least 2 characters long" }],
+  );
+  assertEquals(
+    validationService.validate({ label: "abcd" }, stringRules).errors,
+    [{ path: "label", message: "label must be at most 3 characters long" }],
+  );
+  // three astral characters are six UTF-16 code units
+  assertEquals(
+    validationService.validate({ label: "🦆🦆🦆" }, stringRules).valid,
+    true,
+  );
+});
+
+Deno.test("InputValidationService.validate reports only the length when a value breaks both length and pattern", () => {
+  const schema: InputsSchema = {
+    properties: { id: { type: "string", maxLength: 4, pattern: "^[0-9]+$" } },
+  };
+  assertEquals(validationService.validate({ id: "abcdefgh" }, schema).errors, [
+    { path: "id", message: "id must be at most 4 characters long" },
+  ]);
+});
+
+Deno.test("InputValidationService.validate applies string keywords to strings only", () => {
+  const schema: InputsSchema = {
+    properties: { anything: { pattern: "^x$", minLength: 5 } },
+  };
+  assertEquals(validationService.validate({ anything: 7 }, schema).valid, true);
+  assertEquals(
+    validationService.validate({ anything: "y" }, schema).valid,
+    false,
+  );
+});
+
+Deno.test("InputValidationService.validate checks numeric bounds on numbers and integers", () => {
+  const schema: InputsSchema = {
+    properties: {
+      count: { type: "integer", minimum: 1, maximum: 10 },
+      ratio: { type: "number", exclusiveMinimum: 0, exclusiveMaximum: 1 },
+    },
+  };
+  assertEquals(validationService.validate({ count: 0 }, schema).errors, [
+    { path: "count", message: "count must be at least 1" },
+  ]);
+  assertEquals(validationService.validate({ count: 11 }, schema).errors, [
+    { path: "count", message: "count must be at most 10" },
+  ]);
+  assertEquals(validationService.validate({ ratio: 0 }, schema).errors, [
+    { path: "ratio", message: "ratio must be greater than 0" },
+  ]);
+  assertEquals(validationService.validate({ ratio: 1 }, schema).errors, [
+    { path: "ratio", message: "ratio must be less than 1" },
+  ]);
+  assertEquals(
+    validationService.validate({ count: 1, ratio: 0.5 }, schema).valid,
+    true,
+  );
+});
+
+Deno.test("InputValidationService.validate refuses every value when a bound is not a number", () => {
+  const schema: InputsSchema = {
+    properties: {
+      count: { type: "number", minimum: "0" },
+    },
+  };
+  assertEquals(validationService.validate({ count: 5 }, schema).errors, [{
+    path: "count",
+    message: "count cannot be checked: its schema's minimum must be a number",
+  }]);
+});
+
+Deno.test("InputValidationService.validate reads the draft-4 boolean exclusiveMinimum and exclusiveMaximum", () => {
+  const schema: InputsSchema = {
+    properties: {
+      ratio: {
+        type: "number",
+        minimum: 0,
+        exclusiveMinimum: true,
+        maximum: 1,
+        exclusiveMaximum: false,
+      },
+    },
+  };
+  assertEquals(validationService.validate({ ratio: 0 }, schema).errors, [
+    { path: "ratio", message: "ratio must be greater than 0" },
+  ]);
+  assertEquals(validationService.validate({ ratio: 1 }, schema).valid, true);
+  assertEquals(validationService.validate({ ratio: 1.5 }, schema).errors, [
+    { path: "ratio", message: "ratio must be at most 1" },
+  ]);
+});
+
+Deno.test("InputValidationService.validate checks const on scalars and objects", () => {
+  const schema: InputsSchema = {
+    properties: {
+      mode: { type: "string", const: "safe" },
+      config: { type: "object", const: { a: [1, { b: true }] } },
+    },
+  };
+  assertEquals(validationService.validate({ mode: "fast" }, schema).errors, [
+    { path: "mode", message: 'mode must be "safe"' },
+  ]);
+  assertEquals(
+    validationService.validate({ config: { a: [1, { b: true }] } }, schema)
+      .valid,
+    true,
+  );
+  assertEquals(
+    validationService.validate({ config: { a: [1, { b: false }] } }, schema)
+      .errors,
+    [{ path: "config", message: "config must be the value its schema fixes" }],
+  );
+});
+
+Deno.test("InputValidationService.validate applies the new keywords in nested properties and array items", () => {
+  const schema: InputsSchema = {
+    properties: {
+      target: {
+        type: "object",
+        properties: { region: { type: "string", pattern: "^[a-z]+-\\d$" } },
+      },
+      ports: { type: "array", items: { type: "integer", maximum: 65535 } },
+    },
+  };
+  const result = validationService.validate(
+    { target: { region: "us east" }, ports: [80, 70000] },
+    schema,
+  );
+  assertEquals(result.errors.map((e) => e.path), [
+    "target.region",
+    "ports[1]",
+  ]);
+});
+
+Deno.test("InputValidationService.validateProvided applies the new keywords", () => {
+  const result = validationService.validateProvided(
+    { sha: "xyz" },
+    stringRules,
+  );
+  assertEquals(result.valid, false);
+});
+
+Deno.test("InputValidationService.validate never puts the refused value in a message", () => {
+  const secret = "hunter2-very-secret";
+  const schema: InputsSchema = {
+    properties: {
+      a: { type: "string", pattern: "^x$" },
+      b: { type: "string", maxLength: 3 },
+      c: { type: "string", const: "x" },
+    },
+  };
+  const result = validationService.validate(
+    { a: secret, b: secret, c: secret },
+    schema,
+  );
+  assertEquals(result.errors.length, 3);
+  for (const error of result.errors) {
+    assertEquals(error.message.includes(secret), false);
+  }
+});
+
+Deno.test("InputValidationService.validate stops at the first input that breaks a pattern under the untrusted policy", () => {
+  withUntrustedPolicy(() => {
+    const result = validationService.validate(
+      { sha: "x", label: "toolong" },
+      stringRules,
+    );
+    assertEquals(result.errors.map((e) => e.path), ["sha"]);
+  });
+});

@@ -20,6 +20,11 @@
 export { coerceInputTypes } from "./input_coercion.ts";
 export { deepMerge } from "./input_merge.ts";
 export {
+  type InputSchemaIssue,
+  type InputSchemaIssues,
+  inputSchemaIssues,
+} from "./input_schema_issues.ts";
+export {
   type InputValidationError,
   type InputValidationResult,
   InputValidationService,

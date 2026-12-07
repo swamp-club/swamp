@@ -571,6 +571,49 @@ inputs:
 | `array`   | List of items   | `type: array`, `items: { type: string }` |
 | `object`  | Key-value pairs | `type: object`, `properties: {...}`      |
 
+### Enforced Keywords
+
+Input validation enforces `type`, `enum`, `const`, `required`, `properties`,
+`additionalProperties`, `items`, `minItems`, `maxItems`, `uniqueItems`,
+`minLength`, `maxLength`, `pattern`, `minimum`, `maximum`, `exclusiveMinimum`
+and `exclusiveMaximum`; a value that breaks one is refused before any step runs.
+
+- `pattern` matches anywhere in the value (anchor it with `^...$`) and is
+  compiled with the `u` flag, or without it when only that compiles (such as
+  `\-` outside a class). Lengths count Unicode characters.
+- String keywords apply only to strings and numeric bounds only to numbers, so
+  declare `type` beside them.
+- The draft-4 form `exclusiveMinimum: true` makes `minimum` exclusive (likewise
+  `exclusiveMaximum`).
+- A step running a behavior checks the inputs its global arguments and the
+  step's method arguments read as `inputs.<name>` against the behavior's own
+  input schema before the method runs; an unread input is not checked.
+- Pair `pattern` with `maxLength` on inputs a remote caller sets: a failed
+  length skips the pattern.
+- `workflow validate` fails a pattern that does not compile, a malformed bound,
+  or a `default` its own property refuses, and warns on keywords that are not
+  enforced (`format`, `multipleOf`, `oneOf`, ...) or that sit on an untyped
+  property.
+- A nested workflow step checks the values it forwards against the child's
+  schema before the child starts, except values that are expressions the parent
+  wrote (the child resolves those). The child receives the values as forwarded,
+  so a numeric string passes a `number` or `integer` input only when it is
+  exactly its number's text (`3`, not `3.9`, `0x5` or `1e0`). The child's
+  `required` list is not checked there.
+
+```yaml
+inputs:
+  properties:
+    sha:
+      type: string
+      pattern: "^[0-9a-f]{40}$"
+    branch:
+      type: string
+      maxLength: 200
+      pattern: "^(?!/)(?!.*\\.\\.)[A-Za-z0-9._/-]+$"
+  required: [sha, branch]
+```
+
 ### Using Inputs in Expressions
 
 Reference inputs with `${{ inputs.<name> }}`:

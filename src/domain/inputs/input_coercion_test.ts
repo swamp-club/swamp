@@ -208,3 +208,29 @@ Deno.test("coerceInputTypes: already-parsed array is untouched", () => {
   const result = coerceInputTypes({ keywords: ["a", "b"] }, schema);
   assertEquals(result, { keywords: ["a", "b"] });
 });
+
+Deno.test("coerceInputTypes: exact converts only a string that is its number's own text", () => {
+  const schema: InputsSchema = {
+    properties: { n: { type: "number" }, i: { type: "integer" } },
+  };
+  for (const text of ["3", "-2", "0.5", "1e+21"]) {
+    assertEquals(
+      coerceInputTypes({ n: text }, schema, { exact: true }).n,
+      Number(text),
+      text,
+    );
+  }
+  for (const text of ["3.0", "1e0", " 4", "0x5", "007", "", "abc"]) {
+    assertEquals(
+      coerceInputTypes({ n: text }, schema, { exact: true }).n,
+      text,
+      text,
+    );
+  }
+});
+
+Deno.test("coerceInputTypes: exact never truncates a fractional value for an integer", () => {
+  const schema: InputsSchema = { properties: { i: { type: "integer" } } };
+  assertEquals(coerceInputTypes({ i: "3.9" }, schema, { exact: true }).i, 3.9);
+  assertEquals(coerceInputTypes({ i: "3.9" }, schema).i, 3);
+});
