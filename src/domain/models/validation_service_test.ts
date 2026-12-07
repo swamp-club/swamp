@@ -4832,3 +4832,84 @@ Deno.test("validateModel: requireGlobalArguments reports absent and invalid fiel
   assertStringIncludes(error, '"host"');
   assertStringIncludes(error, "expected string, received number");
 });
+
+Deno.test("validateModel adds Input schema only for a definition with inputs", async () => {
+  const service = new DefaultModelValidationService();
+  const plain = await service.validateModel(
+    Definition.create({
+      name: "test-definition",
+      globalArguments: { message: "hello" },
+    }),
+    testExprModel,
+  );
+  assertEquals(
+    plain.results.some((r) => r.name === "Input schema"),
+    false,
+  );
+
+  const withInputs = await service.validateModel(
+    Definition.create({
+      name: "test-definition",
+      inputs: {
+        properties: { env: { type: "string", pattern: "^[a-z]+$" } },
+      },
+      globalArguments: { message: "hello" },
+    }),
+    testExprModel,
+    undefined,
+    undefined,
+    { checkInputSchema: true },
+  );
+  const result = withInputs.results.find((r) => r.name === "Input schema");
+  assertEquals(result?.passed, true);
+});
+
+Deno.test("validateModel leaves the inputs schema unchecked unless asked, as a run does", async () => {
+  const service = new DefaultModelValidationService();
+  const { results, warnings } = await service.validateModel(
+    Definition.create({
+      name: "test-definition",
+      inputs: {
+        properties: {
+          region: { type: "string", enum: ["us", "eu"], default: "asia" },
+        },
+      },
+      globalArguments: { message: "hello" },
+    }),
+    testExprModel,
+  );
+  assertEquals(results.some((r) => r.name === "Input schema"), false);
+  assertEquals(warnings.some((w) => w.name === "Input schema"), false);
+});
+
+Deno.test("validateModel fails Input schema on a pattern that does not compile and warns on an unenforced keyword", async () => {
+  const service = new DefaultModelValidationService();
+  const { results, warnings } = await service.validateModel(
+    Definition.create({
+      name: "test-definition",
+      inputs: {
+        properties: {
+          env: { type: "string", pattern: "([a-z]" },
+          host: { type: "string", format: "hostname" },
+        },
+      },
+      globalArguments: { message: "hello" },
+    }),
+    testExprModel,
+    undefined,
+    undefined,
+    { checkInputSchema: true },
+  );
+  const result = results.find((r) => r.name === "Input schema");
+  assertEquals(result?.passed, false);
+  assertEquals(
+    result?.error,
+    "inputs.env.pattern: pattern is not a valid regular expression, with or without the u flag",
+  );
+  assertEquals(
+    warnings.filter((w) => w.name === "Input schema").map((w) => w.message),
+    [
+      "inputs.host.format: format is not enforced: a value that breaks it is accepted",
+    ],
+  );
+});

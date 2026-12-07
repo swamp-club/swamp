@@ -17,6 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  type InputSchemaIssue,
+  inputSchemaIssues,
+} from "../inputs/input_schema_issues.ts";
 import type { z } from "zod";
 import type { MethodContext, ModelDefinition } from "./model.ts";
 import { modelRegistry } from "./model.ts";
@@ -26,6 +30,7 @@ import { DefinitionSchema } from "../definitions/definition.ts";
 import type { DefinitionRepository } from "../definitions/repositories.ts";
 import type { DataQueryService } from "../data/data_query_service.ts";
 import {
+  containsExpression,
   dataAccessorAlternation,
   extractExpressions,
   stripExpressionFields,
@@ -142,6 +147,8 @@ export const UNCHECKED_SECRET_REFERENCES_WARNING_NAME =
 
 export const STAMPED_TAG_WARNING_NAME = "Tag not written to data";
 
+export const INPUT_SCHEMA_CHECK_NAME = "Input schema";
+
 export class ValidationWarning {
   private constructor(
     readonly name: string,
@@ -176,6 +183,13 @@ export class ValidationWarning {
       undefined,
       undefined,
       notice.modelText,
+    );
+  }
+
+  static inputSchema(issue: InputSchemaIssue): ValidationWarning {
+    return new ValidationWarning(
+      INPUT_SCHEMA_CHECK_NAME,
+      `${issue.path}: ${issue.message}`,
     );
   }
 
@@ -350,6 +364,8 @@ export interface ModelValidationOptions {
    * fail. Ignored for an undefined method.
    */
   method?: string;
+  // set only by behavior validate: a run checks the values it is given instead
+  checkInputSchema?: boolean;
   /** asked only when a required field is absent; true fails Global arguments for it */
   requireGlobalArguments?: () => Promise<boolean>;
 }
@@ -625,6 +641,21 @@ export class DefaultModelValidationService implements ModelValidationService {
 
     validations.push(this.validateTags(definition, modelDef));
 
+    const inputIssues = options?.checkInputSchema && definition.inputs
+      ? inputSchemaIssues(definition.inputs, containsExpression)
+      : undefined;
+    if (inputIssues) {
+      validations.push(Promise.resolve(
+        inputIssues.errors.length === 0
+          ? ValidationResult.pass(INPUT_SCHEMA_CHECK_NAME)
+          : ValidationResult.fail(
+            INPUT_SCHEMA_CHECK_NAME,
+            inputIssues.errors.map((issue) => `${issue.path}: ${issue.message}`)
+              .join("; "),
+          ),
+      ));
+    }
+
     const results = await Promise.all(validations);
 
     let checkWarnings: ValidationWarning[] = [];
@@ -656,6 +687,9 @@ export class DefaultModelValidationService implements ModelValidationService {
         ...foreignExpressions,
       ]),
       ...checkWarnings,
+      ...(inputIssues?.warnings ?? []).map((issue) =>
+        ValidationWarning.inputSchema(issue)
+      ),
     ];
 
     return { results, warnings };

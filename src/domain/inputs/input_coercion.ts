@@ -22,9 +22,11 @@ import type {
   JsonSchemaProperty,
 } from "../definitions/definition.ts";
 
+// exact: the caller delivers the value as given, so convert only what loses nothing
 export function coerceInputTypes(
   inputs: Record<string, unknown>,
   schema?: InputsSchema,
+  options: { exact?: boolean } = {},
 ): Record<string, unknown> {
   const properties = schema?.properties ?? schema;
   if (!properties) {
@@ -34,11 +36,18 @@ export function coerceInputTypes(
   const result: Record<string, unknown> = { ...inputs };
 
   for (const [key, value] of Object.entries(result)) {
+    const propSchema = properties[key] as JsonSchemaProperty | undefined;
+    if (
+      options.exact && propSchema?.type === "string" &&
+      (typeof value === "number" || typeof value === "boolean")
+    ) {
+      result[key] = String(value);
+      continue;
+    }
     if (typeof value !== "string") {
       continue;
     }
 
-    const propSchema = properties[key] as JsonSchemaProperty | undefined;
     if (!propSchema?.type) {
       continue;
     }
@@ -47,7 +56,11 @@ export function coerceInputTypes(
       case "number":
       case "integer": {
         const num = Number(value);
-        if (!Number.isNaN(num)) {
+        if (options.exact) {
+          if (Number.isFinite(num) && String(num) === value) {
+            result[key] = num;
+          }
+        } else if (!Number.isNaN(num)) {
           // never truncated: a fractional value must reach validation and fail
           result[key] = num;
         }
@@ -62,6 +75,7 @@ export function coerceInputTypes(
         break;
       }
       case "array": {
+        if (options.exact) break;
         try {
           const parsed = JSON.parse(value);
           if (Array.isArray(parsed)) {
@@ -73,6 +87,7 @@ export function coerceInputTypes(
         break;
       }
       case "object": {
+        if (options.exact) break;
         try {
           const parsed = JSON.parse(value);
           if (

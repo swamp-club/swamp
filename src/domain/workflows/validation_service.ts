@@ -33,6 +33,7 @@ import { isEnrollmentTokenType } from "../models/worker/enrollment_token_model.t
 import { describePlacement } from "../remote/scheduler.ts";
 import { createWorkflowId } from "./workflow_id.ts";
 import { InputValidationService } from "../inputs/input_validation_service.ts";
+import { inputSchemaIssues } from "../inputs/input_schema_issues.ts";
 import { schemaExpressions } from "./signal_wait.ts";
 import {
   CyclicDependencyError,
@@ -352,6 +353,10 @@ export class DefaultWorkflowValidationService
     const results: WorkflowValidationResult[] = [];
 
     results.push(this.validateSchema(workflow));
+
+    for (const result of this.validateInputSchema(workflow)) {
+      results.push(result);
+    }
 
     results.push(this.validateUniqueJobNames(workflow));
 
@@ -1152,6 +1157,27 @@ export class DefaultWorkflowValidationService
         ),
       );
     }
+    return results;
+  }
+
+  private validateInputSchema(workflow: Workflow): WorkflowValidationResult[] {
+    if (!workflow.inputs) return [];
+    const name = "Input schema";
+    const { errors, warnings } = inputSchemaIssues(
+      workflow.inputs,
+      containsExpression,
+    );
+    const results = warnings.map((issue) =>
+      WorkflowValidationResult.warning(name, `${issue.path}: ${issue.message}`)
+    );
+    results.unshift(
+      errors.length === 0
+        ? WorkflowValidationResult.pass(name)
+        : WorkflowValidationResult.fail(
+          name,
+          errors.map((issue) => `${issue.path}: ${issue.message}`).join("; "),
+        ),
+    );
     return results;
   }
 

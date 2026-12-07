@@ -143,6 +143,7 @@ import {
   InputValidationService,
 } from "../../domain/inputs/mod.ts";
 import {
+  containsExpression,
   extractInputReferences,
   readSetMap,
 } from "../../domain/expressions/expression_parser.ts";
@@ -824,7 +825,11 @@ export async function* modelMethodRun(
               };
 
               const validationResult = validationService.validate(
-                inputsWithDefaults,
+                validationService.defaultsForCheck(
+                  inputs,
+                  definition.inputs,
+                  containsExpression,
+                ),
                 effectiveSchema,
               );
               if (!validationResult.valid) {
