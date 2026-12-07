@@ -148,21 +148,27 @@ bounds only to numbers, so declare `type` beside them. The draft-4 boolean
 pattern that compiles neither with nor without `u`, or a malformed bound,
 refuses every value.
 
-A workflow step that runs a behavior checks the declared inputs that the
-definition's global arguments or the step's method arguments read as
-`inputs.<name>` (step inputs over workflow inputs) against the definition's
-schema before the method runs. A read through a dynamic key
-counts as reading every declared input; a declared input nothing reads is not
-checked. An expression the author wrote, at a position no data filled, is left
-for evaluation, and a value holding a registered vault secret is left unchecked;
-authored expression text that arrived inside data is checked as text. The
-`behavior validate` authoring check (`Input schema`) does not gate a step or a
-run.
+A workflow step that runs a behavior checks the declared inputs that any field
+the run resolves reads as `inputs.<name>` (the global arguments, the method's
+arguments, tags, resources and the rest, but not other methods) against the
+definition's schema before the method runs, taking step inputs over workflow
+inputs. A read through a dynamic key counts as reading every declared input; a
+declared input nothing reads is not checked.
+
+Both handoffs judge each leaf of a value on its own. A leaf that is an
+expression the author wrote, at a position no data filled, or a registered
+vault secret, is resolved later and skipped; its siblings are still checked. A
+string that joins supplied data to such text cannot be checked before it
+resolves, so it fails a `pattern`, length, `enum` or `const` on its property and
+passes any other. Authored expression text that arrived inside data is checked
+as text. The `behavior validate` authoring check (`Input schema`) does not gate a
+step or a run.
 
 Both handoffs deliver the values as given, so a string is coerced for the check
 only where it is the exact text of a finite number (`3` or `3.9`, not `3.0`,
-`0x5`, `1e0`, `NaN` or `Infinity`) or a JSON value for an array or object input,
-and a number or boolean meets a `string` input as its text. Any other numeric
+`0x5`, `1e0`, `NaN` or `Infinity`) or `true`/`false` for a `boolean` input, and a
+number or boolean meets a `string` input as its text. A JSON string is not
+parsed for an `array` or `object` input, so it fails that type. Any other numeric
 string fails a `number` or `integer` type (`3.9` passes `number` but not
 `integer`), so the value checked is the value delivered. Top-level runs still
 use the looser coercion, which truncates a fractional value for an `integer`.
@@ -178,9 +184,9 @@ on validation keywords that are not enforced (`format`, `multipleOf`, `oneOf`
 and the like) and on string or numeric keywords on a property with no `type`.
 
 A nested workflow step validates the values it passes to its child before the
-child starts, and the child receives the values as forwarded. A value whose every expression the
-parent authored is skipped, since the child resolves it. The child's `required`
-list is not checked at that handoff.
+child starts, and the child receives the values as forwarded. A leaf the parent
+authored is skipped, since the child resolves it. The child's `required` list is
+not checked at that handoff.
 
 ## Iteration
 

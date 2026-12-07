@@ -28,4 +28,6 @@ export {
   type InputValidationError,
   type InputValidationResult,
   InputValidationService,
+  MIXED_INPUT,
+  UNRESOLVED_INPUT,
 } from "./input_validation_service.ts";

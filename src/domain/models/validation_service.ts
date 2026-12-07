@@ -363,10 +363,7 @@ export interface ModelValidationOptions {
    * fail. Ignored for an undefined method.
    */
   method?: string;
-  /**
-   * report the inputs schema's authoring problems; only behavior validate asks,
-   * since a run checks the values it is given and must not fail on the rest
-   */
+  // set only by behavior validate: a run checks the values it is given instead
   checkInputSchema?: boolean;
   /** asked only when a required field is absent; true fails Global arguments for it */
   requireGlobalArguments?: () => Promise<boolean>;

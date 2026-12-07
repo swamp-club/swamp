@@ -585,9 +585,10 @@ and `exclusiveMaximum`; a value that breaks one is refused before any step runs.
   declare `type` beside them.
 - The draft-4 form `exclusiveMinimum: true` makes `minimum` exclusive (likewise
   `exclusiveMaximum`).
-- A step running a behavior checks the inputs its global arguments and the
-  step's method arguments read as `inputs.<name>` against the behavior's own
-  input schema before the method runs; an unread input is not checked.
+- A step running a behavior checks the inputs the definition reads as
+  `inputs.<name>` for that method (arguments, global arguments, tags and other
+  fields) against the behavior's own input schema before the method runs; an
+  unread input is not checked.
 - Pair `pattern` with `maxLength` on inputs a remote caller sets: a failed
   length skips the pattern.
 - `workflow validate` fails a pattern that does not compile, a malformed bound,
@@ -595,12 +596,14 @@ and `exclusiveMaximum`; a value that breaks one is refused before any step runs.
   enforced (`format`, `multipleOf`, `oneOf`, ...) or that sit on an untyped
   property.
 - A nested workflow step checks the values it forwards against the child's
-  schema before the child starts, except values that are expressions the parent
-  wrote (the child resolves those). The child receives the values as forwarded,
-  so a numeric string passes a `number` or `integer` input only when it is
-  exactly a finite number's text (`3`, not `3.0`, `0x5`, `1e0` or `NaN`; `3.9`
-  passes `number` but not `integer`). The child's `required` list is not checked
-  there.
+  schema before the child starts, except leaves that are expressions the parent
+  wrote (the child resolves those); their siblings are still checked, and a
+  string joining data to such an expression fails a `pattern`, length, `enum` or
+  `const`. A JSON string is not parsed for an `array` or `object` child input.
+  The child receives the values as forwarded, so a numeric string passes a
+  `number` or `integer` input only when it is exactly a finite number's text
+  (`3`, not `3.0`, `0x5`, `1e0` or `NaN`; `3.9` passes `number` but not
+  `integer`). The child's `required` list is not checked there.
 - A `number` input, or one with a numeric bound, refuses `NaN` and the
   infinities (YAML `.nan`, `.inf`).
 

@@ -2130,6 +2130,93 @@ Deno.test("workflow step: data carrying the text of an expression the parent aut
   assertEquals(childRan, false);
 });
 
+Deno.test("workflow step: data beside a parent-authored expression in the same object is still checked", async () => {
+  const childInputs: InputsSchema = {
+    properties: {
+      target: {
+        type: "object",
+        properties: {
+          branch: { type: "string", pattern: "^[a-z]+$" },
+          home: { type: "string" },
+        },
+      },
+    },
+  };
+  const parentRun = {
+    inputs: { properties: { raw: { type: "string" as const } } },
+    values: { raw: "x;rm" },
+  };
+  const { failures, childRan } = await runNestedHandoff(
+    childInputs,
+    { target: { home: "${{ env.HOME }}", branch: "${{ inputs.raw }}" } },
+    false,
+    parentRun,
+  );
+  assertEquals(failures.length, 1);
+  assertStringIncludes(
+    failures[0].error!,
+    "target.branch must match the pattern ^[a-z]+$",
+  );
+  assertEquals(childRan, false);
+  const listed = await runNestedHandoff(
+    {
+      properties: {
+        names: {
+          type: "array",
+          items: { type: "string", pattern: "^[a-z]+$" },
+        },
+      },
+    },
+    { names: ["${{ env.HOME }}", "${{ inputs.raw }}"] },
+    false,
+    parentRun,
+  );
+  assertEquals(listed.failures.length, 1);
+  assertEquals(listed.childRan, false);
+});
+
+Deno.test("workflow step: a string joining data to a parent-authored expression fails a string constraint it cannot check", async () => {
+  const parentRun = {
+    inputs: { properties: { sub: { type: "string" as const } } },
+    values: { sub: "../etc" },
+  };
+  const step = { path: "${{ env.HOME }}/${{ inputs.sub }}" };
+  const guarded = await runNestedHandoff(
+    { properties: { path: { type: "string", pattern: "^/home/" } } },
+    step,
+    false,
+    parentRun,
+  );
+  assertEquals(guarded.failures.length, 1);
+  assertStringIncludes(
+    guarded.failures[0].error!,
+    "path cannot be checked here: it joins supplied data with text that is resolved later",
+  );
+  assertEquals(guarded.childRan, false);
+  const plain = await runNestedHandoff(
+    { properties: { path: { type: "string" } } },
+    step,
+    false,
+    parentRun,
+  );
+  assertEquals(plain.failures, []);
+  assertEquals(plain.childRan, true);
+});
+
+Deno.test("workflow step: a JSON string for an array child input is not parsed for the check, since the child receives the string", async () => {
+  const { failures, childRan } = await runNestedHandoff(
+    {
+      properties: {
+        names: { type: "array", items: { type: "string" } },
+      },
+    },
+    { names: '["a"]' },
+  );
+  assertEquals(failures.length, 1);
+  assertStringIncludes(failures[0].error!, "names must be a array");
+  assertEquals(childRan, false);
+});
+
 Deno.test("workflow step: an undeclared input key still reaches a child that is not strict", async () => {
   const { failures, childRan } = await runNestedHandoff(handoffChildInputs, {
     operation: "x",
@@ -4574,6 +4661,105 @@ Deno.test({
       runDefinitionStep(counted, "execute", { count: "99" }, {})
     );
     assertStringIncludes((error as Error).message, "count must be at most 5");
+  },
+});
+
+Deno.test({
+  name:
+    "DefaultStepExecutor: an input read only by the definition's tags is checked, since the evaluator resolves tags for the run",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const error = await assertRejects(() =>
+      runDefinitionStep(
+        {
+          name: "tagged",
+          tags: { branch: "${{ inputs.branch }}" },
+          inputs: {
+            properties: { branch: { type: "string", pattern: "^[a-z]+$" } },
+          },
+          methods: { execute: { arguments: { value: "fixed" } } },
+        },
+        "execute",
+        undefined,
+        { branch: "../etc" },
+      )
+    );
+    assertStringIncludes(
+      (error as Error).message,
+      "branch must match the pattern ^[a-z]+$",
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "DefaultStepExecutor: a dynamic inputs read checks every declared input the step supplies",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const error = await assertRejects(() =>
+      runDefinitionStep(
+        {
+          name: "dynamic",
+          inputs: {
+            properties: {
+              key: { type: "string" },
+              branch: { type: "string", pattern: "^[a-z]+$" },
+            },
+          },
+          methods: {
+            execute: {
+              arguments: { value: "${{ string(inputs[inputs.key]) }}" },
+            },
+          },
+        },
+        "execute",
+        undefined,
+        { key: "branch", branch: "../etc" },
+      )
+    );
+    assertStringIncludes(
+      (error as Error).message,
+      "branch must match the pattern ^[a-z]+$",
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "DefaultStepExecutor: data beside an authored expression in one object input is still checked",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const error = await assertRejects(() =>
+      runDefinitionStep(
+        {
+          name: "configured",
+          inputs: {
+            properties: {
+              config: {
+                type: "object",
+                properties: {
+                  home: { type: "string" },
+                  name: { type: "string", pattern: "^[a-z]+$" },
+                },
+              },
+            },
+          },
+          methods: {
+            execute: { arguments: { value: "${{ inputs.config.name }}" } },
+          },
+        },
+        "execute",
+        { config: { home: "${{ env.HOME }}", name: "${{ inputs.raw }}" } },
+        { raw: "x;rm" },
+      )
+    );
+    assertStringIncludes(
+      (error as Error).message,
+      "config.name must match the pattern ^[a-z]+$",
+    );
   },
 });
 

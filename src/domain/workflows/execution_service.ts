@@ -49,7 +49,11 @@ import { coerceToSuffix } from "./data_suffix.ts";
 import { coerceInputTypes } from "../inputs/input_coercion.ts";
 import { secretOccurrencesOf } from "../vaults/secret_occurrences.ts";
 import { deepMerge } from "../inputs/input_merge.ts";
-import { InputValidationService } from "../inputs/input_validation_service.ts";
+import {
+  InputValidationService,
+  MIXED_INPUT,
+  UNRESOLVED_INPUT,
+} from "../inputs/input_validation_service.ts";
 import {
   CANCELLED_STEP_ERROR,
   // deno-lint-ignore verbatim-module-syntax
@@ -332,6 +336,7 @@ import {
   resolveAvailableExpressionsPair,
 } from "../expressions/available_expression_resolver.ts";
 import {
+  isDeliveredWithMethod,
   sensitiveSpliceSanitizer,
   SplicePair,
 } from "../expressions/splice_pair.ts";
@@ -389,6 +394,7 @@ import {
 import {
   alignProvenance,
   type DirectInputsProvenance,
+  indexPath,
   keyPath,
   keySegment,
   methodArgumentPath,
@@ -863,27 +869,58 @@ function abortReason(signal: AbortSignal): string {
   return signal.reason instanceof Error ? signal.reason.message : "aborted";
 }
 
-// skips registered secrets and wholly authored expressions; authorship is per
-// occurrence, so the same text arriving as data is still checked
-function checkableInputs(
+// per leaf: one resolved later (the author's own text, a secret, an opaque
+// object) is skipped, and one joining supplied data to such text is marked so
+// a string constraint on it fails closed
+function inputsForCheck(
   inputs: Record<string, unknown>,
   provenance: ProvenanceMap,
   authored: ReadonlySet<string>,
-  isSecret: (text: string) => boolean = () => false,
+  secretSpans: (text: string) => [number, number][] = () => [],
 ): Record<string, unknown> {
+  const mark = (value: unknown, path: string): unknown => {
+    if (typeof value === "string") {
+      const later: [number, number][] = [...secretSpans(value)];
+      for (const expr of extractExpressions(value)) {
+        const span: [number, number] = [
+          expr.start ?? 0,
+          expr.end ?? value.length,
+        ];
+        if (authored.has(expr.raw) && !provenance.overlapsData(path, ...span)) {
+          later.push(span);
+        }
+      }
+      if (later.length === 0) return value;
+      later.sort((a, b) => a[0] - b[0]);
+      let cursor = 0;
+      for (const [start, end] of [...later, [value.length, value.length]]) {
+        if (start > cursor && provenance.overlapsData(path, cursor, start)) {
+          return MIXED_INPUT;
+        }
+        cursor = Math.max(cursor, end);
+      }
+      return UNRESOLVED_INPUT;
+    }
+    if (Array.isArray(value)) {
+      return value.map((item, index) => mark(item, indexPath(path, index)));
+    }
+    if (typeof value === "object" && value !== null) {
+      const prototype = Object.getPrototypeOf(value);
+      if (prototype !== Object.prototype && prototype !== null) {
+        return UNRESOLVED_INPUT;
+      }
+      return Object.fromEntries(
+        Object.entries(value).map((
+          [key, item],
+        ) => [key, mark(item, keyPath(path, key))]),
+      );
+    }
+    return value;
+  };
   return Object.fromEntries(
-    Object.entries(inputs).filter(([key, value]) => {
-      if (holdsOpaqueValue(value, isSecret)) return false;
-      const at = provenance.subtree(keySegment(key));
-      const expressions = extractExpressions(value);
-      return expressions.length === 0 ||
-        !expressions.every((expr) =>
-          authored.has(expr.raw) &&
-          !(expr.start !== undefined && expr.end !== undefined
-            ? at.overlapsData(expr.path, expr.start, expr.end)
-            : at.hasDataAtOrBelow(expr.path))
-        );
-    }),
+    Object.entries(inputs).map((
+      [key, value],
+    ) => [key, mark(value, keyPath("", key))]),
   );
 }
 
@@ -894,37 +931,15 @@ function definitionInputsRead(
 ): { names: Set<string>; all: boolean } {
   const names = new Set<string>();
   let all = false;
-  for (
-    const expr of extractExpressions([
-      definition.globalArguments,
-      definition.getMethodArguments(methodName),
-    ])
-  ) {
+  const delivered = extractExpressions(definition.toData()).filter((expr) =>
+    isDeliveredWithMethod(expr.path, methodName)
+  );
+  for (const expr of delivered) {
     const read = inputNamesRead(expr.celExpression);
     if (read.opaque) all = true;
     for (const name of read.names) names.add(name);
   }
   return { names, all };
-}
-
-function holdsOpaqueValue(
-  value: unknown,
-  isSecret: (text: string) => boolean,
-): boolean {
-  const pending = [value];
-  while (pending.length > 0) {
-    const next = pending.pop();
-    if (typeof next === "string") {
-      if (isSecret(next)) return true;
-    } else if (Array.isArray(next)) {
-      for (const item of next) pending.push(item);
-    } else if (typeof next === "object" && next !== null) {
-      const prototype = Object.getPrototypeOf(next);
-      if (prototype !== Object.prototype && prototype !== null) return true;
-      for (const item of Object.values(next)) pending.push(item);
-    }
-  }
-  return false;
 }
 
 /**
@@ -2484,8 +2499,6 @@ export class DefaultStepExecutor implements StepExecutor {
         inputs: inputsProvenance,
       });
 
-      // the inputs this method's run reads, checked against the definition's
-      // own schema; an input it never reads is not this step's to refuse
       const definitionInputs = originalDefinition.inputs;
       if (definitionInputs) {
         const validationService = new InputValidationService();
@@ -2499,11 +2512,15 @@ export class DefaultStepExecutor implements StepExecutor {
         );
         const { errors } = validationService.validateProvided(
           coerceInputTypes(
-            checkableInputs(
+            inputsForCheck(
               declared,
               inputsProvenance,
               stepInputAuthored(),
-              (text) => secrets.occurrencesIn(text).length > 0,
+              (text) =>
+                secrets.occurrencesIn(text).map((o): [number, number] => [
+                  o.start,
+                  o.end,
+                ]),
             ),
             definitionInputs,
             { exact: true },
@@ -8571,7 +8588,7 @@ export class WorkflowExecutionService {
         ? validationService.undeclaredInputs(supplied, childWorkflow.inputs)
         : [];
       if (supplied && mismatches.length === 0) {
-        const settled = checkableInputs(
+        const settled = inputsForCheck(
           validationService.applyDefaults(supplied, childWorkflow.inputs),
           inputsProvenance,
           inheritedExpressions,

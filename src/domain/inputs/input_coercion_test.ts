@@ -260,3 +260,16 @@ Deno.test("coerceInputTypes: exact checks a number or boolean against a string i
   );
   assertEquals(coerceInputTypes({ s: 3 }, schema).s, 3);
 });
+
+Deno.test("coerceInputTypes: exact leaves a JSON string for an array or object input unparsed", () => {
+  const schema: InputsSchema = {
+    properties: { list: { type: "array" }, map: { type: "object" } },
+  };
+  assertEquals(
+    coerceInputTypes({ list: '["a"]', map: '{"a":1}' }, schema, {
+      exact: true,
+    }),
+    { list: '["a"]', map: '{"a":1}' },
+  );
+  assertEquals(coerceInputTypes({ list: '["a"]' }, schema).list, ["a"]);
+});

@@ -22,8 +22,9 @@ import type {
   JsonSchemaProperty,
 } from "../definitions/definition.ts";
 
-// exact: the caller delivers the value as given, so only a finite number's own
-// text converts, and a number or boolean meets a string input as its text
+// exact, for a caller that delivers the value as given: a numeric input takes
+// only a finite number's text, a string input reads a number or boolean as
+// text, and JSON is never parsed for an array or object input
 export function coerceInputTypes(
   inputs: Record<string, unknown>,
   schema?: InputsSchema,
@@ -75,6 +76,7 @@ export function coerceInputTypes(
         break;
       }
       case "array": {
+        if (options.exact) break;
         try {
           const parsed = JSON.parse(value);
           if (Array.isArray(parsed)) {
@@ -86,6 +88,7 @@ export function coerceInputTypes(
         break;
       }
       case "object": {
+        if (options.exact) break;
         try {
           const parsed = JSON.parse(value);
           if (

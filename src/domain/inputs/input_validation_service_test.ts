@@ -18,7 +18,11 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertStringIncludes } from "@std/assert";
-import { InputValidationService } from "./input_validation_service.ts";
+import {
+  InputValidationService,
+  MIXED_INPUT,
+  UNRESOLVED_INPUT,
+} from "./input_validation_service.ts";
 import type { InputsSchema } from "../definitions/definition.ts";
 import { setProcessArgumentParsePolicy } from "../untrusted_parse.ts";
 
@@ -1045,4 +1049,29 @@ Deno.test("InputValidationService.validate refuses NaN and Infinity for a number
     [{ path: "open", message: "open must be a finite number" }],
   );
   assertEquals(validationService.validate({ loose: NaN }, schema).valid, true);
+});
+
+Deno.test("InputValidationService.validate skips an unresolved value and refuses a mixed one only where a string constraint applies", () => {
+  const schema: InputsSchema = {
+    properties: {
+      branch: { type: "string", pattern: "^[a-z]+$" },
+      mode: { type: "string", enum: ["a"] },
+      free: { type: "string" },
+      count: { type: "integer", minimum: 1 },
+    },
+  };
+  assertEquals(
+    validationService.validate({
+      branch: UNRESOLVED_INPUT,
+      mode: UNRESOLVED_INPUT,
+      count: UNRESOLVED_INPUT,
+      free: MIXED_INPUT,
+    }, schema).valid,
+    true,
+  );
+  const mixed = validationService.validate(
+    { branch: MIXED_INPUT, mode: MIXED_INPUT, count: MIXED_INPUT },
+    schema,
+  );
+  assertEquals(mixed.errors.map((e) => e.path), ["branch", "mode"]);
 });

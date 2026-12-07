@@ -198,6 +198,18 @@ export class InputValidationService {
   ): InputValidationError[] {
     const errors: InputValidationError[] = [];
 
+    if (value === UNRESOLVED_INPUT) return errors;
+    if (value === MIXED_INPUT) {
+      if (MIXED_REFUSING_KEYWORDS.some((key) => schema[key] !== undefined)) {
+        errors.push({
+          path,
+          message: `${path} cannot be checked here: it joins supplied data ` +
+            `with text that is resolved later`,
+        });
+      }
+      return errors;
+    }
+
     if (value === null || value === undefined) {
       if (schema.default === undefined) {
         errors.push({
@@ -530,6 +542,14 @@ export class InputValidationService {
 
 export const STRING_KEYWORDS = ["minLength", "maxLength", "pattern"] as const;
 
+/** stands in for a value resolved after the check, which no keyword judges */
+export const UNRESOLVED_INPUT: unique symbol = Symbol("unresolved input");
+
+/** stands in for supplied data joined to text resolved after the check */
+export const MIXED_INPUT: unique symbol = Symbol("mixed input");
+
+const MIXED_REFUSING_KEYWORDS = [...STRING_KEYWORDS, "enum", "const"];
+
 export const NUMBER_KEYWORDS = [
   "minimum",
   "maximum",
@@ -559,7 +579,6 @@ export function compileInputPattern(pattern: string): RegExp | null {
   return compiled;
 }
 
-/** a keyword that cannot be applied fails closed for values of its type */
 export function keywordValueProblem(
   keyword: string,
   value: unknown,
@@ -586,6 +605,7 @@ export function keywordValueProblem(
     : "must be a number";
 }
 
+// a keyword that cannot be applied fails closed for values of its type
 function malformedKeyword(
   path: string,
   schema: JsonSchemaProperty,
