@@ -102,9 +102,12 @@ const SECRET_NAMES: readonly RegExp[] = [
  */
 export function excludedReason(path: string): string | null {
   const segments = path.toLowerCase().split("/");
+  if (segments.some((s) => s === ".git" || s === ".swamp")) {
+    return "Files under .git and .swamp are never served.";
+  }
   // .swamp.yaml can hold a datastore token typed in directly
-  if (segments.some((s) => s === ".git" || s.startsWith(".swamp"))) {
-    return "Files under .git, and .swamp files and folders, are never served.";
+  if (segments.some((s) => s.startsWith(".swamp"))) {
+    return "Swamp's own files (.swamp.yaml and other .swamp names) are never served.";
   }
   if (segments[0] === "vaults") {
     return "Files under vaults/ are never served.";
