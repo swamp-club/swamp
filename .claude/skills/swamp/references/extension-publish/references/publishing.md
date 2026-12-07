@@ -356,9 +356,9 @@ files. Two distinct constraints make this the right form:
   `node:` or URL specifier, pinned to the exact version the bundle holds. In a
   `package.json` project, it writes `npm:<name>@<installed version>` for each
   bare import of a registry dependency installed in `node_modules/` (the version
-  the bundle inlines). Any other bare import ships as written and fails at score
-  time: `deno doc --json` cannot find the bare name and the command throws
-  before factor scoring begins.
+  the bundle inlines). Any other bare import ships as written, unresolvable by
+  anything reading the published source, and raises the `bare-specifiers`
+  warning.
 - **Zod externalization.** Zod is the sole import that is NOT inlined into the
   published bundle. The extension must share swamp's zod instance so schema
   `instanceof` checks work across the module boundary — that is why zod in
@@ -1181,12 +1181,12 @@ errors, size) it prints each failure with its details first, then the rubric
 with `push blocked by N check(s)` on its headline, and exits non-zero
 (`gateFailures` in `--json`; `excludedFromArchive` lists files a check rejected
 and left out of the scored archive). `registryScorable: false` means the
-registry cannot resolve the extension's bare imports and would score its
-documentation factors 0. `docAnalysisError` (null when it ran) says why
-`deno doc` could not analyse the source; quality scores the documentation
-factors 0 as the registry does, and fails. When every gate passes, the packaged
-tarball is written to `.swamp/cache/packages/<hash>/` and reused by dry-run and
-push while the source tree and swamp version are unchanged.
+extension ships bare imports nothing reading the published source can resolve.
+`docAnalysisError` (null when every entrypoint parsed) names an entrypoint that
+could not be read or parsed; quality scores the documentation factors 0 as the
+registry does, and fails. When every gate passes, the packaged tarball is
+written to `.swamp/cache/packages/<hash>/` and reused by dry-run and push while
+the source tree and swamp version are unchanged.
 
 This step is optional — skipping does not block the push. See the
 [quality rubric](../../extension/references/quality/rubric.md) for the full

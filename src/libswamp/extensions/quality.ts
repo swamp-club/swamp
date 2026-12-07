@@ -42,7 +42,6 @@ import {
   type WhoamiResponse,
 } from "../../infrastructure/http/swamp_club_client.ts";
 import { extractTarGz } from "../../infrastructure/archive/tar_archive.ts";
-import { EmbeddedDenoRuntime } from "../../infrastructure/runtime/embedded_deno_runtime.ts";
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 import {
   dependencyTrustBlockerCount,
@@ -50,7 +49,6 @@ import {
   looseSpecifierCount,
   notAuditedCount,
   notAuditedFixes,
-  unpublishedSpecifiers,
 } from "@swamp-club/extension-scoring/dependency-audit";
 import type { ManifestLicenseWarning } from "@swamp-club/extension-scoring/licensing";
 import type { LibSwampContext } from "../context.ts";
@@ -92,9 +90,8 @@ export interface ExtensionQualityData {
   gateFailures: LocalGateFailure[];
   excludedFromArchive: string[];
   /**
-   * false when the registry's scorer cannot resolve the published extension's
-   * bare imports, so it scores the documentation factors 0 whatever the local
-   * score says.
+   * false when the archive ships a bare import specifier, which nothing that
+   * reads the published source can resolve.
    */
   registryScorable: boolean;
 }
@@ -102,11 +99,6 @@ export interface ExtensionQualityData {
 export interface ExtensionQualityInput {
   prepareInput: ExtensionPushPrepareInput;
   hashInput: PackageCacheHashInput;
-  /**
-   * run `deno doc` as the registry does: an empty cache and no inherited
-   * registry credentials.
-   */
-  isolated?: boolean;
 }
 
 /** each call takes the lookup's signal, so one timeout bounds them all. */
@@ -130,11 +122,7 @@ export interface PrivateSourceLookupDeps {
 export interface ExtensionQualityDeps {
   pushPrepareDeps: ExtensionPushPrepareDeps;
   cache: ExtensionPackageCache;
-  ensureDenoPath: () => Promise<string>;
-  makeScoreDeps: (
-    denoPath: string,
-    options?: { isolated?: boolean },
-  ) => RubricScoreDeps;
+  makeScoreDeps: () => RubricScoreDeps;
   privateSourceLookup: PrivateSourceLookupDeps;
 }
 
@@ -143,18 +131,10 @@ export function createExtensionQualityDeps(
   cache: ExtensionPackageCache,
   identity?: ClientIdentity,
 ): ExtensionQualityDeps {
-  const denoRuntime = new EmbeddedDenoRuntime();
   return {
     pushPrepareDeps,
     cache,
-    ensureDenoPath: () => denoRuntime.ensureDeno(),
-    makeScoreDeps: (denoPath, options) =>
-      createRubricScoreDeps(
-        denoPath,
-        extractTarGz,
-        denoRuntime.getDenoEnv(),
-        options?.isolated === true,
-      ),
+    makeScoreDeps: () => createRubricScoreDeps(extractTarGz),
     privateSourceLookup: {
       loadCredentials: () => pushPrepareDeps.loadCredentials(),
       whoami: (serverUrl, apiKey, signal) =>
@@ -301,9 +281,7 @@ export async function* extensionQuality(
         ctx.logger.debug`Cache put: ${archiveBytes.length} bytes at ${hash}`;
       }
 
-      // The registry's scorer strips deno.json, so it cannot resolve a bare
-      // import push ships and scores documentation 0; the local score does
-      // likewise.
+      // bare imports ship as written; the published source has no config to resolve them
       const registryScorable = !prepared.reviewRulesResult.warnings.some((w) =>
         w.ruleId === "bare-specifiers"
       );
@@ -314,10 +292,7 @@ export async function* extensionQuality(
         deps.privateSourceLookup,
         input.prepareInput.manifest,
       );
-      const denoPath = await deps.ensureDenoPath();
-      const scoreDeps = deps.makeScoreDeps(denoPath, {
-        isolated: input.isolated === true,
-      });
+      const scoreDeps = deps.makeScoreDeps();
       const score = await scoreExtensionTarball(
         archiveBytes,
         input.prepareInput.manifest,
@@ -341,9 +316,6 @@ export async function* extensionQuality(
             w.ruleId === "secret-unsafe-docs"
           ),
           privateSource,
-          unpublishedSpecifiers: unpublishedSpecifiers(
-            prepared.dependencyTrustResult,
-          ),
         },
       );
 

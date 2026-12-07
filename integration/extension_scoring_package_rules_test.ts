@@ -82,8 +82,27 @@ Deno.test("extension-scoring package: calls no runtime API", async () => {
   for (const path of await packageSourceFiles()) {
     const lines = codeLines(await Deno.readTextFile(path));
     for (const line of lines) {
-      if (/\b(?:Deno|process|Bun)\./.test(line)) {
+      if (/\b(?:Deno|process|Bun)\.|\bfetch\s*\(/.test(line)) {
         uses.push(`${repoRelative(path)}: ${line.trim()}`);
+      }
+    }
+  }
+  assertEquals(uses, []);
+});
+
+// scoring reads only the extracted archive: no subprocess, no network, no deno
+const SCORING_MODULES = ["src/domain/extensions/extension_rubric_scorer.ts"];
+
+Deno.test("extension scoring: the CLI scorer starts no process and fetches nothing", async () => {
+  const uses: string[] = [];
+  for (const rel of SCORING_MODULES) {
+    const lines = codeLines(await Deno.readTextFile(join(ROOT, rel)));
+    for (const line of lines) {
+      if (
+        /\bDeno\.(?:Command|run)\b|\bfetch\s*\(|node:child_process|["']doc["']/
+          .test(line)
+      ) {
+        uses.push(`${rel}: ${line.trim()}`);
       }
     }
   }

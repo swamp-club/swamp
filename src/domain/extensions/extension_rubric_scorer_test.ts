@@ -18,11 +18,10 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
-import { dirname, join, toFileUrl } from "@std/path";
+import { dirname, join } from "@std/path";
 import type { ExtensionManifest } from "./extension_manifest.ts";
 import {
   composeLocalScore,
-  isolatedDenoEnv,
   predictPublishedPrivate,
   type RubricScore,
   type RubricScoreDeps,
@@ -31,12 +30,10 @@ import {
 import {
   type AnalysisFactors,
   computeAnalysisFactors,
-  type DocOutput,
   type NotAuditedFix,
   type PrivateSourceStanding,
   RUBRIC_VERSION,
 } from "@swamp-club/extension-scoring/rubric";
-import { DOC_FAILURE_FALLBACK } from "@swamp-club/extension-scoring/doc-failure";
 
 function makeManifest(
   overrides: Partial<ExtensionManifest> = {},
@@ -105,8 +102,8 @@ function composeScore(
   }, docAnalysisError);
 }
 
-Deno.test("RUBRIC_VERSION is 6 (a locked range keeps the loose point, swamp-club#3970)", () => {
-  assertEquals(RUBRIC_VERSION, 6);
+Deno.test("RUBRIC_VERSION is 7 (documentation is measured from source, swamp-club#5493)", () => {
+  assertEquals(RUBRIC_VERSION, 7);
 });
 
 function factorsAllEarned(): LocalFactors {
@@ -494,7 +491,7 @@ Deno.test("[parity] composeScore: empty everything earns universal-platform only
   );
   assertEquals(score.earnedPoints, 3);
   assertEquals(score.percentage, Math.floor((3 * 100) / 16));
-  assertEquals(score.rubricVersion, 6);
+  assertEquals(score.rubricVersion, 7);
   assertEquals(score.factors.length, 12);
   const byId = new Map(score.factors.map((f) => [f.id, f]));
   assertEquals(byId.get("platforms")?.status, "earned");
@@ -662,9 +659,8 @@ Deno.test("composeScore: dependency-trust with several causes sends the author t
   assertEquals(factor.remediation?.includes("Re-run"), false);
 });
 
-Deno.test("composeScore: a deno doc failure is named on symbols-docs and has-readme instead of asking for JSDoc", () => {
-  const error =
-    'The registry cannot resolve the bare import "zod"; use an explicit npm: or jsr: specifier (npm:zod@4 for zod).';
+Deno.test("composeScore: a documentation failure is named on symbols-docs and has-readme instead of asking for JSDoc", () => {
+  const error = "Could not parse models/mod.ts: Unexpected token (1:7)";
   const factors = {
     ...factorsAllEarned(),
     hasReadme: false,
@@ -676,16 +672,15 @@ Deno.test("composeScore: a deno doc failure is named on symbols-docs and has-rea
   assertEquals(symbols.status, "missing");
   assertEquals(
     symbols.remediation,
-    "deno doc could not analyse the source, so JSDoc coverage could not " +
-      `be measured: ${error}`,
+    "An entrypoint could not be read or parsed, so JSDoc coverage could " +
+      `not be measured: ${error}`,
   );
   const readme = failed.factors.find((f) => f.id === "has-readme")!;
   assertEquals(readme.earnedPoints, 0);
   assertStringIncludes(readme.remediation ?? "", "Add `README.md`");
   assertStringIncludes(
     readme.remediation ?? "",
-    "A module-level JSDoc counts only once deno doc can analyse the " +
-      `source: ${error}`,
+    `A module-level JSDoc counts only once every entrypoint parses: ${error}`,
   );
   assertEquals(readme.remediation?.includes("Or add a module-level"), false);
 
@@ -696,7 +691,7 @@ Deno.test("composeScore: a deno doc failure is named on symbols-docs and has-rea
   );
   assertStringIncludes(
     analysed.factors.find((f) => f.id === "has-readme")!.remediation ?? "",
-    "Or add a module-level JSDoc at the top of every entrypoint file.",
+    "Or add a module-level JSDoc with an `@module` tag to every entrypoint file.",
   );
 });
 
@@ -749,16 +744,25 @@ Deno.test("composeScore: dependency-trust stays at 0 when loose specifiers join 
   }
 });
 
-Deno.test("computeAnalysisFactors: a failed deno doc documents nothing, not 100% of nothing", () => {
+Deno.test("computeAnalysisFactors: a failed measure documents nothing, not 100% of nothing", () => {
   const input = {
-    entrypointUrls: ["file:///a.ts"],
     readme: null,
     hasLicenseFile: false,
-    doc: { version: 1, nodes: {} },
-    rawLintOutput: "",
+    documentation: {
+      entrypoints: [{
+        path: "models/a.ts",
+        hasModuleDoc: true,
+        exportedSymbols: 0,
+        documentedSymbols: 0,
+      }],
+      failure: null,
+    },
   };
   assertEquals(computeAnalysisFactors(input).percentageDocumentedSymbols, 1);
-  const failed = computeAnalysisFactors({ ...input, docFailed: true });
+  const failed = computeAnalysisFactors({
+    ...input,
+    documentation: { entrypoints: [], failure: "Could not read models/a.ts." },
+  });
   assertEquals(failed.percentageDocumentedSymbols, 0);
   assertEquals(failed.allEntrypointsDocs, false);
   assertEquals(failed.allFastCheck, true);
@@ -778,51 +782,31 @@ function fakeExtractTarball(
   };
 }
 
-const MINIMAL_DOC_OUTPUT: DocOutput = { version: 1, nodes: {} };
-
-function fakeScoreDeps(
-  files: Record<string, string>,
-  onRunDeno?: (args: string[], cwd: string) => void,
-): RubricScoreDeps {
-  return {
-    extractTarball: fakeExtractTarball(files),
-    runDeno: (args: string[], cwd: string) => {
-      onRunDeno?.(args, cwd);
-      if (args[0] === "doc" && args.includes("--json")) {
-        return Promise.resolve({
-          success: true,
-          stdout: JSON.stringify(MINIMAL_DOC_OUTPUT),
-          stderr: "",
-        });
-      }
-      return Promise.resolve({ success: true, stdout: "", stderr: "" });
-    },
-  };
+function fakeScoreDeps(files: Record<string, string>): RubricScoreDeps {
+  return { extractTarball: fakeExtractTarball(files) };
 }
 
-Deno.test("scoreExtensionTarball: the controlled deno.json has no import map, as the registry's (swamp-club#3612)", async () => {
-  let capturedConfig: Record<string, unknown> | undefined;
-  const deps = fakeScoreDeps(
-    {
-      "manifest.yaml": "manifestVersion: 1\nname: '@test/no-map'\n",
-      "models/mod.ts": 'import { z } from "zod";\nexport const s = z.string();',
-      "README.md": "# Test",
-      "LICENSE": "MIT",
-    },
-    (_args, cwd) => {
-      const raw = Deno.readTextFileSync(join(cwd, "deno.json"));
-      capturedConfig = JSON.parse(raw);
-    },
+Deno.test("scoreExtensionTarball: a bare import does not stop documentation being measured", async () => {
+  const score = await scoreExtensionTarball(
+    new Uint8Array(0),
+    makeManifest({ models: ["mod.ts"] }),
+    fakeScoreDeps({
+      "manifest.yaml": "manifestVersion: 1\nname: '@test/bare'\n",
+      "models/mod.ts": [
+        "/**",
+        " * Bare import.",
+        " * @module",
+        " */",
+        'import { z } from "zod";',
+        "/** The schema. */",
+        "export const s = z.string();",
+      ].join("\n"),
+    }),
   );
-
-  const tarball = new Uint8Array(0);
-  const manifest = makeManifest({ models: ["mod.ts"] });
-
-  await scoreExtensionTarball(tarball, manifest, deps);
-
-  assert(capturedConfig !== undefined, "runDeno should have been called");
-  assertEquals(capturedConfig!.nodeModulesDir, "auto");
-  assertEquals(capturedConfig!.imports, undefined);
+  assertEquals(score.docAnalysisError, null);
+  const byId = new Map(score.factors.map((f) => [f.id, f]));
+  assertEquals(byId.get("has-readme")?.status, "earned");
+  assertEquals(byId.get("symbols-docs")?.status, "earned");
 });
 
 Deno.test("scoreExtensionTarball: an empty LICENSE file does not earn license-file", async () => {
@@ -847,152 +831,52 @@ Deno.test("scoreExtensionTarball: an empty LICENSE file does not earn license-fi
   }
 });
 
-function bareZodDocStderr(moduleUrl: string): string {
-  return [
-    'Warning Import "zod" not a dependency',
-    "  hint: If you want to use the npm package, try running `deno add npm:zod`",
-    `    at ${moduleUrl}:2:19`,
-    `error: Failed resolving 'zod' from '${moduleUrl}'.`,
-  ].join("\n");
-}
-
-function failingDocDeps(
-  stderr: (cwd: string) => string,
-  calls: string[][],
-): RubricScoreDeps {
-  return {
-    extractTarball: fakeExtractTarball({
-      "manifest.yaml": "manifestVersion: 1\nname: '@test/bare'\n",
-      "models/mod.ts":
-        '// deno-lint-ignore-file\nimport { z } from "zod";\nexport const s = z.string();\n',
+Deno.test("scoreExtensionTarball: an entrypoint that does not parse is scored, not thrown, and named by its archive path", async () => {
+  const score = await scoreExtensionTarball(
+    new Uint8Array(0),
+    makeManifest({ models: ["mod.ts"] }),
+    fakeScoreDeps({
+      "manifest.yaml": "manifestVersion: 1\nname: '@test/broken'\n",
+      "models/mod.ts": "export const = ;",
       "README.md": "# Test",
     }),
-    runDeno: (args, cwd) => {
-      calls.push(args);
-      if (args[0] === "doc" && args.includes("--json")) {
-        return Promise.resolve({
-          success: false,
-          stdout: "",
-          stderr: stderr(cwd),
-        });
-      }
-      return Promise.resolve({ success: true, stdout: "", stderr: "" });
-    },
-  };
-}
-
-Deno.test("scoreExtensionTarball: a deno doc failure is scored, not thrown, as the registry scores it", async () => {
-  const calls: string[][] = [];
-  const deps = failingDocDeps(
-    (cwd) => bareZodDocStderr(toFileUrl(join(cwd, "models", "mod.ts")).href),
-    calls,
   );
-
-  const score = await scoreExtensionTarball(
-    new Uint8Array(0),
-    makeManifest({ models: ["mod.ts"] }),
-    deps,
-  );
-
-  assertEquals(
-    score.docAnalysisError,
-    'The registry cannot resolve the bare import "zod"; use an explicit npm: or jsr: specifier (npm:zod@4 for zod).',
-  );
-  const symbols = score.factors.find((f) => f.id === "symbols-docs")!;
-  assertEquals(symbols.earnedPoints, 0);
-  assertEquals(symbols.status, "missing");
-  assertEquals(calls.filter((a) => a[1] === "--lint"), []);
-  assertEquals(
-    score.factors.find((f) => f.id === "has-readme")!.status,
-    "earned",
-  );
+  assert(score.docAnalysisError !== null);
+  assert(score.docAnalysisError.startsWith("Could not parse models/mod.ts: "));
+  assertEquals(score.docAnalysisError.includes("swamp_quality_"), false);
+  const byId = new Map(score.factors.map((f) => [f.id, f]));
+  assertEquals(byId.get("symbols-docs")?.earnedPoints, 0);
+  assertEquals(byId.get("has-readme")?.status, "earned");
 });
 
-Deno.test("scoreExtensionTarball: a doc failure names archive files relative to the extraction root", async () => {
-  const deps = failingDocDeps(
-    (cwd) =>
-      [
-        `Warning Module not found "${
-          toFileUrl(join(cwd, "models", "_lib", "gone.ts")).href
-        }".`,
-        `    at ${toFileUrl(join(cwd, "models", "mod.ts")).href}:3:8`,
-      ].join("\n"),
-    [],
-  );
-
-  const score = await scoreExtensionTarball(
-    new Uint8Array(0),
-    makeManifest({ models: ["mod.ts"] }),
-    deps,
-  );
-
-  assertEquals(
-    score.docAnalysisError,
-    "Not in the published archive: models/_lib/gone.ts (imported from models/mod.ts).",
-  );
+Deno.test("scoreExtensionTarball: an entrypoint symlinked out of the archive is not read", async () => {
+  const outside = await Deno.makeTempFile({ suffix: ".ts" });
+  try {
+    await Deno.writeTextFile(outside, "/**\n * Outside.\n * @module\n */\n");
+    const deps: RubricScoreDeps = {
+      extractTarball: async (_source, destDir) => {
+        await fakeExtractTarball({
+          "manifest.yaml": "manifestVersion: 1\nname: '@test/link'\n",
+        })(_source, destDir);
+        await Deno.symlink(
+          outside,
+          join(destDir, "extension", "models", "mod.ts"),
+          { type: "file" },
+        );
+      },
+    };
+    const score = await scoreExtensionTarball(
+      new Uint8Array(0),
+      makeManifest({ models: ["mod.ts"] }),
+      deps,
+    );
+    assertEquals(score.docAnalysisError, "Could not read models/mod.ts.");
+  } finally {
+    await Deno.remove(outside).catch(() => {});
+  }
 });
 
-function unpublishedVersionDocStderr(moduleUrl: string): string {
-  return [
-    "Warning Failed resolving types. Could not find constraint 'zod@4' in the list of packages.",
-    `    at ${moduleUrl}:1:19`,
-    "Warning Failed resolving types. Could not find constraint 'ms@99.0.0' in the list of packages.",
-    `    at ${moduleUrl}:2:34`,
-    `error: Failed resolving 'npm:zod@4' from '${moduleUrl}'.`,
-  ].join("\n");
-}
-
-Deno.test("scoreExtensionTarball: an unpublished npm version from the audit names a doc failure deno's output cannot", async () => {
-  const deps = failingDocDeps(
-    (cwd) =>
-      unpublishedVersionDocStderr(
-        toFileUrl(join(cwd, "models", "mod.ts")).href,
-      ),
-    [],
-  );
-  const manifest = makeManifest({ models: ["mod.ts"] });
-
-  const unexplained = await scoreExtensionTarball(
-    new Uint8Array(0),
-    manifest,
-    deps,
-  );
-  assertEquals(unexplained.docAnalysisError, DOC_FAILURE_FALLBACK);
-
-  const score = await scoreExtensionTarball(
-    new Uint8Array(0),
-    manifest,
-    deps,
-    { unpublishedSpecifiers: ["npm:ms@99.0.0"] },
-  );
-  const error =
-    "npm publishes no version matching npm:ms@99.0.0, so deno doc could " +
-    "not resolve the extension's npm imports.";
-  assertEquals(score.docAnalysisError, error);
-  assertStringIncludes(
-    score.factors.find((f) => f.id === "symbols-docs")!.remediation ?? "",
-    error,
-  );
-});
-
-Deno.test("scoreExtensionTarball: a doc failure deno's output explains keeps its own description", async () => {
-  const deps = failingDocDeps(
-    (cwd) => bareZodDocStderr(toFileUrl(join(cwd, "models", "mod.ts")).href),
-    [],
-  );
-  const score = await scoreExtensionTarball(
-    new Uint8Array(0),
-    makeManifest({ models: ["mod.ts"] }),
-    deps,
-    { unpublishedSpecifiers: ["npm:ms@99.0.0"] },
-  );
-  assertEquals(
-    score.docAnalysisError,
-    'The registry cannot resolve the bare import "zod"; use an explicit npm: or jsr: specifier (npm:zod@4 for zod).',
-  );
-});
-
-Deno.test("scoreExtensionTarball: docAnalysisError is null when deno doc succeeds", async () => {
+Deno.test("scoreExtensionTarball: docAnalysisError is null when every entrypoint parses", async () => {
   const score = await scoreExtensionTarball(
     new Uint8Array(0),
     makeManifest({ models: ["mod.ts"] }),
@@ -1004,66 +888,21 @@ Deno.test("scoreExtensionTarball: docAnalysisError is null when deno doc succeed
   assertEquals(score.docAnalysisError, null);
 });
 
-Deno.test("scoreExtensionTarball: invalid JSON from a successful deno doc is scored as a doc failure, as the registry scores it", async () => {
-  const deps: RubricScoreDeps = {
-    ...fakeScoreDeps({
-      "manifest.yaml": "manifestVersion: 1\nname: '@test/bad-json'\n",
-      "models/mod.ts": "export const x = 1;",
-    }),
-    runDeno: () =>
-      Promise.resolve({ success: true, stdout: "not json", stderr: "" }),
-  };
-  const score = await scoreExtensionTarball(
-    new Uint8Array(0),
-    makeManifest({ models: ["mod.ts"] }),
-    deps,
-  );
-  assertEquals(score.docAnalysisError, DOC_FAILURE_FALLBACK);
-  assertEquals(
-    score.factors.find((f) => f.id === "symbols-docs")?.earnedPoints,
-    0,
-  );
-});
-
-Deno.test("scoreExtensionTarball: an entry already under its kind directory is analysed where push archives it", async () => {
-  const docArgs: string[][] = [];
+Deno.test("scoreExtensionTarball: an entry already under its kind directory is measured where push archives it", async () => {
   const score = await scoreExtensionTarball(
     new Uint8Array(0),
     makeManifest({ models: ["models/foo.ts"] }),
     fakeScoreDeps({
       "manifest.yaml": "manifestVersion: 1\nname: '@test/nested'\n",
-      "models/models/foo.ts": "export const x = 1;",
-      "README.md": "# Test",
-    }, (args) => {
-      if (args.includes("--json")) docArgs.push(args);
+      "models/models/foo.ts":
+        "/**\n * Foo.\n * @module\n */\nexport const x = 1;",
     }),
   );
-  assertEquals(docArgs.length, 1);
-  const entrypoint = docArgs[0][docArgs[0].length - 1];
-  assertStringIncludes(
-    entrypoint.replaceAll("\\", "/"),
-    "/models/models/foo.ts",
-  );
   assertEquals(score.docAnalysisError, null);
-});
-
-Deno.test("scoreExtensionTarball: deno doc runs with the registry's import allowlist", async () => {
-  const docArgs: string[][] = [];
-  await scoreExtensionTarball(
-    new Uint8Array(0),
-    makeManifest({ models: ["mod.ts"] }),
-    fakeScoreDeps({
-      "manifest.yaml": "manifestVersion: 1\nname: '@test/hosts'\n",
-      "models/mod.ts": "export const x = 1;",
-    }, (args) => docArgs.push(args)),
+  assertEquals(
+    score.factors.find((f) => f.id === "has-readme")?.status,
+    "earned",
   );
-  for (const args of docArgs) {
-    assert(
-      args.some((a) =>
-        a.startsWith("--allow-import=") && a.includes("registry.npmjs.org:443")
-      ),
-    );
-  }
 });
 
 Deno.test("scoreExtensionTarball: a README or LICENSE counts only under an accepted name, matched exactly", async () => {
@@ -1114,83 +953,4 @@ Deno.test("composeScore: repository-verified is provisional only for a URL namin
       repository,
     );
   }
-});
-
-Deno.test("scoreExtensionTarball: an isolated run gives deno doc an empty cache of its own and removes it", async () => {
-  const dirs: (string | undefined)[] = [];
-  let emptyWhenUsed = true;
-  const deps: RubricScoreDeps = {
-    ...fakeScoreDeps({
-      "manifest.yaml": "manifestVersion: 1\nname: '@test/isolated'\n",
-      "models/mod.ts": "export const x = 1;",
-    }),
-    isolated: true,
-  };
-  const run = deps.runDeno;
-  deps.runDeno = async (args, cwd, denoDir) => {
-    dirs.push(denoDir);
-    if (denoDir !== undefined) {
-      for await (const _ of Deno.readDir(denoDir)) emptyWhenUsed = false;
-    }
-    return await run(args, cwd, denoDir);
-  };
-  await scoreExtensionTarball(
-    new Uint8Array(0),
-    makeManifest({ models: ["mod.ts"] }),
-    deps,
-  );
-  assertEquals(dirs.length, 2);
-  assert(dirs[0] !== undefined && dirs[0] === dirs[1]);
-  assert(emptyWhenUsed);
-  let exists = true;
-  try {
-    await Deno.stat(dirs[0]!);
-  } catch {
-    exists = false;
-  }
-  assertEquals(exists, false);
-});
-
-Deno.test("scoreExtensionTarball: a default run keeps the usual deno cache", async () => {
-  const dirs: (string | undefined)[] = [];
-  await scoreExtensionTarball(
-    new Uint8Array(0),
-    makeManifest({ models: ["mod.ts"] }),
-    {
-      ...fakeScoreDeps({
-        "manifest.yaml": "manifestVersion: 1\nname: '@test/cached'\n",
-        "models/mod.ts": "export const x = 1;",
-      }),
-      runDeno: (_args, _cwd, denoDir) => {
-        dirs.push(denoDir);
-        return Promise.resolve({
-          success: true,
-          stdout: '{"version":1,"nodes":{}}',
-          stderr: "",
-        });
-      },
-    },
-  );
-  assertEquals(dirs, [undefined, undefined]);
-});
-
-Deno.test("isolatedDenoEnv: keeps what deno needs to run and drops registry credentials", () => {
-  const env = isolatedDenoEnv({
-    PATH: "/usr/bin",
-    HOME: "/home/u",
-    SystemRoot: "C:\\Windows",
-    HTTPS_PROXY: "http://proxy:3128",
-    DENO_AUTH_TOKENS: "secret@npm.example.com",
-    NPM_CONFIG_REGISTRY: "https://npm.example.com",
-    NPM_TOKEN: "t",
-    DENO_DIR: "/home/u/.cache/deno",
-  }, "/tmp/empty");
-  assertEquals(env, {
-    PATH: "/usr/bin",
-    HOME: "/home/u",
-    SystemRoot: "C:\\Windows",
-    HTTPS_PROXY: "http://proxy:3128",
-    DENO_DIR: "/tmp/empty",
-    NO_COLOR: "1",
-  });
 });

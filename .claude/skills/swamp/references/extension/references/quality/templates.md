@@ -197,9 +197,6 @@ Rules this example demonstrates:
 Run from the extension's directory before invoking `swamp extension push`:
 
 ```sh
-# See extracted doc structure — confirms exports are well-shaped.
-~/.swamp/deno/deno doc --json behaviors/my-behavior.ts | jq '.nodes | keys'
-
 # Verify formatting and standard lint.
 ~/.swamp/deno/deno fmt --check
 ~/.swamp/deno/deno lint

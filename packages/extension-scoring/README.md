@@ -8,20 +8,20 @@ the same score on both sides.
 | Entry point          | What it decides                                                        |
 | -------------------- | ---------------------------------------------------------------------- |
 | `./rubric`           | The factor table, the per-version analysis and the composed score      |
-| `./archive`          | Which archive files count, where the manifest is, how `deno doc` runs  |
+| `./archive`          | Which archive files count and where the manifest is                    |
+| `./documentation`    | Module docs and documented exports, read from the archive's source     |
 | `./licensing`        | SPDX expressions and the manifest license policy                       |
 | `./secret-docs`      | Documentation that handles a secret in plaintext, and which files      |
 | `./dependency-audit` | The `npm:` and `jsr:` dependency trust audit and its 2/1/0 points      |
-| `./doc-failure`      | Why `deno doc` could not analyse a source, in one sentence             |
 | `./source`           | Parsing extension source, and the import specifiers a module writes    |
 | `./vectors/*.json`   | Shared test vectors: every consumer runs them and must get the results |
 
 The package does no I/O and uses no runtime APIs. The caller extracts the
-archive, lists and reads its files, runs `deno doc`, and fetches from npm, OSV
-and JSR; the package decides what those answers mean. It parses extension source
-with `@babel/parser`, one configuration for every reader, so a module reads the
-same to the CLI and the registry; its other dependencies are `@std/semver` and
-`@std/path`.
+archive, lists and reads its files, and fetches from npm, OSV and JSR; nothing
+here starts a subprocess or downloads a dependency; the package decides what
+those answers mean. It parses extension source with `@babel/parser`, one
+configuration for every reader, so a module reads the same to the CLI and the
+registry; its other dependencies are `@std/semver` and `@std/path`.
 
 ## Use from Deno
 
@@ -65,6 +65,18 @@ import sites. A caller that needs both a module's Markdown imports and its
 dependencies passes the same sites to `markdownImportsFromSites` and
 `writtenSpecifiersFromSites`. `markdownImports` and `writtenSpecifiers` each
 parse the module again.
+
+## Documentation measure
+
+`measureDocumentation(entrypoints, readSource)` (from `./documentation`) takes
+the archive-relative entrypoint paths (`entrypointPaths(manifest)`) and an async
+reader that answers a file's text or null, and returns each entrypoint's module
+doc and documented-export counts, or a `failure` when an entrypoint cannot be
+read or parsed. Pass the result to `computeAnalysisFactors` as `documentation`
+and its `failure` to `composeScore` as `docAnalysisError`. The reader must keep
+reads inside the extracted archive (an archive may hold symlinks); the measure
+only ever asks for relative paths that stay under the root.
+`vectors/documentation.json` pins the rules.
 
 ## Dependency audit record
 

@@ -205,19 +205,5 @@
       ],
       "expect": "a"
     }
-  ],
-  "denoDoc": {
-    "json": [
-      "doc",
-      "--allow-import=deno.land:443,jsr.io:443,esm.sh:443,raw.esm.sh:443,cdn.jsdelivr.net:443,raw.githubusercontent.com:443,gist.githubusercontent.com:443,registry.npmjs.org:443",
-      "--json",
-      "models/a.ts"
-    ],
-    "lint": [
-      "doc",
-      "--allow-import=deno.land:443,jsr.io:443,esm.sh:443,raw.esm.sh:443,cdn.jsdelivr.net:443,raw.githubusercontent.com:443,gist.githubusercontent.com:443,registry.npmjs.org:443",
-      "--lint",
-      "models/a.ts"
-    ]
-  }
+  ]
 }

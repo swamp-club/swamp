@@ -34,10 +34,7 @@ import {
   type PackageCacheHashInput,
 } from "../../domain/extensions/extension_package_cache.ts";
 import type { RubricScoreDeps } from "../../domain/extensions/extension_rubric_scorer.ts";
-import {
-  type DocOutput,
-  RUBRIC_VERSION,
-} from "@swamp-club/extension-scoring/rubric";
+import { RUBRIC_VERSION } from "@swamp-club/extension-scoring/rubric";
 import type { ExtensionManifest } from "../../domain/extensions/extension_manifest.ts";
 import type { WhoamiResponse } from "../../infrastructure/http/swamp_club_client.ts";
 import type {
@@ -60,6 +57,10 @@ import type { ExtensionTreeIndex } from "./extension_tree_index.ts";
 const ctx = createLibSwampContext();
 
 const CLEAN_MODEL_SOURCE = "export const echo = (s: string): string => s;\n";
+
+// what the fake archive holds: documented, so the scorer earns symbols-docs
+const SCORED_MODEL_SOURCE =
+  "/** Echoes its input. */\nexport const echo = (s: string): string => s;\n";
 
 // Substantive README: > 500 chars with >= 2 fenced code blocks, so the
 // rich-readme factor is earned and the fixture scores a full envelope.
@@ -197,11 +198,7 @@ function makePushPrepareDeps(
   };
 }
 
-const MINIMAL_DOC_OUTPUT: DocOutput = { version: 1, nodes: {} };
-
-function fakeScoreDeps(
-  onRunDeno?: (args: string[], cwd: string) => void,
-): RubricScoreDeps {
+function fakeScoreDeps(): RubricScoreDeps {
   return {
     extractTarball: async (
       _source: ReadableStream<Uint8Array>,
@@ -215,21 +212,10 @@ function fakeScoreDeps(
       );
       await Deno.writeTextFile(
         join(extDir, "models", "echo.ts"),
-        CLEAN_MODEL_SOURCE,
+        SCORED_MODEL_SOURCE,
       );
       await Deno.writeTextFile(join(extDir, "README.md"), RICH_README);
       await Deno.writeTextFile(join(extDir, "LICENSE"), "AGPL-3.0-only\n");
-    },
-    runDeno: (args: string[], cwd: string) => {
-      onRunDeno?.(args, cwd);
-      if (args[0] === "doc" && args.includes("--json")) {
-        return Promise.resolve({
-          success: true,
-          stdout: JSON.stringify(MINIMAL_DOC_OUTPUT),
-          stderr: "",
-        });
-      }
-      return Promise.resolve({ success: true, stdout: "", stderr: "" });
     },
   };
 }
@@ -238,17 +224,13 @@ function makeQualityDeps(
   cacheRoot: string,
   options?: {
     pushPrepareOverrides?: Partial<ExtensionPushPrepareDeps>;
-    ensureDenoPath?: () => Promise<string>;
-    onRunDeno?: (args: string[], cwd: string) => void;
     privateSourceLookup?: PrivateSourceLookupDeps;
   },
 ): ExtensionQualityDeps {
   return {
     pushPrepareDeps: makePushPrepareDeps(options?.pushPrepareOverrides),
     cache: new ExtensionPackageCache(cacheRoot, "test-version"),
-    ensureDenoPath: options?.ensureDenoPath ??
-      (() => Promise.resolve("/fake/deno")),
-    makeScoreDeps: () => fakeScoreDeps(options?.onRunDeno),
+    makeScoreDeps: () => fakeScoreDeps(),
     privateSourceLookup: options?.privateSourceLookup ?? {
       loadCredentials: () => Promise.resolve(null),
       whoami: () => Promise.reject(new Error("not called")),
@@ -1115,64 +1097,6 @@ Deno.test("extensionQuality: cache hit with no specifiers synthesizes a passing 
       audited: [],
       passed: true,
     });
-  });
-});
-
-Deno.test("extensionQuality: the scorer's controlled config has no import map, as the registry's (swamp-club#3612)", async () => {
-  await withQualityFixture(CLEAN_MODEL_SOURCE, async (repoDir, cacheRoot) => {
-    const denoConfigPath = join(repoDir, "deno.json");
-    await Deno.writeTextFile(
-      denoConfigPath,
-      JSON.stringify({ imports: { "zod": "npm:zod@4" } }),
-    );
-
-    const manifest = makeManifest();
-    const input = makeQualityInput(repoDir, manifest, {
-      prepareInput: { denoConfigPath },
-      hashInput: { denoConfigPath },
-    });
-
-    let capturedConfig: Record<string, unknown> | undefined;
-    const deps = makeQualityDeps(cacheRoot, {
-      onRunDeno: (_args, cwd) => {
-        capturedConfig = JSON.parse(
-          Deno.readTextFileSync(join(cwd, "deno.json")),
-        ) as Record<string, unknown>;
-      },
-    });
-
-    const events = await collect(extensionQuality(ctx, deps, input));
-    completedData(events);
-    assert(capturedConfig !== undefined, "scorer should have invoked deno");
-    assertEquals(capturedConfig!.nodeModulesDir, "auto");
-    assertEquals(capturedConfig!.imports, undefined);
-  });
-});
-
-Deno.test("extensionQuality: unparseable deno config falls back to no import map", async () => {
-  await withQualityFixture(CLEAN_MODEL_SOURCE, async (repoDir, cacheRoot) => {
-    const denoConfigPath = join(repoDir, "deno.json");
-    await Deno.writeTextFile(denoConfigPath, "not valid json {");
-
-    const manifest = makeManifest();
-    const input = makeQualityInput(repoDir, manifest, {
-      prepareInput: { denoConfigPath },
-      hashInput: { denoConfigPath },
-    });
-
-    let capturedConfig: Record<string, unknown> | undefined;
-    const deps = makeQualityDeps(cacheRoot, {
-      onRunDeno: (_args, cwd) => {
-        capturedConfig = JSON.parse(
-          Deno.readTextFileSync(join(cwd, "deno.json")),
-        ) as Record<string, unknown>;
-      },
-    });
-
-    const events = await collect(extensionQuality(ctx, deps, input));
-    completedData(events);
-    assert(capturedConfig !== undefined, "scorer should have invoked deno");
-    assertEquals(capturedConfig!.imports, undefined);
   });
 });
 
