@@ -122,3 +122,37 @@ Deno.test("measureDocumentation: a CRLF module doc is read like an LF one", asyn
   );
   assertEquals(result.entrypoints[0].hasModuleDoc, true);
 });
+
+Deno.test("measureDocumentation: entrypoints in a re-export cycle measure the same in either order", async () => {
+  const files: Record<string, string> = {
+    "models/a.ts": 'export * from "./b.ts";\n/** a */\nexport const a = 1;\n',
+    "models/b.ts": 'export * from "./a.ts";\nexport const b = 2;\n',
+  };
+  const forward = await measureDocumentation(
+    ["models/a.ts", "models/b.ts"],
+    reader(files),
+  );
+  const backward = await measureDocumentation(
+    ["models/b.ts", "models/a.ts"],
+    reader(files),
+  );
+  const byPath = (m: typeof forward) =>
+    Object.fromEntries(m.entrypoints.map((e) => [e.path, e]));
+  assertEquals(byPath(forward), byPath(backward));
+  assertEquals(byPath(forward)["models/b.ts"].exportedSymbols, 2);
+});
+
+Deno.test("measureDocumentation: thousands of documented statements and overloads all count", async () => {
+  const lines: string[] = [];
+  for (let i = 0; i < 5_000; i++) {
+    lines.push(`/** v${i} */`, `export const v${i} = ${i};`);
+    lines.push(`/** o */`, `export function o(a: ${i}): void;`);
+  }
+  lines.push("export function o(a: number): void {}");
+  const result = await measureDocumentation(
+    ["models/a.ts"],
+    reader({ "models/a.ts": lines.join("\n") }),
+  );
+  assertEquals(result.entrypoints[0].exportedSymbols, 10_001);
+  assertEquals(result.entrypoints[0].documentedSymbols, 10_000);
+});

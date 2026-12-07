@@ -283,10 +283,12 @@ entrypoints always prefixed with their kind directory, the manifest-root search,
 the documentation measure), the SPDX license policy, the secret-docs detector
 and the files it reads, and the dependency audit's extraction, resolution,
 record and evaluation. Swamp keeps only the I/O around it: extracting the
-archive, reading files and fetching from npm, OSV and JSR. The package ships the vectors both sides test against
-(`vectors/*.json`) and stays pure TypeScript with no runtime APIs, which
-`integration/extension_scoring_package_rules_test.ts` enforces. A rule change
-that can move a score bumps `RUBRIC_VERSION` (v5 is the first shared rubric; v6, swamp-club#3970, frees a locked range of the loose point; v7, swamp-club#5493, measures documentation from source).
+archive, reading files and fetching from npm, OSV and JSR. The package ships
+the vectors both sides test against (`vectors/*.json`) and stays pure TypeScript
+with no runtime APIs, which `integration/extension_scoring_package_rules_test.ts`
+enforces. A rule change that can move a score bumps `RUBRIC_VERSION` (v5 is the
+first shared rubric; v6, swamp-club#3970, frees a locked range of the loose
+point; v7, swamp-club#5493, measures documentation from source).
 `swamp extension quality --isolated` is accepted and has no effect.
 
 The package cache (`.swamp/cache/packages/<hash>/`) records the swamp

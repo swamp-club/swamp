@@ -93,6 +93,7 @@ export async function measureDocumentation(
   const measurer = new Measurer(readSource);
   const results: EntrypointDocumentation[] = [];
   for (const path of entrypoints) {
+    measurer.startEntrypoint();
     const loaded = await measurer.load(path);
     if (!loaded.ok) {
       return { entrypoints: [], failure: loaded.reason };
@@ -120,6 +121,12 @@ class Measurer {
   private readonly resolved = new Map<string, Map<string, Docs> | null>();
 
   constructor(private readonly readSource: ReadSource) {}
+
+  // a cycle's partial views depend on where the walk entered it, so each
+  // entrypoint resolves afresh and no entrypoint's order changes another's counts
+  startEntrypoint(): void {
+    this.resolved.clear();
+  }
 
   load(path: string): Promise<Loaded> {
     let pending = this.loads.get(path);
@@ -166,7 +173,9 @@ class Measurer {
     const { analysis } = loaded;
     const out = new Map<string, Docs>();
     const add = (name: string, docs: Docs) => {
-      out.set(name, [...(out.get(name) ?? []), ...docs]);
+      const existing = out.get(name);
+      if (existing === undefined) out.set(name, [...docs]);
+      else for (const d of docs) existing.push(d);
     };
     for (const item of analysis.exports) {
       if (item.kind === "decl") add(item.name, item.docs);
@@ -187,7 +196,6 @@ class Measurer {
         if (name !== "default" && !out.has(name)) out.set(name, docs);
       }
     }
-    // a module reached again through a cycle keeps the partial view it had then
     this.resolved.set(path, out);
     return out;
   }
@@ -256,27 +264,25 @@ function analyse(program: SyntaxNode, comments: CommentSpan[]): ModuleAnalysis {
     exports: [],
     stars: [],
   };
+  // comments come in source order, so one cursor walks them beside the statements
+  let cursor = 0;
   let previousEnd = 0;
   for (const statement of body) {
     const start = statement.start ?? 0;
-    const doc = documented(jsDocs, previousEnd, start);
+    // the last JSDoc between the previous statement and this one, as deno doc attaches it
+    let last: CommentSpan | undefined;
+    while (
+      cursor < jsDocs.length && (jsDocs[cursor].end ?? Infinity) <= start
+    ) {
+      if ((jsDocs[cursor].start ?? -1) >= previousEnd) last = jsDocs[cursor];
+      cursor++;
+    }
+    const doc = last !== undefined &&
+      jsDocDescription(String(last.value)) !== "";
     previousEnd = statement.end ?? start;
     collect(statement, doc, analysis);
   }
   return analysis;
-}
-
-// the last JSDoc between the previous statement and this one, as deno doc attaches it
-function documented(
-  jsDocs: CommentSpan[],
-  from: number,
-  to: number,
-): boolean {
-  let last: CommentSpan | undefined;
-  for (const c of jsDocs) {
-    if ((c.start ?? -1) >= from && (c.end ?? Infinity) <= to) last = c;
-  }
-  return last !== undefined && jsDocDescription(String(last.value)) !== "";
 }
 
 function collect(
@@ -378,7 +384,9 @@ function collect(
 }
 
 function addLocal(analysis: ModuleAnalysis, name: string, doc: boolean): void {
-  analysis.locals.set(name, [...(analysis.locals.get(name) ?? []), doc]);
+  const existing = analysis.locals.get(name);
+  if (existing === undefined) analysis.locals.set(name, [doc]);
+  else existing.push(doc);
 }
 
 /** The top-level names a declaration binds. */
