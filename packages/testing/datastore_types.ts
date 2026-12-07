@@ -227,7 +227,10 @@ export interface DatastoreSyncService {
    * Read the remote index and, joined to it, the object listing. Must issue
    * no write of any kind, local or remote, and must throw rather than repair
    * an unreadable index, including a listed shard that is missing (error
-   * code `index_shard_missing`).
+   * code `index_shard_missing`). The index it reports is consistent only
+   * while the caller holds the datastore lock: without it, a writer's
+   * half-applied commit can show, so the fingerprint and entries are
+   * advisory. The lock does not freeze the objects themselves.
    */
   readRemoteIndex?(options?: RemoteIndexOptions): Promise<RemoteIndexSnapshot>;
   /**
