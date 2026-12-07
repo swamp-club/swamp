@@ -132,7 +132,11 @@ class Measurer {
     let pending = this.loads.get(path);
     if (pending === undefined) {
       pending = this.loads.size >= MAX_MODULES
-        ? Promise.resolve({ ok: false, reason: `Could not read ${path}.` })
+        ? Promise.resolve({
+          ok: false,
+          reason:
+            `Could not read ${path}: the archive has more than ${MAX_MODULES} modules to measure.`,
+        })
         : this.read(path);
       this.loads.set(path, pending);
     }

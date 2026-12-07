@@ -82,7 +82,7 @@ export const extensionQualityCommand = new Command()
     "--extensions-dir <dir:string>",
     "Extensions root: the directory that contains extensions/ (behaviors, workflows and skills resolve from it; env: SWAMP_EXTENSIONS_DIR)",
   )
-  // accepted so existing scripts keep working; scoring never resolves dependencies now
+  // accepted so existing scripts keep working; scoring resolves no dependencies
   .option("--isolated", "No effect; kept for compatibility", { hidden: true })
   .action(
     async function (options: ExtensionQualityOptions, manifestPath: string) {

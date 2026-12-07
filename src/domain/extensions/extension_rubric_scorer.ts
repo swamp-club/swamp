@@ -249,11 +249,8 @@ export async function scoreExtensionTarball(
   }
 }
 
-/**
- * Reads archive-relative paths as regular files under the extraction root;
- * the archive may hold symlinks, so the real path must stay under the root's
- * real path, or the read answers null.
- */
+// the archive may hold symlinks: a read whose real path leaves the root's real
+// path, or is not a regular file, answers null
 async function confinedReader(
   rootAbs: string,
 ): Promise<(path: string) => Promise<string | null>> {

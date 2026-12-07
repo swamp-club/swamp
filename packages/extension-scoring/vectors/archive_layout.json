@@ -1,5 +1,5 @@
 {
-  "about": "Shared vectors for what the scorer reads from an extension archive (swamp-club#3781): the entrypoints deno doc analyses (paths relative to the manifest root), which README and LICENSE names count in a directory listing, where the manifest is found (the directory relative to the extraction root, \"\" for the root, null for none), and the deno doc arguments.",
+  "about": "Shared vectors for what the scorer reads from an extension archive (swamp-club#3781): the entrypoints the documentation measure reads (paths relative to the manifest root), which README and LICENSE names count in a directory listing, and where the manifest is found (the directory relative to the extraction root, \"\" for the root, null for none).",
   "entrypoints": [
     {
       "name": "a bare entry gets its field's directory",

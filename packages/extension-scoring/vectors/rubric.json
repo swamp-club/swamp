@@ -2297,7 +2297,7 @@
       }
     },
     {
-      "name": "deno doc could not analyse the source",
+      "name": "the documentation measure could not read or parse an entrypoint",
       "inputs": {
         "scoredWith": 5,
         "analysis": {

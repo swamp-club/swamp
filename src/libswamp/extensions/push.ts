@@ -2197,9 +2197,7 @@ export async function runQualityFindings(
   }
   const reviewRulesResult = await deps.checkReviewRules(reviewInput);
 
-  // the archive ships no Deno config, so a bare import that ships as written
-  // resolves nowhere; push rewrites those Deno resolves or an installed package.json dependency
-  // covers, so only the rest count.
+  // only bare imports push cannot rewrite count: the archive ships no config to resolve them
   const sourceFiles = [
     ...input.allModelFiles,
     ...input.allVaultFiles,
