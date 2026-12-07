@@ -5767,7 +5767,7 @@ or below that seq. **There's no local fold and no local partition rebuild.**
     about 100 ms locally once its file rows were indexed, and r8 runs about
     five times slower). A complete staging whose swap no budget fits, under the
     row cap below, swaps anyway as the first work of a command given a whole
-    budget: such a swap is not budget-bounded once started, and its span is
+    budget (a command's first followed copy gets the whole of it): such a swap is not budget-bounded once started, and its span is
     the one follow span allowed past about 1.5 s. A staging under way, complete or not, goes first,
     before any read, so reads cannot spend the budget it needs: r8's far member
     showed a staging left until after the reads never got a page. While other

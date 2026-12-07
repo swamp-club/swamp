@@ -925,8 +925,10 @@ export async function followEachWithin(
 ): Promise<void> {
   const clock = deps.clock ?? (() => performance.now());
   const started = clock();
+  let followed = false;
   for (const handle of handles) {
-    const left = budgetMs - (clock() - started);
+    // the first copy followed gets the whole budget, as its first work may need it
+    const left = followed ? budgetMs - (clock() - started) : budgetMs;
     if (left <= 0) return;
     if (
       handle.followServeCompaction === undefined ||
@@ -935,6 +937,7 @@ export async function followEachWithin(
     ) {
       continue;
     }
+    followed = true;
     try {
       await handle.followServeCompaction(left);
     } catch (error) {

@@ -1104,3 +1104,32 @@ Deno.test("ServeCompactionFollower.follow: a complete staging whose swap no budg
   assertEquals(report.bootstrapped, 1);
   assertEquals(run.pageLimits.has("hot"), false);
 });
+
+Deno.test("followEachWithin: the first copy followed, past any skipped, gets the whole budget, so a swap no budget fits still runs at a command's end (swamp-club#5460)", async () => {
+  const hot = WHOLE_INSTALL_MAX_ROWS + 1;
+  const run = follower({ partitions: [entry("hot", hot)] });
+  run.seeStaging({ partition: "hot", seq: 10, complete: true, rows: 40_000 });
+  const budgets: number[] = [];
+  await followEachWithin(
+    [
+      {
+        datastorePath: "offline-copy",
+        followServeCompaction: () => Promise.resolve(),
+      },
+      {
+        datastorePath: "copy",
+        followServeCompaction: (budgetMs) => {
+          budgets.push(budgetMs);
+          return run.follower.follow(budgetMs, () => 0);
+        },
+      },
+    ],
+    1_000,
+    {
+      followsServe: () => true,
+      offline: (path) => path === "offline-copy",
+    },
+  );
+  assertEquals(budgets, [1_000]);
+  assertEquals(run.swapped, ["hot"]);
+});
