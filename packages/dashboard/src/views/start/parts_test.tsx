@@ -22,7 +22,7 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { renderToStaticMarkup } from "react-dom/server";
 import { launchFailureLine } from "./helpers.ts";
-import { LaunchFailureNote, OwnAgentPrompt } from "./parts.tsx";
+import { LaunchFailureNote, OwnAgentPrompt, WorkspaceTabs } from "./parts.tsx";
 
 const PROMPT =
   "Read the brief at /ws/tasks/2026-11-14-x.md and follow it. If the swamp-getting-started skill isn't loaded, read .claude/skills/swamp-getting-started/SKILL.md in the workspace the brief names.";
@@ -107,4 +107,21 @@ Deno.test("LaunchFailureNote: shows the line saying what was tried", () => {
 
 Deno.test("LaunchFailureNote: renders nothing without a failure", () => {
   assertEquals(renderToStaticMarkup(<LaunchFailureNote />), "");
+});
+
+Deno.test("WorkspaceTabs: two tabs, the chosen one selected and focusable, each naming its panel", () => {
+  const html = renderToStaticMarkup(
+    <WorkspaceTabs tab="behaviors" onChange={() => {}} />,
+  );
+  assertStringIncludes(html, 'role="tablist"');
+  assertStringIncludes(
+    html,
+    'role="tab" id="start-tab-workspaces" aria-selected="false" aria-controls="start-panel-workspaces" tabindex="-1"',
+  );
+  assertStringIncludes(
+    html,
+    'role="tab" id="start-tab-behaviors" aria-selected="true" aria-controls="start-panel-behaviors" tabindex="0"',
+  );
+  assertStringIncludes(html, ">Workspaces</button>");
+  assertStringIncludes(html, ">Search behaviors</button>");
 });

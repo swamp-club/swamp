@@ -91,18 +91,69 @@ export function describeChooseError(err: unknown): string {
 
 /** The workspace screen below its heading: the past-sessions card comes first. */
 export function WorkspaceSections(
-  { pastSessions, workspaces, after }: {
+  { pastSessions, tabs, workspaces, search, after }: {
     pastSessions: ReactNode;
+    tabs?: ReactNode;
     workspaces: ReactNode;
+    search?: ReactNode;
     after: ReactNode;
   },
 ) {
   return (
     <>
       {pastSessions}
+      {tabs}
       {workspaces}
+      {search}
       {after}
     </>
+  );
+}
+
+export type WorkspaceTab = "workspaces" | "behaviors";
+
+const WORKSPACE_TABS: [WorkspaceTab, string][] = [
+  ["workspaces", "Workspaces"],
+  ["behaviors", "Search behaviors"],
+];
+
+export const workspaceTabId = (tab: WorkspaceTab) => `start-tab-${tab}`;
+export const workspacePanelId = (tab: WorkspaceTab) => `start-panel-${tab}`;
+
+/** The workspace list and behavior search, side by side over one card. */
+export function WorkspaceTabs(
+  { tab, onChange }: {
+    tab: WorkspaceTab;
+    onChange: (tab: WorkspaceTab) => void;
+  },
+) {
+  return (
+    <div className="start-tabs" role="tablist" aria-label="Start page view">
+      {WORKSPACE_TABS.map(([key, label]) => (
+        <button
+          key={key}
+          type="button"
+          role="tab"
+          id={workspaceTabId(key)}
+          aria-selected={tab === key}
+          aria-controls={workspacePanelId(key)}
+          tabIndex={tab === key ? 0 : -1}
+          className={`start-tab${tab === key ? " start-tab-active" : ""}`}
+          onClick={() => onChange(key)}
+          onKeyDown={(e) => {
+            if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") {
+              return;
+            }
+            e.preventDefault();
+            const next = key === "workspaces" ? "behaviors" : "workspaces";
+            onChange(next);
+            document.getElementById(workspaceTabId(next))?.focus();
+          }}
+        >
+          {label}
+        </button>
+      ))}
+    </div>
   );
 }
 
