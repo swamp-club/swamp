@@ -62,6 +62,11 @@ export const MAX_SOURCE_LENGTH = 4_000_000;
 export const MAX_MODULES = 2_000;
 /** Deepest chain of re-exports followed from an entrypoint. */
 export const MAX_REEXPORT_DEPTH = 32;
+/** Most exported names one measurement may resolve, summed over every module and entrypoint. */
+export const MAX_EXPORT_WORK = 1_000_000;
+
+// thrown inside the walk when the work budget runs out; becomes the measurement's failure
+class WorkBudgetExceeded extends Error {}
 
 // one entry per declaration: true when it is documented
 type Docs = boolean[];
@@ -91,6 +96,22 @@ export async function measureDocumentation(
   readSource: ReadSource,
 ): Promise<DocumentationMeasurement> {
   const measurer = new Measurer(readSource);
+  try {
+    return await measureAll(measurer, entrypoints);
+  } catch (error) {
+    if (!(error instanceof WorkBudgetExceeded)) throw error;
+    return {
+      entrypoints: [],
+      failure:
+        `Could not measure documentation: the archive's exports and re-exports exceed ${MAX_EXPORT_WORK} names.`,
+    };
+  }
+}
+
+async function measureAll(
+  measurer: Measurer,
+  entrypoints: readonly string[],
+): Promise<DocumentationMeasurement> {
   const results: EntrypointDocumentation[] = [];
   for (const path of entrypoints) {
     measurer.startEntrypoint();
@@ -119,6 +140,14 @@ export async function measureDocumentation(
 class Measurer {
   private readonly loads = new Map<string, Promise<Loaded>>();
   private readonly resolved = new Map<string, Map<string, Docs> | null>();
+  private work = 0;
+
+  // every name placed in a module's export map spends one unit; past the budget
+  // the measurement fails
+  private spend(units: number): void {
+    this.work += units;
+    if (this.work > MAX_EXPORT_WORK) throw new WorkBudgetExceeded();
+  }
 
   constructor(private readonly readSource: ReadSource) {}
 
@@ -177,6 +206,7 @@ class Measurer {
     const { analysis } = loaded;
     const out = new Map<string, Docs>();
     const add = (name: string, docs: Docs) => {
+      this.spend(docs.length);
       const existing = out.get(name);
       if (existing === undefined) out.set(name, [...docs]);
       else for (const d of docs) existing.push(d);
@@ -197,6 +227,7 @@ class Measurer {
       if (target === null) continue;
       const theirs = await this.exportsOf(target, inner);
       for (const [name, docs] of theirs ?? []) {
+        this.spend(1);
         if (name !== "default" && !out.has(name)) out.set(name, docs);
       }
     }

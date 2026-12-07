@@ -19,6 +19,7 @@
 
 import { assertEquals } from "@std/assert";
 import {
+  MAX_EXPORT_WORK,
   MAX_REEXPORT_DEPTH,
   MAX_SOURCE_LENGTH,
   measureDocumentation,
@@ -155,4 +156,48 @@ Deno.test("measureDocumentation: thousands of documented statements and overload
   );
   assertEquals(result.entrypoints[0].exportedSymbols, 10_001);
   assertEquals(result.entrypoints[0].documentedSymbols, 10_000);
+});
+
+Deno.test("measureDocumentation: past its work budget the measurement fails", async () => {
+  const layers = 6;
+  const width = 20;
+  const names = 50;
+  const files: Record<string, string> = {};
+  for (let l = 0; l < layers; l++) {
+    for (let m = 0; m < width; m++) {
+      const lines: string[] = [];
+      for (let k = 0; k < names; k++) {
+        lines.push(`export const n${l}_${m}_${k} = 1;`);
+      }
+      if (l + 1 < layers) {
+        for (let next = 0; next < width; next++) {
+          lines.push(`export * from "./${l + 1}_${next}.ts";`);
+        }
+      }
+      files[`m/${l}_${m}.ts`] = lines.join("\n");
+    }
+  }
+  let reads = 0;
+  const result = await measureDocumentation(["m/0_0.ts"], (path) => {
+    reads++;
+    return reader(files)(path);
+  });
+  assertEquals(
+    result.failure,
+    `Could not measure documentation: the archive's exports and re-exports exceed ${MAX_EXPORT_WORK} names.`,
+  );
+  assertEquals(result.entrypoints, []);
+  assertEquals(reads <= layers * width, true);
+});
+
+Deno.test("measureDocumentation: an @module line inside a fenced example is not a module tag", async () => {
+  const result = await measureDocumentation(
+    ["models/a.ts"],
+    reader({
+      "models/a.ts":
+        "/**\n * Title.\n *\n * @example\n * ```ts\n * @module\n * ```\n */\nexport const a = 1;\n",
+    }),
+  );
+  assertEquals(result.entrypoints[0].hasModuleDoc, false);
+  assertEquals(result.entrypoints[0].documentedSymbols, 1);
 });

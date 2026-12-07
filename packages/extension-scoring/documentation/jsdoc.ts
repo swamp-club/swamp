@@ -50,11 +50,14 @@ function split(value: string): { description: string[]; tags: string[] } {
   const description: string[] = [];
   const tags: string[] = [];
   let fenced = false;
+  let inTags = false;
   for (const line of bodyLines(value)) {
     const isTag = !fenced && line.trimStart().startsWith("@");
     if (line.includes("```")) fenced = !fenced;
-    if (isTag || tags.length > 0) tags.push(line);
-    else description.push(line);
+    if (isTag) {
+      inTags = true;
+      tags.push(line);
+    } else if (!inTags) description.push(line);
   }
   return { description, tags };
 }

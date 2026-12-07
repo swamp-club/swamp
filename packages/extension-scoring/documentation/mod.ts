@@ -27,6 +27,7 @@
 export {
   type DocumentationMeasurement,
   type EntrypointDocumentation,
+  MAX_EXPORT_WORK,
   MAX_MODULES,
   MAX_REEXPORT_DEPTH,
   MAX_SOURCE_LENGTH,
