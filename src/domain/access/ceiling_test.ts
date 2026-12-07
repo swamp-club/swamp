@@ -46,6 +46,30 @@ Deno.test("Ceiling.parse: matches the vectors shared with swamp-club", async () 
   );
 });
 
+Deno.test("Ceiling.parse: matches the workspace vectors shared with swamp-club", async () => {
+  const alone = ceiling({ actions: ["read"], resource: "workspace:data-*" });
+  assertEquals(
+    alone.canonical(),
+    '{"ceiling":[{"actions":["read"],"resource":"workspace:data-*"}],"version":1}',
+  );
+  assertEquals(
+    await alone.digest(),
+    "sha256:4a97c080b3e7e0559af6c853f789f626e0cb994aeeb1e309c2cf0ab57ceeeca8",
+  );
+  const beside = ceiling(
+    { actions: ["read"], resource: "workspace:data-*" },
+    { actions: ["run", "read"], resource: "workflow:deploy-*" },
+  );
+  assertEquals(
+    beside.canonical(),
+    '{"ceiling":[{"actions":["read","run"],"resource":"workflow:deploy-*"},{"actions":["read"],"resource":"workspace:data-*"}],"version":1}',
+  );
+  assertEquals(
+    await beside.digest(),
+    "sha256:fa3772b92f2eba78ff0f60bad08726cf2a339093a5e6cdfbc8b68ac2b425ae69",
+  );
+});
+
 Deno.test("Ceiling.parse: order and duplicate resources carry no meaning", () => {
   const a = ceiling(
     { actions: ["run"], resource: "workflow:b" },

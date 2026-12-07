@@ -595,9 +595,35 @@ Deno.test("data_query: a reply over the cap keeps whole records and is marked tr
   assertEquals(content.kept, 3);
   assertEquals((content.results as unknown[]).length, 3);
   assertEquals(
+    content.hint,
+    "The reply was cut to fit; narrow it with select, a tighter predicate or a smaller limit.",
+  );
+  assertEquals(
     new TextEncoder().encode(JSON.stringify(content)).length <
       DATA_REPLY_MAX_BYTES + 1024,
     true,
+  );
+});
+
+Deno.test("data_search: a reply over the cap names only what data_search accepts", async () => {
+  const big = "x".repeat(DATA_REPLY_MAX_BYTES / 4);
+  const records = Array.from({ length: 6 }, (_, i) => ({
+    id: `d${i}`,
+    attributes: { big },
+  }));
+  const result = await tool("data_search").run(
+    {},
+    CALLER,
+    depsAnswering({
+      ok: true,
+      payload: { data: { results: records, limited: false } },
+    }),
+  );
+  const content = result.structuredContent!;
+  assertEquals(content.truncated, true);
+  assertEquals(
+    content.hint,
+    "The reply was cut to fit; narrow it with a tighter query, behavior, workflow, type, tags or since, or a smaller limit.",
   );
 });
 
@@ -958,18 +984,59 @@ Deno.test("behavior_run_get: reads the output by run id, or the behavior's lates
   assertEquals(neither.isError, true);
 });
 
+Deno.test("behavior_run_get: a failed run answers its error message without the stack", async () => {
+  const runId = crypto.randomUUID();
+  const deps = depsRouting({
+    "model.output.get": {
+      ok: true,
+      payload: {
+        data: {
+          id: runId,
+          methodName: "rollout",
+          status: "failed",
+          error: {
+            message: "bucket missing",
+            stack:
+              "Error: bucket missing\n    at /tmp/deno-compile-swamp/src/x.ts:1:1",
+          },
+        },
+      },
+    },
+  });
+  const expected = {
+    id: runId,
+    methodName: "rollout",
+    status: "failed",
+    error: { message: "bucket missing" },
+  };
+  const byRun = await tool("behavior_run_get").run({ runId }, CALLER, deps);
+  assertEquals(byRun.structuredContent, expected);
+  const byBehavior = await tool("behavior_run_get").run(
+    { behavior: "deploy" },
+    CALLER,
+    deps,
+  );
+  assertEquals(byBehavior.structuredContent, expected);
+});
+
 Deno.test("behavior_run_get: a run still going answers running from serve's active runs", async () => {
   const runId = crypto.randomUUID();
   const deps = depsRouting({}, {
     health: () =>
       Promise.resolve({
-        activeRuns: [{ runId, kind: "method-run", resourceName: "deploy" }],
+        activeRuns: [{
+          runId,
+          kind: "method-run",
+          resourceName: "deploy",
+          methodName: "rollout",
+        }],
       }),
   });
   const result = await tool("behavior_run_get").run({ runId }, CALLER, deps);
   assertEquals(result.structuredContent, {
     id: runId,
     modelName: "deploy",
+    methodName: "rollout",
     status: "running",
   });
 });
@@ -996,6 +1063,7 @@ Deno.test("behavior_run_get: by behavior, a run still going answers before the l
             runId: newer,
             kind: "method-run",
             resourceName: "deploy",
+            methodName: "rollout",
             durationMs: 1000,
           },
           {
@@ -1015,6 +1083,7 @@ Deno.test("behavior_run_get: by behavior, a run still going answers before the l
   assertEquals(result.structuredContent, {
     id: newer,
     modelName: "deploy",
+    methodName: "rollout",
     status: "running",
   });
   assertEquals(deps.sent, []);

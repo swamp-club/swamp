@@ -27,6 +27,8 @@ import {
 import { RunMetricsTracker } from "./run_metrics_tracker.ts";
 import { ComponentHealthChecker } from "./component_health_checker.ts";
 import type { WorkerSnapshot } from "./worker_gateway.ts";
+import { ActiveRunRegistry } from "./active_run_registry.ts";
+import { RunEventBuffer } from "./run_event_buffer.ts";
 
 function makeDeps(
   overrides: Partial<HealthCollectorDeps> = {},
@@ -66,6 +68,36 @@ Deno.test("HealthCollector: collects minimal snapshot with no subsystems", async
   assertEquals(snapshot.components, []);
   assertEquals(snapshot.metrics.completions, 0);
   assertEquals(snapshot.metrics.latency, null);
+});
+
+Deno.test("HealthCollector: a method run's entry names its method, a workflow run's does not", async () => {
+  const registry = new ActiveRunRegistry();
+  const run = {
+    buffer: new RunEventBuffer(10),
+    controller: new AbortController(),
+    startedAt: new Date(),
+    completion: Promise.resolve(),
+    principalId: null,
+  };
+  registry.register({
+    ...run,
+    runId: "m1",
+    kind: "method-run",
+    resourceName: "deploy",
+    methodName: "rollout",
+  });
+  registry.register({
+    ...run,
+    runId: "w1",
+    kind: "workflow-run",
+    resourceName: "nightly",
+  });
+  const snapshot = await new HealthCollector(
+    makeDeps({ activeRunRegistry: registry }),
+  ).collect();
+  const byId = new Map(snapshot.activeRuns.map((r) => [r.runId, r]));
+  assertEquals(byId.get("m1")?.methodName, "rollout");
+  assertEquals("methodName" in byId.get("w1")!, false);
 });
 
 Deno.test("HealthCollector: includes metrics from tracker", async () => {

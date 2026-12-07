@@ -37,6 +37,7 @@ export interface HealthSnapshotRun {
   readonly runId: string;
   readonly kind: string;
   readonly resourceName: string;
+  readonly methodName?: string;
   readonly durationMs: number;
   readonly principalId: string | null;
 }
@@ -303,6 +304,7 @@ export class HealthCollector {
         runId: run.runId,
         kind: run.kind,
         resourceName: run.resourceName,
+        ...(run.methodName !== undefined && { methodName: run.methodName }),
         durationMs: now - run.startedAt.getTime(),
         principalId: run.principalId,
       }))
