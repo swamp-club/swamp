@@ -20,8 +20,10 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { dirname, join } from "@std/path";
 import {
+  type ConnectOptions,
   createInMemoryRemote,
   type InMemoryRemote,
+  type InMemoryRemoteOptions,
   type InMemorySyncService,
 } from "../../../../packages/testing/in_memory_remote.ts";
 import type {
@@ -44,7 +46,7 @@ interface World extends AsyncDisposable {
   reader: InMemorySyncService;
   cacheRoot: string;
   scratch: string;
-  push(files: Record<string, string>): Promise<void>;
+  push(files: Record<string, string>, namespace?: string): Promise<void>;
   /** objects whose stored bytes differ from the index, as fetchContent serves them */
   objects: Map<string, Uint8Array>;
   /** the reader service with fetchContent serving stored objects */
@@ -54,15 +56,20 @@ interface World extends AsyncDisposable {
   ): ReturnType<typeof readV2BucketTree>;
 }
 
-async function world(): Promise<World> {
+async function world(
+  setup: {
+    remote?: InMemoryRemoteOptions;
+    reader?: ConnectOptions;
+  } = {},
+): Promise<World> {
   const root = await Deno.makeTempDir({ prefix: "v2-bucket-reader-" });
-  const remote = createInMemoryRemote({ controlPlane: true });
+  const remote = createInMemoryRemote({ controlPlane: true, ...setup.remote });
   const writerCache = join(root, "writer");
   const cacheRoot = join(root, "cache");
   await Deno.mkdir(writerCache);
   await Deno.mkdir(cacheRoot);
   const writer = remote.connect(writerCache);
-  const reader = remote.connect(cacheRoot);
+  const reader = remote.connect(cacheRoot, setup.reader);
   const objects = new Map<string, Uint8Array>();
   // The fake's push manifest is its own type; the reader never pushes.
   const base = reader as unknown as DatastoreSyncService;
@@ -84,14 +91,19 @@ async function world(): Promise<World> {
     scratch,
     objects,
     service,
-    push: async (files) => {
+    push: async (files, namespace) => {
       for (const [rel, text] of Object.entries(files)) {
-        const path = join(writerCache, ...rel.split("/"));
+        const path = join(
+          writerCache,
+          ...(namespace ? [namespace] : []),
+          ...rel.split("/"),
+        );
         await Deno.mkdir(dirname(path), { recursive: true });
         await Deno.writeTextFile(path, text);
       }
-      await writer.markDirty();
-      await writer.pushChanged();
+      const options = namespace ? { namespace } : undefined;
+      await writer.markDirty(options);
+      await writer.pushChanged(options);
     },
     read: (overrides = {}) =>
       readV2BucketTree({
@@ -180,6 +192,7 @@ async function cacheState(dir: string): Promise<string> {
 }
 
 const DATA = { "data/m/1/raw": "one", "data/m/2/raw": "two" };
+const NS = "team";
 
 Deno.test("readV2BucketTree: a cache pulled with versions is trusted by version and the tree matches the remote", async () => {
   await using w = await world();
@@ -483,13 +496,94 @@ Deno.test("readV2BucketTree: the scratch tree must be fresh, private and apart f
   }
 });
 
-Deno.test("readV2BucketTree: a namespaced source refuses until the provider can read its control plane", async () => {
+Deno.test("readV2BucketTree: a namespaced source refuses when the provider cannot read its control plane", async () => {
   await using w = await world();
   const err = await assertRejects(
-    () => w.read({ namespace: "team" }),
+    () =>
+      w.read({
+        namespace: "team",
+        service: w.service({ readControlPlane: undefined }),
+      }),
     V2BucketReadRefusedError,
   );
   assertEquals(err.code, "namespaced_source_unsupported");
+});
+
+Deno.test("readV2BucketTree: a namespaced source reads its cache under the namespace and copies its own control plane", async () => {
+  await using w = await world();
+  await w.push(DATA, NS);
+  await w.reader.pullChanged({ namespace: NS });
+  w.remote.seedControlPlane("schedules/own", encode("own"), { namespace: NS });
+  w.remote.seedControlPlane("schedules/root", encode("root"));
+  const { report, freezePoint } = await w.read({ namespace: NS });
+  assertEquals(report.trustedByVersion, 2);
+  assertEquals(report.fetched, 0);
+  const tree = await treeFiles(w.scratch);
+  assertEquals(tree.get("data/m/1/raw"), "one");
+  assertEquals(tree.get("_control/schedules/own"), "own");
+  assertEquals(tree.has("_control/schedules/root"), false);
+  assert(freezePoint.controlPlane["schedules/own"].version !== undefined);
+  assert(freezePoint.indexVersions !== undefined);
+});
+
+Deno.test("readV2BucketTree: unmoved root control-plane keys refuse with the push to run, unless this cache moved them", async () => {
+  await using w = await world({ remote: { monolithIndex: true } });
+  await w.push(DATA, NS);
+  await w.reader.pullChanged({ namespace: NS });
+  w.remote.seedControlPlane("schedules/root", encode("root"));
+  const err = await assertRejects(
+    () => w.read({ namespace: NS }),
+    V2BucketReadRefusedError,
+  );
+  assertEquals(err.code, "control_plane_unmoved");
+  assertEquals(err.paths, ["_control/schedules/root"]);
+  assert(err.message.includes("swamp datastore sync --push"));
+  await Deno.remove(w.scratch, { recursive: true });
+  const moved = await w.read({
+    namespace: NS,
+    service: withState(w, () => ({ controlPlaneKeysMigrated: true })),
+  });
+  assertEquals(moved.report.controlPlaneFiles, 0);
+});
+
+Deno.test("readV2BucketTree: a root key that differs from the namespace's copy refuses as a conflict, never with the push remedy", async () => {
+  await using w = await world({ remote: { monolithIndex: true } });
+  await w.push(DATA, NS);
+  await w.reader.pullChanged({ namespace: NS });
+  w.remote.seedControlPlane("schedules/a", encode("root copy"));
+  w.remote.seedControlPlane("schedules/a", encode("namespace copy"), {
+    namespace: NS,
+  });
+  const err = await assertRejects(
+    () => w.read({ namespace: NS }),
+    V2BucketReadRefusedError,
+  );
+  assertEquals(err.code, "control_plane_conflict");
+  assertEquals(err.paths, ["_control/schedules/a / _control/schedules/a"]);
+  assertEquals(err.message.includes("--push"), false);
+});
+
+Deno.test("readV2BucketTree: control-plane keys the tree cannot hold refuse", async () => {
+  await using w = await world();
+  await w.push(DATA);
+  await w.reader.pullChanged();
+  w.remote.seedControlPlane("schedules", encode("file"));
+  w.remote.seedControlPlane("schedules/a", encode("below"));
+  w.remote.seedControlPlane("x.tmp", encode("temp"));
+  const err = await assertRejects(() => w.read(), V2BucketReadRefusedError);
+  assertEquals(err.code, "control_plane_key_unsupported");
+  assertEquals(err.paths, ["schedules", "x.tmp"]);
+});
+
+Deno.test("readV2BucketTree: a doubled namespace path an old hydrate left is skipped, as push skips it", async () => {
+  await using w = await world();
+  await w.push(DATA, NS);
+  await w.reader.pullChanged({ namespace: NS });
+  const stray = join(w.cacheRoot, NS, NS, "data", "m", "1", "raw");
+  await Deno.mkdir(dirname(stray), { recursive: true });
+  await Deno.writeTextFile(stray, "one");
+  const { report } = await w.read({ namespace: NS });
+  assertEquals(report.trustedByVersion, 2);
 });
 
 Deno.test("readV2BucketTree: an object gone on both fetches refuses, as does one over the size cap", async () => {

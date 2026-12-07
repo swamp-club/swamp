@@ -84,7 +84,8 @@ Deno.test("readV2BucketTree: over any mix of cache states and md5 offers, the ve
   await fc.assert(
     fc.asyncProperty(
       fc.array(fileCase, { minLength: 1, maxLength: 8 }),
-      async (cases) => {
+      fc.constantFrom<string | undefined>(undefined, "team"),
+      async (cases, namespace) => {
         const root = await Deno.makeTempDir({ prefix: "v2-reader-prop-" });
         try {
           const remote = createInMemoryRemote({ controlPlane: true });
@@ -98,10 +99,15 @@ Deno.test("readV2BucketTree: over any mix of cache states and md5 offers, the ve
           const initial = Object.fromEntries(
             cases.map((_, i) => [rel(i), `v0-${i}`]),
           );
-          await writeAll(writerCache, initial);
-          await writer.markDirty();
-          await writer.pushChanged();
-          await reader.pullChanged();
+          const ns = namespace ? { namespace } : undefined;
+          const writerDir = namespace
+            ? join(writerCache, namespace)
+            : writerCache;
+          const cacheDir = namespace ? join(cacheRoot, namespace) : cacheRoot;
+          await writeAll(writerDir, initial);
+          await writer.markDirty(ns);
+          await writer.pushChanged(ns);
+          await reader.pullChanged(ns);
 
           // Same size, so only identity can tell the copies apart.
           const changed = Object.fromEntries(
@@ -112,12 +118,12 @@ Deno.test("readV2BucketTree: over any mix of cache states and md5 offers, the ve
             ),
           );
           if (Object.keys(changed).length > 0) {
-            await writeAll(writerCache, changed);
-            await writer.markDirty();
-            await writer.pushChanged();
+            await writeAll(writerDir, changed);
+            await writer.markDirty(ns);
+            await writer.pushChanged(ns);
           }
           for (const [i, c] of cases.entries()) {
-            const path = join(cacheRoot, ...rel(i).split("/"));
+            const path = join(cacheDir, ...rel(i).split("/"));
             if (c.state === "missing") await Deno.remove(path);
             if (c.state === "edited-mtime-kept") {
               // a same-size edit with its times put back, as cp -p leaves one
@@ -174,6 +180,7 @@ Deno.test("readV2BucketTree: over any mix of cache states and md5 offers, the ve
           const read = readV2BucketTree({
             service,
             source: { cacheRoot },
+            namespace,
             scratchDir: join(root, "tree"),
             mode: "authoritative",
           });
