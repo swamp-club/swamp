@@ -395,6 +395,9 @@ export async function runStart(
             configDir: deps.configDir,
             dataDir: deps.dataDir,
             isInternalType: (type) => modelRegistry.isInternal(type),
+            // SQLite waits out a lock on the event loop, which would stall the
+            // whole page; the index is a cache, so a blocked write is dropped
+            indexBusyTimeoutMs: 0,
           }),
       }
       : {}),

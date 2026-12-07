@@ -101,13 +101,18 @@ function scanned(
 
 class FakeSource implements WorkspaceBehaviorSource {
   readonly calls: string[] = [];
+  readonly signals = new Map<string, AbortSignal | undefined>();
   constructor(
     private readonly answer: (
       workspace: BehaviorWorkspace,
     ) => Promise<WorkspaceBehaviors>,
   ) {}
-  summaries(workspace: BehaviorWorkspace): Promise<WorkspaceBehaviors> {
+  summaries(
+    workspace: BehaviorWorkspace,
+    signal?: AbortSignal,
+  ): Promise<WorkspaceBehaviors> {
     this.calls.push(workspace.name);
+    this.signals.set(workspace.name, signal);
     return this.answer(workspace);
   }
 }
@@ -673,4 +678,50 @@ Deno.test("crossWorkspaceBehaviorSearch: a cancelled search does not call forget
   );
   assertEquals(events.map((e) => e.kind), ["error"]);
   assertEquals(calls, 0);
+});
+
+Deno.test("crossWorkspaceBehaviorSearch: aborting the search aborts the signal of every scan it abandons", async () => {
+  const controller = new AbortController();
+  const source = new FakeSource(() =>
+    new Promise<WorkspaceBehaviors>(() => {})
+  );
+  const run = search(
+    deps(new FakeRegistry([entry("a"), entry("b")]), source, {
+      scanTimeoutMs: HOUR_MS,
+    }),
+    {},
+    createLibSwampContext({ signal: controller.signal }),
+  );
+  await waitFor(() => source.calls.length === 2, "both scans started");
+  assertEquals(source.signals.get("a")?.aborted, false);
+  controller.abort();
+  await run;
+  assertEquals(source.signals.get("a")?.aborted, true);
+  assertEquals(source.signals.get("b")?.aborted, true);
+});
+
+Deno.test("crossWorkspaceBehaviorSearch: a timed-out scan's signal aborts when it is skipped, while the search still runs", async () => {
+  let fineSawAbort: boolean | undefined;
+  const source = new FakeSource((w) => {
+    if (w.name === "stuck") return new Promise<WorkspaceBehaviors>(() => {});
+    fineSawAbort = source.signals.get(w.name)?.aborted;
+    return Promise.resolve(scanned(w, ["web"]));
+  });
+  let abortedWhenSkipped: boolean | undefined;
+  for await (
+    const event of crossWorkspaceBehaviorSearch(
+      ctx,
+      deps(new FakeRegistry([entry("stuck"), entry("fine")]), source, {
+        scanTimeoutMs: 1,
+      }),
+      { query: emptyBehaviorQuery, workspaces: "all" },
+    )
+  ) {
+    if (event.kind === "workspace_skipped") {
+      assertEquals(event.data.reason, "timed_out");
+      abortedWhenSkipped = source.signals.get("stuck")?.aborted;
+    }
+  }
+  assertEquals(abortedWhenSkipped, true);
+  assertEquals(fineSawAbort, false);
 });

@@ -2508,7 +2508,7 @@ interface SearchRegistry {
   readonly configDir: string;
   readonly dataDir: string;
   readonly repos: string;
-  /** a factory over the temp registry; source swaps the scan for a test double */
+  /** source swaps the scan for a test double */
   factory(options?: {
     source?: WorkspaceBehaviorSource;
   }): () => CrossWorkspaceSearchDeps & Disposable;
@@ -2542,7 +2542,6 @@ function behaviorYaml(
   return lines.join("\n") + "\n";
 }
 
-// infra (trusted): web, db; apps (untrusted): api, hostile; gone: no folder
 async function withSearchRegistry(
   fn: (registry: SearchRegistry) => Promise<void>,
 ): Promise<void> {
@@ -2621,7 +2620,7 @@ async function withSearchRegistry(
   }
 }
 
-/** holds every scan while held is set; released or not, an aborted search stops waiting on it */
+/** an aborted search stops waiting on a held scan, released or not */
 function holdingSource(): {
   source: WorkspaceBehaviorSource;
   held: boolean;
@@ -2737,7 +2736,7 @@ Deno.test("startStartServer: start.behaviors.search narrows by filters and a wor
           workspaces: ["nope"],
         });
         assertEquals(unknown.code, "not_found");
-        // a failed search leaves no stale slot: the next one on the socket runs
+        // a failed search does not block the next one on the socket
         assertEquals(await names({ query: "api" }), ["apps/api"]);
 
         assertEquals(

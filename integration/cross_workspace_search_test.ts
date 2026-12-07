@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { DatabaseSync } from "node:sqlite";
 import { assert, assertEquals } from "@std/assert";
 import { dirname, join } from "@std/path";
 import { emptyBehaviorQuery } from "../src/domain/models/behavior_query.ts";
@@ -444,4 +445,55 @@ Deno.test({
       }
     });
   },
+});
+
+Deno.test("createCrossWorkspaceSearchDeps: with indexBusyTimeoutMs 0, a search against a write-locked index still answers in full", async () => {
+  await withTempDir(async (dir) => {
+    const configDir = join(dir, "config");
+    const dataDir = join(dir, "data");
+    const repo = join(dir, "repos", "infra");
+    await makeRepo(repo, {
+      "web.yaml": definition("web"),
+      "db.yaml": definition("db"),
+    });
+    await new WorkspaceRegistryFileRepository(configDir).update((r) =>
+      r.register({
+        name: "infra",
+        path: repo,
+        createdAt: "2026-12-07T10:00:00.000Z",
+        origin: "imported",
+      })
+    );
+    // builds the file, so the blocking connection below has a schema
+    const built = BehaviorIndex.open(behaviorIndexPath(dataDir));
+    assert(built.status === "open");
+    built.index.close();
+    const blocker = new DatabaseSync(
+      await Deno.realPath(behaviorIndexPath(dataDir)),
+    );
+    try {
+      blocker.exec("BEGIN IMMEDIATE");
+      using deps = createCrossWorkspaceSearchDeps({
+        configDir,
+        dataDir,
+        indexClock: settledClock,
+        indexBusyTimeoutMs: 0,
+      });
+      let data: CrossWorkspaceSearchData | undefined;
+      for await (
+        const event of crossWorkspaceBehaviorSearch(ctx, deps, {
+          query: emptyBehaviorQuery,
+          workspaces: "all",
+        })
+      ) {
+        if (event.kind === "completed") data = event.data;
+      }
+      assert(data);
+      assertEquals(data.results.map((r) => r.name), ["db", "web"]);
+      assertEquals(data.skipped, []);
+      blocker.exec("ROLLBACK");
+    } finally {
+      blocker.close();
+    }
+  });
 });

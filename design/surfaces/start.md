@@ -335,8 +335,11 @@ behavior and a first run.
   context and loads no extensions. It needs sign-in on every request but runs
   outside the command queue, so a slow scan never holds up a launch. A newer
   search on a socket cancels that socket's older one, and closing the socket
-  or shutting down cancels it as well; shutdown waits for it before closing the
-  behavior index. The reply returns definition text unescaped, caps results at
+  or shutting down cancels it as well, and a cancelled search's scans stop at
+  the next file. Shutdown waits for it before closing the behavior index. The
+  index is opened with a busy timeout of 0, so another process holding its
+  write lock never stalls the page: the search still reads rows, and drops the
+  writes it cannot make. The reply returns definition text unescaped, caps results at
   500, and carries the total. Rendering it as text is the page's job.
   `swamp dashboard` never reaches it, since its start socket answers 404.
 - Swamp passes folder trust to a harness only through a documented mechanism

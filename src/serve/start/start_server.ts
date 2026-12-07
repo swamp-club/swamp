@@ -798,17 +798,16 @@ export function startStartServer(
     return flow.done;
   };
 
-  // Searches run outside the queue, so a slow scan never holds up a launch;
-  // shutdown aborts and awaits them itself. A newer search on a socket
-  // replaces that socket's older one; other sockets' searches are untouched.
+  // Outside the queue, so a slow scan never holds up a launch; shutdown aborts
+  // and awaits them itself. One search per socket: a newer one replaces it.
   const searches = new WeakMap<WebSocket, AbortController>();
   const runningSearches = new Set<Promise<unknown>>();
   const searchesStopped = new AbortController();
   const stoppingError = () =>
     new StartServerError("stopping", "swamp start is stopping.");
 
-  // Everything before the first await runs synchronously, so a search is
-  // either refused as stopping or already in runningSearches for shutdown.
+  // A search is refused as stopping or tracked in runningSearches before its
+  // first await, so shutdown never misses one.
   const searchBehaviors = (
     socket: WebSocket,
     payload: { query: string; workspaces?: string[] },

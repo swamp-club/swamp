@@ -52,5 +52,9 @@ export type WorkspaceBehaviors =
 
 /** a workspace that cannot be read is a skip, never a thrown error */
 export interface WorkspaceBehaviorSource {
-  summaries(workspace: BehaviorWorkspace): Promise<WorkspaceBehaviors>;
+  /** once signal aborts the scan stops between files, and its result is never used */
+  summaries(
+    workspace: BehaviorWorkspace,
+    signal?: AbortSignal,
+  ): Promise<WorkspaceBehaviors>;
 }

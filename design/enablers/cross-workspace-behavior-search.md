@@ -137,9 +137,11 @@ filters of one kind:
 
 A port, `WorkspaceBehaviorSource`
 (`src/domain/models/workspace_behavior_source.ts`), gives
-`summaries(workspace)`: either the workspace's summaries with a count of its
-broken files, or a skip with a reason. It never throws for a workspace it cannot
-read. Two adapters implement it.
+`summaries(workspace, signal?)`: either the workspace's summaries with a count
+of its broken files, or a skip with a reason. It never throws for a workspace it
+cannot read. Once the signal aborts, the scan stops between files and its result
+is never used; the index adapter then changes no rows, since the scan saw only
+part of the folder. Two adapters implement it.
 
 **`DefinitionScanSource`** walks the workspace's definitions live. It reads
 `models/` and leaves out auto-definitions, as today's search does. It can't use
@@ -319,9 +321,12 @@ or FUSE mount, whose open or read can block. It is not a size limit: the
 inside the timeout. A FIFO cannot stall a scan on Linux or macOS, because each
 file is opened non-blocking, and Windows has no FIFOs.
 
-A scan that times out is abandoned, not awaited, and no longer counts against
-the concurrency bound. Deno cannot cancel a blocked open, so a scan stuck in one
-holds one of Deno's blocking threads until the open returns. The CLI is
+A scan that times out, or that a stopped search leaves running, is abandoned,
+not awaited, and no longer counts against the concurrency bound. Its signal
+aborts, so it stops at the next file instead of running on, which matters for
+the start page, whose search box cancels a search on every newer query. Deno
+cannot cancel a blocked open, so a scan stuck in one still holds one of Deno's
+blocking threads until the open returns. The CLI is
 unaffected, because it exits when the command ends. A long-lived process such
 as serve keeps those threads, and a test that leaves one stuck never exits. That
 has to be settled before serve uses this service. A scan that times out while
@@ -426,7 +431,10 @@ of one second, and each write is one transaction. A write still blocked after
 the timeout is dropped and reported, never thrown, so the next search parses
 that file again. SQLite waits out that timeout on the event loop, so after one
 busy write a search writes nothing more: a held lock costs a search one timeout,
-not one per workspace. Reads never wait in WAL. The one longer wait is the switch to
+not one per workspace. The start page passes a busy timeout of 0
+(`indexBusyTimeoutMs`), since its one process serves every request and a wait
+on the event loop would stall them all. Reads still answer from rows; a write
+blocked by another process's lock is dropped at once. Reads never wait in WAL. The one longer wait is the switch to
 WAL on a brand-new file, which can wait up to five seconds when two processes
 create the index at once.
 
