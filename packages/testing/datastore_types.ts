@@ -303,8 +303,8 @@ export interface LocalSyncState {
  * `readVersion` equals the listed version; else the listed `md5` candidate
  * equals the MD5 of its bytes; else it is fetched. `mtime` and `size` are
  * never trust: they only qualify the record, which counts only while they
- * equal the file's current stat. A local edit or a pull that removes the file
- * drops its record.
+ * equal the file's current stat, so a record a local edit left behind is
+ * never trusted.
  */
 export interface LocalFileRecord {
   readonly mtime: string;
