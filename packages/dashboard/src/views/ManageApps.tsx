@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useSwamp } from "../client/SwampProvider.tsx";
 import { useRequest } from "../client/useRequest.ts";
 import { EmptyState } from "../components/EmptyState.tsx";
@@ -26,7 +26,9 @@ import {
   type AppEntry,
   type AppListReply,
   capabilityLabels,
+  launchableApps,
 } from "../apps/app_types.ts";
+import { appPagePath } from "../apps/apps_routes.ts";
 
 const STATE_LABELS: Record<AppEntry["state"], string> = {
   enabled: "✓ Enabled",
@@ -34,9 +36,17 @@ const STATE_LABELS: Record<AppEntry["state"], string> = {
   changed: "◷ Changed since approval",
 };
 
+/** The names of the listed apps this viewer can open, as Open apps offers them. */
+export function launchableNames(reply: AppListReply): Set<string> {
+  return new Set(
+    launchableApps(reply.data.apps, reply.openable).map((app) => app.name),
+  );
+}
+
 export function AppRow(
-  { app, canManage, busy, onApprove, onRevoke }: {
+  { app, launchable, canManage, busy, onApprove, onRevoke }: {
     app: AppEntry;
+    launchable: boolean;
     canManage: boolean;
     busy: boolean;
     onApprove(app: AppEntry): void;
@@ -48,7 +58,19 @@ export function AppRow(
     <div className="app-row">
       <div className="app-row-top">
         <div>
-          <strong>{app.title}</strong>
+          {launchable
+            ? (
+              // no noreferrer: the apps page points its Dashboard link back here by the referrer
+              <a
+                href={appPagePath(app.name)}
+                className="app-row-title"
+                target="_blank"
+                rel="noopener"
+              >
+                <strong>{app.title}</strong>
+              </a>
+            )
+            : <strong>{app.title}</strong>}
           <small>
             {app.name}
             {app.version ? ` · ${app.version}` : ""}
@@ -125,6 +147,10 @@ export function ManageApps({ onChanged }: { onChanged(): void }) {
   );
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
+  const launchable = useMemo(
+    () => data === null ? new Set<string>() : launchableNames(data),
+    [data],
+  );
 
   const act = (type: string, payload: Record<string, unknown>) => {
     setBusy(true);
@@ -164,6 +190,7 @@ export function ManageApps({ onChanged }: { onChanged(): void }) {
         <AppRow
           key={app.name}
           app={app}
+          launchable={launchable.has(app.name)}
           canManage={data.canManage}
           busy={busy}
           onApprove={(entry) =>
