@@ -286,6 +286,18 @@ export {
   type RoutedInputs,
   routeInputsBySchema,
 } from "./models/direct_execution.ts";
+export { orphanedOwnersFinder } from "./models/orphaned_owners.ts";
+export {
+  createModelReconnectDeps,
+  modelReconnect,
+  type ModelReconnectBinding,
+  type ModelReconnectData,
+  type ModelReconnectDeps,
+  type ModelReconnectEvent,
+  type ModelReconnectInput,
+  type ModelReconnectPlan,
+  modelReconnectPlan,
+} from "./models/reconnect.ts";
 export {
   type DataArtifactView,
   type ModelMethodRunView,

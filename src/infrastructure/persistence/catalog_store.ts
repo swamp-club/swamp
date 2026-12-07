@@ -1694,6 +1694,21 @@ export class CatalogStore {
     }));
   }
 
+  latestOwnerVersions(
+    typeNormalized: string,
+    modelId: string,
+    namespace: string,
+  ): Array<{ data_name: string; version: number }> {
+    const stmt = this.db.prepare(
+      `SELECT data_name, version FROM catalog
+       WHERE type_normalized = ? AND model_id = ? AND namespace = ?
+         AND is_latest = 1 AND lifecycle != 'deleted'`,
+    );
+    return stmt.all(typeNormalized, modelId, namespace) as Array<
+      { data_name: string; version: number }
+    >;
+  }
+
   /** every behavior name any non-deleted version of the owner's data was written under */
   recordedNames(
     typeNormalized: string,

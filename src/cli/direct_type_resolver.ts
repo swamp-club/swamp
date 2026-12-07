@@ -19,22 +19,51 @@
 
 import type { DefinitionId } from "../domain/definitions/definition.ts";
 import { resolveModelType } from "../domain/extensions/extension_auto_resolver.ts";
-import { findDefinitionByIdOrName } from "../domain/models/model_lookup.ts";
+import { findDefinitionByIdOrNameRecovering } from "../domain/models/model_lookup.ts";
+import type { ModelDefinition } from "../domain/models/model.ts";
 import { ModelType } from "../domain/models/model_type.ts";
 import type { DirectTypeResolver } from "../domain/workflows/execution_service.ts";
 import type { RepositoryContext } from "../infrastructure/persistence/repository_factory.ts";
 import { YamlDefinitionRepository } from "../infrastructure/persistence/yaml_definition_repository.ts";
 import { resolveOrCreateDefinition } from "../libswamp/models/direct_execution.ts";
+import { orphanedOwnersFinder } from "../libswamp/models/orphaned_owners.ts";
 import { getAutoResolver } from "./auto_resolver_context.ts";
+
+/**
+ * @ is the CLI syntax marker, but repo-local extensions register types
+ * without it
+ */
+export async function resolveDirectExecutionType(
+  typeArg: string,
+): Promise<{ modelDef: ModelDefinition } | undefined> {
+  const modelDef = await resolveModelType(
+    ModelType.create(typeArg),
+    getAutoResolver(),
+  );
+  if (modelDef) return { modelDef };
+  if (!typeArg.startsWith("@")) return undefined;
+  const stripped = await resolveModelType(
+    ModelType.create(typeArg.slice(1)),
+    getAutoResolver(),
+  );
+  return stripped ? { modelDef: stripped } : undefined;
+}
 
 // workflow run and workflow resume share this so a resumed step creates its
 // definition from the same arguments, globalArgs included, as a fresh run
 export function createDirectTypeResolver(
   repoDir: string,
-  repoContext: Pick<
-    RepositoryContext,
-    "definitionRepo" | "autoDefinitionsDir" | "markDirty"
-  >,
+  repoContext:
+    & Pick<
+      RepositoryContext,
+      | "definitionRepo"
+      | "autoDefinitionsDir"
+      | "markDirty"
+      | "recoverAutoDefinition"
+    >
+    & Partial<
+      Pick<RepositoryContext, "dataQueryService" | "commitLog">
+    >,
 ): DirectTypeResolver {
   return async (
     typeArg,
@@ -46,27 +75,31 @@ export function createDirectTypeResolver(
     sensitiveValues,
     provenance,
   ) => {
-    let resolvedType = ModelType.create(typeArg);
-    let modelDef = await resolveModelType(resolvedType, getAutoResolver());
-
-    // @ is the CLI syntax marker but repo-local extensions register types
-    // without it
-    if (!modelDef && typeArg.startsWith("@")) {
-      const strippedType = ModelType.create(typeArg.slice(1));
-      const strippedDef = await resolveModelType(
-        strippedType,
-        getAutoResolver(),
+    const resolved = await resolveDirectExecutionType(typeArg);
+    if (!resolved) {
+      throw new Error(
+        `Unknown behavior type: ${ModelType.create(typeArg).normalized}`,
       );
-      if (strippedDef) {
-        resolvedType = strippedType;
-        modelDef = strippedDef;
-      }
     }
-
-    if (!modelDef) {
-      throw new Error(`Unknown behavior type: ${resolvedType.normalized}`);
-    }
-    resolvedType = modelDef.type;
+    const { modelDef } = resolved;
+    const resolvedType = modelDef.type;
+    // a definition this checkout lacks may be on the datastore; asked once,
+    // the re-check under the create lock reads only the local copy
+    let recover = repoContext.recoverAutoDefinition;
+    let unchecked = false;
+    const lookupDefinition = (name: string) => {
+      const once = recover;
+      recover = undefined;
+      return findDefinitionByIdOrNameRecovering(
+        repoContext.definitionRepo,
+        name,
+        once,
+        resolvedType,
+        () => {
+          unchecked = true;
+        },
+      );
+    };
     const autoDefRepo = new YamlDefinitionRepository(
       repoDir,
       undefined,
@@ -76,12 +109,17 @@ export function createDirectTypeResolver(
     );
     const result = await resolveOrCreateDefinition(
       {
-        lookupDefinition: (name) =>
-          findDefinitionByIdOrName(repoContext.definitionRepo, name),
+        lookupDefinition,
         getModelDef: (type) => resolveModelType(type, getAutoResolver()),
         saveDefinition: (type, def) => autoDefRepo.save(type, def),
         getDefinitionPath: (type, id) =>
           autoDefRepo.getPath(type, id as DefinitionId),
+        orphansReconnectable: repoContext.commitLog === undefined,
+        datastoreUnchecked: () => unchecked,
+        findOrphanedOwners: orphanedOwnersFinder(
+          repoContext.definitionRepo,
+          repoContext.dataQueryService,
+        ),
       },
       typeArg,
       defName,

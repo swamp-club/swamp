@@ -936,6 +936,59 @@ namespaced-push case. The Phase 4 bucket opt-in
 binds the lease only through `datastoreWriterLeaseStore`, so it cannot be
 enabled against an extension version that does not declare it.
 
+### Auto-definition bindings on a synced v2 datastore
+
+An auto-definition is the only record binding a behavior name to the id its
+data is stored under. On a v2 datastore that syncs a cache, a checkout's cache
+can lack it (a fresh machine, a cache not pulled since a peer's run, a
+binding kept checkout-local and lost with a worktree), and a by-name lookup
+that reads only the cache would treat the name as new.
+
+- **Recovery on a miss** (`src/cli/auto_definition_recovery.ts`): the CLI's
+  repository context carries `recoverAutoDefinition` for a v2 custom datastore
+  with a cache. When a lookup misses, it fetches
+  `auto-definitions/<type>/<name>.yaml` through the extension's `hydrateFile`
+  (when the type is known, the name is filename-safe and the extension
+  implements it), otherwise pulls `auto-definitions` with `subdirs`, then
+  looks again (`findDefinitionByIdOrNameRecovering`). A name file the
+  datastore lacks falls back to the pull, since an older swamp may have stored
+  the binding under its id. A datastore that cannot be reached is a warning,
+  not a failure: the local answer stands, a timed-out fetch skips the pull,
+  and an orphan refusal that follows names no step that deletes data, since
+  the definition may be on the datastore. The fetch reads only the
+  requested type's directory, so a name the datastore holds under another
+  type is still created anew, as it was on a cache miss before. `behavior run`'s
+  pre-lookup, workflow steps that create a definition and `behavior get` (by
+  name and by id) use it. A v3 copy catches up instead, and a filesystem
+  datastore's files are shared, so neither has the hook.
+- **Orphan refusal**: `resolveOrCreateDefinition` refuses to create a
+  definition (`behavior_orphaned`) when the catalog records data for the name
+  and type under an id no definition holds (`findOrphanedOwners`); a renamed
+  behavior keeps its id and is no orphan. `behavior get` reports the same
+  error for a missed name or id. The catalog is local, so this sees only data
+  the checkout has pulled; recovery is the primary path. On v3, where
+  `reconnect` refuses, the message names only `swamp data prune`
+  (`orphansReconnectable`).
+- **A first run publishes**: a direct run whose definition did not exist takes
+  no behavior lock before it runs. On a v2 synced checkout it takes the
+  publish lock afterwards for the definition it created, so the binding and
+  the run's data are pushed rather than left in the cache. A publish that
+  fails is a warning, never advice to run again (the method may have changed
+  things); the next run of the behavior takes its lock and pushes. Two checkouts
+  creating one new name within the window between the fetch and the push can
+  still both create one; the later push wins.
+- **Repair** (`swamp behavior reconnect <name> [--id] [--yes]`, `src/libswamp/models/reconnect.ts`):
+  pulls, then binds the name to an id that holds data recorded under that name
+  and type and that no definition holds, keeping the current binding's body
+  with the id swapped (never the evaluated copy, which holds resolved values).
+  It writes under the behavior locks of the target and of the binding it
+  replaces, refusing if that binding is no longer the one previewed; the push
+  carries the binding,
+  so every checkout's next sync takes the real id. The shadow's own data is
+  left for `swamp data prune`. It refuses a v3 datastore before opening it:
+  a v3 lookup never creates a shadow, and v3's identity rule forbids a create
+  taking an id records are stored under.
+
 ### Serve Runtime Data Refresh
 
 In a multi-instance `swamp serve` deployment on a shared remote datastore, an

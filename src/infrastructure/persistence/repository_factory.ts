@@ -23,6 +23,7 @@
  * operations
  */
 
+import type { AutoDefinitionRecovery } from "../../domain/models/model_lookup.ts";
 import type { RetentionWatermarkRepository } from "../../domain/retention/retention_watermark.ts";
 import type { EvaluationTrust } from "../datastore_v3/trusted_evaluations.ts";
 import type {
@@ -336,6 +337,8 @@ export interface RepositoryContext {
   unreadableContent?: UnreadableContentLookup;
   commitLog?: CommitLogEngine;
   autoDefinitionsDir: string;
+  /** set only on a v2 datastore that syncs a local cache */
+  recoverAutoDefinition?: AutoDefinitionRecovery;
   /**
    * code building its own data repositories for this repo passes it on, so
    * their writes keep the same caps

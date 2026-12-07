@@ -353,6 +353,7 @@ import {
 import { resolveSourceBaseDirs } from "../infrastructure/persistence/git_worktree.ts";
 import type { ExtensionWorkflowRepository } from "../infrastructure/persistence/extension_workflow_repository.ts";
 import { importCheckoutControlPlane } from "../infrastructure/persistence/checkout_control_plane_import.ts";
+import { autoDefinitionRecovery } from "./auto_definition_recovery.ts";
 import {
   escapeControlCharacters,
   escapeControlCharactersInText,
@@ -488,6 +489,24 @@ function buildHydrateFileHook(
     }
     return hydrated;
   };
+}
+
+function attachAutoDefinitionRecovery(
+  repoContext: RepositoryContext,
+  syncService: DatastoreSyncService | undefined,
+  config: DatastoreConfig,
+  repoDir: string,
+): void {
+  const hydrate = syncService && isCustomDatastoreConfig(config) &&
+      config.cachePath
+    ? buildHydrateFileHook(syncService, config.cachePath, repoDir, config.type)
+    : undefined;
+  repoContext.recoverAutoDefinition = autoDefinitionRecovery(
+    syncService,
+    config,
+    repoContext.autoDefinitionsDir,
+    hydrate,
+  );
 }
 
 async function fileExists(path: string): Promise<boolean> {
@@ -1235,6 +1254,12 @@ export async function requireInitializedRepoReadOnly(
     ...v3Factory,
     ...factoryConfig,
   });
+  attachAutoDefinitionRecovery(
+    repoContext,
+    readOnlySyncService,
+    datastoreConfig,
+    repoPath.value,
+  );
 
   markForwardedRunRecords(repoContext, v3);
 
@@ -1600,6 +1625,12 @@ export function requireInitializedRepo(
       ...v3Factory,
       ...factoryConfig,
     });
+    attachAutoDefinitionRecovery(
+      repoContext,
+      syncService,
+      datastoreConfig,
+      repoPath.value,
+    );
     markForwardedRunRecords(repoContext, v3);
     attachSignalWaits(
       repoContext,
@@ -1808,6 +1839,12 @@ export async function requireInitializedRepoUnlocked(
     ...v3Factory,
     ...factoryConfig,
   });
+  attachAutoDefinitionRecovery(
+    repoContext,
+    syncService,
+    datastoreConfig,
+    repoPath.value,
+  );
   markForwardedRunRecords(repoContext, v3);
   attachSignalWaits(
     repoContext,

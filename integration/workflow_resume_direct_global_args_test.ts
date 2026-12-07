@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertExists } from "@std/assert";
+import { assertEquals, assertExists, assertStringIncludes } from "@std/assert";
 import { z } from "zod";
 import { createDirectTypeResolver } from "../src/cli/direct_type_resolver.ts";
 import { modelRegistry } from "../src/domain/models/model.ts";
@@ -46,7 +46,8 @@ interface Fixture {
   ranWith: string[];
   service: () => WorkflowExecutionService;
   storedRepoPath: () => Promise<unknown>;
-  deleteProbe: () => Promise<void>;
+  deleteProbe: (options?: { keepData?: boolean }) => Promise<void>;
+  hasProbe: () => Promise<boolean>;
 }
 
 const PROBE = "probe-from-step";
@@ -125,12 +126,26 @@ async function withFixture(fn: (f: Fixture) => Promise<void>): Promise<void> {
         assertExists(found, `${PROBE} has no stored definition`);
         return found.definition.globalArguments.repoPath;
       },
-      deleteProbe: async () => {
+      // as behavior delete --force does; left behind, the data is orphaned
+      deleteProbe: async (options = {}) => {
         const definitions = freshDefinitions();
         const found = await definitions.findByNameGlobal(PROBE);
         assertExists(found);
+        if (options.keepData !== true) {
+          const id = found.definition.id;
+          for (
+            const data of await repo.unifiedDataRepo.findAllForModel(
+              found.type,
+              id,
+            )
+          ) {
+            await repo.unifiedDataRepo.delete(found.type, id, data.name);
+          }
+        }
         await definitions.delete(found.type, found.definition.id, PROBE);
       },
+      hasProbe: async () =>
+        (await freshDefinitions().findByNameGlobal(PROBE)) !== null,
     });
   } finally {
     modelRegistry.invalidateType(probeType);
@@ -199,6 +214,32 @@ Deno.test("workflow resume --from: a direct step whose definition was deleted is
 
     assertEquals(await f.storedRepoPath(), "/checkouts/a");
     assertEquals(f.ranWith, ["/checkouts/a", "/checkouts/a"]);
+  });
+});
+
+Deno.test("workflow resume --from: a direct step whose definition was deleted but whose data remains is not recreated under a new id", async () => {
+  await withFixture(async (f) => {
+    const workflow = failingAfter(probeStep(f.probeType, "${{ inputs.dir }}"));
+    await f.repo.workflowRepo.save(workflow);
+    const run = await f.service().execute(workflow.name, {
+      inputs: { dir: "/checkouts/a" },
+    });
+    assertEquals(run.status, "failed");
+
+    await f.deleteProbe({ keepData: true });
+    let refusal = "";
+    try {
+      const events = await collect(
+        f.service().resume(workflow.name, run.id, { fromStep: "second" }),
+      );
+      refusal = JSON.stringify(events);
+    } catch (error) {
+      refusal = error instanceof Error ? error.message : String(error);
+    }
+
+    assertStringIncludes(refusal, "reconnect probe-from-step");
+    assertEquals(await f.hasProbe(), false);
+    assertEquals(f.ranWith, ["/checkouts/a"]);
   });
 });
 

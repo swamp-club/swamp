@@ -169,6 +169,31 @@ export async function findDefinitionByIdOrName(
   return findDefinitionByIdGlobal(definitionRepo, idOrName);
 }
 
+/**
+ * fetches a missing auto-definition from the datastore into the local copy;
+ * only "changed" is worth a second lookup, and "unreachable" means a miss
+ * proves nothing about the datastore
+ */
+export type AutoDefinitionRecovery = (
+  target: { type?: ModelType; name?: string },
+) => Promise<"changed" | "unchanged" | "unreachable">;
+
+export async function findDefinitionByIdOrNameRecovering(
+  definitionRepo: DefinitionRepository,
+  idOrName: string,
+  recover: AutoDefinitionRecovery | undefined,
+  type?: ModelType,
+  onUnreachable?: () => void,
+): Promise<DefinitionLookupResult | null> {
+  const found = await findDefinitionByIdOrName(definitionRepo, idOrName);
+  if (found || !recover) return found;
+  const target = isUuid(idOrName) ? { type } : { type, name: idOrName };
+  const outcome = await recover(target);
+  if (outcome === "unreachable") onUnreachable?.();
+  if (outcome !== "changed") return null;
+  return await findDefinitionByIdOrName(definitionRepo, idOrName);
+}
+
 export async function findDefinitionOfTypeByIdOrName(
   definitionRepo: DefinitionRepository,
   type: ModelType,
