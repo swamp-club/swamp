@@ -24,7 +24,7 @@ import {
   assertStringIncludes,
   assertThrows,
 } from "@std/assert";
-import { join } from "@std/path";
+import { dirname, join } from "@std/path";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { captureLogs } from "./remote_secrets_baseline_harness.ts";
 import type { AuthLoginEvent } from "../src/libswamp/auth/login.ts";
@@ -52,6 +52,12 @@ import {
   START_PING_TOKEN_HEADER,
 } from "../src/infrastructure/process/start_instance_probe.ts";
 import {
+  createCrossWorkspaceSearchDeps,
+  type CrossWorkspaceSearchDeps,
+} from "../src/libswamp/workspace/cross_workspace_search.ts";
+import type { WorkspaceBehaviorSource } from "../src/domain/models/workspace_behavior_source.ts";
+import type { StartBehaviorSearchReply } from "../src/serve/start/start_behavior_search.ts";
+import {
   type StartServerEnd,
   type StartServerHandle,
   type StartServerOptions,
@@ -76,6 +82,8 @@ interface Fakes {
   signInGate: Promise<void> | null;
   launchOpened: boolean;
   signedIn: SignedInState;
+  signedInChecks: number;
+  signedInGate: Promise<void> | null;
   picked: string | null;
   pickGate: Promise<void> | null;
   picks: number;
@@ -96,6 +104,8 @@ function makeFakes(dataDir: string): Fakes {
     signInGate: null,
     launchOpened: true,
     signedIn: { kind: "signed_in", username: "ada", source: "file" },
+    signedInChecks: 0,
+    signedInGate: null,
     picked: null,
     pickGate: null,
     picks: 0,
@@ -116,7 +126,11 @@ function makeFakes(dataDir: string): Fakes {
     dataDir,
     configDir: join(dataDir, "config"),
     os: "darwin",
-    checkSignedIn: () => Promise.resolve(f.signedIn),
+    checkSignedIn: async () => {
+      f.signedInChecks++;
+      if (f.signedInGate) await f.signedInGate;
+      return f.signedIn;
+    },
     apiKeyFromEnv: () => false,
     repo: {
       isRepo: async (path) => {
@@ -231,7 +245,7 @@ async function withStartServer(
   startPage?: boolean,
   serving: Pick<
     StartServerOptions,
-    "port" | "listenHost" | "trustedHosts" | "idleStop"
+    "port" | "listenHost" | "trustedHosts" | "idleStop" | "behaviorSearch"
   > = {},
 ): Promise<void> {
   const dir = await Deno.makeTempDir({ prefix: "swamp-start-server-" });
@@ -2488,4 +2502,423 @@ Deno.test("startStartServer: under swamp dashboard a 421 names swamp dashboard",
     undefined,
     false,
   );
+});
+
+interface SearchRegistry {
+  readonly configDir: string;
+  readonly dataDir: string;
+  readonly repos: string;
+  /** source swaps the scan for a test double */
+  factory(options?: {
+    source?: WorkspaceBehaviorSource;
+  }): () => CrossWorkspaceSearchDeps & Disposable;
+  factoryCalls: number;
+  disposals: number;
+}
+
+async function writeFile(path: string, text: string): Promise<void> {
+  await Deno.mkdir(dirname(path), { recursive: true });
+  await Deno.writeTextFile(path, text);
+}
+
+function behaviorYaml(
+  name: string,
+  extra: { description?: string; tags?: Record<string, string> } = {},
+): string {
+  const lines = [
+    `id: ${crypto.randomUUID()}`,
+    `name: ${JSON.stringify(name)}`,
+    "version: 1",
+  ];
+  if (extra.description !== undefined) {
+    lines.push(`description: ${JSON.stringify(extra.description)}`);
+  }
+  if (extra.tags !== undefined) {
+    lines.push("tags:");
+    for (const [key, value] of Object.entries(extra.tags)) {
+      lines.push(`  ${key}: ${JSON.stringify(value)}`);
+    }
+  }
+  return lines.join("\n") + "\n";
+}
+
+async function withSearchRegistry(
+  fn: (registry: SearchRegistry) => Promise<void>,
+): Promise<void> {
+  const dir = await Deno.realPath(
+    await Deno.makeTempDir({ prefix: "swamp-start-search-" }),
+  );
+  try {
+    const repos = join(dir, "repos");
+    const shell = (repo: string, file: string) =>
+      join(repos, repo, "models", "command", "shell", file);
+    for (const repo of ["infra", "apps"]) {
+      await writeFile(join(repos, repo, ".swamp.yaml"), "swampVersion: '1'\n");
+    }
+    await writeFile(
+      shell("infra", "web.yaml"),
+      behaviorYaml("web", {
+        description: "serves pages",
+        tags: { env: "prod" },
+      }),
+    );
+    await writeFile(
+      shell("infra", "db.yaml"),
+      behaviorYaml("db", { tags: { env: "dev" } }),
+    );
+    await writeFile(shell("apps", "api.yaml"), behaviorYaml("api"));
+    await writeFile(
+      shell("apps", "hostile.yaml"),
+      behaviorYaml("hostile", {
+        description: "<img src=x onerror=alert(1)> [run](javascript:alert(1))",
+      }),
+    );
+    const configDir = join(dir, "config");
+    const dataDir = join(dir, "data");
+    await new WorkspaceRegistryFileRepository(configDir).update((r) => {
+      for (const name of ["infra", "apps", "gone"]) {
+        r.register({
+          name,
+          path: join(repos, name),
+          createdAt: "2026-12-01T10:00:00.000Z",
+          origin: "imported",
+        });
+      }
+      r.markTrusted(join(repos, "infra"), "2026-12-01T11:00:00.000Z");
+    });
+    const registry: SearchRegistry = {
+      configDir,
+      dataDir,
+      repos,
+      factoryCalls: 0,
+      disposals: 0,
+      factory: (options = {}) => () => {
+        registry.factoryCalls++;
+        const real = createCrossWorkspaceSearchDeps({
+          configDir,
+          dataDir,
+          // files a test writes are always within the racy window of a real clock
+          indexClock: () => Date.now() + 60_000,
+        });
+        return {
+          ...real,
+          ...(options.source ? { source: options.source } : {}),
+          [Symbol.dispose]: () => {
+            registry.disposals++;
+            real[Symbol.dispose]();
+          },
+        };
+      },
+    };
+    await fn(registry);
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+}
+
+/** an aborted search stops waiting on a held scan, released or not */
+function holdingSource(): {
+  source: WorkspaceBehaviorSource;
+  held: boolean;
+  calls: number;
+  release: () => void;
+} {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  const holder = {
+    held: true,
+    calls: 0,
+    release,
+    source: {
+      summaries: async (workspace) => {
+        holder.calls++;
+        if (holder.held) await gate;
+        return {
+          kind: "scanned",
+          workspace,
+          summaries: [],
+          brokenFiles: 0,
+        };
+      },
+    } as WorkspaceBehaviorSource,
+  };
+  return holder;
+}
+
+function searchReply(payload: unknown): StartBehaviorSearchReply {
+  return payload as StartBehaviorSearchReply;
+}
+
+Deno.test("startStartServer: start.behaviors.search returns results, scanned and skipped for a temp registry", async () => {
+  await withSearchRegistry(async (registry) => {
+    await withStartServer(
+      async ({ handle }) => {
+        const client = await Client.open(handle.port);
+        const reply = searchReply(
+          await client.request("start.behaviors.search", { query: "" }),
+        );
+        assertEquals(
+          reply.results.map((r) => [r.workspace.name, r.name, r.trusted]),
+          [
+            ["apps", "api", false],
+            ["apps", "hostile", false],
+            ["infra", "db", true],
+            ["infra", "web", true],
+          ],
+        );
+        const web = reply.results.find((r) => r.name === "web");
+        assertEquals(Object.keys(web ?? {}).sort(), [
+          "description",
+          "id",
+          "name",
+          "tags",
+          "trusted",
+          "type",
+          "workspace",
+        ]);
+        assertEquals(web?.workspace, {
+          name: "infra",
+          folder: join(registry.repos, "infra"),
+        });
+        assertEquals(web?.type, "command/shell");
+        assertEquals(web?.description, "serves pages");
+        assertEquals(web?.tags, { env: "prod" });
+        assertEquals(reply.total, 4);
+        assertEquals(reply.scanned, [
+          { workspace: "apps", brokenFiles: 0, matched: 2 },
+          { workspace: "infra", brokenFiles: 0, matched: 2 },
+        ]);
+        assertEquals(reply.skipped, [{ workspace: "gone", reason: "missing" }]);
+        // escaping is the page's job: the server returns the text as written
+        assertEquals(
+          reply.results.find((r) => r.name === "hostile")?.description,
+          "<img src=x onerror=alert(1)> [run](javascript:alert(1))",
+        );
+        assertEquals(registry.disposals, registry.factoryCalls);
+        await client.close();
+      },
+      LONG,
+      undefined,
+      undefined,
+      { behaviorSearch: registry.factory() },
+    );
+  });
+});
+
+Deno.test("startStartServer: start.behaviors.search narrows by filters and a workspace selection, and refuses an unknown workspace", async () => {
+  await withSearchRegistry(async (registry) => {
+    await withStartServer(
+      async ({ handle }) => {
+        const client = await Client.open(handle.port);
+        const names = async (payload: unknown) =>
+          searchReply(await client.request("start.behaviors.search", payload))
+            .results.map((r) => `${r.workspace.name}/${r.name}`);
+
+        assertEquals(await names({ query: "tag:env=prod" }), ["infra/web"]);
+        assertEquals(await names({ query: "workspace:apps" }), [
+          "apps/api",
+          "apps/hostile",
+        ]);
+        assertEquals(await names({ query: "type:command/shell pages" }), [
+          "infra/web",
+        ]);
+        assertEquals(await names({ query: "", workspaces: ["infra"] }), [
+          "infra/db",
+          "infra/web",
+        ]);
+
+        const unknown = await client.requestError("start.behaviors.search", {
+          query: "",
+          workspaces: ["nope"],
+        });
+        assertEquals(unknown.code, "not_found");
+        // a failed search does not block the next one on the socket
+        assertEquals(await names({ query: "api" }), ["apps/api"]);
+
+        assertEquals(
+          (await client.requestError("start.behaviors.search", {
+            query: "x".repeat(1025),
+          })).code,
+          "invalid_request",
+        );
+        await client.close();
+      },
+      LONG,
+      undefined,
+      undefined,
+      { behaviorSearch: registry.factory() },
+    );
+  });
+});
+
+Deno.test("startStartServer: start.behaviors.search needs sign-in and a configured search", async () => {
+  await withSearchRegistry(async (registry) => {
+    await withStartServer(
+      async ({ handle, fakes }) => {
+        const client = await Client.open(handle.port);
+        fakes.signedIn = { kind: "not_signed_in" };
+        assertEquals(
+          (await client.requestError("start.behaviors.search", { query: "" }))
+            .code,
+          "not_signed_in",
+        );
+        assertEquals(registry.factoryCalls, 0);
+        await client.close();
+      },
+      LONG,
+      undefined,
+      undefined,
+      { behaviorSearch: registry.factory() },
+    );
+  });
+  await withStartServer(async ({ handle }) => {
+    const client = await Client.open(handle.port);
+    assertEquals(
+      (await client.requestError("start.behaviors.search", { query: "" }))
+        .code,
+      "unavailable",
+    );
+    await client.close();
+  });
+});
+
+Deno.test("startStartServer: start.behaviors.search is never reached without the start token or without the start page", async () => {
+  await withSearchRegistry(async (registry) => {
+    await withStartServer(
+      async ({ handle }) => {
+        const origin = `http://127.0.0.1:${handle.port}`;
+        assertEquals(
+          await rawStatus(handle.port, upgradeHeaders(handle.port, { origin })),
+          401,
+        );
+      },
+      LONG,
+      undefined,
+      undefined,
+      { behaviorSearch: registry.factory() },
+    );
+    await withStartServer(
+      async ({ handle }) => {
+        const origin = `http://127.0.0.1:${handle.port}`;
+        assertEquals(
+          await rawStatus(
+            handle.port,
+            upgradeHeaders(handle.port, {
+              origin,
+              protocol: "bearer." + TOKEN,
+            }),
+          ),
+          404,
+        );
+      },
+      LONG,
+      undefined,
+      false,
+      { behaviorSearch: registry.factory() },
+    );
+    assertEquals(registry.factoryCalls, 0);
+  });
+});
+
+Deno.test("startStartServer: a newer start.behaviors.search cancels the older one on its socket only", async () => {
+  await withSearchRegistry(async (registry) => {
+    const holder = holdingSource();
+    try {
+      await withStartServer(
+        async ({ handle }) => {
+          const first = await Client.open(handle.port);
+          const second = await Client.open(handle.port);
+          const heldId = first.send("start.behaviors.search", { query: "" });
+          await waitFor(
+            () => holder.calls > 0,
+            "the held search to reach its scan",
+          );
+
+          holder.held = false;
+          const other = searchReply(
+            await second.request("start.behaviors.search", { query: "" }),
+          );
+          // the double scans every registered workspace, the missing one too
+          assertEquals(other.scanned.length, 3);
+          assertEquals(first.frames.some((f) => f.id === heldId), false);
+
+          const newer = first.send("start.behaviors.search", { query: "" });
+          const cancelled = await first.frame((f) => f.id === heldId);
+          assertEquals(cancelled.type, "error");
+          assertEquals(cancelled.error?.code, "cancelled");
+          const answered = await first.frame((f) => f.id === newer);
+          assertEquals(answered.type, "start.behaviors.search");
+          await waitFor(
+            () => registry.disposals === registry.factoryCalls,
+            "every search to close its index",
+          );
+          await first.close();
+          await second.close();
+        },
+        LONG,
+        undefined,
+        undefined,
+        { behaviorSearch: registry.factory({ source: holder.source }) },
+      );
+    } finally {
+      holder.release();
+    }
+  });
+});
+
+Deno.test("startStartServer: shutdown ends a running start.behaviors.search and closes its index", async () => {
+  await withSearchRegistry(async (registry) => {
+    const holder = holdingSource();
+    try {
+      await withStartServer(
+        async ({ handle, shutdown }) => {
+          const client = await Client.open(handle.port);
+          client.send("start.behaviors.search", { query: "" });
+          await waitFor(
+            () => holder.calls > 0,
+            "the held search to reach its scan",
+          );
+          await shutdown();
+          assertEquals(registry.factoryCalls, 1);
+          assertEquals(registry.disposals, 1);
+        },
+        LONG,
+        undefined,
+        undefined,
+        { behaviorSearch: registry.factory({ source: holder.source }) },
+      );
+    } finally {
+      holder.release();
+    }
+  });
+});
+
+Deno.test("startStartServer: a start.behaviors.search still checking sign-in when shutdown begins never opens the index", async () => {
+  await withSearchRegistry(async (registry) => {
+    await withStartServer(
+      async ({ handle, fakes, shutdown }) => {
+        const client = await Client.open(handle.port);
+        let release!: () => void;
+        fakes.signedInGate = new Promise((resolve) => (release = resolve));
+        const before = fakes.signedInChecks;
+        client.send("start.behaviors.search", { query: "" });
+        await waitFor(
+          () => fakes.signedInChecks > before,
+          "the search to check sign-in",
+        );
+        const stopped = shutdown();
+        release();
+        await stopped;
+        assertEquals(registry.factoryCalls, 0);
+      },
+      LONG,
+      undefined,
+      undefined,
+      { behaviorSearch: registry.factory() },
+    );
+  });
 });

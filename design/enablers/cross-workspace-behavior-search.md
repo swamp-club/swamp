@@ -1,7 +1,7 @@
 ---
 audience: maintainer
 enables: [behaviors, serve]
-last-verified: 2026-12-04 @ f274dc0d7
+last-verified: 2026-12-07 @ 925d4e2f9
 ---
 
 # Cross-workspace behavior search
@@ -11,8 +11,10 @@ last-verified: 2026-12-04 @ f274dc0d7
 live scan (`DefinitionScanSource`) with measured limits, the application service,
 the CLI flags, and `BehaviorIndex`, which a cross-workspace search now reads
 through (`IndexedBehaviorSource`). FTS5 narrowing is built but not on the CLI
-path; see [Text matching with FTS5](#text-matching-with-fts5). Phase 3 is not
-started.
+path; see [Text matching with FTS5](#text-matching-with-fts5). Phase 3 is under
+way: the start socket's `start.behaviors.search` request is built
+(swamp-club#5426), and the start page's search view is not
+(swamp-club#5467). Phase 4 is not started.
 
 `swamp behavior search` sees only the repo it runs in. A user with many
 registered workspaces cannot ask which of them already has a behavior for a task
@@ -36,7 +38,7 @@ workspaces, and none of them counts as current. CLI startup leaves the current
 repo alone as well: it sets up no extension loaders and reconciles no extension
 catalog for it. An explicit `--repo-dir` is refused with these flags.
 `SWAMP_REPO_DIR` is ignored rather than refused, because agents and shells
-export it. `--server` is refused with these flags until phase 3. `--all` keeps
+export it. `--server` is refused with these flags until phase 4. `--all` keeps
 its meaning: include internal types.
 
 Log output groups results by workspace. The interactive picker gains a workspace
@@ -135,9 +137,12 @@ filters of one kind:
 
 A port, `WorkspaceBehaviorSource`
 (`src/domain/models/workspace_behavior_source.ts`), gives
-`summaries(workspace)`: either the workspace's summaries with a count of its
-broken files, or a skip with a reason. It never throws for a workspace it cannot
-read. Two adapters implement it.
+`summaries(workspace, signal?)`: the workspace's summaries with a count of its
+broken files, a skip with a reason, or `stopped`. It never throws for a
+workspace it cannot read. Once the signal aborts, the scan stops between files
+and answers `stopped`, a kind of its own so it can never be read as a skip; the
+index adapter then changes no rows, since the scan saw only part of the folder.
+Two adapters implement it.
 
 **`DefinitionScanSource`** walks the workspace's definitions live. It reads
 `models/` and leaves out auto-definitions, as today's search does. It can't use
@@ -317,9 +322,12 @@ or FUSE mount, whose open or read can block. It is not a size limit: the
 inside the timeout. A FIFO cannot stall a scan on Linux or macOS, because each
 file is opened non-blocking, and Windows has no FIFOs.
 
-A scan that times out is abandoned, not awaited, and no longer counts against
-the concurrency bound. Deno cannot cancel a blocked open, so a scan stuck in one
-holds one of Deno's blocking threads until the open returns. The CLI is
+A scan that times out, or that a stopped search leaves running, is abandoned,
+not awaited, and no longer counts against the concurrency bound. Its signal
+aborts, so it stops at the next file instead of running on, which matters for
+the start page, whose search box cancels a search on every newer query. Deno
+cannot cancel a blocked open, so a scan stuck in one still holds one of Deno's
+blocking threads until the open returns. The CLI is
 unaffected, because it exits when the command ends. A long-lived process such
 as serve keeps those threads, and a test that leaves one stuck never exits. That
 has to be settled before serve uses this service. A scan that times out while
@@ -424,7 +432,10 @@ of one second, and each write is one transaction. A write still blocked after
 the timeout is dropped and reported, never thrown, so the next search parses
 that file again. SQLite waits out that timeout on the event loop, so after one
 busy write a search writes nothing more: a held lock costs a search one timeout,
-not one per workspace. Reads never wait in WAL. The one longer wait is the switch to
+not one per workspace. The start page passes a busy timeout of 0
+(`indexBusyTimeoutMs`), since its one process serves every request and a wait
+on the event loop would stall them all. Reads still answer from rows; a write
+blocked by another process's lock is dropped at once. Reads never wait in WAL. The one longer wait is the switch to
 WAL on a brand-new file, which can wait up to five seconds when two processes
 create the index at once.
 
@@ -511,7 +522,7 @@ returns. That holds only if FTS5's candidates always include every row
 The CLI search does not call `candidatesFor`. Every listed file needs a stat
 against its row whatever the query, since a changed file may now match, so
 narrowing would save only parsing the rows that do not match. The interactive
-picker also always sends an empty query. `candidatesFor` is kept for phase 3's
+picker also always sends an empty query. `candidatesFor` is kept for phase 4's
 host-level search.
 
 Query text never reaches FTS5 as syntax. Each term is bound as a quoted FTS5
@@ -559,8 +570,13 @@ version has rebuilt.
    `matchBehavior`. Measure on a realistic setup, around 20 repos with a few
    hundred definitions each, and set the scan limits from it.
 2. `BehaviorIndex`, with its FTS5 table, behind the same port.
-3. A host-level `behavior.search` for serve, MCP and the start page. It checks
-   each workspace's access rules before returning that workspace's results. This
+3. The start page searches through `start.behaviors.search` on the start
+   socket. It is one user on their own machine searching their own registry,
+   the same trust as `--all-workspaces`, so it checks no per-workspace access
+   rules. Only `swamp start` serves it; see
+   [swamp start](../surfaces/start.md#security).
+4. A host-level `behavior.search` for serve and MCP. It checks each
+   workspace's access rules before returning that workspace's results. This
    needs its own pass with [access control](./access-control.md). This doc does
    not settle it.
 
@@ -652,3 +668,4 @@ adversarial test for an oversized imported repo.
 | Application    | `crossWorkspaceBehaviorSearch` in `src/libswamp/workspace/`                                                                                                                    |
 | CLI            | `src/cli/commands/model_search.ts`, `src/presentation/renderers/model_search.tsx`                                                                                              |
 | Serve          | `handleModelSearch` in `src/serve/handlers/model_handlers.ts`                                                                                                                  |
+| Start page     | `start.behaviors.search` in `src/serve/start/start_server.ts`, its reply in `src/serve/start/start_behavior_search.ts`                                                         |

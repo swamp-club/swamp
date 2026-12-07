@@ -70,6 +70,18 @@ import type { WorkspaceHub } from "../local/workspace_hub.ts";
 import { TrustedHosts } from "../local/trusted_hosts.ts";
 import { ListenHost, urlHost } from "../local/listen_host.ts";
 import { START_PING_TOKEN_HEADER } from "../../infrastructure/process/start_instance_probe.ts";
+import { parseBehaviorQuery } from "../../domain/models/behavior_query.ts";
+import {
+  crossWorkspaceBehaviorSearch,
+  type CrossWorkspaceSearchData,
+  type CrossWorkspaceSearchDeps,
+} from "../../libswamp/workspace/cross_workspace_search.ts";
+import {
+  START_SEARCH_QUERY_MAX,
+  START_SEARCH_WORKSPACES_MAX,
+  type StartBehaviorSearchReply,
+  toStartBehaviorSearchReply,
+} from "./start_behavior_search.ts";
 
 export interface StartServerTimeouts {
   readonly afterLaunchIdleMs: number;
@@ -128,6 +140,8 @@ export interface StartServerOptions {
    * itself when no tab is open
    */
   readonly idleStop?: boolean;
+  /** called once per search and disposed after it, so the behavior index is never held open while idle */
+  readonly behaviorSearch?: () => CrossWorkspaceSearchDeps & Disposable;
 }
 
 export interface StartServerHandle {
@@ -245,6 +259,16 @@ const RequestSchema = z.discriminatedUnion("type", [
     }),
   }),
   z.object({ type: z.literal("start.tasks.show"), id: z.string() }),
+  z.object({
+    type: z.literal("start.behaviors.search"),
+    id: z.string(),
+    payload: z.object({
+      query: z.string().max(START_SEARCH_QUERY_MAX),
+      // absent searches every registered workspace
+      workspaces: z.array(z.string().max(64)).min(1)
+        .max(START_SEARCH_WORKSPACES_MAX).optional(),
+    }),
+  }),
   z.object({
     type: z.literal("start.task.open"),
     id: z.string(),
@@ -774,6 +798,82 @@ export function startStartServer(
     return flow.done;
   };
 
+  // Outside the queue, so a slow scan never holds up a launch; shutdown aborts
+  // and awaits them itself. One search per socket: a newer one replaces it.
+  const searches = new WeakMap<WebSocket, AbortController>();
+  const runningSearches = new Set<Promise<unknown>>();
+  const searchesStopped = new AbortController();
+  const stoppingError = () =>
+    new StartServerError("stopping", "swamp start is stopping.");
+
+  // A search is refused as stopping or tracked in runningSearches before its
+  // first await, so shutdown never misses one.
+  const searchBehaviors = (
+    socket: WebSocket,
+    payload: { query: string; workspaces?: string[] },
+  ): Promise<StartBehaviorSearchReply> => {
+    if (stopping) return Promise.reject(stoppingError());
+    const factory = options.behaviorSearch;
+    if (factory === undefined) {
+      return Promise.reject(
+        new StartServerError(
+          "unavailable",
+          "Behavior search isn't available here.",
+        ),
+      );
+    }
+    const controller = new AbortController();
+    searches.get(socket)?.abort();
+    searches.set(socket, controller);
+    const signal = AbortSignal.any([
+      controller.signal,
+      searchesStopped.signal,
+    ]);
+    const abortedError = () =>
+      stopping ? stoppingError() : new StartServerError(
+        "cancelled",
+        "A newer search replaced this one.",
+      );
+    const run: Promise<StartBehaviorSearchReply> = (async () => {
+      await requireSignedIn();
+      if (signal.aborted) throw abortedError();
+      using deps = factory();
+      let data: CrossWorkspaceSearchData | undefined;
+      for await (
+        const event of crossWorkspaceBehaviorSearch(
+          ctx.withSignal(signal),
+          deps,
+          {
+            query: parseBehaviorQuery(payload.query),
+            workspaces: payload.workspaces ?? "all",
+          },
+        )
+      ) {
+        if (event.kind === "error") {
+          if (signal.aborted) throw abortedError();
+          throw new StartServerError(event.error.code, event.error.message, {
+            cause: event.error.cause,
+          });
+        }
+        if (event.kind === "completed") data = event.data;
+      }
+      if (data === undefined) {
+        if (signal.aborted) throw abortedError();
+        throw new StartServerError(
+          "internal",
+          "The search produced no result.",
+        );
+      }
+      return toStartBehaviorSearchReply(data);
+    })().finally(() => {
+      // a replaced search must not clear the slot its replacement now holds
+      if (searches.get(socket) === controller) searches.delete(socket);
+      runningSearches.delete(run);
+    });
+    runningSearches.add(run);
+    return run;
+  };
+
   async function handle(
     socket: WebSocket,
     request: StartRequest,
@@ -1058,6 +1158,8 @@ export function startStartServer(
         return respond({ ok: true });
       case "start.signin":
         return await joinSignIn({ socket, id: request.id });
+      case "start.behaviors.search":
+        return respond(await searchBehaviors(socket, request.payload));
       case "start.folder.check":
         // Reads only, so it isn't queued behind workspace changes.
         return respond(
@@ -1150,6 +1252,7 @@ export function startStartServer(
     };
     socket.onclose = () => {
       sockets.delete(socket);
+      searches.get(socket)?.abort();
       if (signIn !== null) {
         for (const subscriber of [...signIn.subscribers]) {
           if (subscriber.socket === socket) {
@@ -1306,8 +1409,10 @@ export function startStartServer(
       // release below.
       stopping = true;
       finish({ kind: "paused" });
+      searchesStopped.abort();
       for (const socket of sockets) socket.close(1001, "swamp start stopped");
       await drainQueue();
+      await Promise.allSettled(runningSearches);
       // The hub first: it ends the dashboard streams it forwards, which
       // the server's shutdown would otherwise wait on forever.
       await options.hub?.shutdown();

@@ -125,6 +125,8 @@ export function createCrossWorkspaceSearchDeps(
     isInternalType?: (type: string) => boolean;
     /** for tests: the clock that decides whether a file's stat is too recent to index */
     indexClock?: () => number;
+    /** how long a write waits on another process's lock on the index; unset keeps the index's default */
+    indexBusyTimeoutMs?: number;
   } = {},
 ): CrossWorkspaceSearchDeps & Disposable {
   const dataDir = options.dataDir ?? getSwampDataDir();
@@ -134,6 +136,9 @@ export function createCrossWorkspaceSearchDeps(
       options.limits ?? DEFAULT_DEFINITION_SCAN_LIMITS,
     ),
     ...(options.indexClock !== undefined ? { now: options.indexClock } : {}),
+    ...(options.indexBusyTimeoutMs !== undefined
+      ? { index: { busyTimeoutMs: options.indexBusyTimeoutMs } }
+      : {}),
   });
   return {
     registryAccess: {
@@ -188,10 +193,7 @@ function namedByEveryWorkspaceFilter(
   return query.workspaces.every((w) => w.toLowerCase() === name);
 }
 
-type ScanOutcome =
-  | WorkspaceBehaviors
-  | { readonly kind: "timed_out" }
-  | { readonly kind: "stopped" };
+type ScanOutcome = WorkspaceBehaviors | { readonly kind: "timed_out" };
 
 async function scanWithTimeout(
   ctx: LibSwampContext,
@@ -206,11 +208,16 @@ async function scanWithTimeout(
   });
   let onStop: (() => void) | undefined;
   const stopped = new Promise<ScanOutcome>((resolve) => {
-    onStop = () => resolve({ kind: "stopped" });
+    onStop = () => resolve({ kind: "stopped", workspace });
     if (stop.aborted) onStop();
     else stop.addEventListener("abort", onStop, { once: true });
   });
-  const scan = Promise.resolve().then(() => source.summaries(workspace));
+  // aborted once this scan is no longer awaited, so an abandoned one stops
+  // between files instead of running on outside the concurrency bound
+  const abandoned = new AbortController();
+  const scan = Promise.resolve().then(() =>
+    source.summaries(workspace, AbortSignal.any([stop, abandoned.signal]))
+  );
   try {
     return await Promise.race([scan, timedOut, stopped]);
   } catch (error) {
@@ -225,6 +232,7 @@ async function scanWithTimeout(
   } finally {
     clearTimeout(timer);
     if (onStop) stop.removeEventListener("abort", onStop);
+    abandoned.abort();
     // Deno cannot cancel a blocked open: an abandoned scan keeps its blocking
     // thread, outside the concurrency bound, until the open returns. It must
     // never reject unhandled.
@@ -339,6 +347,7 @@ export async function* crossWorkspaceBehaviorSearch(
             inFlight.values(),
           );
           inFlight.delete(slot);
+          // a source stops only once its signal aborts, which means the search stopped
           if (outcome.kind === "stopped" || ctx.signal.aborted) break;
 
           if (outcome.kind === "scanned") {

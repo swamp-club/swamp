@@ -572,3 +572,28 @@ Deno.test("IndexedBehaviorSource: after dispose it searches live and forgets not
     ]);
   });
 });
+
+Deno.test("IndexedBehaviorSource: a scan stopped by its signal changes no rows", async () => {
+  await withTempDir(async (dir) => {
+    const repo = join(dir, "infra");
+    const dataDir = join(dir, "data");
+    await makeRepo(repo, {
+      "web.yaml": definitionYaml("web"),
+      "db.yaml": definitionYaml("db"),
+    });
+    const workspace = { name: "infra", folder: repo };
+    await searchOnce(dataDir, workspace);
+    const before = indexedFiles(dataDir, repo);
+    assertEquals(before.length, 2);
+    // a full scan would now delete web's row; a stopped one must not
+    await Deno.remove(modelPath(repo, "web.yaml"));
+
+    const { source, reads } = harness(dataDir);
+    using _ = source;
+    const result = await source.summaries(workspace, AbortSignal.abort());
+
+    assertEquals(result, { kind: "stopped", workspace });
+    assertEquals(reads, []);
+    assertEquals(indexedFiles(dataDir, repo), before);
+  });
+});

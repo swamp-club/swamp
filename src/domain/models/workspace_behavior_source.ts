@@ -48,9 +48,18 @@ export type WorkspaceBehaviors =
     readonly reason: WorkspaceSkipReason;
     /** set only for too_large */
     readonly limit?: WorkspaceScanLimit;
+  }
+  | {
+    /** the signal aborted first; says nothing about the workspace */
+    readonly kind: "stopped";
+    readonly workspace: BehaviorWorkspace;
   };
 
 /** a workspace that cannot be read is a skip, never a thrown error */
 export interface WorkspaceBehaviorSource {
-  summaries(workspace: BehaviorWorkspace): Promise<WorkspaceBehaviors>;
+  /** stopped only once signal aborts, which it checks between files */
+  summaries(
+    workspace: BehaviorWorkspace,
+    signal?: AbortSignal,
+  ): Promise<WorkspaceBehaviors>;
 }

@@ -466,7 +466,9 @@ async function measure(
           summaries: result.summaries.length,
           brokenFiles: result.brokenFiles,
         }
-        : { kind: "skipped", reason: result.reason, limit: result.limit };
+        : result.kind === "skipped"
+        ? { kind: "skipped", reason: result.reason, limit: result.limit }
+        : { kind: result.kind };
     }
     case "split": {
       const models = join(spec.folder, "models");

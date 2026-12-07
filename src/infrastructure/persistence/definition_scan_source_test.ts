@@ -25,7 +25,9 @@ import {
   type DefinitionScanLimits,
   DefinitionScanSource,
   listDefinitionFiles,
+  liveFileReader,
   readListedDefinition,
+  scanWorkspace,
 } from "./definition_scan_source.ts";
 import type { WorkspaceBehaviors } from "../../domain/models/workspace_behavior_source.ts";
 
@@ -879,5 +881,81 @@ Deno.test("DefinitionScanSource: one instance scans several workspaces at once",
       results.map((r) => scanned(r).summaries[0].workspace?.name),
       ["w0", "w1", "w2"],
     );
+  });
+});
+
+async function repoWithThree(dir: string): Promise<void> {
+  await makeRepo(dir);
+  for (const name of ["a", "b", "c"]) {
+    await write(
+      join(dir, "models", "command", "shell", `${name}.yaml`),
+      definitionYaml(name),
+    );
+  }
+}
+
+function countingReader(reads: string[], onRead: () => void = () => {}) {
+  return (scanned: { name: string; folder: string }) => {
+    const read = liveFileReader(
+      scanned,
+      DEFAULT_DEFINITION_SCAN_LIMITS.maxFileBytes,
+    );
+    return (file: Parameters<ReturnType<typeof liveFileReader>>[0]) => {
+      reads.push(file.path);
+      onRead();
+      return read(file);
+    };
+  };
+}
+
+Deno.test("scanWorkspace: stops between files once its signal aborts, and returns stopped", async () => {
+  await withTempDir(async (dir) => {
+    await repoWithThree(dir);
+    const controller = new AbortController();
+    const reads: string[] = [];
+    const scan = await scanWorkspace(
+      { name: "infra", folder: dir },
+      DEFAULT_DEFINITION_SCAN_LIMITS,
+      countingReader(reads, () => controller.abort()),
+      controller.signal,
+    );
+    assertEquals(reads.length, 1);
+    assertEquals(scan.result, {
+      kind: "stopped",
+      workspace: { name: "infra", folder: dir },
+    });
+  });
+});
+
+Deno.test("scanWorkspace: an already aborted signal reads no file", async () => {
+  await withTempDir(async (dir) => {
+    await repoWithThree(dir);
+    const reads: string[] = [];
+    const scan = await scanWorkspace(
+      { name: "infra", folder: dir },
+      DEFAULT_DEFINITION_SCAN_LIMITS,
+      countingReader(reads),
+      AbortSignal.abort(),
+    );
+    assertEquals(reads, []);
+    assertEquals(scan.result, {
+      kind: "stopped",
+      workspace: { name: "infra", folder: dir },
+    });
+  });
+});
+
+Deno.test("scanWorkspace: a signal that never aborts changes nothing", async () => {
+  await withTempDir(async (dir) => {
+    await repoWithThree(dir);
+    const reads: string[] = [];
+    const scan = await scanWorkspace(
+      { name: "infra", folder: dir },
+      DEFAULT_DEFINITION_SCAN_LIMITS,
+      countingReader(reads),
+      new AbortController().signal,
+    );
+    assertEquals(reads.length, 3);
+    assertEquals(names(scan.result), ["a", "b", "c"]);
   });
 });

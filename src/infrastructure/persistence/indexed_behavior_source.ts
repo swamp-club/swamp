@@ -109,7 +109,10 @@ export class IndexedBehaviorSource
     return undefined;
   }
 
-  async summaries(workspace: BehaviorWorkspace): Promise<WorkspaceBehaviors> {
+  async summaries(
+    workspace: BehaviorWorkspace,
+    signal?: AbortSignal,
+  ): Promise<WorkspaceBehaviors> {
     const limits = this.#scan.limits;
     const index = this.#openIndex();
     if (index === undefined) {
@@ -118,6 +121,7 @@ export class IndexedBehaviorSource
         limits,
         (scanned) =>
           liveFileReader(scanned, limits.maxFileBytes, this.#readDefinition),
+        signal,
       );
       return scan.result;
     }
@@ -166,8 +170,10 @@ export class IndexedBehaviorSource
         }
         return outcome;
       };
-    });
+    }, signal);
 
+    // a stopped scan saw only part of the folder, so it must not change rows
+    if (scan.result.kind === "stopped") return scan.result;
     const { result, realFolder } = scan;
     const registered = resolve(workspace.folder);
     if (realFolder !== undefined) this.#resolved.set(registered, realFolder);

@@ -412,6 +412,7 @@ export async function scanWorkspace(
   workspace: BehaviorWorkspace,
   limits: DefinitionScanLimits,
   readerFor: (scanned: BehaviorWorkspace) => ListedFileReader,
+  signal?: AbortSignal,
 ): Promise<WorkspaceScan> {
   const skip = (
     reason: WorkspaceSkipReason,
@@ -445,8 +446,13 @@ export async function scanWorkspace(
     reason: WorkspaceSkipReason,
     limit?: WorkspaceScanLimit,
   ): WorkspaceScan => ({ result: skip(reason, limit), realFolder });
+  const stopped = (): WorkspaceScan => ({
+    result: { kind: "stopped", workspace },
+    realFolder,
+  });
 
   try {
+    if (signal?.aborted) return stopped();
     const marker = await readMarker(realFolder, limits.maxFileBytes);
     if (marker !== "repo") return skipped(marker);
 
@@ -471,6 +477,7 @@ export async function scanWorkspace(
     let brokenFiles = 0;
     let bytesRead = 0;
     for (const file of listing.files) {
+      if (signal?.aborted) return stopped();
       let outcome: ListedFileOutcome;
       try {
         outcome = await read(file);
@@ -522,11 +529,15 @@ export class DefinitionScanSource implements WorkspaceBehaviorSource {
     return this.#limits;
   }
 
-  async summaries(workspace: BehaviorWorkspace): Promise<WorkspaceBehaviors> {
+  async summaries(
+    workspace: BehaviorWorkspace,
+    signal?: AbortSignal,
+  ): Promise<WorkspaceBehaviors> {
     const scan = await scanWorkspace(
       workspace,
       this.#limits,
       (scanned) => liveFileReader(scanned, this.#limits.maxFileBytes),
+      signal,
     );
     return scan.result;
   }
