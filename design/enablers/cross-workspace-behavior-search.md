@@ -611,7 +611,8 @@ adversarial test for an oversized imported repo.
   `swamp workspace search` command would have needed both of its own.
 - **Workflows are left out.** They are a separate primitive with their own
   search. The port is named per primitive, so a `WorkspaceWorkflowSource` can
-  follow in its own change.
+  follow in its own change; see
+  [cross-workspace workflow search](./cross-workspace-workflow-search.md).
 - **FTS5 with trigram.** It keeps today's substring matching and lets the index
   answer text queries without reading every row. Keeping `matchBehavior` as the
   final filter means the index can never change what a search returns.
