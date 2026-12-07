@@ -871,8 +871,11 @@ unresolved field is never replaced by its default, so the Proxy still guards
 it. The check is lenient, so missing fields are not required
 (`parseGlobalArgumentsLeniently` in `src/domain/models/zod_type_coercion.ts`,
 shared with `swamp behavior validate` and direct type execution; `behavior
-validate` still skips the global-argument check entirely when any field holds an
-expression, and direct type execution checks only the static fields). It uses the
+validate` still skips the value check when any field holds an expression, and
+direct type execution checks only the static fields). `behavior validate` alone
+also reports required fields absent from a definition in `models/`
+(`missingRequiredGlobalArgumentIssues`), whether or not other fields hold
+expressions; see `design/primitives/behaviors.md`. It uses the
 schema's `.partial()`. An object schema with refinements refuses `.partial()`
 in zod 4, so its fields are checked one by one. When they all pass and no field
 is unresolved or stripped, the whole schema then runs over the input, so

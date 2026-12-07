@@ -41,6 +41,7 @@ import {
 import {
   coerceMethodArgs,
   getObjectShape,
+  missingRequiredGlobalArgumentIssues,
 } from "../../domain/models/zod_type_coercion.ts";
 import { stripExpressionFields } from "../../domain/expressions/expression_parser.ts";
 import {
@@ -60,6 +61,7 @@ export interface ModelCreateData {
   version?: string;
   globalArguments?: object;
   methods?: MethodDescribeData[];
+  missingGlobalArguments?: string[];
 }
 
 export type ModelCreateEvent =
@@ -295,6 +297,20 @@ export async function* modelCreate(
           }
         }
 
+        // warned, not refused: the documented flow creates first and fills in
+        // global arguments by editing the file, and behavior validate fails
+        // until they are set
+        const missingGlobalArguments = modelDef?.globalArguments
+          ? [
+            ...new Set(
+              missingRequiredGlobalArgumentIssues(
+                modelDef.globalArguments,
+                globalArguments ?? {},
+              ).map((issue) => String(issue.path[0])),
+            ),
+          ]
+          : [];
+
         const definition = await deps.createAndSave(
           modelType,
           input.name,
@@ -318,6 +334,9 @@ export async function* modelCreate(
               ([name, method]) => toMethodDescribeData(name, method),
             )
             : undefined,
+          ...(missingGlobalArguments.length > 0
+            ? { missingGlobalArguments }
+            : {}),
         };
 
         yield { kind: "completed", data };

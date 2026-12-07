@@ -25,6 +25,7 @@ import {
   coerceMethodArgs,
   getObjectShape,
   isRecordSchema,
+  missingRequiredGlobalArgumentIssues,
   parseGlobalArgumentsLeniently,
   schemaDeclaredKeys,
   schemaTransformsValues,
@@ -818,4 +819,77 @@ Deno.test("parseGlobalArgumentsLeniently: under the untrusted policy a refinemen
       restore();
     }
   }
+});
+
+Deno.test("missingRequiredGlobalArgumentIssues: names each absent field that refuses undefined, with the field's own message", () => {
+  const schema = z.object({ host: z.string(), user: z.string() });
+  const issues = missingRequiredGlobalArgumentIssues(schema, {
+    user: "root@pam",
+  });
+  assertEquals(issues.map((i) => i.path), [["host"]]);
+  assertEquals(
+    issues[0].message,
+    "Invalid input: expected string, received undefined",
+  );
+});
+
+Deno.test("missingRequiredGlobalArgumentIssues: defaulted, optional, any and unknown fields are never missing; a required nullable one is", () => {
+  const schema = z.object({
+    region: z.string().default("us-east-1"),
+    profile: z.string().optional(),
+    anything: z.any(),
+    opaque: z.unknown(),
+    owner: z.string().nullable(),
+  });
+  const issues = missingRequiredGlobalArgumentIssues(schema, {});
+  assertEquals(issues.map((i) => i.path), [["owner"]]);
+});
+
+Deno.test("missingRequiredGlobalArgumentIssues: a key holding an expression or any value counts as present", () => {
+  const schema = z.object({ host: z.string(), port: z.number() });
+  assertEquals(
+    missingRequiredGlobalArgumentIssues(schema, {
+      host: "${{ inputs.host }}",
+      port: "not-a-number",
+    }),
+    [],
+  );
+});
+
+Deno.test("missingRequiredGlobalArgumentIssues: an object with refinements is checked field by field", () => {
+  const schema = z.object({ apiKey: z.string(), token: z.string().optional() })
+    .refine((v) => v.apiKey !== v.token);
+  assertEquals(
+    missingRequiredGlobalArgumentIssues(schema, { token: "t" }).map((i) =>
+      i.path
+    ),
+    [["apiKey"]],
+  );
+});
+
+Deno.test("missingRequiredGlobalArgumentIssues: a schema without an object shape reports nothing", () => {
+  const schema = z.object({ host: z.string() }).transform((v) => v);
+  assertEquals(missingRequiredGlobalArgumentIssues(schema, {}), []);
+});
+
+Deno.test("missingRequiredGlobalArgumentIssues: a __proto__ key in the shape is checked as a key", () => {
+  const shape: Record<string, z.ZodTypeAny> = {};
+  Object.defineProperty(shape, "__proto__", {
+    value: z.string(),
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
+  const schema = z.object(shape);
+  assertEquals(
+    missingRequiredGlobalArgumentIssues(schema, {}).map((i) => i.path),
+    [["__proto__"]],
+  );
+  assertEquals(
+    missingRequiredGlobalArgumentIssues(
+      schema,
+      Object.fromEntries([["__proto__", "x"]]),
+    ),
+    [],
+  );
 });
