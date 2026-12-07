@@ -6,17 +6,19 @@ last-verified: 2026-12-07 @ 4af52b3c1
 
 # Cross-workspace workflow search
 
-**Status:** Proposed, not started. It follows
+**Status:** The query language and the current-repo matcher have shipped
+(swamp-club#5492); the cross-workspace search has not started. It follows
 [cross-workspace behavior search](./cross-workspace-behavior-search.md), which
 left workflows out and named its port per primitive so this could follow.
 Phases 1 to 3 are swamp-club#5482, swamp-club#5483 and swamp-club#5484.
 
-`swamp workflow search` sees only the repo it runs in, and matches a substring of
-a workflow's name, id or description (`filterWorkflowSearchItems` in
-`src/libswamp/workflows/search.ts`). A user with many registered workspaces
-cannot ask which of them already has a workflow for a job, or which workflows
-run a given behavior. This doc adds both, on the CLI and on the start page,
-with the trust, limits and index the behavior search already has.
+`swamp workflow search` sees only the repo it runs in. It already takes the
+query language below (`matchWorkflow` behind `filterWorkflowSearchItems` in
+`src/libswamp/workflows/search.ts`), so a user can ask which workflows in this
+repo run a given behavior, but a user with many registered workspaces cannot
+ask which of them already has a workflow for a job. This doc adds that, on the
+CLI and on the start page, with the trust, limits and index the behavior search
+already has.
 
 ## What the user sees
 
@@ -157,12 +159,13 @@ text reaches a task, brief or launch prompt.
 
 ## Phases
 
-1. Domain, scan and CLI: `WorkflowQuery` on the shared tokenizer,
-   `WorkflowSummary` with static references, `matchWorkflow`,
-   `parseWorkflowText`, the combined walk with re-measured limits,
-   `WorkspaceWorkflowSource` over the live scan, the application service, and
-   `workflow search --all-workspaces` / `--workspace`. Current-repo workflow
-   search moves onto `matchWorkflow`. (swamp-club#5482)
+1. Domain, scan and CLI: `parseWorkflowText`, the combined walk with
+   re-measured limits, `WorkspaceWorkflowSource` over the live scan, the
+   application service, and `workflow search --all-workspaces` /
+   `--workspace`. (swamp-club#5482) Shipped first, split out of it:
+   `WorkflowQuery` on the shared tokenizer, `WorkflowSummary` with static
+   references, `matchWorkflow`, and current-repo workflow search on
+   `matchWorkflow` for the CLI, serve and MCP. (swamp-club#5492)
 2. The index: the workflows table, references table, FTS5 and parse-version
    bump, behind the same port. (swamp-club#5483)
 3. The start page: `start.search` with `kinds`, and the page's Search tab with

@@ -590,7 +590,8 @@ const WorkflowSearchRequestSchema = z.object({
   type: z.literal("workflow.search"),
   id: z.string().min(1).max(256),
   payload: z.object({
-    query: z.string().optional(),
+    // matching costs workflows times terms, and any reader may send it
+    query: z.string().max(1024).optional(),
     limit: z.number().int().positive().max(10_000).optional(),
     offset: z.number().int().nonnegative().optional(),
     hasGuidance: z.boolean().optional(),

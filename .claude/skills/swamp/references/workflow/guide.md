@@ -110,6 +110,31 @@ swamp workflow get <name_or_id> --json   # → "path" field has the file locatio
 This works for both naming conventions. The `path` is also returned by
 `swamp workflow create --json`.
 
+## Searching Workflows
+
+`swamp workflow search [query] --json` takes the same query language as behavior
+search:
+
+| Query               | Matches                                                            |
+| ------------------- | ------------------------------------------------------------------ |
+| `deploy web`        | every word in the name, id, description or a tag value (any order) |
+| `"web tier"`        | the quoted phrase as one term                                      |
+| `tag:team=platform` | tag `team` with value `platform` (`tag:team` for any value)        |
+| `workspace:infra`   | only when the repo is registered as `infra`                        |
+| `uses:web-server`   | workflows whose steps name that behavior, nested workflow, or type |
+| `uses:@swamp/aws`   | a type or any type below it (`@swamp/aws/ec2`)                     |
+
+The query may span several arguments, quoted as you would type them:
+`swamp workflow search deploy "web tier" tag:tier="web tier"` keeps the phrase
+and the filter value. A single argument is the whole query, so
+`swamp workflow search "web tier"` is two words; write `'"web tier"'` for the
+phrase alone.
+
+`uses:` reads steps one level deep and skips a reference written as an
+expression; such a result has `dynamicReferences: true`, so check it with
+`swamp workflow get`. `type:` is plain text here. Results carry `tags`,
+`references` and `dynamicReferences`.
+
 ## Workflow Guidance
 
 A workflow may carry `guidance` from the people who maintain it: when it fits a

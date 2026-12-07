@@ -204,10 +204,10 @@ export const MCP_TOOLS: readonly McpTool[] = [
     name: "workflow_search",
     title: "Search workflows",
     description:
-      "Search the workflows on this swamp server that your token may read, by name or description. A result with guidance carries its description, which says when to use the workflow.",
+      "Search the workflows on this swamp server that your token may read. Every word must appear in a workflow's name, id, description or a tag value; quote a phrase to keep its words together. Filters: tag:key=value, tag:key, workspace:name, and uses:x for workflows whose steps call the behavior, type (or a type below it) or workflow x directly. A result with guidance carries its description, which says when to use the workflow.",
     inputSchema: z.object({
       query: z.string().max(1024).optional().describe(
-        "Text to match; leave it out to list every workflow.",
+        "Words, quoted phrases and tag:, workspace: or uses: filters; leave it out to list every workflow.",
       ),
       limit: z.number().int().min(1).max(SEARCH_MAX_LIMIT).optional()
         .describe(

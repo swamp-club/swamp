@@ -18,7 +18,10 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
-import { createWorkflowSearchRenderer } from "./workflow_search.tsx";
+import {
+  createWorkflowSearchRenderer,
+  matchWorkflowPickerItems,
+} from "./workflow_search.tsx";
 import { captureLog } from "./search_list_test_helpers.ts";
 import type { WorkflowSearchItem } from "../../libswamp/workflows/search.ts";
 
@@ -87,4 +90,89 @@ Deno.test("createWorkflowSearchRenderer: json mode ignores interactive false", a
   );
   assertEquals(remote, plain);
   assertEquals(JSON.parse(remote[0]).results[0].name, "deploy");
+});
+
+Deno.test("createWorkflowSearchRenderer: non-interactive log shows tags, what a workflow uses and run-time references", async () => {
+  const renderer = createWorkflowSearchRenderer("log", undefined, {
+    interactive: false,
+  });
+  const lines = await captureLog(() =>
+    renderer.handlers().completed({
+      kind: "completed",
+      data: {
+        query: "tag:env=prod",
+        results: [
+          {
+            ...workflow("deploy"),
+            tags: { env: "prod" },
+            references: {
+              definitions: ["web-server"],
+              types: ["@swamp/aws/ec2"],
+              workflows: ["notify"],
+            },
+            dynamicReferences: true,
+          },
+          { ...workflow("other"), tags: { env: "dev" } },
+        ],
+      },
+    })
+  );
+  assertEquals(lines, [
+    "deploy (1 jobs)\n  tags: env=prod\n  uses: web-server, @swamp/aws/ec2, notify\n  uses references decided at run time",
+    "",
+    "workflows: 1",
+  ]);
+});
+
+const PICKER_ITEMS: WorkflowSearchItem[] = [
+  {
+    ...workflow("deploy-web"),
+    description: "ships the web tier",
+    tags: { team: "platform" },
+    references: {
+      definitions: ["web-server"],
+      types: ["@swamp/aws/ec2"],
+      workflows: [],
+    },
+  },
+  { ...workflow("backup-db"), tags: { team: "data" } },
+  { ...workflow("deploy-db"), tags: { team: "data" } },
+];
+
+function picked(query: string): string[] {
+  return matchWorkflowPickerItems(PICKER_ITEMS, query).map((item) => item.name);
+}
+
+Deno.test("matchWorkflowPickerItems: an empty query keeps every item in order", () => {
+  assertEquals(picked(""), ["deploy-web", "backup-db", "deploy-db"]);
+});
+
+Deno.test("matchWorkflowPickerItems: a typo still finds its workflow by fuzzy match", () => {
+  assertEquals(picked("dploy-web")[0], "deploy-web");
+});
+
+Deno.test("matchWorkflowPickerItems: word matches, including descriptions, come before fuzzy ones", () => {
+  assertEquals(picked("tier")[0], "deploy-web");
+  assertEquals(picked("db").slice(0, 2), ["backup-db", "deploy-db"]);
+});
+
+Deno.test("matchWorkflowPickerItems: filters hold for fuzzy matches too", () => {
+  assertEquals(picked("tag:team=data dploy"), ["deploy-db"]);
+  assertEquals(picked("uses:@swamp/aws"), ["deploy-web"]);
+});
+
+Deno.test("matchWorkflowPickerItems: re-parses the query on each keystroke", () => {
+  const typed = "uses:web-server";
+  const seen = [...typed].map((_, i) => picked(typed.slice(0, i + 1)));
+  // "uses:" with no value is a search term, not a filter
+  assertEquals(seen[4], []);
+  assertEquals(
+    matchWorkflowPickerItems(
+      [{ ...workflow("notes"), description: "what uses: means" }],
+      "uses:",
+    ).map((item) => item.name),
+    ["notes"],
+  );
+  assertEquals(seen[5], []);
+  assertEquals(seen[seen.length - 1], ["deploy-web"]);
 });

@@ -280,6 +280,63 @@ for (const era of ["modern", "legacy"] as const) {
   });
 }
 
+async function withQueryWorkflows(
+  fn: (repo: ServeRepo) => Promise<void>,
+): Promise<void> {
+  resetRateLimitState();
+  await withServeRepo(async (repo) => {
+    const web = await saveModel(repo, "web-server");
+    const db = await saveModel(repo, "db");
+    await saveWorkflow(repo, "deploy-web", web, { team: "platform" });
+    await saveWorkflow(repo, "deploy-db", db);
+    await saveWorkflow(repo, "backup-web", web);
+    await fn(repo);
+  });
+}
+
+for (const era of ["modern", "legacy"] as const) {
+  Deno.test(`serve /mcp (${era}): workflow_search takes several words, quoted phrases and the uses: and tag: filters`, async () => {
+    await withQueryWorkflows(async (repo) => {
+      const route = routeFor(
+        repo,
+        createServeCtx(repo, [
+          grant({
+            actions: ["read"],
+            resource: { kind: "workflow", pattern: "*" },
+          }),
+        ]),
+      );
+      const search = async (args: Record<string, unknown>) => {
+        const result = await resultOf(
+          await route.handle(call(era, "workflow_search", args), "10.0.0.7"),
+        );
+        assertEquals(result.isError, undefined);
+        return {
+          names: (result.structuredContent?.results as { name: string }[])
+            .map((w) => w.name).sort(),
+          total: result.structuredContent?.total,
+        };
+      };
+
+      assertEquals((await search({ query: "web deploy" })).names, [
+        "deploy-web",
+      ]);
+      assertEquals((await search({ query: '"deploy-web"' })).names, [
+        "deploy-web",
+      ]);
+      assertEquals((await search({ query: '"web deploy"' })).names, []);
+      assertEquals((await search({ query: "uses:db" })).names, ["deploy-db"]);
+      assertEquals(
+        (await search({ query: "uses:web-server tag:team=platform" })).names,
+        ["deploy-web"],
+      );
+      const paged = await search({ query: "uses:web-server", limit: 1 });
+      assertEquals(paged.names.length, 1);
+      assertEquals(paged.total, 2);
+    });
+  });
+}
+
 const CEILING_WITHOUT_DEPLOY: IntegrationLookup = {
   standingOf: () => ({
     kind: "active",
