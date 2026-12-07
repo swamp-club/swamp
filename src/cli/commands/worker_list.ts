@@ -93,7 +93,10 @@ export const workerListCommand = withRemoteOptions(
   });
 
   const libCtx = createLibSwampContext({ logger: cliCtx.logger });
-  const deps = createWorkerListDeps(repoContext.dataQueryService);
+  const deps = createWorkerListDeps(
+    repoContext.dataQueryService,
+    repoContext.definitionRepo,
+  );
 
   await consumeStream(
     workerList(libCtx, deps, {

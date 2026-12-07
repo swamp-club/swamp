@@ -1017,7 +1017,16 @@ independent parts, so a failure in one never skips the other:
   record whose id is not the named definition's is removed on its own: when a
   peer's definition holds the name, that definition and its token bindings are
   left alone; when no definition holds it, the record's token is checked for
-  stale bindings as a deleted worker's is. `swamp worker prune` is the CLI
+  stale bindings as a deleted worker's is. A record under a peer's definition
+  is never written again, because a serve writes a worker's record under the
+  definition that holds its name. So it is pruned once unseen (by its
+  `lastSeenAt` or `disconnectedAt`, whichever is later) for the grace period,
+  whatever its status and even while the name is live, once the named
+  definition holds a record of the name. A worker's state is written only when
+  it enrolls or changes status, so an idle live worker keeps an old
+  `lastSeenAt`, and its only record is never pruned. `swamp worker list` leaves
+  such a record out. Two serves that enroll one worker name before either
+  pulls the other's definition leave one behind. `swamp worker prune` is the CLI
   equivalent. Both export the prune's stages as `worker_delete` phases (see
   [serve phase telemetry](./serve-phase-telemetry.md#worker-deletion)).
 - **Step leases and pending dispatches.** It deletes every ended record — a

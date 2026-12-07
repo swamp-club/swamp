@@ -10440,6 +10440,7 @@ export const serveCommand = new Command()
               status: s.status,
               tokenName: s.tokenName,
               disconnectedAt: s.disconnectedAt,
+              lastSeenAt: s.lastSeenAt,
             }];
           });
         },

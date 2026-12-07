@@ -443,7 +443,10 @@ export async function handleWorkerList(
 
   try {
     const libCtx = handlerLibSwampContext(ctx);
-    const deps = createWorkerListDeps(ctx.repoContext.dataQueryService);
+    const deps = createWorkerListDeps(
+      ctx.repoContext.dataQueryService,
+      ctx.repoContext.definitionRepo,
+    );
 
     let result: Record<string, unknown> | undefined;
     await consumeStream(
@@ -3210,6 +3213,7 @@ export async function handleWorkerPrune(
                 status: s.status,
                 tokenName: s.tokenName,
                 disconnectedAt: s.disconnectedAt,
+                lastSeenAt: s.lastSeenAt,
               }];
             });
           },
