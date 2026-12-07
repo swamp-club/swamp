@@ -24,12 +24,14 @@ import {
   AssertionError,
   assertRejects,
 } from "jsr:@std/assert@1.0.19";
+import { createHash } from "node:crypto";
 import { dirname, join, resolve } from "@std/path";
 import type {
   DatastoreProvider,
   DatastoreSyncService,
   DatastoreVerifier,
   DistributedLock,
+  RemoteIndexEntry,
 } from "./datastore_types.ts";
 
 /**
@@ -597,11 +599,40 @@ export interface SyncServiceRoundTripFixture {
    */
   failNextFetch?: () => void;
   /**
-   * A namespace both services can sync. The `fetch-content-namespace` case
-   * passes it to every call it makes, the warm-up pulls included, and is
-   * skipped without it. No other case passes a namespace.
+   * A namespace both services can sync. `fetch-content-namespace` and every
+   * case named `…-namespaced` pass it to every call they make, the warm-up
+   * pulls included, and are skipped without it. No other case passes one.
    */
   namespace?: string;
+  /**
+   * Every mutating call the backend has served so far: object writes and
+   * deletes, index and shard writes, conditional writes, copies, control
+   * plane and chunk writes. Without it the no-writes cases are skipped.
+   */
+  remoteWrites?: () => number;
+  /**
+   * Deletes the object at a bucket key out of band, leaving its index entry,
+   * as a push whose index commit was lost does.
+   */
+  removeRemoteObject?: (objectKey: string) => void | Promise<void>;
+  /**
+   * Indexes `relPath` for `namespace` but stores its object at the root key
+   * `relPath`, as a namespace whose data has not moved holds it.
+   */
+  putRootKeyObject?: (
+    namespace: string,
+    relPath: string,
+    bytes: Uint8Array,
+  ) => void | Promise<void>;
+  /**
+   * What `readRemoteIndex`'s `md5` means on this backend. Absent: an md5 is
+   * compared only when it is a candidate. `"content-digest"`: every entry
+   * for a file this case pushed must carry a candidate equal to the bytes'
+   * MD5, a promise that the push path writes such small files with one plain
+   * PUT. `"not-digest"`: the backend issues 32-hex tags that are not MD5s
+   * (an emulator, or an S3-compatible store), so the comparison is skipped.
+   */
+  md5?: "content-digest" | "not-digest";
   /** Releases the backend and the cache directories. */
   cleanup: () => Promise<void>;
 }
@@ -616,6 +647,11 @@ export type SyncServiceRoundTripFactory = () => Promise<
 
 /** Options for {@link assertSyncServiceRoundTripConformance}. */
 export interface SyncServiceRoundTripOptions {
+  /**
+   * A factory whose backend keeps a monolith index rather than shards. The
+   * remote-index cases run again on it, named `…-monolith`; skipped without.
+   */
+  monolithFactory?: SyncServiceRoundTripFactory;
   /**
    * Whether a pull removes a local file the remote dropped. Default false,
    * which skips the pull-deletes case: the S3 and GCS datastores never
@@ -1711,7 +1747,419 @@ const ROUND_TRIP_CASES: readonly RoundTripCase[] = [
       );
     },
   },
+  ...migrationReadCases(false),
+  ...migrationReadCases(true),
 ];
+
+const NO_MIGRATION_READ =
+  "the service has no readRemoteIndex, localSyncState and isInternalPath";
+
+interface MigrationRead {
+  readRemoteIndex: NonNullable<DatastoreSyncService["readRemoteIndex"]>;
+  localSyncState: NonNullable<DatastoreSyncService["localSyncState"]>;
+  isInternalPath: NonNullable<DatastoreSyncService["isInternalPath"]>;
+}
+
+function migrationReadOf(
+  service: DatastoreSyncService,
+): MigrationRead | undefined {
+  const { readRemoteIndex, localSyncState, isInternalPath } = service;
+  if (
+    typeof readRemoteIndex !== "function" ||
+    typeof localSyncState !== "function" ||
+    typeof isInternalPath !== "function"
+  ) {
+    return undefined;
+  }
+  return {
+    readRemoteIndex: readRemoteIndex.bind(service),
+    localSyncState: localSyncState.bind(service),
+    isInternalPath: isInternalPath.bind(service),
+  };
+}
+
+function digest(algorithm: "md5" | "sha256", bytes: Uint8Array): string {
+  return createHash(algorithm).update(bytes).digest("hex");
+}
+
+const MD5_CANDIDATE = /^[0-9a-f]{32}$/;
+
+async function remoteEntries(
+  read: MigrationRead,
+  namespace: string | undefined,
+): Promise<Map<string, RemoteIndexEntry>> {
+  const snapshot = await read.readRemoteIndex(
+    namespace === undefined ? undefined : { namespace },
+  );
+  assertEquals(
+    typeof snapshot.fingerprint === "string" && snapshot.fingerprint !== "",
+    true,
+    "readRemoteIndex() must give a non-empty fingerprint",
+  );
+  const entries = new Map<string, RemoteIndexEntry>();
+  for await (const entry of snapshot.entries) {
+    if (entry.object?.md5 !== undefined) {
+      assertEquals(
+        MD5_CANDIDATE.test(entry.object.md5),
+        true,
+        `an offered md5 must be exactly 32 lowercase hex: ${entry.relPath}`,
+      );
+    }
+    entries.set(entry.relPath, entry);
+  }
+  return entries;
+}
+
+/** Every file under `dir`, with what a rewrite would change. */
+async function treeState(dir: string): Promise<Map<string, string>> {
+  const state = new Map<string, string>();
+  const walk = async (rel: string): Promise<void> => {
+    for await (const item of Deno.readDir(join(dir, ...rel.split("/")))) {
+      const child = rel === "" ? item.name : `${rel}/${item.name}`;
+      if (item.isDirectory) {
+        await walk(child);
+        continue;
+      }
+      const path = join(dir, ...child.split("/"));
+      const stat = await Deno.stat(path);
+      // Windows reports no inode, so a rewrite there shows only in mtime.
+      state.set(
+        child,
+        `${
+          digest("sha256", await Deno.readFile(path))
+        } ${stat.mtime?.getTime()} ${stat.ino ?? "-"}`,
+      );
+    }
+  };
+  await walk("");
+  return state;
+}
+
+/**
+ * The cases for the read-only members a migration from the cache uses,
+ * without a namespace or, named `…-namespaced`, with the fixture's.
+ */
+function migrationReadCases(namespaced: boolean): RoundTripCase[] {
+  const suffix = namespaced ? "-namespaced" : "";
+  const skipBase = (
+    fixture: SyncServiceRoundTripFixture,
+  ): string | undefined => {
+    if (!migrationReadOf(fixture.second.service)) return NO_MIGRATION_READ;
+    if (namespaced && !fixture.namespace) {
+      return "the fixture names no namespace";
+    }
+    return undefined;
+  };
+  // Pushes one file from first; returns its cache-relative and
+  // namespace-relative paths.
+  const pushOne = async (
+    fixture: SyncServiceRoundTripFixture,
+    label: string,
+  ): Promise<{ rel: string; relPath: string; bytes: Uint8Array }> => {
+    const ns = namespaced ? fixture.namespace : undefined;
+    const relPath = `${ROOT}/${label}/raw`;
+    const rel = ns === undefined ? relPath : `${ns}/${relPath}`;
+    const bytes = sampleBytes(label);
+    await fixture.first.service.markDirty({
+      relPath: rel,
+      ...(ns === undefined ? {} : { namespace: ns }),
+    });
+    await writeLocal(fixture.first.cacheDir, rel, bytes);
+    assertChanged(
+      await fixture.first.service.pushChanged(
+        ns === undefined ? undefined : { namespace: ns },
+      ),
+      "first pushChanged()",
+    );
+    return { rel, relPath, bytes };
+  };
+  const nsOptions = (fixture: SyncServiceRoundTripFixture) =>
+    namespaced ? { namespace: fixture.namespace } : undefined;
+  return [
+    {
+      name: `read-only-methods-make-no-writes${suffix}`,
+      namespaced,
+      skip: (fixture) =>
+        skipBase(fixture) ??
+          (fixture.remoteWrites ? undefined : "the fixture counts no writes"),
+      run: async (fixture) => {
+        await pushOne(fixture, "no-writes");
+        assertCount(
+          await fixture.second.service.pullChanged(nsOptions(fixture)),
+          "second pullChanged()",
+        );
+        const read = migrationReadOf(fixture.second.service)!;
+        const fetch = fetchContentOf(fixture.second.service);
+        const before = fixture.remoteWrites!();
+        const ns = namespaced ? fixture.namespace : undefined;
+        const entries = await remoteEntries(read, ns);
+        for (const entry of entries.values()) {
+          read.isInternalPath(entry.relPath);
+          if (!fetch || !entry.object) continue;
+          const inNamespace = ns !== undefined &&
+            entry.objectKey.startsWith(`${ns}/`);
+          await fetch(
+            entry.objectKey,
+            inNamespace ? { namespace: ns } : undefined,
+          );
+        }
+        await read.localSyncState(nsOptions(fixture));
+        assertEquals(
+          fixture.remoteWrites!(),
+          before,
+          "readRemoteIndex(), fetchContent(), localSyncState() and isInternalPath() must make no remote write",
+        );
+      },
+    },
+    {
+      name: `remote-index-matches-push${suffix}`,
+      namespaced,
+      skip: skipBase,
+      run: async (fixture) => {
+        const pushed = [
+          await pushOne(fixture, "index-a"),
+          await pushOne(fixture, "index-b"),
+        ];
+        const read = migrationReadOf(fixture.second.service)!;
+        const entries = await remoteEntries(
+          read,
+          namespaced ? fixture.namespace : undefined,
+        );
+        for (const { relPath, bytes } of pushed) {
+          const entry = entries.get(relPath);
+          assertExists(entry, `readRemoteIndex() has no entry for ${relPath}`);
+          assertEquals(entry.size, bytes.length, `${relPath}: size`);
+          if (entry.sha256 !== undefined) {
+            assertEquals(
+              entry.sha256,
+              digest("sha256", bytes),
+              `${relPath}: sha256`,
+            );
+          }
+          assertExists(entry.object, `${relPath}: the listing has its object`);
+          assertEquals(
+            entry.object.size,
+            bytes.length,
+            `${relPath}: object size`,
+          );
+          assertEquals(
+            typeof entry.object.version === "string" &&
+              entry.object.version !== "",
+            true,
+            `${relPath}: object version`,
+          );
+          const md5 = entry.object.md5;
+          if (fixture.md5 === "not-digest") continue;
+          if (fixture.md5 === "content-digest") {
+            assertEquals(
+              md5,
+              digest("md5", bytes),
+              `${relPath}: a content-digest backend must offer the bytes' MD5 as md5`,
+            );
+          } else if (md5 !== undefined) {
+            assertEquals(md5, digest("md5", bytes), `${relPath}: md5`);
+          }
+        }
+      },
+    },
+    {
+      name: `remote-index-reports-missing-object${suffix}`,
+      namespaced,
+      skip: (fixture) =>
+        skipBase(fixture) ??
+          (fixture.removeRemoteObject
+            ? undefined
+            : "the fixture cannot remove an object"),
+      run: async (fixture) => {
+        const gone = await pushOne(fixture, "missing-gone");
+        const kept = await pushOne(fixture, "missing-kept");
+        await fixture.removeRemoteObject!(gone.rel);
+        const entries = await remoteEntries(
+          migrationReadOf(fixture.second.service)!,
+          namespaced ? fixture.namespace : undefined,
+        );
+        assertExists(
+          entries.get(gone.relPath),
+          "an entry whose object is gone is still reported",
+        );
+        assertEquals(
+          entries.get(gone.relPath)?.object,
+          undefined,
+          "an entry whose object is gone must report no object",
+        );
+        assertExists(
+          entries.get(kept.relPath)?.object,
+          "removing one object must not hide another",
+        );
+      },
+    },
+    {
+      name: `local-sync-state-dirty${suffix}`,
+      namespaced,
+      skip: (fixture) =>
+        migrationReadOf(fixture.first.service)
+          ? skipBase(fixture)
+          : NO_MIGRATION_READ,
+      run: async (fixture) => {
+        const ns = namespaced ? fixture.namespace : undefined;
+        const relPath = `${ROOT}/dirty/raw`;
+        const rel = ns === undefined ? relPath : `${ns}/${relPath}`;
+        await fixture.first.service.markDirty({
+          relPath: rel,
+          ...(ns === undefined ? {} : { namespace: ns }),
+        });
+        await writeLocal(fixture.first.cacheDir, rel, sampleBytes("dirty"));
+        const read = migrationReadOf(fixture.first.service)!;
+        assertEquals(
+          (await read.localSyncState(nsOptions(fixture))).dirty,
+          true,
+          "a marked, unpushed write must report dirty",
+        );
+        assertChanged(
+          await fixture.first.service.pushChanged(nsOptions(fixture)),
+          "first pushChanged()",
+        );
+        assertEquals(
+          (await read.localSyncState(nsOptions(fixture))).dirty,
+          false,
+          "after its push the cache must report clean",
+        );
+      },
+    },
+    {
+      name: `local-sync-state-file-record${suffix}`,
+      namespaced,
+      skip: skipBase,
+      run: async (fixture) => {
+        const { rel, relPath } = await pushOne(fixture, "file-record");
+        assertChanged(
+          await fixture.second.service.pullChanged(nsOptions(fixture)),
+          "second pullChanged()",
+        );
+        const read = migrationReadOf(fixture.second.service)!;
+        const state = await read.localSyncState(nsOptions(fixture));
+        const record = state.fileRecord(relPath);
+        assertExists(record, `a pulled file has a record: ${relPath}`);
+        const stat = await Deno.stat(localPath(fixture.second.cacheDir, rel));
+        assertEquals(
+          [record.mtime, record.size],
+          [stat.mtime?.toISOString(), stat.size],
+          "a pulled file's record must equal its own stat",
+        );
+        if (record.readVersion !== undefined) {
+          const entries = await remoteEntries(
+            read,
+            namespaced ? fixture.namespace : undefined,
+          );
+          assertEquals(
+            record.readVersion,
+            entries.get(relPath)?.object?.version,
+            "readVersion must be the version the download read",
+          );
+        }
+      },
+    },
+    {
+      name: `local-sync-state-writes-nothing${suffix}`,
+      namespaced,
+      skip: skipBase,
+      run: async (fixture) => {
+        await pushOne(fixture, "writes-nothing");
+        assertCount(
+          await fixture.second.service.pullChanged(nsOptions(fixture)),
+          "second pullChanged()",
+        );
+        const read = migrationReadOf(fixture.second.service)!;
+        const before = await treeState(fixture.second.cacheDir);
+        await read.localSyncState(nsOptions(fixture));
+        for (const path of before.keys()) read.isInternalPath(path);
+        assertEquals(
+          await treeState(fixture.second.cacheDir),
+          before,
+          "localSyncState() and isInternalPath() must not create, rewrite or remove a cache file",
+        );
+      },
+    },
+    {
+      name: `internal-paths${suffix}`,
+      namespaced,
+      skip: skipBase,
+      run: async (fixture) => {
+        const { relPath } = await pushOne(fixture, "internal");
+        assertCount(
+          await fixture.second.service.pullChanged(nsOptions(fixture)),
+          "second pullChanged()",
+        );
+        const read = migrationReadOf(fixture.second.service)!;
+        const ns = namespaced ? fixture.namespace : undefined;
+        for (const path of (await treeState(fixture.second.cacheDir)).keys()) {
+          const inNs = ns === undefined || path.startsWith(`${ns}/`);
+          if (!inNs) continue;
+          const nsPath = ns === undefined ? path : path.slice(ns.length + 1);
+          const isData = nsPath.startsWith(`${ROOT}/`);
+          assertEquals(
+            read.isInternalPath(nsPath),
+            !isData,
+            isData
+              ? `pushed data must not be internal: ${nsPath}`
+              : `a file the sync created that is not data must be internal: ${nsPath}`,
+          );
+        }
+        assertEquals(read.isInternalPath(relPath), false, "pushed data");
+      },
+    },
+    ...(namespaced
+      ? [{
+        name: "remote-index-object-keys-namespaced",
+        namespaced: true,
+        skip: (fixture: SyncServiceRoundTripFixture) =>
+          skipBase(fixture) ??
+            (fetchContentOf(fixture.second.service) === undefined
+              ? NO_FETCH_CONTENT
+              : fixture.putRootKeyObject
+              ? undefined
+              : "the fixture cannot place a root-key object"),
+        run: async (fixture: SyncServiceRoundTripFixture) => {
+          const ns = fixture.namespace!;
+          const moved = await pushOne(fixture, "keys-moved");
+          const rootRel = `${ROOT}/keys-root/raw`;
+          const rootBytes = sampleBytes("keys-root");
+          await fixture.putRootKeyObject!(ns, rootRel, rootBytes);
+          const entries = await remoteEntries(
+            migrationReadOf(fixture.second.service)!,
+            ns,
+          );
+          const fetch = fetchContentOf(fixture.second.service)!;
+          const movedEntry = entries.get(moved.relPath);
+          assertExists(movedEntry, "the moved entry is reported");
+          assertEquals(
+            await fetch(movedEntry.objectKey, { namespace: ns }),
+            moved.bytes,
+            "a moved object is fetched by its key with the namespace option",
+          );
+          const rootEntry = entries.get(rootRel);
+          assertExists(rootEntry, "the root-key entry is reported");
+          assertEquals(
+            rootEntry.objectKey,
+            rootRel,
+            "a namespace's root-key entry reports its root key",
+          );
+          assertEquals(
+            await fetch(rootEntry.objectKey),
+            rootBytes,
+            "a root-key object is fetched by its key without the namespace option",
+          );
+        },
+      }]
+      : []),
+  ];
+}
+
+/** The remote-index cases that run again on a monolith index. */
+const MONOLITH_CASES = new Set([
+  "remote-index-matches-push",
+  "remote-index-reports-missing-object",
+]);
 
 /**
  * Asserts that a DatastoreSyncService moves files between two caches on one
@@ -1842,6 +2290,22 @@ export async function assertSyncServiceRoundTripConformance(
       continue;
     }
     await runRoundTripCase(testCase, factory, result);
+  }
+  for (const testCase of ROUND_TRIP_CASES) {
+    if (!MONOLITH_CASES.has(testCase.name)) continue;
+    const name = `${testCase.name}-monolith`;
+    if (options?.monolithFactory === undefined) {
+      result.skipped.push({
+        name,
+        reason: "the fixture offers no monolith index",
+      });
+      continue;
+    }
+    await runRoundTripCase(
+      { ...testCase, name },
+      options.monolithFactory,
+      result,
+    );
   }
   return result;
 }
