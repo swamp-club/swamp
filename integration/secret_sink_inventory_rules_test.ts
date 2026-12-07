@@ -439,6 +439,10 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
     "src/serve/sync_gate.ts: runGated": VALUE_FREE_STATUS,
   },
   "file-write": {
+    "src/infrastructure/datastore_v3/migration/v2_bucket_reader.ts: probeFolding":
+      "Writes two empty probe files to learn how the scratch filesystem folds names; no content at all.",
+    "src/infrastructure/datastore_v3/migration/v2_bucket_reader.ts: writeAtomic":
+      "Writes an object's bytes exactly as the bucket already stores them, into a migration scratch tree; never a value derived from an expression.",
     "src/infrastructure/datastore_v3/base_files_owner_index.ts: ensureV3BaseFilesOwnerIndex":
       "Writes an empty marker file whose mtime records a failed index build; no content at all.",
     "src/infrastructure/datastore_v3/migration/empty_set_aside.ts: applyEmptySetAside":

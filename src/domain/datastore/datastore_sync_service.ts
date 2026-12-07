@@ -217,9 +217,9 @@ export interface DatastoreSyncService {
   ): Promise<MigrateIndexResult>;
 
   /**
-   * issues no write of any kind, local or remote; throws rather than repairs
-   * an unreadable index, a listed shard that is missing included (code
-   * index_shard_missing)
+   * no write of any kind; throws rather than repairs an unreadable index
+   * (index_shard_missing for a lost shard); the index it reports is consistent
+   * only while the caller holds the datastore lock
    */
   readRemoteIndex?(options?: RemoteIndexOptions): Promise<RemoteIndexSnapshot>;
 
