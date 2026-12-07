@@ -3348,6 +3348,233 @@ a.cron-badge:hover {
   margin-top: 8px;
 }
 
+/* The flex display above would otherwise beat the hidden attribute. */
+.start-workspace-form[hidden] {
+  display: none;
+}
+
+/* swamp start: workspace tabs and behavior search */
+.start-tabs {
+  display: inline-flex;
+  align-self: flex-start;
+  gap: 2px;
+  padding: 3px;
+  margin-bottom: 16px;
+  border: 1px solid var(--border);
+  border-radius: calc(9px * var(--radius-scale));
+  background: var(--surface-inset);
+}
+
+.start-tab {
+  min-height: 36px;
+  padding: 6px 14px;
+  border: 0;
+  border-radius: calc(7px * var(--radius-scale));
+  background: none;
+  color: var(--text-2);
+  font-family: inherit;
+  font-size: 0.85rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.start-tab-active {
+  background: var(--surface);
+  color: var(--text-1);
+  box-shadow: 0 0 0 1px var(--sw-border-strong, var(--border));
+}
+
+.start-tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.start-search {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.start-search-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.login-card .start-search-form .start-input {
+  flex: 1 1 220px;
+  width: auto;
+}
+
+.start-search-select {
+  min-height: 38px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: calc(6px * var(--radius-scale));
+  background: var(--surface-inset);
+  color: var(--text-1);
+  font-family: inherit;
+  font-size: 0.85rem;
+}
+
+.start-search .start-hint {
+  margin: 0;
+}
+
+.start-search-results {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.start-search-count {
+  margin: 0;
+  font-size: 0.85rem;
+  color: var(--text-2);
+}
+
+.start-search-empty {
+  margin: 0;
+  padding: 18px;
+  border: 1px dashed var(--border);
+  border-radius: calc(10px * var(--radius-scale));
+  font-size: 0.88rem;
+  color: var(--text-3);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.start-search-group {
+  border: 1px solid var(--border);
+  border-radius: calc(10px * var(--radius-scale));
+  overflow: hidden;
+}
+
+.start-search-group-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  background: var(--surface-inset);
+  border-bottom: 1px solid var(--border);
+}
+
+.start-search-ws {
+  font-family: var(--sw-display, inherit);
+  font-size: 0.95rem;
+  overflow-wrap: anywhere;
+}
+
+.start-search-untrusted {
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: var(--warning);
+  background: var(--warning-bg);
+  padding: 1px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.start-search-folder {
+  flex: 1 1 160px;
+  font-family: var(--sw-mono, var(--font-mono));
+  font-size: 0.75rem;
+  color: var(--text-3);
+  overflow-wrap: anywhere;
+}
+
+.start-search-gone {
+  font-size: 0.78rem;
+  color: var(--text-3);
+}
+
+.start-search-rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.start-search-row {
+  padding: 10px 14px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 0.85rem;
+  color: var(--text-2);
+}
+
+.start-search-row:first-child {
+  border-top: 0;
+}
+
+.start-search-name {
+  margin-right: 8px;
+  font-weight: 600;
+  color: var(--text-1);
+  overflow-wrap: anywhere;
+}
+
+.start-search-type {
+  font-family: var(--sw-mono, var(--font-mono));
+  font-size: 0.75rem;
+  color: var(--text-3);
+  overflow-wrap: anywhere;
+}
+
+.start-search-desc {
+  margin: 3px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.start-search-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.start-search-tags li {
+  padding: 1px 7px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-family: var(--sw-mono, var(--font-mono));
+  font-size: 0.72rem;
+  overflow-wrap: anywhere;
+}
+
+.start-search-methods {
+  margin: 6px 0 0;
+  font-size: 0.8rem;
+  color: var(--text-3);
+  overflow-wrap: anywhere;
+}
+
+.start-search-footer {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: calc(10px * var(--radius-scale));
+  font-size: 0.82rem;
+  color: var(--text-2);
+}
+
+.start-search-footer p,
+.start-search-footer ul {
+  margin: 0;
+}
+
+.start-search-footer ul {
+  padding-left: 18px;
+  overflow-wrap: anywhere;
+}
+
+.start-search-footer-title {
+  font-weight: 600;
+  color: var(--warning);
+}
+
 /* swamp start: workspace home */
 .start-summary {
   display: grid;

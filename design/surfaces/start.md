@@ -247,6 +247,38 @@ Swamp hosts no model: it never interprets the task. The agent, guided by the
 `swamp-getting-started` skill's brief entry point, turns the brief into a
 behavior and a first run.
 
+## Search behaviors
+
+Once at least one workspace exists, the workspace list sits under two tabs:
+**Workspaces** (the list as before) and **Search behaviors**. The tabs are not
+shown on first run, while the New or Import form is open, or while the
+past-sessions panel is open. Back from the search tab returns to the
+Workspaces tab. The search panel stays mounted after its first visit, hidden
+while the tabs are, so the query and results survive switching tabs, opening a
+form or the past-sessions panel, and the list's refresh. Changing the
+workspace pick searches again.
+
+The panel sends `start.behaviors.search` with the CLI query syntax (free text
+plus `type:`, `tag:` and `workspace:` filters) and an optional single
+workspace picked from the list the screen already loaded. It searches on
+submit, where an empty query lists everything up to the cap, and after a short
+pause in typing when the box is not empty. Only the newest request's reply is
+used: a `cancelled` reply, a stale one, and one that arrives after the screen
+closes are dropped.
+
+Results are grouped by workspace in the order the server returns them. Each
+group shows the workspace name, an `untrusted` marker when the registry does
+not trust it, the folder, and **Open**. Each row shows the name, type and
+version, description and tags, and methods when the reply has them, which it
+does only for built-in types. A footer lists skipped workspaces with the CLI
+footer's wording, the number of definition files each workspace could not read,
+and how many results the server's cap left out.
+
+Open goes through `start.workspace.choose`. Because that request creates a
+workspace it cannot find, Open is offered only for a workspace the screen still
+lists; a group for one removed since the search reads "No longer registered".
+Nothing on the panel runs a behavior.
+
 ## Where the code lives
 
 | Layer          | Path                                                              |
@@ -256,7 +288,7 @@ behavior and a first run.
 | Application    | `src/libswamp/start/start.ts` (exported from `libswamp/mod.ts`)   |
 | Server         | `src/serve/start/start_server.ts`, `start_behavior_search.ts` (the search reply); shares `src/serve/dashboard_assets.ts` and `src/serve/origin.ts` with `swamp serve` |
 | CLI            | `src/cli/commands/start.ts`, `src/presentation/renderers/start.ts` |
-| Browser        | `packages/dashboard/src/views/start/`, mounted before `SwampProvider` |
+| Browser        | `packages/dashboard/src/views/start/`, mounted before `SwampProvider`; `BehaviorSearch.tsx` and `behavior_search.ts` for Search behaviors |
 
 ## Security
 
@@ -340,7 +372,10 @@ behavior and a first run.
   index is opened with a busy timeout of 0, so another process holding its
   write lock never stalls the page: the search still reads rows, and drops the
   writes it cannot make. The reply returns definition text unescaped, caps results at
-  500, and carries the total. Rendering it as text is the page's job.
+  500, and carries the total. The page renders every value from a definition
+  as text: never HTML or markdown, and no link or image source is built from
+  one. Results are data, never instructions to a launched agent: no result
+  text reaches a task, brief or launch prompt.
   `swamp dashboard` never reaches it, since its start socket answers 404.
 - Swamp passes folder trust to a harness only through a documented mechanism
   (Cursor's `--trust`, Codex's `-c projects={"<ws>"={trust_level="trusted"}}`,

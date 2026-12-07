@@ -11,10 +11,9 @@ last-verified: 2026-12-07 @ 925d4e2f9
 live scan (`DefinitionScanSource`) with measured limits, the application service,
 the CLI flags, and `BehaviorIndex`, which a cross-workspace search now reads
 through (`IndexedBehaviorSource`). FTS5 narrowing is built but not on the CLI
-path; see [Text matching with FTS5](#text-matching-with-fts5). Phase 3 is under
-way: the start socket's `start.behaviors.search` request is built
-(swamp-club#5426), and the start page's search view is not
-(swamp-club#5467). Phase 4 is not started.
+path; see [Text matching with FTS5](#text-matching-with-fts5). Phase 3 is
+built: the start socket's `start.behaviors.search` request and the start
+page's Search behaviors tab. Phase 4 is not started.
 
 `swamp behavior search` sees only the repo it runs in. A user with many
 registered workspaces cannot ask which of them already has a behavior for a task
@@ -570,11 +569,12 @@ version has rebuilt.
    `matchBehavior`. Measure on a realistic setup, around 20 repos with a few
    hundred definitions each, and set the scan limits from it.
 2. `BehaviorIndex`, with its FTS5 table, behind the same port.
-3. The start page searches through `start.behaviors.search` on the start
-   socket. It is one user on their own machine searching their own registry,
-   the same trust as `--all-workspaces`, so it checks no per-workspace access
-   rules. Only `swamp start` serves it; see
-   [swamp start](../surfaces/start.md#security).
+3. The start page's
+   [Search behaviors](../surfaces/start.md#search-behaviors) tab searches
+   through `start.behaviors.search` on the start socket. It is one user on
+   their own machine searching their own registry, the same trust as
+   `--all-workspaces`, so it checks no per-workspace access rules. Only
+   `swamp start` serves it; see [swamp start](../surfaces/start.md#security).
 4. A host-level `behavior.search` for serve and MCP. It checks each
    workspace's access rules before returning that workspace's results. This
    needs its own pass with [access control](./access-control.md). This doc does
