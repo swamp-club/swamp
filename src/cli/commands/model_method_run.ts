@@ -645,7 +645,7 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
             modelIdOrName,
           );
           // not in a copy whose catch-up waits for the lock: it may be new
-          if (preResult === undefined) {
+          if (!preResult) {
             await catchUpDeferred(datastoreConfig);
             preResult = await findDefinitionByIdOrName(
               repoContext.definitionRepo,
