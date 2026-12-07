@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
 import { dirname, join } from "@std/path";
 import * as fc from "fast-check";
 import { createInMemoryRemote } from "../../../../packages/testing/in_memory_remote.ts";
@@ -25,9 +25,17 @@ import type {
   DatastoreSyncService,
   RemoteIndexEntry,
 } from "../../../domain/datastore/datastore_sync_service.ts";
-import { readV2BucketTree } from "./v2_bucket_reader.ts";
+import {
+  readV2BucketTree,
+  V2BucketReadRefusedError,
+} from "./v2_bucket_reader.ts";
 
-type CacheState = "current" | "missing" | "stale" | "stale-and-edited";
+type CacheState =
+  | "current"
+  | "missing"
+  | "stale"
+  | "stale-and-edited"
+  | "edited-mtime-kept";
 type Md5Offer = "true" | "absent" | "not-digest";
 
 interface FileCase {
@@ -43,6 +51,7 @@ const fileCase = fc.record({
     "missing",
     "stale",
     "stale-and-edited",
+    "edited-mtime-kept",
   ),
   md5: fc.constantFrom<Md5Offer>("true", "absent", "not-digest"),
   noVersion: fc.boolean(),
@@ -110,6 +119,12 @@ Deno.test("readV2BucketTree: over any mix of cache states and md5 offers, the ve
           for (const [i, c] of cases.entries()) {
             const path = join(cacheRoot, ...rel(i).split("/"));
             if (c.state === "missing") await Deno.remove(path);
+            if (c.state === "edited-mtime-kept") {
+              // a same-size edit with its times put back, as cp -p leaves one
+              const before = await Deno.stat(path);
+              await Deno.writeTextFile(path, `ed-${i}`);
+              await Deno.utime(path, before.atime!, before.mtime!);
+            }
             if (c.state === "stale-and-edited") {
               await Deno.writeTextFile(path, `ed-${i}`);
               const later = new Date(Date.now() + 60_000);
@@ -156,12 +171,24 @@ Deno.test("readV2BucketTree: over any mix of cache states and md5 offers, the ve
               };
             },
           };
-          await readV2BucketTree({
+          const read = readV2BucketTree({
             service,
             source: { cacheRoot },
             scratchDir: join(root, "tree"),
             mode: "authoritative",
           });
+          // An edit to the object this cache last read is the user's work.
+          if (
+            cases.some((c) => c.state === "edited-mtime-kept" && !c.noVersion)
+          ) {
+            const err = await assertRejects(
+              () => read,
+              V2BucketReadRefusedError,
+            );
+            assertEquals(err.code, "edited_outside_swamp");
+            return;
+          }
+          await read;
           assertEquals(
             await treeFiles(join(root, "tree")),
             { ...initial, ...changed },

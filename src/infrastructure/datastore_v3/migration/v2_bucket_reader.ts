@@ -294,7 +294,7 @@ async function refuseUncleanCache(
       "The cache was pulled lazily, so it lacks raw data; pull it in full or read the datastore in full",
     );
   }
-  if (state.fingerprint === undefined && state.dirty) {
+  if (state.fingerprint === undefined) {
     throw new V2BucketReadRefusedError(
       "no_sync_state",
       "The cache has no sync state to judge it by; pull it, or read the datastore in full",
@@ -387,6 +387,20 @@ async function refuseUnmigratablePaths(
       unknown.sort(),
     );
   }
+  const paths = new Set(working.map((e) => e.relPath));
+  const clashes = working.filter((e) => {
+    const parts = e.relPath.split("/");
+    return parts.slice(1).some((_, i) =>
+      paths.has(parts.slice(0, i + 1).join("/"))
+    );
+  }).map((e) => e.relPath);
+  if (clashes.length > 0) {
+    throw new V2BucketReadRefusedError(
+      "path_conflict",
+      "Objects sit under a path that is itself a file",
+      clashes.sort(),
+    );
+  }
   const folding = await probeFolding(scratch);
   if (!folding.caseInsensitive && !folding.normalizes) return;
   const seen = new Map<string, string>();
@@ -449,13 +463,38 @@ async function classifyCacheFiles(
   const peerDeleted = new Set(state.peerDeleted);
   const dropped: string[] = [];
   const unpushed: string[] = [];
+  const lost: string[] = [];
+  const symlinks: string[] = [];
   for await (const { rel, info } of walkCache(cacheRoot)) {
-    if (service.isInternalPath!(rel) || entries.has(rel)) continue;
+    if (service.isInternalPath!(rel)) continue;
+    if (info.isSymlink) {
+      symlinks.push(rel);
+      continue;
+    }
+    const entry = entries.get(rel);
+    if (entry !== undefined) {
+      if (entry.object === undefined) lost.push(rel);
+      continue;
+    }
     if (peerDeleted.has(rel) || recordMatches(state, rel, info)) {
       dropped.push(rel);
     } else {
       unpushed.push(rel);
     }
+  }
+  if (symlinks.length > 0) {
+    throw new V2BucketReadRefusedError(
+      "cache_symlink",
+      "Cache files are symbolic links, which a v2 sync never writes; replace them with the files, then retry",
+      symlinks.sort(),
+    );
+  }
+  if (lost.length > 0) {
+    throw new V2BucketReadRefusedError(
+      "object_missing_cached",
+      "The index lists these files and the cache holds them, but the bucket has lost their objects; restore the objects, then retry",
+      lost.sort(),
+    );
   }
   if (unpushed.length > 0) {
     throw new V2BucketReadRefusedError(
@@ -493,7 +532,7 @@ async function* walkCache(
           continue;
         }
         stack.push(rel);
-      } else if (item.isFile) {
+      } else if (item.isFile || item.isSymlink) {
         yield { rel, info: await Deno.lstat(join(root, ...rel.split("/"))) };
       }
     }
@@ -562,25 +601,30 @@ async function placeEntries(
   };
   const tasks: Promise<void>[] = [];
   let failure: unknown;
-  for (const entry of working) {
-    options.signal?.throwIfAborted();
-    if (failure !== undefined) break;
-    const size = entry.object!.size;
-    await admit(size);
-    // a task that failed while this one waited stops the rest
-    if (failure !== undefined) {
-      release(size);
-      break;
+  try {
+    for (const entry of working) {
+      options.signal?.throwIfAborted();
+      if (failure !== undefined) break;
+      const size = entry.object!.size;
+      await admit(size);
+      // a failure or an abort while this one waited stops the rest
+      if (failure !== undefined || options.signal?.aborted) {
+        release(size);
+        options.signal?.throwIfAborted();
+        break;
+      }
+      tasks.push(
+        placeEntry(options, scratch, entry, cacheRoot, state, counts)
+          .catch((error) => {
+            failure ??= error;
+          })
+          .finally(() => release(size)),
+      );
     }
-    tasks.push(
-      placeEntry(options, scratch, entry, cacheRoot, state, counts)
-        .catch((error) => {
-          failure ??= error;
-        })
-        .finally(() => release(size)),
-    );
+  } finally {
+    // Nothing may still be writing once this rejects.
+    await Promise.allSettled(tasks);
   }
-  await Promise.all(tasks);
   if (failure !== undefined) throw failure;
 }
 
@@ -626,8 +670,11 @@ async function placeEntry(
       await options.afterCopy?.(entry.relPath);
       const after = await Deno.lstat(local).catch(() => undefined);
       const unchanged = after !== undefined && sameStat(info, after);
-      if (byVersion && unchanged) {
-        noteDisagreement(entry, copied.sha256, counts);
+      // A same-size edit with its mtime put back keeps the stat; the index's
+      // sha256, when there is one, still tells, and the fetch then judges it.
+      const indexAgrees = entry.sha256 === undefined ||
+        entry.sha256 === copied.sha256;
+      if (byVersion && unchanged && indexAgrees) {
         counts.version++;
         return;
       }
@@ -713,7 +760,13 @@ async function copyHashing(
   const sha256 = createHash("sha256");
   const temp = join(dirname(to), `.${crypto.randomUUID()}.tmp`);
   const source = await Deno.open(from, { read: true });
-  const sink = await Deno.open(temp, { write: true, createNew: true });
+  let sink: Deno.FsFile;
+  try {
+    sink = await Deno.open(temp, { write: true, createNew: true });
+  } catch (error) {
+    source.close();
+    throw error;
+  }
   try {
     await source.readable.pipeThrough(
       new TransformStream<Uint8Array, Uint8Array>({

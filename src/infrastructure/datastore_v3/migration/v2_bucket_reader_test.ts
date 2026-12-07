@@ -260,6 +260,7 @@ Deno.test("readV2BucketTree: a dirty, lazy or overflowed cache refuses, naming w
       [{ dirtyPaths: ["data/m/1/raw"], dirty: true }, "cache_dirty"],
       [{ dirty: true }, "cache_dirty"],
       [{ dirty: true, fingerprint: undefined }, "no_sync_state"],
+      [{ fingerprint: undefined }, "no_sync_state"],
     ] as const
   ) {
     const err = await assertRejects(
@@ -546,4 +547,96 @@ Deno.test("readV2BucketTree: an object larger than the fetch budget runs alone r
     fetchBudgetBytes: 8,
   });
   assertEquals(report.fetched, 2);
+});
+
+Deno.test("readV2BucketTree: a cached file whose object the bucket lost refuses, naming it", async () => {
+  await using w = await world();
+  await w.push(DATA);
+  await w.reader.pullChanged();
+  w.remote.removeObject("data/m/1/raw");
+  const err = await assertRejects(() => w.read(), V2BucketReadRefusedError);
+  assertEquals(err.code, "object_missing_cached");
+  assertEquals(err.paths, ["data/m/1/raw"]);
+});
+
+Deno.test("readV2BucketTree: an abort leaves no fetch still writing once the read rejects", async () => {
+  await using w = await world();
+  await w.push({ ...DATA, "data/m/3/raw": "three" });
+  const controller = new AbortController();
+  let pending = 0;
+  const base = w.service();
+  const service = w.service({
+    fetchContent: async (key, options) => {
+      pending++;
+      try {
+        // The first fetch aborts and returns at once; a later one is still in
+        // flight, for several event-loop turns, when the loop sees the abort.
+        if (controller.signal.aborted) {
+          for (let turn = 0; turn < 5; turn++) {
+            await new Promise((resolve) => setTimeout(resolve, 0));
+          }
+        }
+        controller.abort();
+        return await base.fetchContent!(key, options);
+      } finally {
+        pending--;
+      }
+    },
+  });
+  await assertRejects(() =>
+    w.read({
+      service,
+      source: "full-read",
+      // a second slot leaves one fetch running when the abort lands
+      fetchConcurrency: 2,
+      signal: controller.signal,
+    })
+  );
+  assertEquals(pending, 0, "every fetch had settled");
+});
+
+Deno.test("readV2BucketTree: an object under a path that is itself a file refuses before any write", async () => {
+  await using w = await world();
+  await w.push(DATA);
+  const base = w.service();
+  const service: DatastoreSyncService = {
+    ...base,
+    readRemoteIndex: async (options) => {
+      const snapshot = await base.readRemoteIndex!(options);
+      const entries: RemoteIndexEntry[] = [];
+      for await (const entry of snapshot.entries) entries.push(entry);
+      const first = entries[0];
+      entries.push({
+        ...first,
+        relPath: `${first.relPath}/below`,
+        objectKey: `${first.objectKey}/below`,
+      });
+      return {
+        fingerprint: snapshot.fingerprint,
+        entries: (async function* () {
+          yield* entries;
+        })(),
+      };
+    },
+  };
+  const err = await assertRejects(
+    () => w.read({ service, source: "full-read" }),
+    V2BucketReadRefusedError,
+  );
+  assertEquals(err.code, "path_conflict");
+  assertEquals([...(await treeFiles(w.scratch)).keys()], []);
+});
+
+Deno.test("readV2BucketTree: a symlinked cache file refuses, naming it", async () => {
+  await using w = await world();
+  await w.push(DATA);
+  await w.reader.pullChanged();
+  await Deno.symlink(
+    join(w.cacheRoot, "data", "m", "1", "raw"),
+    join(w.cacheRoot, "data", "m", "link"),
+    { type: "file" },
+  );
+  const err = await assertRejects(() => w.read(), V2BucketReadRefusedError);
+  assertEquals(err.code, "cache_symlink");
+  assertEquals(err.paths, ["data/m/link"]);
 });
