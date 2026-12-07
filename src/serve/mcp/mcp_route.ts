@@ -362,8 +362,21 @@ function settledBy(
       message: frame.error?.message ?? "",
     };
   }
+  if (type === "model.method.run") {
+    // the run is registered and carries on; its id is all a caller needs
+    const event = frame.type === "event" ? frame.event : undefined;
+    return event?.kind === "run.accepted" && typeof event.runId === "string"
+      ? { ok: true, payload: { runId: event.runId } }
+      : undefined;
+  }
   return frame.type === type ? { ok: true, payload: frame.payload } : undefined;
 }
+
+/** answered once the run starts, which carries on after the call */
+const MCP_DETACHED_TYPES: ReadonlySet<string> = new Set([
+  ...DETACHED_ACTION_TYPES,
+  "model.method.run",
+]);
 
 function fromActionReply(
   reply: ReturnType<typeof actionReplyForEnd>,
@@ -389,7 +402,7 @@ async function dispatchServeRequest(
 ): Promise<ServeReply> {
   const request = requestFrame(type, payload);
   if ("ok" in request) return request;
-  const detached = DETACHED_ACTION_TYPES.has(type);
+  const detached = MCP_DETACHED_TYPES.has(type);
   if (detached && !deps.ctx.activeRunRegistry) {
     return {
       ok: false,

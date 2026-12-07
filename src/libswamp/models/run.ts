@@ -392,6 +392,8 @@ export interface ModelMethodRunInput {
    */
   dataInputPaths?: readonly KeyPath[];
   lastEvaluated: boolean;
+  /** serve's run id, so the run's output can be read back by the id it answered */
+  outputId?: string;
   typeArg?: string;
   definitionName?: string;
   /**
@@ -1436,6 +1438,7 @@ export async function* modelMethodRun(
                 "swamp.model.method.pre_execute",
               );
               const output = ModelOutput.create({
+                ...(input.outputId !== undefined && { id: input.outputId }),
                 definitionId: definition.id,
                 methodName: input.methodName,
                 provenance: {

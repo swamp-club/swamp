@@ -271,6 +271,14 @@ Deno.test("mcp route: 2026-07-28 server/discover lists the version and fixed too
 });
 
 const READ_TOOLS = [
+  "behavior_get",
+  "behavior_run_get",
+  "behavior_run_logs",
+  "behavior_search",
+  "behavior_type_search",
+  "data_get",
+  "data_query",
+  "data_search",
   "health",
   "workflow_approval_list",
   "workflow_get",
@@ -282,6 +290,7 @@ const READ_TOOLS = [
 ];
 
 const WRITE_TOOLS = [
+  "behavior_run",
   "workflow_approve",
   "workflow_cancel",
   "workflow_reject",
@@ -512,6 +521,81 @@ Deno.test("mcp route: workflow_run is refused when serve cannot keep a run going
   assertEquals(result.isError, true);
   assertStringIncludes(result.content[0].text, "runs_unavailable");
   assertEquals(seen, []);
+});
+
+Deno.test("mcp route: behavior_run answers the run id on run.accepted, while the method carries on", async () => {
+  const runEnds = Promise.withResolvers<void>();
+  let frame: { type: string; payload: Record<string, unknown> } | undefined;
+  const route = routeOf({
+    ctx: runningCtx(),
+    dispatch: async (socket, _ctx, _active, event) => {
+      const sent = JSON.parse(String(event.data));
+      frame = sent;
+      socket.send(JSON.stringify({
+        type: "event",
+        id: sent.id,
+        event: { kind: "model_resolved", seq: 1 },
+      }));
+      socket.send(JSON.stringify({
+        type: "event",
+        id: sent.id,
+        event: { kind: "run.accepted", runId: RUN_ID, seq: 2 },
+      }));
+      await runEnds.promise;
+    },
+  });
+  try {
+    const result = await resultOf(
+      await route.handle(
+        call("behavior_run", {
+          behavior: "deploy",
+          method: "rollout",
+          inputs: { n: 1 },
+        }),
+        uniqueIp(),
+      ),
+    );
+    assertEquals(result.isError, undefined);
+    assertEquals(result.structuredContent, {
+      runId: RUN_ID,
+      behavior: "deploy",
+      method: "rollout",
+    });
+    assertEquals(frame?.type, "model.method.run");
+    assertEquals(frame?.payload.literalInputs, true);
+  } finally {
+    runEnds.resolve();
+  }
+});
+
+Deno.test("mcp route: behavior_run is refused when serve cannot keep a run going", async () => {
+  const seen: { type: string; principal: Principal | null }[] = [];
+  const result = await resultOf(
+    await routeOf({ dispatch: stubDispatch(() => ({}), seen) }).handle(
+      call("behavior_run", { behavior: "deploy", method: "rollout" }),
+      uniqueIp(),
+    ),
+  );
+  assertEquals(result.isError, true);
+  assertStringIncludes(result.content[0].text, "runs_unavailable");
+  assertEquals(seen, []);
+});
+
+Deno.test("mcp route: behavior_run refused before the run starts answers the refusal", async () => {
+  const result = await resultOf(
+    await routeOf({
+      ctx: runningCtx(),
+      dispatch: stubDispatch(() => ({
+        type: "error",
+        error: { code: "unauthorized", message: "no run on model:deploy" },
+      })),
+    }).handle(
+      call("behavior_run", { behavior: "deploy", method: "rollout" }),
+      uniqueIp(),
+    ),
+  );
+  assertEquals(result.isError, true);
+  assertStringIncludes(result.content[0].text, "that you may run");
 });
 
 Deno.test("mcp route: past the deadline a write says it may have taken effect and names the key to retry with", async () => {
@@ -831,8 +915,22 @@ Deno.test("mcp route: both versions send the server instructions at connect", as
 
 Deno.test("MCP_INSTRUCTIONS: names the tools it points at, stays under 512 characters, and asks for workflow_get only on first use", () => {
   assertEquals(MCP_INSTRUCTIONS.length <= 512, true);
-  for (const tool of ["workflow_search", "workflow_get", "workflow_run"]) {
+  for (
+    const tool of [
+      "data_search",
+      "data_query",
+      "data_get",
+      "workflow_search",
+      "workflow_get",
+      "workflow_run",
+      "behavior_search",
+      "behavior_get",
+      "behavior_run",
+      "behavior_run_get",
+    ]
+  ) {
     assertStringIncludes(MCP_INSTRUCTIONS, tool);
   }
-  assertStringIncludes(MCP_INSTRUCTIONS, "The first time you use a workflow");
+  assertStringIncludes(MCP_INSTRUCTIONS, "offer the workflows that fit");
+  assertStringIncludes(MCP_INSTRUCTIONS, "on first use call workflow_get");
 });
