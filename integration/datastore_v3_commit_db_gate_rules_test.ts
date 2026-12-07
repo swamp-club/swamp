@@ -47,6 +47,9 @@ const PINNED = [
   "src/infrastructure/datastore_v3/sqlite_commit_outbox.ts :: openOutboxDatabase",
   "src/infrastructure/datastore_v3/touched_scope_journal.ts :: TouchedScopeJournal",
   "src/infrastructure/datastore_v3/v3_datastore.ts :: v3CheckoutFilterRefusal",
+  // a Worker's index build on an open store's file, inside that store's queue:
+  // the store's own connection holds the gate shared until the build ends
+  "src/infrastructure/datastore_v3/base_files_owner_index.ts :: WORKER_SOURCE",
   // not commits.db: v2's catalog, opened read-only by the migration
   "src/infrastructure/datastore_v3/migration/v2_filesystem_source.ts :: pendingVersions",
   "src/infrastructure/datastore_v3/migration/v2_repository_enumerator.ts :: v2PendingVersions",

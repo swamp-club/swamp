@@ -68,6 +68,8 @@ interface Fixture {
   /** a difference read fails */
   differenceThrows?: boolean;
   differenceError?: () => Error;
+  /** the copy's owner index: whether ensuring it builds it */
+  ensureOwnerIndex?: () => Promise<boolean>;
   /** this partition's install throws, as one that fails its checks does */
   installRefuses?: (partition: string) => boolean;
   /** serve's seq on each staging page, as a fold moves it */
@@ -338,6 +340,9 @@ function follower(fixture: Fixture) {
       ? {}
       : { baseIndexDeadlineMs: fixture.baseIndexDeadlineMs }),
     readModelRebuilding: fixture.rebuilding ?? (() => false),
+    ...(fixture.ensureOwnerIndex === undefined
+      ? {}
+      : { ensureOwnerIndex: fixture.ensureOwnerIndex }),
   };
   return {
     follower: new ServeCompactionFollower(options),
@@ -1112,4 +1117,83 @@ Deno.test("ServeCompactionFollower.follow: a staging page cut short on a small l
   await run.follower.follow(100, () => 10);
   assertEquals(run.pagesAsked.length, 1);
   assertEquals(run.pageLimits.get("d"), undefined);
+});
+
+Deno.test("ServeCompactionFollower.follow: the copy's owner index is built only by a command with partitions to install, which leaves them for the next (swamp-club#5460)", async () => {
+  let ensured = 0;
+  let missing = true;
+  const run = follower({
+    partitions: [entry("a", 1), entry("b", 1)],
+    ensureOwnerIndex: () => {
+      ensured++;
+      const built = missing;
+      missing = false;
+      return Promise.resolve(built);
+    },
+  });
+  const building = await run.follower.follow(1_000, () => 10);
+  assertEquals(building.outcome, "indexing");
+  assertEquals(building.deferred, 2);
+  assertEquals(run.installs, []);
+  assertEquals(run.asked, []);
+  run.advanceWall(IDLE_RECHECK_MS);
+  const next = await run.follower.follow(1_000, () => 10);
+  assertEquals(next.outcome, "followed");
+  assertEquals(next.installed, 2);
+  assertEquals(ensured, 2);
+});
+
+Deno.test("ServeCompactionFollower.follow: a command with nothing to install never builds the owner index (swamp-club#5460)", async () => {
+  let ensured = 0;
+  const run = follower({
+    partitions: [entry("a", 1, { seq: 7 })],
+    positions: new Map([["a", { compacted: 7 }]]),
+    ensureOwnerIndex: () => {
+      ensured++;
+      return Promise.resolve(true);
+    },
+  });
+  const report = await run.follower.follow(1_000, () => 10);
+  assertEquals(report.outcome, "followed");
+  assertEquals(report.installed, 0);
+  assertEquals(ensured, 0);
+});
+
+Deno.test("ServeCompactionFollower.follow: a complete staging whose swap no budget fits, under the row cap, swaps as the first work of a command given a whole budget (swamp-club#5460)", async () => {
+  const hot = WHOLE_INSTALL_MAX_ROWS + 1;
+  const run = follower({ partitions: [entry("hot", hot)] });
+  run.seeStaging({ partition: "hot", seq: 10, complete: true, rows: 40_000 });
+  const report = await run.follower.follow(1_000, () => 0);
+  assertEquals(run.swapped, ["hot"]);
+  assertEquals(report.bootstrapped, 1);
+  assertEquals(run.pageLimits.has("hot"), false);
+});
+
+Deno.test("followEachWithin: the first copy followed, past any skipped, gets the whole budget, so a swap no budget fits still runs at a command's end (swamp-club#5460)", async () => {
+  const hot = WHOLE_INSTALL_MAX_ROWS + 1;
+  const run = follower({ partitions: [entry("hot", hot)] });
+  run.seeStaging({ partition: "hot", seq: 10, complete: true, rows: 40_000 });
+  const budgets: number[] = [];
+  await followEachWithin(
+    [
+      {
+        datastorePath: "offline-copy",
+        followServeCompaction: () => Promise.resolve(),
+      },
+      {
+        datastorePath: "copy",
+        followServeCompaction: (budgetMs) => {
+          budgets.push(budgetMs);
+          return run.follower.follow(budgetMs, () => 0);
+        },
+      },
+    ],
+    1_000,
+    {
+      followsServe: () => true,
+      offline: (path) => path === "offline-copy",
+    },
+  );
+  assertEquals(budgets, [1_000]);
+  assertEquals(run.swapped, ["hot"]);
 });
