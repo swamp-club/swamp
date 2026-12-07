@@ -608,6 +608,7 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
             autoDefinitionsDir: isDirectExecution
               ? repoContext.autoDefinitionsDir
               : undefined,
+            orphansReconnectable: repoContext.commitLog === undefined,
             findOrphanedOwners: isDirectExecution
               ? orphanedOwnersFinder(
                 repoContext.definitionRepo,

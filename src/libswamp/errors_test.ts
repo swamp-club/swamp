@@ -38,6 +38,7 @@ import {
 } from "../infrastructure/datastore_v3/serve_upstream_errors.ts";
 import {
   alreadyExists,
+  behaviorOrphaned,
   cancelled,
   datastoreOutageOf,
   invalidApiKey,
@@ -227,4 +228,54 @@ Deno.test("datastoreOutageOf: undefined without an outage in the chain", () => {
   assertEquals(datastoreOutageOf(new Error("boom")), undefined);
   assertEquals(datastoreOutageOf("boom"), undefined);
   assertEquals(datastoreOutageOf(undefined), undefined);
+});
+
+Deno.test("behaviorOrphaned: names reconnect where it works, only data prune where it refuses", () => {
+  const one = [{
+    modelType: "command/shell",
+    modelId: "46407732-d828-4573-a35b-d95c86faa7ef",
+    modelName: "item-1",
+  }];
+  const two = [...one, {
+    modelType: "command/shell",
+    modelId: "5ba68ae4-0a0e-4263-843f-cf2ef42c21e6",
+    modelName: "item-1",
+  }];
+
+  const v2 = behaviorOrphaned("item-1", one);
+  assertEquals(v2.code, "behavior_orphaned");
+  assertEquals(
+    v2.message.endsWith(
+      "Run 'swamp behavior reconnect item-1' to bind the name to that id, or 'swamp data prune' to delete that data and start afresh.",
+    ),
+    true,
+  );
+  assertEquals(
+    behaviorOrphaned("item-1", two).message.includes(
+      "'swamp behavior reconnect item-1 --id <id>'",
+    ),
+    true,
+  );
+
+  for (const owners of [one, two]) {
+    const v3 = behaviorOrphaned("item-1", owners, false);
+    assertEquals(v3.code, "behavior_orphaned");
+    assertEquals(v3.message.includes("reconnect"), false);
+    assertEquals(
+      v3.message.endsWith(
+        "Run 'swamp data prune' to delete that data and start afresh.",
+      ),
+      true,
+    );
+  }
+  const byId = behaviorOrphaned(one[0].modelId, one, false);
+  assertEquals(
+    byId.message.startsWith(
+      `No behavior definition holds id ${
+        one[0].modelId
+      }, but data for item-1 (command/shell) is recorded under it.`,
+    ),
+    true,
+  );
+  assertEquals(byId.message.includes("reconnect"), false);
 });

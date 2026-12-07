@@ -130,6 +130,8 @@ export function ambiguousBehavior(
 export function behaviorOrphaned(
   idOrName: string,
   owners: readonly { modelType: string; modelId: string; modelName: string }[],
+  // reconnect refuses a v3 datastore, so there only the prune is named
+  reconnectable = true,
 ): SwampError {
   const byId = owners.some((o) => o.modelId === idOrName);
   const name = owners[0]?.modelName ?? idOrName;
@@ -142,10 +144,12 @@ export function behaviorOrphaned(
           `${name} (${owners[0].modelType}) is recorded under it. `
         : `No ${w.noun} definition is named ${idOrName}, but its data is ` +
           `recorded under ${listed}, which no definition holds. `) +
-      `Run 'swamp ${w.noun} reconnect ${name}${
-        owners.length > 1 ? " --id <id>" : ""
-      }' to bind the name to that id, or 'swamp data prune' to delete ` +
-      `that data and start afresh.`
+      (reconnectable
+        ? `Run 'swamp ${w.noun} reconnect ${name}${
+          owners.length > 1 ? " --id <id>" : ""
+        }' to bind the name to that id, or 'swamp data prune' to delete ` +
+          `that data and start afresh.`
+        : `Run 'swamp data prune' to delete that data and start afresh.`)
     ),
     { idOrName, owners: owners.map((o) => ({ ...o })) },
   );

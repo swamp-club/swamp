@@ -97,6 +97,8 @@ export interface DirectExecutionDeps {
   ) => ModelDefinition | undefined | Promise<ModelDefinition | undefined>;
   saveDefinition: (type: ModelType, definition: Definition) => Promise<void>;
   getDefinitionPath: (type: ModelType, id: string) => string;
+  /** false on a v3 datastore, where reconnect refuses */
+  orphansReconnectable?: boolean;
   /** absent where no catalog is at hand; a create then checks nothing */
   findOrphanedOwners?: (
     name: string,
@@ -576,7 +578,14 @@ export async function resolveOrCreateDefinition(
       resolvedType,
     );
     if (orphaned.length > 0) {
-      return { ok: false, error: behaviorOrphaned(definitionName, orphaned) };
+      return {
+        ok: false,
+        error: behaviorOrphaned(
+          definitionName,
+          orphaned,
+          deps.orphansReconnectable,
+        ),
+      };
     }
   }
 

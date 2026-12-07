@@ -124,6 +124,7 @@ export function createModelGetCommand(syntax: CommandSyntax) {
       const ctx = createLibSwampContext({ logger: cliCtx.logger });
       const deps = await createModelGetDeps(repoContext.definitionRepo, {
         recover: repoContext.recoverAutoDefinition,
+        orphansReconnectable: repoContext.commitLog === undefined,
         findOrphanedOwners: orphanedOwnersFinder(
           repoContext.definitionRepo,
           repoContext.catalogStore,

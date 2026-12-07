@@ -961,9 +961,9 @@ that reads only the cache would treat the name as new.
   and type under an id no definition holds (`findOrphanedOwners`); a renamed
   behavior keeps its id and is no orphan. `behavior get` reports the same
   error for a missed name or id. The catalog is local, so this sees only data
-  the checkout has pulled; recovery is the primary path. On v3 the message
-  still names `reconnect`, which refuses there; `swamp data prune` is the way
-  out on that engine.
+  the checkout has pulled; recovery is the primary path. On v3, where
+  `reconnect` refuses, the message names only `swamp data prune`
+  (`orphansReconnectable`).
 - **A first run publishes**: a direct run whose definition did not exist takes
   no behavior lock before it runs. On a v2 synced checkout it takes the
   publish lock afterwards for the definition it created, so the binding and

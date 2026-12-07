@@ -223,6 +223,7 @@ export async function createWorkflowRunDeps(
             saveDefinition: (type, def) => autoDefRepo.save(type, def),
             getDefinitionPath: (type, id) =>
               autoDefRepo.getPath(type, id as DefinitionId),
+            orphansReconnectable: repoContext.commitLog === undefined,
             findOrphanedOwners: orphanedOwnersFinder(
               repoContext.definitionRepo,
               repoContext.catalogStore,

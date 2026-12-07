@@ -104,6 +104,7 @@ export interface ModelGetDeps {
   findOrphanedOwners?: (
     idOrName: string,
   ) => Promise<readonly RecordedDataOwner[]>;
+  orphansReconnectable?: boolean;
 }
 
 export async function createModelGetDeps(
@@ -111,6 +112,7 @@ export async function createModelGetDeps(
   options: {
     recover?: AutoDefinitionRecovery;
     findOrphanedOwners?: ModelGetDeps["findOrphanedOwners"];
+    orphansReconnectable?: boolean;
   } = {},
 ): Promise<ModelGetDeps> {
   await modelRegistry.ensureLoaded();
@@ -149,6 +151,9 @@ export async function createModelGetDeps(
     ...(options.findOrphanedOwners
       ? { findOrphanedOwners: options.findOrphanedOwners }
       : {}),
+    ...(options.orphansReconnectable === undefined
+      ? {}
+      : { orphansReconnectable: options.orphansReconnectable }),
     getModelDef: async (type) => {
       await modelRegistry.ensureTypeLoaded(type);
       return modelRegistry.get(type);
@@ -201,7 +206,11 @@ export async function* modelGet(
         yield {
           kind: "error",
           error: orphaned.length > 0
-            ? behaviorOrphaned(modelIdOrName, orphaned)
+            ? behaviorOrphaned(
+              modelIdOrName,
+              orphaned,
+              deps.orphansReconnectable,
+            )
             : behaviorNotFound(modelIdOrName),
         };
         return;

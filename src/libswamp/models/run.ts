@@ -362,6 +362,7 @@ export interface ModelMethodRunDeps {
   autoDefinitionsDir?: string;
   /** a create of a name whose data has no definition is refused */
   findOrphanedOwners?: DirectExecutionDeps["findOrphanedOwners"];
+  orphansReconnectable?: boolean;
   runTracker?: RunTrackerRepository;
   eventBus?: EventBus;
   workflowRepo?:
@@ -646,6 +647,7 @@ export async function* modelMethodRun(
                       },
                     getDefinitionPath: deps.getDefinitionPath,
                     findOrphanedOwners: deps.findOrphanedOwners,
+                    orphansReconnectable: deps.orphansReconnectable,
                   },
                   typeArg,
                   input.definitionName,
