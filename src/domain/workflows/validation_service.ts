@@ -96,6 +96,7 @@ function constantSpliceOccurrences(
     try {
       value = evaluateConstant(expr.celExpression);
     } catch {
+      unspliced.add(expr.raw);
       continue;
     }
     values.set(expr.raw, value);

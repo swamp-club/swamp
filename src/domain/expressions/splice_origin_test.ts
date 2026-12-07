@@ -213,6 +213,12 @@ Deno.test("spliceOrigin: a delimiter nested in a vouched occurrence is not marke
   assertEquals(map.rangesAt(""), [[nested.length + 1, nested.length + 4]]);
 });
 
+Deno.test("spliceOrigin: literal() output holding a whole expression is data whole, not only at its delimiter", () => {
+  const value = `${T}; echo x`;
+  const origin = spliceOrigin(`literal('${value}')`, ctx({}, {}), value);
+  assertEquals(origin.map.isWholeData, true);
+});
+
 Deno.test("attachBindingProvenance: replaces the namespaces it names and keeps the others", () => {
   const c = ctx({}, { inputs: ProvenanceMap.data() });
   attachBindingProvenance(c, { self: ProvenanceMap.data() });

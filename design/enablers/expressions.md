@@ -1359,8 +1359,12 @@ decides the provenance of what it splices:
   raw text appears in the authored parts of the bindings that expression read.
   Only the delimiter is marked, so the rest of a constant keeps its standing,
   and a result holding no delimiter is authored whole (`delimiterDataMap`).
-- Any other result, such as computed CEL that reads data or an object embedded
-  as JSON, follows the read-set rule. An expression occurrence inside it is
+- Any other result, such as computed CEL that reads data, a `literal()` call
+  whose argument holds a whole expression, or an object embedded as JSON,
+  follows the read-set rule. The `literal()` case keeps such text data whole,
+  so the shell model passes `${{ literal('${{ github.sha }}; echo x') }}` as
+  one quoted value rather than pasting the text after the delimiter into the
+  command line. An expression occurrence inside it is
   authored only if its raw text appears in the authored parts of the bindings
   that expression read. Everything else in the result is data: the text around
   such an occurrence, every other value, and the own keys of every object

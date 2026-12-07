@@ -362,6 +362,24 @@ Deno.test(
 );
 
 Deno.test(
+  "shell data splice: literal() output holding a whole expression is one quoted value, so nothing after it runs",
+  posix,
+  async () => {
+    await withRepo(async (repoDir) => {
+      await saveShell(
+        repoDir,
+        "lit",
+        "printf '[%s]' ${{ literal('${{ github.sha }}; echo INJECTED') }}",
+      );
+      assertEquals(await runDirect(repoDir, "lit", {}), "");
+      const [result] = await shellResults(repoDir);
+      assertEquals(result.command, `printf '[%s]' "\${__SWAMP_IN_0}"`);
+      assertEquals(result.stdout, "[${{ github.sha }}; echo INJECTED]");
+    });
+  },
+);
+
+Deno.test(
   "shell data splice: a run that is nothing but data is refused with the env workaround",
   posix,
   async () => {

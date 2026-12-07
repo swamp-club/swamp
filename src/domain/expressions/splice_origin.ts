@@ -243,14 +243,18 @@ export function spliceOrigin(
     rootMaps.set(root, map);
     if (!map.isAuthored) readsData = true;
   }
-  if (!readsData && !valueHoldsDelimiter(value)) return AUTHORED_ORIGIN;
+  const produced = literalOutputRaws(celExpression);
+  // a whole expression from literal() keeps the whole value data, so the shell
+  // model still passes that text as one quoted value
+  const wholeValue = readsData || produced.size > 0;
+  if (!wholeValue && !valueHoldsDelimiter(value)) return AUTHORED_ORIGIN;
   const authoredRaws = new Set<string>();
   const ctx = context as Record<string, unknown> | undefined;
   for (const [root, map] of rootMaps) {
     authoredRawsIn(ctx?.[root], map, authoredRaws);
   }
-  for (const raw of literalOutputRaws(celExpression)) authoredRaws.delete(raw);
-  if (!readsData) {
+  for (const raw of produced) authoredRaws.delete(raw);
+  if (!wholeValue) {
     const map = delimiterDataMap(value, (raw) => authoredRaws.has(raw));
     return map.isAuthored ? AUTHORED_ORIGIN : { map, authoredRaws };
   }

@@ -3670,6 +3670,18 @@ Deno.test("passes a constant delimiter beside an expression that reads a binding
   );
 });
 
+Deno.test("passes a constant delimiter beside a constant that fails to evaluate in a direct step's globalArgs", async () => {
+  const results = await service.validate(foreignTextWorkflow(
+    StepTask.directExecution("command/shell", "emit-model", "execute", {}, {
+      env: { V: "${{ literal('${{') }}${{ int('x') }}" },
+    }),
+  ));
+  assertEquals(
+    results.filter((r) => !r.passed && r.error?.includes("constant built")),
+    [],
+  );
+});
+
 Deno.test("reports literal() output in a whole-field record of a direct step's globalArgs once", async () => {
   const results = await service.validate(foreignTextWorkflow(
     StepTask.directExecution("command/shell", "emit-model", "execute", {}, {
