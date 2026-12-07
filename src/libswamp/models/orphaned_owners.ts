@@ -25,7 +25,6 @@ import type { UnifiedDataRepository } from "../../domain/data/repositories.ts";
 import type { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts";
 import { recordedOwnerFinder } from "../data/recorded_owner.ts";
 
-/** owners the catalog records for a behavior name or id */
 export type RecordedOwnersLookup = (
   idOrName: string,
 ) => Promise<readonly RecordedDataOwner[]>;

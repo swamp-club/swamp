@@ -37,7 +37,6 @@ import type { LibSwampContext } from "../context.ts";
 import { isSwampError, type SwampError, validationFailed } from "../errors.ts";
 
 export interface ModelReconnectDeps {
-  /** the definition the name resolves to now, if any */
   lookupDefinition: (
     name: string,
   ) => Promise<{ definition: Definition; type: ModelType } | null>;
@@ -51,7 +50,6 @@ export interface ModelReconnectDeps {
   countData: (type: ModelType, id: DefinitionId) => Promise<number>;
   typeVersion: (type: ModelType) => Promise<string | undefined>;
   saveDefinition: (type: ModelType, definition: Definition) => Promise<void>;
-  /** removes the current binding's file when the save would not overwrite it */
   deleteDefinition: (
     type: ModelType,
     id: DefinitionId,

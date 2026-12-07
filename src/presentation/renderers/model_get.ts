@@ -265,7 +265,7 @@ class LogModelGetRenderer implements Renderer<ModelGetEvent> {
   }
 }
 
-// only the newer code is carried: a not-found keeps the envelope it always had
+// only behavior_orphaned carries its code: the not-found envelope stays codeless
 function getError(error: SwampError): UserError {
   return carryModelWording(
     error,

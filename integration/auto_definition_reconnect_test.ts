@@ -17,10 +17,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-// a v2 datastore that syncs a cache: a checkout whose cache lacks a name's
-// binding must find the datastore's, refuse to orphan recorded data, and a
-// reconnect must survive every later sync
-
 import "../src/domain/models/models.ts";
 import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
@@ -135,7 +131,6 @@ function result(name: string): Data {
   });
 }
 
-/** a run: the binding and one data version, published under the lock */
 async function runOnce(
   ctx: Opened,
   definition: Definition,
@@ -235,7 +230,7 @@ Deno.test("auto-definition reconnect: a pushed shadow is repaired, and every lat
       await initRepo(b, typeName);
       const real = Definition.create({ name: "item-1", type: TYPE.normalized });
       await open(a, (ctx) => runOnce(ctx, real));
-      // what an earlier swamp did on a cache that lacked the binding
+      // a shadow: a second id bound to the name by a checkout that lacked the binding
       const shadow = Definition.create({
         name: "item-1",
         type: TYPE.normalized,

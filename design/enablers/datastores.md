@@ -950,7 +950,9 @@ that reads only the cache would treat the name as new.
   `auto-definitions/<type>/<name>.yaml` through the extension's `hydrateFile`
   (when the type is known, the name is filename-safe and the extension
   implements it), otherwise pulls `auto-definitions` with `subdirs`, then
-  looks again (`findDefinitionByIdOrNameRecovering`). `behavior run`'s
+  looks again (`findDefinitionByIdOrNameRecovering`). The fetch reads only the
+  requested type's directory, so a name the datastore holds under another
+  type is still created anew, as it was on a cache miss before. `behavior run`'s
   pre-lookup, workflow steps that create a definition and `behavior get` (by
   name and by id) use it. A v3 copy catches up instead, and a filesystem
   datastore's files are shared, so neither has the hook.
@@ -959,7 +961,9 @@ that reads only the cache would treat the name as new.
   and type under an id no definition holds (`findOrphanedOwners`); a renamed
   behavior keeps its id and is no orphan. `behavior get` reports the same
   error for a missed name or id. The catalog is local, so this sees only data
-  the checkout has pulled; recovery is the primary path.
+  the checkout has pulled; recovery is the primary path. On v3 the message
+  still names `reconnect`, which refuses there; `swamp data prune` is the way
+  out on that engine.
 - **A first run publishes**: a direct run whose definition did not exist takes
   no behavior lock before it runs. On a v2 synced checkout it takes the
   publish lock afterwards for the definition it created, so the binding and

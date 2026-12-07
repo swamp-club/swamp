@@ -140,6 +140,8 @@ export function createModelReconnectCommand(syntax: CommandSyntax) {
         datastoreConfig.cachePath
       ) {
         const namespace = datastoreConfig.namespace;
+        cliCtx.logger
+          .debug`Pulling ${datastoreConfig.type} so the catalog knows every checkout's data`;
         const pulled = await runBoundedSync(
           datastoreConfig.type,
           "pull",
@@ -182,10 +184,10 @@ export function createModelReconnectCommand(syntax: CommandSyntax) {
       const { plan } = planned;
 
       let write = options.yes === true;
-      let planShown = false;
+      let shownPlan: typeof plan | undefined;
       if (!write && !plan.alreadyConnected && cliCtx.outputMode === "log") {
         logReconnectPlan(plan, syntax.surface);
-        planShown = true;
+        shownPlan = plan;
         write = await promptConfirmation(
           `Bind ${name} to ${plan.target.id}?`,
         );
@@ -198,7 +200,7 @@ export function createModelReconnectCommand(syntax: CommandSyntax) {
       const renderer = createModelReconnectRenderer(
         cliCtx.outputMode,
         syntax.surface,
-        planShown,
+        shownPlan,
       );
       if (!write || plan.alreadyConnected) {
         await consumeStream(

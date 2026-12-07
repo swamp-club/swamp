@@ -142,8 +142,10 @@ export function behaviorOrphaned(
           `${name} (${owners[0].modelType}) is recorded under it. `
         : `No ${w.noun} definition is named ${idOrName}, but its data is ` +
           `recorded under ${listed}, which no definition holds. `) +
-      `Run 'swamp ${w.noun} reconnect ${name}' to bind the name to that ` +
-      `run, or delete that data to start afresh.`
+      `Run 'swamp ${w.noun} reconnect ${name}${
+        owners.length > 1 ? " --id <id>" : ""
+      }' to bind the name to that id, or 'swamp data prune' to delete ` +
+      `that data and start afresh.`
     ),
     { idOrName, owners: owners.map((o) => ({ ...o })) },
   );

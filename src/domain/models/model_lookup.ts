@@ -177,7 +177,6 @@ export type AutoDefinitionRecovery = (
   target: { type?: ModelType; name?: string },
 ) => Promise<boolean>;
 
-/** a miss asks the datastore once, then looks again */
 export async function findDefinitionByIdOrNameRecovering(
   definitionRepo: DefinitionRepository,
   idOrName: string,

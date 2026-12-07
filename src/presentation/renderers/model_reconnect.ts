@@ -39,7 +39,6 @@ function reconnectError(error: SwampError): UserError {
   return carryModelWording(error, new UserError(error.message, error.code));
 }
 
-/** the plan as log lines, shown before the prompt and with the result */
 export function logReconnectPlan(
   plan: ModelReconnectPlan,
   surface: CommandSurface,
@@ -55,7 +54,7 @@ export function logReconnectPlan(
       count: plan.current.dataCount,
     });
   } else {
-    logger.info("  bound now to no definition");
+    logger.info("  not bound to any definition");
   }
   logger.info("  bind to {id}, which holds {count} data version(s)", {
     id: plan.target.id,
@@ -66,7 +65,7 @@ export function logReconnectPlan(
 class LogModelReconnectRenderer implements Renderer<ModelReconnectEvent> {
   constructor(
     private readonly surface: CommandSurface,
-    private readonly planShown: boolean,
+    private readonly shownPlan: ModelReconnectPlan | undefined,
   ) {}
 
   handlers(): EventHandlers<ModelReconnectEvent> {
@@ -81,7 +80,15 @@ class LogModelReconnectRenderer implements Renderer<ModelReconnectEvent> {
           });
           return;
         }
-        if (!this.planShown) logReconnectPlan(data, this.surface);
+        // planned again under the lock: a binding moved since the preview
+        // is shown again
+        if (
+          this.shownPlan === undefined ||
+          this.shownPlan.target.id !== data.target.id ||
+          this.shownPlan.current?.id !== data.current?.id
+        ) {
+          logReconnectPlan(data, this.surface);
+        }
         if (!data.written) {
           logger.info("Nothing written; run again with --yes to reconnect");
           return;
@@ -120,13 +127,13 @@ class JsonModelReconnectRenderer implements Renderer<ModelReconnectEvent> {
 export function createModelReconnectRenderer(
   mode: OutputMode,
   surface: CommandSurface = DEFAULT_COMMAND_SURFACE,
-  planShown = false,
+  shownPlan?: ModelReconnectPlan,
 ): Renderer<ModelReconnectEvent> {
   switch (mode) {
     case "json":
       return new JsonModelReconnectRenderer();
     case "log":
-      return new LogModelReconnectRenderer(surface, planShown);
+      return new LogModelReconnectRenderer(surface, shownPlan);
   }
 }
 
