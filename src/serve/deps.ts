@@ -54,6 +54,7 @@ import { buildEnvContext } from "../domain/expressions/model_resolver.ts";
 import { CelEvaluator } from "../infrastructure/cel/cel_evaluator.ts";
 import { ModelType } from "../domain/models/model_type.ts";
 import { resolveOrCreateDefinition } from "../libswamp/models/direct_execution.ts";
+import { orphanedOwnersFinder } from "../libswamp/models/orphaned_owners.ts";
 import { YamlDefinitionRepository } from "../infrastructure/persistence/yaml_definition_repository.ts";
 import type { DefinitionId } from "../domain/definitions/definition.ts";
 import {
@@ -222,6 +223,11 @@ export async function createWorkflowRunDeps(
             saveDefinition: (type, def) => autoDefRepo.save(type, def),
             getDefinitionPath: (type, id) =>
               autoDefRepo.getPath(type, id as DefinitionId),
+            findOrphanedOwners: orphanedOwnersFinder(
+              repoContext.definitionRepo,
+              repoContext.catalogStore,
+              repoContext.unifiedDataRepo,
+            ),
           },
           typeArg,
           defName,

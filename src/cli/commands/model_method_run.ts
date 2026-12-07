@@ -57,7 +57,12 @@ import { messageFor } from "../../domain/behavior_wording.ts";
 import { runCommandInRootUnit } from "../command_root_unit.ts";
 import { holdFromOutcome } from "../committed_output.ts";
 import { CommitUnreachableError } from "../../domain/datastore_v3/commit_log_unit_of_work.ts";
-import { findDefinitionByIdOrName } from "../../domain/models/model_lookup.ts";
+import {
+  findDefinitionByIdOrName,
+  findDefinitionByIdOrNameRecovering,
+} from "../../domain/models/model_lookup.ts";
+import { resolveDirectExecutionType } from "../direct_type_resolver.ts";
+import { orphanedOwnersFinder } from "../../libswamp/models/orphaned_owners.ts";
 import { resolveModelType } from "../../domain/extensions/extension_auto_resolver.ts";
 import { getAutoResolver } from "../auto_resolver_context.ts";
 import { DefaultMethodExecutionService } from "../../domain/models/method_execution_service.ts";
@@ -249,6 +254,7 @@ Errors follow the --json envelope and exit codes in 'swamp --help'. Error codes 
     datastore_v3_writer_busy Another process is writing the v3 datastore (exit 75)
     model_not_found          No ${syntax.surface} matches the given name
     unknown_model_type       The @type prefix does not match any installed type
+    behavior_orphaned        The @type run would create a definition for a name whose data is recorded under an id no definition holds (see 'swamp ${syntax.surface} reconnect')
     unknown_method           The ${syntax.surface} does not define the requested method
     evaluation_not_checked   In team mode, this checkout could not confirm the last evaluation to replay (--last-evaluated)
     no_evaluated_definition  No evaluated definition exists (use --last-evaluated)
@@ -486,6 +492,10 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
             reportRegistry.ensureLoaded(),
           ]);
 
+          // a v2 synced checkout publishes the definition a run creates, which
+          // no lock covered, so another checkout finds it under the same id
+          let createsUnlocked = false;
+          let created: { modelType: string; modelId: string } | undefined;
           const deps: ModelMethodRunDeps = {
             repoDir,
             lookupDefinition: (idOrName) =>
@@ -578,6 +588,12 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
                   repoContext.markDirty,
                 );
                 await autoDefRepo.save(type, definition);
+                if (createsUnlocked) {
+                  created = {
+                    modelType: type.normalized,
+                    modelId: definition.id,
+                  };
+                }
               }
               : undefined,
             getDefinitionPath: isDirectExecution
@@ -591,6 +607,13 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
               : undefined,
             autoDefinitionsDir: isDirectExecution
               ? repoContext.autoDefinitionsDir
+              : undefined,
+            findOrphanedOwners: isDirectExecution
+              ? orphanedOwnersFinder(
+                repoContext.definitionRepo,
+                repoContext.catalogStore,
+                repoContext.unifiedDataRepo,
+              )
               : undefined,
             runTracker,
             workflowRepo: repoContext.workflowRepo,
@@ -629,6 +652,21 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
               modelIdOrName,
             );
           }
+          // a v2 cache that lacks the definition fetches it before the run
+          // would create one under a new id
+          if (!preResult && repoContext.recoverAutoDefinition) {
+            const directType = typeArg === undefined
+              ? undefined
+              : (await resolveDirectExecutionType(typeArg))?.modelDef.type;
+            preResult = await findDefinitionByIdOrNameRecovering(
+              repoContext.definitionRepo,
+              modelIdOrName,
+              repoContext.recoverAutoDefinition,
+              directType,
+            );
+          }
+          createsUnlocked = !preResult &&
+            repoContext.recoverAutoDefinition !== undefined;
           let modelLocks: ModelLockResult | undefined;
           // the definition the lock was taken for, which the run must execute
           let lockedDefinitionId: string | undefined;
@@ -865,16 +903,18 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
                     );
                   }
                 }
-                : publishTo
+                : publishTo || createsUnlocked
                 ? async () => {
-                  if (written.length === 0) return;
+                  const target = publishTo ?? created;
+                  if (target === undefined) return;
+                  if (written.length === 0 && target !== created) return;
                   try {
                     // never waits on a writer: when another run holds the lock,
                     // the next run that takes it on this host publishes what
                     // this one wrote.
                     const publishLocks = await acquirePublishLocksOrDefer(
                       datastoreConfig,
-                      publishTo,
+                      target,
                       written,
                       repoDir,
                       syncService,
@@ -885,10 +925,10 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
                       publishLogger.info(
                         "Behavior {model} is locked by another run, so this run's data will be published by the next run that locks it on this host",
                         {
-                          model: `${publishTo.modelType}/${publishTo.modelId}`,
+                          model: `${target.modelType}/${target.modelId}`,
                         },
                       );
-                      leaveUnpublished(publishTo, "deferred");
+                      leaveUnpublished(target, "deferred");
                       return;
                     }
                     try {
@@ -916,7 +956,7 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
                           versions: error.versions.map((v) =>
                             `${v.dataName} version ${v.version}`
                           ).join(", "),
-                          model: `${publishTo.modelType}/${publishTo.modelId}`,
+                          model: `${target.modelType}/${target.modelId}`,
                         },
                       );
                       for (const version of error.versions) {
@@ -942,7 +982,7 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
                             : String(cause),
                         },
                       );
-                      leaveUnpublished(publishTo, "unauthorized");
+                      leaveUnpublished(target, "unauthorized");
                       return;
                     }
                     const failure = publishFailed(cause);

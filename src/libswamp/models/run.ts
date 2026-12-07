@@ -161,7 +161,10 @@ import {
   withGeneratorSpan,
   withGeneratorTraceContext,
 } from "../../infrastructure/tracing/mod.ts";
-import { resolveOrCreateDefinition } from "./direct_execution.ts";
+import {
+  type DirectExecutionDeps,
+  resolveOrCreateDefinition,
+} from "./direct_execution.ts";
 import { autoGc, type AutoGcLifecycleDeps } from "../data/gc.ts";
 import { DefaultDataLifecycleService } from "../../domain/data/data_lifecycle_service.ts";
 import { ActiveRun } from "../../domain/models/active_run.ts";
@@ -357,6 +360,8 @@ export interface ModelMethodRunDeps {
   ) => Promise<void>;
   getDefinitionPath?: (type: ModelType, id: string) => string;
   autoDefinitionsDir?: string;
+  /** a create of a name whose data has no definition is refused */
+  findOrphanedOwners?: DirectExecutionDeps["findOrphanedOwners"];
   runTracker?: RunTrackerRepository;
   eventBus?: EventBus;
   workflowRepo?:
@@ -640,6 +645,7 @@ export async function* modelMethodRun(
                         await save(type, definition);
                       },
                     getDefinitionPath: deps.getDefinitionPath,
+                    findOrphanedOwners: deps.findOrphanedOwners,
                   },
                   typeArg,
                   input.definitionName,

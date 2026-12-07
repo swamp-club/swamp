@@ -127,6 +127,28 @@ export function ambiguousBehavior(
   );
 }
 
+export function behaviorOrphaned(
+  idOrName: string,
+  owners: readonly { modelType: string; modelId: string; modelName: string }[],
+): SwampError {
+  const byId = owners.some((o) => o.modelId === idOrName);
+  const name = owners[0]?.modelName ?? idOrName;
+  const listed = owners.map((o) => `${o.modelId} (${o.modelType})`).join(", ");
+  return wordedSwampError(
+    "behavior_orphaned",
+    wordedText((w) =>
+      (byId
+        ? `No ${w.noun} definition holds id ${idOrName}, but data for ` +
+          `${name} (${owners[0].modelType}) is recorded under it. `
+        : `No ${w.noun} definition is named ${idOrName}, but its data is ` +
+          `recorded under ${listed}, which no definition holds. `) +
+      `Run 'swamp ${w.noun} reconnect ${name}' to bind the name to that ` +
+      `run, or delete that data to start afresh.`
+    ),
+    { idOrName, owners: owners.map((o) => ({ ...o })) },
+  );
+}
+
 export function behaviorTypeNotFound(type: string): SwampError {
   return wordedSwampError(
     "not_found",

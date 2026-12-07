@@ -37,6 +37,13 @@ requiring a hand-authored definition file.
 - Findable by name for `behavior get`, `behavior run`, workflows
 - `swamp behavior get` shows `Auto-created: yes` for these definitions
 - Synced via datastores when configured (shared across team)
+- On a datastore that syncs a local cache (S3, GCS, Azure), a run or `get` that
+  finds no local definition fetches it from the datastore before creating one,
+  and a first run pushes the definition it creates
+- A run refuses to create a definition (`behavior_orphaned`) when data for the
+  name is recorded under an id no definition holds;
+  `swamp behavior reconnect
+  <name>` binds the name back to that id
 
 ## Input Routing
 

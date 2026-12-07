@@ -24,6 +24,7 @@ import { z } from "zod";
 import {
   findDefinitionByIdGlobal,
   findDefinitionByIdOrName,
+  findDefinitionByIdOrNameRecovering,
   findDefinitionOfTypeByIdOrName,
   findDefinitionsByIdGlobal,
   isPartialId,
@@ -800,5 +801,92 @@ Deno.test("findDefinitionOfTypeByIdOrName: finds only definitions of the given t
       await findDefinitionOfTypeByIdOrName(repo, serverToken, definition.id),
       null,
     );
+  });
+});
+
+Deno.test("findDefinitionByIdOrNameRecovering: a miss asks the datastore once and finds what it brought", async () => {
+  await withTempDir(async (dir) => {
+    const autoDir = join(dir, "auto-definitions");
+    const repo = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      join(dir, "models"),
+      autoDir,
+    );
+    const remote = new YamlDefinitionRepository(dir, undefined, autoDir, false);
+    const type = ModelType.create("command/shell");
+    const definition = Definition.create({
+      name: "item-1",
+      type: type.normalized,
+    });
+    const asked: Array<{ type?: string; name?: string }> = [];
+
+    const found = await findDefinitionByIdOrNameRecovering(
+      repo,
+      "item-1",
+      async (target) => {
+        asked.push({ type: target.type?.normalized, name: target.name });
+        await remote.save(type, definition);
+        return true;
+      },
+      type,
+    );
+
+    assertEquals(found?.definition.id, definition.id);
+    assertEquals(asked, [{ type: "command/shell", name: "item-1" }]);
+  });
+});
+
+Deno.test("findDefinitionByIdOrNameRecovering: an id is asked about without a name", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      join(dir, "models"),
+      join(dir, "auto-definitions"),
+    );
+    const asked: Array<{ type?: ModelType; name?: string }> = [];
+    const found = await findDefinitionByIdOrNameRecovering(
+      repo,
+      "46407732-d828-4573-a35b-d95c86faa7ef",
+      (target) => {
+        asked.push(target);
+        return Promise.resolve(false);
+      },
+    );
+    assertEquals(found, null);
+    assertEquals(asked, [{ type: undefined }]);
+  });
+});
+
+Deno.test("findDefinitionByIdOrNameRecovering: a hit or no recovery never asks the datastore", async () => {
+  await withTempDir(async (dir) => {
+    const autoDir = join(dir, "auto-definitions");
+    const repo = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      join(dir, "models"),
+      autoDir,
+    );
+    const type = ModelType.create("command/shell");
+    await new YamlDefinitionRepository(dir, undefined, autoDir, false).save(
+      type,
+      Definition.create({ name: "here", type: type.normalized }),
+    );
+    let asked = false;
+    const recover = () => {
+      asked = true;
+      return Promise.resolve(true);
+    };
+    assertEquals(
+      (await findDefinitionByIdOrNameRecovering(repo, "here", recover))
+        ?.definition.name,
+      "here",
+    );
+    assertEquals(
+      await findDefinitionByIdOrNameRecovering(repo, "absent", undefined),
+      null,
+    );
+    assertEquals(asked, false);
   });
 });

@@ -642,3 +642,36 @@ Deno.test("modelGet: a schema that throws while it is judged leaves the definiti
   assert(JSON.stringify(logged).includes("stored"));
   assert(!JSON.stringify(logged).includes("hunter2"));
 });
+
+Deno.test("modelGet: a miss whose name or id still holds data reports it orphaned", async () => {
+  const deps: ModelGetDeps = {
+    ...makeDeps({ lookupResult: null }),
+    findOrphanedOwners: (idOrName) =>
+      Promise.resolve(
+        idOrName === "item-1"
+          ? [{
+            modelType: "command/shell",
+            modelId: "46407732-d828-4573-a35b-d95c86faa7ef",
+            modelName: "item-1",
+          }]
+          : [],
+      ),
+  };
+
+  const events = await collect(
+    modelGet(createLibSwampContext(), deps, "item-1"),
+  );
+  const error = events.find((e) => e.kind === "error");
+  assert(error?.kind === "error");
+  assertEquals(error.error.code, "behavior_orphaned");
+  assert(
+    error.error.message.includes("46407732-d828-4573-a35b-d95c86faa7ef"),
+  );
+
+  const absent = await collect(
+    modelGet(createLibSwampContext(), deps, "never-ran"),
+  );
+  const notFound = absent.find((e) => e.kind === "error");
+  assert(notFound?.kind === "error");
+  assertEquals(notFound.error.code, "not_found");
+});

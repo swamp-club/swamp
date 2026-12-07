@@ -169,6 +169,28 @@ export async function findDefinitionByIdOrName(
   return findDefinitionByIdGlobal(definitionRepo, idOrName);
 }
 
+/**
+ * fetches a missing auto-definition from the datastore into the local copy;
+ * resolves true when the copy changed, so a second lookup can find it
+ */
+export type AutoDefinitionRecovery = (
+  target: { type?: ModelType; name?: string },
+) => Promise<boolean>;
+
+/** a miss asks the datastore once, then looks again */
+export async function findDefinitionByIdOrNameRecovering(
+  definitionRepo: DefinitionRepository,
+  idOrName: string,
+  recover: AutoDefinitionRecovery | undefined,
+  type?: ModelType,
+): Promise<DefinitionLookupResult | null> {
+  const found = await findDefinitionByIdOrName(definitionRepo, idOrName);
+  if (found || !recover) return found;
+  const target = isUuid(idOrName) ? { type } : { type, name: idOrName };
+  if (!(await recover(target))) return null;
+  return await findDefinitionByIdOrName(definitionRepo, idOrName);
+}
+
 export async function findDefinitionOfTypeByIdOrName(
   definitionRepo: DefinitionRepository,
   type: ModelType,

@@ -28,6 +28,7 @@ import {
 } from "./command_syntax.ts";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
+import { orphanedOwnersFinder } from "../../libswamp/models/orphaned_owners.ts";
 import {
   createModelGetDeps,
   modelGet,
@@ -121,7 +122,14 @@ export function createModelGetCommand(syntax: CommandSyntax) {
       });
 
       const ctx = createLibSwampContext({ logger: cliCtx.logger });
-      const deps = await createModelGetDeps(repoContext.definitionRepo);
+      const deps = await createModelGetDeps(repoContext.definitionRepo, {
+        recover: repoContext.recoverAutoDefinition,
+        findOrphanedOwners: orphanedOwnersFinder(
+          repoContext.definitionRepo,
+          repoContext.catalogStore,
+          repoContext.unifiedDataRepo,
+        ),
+      });
 
       const renderer = createModelGetRenderer(
         cliCtx.outputMode,

@@ -794,6 +794,7 @@ const PINNED_CLI_ROOT_UNIT_COMMANDS: readonly string[] = [
   "src/cli/commands/model_edit.ts: createModelEditCommand",
   "src/cli/commands/model_evaluate.ts: createModelEvaluateCommand (x2)",
   "src/cli/commands/model_method_run.ts: createModelMethodRunCommand",
+  "src/cli/commands/model_reconnect.ts: createModelReconnectCommand",
   "src/cli/commands/model_validate.ts: createModelValidateCommand",
   "src/cli/commands/run_gc.ts: runGcCommand",
   "src/cli/commands/vault_create.ts: vaultCreateCommand",

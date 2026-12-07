@@ -27,17 +27,19 @@ import type { ModelDefinition } from "../../domain/models/model.ts";
 import { modelRegistry } from "../../domain/models/model.ts";
 import type { ModelType } from "../../domain/models/model_type.ts";
 import {
+  type AutoDefinitionRecovery,
   type DefinitionLookupResult,
   findDefinitionByIdGlobal,
-  findDefinitionByIdOrName,
+  findDefinitionByIdOrNameRecovering,
 } from "../../domain/models/model_lookup.ts";
+import type { RecordedDataOwner } from "../../domain/data/data_query_service.ts";
 import { redactSensitiveValues } from "../../domain/models/sensitive_field_extractor.ts";
 import { PromotionItem } from "../../domain/promotion/promotion_item.ts";
 import { refusedSensitivePaths } from "../../domain/promotion/vault_reference_rule.ts";
 import type { YamlDefinitionRepository } from "../../infrastructure/persistence/yaml_definition_repository.ts";
 import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
-import { behaviorNotFound } from "../errors.ts";
+import { behaviorNotFound, behaviorOrphaned } from "../errors.ts";
 import { type LookupOptions, selectLookup } from "../lookup_by_id.ts";
 import type { MethodDescribeData } from "../types/schema_helpers.ts";
 import { modelTypeDetail } from "./type_detail.ts";
@@ -98,10 +100,18 @@ export interface ModelGetDeps {
   getModelDef: (
     type: ModelType,
   ) => ModelDefinition | undefined | Promise<ModelDefinition | undefined>;
+  /** a miss names the data still recorded under the name or id */
+  findOrphanedOwners?: (
+    idOrName: string,
+  ) => Promise<readonly RecordedDataOwner[]>;
 }
 
 export async function createModelGetDeps(
   definitionRepo: YamlDefinitionRepository,
+  options: {
+    recover?: AutoDefinitionRecovery;
+    findOrphanedOwners?: ModelGetDeps["findOrphanedOwners"];
+  } = {},
 ): Promise<ModelGetDeps> {
   await modelRegistry.ensureLoaded();
   const withAutoCreated = async (
@@ -116,11 +126,29 @@ export async function createModelGetDeps(
   };
   return {
     lookupDefinition: async (idOrName) =>
-      withAutoCreated(await findDefinitionByIdOrName(definitionRepo, idOrName)),
-    lookupDefinitionById: async (id, expectedName) =>
       withAutoCreated(
-        await findDefinitionByIdGlobal(definitionRepo, id, expectedName),
+        await findDefinitionByIdOrNameRecovering(
+          definitionRepo,
+          idOrName,
+          options.recover,
+        ),
       ),
+    lookupDefinitionById: async (id, expectedName) => {
+      const found = await findDefinitionByIdGlobal(
+        definitionRepo,
+        id,
+        expectedName,
+      );
+      if (found || !options.recover || !(await options.recover({}))) {
+        return withAutoCreated(found);
+      }
+      return withAutoCreated(
+        await findDefinitionByIdGlobal(definitionRepo, id, expectedName),
+      );
+    },
+    ...(options.findOrphanedOwners
+      ? { findOrphanedOwners: options.findOrphanedOwners }
+      : {}),
     getModelDef: async (type) => {
       await modelRegistry.ensureTypeLoaded(type);
       return modelRegistry.get(type);
@@ -169,7 +197,13 @@ export async function* modelGet(
       );
       const result = await lookup(modelIdOrName);
       if (!result) {
-        yield { kind: "error", error: behaviorNotFound(modelIdOrName) };
+        const orphaned = await deps.findOrphanedOwners?.(modelIdOrName) ?? [];
+        yield {
+          kind: "error",
+          error: orphaned.length > 0
+            ? behaviorOrphaned(modelIdOrName, orphaned)
+            : behaviorNotFound(modelIdOrName),
+        };
         return;
       }
 

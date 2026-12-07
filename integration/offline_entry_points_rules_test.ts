@@ -70,6 +70,8 @@ const SINK: readonly string[] = [
   "model_cancel.ts",
   "model_create.ts",
   "model_evaluate.ts",
+  // v2 only: a v3 datastore is refused before it is opened
+  "model_reconnect.ts",
   "model_validate.ts",
   "run.ts",
   "run_gc.ts",
