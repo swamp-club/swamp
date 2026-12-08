@@ -90,3 +90,59 @@ export function shouldRefetchRuns(
     row.status === "suspended" && active.has(row.runId)
   );
 }
+
+/** What a page's approvals listing was last refetched for. */
+export interface ApprovalsTrigger {
+  /** The suspended runs in the page's run search, sorted and joined. */
+  suspended: string;
+  /** Runs the listing showed while serve was driving them. */
+  driven: ReadonlySet<string>;
+  /** Runs serve was driving. */
+  active: ReadonlySet<string>;
+  /** The run search's run ids when it hit its limit, else null. */
+  capped: ReadonlySet<string> | null;
+  /** The suspended runs in the page's run search. */
+  suspendedIds: ReadonlySet<string>;
+}
+
+export function approvalsTriggerOf(
+  rows: readonly { runId: string; status: string }[],
+  activeRuns: readonly ActiveRunRef[] | undefined,
+  listedRunIds: readonly string[],
+  rowsCapped = false,
+): ApprovalsTrigger {
+  const active = activeRunIds(activeRuns);
+  const suspendedIds = rows.filter((row) => row.status === "suspended")
+    .map((row) => row.runId);
+  return {
+    suspended: [...suspendedIds].sort().join(","),
+    driven: new Set(listedRunIds.filter((id) => active.has(id))),
+    active,
+    capped: rowsCapped ? new Set(rows.map((row) => row.runId)) : null,
+    suspendedIds: new Set(suspendedIds),
+  };
+}
+
+/**
+ * Whether the approvals listing needs reading again: a run suspended or
+ * left suspension in the page's run search, or a run it lists started being
+ * driven, as one resumed elsewhere does. A run start or stop that touches
+ * no gate costs no listing. A run that stops while the rows show it
+ * suspended may have reached a later gate between two samples, and a capped
+ * search cannot show an older run that stops at a gate, so both need it.
+ */
+export function approvalsRefetchNeeded(
+  previous: ApprovalsTrigger,
+  next: ApprovalsTrigger,
+): boolean {
+  if (previous.suspended !== next.suspended) return true;
+  for (const id of next.driven) {
+    if (!previous.driven.has(id)) return true;
+  }
+  for (const id of previous.active) {
+    if (next.active.has(id)) continue;
+    if (next.suspendedIds.has(id)) return true;
+    if (next.capped && !next.capped.has(id)) return true;
+  }
+  return false;
+}

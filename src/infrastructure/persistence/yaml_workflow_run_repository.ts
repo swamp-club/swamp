@@ -53,7 +53,11 @@ import {
   UnreadableRunRecordError,
 } from "../../domain/workflows/unreadable_run_record.ts";
 import { cleanupEmptyParentDirs } from "./directory_cleanup.ts";
-import { RunIndexCache, type RunIndexStamp } from "./run_index_cache.ts";
+import {
+  type FollowedRunIndex,
+  RunIndexCache,
+  type RunIndexStamp,
+} from "./run_index_cache.ts";
 import { SharedIndexRead } from "./shared_index_read.ts";
 import {
   type LineCorrection,
@@ -125,7 +129,10 @@ import {
   parseWorkflowRunSummary,
   type WorkflowRunSummary,
 } from "../../domain/workflows/workflow_run_summary.ts";
-import { RunIndexSnapshot } from "../../domain/workflows/run_index_snapshot.ts";
+import {
+  type RunIndexChange,
+  RunIndexSnapshot,
+} from "../../domain/workflows/run_index_snapshot.ts";
 import type { EventBus } from "../../domain/events/event_bus.ts";
 import { isUuid } from "../../domain/models/model_lookup.ts";
 import {
@@ -253,6 +260,32 @@ function withTimedIndexQueue<T>(
  */
 type OpenFile = <T>(open: () => Promise<T>) => Promise<T>;
 
+const SUSPENDED_STATUS = "suspended";
+
+function isSuspendedOnly(statuses: ReadonlySet<string>): boolean {
+  return statuses.size === 1 && statuses.has(SUSPENDED_STATUS);
+}
+
+/**
+ * after swamp's own writes the snapshot holds what a whole read of the index
+ * would, so a run left out of it is left out of a whole read too
+ */
+function suspendedIdsOf(
+  snapshot: RunIndexSnapshot,
+  sinceMs: number | undefined,
+): string[] {
+  const ids: string[] = [];
+  for (const run of snapshot.runs) {
+    if (run.summary.status !== SUSPENDED_STATUS) continue;
+    if (
+      sinceMs !== undefined &&
+      (run.startMs === undefined || run.startMs < sinceMs)
+    ) continue;
+    ids.push(run.summary.id);
+  }
+  return ids;
+}
+
 const openDirectly: OpenFile = (open) => open();
 
 const openUnderSearchPermit: OpenFile = (open) =>
@@ -319,7 +352,14 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
     this.baseDir = baseDir ?? swampPath(repoDir, SWAMP_SUBDIRS.workflowRuns);
     this.now = runIndexClock ?? Date.now;
     this.runIndexCache = new RunIndexCache({
-      stamp: (workflowId) => this.stampRunIndex(workflowId as WorkflowId),
+      stamp: (workflowId, signal) =>
+        withScanPermit(
+          "search",
+          () => this.stampRunIndex(workflowId as WorkflowId),
+          signal,
+        ),
+      follow: (workflowId, from, signal) =>
+        this.followRunIndex(workflowId as WorkflowId, from, signal),
       now: runIndexClock,
     });
     this.suspendedRunCache = new SuspendedRunCache({
@@ -1041,6 +1081,12 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
     open: OpenFile,
     signal?: AbortSignal,
   ): Promise<string[]> {
+    if (isSuspendedOnly(statusSet)) {
+      return suspendedIdsOf(
+        await this.runIndexSnapshot(workflowId, signal),
+        sinceMs,
+      );
+    }
     const runsDir = this.getRunsDir(workflowId);
     const indexDir = this.getLocalIndexDir(workflowId);
     const index = await this.getValidatedIndex(
@@ -2017,14 +2063,59 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
     return await this.runIndexCache.get(workflowId, async (sharedSignal) => {
       const runsDir = this.getRunsDir(workflowId);
       const indexDir = this.getLocalIndexDir(workflowId);
-      const index = await this.validateIndex(runsDir, indexDir, sharedSignal);
+      const index = await this.validateIndex(
+        runsDir,
+        indexDir,
+        sharedSignal,
+        (opened) => withScanPermit("search", opened, sharedSignal),
+      );
       await this.warnLeftOut(runsDir);
       if (!index) return { snapshot: RunIndexSnapshot.of([]), fromIndex: true };
       return {
         snapshot: RunIndexSnapshot.of(indexToSummaries(index.entries)),
         fromIndex: index.inStep,
+        ...(index.position ? { position: index.position } : {}),
       };
     }, signal);
+  }
+
+  /**
+   * kept only when it lists exactly the run records by name, the check a whole
+   * read makes before its snapshot is kept; follows only appends, as every
+   * other writer replaces the index by rename and the tail reader then refuses
+   */
+  private async followRunIndex(
+    workflowId: WorkflowId,
+    from: FollowedRunIndex,
+    signal: AbortSignal,
+  ): Promise<FollowedRunIndex | null> {
+    const records = await withScanPermit(
+      "search",
+      () => listDirEntries(this.getRunsDir(workflowId)),
+      signal,
+    );
+    const tail = await withScanPermit(
+      "search",
+      () => readRunIndexTail(this.getLocalIndexDir(workflowId), from.position),
+      signal,
+    );
+    signal.throwIfAborted();
+    if (!tail) return null;
+    const changes = tail.lines.map((line): RunIndexChange =>
+      "removed" in line
+        ? { removed: line.id }
+        : { summary: indexToSummaries({ [line.id]: line.entry })[0] }
+    );
+    const snapshot = from.snapshot.applying(changes);
+    const listed = new Set(snapshot.runs.map((run) => run.summary.id));
+    let count = 0;
+    for (const entry of records) {
+      if (!isYamlRunFile(entry)) continue;
+      count++;
+      if (!listed.has(runIdFromFileName(entry.name))) return null;
+    }
+    if (count === 0 || count !== listed.size) return null;
+    return { snapshot, position: tail.position };
   }
 
   /**

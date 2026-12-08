@@ -164,28 +164,37 @@ process in the repo, heartbeat within `STALE_TTL_MS`) to its own active runs
 live and the views' refresh-on-change covers them. Model-method rows carry no
 model name and are left out.
 
-Refresh-on-change drives the dashboard's reads; the only clocks are a live
-run's poll and the second-by-second clocks beside it. Run summaries, the model
-usage summary behind the Models page and the model output search behind a
-model's page are re-read when a run starts or stops being driven and when the
-tab comes back into view,
-at most once per 30 seconds (`RUN_ACTIVITY_REFETCH_MS`) and never while the tab
-is hidden. Such a re-read, and the age-out re-read below, does not supersede a
-read still in flight: it waits for that read, whose answer is shown, then reads
-once more, however many changes came meanwhile (`refresh` in `useRequest`). A
-read slower than the throttle is still shown while runs keep starting, and the
-re-read after it is sent as soon as it settles, outside the throttle, so a slow
-serve has one such read in flight at a time (swamp-club#3960). A payload or
-time-range change still supersedes it. A live run's page polls only the run and
-its logs; its run-search row is re-read when the run's status or the active runs
-change. A poll tick, and the re-read on coming back into view, waits for a read
-of the run or its logs still in flight instead of sending another (`reload` in
-`useRequest`), so a slow serve sees at most one of each per page rather than one
-per tick (swamp-club#3742). There is no client-side request timeout: a read
+Refresh-on-change drives the dashboard's reads; the only clocks are a live run's
+poll and the second-by-second clocks beside it. Run summaries, the model usage
+summary behind the Models page and the model output search behind a model's page
+are re-read when a run starts or stops being driven and when the tab comes back
+into view, at most once per 30 seconds (`RUN_ACTIVITY_REFETCH_MS`) and never
+while the tab is hidden. Such a re-read, and the age-out re-read below, does not
+supersede a read still in flight: it waits for that read, whose answer is shown,
+then reads once more, however many changes came meanwhile (`refresh` in
+`useRequest`). A read slower than the throttle is still shown while runs keep
+starting, and the re-read after it is sent as soon as it settles, outside the
+throttle, so a slow serve has one such read in flight at a time
+(swamp-club#3960). A payload or time-range change still supersedes it. A live
+run's page polls only the run and its logs; its run-search row is re-read when
+the run's status or the active runs change. Overview and Approvals re-read their
+run search when a run starts or stops being driven, or a driven run still reads
+suspended, at most once per 5 seconds (`ACTIVE_RUNS_REFETCH_MS`): the first
+change at once, later ones in one re-read at the end of the window. They re-read
+the approvals listing, and Approvals also `workflow.waits`, only when the
+suspended runs in that run search change, a run the listing shows starts being
+driven, a run stops being driven while the run search shows it suspended (it may
+have reached a later gate between two re-reads), or, when Overview's search is
+at its 500-run limit, a run outside it stops being driven
+(`approvalsRefetchNeeded`); entering the page and deciding a gate read it
+themselves. A poll tick, and the re-read on coming back into view, waits for a
+read of the run or its logs still in flight instead of sending another (`reload`
+in `useRequest`), so a slow serve sees at most one of each per page rather than
+one per tick (swamp-club#3742). There is no client-side request timeout: a read
 serve never answers holds the page's live reads until it answers or the socket
-closes, which rejects it. A preset time range is sent as a duration
-(`since: "7d"`) to the run queries, `model.output.search` and
-`model.usage.summary`, so the request does not change as the clock moves.
+closes, which rejects it. A preset time range is sent as a duration (`since:
+"7d"`) to the run queries, `model.output.search` and `model.usage.summary`, so
+the request does not change as the clock moves.
 
 The Models page reads its counts from `model.usage.summary`, so they are exact
 at any volume, and a card's run history is that row's newest outputs. A serve

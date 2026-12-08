@@ -711,8 +711,11 @@ The listing finds suspended runs before it reads any definition: one
 bounded by the search scan permits and cancelled with the request, then
 `findById` for each workflow one of those runs belongs to. With nothing
 suspended it reads no definition, which matters because the dashboard sidebar
-asks for it on every page. Rows are ordered by workflow name, then oldest run
-first. A suspended run whose definition is gone is not listed.
+asks for it on every page. The pass takes each workflow's suspended runs from
+its run index snapshot (see "Run Index and Run Search"), which holds what a
+whole read of the index would, so a run with nothing changed since costs two
+stats, not a read of the index. Rows are ordered by workflow name, then oldest
+run first. A suspended run whose definition is gone is not listed.
 
 **Programmatic gate control (not wired):** `MethodContext` declares
 `context.approveWorkflowGate()` / `context.rejectWorkflowGate()`, but nothing in
@@ -4478,6 +4481,36 @@ It does not keep:
   repaired or rebuilt index could not be written, or a record still has no
   entry (an empty one, say). Each read repairs it again, as before the cache;
 - one read on a platform that reports no mtime.
+
+`findGlobalByStatus` asked for `suspended` alone, behind the approvals listing,
+`workflow.waits`, `workflow signal` and `swamp run`, lists each workflow's
+runs from its snapshot and then reads the records it names; a record still
+decides the status. It does not use `SuspendedRunCache` (below), which can
+leave out a record with no index line for up to 10 minutes. A snapshot's
+directory listings and index reads take search scan permits, with the reader's
+signal, so concurrent requests stay within the search share.
+
+A snapshot built from the index also keeps where that read ended
+(`RunIndexPosition`). When the stamp has moved, the next read lists the records
+directory, reads only the lines appended since (`readRunIndexTail`) and applies
+them to a new snapshot (`RunIndexSnapshot.applying`), which orders runs as a
+whole read would: a run set again keeps its place among equal start times, one
+removed and added again goes last. The result is kept only if it lists exactly
+the run records by name, the check a whole read makes before keeping its
+snapshot. Anything else reads the index whole, as before: the tail reader
+refuses a file replaced, shrunk, changed without growing or grown by more than
+1 MiB, and a line that does not parse; the counts can differ; there may be no
+records. Swamp's index writers only append or replace the file by rename, so
+following sees every change but an in-place rewrite, which the whole read 10
+minutes after the last one (`RUN_INDEX_REVALIDATE_MS`) catches. A snapshot read
+within the two-second window, or while the stamp moved during its load, is kept
+to be followed from but never answers from its stamp alone, and while the
+index file it read was itself that recent, only growth is followed: a rewrite
+in place in the same tick keeps the file's fingerprint, so a follow that finds
+no new bytes reads whole instead. A follow whose
+starting snapshot was replaced meanwhile returns its result without keeping
+it; a snapshot and its position always come from one read, so either may be
+followed from.
 
 On a platform that reports neither ctime nor inode (Windows), a rewrite of the
 index in place that keeps its size and sets its mtime back is not seen until

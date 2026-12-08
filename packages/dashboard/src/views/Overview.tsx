@@ -44,7 +44,11 @@ import { TriggerBadge } from "../components/TriggerBadge.tsx";
 import { ResumeAction } from "../components/ResumeAction.tsx";
 import { totalQueued } from "./schedule_queue.ts";
 import { activeRunIds } from "../client/resume_state.ts";
-import { useActiveRunsRefetch } from "../client/useActiveRunsRefetch.ts";
+import {
+  ACTIVE_RUNS_REFETCH_MS,
+  useActiveRunsRefetch,
+  useApprovalsRefetch,
+} from "../client/useActiveRunsRefetch.ts";
 import { HealthUnavailable } from "../components/HealthUnavailable.tsx";
 import { EmptyState } from "../components/EmptyState.tsx";
 import { LoadError } from "../components/LoadError.tsx";
@@ -70,6 +74,8 @@ import {
   ScheduleRowsSkeleton,
   StatValueSkeleton,
 } from "./PageSkeletons.tsx";
+
+const OVERVIEW_RUN_LIMIT = 500;
 
 interface WorkflowRunSearchItem {
   runId: string;
@@ -101,7 +107,9 @@ export function Overview(
   const queuedFires = totalQueued(health?.scheduling?.schedules ?? []);
   const { request } = useSwamp();
 
-  const runsReq = useRequest("workflow.run.search", { limit: 500 });
+  const runsReq = useRequest("workflow.run.search", {
+    limit: OVERVIEW_RUN_LIMIT,
+  });
   const { data: runsData, refetch: refetchRuns } = runsReq;
   const approvalsRequest = usePageApprovals(shared);
   const {
@@ -163,11 +171,20 @@ export function Overview(
   );
   // Runs serve drives now, whoever approved them (swamp-club#3005).
   const servedRuns = activeRunIds(health?.activeRuns);
-  const refetchRunsAndApprovals = useCallback(() => {
-    refetchRuns();
-    refetchApprovals();
-  }, [refetchRuns, refetchApprovals]);
-  useActiveRunsRefetch(health?.activeRuns, runs, refetchRunsAndApprovals);
+  useActiveRunsRefetch(
+    health?.activeRuns,
+    runs,
+    refetchRuns,
+    ACTIVE_RUNS_REFETCH_MS,
+  );
+  useApprovalsRefetch(
+    runs,
+    health?.activeRuns,
+    approvals.map((a) => a.runId),
+    refetchApprovals,
+    runsData != null,
+    runs.length >= OVERVIEW_RUN_LIMIT,
+  );
 
   const decide = useCallback(
     async (type: "workflow.approve" | "workflow.reject", a: ApprovalInfo) => {

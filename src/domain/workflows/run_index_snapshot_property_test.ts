@@ -19,7 +19,7 @@
 
 import { assertEquals } from "@std/assert";
 import fc from "fast-check";
-import { RunIndexSnapshot } from "./run_index_snapshot.ts";
+import { type RunIndexChange, RunIndexSnapshot } from "./run_index_snapshot.ts";
 import type { WorkflowRunSummary } from "./workflow_run_summary.ts";
 
 const START = Date.UTC(2026, 0, 1);
@@ -105,5 +105,73 @@ Deno.test("RunIndexSnapshot: newestStartMs is the latest start time", () => {
         starts.length > 0 ? Math.max(...starts) : undefined,
       );
     }),
+  );
+});
+
+const arbChange: fc.Arbitrary<RunIndexChange> = fc.oneof(
+  fc.record({
+    id: fc.integer({ min: 0, max: 11 }),
+    startMs: fc.option(fc.integer({ min: START, max: START + 5 }), {
+      nil: undefined,
+    }),
+    status: fc.constantFrom("pending", "running", "suspended", "succeeded"),
+  }).map(({ id, startMs, status }) => ({
+    summary: {
+      id: `run-${id}`,
+      workflowId: "wf",
+      workflowName: "wf",
+      status,
+      ...(startMs !== undefined ? { startedAt: new Date(startMs) } : {}),
+      tags: {},
+      inputs: {},
+    },
+  })),
+  fc.integer({ min: 0, max: 11 }).map((id) => ({ removed: `run-${id}` })),
+);
+
+/** what an index read whole holds after the lines: a key set again keeps its place */
+function wholeRead(lines: readonly RunIndexChange[]): RunIndexSnapshot {
+  const entries: Record<string, WorkflowRunSummary> = {};
+  for (const line of lines) {
+    if ("removed" in line) delete entries[line.removed];
+    else entries[line.summary.id] = line.summary;
+  }
+  return RunIndexSnapshot.of(Object.values(entries));
+}
+
+function shape(snapshot: RunIndexSnapshot) {
+  return snapshot.runs.map((run) => ({
+    id: run.summary.id,
+    status: run.summary.status,
+    startMs: run.startMs,
+  }));
+}
+
+Deno.test("RunIndexSnapshot.applying: a snapshot followed through appended lines, a batch at a time, equals the index read whole", () => {
+  fc.assert(
+    fc.property(
+      fc.array(arbChange, { maxLength: 30 }),
+      fc.array(fc.array(arbChange, { maxLength: 10 }), { maxLength: 5 }),
+      (written, batches) => {
+        let followed = wholeRead(written);
+        const lines = [...written];
+        for (const batch of batches) {
+          followed = followed.applying(batch);
+          lines.push(...batch);
+          const whole = wholeRead(lines);
+          assertEquals(shape(followed), shape(whole));
+          assertEquals(followed.size, whole.size);
+          assertEquals(
+            followed.between(START + 2, START + 4).map((r) => r.summary.id),
+            whole.between(START + 2, START + 4).map((r) => r.summary.id),
+          );
+          assertEquals(
+            [...followed.distinctStatuses].sort(),
+            [...whole.distinctStatuses].sort(),
+          );
+          assertEquals(followed.newestStartMs, whole.newestStartMs);
+        }
+      },
+    ),
   );
 });
