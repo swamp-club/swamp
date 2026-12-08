@@ -37,8 +37,8 @@ import { createVaultDescribeRenderer } from "../../presentation/renderers/vault_
 import {
   createContext,
   type GlobalOptions,
-  interactiveOutputMode,
   resolveRepoDir,
+  searchOutput,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import {
@@ -79,7 +79,7 @@ export async function vaultSearchAction(
   query?: string,
 ): Promise<void> {
   const ctx = createContext(options as GlobalOptions, ["vault", "search"]);
-  const effectiveMode = interactiveOutputMode(ctx);
+  const { mode: effectiveMode, picker } = searchOutput(ctx);
   const libCtx = createLibSwampContext();
   ctx.logger.debug`Searching vaults with query: ${query ?? "(none)"}`;
 
@@ -123,11 +123,11 @@ export async function vaultSearchAction(
   };
 
   const repoDir = resolveRepoDir(options.repoDir);
-  const fetchPreview = effectiveMode === "log"
-    ? createVaultFetchPreview(repoDir)
-    : undefined;
+  const fetchPreview = picker ? createVaultFetchPreview(repoDir) : undefined;
 
-  const renderer = createVaultSearchRenderer(effectiveMode, fetchPreview);
+  const renderer = createVaultSearchRenderer(effectiveMode, fetchPreview, {
+    interactive: picker,
+  });
   await consumeStream(
     vaultSearch(libCtx, deps, { query }),
     renderer.handlers(),

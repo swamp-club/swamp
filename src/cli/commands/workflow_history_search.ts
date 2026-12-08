@@ -36,8 +36,8 @@ import type { YamlWorkflowRunRepository } from "../../infrastructure/persistence
 import {
   createContext,
   type GlobalOptions,
-  interactiveOutputMode,
   resolveRepoDir,
+  searchOutput,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import { checkUnmigratedNamespaceData } from "../resolve_datastore.ts";
@@ -85,7 +85,7 @@ export async function workflowHistorySearchAction(
     options as GlobalOptions,
     ["workflow", "history", "search"],
   );
-  const effectiveMode = interactiveOutputMode(ctx);
+  const { mode: effectiveMode, picker } = searchOutput(ctx);
 
   const server = resolveServeUrl(options.server as string | undefined);
   if (server) {
@@ -154,13 +154,12 @@ export async function workflowHistorySearchAction(
     retentionWatermarks: repoContext.retentionWatermarks,
   };
 
-  const fetchPreview = effectiveMode === "log"
-    ? createHistoryFetchPreview(runRepo)
-    : undefined;
+  const fetchPreview = picker ? createHistoryFetchPreview(runRepo) : undefined;
 
   const renderer = createWorkflowHistorySearchRenderer(
     effectiveMode,
     fetchPreview,
+    { interactive: picker },
   );
   const parsedInputs = options.input
     ? parseTags(options.input as string[])

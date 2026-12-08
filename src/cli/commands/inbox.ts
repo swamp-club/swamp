@@ -70,9 +70,9 @@ export interface InboxCommandDeps {
 }
 
 /**
- * interactiveOutputMode does not fit here: it checks stdin alone and falls back
- * to JSON, while piped swamp inbox must keep printing its plain list. swamp
- * inbox read never opens it.
+ * searchOutput does not fit here: without a terminal on stdin it falls back to
+ * JSON, while swamp inbox must keep printing its plain list. swamp inbox read
+ * never opens it.
  */
 export function inboxInteractiveApplies(
   outputMode: OutputMode,

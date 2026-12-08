@@ -65,8 +65,8 @@ import {
 import {
   createContext,
   type GlobalOptions,
-  interactiveOutputMode,
   resolveRepoDir,
+  searchOutput,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import {
@@ -135,7 +135,7 @@ async function crossWorkspaceSearchAction(
     );
   }
   const ctx = createContext(options as GlobalOptions, ["model", "search"]);
-  const mode = interactiveOutputMode(ctx);
+  const { mode, picker } = searchOutput(ctx);
   const workspaces: "all" | string[] = options.allWorkspaces === true
     ? "all"
     : options.workspace as string[];
@@ -143,12 +143,11 @@ async function crossWorkspaceSearchAction(
 
   // as in a current-repo search, the picker gets everything and filters as
   // the user types
-  const picker = mode === "log";
   const renderer = createCrossWorkspaceSearchRenderer(
     mode,
     { builtInTypeDetail: builtInModelTypeDetail },
     surface,
-    picker ? { pickerQuery: query ?? "" } : {},
+    picker ? { pickerQuery: query ?? "" } : { interactive: false },
   );
   using deps = createCrossWorkspaceSearchDeps({
     isInternalType: (type) => modelRegistry.isInternal(type),
@@ -195,7 +194,7 @@ export async function modelSearchAction(
     );
     // a remote search prints a plain list and never starts the picker.
     const renderer = createModelSearchRenderer(
-      interactiveOutputMode(ctx),
+      searchOutput(ctx).mode,
       {},
       surface,
       { interactive: false },
@@ -207,7 +206,7 @@ export async function modelSearchAction(
     return;
   }
 
-  const effectiveMode = interactiveOutputMode(ctx);
+  const { mode: effectiveMode, picker } = searchOutput(ctx);
   const libCtx = createLibSwampContext();
   ctx.logger.debug`Searching models with query: ${query ?? "(none)"}`;
 
@@ -224,12 +223,11 @@ export async function modelSearchAction(
 
   // The picker filters as the user types, so it gets every definition and
   // starts with the query in its input, where backspacing widens it again.
-  const picker = effectiveMode === "log";
   const renderer = createModelSearchRenderer(
     effectiveMode,
     await createModelSearchFetchers(repoContext.definitionRepo, surface),
     surface,
-    picker ? { pickerQuery: query ?? "" } : {},
+    picker ? { pickerQuery: query ?? "" } : { interactive: false },
   );
   await consumeStream(
     modelSearch(libCtx, deps, {
@@ -266,7 +264,11 @@ export function createModelSearchCommand(syntax: CommandSyntax) {
       .name("search")
       .alias("list")
       .description(
-        `Search for ${syntax.surface} definitions in this repo or in registered workspaces`,
+        `Search for ${syntax.surface} definitions in this repo or in registered workspaces\n\n` +
+          "In a terminal this opens a picker. Piped or redirected, it prints a " +
+          "plain list and exits; across workspaces that is one line per " +
+          "result: workspace, name, type and tags. Without a terminal on " +
+          "stdin the output is JSON.",
       )
       .example(`Browse all ${syntax.surface}s`, syntax.invocation)
       .example("Search by keyword", `${syntax.invocation} aws`)
@@ -274,6 +276,10 @@ export function createModelSearchCommand(syntax: CommandSyntax) {
       .example(
         "Search every registered workspace",
         `${syntax.invocation} aws --all-workspaces`,
+      )
+      .example(
+        "Filter every registered workspace's results with grep",
+        `${syntax.invocation} --all-workspaces | grep prod`,
       )
       .example(
         "Search named workspaces",

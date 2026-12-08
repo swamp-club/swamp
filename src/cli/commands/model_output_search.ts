@@ -50,8 +50,8 @@ import { createModelOutputGetRenderer } from "../../presentation/renderers/model
 import {
   createContext,
   type GlobalOptions,
-  interactiveOutputMode,
   resolveRepoDir,
+  searchOutput,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import {
@@ -114,7 +114,7 @@ export async function modelOutputSearchAction(
     );
     // a remote search prints a plain list and never starts the picker.
     const renderer = createModelOutputSearchRenderer(
-      interactiveOutputMode(ctx),
+      searchOutput(ctx).mode,
       undefined,
       labels,
       { interactive: false },
@@ -131,7 +131,7 @@ export async function modelOutputSearchAction(
     return;
   }
 
-  const effectiveMode = interactiveOutputMode(ctx);
+  const { mode: effectiveMode, picker } = searchOutput(ctx);
   const libCtx = createLibSwampContext();
   ctx.logger.debug`Searching outputs with query: ${query ?? "(none)"}`;
 
@@ -156,7 +156,7 @@ export async function modelOutputSearchAction(
       repoContext.definitionRepo,
       repoContext.unreadableContent,
     );
-  const fetchPreview = effectiveMode === "log"
+  const fetchPreview = picker
     ? createOutputFetchPreview(await getDeps())
     : undefined;
 
@@ -164,6 +164,7 @@ export async function modelOutputSearchAction(
     effectiveMode,
     fetchPreview,
     labels,
+    { interactive: picker },
   );
   await consumeStream(
     modelOutputSearch(libCtx, deps, { query }),

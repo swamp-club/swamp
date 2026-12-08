@@ -47,8 +47,8 @@ import { createModelOutputGetRenderer } from "../../presentation/renderers/model
 import {
   createContext,
   type GlobalOptions,
-  interactiveOutputMode,
   resolveRepoDir,
+  searchOutput,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import {
@@ -94,7 +94,7 @@ export async function modelMethodHistorySearchAction(
     );
     // a remote search prints a plain list and never starts the picker.
     const renderer = createModelOutputSearchRenderer(
-      interactiveOutputMode(ctx),
+      searchOutput(ctx).mode,
       undefined,
       labels,
       { interactive: false },
@@ -111,7 +111,7 @@ export async function modelMethodHistorySearchAction(
     return;
   }
 
-  const effectiveMode = interactiveOutputMode(ctx);
+  const { mode: effectiveMode, picker } = searchOutput(ctx);
   const libCtx = createLibSwampContext();
   ctx.logger.debug`Searching method history with query: ${query ?? "(none)"}`;
 
@@ -131,6 +131,7 @@ export async function modelMethodHistorySearchAction(
     effectiveMode,
     undefined,
     labels,
+    { interactive: picker },
   );
   await consumeStream(
     modelOutputSearch(libCtx, deps, { query }),

@@ -103,17 +103,30 @@ export function createContext(
   };
 }
 
+export interface SearchOutput {
+  mode: OutputMode;
+  /** false prints a plain list instead of opening the picker */
+  picker: boolean;
+}
+
 /**
- * Returns the effective output mode for commands that use interactive Ink UIs.
- * Falls back to "json" when stdin is not a TTY, since Ink requires raw mode
- * on stdin and will crash with "Raw mode is not supported" in non-TTY contexts
- * (piped input, CI, AI agents).
+ * Ink needs raw mode on stdin, so without a terminal there a search prints
+ * JSON; the picker also needs stdout to be one, or it draws where nobody sees
+ * it and waits for keys.
  */
-export function interactiveOutputMode(ctx: CommandContext): OutputMode {
-  if (ctx.outputMode === "json" || !isStdinTty()) {
-    return "json";
+export function resolveSearchOutput(
+  outputMode: OutputMode,
+  stdinIsTty: boolean,
+  stdoutIsTty: boolean,
+): SearchOutput {
+  if (outputMode === "json" || !stdinIsTty) {
+    return { mode: "json", picker: false };
   }
-  return "log";
+  return { mode: "log", picker: stdoutIsTty };
+}
+
+export function searchOutput(ctx: CommandContext): SearchOutput {
+  return resolveSearchOutput(ctx.outputMode, isStdinTty(), isStdoutTty());
 }
 
 export function getOutputModeFromArgs(

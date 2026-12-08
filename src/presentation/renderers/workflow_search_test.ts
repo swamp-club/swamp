@@ -477,3 +477,74 @@ Deno.test("matchCrossWorkspaceWorkflowPickerItems: word matches come first, fuzz
     ["a-dploy-api", "a-deploy-web"],
   );
 });
+
+Deno.test("createCrossWorkspaceWorkflowSearchRenderer: non-interactive log prints one line per workflow, the count and the skips, and never opens the picker", async () => {
+  const renderer = createCrossWorkspaceWorkflowSearchRenderer("log", {
+    interactive: false,
+  });
+  const lines = await captureLog(() =>
+    renderer.handlers().completed({
+      kind: "completed",
+      data: crossData(
+        [
+          crossResult("apps", "deploy", {
+            trusted: false,
+            tags: { team: "web" },
+          }),
+          crossResult("infrastructure", "rotate", {
+            jobCount: 1,
+            stepCount: 1,
+          }),
+        ],
+        {
+          skipped: [{ workspace: "old", reason: "missing" }],
+          scanned: [
+            { workspace: "apps", brokenFiles: 1, matched: 1 },
+            { workspace: "infrastructure", brokenFiles: 0, matched: 1 },
+          ],
+        },
+      ),
+    })
+  );
+  assertEquals(lines, [
+    [
+      "apps           untrusted deploy (3 jobs, 7 steps)  team=web",
+      "infrastructure           rotate (1 job, 1 step)",
+    ].join("\n"),
+    "",
+    "workflows: 2",
+    "Skipped workspaces:",
+    "  old: folder not found",
+    "Unreadable workflow files:",
+    "  apps: 1",
+  ]);
+  assertEquals(renderer.selectedItem(), undefined);
+});
+
+Deno.test("createCrossWorkspaceWorkflowSearchRenderer: non-interactive log with a workspace: filter that names no registered workspace says so", async () => {
+  const lines = await captureLog(() =>
+    createCrossWorkspaceWorkflowSearchRenderer("log", { interactive: false })
+      .handlers().completed({
+        kind: "completed",
+        data: crossData([], { query: "deploy workspace:nope" }),
+      })
+  );
+  assertEquals(lines, [
+    "No registered workspace matches the workspace: filter",
+    "Run 'swamp workspace list' to see them.",
+  ]);
+});
+
+Deno.test("createCrossWorkspaceWorkflowSearchRenderer: non-interactive log says no workflow matched", async () => {
+  const lines = await captureLog(() =>
+    createCrossWorkspaceWorkflowSearchRenderer("log", { interactive: false })
+      .handlers().completed({
+        kind: "completed",
+        data: crossData([], {
+          query: "nomatch",
+          scanned: [{ workspace: "infra", brokenFiles: 0, matched: 0 }],
+        }),
+      })
+  );
+  assertEquals(lines, ["No matching workflows found"]);
+});

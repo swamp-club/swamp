@@ -38,6 +38,7 @@ import {
   resolveColorEnabled,
   resolveExtensionsDir,
   resolveRepoDir,
+  resolveSearchOutput,
   resolveTraceparent,
   resolveTracestate,
 } from "./context.ts";
@@ -160,6 +161,40 @@ Deno.test("createContext lets --json override a false output environment", () =>
     createContext({ json: true }, ["test"], envSet("false")).outputMode,
     "json",
   );
+});
+
+Deno.test("resolveSearchOutput: a terminal on stdin and stdout opens the picker", () => {
+  assertEquals(resolveSearchOutput("log", true, true), {
+    mode: "log",
+    picker: true,
+  });
+});
+
+Deno.test("resolveSearchOutput: piped or redirected stdout prints a plain list from a terminal", () => {
+  assertEquals(resolveSearchOutput("log", true, false), {
+    mode: "log",
+    picker: false,
+  });
+});
+
+Deno.test("resolveSearchOutput: without a terminal on stdin the output is JSON, whatever stdout is", () => {
+  for (const stdoutIsTty of [true, false]) {
+    assertEquals(resolveSearchOutput("log", false, stdoutIsTty), {
+      mode: "json",
+      picker: false,
+    });
+  }
+});
+
+Deno.test("resolveSearchOutput: JSON mode never opens the picker", () => {
+  for (const stdinIsTty of [true, false]) {
+    for (const stdoutIsTty of [true, false]) {
+      assertEquals(resolveSearchOutput("json", stdinIsTty, stdoutIsTty), {
+        mode: "json",
+        picker: false,
+      });
+    }
+  }
 });
 
 Deno.test("getRepoDirFromArgs returns cwd when no --repo-dir flag", () => {

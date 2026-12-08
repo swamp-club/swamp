@@ -44,8 +44,17 @@ Log output groups results by workspace. The interactive picker gains a workspace
 column and marks rows from untrusted workspaces. After it closes the command
 lists skipped workspaces, each with a plain-English reason, and broken-file
 counts. When no workspace could be searched, it prints those skips instead of
-opening the picker. JSON output keeps each skip's reason code and has this
-shape:
+opening the picker.
+
+The picker opens only when stdin and stdout are both terminals. Piped or
+redirected from a terminal, the command prints a plain list and exits: one line
+per result, in workspace order, with the workspace, the `untrusted` marker, the
+name, the type and the tags, then a count and the same skip and broken-file
+lines. A `workspace:` filter that names no registered workspace says so rather
+than reporting an empty registry. Without a terminal on stdin the output is
+JSON, as for every search.
+
+JSON output keeps each skip's reason code and has this shape:
 
 ```json
 {
