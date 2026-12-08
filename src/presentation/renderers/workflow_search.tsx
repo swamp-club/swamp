@@ -402,7 +402,9 @@ export function crossWorkspaceWorkflowSearchJson(
 }
 
 function countsText(item: CrossWorkspaceWorkflowResult): string {
-  return `${item.jobCount} jobs, ${item.stepCount} steps`;
+  const plural = (n: number, word: string) =>
+    `${n} ${word}${n === 1 ? "" : "s"}`;
+  return `${plural(item.jobCount, "job")}, ${plural(item.stepCount, "step")}`;
 }
 
 export function renderCrossWorkspaceWorkflowResultLine(

@@ -14,6 +14,8 @@
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 // GNU Affero General Public License for more details.
 //
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { join } from "@std/path";
 import { UserError } from "../../domain/errors.ts";
@@ -50,7 +52,7 @@ export interface SettledWorkspaceScan<T> {
   readonly outcome: Exclude<ScanOutcome<T>, { readonly kind: "stopped" }>;
 }
 
-/** read-only access to the registry, as every cross-workspace search uses */
+// writable: a search must load it with readOnly: true
 export function crossWorkspaceRegistryAccess(
   dataDir: string,
   configDir?: string,

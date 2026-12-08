@@ -280,11 +280,8 @@ export class YamlWorkflowRepository implements WorkflowRepository {
   ): Promise<Workflow | null> {
     try {
       if (!(await Deno.lstat(path)).isFile) return null;
-      const content = await Deno.readTextFile(path);
-      const data = parseYaml(content) as WorkflowData | null;
-      if (!data) return null;
-      const workflow = Workflow.fromData(data);
-      if (!wanted(workflow)) return null;
+      const workflow = workflowOfText(await Deno.readTextFile(path));
+      if (!workflow || !wanted(workflow)) return null;
       this.idToActualPath.set(workflow.id as WorkflowId, path);
       return workflow;
     } catch {

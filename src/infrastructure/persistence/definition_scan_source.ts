@@ -146,11 +146,7 @@ export async function listDefinitionFiles(
   };
 }
 
-/**
- * lists workflows/ as YamlWorkflowRepository does: top-level regular files
- * named workflow-*.yaml, sorted; links and folders are passed over. Counts
- * against the limits from what an earlier walk already listed.
- */
+// lists as YamlWorkflowRepository does, under limits shared with an earlier walk
 export async function listWorkflowFiles(
   workflowsDir: string,
   limits: DefinitionScanLimits,

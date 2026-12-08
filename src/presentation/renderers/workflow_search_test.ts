@@ -370,6 +370,16 @@ Deno.test("renderCrossWorkspaceWorkflowResultLine: a padded workspace column, th
   assertEquals(trusted, "ab              deploy (3 jobs, 7 steps)");
 });
 
+Deno.test("renderCrossWorkspaceWorkflowResultLine: one job and one step read in the singular", () => {
+  const line = frameOf(
+    renderCrossWorkspaceWorkflowResultLine(
+      crossResult("ab", "deploy", { jobCount: 1, stepCount: 1 }),
+      2,
+    ),
+  );
+  assertEquals(line, "ab deploy (1 job, 1 step)");
+});
+
 Deno.test("renderCrossWorkspaceWorkflowScrollback: lists the summary, what it uses and a dynamic-reference note", () => {
   const text = renderCrossWorkspaceWorkflowScrollback(
     crossResult("infra", "deploy", {
