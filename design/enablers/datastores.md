@@ -7346,6 +7346,74 @@ list. v2 never serves it, and its writer's failed commit left the change in
 that member's cache; the runbook collects these, as it does members' unpushed
 work.
 
+### Runbook: migrating a v2 bucket team to v3
+
+A v2 bucket "team" is every CLI, CI job and v2 serve that shares one bucket.
+v3 team mode goes through serve, so the move is one window in which the team
+stops, one operator cuts over, and everyone comes back through a v3 serve. The
+steps below use only shipped commands.
+
+**Before the window**
+1. Announce the window and who operates it. The operator's checkout must have
+   `.swamp.yaml` naming the bucket directly (no `SWAMP_DATASTORE` or other
+   override), since the switch edits that file.
+2. Every member pushes (`swamp datastore sync`). Each reports anything that
+   did not push, and any pending extension publish. The late-write check
+   cannot see an upload to a key the index does not list, so unpushed work is
+   collected here, not after.
+3. Pause CI and scheduled jobs that write the datastore.
+4. Everyone is on the minimum core release and on `@swamp/s3-datastore` or
+   `@swamp/gcs-datastore` at `2026.12.08.2` or later. Cut-over refuses an
+   older extension.
+5. The operator rehearses, as often as wanted, while v2 still serves:
+   `swamp datastore migrate-v3 rehearse --target <dir>` (add `--full-read`
+   when the operator's cache is not freshly pulled). Resolve any refusal it
+   lists before the window.
+
+**During the window**
+1. Stop every v2 serve. The freeze refuses while a fresh v2 serve heartbeat is
+   present.
+2. Rehearse once more, then cut over from the operator's machine:
+   `swamp datastore migrate-v3 cutover --to-prefix <prefix>` (or
+   `--to-bucket <name>`). Writes are frozen until it switches; the command
+   prints the freeze time, and v2 is left marked as moved.
+3. Run `swamp datastore migrate-v3 finish --run <run>` before any v3 serve
+   starts. It re-reads v2 for anything written since the freeze. A late write
+   is reverted cleanly only while v3 holds nothing of its own and no v3 serve
+   runs; otherwise it refuses for a manual reconcile. A finished run can no
+   longer be reverted.
+4. Commit the switched `.swamp.yaml`. In the serve's checkout, with serve
+   still stopped, run
+   `swamp datastore claim --address <the address members will use>`
+   (or, once serve runs, the same with `--server <that address>`). From here
+   direct writes to the datastore are refused, and writes go through serve.
+5. Start the v3 serves from the committed config.
+
+**After the window**
+1. Each member pulls the committed `.swamp.yaml` and points at the serve
+   (`serverAddress`). A checkout whose `.swamp/` still holds v2's
+   materialised records is refused on its first v3 open. Run
+   `swamp doctor datastores --repair -y` to set them aside; the next command
+   joins through serve's head base. These are v2's copies of records the
+   migration already brought into v3.
+2. Resume CI and scheduled jobs against the serve.
+3. v2's locks are kept for 7 days against older binaries. Finish well before
+   then.
+
+**Revert and crash recovery**
+- **Before the switch** (a crash, or a refusal during cut-over):
+  `swamp datastore migrate-v3 revert --run <run>` from the same repository.
+  It clears the run's migration marker by its nonce and puts back v2's own
+  marker. It refuses a marker another run or a moved datastore owns, and
+  refuses while the freeze is still held by a live process (wait for its lock
+  to expire).
+- **After the switch, before finish:** stop the v3 serves and every other
+  swamp process (members' CLIs, CI); revert refuses while any runs. v3's own
+  commits since the switch are counted and kept unless
+  `--discard-v3-commits` is passed. Revert restores `.swamp.yaml`. Members
+  check out the previous `.swamp.yaml` and resume v2 serves.
+- **After finish** there is no revert: the move is complete.
+
 ### v3 on S3 and GCS (datastore rework Phase 4E)
 
 swamp-club#3534 creates v3 datastores on buckets in solo mode: one writer at

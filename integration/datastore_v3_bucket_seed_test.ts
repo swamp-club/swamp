@@ -33,6 +33,10 @@ import { DatabaseSync } from "node:sqlite";
 import { ProcessRuntime } from "../src/infrastructure/runtime/process_runtime.ts";
 import { V3DatastoreBeingSeededError } from "../src/infrastructure/datastore_v3/v3_datastore_binding.ts";
 import { UserError } from "../src/domain/errors.ts";
+import { Command } from "@cliffy/command";
+import { datastoreClaimCommand } from "../src/cli/commands/datastore_claim.ts";
+import { V3CheckoutHoldsRecordsError } from "../src/infrastructure/datastore_v3/v3_checkout_join.ts";
+import { repairPreV3CheckoutRecords } from "../src/cli/commands/doctor_datastores.ts";
 import {
   inspectPublishedV3,
   readV3SeedProgress,
@@ -638,6 +642,58 @@ Deno.test({
         V3SeedRefusedError,
         "another-log",
       );
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "seedV3BucketDatastore: after the switch, a member whose .swamp/ still holds v2 records sets them aside and joins with every record, and the datastore is claimed for serve (swamp-club#5567)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withWorld(async (world) => {
+      const result = await world.seed();
+      await world.clearSeed();
+      const repoDir = await member(world, "v2-member");
+      const v2File = join(repoDir, ".swamp", "data", "@m", "x", "1", "raw");
+      await Deno.mkdir(join(v2File, ".."), { recursive: true });
+      await Deno.writeTextFile(v2File, "materialised by v2");
+      const refusal = await assertRejects(
+        () => restoredCopy(repoDir),
+        V3CheckoutHoldsRecordsError,
+        "doctor datastores --repair",
+      );
+      // the step `swamp doctor datastores --repair -y` runs
+      assert(
+        await repairPreV3CheckoutRecords(repoDir, refusal, "json", true) !==
+          undefined,
+      );
+      const copy = await restoredCopy(repoDir);
+      assertEquals(commitCount(copy), result.commits);
+      assertEquals(
+        await recordShas(copy, world),
+        Object.fromEntries(world.records.map((r) => [r.key, r.sha256])),
+      );
+      const printed: string[] = [];
+      const originalLog = console.log;
+      console.log = (...args: unknown[]) => printed.push(args.join(" "));
+      try {
+        await new Command()
+          .globalOption("--json", "JSON output")
+          .command("claim", datastoreClaimCommand)
+          .parse([
+            "claim",
+            "--address",
+            "http://serve.example:9090",
+            "--repo-dir",
+            repoDir,
+            "--json",
+          ]);
+      } finally {
+        console.log = originalLog;
+        await closeV3Datastores().catch(() => {});
+      }
+      assertStringIncludes(printed.join("\n"), "http://serve.example:9090");
     });
   },
 });

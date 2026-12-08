@@ -61,10 +61,11 @@ export class V3CheckoutHoldsRecordsError extends UserError {
         "--repair` to preview moving them aside into " +
         `${join(swampDir, PRE_V3_RECORDS_DIR)}, then ` +
         "`swamp doctor datastores --repair -y` to move them; the next " +
-        "command catches up from the datastore. Moved records are not in " +
-        "the v3 datastore: bringing them in needs migrating records to v3, " +
-        "which is not supported yet. To keep using them as they are, check " +
-        "out the .swamp.yaml from before the move to v3.",
+        "command catches up from the datastore. If `swamp datastore " +
+        "migrate-v3` moved this datastore, these are v2's copies of records " +
+        "it already holds. Otherwise moved records are not in the v3 " +
+        "datastore; to keep using them as they are, check out the " +
+        ".swamp.yaml from before the move to v3.",
       V3_CHECKOUT_HOLDS_RECORDS_CODE,
     );
     this.name = "V3CheckoutHoldsRecordsError";
