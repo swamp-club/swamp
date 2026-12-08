@@ -21,7 +21,6 @@ import {
   assert,
   assertEquals,
   assertGreater,
-  assertNotEquals,
   assertStringIncludes,
 } from "@std/assert";
 import {
@@ -5104,7 +5103,8 @@ Deno.test("authorizeOrReject: worker.token.rotate passes on admin on that token'
     [rotateGrant("swamp/worker-token-rotate/wt")],
     { type: "worker.token.rotate", id: "wtr-n1", payload: { name: "wt" } },
   );
-  assertNotEquals(errorCode(msg), "unauthorized");
+  // past authorization: the handler ran and found no such token
+  assertEquals(errorCode(msg), "worker_token_rotate_failed");
 });
 
 Deno.test("authorizeOrReject: worker.token.rotate is refused for a token outside the grant's prefix", async () => {
@@ -5150,7 +5150,7 @@ Deno.test("authorizeOrReject: a deny on one token's rotate resource refuses an a
     id: "wtr-n8",
     payload: { name: "other" },
   });
-  assertNotEquals(errorCode(other), "unauthorized");
+  assertEquals(errorCode(other), "worker_token_rotate_failed");
 });
 
 Deno.test("authorizeOrReject: model.edit requires write on model:<name>", async () => {

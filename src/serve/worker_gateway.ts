@@ -918,7 +918,7 @@ export class WorkerGateway {
       // the vault error stays in serve's log: it can name a path, which the
       // client sanitizer would turn into a message without the reveal hint
       throw new Error(
-        `Enrollment token '${tokenName}' was rotated, but its new secret could not be read; read it with: swamp worker token reveal ${tokenName}`,
+        `Enrollment token '${tokenName}' was rotated, but its new secret could not be read; read it with: swamp worker token reveal ${tokenName}, which needs admin on access:*`,
       );
     }
     return await this.#deliverRotation(

@@ -171,7 +171,7 @@ export async function* workerTokenRotate(
             error: {
               code: "vault_read_failed",
               message:
-                `Enrollment token '${input.name}' was rotated, but its new secret could not be read; read it with: swamp worker token reveal ${input.name}`,
+                `Enrollment token '${input.name}' was rotated, but its new secret could not be read; read it with: swamp worker token reveal ${input.name}, which needs admin on access:*`,
             },
           };
           return;
