@@ -195,7 +195,7 @@ interface LookupTrace {
 
 interface ValidationCounts {
   readonly mode: CheckMode;
-  // directories whose stat moved that this check did not relist
+  // directories whose stat moved or is too recent to trust, left unrelisted
   readonly deferred: string[];
   dirsChecked: number;
   dirsRelisted: number;
@@ -250,7 +250,11 @@ export class DefinitionIdIndex
   #lastCarry = 0;
   #verifiedThrough = 0;
   #verifying:
-    | { ticket: number; read: SharedIndexRead<VerifyCounts> }
+    | {
+      ticket: number;
+      trigger: VerifyTrigger;
+      read: SharedIndexRead<VerifyCounts>;
+    }
     | undefined;
   // saves noted while their directory was being listed, by the ticket they
   // were noted at
@@ -278,22 +282,19 @@ export class DefinitionIdIndex
     this.#lstat = options.lstat ?? lstatDefinitionFile;
   }
 
-  /**
-   * a definition file this process just saved: added to its directory's
-   * listing, or marked to be read again, so a lookup finds it without a relist
-   */
+  // a file this process just saved, so a lookup finds it without a relist
   async noteWritten(path: string): Promise<void> {
     const dirPath = dirname(path);
     const fileName = basename(path);
     if (!fileName.endsWith(".yaml")) return;
-    // a directory not listed yet is read whole by its first listing
-    if (!this.#dirs.has(dirPath)) return;
     if (this.#listing.has(dirPath)) {
       const notes = this.#notes.get(dirPath) ?? new Map<string, number>();
       notes.set(fileName, ++this.#ticket);
       this.#notes.set(dirPath, notes);
       return;
     }
+    // neither listed nor being listed: its first listing reads it
+    if (!this.#dirs.has(dirPath)) return;
     try {
       await this.#note(dirPath, fileName);
     } catch (error) {
@@ -369,9 +370,8 @@ export class DefinitionIdIndex
         return found;
       }
       if (deferred.length === 0) return null;
-      // swamp saves a filename-safe name as <name>.yaml, so a deferred
-      // directory holds that name only in that file, unless something else
-      // wrote it
+      // saves write a safe name only as <name>.yaml; files written otherwise
+      // wait for a relist
       if (isFilenameSafeDefinitionName(name)) {
         trace.probed = deferred.length;
         if (await this.#probe(deferred, name, signal) === 0) return null;
@@ -417,10 +417,7 @@ export class DefinitionIdIndex
     });
   }
 
-  /**
-   * after the check, so the validate span keeps its parent; a recheck's
-   * validate nests under it
-   */
+  // after the check, so the validate span keeps its parent
   async #traceLookup<T>(
     lookup: "name" | "id",
     fn: (trace: LookupTrace) => Promise<T>,
@@ -450,7 +447,8 @@ export class DefinitionIdIndex
     );
   }
 
-  // returns the directories it did not relist although their stat moved
+  // returns the directories it left unrelisted although their stat moved or is
+  // too recent to trust
   async #check(
     phaseName: DiagnosticPhase,
     attributes: ObservationAttributes,
@@ -608,11 +606,7 @@ export class DefinitionIdIndex
     return inserted;
   }
 
-  /**
-   * adds a file to the listing it is missing from, until the next relist
-   * reconciles it; a listing that replaced this one since already says
-   * whether the file is there
-   */
+  // a listing that replaced this one since already says whether the file is there
   async #insert(dirPath: string, fileName: string): Promise<boolean> {
     const dir = this.#dirs.get(dirPath);
     if (!dir || dir.files.has(fileName)) return false;
@@ -682,8 +676,22 @@ export class DefinitionIdIndex
     }
     const ticket = ++this.#ticket;
     const read = new SharedIndexRead(
-      (sharedSignal) =>
-        this.#list(path, root, segments, stamp, ticket, sharedSignal),
+      async (sharedSignal) => {
+        try {
+          return await this.#list(
+            path,
+            root,
+            segments,
+            stamp,
+            ticket,
+            sharedSignal,
+          );
+        } catch (error) {
+          // the next listing reads every file the failed one would have noted
+          this.#notes.delete(path);
+          throw error;
+        }
+      },
       () => {
         if (this.#listing.get(path)?.read === read) this.#listing.delete(path);
       },
@@ -982,9 +990,11 @@ export class DefinitionIdIndex
     origin?: Link,
   ): Promise<VerifyCounts> {
     const running = this.#verifying;
+    // a request never waits on a sweep, which runs at its lower width
     if (
       running && !running.read.signal.aborted &&
-      running.ticket > this.#lastCarry
+      running.ticket > this.#lastCarry &&
+      (running.trigger === "miss" || trigger === "sweep")
     ) {
       return await running.read.get(signal);
     }
@@ -995,7 +1005,7 @@ export class DefinitionIdIndex
         if (this.#verifying?.read === read) this.#verifying = undefined;
       },
     );
-    this.#verifying = { ticket, read };
+    this.#verifying = { ticket, trigger, read };
     return await read.get(signal);
   }
 

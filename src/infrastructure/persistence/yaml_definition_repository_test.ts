@@ -3897,8 +3897,7 @@ Deno.test("YamlDefinitionRepository.findById: with an id index attached, an auto
     });
     assertEquals((found as Definition | null)?.name, "run-3");
     assertEquals(reads, 1);
-    // the warm-up's miss asks again for a fresh lookup
-    assertEquals(calls.lookups, 3);
+    assertEquals(calls.lookups, 2);
     assertPathEquals(
       repo.getPath(testType, ids[3]),
       join(autoDir, testType.toDirectoryPath(), "run-3.yaml"),

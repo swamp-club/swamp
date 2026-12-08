@@ -270,10 +270,14 @@ when a fresh recheck found it, or `miss`), `definition_index.dirs_probed`,
 `definition_index.rechecked` (a fresh recheck ran; its validate span, with
 `check_mode=fresh`, nests under the lookup span), and
 `definition_index.files_noted`, the saves serve added to the index since the
-previous lookup. Owner lookups export no lookup span. Its first miss after a relist stats every file kept
-since the last pass, so frequent writes alongside lookups of ids no longer
-defined (an owner lookup for a deleted definition) show up as `miss` spans with
-a large `files_verified`.
+previous lookup to finish; concurrent lookups split that count between them.
+Owner lookups export no lookup span.
+
+A miss pass's first run after a relist stats every file kept since the last
+pass, so frequent writes alongside lookups of ids no longer defined (an owner
+lookup for a deleted definition) show up as `miss` spans with a large
+`files_verified`. A miss pass never joins a running sweep, which stats fewer
+files at a time and exports its own root span.
 
 Supported branches: serve with its definition index (every `swamp serve`), the
 full scan a `CanonicalResources` without an index falls back to (no

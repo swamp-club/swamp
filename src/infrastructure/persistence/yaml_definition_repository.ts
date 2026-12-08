@@ -238,12 +238,15 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     const typeDir = join(secondaryBaseDir, type.toDirectoryPath());
     const inTypeDir = (all: NamedDefinitionMatch[]) =>
       all.find((found) => !found.primary && dirname(found.path) === typeDir);
+    const all = await this.idIndex.findAllById(id);
     // a copy elsewhere answers the index without the new file in this type's
-    // directory, which a lookup may not have relisted
-    const match = inTypeDir(await this.idIndex.findAllById(id)) ??
-      inTypeDir(
-        await this.idIndex.findAllById(id, undefined, { fresh: true }),
-      );
+    // directory, which a lookup may not have relisted; an empty answer is fresh
+    const match = inTypeDir(all) ??
+      (all.length > 0
+        ? inTypeDir(
+          await this.idIndex.findAllById(id, undefined, { fresh: true }),
+        )
+        : undefined);
     return match ? { definition: match.definition, path: match.path } : null;
   }
 
