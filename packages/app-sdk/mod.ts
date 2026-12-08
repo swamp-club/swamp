@@ -119,6 +119,7 @@ export {
   isAppCapability,
   isAppDeviceCapability,
   METHOD_REQUEST,
+  methodRunTypes,
   RUN_REQUEST,
 } from "./capabilities.ts";
 export {

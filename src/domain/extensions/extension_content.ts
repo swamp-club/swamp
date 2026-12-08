@@ -116,7 +116,8 @@ export interface ExtractedApp {
   title: string;
   capabilities: string[];
   run: string[];
-  methods: { behavior: string; type: string; methods: string[] }[];
+  /** behavior absent: every behavior of type */
+  methods: { behavior?: string; type: string; methods: string[] }[];
   /** The platform the app needs: a major, or a minimum minor like "1.4". */
   platform: string;
 }

@@ -333,7 +333,11 @@ async function appFolder(dir: string | undefined): Promise<{
     name: descriptor.name,
     platformMajor: platform.major,
     declaresPlatform: /^platform\s*:/m.test(text),
-    declared: { platform, capabilities: descriptor.capabilities },
+    declared: {
+      platform,
+      capabilities: descriptor.capabilities,
+      methods: descriptor.methods,
+    },
   };
 }
 
@@ -373,6 +377,7 @@ async function runVite(
 export interface AppPlatformDeclaration {
   readonly platform: PlatformRequirement;
   readonly capabilities: readonly string[];
+  readonly methods?: readonly { readonly behavior?: string; type: string }[];
 }
 
 /** Plain sentences without `{`, so the logger prints them as they are. */

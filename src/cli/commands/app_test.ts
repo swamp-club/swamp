@@ -82,6 +82,17 @@ Deno.test("appBuildWarnings: a platform older than a capability needs is warned 
   assertEquals(TOO_OLD.includes("{"), false);
 });
 
+Deno.test("appBuildWarnings: a type-wide methods entry on a platform before 1.10 is warned", () => {
+  const typeWide = (minor: number) => ({
+    platform: { major: 1, minor },
+    capabilities: [],
+    methods: [{ type: "@acme/agent" }],
+  });
+  const [warning] = appBuildWarnings(1, 10, true, typeWide(9));
+  assertStringIncludes(warning, 'Set platform: "1.10" in app.yaml.');
+  assertEquals(appBuildWarnings(1, 10, true, typeWide(10)), []);
+});
+
 Deno.test("appCommand: approve takes --force as an alias for --yes", () => {
   const options = appCommand.getCommand("approve")?.getOptions() ?? [];
   const force = options.find((option) => option.name === "force");

@@ -1489,7 +1489,7 @@ export async function extensionPushPrepare(
       capabilities: [...descriptor.capabilities],
       run: [...descriptor.run],
       methods: descriptor.methods.map(({ behavior, type, methods }) => ({
-        behavior,
+        ...(behavior !== undefined ? { behavior } : {}),
         type,
         methods: [...methods],
       })),

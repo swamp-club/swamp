@@ -137,9 +137,9 @@ export interface AppRevokePayload {
   name: string;
 }
 
-/** A behavior an app may call, and the only methods of it the app may run. */
+/** Methods an app may run on one behavior, or with no behavior on any of the type; a request by a named entry's name is decided by that entry alone. */
 export interface AppMethodEntry {
-  behavior: string;
+  behavior?: string;
   type: string;
   methods: readonly string[];
 }
@@ -259,8 +259,8 @@ export interface ModelMethodRunPayload {
   runtimeTags?: Record<string, string>;
   typeArg?: string;
   definitionName?: string;
-  /** refuses the run unless the behavior it acts on is of this type */
-  expectedType?: string;
+  /** refuses the run unless the behavior it acts on is of this type, or one of these */
+  expectedType?: string | string[];
   skipAllReports?: boolean;
   skipReportNames?: string[];
   skipReportLabels?: string[];

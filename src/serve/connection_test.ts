@@ -130,6 +130,23 @@ Deno.test("validateServerRequest accepts a valid workflow.run request", () => {
   assertEquals(typeof result, "object");
 });
 
+Deno.test("validateServerRequest: expectedType is one type or a bounded, non-empty set", () => {
+  const withExpected = (expectedType: unknown) =>
+    typeof validateServerRequest({
+      type: "model.method.run",
+      id: "req-1",
+      payload: { modelIdOrName: "plan", methodName: "x", expectedType },
+    });
+  assertEquals(withExpected("@acme/plan"), "object");
+  assertEquals(withExpected(["@acme/plan", "@acme/other"]), "object");
+  assertEquals(withExpected([]), "string");
+  assertEquals(withExpected([""]), "string");
+  assertEquals(
+    withExpected(Array.from({ length: 51 }, (_, i) => `@acme/t${i}`)),
+    "string",
+  );
+});
+
 Deno.test("validateServerRequest bounds the worker.lease.list payload", () => {
   const ok = validateServerRequest({
     type: "worker.lease.list",

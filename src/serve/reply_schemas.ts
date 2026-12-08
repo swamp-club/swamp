@@ -1074,7 +1074,9 @@ export const AccessTokenRevokeReplySchema = dataOf(
 const appGrants = {
   capabilities: texts,
   run: texts,
-  methods: z.array(z.object({ behavior: text, type: text, methods: texts })),
+  methods: z.array(
+    z.object({ behavior: text.optional(), type: text, methods: texts }),
+  ),
   // an older serve sends no files
   files: texts.default([]),
 };

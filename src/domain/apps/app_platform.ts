@@ -113,6 +113,12 @@ export const CAPABILITY_PLATFORM: Readonly<
   "clipboard:write": { major: 1, minor: 9 },
 };
 
+/** The platform that reads a `methods:` entry without a behavior. */
+export const TYPE_WIDE_METHODS_PLATFORM: PlatformRequirement = {
+  major: 1,
+  minor: 10,
+};
+
 function covers(
   declared: PlatformRequirement,
   needed: PlatformRequirement,
@@ -125,6 +131,7 @@ function covers(
 export function declaredPlatformProblem(app: {
   readonly platform: PlatformRequirement;
   readonly capabilities: readonly string[];
+  readonly methods?: readonly { readonly behavior?: string; type: string }[];
 }): string | null {
   for (const capability of app.capabilities) {
     const needed = Object.hasOwn(CAPABILITY_PLATFORM, capability)
@@ -136,6 +143,15 @@ export function declaredPlatformProblem(app: {
         formatRequirement(app.platform)
       }. Set platform: "${version}" in app.yaml.`;
     }
+  }
+  const typeWide = app.methods?.find((entry) => entry.behavior === undefined);
+  if (
+    typeWide !== undefined && !covers(app.platform, TYPE_WIDE_METHODS_PLATFORM)
+  ) {
+    const version = formatRequirement(TYPE_WIDE_METHODS_PLATFORM);
+    return `It grants methods on any behavior of type ${typeWide.type}, added in app platform ${version}, but app.yaml declares platform ${
+      formatRequirement(app.platform)
+    }. Set platform: "${version}" in app.yaml.`;
   }
   return null;
 }

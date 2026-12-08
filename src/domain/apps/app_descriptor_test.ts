@@ -168,18 +168,52 @@ Deno.test("parseAppDescriptor: refuses an entry naming both behavior and model",
   );
 });
 
-Deno.test("parseAppDescriptor: refuses an entry naming no behavior", () => {
+Deno.test("parseAppDescriptor: reads an entry naming no behavior as every behavior of its type", () => {
+  const descriptor = parseAppDescriptor(
+    `${VALID}methods:
+  - type: "@swamp/swamp-ai-agent"
+    methods: [run, resetHistory]
+  - behavior: board
+    type: "@swamp/swamp-ai-agent"
+    methods: [run]
+`,
+    "app.yaml",
+  );
+  assertEquals(descriptor.methods, [
+    { type: "@swamp/swamp-ai-agent", methods: ["run", "resetHistory"] },
+    { behavior: "board", type: "@swamp/swamp-ai-agent", methods: ["run"] },
+  ]);
+  assertEquals("behavior" in descriptor.methods[0], false);
+});
+
+Deno.test("parseAppDescriptor: refuses two entries for every behavior of one type", () => {
   assertThrows(
     () =>
       parseAppDescriptor(
         `${VALID}methods:
   - type: "@acme/plan"
     methods: [a]
+  - type: "@acme/plan"
+    methods: [b]
 `,
         "app.yaml",
       ),
     UserError,
-    "behavior:",
+    "more than one entry for any behavior of type @acme/plan",
+  );
+});
+
+Deno.test("parseAppDescriptor: an entry for every behavior of a type still needs its methods", () => {
+  assertThrows(
+    () =>
+      parseAppDescriptor(
+        `${VALID}methods:
+  - type: "@acme/plan"
+`,
+        "app.yaml",
+      ),
+    UserError,
+    "each entry lists the methods",
   );
 });
 
@@ -272,6 +306,36 @@ Deno.test("capabilityKey: a changed method list sends the app back for review", 
   assertEquals(
     before === capabilityKey(grantOf("board", "@a/board", ["delete"]), "local"),
     false,
+  );
+});
+
+Deno.test("capabilityKey: a named entry keeps the key it had before type-wide entries existed", () => {
+  assertEquals(
+    capabilityKey(grantOf("board", "@a/board", ["tick"]), "local"),
+    JSON.stringify({
+      origin: "local",
+      capabilities: [],
+      run: [],
+      methods: [JSON.stringify(["board", "@a/board", ["tick"]])],
+    }),
+  );
+});
+
+Deno.test("capabilityKey: an entry for every behavior of a type is its own key, and changing it sends the app back", () => {
+  const typeWide = (methods: string[]) => ({
+    capabilities: [],
+    run: [],
+    methods: [{ type: "@a/board", methods }],
+  });
+  const key = capabilityKey(typeWide(["tick"]), "local");
+  assertNotEquals(
+    key,
+    capabilityKey(grantOf("board", "@a/board", ["tick"]), "local"),
+  );
+  assertNotEquals(key, capabilityKey(typeWide(["tick", "delete"]), "local"));
+  assertNotEquals(
+    key,
+    capabilityKey({ capabilities: [], run: [], methods: [] }, "local"),
   );
 });
 

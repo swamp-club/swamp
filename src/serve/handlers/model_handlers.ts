@@ -471,7 +471,7 @@ async function firstIntegrationRegisterLock(
 }
 
 /**
- * an app's run names the type its grant pinned; a definition of any other type
+ * an app's run names the types its grant pinned; a definition of any other type
  * under that name is refused, so a listed name cannot reach `command/shell`
  */
 function expectedTypeRefusal(
@@ -479,17 +479,21 @@ function expectedTypeRefusal(
   target: MethodRunTarget,
 ): string | null {
   if (payload.expectedType === undefined) return null;
-  const expected = normalizedTypeOrRaw(payload.expectedType);
+  const expected =
+    (typeof payload.expectedType === "string"
+      ? [payload.expectedType]
+      : payload.expectedType).map(normalizedTypeOrRaw);
   const acting = target.run ? target.run.definition : target.definition;
   const actual = acting
     ? acting.type.normalized
     : payload.typeArg !== undefined
     ? normalizedTypeOrRaw(payload.typeArg)
     : null;
-  if (actual === expected) return null;
+  if (actual !== null && expected.includes(actual)) return null;
+  const allowed = expected.join(" or ");
   return actual === null
-    ? `${payload.modelIdOrName} is not a ${expected} this run may act on.`
-    : `${payload.modelIdOrName} is a ${actual}, not the ${expected} this run may act on.`;
+    ? `${payload.modelIdOrName} is not a ${allowed} this run may act on.`
+    : `${payload.modelIdOrName} is a ${actual}, not the ${allowed} this run may act on.`;
 }
 
 /**

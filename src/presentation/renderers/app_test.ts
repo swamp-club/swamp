@@ -114,6 +114,28 @@ Deno.test("appApprovePrompt: shows the grant, pinned types and the warning befor
   assert(text.includes("send anything it reads to external sites"));
 });
 
+Deno.test("appApprovePrompt: a type-wide entry reads as any behavior of its type", () => {
+  const { details } = appApprovePrompt({
+    name: "@acme/chat",
+    title: "Chat",
+    state: "pending",
+    origin: "local",
+    built: true,
+    dev: false,
+    platform: "1.10",
+    capabilities: [],
+    run: [],
+    files: [],
+    methods: [{ type: "@swamp/agent", methods: ["run", "resetHistory"] }],
+    capabilityKey: "k",
+  });
+  assert(
+    stripAnsiCode(details.join("\n")).includes(
+      "methods run, resetHistory on any behavior of type @swamp/agent",
+    ),
+  );
+});
+
 Deno.test("appApprovePrompt: warns that a microphone app can record whenever it is open", () => {
   const app = {
     name: "@acme/voice",

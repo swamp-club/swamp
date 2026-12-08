@@ -58,6 +58,8 @@ methods: # behavior methods the app may run
   - behavior: team-board # behavior name (`model:` also accepted)
     type: "@acme/board" # its type, pinned
     methods: [move_ticket, add_ticket] # required: only these may run
+  - type: "@acme/agent" # no behavior: any behavior of this type (platform "1.10")
+    methods: [run]
 ```
 
 Set `platform:` to the newest minor whose API the app uses: `1` covers
@@ -65,10 +67,10 @@ Set `platform:` to the newest minor whose API the app uses: `1` covers
 `useMethodRun` needs `"1.1"`, `useDataChanges` `"1.2"`, `toast` `"1.3"`, the d3
 interaction and format modules `"1.4"`, `federation:read` `"1.6"`, the
 `microphone` capability and `useAudioRecorder` `"1.7"`, `files:read` and
-`useRepoFile` `"1.8"`, `clipboard:write` and `useCopyText` `"1.9"`.
-`swamp app init` writes the minor of the swamp running it and `swamp app build`
-warns when the line is missing; an older swamp than the app needs refuses it
-rather than failing at load.
+`useRepoFile` `"1.8"`, `clipboard:write` and `useCopyText` `"1.9"`, a `methods:`
+entry with no behavior `"1.10"`. `swamp app init` writes the minor of the swamp
+running it and `swamp app build` warns when the line is missing; an older swamp
+than the app needs refuses it rather than failing at load.
 
 | Capability        | Allows                                                                                                    |
 | ----------------- | --------------------------------------------------------------------------------------------------------- |
@@ -82,6 +84,14 @@ rather than failing at load.
 | `clipboard:write` | `useCopyText()`: the dashboard copies text for the app after a click or key press (platform `"1.9"`)      |
 | `run: [names]`    | `workflow.run` for exactly those workflows                                                                |
 | `methods:`        | `model.method.run` of exactly the listed methods, on those behaviors, only while each has the pinned type |
+
+A `methods:` entry with no `behavior:` grants its methods on every behavior of
+its `type`, for an app that lists behaviors with `model.search` and cannot know
+their names. One such entry per type. An entry naming the requested behavior
+decides alone and is never widened by a type-wide entry, but it does not narrow
+one either: a request by id, or for an unlisted name, takes the type-wide entry.
+A method several type-wide entries list runs on a behavior of any of their
+types; serve refuses any other type.
 
 A request outside them is refused with `app_capability_denied`. Vault, access,
 audit and app-management requests are never available. Ask for the fewest: a new

@@ -102,6 +102,7 @@ export async function readAppBundle(
   const tooOld = declaredPlatformProblem({
     platform: platformRequirement(descriptor.platform),
     capabilities: descriptor.capabilities,
+    methods: descriptor.methods,
   });
   if (tooOld !== null) {
     throw markErrorPaths(

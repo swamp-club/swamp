@@ -73,7 +73,8 @@ useMethodRun(); // { state, running, run(payload) } — platform "1.1"
 (`status`, `dataArtifacts[]`) and rejects with the method's error; a refusal
 rejects with a `SwampClientError` whose `code` says why
 (`app_capability_denied`). Needs the method in that behavior's `methods:` list
-(`app.methods[i]` is `{ behavior, type, methods }`).
+(`app.methods[i]` is `{ behavior, type, methods }`; no `behavior` means every
+behavior of `type`, platform "1.10").
 
 ```ts
 useDataChanges({ behaviors, types, pollMs, enabled }); // { version, mode, changes } — platform "1.2"
@@ -256,7 +257,7 @@ instead. To see the UI, run `swamp app dev`, or pass a mock host's port to
 | `unauthorized` on `file.*`                      | under serve the viewer lacks `read` on `access:swamp/repo-files`             |
 | `too_many_requests`                             | more than 100 requests in flight from the app (serve's per-connection limit) |
 | `not_available_locally`                         | a run, method run or stream the local dashboard does not serve               |
-| `method_type_mismatch`                          | the behavior's type is not the one pinned under `methods:`                   |
+| `method_type_mismatch`                          | the behavior's type is not one pinned under `methods:`                       |
 | `data_feed_unavailable`                         | no change feed (non-v3 datastore); `useDataChanges` polls                    |
 | `The app is not connected yet.`                 | `request` called before the provider connected; use `useRequest`             |
 | `useSwamp must be used within SwampAppProvider` | a component rendered outside the provider                                    |

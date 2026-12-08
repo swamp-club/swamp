@@ -23,7 +23,7 @@ export interface AppBridgeGrant {
   readonly capabilities: readonly string[];
   readonly run: readonly string[];
   readonly methods?: readonly {
-    readonly behavior: string;
+    readonly behavior?: string;
     readonly type: string;
     readonly methods: readonly string[];
   }[];
@@ -229,6 +229,52 @@ export function appBridgeConformanceSuite(
       type: "model.method.run",
       id: "g",
       payload: { modelIdOrName: "board", methodName: "delete" },
+    });
+    assertEquals((await reply).error?.code, "app_capability_denied");
+  });
+
+  const typeWide: AppBridgeGrant = {
+    capabilities: [],
+    run: [],
+    methods: [{ type: "@acme/agent", methods: ["run"] }],
+  };
+
+  test("runs a listed method on any behavior of a type-wide entry", async () => {
+    const session = open(
+      harness.start(typeWide, { "model.method.run": { data: {} } }),
+    );
+    const reply = session.reply("t1");
+    session.send({
+      type: "model.method.run",
+      id: "t1",
+      payload: { modelIdOrName: "any-agent", methodName: "run" },
+    });
+    assertEquals((await reply).error, undefined);
+  });
+
+  test("refuses a method a type-wide entry does not list", async () => {
+    const session = open(harness.start(typeWide, {}));
+    const reply = session.reply("t2");
+    session.send({
+      type: "model.method.run",
+      id: "t2",
+      payload: { modelIdOrName: "any-agent", methodName: "delete" },
+    });
+    assertEquals((await reply).error?.code, "app_capability_denied");
+  });
+
+  test("refuses a direct run of another type than a type-wide entry's", async () => {
+    const session = open(harness.start(typeWide, {}));
+    const reply = session.reply("t3");
+    session.send({
+      type: "model.method.run",
+      id: "t3",
+      payload: {
+        modelIdOrName: "fresh",
+        methodName: "run",
+        typeArg: "command/shell",
+        definitionName: "fresh",
+      },
     });
     assertEquals((await reply).error?.code, "app_capability_denied");
   });

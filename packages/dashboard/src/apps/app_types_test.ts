@@ -83,3 +83,15 @@ Deno.test("capabilityLabels: names what a run may start", () => {
     ],
   );
 });
+
+Deno.test("capabilityLabels: a type-wide entry reads as any behavior of its type", () => {
+  assertEquals(
+    capabilityLabels({
+      capabilities: [],
+      run: [],
+      files: [],
+      methods: [{ type: "@swamp/agent", methods: ["run", "resetHistory"] }],
+    }),
+    ["methods run, resetHistory on any behavior of type @swamp/agent"],
+  );
+});

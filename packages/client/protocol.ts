@@ -95,8 +95,8 @@ export interface ModelMethodRunPayload {
   runtimeTags?: Record<string, string>;
   typeArg?: string;
   definitionName?: string;
-  /** Refuses the run unless the behavior it acts on is of this type. */
-  expectedType?: string;
+  /** Refuses the run unless the behavior it acts on is of this type, or one of these. */
+  expectedType?: string | string[];
   skipAllReports?: boolean;
   skipReportNames?: string[];
   skipReportLabels?: string[];

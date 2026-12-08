@@ -50,9 +50,13 @@ function grantLine(
     ...(app.files ?? []).map((pattern) => `files: ${safe(pattern)}`),
     ...app.run.map((name) => `run: ${safe(name)}`),
     ...app.methods.map((method) =>
-      `methods of ${safe(method.behavior)} (${safe(method.type)}): [${
-        method.methods.map(safe).join(", ")
-      }]`
+      method.behavior === undefined
+        ? `methods ${
+          method.methods.map(safe).join(", ")
+        } on any behavior of type ${safe(method.type)}`
+        : `methods of ${safe(method.behavior)} (${safe(method.type)}): [${
+          method.methods.map(safe).join(", ")
+        }]`
     ),
   ];
   return parts.length > 0 ? parts.join(", ") : dim("none");

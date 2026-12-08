@@ -49,6 +49,8 @@ methods:
   - behavior: cost-report # `model:` is a synonym
     type: "@acme/cost-report"
     methods: [refresh]
+  - type: "@acme/cost-agent" # no behavior: every behavior of this type
+    methods: [run]
 ```
 
 An extension lists app folders under `apps:` in its manifest, resolved from
@@ -209,7 +211,7 @@ would make the host close the first port and StrictMode mounts twice.
 | `files:read` | `file.read` and `file.list`, for paths its `files:` patterns match; see [Repository files](#repository-files) |
 | `clipboard:write` | No request: the dashboard copies text for the app; see [Clipboard](#clipboard) |
 | `run:` list | `workflow.run` for the named workflows |
-| `methods:` list | `model.method.run` of the listed method names, on the named behaviors, of the named type |
+| `methods:` list | `model.method.run` of the listed method names, on the named behaviors (or, with no behavior, on any behavior), of the named type |
 
 Anything else is refused by default, so a new request type stays denied until someone adds it
 (`packages/app-sdk/capabilities.ts`). Read scopes are coarse because `data.query`
@@ -238,6 +240,20 @@ the app back for review. An app that
 sends `typeArg` makes a direct run: the type must be the pinned one, and the run
 may create the behavior or set its global arguments only where the viewer has
 `write` on it.
+
+An entry with no behavior (platform 1.10) grants its methods on every behavior of
+its type, so a published app can act on behaviors whose names it cannot know.
+Each type has at most one such entry. `methodRunTypes` chooses for both the
+decision and the broker: an entry naming the requested behavior decides alone;
+otherwise every type-wide entry that lists the method (only the `typeArg`'s own,
+on a direct run) contributes its type. `expectedType` is then one type or a set,
+and serve refuses a behavior whose type is outside it. A named entry never
+narrows a type-wide entry of the same type: a request by id, or for a name the
+app does not list, takes the type-wide entry. A type-wide entry also covers
+behaviors the app creates by a direct run, with the viewer's `write`. Its
+capability key tuple carries `null` for the behavior, which no named entry can
+produce, so the keys of named entries, and the approvals stored under them, are
+unchanged.
 
 `run.attach` follows a run's live events, which history reads already expose
 once the run ends. Serve still requires the viewer's own `run` grant on the
@@ -524,6 +540,10 @@ Platform 1.9 adds the `clipboard:write` capability, `copyText()` and
 `resetMs`, two seconds by default); `createMockHost` takes `clipboard` and
 records what it copied in `copied`.
 
+Platform 1.10 adds a `methods:` entry with no behavior, granting its methods on
+every behavior of its type, and `methodRunTypes()`; serve's `expectedType`
+accepts a set of types.
+
 ## The app platform
 
 Swamp serves what apps share, so it moves with the server instead of being frozen
@@ -639,6 +659,7 @@ each app's audited dependencies.
 | The exposed set is exactly this list, and each type exists in client and serve | `integration/app_capability_rules_test.ts` |
 | Dev differs from production only as pinned | `packages/app-sdk/headers_test.ts` |
 | The mock host and the broker behave alike | `packages/testing/app_bridge_conformance.ts` |
+| A type-wide entry pins its types, and a named entry decides alone | `packages/app-sdk/capabilities_test.ts`, `integration/app_method_type_pin_test.ts` |
 | The route keeps its security rules | `src/serve/app_assets_test.ts` |
 | `Origin: null` is refused | `src/serve/origin_test.ts` |
 | The recorder's grant check, ceilings and release | `packages/dashboard/src/apps/host_recorder_test.ts` |
