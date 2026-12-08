@@ -17,6 +17,12 @@ Every command **must** support both modes, controlled by `--json` flag:
 The mode is available as `ctx.outputMode` from `createContext()` in
 `src/cli/context.ts`.
 
+A command with an Ink picker reads its mode from `searchOutputMode(ctx)`
+instead, which falls back to `"json"` when stdin is not a terminal. Mark that
+command with `withStdinJsonFallback` (from `src/cli/context.ts`) so startup
+hides its stderr notices off a terminal as `--json` does;
+`integration/stdin_json_fallback_rules_test.ts` fails without the mark.
+
 ## Which Stream
 
 **stdout is the command's output. stderr is interaction and diagnostics.**

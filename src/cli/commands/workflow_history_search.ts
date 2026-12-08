@@ -38,6 +38,7 @@ import {
   type GlobalOptions,
   resolveRepoDir,
   searchOutputMode,
+  withStdinJsonFallback,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import { checkUnmigratedNamespaceData } from "../resolve_datastore.ts";
@@ -255,3 +256,5 @@ export const workflowHistorySearchCommand = withRemoteOptions(
       "Filter results with a CEL expression over run metadata (inputs, tags, status, timing)",
     ),
 ).action(workflowHistorySearchAction);
+
+withStdinJsonFallback(workflowHistorySearchCommand);

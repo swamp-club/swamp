@@ -67,6 +67,7 @@ import {
   type GlobalOptions,
   resolveRepoDir,
   searchOutputMode,
+  withStdinJsonFallback,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import {
@@ -306,7 +307,7 @@ export function createModelSearchCommand(syntax: CommandSyntax) {
   )).action((options: AnyOptions, query?: string) =>
     modelSearchAction(options, query, syntax.surface)
   );
-  return recordDefiningModule(command, import.meta.url);
+  return withStdinJsonFallback(recordDefiningModule(command, import.meta.url));
 }
 
 export const modelSearchCommand = createModelSearchCommand(MODEL_SEARCH_SYNTAX);

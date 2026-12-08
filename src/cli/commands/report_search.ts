@@ -23,6 +23,7 @@ import {
   type GlobalOptions,
   resolveRepoDir,
   searchOutputMode,
+  withStdinJsonFallback,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import { findDefinitionByIdOrName } from "../../domain/models/model_lookup.ts";
@@ -274,3 +275,5 @@ export const reportSearchCommand = withRemoteOptions(
       { collect: true },
     ),
 ).action(reportSearchAction);
+
+withStdinJsonFallback(reportSearchCommand);

@@ -29,6 +29,7 @@ import {
   createContext,
   type GlobalOptions,
   searchOutputMode,
+  withStdinJsonFallback,
 } from "../context.ts";
 import { listDatastoreTypes } from "../../domain/datastore/datastore_types.ts";
 import { datastoreTypeRegistry } from "../../domain/datastore/datastore_type_registry.ts";
@@ -82,3 +83,5 @@ export const datastoreTypeSearchCommand = new Command()
   .example("Search by keyword", "swamp datastore type search s3")
   .arguments("[query:string]")
   .action(datastoreTypeSearchAction);
+
+withStdinJsonFallback(datastoreTypeSearchCommand);

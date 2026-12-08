@@ -61,6 +61,11 @@ export interface LoggingOptions {
    * for a long-running command whose stdout is an event stream
    */
   jsonLogLines?: boolean;
+  /**
+   * false drops the warnings logged before initialization, as JSON mode's
+   * fatal-only root does; buffered errors still replay
+   */
+  replayStartupWarnings?: boolean;
   _reset?: boolean;
   /** Test-only: bypass Deno.env for OTel logs config to avoid env var races under --parallel. */
   _logsConfig?: InitLogsConfig;
@@ -335,7 +340,9 @@ export async function initializeLogging(
 
   isInitialized = true;
 
+  const replayWarnings = options.replayStartupWarnings ?? true;
   for (const record of buffered ?? []) {
+    if (!replayWarnings && record.level === "warning") continue;
     getLogger(record.category).emit(record);
   }
 }

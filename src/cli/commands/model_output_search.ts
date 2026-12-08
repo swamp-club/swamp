@@ -52,6 +52,7 @@ import {
   type GlobalOptions,
   resolveRepoDir,
   searchOutputMode,
+  withStdinJsonFallback,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import {
@@ -216,7 +217,7 @@ export function createModelOutputSearchCommand(syntax: CommandSyntax) {
   )).action((options: AnyOptions, query?: string) =>
     modelOutputSearchAction(options, query, syntax.surface)
   );
-  return recordDefiningModule(command, import.meta.url);
+  return withStdinJsonFallback(recordDefiningModule(command, import.meta.url));
 }
 
 export const modelOutputSearchCommand = createModelOutputSearchCommand(
