@@ -603,7 +603,7 @@ function migratingNonceOf(bytes: Uint8Array | null): string | undefined {
 }
 
 /** puts back exactly what the freeze replaced, only while the marker is still this freeze's */
-async function restoreMarker(
+export async function restoreMarker(
   store: FreezeControlPlane,
   nonce: string,
   prior: Uint8Array | null,

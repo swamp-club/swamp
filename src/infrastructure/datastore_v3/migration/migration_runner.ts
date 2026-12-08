@@ -69,9 +69,9 @@ import {
 import {
   type BucketFreeze,
   type BucketFreezeDeps,
-  clearMigrationMarker,
   type FreezeControlPlane,
   holdBucketFreeze,
+  restoreMarker,
 } from "./bucket_freeze.ts";
 import type { DatastoreSyncService } from "../../../domain/datastore/datastore_sync_service.ts";
 import type { DatastoreProvider } from "../../../domain/datastore/datastore_provider.ts";
@@ -128,6 +128,8 @@ export type BucketRunState = "freezing" | "built";
 export interface BucketRunRecord {
   /** written before the migration marker, so a crash can be reverted */
   nonce: string;
+  /** the marker the freeze replaces, as text, or null for none; revert puts it back */
+  readonly priorMarker: string | null;
   readonly freezePointFile: string;
   readReport?: V2BucketReadReport;
 }
@@ -1838,11 +1840,18 @@ export async function bucketCutOverToBuilt(
       : {}),
     ...(deps.ttlMs !== undefined ? { ttlMs: deps.ttlMs } : {}),
     signal: options.signal,
+    // runs under the datastore lock, before the freeze reads the same marker
+    // and replaces it, so the prior is on disk before any marker is written
     onNonce: async (given) => {
       nonce = given;
+      const prior = await deps.markerStore.get(DATASTORE_FORMAT_MARKER_KEY);
       run.state = "freezing";
       run.source = deps.source;
-      run.bucket = { nonce: given, freezePointFile: BUCKET_FREEZE_POINT_FILE };
+      run.bucket = {
+        nonce: given,
+        priorMarker: prior === null ? null : new TextDecoder().decode(prior),
+        freezePointFile: BUCKET_FREEZE_POINT_FILE,
+      };
       await writeRun(setup.repoDir, run);
     },
   });
@@ -1962,7 +1971,12 @@ export async function revertBucketRun(
   const nonce = run.bucket?.nonce;
   const bytes = await deps.markerStore.get(DATASTORE_FORMAT_MARKER_KEY);
   if (bytes !== null && nonce !== undefined) {
-    const cleared = await clearMigrationMarker(deps.markerStore, nonce);
+    const prior = run.bucket?.priorMarker ?? null;
+    const cleared = await restoreMarker(
+      deps.markerStore,
+      nonce,
+      prior === null ? null : new TextEncoder().encode(prior),
+    );
     if (!cleared) {
       let other: unknown;
       try {

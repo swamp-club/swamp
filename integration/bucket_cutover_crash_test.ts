@@ -31,7 +31,7 @@ import { startLoadedWorker } from "./graph_worker.ts";
 
 Deno.test({
   name:
-    "bucket cut-over: killed after the migration marker, revert clears it by the run's nonce and v2 reads again",
+    "bucket cut-over: killed after the migration marker, revert puts v2's own marker back by the run's nonce",
   sanitizeResources: false,
   sanitizeOps: false,
   fn: async () => {
@@ -42,6 +42,11 @@ Deno.test({
     for (const dir of [repoDir, markerDir, lockRoot]) {
       await Deno.mkdir(dir, { recursive: true });
     }
+    const prior = '{"format":2,"writtenBy":"swamp 2026.11.30.1"}';
+    await new FileSystemControlPlaneStore(markerDir).put(
+      "datastore-format",
+      new TextEncoder().encode(prior),
+    );
     let report: (message: CrashMessage) => void = () => {};
     const reported = new Promise<CrashMessage>((resolve) => report = resolve);
     const worker = await startLoadedWorker<CrashMessage>(
@@ -74,9 +79,9 @@ Deno.test({
         },
       });
       assertEquals(
-        await markerStore.get("datastore-format"),
-        null,
-        "the marker that kept every v2 client out is gone",
+        new TextDecoder().decode((await markerStore.get("datastore-format"))!),
+        prior,
+        "v2's own marker is back, byte for byte, in place of the migration's",
       );
       assertEquals(
         (await readMigrationRun(repoDir, "crash"))?.state,

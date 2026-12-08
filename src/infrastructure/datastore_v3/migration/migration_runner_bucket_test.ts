@@ -335,6 +335,25 @@ Deno.test("revertMigration: a built bucket run clears the migration's marker by 
   );
 });
 
+Deno.test("revertMigration: a bucket run puts back the exact marker the freeze replaced", async () => {
+  await using w = await world();
+  const prior = encode('{"format":2,"writtenBy":"swamp 2026.11.30.1"}');
+  w.remote.seedControlPlane("datastore-format", prior);
+  await rehearseBucketMigration(w.setup, w.deps, {
+    signal: signal(),
+    verify: okVerify,
+  });
+  await bucketCutOverToBuilt(w.setup, w.deps, { signal: signal() });
+  assert(w.markerOf()?.migrating !== undefined);
+  await revertMigration(w.setup.repoDir, "run-1", {
+    bucket: {
+      markerStore: w.deps.markerStore,
+      identity: w.deps.source.identity,
+    },
+  });
+  assertEquals(w.remote.controlPlaneRecords().get(MARKER), prior);
+});
+
 Deno.test("cutOverMigration: a bucket source refuses until the seed and switch steps exist", async () => {
   await using w = await world();
   await assertRejects(
