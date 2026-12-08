@@ -26,7 +26,7 @@ import { RECORD_KIND_TAG } from "../../domain/data/data.ts";
 
 const logger = getLogger(["swamp", "persistence", "catalog"]);
 
-// a catalog populated before this key existed gains it at its next population
+// a populated catalog lacking this key gains it at its next population
 const POPULATED_ONCE_KEY = "populated_once";
 
 /**
@@ -1775,8 +1775,8 @@ export class CatalogStore {
   }
 
   /**
-   * true once any population completed since the schema was created; an
-   * invalidation keeps it, so its rows are a whole earlier catalog
+   * true once a population completed since the schema was created; an
+   * invalidation keeps it unless the rows moved
    */
   wasPopulated(): boolean {
     return this.readMeta(POPULATED_ONCE_KEY) === "true";
@@ -1802,18 +1802,24 @@ export class CatalogStore {
          (SELECT value FROM catalog_meta WHERE key = 'generation'), '0'
        ) AS INTEGER) = ?`,
     ).run(ifGeneration);
+    // a second write: a crash between the two only delays stale reads until
+    // the next population
     if (Number(changes) > 0) this.writeMeta(POPULATED_ONCE_KEY, "true");
   }
 
-  invalidate(): void {
+  /**
+   * rowsMoved, for a change that leaves rows naming paths that no longer hold
+   * them (a namespace migration, a new datastore), also forgets the catalog
+   * was ever complete, so no reader takes its rows as a whole earlier catalog
+   */
+  invalidate(options?: { rowsMoved?: boolean }): void {
     // Advance the generation first: a markPopulated holding the old
     // generation that lands after it is rejected, and one that lands before
     // it is undone by the delete below.
     this.writeMeta("generation", String(this.generation() + 1));
-    const stmt = this.db.prepare(
-      "DELETE FROM catalog_meta WHERE key = 'populated'",
-    );
-    stmt.run();
+    this.db.prepare(
+      "DELETE FROM catalog_meta WHERE key IN ('populated', ?)",
+    ).run(options?.rowsMoved === true ? POPULATED_ONCE_KEY : "populated");
   }
 
   /**

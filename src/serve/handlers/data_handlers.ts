@@ -669,8 +669,8 @@ export async function handleDataQuery(
       principal,
       ctx,
     );
-    // owners come from definitions, never the catalog, so this read may use the
-    // last complete catalog instead of stalling behind a pull's rebuild
+    // owners are resolved from current definitions, not catalog completeness,
+    // so this read may use the last complete catalog instead of stalling
     const deps: DataQueryDeps = {
       query: (pred, opts) =>
         queryService.query(pred, {

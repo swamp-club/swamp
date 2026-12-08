@@ -781,14 +781,21 @@ The catalog fills incrementally:
    is seen before they answer; CEL `data.query` in run expressions; `data
    search`, whose listing applies no stale-row filter; reports; GC; and every
    CLI command. "Populated before" is the `populated_once` key in
-   `catalog_meta`. Only `markPopulated` sets it, an invalidation keeps it, and a
-   schema rebuild that drops the table clears it, so a catalog that never held
-   a complete walk is never read as one. A stale reader sees data another
+   `catalog_meta`. Only `markPopulated` sets it. An invalidation keeps it,
+   except `invalidate({ rowsMoved: true })`, which serve's datastore setup and
+   namespace migration and the CLI's namespace migration call because the rows
+   then name paths that no longer hold them; a schema rebuild that drops the
+   table clears it too. So a catalog that never held a complete walk, or whose
+   rows moved, is never read stale. After a stale-started walk fails, the next
+   read waits for its own walk, so a failure that persists reaches the caller
+   instead of leaving it on old rows. A stale reader sees data another
    checkout pushed once the walk commits it; serve's own writes are visible at
    once through write-through. `DataQueryService.stopBackfills()` aborts the
    service's walks between phases (after the disk walk, between model types and
-   between chunk commits); serve calls it in a bounded shutdown stage before it
-   closes the catalog.
+   between chunk commits), and stale reads after it start no walk; serve calls
+   it in a bounded shutdown stage before it closes the catalog. A stale
+   reader's `swamp.data.catalog.populate` span ends at once, so the
+   `swamp.data.catalog.backfill` it started outlives its parent.
 
 Every backfill path — full, scoped, and the unpopulated latest-marker refresh —
 indexes what `save()` write-through indexes, so a rebuilt catalog matches a live

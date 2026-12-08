@@ -7106,11 +7106,7 @@ Deno.test("DataQueryService: services sharing one catalog and data repository wa
   assertEquals(walks, 2, "a later invalidation starts a fresh walk");
 });
 
-/**
- * a catalog populated with one "ingest" model, then invalidated after a
- * "late" model landed on disk, as a serve runtime-data pull leaves it; walks
- * after setup block until release() is called
- */
+/** walks after setup block until release() */
 async function invalidatedAfterPull(prefix: string) {
   const dir = Deno.makeTempDirSync({ prefix });
   const catalog = new CatalogStore(join(dir, ".swamp", "data", "_catalog.db"));
@@ -7123,14 +7119,14 @@ async function invalidatedAfterPull(prefix: string) {
 
   const walk = dataRepo.findAllGlobal.bind(dataRepo);
   let gate = Promise.withResolvers<void>();
-  let failNext = false;
+  let failWalks = 0;
   const state = { walks: 0, entered: Promise.withResolvers<void>() };
   dataRepo.findAllGlobal = async (options) => {
     state.walks++;
     state.entered.resolve();
     await gate.promise;
-    if (failNext) {
-      failNext = false;
+    if (failWalks > 0) {
+      failWalks--;
       throw new Error("walk failed");
     }
     return await walk(options);
@@ -7147,8 +7143,8 @@ async function invalidatedAfterPull(prefix: string) {
       gate = Promise.withResolvers<void>();
       state.entered = Promise.withResolvers<void>();
     },
-    failNextWalk() {
-      failNext = true;
+    failWalks(count: number) {
+      failWalks = count;
     },
     cleanup: cleanupOnDispose(catalog, dir),
   };
@@ -7193,9 +7189,10 @@ Deno.test("DataQueryService.query: without allowStaleCatalog an invalidated cata
     answered = true;
     return results;
   });
-  await fx.state.entered.promise;
-  await new Promise((resolve) => setTimeout(resolve, 0));
+  // a stale read returns once a walk is in flight, which the held walk is
+  await fx.service.query("true", { allowStaleCatalog: true });
   assertEquals(answered, false, "the read waits while the walk is held");
+  assertEquals(fx.state.walks, 1);
 
   fx.release();
   assertEquals((await pending).length, 3);
@@ -7235,25 +7232,44 @@ Deno.test("DataQueryService.query: a stale read starts no walk beside an overtak
   await fx.service.stopBackfills();
 });
 
-Deno.test("DataQueryService.query: a failed background walk is retried by the next stale read", async () => {
+Deno.test("DataQueryService.query: after a failed background walk the next stale read waits, so a lasting failure reaches it", async () => {
   const fx = await invalidatedAfterPull("swamp-query-stale-failed-");
   using _cleanup = fx.cleanup;
 
-  fx.failNextWalk();
+  fx.failWalks(2);
   await fx.service.query("true", { allowStaleCatalog: true });
   fx.release();
-  await fx.service.stopBackfills();
+  await fx.service.backfillsSettled();
   assertEquals(fx.catalog.isPopulated(), false);
 
-  await fx.service.query("true", { allowStaleCatalog: true });
-  assertEquals(fx.state.walks, 2, "the failed walk left no entry to join");
-  await waitFor(
-    () => fx.catalog.isPopulated(),
-    "the rebuild populates the catalog",
+  await assertRejects(
+    () => fx.service.query("true", { allowStaleCatalog: true }),
+    Error,
+    "walk failed",
   );
+  assertEquals(
+    (await fx.service.query('modelName == "late"', {
+      allowStaleCatalog: true,
+    })).length,
+    3,
+    "the read waited for a walk that succeeded",
+  );
+  assertEquals(fx.state.walks, 3, "each failed walk left no entry to join");
+
+  fx.catalog.invalidate();
+  fx.hold();
+  await fx.service.query("true", { allowStaleCatalog: true });
+  assertEquals(
+    fx.catalog.isPopulated(),
+    false,
+    "a success restores stale reads",
+  );
+  const stopped = fx.service.stopBackfills();
+  fx.release();
+  await stopped;
 });
 
-Deno.test("DataQueryService.stopBackfills: aborts a walk before it commits", async () => {
+Deno.test("DataQueryService.stopBackfills: aborts a walk before it commits, and stale reads after it start none", async () => {
   const fx = await invalidatedAfterPull("swamp-query-stale-stop-");
   using _cleanup = fx.cleanup;
 
@@ -7270,8 +7286,27 @@ Deno.test("DataQueryService.stopBackfills: aborts a walk before it commits", asy
     0,
     "the aborted walk committed nothing",
   );
-  assertEquals(fx.state.walks, 2, "an aborted walk leaves no entry to join");
-  await fx.service.stopBackfills();
+  assertEquals(fx.state.walks, 1, "a stale read after the stop starts no walk");
+  await fx.service.backfillsSettled();
+});
+
+Deno.test("DataQueryService.query: an invalidation whose rows moved is never read stale", async () => {
+  const fx = await invalidatedAfterPull("swamp-query-stale-moved-");
+  using _cleanup = fx.cleanup;
+
+  fx.catalog.invalidate({ rowsMoved: true });
+  assertEquals(fx.catalog.wasPopulated(), false);
+  let answered = false;
+  const pending = fx.service.query('modelName == "late"', {
+    allowStaleCatalog: true,
+  }).then((results) => {
+    answered = true;
+    return results;
+  });
+  await fx.state.entered.promise;
+  assertEquals(answered, false, "the read waits for the walk");
+  fx.release();
+  assertEquals((await pending).length, 3);
 });
 
 Deno.test("DataQueryService.ensurePopulated: traces the population a read waits on", async () => {

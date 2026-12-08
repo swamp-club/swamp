@@ -1729,7 +1729,7 @@ export function serveDatastoreSetupDeps(
       refuseClientConfigExpressions,
     ),
     invalidateCatalog: () => {
-      catalogStore.invalidate();
+      catalogStore.invalidate({ rowsMoved: true });
       return Promise.resolve();
     },
   };

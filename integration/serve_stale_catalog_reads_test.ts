@@ -49,11 +49,7 @@ function resultCount(frames: Frame[]): number {
   return data.results.length;
 }
 
-/**
- * a populated catalog, then a "late" record on disk that the catalog does not
- * hold and an invalidation, as a runtime-data pull of another checkout's
- * write leaves serve; walks after setup block until release()
- */
+// walks after setup block until release()
 async function afterForeignPull(repo: ServeRepo) {
   const early = await saveModel(repo, "early");
   await saveData(repo, early, "early-record");

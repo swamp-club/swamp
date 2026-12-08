@@ -429,6 +429,10 @@ export class DataQueryService {
   private readonly filterStaleRows: boolean;
   private readonly backfill: boolean;
   private readonly walks = new Set<BackfillWalk>();
+  private stopped = false;
+  // a stale reader never sees a walk's error, so after a failed one the next
+  // read waits, and a failure that persists reaches the caller
+  private staleWalkFailed = false;
 
   constructor(
     private readonly catalogStore: CatalogStore,
@@ -937,7 +941,7 @@ export class DataQueryService {
 
   async ensurePopulated(options?: EnsurePopulatedOptions): Promise<void> {
     if (this.catalogStore.isPopulated() || !this.backfill) return;
-    const stale = options?.allowStale === true &&
+    const stale = options?.allowStale === true && !this.staleWalkFailed &&
       this.catalogStore.wasPopulated();
     await withSpan(
       "swamp.data.catalog.populate",
@@ -946,22 +950,33 @@ export class DataQueryService {
         if (stale) {
           span.setAttribute(POPULATE_ROLE, "stale");
           // any walk in flight, even an overtaken one, will refresh the rows
-          // a stale reader sees, so it never starts a second
-          if (!this.backfillInFlight(true)) this.startBackfill();
+          // a stale reader sees, so it never starts a second; once stopped,
+          // a new walk would outlive the catalog it writes to
+          if (!this.stopped && !this.backfillInFlight(true)) {
+            this.startBackfill(true);
+          }
           return;
         }
         const inFlight = this.backfillInFlight(false);
         span.setAttribute(POPULATE_ROLE, inFlight ? "joined" : "ran");
-        await (inFlight ?? this.startBackfill());
+        await (inFlight ?? this.startBackfill(false));
       },
     );
   }
 
-  /** aborts this service's walks between phases; resolves once each settled */
+  /** resolves once the walks this service started have settled */
+  async backfillsSettled(): Promise<void> {
+    await Promise.all([...this.walks].map((walk) => walk.settled));
+  }
+
+  /**
+   * aborts this service's walks between phases, and stale reads after it start
+   * none; resolves once each settled
+   */
   async stopBackfills(): Promise<void> {
-    const walks = [...this.walks];
-    for (const walk of walks) walk.controller.abort();
-    await Promise.all(walks.map((walk) => walk.settled));
+    this.stopped = true;
+    for (const walk of this.walks) walk.controller.abort();
+    await this.backfillsSettled();
   }
 
   // shared by every service on this catalog that reads the same data, so the
@@ -978,7 +993,7 @@ export class DataQueryService {
       : undefined;
   }
 
-  private startBackfill(): Promise<void> {
+  private startBackfill(stale: boolean): Promise<void> {
     const generation = this.catalogStore.generation();
     const controller = new AbortController();
     const entry = {
@@ -998,11 +1013,15 @@ export class DataQueryService {
     const walk: BackfillWalk = {
       controller,
       settled: entry.promise.then(
-        () => {},
+        () => {
+          this.staleWalkFailed = false;
+        },
         (error) => {
-          if (controller.signal.aborted) return;
+          // a waiting caller receives the error itself
+          if (!stale || controller.signal.aborted) return;
+          this.staleWalkFailed = true;
           logger
-            .warn`Rebuilding the data catalog failed, the next query retries: ${error}`;
+            .warn`Rebuilding the data catalog failed; queries answer from the previous catalog and the next one waits for a retry: ${error}`;
         },
       ).finally(() => this.walks.delete(walk)),
     };
