@@ -670,7 +670,7 @@ export async function handleDataQuery(
       ctx,
     );
     // owners are resolved from current definitions, not catalog completeness,
-    // so this read may use the last complete catalog instead of stalling
+    // so this read may use the rows already stored instead of stalling
     const deps: DataQueryDeps = {
       query: (pred, opts) =>
         queryService.query(pred, {

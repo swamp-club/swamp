@@ -1774,11 +1774,7 @@ export class CatalogStore {
     return this.readMeta("populated") === "true";
   }
 
-  /**
-   * the key holds the generation a population completed at, and only this
-   * store's own invalidations carry it forward, so one from a binary that
-   * predates it (whatever it moved) leaves it behind and reads wait again
-   */
+  /** the key holds the generation a population completed at, so it counts only while current */
   wasPopulated(): boolean {
     return this.readMeta(POPULATED_ONCE_KEY) === String(this.generation());
   }
@@ -1807,8 +1803,8 @@ export class CatalogStore {
     ).run(POPULATED_ONCE_KEY, String(ifGeneration), ifGeneration);
   }
 
-  // a no-op unless the key names the generation just left, so a change in
-  // between by another connection or an older binary breaks the chain
+  // a no-op unless the key names the generation just left, so a bump that
+  // skipped the carry (an older binary's) leaves the key behind for good
   private carryPopulatedOnce(previous: number): void {
     this.db.prepare(
       "UPDATE catalog_meta SET value = ? WHERE key = ? AND value = ?",
@@ -1823,9 +1819,15 @@ export class CatalogStore {
     // Advance the generation first: a markPopulated holding the old
     // generation that lands after it is rejected, and one that lands before
     // it is undone by the delete below.
-    const previous = this.generation();
-    this.writeMeta("generation", String(previous + 1));
-    if (options?.rowsMoved !== true) this.carryPopulatedOnce(previous);
+    // one statement, so a bump by another connection is never overwritten
+    const { value } = this.db.prepare(
+      `INSERT INTO catalog_meta (key, value) VALUES ('generation', '1')
+       ON CONFLICT (key) DO UPDATE SET value = CAST(value AS INTEGER) + 1
+       RETURNING value`,
+    ).get() as { value: string | number };
+    if (options?.rowsMoved !== true) {
+      this.carryPopulatedOnce(Number(value) - 1);
+    }
     this.db.prepare(
       "DELETE FROM catalog_meta WHERE key IN ('populated', ?)",
     ).run(options?.rowsMoved === true ? POPULATED_ONCE_KEY : "populated");

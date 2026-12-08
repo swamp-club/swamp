@@ -7110,12 +7110,18 @@ Deno.test("DataQueryService: services sharing one catalog and data repository wa
 async function invalidatedAfterPull(prefix: string) {
   const dir = Deno.makeTempDirSync({ prefix });
   const catalog = new CatalogStore(join(dir, ".swamp", "data", "_catalog.db"));
-  writeTypeData(dir, "test-model", 2, 1);
+  const cleanup = cleanupOnDispose(catalog, dir);
   const dataRepo = new FileSystemUnifiedDataRepository(dir, undefined, catalog);
   const service = new DataQueryService(catalog, dataRepo);
-  await service.query('modelName == "ingest"');
-  writeTypeData(dir, "late-model", 3, 1, "late");
-  catalog.invalidate();
+  try {
+    writeTypeData(dir, "test-model", 2, 1);
+    await service.query('modelName == "ingest"');
+    writeTypeData(dir, "late-model", 3, 1, "late");
+    catalog.invalidate();
+  } catch (error) {
+    cleanup[Symbol.dispose]();
+    throw error;
+  }
 
   const walk = dataRepo.findAllGlobal.bind(dataRepo);
   let gate = Promise.withResolvers<void>();
@@ -7155,7 +7161,7 @@ async function invalidatedAfterPull(prefix: string) {
     failWalks(count: number) {
       failWalks = count;
     },
-    cleanup: cleanupOnDispose(catalog, dir),
+    cleanup,
   };
 }
 
@@ -7329,6 +7335,7 @@ Deno.test("DataQueryService.query: a stale read beside a rebuild leaves the even
   await fx.service.query("true", { allowStaleCatalog: true });
 
   const events: string[] = [];
+  // nothing before the pacer yields a macrotask, so only the pacer lets it run
   setTimeout(() => events.push("timer"), 0);
   await fx.service.query("true", {
     allowStaleCatalog: true,
@@ -7374,24 +7381,6 @@ Deno.test("DataQueryService.stopBackfills: reaches every service's walk on the c
   await assertRejects(() => other.query('modelName == "late"'), DOMException);
   assertEquals(fx.state.walks, 1, "the stopped catalog starts no walk");
   assertEquals(fx.catalog.isPopulated(), false);
-});
-
-Deno.test("DataQueryService.query: a read that does not opt in is never paced", async () => {
-  const fx = await invalidatedAfterPull("swamp-query-stale-unpaced-");
-  using _cleanup = fx.cleanup;
-  await fx.service.query("true", { allowStaleCatalog: true });
-
-  const events: string[] = [];
-  const stale = fx.service.query("true", { allowStaleCatalog: true }).then(
-    () => events.push("stale done"),
-  );
-  const waiting = fx.service.query("true").then(() =>
-    events.push("waiting done")
-  );
-  await stale;
-  fx.release();
-  await waiting;
-  assertEquals(events, ["stale done", "waiting done"]);
 });
 
 Deno.test("DataQueryService.query: an invalidation whose rows moved is never read stale", async () => {

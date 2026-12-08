@@ -214,10 +214,9 @@ interface BackfillWalk {
   settled: Promise<void>;
 }
 
-// per catalog, not per service: serve keeps several services on one catalog,
-// and a stop or a failed walk must reach every one of them; a stale reader
-// never sees a walk's error, so after a failed one the next read waits, and a
-// failure that persists reaches the caller
+// per catalog, not per service: a stop or a failed stale walk must reach every
+// service on it, and after a failed one the next read waits, so a failure that
+// persists reaches a caller
 const walksByCatalog = new WeakMap<
   CatalogStore,
   { stopped: boolean; staleWalkFailed: boolean; walks: Set<BackfillWalk> }
@@ -1043,8 +1042,17 @@ export class DataQueryService {
     };
     const walk = () => this.backfillAsync(generation, controller.signal);
     // a stale reader replies before the walk ends, so the walk roots its own
-    // trace; the entry goes before the promise settles, so none joins a failure
-    entry.promise = (stale ? runDetached(walk) : walk()).finally(() => {
+    // trace; the flag is set and the entry goes before the promise settles, so
+    // no read joins a failure or misses it
+    entry.promise = (stale ? runDetached(walk) : walk()).then(
+      () => {
+        state.staleWalkFailed = false;
+      },
+      (error) => {
+        if (stale && !controller.signal.aborted) state.staleWalkFailed = true;
+        throw error;
+      },
+    ).finally(() => {
       if (backfillsByCatalog.get(this.catalogStore) === entry) {
         backfillsByCatalog.delete(this.catalogStore);
       }
@@ -1053,13 +1061,10 @@ export class DataQueryService {
     const tracked: BackfillWalk = {
       controller,
       settled: entry.promise.then(
-        () => {
-          state.staleWalkFailed = false;
-        },
+        () => {},
         (error) => {
           // a waiting caller receives the error itself
           if (!stale || controller.signal.aborted) return;
-          state.staleWalkFailed = true;
           logger
             .warn`Rebuilding the data catalog failed; queries answer from the previous catalog and the next one waits for a retry: ${error}`;
         },
