@@ -122,6 +122,7 @@ import {
   isChildOf,
   withCapturedSpans,
 } from "../tracing/span_test_helpers.ts";
+import { SpanStatusCode } from "../tracing/tracer.ts";
 import { withMockedEnv } from "../persistence/path_test_helpers.ts";
 import { LOCK_TIMEOUT_ENV_VAR } from "../../domain/datastore/datastore_config.ts";
 import {
@@ -695,7 +696,18 @@ Deno.test("holdV3Writer: serve's hold records serve on the lease, and a writer's
   }
 });
 
-Deno.test("closeV3Datastores: each teardown step between stopping the feeds and closing the stores has its own span (swamp-club#4679)", async () => {
+const CLOSE_PHASES = [
+  "feed_stop",
+  "compact",
+  "sync",
+  "retire_queued",
+  "dropped_work",
+  "dirty_names",
+  "stores",
+  "releases",
+];
+
+Deno.test("closeV3Datastores: one span carries each teardown phase's duration as an attribute, with no child span per phase", async () => {
   await withTempDir(async (dir) => {
     const datastorePath = join(dir, "datastore");
     await initializeV3Datastore(datastorePath, "test");
@@ -705,19 +717,59 @@ Deno.test("closeV3Datastores: each teardown step between stopping the feeds and 
     v3DatastoreFor(repoDir, config);
     await withCapturedSpans(async (spans) => {
       await closeV3Datastores();
-      const steps = [
-        "feed_stop",
-        "compact",
-        "sync",
-        "dropped_work",
-        "dirty_names",
-        "stores",
-        "releases",
-      ].map((step) => `swamp.datastore.v3.close.${step}`);
       assertEquals(
-        spans.map((span) => span.name).filter((name) => steps.includes(name)),
-        steps,
+        spans.filter((span) =>
+          span.name.startsWith("swamp.datastore.v3.close.")
+        ).map((span) => span.name),
+        [],
       );
+      const { attributes } = findSpan(spans, "swamp.datastore.v3.close");
+      for (const phase of CLOSE_PHASES) {
+        const ms = attributes[`swamp.datastore.v3.close.${phase}_ms`];
+        assert(typeof ms === "number" && ms >= 0, `${phase}_ms is ${ms}`);
+      }
+      assertEquals(attributes["swamp.datastore.v3.close.datastores"], 1);
+      // the writer's own release and its teardown section's
+      assertEquals(attributes["swamp.datastore.v3.close.releases"], 2);
+      for (
+        const name of ["syncs", "dropped_work", "retiring", "dirty_checkouts"]
+      ) {
+        assertEquals(
+          typeof attributes[`swamp.datastore.v3.close.${name}`],
+          "number",
+        );
+      }
+    });
+  });
+});
+
+Deno.test("closeV3Datastores: a close that fails marks its span an error and still records the phases it ran", async () => {
+  await withTempDir(async (dir) => {
+    const datastorePath = join(dir, "datastore");
+    await initializeV3Datastore(datastorePath, "test");
+    const config = { type: "filesystem" as const, path: datastorePath };
+    const repoDir = join(dir, "repo");
+    await holdV3Writer(config, repoDir);
+    const handle = v3DatastoreFor(repoDir, config);
+    const close = handle.close.bind(handle);
+    handle.close = async () => {
+      await close();
+      throw new Error("the store would not close");
+    };
+    await withCapturedSpans(async (spans) => {
+      await assertRejects(
+        () => closeV3Datastores(),
+        Error,
+        "the store would not close",
+      );
+      const span = findSpan(spans, "swamp.datastore.v3.close");
+      assertEquals(span.status.code, SpanStatusCode.ERROR);
+      for (const phase of CLOSE_PHASES) {
+        assertEquals(
+          typeof span.attributes[`swamp.datastore.v3.close.${phase}_ms`],
+          "number",
+        );
+      }
     });
   });
 });
