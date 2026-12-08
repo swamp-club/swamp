@@ -32,7 +32,11 @@ import { V3_BUCKET_MIGRATION_MIN_EXTENSION_VERSION } from "../../../domain/datas
 import { DATASTORE_FORMAT_MARKER_KEY } from "../../../domain/datastore/datastore_format.ts";
 import { FileLock } from "../../persistence/file_lock.ts";
 import { initializeV3BucketDatastore } from "../v3_bucket_setup.ts";
-import { bucketCutOver, type BucketSwitchTarget } from "./bucket_switch.ts";
+import {
+  bucketCutOver,
+  type BucketSwitchTarget,
+  finishMigration,
+} from "./bucket_switch.ts";
 import {
   type BucketCutOverDeps,
   type MigrationSetup,
@@ -389,4 +393,36 @@ Deno.test("bucketCutOver: a moved marker that fails to write is rolled back, and
   assertEquals((await w.v3Marker())?.seed, "run-1");
   assertEquals((await w.repoConfig()).config?.prefix, "v2");
   assert(await w.lockFree());
+});
+
+function finishContext(w: World) {
+  return {
+    repoDir: w.setup.repoDir,
+    runId: w.setup.runId,
+    source: w.source,
+    v2: {
+      provider: w.deps.provider,
+      datastorePath: w.deps.datastorePath,
+      markerStore: w.deps.markerStore,
+    },
+    service: w.deps.service,
+    say: () => {},
+    signal: signal(),
+    refuseOtherProcesses: () => Promise.resolve(),
+  };
+}
+
+Deno.test("finishMigration: after a real cut-over, the re-read passes v2's moved marker with the run's nonce and finishes with nothing written since (swamp-club#5512)", async () => {
+  await using w = await world();
+  await rehearse(w);
+  await cutOver(w);
+  const outcome = await finishMigration(finishContext(w), w.v3Provider);
+  assertEquals(outcome, { kind: "finished", cursor: 3 });
+  const run = await readMigrationRun(w.setup.repoDir, w.setup.runId);
+  assertEquals(run?.state, "finished");
+  assertEquals(
+    (await w.v2Marker() as { movedTo?: string }).movedTo,
+    "s3://bucket-x/v3",
+  );
+  assertEquals((await w.v3Marker())?.seed, undefined);
 });
