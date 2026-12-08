@@ -20,6 +20,7 @@
 import type { FrozenEntry, V2BucketFreezePoint } from "./v2_bucket_reader.ts";
 
 export type FreezePointChangeKind =
+  | "namespace"
   | "fingerprint"
   | "index_object"
   | "entry"
@@ -52,6 +53,14 @@ export function compareFreezePoint(
 ): FreezePointChange[] {
   if (frozen.mode !== "authoritative") throw new RehearsalFreezePointError();
   const changes: FreezePointChange[] = [];
+  // a read of another namespace proves nothing about this one
+  if (frozen.namespace !== now.namespace) {
+    changes.push({
+      kind: "namespace",
+      key: "",
+      detail: `${frozen.namespace ?? "(root)"} -> ${now.namespace ?? "(root)"}`,
+    });
+  }
   if (frozen.fingerprint !== now.fingerprint) {
     changes.push({
       kind: "fingerprint",

@@ -374,9 +374,13 @@ export function parseDatastoreFormatMarker(
 export function describeMovedOrMigrating(
   marker: Pick<DatastoreFormatMarker, "movedTo" | "migrating">,
 ): string | undefined {
-  // the reader has to type it in, so it is cut only when absurd
-  const movedTo = printable(marker.movedTo, 1024);
-  if (movedTo !== undefined) {
+  if (marker.movedTo !== undefined) {
+    const movedTo = movedToLocation(marker.movedTo);
+    if (movedTo === undefined) {
+      return "This datastore was migrated to v3 and moved (location " +
+        "unreadable). Point this repository at it: pull the commit that " +
+        `switched .swamp.yaml. Nothing was changed.`;
+    }
     return `This datastore was migrated to v3 and moved to ${movedTo}. ` +
       "Point this repository at it: pull the commit that switched " +
       `.swamp.yaml, or set the datastore to ${movedTo}. Nothing was changed.`;
@@ -447,13 +451,28 @@ function printable(
   max: number,
 ): string | undefined {
   if (value === undefined) return undefined;
-  // deno-lint-ignore no-control-regex
-  const shown = value.replace(/[\u0000-\u001f\u007f-\u009f]/g, "")
-    .trim();
+  // bidi overrides and zero-width characters could make it read as other text
+  const shown = value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "").trim();
   if (shown.length === 0) return undefined;
   return shown.length > max ? `${shown.slice(0, max)}…` : shown;
 }
 
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** the longest location shown: one the switch writes is far shorter */
+const MAX_MOVED_TO_LENGTH = 512;
+
+/**
+ * `movedTo` when it is an S3 or GCS location as written, or undefined. Shown
+ * for the reader to act on, so it is checked rather than cleaned: an altered
+ * location would point somewhere else.
+ */
+function movedToLocation(value: string): string | undefined {
+  if (value.length > MAX_MOVED_TO_LENGTH) return undefined;
+  return /^(s3|gs):\/\/[a-z0-9][a-z0-9._-]{1,221}[a-z0-9](\/[A-Za-z0-9._~=+@,:/-]*)?$/
+      .test(value)
+    ? value
+    : undefined;
 }

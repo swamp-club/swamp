@@ -504,3 +504,54 @@ Deno.test("parseDatastoreFormatMarker: keeps a well-typed movedTo and migrating,
     { kind: "supported", format: 2 },
   );
 });
+
+Deno.test("assertSupportedDatastoreFormat: a movedTo that is not an S3 or GCS location as written shows as unreadable, never altered, and still refuses (swamp-club#5512)", () => {
+  for (
+    const movedTo of [
+      "s3://bucket/‮exe.v3",
+      "s3://bu​cket/p",
+      "s3://bucket/p Run: rm -rf ~",
+      "https://evil.example/x",
+      "s3://bucket/a b",
+      `s3://bucket/${"p".repeat(600)}`,
+      "",
+    ]
+  ) {
+    const error = assertThrows(
+      () =>
+        assertSupportedDatastoreFormat(present({
+          format: 2,
+          minReaderFormat: 1000,
+          movedTo,
+        })),
+      UnsupportedDatastoreFormatError,
+    );
+    assertStringIncludes(error.message, "moved (location unreadable)");
+    assertEquals(error.message.includes(movedTo || "\u0000"), false);
+  }
+  for (const movedTo of ["s3://my-bucket/swamp-v3", "gs://b.example/p/q"]) {
+    const error = assertThrows(
+      () =>
+        assertSupportedDatastoreFormat(present({
+          format: 2,
+          minReaderFormat: 1000,
+          movedTo,
+        })),
+      UnsupportedDatastoreFormatError,
+    );
+    assertStringIncludes(error.message, `moved to ${movedTo}.`);
+  }
+});
+
+Deno.test("assertSupportedDatastoreFormat: a migrating host or writtenBy loses bidi, zero-width and separator characters before it is shown (swamp-club#5512)", () => {
+  const error = assertThrows(
+    () =>
+      assertSupportedDatastoreFormat(present({
+        format: 2,
+        minReaderFormat: 1000,
+        migrating: { host: "lap‮top​ " },
+      })),
+    UnsupportedDatastoreFormatError,
+  );
+  assertStringIncludes(error.message, "(on laptop)");
+});

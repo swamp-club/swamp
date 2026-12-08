@@ -167,3 +167,17 @@ Deno.test("compareFreezePoint: only an authoritative point can be compared again
     RehearsalFreezePointError,
   );
 });
+
+Deno.test("compareFreezePoint: a point read for another namespace, or the root, is a change, never a match (swamp-club#5512)", () => {
+  const ns = { ...frozen, namespace: "team" };
+  assertEquals(compareFreezePoint(ns, { ...ns }), []);
+  assertEquals(kinds({ ...frozen, namespace: "team" }), [
+    "namespace  (root) -> team",
+  ]);
+  assertEquals(
+    compareFreezePoint(ns, { ...frozen, namespace: "other" }).map((c) =>
+      c.detail
+    ),
+    ["team -> other"],
+  );
+});

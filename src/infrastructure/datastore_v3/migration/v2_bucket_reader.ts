@@ -94,6 +94,8 @@ export interface FrozenEntry {
 
 export interface V2BucketFreezePoint {
   readonly mode: "authoritative" | "rehearsal";
+  /** the namespace read; absent for the root */
+  readonly namespace?: string;
   readonly fingerprint: string;
   readonly entries: readonly FrozenEntry[];
   /** each copied key's sha256, and its version when the provider read one */
@@ -237,6 +239,7 @@ export async function readV2BucketTree(
     },
     freezePoint: freezePointOf(
       mode,
+      namespace,
       snapshot,
       entries,
       controlPlane,
@@ -272,6 +275,7 @@ export async function readFreezePointOnly(
   const plane = await readPlane(service, namespace, state, signal);
   return freezePointOf(
     "authoritative",
+    namespace,
     snapshot,
     entries,
     hashPlane(plane.entries),
@@ -281,6 +285,7 @@ export async function readFreezePointOnly(
 
 function freezePointOf(
   mode: "authoritative" | "rehearsal",
+  namespace: string | undefined,
   snapshot: {
     fingerprint: string;
     indexVersions?: Readonly<Record<string, string>>;
@@ -291,6 +296,7 @@ function freezePointOf(
 ): V2BucketFreezePoint {
   return {
     mode,
+    ...(namespace === undefined ? {} : { namespace }),
     fingerprint: snapshot.fingerprint,
     entries: [...entries.values()].map((e) => ({
       relPath: e.relPath,
