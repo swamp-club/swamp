@@ -289,6 +289,18 @@ export async function switchBucketRun(
     movedTo,
     retainMs: MAX_RETAIN_TTL_MS,
   });
+  // a lock gone before the release may have let another writer in after the check
+  const lost = freeze.heldLocks.filter((held) =>
+    !outcome.locks.some((lock) => lock.nonce === held.nonce)
+  );
+  if (lost.length > 0) {
+    throw new UserError(
+      `v2's lock ${
+        lost.map(lockName).join(", ")
+      } was lost before the moved marker, so another writer may have reached ` +
+        "v2 after the late-write check; the switch is rolled back.",
+    );
+  }
   const kept = outcome.locks.length > 0 &&
     outcome.locks.every((lock) => lock.retained);
   await saveSwitch(deps, {
@@ -397,6 +409,8 @@ export interface BucketRevertOutcome {
   readonly switched: boolean;
   /** v3's own commits past the switch, which stay in v3; absent when uncounted */
   readonly commitsAfterSwitch?: number;
+  /** the published lineage could not be restored, so v3's own commits were not counted */
+  readonly commitsUncounted?: boolean;
 }
 
 /**
@@ -417,12 +431,14 @@ export async function revertSwitchedBucketRun(
   const switched = run.bucket.switch;
   const reached = run.state === "bucket_switched";
   let commitsAfterSwitch: number | undefined;
+  let commitsUncounted = false;
   if (switched !== undefined && seedId !== undefined) {
     // a flag saved after its change could be missing, so the seed always returns
     await restoreV3SeedMarker(deps.v3.provider, deps.v3.datastoreType, seedId);
     if (switched.clearingSeed && options.inspected !== true) {
+      // the config may name v3 before the state says so: intent decides
       const reopen = () =>
-        reached
+        reached || switched.switchingConfig
           ? clearV3SeedMarker(deps.v3.provider, deps.v3.datastoreType, seedId)
           : Promise.resolve("already_clear" as const);
       let published: PublishedV3;
@@ -441,12 +457,7 @@ export async function revertSwitchedBucketRun(
         );
       }
       if (published.restored) commitsAfterSwitch = published.commitsPast;
-      else {
-        deps.say(
-          "WARNING: the published v3 lineage could not be restored, so v3's " +
-            "own commits since the switch were not counted; they stay in v3.",
-        );
-      }
+      else commitsUncounted = true;
     }
   }
   // a retain may have landed before it failed, so every nonce is freed
@@ -466,6 +477,7 @@ export async function revertSwitchedBucketRun(
   return {
     switched: reached,
     ...(commitsAfterSwitch !== undefined ? { commitsAfterSwitch } : {}),
+    ...(commitsUncounted ? { commitsUncounted: true } : {}),
   };
 }
 
@@ -937,6 +949,7 @@ export async function revertSwitchedBucketRunFor(
     ...(outcome.commitsAfterSwitch !== undefined
       ? { commitsAfterSwitch: outcome.commitsAfterSwitch }
       : {}),
+    ...(outcome.commitsUncounted ? { commitsUncounted: true } : {}),
     // a run that never reached v3 can cut over again; a switched one went back
     finishedCutover: !outcome.switched,
   };

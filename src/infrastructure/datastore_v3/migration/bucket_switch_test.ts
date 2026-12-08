@@ -300,8 +300,12 @@ async function withWorld(
 
 interface World {
   othersRunning?: boolean;
+  thief?: FileLock;
   hooks?: {
-    save?: (update: { bucket?: Partial<BucketSwitchRecord> }) => Promise<void>;
+    save?: (update: {
+      state?: string;
+      bucket?: Partial<BucketSwitchRecord>;
+    }) => Promise<void>;
     v3Put?: () => Promise<void>;
   };
 }
@@ -821,5 +825,72 @@ Deno.test("revertSwitchedBucketRun: after a switch it refuses while a v3 serve r
     const outcome = await revertSwitchedBucketRun(world.deps);
     assertEquals(outcome, { switched: true, commitsAfterSwitch: 3 });
     await assertBackOnV2(world, "reverted");
+  });
+});
+
+Deno.test("revertSwitchedBucketRun: when the published v3 cannot be restored, revert goes ahead but says v3's commits went uncounted (swamp-club#5512)", async () => {
+  await withWorld(async (world) => {
+    const freeze = await world.freeze();
+    await switchBucketRun(freeze, world.deps);
+    world.v3.restored = false;
+    const outcome = await revertSwitchedBucketRun(world.deps);
+    assertEquals(outcome, { switched: true, commitsUncounted: true });
+    await assertBackOnV2(world, "uncounted");
+  });
+});
+
+Deno.test("switchBucketRun: a lock lost between the last check and the moved marker refuses the switch, rather than completing unlocked (swamp-club#5512)", async () => {
+  await withWorld(async (world) => {
+    const freeze = await world.freeze();
+    world.hooks = {
+      save: async (update) => {
+        if (update.bucket?.markerState === "moved") {
+          // another holder takes the lock in the gap
+          const thief = new FileLock(world.root, {
+            lockKey: ".datastore.lock",
+            maxWaitMs: 1_000,
+            retryIntervalMs: 20,
+          });
+          await thief.forceRelease(freeze.nonce);
+          await thief.acquire();
+          world.thief = thief;
+        }
+      },
+    };
+    await assertRejects(
+      () => switchBucketRun(freeze, world.deps),
+      Error,
+      "was lost before the moved marker",
+    );
+    assertEquals(world.config.datastore, "v2");
+    assertEquals(world.record.state, "bucket_switching");
+    await world.thief?.release();
+  });
+});
+
+Deno.test("revertSwitchedBucketRun: after a crash between the config switch and its record, a live v3 serve refuses and v3 is reopened, so the checkout still opens it (swamp-club#5512)", async () => {
+  await withWorld(async (world) => {
+    const freeze = await world.freeze();
+    world.hooks = {
+      save: (update) =>
+        update.state === "bucket_switched"
+          ? Promise.reject(new Error("killed"))
+          : Promise.resolve(),
+    };
+    await assertRejects(
+      () => switchBucketRun(freeze, world.deps),
+      Error,
+      "killed",
+    );
+    world.hooks = undefined;
+    assertEquals(world.config.datastore, "v3");
+    assertEquals(world.record.state, "bucket_switching");
+    world.v3.liveServes = ["heartbeats/s1"];
+    await assertRejects(
+      () => revertSwitchedBucketRun(world.deps),
+      Error,
+      "v3 serve is running",
+    );
+    assertEquals((await v3Marker(world)).seed, undefined);
   });
 });

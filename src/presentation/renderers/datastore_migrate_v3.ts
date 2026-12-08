@@ -243,6 +243,10 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
               logger
                 .warn`${data.commitsAfterSwitch} commits were written on v3 after the switch; they stay in the v3 datastore and are not on v2`;
             }
+            if (data.commitsUncounted) {
+              logger
+                .warn`The published v3 datastore could not be read back, so its commits since the switch were not counted; any there stay in v3 and are not on v2`;
+            }
             if (data.finishedCutover) {
               logger
                 .info`The cut-over that stopped part-way is undone; run cutover again when ready`;

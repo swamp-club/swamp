@@ -119,6 +119,8 @@ export interface MigrateV3RevertData {
   readonly v3SetAside?: string;
   /** commits written on v3 after the switch; they stay in the v3 target */
   readonly commitsAfterSwitch?: number;
+  /** v3 could not be read back, so commits after the switch went uncounted */
+  readonly commitsUncounted?: boolean;
   /** a cut-over that died was undone; the run can cut over again */
   readonly finishedCutover?: boolean;
 }

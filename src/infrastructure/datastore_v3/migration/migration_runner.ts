@@ -301,6 +301,8 @@ export interface RevertReport {
   readonly runId: string;
   readonly restored: readonly MovedPath[];
   readonly v3SetAside?: string;
+  /** v3 could not be read back, so its commits after the switch were not counted */
+  readonly commitsUncounted?: boolean;
   /** commits written on v3 after the switch, which do not come back to v2 */
   readonly commitsAfterSwitch?: number;
   /** a cut-over that died is undone, and the run can cut over again */
@@ -346,14 +348,6 @@ async function readRun(
  * on disk before it returns, file and directory both: a state written ahead of
  * a move must survive a power loss the move survives
  */
-/** persists the run record; the bucket switch, finish and revert write through it */
-export function writeMigrationRun(
-  repoDir: string,
-  run: MigrationRunRecord,
-): Promise<void> {
-  return writeRun(repoDir, run);
-}
-
 async function writeRun(repoDir: string, run: MigrationRunRecord) {
   const dir = runDirOf(repoDir, run.runId);
   await Deno.mkdir(dir, { recursive: true });
@@ -370,6 +364,14 @@ async function writeRun(repoDir: string, run: MigrationRunRecord) {
   }
   await Deno.rename(tmp, join(dir, "run.json"));
   await syncDirectoryStrict(dir);
+}
+
+/** persists the run record; the bucket switch, finish and revert write through it */
+export function writeMigrationRun(
+  repoDir: string,
+  run: MigrationRunRecord,
+): Promise<void> {
+  return writeRun(repoDir, run);
 }
 
 async function readManifest(repoDir: string, runId: string, name: string) {

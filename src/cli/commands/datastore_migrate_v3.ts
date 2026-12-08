@@ -654,6 +654,7 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
               ? { commitsAfterSwitch: report.commitsAfterSwitch }
               : {}),
             ...(report.finishedCutover ? { finishedCutover: true } : {}),
+            ...(report.commitsUncounted ? { commitsUncounted: true } : {}),
           };
         },
       };
