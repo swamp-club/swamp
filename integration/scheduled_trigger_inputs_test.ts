@@ -17,7 +17,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
+import { join } from "@std/path";
+import { exists, walk } from "@std/fs";
 import { consumeStream, withDefaults } from "../src/libswamp/stream.ts";
 import { createLibSwampContext } from "../src/libswamp/context.ts";
 import { createRepoInitDeps, repoInit } from "../src/libswamp/repo/init.ts";
@@ -465,6 +467,156 @@ Deno.test({
 
       assertEquals(errorEvent?.error.code, "input_validation_failed");
       assertEquals(events.some((e) => e.kind === "completed"), false);
+    });
+  },
+});
+
+function clockWorkflow(
+  name: string,
+  triggerInputs: Record<string, unknown>,
+): Workflow {
+  const properties: Record<string, { type: "string" }> = {};
+  for (const key of Object.keys(triggerInputs)) {
+    properties[key] = { type: "string" };
+  }
+  return Workflow.create({
+    name,
+    trigger: { schedule: "0 3 * * *", inputs: triggerInputs },
+    inputs: { type: "object" as const, properties },
+    jobs: [
+      Job.create({
+        name: "main",
+        steps: [
+          Step.create({
+            name: "echo",
+            task: StepTask.directExecution(
+              "command/shell",
+              `${name}-shell`,
+              "execute",
+              { run: "echo SINCE=${{ inputs.since }}" },
+            ),
+          }),
+        ],
+      }),
+    ],
+  });
+}
+
+async function shellStdouts(repoDir: string): Promise<string[]> {
+  const out: string[] = [];
+  const root = join(repoDir, ".swamp", "data", "command", "shell");
+  if (!await exists(root)) return out;
+  for await (const entry of walk(root, { includeDirs: false })) {
+    if (!entry.path.endsWith("raw")) continue;
+    try {
+      const parsed = JSON.parse(await Deno.readTextFile(entry.path)) as {
+        stdout?: string;
+      };
+      if (parsed.stdout !== undefined) out.push(parsed.stdout.trim());
+    } catch {
+      // not a result file
+    }
+  }
+  return out;
+}
+
+const threeDaysBefore = (ms: number) =>
+  new Date(ms - 72 * 3_600_000).toISOString().slice(0, 10);
+
+Deno.test({
+  name:
+    "scheduled run: a clock read in trigger.inputs resolves at each fire, and the step receives the date",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withRepo(async (repoDir) => {
+      const workflow = clockWorkflow("scheduled-clock", {
+        since: "${{ (now() - duration('72h')).format('%Y-%m-%d') }}",
+        stamp: "${{ now() }}",
+      });
+      await new YamlWorkflowRepository(repoDir).save(workflow);
+
+      for (let fire = 0; fire < 2; fire++) {
+        const before = Date.now();
+        const events = await runViaLocks(repoDir, workflow.name, {
+          triggerSource: "schedule",
+        });
+        const after = Date.now();
+        const inputs = completedInputs(events)!;
+        const since = inputs.since as string;
+        assert(
+          [threeDaysBefore(before), threeDaysBefore(after)].includes(since),
+          `since ${since} is not three days before the fire`,
+        );
+        const stamp = Date.parse(inputs.stamp as string);
+        assert(
+          stamp >= before && stamp <= after,
+          `${inputs.stamp} not in fire`,
+        );
+        assert(
+          (await shellStdouts(repoDir)).includes(`SINCE=${since}`),
+          `the step did not receive ${since}`,
+        );
+      }
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "scheduled run: trigger.inputs that do not read the clock still reach the run as written",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withRepo(async (repoDir) => {
+      const literals = {
+        home: "${{ env.HOME }}",
+        title: "${{ webhook.body.title }}",
+        secret: "${{ vault.get('v', 'k') }}",
+        plain: "static",
+      };
+      const workflow = clockWorkflow("scheduled-literals", {
+        ...literals,
+        since: "fixed-${{ now().format('%Y') }}",
+      });
+      await new YamlWorkflowRepository(repoDir).save(workflow);
+
+      const before = Date.now();
+      const events = await runViaLocks(repoDir, workflow.name, {
+        triggerSource: "schedule",
+      });
+      const after = Date.now();
+      const inputs = completedInputs(events)!;
+      const { since, ...rest } = inputs;
+      assertEquals(rest, literals);
+      assert(
+        [before, after].map((ms) => `fixed-${new Date(ms).getUTCFullYear()}`)
+          .includes(since as string),
+        String(since),
+      );
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "api run: a clock read in trigger.inputs is not applied to a manual run",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withRepo(async (repoDir) => {
+      const workflow = clockWorkflow("api-clock", {
+        since: "${{ now().format('%F') }}",
+      });
+      await new YamlWorkflowRepository(repoDir).save(workflow);
+
+      const events = await runViaLocks(repoDir, workflow.name, {
+        triggerSource: "api",
+        inputs: { since: "from-caller" },
+      });
+      assertEquals(completedInputs(events), { since: "from-caller" });
     });
   },
 });

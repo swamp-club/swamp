@@ -529,7 +529,7 @@ export class DefaultWorkflowValidationService
 
   /**
    * only jobs are read: workflow input values and schema defaults are inert,
-   * and trigger.inputs are evaluated only when a webhook route fires the run
+   * and trigger.inputs are evaluated only when a trigger fires the run
    */
   private validateExpressionTypes(
     workflow: Workflow,

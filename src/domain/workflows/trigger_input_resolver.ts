@@ -23,6 +23,23 @@ import {
   matchSingleExpression,
   scanExpressions,
 } from "../expressions/expression_scanner.ts";
+import { containsClockExpression } from "../expressions/expression_evaluation_service.ts";
+import { freeRoots } from "../expressions/cel_grammar.ts";
+
+/**
+ * a scheduled fire has no payload and binds no vault, and its other trigger
+ * literals have always reached the run unevaluated, so only clock reads resolve
+ */
+export function resolvesOnScheduledFire(celExpression: string): boolean {
+  const roots = freeRoots(celExpression);
+  return roots !== undefined && containsClockExpression(celExpression) &&
+    [...roots].every((root) => root === "env");
+}
+
+export interface TriggerInputResolveOptions {
+  /** an expression it rejects stays as written */
+  readonly evaluates?: (celExpression: string) => boolean;
+}
 
 /**
  * strict: a CEL error propagates rather than silently dropping the input. No
@@ -35,22 +52,25 @@ export class TriggerInputResolver {
   async resolve(
     triggerInputs: Record<string, unknown>,
     context: ExpressionContext,
+    options: TriggerInputResolveOptions = {},
   ): Promise<Record<string, unknown>> {
-    const resolved = await this.resolveValue(triggerInputs, context);
+    const evaluates = options.evaluates ?? (() => true);
+    const resolved = await this.resolveValue(triggerInputs, context, evaluates);
     return resolved as Record<string, unknown>;
   }
 
   private async resolveValue(
     value: unknown,
     context: ExpressionContext,
+    evaluates: (celExpression: string) => boolean,
   ): Promise<unknown> {
     if (typeof value === "string") {
-      return await this.resolveString(value, context);
+      return await this.resolveString(value, context, evaluates);
     }
     if (Array.isArray(value)) {
       const out: unknown[] = [];
       for (const item of value) {
-        out.push(await this.resolveValue(item, context));
+        out.push(await this.resolveValue(item, context, evaluates));
       }
       return out;
     }
@@ -58,7 +78,7 @@ export class TriggerInputResolver {
       const out: Record<string, unknown> = Object.create(null);
       for (const [key, item] of Object.entries(value)) {
         Object.defineProperty(out, key, {
-          value: await this.resolveValue(item, context),
+          value: await this.resolveValue(item, context, evaluates),
           writable: true,
           enumerable: true,
           configurable: true,
@@ -72,9 +92,11 @@ export class TriggerInputResolver {
   private async resolveString(
     value: string,
     context: ExpressionContext,
+    evaluates: (celExpression: string) => boolean,
   ): Promise<unknown> {
     const whole = matchSingleExpression(value);
     if (whole) {
+      if (!evaluates(whole.inner)) return value;
       return await this.celEvaluator.evaluateAsync(whole.inner, context);
     }
 
@@ -88,6 +110,7 @@ export class TriggerInputResolver {
     let result = "";
     let last = 0;
     for (const span of spans) {
+      if (!evaluates(span.inner)) continue;
       const evaluated = await this.celEvaluator.evaluateAsync(
         span.inner,
         context,

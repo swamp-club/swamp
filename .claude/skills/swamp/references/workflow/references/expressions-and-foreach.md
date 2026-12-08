@@ -380,6 +380,17 @@ inputs:
   runDay: ${{ timestamp(run.startedAt).format('%F') }}
 ```
 
+A schedule's `trigger.inputs` can read the clock too, resolved at each fire and
+recorded as the run's input; other `trigger.inputs` expressions on a scheduled
+run stay as written (only webhook fires resolve them):
+
+```yaml
+trigger:
+  schedule: "0 6 * * *"
+  inputs:
+    since: "${{ (now() - duration('24h')).format('%F') }}"
+```
+
 `format` takes strftime directives (`%Y %m %d %H %M %S %L %j %a %b %z %F %T %%`)
 and an optional zone, defaulting to UTC; see
 [expressions.md](../../behavior/references/expressions.md#current-time).

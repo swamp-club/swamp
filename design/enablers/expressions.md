@@ -94,7 +94,9 @@ raw `${{ }}`, and it is evaluated when the step or method runs. So
 reads the clock again instead of the time the cache was written. Guards and
 assert predicates already evaluate at step time. `swamp workflow evaluate`
 expands a `forEach` itself, so it leaves one whose `in` reads the clock
-unexpanded, to expand when the step runs.
+unexpanded, to expand when the step runs. A scheduled fire resolves a clock
+read in `trigger.inputs` at fire time (see `design/primitives/workflows.md`,
+Trigger Inputs).
 
 Each evaluation reads its own instant, so two steps of one run can straddle a
 date boundary. `run.startedAt` is the run's fixed instant:

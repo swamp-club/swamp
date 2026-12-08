@@ -49,7 +49,10 @@ import {
 } from "../domain/workflows/workflow_lookup.ts";
 import type { RunTrackerRepository } from "../domain/models/run_tracker_repository.ts";
 import type { RunCheckpointer } from "../domain/workflows/run_checkpointer.ts";
-import { TriggerInputResolver } from "../domain/workflows/trigger_input_resolver.ts";
+import {
+  resolvesOnScheduledFire,
+  TriggerInputResolver,
+} from "../domain/workflows/trigger_input_resolver.ts";
 import { buildEnvContext } from "../domain/expressions/model_resolver.ts";
 import { CelEvaluator } from "../infrastructure/cel/cel_evaluator.ts";
 import { ModelType } from "../domain/models/model_type.ts";
@@ -667,6 +670,15 @@ export async function executeWorkflowWithLocks(
       env: buildEnvContext(),
       webhook: input.webhook,
     });
+  } else if (
+    options.triggerSource === "schedule" && workflow?.triggerInputs
+  ) {
+    const resolver = new TriggerInputResolver(new CelEvaluator());
+    resolvedTriggerInputs = await resolver.resolve(
+      workflow.triggerInputs,
+      { model: {}, env: buildEnvContext() },
+      { evaluates: resolvesOnScheduledFire },
+    );
   }
 
   const effectiveInput: WorkflowRunInput = {

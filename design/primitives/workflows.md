@@ -3279,6 +3279,16 @@ through `workflow.baselineInputs` only for trigger-fired runs, those with a
 defaults. The operator supplies inputs, so a manual run that needs a value
 `trigger.inputs` would have supplied passes it with `--input`.
 
+On a scheduled fire, a `trigger.inputs` expression that reads the clock and
+nothing but `env` resolves at fire time (`resolvesOnScheduledFire`,
+`src/domain/workflows/trigger_input_resolver.ts`), so
+`since: "${{ (now() - duration('72h')).format('%F') }}"` gives each fire its own
+rolling window, recorded as the run's input. Every other `trigger.inputs`
+expression reaches a scheduled run as written, as it always has: a fire has no
+payload and binds no vault. A resolved value is not the authored literal, so
+input provenance treats it as data. A catch-up fire reads the clock when it
+runs, not at the slot it makes up for.
+
 #### Webhook Payload Extraction
 
 For webhook runs, `trigger.inputs` values may be CEL expressions that read the

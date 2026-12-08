@@ -297,8 +297,9 @@ Deno.test("clock expressions: forEach items that read the clock are read again o
     const years = [before, after].map((ms) =>
       String(new Date(ms).getUTCFullYear())
     );
-    assertEquals(executions[0].label, "a");
-    assert(years.includes(executions[1].label!), executions[1].label);
+    const labels = executions.map((e) => e.label!).sort();
+    assertEquals(labels[1], "a");
+    assert(years.includes(labels[0]), labels[0]);
     for (const execution of executions) {
       assertReadWithin(execution, before, after);
     }
