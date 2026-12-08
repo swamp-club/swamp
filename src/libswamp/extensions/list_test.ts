@@ -32,6 +32,10 @@ import { resolvePulledExtensionsRoot } from "../../infrastructure/persistence/pa
 import { assertPathEquals } from "../../infrastructure/persistence/path_test_helpers.ts";
 import type { UpstreamExtensionsMap } from "../../infrastructure/persistence/upstream_extensions.ts";
 import { readInstalledExtensionDigest } from "../../infrastructure/persistence/installed_extension_digest_reader.ts";
+import {
+  findStalePulledExtensions,
+  readInstalledEntries,
+} from "../../infrastructure/persistence/installed_entries.ts";
 
 function makeDeps(upstream?: UpstreamExtensionsMap): ExtensionListDeps {
   const cache: UpstreamExtensionsMap = upstream ?? {
@@ -414,5 +418,51 @@ Deno.test("createExtensionListDeps flags an auto-resolved row whose files differ
     assertEquals("localEdits" in (await listed(await deps()))[0], false);
     await Deno.writeTextFile(join(root, "m.ts"), "edited");
     assertEquals((await listed(await deps()))[0].localEdits, true);
+  });
+});
+
+Deno.test("createExtensionListDeps: onDiskVersion names the same entries the startup stale-version check reports", async () => {
+  await withTempDir(async (dir) => {
+    const lockfile = join(dir, "upstream_extensions.json");
+    const root = resolvePulledExtensionsRoot(dir);
+    const manifests: Record<string, string> = {
+      "@ns/older": "2026.05.26.1",
+      "@ns/matching": "2026.10.23.1",
+      "@ns/newer": "2026.12.01.1",
+      "@ns/ranged": "2026.05.26.1",
+    };
+    for (const [name, version] of Object.entries(manifests)) {
+      await Deno.mkdir(join(root, name), { recursive: true });
+      await Deno.writeTextFile(
+        join(root, name, "manifest.yaml"),
+        `name: '${name}'\nversion: ${version}\n`,
+      );
+    }
+    await Deno.writeTextFile(
+      lockfile,
+      JSON.stringify({
+        "@ns/older": { version: "2026.10.23.1", pulledAt: "x" },
+        "@ns/matching": { version: "2026.10.23.1", pulledAt: "x" },
+        "@ns/newer": { version: "2026.10.23.1", pulledAt: "x" },
+        "@ns/ranged": { version: "^2026.10.23.1", pulledAt: "x" },
+        "@ns/no-manifest": { version: "2026.10.23.1", pulledAt: "x" },
+      }),
+    );
+
+    const exts = await listed(await createExtensionListDeps(dir, lockfile));
+    const fromList = exts
+      .filter((e) => e.onDiskVersion !== undefined)
+      .map((e) => [e.name, e.onDiskVersion])
+      .sort();
+    const fromStartup = findStalePulledExtensions(
+      dir,
+      await readInstalledEntries(lockfile),
+    ).map((s) => [s.name, s.onDiskVersion]).sort();
+
+    assertEquals(fromList, [
+      ["@ns/newer", "2026.12.01.1"],
+      ["@ns/older", "2026.05.26.1"],
+    ]);
+    assertEquals(fromStartup, fromList);
   });
 });

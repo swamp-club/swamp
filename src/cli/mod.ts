@@ -30,10 +30,12 @@ import {
 } from "../infrastructure/persistence/paths.ts";
 import {
   findMissingPulledExtensions,
+  findStalePulledExtensions,
   type InstalledEntries,
   type MissingPulledExtension,
   pathsToRemoveForReinstall,
   readInstalledEntries,
+  type StalePulledExtension,
   transitionalInstalledNames,
   transitionalLocalLockfilePath,
 } from "../infrastructure/persistence/installed_entries.ts";
@@ -773,7 +775,7 @@ export async function configureStartupExtensions(
     const checkLocalFiles = !Deno.env.get("SWAMP_SERVE_URL");
     const checkMissing = (report: (warning: DeferredWarning) => void) => {
       const lockfilePath = lockfilePathNow();
-      return checkForMissingPulledExtensions(
+      return checkPulledExtensionsOnDisk(
         repoDir,
         lockfilePath,
         localLockfileFor(lockfilePath),
@@ -1175,6 +1177,8 @@ export interface DeferredWarning {
 
 const MISSING_PULLED_EXTENSIONS_MARKER =
   "pulled extension(s) have missing source files";
+const STALE_PULLED_EXTENSIONS_MARKER =
+  "pulled extension(s) on disk do not match the lockfile version";
 
 export function shouldSuppressMissingExtensionsWarning(
   commandInfo: CommandInvocationData,
@@ -1183,7 +1187,8 @@ export function shouldSuppressMissingExtensionsWarning(
   return commandInfo.command === "extension" &&
     commandInfo.subcommand === "install" &&
     warning.kind === "extensions" &&
-    warning.error.includes(MISSING_PULLED_EXTENSIONS_MARKER);
+    (warning.error.includes(MISSING_PULLED_EXTENSIONS_MARKER) ||
+      warning.error.includes(STALE_PULLED_EXTENSIONS_MARKER));
 }
 
 /**
@@ -1733,10 +1738,9 @@ async function loadUserWebhooks(
 
 /**
  * entries found only in the in-repo lockfile are reported separately, since
- * extension install restores only the resolved one; an entry already gone
- * entirely awaits the auto-resolver and is not reported
+ * extension install restores only the resolved one
  */
-export async function checkForMissingPulledExtensions(
+export async function checkPulledExtensionsOnDisk(
   repoDir: string,
   lockfilePath: string,
   localLockfilePath: string | undefined,
@@ -1745,6 +1749,7 @@ export async function checkForMissingPulledExtensions(
   // advisory: anything that goes wrong warns rather than failing startup
   let installed: InstalledEntries;
   let found: MissingPulledExtension[];
+  let stale: StalePulledExtension[];
   try {
     installed = await readInstalledEntries(lockfilePath, localLockfilePath);
     found = await findMissingPulledExtensions(
@@ -1752,12 +1757,31 @@ export async function checkForMissingPulledExtensions(
       installed,
       localLockfilePath,
     );
+    stale = findStalePulledExtensions(repoDir, installed);
   } catch (error) {
     logger.warn`Cannot check pulled extensions: ${
       error instanceof Error ? error.message : String(error)
     }`;
     return;
   }
+  // pulling would record an auto-resolved extension in the team's lockfile,
+  // so its remedy is an auto-resolver reinstall. all of its paths, skill dirs
+  // included, must go or the auto-resolver treats it as installed
+  const reinstallRemedy = (names: string[]) => {
+    const toRemove = names.map((name) => {
+      const paths = pathsToRemoveForReinstall(
+        repoDir,
+        name,
+        installed.entries,
+      );
+      return paths.length > 0 ? `${name}: ${paths.join(", ")}` : name;
+    });
+    return `To reinstall them, delete what each installed ` +
+      `(${toRemove.join("; ")}) and the auto-resolver reinstalls it on ` +
+      `next use. Don't use 'swamp extension pull': it would pin the ` +
+      `extension in the team's lockfile.`;
+  };
+
   // gone entirely and awaiting the auto-resolver: nothing to repair
   const missing = found
     .filter((m) => !m.installsOnNextUse)
@@ -1778,33 +1802,45 @@ export async function checkForMissingPulledExtensions(
     report({
       kind: "extensions",
       file: lockfilePath,
-      error: `${shared.length} pulled extension(s) have missing source files: ${
+      error: `${shared.length} ${MISSING_PULLED_EXTENSIONS_MARKER}: ${
         describe(shared)
       }. Run 'swamp extension install' to restore them.`,
     });
   }
   if (local.length > 0) {
-    // pulling would record the extension in the team's lockfile, so the remedy
-    // is an auto-resolver reinstall. all of an extension's paths, skill dirs
-    // included, must go or the auto-resolver treats it as installed
-    const toRemove = local.map(({ name }) => {
-      const paths = pathsToRemoveForReinstall(
-        repoDir,
-        name,
-        installed.entries,
-      );
-      return paths.length > 0 ? `${name}: ${paths.join(", ")}` : name;
-    });
     report({
       kind: "extensions",
       file: localLockfilePath ?? lockfilePath,
       error:
         `${local.length} auto-resolved extension(s) have missing source files: ${
           describe(local)
-        }. To reinstall them, delete what each installed ` +
-        `(${toRemove.join("; ")}) and the auto-resolver reinstalls it on ` +
-        `next use. Don't use 'swamp extension pull': it would pin the ` +
-        `extension in the team's lockfile.`,
+        }. ${reinstallRemedy(local.map((m) => m.name))}`,
+    });
+  }
+
+  const describeStale = (items: StalePulledExtension[]) =>
+    items.map((s) =>
+      `${s.name} (on disk ${s.onDiskVersion}, lockfile pins ${s.pinnedVersion})`
+    ).join(", ");
+  const staleShared = stale.filter((s) => !s.autoResolved);
+  const staleLocal = stale.filter((s) => s.autoResolved);
+  if (staleShared.length > 0) {
+    report({
+      kind: "extensions",
+      file: lockfilePath,
+      error: `${staleShared.length} ${STALE_PULLED_EXTENSIONS_MARKER}: ${
+        describeStale(staleShared)
+      }. Run 'swamp extension install' to install the pinned versions.`,
+    });
+  }
+  if (staleLocal.length > 0) {
+    report({
+      kind: "extensions",
+      file: localLockfilePath ?? lockfilePath,
+      error:
+        `${staleLocal.length} auto-resolved extension(s) on disk do not match the lockfile version: ${
+          describeStale(staleLocal)
+        }. ${reinstallRemedy(staleLocal.map((s) => s.name))}`,
     });
   }
 }
