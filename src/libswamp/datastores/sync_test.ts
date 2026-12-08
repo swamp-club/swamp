@@ -433,3 +433,37 @@ Deno.test("datastoreSync: hydrate mode on a datastore that owes nothing is refus
     assertEquals(event.error.code, "hydrate_not_supported");
   }
 });
+
+Deno.test("datastoreSync: push and sync report the recorded versions published first", async () => {
+  for (const mode of ["push", "sync"] as const) {
+    const events = await collect<DatastoreSyncEvent>(
+      datastoreSync(createLibSwampContext(), makeDeps(), {
+        mode,
+        confirm: true,
+        recordedVersions: { published: 2, left: 1 },
+      }),
+    );
+    const completed = events.at(-1) as Extract<
+      DatastoreSyncEvent,
+      { kind: "completed" }
+    >;
+    assertEquals(completed.data.recordedVersionsPublished, 2);
+    assertEquals(completed.data.recordedVersionsLeft, 1);
+  }
+});
+
+Deno.test("datastoreSync: no recorded versions leaves the fields out", async () => {
+  const events = await collect<DatastoreSyncEvent>(
+    datastoreSync(createLibSwampContext(), makeDeps(), {
+      mode: "push",
+      confirm: true,
+      recordedVersions: { published: 0, left: 0 },
+    }),
+  );
+  const completed = events.at(-1) as Extract<
+    DatastoreSyncEvent,
+    { kind: "completed" }
+  >;
+  assertEquals("recordedVersionsPublished" in completed.data, false);
+  assertEquals("recordedVersionsLeft" in completed.data, false);
+});

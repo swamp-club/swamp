@@ -45,6 +45,10 @@ export interface DatastoreSyncData {
   filesPushed?: number;
   filesPulled?: number;
   filesHydrated?: number;
+  /** recorded data versions published under their behavior locks first */
+  recordedVersionsPublished?: number;
+  /** recorded data versions left for their behavior's next locked run */
+  recordedVersionsLeft?: number;
   errors?: string[];
 }
 
@@ -62,6 +66,27 @@ export type DatastoreSyncEvent =
 export interface DatastoreSyncInput {
   mode: DatastoreSyncMode;
   confirm?: boolean;
+  /**
+   * what publishing the versions earlier runs recorded did, before this sync
+   * took the global lock those behavior locks wait on
+   */
+  recordedVersions?: { published: number; left: number };
+}
+
+function recordedVersionFields(
+  input: DatastoreSyncInput,
+): Pick<
+  DatastoreSyncData,
+  "recordedVersionsPublished" | "recordedVersionsLeft"
+> {
+  const recorded = input.recordedVersions;
+  if (recorded === undefined || recorded.published + recorded.left === 0) {
+    return {};
+  }
+  return {
+    recordedVersionsPublished: recorded.published,
+    recordedVersionsLeft: recorded.left,
+  };
 }
 
 export interface DatastoreSyncDeps {
@@ -368,7 +393,11 @@ export async function* datastoreSync(
         const result = await deps.pushSync();
         yield {
           kind: "completed",
-          data: { mode: "push", filesPushed: result.filesPushed },
+          data: {
+            mode: "push",
+            filesPushed: result.filesPushed,
+            ...recordedVersionFields(input),
+          },
         };
       } else if (input.mode === "pull") {
         yield { kind: "syncing", mode: input.mode };
@@ -386,6 +415,7 @@ export async function* datastoreSync(
             mode: "sync",
             filesPulled: result.filesPulled,
             filesPushed: result.filesPushed,
+            ...recordedVersionFields(input),
             errors: result.errors,
           },
         };

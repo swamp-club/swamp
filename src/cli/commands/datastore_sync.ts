@@ -33,6 +33,7 @@ import {
 } from "../context.ts";
 import {
   peekRepoDatastoreEngine,
+  publishRecordedVersionsBeforeSync,
   requireInitializedRepo,
   requireInitializedRepoReadOnly,
 } from "../repo_context.ts";
@@ -140,6 +141,17 @@ export const datastoreSyncCommand = new Command()
     // lease.
     const repoDirOption = resolveRepoDir(options.repoDir);
     const engine = await peekRepoDatastoreEngine(repoDirOption);
+    const confirm = !!(options.yes || options.confirm);
+
+    // before the global lock, which the behavior locks this takes wait on; a
+    // push preview publishes nothing
+    const recordedVersions = mode === "sync" || (mode === "push" && confirm)
+      ? await publishRecordedVersionsBeforeSync({
+        repoDir: repoDirOption,
+        outputMode: cliCtx.outputMode,
+      })
+      : undefined;
+
     const { repoDir, datastoreResolver } =
       mode === "pull" || mode === "hydrate" || engine === "v3"
         ? await requireInitializedRepoReadOnly({
@@ -151,8 +163,6 @@ export const datastoreSyncCommand = new Command()
           outputMode: cliCtx.outputMode,
           skipImplicitSync: true,
         });
-
-    const confirm = !!(options.yes || options.confirm);
 
     const ctx = createLibSwampContext({ logger: cliCtx.logger });
     const deps = mode === "hydrate"
@@ -171,7 +181,7 @@ export const datastoreSyncCommand = new Command()
       });
     const renderer = createDatastoreSyncRenderer(cliCtx.outputMode);
     await consumeStream(
-      datastoreSync(ctx, deps, { mode, confirm }),
+      datastoreSync(ctx, deps, { mode, confirm, recordedVersions }),
       renderer.handlers(),
     );
 

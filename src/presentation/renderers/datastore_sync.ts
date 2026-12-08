@@ -92,6 +92,21 @@ class LogDatastoreSyncRenderer implements DatastoreSyncRenderer {
       completed: (e) => {
         this.clearTimer();
         const data = e.data;
+        if (data.recordedVersionsPublished) {
+          writeOutput(
+            `Published ${data.recordedVersionsPublished} data version(s) ` +
+              "earlier runs left unpublished, under their behavior locks",
+          );
+        }
+        if (data.recordedVersionsLeft) {
+          writeOutput(
+            yellow(
+              `WARNING: ${data.recordedVersionsLeft} data version(s) earlier ` +
+                "runs left unpublished were not published; the next run that " +
+                "locks their behavior on this host publishes them",
+            ),
+          );
+        }
         if (data.mode === "push") {
           writeOutput(
             data.filesPushed !== undefined

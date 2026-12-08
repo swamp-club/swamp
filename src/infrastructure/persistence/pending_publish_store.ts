@@ -35,11 +35,12 @@ export function pendingPublishDir(cachePath: string): string {
   return join(dirname(cachePath), `${basename(cachePath)}.pending-publish`);
 }
 
+/** returns the record's file name, or undefined when there was nothing to record */
 export async function recordPendingPublish(
   cachePath: string,
   written: readonly WrittenVersion[],
-): Promise<void> {
-  if (written.length === 0) return;
+): Promise<string | undefined> {
+  if (written.length === 0) return undefined;
   const dir = pendingPublishDir(cachePath);
   await Deno.mkdir(dir, { recursive: true });
   const versions = written.map((w) => ({
@@ -49,19 +50,21 @@ export async function recordPendingPublish(
     version: w.version,
     ...(w.dataId === undefined ? {} : { dataId: w.dataId }),
   }));
-  await atomicWriteTextFile(
-    join(dir, `${crypto.randomUUID()}.json`),
-    JSON.stringify({ versions }),
-  );
+  const file = `${crypto.randomUUID()}.json`;
+  await atomicWriteTextFile(join(dir, file), JSON.stringify({ versions }));
+  return file;
 }
 
 /** a record that cannot be read or parsed is skipped and kept */
+/** without models, every record */
 export async function readPendingPublishes(
   cachePath: string,
-  models: ReadonlyArray<{ modelType: string; modelId: string }>,
+  models?: ReadonlyArray<{ modelType: string; modelId: string }>,
 ): Promise<PendingPublish[]> {
   const logger = getSwampLogger(["datastore", "pending-publish"]);
-  const keys = new Set(models.map((m) => modelKey(m.modelType, m.modelId)));
+  const keys = models === undefined
+    ? undefined
+    : new Set(models.map((m) => modelKey(m.modelType, m.modelId)));
   const dir = pendingPublishDir(cachePath);
   const records: PendingPublish[] = [];
   try {
@@ -78,7 +81,10 @@ export async function readPendingPublishes(
           .debug`Skipping unreadable pending publish ${entry.name}: ${error}`;
         continue;
       }
-      if (versions.some((v) => keys.has(modelKey(v.modelType, v.modelId)))) {
+      if (
+        keys === undefined ||
+        versions.some((v) => keys.has(modelKey(v.modelType, v.modelId)))
+      ) {
         records.push({ file: entry.name, versions });
       }
     }

@@ -53,12 +53,17 @@ import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpe
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { flushDatastoreSync } from "../src/infrastructure/persistence/datastore_sync_coordinator.ts";
 import {
+  readPendingPublishes,
+  recordPendingPublish,
+} from "../src/infrastructure/persistence/pending_publish_store.ts";
+import {
   configureTestDatastore,
   registerTestDatastoreType,
 } from "../src/infrastructure/testing/test_datastore_type.ts";
 import {
   acquireModelLocks,
   acquirePublishLocksOrDefer,
+  publishRecordedVersions,
   requireInitializedRepoUnlocked,
   type SyncCallWrapper,
 } from "../src/cli/repo_context.ts";
@@ -189,6 +194,8 @@ async function lockAndSave(
     /** lock as a read or list run's publish does */
     publish?: boolean;
     wrapSync?: SyncCallWrapper;
+    /** name each version's data id, as a method run does */
+    dataIds?: boolean;
   } = {},
 ) {
   const ctx: Unlocked = await requireInitializedRepoUnlocked({
@@ -223,10 +230,11 @@ async function lockAndSave(
   if (lock.synced) ctx.repoContext.catalogStore.invalidate();
   const written: WrittenVersion[] = [];
   for (const b of [body, ...options.more ?? []]) {
+    const data = item();
     const saved = await ctx.repoContext.unifiedDataRepo.save(
       modelType,
       modelId,
-      item(),
+      data,
       new TextEncoder().encode(b),
     );
     written.push({
@@ -234,6 +242,7 @@ async function lockAndSave(
       modelId,
       dataName: "x",
       version: saved.version,
+      ...(options.dataIds ? { dataId: data.id } : {}),
     });
   }
   return {
@@ -241,6 +250,17 @@ async function lockAndSave(
     flush: () =>
       options.publish ? lock.pushWritten(written) : lock.flush(written),
     flushNothing: () => lock.flush(),
+    /** ends the run without pushing, as a killed process leaves it */
+    abandon: () => lock.release(),
+    written,
+    cachePath: join(repoDir, ".test-cache"),
+    publishRecorded: () =>
+      publishRecordedVersions({
+        repoDir,
+        datastoreConfig: ctx.datastoreConfig,
+        syncService: ctx.syncService,
+        repoContext: ctx.repoContext,
+      }),
     pushUnlocked: async () => {
       await ctx.syncService!.pushChanged();
     },
@@ -1151,9 +1171,11 @@ for (const twoPhaseSync of [true, false]) {
     });
   });
 
-  Deno.test(`acquireModelLocks: a push that confirmed its lock and then failed keeps the run's version for a later push (twoPhaseSync=${twoPhaseSync})`, async () => {
+  Deno.test(`acquireModelLocks: a push that confirmed its lock and then failed keeps the run's version for a later locked publish (twoPhaseSync=${twoPhaseSync})`, async () => {
     await withClones(twoPhaseSync, async (c) => {
-      const a = await lockAndSave(c.repoA, c.modelId, '{"by":"a"}');
+      const a = await lockAndSave(c.repoA, c.modelId, '{"by":"a"}', {
+        dataIds: true,
+      });
       try {
         c.remote.failNext(twoPhaseSync ? "prepare" : "push");
         const error = await assertRejects(() => a.flush());
@@ -1162,7 +1184,12 @@ for (const twoPhaseSync of [true, false]) {
           `a confirmed lock is not refused: ${error}`,
         );
         assertEquals(await a.localVersions(), [a.version]);
-        await a.pushUnlocked();
+        assertEquals(await recordedVersions(a.cachePath), [a.version]);
+        assertEquals(
+          await a.publishRecorded(),
+          { published: 1, left: 0 },
+        );
+        assertEquals(await recordedVersions(a.cachePath), []);
       } finally {
         await a.close();
       }
@@ -1237,5 +1264,375 @@ for (const twoPhaseSync of [true, false]) {
     } finally {
       gate.resolve();
     }
+  });
+}
+
+/** a checkout opened without a model lock or a pull, as datastore sync opens it */
+async function openUnlocked(repoDir: string) {
+  const ctx: Unlocked = await requireInitializedRepoUnlocked({
+    repoDir,
+    outputMode: "json",
+  });
+  return {
+    pushUnlocked: async () => {
+      await ctx.syncService!.pushChanged();
+    },
+    publishRecorded: () =>
+      publishRecordedVersions({
+        repoDir,
+        datastoreConfig: ctx.datastoreConfig,
+        syncService: ctx.syncService,
+        repoContext: ctx.repoContext,
+      }),
+    // the coordinator is process-wide here, so flushing it would release the
+    // other clone's locks too
+    close: () => {
+      ctx.repoContext.catalogStore.close();
+      return Promise.resolve();
+    },
+  };
+}
+
+async function recordedVersions(cachePath: string): Promise<number[]> {
+  return (await readPendingPublishes(cachePath))
+    .flatMap((r) => r.versions.map((v) => v.version))
+    .sort((p, q) => p - q);
+}
+
+function remoteBody(
+  remote: InMemoryRemote,
+  modelId: string,
+  version: number,
+): string | undefined {
+  for (const [key, bytes] of remote.files()) {
+    if (key.includes(modelId) && key.endsWith(`/x/${version}/raw`)) {
+      return new TextDecoder().decode(bytes);
+    }
+  }
+  return undefined;
+}
+
+/**
+ * holds clone A's uploads until released; the held call ignores the abort
+ * signal, as an extension that does not honour it would
+ */
+function holdUploads() {
+  const gate = Promise.withResolvers<void>();
+  const state = { armed: false, fail: false, inflight: [] as Promise<void>[] };
+  const wrap = (service: InMemorySyncService) =>
+    new Proxy(service, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target);
+        if (typeof value !== "function") return value;
+        if (prop !== "pushChanged" && prop !== "preparePush") {
+          return value.bind(target);
+        }
+        return (...args: unknown[]) => {
+          if (!state.armed) return value.apply(target, args);
+          const upload = (async () => {
+            await gate.promise;
+            if (state.fail) throw new Error("upload failed");
+            return await value.apply(target, args);
+          })();
+          state.inflight.push(upload.then(() => {}, () => {}));
+          return upload;
+        };
+      },
+    });
+  return { gate, state, wrap };
+}
+
+/** runs fn, calling onWarning for each warning as it is logged */
+async function onWarnings(
+  onWarning: (message: string) => void,
+  fn: () => Promise<void>,
+): Promise<string[]> {
+  const seen: string[] = [];
+  await configure({
+    sinks: {
+      watch: (record: LogRecord) => {
+        const message = record.message
+          .map((part) => typeof part === "string" ? part : String(part))
+          .join("");
+        seen.push(message);
+        onWarning(message);
+      },
+    },
+    loggers: [
+      { category: [], lowestLevel: "warning", sinks: ["watch"] },
+      { category: ["logtape", "meta"], lowestLevel: "fatal", sinks: [] },
+    ],
+    reset: true,
+  });
+  try {
+    await fn();
+  } finally {
+    await initializeLogging({ _reset: true });
+  }
+  return seen;
+}
+
+const PASSED_DEADLINE = "passed its deadline";
+
+// a push past its deadline keeps the behavior lock while the upload it started
+// may still land, so no other clone can pull before it and reuse its number
+for (const twoPhaseSync of [true, false]) {
+  Deno.test(`acquireModelLocks: a push past its deadline holds the lock until its upload lands; a whole late push counts as published and the next run reads that version (twoPhaseSync=${twoPhaseSync})`, async () => {
+    const held = holdUploads();
+    try {
+      await withMockedEnv(
+        SHORT_SYNC_TIMEOUT,
+        () =>
+          withClones(twoPhaseSync, async (c) => {
+            await saveAndPush(c.repoA, c.modelId, '{"by":"base"}');
+            held.state.armed = true;
+            const a = await lockAndSave(c.repoA, c.modelId, '{"by":"a"}', {
+              dataIds: true,
+            });
+            let lockedAtDeadline: boolean | undefined;
+            try {
+              const warnings = await onWarnings((message) => {
+                if (!message.includes(PASSED_DEADLINE)) return;
+                lockedAtDeadline = [...c.locks.entries.keys()]
+                  .some((k) => k.includes(c.modelId));
+                held.gate.resolve();
+              }, async () => {
+                if (twoPhaseSync) {
+                  // the upload landed late but its commit never ran
+                  await assertRejects(() => a.flush(), SyncTimeoutError);
+                } else {
+                  await a.flush();
+                }
+              });
+              if (!twoPhaseSync) {
+                assert(
+                  warnings.some((w) =>
+                    w.includes("finished after its deadline")
+                  ),
+                  `the late publish is reported: ${warnings}`,
+                );
+              }
+            } finally {
+              held.gate.resolve();
+              await a.close();
+            }
+            assertEquals(lockedAtDeadline, true);
+            assertEquals(
+              await recordedVersions(join(c.repoA, ".test-cache")),
+              twoPhaseSync ? [a.version] : [],
+            );
+            if (twoPhaseSync) return;
+            const b = await lockAndSave(c.repoB, c.modelId, '{"by":"b"}');
+            try {
+              await b.flush();
+            } finally {
+              await b.close();
+            }
+            assertEquals(b.version, a.version + 1);
+            assertEquals(
+              remoteBody(c.remote, c.modelId, a.version),
+              '{"by":"a"}',
+            );
+            assertEquals(
+              remoteBody(c.remote, c.modelId, b.version),
+              '{"by":"b"}',
+            );
+          }, { wrapA: held.wrap }),
+      );
+    } finally {
+      held.gate.resolve();
+      await Promise.all(held.state.inflight);
+    }
+  });
+
+  Deno.test(`acquireModelLocks: a push still running a further deadline later releases the lock and says a late upload may land (twoPhaseSync=${twoPhaseSync})`, async () => {
+    const held = holdUploads();
+    try {
+      await withMockedEnv(
+        SHORT_SYNC_TIMEOUT,
+        () =>
+          withClones(twoPhaseSync, async (c) => {
+            held.state.armed = true;
+            const a = await lockAndSave(c.repoA, c.modelId, '{"by":"a"}', {
+              dataIds: true,
+            });
+            try {
+              const warnings = await onWarnings(() => {}, async () => {
+                await assertRejects(() => a.flush(), SyncTimeoutError);
+              });
+              assert(
+                warnings.some((w) => w.includes("is still running")),
+                `the release is reported: ${warnings}`,
+              );
+            } finally {
+              await a.close();
+            }
+            assertEquals(
+              [...c.locks.entries.keys()].some((k) => k.includes(c.modelId)),
+              false,
+            );
+            assertEquals(await recordedVersions(join(c.repoA, ".test-cache")), [
+              1,
+            ]);
+          }, { wrapA: held.wrap }),
+      );
+    } finally {
+      held.gate.resolve();
+      await Promise.all(held.state.inflight);
+    }
+  });
+
+  for (const later of ["unlocked push", "datastore sync", "locked run"]) {
+    Deno.test(`acquireModelLocks: a version whose push failed past its deadline is kept, and a later ${later} from that clone leaves the version another clone wrote under its number (twoPhaseSync=${twoPhaseSync})`, async () => {
+      const held = holdUploads();
+      held.state.fail = true;
+      try {
+        await withMockedEnv(
+          SHORT_SYNC_TIMEOUT,
+          () =>
+            withClones(twoPhaseSync, async (c) => {
+              await saveAndPush(c.repoA, c.modelId, '{"by":"base"}');
+              held.state.armed = true;
+              const a = await lockAndSave(c.repoA, c.modelId, '{"by":"a"}', {
+                dataIds: true,
+              });
+              try {
+                await onWarnings((message) => {
+                  if (message.includes(PASSED_DEADLINE)) held.gate.resolve();
+                }, async () => {
+                  await assertRejects(() => a.flush(), SyncTimeoutError);
+                });
+                assertEquals(await a.localVersions(), [1, a.version]);
+                assertEquals(await recordedVersions(a.cachePath), [a.version]);
+              } finally {
+                await a.close();
+              }
+              held.state.armed = false;
+
+              const b = await lockAndSave(c.repoB, c.modelId, '{"by":"b"}');
+              try {
+                await b.flush();
+              } finally {
+                await b.close();
+              }
+              assertEquals(b.version, a.version);
+
+              if (later === "unlocked push") {
+                const again = await openUnlocked(c.repoA);
+                try {
+                  await again.pushUnlocked();
+                } finally {
+                  await again.close();
+                }
+              } else if (later === "datastore sync") {
+                const again = await openUnlocked(c.repoA);
+                try {
+                  await again.publishRecorded();
+                  await again.pushUnlocked();
+                } finally {
+                  await again.close();
+                }
+              } else {
+                const next = await lockAndSave(
+                  c.repoA,
+                  c.modelId,
+                  '{"by":"a2"}',
+                  {
+                    dataIds: true,
+                  },
+                );
+                try {
+                  await next.flush().catch(() => {});
+                } finally {
+                  await next.close();
+                }
+              }
+              assertEquals(
+                remoteBody(c.remote, c.modelId, b.version),
+                '{"by":"b"}',
+              );
+            }, { wrapA: held.wrap }),
+        );
+      } finally {
+        held.gate.resolve();
+        await Promise.all(held.state.inflight);
+      }
+    });
+  }
+
+  Deno.test(`publishRecordedVersions: a run that died mid-push leaves a record, and datastore sync publishes it under the lock without sending it over another clone's version (twoPhaseSync=${twoPhaseSync})`, async () => {
+    await withClones(twoPhaseSync, async (c) => {
+      await saveAndPush(c.repoA, c.modelId, '{"by":"base"}');
+      const a = await lockAndSave(c.repoA, c.modelId, '{"by":"a"}', {
+        dataIds: true,
+      });
+      try {
+        // what a lock push writes before its first attempt
+        await recordPendingPublish(a.cachePath, a.written);
+        await a.abandon();
+      } finally {
+        await a.close();
+      }
+      const b = await lockAndSave(c.repoB, c.modelId, '{"by":"b"}');
+      try {
+        await b.flush();
+      } finally {
+        await b.close();
+      }
+      assertEquals(b.version, a.version);
+
+      const sync = await openUnlocked(c.repoA);
+      try {
+        const outcome = await sync.publishRecorded();
+        assertEquals(outcome.left, 0);
+        await sync.pushUnlocked();
+      } finally {
+        await sync.close();
+      }
+      assertEquals(remoteBody(c.remote, c.modelId, b.version), '{"by":"b"}');
+      assertEquals(await recordedVersions(join(c.repoA, ".test-cache")), []);
+    });
+  });
+
+  Deno.test(`publishRecordedVersions: a behavior another run holds keeps its record, and the sync's own push does not send it (twoPhaseSync=${twoPhaseSync})`, async () => {
+    await withClones(twoPhaseSync, async (c) => {
+      await saveAndPush(c.repoA, c.modelId, '{"by":"base"}');
+      const a = await lockAndSave(c.repoA, c.modelId, '{"by":"a"}', {
+        dataIds: true,
+      });
+      try {
+        await recordPendingPublish(a.cachePath, a.written);
+        await a.abandon();
+      } finally {
+        await a.close();
+      }
+      const b = await lockAndSave(c.repoB, c.modelId, '{"by":"b"}');
+      try {
+        await b.flush();
+        // B still holds the lock while A's sync runs
+        const holder = await lockAndSave(c.repoB, c.modelId, '{"by":"b2"}');
+        try {
+          const sync = await openUnlocked(c.repoA);
+          try {
+            assertEquals(await sync.publishRecorded(), {
+              published: 0,
+              left: 1,
+            });
+            await sync.pushUnlocked();
+          } finally {
+            await sync.close();
+          }
+          await holder.flush();
+        } finally {
+          await holder.close();
+        }
+      } finally {
+        await b.close();
+      }
+      assertEquals(remoteBody(c.remote, c.modelId, a.version), '{"by":"b"}');
+      assertEquals(await recordedVersions(join(c.repoA, ".test-cache")), [
+        a.version,
+      ]);
+    });
   });
 }

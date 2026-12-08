@@ -129,9 +129,9 @@ export interface DatastoreSyncService {
   markDirty(options?: DatastoreSyncOptions): Promise<void>;
 
   /**
-   * drops marks for changes core undid after a refused push: exact keys only,
-   * only marks made before the call, bulk and overflow stay, nothing remote is
-   * touched, idempotent
+   * drops marks for changes core undid after a refused push, or kept for a
+   * locked publish after a failed one: exact keys only, only marks made before
+   * the call, bulk and overflow stay, nothing remote is touched, idempotent
    */
   clearDirty?(relPaths: readonly string[]): Promise<void>;
 

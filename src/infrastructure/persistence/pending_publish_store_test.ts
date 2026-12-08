@@ -111,3 +111,25 @@ Deno.test("removePendingPublishes: removes the named records, tolerating one alr
     assertEquals(await readPendingPublishes(cachePath, [M]), []);
   });
 });
+
+Deno.test("readPendingPublishes: without behaviors, reads every record under the file name recording returned", async () => {
+  await withCache(async (cachePath) => {
+    const m = await recordPendingPublish(cachePath, [
+      { ...M, dataName: "main", version: 2, dataId: "id-2" },
+    ]);
+    const n = await recordPendingPublish(cachePath, [
+      { ...N, dataName: "main", version: 1 },
+    ]);
+    assertEquals(await recordPendingPublish(cachePath, []), undefined);
+    const records = await readPendingPublishes(cachePath);
+    assertEquals(
+      records.map((r) => r.file).sort(),
+      [m, n].sort(),
+    );
+    await removePendingPublishes(cachePath, [m!]);
+    assertEquals(
+      (await readPendingPublishes(cachePath)).map((r) => r.file),
+      [n],
+    );
+  });
+});
