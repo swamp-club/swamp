@@ -46,6 +46,7 @@ import {
 } from "../infrastructure/persistence/managed_config_lockfile.ts";
 import { datastoreExtensionCandidates } from "../domain/datastore/datastore_extension_candidates.ts";
 import { CalVer } from "../domain/models/calver.ts";
+import { isExtensionName } from "../domain/extensions/install_journal.ts";
 import { migrateHomeRepoTelemetry } from "../infrastructure/persistence/telemetry_spool_migration.ts";
 import { errorPaths, markErrorPaths, UserError } from "../domain/errors.ts";
 import {
@@ -809,8 +810,7 @@ export async function configureStartupExtensions(
         await checkMissing((w) => deferredWarnings.push(w));
       }
     }
-    // resolution failed, so the checks above cannot read the lockfile; the
-    // datastore extension's own entry is still readable in-repo
+    // resolution failed, so the checks above were skipped
     let datastoreChecked = false;
     const checkDatastoreFallback = async (
       report: (warning: DeferredWarning) => void,
@@ -1214,9 +1214,9 @@ export function shouldSuppressMissingExtensionsWarning(
   commandInfo: CommandInvocationData,
   warning: DeferredWarning,
 ): boolean {
-  // pull, or update naming an extension, repairs the datastore extension
-  // through the unresolved-base exemption; args are redacted, so only their
-  // count is read
+  // args are redacted, so any pull or named update is taken as the datastore
+  // extension's repair; a pull of another extension refuses and names its own
+  // remedy
   if (
     commandInfo.command === "extension" &&
     warning.kind === "extensions" &&
@@ -1902,6 +1902,8 @@ export async function checkDatastoreExtensionOnDisk(
   let found: MissingPulledExtension[];
   let stale: StalePulledExtension[];
   try {
+    // no registry lookup at startup: a name that is not a prefix of the type
+    // is not recognised
     const candidates = await datastoreExtensionCandidates(datastoreType);
     const all = await readInstalledEntries(lockfilePath);
     installed = {
@@ -1945,10 +1947,13 @@ export async function checkDatastoreExtensionOnDisk(
     ? ` (${reason.split("\n")[0].trim().replace(/[\s:.[{]+$/, "")})`
     : "";
   for (const [name, list] of problems) {
-    // the lockfile is repo-controlled and this command is meant to be pasted
-    // into a shell, so only a well-formed version is interpolated
+    // the lockfile and the marker are repo-controlled and this command is
+    // meant to be pasted into a shell, so only a well-formed name and version
+    // are interpolated
     const pinned: unknown = installed.entries[name]?.version;
-    const ref = typeof pinned === "string" && CalVer.isValid(pinned)
+    const ref = !isExtensionName(name)
+      ? "<datastore extension>"
+      : typeof pinned === "string" && CalVer.isValid(pinned)
       ? `${name}@${pinned}`
       : name;
     report({

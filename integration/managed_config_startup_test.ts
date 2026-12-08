@@ -966,6 +966,35 @@ Deno.test("configureStartupExtensions: a datastore extension pin that is not Cal
   });
 });
 
+Deno.test("configureStartupExtensions: a datastore extension name that is not a well-formed extension name stays out of the suggested pull", async () => {
+  // datastoreRoot none: the fixture's own intact extension would resolve the base
+  await withManagedRepo(async (fixture) => {
+    const datastoreType = `${fixture.scope}/Store`;
+    const odd: Fixture = {
+      ...fixture,
+      datastoreType,
+      marker: {
+        ...fixture.marker,
+        datastore: { type: datastoreType, managedConfig: true },
+      },
+    };
+    await brokenDatastore(odd);
+    const { warnings, dispose } = await startup(odd);
+    try {
+      const found = datastoreWarnings(warnings);
+      assertEquals(found.length, 1);
+      assertStringIncludes(
+        found[0].error,
+        "'swamp extension pull <datastore extension> --force'",
+      );
+      assertEquals(found[0].error.includes(`pull ${datastoreType}`), false);
+    } finally {
+      dispose();
+      datastoreTypeRegistry.invalidateType(datastoreType);
+    }
+  }, { datastoreRoot: "none" });
+});
+
 Deno.test("configureStartupExtensions: a thin client reports the datastore extension on the first load, through suppressWarning", async () => {
   await withManagedRepo(async (fixture) => {
     await brokenDatastore(fixture);
@@ -1046,7 +1075,8 @@ Deno.test("configureStartupExtensions: the datastore extension check is skipped 
 Deno.test("configureStartupExtensions: the suggested pull may record the datastore extension while the base is unresolved, and an intact tree resolves the next startup", async () => {
   await withManagedRepo(async (fixture) => {
     await brokenDatastore(fixture, { extraPinnedFiles: [] });
-    // store.ts imports nothing now pinned, but still fails to load
+    // helper.ts is no longer pinned, so nothing reads as missing, yet store.ts
+    // still fails to load
     const first = await startup(fixture);
     first.dispose();
     assertEquals(isManagedConfigBaseResolved(fixture.repoDir), false);

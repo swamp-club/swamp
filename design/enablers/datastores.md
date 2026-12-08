@@ -13249,7 +13249,9 @@ swamp-club#2483):
    --force`, which the exemption in point 5 lets record in-repo. An extension
    gone from disk is skipped, as the command auto-installs it, and one pinned
    only in the datastore's own lockfile cannot be checked until the base
-   resolves.
+   resolves. Startup looks nothing up in the registry, so a datastore
+   extension whose name is not a prefix of the datastore type is not
+   recognised.
 5. **Writes refuse a guessed base.** Extension write commands (`pull`,
    `update`, `rm`, `install`, search's install, `doctor extensions --repair`)
    go through `resolveManagedLockfileForWrite`. It resolves the base as other
