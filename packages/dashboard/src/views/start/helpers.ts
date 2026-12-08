@@ -74,6 +74,49 @@ export function screenComponentKey(
 }
 
 /**
+ * The task screen's example cards. The ones without a signal need no
+ * account, so they lead unless a local signal moves its card first.
+ */
+export const START_EXAMPLES: readonly ExamplePrompt[] = [
+  {
+    id: "links",
+    text: "Check my website for broken links.\n\n" +
+      "Start from the address I give you and follow links on the same site " +
+      "two levels deep. List every link that returns an error or redirects " +
+      "more than once, with the page it was found on.",
+  },
+  {
+    id: "releases",
+    text: "Tell me what's new in the open-source projects I depend on.\n\n" +
+      "For each GitHub repository I name, read its latest release from the " +
+      "public GitHub API, no token needed, and show the version, the date " +
+      "and a one-line summary of the notes.",
+  },
+  {
+    id: "content",
+    text: "Check a folder of Markdown files for problems.\n\n" +
+      "In the folder I point you to, flag files with missing or invalid " +
+      "front matter, images that don't exist, and relative links to pages " +
+      "that aren't there.",
+  },
+  {
+    id: "pods",
+    signal: "kubeconfig",
+    text: "Show me which pods are failing in staging.\n\n" +
+      "For each one, include the namespace, how many times it restarted in " +
+      "the last 24 hours, and the last error from its logs. Ignore anything " +
+      "in kube-system.",
+  },
+  {
+    id: "aws",
+    signal: "awsConfig",
+    text: "List the VPCs in my dev AWS account.\n\n" +
+      "Flag any that have no flow logs enabled, and any default VPC that " +
+      "still has resources in it.",
+  },
+];
+
+/**
  * Orders the example prompts so the ones whose signal is present come
  * first. The order is otherwise stable.
  */
@@ -1071,25 +1114,25 @@ export function importNameFromPath(path: string): string | null {
 
 /** Good first tasks, one shown at random in the empty task box. */
 export const FIRST_TASK_IDEAS: readonly string[] = [
-  "Tell me which of my EC2 instances have been running for more than 30 days",
+  "Check the site I give you for broken links",
+  "Tell me when the page at an address I give you changes",
+  "Check every URL in a sitemap I give you still loads",
+  "Validate the JSON files in a folder I point you to against a schema",
+  "Find the CSV files in a folder I name whose columns don't match",
+  "Flag Markdown files in a folder I name with missing front matter",
+  "Show me today's exchange rates for the currencies I list",
+  "Get this week's weather forecast for my city from Open-Meteo",
+  "Tell me which npm packages I name have a new major version",
+  "Summarise the newest posts on an RSS feed I give you",
   "Summarise yesterday's failed GitHub Actions runs",
-  "List the Kubernetes pods restarting in staging",
   "Check which of my domains' TLS certificates expire this month",
+  "List the open pull requests waiting on my review",
+  "List the Kubernetes pods restarting in staging",
+  "Tell me which of my EC2 instances have been running for more than 30 days",
   "Find S3 buckets that allow public access",
   "Show me last week's AWS spend by service",
-  "List the open pull requests waiting on my review",
-  "Find IAM users who haven't logged in for 90 days",
-  "Tell me which Docker images in our registry are older than six months",
-  "Check our DNS records point where we think they do",
   "List the Terraform resources that drifted from their state",
-  "Find unattached EBS volumes I'm still paying for",
-  "Summarise this morning's PagerDuty incidents",
-  "Tell me which services in staging run an outdated base image",
-  "List the cron jobs on my servers and when they last ran",
-  "Check which Postgres databases haven't been backed up today",
-  "Find Kubernetes deployments without resource limits",
-  "Show me the slowest endpoints in yesterday's load balancer logs",
-  "List the security groups that open SSH to the whole internet",
+  "Check our DNS records point where we think they do",
   "Tell me which GitHub repos haven't had a commit in a year",
 ];
 

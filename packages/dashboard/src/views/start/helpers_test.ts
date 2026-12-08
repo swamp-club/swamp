@@ -74,6 +74,7 @@ import {
   sortWorkspaces,
   splitHarnesses,
   splitTask,
+  START_EXAMPLES,
   startErrorText,
   swampifyWorkspaceName,
   taskCreatedLabel,
@@ -174,6 +175,27 @@ Deno.test("orderExamples: moves examples with a present signal first", () => {
   assertEquals(
     orderExamples(EXAMPLES, signals({ gcloudAdc: true })).map((e) => e.id),
     ["pods", "aws", "gha"],
+  );
+});
+
+Deno.test("START_EXAMPLES: distinct cards, each with a first line", () => {
+  const ids = START_EXAMPLES.map((e) => e.id);
+  assertEquals(new Set(ids).size, ids.length);
+  for (const example of START_EXAMPLES) {
+    assertEquals(firstLine(example.text) !== "", true, example.id);
+  }
+});
+
+Deno.test("START_EXAMPLES: a card that needs no account leads unless a signal is present", () => {
+  const none = orderExamples(START_EXAMPLES, signals({}));
+  assertEquals(none[0].signal, undefined);
+  assertEquals(none.some((e) => e.signal === "kubeconfig"), true);
+
+  const kube = orderExamples(START_EXAMPLES, signals({ kubeconfig: true }));
+  assertEquals(kube[0].signal, "kubeconfig");
+  assertEquals(
+    kube.slice(1).filter((e) => e.signal === undefined).map((e) => e.id),
+    none.filter((e) => e.signal === undefined).map((e) => e.id),
   );
 });
 

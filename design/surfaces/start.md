@@ -43,8 +43,9 @@ and prepares the ground for the **Serve** dashboard.
   launch prompt names the `swampify` skill. An edit from the start page keeps
   the kind.
 - **Signals**: whether a few local folders exist, checked when status is read
-  and never read inside. `kubeconfig`, `awsConfig` and `gcloudAdc` order the
-  example tasks. `claudeTranscripts` (`CLAUDE_CONFIG_DIR/projects`, else
+  and never read inside. Example tasks that need no account lead;
+  `kubeconfig` and `awsConfig` move their matching example first, and
+  `gcloudAdc` has no example yet. `claudeTranscripts` (`CLAUDE_CONFIG_DIR/projects`, else
   `~/.claude/projects`) and `codexSessions` (`CODEX_HOME/sessions`, else
   `~/.codex/sessions`), the roots `@swamp/agent-sessions` reads, offer
   "Start from your past sessions" when it is
