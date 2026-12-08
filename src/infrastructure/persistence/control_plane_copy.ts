@@ -122,8 +122,12 @@ export async function copyControlPlaneToStore(
         wrote
           ? `The control-plane key ${key} did not read back as written`
           : key === TOKEN_SECRETS_KEY
-          ? "The target already has another token secrets key, so this datastore's token secrets would be unreadable there"
-          : `The target already holds the control-plane key ${key} with other content`,
+          ? `The target already has another token secrets key, so this datastore's token secrets would be unreadable there. To join it, remove ${
+            join(sourceDir, "_control", "token-secrets")
+          }, run setup again, and mint those tokens again on the new datastore`
+          : `The target already holds the control-plane key ${key} with other content. Keep the target's: remove ${
+            join(sourceDir, "_control", ...key.split("/"))
+          } and run setup again`,
       );
     }
     if (wrote) copied++;

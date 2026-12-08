@@ -127,7 +127,8 @@ Deno.test("copyControlPlaneToStore: another token key in the target refuses befo
     await assertRejects(
       () => copyControlPlaneToStore(dir, keyed, CARRIED),
       ControlPlaneCopyError,
-      "another token secrets key",
+      "remove " + join(dir, "_control", "token-secrets") +
+        ", run setup again, and mint those tokens again",
     );
     assertEquals(keyed.held.has("token-secrets/values/worker"), false);
     const conflicting = memoryStore();
@@ -138,7 +139,8 @@ Deno.test("copyControlPlaneToStore: another token key in the target refuses befo
     await assertRejects(
       () => copyControlPlaneToStore(dir, conflicting, CARRIED),
       ControlPlaneCopyError,
-      "pending-runs/run-1.json with other content",
+      "Keep the target's: remove " +
+        join(dir, "_control", "pending-runs", "run-1.json"),
     );
     await assertRejects(
       () =>
