@@ -34,7 +34,7 @@ import { ProcessRuntime } from "../src/infrastructure/runtime/process_runtime.ts
 import { V3DatastoreBeingSeededError } from "../src/infrastructure/datastore_v3/v3_datastore_binding.ts";
 import { UserError } from "../src/domain/errors.ts";
 import {
-  countV3CommitsPast,
+  inspectPublishedV3,
   readV3SeedProgress,
   V3SeedRefusedError,
   type V3SeedStep,
@@ -513,7 +513,7 @@ for (const step of ["seed:published", "seed:verified"]) {
 
 Deno.test({
   name:
-    "countV3CommitsPast: counts the published lineage's commits past a cursor from a fresh restore, and times it (swamp-club#5512)",
+    "inspectPublishedV3: counts the published lineage's commits past a cursor from a fresh restore, sees no live serve, and times it (swamp-club#5512)",
   ignore: SIDECAR_TESTS_IGNORED,
   async fn() {
     await withWorld(async (world) => {
@@ -521,27 +521,49 @@ Deno.test({
       await world.clearSeed();
       const signal = AbortSignal.timeout(60_000);
       const scratch = join(world.root, "count");
-      const past = await countV3CommitsPast(
+      const past = await inspectPublishedV3(
         world.target(),
         result.cursor,
         scratch,
         signal,
       );
-      assertEquals(past.count, 0);
+      assertEquals(past.restored, true);
+      assertEquals(past.commitsPast, 0);
+      assertEquals(past.liveServes, []);
       assert(past.restoreMs >= 0);
       assertEquals(
-        (await countV3CommitsPast(world.target(), 0, scratch, signal)).count,
+        (await inspectPublishedV3(world.target(), 0, scratch, signal))
+          .commitsPast,
         result.commits,
       );
       assertEquals(
-        (await countV3CommitsPast(
+        (await inspectPublishedV3(
           world.target(),
           result.cursor - 1,
           scratch,
           signal,
-        )).count,
+        )).commitsPast,
         1,
       );
     });
+  },
+});
+
+Deno.test({
+  name:
+    "inspectPublishedV3: a prefix with nothing published restores no database, which the caller must treat as unknown (swamp-club#5512)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withWorld(async (world) => {
+      await world.seed();
+      await world.clearSeed();
+      const past = await inspectPublishedV3(
+        world.target(),
+        0,
+        join(world.root, "count"),
+        AbortSignal.timeout(60_000),
+      );
+      assertEquals(past.restored, false);
+    }, { empty: true });
   },
 });

@@ -146,6 +146,17 @@ export class BucketFreeze implements AsyncDisposable {
     return this.#prior;
   }
 
+  /** each global lock this freeze holds, by namespace and nonce, to record before release */
+  get heldLocks(): readonly {
+    readonly namespace?: string;
+    readonly nonce: string;
+  }[] {
+    return this.#locks.map(({ taken, namespace }) => ({
+      ...(namespace === undefined ? {} : { namespace }),
+      nonce: taken.nonce!,
+    }));
+  }
+
   get signal(): AbortSignal {
     return this.#lost.signal;
   }

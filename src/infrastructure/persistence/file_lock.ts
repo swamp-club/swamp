@@ -709,7 +709,11 @@ export class FileLock implements DistributedLock {
     };
   }
 
-  /** queued behind any heartbeat rewrite, so no tick can follow it with a short TTL */
+  /**
+   * queued behind any heartbeat rewrite, so no tick can follow it with a
+   * short TTL. With sameHostPidCheck, a waiter on this host still takes the
+   * lock once this process exits: the retain holds only against other hosts
+   */
   async retain(ttlMs: number): Promise<void> {
     assertRetainTtl(ttlMs);
     await this.rewriting(async () => {

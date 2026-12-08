@@ -77,18 +77,20 @@ export interface BucketSwitchRecord {
     readonly lineageFence?: number;
     readonly writerFence?: number;
   };
+  /** written before the switch's first change; its flags name intent, not completion */
   readonly switch?: {
     readonly at: string;
     readonly movedTo: string;
     readonly previousDatastore: unknown;
-    /** the v2 marker the freeze replaced, a JSON text; null when there was none */
-    readonly priorMarker: string | null;
-    readonly seedCleared: boolean;
-    readonly configSwitched: boolean;
+    readonly clearingSeed: boolean;
+    readonly switchingConfig: boolean;
+    /** every lock the freeze held, recorded before the release */
     readonly locks?: readonly RetainedLock[];
     readonly retainedUntil?: string;
   };
   readonly markerState?: "migrating" | "moved" | "cleared";
+  /** a finish found a late write and began going back: the seed is restored first */
+  readonly finishReverting?: { readonly at: string };
   readonly finished?: { readonly at: string; readonly cursor: number };
   readonly lateWrites?: readonly FreezePointChange[];
 }
@@ -99,6 +101,8 @@ export interface BucketRunAccess {
     readonly state: string;
     /** the freeze's nonce, recorded before its marker */
     readonly nonce: string;
+    /** the v2 marker the freeze replaced, recorded before it was; null for none */
+    readonly priorMarker: string | null;
     readonly bucket: BucketSwitchRecord;
   }>;
   /** persisted before the change it names is made */
@@ -106,6 +110,14 @@ export interface BucketRunAccess {
     readonly state?: BucketSwitchState | "reverted";
     readonly bucket?: Partial<BucketSwitchRecord>;
   }): Promise<void>;
+}
+
+export interface PublishedV3 {
+  /** false when nothing was restored: then nothing can be ruled out */
+  readonly restored: boolean;
+  readonly commitsPast: number;
+  readonly liveServes: readonly string[];
+  readonly restoreMs: number;
 }
 
 export interface BucketSwitchDeps {
@@ -127,13 +139,12 @@ export interface BucketSwitchDeps {
   /** the repository's datastore config before the switch, to put back */
   readonly currentConfig: () => Promise<unknown>;
   readonly switchConfig: () => Promise<void>;
+  /** idempotent: putting back a config already back changes nothing */
   readonly restoreConfig: (previous: unknown) => Promise<void>;
   /** moves the checkout's v3 copy aside, leaving the prefix inert */
   readonly setAsideV3Copy: () => Promise<void>;
-  /** commits on the published v3 lineage past `cursor`, by a fresh restore */
-  readonly v3CommitsPast: (
-    cursor: number,
-  ) => Promise<{ readonly count: number; readonly restoreMs: number }>;
+  /** the published v3 lineage past `cursor`, by a fresh restore */
+  readonly inspectV3: (cursor: number) => Promise<PublishedV3>;
   /** what the operator must read; loud, not logged at debug */
   readonly say: (line: string) => void;
   readonly now?: () => Date;
@@ -221,21 +232,16 @@ export async function switchBucketRun(
     state: "bucket_switching",
     bucket: {
       switch: {
-        at: (deps.now ?? (() => new Date()))().toISOString(),
+        at: clock(deps).toISOString(),
         movedTo,
         previousDatastore,
-        priorMarker: freeze.priorMarker === null
-          ? null
-          : new TextDecoder("utf-8", { fatal: true }).decode(
-            freeze.priorMarker,
-          ),
-        seedCleared: false,
-        configSwitched: false,
+        clearingSeed: true,
+        switchingConfig: false,
+        locks: freeze.heldLocks.map((lock) => ({ ...lock, retained: false })),
       },
     },
   });
   await clearV3SeedMarker(deps.v3.provider, deps.v3.datastoreType, seedId);
-  await saveSwitch(deps, { seedCleared: true });
   await freeze.assertHeld("the moved marker");
   await deps.run.save({ bucket: { markerState: "moved" } });
   const outcome = await freeze.release({
@@ -243,16 +249,17 @@ export async function switchBucketRun(
     movedTo,
     retainMs: MAX_RETAIN_TTL_MS,
   });
-  const kept = outcome.locks.every((lock) => lock.retained);
+  const kept = outcome.locks.length > 0 &&
+    outcome.locks.every((lock) => lock.retained);
   await saveSwitch(deps, {
     locks: outcome.locks,
     ...(kept
       ? {
-        retainedUntil: new Date(
-          (deps.now ?? (() => new Date()))().getTime() + MAX_RETAIN_TTL_MS,
-        ).toISOString(),
+        retainedUntil: new Date(clock(deps).getTime() + MAX_RETAIN_TTL_MS)
+          .toISOString(),
       }
       : {}),
+    switchingConfig: true,
   });
   if (!kept) {
     for (const lock of outcome.locks.filter((l) => !l.retained)) {
@@ -265,7 +272,6 @@ export async function switchBucketRun(
     }
   }
   await deps.switchConfig();
-  await saveSwitch(deps, { configSwitched: true });
   await deps.run.save({ state: "bucket_switched" });
   return outcome;
 }
@@ -279,17 +285,16 @@ export type FinishOutcome =
   };
 
 /**
- * a late write since the freeze refuses; when v3 has no commits of its own
- * yet nothing is lost by going back, so the run reverts itself. Otherwise v2's
- * objects and the moved marker stay, and the kept locks go. A re-run after a
- * crash between the record and the release only releases.
+ * a late write since the freeze refuses. When v3 provably holds no commits of
+ * its own, nothing is lost by going back, so the run reverts itself: the seed
+ * goes back first so no new open can write, then the published lineage is read
+ * again. The kept locks are left to lapse at their TTL: v2 stays moved.
  */
 export async function finishBucketRun(
   deps: BucketSwitchDeps,
 ): Promise<FinishOutcome> {
   const run = await deps.run.load();
   if (run.state === "finished" && run.bucket.finished !== undefined) {
-    await releaseKept(deps, run.bucket.switch?.locks ?? []);
     return { kind: "finished", cursor: run.bucket.finished.cursor };
   }
   if (run.state !== "bucket_switched") {
@@ -299,45 +304,55 @@ export async function finishBucketRun(
   }
   const cursor = run.bucket.seed?.cursor ?? 0;
   const changes = await lateWrites(deps);
-  if (changes.length > 0) {
-    const past = await deps.v3CommitsPast(cursor);
-    deps.say(
-      `Read the published v3 lineage to count its own commits in ${past.restoreMs}ms.`,
-    );
-    await deps.run.save({ bucket: { lateWrites: changes } });
-    if (past.count === 0) {
-      await revertSwitchedBucketRun(deps);
-      deps.say(
-        "v2 changed after it was frozen, and v3 had no commits of its own, " +
-          "so the migration was reverted: v2 is live again. Migrate again later.",
-      );
-      return { kind: "reverted", changes, restoreMs: past.restoreMs };
-    }
+  if (changes.length === 0) {
+    await deps.run.save({
+      state: "finished",
+      bucket: { finished: { at: clock(deps).toISOString(), cursor } },
+    });
+    return { kind: "finished", cursor };
+  }
+  await deps.run.save({
+    bucket: {
+      lateWrites: changes,
+      finishReverting: { at: clock(deps).toISOString() },
+    },
+  });
+  const seedId = run.bucket.seed!.seedId;
+  await restoreV3SeedMarker(deps.v3.provider, deps.v3.datastoreType, seedId);
+  const published = await deps.inspectV3(cursor);
+  deps.say(
+    `Read the published v3 lineage again, to count its own commits, in ${published.restoreMs}ms.`,
+  );
+  const reason = !published.restored
+    ? "the published v3 lineage could not be restored, so its commits can't be ruled out"
+    : published.liveServes.length > 0
+    ? `a v3 serve is running (${published.liveServes.join(", ")})`
+    : published.commitsPast > 0
+    ? `v3 already holds ${published.commitsPast} commit(s) of its own past ${cursor}`
+    : undefined;
+  if (reason !== undefined) {
+    // v3 is reopened as it was: going back would drop its commits
+    await clearV3SeedMarker(deps.v3.provider, deps.v3.datastoreType, seedId);
+    await deps.run.save({ bucket: { finishReverting: undefined } });
     throw new LateWriteError(
-      `v2 changed after it was frozen, and v3 already holds ${past.count} ` +
-        `commit(s) of its own past ${cursor}, so nothing was reverted or ` +
-        "finished. Carry the late v2 changes into v3, or revert and re-enter " +
-        "the v3 commits:",
+      `v2 changed after it was frozen, and ${reason}, so nothing was ` +
+        "reverted or finished. Carry the late v2 changes into v3, or revert " +
+        "and re-enter the v3 commits:",
       changes,
     );
   }
-  await deps.run.save({
-    state: "finished",
-    bucket: {
-      finished: {
-        at: (deps.now ?? (() => new Date()))().toISOString(),
-        cursor,
-      },
-    },
-  });
-  await releaseKept(deps, run.bucket.switch?.locks ?? []);
-  return { kind: "finished", cursor };
+  await revertSwitchedBucketRun(deps);
+  deps.say(
+    "v2 changed after it was frozen, and v3 had no commits of its own, so " +
+      "the migration was reverted: v2 is live again. Migrate again later.",
+  );
+  return { kind: "reverted", changes, restoreMs: published.restoreMs };
 }
 
 /**
- * undoes a switch, or a run stopped part-way through one: the kept locks go,
- * the marker is cleared by the run's nonce, the seed goes back so the prefix
- * refuses ordinary opens, and the repository points at v2 again
+ * undoes a switch, or a run stopped part-way through one: every recorded lock
+ * goes, the seed goes back so the prefix refuses ordinary opens, the
+ * repository points at v2, and v2's own marker returns
  */
 export async function revertSwitchedBucketRun(
   deps: BucketSwitchDeps,
@@ -350,42 +365,43 @@ export async function revertSwitchedBucketRun(
   }
   const seedId = run.bucket.seed?.seedId;
   const switched = run.bucket.switch;
-  await releaseKept(deps, switched?.locks ?? []);
+  // a retain may have landed before it failed, so every nonce is freed
+  await releaseRecorded(deps, switched?.locks ?? []);
+  if (switched !== undefined) {
+    // a flag saved after its change could be missing, so both are undone
+    if (seedId !== undefined) {
+      await restoreV3SeedMarker(
+        deps.v3.provider,
+        deps.v3.datastoreType,
+        seedId,
+      );
+    }
+    await deps.restoreConfig(switched.previousDatastore);
+  }
+  await deps.setAsideV3Copy();
   await deps.run.save({ bucket: { markerState: "cleared" } });
-  // v2 goes back to exactly what was frozen; a marker no longer this run's is left
-  const prior = switched?.priorMarker;
+  // the marker returns last: until then every v2 client still refuses
   await restoreMarker(
     deps.v2.markerStore,
     run.nonce,
-    prior === undefined || prior === null
-      ? null
-      : new TextEncoder().encode(prior),
+    run.priorMarker === null ? null : new TextEncoder().encode(run.priorMarker),
   );
-  if (seedId !== undefined && switched?.seedCleared === true) {
-    await restoreV3SeedMarker(deps.v3.provider, deps.v3.datastoreType, seedId);
-    await saveSwitch(deps, { seedCleared: false });
-  }
-  if (switched?.configSwitched === true) {
-    await deps.restoreConfig(switched.previousDatastore);
-    await saveSwitch(deps, { configSwitched: false });
-  }
-  await deps.setAsideV3Copy();
   await deps.run.save({ state: "reverted" });
 }
 
 /** a lock already gone, or now another holder's, is left as it is */
-async function releaseKept(
+async function releaseRecorded(
   deps: BucketSwitchDeps,
   locks: readonly RetainedLock[],
 ): Promise<void> {
-  for (const kept of locks.filter((lock) => lock.retained)) {
+  for (const kept of locks) {
     const lock = deps.v2.provider.createLock(deps.v2.datastorePath, {
       lockKey: GLOBAL_LOCK_KEY,
       ...(kept.namespace === undefined ? {} : { namespace: kept.namespace }),
     });
     const released = await lock.forceRelease(kept.nonce);
     if (!released) {
-      logger.debug`The kept v2 lock ${lockName(kept)} was already gone`;
+      logger.debug`The v2 lock ${lockName(kept)} was already gone`;
     }
   }
 }
@@ -399,6 +415,10 @@ async function saveSwitch(
     throw new Error("Internal error: the switch was not recorded");
   }
   await deps.run.save({ bucket: { switch: { ...current, ...patch } } });
+}
+
+function clock(deps: BucketSwitchDeps): Date {
+  return (deps.now ?? (() => new Date()))();
 }
 
 function lockName(lock: { readonly namespace?: string }): string {

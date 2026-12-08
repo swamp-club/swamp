@@ -7254,13 +7254,20 @@ A read that fails proves nothing unchanged, so it counts as a late write.
 **The switch,** under the freeze:
 1. `assertHeld`, then the late-write check. A late write refuses with v2
    still migrating and the seed kept: revert, then migrate again.
-2. Record `bucket_switching`, with the location v2 moves to, the
-   repository's datastore config and the v2 marker the freeze replaced.
+2. Record `bucket_switching`: the location v2 moves to, the repository's
+   datastore config, every lock nonce the freeze holds, and the intent to
+   clear the seed. (The v2 marker the freeze replaced was recorded before the
+   freeze wrote its own.)
 3. `clearV3SeedMarker`: from here an ordinary v3 open accepts the prefix.
 4. `assertHeld`, then `release({ marker: "moved", movedTo, retainMs })`: v2
    goes straight from migrating to moved, and its global locks are kept for
    the run's nonce for up to 7 days (`retain`).
-5. Point `.swamp.yaml` at v3, and record `bucket_switched`.
+5. Record which locks were kept and the intent to switch the config, point
+   `.swamp.yaml` at v3, and record `bucket_switched`.
+
+Every record names intent before its change, so revert never trusts a flag to
+say a change did not happen: it undoes each one whenever the switch was
+recorded.
 
 `movedTo` is written as `s3://bucket/prefix` or `gs://bucket/prefix`, the
 only forms the format guards show; another datastore type's location shows
@@ -7276,33 +7283,40 @@ extension without `retain`, or a retain that fails) is released, and the
 switch says loudly that v2 is no longer locked against old binaries: finish
 promptly, as the late-write check is then the only guard.
 
-**If nobody finishes.** After the 7-day retain lapses, an old binary without
-the format guard can write to v2 unseen: nothing locks it out and it ignores
-the moved marker. So finish promptly. That is the limit of the migration's
-precondition, that every client runs a binary with the push re-read and the
-seed check (older binaries ignore `seed` too).
+**When the lock lapses.** Finish leaves the kept locks to lapse at their TTL,
+7 days after the switch: v2 is moved anyway, and old binaries stay locked out
+for that long at no cost. After it lapses, an old binary without the format
+guard can write to v2 unseen: nothing locks it out and it ignores the moved
+marker. So finish promptly, and let no old binary near v2 after that. That is
+the limit of the migration's precondition, that every client runs a binary
+with the push re-read and the seed check (older binaries ignore `seed` too).
+On a FileLock with its same-host pid check, a retained lock holds only
+against other hosts; bucket locks have no such rule.
 
 **Finish** runs the late-write check again.
-- Nothing changed: it records `finished`, then frees the kept locks with
-  `forceRelease(nonce)`. The moved marker and every v2 object stay; deleting
-  them is a separate step. A re-run after a crash between the record and the
-  release only releases, and a finished run cannot be reverted.
-- A late write, and v3 holds no commits past the switch cursor: nothing is
-  lost by going back, so the run reverts itself and says which keys changed.
-- A late write, and v3 holds commits of its own: it refuses, reverts nothing,
-  and reports both sides, the late v2 keys and the v3 commits since the
-  switch. The operator carries the v2 changes into v3 by hand, or reverts and
-  re-enters the v3 commits.
+- Nothing changed: it records `finished`. The moved marker, the kept locks
+  and every v2 object stay; deleting the objects is a separate step. A re-run
+  finds the run finished, and a finished run cannot be reverted.
+- A late write: it goes back only when v3 provably holds nothing of its own.
+  1. Record the intent, then put the seed back first, so no new v3 open can
+     write while it looks.
+  2. Restore the published lineage afresh (`inspectPublishedV3`), never a
+     local copy that may lag the head, and give the restore's time.
+  3. Refuse, reopening v3 as it was, when nothing was restored (its commits
+     can't be ruled out), when a v3 serve's heartbeat in the restored control
+     plane is fresh (skew allowed), or when any commit lies past the switch
+     cursor. It reports both sides, the late v2 keys and what v3 holds; the
+     operator carries the v2 changes into v3 by hand, or reverts and re-enters
+     the v3 commits.
+  4. Only then revert, reopening v2.
 
-"Commits past the cursor" is read from the published lineage by a fresh
-restore (`countV3CommitsPast`), never a local copy that may lag the head; the
-finish output gives the restore's time.
-
-**Revert** frees the kept locks, puts the v2 marker the freeze replaced back
-(only while the marker still carries the run's nonce), puts the seed back with
-`restoreV3SeedMarker` so the abandoned prefix refuses ordinary opens again,
-restores `.swamp.yaml`, and sets the checkout's v3 copy aside. The v3 prefix
-is left inert.
+**Revert** frees every recorded lock nonce (a retain may have landed before it
+failed), and whenever the switch was recorded puts the seed back with the
+idempotent `restoreV3SeedMarker`, so the abandoned prefix refuses ordinary
+opens again, and restores `.swamp.yaml`. It sets the checkout's v3 copy
+aside, and last puts back the v2 marker the freeze replaced, from the run
+record, only while the marker still carries the run's nonce. The v3 prefix is
+left inert.
 
 **What the check cannot see** (G3): an upload to a key the index doesn't
 list. v2 never serves it, and its writer's failed commit left the change in

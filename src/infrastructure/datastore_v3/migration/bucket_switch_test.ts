@@ -90,18 +90,36 @@ interface World {
   /** what a fresh read of v2 returns: change it to make a late write */
   remote: { point: V2BucketFreezePoint | Error };
   config: { datastore: string };
-  v3Commits: number;
+  /** the published v3 lineage, as a member would restore it */
+  v3: {
+    commits: number;
+    /** held by a running v3 serve and not yet published */
+    unpublished: number;
+    restored: boolean;
+    liveServes: string[];
+    /** runs inside the restore, as a concurrent v3 writer would */
+    during?: () => Promise<void>;
+  };
+  /** a v3 writer: commits only while the prefix is open to ordinary use */
+  tryCommit(): Promise<boolean>;
   setAside: number;
-  record: { state: string; nonce: string; bucket: BucketSwitchRecord };
+  record: {
+    state: string;
+    nonce: string;
+    priorMarker: string | null;
+    bucket: BucketSwitchRecord;
+  };
   deps: BucketSwitchDeps;
   v2Provider: DatastoreProvider;
   freeze(): Promise<BucketFreeze>;
   lockFile: string;
 }
 
+type RetainMode = "real" | "unsupported" | "lands_then_throws";
+
 async function withWorld(
   fn: (world: World) => Promise<void>,
-  options: { retain?: "unsupported" } = {},
+  options: { retain?: RetainMode } = {},
 ): Promise<void> {
   const root = await Deno.makeTempDir({ prefix: "swamp-bucket-switch-" });
   const events: string[] = [];
@@ -110,16 +128,24 @@ async function withWorld(
     DATASTORE_FORMAT_MARKER_KEY,
     new TextEncoder().encode(PRIOR),
   );
+  const retain = options.retain ?? "real";
   const v2Provider = {
     createLock: (_path: string, lockOptions?: Record<string, unknown>) => {
       const lock = new FileLock(root, {
         ...lockOptions,
         sameHostPidCheck: false,
       });
-      if (options.retain !== "unsupported") return lock;
+      if (retain === "real") return lock;
       return new Proxy(lock, {
         get: (inner, name) => {
-          if (name === "retain") return undefined;
+          if (name === "retain") {
+            return retain === "unsupported" ? undefined : async (
+              ttlMs: number,
+            ) => {
+              await inner.retain(ttlMs);
+              throw new Error("timed out after the write");
+            };
+          }
           const value = Reflect.get(inner, name, inner);
           return typeof value === "function" ? value.bind(inner) : value;
         },
@@ -139,6 +165,7 @@ async function withWorld(
   } as unknown as DatastoreProvider;
   const v3Remote = createInMemoryRemote({ controlPlane: true, storage: true });
   const v3Plane = v3Remote.datastoreControlPlaneStore!();
+  const world = {} as World;
   const v3Provider = {
     createLock: () => {
       throw new Error("unused");
@@ -149,8 +176,9 @@ async function withWorld(
       get: v3Plane.get.bind(v3Plane),
       list: v3Plane.list.bind(v3Plane),
       delete: v3Plane.delete.bind(v3Plane),
-      put: (key: string, data: Uint8Array) => {
+      put: async (key: string, data: Uint8Array) => {
         events.push(`v3 put ${key}`);
+        await world.hooks?.v3Put?.();
         return v3Plane.put(key, data);
       },
     }),
@@ -161,24 +189,24 @@ async function withWorld(
     seed: SEED_ID,
   });
   events.length = 0;
-  const world = {} as World;
   const record = {
     state: "seeded",
     nonce: "",
+    priorMarker: PRIOR as string | null,
     bucket: { seed: { seedId: SEED_ID, cursor: 4 } } as BucketSwitchRecord,
   };
   const run: BucketRunAccess = {
     load: () => Promise.resolve(structuredClone(record)),
-    save: (update) => {
+    save: async (update) => {
       events.push(
         `save ${update.state ?? ""} ${
           Object.keys(update.bucket ?? {}).join(",")
         }`
           .trim(),
       );
+      await world.hooks?.save?.(update);
       if (update.state) record.state = update.state;
       Object.assign(record.bucket, update.bucket ?? {});
-      return Promise.resolve();
     },
   };
   Object.assign(world, {
@@ -188,7 +216,17 @@ async function withWorld(
     v3Remote,
     remote: { point: structuredClone(frozenPoint) },
     config: { datastore: "v2" },
-    v3Commits: 0,
+    v3: { commits: 0, unpublished: 0, restored: true, liveServes: [] },
+    tryCommit: async () => {
+      const marker = JSON.parse(
+        new TextDecoder().decode(
+          (await v3Plane.get(DATASTORE_FORMAT_MARKER_KEY))!,
+        ),
+      );
+      if (marker.seed !== undefined) return false;
+      world.v3.commits++;
+      return true;
+    },
     setAside: 0,
     record,
     v2Provider,
@@ -234,8 +272,17 @@ async function withWorld(
       world.setAside++;
       return Promise.resolve();
     },
-    v3CommitsPast: () =>
-      Promise.resolve({ count: world.v3Commits, restoreMs: 12 }),
+    inspectV3: async (cursor) => {
+      const seen = {
+        restored: world.v3.restored,
+        // a restore that held nothing shows no commits, whatever exists
+        commitsPast: world.v3.restored && cursor === 4 ? world.v3.commits : 0,
+        liveServes: [...world.v3.liveServes],
+        restoreMs: 12,
+      };
+      await world.v3.during?.();
+      return seen;
+    },
     say: (line) => events.push(`say ${line}`),
   };
   try {
@@ -243,6 +290,13 @@ async function withWorld(
   } finally {
     await Deno.remove(root, { recursive: true }).catch(() => {});
   }
+}
+
+interface World {
+  hooks?: {
+    save?: (update: { bucket?: Partial<BucketSwitchRecord> }) => Promise<void>;
+    v3Put?: () => Promise<void>;
+  };
 }
 
 const text = (bytes: Uint8Array | null | undefined) =>
@@ -258,9 +312,13 @@ async function v3Marker(world: World) {
   );
 }
 
+function v2MarkerText(world: World) {
+  return text(world.v2Marker.records.get(DATASTORE_FORMAT_MARKER_KEY));
+}
+
 function v2MarkerJson(world: World) {
-  const bytes = world.v2Marker.records.get(DATASTORE_FORMAT_MARKER_KEY);
-  return bytes === undefined ? undefined : JSON.parse(text(bytes)!);
+  const bytes = v2MarkerText(world);
+  return bytes === null ? undefined : JSON.parse(bytes);
 }
 
 function lateWrite(world: World) {
@@ -286,7 +344,15 @@ async function waiterTimesOut(world: World): Promise<boolean> {
   }
 }
 
-Deno.test("switchBucketRun: under the freeze it clears the seed, moves v2 with its lock kept for the run's nonce, then points the repository at v3, recording each step first (swamp-club#5512)", async () => {
+/** v2 back exactly as frozen, the prefix seeded, the repository on v2, no lock left */
+async function assertBackOnV2(world: World, label: string) {
+  assertEquals(v2MarkerText(world), PRIOR, label);
+  assertEquals((await v3Marker(world)).seed, SEED_ID, label);
+  assertEquals(world.config.datastore, "v2", label);
+  assertEquals(await waiterTimesOut(world), false, label);
+}
+
+Deno.test("switchBucketRun: under the freeze it records each step's intent first, clears the seed, moves v2 with its lock kept for the run's nonce, then points the repository at v3 (swamp-club#5512)", async () => {
   await withWorld(async (world) => {
     const freeze = await world.freeze();
     const outcome = await switchBucketRun(freeze, world.deps);
@@ -294,11 +360,9 @@ Deno.test("switchBucketRun: under the freeze it clears the seed, moves v2 with i
     assertEquals(world.events, [
       "save bucket_switching switch",
       `v3 put ${DATASTORE_FORMAT_MARKER_KEY}`,
-      "save  switch",
       "save  markerState",
       "save  switch",
       "config v3",
-      "save  switch",
       "save bucket_switched",
     ]);
     assertEquals((await v3Marker(world)).seed, undefined);
@@ -307,12 +371,26 @@ Deno.test("switchBucketRun: under the freeze it clears the seed, moves v2 with i
     assertEquals(moved.nonce, freeze.nonce);
     assertEquals(world.config.datastore, "v3");
     assertEquals(world.record.state, "bucket_switched");
-    assertEquals(world.record.bucket.switch?.priorMarker, PRIOR);
-    assertEquals(world.record.bucket.switch?.seedCleared, true);
     assert(world.record.bucket.switch?.retainedUntil !== undefined);
     const kept = JSON.parse(await Deno.readTextFile(world.lockFile));
     assertEquals(kept.ttlMs, MAX_RETAIN_TTL_MS);
     assert(await waiterTimesOut(world));
+  });
+});
+
+Deno.test("switchBucketRun: the lock nonces are recorded before the release, and intent before the seed clear (swamp-club#5512)", async () => {
+  await withWorld(async (world) => {
+    const freeze = await world.freeze();
+    let atClear: BucketSwitchRecord["switch"];
+    world.hooks = {
+      v3Put: () => {
+        atClear ??= structuredClone(world.record.bucket.switch);
+        return Promise.resolve();
+      },
+    };
+    await switchBucketRun(freeze, world.deps);
+    assertEquals(atClear?.clearingSeed, true);
+    assertEquals(atClear?.locks, [{ nonce: freeze.nonce, retained: false }]);
   });
 });
 
@@ -352,31 +430,16 @@ Deno.test("switchBucketRun: a lock that cannot be kept says loudly that v2 is no
   }, { retain: "unsupported" });
 });
 
-Deno.test("finishBucketRun: with no late write it records the finish, frees the kept lock, and keeps the moved marker; a re-run after a crash between the two only frees (swamp-club#5512)", async () => {
+Deno.test("finishBucketRun: with no late write it records the finish and leaves the kept lock to lapse and the moved marker in place; a re-run is a no-op and revert refuses (swamp-club#5512)", async () => {
   await withWorld(async (world) => {
     const freeze = await world.freeze();
     await switchBucketRun(freeze, world.deps);
-    // the process dies after recording the finish, before releasing
-    const crashing: BucketSwitchDeps = {
-      ...world.deps,
-      v2: {
-        ...world.deps.v2,
-        provider: {
-          ...world.v2Provider,
-          createLock: () => ({
-            forceRelease: () => Promise.reject(new Error("killed")),
-          }),
-        } as unknown as DatastoreProvider,
-      },
-    };
-    await assertRejects(() => finishBucketRun(crashing), Error, "killed");
-    assertEquals(world.record.state, "finished");
-    assert(await waiterTimesOut(world));
     assertEquals(await finishBucketRun(world.deps), {
       kind: "finished",
       cursor: 4,
     });
-    assertEquals(await waiterTimesOut(world), false);
+    assertEquals(world.record.state, "finished");
+    assert(await waiterTimesOut(world));
     assertEquals(v2MarkerJson(world).movedTo, "s3://team-bucket/v3");
     assertEquals(await finishBucketRun(world.deps), {
       kind: "finished",
@@ -390,82 +453,106 @@ Deno.test("finishBucketRun: with no late write it records the finish, frees the 
   });
 });
 
-Deno.test("finishBucketRun: a late write with no v3 commits past the switch reverts v2 exactly, puts the seed back and frees the lock; with v3 commits it refuses and changes nothing (swamp-club#5512)", async () => {
+Deno.test("finishBucketRun: a late write reverts only when a fresh restore proves v3 holds nothing of its own; commits, a live serve or nothing restored refuse and reopen v3 as it was (swamp-club#5512)", async () => {
+  for (
+    const kind of ["commits", "serve", "unrestored", "none"] as const
+  ) {
+    await withWorld(async (world) => {
+      const freeze = await world.freeze();
+      await switchBucketRun(freeze, world.deps);
+      lateWrite(world);
+      if (kind === "commits") world.v3.commits = 2;
+      if (kind === "serve") world.v3.liveServes = ["heartbeats/s1"];
+      if (kind === "unrestored") world.v3.restored = false;
+      if (kind === "none") {
+        const outcome = await finishBucketRun(world.deps);
+        assertEquals(outcome.kind, "reverted");
+        assertEquals(world.record.state, "reverted");
+        assertEquals(world.setAside, 1);
+        assert(world.events.some((e) => e.includes("in 12ms")));
+        await assertBackOnV2(world, kind);
+        return;
+      }
+      await assertRejects(() => finishBucketRun(world.deps), LateWriteError);
+      assertEquals(world.record.state, "bucket_switched", kind);
+      assertEquals(v2MarkerJson(world).movedTo, "s3://team-bucket/v3", kind);
+      assertEquals((await v3Marker(world)).seed, undefined, kind);
+      assertEquals(world.config.datastore, "v3", kind);
+      assert(await waiterTimesOut(world), kind);
+    });
+  }
+});
+
+Deno.test("finishBucketRun: a v3 commit attempted while the restore is read is refused, since the seed went back first, so going back loses nothing (swamp-club#5512)", async () => {
   await withWorld(async (world) => {
     const freeze = await world.freeze();
     await switchBucketRun(freeze, world.deps);
     lateWrite(world);
-    world.v3Commits = 2;
-    const refused = await assertRejects(
-      () => finishBucketRun(world.deps),
-      LateWriteError,
-    );
-    assert(refused.message.includes("2 commit(s) of its own past 4"));
-    assertEquals(world.record.state, "bucket_switched");
-    assertEquals(v2MarkerJson(world).movedTo, "s3://team-bucket/v3");
-    assertEquals((await v3Marker(world)).seed, undefined);
-    assertEquals(world.config.datastore, "v3");
-    assert(world.events.some((e) => e.includes("in 12ms")));
-
-    world.v3Commits = 0;
+    let committed: boolean | undefined;
+    world.v3.during = async () => {
+      committed = await world.tryCommit();
+    };
     const outcome = await finishBucketRun(world.deps);
+    assertEquals(committed, false);
+    assertEquals(world.v3.commits, 0);
     assertEquals(outcome.kind, "reverted");
-    assertEquals(world.record.state, "reverted");
-    assertEquals(
-      text(world.v2Marker.records.get(DATASTORE_FORMAT_MARKER_KEY)),
-      PRIOR,
-    );
-    assertEquals((await v3Marker(world)).seed, SEED_ID);
-    assertEquals(world.config.datastore, "v2");
-    assertEquals(world.setAside, 1);
-    assertEquals(await waiterTimesOut(world), false);
   });
 });
 
-Deno.test("revertSwitchedBucketRun: after a switch, or one stopped after the seed was cleared, v2 goes back exactly and the prefix refuses ordinary opens again (swamp-club#5512)", async () => {
+Deno.test("revertSwitchedBucketRun: frees every recorded lock even when its retain landed and then threw, and puts v2, the seed and the config back (swamp-club#5512)", async () => {
   await withWorld(async (world) => {
     const freeze = await world.freeze();
-    await switchBucketRun(freeze, world.deps);
+    const outcome = await switchBucketRun(freeze, world.deps);
+    assertEquals(outcome.locks[0].retained, false);
+    // the retain landed: the lock outlives the process although reported lost
+    assert(await waiterTimesOut(world));
     await revertSwitchedBucketRun(world.deps);
-    assertEquals(
-      text(world.v2Marker.records.get(DATASTORE_FORMAT_MARKER_KEY)),
-      PRIOR,
-    );
-    assertEquals((await v3Marker(world)).seed, SEED_ID);
-    assertEquals(world.config.datastore, "v2");
-    assertEquals(world.record.state, "reverted");
-    assertEquals(await waiterTimesOut(world), false);
-  });
+    await assertBackOnV2(world, "lands_then_throws");
+  }, { retain: "lands_then_throws" });
+});
+
+Deno.test("revertSwitchedBucketRun: in the seeded state it puts back the real prior v2 marker from the run record, never deletes it (swamp-club#5512)", async () => {
   await withWorld(async (world) => {
     const freeze = await world.freeze();
-    // the switch stops after clearing the seed, before the moved marker
-    const stopping: BucketSwitchDeps = {
-      ...world.deps,
-      run: {
-        load: world.deps.run.load,
-        save: async (update) => {
-          if (update.bucket?.markerState === "moved") {
-            throw new Error("killed");
-          }
-          await world.deps.run.save(update);
-        },
-      },
-    };
-    await assertRejects(
-      () => switchBucketRun(freeze, stopping),
-      Error,
-      "killed",
-    );
+    // the process dies holding the freeze; its lock lapses with the process
     await freeze.release();
-    assertEquals((await v3Marker(world)).seed, undefined);
-    await revertSwitchedBucketRun(world.deps);
-    assertEquals((await v3Marker(world)).seed, SEED_ID);
-    assertEquals(
-      text(world.v2Marker.records.get(DATASTORE_FORMAT_MARKER_KEY)),
-      PRIOR,
+    world.v2Marker.records.set(
+      DATASTORE_FORMAT_MARKER_KEY,
+      new TextEncoder().encode(
+        JSON.stringify({
+          format: 2,
+          minReaderFormat: 1000,
+          migrating: { nonce: freeze.nonce },
+        }),
+      ),
     );
-    assertEquals(world.config.datastore, "v2");
+    await revertSwitchedBucketRun(world.deps);
+    assertEquals(v2MarkerText(world), PRIOR);
+    assertEquals(world.record.state, "reverted");
   });
+});
+
+Deno.test("revertSwitchedBucketRun: after a crash at any point of the switch, revert puts v2 back exactly and the prefix refuses ordinary opens again, whatever the flags said (swamp-club#5512)", async () => {
+  // each run stops at a different step, as a killed process would
+  for (let stop = 1; stop <= 6; stop++) {
+    await withWorld(async (world) => {
+      const freeze = await world.freeze();
+      let steps = 0;
+      const step = () => {
+        if (++steps === stop) throw new Error(`killed at step ${stop}`);
+        return Promise.resolve();
+      };
+      world.hooks = { save: step, v3Put: step };
+      await switchBucketRun(freeze, world.deps).catch(() => {});
+      world.hooks = undefined;
+      // the dead process's freeze lock lapses; its retained lock does not
+      await freeze.release().catch(() => {});
+      if (world.record.state !== "bucket_switched") {
+        await revertSwitchedBucketRun(world.deps);
+        await assertBackOnV2(world, `stop ${stop}`);
+      }
+    });
+  }
 });
 
 type LateKind = "commit" | "upload" | "delete" | "control" | "root";
@@ -506,12 +593,19 @@ function lateWriteOf(kind: LateKind): V2BucketFreezePoint {
   }
 }
 
-Deno.test("switch then finish, property: whatever late write lands, and whenever, no run finishes over it, and v2 ends either moved with v3 holding its commits or back exactly as frozen (swamp-club#5512)", async () => {
+type When =
+  | "none"
+  | "before_switch"
+  | "during_switch"
+  | "after_switch";
+
+Deno.test("switch then finish, property: whatever late write lands and whenever, whatever v3 holds or does while finish looks, and wherever the switch dies, no late write is finished over, no v3 commit is dropped, and a revert puts v2 back exactly (swamp-club#5512)", async () => {
   await fc.assert(
     fc.asyncProperty(
-      fc.constantFrom<"none" | "before_switch" | "after_switch">(
+      fc.constantFrom<When>(
         "none",
         "before_switch",
+        "during_switch",
         "after_switch",
       ),
       fc.constantFrom<LateKind>(
@@ -521,60 +615,81 @@ Deno.test("switch then finish, property: whatever late write lands, and whenever
         "control",
         "root",
       ),
-      fc.nat({ max: 3 }),
-      async (when, kind, v3Commits) => {
+      fc.record({
+        commits: fc.nat({ max: 2 }),
+        restored: fc.boolean(),
+        serve: fc.boolean(),
+        commitWhileLooking: fc.boolean(),
+      }),
+      fc.option(fc.integer({ min: 1, max: 6 }), { nil: undefined }),
+      fc.constantFrom<RetainMode>("real", "lands_then_throws"),
+      async (when, kind, v3, crashAt, retain) => {
         await withWorld(async (world) => {
-          world.v3Commits = v3Commits;
+          world.v3.commits = v3.commits;
+          world.v3.restored = v3.restored;
+          world.v3.liveServes = v3.serve ? ["heartbeats/s1"] : [];
+          world.v3.unpublished = v3.serve ? 1 : 0;
+          if (v3.commitWhileLooking) {
+            world.v3.during = async () => {
+              await world.tryCommit();
+            };
+          }
           const freeze = await world.freeze();
           if (when === "before_switch") world.remote.point = lateWriteOf(kind);
-          const switched = await switchBucketRun(freeze, world.deps).then(
-            () => true,
-            async (error) => {
-              assert(error instanceof LateWriteError);
-              await freeze.release();
-              return false;
+          let steps = 0;
+          world.hooks = {
+            v3Put: () => {
+              // the window between the check and the moved marker
+              if (when === "during_switch") {
+                world.remote.point = lateWriteOf(kind);
+              }
+              if (crashAt !== undefined && ++steps === crashAt) {
+                throw new Error("killed");
+              }
+              return Promise.resolve();
             },
-          );
-          if (when === "before_switch") {
-            assertEquals(switched, false);
-            assertEquals(world.record.state, "seeded");
-            assertEquals((await v3Marker(world)).seed, SEED_ID);
-            assertEquals(
-              text(world.v2Marker.records.get(DATASTORE_FORMAT_MARKER_KEY)),
-              PRIOR,
-            );
+            save: () => {
+              if (crashAt !== undefined && ++steps === crashAt) {
+                throw new Error("killed");
+              }
+              return Promise.resolve();
+            },
+          };
+          await switchBucketRun(freeze, world.deps).catch(() => {});
+          world.hooks = undefined;
+          await freeze.release().catch(() => {});
+          if (world.record.state !== "bucket_switched") {
+            await revertSwitchedBucketRun(world.deps);
+            await assertBackOnV2(world, `${when} ${kind} stop ${crashAt}`);
             return;
           }
-          assertEquals(switched, true);
           if (when === "after_switch") world.remote.point = lateWriteOf(kind);
+          const commitsBefore = world.v3.commits;
           const finished = await finishBucketRun(world.deps).catch((error) => {
             assert(error instanceof LateWriteError);
             return undefined;
           });
-          if (when === "none") {
+          const late = when !== "none";
+          if (!late) {
             assertEquals(finished?.kind, "finished");
-            assertEquals(v2MarkerJson(world).movedTo, "s3://team-bucket/v3");
-            assertEquals(await waiterTimesOut(world), false);
-          } else if (v3Commits === 0) {
-            assertEquals(finished?.kind, "reverted");
-            assertEquals(
-              text(world.v2Marker.records.get(DATASTORE_FORMAT_MARKER_KEY)),
-              PRIOR,
-            );
-            assertEquals((await v3Marker(world)).seed, SEED_ID);
-            assertEquals(world.config.datastore, "v2");
-            assertEquals(await waiterTimesOut(world), false);
+            return;
+          }
+          // never finished over a late write
+          assert(finished?.kind !== "finished");
+          if (finished?.kind === "reverted") {
+            // nothing v3 held, published or not, or tried to write while
+            // finish looked, was dropped
+            assertEquals(world.v3.commits + world.v3.unpublished, 0);
+            assertEquals(commitsBefore, 0);
+            await assertBackOnV2(world, `${when} ${kind}`);
           } else {
-            assertEquals(finished, undefined);
             assertEquals(world.record.state, "bucket_switched");
             assertEquals(v2MarkerJson(world).movedTo, "s3://team-bucket/v3");
-            assertEquals(world.config.datastore, "v3");
-            assert(await waiterTimesOut(world));
-            await revertSwitchedBucketRun(world.deps);
+            assertEquals((await v3Marker(world)).seed, undefined);
           }
-        });
+        }, { retain });
       },
     ),
-    { numRuns: 30 },
+    { numRuns: 500 },
   );
 });
