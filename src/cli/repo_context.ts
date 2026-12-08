@@ -3222,6 +3222,8 @@ export interface AcquireModelLocksOptions {
    */
   commitBeforeRelease?: boolean;
   lockHolderMarker?: Pick<LockHolderMarker, "awaitedLockIds" | "lockRelation">;
+  /** a command's --timeout, which wins over the datastore's own deadline */
+  syncTimeoutMsOverride?: number;
 }
 
 /**
@@ -4059,14 +4061,16 @@ export async function acquirePublishLocksOrDefer(
   }
 }
 
-export interface RecordedVersionsOutcome {
-  /** recorded versions the datastore confirmed under their behavior's lock */
-  readonly published: number;
-  /** recorded versions dropped because another clone wrote the same number */
-  readonly dropped: number;
+export interface RecordedVersionsOutcome extends DeferredPublishOutcome {
   /** versions still recorded, which a push without their lock must not send */
   readonly left: number;
 }
+
+const NO_RECORDED_VERSIONS: RecordedVersionsOutcome = {
+  published: 0,
+  dropped: 0,
+  left: 0,
+};
 
 /**
  * publishes the versions earlier runs on this checkout recorded but did not
@@ -4078,9 +4082,10 @@ export async function publishRecordedVersions(input: {
   readonly datastoreConfig: DatastoreConfig;
   readonly syncService?: DatastoreSyncService;
   readonly repoContext: RepositoryContext;
+  readonly syncTimeoutMsOverride?: number;
 }): Promise<RecordedVersionsOutcome> {
   const { repoDir, datastoreConfig: config, syncService, repoContext } = input;
-  const none = { published: 0, dropped: 0, left: 0 };
+  const none = NO_RECORDED_VERSIONS;
   if (
     !isCustomDatastoreConfig(config) || !isV2CustomDatastore(config) ||
     !config.cachePath || syncService === undefined ||
@@ -4123,7 +4128,13 @@ export async function publishRecordedVersions(input: {
         syncService,
         repoContext.catalogStore,
         undefined,
-        { repoContext, ignoresStop: true },
+        {
+          repoContext,
+          ignoresStop: true,
+          ...(input.syncTimeoutMsOverride === undefined
+            ? {}
+            : { syncTimeoutMsOverride: input.syncTimeoutMsOverride }),
+        },
       );
       try {
         if (locks.synced) repoContext.catalogStore.invalidate();
@@ -4153,9 +4164,9 @@ export async function publishRecordedVersions(input: {
  * datastore keeps no such records, so it takes no writer lease here
  */
 export async function publishRecordedVersionsBeforeSync(
-  options: RequireRepoOptions,
+  options: RequireRepoOptions & { syncTimeoutMsOverride?: number },
 ): Promise<RecordedVersionsOutcome> {
-  const none = { published: 0, dropped: 0, left: 0 };
+  const none = NO_RECORDED_VERSIONS;
   if (await peekRepoDatastoreEngine(options.repoDir) === "v3") return none;
   const { datastoreConfig } = await resolveDatastoreForRepo(options.repoDir);
   if (
@@ -4164,13 +4175,15 @@ export async function publishRecordedVersionsBeforeSync(
   ) {
     return none;
   }
-  const unlocked = await requireInitializedRepoUnlocked(options);
+  const { syncTimeoutMsOverride, ...repoOptions } = options;
+  const unlocked = await requireInitializedRepoUnlocked(repoOptions);
   try {
     return await publishRecordedVersions({
       repoDir: unlocked.repoDir,
       datastoreConfig: unlocked.datastoreConfig,
       syncService: unlocked.syncService,
       repoContext: unlocked.repoContext,
+      ...(syncTimeoutMsOverride === undefined ? {} : { syncTimeoutMsOverride }),
     });
   } finally {
     unlocked.repoContext.catalogStore.close();
@@ -4259,6 +4272,10 @@ export interface DetachedUploads {
   track(work: Promise<unknown>, completes: boolean): void;
   readonly pending: boolean;
   settle(): Promise<"published" | "failed" | "running">;
+  /** a lock the push holds until settle, released once it has */
+  releaseAfterSettle(release: () => Promise<void>): Promise<void>;
+  /** every lock handed to releaseAfterSettle has been released */
+  released(): Promise<void>;
 }
 
 export function detachedUploads(
@@ -4266,7 +4283,12 @@ export function detachedUploads(
   models: ReadonlyArray<{ modelType: string; modelId: string }>,
 ): DetachedUploads {
   const works: Array<{ work: Promise<unknown>; completes: boolean }> = [];
+  const releases: Promise<void>[] = [];
   let settled: Promise<"published" | "failed" | "running"> | undefined;
+  const settle = () => {
+    settled ??= settleDetachedUploads(works, boundMs, models);
+    return settled;
+  };
   return {
     track(work, completes) {
       works.push({ work, completes });
@@ -4274,9 +4296,14 @@ export function detachedUploads(
     get pending() {
       return works.length > 0;
     },
-    settle() {
-      settled ??= settleDetachedUploads(works, boundMs, models);
-      return settled;
+    settle,
+    releaseAfterSettle(release) {
+      const done = settle().then(release).catch(() => {});
+      releases.push(done);
+      return done;
+    },
+    async released() {
+      await Promise.all(releases);
     },
   };
 }
@@ -4295,8 +4322,6 @@ async function settleDetachedUploads(
     timer = setTimeout(() => resolve("running"), boundMs);
   });
   try {
-    // a call that honoured the abort by resolving early reads as published;
-    // the publish check after it catches that where the extension can fetch
     const outcome = await Promise.race([
       Promise.allSettled(works.map((w) => w.work)).then((results) =>
         results.every((r) => r.status === "fulfilled") &&
@@ -4718,7 +4743,7 @@ export async function acquireModelLocks(
   // each attempt is bounded inside the wrapped call, so time spent waiting on
   // serve's sync gate never counts toward the deadline
   const syncTimeoutMs = isCustomDatastoreConfig(config)
-    ? resolveSyncTimeoutMs(config)
+    ? options?.syncTimeoutMsOverride ?? resolveSyncTimeoutMs(config)
     : 0;
   // beforePush runs inside the same wrapped call as the push, so in serve no
   // run pull can land between it and the upload
@@ -4774,11 +4799,12 @@ export async function acquireModelLocks(
         // an upload that ignores the abort may still land: releasing now lets
         // another clone pull first and reuse its version number. Outside the
         // wrapped call, so serve's gate is not held
-        if (
-          error instanceof SyncTimeoutError && uploads.pending &&
-          await uploads.settle() === "published"
-        ) {
-          return;
+        if (error instanceof SyncTimeoutError && uploads.pending) {
+          const outcome = await uploads.settle();
+          await uploads.released();
+          // a call that honoured the abort may resolve without uploading;
+          // only a datastore the publish check can read confirms it
+          if (outcome === "published" && syncService.fetchContent) return;
         }
         // nothing to discard: the push error stands, with its own advice
         if (
@@ -5261,11 +5287,14 @@ export async function flushSinglePhasePush(
     throw new Error(summary, { cause: error });
   } finally {
     // an abandoned push may still write the index this lock serializes
-    if (uploads?.pending) await uploads.settle();
-    try {
-      await pushLock.release();
-    } catch {
-      // Best-effort release
+    if (uploads?.pending) {
+      await uploads.releaseAfterSettle(() => pushLock.release());
+    } else {
+      try {
+        await pushLock.release();
+      } catch {
+        // Best-effort release
+      }
     }
   }
 }
@@ -5376,11 +5405,14 @@ export async function flushTwoPhasePush(
     throw new Error(summary, { cause: error });
   } finally {
     // an abandoned commit may still write the index this lock serializes
-    if (uploads?.pending) await uploads.settle();
-    try {
-      await pushLock.release();
-    } catch {
-      // Best-effort release
+    if (uploads?.pending) {
+      await uploads.releaseAfterSettle(() => pushLock.release());
+    } else {
+      try {
+        await pushLock.release();
+      } catch {
+        // Best-effort release
+      }
     }
   }
 }

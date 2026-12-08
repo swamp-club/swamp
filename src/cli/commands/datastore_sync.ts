@@ -34,6 +34,7 @@ import {
 import {
   peekRepoDatastoreEngine,
   publishRecordedVersionsBeforeSync,
+  type RecordedVersionsOutcome,
   requireInitializedRepo,
   requireInitializedRepoReadOnly,
 } from "../repo_context.ts";
@@ -79,6 +80,32 @@ export function parseTimeoutFlag(raw: unknown): number {
     );
   }
   return raw * 1000;
+}
+
+/** the modes whose push could send a version an earlier run recorded */
+export function publishesRecordedVersions(
+  mode: "push" | "pull" | "sync" | "hydrate",
+): boolean {
+  return mode === "push" || mode === "sync";
+}
+
+/**
+ * the sync's push would send what is still recorded without the check that
+ * another run wrote the same version number first
+ */
+export function recordedVersionsRefusal(
+  outcome: Pick<RecordedVersionsOutcome, "left">,
+): UserError | undefined {
+  if (outcome.left === 0) return undefined;
+  return new UserError(
+    `${outcome.left} data version(s) earlier runs on this checkout left ` +
+      "unpublished could not be published under their behavior locks (see " +
+      "the warnings above), so this sync did not run: its push would send " +
+      "them without checking that another run wrote the same version first. " +
+      "Fix the cause (a run holding the behavior, an unreachable datastore, " +
+      "or a push needing --timeout) and run it again.",
+    "datastore_recorded_versions_unpublished",
+  );
 }
 
 export const datastoreSyncCommand = new Command()
@@ -144,25 +171,19 @@ export const datastoreSyncCommand = new Command()
     const confirm = !!(options.yes || options.confirm);
 
     // before the global lock, which the behavior locks this takes wait on; a
-    // push preview publishes nothing
-    const recordedVersions = mode === "sync" || (mode === "push" && confirm)
+    // push without --yes may push at once when there is nothing to preview
+    const recordedVersions = publishesRecordedVersions(mode)
       ? await publishRecordedVersionsBeforeSync({
         repoDir: repoDirOption,
         outputMode: cliCtx.outputMode,
+        ...(syncTimeoutMsOverride === undefined
+          ? {}
+          : { syncTimeoutMsOverride }),
       })
       : undefined;
-    // its push would send them without the check that another run wrote the
-    // same version number first
-    if (recordedVersions !== undefined && recordedVersions.left > 0) {
-      throw new UserError(
-        `${recordedVersions.left} data version(s) earlier runs on this ` +
-          "checkout left unpublished could not be published under their " +
-          "behavior locks (see the warnings above), so this sync did not " +
-          "run: its push would send them without checking that another run " +
-          "wrote the same version first. Fix the cause and run it again.",
-        "datastore_recorded_versions_unpublished",
-      );
-    }
+    const refusal = recordedVersions &&
+      recordedVersionsRefusal(recordedVersions);
+    if (refusal) throw refusal;
 
     const { repoDir, datastoreResolver } =
       mode === "pull" || mode === "hydrate" || engine === "v3"

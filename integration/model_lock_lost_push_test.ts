@@ -64,6 +64,7 @@ import {
   acquireModelLocks,
   acquirePublishLocksOrDefer,
   publishRecordedVersions,
+  publishRecordedVersionsBeforeSync,
   requireInitializedRepoUnlocked,
   type SyncCallWrapper,
 } from "../src/cli/repo_context.ts";
@@ -1669,4 +1670,85 @@ for (const twoPhaseSync of [true, false]) {
       assertEquals(remoteBody(c.remote, c.modelId, versions[1]), '{"by":"a2"}');
     });
   });
+
+  Deno.test(`publishRecordedVersionsBeforeSync: with no records it publishes nothing, and its timeout override bounds the publish (twoPhaseSync=${twoPhaseSync})`, async () => {
+    const held = holdUploads();
+    try {
+      await withMockedEnv(
+        { SWAMP_DATASTORE_SYNC_TIMEOUT_MS: "3600000" },
+        () =>
+          withClones(twoPhaseSync, async (c) => {
+            assertEquals(
+              await publishRecordedVersionsBeforeSync({
+                repoDir: c.repoA,
+                outputMode: "json",
+              }),
+              { published: 0, dropped: 0, left: 0 },
+            );
+            const a = await lockAndSave(c.repoA, c.modelId, '{"by":"a"}', {
+              dataIds: true,
+            });
+            try {
+              await recordPendingPublish(a.cachePath, a.written);
+              await a.abandon();
+            } finally {
+              await a.close();
+            }
+            held.state.armed = true;
+            let outcome: unknown;
+            const warnings = await onWarnings((message) => {
+              if (message.includes(PASSED_DEADLINE)) held.gate.resolve();
+            }, async () => {
+              outcome = await publishRecordedVersionsBeforeSync({
+                repoDir: c.repoA,
+                outputMode: "json",
+                syncTimeoutMsOverride: 300,
+              });
+            });
+            assert(
+              warnings.some((w) => w.includes(PASSED_DEADLINE)),
+              `the override, not the hour-long default, bounded the push: ${warnings}`,
+            );
+            assertEquals(
+              outcome,
+              twoPhaseSync
+                ? { published: 0, dropped: 0, left: 1 }
+                : { published: 1, dropped: 0, left: 0 },
+            );
+          }, { wrapA: held.wrap }),
+      );
+    } finally {
+      held.gate.resolve();
+      await Promise.all(held.state.inflight);
+    }
+  });
 }
+
+Deno.test("acquireModelLocks: a push that finishes after its deadline on a datastore the publish check cannot read still fails and keeps its record", async () => {
+  const held = holdUploads();
+  try {
+    await withMockedEnv(
+      SHORT_SYNC_TIMEOUT,
+      () =>
+        withClones(false, async (c) => {
+          held.state.armed = true;
+          const a = await lockAndSave(c.repoA, c.modelId, '{"by":"a"}', {
+            dataIds: true,
+          });
+          try {
+            await onWarnings((message) => {
+              if (message.includes(PASSED_DEADLINE)) held.gate.resolve();
+            }, async () => {
+              await assertRejects(() => a.flush(), SyncTimeoutError);
+            });
+            assertEquals(await recordedVersions(a.cachePath), [a.version]);
+          } finally {
+            await a.close();
+          }
+        }, { wrapA: held.wrap, noFetchA: true }),
+    );
+  } finally {
+    held.gate.resolve();
+    await Promise.all(held.state.inflight);
+  }
+});

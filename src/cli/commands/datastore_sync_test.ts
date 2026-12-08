@@ -19,7 +19,11 @@
 
 import { assertEquals, assertThrows } from "@std/assert";
 import { UserError } from "../../domain/errors.ts";
-import { parseTimeoutFlag } from "./datastore_sync.ts";
+import {
+  parseTimeoutFlag,
+  publishesRecordedVersions,
+  recordedVersionsRefusal,
+} from "./datastore_sync.ts";
 
 Deno.test("parseTimeoutFlag: converts positive integer seconds to milliseconds", () => {
   assertEquals(parseTimeoutFlag(1), 1_000);
@@ -101,4 +105,19 @@ Deno.test("parseTimeoutFlag: rejects non-number inputs defensively", () => {
     UserError,
     "--timeout must be a positive integer",
   );
+});
+
+Deno.test("publishesRecordedVersions: every mode that can push, previewing or not", () => {
+  assertEquals(publishesRecordedVersions("push"), true);
+  assertEquals(publishesRecordedVersions("sync"), true);
+  assertEquals(publishesRecordedVersions("pull"), false);
+  assertEquals(publishesRecordedVersions("hydrate"), false);
+});
+
+Deno.test("recordedVersionsRefusal: refuses while recorded versions are left, naming the count and code", () => {
+  assertEquals(recordedVersionsRefusal({ left: 0 }), undefined);
+  const refusal = recordedVersionsRefusal({ left: 2 });
+  assertEquals(refusal instanceof UserError, true);
+  assertEquals(refusal?.code, "datastore_recorded_versions_unpublished");
+  assertEquals(refusal?.message.startsWith("2 data version(s)"), true);
 });

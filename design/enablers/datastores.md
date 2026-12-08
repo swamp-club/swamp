@@ -441,10 +441,13 @@ released under a running upload lets another clone pull before it lands and
 write the same version number, which the late upload then overwrites. So the
 extension calls the deadline cut loose (`settleByDeadline` hands them to the
 push's `DetachedUploads`) keep both the behavior locks and the global push lock
-for up to one more sync timeout. A push or commit that finishes inside that
-bound has published the run's data: the run goes on as published, with a
-warning that the push finished late. An upload of a two-phase `preparePush`
-whose commit never ran is not a publish. A call still running at the bound is
+for up to one more sync timeout, and the push lock's release is awaited before
+the command goes on. A push or commit that finishes inside that bound, on a
+datastore whose publish check can read the data back (`fetchContent`), has
+published the run's data: the run goes on as published, with a warning that
+the push finished late. Without `fetchContent` a call that honoured the abort
+could resolve without uploading, so the run fails as before. An upload of a
+two-phase `preparePush` whose commit never ran is not a publish. A call still running at the bound is
 let go with a warning that it may land after another run's, so a wedged push
 still does not hold a behavior until the process is killed. A command whose
 process is interrupted (SIGINT's fast path) releases at once; its uploads die
@@ -462,15 +465,22 @@ dies with its process leaves them recorded. After a failure in the process
 their dirty marks are cleared, so a push that takes no behavior lock does not
 send them over a version another clone wrote under the same number since. They
 are published only under the behavior's lock, by its next run on this host or
-by `swamp datastore sync`, which publishes every record under its behavior's
-lock before it takes the global lock, through the same data-id check. A
-behavior another run holds keeps its record. A refusal of the credentials keeps
-no record, as a later lock would be refused the same way. Not covered: a run
-killed during its method, before its push starts, records nothing; and a push
-other than `datastore sync` that takes no behavior lock does not publish
-records first, so after a kill, or on an extension without `clearDirty`, it can
-still send a recorded version unchecked. A push that cannot read a model lock it must confirm is
-the exception: the lock may have been taken over, so the run's data is
+by `swamp datastore sync`. In every mode that can push (`--push` with or
+without `--yes`, and the default sync) it publishes every record under its
+behavior's lock before it takes the global lock, through the same data-id
+check and with its own `--timeout`. It waits for a behavior another run holds
+and never touches that run's marks, which it may be pushing. If any record is
+left, the sync refuses to run (`datastore_recorded_versions_unpublished`),
+since its push would send those versions unchecked. A refusal of the
+credentials keeps no record, as a later lock would be refused the same way.
+
+Not covered: a run killed during its method, before its push starts, records
+nothing; and a push other than `datastore sync` that takes no behavior lock
+does not publish records first, so after a kill, or on an extension without
+`clearDirty`, it can still send a recorded version unchecked.
+
+A push that cannot read a model lock it must confirm is the exception to
+keeping the data: the lock may have been taken over, so the run's data is
 discarded as for a lost lock and the command fails with `model_lock_lost`, so a
 non-zero exit leaves no data. Managed-config writes fail with their own error (see
 "Where mutations write").
@@ -12076,7 +12086,8 @@ refreshes its resource does. `methodRunLockMode`
   the same place before its first attempt and removes that record once they
   are confirmed, so a push that fails or dies leaves them for the next lock
   (see "Sync Timeout"). `swamp datastore sync` publishes every record under
-  its behavior's lock before it takes the global lock. A deferred version another clone also
+  its behavior's lock before it takes the global lock, and refuses to run
+  while any is left. A deferred version another clone also
   wrote is dropped with a warning, and one the datastore does not confirm
   keeps its record for the next lock: neither fails the current run, whose
   own versions alone decide its outcome. A run's own version whose metadata
