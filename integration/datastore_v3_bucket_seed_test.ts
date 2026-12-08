@@ -36,6 +36,7 @@ import { UserError } from "../src/domain/errors.ts";
 import {
   inspectPublishedV3,
   readV3SeedProgress,
+  seedProgressPath,
   V3SeedRefusedError,
   type V3SeedStep,
   V3SeedStoppedForTesting,
@@ -587,6 +588,55 @@ Deno.test({
       await assertRejects(
         () => inspectPublishedV3(world.target(), 0, scratch, { signal }),
         V3DatastoreBeingSeededError,
+      );
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "inspectPublishedV3: with holdWriter it claims a new writer fence, fencing out any member's lease, and keeps it until release (swamp-club#5512)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withWorld(async (world) => {
+      await world.seed();
+      const fences = () =>
+        [...world.remote.controlPlaneRecords().keys()].filter((key) =>
+          key.includes("writer/fence-")
+        ).length;
+      const before = fences();
+      const held = await inspectPublishedV3(
+        world.target(),
+        0,
+        join(world.root, "count"),
+        {
+          signal: AbortSignal.timeout(60_000),
+          seedId: SEED_ID,
+          holdWriter: true,
+        },
+      );
+      assert(held.release !== undefined);
+      assert(fences() > before, `fences ${before} -> ${fences()}`);
+      await held.release!();
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "seedV3BucketDatastore: a verified seed is not handed back for a build of another log, as a retry after a rebuild would ask (swamp-club#5512)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withWorld(async (world) => {
+      await world.seed();
+      const path = seedProgressPath(join(world.root, "seed"));
+      const progress = JSON.parse(await Deno.readTextFile(path));
+      progress.result.logId = "another-log";
+      await Deno.writeTextFile(path, JSON.stringify(progress));
+      await assertRejects(
+        () => world.seed(),
+        V3SeedRefusedError,
+        "another-log",
       );
     });
   },

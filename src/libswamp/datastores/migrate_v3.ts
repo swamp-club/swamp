@@ -121,6 +121,8 @@ export interface MigrateV3RevertData {
   readonly commitsAfterSwitch?: number;
   /** v3 could not be read back, so commits after the switch went uncounted */
   readonly commitsUncounted?: boolean;
+  /** a bucket run: nothing in the checkout was moved, so no paths are counted */
+  readonly bucket?: boolean;
   /** a cut-over that died was undone; the run can cut over again */
   readonly finishedCutover?: boolean;
 }

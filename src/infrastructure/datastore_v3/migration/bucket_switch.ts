@@ -41,7 +41,11 @@ import {
   runDirOf,
   writeMigrationRun,
 } from "./migration_runner.ts";
-import { inspectPublishedV3, seedV3BucketDatastore } from "./v3_bucket_seed.ts";
+import {
+  inspectPublishedV3,
+  readV3SeedProgress,
+  seedV3BucketDatastore,
+} from "./v3_bucket_seed.ts";
 import { readFreezePointOnly } from "./v2_bucket_reader.ts";
 import { stagedCommitsDbPath } from "./v3_target_builder.ts";
 import { MAX_RETAIN_TTL_MS } from "../../../domain/datastore/distributed_lock.ts";
@@ -145,6 +149,8 @@ export interface PublishedV3 {
   readonly commitsPast: number;
   readonly liveServes: readonly string[];
   readonly restoreMs: number;
+  /** ends v3's writer lease the read took; until then no member can commit */
+  readonly release?: () => Promise<void>;
 }
 
 export interface BucketSwitchDeps {
@@ -261,8 +267,8 @@ export async function switchBucketRun(
   if (changes.length > 0) {
     await deps.run.save({ bucket: { lateWrites: changes } });
     throw new LateWriteError(
-      "v2 changed after it was frozen, so nothing was switched; v2 stays " +
-        "migrating. Revert this run, then migrate again:",
+      "v2 changed after it was frozen, so nothing was switched and v2 is " +
+        "live again. Migrate again:",
       changes,
     );
   }
@@ -375,6 +381,21 @@ export async function finishBucketRun(
     await deps.run.save({ bucket: { finishReverting: undefined } });
     throw error;
   }
+  try {
+    return await finishFromPublished(deps, run, changes, published);
+  } finally {
+    await published.release?.();
+  }
+}
+
+async function finishFromPublished(
+  deps: BucketSwitchDeps,
+  run: Awaited<ReturnType<BucketRunAccess["load"]>>,
+  changes: readonly FreezePointChange[],
+  published: PublishedV3,
+): Promise<FinishOutcome> {
+  const cursor = run.bucket.seed?.cursor ?? 0;
+  const seedId = run.bucket.seed!.seedId;
   deps.say(
     `Read the published v3 lineage again, to count its own commits, in ${published.restoreMs}ms.`,
   );
@@ -419,7 +440,11 @@ export interface BucketRevertOutcome {
  */
 export async function revertSwitchedBucketRun(
   deps: BucketSwitchDeps,
-  options: { readonly inspected?: boolean } = {},
+  options: {
+    readonly inspected?: boolean;
+    /** go back even though v3 holds commits of its own, which stay in v3 */
+    readonly discardV3Commits?: boolean;
+  } = {},
 ): Promise<BucketRevertOutcome> {
   const run = await deps.run.load();
   if (run.state === "finished") {
@@ -448,18 +473,48 @@ export async function revertSwitchedBucketRun(
         await reopen();
         throw error;
       }
-      if (published.liveServes.length > 0) {
-        await reopen();
-        throw new UserError(
-          `A v3 serve is running (${published.liveServes.join(", ")}) and ` +
-            "would go on writing the abandoned v3 prefix; stop it, then " +
-            "revert again. Nothing was changed.",
-        );
+      try {
+        if (published.liveServes.length > 0) {
+          await reopen();
+          throw new UserError(
+            `A v3 serve is running (${published.liveServes.join(", ")}) and ` +
+              "would go on writing the abandoned v3 prefix; stop it, then " +
+              "revert again. Nothing was changed.",
+          );
+        }
+        if (published.restored) commitsAfterSwitch = published.commitsPast;
+        else commitsUncounted = true;
+        const stranded = commitsUncounted || (commitsAfterSwitch ?? 0) > 0;
+        if (stranded && options.discardV3Commits !== true) {
+          await reopen();
+          throw new UserError(
+            (commitsUncounted
+              ? "v3's own commits since the switch could not be counted"
+              : `v3 holds ${commitsAfterSwitch} commit(s) of its own since the switch`) +
+              ", which a revert leaves behind in v3. Carry them into v2 first, " +
+              "or revert again with --discard-v3-commits. Nothing was changed.",
+          );
+        }
+        await finishRevert(deps, run, switched);
+      } finally {
+        await published.release?.();
       }
-      if (published.restored) commitsAfterSwitch = published.commitsPast;
-      else commitsUncounted = true;
+      return {
+        switched: reached,
+        ...(commitsAfterSwitch !== undefined ? { commitsAfterSwitch } : {}),
+        ...(commitsUncounted ? { commitsUncounted: true } : {}),
+      };
     }
   }
+  await finishRevert(deps, run, switched);
+  return { switched: reached };
+}
+
+async function finishRevert(
+  deps: BucketSwitchDeps,
+  run: Awaited<ReturnType<BucketRunAccess["load"]>>,
+  switched: BucketSwitchRecord["switch"],
+): Promise<void> {
   // a retain may have landed before it failed, so every nonce is freed
   await releaseRecorded(deps, switched?.locks ?? []);
   if (switched !== undefined) {
@@ -468,17 +523,8 @@ export async function revertSwitchedBucketRun(
   await deps.setAsideV3Copy();
   await deps.run.save({ bucket: { markerState: "cleared" } });
   // the marker returns last: until then every v2 client still refuses
-  await restoreMarker(
-    deps.v2.markerStore,
-    run.nonce,
-    run.priorMarker,
-  );
+  await restoreMarker(deps.v2.markerStore, run.nonce, run.priorMarker);
   await deps.run.save({ state: "reverted" });
-  return {
-    switched: reached,
-    ...(commitsAfterSwitch !== undefined ? { commitsAfterSwitch } : {}),
-    ...(commitsUncounted ? { commitsUncounted: true } : {}),
-  };
 }
 
 /** a lock already gone, or now another holder's, is left as it is */
@@ -562,7 +608,41 @@ export function bucketTargetConfig(
   };
 }
 
-/** points .swamp.yaml at the v3 prefix, keeping every other key; returns what it replaced */
+/**
+ * refuses unless .swamp.yaml itself names the datastore the run froze, with no
+ * override: the switch edits that file, so an override would leave v2 stranded
+ */
+export async function assertRepoNamesSource(
+  repoDir: string,
+  source: CustomDatastoreConfig,
+): Promise<void> {
+  if (Deno.env.get("SWAMP_DATASTORE")) {
+    throw new UserError(
+      "SWAMP_DATASTORE is set and overrides .swamp.yaml, which the switch edits; unset it, then cut over. Nothing was changed.",
+    );
+  }
+  const raw = (await new RepoMarkerRepository().read(RepoPath.create(repoDir)))
+    ?.datastore as unknown as Record<string, unknown> | undefined;
+  const fields = raw === undefined || raw === null
+    ? undefined
+    : (typeof raw.config === "object" && raw.config !== null
+      ? raw.config
+      : raw) as Record<string, unknown>;
+  const config = source.config as Record<string, unknown>;
+  const trim = (value: unknown) =>
+    typeof value === "string" ? value.replace(/^\/+|\/+$/g, "") : "";
+  if (
+    raw === undefined || raw === null || fields === undefined ||
+    raw.type !== source.type || fields.bucket !== config.bucket ||
+    trim(fields.prefix) !== trim(config.prefix)
+  ) {
+    throw new UserError(
+      ".swamp.yaml does not itself name the datastore being migrated (an override, or a config the resolver changed), so the switch could not point it at v3. Nothing was changed.",
+    );
+  }
+}
+
+/** points .swamp.yaml at the v3 prefix, keeping every other key and its form; returns what it replaced */
 async function switchRepoToBucket(
   repoDir: string,
   to: BucketSwitchTarget,
@@ -577,16 +657,29 @@ async function switchRepoToBucket(
     );
   }
   const previous = marker.datastore ?? null;
-  const current = (previous ?? {}) as Record<string, unknown>;
-  marker.datastore = {
-    ...current,
-    config: {
-      ...(current.config as Record<string, unknown> | undefined),
-      ...(to.bucket !== undefined ? { bucket: to.bucket } : {}),
-      prefix: to.prefix,
-    },
-    format: V3_DATASTORE_FORMAT,
-  } as unknown as typeof marker.datastore;
+  if (previous === null) {
+    throw new UserError(
+      ".swamp.yaml names no datastore, so the switch has nothing to point at v3.",
+    );
+  }
+  const current = previous as unknown as Record<string, unknown>;
+  const located = {
+    ...(to.bucket !== undefined ? { bucket: to.bucket } : {}),
+    prefix: to.prefix,
+  };
+  // an older type keeps bucket and prefix beside type, not under config
+  const nested = typeof current.config === "object" && current.config !== null;
+  marker.datastore = (nested
+    ? {
+      ...current,
+      config: { ...(current.config as Record<string, unknown>), ...located },
+      format: V3_DATASTORE_FORMAT,
+    }
+    : {
+      ...current,
+      ...located,
+      format: V3_DATASTORE_FORMAT,
+    }) as unknown as typeof marker.datastore;
   await repo.write(path, marker);
   return previous;
 }
@@ -703,10 +796,12 @@ function switchDepsOf(
     setAsideV3Copy: () =>
       setAsideBucketCopy(context.repoDir, runDir, v3Provider, target.type),
     inspectV3: context.inspectV3ForTesting ??
-      ((cursor) =>
+      (async (cursor) =>
         inspectPublishedV3(target, cursor, join(runDir, "inspect"), {
           signal: context.signal,
-          seedId: context.runId,
+          seedId: (await runAccessOf(context.repoDir, context.runId).load())
+            .bucket.seed?.seedId,
+          holdWriter: true,
         })),
     say: context.say,
     refuseOtherProcesses: context.refuseOtherProcesses,
@@ -764,6 +859,11 @@ export async function bucketCutOver(
   options: { readonly signal: AbortSignal },
 ): Promise<BucketCutOverReport> {
   const target = bucketTargetConfig(input.context.source, input.to);
+  await assertRepoNamesSource(setup.repoDir, input.context.source);
+  const seedDir = join(runDirOf(setup.repoDir, setup.runId), "seed");
+  // a retry resumes its own seed; two clones' runs never share one
+  const seedId = (await readV3SeedProgress(seedDir))?.seedId ??
+    `${setup.runId}-${crypto.randomUUID().slice(0, 8)}`;
   const started = performance.now();
   const warnings: string[] = [];
   const context: BucketRunContext = {
@@ -788,17 +888,17 @@ export async function bucketCutOver(
     await built.freeze.assertHeld("after the scope was checked again");
     await access.save({
       state: "seeding",
-      bucket: { seed: { seedId: setup.runId }, to: input.to },
+      bucket: { seed: { seedId }, to: input.to },
     });
     seeded = await (input.seedForTesting ?? seedV3BucketDatastore)({
-      seedDir: join(runDirOf(setup.repoDir, setup.runId), "seed"),
+      seedDir,
       target,
       source: input.context.source,
       built: {
         stagingDir: built.stagingDir,
         commitsDbPath: stagedCommitsDbPath(built.stagingDir),
       },
-      seedId: setup.runId,
+      seedId,
       writtenBy: deps.writtenBy,
       signal: options.signal,
       assertHeld: (step) => built.freeze.assertHeld(step),
@@ -807,7 +907,7 @@ export async function bucketCutOver(
       state: "seeded",
       bucket: {
         seed: {
-          seedId: setup.runId,
+          seedId,
           logId: seeded.logId,
           cursor: seeded.cursor,
           ...(seeded.lineageFence !== undefined
@@ -820,8 +920,15 @@ export async function bucketCutOver(
       },
     });
   } catch (error) {
-    // nothing switched: v2 reopens, and a retry resumes the seed by run id
-    await built.freeze.release();
+    // nothing switched: v2 reopens, and a retry resumes the seed by its id
+    try {
+      await built.freeze.release();
+    } catch (released) {
+      throw new AggregateError(
+        [error, released],
+        `The cut-over stopped before the switch, and reopening v2 failed too; run migrate-v3 revert --run ${setup.runId}.`,
+      );
+    }
     const run = await readMigrationRun(setup.repoDir, setup.runId);
     if (run !== undefined) {
       run.state = "rehearsed";
@@ -857,7 +964,7 @@ export async function bucketCutOver(
   }
   return {
     freezeMs: Math.round(performance.now() - started),
-    seedId: setup.runId,
+    seedId,
     movedTo: movedToOf(input.v3Provider, target.type),
     commits: seeded.commits,
     cursor: seeded.cursor,
@@ -901,6 +1008,8 @@ export interface BucketSwitchRevertContext {
   /** the provider of the v3 prefix the run seeded */
   readonly v3Provider: DatastoreProvider;
   readonly inspectV3ForTesting?: BucketSwitchDeps["inspectV3"];
+  /** go back even though v3 holds commits of its own */
+  readonly discardV3Commits?: boolean;
 }
 
 /** revert for a seeded or switched run, reached through revertBucketRun's checks */
@@ -942,6 +1051,7 @@ export async function revertSwitchedBucketRunFor(
       await readFreezePointFile(repoDir, run.runId),
       run.bucket.nonce,
     ),
+    { discardV3Commits: slice.discardV3Commits === true },
   );
   return {
     runId: run.runId,

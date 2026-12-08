@@ -7251,6 +7251,18 @@ difference refuses, naming each key:
 
 A read that fails proves nothing unchanged, so it counts as a late write.
 
+**Cutting over:** `swamp datastore migrate-v3 cutover --to-prefix <prefix>`
+publishes v3 beside v2 in its bucket; `--to-bucket <name>` publishes it to
+another bucket (required when v2 has no prefix, since every prefix would lie
+inside it). The v3 config is v2's own, type and credentials included, with the
+bucket and prefix replaced, written in whichever form `.swamp.yaml` uses. The
+cut-over refuses while `SWAMP_DATASTORE` or any other override is active, or
+when `.swamp.yaml` does not itself name the frozen datastore: the switch edits
+that file. The seed id is the run id with a random part, kept across retries
+in the run's seed progress, so two clones never resume each other's seed; a
+seed resumed against a different build refuses. A prefix an abandoned seed
+marked stays refused to other runs: migrate to a new prefix, or remove it.
+
 **The switch,** under the freeze:
 1. `assertHeld`, then the late-write check. A late write refuses with v2
    still migrating and the seed kept: revert, then migrate again.
@@ -7305,7 +7317,9 @@ and changes nothing: at finish, unlike at the switch, a late write can revert.
      while it looks.
   2. Restore the published lineage afresh (`inspectPublishedV3`), never a
      local copy that may lag the head, and give the restore's time.
-  3. Refuse, reopening v3 as it was, when nothing was restored (its commits
+  3. Take v3's writer lease on that restore and hold it through the revert,
+     so a member's v3 commit is fenced out, never stranded. Refuse, reopening
+     v3 as it was, when nothing was restored (its commits
      can't be ruled out), when a v3 serve's heartbeat in the restored control
      plane is fresh (skew allowed), or when any commit lies past the switch
      cursor. It reports both sides, the late v2 keys and what v3 holds; the
@@ -7318,8 +7332,11 @@ idempotent `restoreV3SeedMarker`, so the abandoned prefix refuses ordinary
 opens again. Once the seed had been cleared, it then restores the published
 lineage, reading it as the run's own seed allows: a live v3 serve refuses,
 reopening v3, and v3's own commits since the switch are reported, staying in
-v3. It frees every recorded lock nonce (a retain may have landed before it
-failed) and restores `.swamp.yaml`. It sets the checkout's v3 copy
+v3. It takes v3's writer lease for the same reason as finish. When v3 holds
+commits of its own, or they cannot be counted, it refuses unless the operator
+passes `--discard-v3-commits`, naming the count. It frees every recorded lock
+nonce (a retain may have landed before it failed) and restores
+`.swamp.yaml`. It sets the checkout's v3 copy
 aside, and last puts back the v2 marker the freeze replaced, from the run
 record, only while the marker still carries the run's nonce. The v3 prefix is
 left inert.

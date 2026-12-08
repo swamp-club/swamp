@@ -52,6 +52,7 @@ import {
   rehearseBucketMigration,
   rehearseMigration,
   revertMigration,
+  runDirOf,
 } from "../../infrastructure/datastore_v3/migration/migration_runner.ts";
 import type { CustomDatastoreConfig } from "../../domain/datastore/datastore_config.ts";
 import { missingMigrationReadMembers } from "../../domain/datastore/datastore_sync_service.ts";
@@ -60,9 +61,11 @@ import { ensureDir } from "@std/fs";
 import { verifySwitchedMigration } from "../../infrastructure/datastore_v3/migration/migration_post_verify.ts";
 import {
   bucketCutOver,
+  type BucketSwitchDeps,
   bucketTargetConfig,
   finishMigration,
 } from "../../infrastructure/datastore_v3/migration/bucket_switch.ts";
+import type { seedV3BucketDatastore } from "../../infrastructure/datastore_v3/migration/v3_bucket_seed.ts";
 import { loadedDatastoreExtension } from "../../infrastructure/persistence/datastore_extension_version.ts";
 import { VERSION } from "../../infrastructure/runtime/build_info.ts";
 import {
@@ -115,7 +118,10 @@ async function migrationSetup(
         repoDir,
         v2Root: config.datastorePath,
         layout: "bucket",
-        targetPath: target === undefined ? "" : resolve(repoDir, target),
+        // a bucket's build is staged in the run unless the operator names a place
+        targetPath: target === undefined
+          ? join(runDirOf(repoDir, runId), "target")
+          : resolve(repoDir, target),
         runId,
         source: {
           kind: "bucket",
@@ -155,7 +161,7 @@ async function migrationSetup(
       repoDir,
       v2Root,
       layout: v2Root === resolve(swampPath(repoDir)) ? "checkout" : "external",
-      targetPath: target === undefined ? "" : resolve(repoDir, target),
+      targetPath: resolve(repoDir, requiredTarget(target)),
       runId,
     },
   };
@@ -296,6 +302,15 @@ async function customConfigOf(repoDir: string): Promise<CustomDatastoreConfig> {
   return config;
 }
 
+function requiredTarget(target: string | undefined): string {
+  if (target === undefined) {
+    throw new UserError(
+      "A filesystem datastore's migration needs --target: a new, empty directory for v3.",
+    );
+  }
+  return target;
+}
+
 /** the v2 bucket config a switch replaced, resolved as the repository resolved it then */
 async function previousBucketConfigOf(
   repoDir: string,
@@ -325,6 +340,12 @@ async function previousBucketConfigOf(
 export interface MigrateV3Seams {
   /** stands in for the other-swamp process scan of cutover and revert */
   readonly scan?: NonNullable<Parameters<typeof cutOverMigration>[1]["scan"]>;
+  /** stand in for the Litestream-backed seed and restore, and the pulled extension */
+  readonly seedForTesting?: typeof seedV3BucketDatastore;
+  readonly inspectV3ForTesting?: (
+    cursor: number,
+  ) => ReturnType<BucketSwitchDeps["inspectV3"]>;
+  readonly extensionForTesting?: { name: string; version: string };
 }
 
 function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
@@ -355,8 +376,13 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
   if (action !== "revert" && action !== "verify" && action !== "finish") {
     command = command.option(
       "--target <dir:string>",
-      "New, empty directory for the v3 datastore, on the same filesystem as its staging copy",
-      { required: true },
+      "For a filesystem datastore: a new, empty directory for v3, on the same filesystem as its staging copy (required). For a bucket datastore: where the build is staged (default: inside the run)",
+    );
+  }
+  if (action === "revert") {
+    command = command.option(
+      "--discard-v3-commits",
+      "For a switched bucket datastore: go back to v2 even though v3 holds commits of its own, which stay in v3",
     );
   }
   if (action === "rehearse") {
@@ -374,7 +400,7 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
       "Under the freeze, move v2 records whose every file is 0 bytes (writes that never finished) into the run's torn-aside folder; revert puts them back",
     ).option(
       "--to-prefix <prefix:string>",
-      "For a bucket datastore: the prefix the v3 datastore is published to, beside v2's own (required)",
+      "For a bucket datastore: the prefix the v3 datastore is published to, beside v2's own (required, unless --to-bucket publishes to a new bucket's root)",
     ).option(
       "--to-bucket <name:string>",
       "For a bucket datastore: publish v3 to this bucket instead of v2's own (required when v2 has no prefix)",
@@ -437,14 +463,19 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
         cutover: async (signal) => {
           const bucket = prepared?.bucket;
           if (setup!.source !== undefined && bucket !== undefined) {
-            if (options.toPrefix === undefined) {
+            if (
+              options.toPrefix === undefined && options.toBucket === undefined
+            ) {
               throw new UserError(
                 "A bucket datastore's cut-over needs --to-prefix: the prefix v3 is published to. Nothing was changed.",
               );
             }
             const config = await customConfigOf(repoDir);
             const to = {
-              prefix: String(options.toPrefix),
+              // with --to-bucket alone, v3 takes the new bucket's root
+              prefix: options.toPrefix === undefined
+                ? ""
+                : String(options.toPrefix),
               ...(options.toBucket !== undefined
                 ? { bucket: String(options.toBucket) }
                 : {}),
@@ -452,7 +483,8 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
             const v3Provider = await resolveCustomProvider(
               bucketTargetConfig(config, to),
             );
-            const extension = loadedDatastoreExtension(repoDir, config.type);
+            const extension = seams.extensionForTesting ??
+              loadedDatastoreExtension(repoDir, config.type);
             const report = await bucketCutOver(
               setup!,
               {
@@ -490,6 +522,9 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
                 to,
                 v3Provider,
                 recheckScope: () => refuseOtherNamespaces(bucket, config),
+                ...(seams.seedForTesting !== undefined
+                  ? { seedForTesting: seams.seedForTesting }
+                  : {}),
               },
               { signal },
             );
@@ -553,6 +588,9 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
               service: current.service,
               say: () => {},
               signal,
+              ...(seams.inspectV3ForTesting !== undefined
+                ? { inspectV3ForTesting: seams.inspectV3ForTesting }
+                : {}),
               refuseOtherProcesses: async () => {
                 const others =
                   await (seams.scan ?? scanForOtherSwampProcesses)();
@@ -632,6 +670,10 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
                   switchContext: {
                     source: config,
                     service: current.service,
+                    discardV3Commits: options.discardV3Commits === true,
+                    ...(seams.inspectV3ForTesting !== undefined
+                      ? { inspectV3ForTesting: seams.inspectV3ForTesting }
+                      : {}),
                     v3Provider: await resolveCustomProvider(
                       bucketTargetConfig(config, slice.to),
                     ),
@@ -655,6 +697,7 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
               : {}),
             ...(report.finishedCutover ? { finishedCutover: true } : {}),
             ...(report.commitsUncounted ? { commitsUncounted: true } : {}),
+            ...(bucket !== undefined ? { bucket: true } : {}),
           };
         },
       };

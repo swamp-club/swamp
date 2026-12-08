@@ -230,8 +230,12 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
               .info`To switch back: swamp datastore migrate-v3 revert --run ${data.runId}`;
             break;
           case "revert":
-            logger
-              .info`Switched back to v2: ${data.restored} paths restored`;
+            if (data.bucket) {
+              logger.info`Switched back to v2`;
+            } else {
+              logger
+                .info`Switched back to v2: ${data.restored} paths restored`;
+            }
             if (data.v3SetAside !== undefined) {
               logger
                 .info`Records written in the checkout after the switch were set aside in ${data.v3SetAside}`;

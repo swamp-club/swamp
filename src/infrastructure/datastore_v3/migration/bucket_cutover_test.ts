@@ -31,6 +31,7 @@ import type { DatastoreSyncService } from "../../../domain/datastore/datastore_s
 import { V3_BUCKET_MIGRATION_MIN_EXTENSION_VERSION } from "../../../domain/datastore/v3_hosting.ts";
 import { DATASTORE_FORMAT_MARKER_KEY } from "../../../domain/datastore/datastore_format.ts";
 import { FileLock } from "../../persistence/file_lock.ts";
+import { withMockedEnv } from "../../persistence/path_test_helpers.ts";
 import { initializeV3BucketDatastore } from "../v3_bucket_setup.ts";
 import {
   bucketCutOver,
@@ -252,6 +253,11 @@ async function world(): Promise<World> {
   return w;
 }
 
+async function seedIdOf(w: World): Promise<string | undefined> {
+  return (await readMigrationRun(w.setup.repoDir, w.setup.runId))?.bucket
+    ?.seedAndSwitch?.seed?.seedId;
+}
+
 function cutOver(w: World, recheckScope = () => Promise.resolve()) {
   return bucketCutOver(
     w.setup,
@@ -344,7 +350,7 @@ Deno.test("bucketCutOver: a switch that fails after its first change is rolled b
   const run = await readMigrationRun(w.setup.repoDir, w.setup.runId);
   assertEquals(run?.state, "reverted");
   assertEquals(await w.v2Marker(), undefined);
-  assertEquals((await w.v3Marker())?.seed, "run-1");
+  assertEquals((await w.v3Marker())?.seed, await seedIdOf(w));
   assertEquals((await w.repoConfig()).config?.prefix, "v2");
   assert(await w.lockFree());
 });
@@ -364,6 +370,7 @@ Deno.test("revertMigration: a switched bucket run goes back through the switch's
         source: w.source,
         service: w.deps.service,
         v3Provider: w.v3Provider,
+        discardV3Commits: true,
         inspectV3ForTesting: () =>
           Promise.resolve({
             restored: true,
@@ -380,7 +387,7 @@ Deno.test("revertMigration: a switched bucket run goes back through the switch's
   const run = await readMigrationRun(w.setup.repoDir, w.setup.runId);
   assertEquals(run?.state, "reverted");
   assertEquals(await w.v2Marker(), undefined);
-  assertEquals((await w.v3Marker())?.seed, "run-1");
+  assertEquals((await w.v3Marker())?.seed, await seedIdOf(w));
   assertEquals((await w.repoConfig()).config?.prefix, "v2");
   assert(await w.lockFree());
 });
@@ -400,7 +407,7 @@ Deno.test("bucketCutOver: a moved marker that fails to write is rolled back, and
   const run = await readMigrationRun(w.setup.repoDir, w.setup.runId);
   assertEquals(run?.state, "reverted");
   assertEquals(await w.v2Marker(), undefined);
-  assertEquals((await w.v3Marker())?.seed, "run-1");
+  assertEquals((await w.v3Marker())?.seed, await seedIdOf(w));
   assertEquals((await w.repoConfig()).config?.prefix, "v2");
   assert(await w.lockFree());
 });
@@ -435,4 +442,40 @@ Deno.test("finishMigration: after a real cut-over, the re-read passes v2's moved
     "s3://bucket-x/v3",
   );
   assertEquals((await w.v3Marker())?.seed, undefined);
+});
+
+Deno.test("bucketCutOver: an override of .swamp.yaml, or a .swamp.yaml that does not name the frozen datastore, refuses before the freeze (swamp-club#5512)", async () => {
+  await using w = await world();
+  await rehearse(w);
+  await withMockedEnv({ SWAMP_DATASTORE: "s3://elsewhere" }, async () => {
+    await assertRejects(() => cutOver(w), Error, "SWAMP_DATASTORE");
+  });
+  const yaml = join(w.setup.repoDir, ".swamp.yaml");
+  await Deno.writeTextFile(
+    yaml,
+    'swampVersion: test\ninitializedAt: "2026-12-08T00:00:00Z"\n',
+  );
+  await assertRejects(() => cutOver(w), Error, "does not itself name");
+  const run = await readMigrationRun(w.setup.repoDir, w.setup.runId);
+  assertEquals(run?.state, "rehearsed");
+  assertEquals(await w.v2Marker(), undefined);
+  assert(await w.lockFree());
+});
+
+Deno.test("bucketCutOver: a .swamp.yaml in the older form, bucket and prefix beside type, is switched in that form (swamp-club#5512)", async () => {
+  await using w = await world();
+  await Deno.writeTextFile(
+    join(w.setup.repoDir, ".swamp.yaml"),
+    `swampVersion: test\ninitializedAt: "2026-12-08T00:00:00Z"\ndatastore:\n  type: "${V2_CONFIG.type}"\n  bucket: bucket-x\n  prefix: v2\n  region: eu-west-1\n`,
+  );
+  await rehearse(w);
+  await cutOver(w);
+  const raw = parse(
+    await Deno.readTextFile(join(w.setup.repoDir, ".swamp.yaml")),
+  ) as {
+    datastore: { prefix?: string; format?: number; config?: unknown };
+  };
+  assertEquals(raw.datastore.prefix, "v3");
+  assertEquals(raw.datastore.format, 3);
+  assertEquals(raw.datastore.config, undefined);
 });
