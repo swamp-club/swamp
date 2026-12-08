@@ -121,6 +121,7 @@ import {
   sortWorkspaces,
   splitHarnesses,
   splitTask,
+  START_EXAMPLES,
   START_TOKEN_KEY,
   taskCreatedLabel,
   taskStatusLabel,
@@ -136,7 +137,6 @@ import {
   type WorkspaceSortKey,
 } from "./helpers.ts";
 import type {
-  ExamplePrompt,
   HarnessList,
   LaunchEvent,
   LaunchFailure,
@@ -147,31 +147,6 @@ import type {
   WorkspaceList,
   WorkspaceSummary,
 } from "./types.ts";
-
-const EXAMPLES: ExamplePrompt[] = [
-  {
-    id: "pods",
-    signal: "kubeconfig",
-    text: "Show me which pods are failing in staging.\n\n" +
-      "For each one, include the namespace, how many times it restarted in " +
-      "the last 24 hours, and the last error from its logs. Ignore anything " +
-      "in kube-system.",
-  },
-  {
-    id: "aws",
-    signal: "awsConfig",
-    text: "List the VPCs in my dev AWS account.\n\n" +
-      "Flag any that have no flow logs enabled, and any default VPC that " +
-      "still has resources in it.",
-  },
-  {
-    id: "gha",
-    text: "Summarise yesterday's failed GitHub Actions runs.\n\n" +
-      "Group them by repository and workflow, show the step that failed and " +
-      "the first error line, and call out anything that failed more than " +
-      "once.",
-  },
-];
 
 const STOPPED_MESSAGE =
   "This page has stopped. Run `swamp start` to come back.";
@@ -2146,7 +2121,7 @@ function WorkspaceRow(
 function TaskScreen({ status, client, onStatus }: ScreenProps) {
   const [text, setText] = useState(status.task?.text ?? "");
   const { busy, error, run } = useAction(onStatus);
-  const examples = orderExamples(EXAMPLES, status.signals);
+  const examples = orderExamples(START_EXAMPLES, status.signals);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   // One idea per visit, so the placeholder doesn't change while shown.
   const [idea] = useState(() => pickFirstTaskIdea(Math.random()));
@@ -2186,6 +2161,11 @@ function TaskScreen({ status, client, onStatus }: ScreenProps) {
         : (
           <>
             <h2 tabIndex={-1}>What do you want Swamp to do?</h2>
+            <p>
+              Describe a goal. Your agent turns it into a reusable behavior,
+              runs it and shows you the output, and you can run it again
+              whenever you need it.
+            </p>
             <p>
               Write as much as you like. All of it goes into the brief for your
               agent.
