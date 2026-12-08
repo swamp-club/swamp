@@ -284,8 +284,8 @@ export function createWorkflowEvaluateDeps(
 }
 
 /**
- * a forEach expands here, binding self, unless forEach.in reads the clock;
- * runtime expressions outside forEach.in stay raw
+ * a forEach expands here, binding self, but a clock read in forEach.in is never
+ * expanded here; runtime expressions outside forEach.in stay raw
  */
 async function evaluateWorkflowInternal(
   ctx: LibSwampContext,

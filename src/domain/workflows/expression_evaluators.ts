@@ -443,9 +443,8 @@ export class WorkflowExpressionEvaluator {
       if (forEachInExpressions.has(expr.raw)) {
         continue;
       }
-      // trigger.inputs are resolved at fire time (TriggerInputResolver;
-      // a scheduled fire resolves clock reads only), never here, where a
-      // `webhook.*` reference would meet a context without the payload
+      // trigger.inputs resolve at fire time, never here: a `webhook.*`
+      // reference would have no payload
       if (isTriggerInputsPath(expr.path)) {
         deferredPaths.add(expr.path);
         continue;

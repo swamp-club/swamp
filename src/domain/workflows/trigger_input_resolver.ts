@@ -27,8 +27,8 @@ import { containsClockExpression } from "../expressions/expression_evaluation_se
 import { freeRoots } from "../expressions/cel_grammar.ts";
 
 /**
- * a scheduled fire has no payload and binds no vault, and its other trigger
- * literals have always reached the run unevaluated, so only clock reads resolve
+ * a scheduled fire has no payload and binds no vault, and callers rely on other
+ * expressions arriving as written, so only clock reads (with env) resolve
  */
 export function resolvesOnScheduledFire(celExpression: string): boolean {
   const roots = freeRoots(celExpression);
