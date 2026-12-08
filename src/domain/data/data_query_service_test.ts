@@ -7323,6 +7323,52 @@ Deno.test("DataQueryService.stopBackfills: waitMs bounds a walk that has not rea
   assertEquals(fx.catalog.isPopulated(), false, "the walk wrote nothing");
 });
 
+Deno.test("DataQueryService.query: stale reads beside a rebuild take turns, leaving the event loop a turn between them", async () => {
+  const fx = await invalidatedAfterPull("swamp-query-stale-paced-");
+  using _cleanup = fx.cleanup;
+  await fx.service.query("true", { allowStaleCatalog: true });
+
+  const events: string[] = [];
+  const read = (label: string) => {
+    let first = true;
+    return fx.service.query("true", {
+      allowStaleCatalog: true,
+      include: () => {
+        if (first) {
+          first = false;
+          events.push(`${label} reads`);
+          if (label === "a") setTimeout(() => events.push("timer"), 0);
+        }
+        return Promise.resolve(true);
+      },
+    }).then(() => events.push(`${label} done`));
+  };
+  await Promise.all([read("a"), read("b")]);
+  assertEquals(events, ["a reads", "a done", "timer", "b reads", "b done"]);
+
+  const stopped = fx.service.stopBackfills();
+  fx.release();
+  await stopped;
+});
+
+Deno.test("DataQueryService.query: a read that does not opt in is never paced", async () => {
+  const fx = await invalidatedAfterPull("swamp-query-stale-unpaced-");
+  using _cleanup = fx.cleanup;
+  await fx.service.query("true", { allowStaleCatalog: true });
+
+  const events: string[] = [];
+  const stale = fx.service.query("true", { allowStaleCatalog: true }).then(
+    () => events.push("stale done"),
+  );
+  const waiting = fx.service.query("true").then(() =>
+    events.push("waiting done")
+  );
+  await stale;
+  fx.release();
+  await waiting;
+  assertEquals(events, ["stale done", "waiting done"]);
+});
+
 Deno.test("DataQueryService.query: an invalidation whose rows moved is never read stale", async () => {
   const fx = await invalidatedAfterPull("swamp-query-stale-moved-");
   using _cleanup = fx.cleanup;

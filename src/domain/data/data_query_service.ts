@@ -433,6 +433,8 @@ export class DataQueryService {
   // a stale reader never sees a walk's error, so after a failed one the next
   // read waits, and a failure that persists reaches the caller
   private staleWalkFailed = false;
+  private staleTurn: Promise<void> = Promise.resolve();
+  private staleIdleUntil = 0;
 
   constructor(
     private readonly catalogStore: CatalogStore,
@@ -1060,14 +1062,45 @@ export class DataQueryService {
     predicate: string,
     options?: DataQueryOptions,
   ): Promise<DataRecord[] | unknown[]> {
-    return (await this.runQuery(predicate, options)).results;
+    return (await this.paced(options, () => this.runQuery(predicate, options)))
+      .results;
   }
 
   queryPage(
     predicate: string,
     options?: DataQueryOptions,
   ): Promise<DataQueryPage> {
-    return this.runQuery(predicate, options);
+    return this.paced(options, () => this.runQuery(predicate, options));
+  }
+
+  // stale reads beside a rebuild take turns, each leaving the event loop idle
+  // as long as it ran, so back-to-back reads cannot starve the walk's file I/O
+  private async paced<T>(
+    options: DataQueryOptions | undefined,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    if (!options?.allowStaleCatalog || !this.backfillInFlight(true)) {
+      return await run();
+    }
+    const previous = this.staleTurn;
+    const turn = Promise.withResolvers<void>();
+    this.staleTurn = turn.promise;
+    try {
+      await previous;
+      const idleMs = this.staleIdleUntil - performance.now();
+      if (idleMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, idleMs));
+      }
+      const started = performance.now();
+      try {
+        return await run();
+      } finally {
+        const ended = performance.now();
+        this.staleIdleUntil = ended + (ended - started);
+      }
+    } finally {
+      turn.resolve();
+    }
   }
 
   private async runQuery(

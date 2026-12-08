@@ -798,7 +798,13 @@ The catalog fills incrementally:
    and waits at most 2 s, so one large model still walking cannot take the time
    of the stages after it, such as the closing v3 replication sync; an aborted
    walk writes nothing at its next check. A walk a stale reader starts roots its
-   own trace, since the reader replies before it ends.
+   own trace, since the reader replies before it ends. While a rebuild runs,
+   stale reads take turns, and each leaves the event loop idle for as long as
+   it ran before the next starts: the walk is thousands of small file reads,
+   and back-to-back queries would otherwise take the loop between every one
+   of them and stretch a sub-second rebuild past thirty seconds. A read under
+   load then takes two to four times as long, and the rebuild barely longer
+   than it does unloaded.
    One gap is accepted: when a pull both adds a record's new version and
    removes its old version's file, a stale read drops the old row as absent
    and returns no version of that record until the walk commits the new one.
