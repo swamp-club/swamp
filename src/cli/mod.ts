@@ -810,7 +810,6 @@ export async function configureStartupExtensions(
         await checkMissing((w) => deferredWarnings.push(w));
       }
     }
-    // resolution failed, so the checks above were skipped
     let datastoreChecked = false;
     const checkDatastoreFallback = async (
       report: (warning: DeferredWarning) => void,
@@ -825,6 +824,7 @@ export async function configureStartupExtensions(
         report,
       );
     };
+    // resolution failed, so the checks above were skipped
     if (resolutionFailed) {
       await checkDatastoreFallback((w) => deferredWarnings.push(w));
     }
@@ -1923,9 +1923,22 @@ export async function checkDatastoreExtensionOnDisk(
     return;
   }
 
+  // a pin older than the tree on disk is an auto-resolve leftover the team's
+  // lockfile has moved past; its pull would be a downgrade
+  const leftovers = new Set(
+    stale.filter((s) =>
+      CalVer.isValid(s.onDiskVersion) && CalVer.isValid(s.pinnedVersion) &&
+      CalVer.compare(
+          CalVer.create(s.onDiskVersion),
+          CalVer.create(s.pinnedVersion),
+        ) > 0
+    ).map((s) => s.name),
+  );
   const problems = new Map<string, string[]>();
-  const add = (name: string, problem: string) =>
+  const add = (name: string, problem: string) => {
+    if (leftovers.has(name)) return;
     problems.set(name, [...(problems.get(name) ?? []), problem]);
+  };
   // gone entirely, it is auto-installed by the command after this warning
   // would print, so warning would be a false alarm on a fresh checkout
   for (const m of found) {

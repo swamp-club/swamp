@@ -907,6 +907,20 @@ Deno.test("configureStartupExtensions: an unresolved base reports a drifted data
   });
 });
 
+Deno.test("configureStartupExtensions: an unresolved base says nothing when the datastore extension on disk is newer than a leftover in-repo pin", async () => {
+  await withManagedRepo(async (fixture) => {
+    // truncated too: the leftover's file list is not the newer tree's
+    await brokenDatastore(fixture, { onDisk: "2026.02.01.1" });
+    const { warnings, dispose } = await startup(fixture);
+    try {
+      assertEquals(isManagedConfigBaseResolved(fixture.repoDir), false);
+      assertEquals(datastoreWarnings(warnings), []);
+    } finally {
+      dispose();
+    }
+  });
+});
+
 Deno.test("configureStartupExtensions: an unresolved base says nothing for a datastore extension gone from disk, which is installed on use", async () => {
   await withManagedRepo(async (fixture) => {
     const rel = `.swamp/config/pulled-extensions/${fixture.datastoreType}`;
@@ -1075,8 +1089,7 @@ Deno.test("configureStartupExtensions: the datastore extension check is skipped 
 Deno.test("configureStartupExtensions: the suggested pull may record the datastore extension while the base is unresolved, and an intact tree resolves the next startup", async () => {
   await withManagedRepo(async (fixture) => {
     await brokenDatastore(fixture, { extraPinnedFiles: [] });
-    // helper.ts is no longer pinned, so nothing reads as missing, yet store.ts
-    // still fails to load
+    // helper.ts is unpinned, so nothing reads as missing, yet store.ts fails to load
     const first = await startup(fixture);
     first.dispose();
     assertEquals(isManagedConfigBaseResolved(fixture.repoDir), false);
