@@ -4100,10 +4100,8 @@ const NO_RECORDED_VERSIONS: RecordedVersionsOutcome = {
 const RUN_LIVENESS_READ_MS = 10_000;
 
 /**
- * a run is live while its behavior's lock holds the nonce it wrote and its
- * heartbeat keeps the lock inside its TTL; a run on this host whose process is
- * gone is dead whatever its lock says. A lock that cannot be read in time
- * counts as held
+ * live: the lock holds the run's nonce within its TTL, or liveness cannot be
+ * told (no nonce, unread lock); a gone process on this host is always dead
  */
 async function isLiveRun(
   config: DatastoreConfig,
