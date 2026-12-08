@@ -81,6 +81,8 @@ export interface ReadV2BucketTreeOptions {
   readonly signal?: AbortSignal;
   /** a test seam between judging a cached file and re-reading its stat */
   readonly afterCopy?: (relPath: string) => Promise<void>;
+  /** the freeze's nonce, so the reads pass the migration's own marker */
+  readonly migrationNonce?: string;
 }
 
 export interface FrozenEntry {
@@ -178,7 +180,12 @@ export async function readV2BucketTree(
     await refuseUncleanCache(state, cache.cacheRoot);
   }
 
-  const snapshot = await readSnapshot(service, namespace, signal);
+  const snapshot = await readSnapshot(
+    service,
+    namespace,
+    signal,
+    options.migrationNonce,
+  );
   const entries = new Map<string, RemoteIndexEntry>();
   for (const entry of snapshot.entries) entries.set(entry.relPath, entry);
   const working = [...entries.values()].filter((e) => e.object !== undefined);
@@ -186,7 +193,13 @@ export async function readV2BucketTree(
     .filter((e) => e.object === undefined).map((e) => e.relPath).sort();
   await refuseUnmigratablePaths(working, scratch);
 
-  const plane = await readPlane(service, namespace, state, signal);
+  const plane = await readPlane(
+    service,
+    namespace,
+    state,
+    signal,
+    options.migrationNonce,
+  );
   const cacheDir = cache === undefined
     ? undefined
     : namespace === undefined
@@ -254,7 +267,11 @@ export async function readV2BucketTree(
  */
 export async function readFreezePointOnly(
   service: DatastoreSyncService,
-  options: { readonly namespace?: string; readonly signal?: AbortSignal } = {},
+  options: {
+    readonly namespace?: string;
+    readonly signal?: AbortSignal;
+    readonly migrationNonce?: string;
+  } = {},
 ): Promise<V2BucketFreezePoint> {
   const namespace = options.namespace || undefined;
   const { signal } = options;
@@ -269,10 +286,21 @@ export async function readFreezePointOnly(
   }
   // root keys are judged against the cache's own record, as the frozen read did
   const state = await service.localSyncState!({ namespace, signal });
-  const snapshot = await readSnapshot(service, namespace, signal);
+  const snapshot = await readSnapshot(
+    service,
+    namespace,
+    signal,
+    options.migrationNonce,
+  );
   const entries = new Map<string, RemoteIndexEntry>();
   for (const entry of snapshot.entries) entries.set(entry.relPath, entry);
-  const plane = await readPlane(service, namespace, state, signal);
+  const plane = await readPlane(
+    service,
+    namespace,
+    state,
+    signal,
+    options.migrationNonce,
+  );
   return freezePointOf(
     "authoritative",
     namespace,
@@ -430,6 +458,7 @@ async function readSnapshot(
   service: DatastoreSyncService,
   namespace: string | undefined,
   signal: AbortSignal | undefined,
+  migrationNonce: string | undefined,
 ): Promise<
   {
     fingerprint: string;
@@ -438,7 +467,11 @@ async function readSnapshot(
   }
 > {
   try {
-    const snapshot = await service.readRemoteIndex!({ namespace, signal });
+    const snapshot = await service.readRemoteIndex!({
+      namespace,
+      signal,
+      migrationNonce,
+    });
     const entries: RemoteIndexEntry[] = [];
     for await (const entry of snapshot.entries) entries.push(entry);
     return {
@@ -846,8 +879,12 @@ async function fetchChecked(
   const object = entry.object!;
   const fetchOptions = options.namespace &&
       entry.objectKey.startsWith(`${options.namespace}/`)
-    ? { namespace: options.namespace, signal: options.signal }
-    : { signal: options.signal };
+    ? {
+      namespace: options.namespace,
+      signal: options.signal,
+      migrationNonce: options.migrationNonce,
+    }
+    : { signal: options.signal, migrationNonce: options.migrationNonce };
   for (let attempt = 1;; attempt++) {
     const bytes = await options.service.fetchContent!(
       entry.objectKey,
@@ -930,6 +967,7 @@ async function readPlane(
   namespace: string | undefined,
   state: LocalSyncState | undefined,
   signal: AbortSignal | undefined,
+  migrationNonce: string | undefined,
 ): Promise<{ entries: PlaneEntry[]; ignored: ControlPlaneCandidate[] }> {
   // Re-applied here: a provider that reads too much must not widen the tree.
   const kept = (key: string) =>
@@ -944,6 +982,7 @@ async function readPlane(
         namespace,
         signal,
         skipPrefixes: SKIPPED_CONTROL_PREFIXES,
+        migrationNonce,
       });
       for await (const entry of snapshot.own) {
         if (kept(entry.key)) entries.push(entry);
