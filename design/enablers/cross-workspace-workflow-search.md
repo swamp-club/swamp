@@ -30,7 +30,8 @@ The picker, JSON and footer work as `behavior search --all-workspaces` does:
 results grouped by workspace, an `(untrusted)` marker, skipped workspaces with
 their reasons, and the count of files a scan could not read. Without either
 flag, `workflow search` searches the current repo as today, through the new
-matcher.
+matcher. With either flag, CLI startup leaves the current repo alone: it sets up
+no extension loaders and reconciles no extension catalog for it.
 
 On the start page, the **Search behaviors** tab becomes **Search**, with an
 All / Behaviors / Workflows choice beside the workspace picker. Results stay
