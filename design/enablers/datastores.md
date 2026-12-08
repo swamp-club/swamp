@@ -13356,6 +13356,18 @@ swamp-club#2483):
    missing-source-files check run only once the base is resolved; if startup
    had to skip them, they run once, best-effort, when a loader first finds it
    resolved. A missing lockfile is normal and silent; an unreadable one warns.
+   When resolution fails on an extension-backed datastore, a fallback checks
+   only the datastore extension's entry in the in-repo lockfile, the one
+   readable without a base, once per process: a truncated tree or version
+   drift warns with the reason and `swamp extension pull <name>@<pin>
+   --force`, which the exemption in point 5 lets record in-repo. An extension
+   gone from disk is skipped, as the command auto-installs it, and one pinned
+   only in the datastore's own lockfile cannot be checked until the base
+   resolves. An in-repo pin older than the version on disk is a leftover of
+   an earlier auto-resolve that the team's lockfile has moved past, so that
+   entry is skipped rather than suggest a downgrade. Startup looks nothing up
+   in the registry, so a datastore extension whose name is not a prefix of
+   the datastore type is not recognised.
 5. **Writes refuse a guessed base.** Extension write commands (`pull`,
    `update`, `rm`, `install`, search's install, `doctor extensions --repair`)
    go through `resolveManagedLockfileForWrite`. It resolves the base as other
@@ -13555,7 +13567,9 @@ When a pod logs "N pulled extension(s) on disk do not match the lockfile
 version", the extension tree on disk is a different version from the pin, often
 because the lockfile moved on and the pod did not reinstall. The same
 `swamp extension install` restores the pinned version, followed by a serve
-reload or restart as above.
+reload or restart as above. If the broken extension is the datastore's own, the
+base cannot resolve and install refuses with `managed_config_unresolved`; the
+startup warning then names `swamp extension pull <name>@<pin> --force` instead.
 
 ### Extension auto-reload via config poller
 

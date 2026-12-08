@@ -725,6 +725,26 @@ export function assertManagedConfigWritable(
   );
 }
 
+/**
+ * undefined when the datastore type did not load: the refusal calls that "not
+ * installed", which contradicts a caller reporting the broken tree on disk
+ */
+export function managedConfigResolutionFailure(
+  repoDir: string,
+): string | undefined {
+  if (isManagedConfigBaseResolved(repoDir)) return undefined;
+  const message = resolutionState().lastResolutionFailure.get(
+    resolve(repoDir),
+  );
+  if (message !== undefined && typeDidNotLoad(message)) return undefined;
+  return describeResolutionFailure(message);
+}
+
+function typeDidNotLoad(message: string): boolean {
+  return message.includes("Unknown datastore type") ||
+    message.includes("Install it with:");
+}
+
 export interface ManagedLockfileWrite {
   lockfilePath: string;
   /**
@@ -789,10 +809,7 @@ function describeResolutionFailure(
   message: string | undefined,
 ): string | undefined {
   if (!message) return undefined;
-  if (
-    message.includes("Unknown datastore type") ||
-    message.includes("Install it with:")
-  ) {
+  if (typeDidNotLoad(message)) {
     return "its datastore extension is not installed and could not be " +
       "installed automatically";
   }
