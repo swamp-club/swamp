@@ -155,7 +155,7 @@ function evaluateAvailable(
 
   for (const { raw, celExpression } of locations) {
     if (values.has(raw)) continue;
-    // Deferred to runtime (vault, env, clock).
+    // Deferred to runtime.
     if (containsRuntimeExpression(celExpression)) continue;
     // Deferred to step execution (upstream step outputs / async data.* helpers).
     if (hasStepOutputDependency(celExpression)) continue;

@@ -284,8 +284,8 @@ export function createWorkflowEvaluateDeps(
 }
 
 /**
- * runtime expressions (vault, env, clock) and self.* are left raw; a forEach
- * expands here unless its forEach.in reads the clock
+ * a forEach expands here, binding self, unless forEach.in reads the clock;
+ * runtime expressions outside forEach.in stay raw
  */
 async function evaluateWorkflowInternal(
   ctx: LibSwampContext,
@@ -645,8 +645,8 @@ async function evaluateWorkflowInternal(
         workflowData.jobs.find((wj) => wj.name === j.name)?.steps.length,
   );
 
-  // Save the expanded workflow (forEach resolved, expressions evaluated)
-  // so --last-evaluated can run without inputs or further expansion
+  // a --last-evaluated run replays this without inputs; what is still raw
+  // resolves when its step runs
   const workflowToSave = forEachExpanded
     ? Workflow.fromData(expandedWorkflowData as WorkflowData)
     : evaluatedWorkflow;

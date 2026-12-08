@@ -1329,8 +1329,7 @@ export class DefaultModelValidationService implements ModelValidationService {
       return null;
     }
 
-    // an expression reading nothing, like literal('{{a}}') + ' x', needs no
-    // binding, so it is valid when every function it calls exists: not
+    // an expression reading no binding is valid if it type checks: not
     // today(), not literal(123)
     if (
       freeRoots(celExpression)?.size === 0 &&
