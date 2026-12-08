@@ -45,6 +45,7 @@ export {
   withRootSpan,
   withServerSpan,
   withSpan,
+  withSpanSince,
   withSyncSpan,
 } from "./tracer.ts";
 export { extractTraceContext, injectTraceContext } from "./propagation.ts";

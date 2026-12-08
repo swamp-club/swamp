@@ -10825,12 +10825,15 @@ export const serveCommand = new Command()
             isStopping,
             signal,
           });
+          // runs continued here keep a trace of their own, not the sweep's
           if (!isStopping() && pendingInterrupted.size > 0) {
-            await continueInterruptedAtLead("sweep", [
-              ...pendingInterrupted.values(),
-            ]);
+            await runDetached(() =>
+              continueInterruptedAtLead("sweep", [
+                ...pendingInterrupted.values(),
+              ])
+            );
           }
-          if (!isStopping()) await continueParkedAfterBoot();
+          if (!isStopping()) await runDetached(continueParkedAfterBoot);
           if (!isStopping()) await sweepHeldSignalsWhenDue(connectionCtx);
           return result;
         },

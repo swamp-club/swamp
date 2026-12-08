@@ -17,7 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
+import { trace } from "@opentelemetry/api";
 import { waitFor } from "@swamp-club/swamp-testing";
 import {
   ContinuationSweepService,
@@ -38,6 +39,12 @@ import { initializeLogging } from "../infrastructure/logging/logger.ts";
 import { holdEarlySignal } from "../domain/workflows/early_signal.ts";
 import { PENDING_SIGNAL_LAPSE_GRACE_MS } from "../domain/workflows/pending_signal.ts";
 import { InMemorySignalWaitStore } from "../domain/workflows/signal_wait_store_test_helpers.ts";
+import {
+  findSpan,
+  isChildOf,
+  withCapturedSpans,
+} from "../infrastructure/tracing/span_test_helpers.ts";
+import { withRootSpan, withSpan } from "../infrastructure/tracing/mod.ts";
 
 await initializeLogging({});
 
@@ -78,6 +85,7 @@ function harness(
       workflowId: string,
       signal: AbortSignal | undefined,
     ) => Promise<{ id: string }[]> | undefined;
+    onFindById?: () => void;
   } = {},
 ): {
   ctx: ConnectionContext;
@@ -107,8 +115,10 @@ function harness(
           Promise.resolve(workflows.find((w) => w.id === id) ?? null),
       },
       workflowRunRepo: {
-        findById: (_workflowId: string, runId: string) =>
-          Promise.resolve(runs.find((r) => r.id === runId) ?? null),
+        findById: (_workflowId: string, runId: string) => {
+          options.onFindById?.();
+          return Promise.resolve(runs.find((r) => r.id === runId) ?? null);
+        },
         findAllByWorkflowId: () => Promise.resolve(runs),
         findSummariesByStatus: (
           workflowId: string,
@@ -260,6 +270,45 @@ function waitsCtx(
   } as unknown as Pick<ConnectionContext, "repoContext">;
 }
 
+function activeSpanId(): string | undefined {
+  return trace.getActiveSpan()?.spanContext().spanId;
+}
+
+Deno.test("sweepContinuations: lists inside the caller's span, counts the workflows there, and continues runs outside it", async () => {
+  const on = gatedWorkflow("on", true);
+  const idle = gatedWorkflow("idle", true);
+  const settled = gatedRun(on, true);
+  const listedUnder: (string | undefined)[] = [];
+  const continuedUnder: (string | undefined)[] = [];
+  const { ctx, registry, launched } = harness([on, idle], [settled], {
+    listing: () => {
+      listedUnder.push(activeSpanId());
+      return undefined;
+    },
+    onFindById: () => continuedUnder.push(activeSpanId()),
+  });
+
+  await withCapturedSpans(async (spans) => {
+    const result = await withRootSpan(
+      "test.sweep",
+      {},
+      () => sweepContinuations(ctx, { takeover: true }),
+    );
+    assertEquals(result, { examined: 1, launched: 1 });
+    const sweep = findSpan(spans, "test.sweep");
+    assertEquals(
+      sweep.attributes["swamp.serve.continuation_sweep.workflows"],
+      2,
+    );
+    const sweepId = sweep.spanContext().spanId;
+    assertEquals(listedUnder, [sweepId, sweepId]);
+    assert(continuedUnder.length > 0);
+    assert(continuedUnder.every((id) => id === undefined));
+  });
+  assertEquals(launched, [settled.id]);
+  await settle(registry, launched);
+});
+
 Deno.test("sweepHeldSignals: lapses a pending signal no wait took, once its grace has passed", async () => {
   const store = new InMemorySignalWaitStore();
   const received = new Date("2026-01-01T00:00:00.000Z");
@@ -380,6 +429,48 @@ Deno.test("ContinuationSweepService: the first pass is the boot pass, and later 
     await service.runOnce();
     await service.runOnce();
     assertEquals(passes, [true, false]);
+  } finally {
+    await service.dispose();
+  }
+});
+
+Deno.test("ContinuationSweepService: each pass is a root span with its outcome, and the sweep's work nests under it", async () => {
+  let pass = 0;
+  const service = new ContinuationSweepService({
+    intervalMs: 3_600_000,
+    sweep: async () => {
+      pass++;
+      await withSpan(`test.work.${pass}`, {}, () => Promise.resolve());
+      return { examined: pass + 1, launched: pass };
+    },
+  });
+  try {
+    await withCapturedSpans(async (spans) => {
+      await withSpan("swamp.cli", {}, async () => {
+        await service.runOnce();
+        await service.runOnce();
+      });
+      const sweeps = spans.filter((s) =>
+        s.name === "swamp.serve.continuation_sweep"
+      );
+      assertEquals(sweeps.length, 2);
+      for (const [i, sweep] of sweeps.entries()) {
+        assertEquals(sweep.parentSpanId, undefined);
+        assertEquals(
+          sweep.attributes["swamp.serve.continuation_sweep.boot"],
+          i === 0,
+        );
+        assertEquals(
+          sweep.attributes["swamp.serve.continuation_sweep.examined"],
+          i + 2,
+        );
+        assertEquals(
+          sweep.attributes["swamp.serve.continuation_sweep.launched"],
+          i + 1,
+        );
+        assert(isChildOf(findSpan(spans, `test.work.${i + 1}`), sweep));
+      }
+    });
   } finally {
     await service.dispose();
   }
