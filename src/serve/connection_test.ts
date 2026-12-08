@@ -21,6 +21,7 @@ import {
   assert,
   assertEquals,
   assertGreater,
+  assertNotEquals,
   assertStringIncludes,
 } from "@std/assert";
 import {
@@ -5031,7 +5032,7 @@ Deno.test("authorizeOrReject: worker.token.reveal requires admin on access:*", a
   assertEquals((msg.error as Record<string, unknown>).code, "unauthorized");
 });
 
-Deno.test("authorizeOrReject: worker.token.rotate requires admin on access:*", async () => {
+Deno.test("authorizeOrReject: worker.token.rotate requires admin on the token's rotate resource or access:*", async () => {
   const mock = createMockSocket();
   const active = new Map<string, AbortController>();
   using ctx = makeCtx(modeTokenConfig, []);
@@ -5056,6 +5057,100 @@ Deno.test("authorizeOrReject: worker.token.rotate requires admin on access:*", a
     String((msg.error as Record<string, unknown>).message),
     "admin",
   );
+});
+
+function rotateGrant(
+  pattern: string,
+  effect: Grant["effect"] = "allow",
+  id = "grant-rotate",
+): Grant {
+  return makeGrant({
+    id,
+    effect,
+    subject: { kind: "user", name: "adam" },
+    resource: { kind: "access", pattern },
+    actions: ["admin"],
+  });
+}
+
+async function sendWorkerRequest(
+  grants: Grant[],
+  request: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const mock = createMockSocket();
+  const active = new Map<string, AbortController>();
+  using ctx = makeCtx(modeTokenConfig, grants);
+  handleMessage(
+    mock as unknown as WebSocket,
+    ctx,
+    active,
+    makeEvent(JSON.stringify(request)),
+    testPrincipal,
+  );
+  await waitFor(() => mock.sent.length >= 1, "worker request answered");
+  // a request past authorization writes into the repo dir; let it finish
+  await waitFor(() => active.size === 0, "worker request settled");
+  return parseSent(mock);
+}
+
+function errorCode(msg: Record<string, unknown>): unknown {
+  return msg.type === "error"
+    ? (msg.error as Record<string, unknown>).code
+    : undefined;
+}
+
+Deno.test("authorizeOrReject: worker.token.rotate passes on admin on that token's rotate resource", async () => {
+  const msg = await sendWorkerRequest(
+    [rotateGrant("swamp/worker-token-rotate/wt")],
+    { type: "worker.token.rotate", id: "wtr-n1", payload: { name: "wt" } },
+  );
+  assertNotEquals(errorCode(msg), "unauthorized");
+});
+
+Deno.test("authorizeOrReject: worker.token.rotate is refused for a token outside the grant's prefix", async () => {
+  const msg = await sendWorkerRequest(
+    [rotateGrant("swamp/worker-token-rotate/web-*")],
+    { type: "worker.token.rotate", id: "wtr-n2", payload: { name: "db-01" } },
+  );
+  assertEquals(errorCode(msg), "unauthorized");
+});
+
+Deno.test("authorizeOrReject: a worker-token rotate grant reaches no other worker token request", async () => {
+  const grants = [rotateGrant("swamp/worker-token-rotate/*")];
+  const requests = [
+    { type: "worker.token.reveal", id: "wtr-n3", payload: { name: "wt" } },
+    { type: "worker.token.revoke", id: "wtr-n4", payload: { name: "wt" } },
+    {
+      type: "worker.token.create",
+      id: "wtr-n5",
+      payload: { name: "wt", durationMs: 3600000 },
+    },
+    { type: "worker.token.list", id: "wtr-n6" },
+  ];
+  for (const request of requests) {
+    const msg = await sendWorkerRequest(grants, request);
+    assertEquals(errorCode(msg), "unauthorized", request.type);
+  }
+});
+
+Deno.test("authorizeOrReject: a deny on one token's rotate resource refuses an access:* admin for that token only", async () => {
+  const grants = [
+    rotateGrant("*", "allow", "grant-admin"),
+    rotateGrant("swamp/worker-token-rotate/wt", "deny", "grant-deny"),
+  ];
+  const denied = await sendWorkerRequest(grants, {
+    type: "worker.token.rotate",
+    id: "wtr-n7",
+    payload: { name: "wt" },
+  });
+  assertEquals(errorCode(denied), "unauthorized");
+
+  const other = await sendWorkerRequest(grants, {
+    type: "worker.token.rotate",
+    id: "wtr-n8",
+    payload: { name: "other" },
+  });
+  assertNotEquals(errorCode(other), "unauthorized");
 });
 
 Deno.test("authorizeOrReject: model.edit requires write on model:<name>", async () => {

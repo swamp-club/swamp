@@ -828,6 +828,13 @@ held a secret this rotation retired: the command says it will be disconnected,
 and counts unconnected machines in the same position apart from those that can
 still enroll on the predecessor.
 
+`worker.token.rotate` is decided as `admin` on
+`access:swamp/worker-token-rotate/<name>`, which an `access:*` admin holds
+through the admin fallback, so a scheduled rotation can run as a principal
+granted only its own tokens. Running the `rotate` method as a behavior still
+needs `admin` on `access:*`. See "Access resources" in
+`design/enablers/access-control.md`.
+
 A rotation made outside this gateway (a workflow step or schedule running the
 `rotate` method in serve, the CLI without `--server`, an HA peer) is delivered
 by `WorkerTokenRevalidationService` before it applies any verdict. A record this

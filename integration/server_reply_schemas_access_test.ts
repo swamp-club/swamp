@@ -158,6 +158,8 @@ Deno.test({
       );
       assertEquals(error.code, "malformed_server_reply");
       assert(error.message.includes("swamp worker token reveal n"));
+      // a rotation-only caller cannot reveal, so it is told the other way back
+      assert(error.message.includes("rotate again"));
     } finally {
       await server.shutdown();
     }

@@ -28,9 +28,12 @@ import {
   vaultKindResource,
   withRunCondition,
   withRunPending,
+  workerTokenRotateResource,
   workflowAccessResource,
   workspaceAccessResource,
 } from "./access_resources.ts";
+import { isControlPlaneRecordResource } from "./control_plane_records.ts";
+import { resourceSelectorMatches } from "./resource_selector.ts";
 import { assertEquals } from "@std/assert";
 import { Definition } from "../definitions/definition.ts";
 import { ModelType } from "../models/model_type.ts";
@@ -208,5 +211,35 @@ Deno.test("explainedForAction: only approve on a workflow with no run named depe
   assertEquals(
     explainedForAction({ ...workflow, fields: { run: {} } }, "approve").pending,
     undefined,
+  );
+});
+
+Deno.test("workerTokenRotateResource: names one token under the access kind", () => {
+  assertEquals(workerTokenRotateResource("web-01"), {
+    kind: "access",
+    name: "swamp/worker-token-rotate/web-01",
+    fields: {},
+  });
+});
+
+Deno.test("workerTokenRotateResource: is never decided as a control-plane record", () => {
+  assertEquals(
+    isControlPlaneRecordResource(workerTokenRotateResource("web-01")),
+    false,
+  );
+});
+
+Deno.test("workerTokenRotateResource: a prefix selector scopes it to matching names", () => {
+  const selector = {
+    kind: "access" as const,
+    pattern: "swamp/worker-token-rotate/web-*",
+  };
+  assertEquals(
+    resourceSelectorMatches(selector, workerTokenRotateResource("web-01").name),
+    true,
+  );
+  assertEquals(
+    resourceSelectorMatches(selector, workerTokenRotateResource("db-01").name),
+    false,
   );
 });
