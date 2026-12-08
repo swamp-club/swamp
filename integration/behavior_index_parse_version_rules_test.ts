@@ -43,6 +43,10 @@ const BROKEN_FILE_FUNCTIONS = [
   ],
   [
     "src/infrastructure/persistence/definition_scan_source.ts",
+    "readListedText",
+  ],
+  [
+    "src/infrastructure/persistence/definition_scan_source.ts",
     "holdsYamlAlias",
   ],
   [
@@ -63,7 +67,7 @@ const STORED_FORM_FUNCTIONS = [
 
 const PINNED = {
   version: 2,
-  digest: "46ed4c5cb239bf14e2b42b3c0bb7e8a85d89ac07d0120eafb8cc694aebacb36d",
+  digest: "fb54d44ff02d723083418656432240f5e1bf656e41c4c6c52200994302d2fdae",
 };
 
 function functionSource(source: string, name: string): string {

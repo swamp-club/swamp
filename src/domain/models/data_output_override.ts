@@ -23,7 +23,7 @@ import {
   GarbageCollectionSchema,
   type Lifetime,
   LifetimeSchema,
-} from "../data/mod.ts";
+} from "../data/data_metadata.ts";
 
 export interface DataOutputOverride {
   specName: string;

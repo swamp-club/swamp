@@ -26,10 +26,16 @@ import {
   type WorkflowSearchDeps,
 } from "../../libswamp/workflows/search.ts";
 import {
+  createCrossWorkspaceWorkflowSearchRenderer,
   createWorkflowSearchRenderer,
   type WorkflowPreviewDetail,
   type WorkflowPreviewFetcher,
 } from "../../presentation/renderers/workflow_search.tsx";
+import {
+  createCrossWorkspaceWorkflowSearchDeps,
+  crossWorkspaceWorkflowSearch,
+} from "../../libswamp/workspace/cross_workspace_workflow_search.ts";
+import { UserError } from "../../domain/errors.ts";
 import {
   createContext,
   type GlobalOptions,
@@ -37,7 +43,11 @@ import {
   resolveRepoDir,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
-import { workflowQueryTextOf } from "../../domain/workflows/workflow_query.ts";
+import {
+  emptyWorkflowQuery,
+  parseWorkflowQuery,
+  workflowQueryTextOf,
+} from "../../domain/workflows/workflow_query.ts";
 import { createCurrentWorkspaceLookup } from "../../libswamp/workspace/current_workspace.ts";
 import type { WorkflowRepository } from "../../domain/workflows/repositories.ts";
 import {
@@ -68,14 +78,62 @@ function createWorkflowFetchPreview(
   };
 }
 
+async function crossWorkspaceSearchAction(
+  options: AnyOptions,
+  query: string | undefined,
+): Promise<void> {
+  // SWAMP_REPO_DIR is ignored rather than refused: agents and shells export it
+  if (options.repoDir !== undefined) {
+    throw new UserError(
+      "--repo-dir cannot be combined with --all-workspaces or --workspace: they search registered workspaces, never a current repo.",
+    );
+  }
+  if (options.server !== undefined) {
+    throw new UserError(
+      "--server cannot be combined with --all-workspaces or --workspace: a cross-workspace search runs locally.",
+    );
+  }
+  const ctx = createContext(options as GlobalOptions, ["workflow", "search"]);
+  const mode = interactiveOutputMode(ctx);
+  const workspaces: "all" | string[] = options.allWorkspaces === true
+    ? "all"
+    : options.workspace as string[];
+  ctx.logger.debug`Searching workspaces for workflows with query: ${
+    query ?? "(none)"
+  }`;
+
+  // as in a current-repo search, the picker gets everything and filters as
+  // the user types
+  const picker = mode === "log";
+  const renderer = createCrossWorkspaceWorkflowSearchRenderer(
+    mode,
+    picker ? { pickerQuery: query ?? "" } : {},
+  );
+  await consumeStream(
+    crossWorkspaceWorkflowSearch(
+      createLibSwampContext(),
+      createCrossWorkspaceWorkflowSearchDeps(),
+      {
+        query: picker ? emptyWorkflowQuery : parseWorkflowQuery(query ?? ""),
+        workspaces,
+      },
+    ),
+    renderer.handlers(),
+  );
+}
+
 export async function workflowSearchAction(
   options: AnyOptions,
   ...queryParts: string[]
 ): Promise<void> {
-  const ctx = createContext(options as GlobalOptions, ["workflow", "search"]);
   const query = queryParts.length > 0
     ? workflowQueryTextOf(queryParts)
     : undefined;
+  if (options.allWorkspaces === true || options.workspace !== undefined) {
+    await crossWorkspaceSearchAction(options, query);
+    return;
+  }
+  const ctx = createContext(options as GlobalOptions, ["workflow", "search"]);
 
   const server = resolveServeUrl(options.server as string | undefined);
   if (server) {
@@ -159,7 +217,9 @@ export const workflowSearchCommand = withRemoteOptions(
   new Command()
     .name("search")
     .alias("list")
-    .description("Search for workflows")
+    .description(
+      "Search for workflows in this repo or in registered workspaces",
+    )
     .example("Browse all workflows", "swamp workflow search")
     .example("Search by keyword", "swamp workflow search deploy")
     .example(
@@ -171,9 +231,27 @@ export const workflowSearchCommand = withRemoteOptions(
       "Workflows whose steps call a behavior, type or workflow",
       "swamp workflow search uses:@swamp/aws/ec2",
     )
+    .example(
+      "Search every registered workspace",
+      "swamp workflow search deploy --all-workspaces",
+    )
+    .example(
+      "Search named workspaces",
+      "swamp workflow search uses:@swamp/aws/s3 --workspace infra --workspace apps",
+    )
     .arguments("[...query:string]")
     .option(
       "--repo-dir <dir:string>",
       "Repository directory (env: SWAMP_REPO_DIR)",
+    )
+    .option(
+      "--all-workspaces",
+      "Search every registered workspace instead of this repo",
+      { conflicts: ["workspace"] },
+    )
+    .option(
+      "--workspace <name:string>",
+      "Search this registered workspace instead of this repo (repeatable)",
+      { collect: true },
     ),
 ).action(workflowSearchAction);
