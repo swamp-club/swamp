@@ -52,9 +52,11 @@ import { matchWorkflow } from "../../domain/workflows/workflow_match.ts";
 import type { WorkflowReferences } from "../../domain/workflows/workflow_summary.ts";
 import type {
   CrossWorkspaceWorkflowResult,
+  CrossWorkspaceWorkflowScanned,
   CrossWorkspaceWorkflowSearchData,
   CrossWorkspaceWorkflowSearchEvent,
 } from "../../libswamp/workspace/cross_workspace_workflow_search.ts";
+import type { UnsearchedWorkflowFolder } from "../../domain/workflows/workspace_workflow_source.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
 import { dim, yellow } from "@std/fmt/colors";
 import {
@@ -390,6 +392,9 @@ export function crossWorkspaceWorkflowSearchJson(
       workspace: s.workspace,
       brokenFiles: s.brokenFiles,
       matched: s.matched,
+      ...(s.unsearched !== undefined
+        ? { unsearched: s.unsearched.map(unsearchedJson) }
+        : {}),
     })),
     skipped: data.skipped.map((s) => ({
       workspace: s.workspace,
@@ -399,6 +404,52 @@ export function crossWorkspaceWorkflowSearchJson(
         : {}),
     })),
   };
+}
+
+function unsearchedJson(folder: UnsearchedWorkflowFolder) {
+  if (folder.kind !== "workflows_dir") return { kind: folder.kind };
+  return {
+    kind: folder.kind,
+    folder: folder.folder,
+    reason: folder.reason,
+    ...(folder.reason === "too_large"
+      ? { limit: { name: folder.limit.name, value: folder.limit.value } }
+      : {}),
+  };
+}
+
+function unsearchedText(folder: UnsearchedWorkflowFolder): string {
+  switch (folder.kind) {
+    case "extension_sources":
+      return "workflows from extension sources";
+    case "pulled_extensions":
+      return "workflows from pulled extensions";
+    case "workflows_dir":
+      switch (folder.reason) {
+        case "outside_workspace":
+          return `${esc(folder.folder)} (outside the workspace)`;
+        case "unreadable":
+          return `${esc(folder.folder)} (could not be read)`;
+        case "too_large":
+          return `${
+            esc(folder.folder)
+          } (over the ${folder.limit.name} scan limit of ${folder.limit.value})`;
+      }
+  }
+}
+
+/** workspaces searched only in part, which the shared footer cannot name */
+export function crossWorkspaceUnsearchedFooter(
+  scanned: readonly CrossWorkspaceWorkflowScanned[],
+): string[] {
+  const partial = scanned.filter((s) => s.unsearched !== undefined);
+  if (partial.length === 0) return [];
+  const lines = [yellow("Not searched:")];
+  for (const s of partial) {
+    const what = (s.unsearched ?? []).map(unsearchedText).join(", ");
+    lines.push(`${INDENT_2}${esc(s.workspace)}: ${what}`);
+  }
+  return lines;
 }
 
 function countsText(item: CrossWorkspaceWorkflowResult): string {
@@ -544,6 +595,9 @@ class InkCrossWorkspaceWorkflowSearchRenderer
           for (const line of crossWorkspaceSearchFooter(e.data, "workflow")) {
             writeOutput(line);
           }
+          for (const line of crossWorkspaceUnsearchedFooter(e.data.scanned)) {
+            writeOutput(line);
+          }
           return;
         }
         const trustColumn = e.data.results.some((r) => !r.trusted);
@@ -572,6 +626,9 @@ class InkCrossWorkspaceWorkflowSearchRenderer
         );
         if (result) this._selected = result.item;
         for (const line of crossWorkspaceSearchFooter(e.data, "workflow")) {
+          writeOutput(line);
+        }
+        for (const line of crossWorkspaceUnsearchedFooter(e.data.scanned)) {
           writeOutput(line);
         }
       },

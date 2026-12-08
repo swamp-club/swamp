@@ -23,6 +23,7 @@ import { render } from "ink-testing-library";
 import {
   createCrossWorkspaceWorkflowSearchRenderer,
   createWorkflowSearchRenderer,
+  crossWorkspaceUnsearchedFooter,
   crossWorkspaceWorkflowSearchJson,
   matchCrossWorkspaceWorkflowPickerItems,
   matchWorkflowPickerItems,
@@ -552,5 +553,80 @@ Deno.test("matchCrossWorkspaceWorkflowPickerItems: the matches are the rows matc
       items.filter((item) => matchWorkflow(query, item)),
       q,
     );
+  }
+});
+
+Deno.test("crossWorkspaceWorkflowSearchJson: a partly searched workspace carries unsearched, and a fully searched one does not", () => {
+  const json = crossWorkspaceWorkflowSearchJson(crossData([], {
+    scanned: [
+      { workspace: "plain", brokenFiles: 0, matched: 0 },
+      {
+        workspace: "swamp",
+        brokenFiles: 0,
+        matched: 3,
+        unsearched: [
+          {
+            kind: "workflows_dir",
+            folder: "flows",
+            reason: "too_large",
+            limit: { name: "files", value: 2 },
+          },
+          {
+            kind: "workflows_dir",
+            folder: "../x",
+            reason: "outside_workspace",
+          },
+          { kind: "extension_sources" },
+          { kind: "pulled_extensions" },
+        ],
+      },
+    ],
+  }));
+  assertEquals(json.scanned, [
+    { workspace: "plain", brokenFiles: 0, matched: 0 },
+    {
+      workspace: "swamp",
+      brokenFiles: 0,
+      matched: 3,
+      unsearched: [
+        {
+          kind: "workflows_dir",
+          folder: "flows",
+          reason: "too_large",
+          limit: { name: "files", value: 2 },
+        },
+        { kind: "workflows_dir", folder: "../x", reason: "outside_workspace" },
+        { kind: "extension_sources" },
+        { kind: "pulled_extensions" },
+      ],
+    },
+  ]);
+});
+
+Deno.test("crossWorkspaceUnsearchedFooter: names each partly searched workspace and what it left out, escaped", () => {
+  const bad = "\x1b]0;pwned\x07\x1b[2J\r";
+  assertEquals(
+    crossWorkspaceUnsearchedFooter([
+      { workspace: "plain", brokenFiles: 0, matched: 1 },
+    ]),
+    [],
+  );
+  const lines = crossWorkspaceUnsearchedFooter([
+    {
+      workspace: `ws${bad}`,
+      brokenFiles: 0,
+      matched: 0,
+      unsearched: [
+        { kind: "workflows_dir", folder: `f${bad}`, reason: "unreadable" },
+        { kind: "pulled_extensions" },
+      ],
+    },
+  ]).map(stripAnsiCode);
+  assertEquals(lines.length, 2);
+  assertEquals(lines[0], "Not searched:");
+  assertStringIncludes(lines[1], "(could not be read)");
+  assertStringIncludes(lines[1], "workflows from pulled extensions");
+  for (const char of ["\x1b", "\x07", "\r"]) {
+    assertEquals(lines[1].includes(char), false, JSON.stringify(lines[1]));
   }
 });

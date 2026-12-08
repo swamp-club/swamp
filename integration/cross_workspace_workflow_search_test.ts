@@ -26,6 +26,9 @@ import {
 } from "../src/domain/workflows/workflow_query.ts";
 import { DEFAULT_DEFINITION_SCAN_LIMITS } from "../src/infrastructure/persistence/definition_scan_source.ts";
 import { WorkspaceRegistryFileRepository } from "../src/infrastructure/persistence/workspace_registry_file_repository.ts";
+import { CompositeWorkflowRepository } from "../src/infrastructure/persistence/composite_workflow_repository.ts";
+import { ExtensionWorkflowRepository } from "../src/infrastructure/persistence/extension_workflow_repository.ts";
+import { YamlWorkflowRepository } from "../src/infrastructure/persistence/yaml_workflow_repository.ts";
 import { createLibSwampContext } from "../src/libswamp/context.ts";
 import {
   createCrossWorkspaceWorkflowSearchDeps,
@@ -89,11 +92,12 @@ async function run(
   configDir: string,
   dataDir: string,
   query: WorkflowQuery = emptyWorkflowQuery,
+  maxFiles = 3,
 ): Promise<CrossWorkspaceWorkflowSearchData> {
   const deps = createCrossWorkspaceWorkflowSearchDeps({
     configDir,
     dataDir,
-    limits: { ...DEFAULT_DEFINITION_SCAN_LIMITS, maxFiles: 3 },
+    limits: { ...DEFAULT_DEFINITION_SCAN_LIMITS, maxFiles },
   });
   let last: unknown;
   for await (
@@ -178,5 +182,63 @@ Deno.test("crossWorkspaceWorkflowSearch: searches registered repos' workflows th
     assertEquals(await uses("uses:db"), ["infra/backup"]);
     assertEquals(await uses("uses:child"), ["apps/deploy-api"]);
     assertEquals(await uses("deploy workspace:apps"), ["apps/deploy-api"]);
+  });
+});
+
+Deno.test("crossWorkspaceWorkflowSearch: a non-default workflowsDir finds the workflows the repo's own repositories find, with the same precedence", async () => {
+  await withTempDir(async (dir) => {
+    const configDir = join(dir, "config");
+    const dataDir = join(dir, "data");
+    const repo = join(dir, "repos", "flows-repo");
+    await makeRepo(
+      repo,
+      {
+        "deploy": workflow("deploy", callsDb),
+        "backup": workflow("backup", callsDb),
+      },
+      "swampVersion: '1'\nworkflowsDir: flows\n",
+    );
+    await write(
+      join(repo, "flows", "verify.yaml"),
+      workflow("verify", callsDb),
+    );
+    await write(
+      join(repo, "flows", "nested", "release.yml"),
+      workflow("release", syncsS3),
+    );
+    // only this shadowed copy calls S3 under the name backup
+    await write(
+      join(repo, "flows", "backup.yaml"),
+      workflow("backup", syncsS3),
+    );
+    await write(join(repo, "flows", "rows.yaml"), "rows: [1, 2]\n");
+    await new WorkspaceRegistryFileRepository(configDir).update((r) => {
+      r.register({
+        name: "flows-repo",
+        path: repo,
+        createdAt: "2026-10-14T10:00:00.000Z",
+        origin: "imported",
+      });
+    });
+
+    const local = new CompositeWorkflowRepository(
+      new YamlWorkflowRepository(repo, undefined, join(repo, "workflows")),
+      new ExtensionWorkflowRepository(join(repo, "flows")),
+    );
+    const localNames = (await local.findAll()).map((w) => w.name).sort();
+    const all = await run(configDir, dataDir, emptyWorkflowQuery, 10);
+    assertEquals(all.results.map((r) => r.name).sort(), localNames);
+    assertEquals(localNames, ["backup", "deploy", "release", "verify"]);
+    assertEquals(all.scanned, [
+      { workspace: "flows-repo", brokenFiles: 0, matched: 4 },
+    ]);
+
+    const s3 = await run(
+      configDir,
+      dataDir,
+      parseWorkflowQuery("uses:@swamp/aws/s3"),
+      10,
+    );
+    assertEquals(s3.results.map((r) => r.name), ["release"]);
   });
 });
