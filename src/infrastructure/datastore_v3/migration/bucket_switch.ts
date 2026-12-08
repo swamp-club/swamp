@@ -101,8 +101,8 @@ export interface BucketRunAccess {
     readonly state: string;
     /** the freeze's nonce, recorded before its marker */
     readonly nonce: string;
-    /** the v2 marker the freeze replaced, recorded before it was; null for none */
-    readonly priorMarker: string | null;
+    /** the exact bytes of the v2 marker the freeze replaced, recorded before it was; null for none */
+    readonly priorMarker: Uint8Array | null;
     readonly bucket: BucketSwitchRecord;
   }>;
   /** persisted before the change it names is made */
@@ -384,7 +384,7 @@ export async function revertSwitchedBucketRun(
   await restoreMarker(
     deps.v2.markerStore,
     run.nonce,
-    run.priorMarker === null ? null : new TextEncoder().encode(run.priorMarker),
+    run.priorMarker,
   );
   await deps.run.save({ state: "reverted" });
 }

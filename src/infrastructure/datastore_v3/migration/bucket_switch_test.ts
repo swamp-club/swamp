@@ -106,7 +106,7 @@ interface World {
   record: {
     state: string;
     nonce: string;
-    priorMarker: string | null;
+    priorMarker: Uint8Array | null;
     bucket: BucketSwitchRecord;
   };
   deps: BucketSwitchDeps;
@@ -192,7 +192,7 @@ async function withWorld(
   const record = {
     state: "seeded",
     nonce: "",
-    priorMarker: PRIOR as string | null,
+    priorMarker: new TextEncoder().encode(PRIOR) as Uint8Array | null,
     bucket: { seed: { seedId: SEED_ID, cursor: 4 } } as BucketSwitchRecord,
   };
   const run: BucketRunAccess = {
