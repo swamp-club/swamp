@@ -51,6 +51,7 @@ import {
   createWorkflowRunClaims,
   createWorkflowRunLock,
   datastoreGlobalLockOptions,
+  detachedUploads,
   type DrainWaits,
   ensureManagedConfigBase,
   flushSinglePhasePush,
@@ -6980,4 +6981,39 @@ Deno.test("localCacheComplete: only a lazy datastore whose sync may hydrate late
     localCacheComplete(custom("lazy"), { capabilities: () => ({}) }),
     true,
   );
+});
+
+const DETACHED_MODELS = [{ modelType: "test/m", modelId: "m1" }];
+
+Deno.test("detachedUploads: nothing tracked is not pending", () => {
+  assertEquals(detachedUploads(1_000, DETACHED_MODELS).pending, false);
+});
+
+Deno.test("detachedUploads: a tracked push that resolves in the bound is published", async () => {
+  const uploads = detachedUploads(1_000, DETACHED_MODELS);
+  uploads.track(Promise.resolve(3), true);
+  assertEquals(uploads.pending, true);
+  assertEquals(await uploads.settle(), "published");
+});
+
+Deno.test("detachedUploads: an upload whose commit never ran is not published", async () => {
+  const uploads = detachedUploads(1_000, DETACHED_MODELS);
+  uploads.track(Promise.resolve({}), false);
+  assertEquals(await uploads.settle(), "failed");
+});
+
+Deno.test("detachedUploads: a tracked call that rejects has failed", async () => {
+  const uploads = detachedUploads(1_000, DETACHED_MODELS);
+  uploads.track(Promise.reject(new Error("upload failed")), true);
+  assertEquals(await uploads.settle(), "failed");
+});
+
+Deno.test("detachedUploads: a call still running at the bound is running, and one settle serves every caller", async () => {
+  const held = Promise.withResolvers<void>();
+  const uploads = detachedUploads(10, DETACHED_MODELS);
+  uploads.track(held.promise, true);
+  const first = uploads.settle();
+  assertEquals(uploads.settle(), first);
+  assertEquals(await first, "running");
+  held.resolve();
 });

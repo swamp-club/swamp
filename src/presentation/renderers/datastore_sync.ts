@@ -98,12 +98,12 @@ class LogDatastoreSyncRenderer implements DatastoreSyncRenderer {
               "earlier runs left unpublished, under their behavior locks",
           );
         }
-        if (data.recordedVersionsLeft) {
+        if (data.recordedVersionsDropped) {
           writeOutput(
             yellow(
-              `WARNING: ${data.recordedVersionsLeft} data version(s) earlier ` +
-                "runs left unpublished were not published; the next run that " +
-                "locks their behavior on this host publishes them",
+              `WARNING: dropped ${data.recordedVersionsDropped} data ` +
+                "version(s) earlier runs left unpublished: another run wrote " +
+                "the same version first, and this host now holds its copy",
             ),
           );
         }

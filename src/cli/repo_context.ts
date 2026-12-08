@@ -2990,6 +2990,13 @@ function heldForOtherRunsMessage(
     `Run those commands one at a time, or in a workflow step of their own.`;
 }
 
+export interface DeferredPublishOutcome {
+  /** recorded versions the datastore confirmed */
+  readonly published: number;
+  /** recorded versions dropped because another clone wrote the same number */
+  readonly dropped: number;
+}
+
 export interface ModelLockResult {
   /**
    * one remaining caller is the per-step model lock in a workflow run;
@@ -2998,6 +3005,8 @@ export interface ModelLockResult {
    */
   flush: (written?: readonly WrittenVersion[]) => Promise<void>;
   push: () => Promise<void>;
+  /** push, reporting the versions earlier runs recorded that it settled */
+  publishDeferred: () => Promise<DeferredPublishOutcome>;
   /**
    * push, given the versions its work wrote: publishes each and checks the
    * remote holds it, retrying a bounded number of times. A root calls its flush
@@ -3273,6 +3282,8 @@ async function stageVersionsForPublish(
     async () => {
       const targets: PublishTarget[] = [];
       for (const versions of byName.values()) {
+        // every version, newest first: a recorded one may have had its marks
+        // cleared, and the latest marker only moves forward
         const descending = [...versions].sort((a, b) => b.version - a.version);
         for (const w of descending) {
           const paths = await repoContext.unifiedDataRepo
@@ -3295,7 +3306,6 @@ async function stageVersionsForPublish(
             getSwampLogger(["datastore", "lock"])
               .debug`Version ${w.version} of ${w.dataName} is outside the datastore cache; not checked`;
           }
-          break;
         }
       }
       return targets;
@@ -3507,11 +3517,14 @@ async function discardRefusedVersions(
   }
 }
 
-/** one record per behavior, so a lock on that behavior alone can settle it */
+/**
+ * one record per behavior, so a lock on that behavior alone can settle it;
+ * returns the files and the versions a record now names
+ */
 async function recordUnconfirmedVersions(
   cachePath: string,
   written: readonly WrittenVersion[],
-): Promise<string[]> {
+): Promise<{ files: string[]; recorded: WrittenVersion[] }> {
   const byModel = new Map<string, WrittenVersion[]>();
   for (const w of written) {
     const key = JSON.stringify([w.modelType, w.modelId]);
@@ -3520,21 +3533,25 @@ async function recordUnconfirmedVersions(
     else byModel.set(key, [w]);
   }
   const files: string[] = [];
+  const recorded: WrittenVersion[] = [];
   for (const versions of byModel.values()) {
     try {
       const file = await recordPendingPublish(cachePath, versions);
-      if (file !== undefined) files.push(file);
+      if (file === undefined) continue;
+      files.push(file);
+      for (const version of versions) recorded.push(version);
     } catch (error) {
       getSwampLogger(["datastore", "lock"])
         .warn`Recording this run's data versions before publishing them failed: ${error}`;
     }
   }
-  return files;
+  return { files, recorded };
 }
 
 /**
- * kept versions stay recorded for a locked publish, which marks them again;
- * their marks go so no unlocked push from this checkout sends them unchecked
+ * recorded versions are published by a locked publish, which marks them again;
+ * their marks are cleared where the extension can, so a push from this
+ * checkout that takes no behavior lock does not send them
  */
 async function clearUnconfirmedMarks(
   unconfirmed: readonly WrittenVersion[],
@@ -3545,6 +3562,7 @@ async function clearUnconfirmedMarks(
   syncService: DatastoreSyncService,
   cachePath: string,
 ): Promise<void> {
+  if (unconfirmed.length === 0) return;
   const logger = getSwampLogger(["datastore", "lock"]);
   if (!syncService.clearDirty) {
     const names = [
@@ -4042,14 +4060,16 @@ export async function acquirePublishLocksOrDefer(
 }
 
 export interface RecordedVersionsOutcome {
-  /** versions whose records were settled under their behavior's lock */
+  /** recorded versions the datastore confirmed under their behavior's lock */
   readonly published: number;
-  /** versions still recorded, left for the behavior's next locked run */
+  /** recorded versions dropped because another clone wrote the same number */
+  readonly dropped: number;
+  /** versions still recorded, which a push without their lock must not send */
   readonly left: number;
 }
 
 /**
- * publishes the versions an earlier run on this checkout recorded but did not
+ * publishes the versions earlier runs on this checkout recorded but did not
  * confirm, under their behaviors' locks and through the checked publish; must
  * run before the caller takes the global lock, which these locks wait on
  */
@@ -4060,7 +4080,7 @@ export async function publishRecordedVersions(input: {
   readonly repoContext: RepositoryContext;
 }): Promise<RecordedVersionsOutcome> {
   const { repoDir, datastoreConfig: config, syncService, repoContext } = input;
-  const none = { published: 0, left: 0 };
+  const none = { published: 0, dropped: 0, left: 0 };
   if (
     !isCustomDatastoreConfig(config) || !isV2CustomDatastore(config) ||
     !config.cachePath || syncService === undefined ||
@@ -4071,13 +4091,9 @@ export async function publishRecordedVersions(input: {
   const cachePath = config.cachePath;
   const logger = getSwampLogger(["datastore", "lock"]);
   const records = await readPendingPublishes(cachePath);
-  const before = records.reduce((n, r) => n + r.versions.length, 0);
-  if (before === 0) return none;
+  if (records.length === 0) return none;
 
-  const groups = new Map<
-    string,
-    { models: LockedModel[]; versions: WrittenVersion[] }
-  >();
+  const groups = new Map<string, LockedModel[]>();
   for (const record of records) {
     const models = [
       ...new Map(
@@ -4087,66 +4103,49 @@ export async function publishRecordedVersions(input: {
         ]),
       ).entries(),
     ].sort(([a], [b]) => a.localeCompare(b));
-    const key = JSON.stringify(models.map(([k]) => k));
-    const group = groups.get(key);
-    if (group) {
-      for (const version of record.versions) group.versions.push(version);
-    } else {
-      groups.set(key, {
-        models: models.map(([, m]) => m),
-        versions: [...record.versions],
-      });
-    }
+    groups.set(
+      JSON.stringify(models.map(([k]) => k)),
+      models.map(([, m]) => m),
+    );
   }
 
-  for (const { models, versions } of groups.values()) {
+  let published = 0;
+  let dropped = 0;
+  for (const models of groups.values()) {
     const names = models.map((m) => `${m.modelType}/${m.modelId}`).join(", ");
-    let locks: ModelLockResult;
+    // waits for a run that holds the behavior: that run may be pushing these
+    // very versions, so nothing here touches their marks
     try {
-      locks = await acquireModelLocks(
+      const locks = await acquireModelLocks(
         config,
         models,
         repoDir,
         syncService,
         repoContext.catalogStore,
         undefined,
-        { repoContext, failIfBusy: true, ignoresStop: true },
+        { repoContext, ignoresStop: true },
       );
-    } catch (error) {
-      if (!(error instanceof ModelLocksBusyError)) {
-        logger
-          .warn`Publishing the recorded data versions of ${names} failed: ${error}`;
-      } else {
-        logger
-          .info`Behavior ${names} is locked by another run, so its recorded data versions are left for the next run that locks it on this host`;
+      try {
+        if (locks.synced) repoContext.catalogStore.invalidate();
+        const outcome = await locks.publishDeferred();
+        published += outcome.published;
+        dropped += outcome.dropped;
+      } finally {
+        try {
+          await locks.release();
+        } catch (error) {
+          logger.warn`Failed to release locks: ${error}`;
+        }
       }
-      // a push after this one must not send them unchecked
-      await clearUnconfirmedMarks(
-        versions,
-        repoContext.unifiedDataRepo,
-        syncService,
-        cachePath,
-      );
-      continue;
-    }
-    try {
-      if (locks.synced) repoContext.catalogStore.invalidate();
-      await locks.push();
     } catch (error) {
       logger
         .warn`Publishing the recorded data versions of ${names} failed: ${error}`;
-    } finally {
-      try {
-        await locks.release();
-      } catch (error) {
-        logger.warn`Failed to release locks: ${error}`;
-      }
     }
   }
 
   const left = (await readPendingPublishes(cachePath))
     .reduce((n, r) => n + r.versions.length, 0);
-  return { published: Math.max(0, before - left), left };
+  return { published, dropped, left };
 }
 
 /**
@@ -4156,8 +4155,14 @@ export async function publishRecordedVersions(input: {
 export async function publishRecordedVersionsBeforeSync(
   options: RequireRepoOptions,
 ): Promise<RecordedVersionsOutcome> {
-  if (await peekRepoDatastoreEngine(options.repoDir) === "v3") {
-    return { published: 0, left: 0 };
+  const none = { published: 0, dropped: 0, left: 0 };
+  if (await peekRepoDatastoreEngine(options.repoDir) === "v3") return none;
+  const { datastoreConfig } = await resolveDatastoreForRepo(options.repoDir);
+  if (
+    !isCustomDatastoreConfig(datastoreConfig) || !datastoreConfig.cachePath ||
+    (await readPendingPublishes(datastoreConfig.cachePath)).length === 0
+  ) {
+    return none;
   }
   const unlocked = await requireInitializedRepoUnlocked(options);
   try {
@@ -4290,6 +4295,8 @@ async function settleDetachedUploads(
     timer = setTimeout(() => resolve("running"), boundMs);
   });
   try {
+    // a call that honoured the abort by resolving early reads as published;
+    // the publish check after it catches that where the extension can fetch
     const outcome = await Promise.race([
       Promise.allSettled(works.map((w) => w.work)).then((results) =>
         results.every((r) => r.status === "fulfilled") &&
@@ -4797,7 +4804,10 @@ export async function acquireModelLocks(
   // wrote under the same number
   const pulledUnderLocks = customSyncService !== undefined &&
     options?.pull !== false;
-  const push = async (written?: readonly WrittenVersion[]) => {
+  const push = async (
+    written?: readonly WrittenVersion[],
+  ): Promise<DeferredPublishOutcome> => {
+    const none = { published: 0, dropped: 0 };
     const publishContext = options?.repoContext;
     const isLocked = (w: WrittenVersion) =>
       lockedModels.has(JSON.stringify([w.modelType, w.modelId]));
@@ -4812,7 +4822,7 @@ export async function acquireModelLocks(
       !isCustomDatastoreConfig(config) || !config.cachePath
     ) {
       await pushOnce();
-      return;
+      return none;
     }
     const syncService = customSyncService;
     const custom = config;
@@ -4838,7 +4848,7 @@ export async function acquireModelLocks(
     }
     if (ours.length === 0 && left.length === 0) {
       await pushOnce();
-      return;
+      return none;
     }
     const settleDeferred = async () => {
       try {
@@ -4874,6 +4884,8 @@ export async function acquireModelLocks(
     const toPublish = present
       .map((p) => p.written)
       .filter((w) => !replacedKeys.has(versionKey(w)));
+    const isDeferred = (w: WrittenVersion) => !ownKeys.has(versionKey(w));
+    const dropped = replaced.filter(isDeferred).length;
     let conflict: DataVersionConflictError | undefined;
     if (replaced.length > 0) {
       // on a lazy cache read the datastore's content over it, never remove it:
@@ -4933,7 +4945,7 @@ export async function acquireModelLocks(
       }
       await settleDeferred();
       if (conflict !== undefined) throw conflict;
-      return;
+      return { published: 0, dropped };
     }
     const publish = async () => {
       let pending: readonly WrittenVersion[] = toPublish;
@@ -4968,18 +4980,17 @@ export async function acquireModelLocks(
       return pending;
     };
     // recorded before the first attempt, after the deferred records were read,
-    // so a push that fails or dies with its process leaves the run's versions
-    // to a locked publish that checks them, never to a push that does not
+    // so a push that fails or dies leaves these versions for a locked publish
+    // to check
     const ownToPublish = toPublish.filter((w) => ownKeys.has(versionKey(w)));
-    const ownRecords = await recordUnconfirmedVersions(
-      cachePath,
-      ownToPublish,
-    );
+    const { files: ownRecords, recorded: ownRecorded } =
+      await recordUnconfirmedVersions(cachePath, ownToPublish);
     let ownUnconfirmed: readonly WrittenVersion[] = ownToPublish;
     // the records go only once every version they name is confirmed published;
     // a failed push keeps them for the next lock. Only the run's own versions
     // fail the run
     let failure: unknown;
+    let outcome: DeferredPublishOutcome = { published: 0, dropped };
     try {
       const unconfirmed = await publish();
       const ownLeft = unconfirmed.filter((w) => ownKeys.has(versionKey(w)));
@@ -4987,9 +4998,10 @@ export async function acquireModelLocks(
       const deferredLeft = unconfirmed.length - ownLeft.length;
       if (deferredLeft > 0) {
         logger
-          .warn`${deferredLeft} data version(s) an earlier read run left are not confirmed on the datastore yet; the next run that locks the behavior on this host publishes them again.`;
+          .warn`${deferredLeft} data version(s) an earlier run left are not confirmed on the datastore yet; the next run that locks the behavior on this host publishes them again.`;
       } else {
         await settleDeferred();
+        outcome = { published: toPublish.filter(isDeferred).length, dropped };
       }
       if (ownLeft.length > 0) {
         failure = new UnpublishedDataVersionError(ownLeft, PUBLISH_ATTEMPTS);
@@ -5011,8 +5023,11 @@ export async function acquireModelLocks(
           .warn`Removing the record of this run's published data failed: ${error}`;
       }
     } else {
+      // a version left unrecorded keeps its marks, the only way it still
+      // reaches the datastore
+      const recordedKeys = new Set(ownRecorded.map(versionKey));
       await clearUnconfirmedMarks(
-        ownUnconfirmed,
+        ownUnconfirmed.filter((w) => recordedKeys.has(versionKey(w))),
         publishContext.unifiedDataRepo,
         syncService,
         cachePath,
@@ -5028,6 +5043,7 @@ export async function acquireModelLocks(
       });
     }
     if (conflict !== undefined) throw conflict;
+    return outcome;
   };
 
   // a v3 step's writes are committed by run checkpoints that can land after the
@@ -5090,8 +5106,13 @@ export async function acquireModelLocks(
   };
   return {
     flush,
-    push: () => push(),
-    pushWritten: push,
+    push: async () => {
+      await push();
+    },
+    publishDeferred: () => push(),
+    pushWritten: async (written) => {
+      await push(written);
+    },
     release,
     releasableLease,
     synced,

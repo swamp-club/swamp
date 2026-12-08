@@ -151,6 +151,18 @@ export const datastoreSyncCommand = new Command()
         outputMode: cliCtx.outputMode,
       })
       : undefined;
+    // its push would send them without the check that another run wrote the
+    // same version number first
+    if (recordedVersions !== undefined && recordedVersions.left > 0) {
+      throw new UserError(
+        `${recordedVersions.left} data version(s) earlier runs on this ` +
+          "checkout left unpublished could not be published under their " +
+          "behavior locks (see the warnings above), so this sync did not " +
+          "run: its push would send them without checking that another run " +
+          "wrote the same version first. Fix the cause and run it again.",
+        "datastore_recorded_versions_unpublished",
+      );
+    }
 
     const { repoDir, datastoreResolver } =
       mode === "pull" || mode === "hydrate" || engine === "v3"

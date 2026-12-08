@@ -1187,7 +1187,7 @@ for (const twoPhaseSync of [true, false]) {
         assertEquals(await recordedVersions(a.cachePath), [a.version]);
         assertEquals(
           await a.publishRecorded(),
-          { published: 1, left: 0 },
+          { published: 1, dropped: 0, left: 0 },
         );
         assertEquals(await recordedVersions(a.cachePath), []);
       } finally {
@@ -1342,7 +1342,7 @@ function holdUploads() {
   return { gate, state, wrap };
 }
 
-/** runs fn, calling onWarning for each warning as it is logged */
+/** onWarning sees each warning as it is logged, not after fn returns */
 async function onWarnings(
   onWarning: (message: string) => void,
   fn: () => Promise<void>,
@@ -1374,8 +1374,8 @@ async function onWarnings(
 
 const PASSED_DEADLINE = "passed its deadline";
 
-// a push past its deadline keeps the behavior lock while the upload it started
-// may still land, so no other clone can pull before it and reuse its number
+// a push past its deadline keeps the behavior lock up to one more sync timeout
+// while its upload may still land, so no other clone pulls first meanwhile
 for (const twoPhaseSync of [true, false]) {
   Deno.test(`acquireModelLocks: a push past its deadline holds the lock until its upload lands; a whole late push counts as published and the next run reads that version (twoPhaseSync=${twoPhaseSync})`, async () => {
     const held = holdUploads();
@@ -1583,8 +1583,11 @@ for (const twoPhaseSync of [true, false]) {
 
       const sync = await openUnlocked(c.repoA);
       try {
-        const outcome = await sync.publishRecorded();
-        assertEquals(outcome.left, 0);
+        assertEquals(await sync.publishRecorded(), {
+          published: 0,
+          dropped: 1,
+          left: 0,
+        });
         await sync.pushUnlocked();
       } finally {
         await sync.close();
@@ -1594,7 +1597,7 @@ for (const twoPhaseSync of [true, false]) {
     });
   });
 
-  Deno.test(`publishRecordedVersions: a behavior another run holds keeps its record, and the sync's own push does not send it (twoPhaseSync=${twoPhaseSync})`, async () => {
+  Deno.test(`publishRecordedVersions: a behavior another run holds keeps its record and its marks, and is reported left (twoPhaseSync=${twoPhaseSync})`, async () => {
     await withClones(twoPhaseSync, async (c) => {
       await saveAndPush(c.repoA, c.modelId, '{"by":"base"}');
       const a = await lockAndSave(c.repoA, c.modelId, '{"by":"a"}', {
@@ -1606,33 +1609,64 @@ for (const twoPhaseSync of [true, false]) {
       } finally {
         await a.close();
       }
-      const b = await lockAndSave(c.repoB, c.modelId, '{"by":"b"}');
+      const marked = await marksUnderName(c.remote, c.repoA, a.nameDir());
+      const holder = await lockAndSave(c.repoB, c.modelId, '{"by":"b"}');
       try {
-        await b.flush();
-        // B still holds the lock while A's sync runs
-        const holder = await lockAndSave(c.repoB, c.modelId, '{"by":"b2"}');
+        const sync = await openUnlocked(c.repoA);
         try {
-          const sync = await openUnlocked(c.repoA);
-          try {
-            assertEquals(await sync.publishRecorded(), {
-              published: 0,
-              left: 1,
-            });
-            await sync.pushUnlocked();
-          } finally {
-            await sync.close();
-          }
-          await holder.flush();
+          assertEquals(await sync.publishRecorded(), {
+            published: 0,
+            dropped: 0,
+            left: 1,
+          });
         } finally {
-          await holder.close();
+          await sync.close();
         }
+        await holder.flush();
       } finally {
-        await b.close();
+        await holder.close();
       }
-      assertEquals(remoteBody(c.remote, c.modelId, a.version), '{"by":"b"}');
       assertEquals(await recordedVersions(join(c.repoA, ".test-cache")), [
         a.version,
       ]);
+      assertEquals(
+        await marksUnderName(c.remote, c.repoA, a.nameDir()),
+        marked,
+      );
+    });
+  });
+
+  Deno.test(`publishRecordedVersions: two failed runs on one data name both reach the datastore (twoPhaseSync=${twoPhaseSync})`, async () => {
+    await withClones(twoPhaseSync, async (c) => {
+      const versions: number[] = [];
+      for (const body of ['{"by":"a1"}', '{"by":"a2"}']) {
+        const run = await lockAndSave(c.repoA, c.modelId, body, {
+          dataIds: true,
+        });
+        try {
+          c.remote.failNext(twoPhaseSync ? "prepare" : "push");
+          await assertRejects(() => run.flush());
+          versions.push(run.version);
+        } finally {
+          await run.close();
+        }
+      }
+      assertEquals(
+        await recordedVersions(join(c.repoA, ".test-cache")),
+        versions,
+      );
+      const sync = await openUnlocked(c.repoA);
+      try {
+        assertEquals(await sync.publishRecorded(), {
+          published: 2,
+          dropped: 0,
+          left: 0,
+        });
+      } finally {
+        await sync.close();
+      }
+      assertEquals(remoteBody(c.remote, c.modelId, versions[0]), '{"by":"a1"}');
+      assertEquals(remoteBody(c.remote, c.modelId, versions[1]), '{"by":"a2"}');
     });
   });
 }

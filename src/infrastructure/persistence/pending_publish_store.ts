@@ -35,7 +35,7 @@ export function pendingPublishDir(cachePath: string): string {
   return join(dirname(cachePath), `${basename(cachePath)}.pending-publish`);
 }
 
-/** returns the record's file name, or undefined when there was nothing to record */
+/** the record's file name, not its path */
 export async function recordPendingPublish(
   cachePath: string,
   written: readonly WrittenVersion[],
@@ -55,8 +55,10 @@ export async function recordPendingPublish(
   return file;
 }
 
-/** a record that cannot be read or parsed is skipped and kept */
-/** without models, every record */
+/**
+ * every record when no models are given; a record that cannot be read or
+ * parsed is skipped and kept
+ */
 export async function readPendingPublishes(
   cachePath: string,
   models?: ReadonlyArray<{ modelType: string; modelId: string }>,

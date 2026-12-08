@@ -434,13 +434,13 @@ Deno.test("datastoreSync: hydrate mode on a datastore that owes nothing is refus
   }
 });
 
-Deno.test("datastoreSync: push and sync report the recorded versions published first", async () => {
+Deno.test("datastoreSync: push and sync report the recorded versions settled first", async () => {
   for (const mode of ["push", "sync"] as const) {
     const events = await collect<DatastoreSyncEvent>(
       datastoreSync(createLibSwampContext(), makeDeps(), {
         mode,
         confirm: true,
-        recordedVersions: { published: 2, left: 1 },
+        recordedVersions: { published: 2, dropped: 1 },
       }),
     );
     const completed = events.at(-1) as Extract<
@@ -448,7 +448,7 @@ Deno.test("datastoreSync: push and sync report the recorded versions published f
       { kind: "completed" }
     >;
     assertEquals(completed.data.recordedVersionsPublished, 2);
-    assertEquals(completed.data.recordedVersionsLeft, 1);
+    assertEquals(completed.data.recordedVersionsDropped, 1);
   }
 });
 
@@ -457,7 +457,7 @@ Deno.test("datastoreSync: no recorded versions leaves the fields out", async () 
     datastoreSync(createLibSwampContext(), makeDeps(), {
       mode: "push",
       confirm: true,
-      recordedVersions: { published: 0, left: 0 },
+      recordedVersions: { published: 0, dropped: 0 },
     }),
   );
   const completed = events.at(-1) as Extract<
@@ -465,5 +465,5 @@ Deno.test("datastoreSync: no recorded versions leaves the fields out", async () 
     { kind: "completed" }
   >;
   assertEquals("recordedVersionsPublished" in completed.data, false);
-  assertEquals("recordedVersionsLeft" in completed.data, false);
+  assertEquals("recordedVersionsDropped" in completed.data, false);
 });

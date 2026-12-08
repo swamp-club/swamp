@@ -231,7 +231,7 @@ Deno.test("datastore sync renderers: hydrate reports the files hydrated in log a
   }
 });
 
-Deno.test("LogDatastoreSyncRenderer: names the recorded versions published and left", () => {
+Deno.test("LogDatastoreSyncRenderer: names the recorded versions published and dropped", () => {
   const logs: string[] = [];
   const originalLog = console.log;
   console.log = (msg: string) => logs.push(msg);
@@ -243,7 +243,7 @@ Deno.test("LogDatastoreSyncRenderer: names the recorded versions published and l
         mode: "push",
         filesPushed: 4,
         recordedVersionsPublished: 2,
-        recordedVersionsLeft: 1,
+        recordedVersionsDropped: 1,
       },
     });
   } finally {
@@ -251,7 +251,7 @@ Deno.test("LogDatastoreSyncRenderer: names the recorded versions published and l
   }
   const out = logs.join("\n");
   assertEquals(out.includes("Published 2 data version(s)"), true);
-  assertEquals(out.includes("1 data version(s) earlier runs left"), true);
+  assertEquals(out.includes("dropped 1 data version(s)"), true);
   assertEquals(out.includes("Pushed 4 files"), true);
 });
 
@@ -267,7 +267,7 @@ Deno.test("JsonDatastoreSyncRenderer: carries the recorded version counts", () =
         filesPulled: 0,
         filesPushed: 0,
         recordedVersionsPublished: 3,
-        recordedVersionsLeft: 0,
+        recordedVersionsDropped: 0,
         errors: [],
       },
     });
@@ -276,5 +276,5 @@ Deno.test("JsonDatastoreSyncRenderer: carries the recorded version counts", () =
   }
   const parsed = JSON.parse(logs[0]);
   assertEquals(parsed.recordedVersionsPublished, 3);
-  assertEquals(parsed.recordedVersionsLeft, 0);
+  assertEquals(parsed.recordedVersionsDropped, 0);
 });

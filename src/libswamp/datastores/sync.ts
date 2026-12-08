@@ -45,10 +45,10 @@ export interface DatastoreSyncData {
   filesPushed?: number;
   filesPulled?: number;
   filesHydrated?: number;
-  /** recorded data versions published under their behavior locks first */
+  /** recorded data versions the datastore confirmed under their locks */
   recordedVersionsPublished?: number;
-  /** recorded data versions left for their behavior's next locked run */
-  recordedVersionsLeft?: number;
+  /** recorded data versions dropped: another run wrote the same number */
+  recordedVersionsDropped?: number;
   errors?: string[];
 }
 
@@ -70,22 +70,22 @@ export interface DatastoreSyncInput {
    * what publishing the versions earlier runs recorded did, before this sync
    * took the global lock those behavior locks wait on
    */
-  recordedVersions?: { published: number; left: number };
+  recordedVersions?: { published: number; dropped: number };
 }
 
 function recordedVersionFields(
   input: DatastoreSyncInput,
 ): Pick<
   DatastoreSyncData,
-  "recordedVersionsPublished" | "recordedVersionsLeft"
+  "recordedVersionsPublished" | "recordedVersionsDropped"
 > {
   const recorded = input.recordedVersions;
-  if (recorded === undefined || recorded.published + recorded.left === 0) {
+  if (recorded === undefined || recorded.published + recorded.dropped === 0) {
     return {};
   }
   return {
     recordedVersionsPublished: recorded.published,
-    recordedVersionsLeft: recorded.left,
+    recordedVersionsDropped: recorded.dropped,
   };
 }
 
