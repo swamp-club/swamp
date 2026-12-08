@@ -70,21 +70,72 @@ export function guardV2Pushes(provider: DatastoreProvider): DatastoreProvider {
   });
 }
 
+/**
+ * the methods that write the remote: each re-reads the marker first. The rest
+ * read the remote or touch only the local cache (pullChanged, hydrateFile,
+ * fetchContent, pullForeignCatalogs, fetchForeignContent, previewPush,
+ * readRemoteIndex, localSyncState, readControlPlane, markDirty, clearDirty)
+ */
+const REMOTE_WRITES: ReadonlySet<string> = new Set([
+  "pushChanged",
+  "preparePush",
+  "commitPush",
+  "exportCatalog",
+  "repairNamespaceContamination",
+  "repairUnpushedFiles",
+  "migrateMonolithToShards",
+]);
+
+const CONTROL_PLANE_WRITES: ReadonlySet<string> = new Set([
+  "put",
+  "putIfAbsent",
+  "delete",
+]);
+
 function guardService(
   service: DatastoreSyncService,
   readMarker: () => Promise<Uint8Array | null | "unreadable">,
 ): DatastoreSyncService {
-  const pushChanged = async (
-    ...args: Parameters<DatastoreSyncService["pushChanged"]>
-  ) => {
-    refuseMovedOrMigrating(await readMarker());
-    return await service.pushChanged(...args);
-  };
-  return new Proxy(service, {
-    get(target, property) {
-      if (property === "pushChanged") return pushChanged;
-      const value = Reflect.get(target, property, target);
-      return typeof value === "function" ? value.bind(target) : value;
+  return guardMethods(
+    service,
+    REMOTE_WRITES,
+    readMarker,
+    (property, value) =>
+      property === "controlPlaneStore"
+        ? (...args: unknown[]) =>
+          guardMethods(
+            value(...args) as object,
+            CONTROL_PLANE_WRITES,
+            readMarker,
+          )
+        : undefined,
+  );
+}
+
+/** `writes` re-read the marker before they run; every other member reaches `target` */
+function guardMethods<T extends object>(
+  target: T,
+  writes: ReadonlySet<string>,
+  readMarker: () => Promise<Uint8Array | null | "unreadable">,
+  override?: (
+    property: string,
+    value: (...args: unknown[]) => unknown,
+  ) => ((...args: unknown[]) => unknown) | undefined,
+): T {
+  if (typeof target !== "object" || target === null) return target;
+  return new Proxy(target, {
+    get(inner, property) {
+      const value = Reflect.get(inner, property, inner);
+      if (typeof value !== "function") return value;
+      const bound = value.bind(inner) as (...args: unknown[]) => unknown;
+      if (typeof property !== "string") return bound;
+      const replaced = override?.(property, bound);
+      if (replaced !== undefined) return replaced;
+      if (!writes.has(property)) return bound;
+      return async (...args: unknown[]) => {
+        refuseMovedOrMigrating(await readMarker());
+        return await bound(...args);
+      };
     },
   });
 }

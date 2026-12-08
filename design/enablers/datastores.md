@@ -7191,15 +7191,37 @@ refuses the switch and leaves v2 the source of truth.
 | A v2 serve running when the freeze starts | Its heartbeat is fresh, so the freeze refuses. |
 | A v2 serve started during the freeze | A guard-bearing serve refuses to start. An old one is seen at the next check, which refuses. Its GC, startup push, API and control-plane writes in between are caught by the late-write check. |
 | A hand-written object or control-plane key | The late-write check refuses the switch. |
+| Any guarded write whose marker read fails (a timeout, credentials scoped to a namespace) | The re-read passes, as the format guard's own read does, so the write is **caught at finish by the late-write check (S5)**. |
 
 **Pushes re-read the marker.** The format guard runs once per process and
 caches its answer, so it can't stop a run that passed it before the freeze
 began. Core therefore wraps every provider a datastore type creates
 (`guardV2Pushes`, set at startup through `setProviderDecorator`). Each
-`pushChanged` first reads `_control/datastore-format` afresh, and refuses a
-`migrating` marker, a `movedTo`, or a format this swamp can't read, before the
-extension writes anything. A marker that can't be read passes, as the format
-guard's own read does; the late-write check is the backstop.
+sync-service method that writes the remote first reads
+`_control/datastore-format` afresh, and refuses a `migrating` marker, a
+`movedTo`, or a format this swamp can't read, before the extension writes
+anything:
+- `pushChanged`, `preparePush`, `commitPush`, `exportCatalog`,
+  `repairNamespaceContamination`, `repairUnpushedFiles`,
+  `migrateMonolithToShards`;
+- and the `put`, `putIfAbsent` and `delete` of its `controlPlaneStore()`.
+
+The rest read the remote or touch only the local cache. Where the re-read sits:
+- the coordinator's flush and a per-model publish push under the lock they
+  hold, so the read is after it;
+- a two-phase push reads before `preparePush` (which runs before any lock) and
+  again at `commitPush`, under the global lock, so a run that waited out a
+  migration refuses its index commit;
+- an upload or delete `preparePush` made in the race with a freeze starting is
+  caught by the late-write check.
+
+The provider's own `datastoreControlPlaneStore()` is not wrapped: the freeze
+writes and restores its marker through it, and the freeze requires it.
+
+The cost is one control-plane GET per write call. Against a local S3 emulator
+it took 2.7 ms at the median (3.2 ms at p95), beside 42 ms (87 ms) for a
+one-file push. A push with nothing to write, which never reached the remote
+before, now makes that one GET.
 
 **After a crash.** The marker stays, failing closed: every guard-bearing client
 refuses the datastore. `swamp datastore migrate-v3 revert` clears it. By hand,

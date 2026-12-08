@@ -101,3 +101,81 @@ Deno.test("guardV2Pushes: the same service is wrapped once, so a check that a pr
     provider.createSyncService!("/repo", "/cache"),
   );
 });
+
+Deno.test("guardV2Pushes: every sync-service method that writes the remote re-reads the marker, reads and the control plane's reads do not, and a method the extension lacks stays absent (swamp-club#5506)", async () => {
+  const calls: string[] = [];
+  const method = (name: string) => () => {
+    calls.push(name);
+    return Promise.resolve(undefined);
+  };
+  const writes = [
+    "pushChanged",
+    "preparePush",
+    "commitPush",
+    "exportCatalog",
+    "repairNamespaceContamination",
+    "repairUnpushedFiles",
+    "migrateMonolithToShards",
+  ];
+  const reads = [
+    "pullChanged",
+    "previewPush",
+    "readRemoteIndex",
+    "fetchContent",
+  ];
+  const service: Record<string, unknown> = {};
+  for (const name of [...writes, ...reads]) service[name] = method(name);
+  service.controlPlaneStore = () => ({
+    get: method("cp.get"),
+    list: method("cp.list"),
+    put: method("cp.put"),
+    putIfAbsent: method("cp.putIfAbsent"),
+    delete: method("cp.delete"),
+  });
+  const provider = guardV2Pushes({
+    createLock: () => {
+      throw new Error("unused");
+    },
+    createSyncService: () => service,
+    datastoreControlPlaneStore: () => ({
+      get: () => Promise.resolve(bytes({ format: 2, movedTo: "s3://new" })),
+    }),
+  } as unknown as DatastoreProvider);
+  const sync = provider.createSyncService!(
+    "/repo",
+    "/cache",
+  ) as unknown as Record<
+    string,
+    (...args: unknown[]) => Promise<unknown>
+  >;
+  for (const name of writes) {
+    await assertRejects(
+      () => sync[name](),
+      DatastoreMovedOrMigratingError,
+      undefined,
+      name,
+    );
+  }
+  for (const name of reads) await sync[name]();
+  const plane = (sync.controlPlaneStore as unknown as () => Record<
+    string,
+    (...args: unknown[]) => Promise<unknown>
+  >)();
+  await plane.get("k");
+  await plane.list("p");
+  for (const name of ["put", "putIfAbsent", "delete"]) {
+    await assertRejects(
+      () => plane[name]("k", new Uint8Array()),
+      DatastoreMovedOrMigratingError,
+    );
+  }
+  assertEquals(calls, [...reads, "cp.get", "cp.list"]);
+  assertEquals(
+    (provider.createSyncService!("/repo", "/cache") as unknown as Record<
+      string,
+      unknown
+    >)
+      .hydrateFile,
+    undefined,
+  );
+});

@@ -27,7 +27,11 @@ import {
 } from "../src/infrastructure/persistence/datastore_sync_coordinator.ts";
 import { FileLock } from "../src/infrastructure/persistence/file_lock.ts";
 import { guardV2Pushes } from "../src/infrastructure/persistence/v2_push_format_guard.ts";
-import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
+import {
+  getSwampLogger,
+  initializeLogging,
+} from "../src/infrastructure/logging/logger.ts";
+import { flushTwoPhasePush } from "../src/cli/repo_context.ts";
 
 await initializeLogging({});
 
@@ -119,6 +123,84 @@ Deno.test({
       );
     } finally {
       await flushDatastoreSyncNamed(key).catch(() => {});
+      await Deno.remove(root, { recursive: true }).catch(() => {});
+    }
+  },
+});
+
+Deno.test({
+  name:
+    "bucket freeze: a two-phase push that prepared before the freeze, then waited on the global lock through it, refuses its commit under the lock once the datastore has moved (swamp-club#5506)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const root = await Deno.makeTempDir({ prefix: "swamp-freeze-two-phase-" });
+    const { raw: base, store } = bucket(root);
+    let prepared = 0;
+    let committed = 0;
+    let openGate: () => void = () => {};
+    const gate = new Promise<void>((resolve) => openGate = resolve);
+    let preparing: () => void = () => {};
+    const inPrepare = new Promise<void>((resolve) => preparing = resolve);
+    const service = {
+      pullChanged: () => Promise.resolve(0),
+      pushChanged: () => Promise.resolve(0),
+      preparePush: async () => {
+        preparing();
+        await gate;
+        prepared++;
+        return { entries: [] };
+      },
+      commitPush: () => {
+        committed++;
+        return Promise.resolve(1);
+      },
+    };
+    const raw = new Proxy(base, {
+      get: (target, property) =>
+        property === "createSyncService"
+          ? () => service
+          : Reflect.get(target, property, target),
+    }) as DatastoreProvider;
+    const provider = guardV2Pushes(raw);
+    try {
+      const pushing = flushTwoPhasePush(
+        provider,
+        provider.createSyncService!(root, root),
+        {
+          type: "@swamp/s3-datastore",
+          config: {},
+          datastorePath: root,
+          cachePath: root,
+        } as never,
+        undefined,
+        [],
+        undefined,
+        undefined,
+        getSwampLogger(["test"]),
+        () => {},
+      );
+      // its marker check passed before the freeze existed
+      await inPrepare;
+      const freeze = await holdBucketFreeze({
+        provider: raw,
+        datastorePath: root,
+        markerStore: store,
+        heartbeatStores: [store],
+        modelLockKeys: [],
+        datastoreType: "@swamp/s3-datastore",
+        extension: { version: "2026.10.16.5" },
+        writtenBy: "test",
+        host: "h",
+        scanProcesses: () => Promise.resolve([]),
+      });
+      openGate();
+      await freeze.release({ marker: "moved", movedTo: "s3://new/prefix" });
+      await assertRejects(() => pushing);
+      assertEquals(prepared, 1);
+      assertEquals(committed, 0);
+    } finally {
+      openGate();
       await Deno.remove(root, { recursive: true }).catch(() => {});
     }
   },

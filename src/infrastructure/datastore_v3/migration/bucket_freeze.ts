@@ -65,7 +65,11 @@ export interface BucketFreezeDeps {
   readonly provider: DatastoreProvider;
   readonly datastorePath: string;
   readonly namespace?: string;
-  /** the datastore-wide `_control/` store the format marker lives in */
+  /**
+   * the datastore-wide `_control/` store the format marker lives in: the
+   * provider's own `datastoreControlPlaneStore()`, which core's push guard
+   * leaves unwrapped so the freeze can write and restore its marker
+   */
   readonly markerStore: FreezeControlPlane;
   /** every control-plane store a v2 serve's heartbeats may be in */
   readonly heartbeatStores: readonly FreezeControlPlane[];
