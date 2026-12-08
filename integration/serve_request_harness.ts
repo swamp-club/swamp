@@ -295,6 +295,7 @@ export async function sendRequest(
       collectives?: readonly string[];
       groups?: readonly string[];
     };
+    timeoutMs?: number;
   } = {},
 ): Promise<Frame[]> {
   const sent: string[] = [];
@@ -337,6 +338,7 @@ export async function sendRequest(
       !active.has(request.id) &&
       (!awaitRuns || (ctx.activeRunRegistry?.size ?? 0) === 0),
     `request ${request.type} ${request.id} finished`,
+    options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs },
   );
   return sent
     .map((raw) => JSON.parse(raw) as Frame)
