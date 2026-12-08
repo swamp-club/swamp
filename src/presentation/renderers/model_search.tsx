@@ -48,6 +48,12 @@ import {
 import type { OutputMode } from "../output/output.ts";
 import { UserError } from "../../domain/errors.ts";
 import { escapeControlCharacters as esc } from "../../domain/control_characters.ts";
+import {
+  CrossWorkspaceRow,
+  type CrossWorkspaceRowOptions,
+  crossWorkspaceRowOptions,
+  UNTRUSTED_LEGEND,
+} from "./cross_workspace_row.tsx";
 import { carryModelWording } from "../../domain/behavior_wording.ts";
 import {
   parseBehaviorQuery,
@@ -537,26 +543,18 @@ function formatTags(tags: Readonly<Record<string, string>>): string {
   );
 }
 
-export const UNTRUSTED_MARKER = "untrusted";
-
 export function renderCrossWorkspaceResultLine(
   item: CrossWorkspaceBehaviorResult,
-  workspaceWidth: number,
-  trustColumn = false,
+  options: CrossWorkspaceRowOptions = {},
 ): React.ReactElement {
-  // the picker truncates rows at the end, so the marker sits before the name
-  const markerCell = !item.trusted
-    ? <Text color="yellow">{`${UNTRUSTED_MARKER} `}</Text>
-    : trustColumn
-    ? " ".repeat(UNTRUSTED_MARKER.length + 1)
-    : null;
   return (
-    <Text>
-      <Text dimColor>{esc(item.workspace.name).padEnd(workspaceWidth)}</Text>
-      {" "}
-      {markerCell}
-      {esc(item.name)} <Text dimColor>({esc(item.type)})</Text>
-    </Text>
+    <CrossWorkspaceRow
+      name={item.name}
+      detail={item.type}
+      workspace={item.workspace.name}
+      trusted={item.trusted}
+      {...options}
+    />
   );
 }
 
@@ -686,10 +684,6 @@ class InkCrossWorkspaceSearchRenderer implements CrossWorkspaceSearchRenderer {
       workspace_skipped: () => {},
       completed: async (e) => {
         const labels = modelSearchPickerLabels(this.surface);
-        const workspaceWidth = e.data.results.reduce(
-          (width, r) => Math.max(width, esc(r.workspace.name).length),
-          0,
-        );
         // picker mode sends an empty query, so the workspace: filter drops
         // nothing and only an empty registry gets here
         if (e.data.scanned.length === 0 && e.data.skipped.length === 0) {
@@ -708,7 +702,7 @@ class InkCrossWorkspaceSearchRenderer implements CrossWorkspaceSearchRenderer {
           }
           return;
         }
-        const trustColumn = e.data.results.some((r) => !r.trusted);
+        const rowOptions = crossWorkspaceRowOptions(e.data.results);
         const result = await renderInteractivePicker<
           CrossWorkspaceBehaviorResult,
           undefined
@@ -716,8 +710,7 @@ class InkCrossWorkspaceSearchRenderer implements CrossWorkspaceSearchRenderer {
           [...e.data.results],
           this.pickerQuery ?? e.data.query,
           crossWorkspacePickerLabel,
-          (item) =>
-            renderCrossWorkspaceResultLine(item, workspaceWidth, trustColumn),
+          (item) => renderCrossWorkspaceResultLine(item, rowOptions),
           (item, _detail, width) =>
             renderCrossWorkspacePreview(item, this.builtInTypeDetail, width),
           (item) =>
@@ -727,6 +720,7 @@ class InkCrossWorkspaceSearchRenderer implements CrossWorkspaceSearchRenderer {
             previewKeyFn: crossWorkspaceResultKey,
             commandName: labels.commandName,
             match: matchCrossWorkspacePickerItems,
+            legend: rowOptions.trustColumn ? UNTRUSTED_LEGEND : undefined,
           },
         );
         if (result) this._selected = result.item;

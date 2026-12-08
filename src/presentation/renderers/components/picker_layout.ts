@@ -39,9 +39,7 @@ const MIN_RESULTS_HEIGHT = 3;
 
 const MIN_PREVIEW_HEIGHT = 3;
 
-const RESULTS_WIDTH_FRACTION = 0.4;
-
-const MAX_RESULTS_WIDTH = 50;
+const RESULTS_WIDTH_FRACTION = 0.45;
 
 const MIN_RESULTS_WIDTH = 20;
 
@@ -59,12 +57,9 @@ export function computePickerLayout(
 ): PickerLayout {
   if (width >= 90 && height >= 16) {
     const innerWidth = width - SPLIT_BORDER_COLS;
-    const resultsWidth = Math.min(
-      MAX_RESULTS_WIDTH,
-      Math.max(
-        MIN_RESULTS_WIDTH,
-        Math.floor(innerWidth * RESULTS_WIDTH_FRACTION),
-      ),
+    const resultsWidth = Math.max(
+      MIN_RESULTS_WIDTH,
+      Math.floor(innerWidth * RESULTS_WIDTH_FRACTION),
     );
     const previewWidth = innerWidth - resultsWidth;
 

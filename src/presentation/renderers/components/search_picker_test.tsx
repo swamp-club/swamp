@@ -149,6 +149,46 @@ function renderPicker(
   );
 }
 
+Deno.test({
+  name: "SearchPicker: shows a legend in the help bar only when given one",
+  ...inkTestOptions,
+  fn: async () => {
+    const props = {
+      items: ["alpha"],
+      initialQuery: "",
+      selector: (item: string) => item,
+      renderResultLine: (item: string) => <Text>{item}</Text>,
+      renderPreview: (item: string) => <Text>{item}</Text>,
+      renderScrollback: (item: string) => item,
+      itemLabel: "items",
+      onSelect: () => {},
+      onCancel: () => {},
+    };
+    const withLegend = render(
+      <SearchPicker<string> {...props} legend="! untrusted workspace" />,
+    );
+    const without = render(<SearchPicker<string> {...props} />);
+    try {
+      await waitFor(
+        () => (withLegend.lastFrame() ?? "").includes("Esc cancel"),
+        "the picker to draw its help bar",
+      );
+      await waitFor(
+        () => (without.lastFrame() ?? "").includes("Esc cancel"),
+        "the plain picker to draw its help bar",
+      );
+      assertStringIncludes(
+        withLegend.lastFrame() ?? "",
+        "! untrusted workspace  ↑/↓ navigate",
+      );
+      assertEquals((without.lastFrame() ?? "").includes("untrusted"), false);
+    } finally {
+      withLegend.unmount();
+      without.unmount();
+    }
+  },
+});
+
 async function enter(
   picker: ReturnType<typeof renderPicker>,
   selected: string[],

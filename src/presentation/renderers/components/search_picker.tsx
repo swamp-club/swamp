@@ -69,6 +69,7 @@ export interface SearchPickerProps<T, D = T> {
   emptyHint?: (query: string) => React.ReactElement | undefined;
   actions?: ActionDef[];
   initialIndex?: number;
+  legend?: string;
   onSelect: (item: T, scrollback: string, action?: string) => void;
   onCancel: () => void;
 }
@@ -92,6 +93,7 @@ export function SearchPicker<T, D = T>(
     emptyHint,
     actions,
     initialIndex,
+    legend,
     onSelect,
     onCancel,
   } = props;
@@ -301,7 +303,9 @@ export function SearchPicker<T, D = T>(
     )
     : null;
 
-  const helpContent = <HelpBar hasPreview={hasPreview} actions={actions} />;
+  const helpContent = (
+    <HelpBar hasPreview={hasPreview} actions={actions} legend={legend} />
+  );
 
   if (layout.tier === "bordered-split") {
     return (
@@ -441,6 +445,7 @@ export async function renderInteractivePicker<T, D = T>(
     actions?: ActionDef[];
     initialIndex?: number;
     match?: (items: T[], query: string) => PickerMatch<T>;
+    legend?: string;
   },
 ): Promise<PickerResult<T> | undefined> {
   let pendingScrollback: string | undefined;
@@ -471,6 +476,7 @@ export async function renderInteractivePicker<T, D = T>(
         emptyHint={options?.emptyHint}
         actions={options?.actions}
         initialIndex={options?.initialIndex}
+        legend={options?.legend}
         onSelect={(item, scrollback, action) => {
           // Only print scrollback for default select (Enter), not action keys
           if (!action) {

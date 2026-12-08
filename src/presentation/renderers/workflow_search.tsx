@@ -59,10 +59,13 @@ import type {
 import type { UnsearchedWorkflowFolder } from "../../domain/workflows/workspace_workflow_source.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
 import { dim, yellow } from "@std/fmt/colors";
+import { crossWorkspaceSearchFooter } from "./model_search.tsx";
 import {
-  crossWorkspaceSearchFooter,
-  UNTRUSTED_MARKER,
-} from "./model_search.tsx";
+  CrossWorkspaceRow,
+  type CrossWorkspaceRowOptions,
+  crossWorkspaceRowOptions,
+  UNTRUSTED_LEGEND,
+} from "./cross_workspace_row.tsx";
 
 export interface WorkflowPreviewDetail {
   yaml: string;
@@ -460,22 +463,16 @@ function countsText(item: CrossWorkspaceWorkflowResult): string {
 
 export function renderCrossWorkspaceWorkflowResultLine(
   item: CrossWorkspaceWorkflowResult,
-  workspaceWidth: number,
-  trustColumn = false,
+  options: CrossWorkspaceRowOptions = {},
 ): React.ReactElement {
-  // the picker truncates rows at the end, so the marker sits before the name
-  const markerCell = !item.trusted
-    ? <Text color="yellow">{`${UNTRUSTED_MARKER} `}</Text>
-    : trustColumn
-    ? " ".repeat(UNTRUSTED_MARKER.length + 1)
-    : null;
   return (
-    <Text>
-      <Text dimColor>{esc(item.workspace.name).padEnd(workspaceWidth)}</Text>
-      {" "}
-      {markerCell}
-      {esc(item.name)} <Text dimColor>({countsText(item)})</Text>
-    </Text>
+    <CrossWorkspaceRow
+      name={item.name}
+      detail={countsText(item)}
+      workspace={item.workspace.name}
+      trusted={item.trusted}
+      {...options}
+    />
   );
 }
 
@@ -575,10 +572,6 @@ class InkCrossWorkspaceWorkflowSearchRenderer
       workspace_scanned: () => {},
       workspace_skipped: () => {},
       completed: async (e) => {
-        const workspaceWidth = e.data.results.reduce(
-          (width, r) => Math.max(width, esc(r.workspace.name).length),
-          0,
-        );
         // picker mode sends an empty query, so the workspace: filter drops
         // nothing and only an empty registry gets here
         if (e.data.scanned.length === 0 && e.data.skipped.length === 0) {
@@ -600,7 +593,7 @@ class InkCrossWorkspaceWorkflowSearchRenderer
           }
           return;
         }
-        const trustColumn = e.data.results.some((r) => !r.trusted);
+        const rowOptions = crossWorkspaceRowOptions(e.data.results);
         const result = await renderInteractivePicker<
           CrossWorkspaceWorkflowResult,
           undefined
@@ -608,12 +601,7 @@ class InkCrossWorkspaceWorkflowSearchRenderer
           [...e.data.results],
           this.pickerQuery ?? e.data.query,
           crossWorkspacePickerLabel,
-          (item) =>
-            renderCrossWorkspaceWorkflowResultLine(
-              item,
-              workspaceWidth,
-              trustColumn,
-            ),
+          (item) => renderCrossWorkspaceWorkflowResultLine(item, rowOptions),
           (item, _detail, width) =>
             renderCrossWorkspaceWorkflowPreview(item, width),
           (item) => renderCrossWorkspaceWorkflowScrollback(item),
@@ -622,6 +610,7 @@ class InkCrossWorkspaceWorkflowSearchRenderer
             previewKeyFn: crossWorkspaceResultKey,
             commandName: "workflow search",
             match: matchCrossWorkspaceWorkflowPickerItems,
+            legend: rowOptions.trustColumn ? UNTRUSTED_LEGEND : undefined,
           },
         );
         if (result) this._selected = result.item;
