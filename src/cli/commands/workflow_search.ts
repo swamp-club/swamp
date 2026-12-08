@@ -157,7 +157,7 @@ export async function workflowSearchAction(
     const renderer = createWorkflowSearchRenderer(
       searchOutputMode(ctx).mode,
       undefined,
-      { interactive: false },
+      { interactive: false, remote: true },
     );
     await renderer.handlers().completed({
       kind: "completed",

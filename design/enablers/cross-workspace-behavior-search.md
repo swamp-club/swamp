@@ -320,8 +320,13 @@ closes, or before a plain list.
 
 `SearchScopeWarning` (`src/domain/workspace/search_scope_warnings.ts`) is a
 value object with no wording. The CLI words each code with `--workspace` as the
-remedy, and `/mcp` with its `workspace` argument. `named_workspace_skipped`
-never fires for `--all-workspaces`, whose skips the footer already lists.
+remedy, except over `--server`, which refuses that flag; `/mcp` names the other
+workspace's own endpoint, since its `workspace` argument answers only for the
+endpoint's workspace. `named_workspace_skipped` never fires for
+`--all-workspaces`, and log output leaves it to the skip list, which gives the
+reason in plain words. A serve reply's warnings are read entry by entry: a code
+this build does not know, or a malformed entry, is dropped rather than failing
+the reply.
 
 Current-repo search warns too. On the CLI it reads registered names, so it can
 call a name unknown and suggest one. Serve passes no registry: its warnings

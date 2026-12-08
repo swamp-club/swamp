@@ -24,7 +24,10 @@ import {
   sanitizeErrorForClient,
 } from "../handlers/shared.ts";
 import { MAX_HTTP_ACTION_BODY_BYTES } from "../protocol.ts";
-import type { SearchScopeWarning } from "../../domain/workspace/search_scope_warnings.ts";
+import {
+  readSearchScopeWarnings,
+  type SearchScopeWarning,
+} from "../../domain/workspace/search_scope_warnings.ts";
 
 export type ServeReply =
   | { readonly ok: true; readonly payload: unknown }
@@ -237,7 +240,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
         return ok({
           results: payload.data?.results ?? [],
           total: payload.total ?? 0,
-          warnings: scopeWarningsOf(reply.payload),
+          warnings: scopeWarningsOf(reply.payload, deps),
         });
       }),
   },
@@ -710,7 +713,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
         const results = listOf(reply.payload, "results");
         return ok({
           ...paged(results, args),
-          warnings: scopeWarningsOf(reply.payload),
+          warnings: scopeWarningsOf(reply.payload, deps),
         });
       }),
   },
@@ -1166,43 +1169,49 @@ export function cutContent(
   return { content: kept, truncated: true, contentLength: bytes.length };
 }
 
-// worded for MCP, whose remedy is the workspace argument, not a CLI flag
-function mcpScopeWarningText(warning: SearchScopeWarning): string {
+// worded for MCP: another workspace answers at its own endpoint, not through a flag
+function mcpScopeWarningText(
+  warning: SearchScopeWarning,
+  deps: McpToolDeps,
+): string {
   switch (warning.code) {
     case "contradictory_workspace_filters":
       return `${
         warning.workspaces.map((w) => `workspace:${w}`).join(" and ")
-      } can never all hold, so nothing matches: a result is in one workspace`;
+      } can't all match: a result belongs to one workspace. Keep one`;
     case "unknown_workspace":
       return `No workspace is named "${warning.workspace}"`;
-    case "workspace_not_searched":
-      return `workspace:${warning.workspace} only filters the workspace this search answered for${
+    case "workspace_not_searched": {
+      const there = deps.hostAddress === undefined
+        ? "that workspace's own address"
+        : `${deps.hostAddress}/w/${warning.workspace}/mcp`;
+      return `workspace:${warning.workspace} only filters the workspace this endpoint answers for${
         warning.currentWorkspace !== undefined
           ? `, "${warning.currentWorkspace}"`
           : ""
-      }; pass the workspace argument "${warning.workspace}" to search that workspace`;
+      }; connect to ${there} to search that workspace`;
+    }
     case "named_workspace_skipped":
       return `Workspace "${warning.workspace}" was not searched (${warning.reason})`;
     case "foreign_filter":
-      return `${warning.prefix} filters ${warning.understoodBy} search only, so "${warning.term}" was matched as text`;
+      return `${warning.prefix} filters ${warning.understoodBy} search only, so "${warning.term}" was matched as text; try ${
+        warning.understoodBy === "workflow"
+          ? "workflow_search"
+          : "behavior_search"
+      }`;
   }
 }
 
-const SCOPE_WARNING_CODES = new Set<string>([
-  "contradictory_workspace_filters",
-  "unknown_workspace",
-  "workspace_not_searched",
-  "named_workspace_skipped",
-  "foreign_filter",
-]);
-
-// an older serve sends none; an unknown code is dropped rather than worded wrongly
-function scopeWarningsOf(payload: unknown): Record<string, unknown>[] {
-  return listOf(payload, "warnings").flatMap((w) =>
-    isRecord(w) && typeof w.code === "string" && SCOPE_WARNING_CODES.has(w.code)
-      ? [{ ...w, message: mcpScopeWarningText(w as SearchScopeWarning) }]
-      : []
-  );
+// an older serve sends none; an unknown code or a malformed entry is dropped
+function scopeWarningsOf(
+  payload: unknown,
+  deps: McpToolDeps,
+): Record<string, unknown>[] {
+  const data = isRecord(payload) && isRecord(payload.data)
+    ? payload.data
+    : payload;
+  return readSearchScopeWarnings(isRecord(data) ? data.warnings : undefined)
+    .map((w) => ({ ...w, message: mcpScopeWarningText(w, deps) }));
 }
 
 function paged(

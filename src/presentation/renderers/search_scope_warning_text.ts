@@ -18,55 +18,85 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { yellow } from "@std/fmt/colors";
-import type { SearchScopeWarning } from "../../domain/workspace/search_scope_warnings.ts";
-import { writeOutput } from "../../infrastructure/logging/logger.ts";
 import { escapeControlCharacters as esc } from "../../domain/control_characters.ts";
+import {
+  readSearchScopeWarnings,
+  type SearchScopeWarning,
+} from "../../domain/workspace/search_scope_warnings.ts";
+import { writeOutput } from "../../infrastructure/logging/logger.ts";
 
-/** worded for the CLI, whose remedy is the --workspace flag */
-export function searchScopeWarningText(warning: SearchScopeWarning): string {
+/** where the search ran: over `--server`, `--workspace` is refused, so it is no remedy */
+export type SearchPlace = "local" | "server";
+
+/** worded for the CLI */
+export function searchScopeWarningText(
+  warning: SearchScopeWarning,
+  place: SearchPlace = "local",
+): string {
   switch (warning.code) {
     case "contradictory_workspace_filters":
       return `${
         warning.workspaces.map((w) => `workspace:${w}`).join(" and ")
-      } can never all hold, so nothing matches: a result is in one workspace`;
+      } can't all match: a result belongs to one workspace. Keep one${
+        place === "local"
+          ? `, or use ${
+            warning.workspaces.map((w) => `--workspace ${w}`).join(" ")
+          }`
+          : ""
+      }`;
     case "unknown_workspace":
       return warning.suggestion !== undefined
         ? `No registered workspace is named "${warning.workspace}"; did you mean "${warning.suggestion}"?`
         : `No registered workspace is named "${warning.workspace}"; run 'swamp workspace list' to see them`;
-    case "workspace_not_searched":
+    case "workspace_not_searched": {
       if (warning.scope === "workspaces") {
         return `workspace:${warning.workspace} names a workspace this search left out; add --workspace ${warning.workspace}`;
       }
-      return warning.currentWorkspace !== undefined
-        ? `workspace:${warning.workspace} only filters this repo, registered as "${warning.currentWorkspace}"; use --workspace ${warning.workspace} to search that workspace`
-        : `workspace:${warning.workspace} only filters this repo, which is not a registered workspace; use --workspace ${warning.workspace} to search that workspace`;
+      const repo = place === "server" ? "the server's repo" : "this repo";
+      const registered = warning.currentWorkspace !== undefined
+        ? `${repo}, registered as "${warning.currentWorkspace}"`
+        : `${repo}, which is not a registered workspace`;
+      return place === "server"
+        ? `workspace:${warning.workspace} only filters ${registered}`
+        : `workspace:${warning.workspace} only filters ${registered}; use --workspace ${warning.workspace} to search that workspace`;
+    }
     case "named_workspace_skipped":
       return `Workspace "${warning.workspace}" was named but not searched (${warning.reason})`;
-    case "foreign_filter":
-      return `${warning.prefix} filters ${warning.understoodBy} search only, so "${warning.term}" was matched as text`;
+    case "foreign_filter": {
+      const command = warning.understoodBy === "workflow"
+        ? "swamp workflow search"
+        : "swamp behavior search";
+      return `${warning.prefix} filters ${warning.understoodBy} search only, so "${warning.term}" was matched as text; try '${command}'`;
+    }
   }
 }
 
-/** absent from an older serve's reply, which reads as no warnings */
+/** a serve reply's entries are read, not trusted: unknown or malformed ones are dropped */
 export function searchScopeWarningsJson(
-  warnings: readonly SearchScopeWarning[] | undefined,
+  warnings: unknown,
+  place: SearchPlace = "local",
 ): Record<string, unknown>[] {
-  return (warnings ?? []).map((w) => ({
+  return readSearchScopeWarnings(warnings).map((w) => ({
     ...w,
-    message: searchScopeWarningText(w),
+    message: searchScopeWarningText(w, place),
   }));
 }
 
+// a named skip is left out: the footer already lists it with its plain reason
 export function searchScopeWarningLines(
-  warnings: readonly SearchScopeWarning[] | undefined,
+  warnings: unknown,
+  place: SearchPlace = "local",
 ): string[] {
-  return (warnings ?? []).map((w) =>
-    yellow(`Warning: ${esc(searchScopeWarningText(w))}`)
-  );
+  return readSearchScopeWarnings(warnings)
+    .filter((w) => w.code !== "named_workspace_skipped")
+    .map((w) => yellow(`Warning: ${esc(searchScopeWarningText(w, place))}`));
 }
 
 export function writeSearchScopeWarnings(
-  warnings: readonly SearchScopeWarning[] | undefined,
+  warnings: unknown,
+  place: SearchPlace = "local",
 ): void {
-  for (const line of searchScopeWarningLines(warnings)) writeOutput(line);
+  for (const line of searchScopeWarningLines(warnings, place)) {
+    writeOutput(line);
+  }
 }

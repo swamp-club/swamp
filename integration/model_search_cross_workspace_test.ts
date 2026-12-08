@@ -140,6 +140,7 @@ Deno.test("behavior search --all-workspaces: with no registry, JSON is an empty 
       results: [],
       scanned: [],
       skipped: [],
+      warnings: [],
     });
   });
 });

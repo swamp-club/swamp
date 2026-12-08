@@ -1972,6 +1972,8 @@ export const ModelSearchReplySchema = dataOf(
       tags: textMap.optional(),
       workspace: z.string().optional(),
     })),
+    // each entry is read on its own, so a newer serve's code never fails the reply
+    warnings: z.array(z.unknown()).optional(),
   })),
 );
 
@@ -2428,6 +2430,8 @@ export const WorkflowSearchReplySchema = dataOf(
       dynamicReferences: z.boolean().optional(),
       workspace: z.string().optional(),
     })),
+    // each entry is read on its own, so a newer serve's code never fails the reply
+    warnings: z.array(z.unknown()).optional(),
   })),
 );
 

@@ -76,6 +76,7 @@ import {
   UNTRUSTED_LEGEND,
 } from "./cross_workspace_row.tsx";
 import {
+  type SearchPlace,
   searchScopeWarningsJson,
   writeSearchScopeWarnings,
 } from "./search_scope_warning_text.ts";
@@ -143,6 +144,8 @@ function formatTags(tags: Readonly<Record<string, string>> | undefined) {
 class JsonWorkflowSearchRenderer implements WorkflowSearchRenderer {
   private _selected: WorkflowSearchItem | undefined;
 
+  constructor(private readonly place: SearchPlace = "local") {}
+
   selectedItem(): WorkflowSearchItem | undefined {
     return this._selected;
   }
@@ -159,7 +162,7 @@ class JsonWorkflowSearchRenderer implements WorkflowSearchRenderer {
         const output = {
           query: e.data.query,
           results: filtered,
-          warnings: searchScopeWarningsJson(e.data.warnings),
+          warnings: searchScopeWarningsJson(e.data.warnings, this.place),
         };
         console.log(JSON.stringify(output, null, 2));
       },
@@ -232,7 +235,9 @@ export function createWorkflowSearchRenderer(
 ): WorkflowSearchRenderer {
   switch (mode) {
     case "json":
-      return new JsonWorkflowSearchRenderer();
+      return new JsonWorkflowSearchRenderer(
+        options.remote ? "server" : "local",
+      );
     case "log":
       if (options.interactive === false) {
         return {
@@ -241,7 +246,11 @@ export function createWorkflowSearchRenderer(
               itemLabel: "workflows",
               items: (e) => filterWorkflows(e.data.results, e.data.query),
               renderEntry: (item) => renderWorkflowScrollback(item, undefined),
-              beforeList: (e) => writeSearchScopeWarnings(e.data.warnings),
+              beforeList: (e) =>
+                writeSearchScopeWarnings(
+                  e.data.warnings,
+                  options.remote ? "server" : "local",
+                ),
               toError: (error) => new UserError(error.message),
             },
           ),

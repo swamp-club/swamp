@@ -30,4 +30,6 @@ export interface SearchRendererOptions {
    * picker, nor does a search whose stdout is not a terminal
    */
   interactive?: boolean;
+  /** the reply came over `--server`, so warnings never advise a local-only flag */
+  remote?: boolean;
 }

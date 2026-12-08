@@ -21,6 +21,7 @@ import { assertEquals } from "@std/assert";
 import {
   BEHAVIOR_SEARCH_FOREIGN_FILTERS,
   namedWorkspaceSkipWarnings,
+  readSearchScopeWarnings,
   type SearchScopeInput,
   searchScopeWarnings,
   WORKFLOW_SEARCH_FOREIGN_FILTERS,
@@ -186,4 +187,27 @@ Deno.test("namedWorkspaceSkipWarnings: warns only for skipped workspaces the use
       reason: "missing",
     }],
   );
+});
+
+Deno.test("readSearchScopeWarnings: keeps well-formed entries and drops unknown codes and missing fields", () => {
+  assertEquals(
+    readSearchScopeWarnings([
+      {
+        code: "foreign_filter",
+        term: "uses:x",
+        prefix: "uses:",
+        understoodBy: "workflow",
+      },
+      { code: "foreign_filter", term: "uses:x" },
+      { code: "something_new" },
+      null,
+    ]),
+    [{
+      code: "foreign_filter",
+      term: "uses:x",
+      prefix: "uses:",
+      understoodBy: "workflow",
+    }],
+  );
+  assertEquals(readSearchScopeWarnings(undefined), []);
 });

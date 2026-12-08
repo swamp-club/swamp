@@ -868,7 +868,7 @@ Deno.test("behavior_search: pages serve's full list itself", async () => {
   });
 });
 
-Deno.test("behavior_search: a warning names the workspace argument, not a CLI flag", async () => {
+Deno.test("behavior_search: a warning names the other workspace's endpoint, not a CLI flag or the refused workspace argument", async () => {
   const deps = depsAnswering({
     ok: true,
     payload: {
@@ -898,7 +898,7 @@ Deno.test("behavior_search: a warning names the workspace argument, not a CLI fl
     scope: "current_repo",
     currentWorkspace: "infra",
     message:
-      'workspace:apps only filters the workspace this search answered for, "infra"; pass the workspace argument "apps" to search that workspace',
+      'workspace:apps only filters the workspace this endpoint answers for, "infra"; connect to that workspace\'s own address to search that workspace',
   }]);
   assertEquals(result.content[0].text.includes("--workspace"), false);
 });
@@ -926,7 +926,7 @@ Deno.test("workflow_search: passes serve's warnings through, worded for MCP", as
   );
   assertEquals(
     (result.structuredContent?.warnings as { message: string }[])[0].message,
-    'type: filters behavior search only, so "type:aws" was matched as text',
+    'type: filters behavior search only, so "type:aws" was matched as text; try behavior_search',
   );
 });
 
@@ -1280,4 +1280,25 @@ Deno.test("behavior_run_logs: a run the token may not read stays hidden, and a r
     }),
   );
   assertStringIncludes(running.content[0].text, "run_running");
+});
+
+Deno.test("behavior_search: on a host, a warning names the other workspace's /mcp endpoint", async () => {
+  const deps = depsAnswering({
+    ok: true,
+    payload: {
+      data: {
+        results: [],
+        warnings: [{
+          code: "workspace_not_searched",
+          workspace: "apps",
+          scope: "current_repo",
+        }],
+      },
+    },
+  }, { workspace: "infra", hostAddress: "https://host.example" });
+  const result = await tool("behavior_search").run({}, CALLER, deps);
+  assertStringIncludes(
+    (result.structuredContent?.warnings as { message: string }[])[0].message,
+    "connect to https://host.example/w/apps/mcp",
+  );
 });

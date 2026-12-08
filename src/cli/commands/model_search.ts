@@ -202,7 +202,7 @@ export async function modelSearchAction(
       searchOutputMode(ctx).mode,
       {},
       surface,
-      { interactive: false },
+      { interactive: false, remote: true },
     );
     await renderer.handlers().completed({
       kind: "completed",

@@ -58,7 +58,65 @@ Deno.test("searchScopeWarningText: contradictory filters name every value", () =
       code: "contradictory_workspace_filters",
       workspaces: ["a", "b"],
     }),
-    "workspace:a and workspace:b can never all hold, so nothing matches: a result is in one workspace",
+    "workspace:a and workspace:b can't all match: a result belongs to one workspace. Keep one, or use --workspace a --workspace b",
+  );
+});
+
+Deno.test("searchScopeWarningText: over --server no remedy names --workspace, which --server refuses", () => {
+  for (
+    const warning of [
+      {
+        code: "workspace_not_searched" as const,
+        workspace: "apps",
+        scope: "current_repo" as const,
+        currentWorkspace: "infra",
+      },
+      {
+        code: "workspace_not_searched" as const,
+        workspace: "apps",
+        scope: "current_repo" as const,
+      },
+      {
+        code: "contradictory_workspace_filters" as const,
+        workspaces: ["a", "b"],
+      },
+    ]
+  ) {
+    const text = searchScopeWarningText(warning, "server");
+    assertEquals(text.includes("--workspace"), false, text);
+  }
+  assertEquals(
+    searchScopeWarningText({
+      code: "workspace_not_searched",
+      workspace: "apps",
+      scope: "current_repo",
+      currentWorkspace: "infra",
+    }, "server"),
+    'workspace:apps only filters the server\'s repo, registered as "infra"',
+  );
+});
+
+Deno.test("searchScopeWarningsJson: an unknown code or a malformed entry from a serve reply is dropped", () => {
+  assertEquals(
+    searchScopeWarningsJson([
+      { code: "from_a_newer_serve", workspace: "x" },
+      { code: "contradictory_workspace_filters" },
+      "not an object",
+      { code: "unknown_workspace", workspace: "zz" },
+    ]).map((w) => w.code),
+    ["unknown_workspace"],
+  );
+  assertEquals(searchScopeWarningsJson({ not: "an array" }), []);
+});
+
+Deno.test("searchScopeWarningLines: a named skip is left to the footer, which gives its plain reason", () => {
+  assertEquals(
+    searchScopeWarningLines([{
+      code: "named_workspace_skipped",
+      workspace: "gone",
+      reason: "missing",
+    }]),
+    [],
   );
 });
 

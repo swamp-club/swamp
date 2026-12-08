@@ -55,6 +55,7 @@ import {
   UNTRUSTED_LEGEND,
 } from "./cross_workspace_row.tsx";
 import {
+  type SearchPlace,
   searchScopeWarningLines,
   searchScopeWarningsJson,
   writeSearchScopeWarnings,
@@ -146,9 +147,14 @@ export function matchModelPickerItems(
 class JsonModelSearchRenderer implements ModelSearchRenderer {
   private _selected: ModelSearchItem | undefined;
   private readonly fetchTypeDetail: ModelTypeDetailFetcher | undefined;
+  private readonly place: SearchPlace;
 
-  constructor(fetchTypeDetail?: ModelTypeDetailFetcher) {
+  constructor(
+    fetchTypeDetail?: ModelTypeDetailFetcher,
+    place: SearchPlace = "local",
+  ) {
     this.fetchTypeDetail = fetchTypeDetail;
+    this.place = place;
   }
 
   selectedItem(): ModelSearchItem | undefined {
@@ -167,7 +173,7 @@ class JsonModelSearchRenderer implements ModelSearchRenderer {
               {
                 query: e.data.query,
                 results: filtered,
-                warnings: searchScopeWarningsJson(e.data.warnings),
+                warnings: searchScopeWarningsJson(e.data.warnings, this.place),
               },
               null,
               2,
@@ -201,7 +207,7 @@ class JsonModelSearchRenderer implements ModelSearchRenderer {
             {
               query: e.data.query,
               results,
-              warnings: searchScopeWarningsJson(e.data.warnings),
+              warnings: searchScopeWarningsJson(e.data.warnings, this.place),
             },
             null,
             2,
@@ -293,14 +299,21 @@ export function createModelSearchRenderer(
 ): ModelSearchRenderer {
   switch (mode) {
     case "json":
-      return new JsonModelSearchRenderer(fetchers.typeDetail);
+      return new JsonModelSearchRenderer(
+        fetchers.typeDetail,
+        options.remote ? "server" : "local",
+      );
     case "log":
       if (options.interactive === false) {
         return createSearchListRenderer<ModelSearchEvent, ModelSearchItem>({
           itemLabel: modelSearchPickerLabels(surface).itemLabel,
           items: (e) => filterModelSearchItems(e.data.results, e.data.query),
           renderEntry: (item) => renderModelScrollback(item, undefined),
-          beforeList: (e) => writeSearchScopeWarnings(e.data.warnings),
+          beforeList: (e) =>
+            writeSearchScopeWarnings(
+              e.data.warnings,
+              options.remote ? "server" : "local",
+            ),
           toError: (error) =>
             carryModelWording(error, new UserError(error.message)),
         });
@@ -548,7 +561,7 @@ function skipReasonText(skip: CrossWorkspaceSkipped): string {
   }
 }
 
-/** what the picker cannot show: workspaces left out and files it could not read */
+/** what the picker cannot show: scope warnings, workspaces left out and files it could not read */
 export function crossWorkspaceSearchFooter(
   data:
     & Pick<CrossWorkspaceSearchData, "scanned" | "skipped">

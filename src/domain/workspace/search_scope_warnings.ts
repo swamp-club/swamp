@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { z } from "zod";
 import { startsWithFilterPrefix } from "../models/query_tokens.ts";
 import { TYPE_PREFIX } from "../models/behavior_query.ts";
 import { USES_PREFIX } from "../workflows/workflow_query.ts";
@@ -76,9 +77,9 @@ export interface SearchScopeInput {
   readonly terms: readonly string[];
   readonly foreignFilters: readonly ForeignFilter[];
   /**
-   * Undefined when unknown, as over serve: then no warning names or suggests a
-   * workspace beyond the current repo's own, so a remote caller learns
-   * nothing about the host's registry.
+   * Undefined when unknown, as over serve: then warnings name only the query's
+   * values and the current repo's own name, and suggest nothing, so a remote
+   * caller learns nothing about the host's registry.
    */
   readonly registered?: readonly string[];
   readonly searched: SearchedScope;
@@ -96,7 +97,7 @@ function distinctIgnoringCase(values: readonly string[]): string[] {
   return out;
 }
 
-/** Never changes results: it only describes a scope that can match nothing. */
+/** Never changes results: it only describes a scope that may not mean what was typed. */
 export function searchScopeWarnings(
   input: SearchScopeInput,
 ): SearchScopeWarning[] {
@@ -176,4 +177,45 @@ export function namedWorkspaceSkipWarnings(
       workspace: s.workspace,
       reason: s.reason,
     }));
+}
+
+const SearchScopeWarningSchema = z.discriminatedUnion("code", [
+  z.object({
+    code: z.literal("contradictory_workspace_filters"),
+    workspaces: z.array(z.string()),
+  }),
+  z.object({
+    code: z.literal("unknown_workspace"),
+    workspace: z.string(),
+    suggestion: z.string().optional(),
+  }),
+  z.object({
+    code: z.literal("workspace_not_searched"),
+    workspace: z.string(),
+    scope: z.enum(["current_repo", "workspaces"]),
+    currentWorkspace: z.string().optional(),
+  }),
+  z.object({
+    code: z.literal("named_workspace_skipped"),
+    workspace: z.string(),
+    reason: z.string(),
+  }),
+  z.object({
+    code: z.literal("foreign_filter"),
+    term: z.string(),
+    prefix: z.string(),
+    understoodBy: z.enum(["behavior", "workflow"]),
+  }),
+]);
+
+/**
+ * Reads warnings from a serve reply, which may come from a newer or broken
+ * serve: an entry with an unknown code or a missing field is dropped.
+ */
+export function readSearchScopeWarnings(value: unknown): SearchScopeWarning[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((entry) => {
+    const parsed = SearchScopeWarningSchema.safeParse(entry);
+    return parsed.success ? [parsed.data] : [];
+  });
 }

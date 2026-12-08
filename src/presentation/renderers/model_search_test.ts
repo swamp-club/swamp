@@ -971,18 +971,17 @@ Deno.test("renderCrossWorkspaceScrollback: prints a multi-line description line 
   assertEquals(lines.slice(4, 8), ["  first", "      second", "", "  third"]);
 });
 
-Deno.test("crossWorkspaceSearchFooter: lists warnings before skips", () => {
+Deno.test("crossWorkspaceSearchFooter: lists warnings before skips, leaving a named skip to the skip list", () => {
   const lines = crossWorkspaceSearchFooter({
     scanned: [],
     skipped: [{ workspace: "gone", reason: "missing" }],
-    warnings: [{
-      code: "named_workspace_skipped",
-      workspace: "gone",
-      reason: "missing",
-    }],
+    warnings: [
+      { code: "named_workspace_skipped", workspace: "gone", reason: "missing" },
+      { code: "contradictory_workspace_filters", workspaces: ["a", "b"] },
+    ],
   }).map(stripAnsiCode);
   assertEquals(lines, [
-    'Warning: Workspace "gone" was named but not searched (missing)',
+    "Warning: workspace:a and workspace:b can't all match: a result belongs to one workspace. Keep one, or use --workspace a --workspace b",
     "Skipped workspaces:",
     "  gone: folder not found",
   ]);
@@ -1012,4 +1011,29 @@ Deno.test("createModelSearchRenderer: JSON carries a warning's code and CLI mess
     message:
       'workspace:apps only filters this repo, registered as "infra"; use --workspace apps to search that workspace',
   }]);
+});
+
+Deno.test("createModelSearchRenderer: a --server list words warnings for the server's repo, without --workspace", async () => {
+  const lines = await captureLog(() =>
+    createModelSearchRenderer("log", {}, "behavior", {
+      interactive: false,
+      remote: true,
+    }).handlers().completed({
+      kind: "completed",
+      data: {
+        query: "workspace:apps",
+        results: [],
+        warnings: [{
+          code: "workspace_not_searched",
+          workspace: "apps",
+          scope: "current_repo",
+          currentWorkspace: "infra",
+        }],
+      },
+    })
+  );
+  assertEquals(
+    stripAnsiCode(lines[0]),
+    'Warning: workspace:apps only filters the server\'s repo, registered as "infra"',
+  );
 });

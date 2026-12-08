@@ -261,7 +261,11 @@ for (const era of ["modern", "legacy"] as const) {
         ),
       );
       assertEquals(none.isError, undefined);
-      assertEquals(none.structuredContent, { results: [], total: 0 });
+      assertEquals(none.structuredContent, {
+        results: [],
+        total: 0,
+        warnings: [],
+      });
 
       const one = await resultOf(
         await route.handle(
