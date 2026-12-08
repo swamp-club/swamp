@@ -290,6 +290,15 @@ export interface RemoteIndexSnapshot {
   readonly entries: AsyncIterable<RemoteIndexEntry>;
   /** each index object the read used, by key; its key set moves with the layout */
   readonly indexVersions?: Readonly<Record<string, string>>;
+  /** read-only, without the sync's own files; absent when it cannot be listed */
+  readonly unindexed?: AsyncIterable<RemoteUnindexedObject>;
+}
+
+export interface RemoteUnindexedObject {
+  /** namespace-relative, as the cache holds it */
+  readonly relPath: string;
+  readonly objectKey: string;
+  readonly size: number;
 }
 
 export interface RemoteIndexEntry {

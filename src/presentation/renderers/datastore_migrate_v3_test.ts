@@ -310,3 +310,61 @@ Deno.test("datastoreMigrateV3Renderer log: what is left behind is counted by rea
   assert(!infos.includes("  .DS_Store"));
   assert(!infos.includes("  data/_catalog.db"));
 });
+
+Deno.test("datastoreMigrateV3Renderer log: v2 damage is warned per kind, unlisted orphans say not checked, and none says nothing (swamp-club#5566)", async () => {
+  const withDamage = (damage: MigrateV3Data & { action: "rehearse" }) =>
+    logged((handlers) =>
+      handlers.completed({ kind: "completed", data: damage })
+    );
+  const base = rehearsal([]) as MigrateV3Data & { action: "rehearse" };
+  const damaged = await withDamage({
+    ...base,
+    damage: {
+      backwardsLatest: [
+        { type: "a/b", modelId: "m1", name: "vpc", latest: 1, greatest: 3 },
+      ],
+      orphans: {
+        checked: true,
+        groups: [{ prefix: "data", count: 2, bytes: 15 }],
+      },
+      indexDisagreements: ["data/x/raw"],
+    },
+  });
+  const warned = damaged.messages.filter((m) => m.level === "warning")
+    .map((m) => m.message);
+  assertEquals(warned, [
+    "1 names in v2 read an older version than their newest; v3 keeps what v2 reads",
+    "  a/b/m1/vpc: latest 1, newest 3",
+    "2 objects the v2 index does not list are left in v2, not migrated",
+    "  data: 2 objects, 15 bytes",
+    "1 objects differ from their index sha256; the objects' bytes were migrated, as v2 serves them",
+    "  data/x/raw",
+  ]);
+  assert(damaged.messages.some((m) => m.message.includes("damage.json")));
+  const unchecked = await withDamage({
+    ...base,
+    damage: {
+      backwardsLatest: [],
+      orphans: { checked: false, groups: [] },
+      indexDisagreements: [],
+    },
+  });
+  assertEquals(
+    unchecked.messages.filter((m) => m.level === "warning").map((m) =>
+      m.message
+    ),
+    [
+      "Objects the v2 index does not list were not checked: this datastore extension does not list them",
+    ],
+  );
+  const clean = await withDamage({
+    ...base,
+    damage: {
+      backwardsLatest: [],
+      orphans: { checked: true, groups: [] },
+      indexDisagreements: [],
+    },
+  });
+  assertEquals(clean.messages.filter((m) => m.level !== "info"), []);
+  assert(!clean.messages.some((m) => m.message.includes("damage.json")));
+});

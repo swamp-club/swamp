@@ -65,6 +65,7 @@ import {
   type FreezePointChange,
 } from "./freeze_point_compare.ts";
 import type { V2BucketFreezePoint } from "./v2_bucket_reader.ts";
+import type { V2DamageReport } from "./v2_damage_report.ts";
 
 const logger = getSwampLogger(["datastore", "v3", "migration", "switch"]);
 
@@ -838,6 +839,7 @@ export interface BucketCutOverReport {
   readonly cursor: number;
   readonly locksKept: boolean;
   readonly warnings: readonly string[];
+  readonly damage: V2DamageReport;
 }
 
 /** fails before the switch with v2 reopened, and after it with the switch rolled back */
@@ -971,6 +973,7 @@ export async function bucketCutOver(
     locksKept: outcome.locks.length > 0 &&
       outcome.locks.every((lock) => lock.retained),
     warnings,
+    damage: built.damage,
   };
 }
 

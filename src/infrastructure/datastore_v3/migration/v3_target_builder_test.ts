@@ -283,3 +283,48 @@ Deno.test("buildV3Target: an empty or garbage latest marker means the highest ve
     await v3.close();
   }
 });
+
+async function latestMarkers(root: string): Promise<string[]> {
+  const found: string[] = [];
+  const walk = async (dir: string) => {
+    for await (const entry of Deno.readDir(dir)) {
+      const path = join(dir, entry.name);
+      if (entry.name === "latest") found.push(path);
+      else if (entry.isDirectory && !entry.isSymlink) await walk(path);
+    }
+  };
+  await walk(join(root, "data"));
+  return found;
+}
+
+Deno.test("buildV3Target: a name whose latest marker names an older version is reported, and built as v2 reads it (swamp-club#5566)", async () => {
+  await using store = await v2StoreFixture([
+    { kind: "save", model: 0, name: 0, bytes: 10, keep: 10 },
+    { kind: "save", model: 0, name: 0, bytes: 20, keep: 10 },
+    { kind: "save", model: 0, name: 0, bytes: 30, keep: 10 },
+    { kind: "save", model: 1, name: 1, bytes: 10, keep: 10 },
+  ]);
+  const healthy = await buildV3Target({
+    v2Root: store.datastoreRoot,
+    manifest: (await walkV2Datastore(store.datastoreRoot)).manifest,
+    stagingDir: join(store.repoDir, "staging-healthy"),
+    signal: AbortSignal.timeout(60_000),
+  });
+  assertEquals(healthy.backwardsLatest, []);
+  const marker = (await latestMarkers(store.datastoreRoot)).find((p) =>
+    p.includes("/vpc/")
+  )!;
+  await Deno.remove(marker, { recursive: true });
+  await Deno.writeTextFile(marker, "1");
+  const { manifest } = await walkV2Datastore(store.datastoreRoot);
+  const built = await buildV3Target({
+    v2Root: store.datastoreRoot,
+    manifest,
+    stagingDir: join(store.repoDir, "staging"),
+    signal: AbortSignal.timeout(60_000),
+  });
+  assertEquals(
+    built.backwardsLatest.map((b) => [b.name, b.latest, b.greatest]),
+    [["vpc", 1, 3]],
+  );
+});

@@ -168,6 +168,7 @@ export type {
   RemoteIndexOptions,
   RemoteIndexSnapshot,
   RemoteObjectState,
+  RemoteUnindexedObject,
   RepairUnpushedFilesOptions,
   ReplicaPathStore,
   StorageCapabilities,

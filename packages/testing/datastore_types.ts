@@ -328,6 +328,19 @@ export interface RemoteIndexSnapshot {
    * Its key set changes with the index layout, so compare the whole map.
    */
   readonly indexVersions?: Readonly<Record<string, string>>;
+  /**
+   * Objects under the datastore's prefix the index does not name, without the
+   * sync's own files; absent when the provider cannot list them.
+   */
+  readonly unindexed?: AsyncIterable<RemoteUnindexedObject>;
+}
+
+/** An object the listing holds but the index does not name. */
+export interface RemoteUnindexedObject {
+  /** Namespace-relative, as a cache would hold it. */
+  readonly relPath: string;
+  readonly objectKey: string;
+  readonly size: number;
 }
 
 /** One index entry and the object the listing holds for it. */

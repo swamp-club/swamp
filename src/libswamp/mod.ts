@@ -2214,6 +2214,7 @@ export {
   type MigrateV3BucketRead,
   type MigrateV3Counts,
   type MigrateV3CutoverData,
+  type MigrateV3Damage,
   type MigrateV3Data,
   type MigrateV3Deps,
   type MigrateV3Event,

@@ -26,6 +26,7 @@ import {
   type LocalSyncState,
   missingMigrationReadMembers,
   type RemoteIndexEntry,
+  type RemoteUnindexedObject,
 } from "../../../domain/datastore/datastore_sync_service.ts";
 import { DATASTORE_FORMAT_MARKER_KEY } from "../../../domain/datastore/datastore_format.ts";
 import {
@@ -128,6 +129,19 @@ export interface V2BucketReadReport {
   /** cached files that were neither proven nor edited: replaced by a fetch */
   readonly replacedUnproven: readonly string[];
   readonly controlPlaneFiles: number;
+  /** objects the index does not name, left in v2; unchecked when unlisted */
+  readonly orphans: V2Orphans;
+}
+
+export interface V2Orphans {
+  /** false when the provider could not list them: never read as none */
+  readonly checked: boolean;
+  /** by top-level path, largest first */
+  readonly groups: readonly {
+    readonly prefix: string;
+    readonly count: number;
+    readonly bytes: number;
+  }[];
 }
 
 export interface V2BucketTree {
@@ -249,6 +263,7 @@ export async function readV2BucketTree(
       indexDisagreements: counts.disagreements.sort(),
       replacedUnproven: counts.replaced.sort(),
       controlPlaneFiles: Object.keys(controlPlane).length,
+      orphans: snapshot.orphans,
     },
     freezePoint: freezePointOf(
       mode,
@@ -454,6 +469,32 @@ async function refuseUncleanCache(
   }
 }
 
+/** report only: a listing that fails is unchecked, never an error */
+async function orphansOf(
+  service: DatastoreSyncService,
+  unindexed: AsyncIterable<RemoteUnindexedObject> | undefined,
+): Promise<V2Orphans> {
+  if (unindexed === undefined) return { checked: false, groups: [] };
+  const groups = new Map<string, { count: number; bytes: number }>();
+  try {
+    for await (const object of unindexed) {
+      if (service.isInternalPath?.(object.relPath) === true) continue;
+      const prefix = object.relPath.split("/")[0];
+      const group = groups.get(prefix) ?? { count: 0, bytes: 0 };
+      group.count++;
+      group.bytes += object.size;
+      groups.set(prefix, group);
+    }
+  } catch {
+    return { checked: false, groups: [] };
+  }
+  return {
+    checked: true,
+    groups: [...groups].map(([prefix, g]) => ({ prefix, ...g }))
+      .sort((a, b) => b.bytes - a.bytes || a.prefix.localeCompare(b.prefix)),
+  };
+}
+
 async function readSnapshot(
   service: DatastoreSyncService,
   namespace: string | undefined,
@@ -464,6 +505,7 @@ async function readSnapshot(
     fingerprint: string;
     entries: RemoteIndexEntry[];
     indexVersions?: Readonly<Record<string, string>>;
+    orphans: V2Orphans;
   }
 > {
   try {
@@ -477,6 +519,7 @@ async function readSnapshot(
     return {
       fingerprint: snapshot.fingerprint,
       entries,
+      orphans: await orphansOf(service, snapshot.unindexed),
       ...(snapshot.indexVersions === undefined
         ? {}
         : { indexVersions: snapshot.indexVersions }),

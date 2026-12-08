@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type {
+  MigrateV3Damage,
   MigrateV3Event,
   MigrateV3Excluded,
 } from "../../libswamp/datastores/migrate_v3.ts";
@@ -87,6 +88,63 @@ const LEFT_BEHIND: readonly {
     paths: false,
   },
 ];
+
+const DAMAGE_SHOWN = 20;
+
+/** report only: damage v2 already held, for the operator to weigh */
+function logDamage(
+  logger: ReturnType<typeof getSwampLogger>,
+  damage: MigrateV3Damage | undefined,
+  runId: string,
+): void {
+  if (damage === undefined) return;
+  const latest = damage.backwardsLatest;
+  if (latest.length > 0) {
+    logger
+      .warn`${latest.length} names in v2 read an older version than their newest; v3 keeps what v2 reads`;
+    for (const n of latest.slice(0, DAMAGE_SHOWN)) {
+      logger
+        .warn`  ${n.type}/${n.modelId}/${n.name}: latest ${n.latest}, newest ${n.greatest}`;
+    }
+    if (latest.length > DAMAGE_SHOWN) {
+      logger.warn`  … and ${latest.length - DAMAGE_SHOWN} more`;
+    }
+  }
+  const orphans = damage.orphans;
+  if (orphans !== undefined && !orphans.checked) {
+    logger
+      .warn`Objects the v2 index does not list were not checked: this datastore extension does not list them`;
+  } else if (orphans !== undefined && orphans.groups.length > 0) {
+    const count = orphans.groups.reduce((n, g) => n + g.count, 0);
+    logger
+      .warn`${count} objects the v2 index does not list are left in v2, not migrated`;
+    for (const g of orphans.groups.slice(0, DAMAGE_SHOWN)) {
+      logger.warn`  ${g.prefix}: ${g.count} objects, ${g.bytes} bytes`;
+    }
+    if (orphans.groups.length > DAMAGE_SHOWN) {
+      logger.warn`  … and ${orphans.groups.length - DAMAGE_SHOWN} more paths`;
+    }
+  }
+  const disagree = damage.indexDisagreements ?? [];
+  if (disagree.length > 0) {
+    logger
+      .warn`${disagree.length} objects differ from their index sha256; the objects' bytes were migrated, as v2 serves them`;
+    for (const path of disagree.slice(0, DAMAGE_SHOWN)) {
+      logger.warn`  ${path}`;
+    }
+    if (disagree.length > DAMAGE_SHOWN) {
+      logger.warn`  … and ${disagree.length - DAMAGE_SHOWN} more`;
+    }
+  }
+  if (
+    latest.length > 0 || disagree.length > 0 ||
+    (orphans !== undefined &&
+      (!orphans.checked || orphans.groups.length > 0))
+  ) {
+    logger
+      .info`The full report is damage.json in run ${runId}'s directory; nothing was refused or repaired`;
+  }
+}
 
 /** a count per reason, then the paths a reader may need to act on */
 function logLeftBehind(
@@ -171,12 +229,9 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
                 logger
                   .info`Left out: ${read.droppedNoObject} index entries with no object, ${read.droppedFromCache} cache files no longer in the index`;
               }
-              if (read.indexDisagreements > 0) {
-                logger
-                  .warn`${read.indexDisagreements} objects differ from their index sha256; the objects' bytes were used`;
-              }
             }
             logLeftBehind(logger, data.excluded);
+            logDamage(logger, data.damage, data.runId);
             for (const refusal of data.refusals.slice(0, 20)) {
               logger.warn`Cannot move: ${refusal}`;
             }
@@ -214,6 +269,7 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
                 .info`Switched to v3 at ${bucket.movedTo}: ${bucket.commits} commits seeded, through commit ${bucket.cursor}`;
               logger.info`Writes were frozen for ${seconds(data.freezeMs)}s`;
               for (const warning of bucket.warnings) logger.warn`${warning}`;
+              logDamage(logger, data.damage, data.runId);
               if (bucket.locksKept) {
                 logger
                   .info`v2 stays locked against older swamp binaries for 7 days; finish the migration well before then`;
@@ -226,6 +282,7 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
               .info`Switched to v3 at ${data.targetPath}: ${data.versions} data versions and ${data.records} other records, ${data.changedSinceRehearsal} changed since the rehearsal`;
             logger.info`Writes were frozen for ${seconds(data.freezeMs)}s`;
             logLeftBehind(logger, data.excluded);
+            logDamage(logger, data.damage, data.runId);
             logger
               .info`To switch back: swamp datastore migrate-v3 revert --run ${data.runId}`;
             break;

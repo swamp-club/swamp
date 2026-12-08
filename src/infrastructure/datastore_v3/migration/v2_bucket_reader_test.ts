@@ -899,3 +899,39 @@ Deno.test("readFreezePointOnly: a root control-plane key written after the names
   assertEquals(err.code, "control_plane_root_after_move");
   assertEquals(err.paths, ["_control/schedules/late"]);
 });
+
+Deno.test("readV2BucketTree: objects the index does not list are reported by top-level path, left out of the tree, and none is an empty checked list (swamp-club#5566)", async () => {
+  await using w = await world();
+  await w.push(DATA);
+  const clean = await w.read({ source: "full-read" });
+  assertEquals(clean.report.orphans, { checked: true, groups: [] });
+  await Deno.remove(w.scratch, { recursive: true });
+  w.remote.storeObject("data/orphan/one", new Uint8Array(10));
+  w.remote.storeObject("data/orphan/two", new Uint8Array(5));
+  w.remote.storeObject("outputs/stray", new Uint8Array(100));
+  w.remote.storeObject(".datastore-index.json.bak/never", new Uint8Array(1));
+  w.remote.storeObject("_index/shard.json", new Uint8Array(1));
+  const { report } = await w.read({ source: "full-read" });
+  assertEquals(report.orphans, {
+    checked: true,
+    groups: [
+      { prefix: "outputs", count: 1, bytes: 100 },
+      { prefix: "data", count: 2, bytes: 15 },
+      { prefix: ".datastore-index.json.bak", count: 1, bytes: 1 },
+    ],
+  });
+  assertEquals(
+    [...(await treeFiles(w.scratch)).keys()].sort(),
+    Object.keys(DATA).sort(),
+  );
+});
+
+Deno.test("readV2BucketTree: orphans are 'not checked', never none, when the extension does not list them or its listing fails (swamp-club#5566)", async () => {
+  for (const unindexedListing of ["absent", "fails"] as const) {
+    await using w = await world({ reader: { unindexedListing } });
+    await w.push(DATA);
+    w.remote.storeObject("data/orphan/one", new Uint8Array(10));
+    const { report } = await w.read({ source: "full-read" });
+    assertEquals(report.orphans, { checked: false, groups: [] });
+  }
+});

@@ -545,6 +545,7 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
                 locksKept: report.locksKept,
                 warnings: report.warnings,
               },
+              damage: report.damage,
             };
           }
           if (
