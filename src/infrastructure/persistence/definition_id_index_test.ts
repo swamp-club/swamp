@@ -2633,3 +2633,96 @@ Deno.test("DefinitionIdIndex.noteWritten: does nothing before its directory is l
     await index.noteWritten(denied);
   });
 });
+
+Deno.test("DefinitionIdIndex: traces each lookup by name or id with its outcome beside the check, while owner lookups trace no lookup", async () => {
+  await withTempDir(async (dir) => {
+    const { typeDir, index } = await deferredFixture(dir);
+    const id = crypto.randomUUID();
+    await writeDefinition(join(typeDir, "added.yaml"), id, "added");
+    await withCapturedSpans(async (spans) => {
+      await index.findByName("d0");
+      await index.findByName("added");
+      await index.findAllById(id);
+      await index.findAllById(crypto.randomUUID());
+      await index.begin();
+
+      const lookups = spans.filter((s) =>
+        s.name === "swamp.serve.definition_index.lookup"
+      );
+      assertEquals(
+        lookups.map((s) => [
+          s.attributes["definition_index.lookup"],
+          s.attributes["definition_index.outcome"],
+          s.attributes["definition_index.dirs_probed"],
+          s.attributes["definition_index.rechecked"],
+        ]),
+        [
+          ["name", "hit", 0, false],
+          ["name", "probed", 1, false],
+          ["id", "hit", 0, false],
+          ["id", "miss", 0, true],
+        ],
+      );
+      const validates = spans.filter((s) =>
+        s.name === "swamp.serve.definition_index.validate"
+      );
+      assertEquals(
+        validates.map((s) => [
+          s.attributes["definition_index.check_mode"],
+          s.attributes["definition_index.dirs_deferred"],
+        ]),
+        [
+          ["deferrable", 1],
+          ["deferrable", 1],
+          ["deferrable", 1],
+          ["deferrable", 1],
+          ["fresh", 0],
+          ["fresh", 0],
+        ],
+      );
+      for (const validate of validates.slice(0, 4)) {
+        assert(!lookups.some((l) => isChildOf(validate, l)));
+      }
+      assert(isChildOf(validates[4], lookups[3]));
+    });
+  });
+});
+
+Deno.test("DefinitionIdIndex: a lookup by id that rechecks traces outcome forced, with the fresh check's validate nested under it", async () => {
+  await withTempDir(async (dir) => {
+    const { typeDir, index } = await deferredFixture(dir);
+    const id = crypto.randomUUID();
+    await writeDefinition(join(typeDir, "added.yaml"), id, "added");
+    await withCapturedSpans(async (spans) => {
+      await index.findAllById(id);
+      const lookup = findSpan(spans, "swamp.serve.definition_index.lookup");
+      assertEquals(lookup.attributes["definition_index.outcome"], "forced");
+      assertEquals(lookup.attributes["definition_index.rechecked"], true);
+      const fresh = spans.filter((s) =>
+        s.name === "swamp.serve.definition_index.validate" &&
+        s.attributes["definition_index.check_mode"] === "fresh"
+      );
+      assertEquals(fresh.length, 1);
+      assert(isChildOf(fresh[0], lookup));
+    });
+  });
+});
+
+Deno.test("DefinitionIdIndex: a lookup traces how many saves were noted since the previous lookup", async () => {
+  await withTempDir(async (dir) => {
+    const { typeDir, index } = await deferredFixture(dir);
+    const id = crypto.randomUUID();
+    const saved = join(typeDir, "saved.yaml");
+    await writeDefinition(saved, id, "saved");
+    await index.noteWritten(saved);
+    await withCapturedSpans(async (spans) => {
+      await index.findAllById(id);
+      await index.findAllById(id);
+      assertEquals(
+        spans.filter((s) => s.name === "swamp.serve.definition_index.lookup")
+          .map((s) => s.attributes["definition_index.files_noted"]),
+        [1, 0],
+      );
+    });
+  });
+});

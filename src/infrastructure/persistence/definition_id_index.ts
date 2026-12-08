@@ -185,6 +185,14 @@ interface IndexedDir {
 
 type CheckMode = "fresh" | "deferrable";
 
+type LookupOutcome = "hit" | "probed" | "forced" | "miss";
+
+interface LookupTrace {
+  outcome: LookupOutcome;
+  probed: number;
+  rechecked: boolean;
+}
+
 interface ValidationCounts {
   readonly mode: CheckMode;
   // directories whose stat moved that this check did not relist
@@ -247,6 +255,7 @@ export class DefinitionIdIndex
   // saves noted while their directory was being listed, by the ticket they
   // were noted at
   readonly #notes = new Map<string, Map<string, number>>();
+  #noted = 0;
   readonly #lifetime = new AbortController();
   // at most one sweep runs; one that comes due meanwhile runs after it
   #sweeping: Promise<void> | undefined;
@@ -299,9 +308,10 @@ export class DefinitionIdIndex
     if (known) {
       // stat'ed and read again at the next check
       known.fingerprint = undefined;
+      this.#noted++;
       return;
     }
-    await this.#insert(dirPath, fileName);
+    if (await this.#insert(dirPath, fileName)) this.#noted++;
   }
 
   // a note taken after this listing began may name a file its readdir missed
@@ -352,18 +362,29 @@ export class DefinitionIdIndex
       "deferrable",
       signal,
     );
-    const [found] = await this.#readDeclaring({ name }, true, signal);
-    if (found || deferred.length === 0) return found ?? null;
-    // swamp saves a filename-safe name as <name>.yaml, so a deferred directory
-    // holds that name only in that file, unless something else wrote it
-    if (isFilenameSafeDefinitionName(name)) {
-      if (await this.#probe(deferred, name, signal) === 0) return null;
-      const [probed] = await this.#readDeclaring({ name }, true, signal);
-      return probed ?? null;
-    }
-    await this.#check("definition_scan", SCAN_ATTRIBUTES, "fresh", signal);
-    const [fresh] = await this.#readDeclaring({ name }, true, signal);
-    return fresh ?? null;
+    return await this.#traceLookup("name", async (trace) => {
+      const [found] = await this.#readDeclaring({ name }, true, signal);
+      if (found) {
+        trace.outcome = "hit";
+        return found;
+      }
+      if (deferred.length === 0) return null;
+      // swamp saves a filename-safe name as <name>.yaml, so a deferred
+      // directory holds that name only in that file, unless something else
+      // wrote it
+      if (isFilenameSafeDefinitionName(name)) {
+        trace.probed = deferred.length;
+        if (await this.#probe(deferred, name, signal) === 0) return null;
+        const [probed] = await this.#readDeclaring({ name }, true, signal);
+        if (probed) trace.outcome = "probed";
+        return probed ?? null;
+      }
+      trace.rechecked = true;
+      await this.#check("definition_scan", SCAN_ATTRIBUTES, "fresh", signal);
+      const [fresh] = await this.#readDeclaring({ name }, true, signal);
+      if (fresh) trace.outcome = "forced";
+      return fresh ?? null;
+    });
   }
 
   // every file is read, unlike an owner lookup, since callers need the whole
@@ -380,12 +401,53 @@ export class DefinitionIdIndex
       options.fresh ? "fresh" : "deferrable",
       signal,
     );
-    if (deferred.length > 0) {
-      const found = await this.#matching({ id }, false, signal);
-      if (found.length > 0) return found;
-      await this.#check("definition_scan", SCAN_ATTRIBUTES, "fresh", signal);
-    }
-    return await this.#readDeclaring({ id }, false, signal);
+    return await this.#traceLookup("id", async (trace) => {
+      if (deferred.length > 0) {
+        const found = await this.#matching({ id }, false, signal);
+        if (found.length > 0) {
+          trace.outcome = "hit";
+          return found;
+        }
+        trace.rechecked = true;
+        await this.#check("definition_scan", SCAN_ATTRIBUTES, "fresh", signal);
+      }
+      const found = await this.#readDeclaring({ id }, false, signal);
+      if (found.length > 0) trace.outcome = trace.rechecked ? "forced" : "hit";
+      return found;
+    });
+  }
+
+  /**
+   * after the check, so the validate span keeps its parent; a recheck's
+   * validate nests under it
+   */
+  async #traceLookup<T>(
+    lookup: "name" | "id",
+    fn: (trace: LookupTrace) => Promise<T>,
+  ): Promise<T> {
+    return await withSpan(
+      "swamp.serve.definition_index.lookup",
+      { "definition_index.lookup": lookup },
+      async (span) => {
+        const trace: LookupTrace = {
+          outcome: "miss",
+          probed: 0,
+          rechecked: false,
+        };
+        try {
+          return await fn(trace);
+        } finally {
+          const noted = this.#noted;
+          this.#noted = 0;
+          span.setAttributes({
+            "definition_index.outcome": trace.outcome,
+            "definition_index.dirs_probed": trace.probed,
+            "definition_index.rechecked": trace.rechecked,
+            "definition_index.files_noted": noted,
+          });
+        }
+      },
+    );
   }
 
   // returns the directories it did not relist although their stat moved
@@ -435,6 +497,8 @@ export class DefinitionIdIndex
                 "definition_index.dirs_joined": counts.dirsJoined,
                 "definition_index.files_parsed": counts.filesParsed,
                 "definition_index.files_joined": counts.filesJoined,
+                "definition_index.check_mode": mode,
+                "definition_index.dirs_deferred": deferred.length,
               });
             } finally {
               // a joined listing ran under the request that started it; the
@@ -458,6 +522,8 @@ export class DefinitionIdIndex
           "swamp.diagnostic.dirs_joined": counts.dirsJoined,
           "swamp.diagnostic.files_parsed": counts.filesParsed,
           "swamp.diagnostic.files_joined": counts.filesJoined,
+          "swamp.diagnostic.check_mode": mode,
+          "swamp.diagnostic.dirs_deferred": deferred.length,
         });
       }
     });
