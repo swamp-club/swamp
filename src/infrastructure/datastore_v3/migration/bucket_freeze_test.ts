@@ -29,6 +29,7 @@ import {
   clearMigrationMarker,
   CLOCK_SKEW_MARGIN_MS,
   type FreezeControlPlane,
+  FreezeReleaseError,
   holdBucketFreeze,
   MIGRATING_MIN_READER_FORMAT,
   serveHeartbeatFresh,
@@ -599,4 +600,49 @@ Deno.test("BucketFreeze.assertHeld: a lock that names this holder but carries no
       "no longer held",
     );
   });
+});
+
+Deno.test("BucketFreeze.release: with moved, a marker that no longer names this freeze is reported, never taken as moved (swamp-club#5506)", async () => {
+  await withBucket(async (deps) => {
+    const freeze = await holdBucketFreeze(deps);
+    deps.markerStore.records.delete(MARKER);
+    await assertRejects(
+      () => freeze.release({ marker: "moved", movedTo: "s3://new/prefix" }),
+      FreezeReleaseError,
+      "moved marker was not written",
+    );
+    assertEquals(deps.markerStore.records.has(MARKER), false);
+    assertEquals(await exists(lockFile(deps.root)), false);
+  });
+});
+
+Deno.test("holdBucketFreeze: a per-model lock whose TTL is missing or not a number is held, never assumed stale (swamp-club#5506)", async () => {
+  const now = Date.parse("2026-12-08T00:00:00Z");
+  for (const ttlMs of [undefined, "30000"]) {
+    await withBucket(async (deps) => {
+      const model = "data/aws-ec2/6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b";
+      await Deno.mkdir(join(deps.root, model), { recursive: true });
+      await Deno.writeTextFile(
+        join(deps.root, model, ".lock"),
+        JSON.stringify({
+          holder: "b",
+          hostname: "b",
+          pid: 1,
+          acquiredAt: new Date(now - 1_000).toISOString(),
+          ttlMs,
+          nonce: crypto.randomUUID(),
+        }),
+      );
+      await assertRejects(
+        () =>
+          holdBucketFreeze({
+            ...deps,
+            modelLockKeys: [`${model}/.lock`],
+            now: () => now,
+          }),
+        FreezeRefusedError,
+        "Per-model locks are held",
+      );
+    });
+  }
 });

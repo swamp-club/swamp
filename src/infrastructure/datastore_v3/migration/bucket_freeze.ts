@@ -229,11 +229,19 @@ export class BucketFreeze implements AsyncDisposable {
     await this.#checking;
     const failures: unknown[] = [];
     try {
-      await restoreMarker(
+      const wrote = await restoreMarker(
         this.#deps.markerStore,
         this.nonce,
         replacement ?? this.#prior,
       );
+      if (!wrote && replacement !== undefined) {
+        failures.push(
+          new FreezeRefusedError(
+            "The migration marker no longer names this freeze, so the moved " +
+              "marker was not written: v2 clients still open the old datastore.",
+          ),
+        );
+      }
     } catch (error) {
       // the marker stays: every guard-bearing v2 client keeps refusing
       failures.push(error);
@@ -446,7 +454,9 @@ async function takeLock(
   try {
     taken = await lock.inspect();
   } catch (error) {
-    await lock.release();
+    await lock.release().catch((released) => {
+      logger.warn`Releasing a v2 lock the freeze refused failed: ${released}`;
+    });
     throw new FreezeRefusedError(
       `The v2 lock ${key} could not be read back after it was taken (${
         messageOf(error)
@@ -454,7 +464,9 @@ async function takeLock(
     );
   }
   if (taken === null || taken.nonce === undefined) {
-    await lock.release();
+    await lock.release().catch((released) => {
+      logger.warn`Releasing a v2 lock the freeze refused failed: ${released}`;
+    });
     throw new FreezeRefusedError(
       `The v2 lock ${key} carries no nonce, so a lost hold couldn't be told ` +
         "from a kept one. Update the datastore extension. Nothing was changed.",
@@ -479,6 +491,7 @@ async function refuseHeldModelLocks(
     // a lock that doesn't say when it was taken, or by whom, is held, never assumed stale
     if (
       info.holderUnknown === true || !Number.isFinite(acquired) ||
+      typeof info.ttlMs !== "number" || !Number.isFinite(info.ttlMs) ||
       now - acquired <= info.ttlMs + CLOCK_SKEW_MARGIN_MS
     ) {
       held.push(key);
@@ -599,11 +612,12 @@ async function restoreMarker(
   store: FreezeControlPlane,
   nonce: string,
   prior: Uint8Array | null,
-): Promise<void> {
+): Promise<boolean> {
   const current = await readMarker(store);
-  if (migratingNonceOf(current) !== nonce) return;
+  if (migratingNonceOf(current) !== nonce) return false;
   if (prior === null) await store.delete(DATASTORE_FORMAT_MARKER_KEY);
   else await store.put(DATASTORE_FORMAT_MARKER_KEY, prior);
+  return true;
 }
 
 function messageOf(error: unknown): string {

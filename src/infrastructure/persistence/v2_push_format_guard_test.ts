@@ -180,11 +180,14 @@ Deno.test("guardV2Pushes: every sync-service method that writes the remote re-re
   );
 });
 
-function serviceWithState(state: {
+function serviceWithState(given: {
   dirty: boolean;
   dirtyPaths: string[];
   dirtyPathsOverflowed: boolean;
+  peerDeleted?: string[];
+  dataKeyMigrated?: boolean;
 }) {
+  const state = { peerDeleted: [], ...given };
   let reads = 0;
   let pushes = 0;
   const provider = guardV2Pushes({
@@ -240,6 +243,18 @@ Deno.test("guardV2Pushes: a push from a dirty cache reads the marker and refuses
         dirtyPathsOverflowed: false,
       },
       { dirty: false, dirtyPaths: [], dirtyPathsOverflowed: true },
+      {
+        dirty: false,
+        dirtyPaths: [],
+        dirtyPathsOverflowed: false,
+        peerDeleted: ["data/x/1/raw"],
+      },
+      {
+        dirty: false,
+        dirtyPaths: [],
+        dirtyPathsOverflowed: false,
+        dataKeyMigrated: true,
+      },
     ]
   ) {
     const dirty = serviceWithState(state);

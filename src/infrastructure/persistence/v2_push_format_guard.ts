@@ -70,12 +70,7 @@ export function guardV2Pushes(provider: DatastoreProvider): DatastoreProvider {
   });
 }
 
-/**
- * the methods that write the remote: each re-reads the marker first. The rest
- * read the remote or touch only the local cache (pullChanged, hydrateFile,
- * fetchContent, pullForeignCatalogs, fetchForeignContent, previewPush,
- * readRemoteIndex, localSyncState, readControlPlane, markDirty, clearDirty)
- */
+/** every other sync-service method reads the remote or touches only the local cache */
 const REMOTE_WRITES: ReadonlySet<string> = new Set([
   "pushChanged",
   "preparePush",
@@ -130,7 +125,8 @@ async function reportsClean(
       namespace === undefined ? undefined : { namespace },
     );
     return !state.dirty && state.dirtyPaths.length === 0 &&
-      !state.dirtyPathsOverflowed;
+      !state.dirtyPathsOverflowed && state.peerDeleted.length === 0 &&
+      state.dataKeyMigrated !== true;
   } catch {
     return false;
   }

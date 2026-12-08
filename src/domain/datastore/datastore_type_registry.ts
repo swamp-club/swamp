@@ -155,7 +155,12 @@ export class DatastoreTypeRegistry {
   }
 
   get(type: string): DatastoreTypeInfo | undefined {
-    const info = this.types.get(type.toLowerCase());
+    return this.withDecorator(this.types.get(type.toLowerCase()));
+  }
+
+  private withDecorator(
+    info: DatastoreTypeInfo | undefined,
+  ): DatastoreTypeInfo | undefined {
     const decorate = this.decorateProvider;
     const create = info?.createProvider;
     if (info === undefined || decorate === null || create === undefined) {
@@ -173,7 +178,7 @@ export class DatastoreTypeRegistry {
   }
 
   getAll(): DatastoreTypeInfo[] {
-    return Array.from(this.types.values());
+    return Array.from(this.types.values(), (info) => this.withDecorator(info)!);
   }
 
   getAllLazy(): LazyDatastoreEntry[] {
