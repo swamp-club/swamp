@@ -22,6 +22,7 @@ import { dirname, join } from "@std/path";
 import {
   DEFAULT_DEFINITION_SCAN_LIMITS,
   type DefinitionScanLimits,
+  MAX_WORKFLOW_ALIAS_NODES,
 } from "./definition_scan_source.ts";
 import { WorkflowScanSource } from "./workflow_scan_source.ts";
 import type { WorkspaceWorkflows } from "../../domain/workflows/workspace_workflow_source.ts";
@@ -170,18 +171,100 @@ Deno.test("WorkflowScanSource: a broken workflow is counted, an empty one skippe
   });
 });
 
-Deno.test("WorkflowScanSource: a workflow holding a YAML alias is counted broken", async () => {
+function reusedArgsYaml(name: string, args: string, reuses: number): string {
+  const step = (i: number, globalArgs: string) => `
+      - name: s${i}
+        task:
+          type: model_method
+          modelType: '@acme/workers'
+          modelName: vms
+          globalArgs: ${globalArgs}
+          methodName: m${i}`;
+  return `id: ${crypto.randomUUID()}
+name: ${name}
+version: 1
+jobs:
+  - name: main
+    steps:${step(0, `&args ${args}`)}${
+    Array.from({ length: reuses }, (_, i) => step(i + 1, "*args")).join("")
+  }
+`;
+}
+
+Deno.test("WorkflowScanSource: a workflow reusing a block through YAML aliases is read with its references", async () => {
   await withTempDir(async (dir) => {
     await makeRepo(dir);
-    await writeWorkflow(dir, "a");
     await writeWorkflow(
       dir,
-      "anchor",
-      workflowYaml("anchor", undefined, "tags: &t {env: prod}\nlabels: *t\n"),
+      "run",
+      reusedArgsYaml("run", "{project: p, zone: z}", 3),
     );
     const result = scanned(await scan(dir));
-    assertEquals(names(result), ["a"]);
+    assertEquals(names(result), ["run"]);
+    assertEquals(result.brokenFiles, 0);
+    assertEquals(result.summaries[0].references.types, ["@acme/workers"]);
+    assertEquals(result.summaries[0].stepCount, 4);
+  });
+});
+
+Deno.test("WorkflowScanSource: aliases may add up to the alias node limit, and one more alias is broken", async () => {
+  await withTempDir(async (dir) => {
+    await makeRepo(dir);
+    // a map of 49 pairs is 99 nodes and an alias to it adds them all
+    const pairs = Array.from({ length: 49 }, (_, i) => `k${i}: v`).join(", ");
+    const reuses = Math.floor(MAX_WORKFLOW_ALIAS_NODES / 99);
+    await writeWorkflow(dir, "at", reusedArgsYaml("at", `{${pairs}}`, reuses));
+    await writeWorkflow(
+      dir,
+      "past",
+      reusedArgsYaml("past", `{${pairs}}`, reuses + 1),
+    );
+    const result = scanned(await scan(dir));
+    assertEquals(names(result), ["at"]);
     assertEquals(result.brokenFiles, 1);
+  });
+});
+
+Deno.test("WorkflowScanSource: nested aliases that expand exponentially, or a cyclic alias, are counted broken", async () => {
+  await withTempDir(async (dir) => {
+    await makeRepo(dir);
+    const withArgs = (name: string, args: string[]) =>
+      workflowYaml(
+        name,
+        [
+          "type: model_method",
+          "modelType: '@acme/workers'",
+          "modelName: vms",
+          "methodName: m",
+          "globalArgs:",
+          ...args.map((line) => `  ${line}`),
+        ].join("\n          "),
+      );
+    const ten = (item: string) => `[${Array(10).fill(item).join(", ")}]`;
+    await writeWorkflow(
+      dir,
+      "small",
+      withArgs("small", ["l0: &l0 [x]", "l1: [*l0, *l0]"]),
+    );
+    await writeWorkflow(
+      dir,
+      "laughs",
+      withArgs("laughs", [
+        `l0: &l0 ${ten("x")}`,
+        `l1: &l1 ${ten("*l0")}`,
+        `l2: &l2 ${ten("*l1")}`,
+        `l3: &l3 ${ten("*l2")}`,
+        `l4: ${ten("*l3")}`,
+      ]),
+    );
+    await writeWorkflow(
+      dir,
+      "cycle",
+      withArgs("cycle", ["loop: &loop [*loop]"]),
+    );
+    const result = scanned(await scan(dir));
+    assertEquals(names(result), ["small"]);
+    assertEquals(result.brokenFiles, 2);
   });
 });
 

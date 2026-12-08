@@ -113,8 +113,12 @@ before. `workflows/` is listed the way `YamlWorkflowRepository` lists it:
 top-level regular files named `workflow-*.yaml`, sorted; links and folders are
 passed over, so a search never reports a workflow swamp itself would not load.
 Each listed file is read with the definition scan's rules: opened without
-following a link, size-checked from the open descriptor, and refused if it
-holds a YAML alias. Both ports read that one walk, and a search that asks for
+following a link and size-checked from the open descriptor. Aliases are
+bounded rather than refused, because workflows reuse blocks such as
+`globalArgs` with them: Zod walks an aliased node once per alias, so a file
+whose aliases add more than `MAX_WORKFLOW_ALIAS_NODES` (10,000) nodes, or that
+holds a cyclic or dangling alias, is counted broken. Definition files still
+refuse every alias. Both ports read that one walk, and a search that asks for
 both kinds walks each workspace once. The file, entry and byte limits count
 both kinds together, and a crossed limit, a skip or a stop answers for both.
 

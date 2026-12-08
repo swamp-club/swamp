@@ -24,7 +24,15 @@ import {
 } from "node:fs";
 import { join, resolve } from "@std/path";
 import { parse as parseYaml } from "@std/yaml";
-import { parseDocument, visit } from "yaml";
+import {
+  isAlias,
+  isMap,
+  isPair,
+  isSeq,
+  type Node,
+  parseDocument,
+  visit,
+} from "yaml";
 import {
   type BehaviorSummary,
   type BehaviorWorkspace,
@@ -320,6 +328,12 @@ export async function readListedDefinition(
   if (read.kind === "broken") {
     return { parse: { kind: "broken", error: read.error }, bytes: read.bytes };
   }
+  if (holdsYamlAlias(read.text)) {
+    const error = new Error(
+      "holds a YAML alias, or YAML the alias check cannot read",
+    );
+    return { parse: { kind: "broken", error }, bytes: read.bytes };
+  }
   return {
     parse: parseDefinitionText(read.text, file.pathSegments),
     bytes: read.bytes,
@@ -334,7 +348,9 @@ export interface ListedWorkflowRead {
   readonly bytes: number;
 }
 
-/** the definition read's rules, with the workflow parse */
+// workflows reuse blocks with aliases, so they are bounded where definitions are refused
+export const MAX_WORKFLOW_ALIAS_NODES = 10_000;
+
 export async function readListedWorkflow(
   file: DefinitionFileListing,
   boundary: string,
@@ -343,6 +359,12 @@ export async function readListedWorkflow(
   const read = await readListedText(file, boundary, maxBytes);
   if (read.kind === "broken") {
     return { parse: { kind: "broken", error: read.error }, bytes: read.bytes };
+  }
+  if (aliasesExpandPast(read.text, MAX_WORKFLOW_ALIAS_NODES)) {
+    const error = new Error(
+      `its YAML aliases add more than ${MAX_WORKFLOW_ALIAS_NODES} nodes, or it holds YAML the alias check cannot read`,
+    );
+    return { parse: { kind: "broken", error }, bytes: read.bytes };
   }
   return { parse: parseWorkflowText(read.text), bytes: read.bytes };
 }
@@ -371,15 +393,6 @@ async function readListedText(
   }
   const { bytes, fingerprint } = read;
   const text = new TextDecoder().decode(bytes);
-  if (holdsYamlAlias(text)) {
-    return {
-      kind: "broken",
-      error: new Error(
-        "holds a YAML alias, or YAML the alias check cannot read",
-      ),
-      bytes: bytes.length,
-    };
-  }
   return { kind: "text", text, bytes: bytes.length, fingerprint };
 }
 
@@ -402,6 +415,58 @@ function holdsYamlAlias(text: string): boolean {
       },
     });
     return found;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * zod walks an aliased node once per alias, so the nodes aliases add bound
+ * its work; a cyclic or dangling alias, or YAML this cannot read, fails closed
+ */
+function aliasesExpandPast(text: string, limit: number): boolean {
+  try {
+    const document = parseDocument(text, { uniqueKeys: false });
+    if (document.errors.length > 0) return true;
+    // resolved in one pre-order pass, as Alias.resolve does: the last anchor before it
+    const targets = new Map<Node, Node | undefined>();
+    const latest = new Map<string, Node>();
+    visit(document, {
+      Node(_key, node) {
+        if (isAlias(node)) targets.set(node, latest.get(node.source));
+        else if (node.anchor) latest.set(node.anchor, node);
+      },
+    });
+    const sizes = new Map<Node, number>();
+    const sizeOf = (node: unknown): number => {
+      if (node === null || typeof node !== "object") return 0;
+      const known = sizes.get(node as Node);
+      if (known !== undefined) {
+        if (Number.isNaN(known)) throw new Error("cyclic alias");
+        return known;
+      }
+      sizes.set(node as Node, NaN);
+      let size = 1;
+      if (isAlias(node)) {
+        const target = targets.get(node);
+        if (target === undefined) throw new Error("dangling alias");
+        size = sizeOf(target);
+      } else if (isMap(node) || isSeq(node)) {
+        for (const item of node.items) {
+          size += isPair(item)
+            ? sizeOf(item.key) + sizeOf(item.value)
+            : sizeOf(item);
+        }
+      }
+      sizes.set(node as Node, size);
+      return size;
+    };
+    let added = 0;
+    for (const alias of targets.keys()) {
+      added += sizeOf(alias);
+      if (added > limit) return true;
+    }
+    return false;
   } catch {
     return true;
   }
