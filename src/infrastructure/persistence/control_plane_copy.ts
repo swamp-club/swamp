@@ -22,10 +22,11 @@ import { UserError } from "../../domain/errors.ts";
 import type { ControlPlaneStore } from "../../domain/datastore/control_plane_store.ts";
 import { DATASTORE_FORMAT_MARKER_KEY } from "../../domain/datastore/datastore_format.ts";
 
-/** a running serve's own, v3's own, or the target's own marker */
+/** a running serve's (heartbeats/) and v3's (writer/, lineage/) own state */
 const EXCLUDED_PREFIXES = ["heartbeats/", "writer/", "lineage/"];
 
-export function isCopiedControlKey(key: string): boolean {
+/** the target keeps its own format marker */
+function isCopiedControlKey(key: string): boolean {
   return !key.endsWith(".tmp") && key !== DATASTORE_FORMAT_MARKER_KEY &&
     !EXCLUDED_PREFIXES.some((prefix) => key.startsWith(prefix));
 }

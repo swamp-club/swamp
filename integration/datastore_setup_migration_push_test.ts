@@ -33,6 +33,7 @@ import {
 } from "../src/libswamp/datastores/setup.ts";
 import { collect } from "../src/libswamp/testing.ts";
 import { VERSION } from "../src/infrastructure/runtime/build_info.ts";
+import { SyncTimeoutError } from "../src/domain/datastore/datastore_sync_service.ts";
 
 await initializeLogging({});
 
@@ -222,6 +223,67 @@ Deno.test("datastoreSetupExtension: a control-plane key the remote holds with ot
         !(await Deno.readTextFile(join(repoDir, ".swamp.yaml")))
           .includes(typeName),
         "the repository still points at its old datastore",
+      );
+    } finally {
+      dispose();
+    }
+  });
+});
+
+Deno.test("datastoreSetupExtension: a namespaced source holding only _control still pushes, so its keys land in the namespace's plane and hydration runs (swamp-club#5574)", async () => {
+  await withTempDir(async (dir) => {
+    const remote = createInMemoryRemote({ controlPlane: true });
+    const { typeName, dispose } = registerTestDatastoreType(remote);
+    try {
+      const { repoDir } = await arrange(dir, remote, false);
+      await Deno.remove(join(repoDir, ".swamp", "data"), { recursive: true });
+      await Deno.remove(join(repoDir, ".swamp", "workflow-runs"), {
+        recursive: true,
+      });
+      await writeFile(
+        join(repoDir, ".swamp", "_control", "approvals", "run-1.json"),
+        '{"approved":true}',
+      );
+      const completed = await runSetup(repoDir, typeName);
+      assertEquals(completed.data.errors, []);
+      const teammate = remote.connect(join(dir, "check-cache"), {
+        instance: "check",
+      });
+      await teammate.pullChanged({ namespace: NS });
+      const held = await teammate.controlPlaneStore!().get(
+        "approvals/run-1.json",
+      );
+      assertEquals(new TextDecoder().decode(held!), '{"approved":true}');
+    } finally {
+      dispose();
+    }
+  });
+});
+
+Deno.test("datastoreSetupExtension: a push that times out leaves the control plane uncopied and the repository on its old datastore (swamp-club#5574)", async () => {
+  await withTempDir(async (dir) => {
+    const remote = createInMemoryRemote({ controlPlane: true });
+    const { typeName, dispose } = registerTestDatastoreType(remote);
+    try {
+      const { repoDir } = await arrange(dir, remote, false);
+      await writeFile(
+        join(repoDir, ".swamp", "_control", "approvals", "run-1.json"),
+        '{"approved":true}',
+      );
+      remote.failNext("push", new SyncTimeoutError(typeName, "push", 1_000));
+      const completed = await runSetup(repoDir, typeName);
+      assert(
+        completed.data.errors.some((e) => e.includes("did not finish")),
+        JSON.stringify(completed.data.errors),
+      );
+      assert(
+        !(await Deno.readTextFile(join(repoDir, ".swamp.yaml")))
+          .includes(typeName),
+        "the repository still points at its old datastore",
+      );
+      assertEquals(
+        await exists(join(repoDir, ".swamp", "_control", "approvals")),
+        true,
       );
     } finally {
       dispose();

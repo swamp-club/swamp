@@ -873,11 +873,13 @@ async function* setupV3Extension(
     const keys = await sourceControlKeys(dir);
     if (keys.length > 0) {
       yield refuse(
-        `${dir}/_control holds ${keys.length} control-plane keys (${
+        `${join(dir, "_control")} holds ${keys.length} control-plane keys (${
           keys.slice(0, 10).join(", ")
         }${keys.length > 10 ? ", …" : ""}), which a new v3 datastore would ` +
           "leave behind. Move them with swamp datastore migrate-v3, or remove " +
-          `${dir}/_control deliberately and re-create its tokens and ` +
+          `${
+            join(dir, "_control")
+          } deliberately and re-create its tokens and ` +
           "approvals after setup.",
       );
       return;
@@ -1277,9 +1279,15 @@ export async function* datastoreSetupExtension(
           filesCopied = result.filesCopied;
           migrationResult = result;
 
+          // a source holding only _control still pushes, which binds the
+          // namespace its plane is reached through
+          const controlKeys = await sourceControlKeys(sourceDir);
           // always pass namespace so the extension scopes the push to
           // {namespace}/ on the remote
-          if (result.filesCopied > 0 || skippedConfigFiles > 0) {
+          if (
+            result.filesCopied > 0 || skippedConfigFiles > 0 ||
+            controlKeys.length > 0
+          ) {
             ctx.logger.debug`Pushing data to remote datastore...`;
             try {
               // the copy wrote into the cache behind the sync service; a clean
@@ -1308,26 +1316,29 @@ export async function* datastoreSetupExtension(
             }
           }
           // the sync treats _control as its own and never uploads it, so it is
-          // copied into the plane the push just bound, before anything switches
-          if (errors.length === 0) {
-            const keys = await sourceControlKeys(sourceDir);
-            if (keys.length > 0) {
+          // copied into the plane the push bound; left uncopied, nothing
+          // switches, since no later sync would carry it
+          if (controlKeys.length > 0) {
+            const store = errors.length === 0
+              ? syncService.controlPlaneStore?.()
+              : undefined;
+            const failed = (reason: string) => {
               onlyTimeouts = false;
-              const store = syncService.controlPlaneStore?.();
-              if (store === undefined) {
-                errors.push(
-                  `${input.type} offers no control-plane store, so the ${keys.length} control-plane keys in ${sourceDir}/_control cannot be carried over`,
-                );
-              } else {
-                try {
-                  await copyControlPlaneToStore(sourceDir, store);
-                } catch (error) {
-                  errors.push(
-                    `Copying the control plane failed: ${
-                      error instanceof Error ? error.message : String(error)
-                    }`,
-                  );
-                }
+              errors.push(
+                `The ${controlKeys.length} control-plane keys in ${
+                  join(sourceDir, "_control")
+                } were not carried over: ${reason}`,
+              );
+            };
+            if (errors.length > 0) {
+              failed("the push did not finish");
+            } else if (store === undefined) {
+              failed(`${input.type} offers no control-plane store`);
+            } else {
+              try {
+                await copyControlPlaneToStore(sourceDir, store);
+              } catch (error) {
+                failed(error instanceof Error ? error.message : String(error));
               }
             }
           }
