@@ -1,0 +1,351 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
+import { join } from "@std/path";
+import "../src/domain/models/models.ts";
+import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
+import { closeV3Datastores } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
+import { replicationPathsFor } from "../src/infrastructure/datastore_v3/litestream/replication_files.ts";
+import { FileSystemStorage } from "../src/infrastructure/persistence/fs_datastore_storage.ts";
+import { DatabaseSync } from "node:sqlite";
+import { ProcessRuntime } from "../src/infrastructure/runtime/process_runtime.ts";
+import {
+  readV3SeedProgress,
+  V3SeedRefusedError,
+  type V3SeedStep,
+  V3SeedStoppedForTesting,
+  V3SeedVerificationError,
+} from "../src/infrastructure/datastore_v3/migration/v3_bucket_seed.ts";
+import {
+  commitCount,
+  SIDECAR_TESTS_IGNORED,
+} from "./datastore_v3_litestream_helpers.ts";
+import {
+  member,
+  recordShas,
+  restoredCopy,
+  withWorld,
+} from "./datastore_v3_bucket_seed_helpers.ts";
+
+await initializeLogging({});
+
+Deno.test({
+  name:
+    "seedV3BucketDatastore: a member's fresh checkout restores the seeded prefix and reads every migrated record (swamp-club#5507)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withWorld(async (world) => {
+      const result = await world.seed();
+      assertEquals(result.commits, commitCount(world.built.commitsDbPath));
+      assert(result.lineageFence !== undefined);
+      assert(result.chunks.uploaded > 0);
+      const copy = await restoredCopy(await member(world, "member"));
+      assertEquals(commitCount(copy), result.commits);
+      const expected = Object.fromEntries(
+        world.records.map((r) => [r.key, r.sha256]),
+      );
+      assertEquals(await recordShas(copy, world), expected);
+      assertEquals(
+        (await readV3SeedProgress(join(world.root, "seed")))?.step,
+        "verified",
+      );
+    });
+  },
+});
+
+const STOPS: readonly V3SeedStep[] = [
+  "marker",
+  "chunks",
+  "control_plane",
+  "installed",
+  "published",
+];
+
+for (const stop of STOPS) {
+  Deno.test({
+    name:
+      `seedV3BucketDatastore: a run stopped after ${stop} resumes with the same seed id to a verified seed (swamp-club#5507)`,
+    ignore: SIDECAR_TESTS_IGNORED,
+    async fn() {
+      await withWorld(async (world) => {
+        await assertRejects(
+          () => world.seed({ stopAfterForTesting: stop }),
+          V3SeedStoppedForTesting,
+        );
+        await closeV3Datastores().catch(() => {});
+        const result = await world.seed();
+        assertEquals(result.commits, commitCount(world.built.commitsDbPath));
+        const copy = await restoredCopy(await member(world, "member"));
+        assertEquals(commitCount(copy), result.commits);
+      });
+    },
+  });
+}
+
+Deno.test({
+  name:
+    "seedV3BucketDatastore: a lineage claimed but never confirmed, as a killed process leaves it, is resumed by the same seed id to a confirmed, verified lineage (swamp-club#5507)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withWorld(async (world) => {
+      // what a process killed right after its claim leaves: the lineage's
+      // start and the copy's lineage sidecar, but no head, no confirmation, no
+      // copy state and nothing replicated
+      let copyPath = "";
+      await assertRejects(
+        () =>
+          new ProcessRuntime(`crashed-${crypto.randomUUID()}`).run(() =>
+            world.seed({
+              afterHoldForTesting: (copy) => {
+                copyPath = copy;
+                return Promise.reject(new Error("the seed process died"));
+              },
+            })
+          ),
+        Error,
+        "the seed process died",
+      );
+      world.killSidecars();
+      const plane = world.remote.datastoreControlPlaneStore!();
+      for (const key of await plane.list("lineage/")) {
+        if (!key.endsWith("/started.json")) await plane.delete(key);
+      }
+      const paths = await replicationPathsFor(
+        copyPath,
+        join(world.root, "priv"),
+      );
+      await Deno.remove(paths.copy);
+      await Deno.stat(paths.lineage);
+      await Deno.remove(join(world.root, "replica"), { recursive: true });
+      const lineage = (await world.remote.datastoreControlPlaneStore!()
+        .list("")).filter((key) => key.startsWith("lineage/"));
+      assert(
+        lineage.some((key) => key.endsWith("/started.json")),
+        "the stopped seed claimed no lineage",
+      );
+      assertEquals(
+        lineage.filter((key) => key.endsWith("/confirmed.json")),
+        [],
+        "the stopped seed's lineage was confirmed",
+      );
+      assertEquals(
+        (await readV3SeedProgress(join(world.root, "seed")))?.step,
+        "installed",
+      );
+      const result = await world.seed();
+      assert(result.lineageFence !== undefined);
+      assert(
+        (await plane.list(`lineage/`)).some((key) =>
+          key.endsWith("/confirmed.json")
+        ),
+        "the resumed seed confirmed no lineage",
+      );
+      const copy = await restoredCopy(await member(world, "member"));
+      assertEquals(commitCount(copy), result.commits);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "seedV3BucketDatastore: another seed id refuses a prefix a stopped seed marked, and changes nothing (swamp-club#5507)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withWorld(async (world) => {
+      await assertRejects(
+        () => world.seed({ stopAfterForTesting: "chunks" }),
+        V3SeedStoppedForTesting,
+      );
+      const before = world.remote.ops().length;
+      const refused = await assertRejects(
+        () =>
+          world.seed({ seedId: "run-0002", seedDir: join(world.root, "b") }),
+        V3SeedRefusedError,
+      );
+      assertStringIncludes(refused.message, "run-0001");
+      const writes = world.remote.ops().slice(before).filter((op) =>
+        /put|delete/i.test(op.op)
+      );
+      assertEquals(writes, []);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "seedV3BucketDatastore: a target inside the v2 prefix, or in a prefix-less v2 bucket, is refused before any write (swamp-club#5507)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withWorld(async (world) => {
+      const before = world.remote.ops().length;
+      for (
+        const [source, target] of [
+          ["v2", "v2/v3"],
+          ["v2", "v2"],
+          ["", "v3"],
+        ] as const
+      ) {
+        await assertRejects(
+          () =>
+            world.seed({
+              source: {
+                ...world.source(),
+                config: { bucket: "team-bucket", prefix: source },
+              },
+              target: world.target(target),
+            }),
+          V3SeedRefusedError,
+        );
+      }
+      assertEquals(world.remote.ops().slice(before), []);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "seedV3BucketDatastore: a freeze lost before publish publishes no lineage (swamp-club#5507)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withWorld(async (world) => {
+      await assertRejects(
+        () =>
+          world.seed({
+            assertHeld: (step) =>
+              step === "seed:publish"
+                ? Promise.reject(new Error("the v2 lock was lost"))
+                : Promise.resolve(),
+          }),
+        Error,
+        "the v2 lock was lost",
+      );
+      const lineageKeys = (await world.remote.datastoreControlPlaneStore!()
+        .list("")).filter((key) => key.includes("lineage"));
+      assertEquals(lineageKeys, []);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "seedV3BucketDatastore: a chunk missing from the bucket fails verification (swamp-club#5507)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withWorld(async (world) => {
+      await assertRejects(
+        () => world.seed({ stopAfterForTesting: "published" }),
+        V3SeedStoppedForTesting,
+      );
+      // a chunk the migrated log names but the built target lacks: the resume
+      // cannot upload it, so only verification can catch it
+      const storage = world.remote.storage!();
+      const signal = AbortSignal.timeout(10_000);
+      const first = await Array.fromAsync(storage.list("_default", signal));
+      await storage.delete("_default", first[0].sha256, signal);
+      const local = new FileSystemStorage(world.built.stagingDir);
+      await local.delete("_default", first[0].sha256, signal);
+      const refused = await assertRejects(
+        () => world.seed(),
+        V3SeedVerificationError,
+      );
+      assertStringIncludes(refused.message, first[0].sha256);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "seedV3BucketDatastore: a source with no records seeds an empty v3 datastore with no lineage (swamp-club#5507)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withWorld(async (world) => {
+      const result = await world.seed();
+      assertEquals(result.commits, 0);
+      assertEquals(result.lineageFence, undefined);
+    }, { empty: true });
+  },
+});
+
+Deno.test({
+  name:
+    "seedV3BucketDatastore: a published log that differs from the migrated one fails verification (swamp-club#5507)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withWorld(async (world) => {
+      await assertRejects(
+        () => world.seed({ stopAfterForTesting: "published" }),
+        V3SeedStoppedForTesting,
+      );
+      // the migrated log changes after it was published: the resume keeps
+      // what was published, so only the comparison can see the difference
+      const db = new DatabaseSync(world.built.commitsDbPath);
+      try {
+        db.exec(
+          "UPDATE commits SET at = '2000-01-01T00:00:00.000Z' WHERE cursor = 1",
+        );
+      } finally {
+        db.close();
+      }
+      const refused = await assertRejects(
+        () => world.seed(),
+        V3SeedVerificationError,
+      );
+      assertStringIncludes(refused.message, "commit 1 differs in at");
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "seedV3BucketDatastore: a seed checkout copy holding another log is refused, not published (swamp-club#5507)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withWorld(async (world) => {
+      let copyPath = "";
+      await assertRejects(
+        () =>
+          world.seed({
+            afterHoldForTesting: (copy) => {
+              copyPath = copy;
+              return Promise.reject(new Error("stop"));
+            },
+          }),
+        Error,
+        "stop",
+      );
+      const db = new DatabaseSync(copyPath);
+      try {
+        db.exec("UPDATE log_identity SET log_id = 'another' WHERE id = 1");
+      } finally {
+        db.close();
+      }
+      const refused = await assertRejects(
+        () => world.seed(),
+        V3SeedRefusedError,
+      );
+      assertStringIncludes(refused.message, "another");
+    });
+  },
+});

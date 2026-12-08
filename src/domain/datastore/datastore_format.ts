@@ -75,6 +75,8 @@ export interface DatastoreFormatMarker {
   readonly movedTo?: string;
   /** a migration to v3 holds this v2 datastore frozen */
   readonly migrating?: { readonly startedAt?: string; readonly host?: string };
+  /** the migration run that is seeding this datastore, so it alone resumes */
+  readonly seed?: string;
 }
 
 export type DatastoreFormatMarkerRead =
@@ -350,6 +352,13 @@ export function parseDatastoreFormatMarker(
       record.migrating !== null && !Array.isArray(record.migrating)
     ? record.migrating as Record<string, unknown>
     : undefined;
+  const seed = record.seed;
+  if (seed !== undefined && (typeof seed !== "string" || seed.length === 0)) {
+    throw new InvalidDatastoreFormatMarkerError(
+      source,
+      "seed must be a non-empty string",
+    );
+  }
   return {
     format,
     ...(minReaderFormat !== undefined ? { minReaderFormat } : {}),
@@ -367,6 +376,7 @@ export function parseDatastoreFormatMarker(
         },
       }
       : {}),
+    ...(seed !== undefined ? { seed } : {}),
   };
 }
 

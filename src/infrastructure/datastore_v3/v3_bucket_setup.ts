@@ -205,12 +205,82 @@ export async function initializeV3BucketDatastore(
   provider: DatastoreProvider,
   datastoreType: string,
   writtenBy: string,
+  options: { readonly seed?: string } = {},
 ): Promise<void> {
   const store = datastoreWriterLeaseStore(provider, datastoreType);
   const created = await writeControlPlaneFormatMarker(store, {
     format: V3_DATASTORE_FORMAT,
     minReaderFormat: V3_DATASTORE_FORMAT,
     writtenBy,
+    ...(options.seed !== undefined ? { seed: options.seed } : {}),
   });
   if (!created) await confirmV3BucketMarker(store, datastoreType);
+}
+
+export type V3SeedTargetState =
+  | { readonly kind: "new" }
+  /** this seed's own marker: what the prefix holds is the seed's own work */
+  | { readonly kind: "resume" }
+  | { readonly kind: "refused"; readonly reason: string };
+
+/**
+ * a prefix another seed, or a plain setup, marked is refused: only the run
+ * that wrote the marker may build on what the prefix already holds
+ */
+export async function inspectV3SeedTarget(
+  provider: DatastoreProvider,
+  datastoreType: string,
+  repoDir: string,
+  namespace: string | undefined,
+  seedId: string,
+  options: { readonly timeoutMs?: number } = {},
+): Promise<V3SeedTargetState> {
+  let bytes: Uint8Array | null;
+  try {
+    bytes = await datastoreWriterLeaseStore(provider, datastoreType).get(
+      DATASTORE_FORMAT_MARKER_KEY,
+      {
+        signal: AbortSignal.timeout(
+          options.timeoutMs ?? V3_BUCKET_PROBE_TIMEOUT_MS,
+        ),
+      },
+    );
+  } catch (error) {
+    return {
+      kind: "refused",
+      reason: `it could not be inspected (${
+        error instanceof Error ? error.message : String(error)
+      })`,
+    };
+  }
+  if (bytes !== null && bytes.byteLength <= DATASTORE_FORMAT_MARKER_MAX_BYTES) {
+    let marker: { readonly format: number; readonly seed?: string } | undefined;
+    try {
+      marker = parseDatastoreFormatMarker(
+        bytes,
+        `_control/${DATASTORE_FORMAT_MARKER_KEY} on ${datastoreType}`,
+      );
+    } catch {
+      marker = undefined;
+    }
+    if (marker?.format === V3_DATASTORE_FORMAT) {
+      if (marker.seed === seedId) return { kind: "resume" };
+      return {
+        kind: "refused",
+        reason: marker.seed === undefined
+          ? "it is already a v3 datastore"
+          : `another migration run (${marker.seed}) is seeding it`,
+      };
+    }
+  }
+  const state = await inspectV3BucketTarget(
+    provider,
+    datastoreType,
+    repoDir,
+    namespace,
+    options,
+  );
+  return state.kind === "resumable"
+    ? { kind: "refused", reason: "it is already a v3 datastore" }
+    : state;
 }

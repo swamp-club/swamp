@@ -211,6 +211,26 @@ Deno.test("parseDatastoreFormatMarker: tolerates unknown keys", () => {
   );
 });
 
+Deno.test("parseDatastoreFormatMarker: reads a seed id, and refuses one that is not a non-empty string (swamp-club#5507)", () => {
+  const parse = (marker: unknown) =>
+    parseDatastoreFormatMarker(
+      new TextEncoder().encode(JSON.stringify(marker)),
+      SOURCE,
+    );
+  assertEquals(parse({ format: 3, minReaderFormat: 3, seed: "run-1" }), {
+    format: 3,
+    minReaderFormat: 3,
+    seed: "run-1",
+  });
+  for (const seed of ["", 7, null]) {
+    assertThrows(
+      () => parse({ format: 3, seed }),
+      InvalidDatastoreFormatMarkerError,
+      "seed must be a non-empty string",
+    );
+  }
+});
+
 Deno.test("UnsupportedDatastoreFormatError: strips control characters from writtenBy and caps its length", () => {
   const error = new UnsupportedDatastoreFormatError(
     { format: 3, writtenBy: "\u001b[31m1.0\u0007" + "x".repeat(100) },
