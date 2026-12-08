@@ -129,12 +129,13 @@ export async function listDefinitionFiles(
 
 /**
  * lists as ExtensionWorkflowRepository does, under limits shared with the
- * earlier walks; a link leaving the workspace is listed and then counted broken
+ * earlier walks; a file link leaving the workspace is listed, then counted broken
  */
 export async function listExtensionWorkflowFiles(
   workflowsDir: string,
   limits: DefinitionScanLimits,
   listedBefore: { readonly files: number; readonly entries: number },
+  skipDir?: string,
 ): Promise<DefinitionListing> {
   const listing = await listYamlTree(
     workflowsDir,
@@ -142,6 +143,7 @@ export async function listExtensionWorkflowFiles(
     (name) =>
       EXTENSION_WORKFLOW_FILE.test(name) && !MANIFEST_FILENAMES.has(name),
     listedBefore,
+    skipDir,
   );
   if (listing.kind === "too_large") return listing;
   return {
@@ -157,6 +159,7 @@ async function listYamlTree(
   limits: DefinitionScanLimits,
   include: (name: string) => boolean,
   listedBefore: { readonly files: number; readonly entries: number },
+  skipDir?: string,
 ): Promise<DefinitionListing> {
   const files: DefinitionFileListing[] = [];
   let entriesSeen = listedBefore.entries;
@@ -186,6 +189,7 @@ async function listYamlTree(
         }
         files.push({ path, pathSegments });
       } else if (entry.isDirectory) {
+        if (path === skipDir) continue;
         if (pathSegments.length + 1 > limits.maxDepth) {
           return { name: "depth", value: limits.maxDepth };
         }
@@ -560,7 +564,13 @@ async function readMarker(
 
 type ExtensionWorkflowsDir =
   | { readonly kind: "none" }
-  | { readonly kind: "found"; readonly dir: string; readonly folder: string }
+  | {
+    readonly kind: "found";
+    readonly dir: string;
+    readonly folder: string;
+    /** workflows/, skipped when it lies below dir so no file is read twice */
+    readonly skipDir: string | undefined;
+  }
   | {
     readonly kind: "unsearched";
     readonly unsearched: UnsearchedWorkflowFolder;
@@ -577,11 +587,12 @@ async function resolveExtensionWorkflowsDir(
 ): Promise<ExtensionWorkflowsDir> {
   // a falsy value falls back to the default, as resolveWorkflowsDir reads it
   if (configured && typeof configured !== "string") {
+    // never stringified: an untrusted mapping can make String() throw
     return {
       kind: "unsearched",
       unsearched: {
         kind: "workflows_dir",
-        folder: String(configured),
+        folder: NOT_A_STRING,
         reason: "unreadable",
       },
     };
@@ -627,13 +638,15 @@ async function resolveExtensionWorkflowsDir(
   }
   const primaryReal = await Deno.realPath(primaryDir).catch(() => undefined);
   if (real === primaryReal) return { kind: "none" };
-  return { kind: "found", dir: real, folder };
+  return { kind: "found", dir: real, folder, skipDir: primaryReal };
 }
+
+const NOT_A_STRING = "(not a string)";
 
 /** checks names only: neither the sources file nor a lockfile is read */
 async function unsearchedExtensionFolders(
   realFolder: string,
-  maxEntries: number,
+  limits: DefinitionScanLimits,
 ): Promise<UnsearchedWorkflowFolder[]> {
   const found: UnsearchedWorkflowFolder[] = [];
   if (await mayExist(swampSourcesPath(realFolder))) {
@@ -643,7 +656,7 @@ async function unsearchedExtensionFolders(
     await holdsPulledWorkflows(
       swampPath(realFolder, "pulled-extensions"),
       realFolder,
-      maxEntries,
+      limits,
     )
   ) {
     found.push({ kind: "pulled_extensions" });
@@ -669,13 +682,13 @@ async function mayExist(path: string): Promise<boolean> {
 }
 
 /**
- * a pulled extension is named scope/name or name; anything this cannot check
- * within the workspace and the entries limit counts as holding workflows
+ * pull scaffolds an empty workflows folder for every extension, so only one with
+ * an entry counts; a link, an error or a crossed limit counts as holding one
  */
 async function holdsPulledWorkflows(
   root: string,
   realFolder: string,
-  maxEntries: number,
+  limits: DefinitionScanLimits,
 ): Promise<boolean> {
   let real: string;
   try {
@@ -692,40 +705,29 @@ async function holdsPulledWorkflows(
     return true;
   }
   let entries = 0;
-  const holds = async (dir: string): Promise<boolean> => {
-    try {
-      const info = await Deno.lstat(join(dir, "workflows"));
-      return info.isDirectory || info.isSymlink;
-    } catch (error) {
-      if (
-        error instanceof Deno.errors.NotFound ||
-        error instanceof Deno.errors.NotADirectory
-      ) {
-        return false;
+  // names nest (scope/name/sub), so every folder is walked within the limits
+  const walk = async (dir: string, depth: number): Promise<boolean> => {
+    for await (const entry of Deno.readDir(dir)) {
+      if (++entries > limits.maxEntries) return true;
+      if (entry.isSymlink) return true;
+      if (!entry.isDirectory) continue;
+      const path = join(dir, entry.name);
+      if (entry.name === "workflows") {
+        for await (const _ of Deno.readDir(path)) return true;
+        continue;
       }
-      if (hasProcessWideIoErrorCode(error)) throw error;
-      return true;
+      if (depth + 1 > limits.maxDepth) return true;
+      if (await walk(path, depth + 1)) return true;
     }
+    return false;
   };
   try {
-    for await (const scope of Deno.readDir(real)) {
-      if (++entries > maxEntries) return true;
-      if (!scope.isDirectory) continue;
-      const scopeDir = join(real, scope.name);
-      if (await holds(scopeDir)) return true;
-      for await (const name of Deno.readDir(scopeDir)) {
-        if (++entries > maxEntries) return true;
-        if (name.isDirectory && await holds(join(scopeDir, name.name))) {
-          return true;
-        }
-      }
-    }
+    return await walk(real, 0);
   } catch (error) {
     if (error instanceof Deno.errors.NotFound) return false;
     if (hasProcessWideIoErrorCode(error)) throw error;
     return true;
   }
-  return false;
 }
 
 export type ListedFileOutcome =
@@ -956,17 +958,32 @@ export async function scanWorkspace(
       if (extension.kind === "unsearched") {
         unsearched.push(extension.unsearched);
       } else if (extension.kind === "found") {
-        // the checked real path is the one walked, so a link swapped in later
-        // cannot move the walk out of the workspace
-        const extensionListing = await listExtensionWorkflowFiles(
-          extension.dir,
-          limits,
-          {
-            files: listedBefore.files + listing.files.length,
-            entries: listing.entries,
-          },
-        );
-        if (extensionListing.kind === "too_large") {
+        // walk the checked real path, so retargeting the marker's link cannot
+        // redirect it; each file read re-checks the boundary
+        let extensionListing: DefinitionListing | {
+          readonly kind: "unreadable";
+        };
+        try {
+          extensionListing = await listExtensionWorkflowFiles(
+            extension.dir,
+            limits,
+            {
+              files: listedBefore.files + listing.files.length,
+              entries: listing.entries,
+            },
+            extension.skipDir,
+          );
+        } catch (error) {
+          if (hasProcessWideIoErrorCode(error)) throw error;
+          extensionListing = { kind: "unreadable" };
+        }
+        if (extensionListing.kind === "unreadable") {
+          unsearched.push({
+            kind: "workflows_dir",
+            folder: extension.folder,
+            reason: "unreadable",
+          });
+        } else if (extensionListing.kind === "too_large") {
           unsearched.push({
             kind: "workflows_dir",
             folder: extension.folder,
@@ -981,7 +998,7 @@ export async function scanWorkspace(
       for (
         const folder of await unsearchedExtensionFolders(
           realFolder,
-          limits.maxEntries,
+          limits,
         )
       ) unsearched.push(folder);
     }

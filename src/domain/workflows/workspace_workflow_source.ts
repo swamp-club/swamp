@@ -27,8 +27,8 @@ import type { WorkflowSummary } from "./workflow_summary.ts";
 /** a folder that may hold the workspace's workflows and was not searched */
 export type UnsearchedWorkflowFolder =
   | {
-    /** the extension-workflows folder, as the marker names it or the default */
     readonly kind: "workflows_dir";
+    /** the extension-workflows folder, as the marker names it or the default */
     readonly folder: string;
     readonly reason: "outside_workspace" | "unreadable";
   }

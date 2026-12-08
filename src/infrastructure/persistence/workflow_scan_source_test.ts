@@ -533,18 +533,22 @@ Deno.test("WorkflowScanSource: a broken extension workflow is counted with workf
   });
 });
 
-Deno.test("WorkflowScanSource: a workflowsDir that is not a string is reported unreadable", async () => {
-  await withTempDir(async (dir) => {
-    await makeRepo(dir, "swampVersion: '1'\nworkflowsDir: 7\n");
-    await writeWorkflow(dir, "a");
-    const result = scanned(await scan(dir));
-    assertEquals(names(result), ["a"]);
-    assertEquals(result.unsearched, [{
-      kind: "workflows_dir",
-      folder: "7",
-      reason: "unreadable",
-    }]);
-  });
+Deno.test("WorkflowScanSource: a workflowsDir that is not a string is reported unreadable, never stringified", async () => {
+  for (
+    const value of ["7", "{toString: 1}"]
+  ) {
+    await withTempDir(async (dir) => {
+      await makeRepo(dir, `swampVersion: '1'\nworkflowsDir: ${value}\n`);
+      await writeWorkflow(dir, "a");
+      const result = scanned(await scan(dir));
+      assertEquals(names(result), ["a"]);
+      assertEquals(result.unsearched, [{
+        kind: "workflows_dir",
+        folder: "(not a string)",
+        reason: "unreadable",
+      }]);
+    });
+  }
 });
 
 Deno.test("WorkflowScanSource: an extension folder over the file limit is reported too_large and workflows/ results are kept", async () => {
@@ -605,9 +609,17 @@ Deno.test("WorkflowScanSource: a sources file and a pulled extension with workfl
     await makeRepo(dir);
     await writeWorkflow(dir, "a");
     await write(join(dir, ".swamp-sources.yaml"), "not: [yaml\n");
-    await Deno.mkdir(
-      join(dir, ".swamp", "pulled-extensions", "@acme", "tools", "workflows"),
-      { recursive: true },
+    await write(
+      join(
+        dir,
+        ".swamp",
+        "pulled-extensions",
+        "@acme",
+        "tools",
+        "workflows",
+        "w.yaml",
+      ),
+      "jobs: []\n",
     );
     const result = scanned(await scan(dir));
     assertEquals(names(result), ["a"]);
@@ -618,17 +630,91 @@ Deno.test("WorkflowScanSource: a sources file and a pulled extension with workfl
   });
 });
 
-Deno.test("WorkflowScanSource: an unscoped pulled extension with workflows counts, one without workflows does not", async () => {
+Deno.test("WorkflowScanSource: the empty workflows folder pull scaffolds for every extension is not reported", async () => {
   await withTempDir(async (dir) => {
     await makeRepo(dir);
-    const pulled = join(dir, ".swamp", "pulled-extensions");
-    await Deno.mkdir(join(pulled, "@acme", "models-only", "models"), {
+    const ext = join(dir, ".swamp", "pulled-extensions", "@swamp", "git");
+    for (const kind of ["models", "workflows", "vaults"]) {
+      await Deno.mkdir(join(ext, kind), { recursive: true });
+    }
+    await write(join(ext, "models", "git.js"), "export {};\n");
+    assertEquals(scanned(await scan(dir)).unsearched, undefined);
+  });
+});
+
+Deno.test("WorkflowScanSource: pulled workflows under a nested or unscoped name are reported", async () => {
+  for (const name of [["@acme", "aws", "ec2"], ["plain"]]) {
+    await withTempDir(async (dir) => {
+      await makeRepo(dir);
+      await write(
+        join(
+          dir,
+          ".swamp",
+          "pulled-extensions",
+          ...name,
+          "workflows",
+          "w.yaml",
+        ),
+        "jobs: []\n",
+      );
+      assertEquals(scanned(await scan(dir)).unsearched, [
+        { kind: "pulled_extensions" },
+      ]);
+    });
+  }
+});
+
+Deno.test("WorkflowScanSource: a linked pulled extension folder counts as holding workflows", async () => {
+  await withTempDir(async (dir) => {
+    await makeRepo(dir);
+    await Deno.mkdir(join(dir, "elsewhere"), { recursive: true });
+    await Deno.mkdir(join(dir, ".swamp", "pulled-extensions"), {
       recursive: true,
     });
-    assertEquals(scanned(await scan(dir)).unsearched, undefined);
-    await Deno.mkdir(join(pulled, "plain", "workflows"), { recursive: true });
+    await Deno.symlink(
+      join(dir, "elsewhere"),
+      join(dir, ".swamp", "pulled-extensions", "@acme"),
+      { type: "dir" },
+    );
     assertEquals(scanned(await scan(dir)).unsearched, [
       { kind: "pulled_extensions" },
     ]);
+  });
+});
+
+Deno.test({
+  name:
+    "WorkflowScanSource: an extension folder that cannot be listed is reported unreadable and workflows/ results are kept",
+  ignore: Deno.build.os === "windows" || Deno.uid() === 0,
+  fn: async () => {
+    await withTempDir(async (dir) => {
+      await makeRepo(dir, marker("flows"));
+      await writeWorkflow(dir, "a");
+      await write(join(dir, "flows", "locked", "b.yaml"), workflowYaml("b"));
+      await Deno.chmod(join(dir, "flows", "locked"), 0o000);
+      try {
+        const result = scanned(await scan(dir));
+        assertEquals(names(result), ["a"]);
+        assertEquals(result.unsearched, [{
+          kind: "workflows_dir",
+          folder: "flows",
+          reason: "unreadable",
+        }]);
+      } finally {
+        await Deno.chmod(join(dir, "flows", "locked"), 0o755);
+      }
+    });
+  },
+});
+
+Deno.test("WorkflowScanSource: with a workflowsDir of ., workflows/ is not walked a second time", async () => {
+  await withTempDir(async (dir) => {
+    await makeRepo(dir, marker("."));
+    await writeWorkflow(dir, "a");
+    await write(join(dir, "workflows", "workflow-bad.yaml"), "name: [x\n");
+    await write(join(dir, "flows", "b.yaml"), workflowYaml("b"));
+    const result = scanned(await scan(dir));
+    assertEquals(names(result), ["a", "b"]);
+    assertEquals(result.brokenFiles, 1);
   });
 });

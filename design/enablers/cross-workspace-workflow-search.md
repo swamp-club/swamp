@@ -169,12 +169,13 @@ applied: it configures the searching process, not another workspace.
   `workflows/` wins a name over one in this folder, and within it the first in
   walk order wins. Precedence is applied in the scan, before the query, so a
   shadowed copy never matches. A folder that resolves to `workflows/` is not
-  walked twice.
+  walked twice, and a folder above `workflows/` (such as `.`) skips it.
 - **Limits.** The folder shares the file, entry, depth and byte limits with
   `workflows/`, but a limit it crosses drops only its own summaries: the
   workspace stays `scanned` with the `workflows/` results, and the folder is
-  reported `too_large`. A workspace that searched cleanly before keeps its
-  results however large its extension folder is.
+  reported `too_large`; a folder that cannot be listed is reported
+  `unreadable` the same way. A workspace that searched cleanly before keeps its
+  results however large or unreadable its extension folder is.
 
 ### What a scan leaves unsearched
 
@@ -182,15 +183,18 @@ A `scanned` workspace carries `unsearched` when a folder that may hold its
 workflows was not read, so a partial search never reads as a clean count:
 
 - `workflows_dir` with `outside_workspace`, `unreadable` (including a
-  `workflowsDir` that is not a string) or `too_large` and its limit;
+  `workflowsDir` that is not a string, shown as `(not a string)` and never
+  converted) or `too_large` and its limit;
 - `extension_sources`, when `.swamp-sources.yaml` exists, since its folders
   are resolved only by loading the sources;
-- `pulled_extensions`, when a pulled extension (`name` or `scope/name` under
-  `.swamp/pulled-extensions`) holds a `workflows` folder.
+- `pulled_extensions`, when a pulled extension holds a `workflows` folder with
+  an entry in it. Pull scaffolds an empty `workflows` folder for every
+  extension, so an empty one does not count. Names nest (`@scope/name/sub`), so
+  the whole `.swamp/pulled-extensions` tree is walked within the entry and depth
+  limits.
 
 The last two check names only: the sources file and the lockfile are never
-read, and anything the check cannot answer within the workspace and the entry
-limit counts as present. JSON output carries `unsearched` on the `scanned`
+read, and a link, an error or a crossed limit counts as present. JSON output carries `unsearched` on the `scanned`
 entry, absent when empty; log mode lists each partly searched workspace under
 "Not searched:".
 

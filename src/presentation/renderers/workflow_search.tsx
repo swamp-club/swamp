@@ -433,7 +433,7 @@ function unsearchedText(folder: UnsearchedWorkflowFolder): string {
         case "too_large":
           return `${
             esc(folder.folder)
-          } (over the ${folder.limit.name} scan limit (${folder.limit.value}))`;
+          } (over the ${folder.limit.name} scan limit of ${folder.limit.value})`;
       }
   }
 }
