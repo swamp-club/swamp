@@ -34,7 +34,9 @@ workspaces with their reasons, and the count of files a scan could not read. A
 plain-list row shows job and step counts where a behavior row shows its type,
 and the plain list ends with the same "Not searched" lines as the picker.
 Without either flag, `workflow search` searches the current repo as today,
-through the new matcher.
+through the new matcher. With either flag, CLI startup leaves the current repo
+alone: it sets up no extension loaders and reconciles no extension catalog for
+it.
 
 In the picker, current repo and across workspaces, the rows `matchWorkflow`
 accepts are the matches and the header counts them alone. The similar rows

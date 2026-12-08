@@ -1146,10 +1146,14 @@ function isWorkspacePromote(
 // it reads registered workspaces as YAML only, so the cwd repo's extensions
 // and catalog are never set up for it
 function isCrossWorkspaceSearch(commandInfo: CommandInvocationData): boolean {
-  return (isBehaviorGroupWord(commandInfo.command) ||
+  const behaviorSearch = (isBehaviorGroupWord(commandInfo.command) ||
     commandInfo.command === MODEL_GROUP_WORD) &&
     (commandInfo.subcommand === "search" ||
-      commandInfo.subcommand === "list") &&
+      commandInfo.subcommand === "list");
+  const workflowSearch = commandInfo.command === "workflow" &&
+    (commandInfo.subcommand === "search" ||
+      commandInfo.subcommand === "list");
+  return (behaviorSearch || workflowSearch) &&
     commandInfo.optionKeys.some((key) =>
       key === "--all-workspaces" || key === "--workspace"
     );
