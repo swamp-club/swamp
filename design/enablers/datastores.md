@@ -478,16 +478,20 @@ lock would be refused the same way.
 
 A run that dies before it records anything is covered by its run marker. When a
 run takes its behavior locks it writes one per behavior beside the cache
-(`<cache>.runs/`, naming the behavior, its pid and its host), removes it once
-its push is confirmed, and marks it abandoned when it releases without one. A
-marker that is abandoned, or names a process on this host that is gone, makes
-the behavior an interrupted run: `swamp datastore sync` (before its records) and
-every unscoped lock push (busy behaviors excepted) take that behavior's lock,
-pull it, which replaces any version number another clone wrote first, and push
-it with its records. A sync refuses while one is left, and a push preview counts
-it among what must be published first. The remaining window is a request an
-extension sent before its process died and that lands after the lock is
-released, which core cannot fence.
+(`<cache>.runs/`, naming the behavior, its process, `processHostIdentity` and
+the lock's nonce). A confirmed push, or a release with no push, removes it; a
+push that is not confirmed marks it abandoned. A marker is a dead run when it is
+abandoned or its behavior's lock no longer holds its nonce, so a reused pid or a
+container sharing the hostname never keeps a dead run alive. `swamp datastore
+sync` takes the locks of every recorded and dead-run behavior in one lock set,
+so each is pulled, which replaces any version number another clone wrote first,
+before the one push; it refuses while one is left, and a push preview counts
+dead runs among what must be published first. A lock push on a datastore without
+`scopedSync`, whose push sends every behavior's marked files, adds the dead
+runs' behaviors to its own lock set, under the same sync gate and signal, and
+removes their markers once its push is confirmed. The remaining window is a
+request an extension sent before its process died and that lands after the lock
+is released, which core cannot fence.
 
 A push that cannot read a model lock it must confirm is the exception to
 keeping the data: the lock may have been taken over, so the run's data is

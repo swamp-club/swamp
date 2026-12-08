@@ -27,8 +27,11 @@ export interface RunMarker {
   readonly modelType: string;
   readonly modelId: string;
   readonly pid: number;
-  readonly hostname: string;
-  /** the run ended in its process without confirming its push */
+  /** processHostIdentity, so containers sharing a hostname are told apart */
+  readonly host: string;
+  /** the behavior lock's nonce while the run holds it */
+  readonly nonce?: string;
+  /** the run tried to push and did not confirm it */
   readonly abandoned: boolean;
 }
 
@@ -105,7 +108,7 @@ function parseMarker(file: string, raw: unknown): RunMarker | undefined {
   const r = raw as Record<string, unknown>;
   if (
     typeof r.modelType !== "string" || typeof r.modelId !== "string" ||
-    typeof r.pid !== "number" || typeof r.hostname !== "string"
+    typeof r.pid !== "number" || typeof r.host !== "string"
   ) {
     return undefined;
   }
@@ -114,7 +117,8 @@ function parseMarker(file: string, raw: unknown): RunMarker | undefined {
     modelType: r.modelType,
     modelId: r.modelId,
     pid: r.pid,
-    hostname: r.hostname,
+    host: r.host,
+    ...(typeof r.nonce === "string" ? { nonce: r.nonce } : {}),
     abandoned: r.abandoned === true,
   };
 }

@@ -61,7 +61,6 @@ import {
   removeRunMarkers,
   writeRunMarker,
 } from "../src/infrastructure/persistence/run_marker_store.ts";
-import { hostname } from "node:os";
 import {
   configureTestDatastore,
   registerTestDatastoreType,
@@ -258,7 +257,7 @@ async function lockAndSave(
     flush: () =>
       options.publish ? lock.pushWritten(written) : lock.flush(written),
     flushNothing: () => lock.flush(),
-    /** ends the run without pushing, as a killed process leaves it */
+    /** ends the run without pushing: locks released, marker removed */
     abandon: () => lock.release(),
     written,
     cachePath: join(repoDir, ".test-cache"),
@@ -1193,9 +1192,10 @@ for (const twoPhaseSync of [true, false]) {
         );
         assertEquals(await a.localVersions(), [a.version]);
         assertEquals(await recordedVersions(a.cachePath), [a.version]);
+        // the failed push also left its run's marker abandoned
         assertEquals(
           await a.publishRecorded(),
-          { published: 1, dropped: 0, left: 0 },
+          { published: 1, dropped: 0, left: 0, runsSettled: 1, runsLeft: 0 },
         );
         assertEquals(await recordedVersions(a.cachePath), []);
       } finally {
@@ -1666,6 +1666,8 @@ for (const twoPhaseSync of [true, false]) {
           published: 2,
           dropped: 0,
           left: 0,
+          runsSettled: 1,
+          runsLeft: 0,
         });
       } finally {
         await sync.close();
@@ -1700,7 +1702,7 @@ for (const twoPhaseSync of [true, false]) {
             }
             assertEquals(await unpublishedOnCheckout(c.repoA), {
               recordedVersions: 1,
-              abandonedRuns: 1,
+              abandonedRuns: 0,
             });
             held.state.armed = true;
             let outcome: unknown;
@@ -1721,21 +1723,12 @@ for (const twoPhaseSync of [true, false]) {
               outcome,
               twoPhaseSync
                 ? {
-                  // the run's settle commits the upload the record's
-                  // publish left uncommitted
-                  published: 1,
+                  published: 0,
                   dropped: 0,
-                  left: 0,
-                  runsSettled: 1,
-                  runsLeft: 0,
+                  left: 1,
+                  leftBehaviors: [`${modelType.normalized}/${c.modelId}`],
                 }
-                : {
-                  published: 1,
-                  dropped: 0,
-                  left: 0,
-                  runsSettled: 1,
-                  runsLeft: 0,
-                },
+                : { published: 1, dropped: 0, left: 0 },
             );
           }, { wrapA: held.wrap }),
       );
@@ -1839,25 +1832,37 @@ for (const twoPhaseSync of [true, false]) {
   });
 }
 
-/** a pid no process has, so its marker reads as a run that died */
-const DEAD_PID = 2 ** 30;
+/** what a killed run leaves: its marker names a lock nonce no lock holds */
+async function leaveDeadRun(cachePath: string, modelId: string) {
+  await writeRunMarker(cachePath, {
+    modelType: modelType.normalized,
+    modelId,
+    pid: Deno.pid,
+    host: "elsewhere",
+    nonce: crypto.randomUUID(),
+  });
+}
 
 async function markersOf(cachePath: string, modelId: string) {
   return (await readRunMarkers(cachePath)).filter((m) => m.modelId === modelId);
 }
 
 for (const twoPhaseSync of [true, false]) {
-  Deno.test(`acquireModelLocks: a confirmed push removes the run's marker, and a failed one leaves it abandoned (twoPhaseSync=${twoPhaseSync})`, async () => {
+  Deno.test(`acquireModelLocks: a confirmed push removes the run's marker, a release with no push leaves none, and a failed push leaves it abandoned (twoPhaseSync=${twoPhaseSync})`, async () => {
     await withClones(twoPhaseSync, async (c) => {
       const cache = join(c.repoA, ".test-cache");
       await saveAndPush(c.repoA, c.modelId, '{"by":"a1"}');
       assertEquals(await markersOf(cache, c.modelId), []);
+      const idle = await lockAndSave(c.repoA, c.modelId, '{"by":"idle"}');
+      try {
+        assertEquals((await markersOf(cache, c.modelId)).length, 1);
+        await idle.abandon();
+      } finally {
+        await idle.close();
+      }
+      assertEquals(await markersOf(cache, c.modelId), []);
       const a = await lockAndSave(c.repoA, c.modelId, '{"by":"a2"}');
       try {
-        assertEquals(
-          (await markersOf(cache, c.modelId)).map((m) => m.abandoned),
-          [false],
-        );
         c.remote.failNext(twoPhaseSync ? "prepare" : "push");
         await assertRejects(() => a.flush());
       } finally {
@@ -1870,7 +1875,7 @@ for (const twoPhaseSync of [true, false]) {
     });
   });
 
-  Deno.test(`settleAbandonedRuns: a run that died during its method, before any push, is settled by datastore sync without sending its version over another clone's (twoPhaseSync=${twoPhaseSync})`, async () => {
+  Deno.test(`publishRecordedVersionsBeforeSync: a run that died during its method, before any push, is settled without sending its version over another clone's (twoPhaseSync=${twoPhaseSync})`, async () => {
     await withClones(twoPhaseSync, async (c) => {
       const cache = join(c.repoA, ".test-cache");
       await saveAndPush(c.repoA, c.modelId, '{"by":"base"}');
@@ -1880,15 +1885,7 @@ for (const twoPhaseSync of [true, false]) {
       } finally {
         await a.close();
       }
-      // what a killed process leaves: its marker names a process that is gone
-      const left = await markersOf(cache, c.modelId);
-      await removeRunMarkers(cache, left.map((m) => m.file));
-      await writeRunMarker(cache, {
-        modelType: modelType.normalized,
-        modelId: c.modelId,
-        pid: DEAD_PID,
-        hostname: hostname(),
-      });
+      await leaveDeadRun(cache, c.modelId);
       assertEquals(await unpublishedOnCheckout(c.repoA), {
         recordedVersions: 0,
         abandonedRuns: 1,
@@ -1919,23 +1916,72 @@ for (const twoPhaseSync of [true, false]) {
     });
   });
 
-  Deno.test(`acquireModelLocks: an unscoped lock push settles an abandoned run on another behavior first (twoPhaseSync=${twoPhaseSync})`, async () => {
+  Deno.test(`publishRecordedVersions: a recorded behavior and a dead run on another are settled in one lock set, so neither push sends the other's version unchecked (twoPhaseSync=${twoPhaseSync})`, async () => {
     await withClones(twoPhaseSync, async (c) => {
       const cache = join(c.repoA, ".test-cache");
+      const killed = crypto.randomUUID();
+      await saveAndPush(c.repoA, killed, '{"by":"base"}');
+      const recorded = await lockAndSave(c.repoA, c.modelId, '{"by":"rec"}', {
+        dataIds: true,
+      });
+      try {
+        c.remote.failNext(twoPhaseSync ? "prepare" : "push");
+        await assertRejects(() => recorded.flush());
+      } finally {
+        await recorded.close();
+      }
+      const dead = await lockAndSave(c.repoA, killed, '{"by":"a"}');
+      try {
+        await dead.abandon();
+      } finally {
+        await dead.close();
+      }
+      await leaveDeadRun(cache, killed);
+      const b = await lockAndSave(c.repoB, killed, '{"by":"b"}');
+      try {
+        await b.flush();
+      } finally {
+        await b.close();
+      }
+      assertEquals(b.version, dead.version);
+
+      const sync = await openUnlocked(c.repoA);
+      try {
+        const outcome = await sync.publishRecorded();
+        assertEquals(outcome.left, 0);
+        assertEquals(outcome.runsLeft, 0);
+      } finally {
+        await sync.close();
+      }
+      assertEquals(remoteBody(c.remote, killed, b.version), '{"by":"b"}');
+      assertEquals(
+        remoteBody(c.remote, c.modelId, recorded.version),
+        '{"by":"rec"}',
+      );
+    });
+  });
+
+  Deno.test(`acquireModelLocks: an unscoped lock push takes the lock of a behavior a dead run left, and pulls it before its push (twoPhaseSync=${twoPhaseSync})`, async () => {
+    await withClones(twoPhaseSync, async (c) => {
+      const cache = join(c.repoA, ".test-cache");
+      await saveAndPush(c.repoA, c.modelId, '{"by":"base"}');
       const a = await lockAndSave(c.repoA, c.modelId, '{"by":"a"}');
       try {
         await a.abandon();
       } finally {
         await a.close();
       }
-      assertEquals(
-        (await markersOf(cache, c.modelId)).map((m) => m.abandoned),
-        [true],
-      );
+      await leaveDeadRun(cache, c.modelId);
+      const b = await lockAndSave(c.repoB, c.modelId, '{"by":"b"}');
+      try {
+        await b.flush();
+      } finally {
+        await b.close();
+      }
       const other = crypto.randomUUID();
       await saveAndPush(c.repoA, other, '{"by":"other"}');
       assertEquals(await markersOf(cache, c.modelId), []);
-      assertEquals(remoteBody(c.remote, c.modelId, a.version), '{"by":"a"}');
+      assertEquals(remoteBody(c.remote, c.modelId, b.version), '{"by":"b"}');
     });
   });
 }

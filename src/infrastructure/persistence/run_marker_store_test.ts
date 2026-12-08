@@ -43,7 +43,13 @@ async function withCache(fn: (cachePath: string) => Promise<void>) {
   }
 }
 
-const MARKER = { modelType: "t", modelId: "m", pid: 42, hostname: "h" };
+const MARKER = {
+  modelType: "t",
+  modelId: "m",
+  pid: 42,
+  host: "h",
+  nonce: "n",
+};
 
 Deno.test("runMarkerDir: is beside the cache, not inside it", () => {
   assertEquals(
