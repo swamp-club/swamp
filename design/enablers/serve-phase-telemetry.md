@@ -165,7 +165,7 @@ file's size on disk when it holds invalid byte sequences.
   definitions directory changed, the check stats each directory and reads no
   file. It carries the same attributes as `owner_index` below (`cache`,
   `definitions`, `dirs_checked`, `dirs_relisted`, `dirs_joined`,
-  `files_parsed`, `files_joined`, `files_verified`), and the
+  `files_parsed`, `files_joined`), and the
   `swamp.serve.definition_index.validate` span nests under it.
 
 The lookup under the creation lock is the `definition_lookup` with
@@ -246,16 +246,17 @@ in `owner_index`'s tally (`files_read`, `bytes_read`, `broken_files`,
 parallel reads.
 
 A relist keeps a regular file named after the name it declares without a stat
-(lab #4307). `files_verified` counts the kept files the check's sweep stat'ed:
-at most once every 30 s, a check stats every file kept since the last pass, and
-a kept file whose stat moved is re-read and counted in `files_parsed` too, which
-makes the check `refreshed`. A pass, from a sweep or from a lookup by id that
-found nothing, exports a `swamp.serve.definition_index.verify` span with
+(lab #4307). At most once every 30 s, a check starts a sweep that stats every
+file kept since the last pass and re-reads a kept file whose stat moved. The
+sweep runs apart from the request that started it, which neither waits for it
+nor counts its reads, and only one runs at a time: a sweep that comes due
+meanwhile runs after it. A pass, from a sweep or from a lookup by id that found
+nothing, exports a `swamp.serve.definition_index.verify` span with
 `definition_index.verify_trigger` (`sweep` or `miss`),
-`definition_index.files_verified` and `definition_index.files_reread`; a sweep's
-nests under the validate span, which also gains
-`definition_index.files_verified`. A miss pass runs after the check, so its
-counts are only on its span. Its first miss after a relist stats every file kept
+`definition_index.files_verified` and `definition_index.files_reread`. A
+sweep's span roots a trace of its own and links to the validate span of the
+check that started it. A miss pass runs after the check, so its counts are only
+on its span. Its first miss after a relist stats every file kept
 since the last pass, so frequent writes alongside lookups of ids no longer
 defined (an owner lookup for a deleted definition) show up as `miss` spans with
 a large `files_verified`.

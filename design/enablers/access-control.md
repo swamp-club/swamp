@@ -2178,8 +2178,10 @@ process wrote it. swamp's saves and a v3 datastore's pulls replace a file by
 renaming a new one over it, and a datastore extension's pull creates one. A kept
 file replaced under its own name is seen by a lookup of the id or name it
 declared before, which reads it, and by the next lookup by id that finds nothing,
-which first stats every kept file; otherwise within 30 s, since a request at
-least 30 s after the last such pass stats every kept file. A file that failed to
+which first stats every kept file; otherwise shortly after 30 s, since a
+request at least 30 s after the last such pass starts a sweep that stats every
+kept file. The sweep runs apart from requests, one at a time, and a request
+does not wait for it. A file that failed to
 parse, a file a lookup found rewritten, and a
 symlinked definition (whose target may sit in another directory) are stat'ed on
 every request, so changes to them made in place are seen too. Two changes wait.

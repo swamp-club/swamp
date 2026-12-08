@@ -35,8 +35,15 @@ import type { ObservationAttributes } from "../../domain/remote/observability.ts
 import {
   type DiagnosticPhase,
   observeDiagnosticPhase,
+  outsideDiagnosticArea,
 } from "../../domain/diagnostics/diagnostic_phase.ts";
-import { activeSpanLink, type Link, withSpan } from "../tracing/mod.ts";
+import {
+  activeSpanLink,
+  type Link,
+  runDetached,
+  withRootSpan,
+  withSpan,
+} from "../tracing/mod.ts";
 import { RUN_INDEX_RACY_WINDOW_MS } from "./run_index_cache.ts";
 import { SharedIndexRead } from "./shared_index_read.ts";
 import { Semaphore } from "../stream/semaphore.ts";
@@ -58,6 +65,10 @@ const logger = getLogger(["definition-repo"]);
  * file
  */
 const MAX_OPEN_FILES = 32;
+
+// a sweep runs beside requests, so it takes fewer descriptors than a request's
+// own pass and leaves the event loop to them
+const SWEEP_OPEN_FILES = 8;
 
 // bounds how long a change to a file kept across relists without a stat goes
 // unseen when no lookup by id misses
@@ -155,7 +166,6 @@ interface ValidationCounts {
   dirsJoined: number;
   filesParsed: number;
   filesJoined: number;
-  filesVerified: number;
   readonly joinedFrom: Map<string, Link>;
 }
 
@@ -204,6 +214,12 @@ export class DefinitionIdIndex
   #verifying:
     | { ticket: number; read: SharedIndexRead<VerifyCounts> }
     | undefined;
+  readonly #lifetime = new AbortController();
+  // at most one sweep runs; one that comes due meanwhile runs after it
+  #sweeping: Promise<void> | undefined;
+  #sweepDue:
+    | { sweptAt: number; startedAt: number; origin: Link | undefined }
+    | undefined;
 
   constructor(
     source: DefinitionFileSource,
@@ -216,6 +232,15 @@ export class DefinitionIdIndex
     this.#now = options.now ?? Date.now;
     this.#stat = options.stat ?? statRecord;
     this.#lstat = options.lstat ?? lstatDefinitionFile;
+  }
+
+  async settled(): Promise<void> {
+    while (this.#sweeping) await this.#sweeping;
+  }
+
+  async close(): Promise<void> {
+    this.#lifetime.abort();
+    await this.settled();
   }
 
   async begin(signal?: AbortSignal): Promise<DefinitionOwnerView> {
@@ -270,7 +295,6 @@ export class DefinitionIdIndex
         dirsJoined: 0,
         filesParsed: 0,
         filesJoined: 0,
-        filesVerified: 0,
         joinedFrom: new Map(),
       };
       try {
@@ -292,7 +316,7 @@ export class DefinitionIdIndex
                   );
                 }
               }
-              await this.#sweep(counts, signal);
+              this.#sweep();
               span.setAttributes({
                 "definition_index.definitions": this.#definitions,
                 "definition_index.dirs_checked": counts.dirsChecked,
@@ -300,7 +324,6 @@ export class DefinitionIdIndex
                 "definition_index.dirs_joined": counts.dirsJoined,
                 "definition_index.files_parsed": counts.filesParsed,
                 "definition_index.files_joined": counts.filesJoined,
-                "definition_index.files_verified": counts.filesVerified,
               });
             } finally {
               // a joined listing ran under the request that started it; the
@@ -324,7 +347,6 @@ export class DefinitionIdIndex
           "swamp.diagnostic.dirs_joined": counts.dirsJoined,
           "swamp.diagnostic.files_parsed": counts.filesParsed,
           "swamp.diagnostic.files_joined": counts.filesJoined,
-          "swamp.diagnostic.files_verified": counts.filesVerified,
         });
       }
     });
@@ -635,10 +657,7 @@ export class DefinitionIdIndex
 
   // the check's sweep clock starts at the first check, so a cold start does not
   // sweep at once
-  async #sweep(
-    counts: ValidationCounts,
-    signal: AbortSignal | undefined,
-  ): Promise<void> {
+  #sweep(): void {
     const now = this.#now();
     if (this.#sweptAt === undefined) {
       this.#sweptAt = now;
@@ -647,19 +666,50 @@ export class DefinitionIdIndex
     // a clock stepped back sweeps at once rather than waiting out the step
     const elapsed = now - this.#sweptAt;
     if (elapsed >= 0 && elapsed < this.#reverifyIntervalMs) return;
+    if (this.#lifetime.signal.aborted) return;
     // set before the pass so concurrent checks do not each start one, and put
     // back if it fails so the next check sweeps again
     const sweptAt = this.#sweptAt;
     this.#sweptAt = now;
     if (!this.#hasUnverified()) return;
-    try {
-      const verified = await this.#verify("sweep", signal);
-      counts.filesVerified += verified.verified;
-      counts.filesParsed += verified.reread;
-    } catch (error) {
-      if (this.#sweptAt === now) this.#sweptAt = sweptAt;
-      throw error;
+    if (this.#sweeping) {
+      this.#sweepDue = { sweptAt, startedAt: now, origin: activeSpanLink() };
+      return;
     }
+    this.#startSweep(sweptAt, now, activeSpanLink());
+  }
+
+  /**
+   * detached from the request that came due, so its reads count toward no
+   * request's phase and its span roots a trace of its own
+   */
+  #startSweep(
+    sweptAt: number,
+    startedAt: number,
+    origin: Link | undefined,
+  ): void {
+    const signal = this.#lifetime.signal;
+    const pass = runDetached(() =>
+      outsideDiagnosticArea(async () => {
+        try {
+          await this.#verify("sweep", signal, origin);
+        } catch (error) {
+          if (this.#sweptAt === startedAt) this.#sweptAt = sweptAt;
+          if (!signal.aborted) {
+            const msg = error instanceof Error ? error.message : String(error);
+            logger.warn`Definition index sweep failed: ${msg}`;
+          }
+        }
+      })
+    );
+    this.#sweeping = pass.finally(() => {
+      this.#sweeping = undefined;
+      const due = this.#sweepDue;
+      this.#sweepDue = undefined;
+      if (due && !signal.aborted && this.#hasUnverified()) {
+        this.#startSweep(due.sweptAt, due.startedAt, due.origin);
+      }
+    });
   }
 
   #hasUnverified(): boolean {
@@ -670,6 +720,7 @@ export class DefinitionIdIndex
   async #verify(
     trigger: VerifyTrigger,
     signal: AbortSignal | undefined,
+    origin?: Link,
   ): Promise<VerifyCounts> {
     const running = this.#verifying;
     if (
@@ -680,7 +731,7 @@ export class DefinitionIdIndex
     }
     const ticket = ++this.#ticket;
     const read = new SharedIndexRead(
-      (sharedSignal) => this.#verifyKept(ticket, trigger, sharedSignal),
+      (sharedSignal) => this.#verifyKept(ticket, trigger, sharedSignal, origin),
       () => {
         if (this.#verifying?.read === read) this.#verifying = undefined;
       },
@@ -697,11 +748,14 @@ export class DefinitionIdIndex
     ticket: number,
     trigger: VerifyTrigger,
     signal: AbortSignal,
+    origin: Link | undefined,
   ): Promise<VerifyCounts> {
-    return await withSpan(
+    const sweep = trigger === "sweep";
+    return await (sweep ? withRootSpan : withSpan)(
       "swamp.serve.definition_index.verify",
       { "definition_index.verify_trigger": trigger },
       async (span) => {
+        if (origin) span.addLinks([origin]);
         const kept: { path: string; dir: IndexedDir; file: IndexedFile }[] = [];
         for (const [dirPath, dir] of this.#dirs) {
           for (const [name, file] of dir.files) {
@@ -712,6 +766,7 @@ export class DefinitionIdIndex
         }
         const counts: VerifyCounts = { verified: 0, reread: 0 };
         try {
+          const batch = sweep ? SWEEP_OPEN_FILES : MAX_OPEN_FILES;
           await inBatches(kept, signal, async ({ path, dir, file }) => {
             await this.#openFiles.acquire(signal);
             try {
@@ -735,7 +790,7 @@ export class DefinitionIdIndex
             } finally {
               this.#openFiles.release();
             }
-          });
+          }, batch);
           signal.throwIfAborted();
           this.#verifiedThrough = Math.max(this.#verifiedThrough, ticket);
         } finally {
@@ -1085,10 +1140,11 @@ async function inBatches<T>(
   items: readonly T[],
   signal: AbortSignal,
   each: (item: T) => Promise<void>,
+  size = MAX_OPEN_FILES,
 ): Promise<void> {
-  for (let i = 0; i < items.length; i += MAX_OPEN_FILES) {
+  for (let i = 0; i < items.length; i += size) {
     signal.throwIfAborted();
-    await Promise.all(items.slice(i, i + MAX_OPEN_FILES).map(each));
+    await Promise.all(items.slice(i, i + size).map(each));
   }
 }
 

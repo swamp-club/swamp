@@ -9357,6 +9357,7 @@ export const serveCommand = new Command()
         }
       });
       await stages.run("run index warm-up", () => runIndexWarmup.finished());
+      await stages.run("definition index sweep", () => definitionIndex.close());
       // The locks callers of the datastore API hold, once no request can
       // take another: released, and acquires still waiting given up.
       await stages.run(

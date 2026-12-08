@@ -218,6 +218,7 @@ async function assertMatchesScan(
       fc.array(opArb, { minLength: 1, maxLength: 12 }),
       async (ops) => {
         const dir = await Deno.makeTempDir();
+        let opened: DefinitionIdIndex | undefined;
         try {
           const roots = [
             join(dir, "models"),
@@ -234,6 +235,7 @@ async function assertMatchesScan(
             now: () => Date.now() + clockAhead + skew,
             reverifyIntervalMs: REVERIFY_INTERVAL_MS,
           });
+          opened = index;
           const declared = new Map<string, string | undefined>();
           for (const op of ops) {
             if (sweep === "unswept" && isDocumentedGap(roots, op, declared)) {
@@ -244,6 +246,8 @@ async function assertMatchesScan(
             if (sweep === "swept") skew += REVERIFY_INTERVAL_MS;
             const all = await repo.findAllIncludingAutoGlobal();
             const view = await index.begin();
+            // a sweep the check started runs beside it
+            await index.settled();
             for (const id of IDS) {
               const expected = describe(
                 all.filter((f) => f.definition.id === id),
@@ -282,6 +286,7 @@ async function assertMatchesScan(
             }
           }
         } finally {
+          await opened?.close();
           if (Deno.build.os === "windows") {
             // Best-effort: EBUSY can fire when V8 hasn't GC'd native
             // sqlite handles yet. Temp dir is ephemeral, OS reclaims.

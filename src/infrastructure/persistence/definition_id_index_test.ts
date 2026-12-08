@@ -1539,7 +1539,7 @@ Deno.test("DefinitionIdIndex: concurrent misses share one pass over the kept fil
   });
 });
 
-Deno.test("DefinitionIdIndex: a kept file replaced to declare an id another file declares is found by the first check after the reverify interval", async () => {
+Deno.test("DefinitionIdIndex: a kept file replaced to declare an id another file declares is found once the sweep the first check after the reverify interval starts has run", async () => {
   await withTempDir(async (dir) => {
     let skew = 0;
     const { auto, index } = fixture(dir, {
@@ -1555,6 +1555,8 @@ Deno.test("DefinitionIdIndex: a kept file replaced to declare an id another file
     assertEquals((await owners(index, shared)).map((o) => o.name), ["a"]);
 
     skew += 30_000;
+    await index.begin();
+    await index.settled();
     assertEquals((await owners(index, shared)).map((o) => o.name), ["a", "b"]);
   });
 });
@@ -1589,6 +1591,7 @@ Deno.test("DefinitionIdIndex: no sweep runs before the reverify interval, and a 
 
       skew += 1_000;
       await check();
+      await index.settled();
       const verifies = verifySpans(spans);
       assertEquals(verifies.length, 1);
       const verify = verifies[0];
@@ -1600,21 +1603,22 @@ Deno.test("DefinitionIdIndex: no sweep runs before the reverify interval, and a 
       const validates = spans.filter((s) =>
         s.name === "swamp.serve.definition_index.validate"
       );
-      assert(isChildOf(verify, validates[2]));
+      // detached from the request: a root of its own, linked to the check
+      assertEquals(verify.parentSpanId, undefined);
       assertEquals(
-        validates[2].attributes["definition_index.files_verified"],
-        3,
+        verify.links.map((l) => l.context.spanId),
+        [validates[2].spanContext().spanId],
       );
 
       skew += 30_000;
       await check();
+      await index.settled();
       assertEquals(verifySpans(spans).length, 1);
       assertEquals(
-        diagnosticPhases(spans, "owner_index").map((p) => [
-          p.attributes["swamp.diagnostic.cache"],
-          p.attributes["swamp.diagnostic.files_verified"],
-        ]),
-        [["cold", 0], ["refreshed", 0], ["warm", 3], ["warm", 0]],
+        diagnosticPhases(spans, "owner_index").map((p) =>
+          p.attributes["swamp.diagnostic.cache"]
+        ),
+        ["cold", "refreshed", "warm", "warm"],
       );
     });
     for (let i = 0; i < 3; i++) {
@@ -1763,6 +1767,7 @@ Deno.test("DefinitionIdIndex: a clock stepped back runs the sweep at once rather
     skew -= 10_000;
     await withCapturedSpans(async (spans) => {
       await index.begin();
+      await index.settled();
       assertEquals(
         verifySpans(spans).map((s) =>
           s.attributes["definition_index.verify_trigger"]
@@ -1942,7 +1947,7 @@ Deno.test("DefinitionIdIndex: a kept file a pass finds swapped for a symlink is 
   });
 });
 
-Deno.test("DefinitionIdIndex: a sweep that fails is run again by the next check", async () => {
+Deno.test("DefinitionIdIndex: a sweep that fails does not fail the check that started it, and is run again by the next check", async () => {
   await withTempDir(async (dir) => {
     let skew = 0;
     let failing: string | undefined;
@@ -1962,16 +1967,130 @@ Deno.test("DefinitionIdIndex: a sweep that fails is run again by the next check"
 
     skew += 30_000;
     failing = join(typeDir, "a.yaml");
-    await assertRejects(() => index.begin(), Deno.errors.PermissionDenied);
+    await index.begin();
+    await index.settled();
     failing = undefined;
     await withCapturedSpans(async (spans) => {
       await index.begin();
+      await index.settled();
       assertEquals(
         verifySpans(spans).map((s) =>
           s.attributes["definition_index.verify_trigger"]
         ),
         ["sweep"],
       );
+    });
+  });
+});
+
+Deno.test("DefinitionIdIndex: the check that starts a sweep returns before the sweep ends, and settled waits for it", async () => {
+  await withTempDir(async (dir) => {
+    let skew = 0;
+    const stats = countingStats();
+    const { auto, index } = fixture(dir, {
+      ...stats.options,
+      now: () => Date.now() + 60_000 + skew,
+    });
+    const typeDir = join(auto, "test", "a");
+    const a = join(typeDir, "a.yaml");
+    await writeDefinition(a, crypto.randomUUID(), "a");
+    await index.begin();
+    await writeDefinition(join(typeDir, "b.yaml"), crypto.randomUUID(), "b");
+    await index.begin();
+
+    const gate = Promise.withResolvers<void>();
+    stats.hold(a, gate.promise);
+    const before = stats.of(a);
+    skew += 30_000;
+    await index.begin();
+    let settled = false;
+    const waiting = index.settled().then(() => {
+      settled = true;
+    });
+    await waitFor(() => stats.of(a) === before + 1, "the sweep to stat a.yaml");
+    assertEquals(settled, false);
+    gate.resolve();
+    await waiting;
+    assertEquals(settled, true);
+  });
+});
+
+Deno.test("DefinitionIdIndex: a sweep that comes due while one runs waits for it, so two never run at once", async () => {
+  await withTempDir(async (dir) => {
+    let skew = 0;
+    const stats = countingStats();
+    const { auto, index } = fixture(dir, {
+      ...stats.options,
+      now: () => Date.now() + 60_000 + skew,
+    });
+    const typeDir = join(auto, "test", "a");
+    const a = join(typeDir, "a.yaml");
+    await writeDefinition(a, crypto.randomUUID(), "a");
+    await index.begin();
+    await writeDefinition(join(typeDir, "b.yaml"), crypto.randomUUID(), "b");
+    await index.begin();
+
+    await withCapturedSpans(async (spans) => {
+      const gate = Promise.withResolvers<void>();
+      stats.hold(a, gate.promise);
+      const before = stats.of(a);
+      skew += 30_000;
+      await index.begin();
+      await waitFor(
+        () => stats.of(a) === before + 1,
+        "the sweep to stat a.yaml",
+      );
+
+      // a relist keeps a.yaml again, so another pass is owed
+      await writeDefinition(join(typeDir, "c.yaml"), crypto.randomUUID(), "c");
+      skew += 30_000;
+      await index.begin();
+      assertEquals(stats.of(a), before + 1);
+
+      gate.resolve();
+      await index.settled();
+      assertEquals(
+        verifySpans(spans).map((s) =>
+          s.attributes["definition_index.verify_trigger"]
+        ),
+        ["sweep", "sweep"],
+      );
+      assertEquals(stats.of(a), before + 2);
+    });
+  });
+});
+
+Deno.test("DefinitionIdIndex: close stops a running sweep and no check starts another", async () => {
+  await withTempDir(async (dir) => {
+    let skew = 0;
+    const stats = countingStats();
+    const { auto, index } = fixture(dir, {
+      ...stats.options,
+      now: () => Date.now() + 60_000 + skew,
+    });
+    const typeDir = join(auto, "test", "a");
+    const a = join(typeDir, "a.yaml");
+    await writeDefinition(a, crypto.randomUUID(), "a");
+    await index.begin();
+    await writeDefinition(join(typeDir, "b.yaml"), crypto.randomUUID(), "b");
+    await index.begin();
+
+    const gate = Promise.withResolvers<void>();
+    stats.hold(a, gate.promise);
+    const before = stats.of(a);
+    skew += 30_000;
+    await index.begin();
+    await waitFor(() => stats.of(a) === before + 1, "the sweep to stat a.yaml");
+    const closing = index.close();
+    gate.resolve();
+    await closing;
+
+    await writeDefinition(join(typeDir, "c.yaml"), crypto.randomUUID(), "c");
+    skew += 30_000;
+    await withCapturedSpans(async (spans) => {
+      await index.begin();
+      await index.settled();
+      assertEquals(verifySpans(spans).length, 0);
     });
   });
 });
