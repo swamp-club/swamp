@@ -433,16 +433,72 @@ bounds the coordinator's pull and push, each publish attempt of a behavior
 lock's push (`acquireModelLocks`: the extension push, the staging before it and
 the check after it, timed from inside serve's sync gate so a wait there never
 counts), and `pushNamespace`, which takes the datastore's resolved timeout or,
-without one, the environment's. A timed-out lock push releases its locks, so a
-wedged push no longer holds a behavior until the process is killed.
+without one, the environment's.
+
+A lock push that passes its deadline does not release its locks at once. An
+extension may ignore the signal and go on uploading, and a behavior lock
+released under a running upload lets another clone pull before it lands and
+write the same version number, which the late upload then overwrites. So the
+extension calls the deadline cut loose (`settleByDeadline` hands them to the
+push's `DetachedUploads`) keep both the behavior locks and the global push lock
+for up to one more sync timeout, and the push lock's release is awaited before
+the command goes on. A push of the run's versions that finishes inside that
+bound, on a datastore whose publish check can read the data back
+(`fetchContent`), has published the run's data: the run goes on as published,
+with a warning that the push finished late. Otherwise a call that honoured the
+abort could have resolved without uploading, so the run fails as before. An
+upload of a two-phase `preparePush` whose commit never ran is not a publish. A
+call still running at the bound is let go with a warning that it may land after
+another run's, so a wedged push still does not hold a behavior until the process
+is killed. A command whose process is interrupted (SIGINT's fast path) releases
+at once; its uploads die with it.
 
 A command whose work completed exits non-zero whenever its push fails or times
 out, so the user sees the data did not reach the remote: a timeout as
 `SyncTimeoutError`, a typed refusal with its own code, and any other failure as
-`DatastorePushFailedError` (code `datastore_push_failed`), which names
-`swamp datastore sync --push` as the retry. The data stays on this host and the
-next push publishes it. A push that cannot read a model lock it must confirm is
-the exception: the lock may have been taken over, so the run's data is
+`DatastorePushFailedError` (code `datastore_push_failed`), which names `swamp
+datastore sync --push` as the retry. The data stays on this host. A lock push
+records the run's own versions beside the cache (the pending-publish records,
+see "Lock Lifecycle") before its first attempt and removes the record once the
+datastore confirms them, so a push that fails, times out, or dies with its
+process leaves them recorded. After a failure in the process their dirty marks
+are cleared, so a push that takes no behavior lock does not send them over a
+version another clone wrote under the same number since. They are published only
+under the behavior's lock, by its next run on this host or by `swamp datastore
+sync`. A sync, or a push with `--yes`, publishes every record under its
+behavior's lock before it takes the global lock, through the same data-id check
+and with its own `--timeout`. A push without `--yes` is a preview, which changes
+nothing, but it can push at once when there is nothing to preview, so it refuses
+while records exist (`datastore_recorded_versions_pending`). It waits for a
+behavior another run holds and never touches that run's marks, which it may be
+pushing. If any record is left, the sync refuses to run
+(`datastore_recorded_versions_unpublished`), since its push would send those
+versions unchecked. A refusal of the credentials keeps no record, as a later
+lock would be refused the same way.
+
+A run that dies before it records anything is covered by its run marker. When a
+run takes its behavior locks it writes one per behavior beside the cache
+(`<cache>.runs/`, naming the behavior, its process, `processHostIdentity` and
+the lock's nonce). A confirmed push, or a release with no push, removes it; a
+push that is not confirmed marks it abandoned. A lock push's own record names
+the same run. A run is live while its behavior's lock holds its nonce (read with
+a ten-second bound; without a nonce, while its process on this host runs), so a
+reused pid or a container sharing the hostname never keeps a dead run alive, and
+a live run's record is its own to settle. `swamp datastore sync` takes the locks
+of every dead run's behavior and every settleable record's in one lock set, so
+each is pulled, which replaces any version number another clone wrote first,
+before the one push. It refuses while one is left, a push preview counts them
+among what must be published first, and a recovery push confirmed only by
+finishing late keeps the dead runs' markers, since it read back nothing of
+theirs. A lock push on a datastore without `scopedSync` sends every behavior's
+marked files after its own full pull, which replaces a number another clone
+wrote first; the window between that pull and its push stays open until
+`datastore sync` settles the dead run. The other remaining window is a request
+an extension sent before its process died and that lands after the lock is
+released, which core cannot fence.
+
+A push that cannot read a model lock it must confirm is the exception to
+keeping the data: the lock may have been taken over, so the run's data is
 discarded as for a lost lock and the command fails with `model_lock_lost`, so a
 non-zero exit leaves no data. Managed-config writes fail with their own error (see
 "Where mutations write").
@@ -12226,7 +12282,12 @@ refreshes its resource does. `methodRunLockMode`
 - Every push made under a behavior's lock with a repository context also
   publishes the versions earlier runs deferred for it, with the same
   data-id check, and removes their records once the datastore confirms
-  them; a failed push keeps them. A deferred version another clone also
+  them; a failed push keeps them. A lock push records its own versions in
+  the same place before its first attempt and removes that record once they
+  are confirmed, so a push that fails or dies leaves them for the next lock
+  (see "Sync Timeout"). `swamp datastore sync` publishes every record under
+  its behavior's lock before it takes the global lock, and refuses to run
+  while any is left. A deferred version another clone also
   wrote is dropped with a warning, and one the datastore does not confirm
   keeps its record for the next lock: neither fails the current run, whose
   own versions alone decide its outcome. A run's own version whose metadata

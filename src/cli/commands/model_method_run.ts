@@ -990,7 +990,7 @@ The lock wait defaults to 60 seconds. Set the SWAMP_LOCK_TIMEOUT_MS environment 
                       cause = error.publishFailure;
                     }
                     // A refusal of the credentials degrades: data stays on this
-                    // host and nothing is recorded for a later lock. An
+                    // host and no version is recorded for a later lock. An
                     // unreachable datastore still fails.
                     if (isDatastoreAuthorizationError(cause)) {
                       publishLogger.warn(

@@ -19,7 +19,12 @@
 
 import { assertEquals, assertThrows } from "@std/assert";
 import { UserError } from "../../domain/errors.ts";
-import { parseTimeoutFlag } from "./datastore_sync.ts";
+import {
+  parseTimeoutFlag,
+  publishesRecordedVersions,
+  recordedVersionsPendingRefusal,
+  recordedVersionsRefusal,
+} from "./datastore_sync.ts";
 
 Deno.test("parseTimeoutFlag: converts positive integer seconds to milliseconds", () => {
   assertEquals(parseTimeoutFlag(1), 1_000);
@@ -100,5 +105,63 @@ Deno.test("parseTimeoutFlag: rejects non-number inputs defensively", () => {
     () => parseTimeoutFlag(undefined),
     UserError,
     "--timeout must be a positive integer",
+  );
+});
+
+Deno.test("publishesRecordedVersions: a sync or a confirmed push, never a preview", () => {
+  assertEquals(publishesRecordedVersions("sync", false), true);
+  assertEquals(publishesRecordedVersions("push", true), true);
+  assertEquals(publishesRecordedVersions("push", false), false);
+  assertEquals(publishesRecordedVersions("pull", true), false);
+  assertEquals(publishesRecordedVersions("hydrate", true), false);
+});
+
+Deno.test("recordedVersionsPendingRefusal: a push without --yes refuses while versions are recorded", () => {
+  assertEquals(
+    recordedVersionsPendingRefusal({ recordedVersions: 0, abandonedRuns: 0 }),
+    undefined,
+  );
+  const refusal = recordedVersionsPendingRefusal({
+    recordedVersions: 3,
+    abandonedRuns: 1,
+  });
+  assertEquals(refusal?.code, "datastore_recorded_versions_pending");
+  assertEquals(
+    refusal?.message.includes("swamp datastore sync --push --yes"),
+    true,
+  );
+  assertEquals(refusal?.message.includes("1 interrupted run(s)"), true);
+});
+
+Deno.test("recordedVersionsRefusal: an interrupted run left unpublished refuses too", () => {
+  const refusal = recordedVersionsRefusal({
+    published: 0,
+    dropped: 0,
+    left: 0,
+    runsLeft: 1,
+    leftBehaviors: ["t/m"],
+  });
+  assertEquals(refusal?.code, "datastore_recorded_versions_unpublished");
+  assertEquals(refusal?.message.includes("1 interrupted run(s)"), true);
+});
+
+Deno.test("recordedVersionsRefusal: refuses while recorded versions are left, naming the count, behaviors, what was settled and the code", () => {
+  assertEquals(
+    recordedVersionsRefusal({ published: 0, dropped: 0, left: 0 }),
+    undefined,
+  );
+  const refusal = recordedVersionsRefusal({
+    published: 1,
+    dropped: 1,
+    left: 2,
+    leftBehaviors: ["t/m"],
+  });
+  assertEquals(refusal instanceof UserError, true);
+  assertEquals(refusal?.code, "datastore_recorded_versions_unpublished");
+  assertEquals(refusal?.message.startsWith("2 data version(s)"), true);
+  assertEquals(refusal?.message.includes("(t/m)"), true);
+  assertEquals(
+    refusal?.message.includes("1 were published and 1 dropped"),
+    true,
   );
 });

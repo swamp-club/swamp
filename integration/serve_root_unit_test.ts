@@ -1000,6 +1000,9 @@ Deno.test("serve root units: an inline model.method.run whose lock push fails ha
       "deregister",
       "prepare",
       "release",
+      // the failed push's marks are cleared, so no unlocked push sends them
+      "clearDirty",
+      "release",
     ]);
     assertEquals(
       warnings.filter((warning) =>

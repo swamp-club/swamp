@@ -230,3 +230,69 @@ Deno.test("datastore sync renderers: hydrate reports the files hydrated in log a
     console.log = originalLog;
   }
 });
+
+Deno.test("LogDatastoreSyncRenderer: names the recorded versions published and dropped", () => {
+  const logs: string[] = [];
+  const originalLog = console.log;
+  console.log = (msg: string) => logs.push(msg);
+  try {
+    const renderer = createDatastoreSyncRenderer("log");
+    renderer.handlers().completed({
+      kind: "completed",
+      data: {
+        mode: "push",
+        filesPushed: 4,
+        recordedVersionsPublished: 2,
+        recordedVersionsDropped: 1,
+      },
+    });
+  } finally {
+    console.log = originalLog;
+  }
+  const out = logs.join("\n");
+  assertEquals(out.includes("Published 2 data version(s) left over"), true);
+  assertEquals(out.includes("dropped 1 data version(s)"), true);
+  assertEquals(out.includes("Pushed 4 files"), true);
+});
+
+Deno.test("JsonDatastoreSyncRenderer: carries the recorded version counts", () => {
+  const logs: string[] = [];
+  const originalLog = console.log;
+  console.log = (msg: string) => logs.push(msg);
+  try {
+    createDatastoreSyncRenderer("json").handlers().completed({
+      kind: "completed",
+      data: {
+        mode: "sync",
+        filesPulled: 0,
+        filesPushed: 0,
+        recordedVersionsPublished: 3,
+        recordedVersionsDropped: 0,
+        errors: [],
+      },
+    });
+  } finally {
+    console.log = originalLog;
+  }
+  const parsed = JSON.parse(logs[0]);
+  assertEquals(parsed.recordedVersionsPublished, 3);
+  assertEquals(parsed.recordedVersionsDropped, 0);
+});
+
+Deno.test("LogDatastoreSyncRenderer: names the interrupted runs it published", () => {
+  const logs: string[] = [];
+  const originalLog = console.log;
+  console.log = (msg: string) => logs.push(msg);
+  try {
+    createDatastoreSyncRenderer("log").handlers().completed({
+      kind: "completed",
+      data: { mode: "push", filesPushed: 0, interruptedRunsPublished: 1 },
+    });
+  } finally {
+    console.log = originalLog;
+  }
+  assertEquals(
+    logs.join("\n").includes("Published what 1 interrupted run(s) left"),
+    true,
+  );
+});

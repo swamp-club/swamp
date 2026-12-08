@@ -33,8 +33,11 @@ import {
 } from "../context.ts";
 import {
   peekRepoDatastoreEngine,
+  publishRecordedVersionsBeforeSync,
+  type RecordedVersionsOutcome,
   requireInitializedRepo,
   requireInitializedRepoReadOnly,
+  unpublishedOnCheckout,
 } from "../repo_context.ts";
 import { UserError } from "../../domain/errors.ts";
 import {
@@ -80,6 +83,71 @@ export function parseTimeoutFlag(raw: unknown): number {
   return raw * 1000;
 }
 
+/**
+ * a push preview changes nothing, so only a sync or a confirmed push publishes
+ * what earlier runs recorded
+ */
+export function publishesRecordedVersions(
+  mode: "push" | "pull" | "sync" | "hydrate",
+  confirm: boolean,
+): boolean {
+  return mode === "sync" || (mode === "push" && confirm);
+}
+
+/**
+ * a push without --yes may push at once when there is nothing to preview, and
+ * would send the recorded versions without their check
+ */
+export function recordedVersionsPendingRefusal(
+  pending: { recordedVersions: number; abandonedRuns: number },
+): UserError | undefined {
+  if (pending.recordedVersions === 0 && pending.abandonedRuns === 0) {
+    return undefined;
+  }
+  return new UserError(
+    `Earlier runs on this checkout left data unpublished ` +
+      `(${pending.recordedVersions} recorded version(s), ` +
+      `${pending.abandonedRuns} interrupted run(s)), which must be published ` +
+      "under their behavior locks before this checkout pushes. A preview " +
+      "changes nothing, so run 'swamp datastore sync --push --yes' to " +
+      "publish them and push.",
+    "datastore_recorded_versions_pending",
+  );
+}
+
+/**
+ * the sync's push would send what is still recorded without the check that
+ * another run wrote the same version number first
+ */
+export function recordedVersionsRefusal(
+  outcome: Pick<
+    RecordedVersionsOutcome,
+    "published" | "dropped" | "left" | "leftBehaviors" | "runsLeft"
+  >,
+): UserError | undefined {
+  const runsLeft = outcome.runsLeft ?? 0;
+  if (outcome.left === 0 && runsLeft === 0) return undefined;
+  const behaviors = outcome.leftBehaviors?.length
+    ? ` (${outcome.leftBehaviors.join(", ")})`
+    : "";
+  const settled = outcome.published + outcome.dropped > 0
+    ? ` ${outcome.published} were published and ${outcome.dropped} dropped first.`
+    : "";
+  const what = runsLeft > 0
+    ? `${outcome.left} data version(s) and ${runsLeft} interrupted run(s)`
+    : `${outcome.left} data version(s)`;
+  return new UserError(
+    `${what} earlier runs on this checkout left ` +
+      `unpublished could not be published under their behavior locks` +
+      `${behaviors}, so this sync did not push: it would send them without ` +
+      `checking that another run wrote the same version first.${settled} ` +
+      "Once no run holds those behaviors and the datastore is reachable, run " +
+      "'swamp datastore sync' again, adding --timeout <seconds> if their " +
+      "push timed out.",
+    "datastore_recorded_versions_unpublished",
+  );
+}
+
 export const datastoreSyncCommand = new Command()
   .description("Sync local cache with S3 datastore")
   .example("Full sync", "swamp datastore sync")
@@ -114,7 +182,8 @@ export const datastoreSyncCommand = new Command()
     "--timeout <seconds:integer>",
     "Override the per-direction sync timeout for this invocation (seconds, " +
       "max 21600). Wins over SWAMP_DATASTORE_SYNC_TIMEOUT_MS and per-datastore " +
-      "config. Preferred escape hatch for one-off large syncs.",
+      "config, and also bounds publishing data versions earlier runs left " +
+      "unpublished. Preferred escape hatch for one-off large syncs.",
   )
   .action(async function (options: AnyOptions) {
     const cliCtx = createContext(options as GlobalOptions, [
@@ -140,6 +209,28 @@ export const datastoreSyncCommand = new Command()
     // lease.
     const repoDirOption = resolveRepoDir(options.repoDir);
     const engine = await peekRepoDatastoreEngine(repoDirOption);
+    const confirm = !!(options.yes || options.confirm);
+
+    if (mode === "push" && !confirm) {
+      const pending = recordedVersionsPendingRefusal(
+        await unpublishedOnCheckout(repoDirOption),
+      );
+      if (pending) throw pending;
+    }
+    // before the global lock, which the behavior locks this takes wait on
+    const recordedVersions = publishesRecordedVersions(mode, confirm)
+      ? await publishRecordedVersionsBeforeSync({
+        repoDir: repoDirOption,
+        outputMode: cliCtx.outputMode,
+        ...(syncTimeoutMsOverride === undefined
+          ? {}
+          : { syncTimeoutMsOverride }),
+      })
+      : undefined;
+    const refusal = recordedVersions &&
+      recordedVersionsRefusal(recordedVersions);
+    if (refusal) throw refusal;
+
     const { repoDir, datastoreResolver } =
       mode === "pull" || mode === "hydrate" || engine === "v3"
         ? await requireInitializedRepoReadOnly({
@@ -151,8 +242,6 @@ export const datastoreSyncCommand = new Command()
           outputMode: cliCtx.outputMode,
           skipImplicitSync: true,
         });
-
-    const confirm = !!(options.yes || options.confirm);
 
     const ctx = createLibSwampContext({ logger: cliCtx.logger });
     const deps = mode === "hydrate"
@@ -171,7 +260,7 @@ export const datastoreSyncCommand = new Command()
       });
     const renderer = createDatastoreSyncRenderer(cliCtx.outputMode);
     await consumeStream(
-      datastoreSync(ctx, deps, { mode, confirm }),
+      datastoreSync(ctx, deps, { mode, confirm, recordedVersions }),
       renderer.handlers(),
     );
 
