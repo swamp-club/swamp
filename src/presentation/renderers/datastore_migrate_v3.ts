@@ -276,6 +276,8 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
               }
               logger
                 .info`Next: swamp datastore migrate-v3 finish --run ${data.runId}, or migrate-v3 revert --run ${data.runId} to switch back`;
+              logger
+                .info`For a team, after finish: commit this .swamp.yaml, run swamp datastore claim --address <serve address> before starting v3 serves from it, and have each member pull it and run swamp doctor datastores --repair -y`;
               break;
             }
             logger
