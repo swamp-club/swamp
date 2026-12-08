@@ -117,27 +117,28 @@ Deno.test("streamLines: normalizeCrlf output equals the LF form of the input", a
   );
 });
 
-/** reference collector that streamLines must match */
+/**
+ * reference collector that streamLines must match; one decode of all the bytes,
+ * as Deno's streaming decoder drops a BOM that starts a later chunk
+ */
 async function referenceLines(
   pieces: readonly Uint8Array[],
   normalizeCrlf: boolean,
 ): Promise<{ text: string; lines: string[] }> {
-  const decoder = new TextDecoder();
-  const lines: string[] = [];
-  let buffer = "";
+  const bytes = new Uint8Array(
+    pieces.reduce((length, piece) => length + piece.length, 0),
+  );
+  let offset = 0;
   for (const piece of pieces) {
-    buffer += decoder.decode(piece, { stream: true });
-    const bufferLines = buffer.split("\n");
-    for (let i = 0; i < bufferLines.length - 1; i++) {
-      lines.push(
-        normalizeCrlf && bufferLines[i].endsWith("\r")
-          ? bufferLines[i].slice(0, -1)
-          : bufferLines[i],
-      );
-    }
-    buffer = bufferLines[bufferLines.length - 1];
+    bytes.set(piece, offset);
+    offset += piece.length;
   }
-  if (buffer) lines.push(buffer);
+  const split = new TextDecoder().decode(bytes, { stream: true }).split("\n");
+  const lines = split.slice(0, -1).map((line) =>
+    normalizeCrlf && line.endsWith("\r") ? line.slice(0, -1) : line
+  );
+  const rest = split[split.length - 1];
+  if (rest) lines.push(rest);
   return await Promise.resolve({ text: lines.join("\n"), lines });
 }
 
@@ -313,6 +314,9 @@ Deno.test("streamOutput: a spooled output decodes to the text streamLines return
         0x9f,
         0x98,
         0x80,
+        0xef,
+        0xbb,
+        0xbf,
         0xff,
         0xed,
         0xa0,
