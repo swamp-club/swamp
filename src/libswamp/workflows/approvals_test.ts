@@ -101,6 +101,7 @@ function makeRun(overrides?: {
   return {
     id: overrides?.id ?? "run-1",
     status: overrides?.status ?? "suspended",
+    startedAt,
     inputs,
     instanceId: overrides?.instanceId,
     initiatedBy: overrides?.initiatedBy,
@@ -138,12 +139,20 @@ function makeDeps(
 ): WorkflowApprovalsDeps {
   return {
     workflowRepo: {
-      findAll: () => Promise.resolve(workflows),
+      findAll: () => Promise.reject(new Error("findAll must not be called")),
+      findById: (id: WorkflowId) =>
+        Promise.resolve(workflows.find((w) => w.id === id) ?? null),
     } as WorkflowApprovalsDeps["workflowRepo"],
+    // hands back every run given, whatever its status, so the listing's own
+    // status check is exercised too
     runRepo: {
-      findAllByWorkflowId: (id: WorkflowId) =>
-        Promise.resolve(runsByWorkflow.get(id as string) ?? []),
-    } as WorkflowApprovalsDeps["runRepo"],
+      findGlobalByStatus: () =>
+        Promise.resolve(
+          [...runsByWorkflow].flatMap(([workflowId, runs]) =>
+            runs.map((run) => ({ run, workflowId: workflowId as WorkflowId }))
+          ),
+        ),
+    } as unknown as WorkflowApprovalsDeps["runRepo"],
     findEvaluatedWorkflow: evaluatedWorkflows
       ? (id: WorkflowId) =>
         Promise.resolve(evaluatedWorkflows.get(id as string) ?? null)
@@ -569,7 +578,7 @@ Deno.test("workflowApprovals: falls back to evaluated workflow prompt for runs w
   }
 });
 
-Deno.test("workflowApprovals: records the definitions load and the approval counts on the span", async () => {
+Deno.test("workflowApprovals: records the suspended-run find, the definitions load and the approval counts on the span", async () => {
   const wf = makeWorkflow({ stepType: "manual_approval" });
   const other = makeWorkflow({
     id: PARENT_WF_ID,
@@ -593,26 +602,30 @@ Deno.test("workflowApprovals: records the definitions load and the approval coun
     assertEquals(data.expired.map((e) => e.runId), ["run-expired"]);
 
     const approvals = findSpan(spans, "swamp.workflow.approvals");
+    const find = findSpan(spans, "swamp.workflow.suspended_runs.find");
     const load = findSpan(spans, "swamp.workflow.definitions.load");
+    assertEquals(isChildOf(find, approvals), true);
     assertEquals(isChildOf(load, approvals), true);
-    assertEquals(load.attributes["workflows.count"], 2);
+    assertEquals(find.attributes["runs.count"], 4);
+    // only the workflow with runs has its definition read
+    assertEquals(load.attributes["workflows.count"], 1);
     assertEquals(approvals.attributes["approvals.suspended_runs"], 3);
     assertEquals(approvals.attributes["approvals.pending"], 1);
     assertEquals(approvals.attributes["approvals.expired"], 1);
   });
 });
 
-Deno.test("workflowApprovals: passes its context's signal to findSuspendedRuns (swamp-club#4088)", async () => {
+Deno.test("workflowApprovals: passes its context's signal to the suspended-run read", async () => {
   const wf = makeWorkflow({ stepType: "manual_approval" });
   const controller = new AbortController();
-  const signals: Array<AbortSignal | undefined> = [];
-  const deps: WorkflowApprovalsDeps = {
-    ...makeDeps([wf], new Map()),
-    findSuspendedRuns: (_id, signal) => {
-      signals.push(signal);
-      return Promise.resolve([makeRun()]);
+  const calls: Array<{ status: unknown; signal: unknown }> = [];
+  const deps = makeDeps([wf], new Map());
+  deps.runRepo = {
+    findGlobalByStatus: (status: unknown, _since: unknown, signal: unknown) => {
+      calls.push({ status, signal });
+      return Promise.resolve([{ run: makeRun(), workflowId: WF_ID }]);
     },
-  };
+  } as unknown as WorkflowApprovalsDeps["runRepo"];
 
   const events = await collect<WorkflowApprovalsEvent>(
     workflowApprovals(
@@ -622,30 +635,34 @@ Deno.test("workflowApprovals: passes its context's signal to findSuspendedRuns (
   );
 
   assertEquals(events.map((e) => e.kind), ["resolving", "completed"]);
-  assertEquals(signals, [controller.signal]);
+  assertEquals(calls, [{ status: "suspended", signal: controller.signal }]);
 });
 
-Deno.test("workflowApprovals: a cancelled listing rejects with the abort reason and reads no further workflow's runs (swamp-club#4088)", async () => {
-  const workflows = [
-    makeWorkflow({ stepType: "manual_approval" }),
-    makeWorkflow({ id: PARENT_WF_ID, name: "second" }),
-    makeWorkflow({
-      id: "990e8400-e29b-41d4-a716-446655440000" as unknown as WorkflowId,
-      name: "third",
-    }),
-  ];
+Deno.test("workflowApprovals: a cancelled listing rejects with the abort reason and reads no definition", async () => {
   const controller = new AbortController();
-  let reads = 0;
-  const deps: WorkflowApprovalsDeps = {
-    ...makeDeps(workflows, new Map()),
-    // Cancelled while the first workflow's runs are read, as findByStatus
-    // rejects once its signal aborts.
-    findSuspendedRuns: (_id, signal) => {
-      reads++;
-      controller.abort(new DOMException("client went away", "AbortError"));
-      return Promise.reject(signal?.reason);
+  let definitionReads = 0;
+  const deps = makeDeps(
+    [makeWorkflow({ stepType: "manual_approval" })],
+    new Map(),
+  );
+  deps.workflowRepo = {
+    findById: () => {
+      definitionReads++;
+      return Promise.resolve(null);
     },
-  };
+  } as unknown as WorkflowApprovalsDeps["workflowRepo"];
+  // Cancelled while the runs are read, as findGlobalByStatus rejects once its
+  // signal aborts.
+  deps.runRepo = {
+    findGlobalByStatus: (
+      _status: unknown,
+      _since: unknown,
+      signal: AbortSignal,
+    ) => {
+      controller.abort(new DOMException("client went away", "AbortError"));
+      return Promise.reject(signal.reason);
+    },
+  } as unknown as WorkflowApprovalsDeps["runRepo"];
 
   await assertRejects(
     () =>
@@ -658,5 +675,123 @@ Deno.test("workflowApprovals: a cancelled listing rejects with the abort reason 
     DOMException,
     "client went away",
   );
-  assertEquals(reads, 1);
+  assertEquals(definitionReads, 0);
+});
+
+Deno.test("workflowApprovals: reads no definition when nothing is suspended", async () => {
+  let definitionReads = 0;
+  const deps = makeDeps(
+    [makeWorkflow({ stepType: "manual_approval" })],
+    new Map(),
+  );
+  deps.workflowRepo = {
+    findAll: () => Promise.reject(new Error("findAll must not be called")),
+    findById: () => {
+      definitionReads++;
+      return Promise.resolve(null);
+    },
+  } as unknown as WorkflowApprovalsDeps["workflowRepo"];
+
+  const data = await completedData(deps);
+
+  assertEquals(data, { approvals: [], expired: [] });
+  assertEquals(definitionReads, 0);
+});
+
+Deno.test("workflowApprovals: reads each suspended workflow's definition once, however many runs it has", async () => {
+  const wf = makeWorkflow({ stepType: "manual_approval" });
+  const idle = makeWorkflow({ id: PARENT_WF_ID, name: "idle" });
+  const reads: string[] = [];
+  const deps = makeDeps(
+    [wf, idle],
+    new Map([[WF_ID as string, [
+      makeRun({ id: "run-a" }),
+      makeRun({ id: "run-b" }),
+    ]]]),
+  );
+  const findById = deps.workflowRepo.findById;
+  deps.workflowRepo = {
+    ...deps.workflowRepo,
+    findById: (id: WorkflowId) => {
+      reads.push(id as string);
+      return findById(id);
+    },
+  } as WorkflowApprovalsDeps["workflowRepo"];
+
+  const data = await completedData(deps);
+
+  assertEquals(data.approvals.map((a) => a.runId), ["run-a", "run-b"]);
+  assertEquals(reads, [WF_ID as string]);
+});
+
+Deno.test("workflowApprovals: leaves out a suspended run whose workflow definition is gone", async () => {
+  const wf = makeWorkflow({ stepType: "manual_approval" });
+  const deps = makeDeps(
+    [wf],
+    new Map([
+      [WF_ID as string, [makeRun({ id: "run-kept" })]],
+      [PARENT_WF_ID as string, [makeRun({ id: "run-orphan" })]],
+    ]),
+  );
+
+  const data = await completedData(deps);
+
+  assertEquals(data.approvals.map((a) => a.runId), ["run-kept"]);
+});
+
+Deno.test("workflowApprovals: orders rows by workflow name, then oldest run first", async () => {
+  const beta = makeWorkflow({ stepType: "manual_approval", name: "beta" });
+  const alpha = makeWorkflow({
+    id: PARENT_WF_ID,
+    name: "alpha",
+    stepType: "manual_approval",
+  });
+  const older = new Date(Date.now() - 60_000);
+  const newer = new Date(Date.now() - 1_000);
+  // newest first, as findGlobalByStatus returns them
+  const deps = makeDeps(
+    [beta, alpha],
+    new Map([
+      [WF_ID as string, [
+        makeRun({ id: "beta-new", startedAt: newer }),
+        makeRun({ id: "beta-old", startedAt: older }),
+      ]],
+      [PARENT_WF_ID as string, [
+        makeRun({ id: "alpha-new", startedAt: newer }),
+        makeRun({ id: "alpha-old", startedAt: older }),
+      ]],
+    ]),
+  );
+
+  const data = await completedData(deps);
+
+  assertEquals(data.approvals.map((a) => a.runId), [
+    "alpha-old",
+    "alpha-new",
+    "beta-old",
+    "beta-new",
+  ]);
+});
+
+Deno.test("workflowApprovals: a definition that cannot be read skips its runs and lists the others", async () => {
+  const wf = makeWorkflow({ stepType: "manual_approval" });
+  const deps = makeDeps(
+    [wf],
+    new Map([
+      [WF_ID as string, [makeRun({ id: "run-kept" })]],
+      [PARENT_WF_ID as string, [makeRun({ id: "run-broken" })]],
+    ]),
+  );
+  const findById = deps.workflowRepo.findById;
+  deps.workflowRepo = {
+    ...deps.workflowRepo,
+    findById: (id: WorkflowId) =>
+      id === PARENT_WF_ID
+        ? Promise.reject(new Error("broken definition file"))
+        : findById(id),
+  } as WorkflowApprovalsDeps["workflowRepo"];
+
+  const data = await completedData(deps);
+
+  assertEquals(data.approvals.map((a) => a.runId), ["run-kept"]);
 });
