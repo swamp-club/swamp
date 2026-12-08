@@ -4546,8 +4546,20 @@ its stat changed, so a listing costs a directory read and a stat per file. A
 broken file is never kept and is skipped with its warning each time.
 `findByName` and `findById` use the listings when their fast paths miss: they
 read only the file that declares the name or id. A name no file declares,
-such as a renamed or deleted workflow's, reads none. The aggregate itself is
-never cached, because a `Workflow` is mutable.
+such as a renamed or deleted workflow's, reads none.
+
+A `Workflow` is mutable, so no aggregate is ever shared between callers.
+Built definitions are kept instead, process-wide, by
+`workflow_definition_cache.ts`: each entry holds a file's full text and the
+workflow's snapshot (`Workflow.snapshot()`, a copy of data that already passed
+the schemas). A read that finds the same text at the same path rebuilds the
+workflow with `Workflow.fromSnapshot`, which skips the schemas and builds from
+its own copy; any other text is parsed and validated again. Matching on text
+rather than stat means an outside edit is seen on the next read, even one that
+keeps the size and mtime. Both the repository's own workflows and extension
+workflows read through it. Broken and empty files are never kept. Entries are
+dropped least recently used first past 16 MiB of kept text, and a file over 1
+MiB is never kept.
 
 ### Run Statuses
 

@@ -261,6 +261,11 @@ export class StepTask {
     return new StepTask(validated);
   }
 
+  /** Workflow.fromSnapshot only: the data already passed StepTaskSchema */
+  static fromValidData(data: StepTaskData): StepTask {
+    return new StepTask(data);
+  }
+
   static modelMethod(
     modelIdOrName: string,
     methodName: string,

@@ -27,10 +27,10 @@ import { dirname, join } from "@std/path";
 import { stringify as stringifyYaml } from "@std/yaml";
 import {
   isPrimaryWorkflowFileName,
-  parseWorkflowYamlCached,
-  workflowYamlParsesForTesting,
   YamlWorkflowRepository,
 } from "./yaml_workflow_repository.ts";
+import { workflowDefinitionCacheStatsForTesting } from "./workflow_definition_cache.ts";
+import { ProcessRuntime } from "../runtime/process_runtime.ts";
 import { registerManagedConfig } from "./paths.ts";
 import { assertPathEquals } from "./path_test_helpers.ts";
 import {
@@ -59,6 +59,10 @@ async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
       await Deno.remove(tempDir, { recursive: true });
     }
   }
+}
+
+function inFreshProcess<T>(fn: () => Promise<T>): Promise<T> {
+  return new ProcessRuntime(crypto.randomUUID()).run(fn);
 }
 
 function createTestWorkflow(name: string): Workflow {
@@ -834,17 +838,24 @@ Deno.test("YamlWorkflowRepository.findAll: returns workflows in file-name order"
   });
 });
 
+// a rebuild from the definition cache counts too: each one is a file read
 async function countingBuilds<T>(fn: () => Promise<T>): Promise<[T, number]> {
   const original = Workflow.fromData;
+  const originalSnapshot = Workflow.fromSnapshot;
   let count = 0;
   Workflow.fromData = ((...args: Parameters<typeof original>) => {
     count++;
     return original(...args);
   }) as typeof original;
+  Workflow.fromSnapshot = ((...args: Parameters<typeof originalSnapshot>) => {
+    count++;
+    return originalSnapshot(...args);
+  }) as typeof originalSnapshot;
   try {
     return [await fn(), count];
   } finally {
     Workflow.fromData = original;
+    Workflow.fromSnapshot = originalSnapshot;
   }
 }
 
@@ -1121,25 +1132,84 @@ Deno.test("YamlWorkflowRepository.findAllListings: a file rewritten in place at 
   });
 });
 
-Deno.test("parseWorkflowYamlCached: the same text at a path is parsed once, an edit is parsed again, and each caller gets its own copy (swamp-club#5118)", () => {
-  const path = `/workflows/${crypto.randomUUID()}.yaml`;
-  const text = "name: w\ntrigger:\n  inputs:\n    nested:\n      value: 1\n";
-  const before = workflowYamlParsesForTesting();
-  const first = parseWorkflowYamlCached(path, text) as unknown as {
-    trigger: { inputs: { nested: { value: number } } };
-  };
-  const second = parseWorkflowYamlCached(path, text) as unknown as {
-    trigger: { inputs: { nested: { value: number } } };
-  };
-  assertEquals(workflowYamlParsesForTesting(), before + 1);
-  first.trigger.inputs.nested.value = 2;
-  assertEquals(second.trigger.inputs.nested.value, 1);
-  const third = parseWorkflowYamlCached(path, text) as unknown as {
-    trigger: { inputs: { nested: { value: number } } };
-  };
-  assertEquals(third.trigger.inputs.nested.value, 1);
-  parseWorkflowYamlCached(path, text.replace("value: 1", "value: 3"));
-  assertEquals(workflowYamlParsesForTesting(), before + 2);
+Deno.test("YamlWorkflowRepository: unchanged files are built once across findAll, findById, findByName, scanOwned and findAllById", async () => {
+  await inFreshProcess(() =>
+    withTempDir(async (dir) => {
+      const repo = new YamlWorkflowRepository(dir);
+      const a = createTestWorkflow("wf-a");
+      const b = createTestWorkflow("wf-b");
+      await repo.save(a);
+      await repo.save(b);
+
+      assertEquals((await repo.findAll()).length, 2);
+      const afterFirst = workflowDefinitionCacheStatsForTesting();
+      assertEquals(afterFirst.kept, 2);
+
+      assertEquals((await repo.findAll()).map((w) => w.name).sort(), [
+        "wf-a",
+        "wf-b",
+      ]);
+      assertEquals((await repo.findById(a.id))?.name, "wf-a");
+      assertEquals((await repo.findByName("wf-b"))?.id, b.id);
+      assertEquals((await repo.scanOwned()).workflows.length, 2);
+      assertEquals((await repo.findAllById(b.id)).length, 1);
+      const after = workflowDefinitionCacheStatsForTesting();
+      assertEquals(after.kept, 2);
+      assertEquals(after.hits - afterFirst.hits, 7);
+    })
+  );
+});
+
+Deno.test("YamlWorkflowRepository: an outside edit keeping the size and mtime is seen on the next read, and rebuilds only that file", async () => {
+  await inFreshProcess(() =>
+    withTempDir(async (dir) => {
+      const repo = new YamlWorkflowRepository(dir);
+      const a = createTestWorkflow("wf-a");
+      await repo.save(a);
+      await repo.save(createTestWorkflow("wf-b"));
+      await repo.findAll();
+      const before = workflowDefinitionCacheStatsForTesting();
+
+      const path = repo.getPath(a.id);
+      const original = await Deno.stat(path);
+      const text = await Deno.readTextFile(path);
+      const edited = text.replace("step1", "stepX");
+      assertEquals(edited.length, text.length);
+      await Deno.writeTextFile(path, edited);
+      await Deno.utime(path, original.mtime!, original.mtime!);
+
+      const found = await repo.findById(a.id);
+      assertEquals(found?.jobs[0].steps[0].name, "stepX");
+      const all = await repo.findAll();
+      assertEquals(
+        all.find((w) => w.name === "wf-a")?.jobs[0].steps[0].name,
+        "stepX",
+      );
+      assertEquals(
+        workflowDefinitionCacheStatsForTesting().kept,
+        before.kept + 1,
+      );
+    })
+  );
+});
+
+Deno.test("YamlWorkflowRepository: a deleted file is no longer returned, and a broken file is never kept", async () => {
+  await inFreshProcess(() =>
+    withTempDir(async (dir) => {
+      const repo = new YamlWorkflowRepository(dir);
+      const a = createTestWorkflow("wf-a");
+      await repo.save(a);
+      const broken = join(repo.getWorkflowsDir(), "workflow-broken.yaml");
+      await Deno.writeTextFile(broken, "id: not-a-uuid\nname: broken\n");
+      assertEquals((await repo.findAll()).map((w) => w.name), ["wf-a"]);
+      assertEquals((await repo.findAll()).map((w) => w.name), ["wf-a"]);
+      assertEquals(workflowDefinitionCacheStatsForTesting().kept, 1);
+
+      await Deno.remove(repo.getPath(a.id));
+      assertEquals(await repo.findAll(), []);
+      assertEquals(await repo.findById(a.id), null);
+    })
+  );
 });
 
 Deno.test("YamlWorkflowRepository.findById reads an edited definition at once, and a changed result never reaches the next caller (swamp-club#5118)", async () => {
