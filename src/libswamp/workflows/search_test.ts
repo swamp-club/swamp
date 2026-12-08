@@ -22,6 +22,11 @@ import { collect } from "../testing.ts";
 import { createLibSwampContext } from "../context.ts";
 import { Workflow } from "../../domain/workflows/workflow.ts";
 import {
+  findSpan,
+  isChildOf,
+  withCapturedSpans,
+} from "../../infrastructure/tracing/span_test_helpers.ts";
+import {
   filterWorkflowSearchItems,
   workflowSearch,
   type WorkflowSearchDeps,
@@ -130,6 +135,17 @@ Deno.test("workflowSearch: returns all workflows with no query", async () => {
   assertEquals(test.stepCount, 1);
   assertEquals(test.hasInputs, false);
   assertEquals(test.trigger, undefined);
+});
+
+Deno.test("workflowSearch: times the definitions load under the search span and records the counts", async () => {
+  await withCapturedSpans(async (spans) => {
+    await completedOf(makeDeps());
+    const search = findSpan(spans, "swamp.workflow.search");
+    assertEquals(search.attributes["search.results"], 2);
+    const load = findSpan(spans, "swamp.workflow.definitions.load");
+    assertEquals(isChildOf(load, search), true);
+    assertEquals(load.attributes["workflows.count"], 2);
+  });
 });
 
 Deno.test("workflowSearch: a result carries tags, static references and dynamicReferences", async () => {

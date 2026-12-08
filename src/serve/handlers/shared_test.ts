@@ -2592,6 +2592,58 @@ Deno.test("sendTraced: sends the message inside a swamp.serve.response.send chil
   });
 });
 
+Deno.test("sendTraced: records the UTF-8 size of the frame it sent on the send span", async () => {
+  await withCapturedSpans(async (spans) => {
+    const { socket } = messageSocket();
+    const message = {
+      type: "done",
+      id: "r1",
+      payload: { name: "déploiement ✓" },
+    } as unknown as ServerMessage;
+    await sendTraced(socket, message);
+
+    const sendSpan = findSpan(spans, "swamp.serve.response.send");
+    assertEquals(
+      sendSpan.attributes["swamp.serve.response.bytes"],
+      new TextEncoder().encode(JSON.stringify(message)).byteLength,
+    );
+  });
+});
+
+Deno.test("sendTraced: a reply held for its commit, or one a sent error already answered, records no size", async () => {
+  await withCapturedSpans(async (spans) => {
+    const { socket, sent } = messageSocket();
+    await confirmRequest(
+      { holdRepliesUntilCommitted: true },
+      socket,
+      "held",
+      () => sendTraced(socket, { type: "done", id: "held" }),
+    );
+
+    await assertRejects(() =>
+      confirmRequest(
+        { holdRepliesUntilCommitted: true },
+        socket,
+        "errored",
+        () => Promise.reject(new Error("commit failed")),
+      )
+    );
+    await sendTraced(socket, { type: "done", id: "errored" });
+
+    assertEquals(sent.map((m) => `${m.type}:${m.id}`), [
+      "done:held",
+      "error:errored",
+    ]);
+    const sendSpans = spans.filter((s) =>
+      s.name === "swamp.serve.response.send"
+    );
+    assertEquals(sendSpans.length, 2);
+    for (const span of sendSpans) {
+      assertEquals(span.attributes["swamp.serve.response.bytes"], undefined);
+    }
+  });
+});
+
 function runEvent(kind: string, id = "r1"): ServerMessage {
   return { type: "event", id, event: { kind } } as unknown as ServerMessage;
 }

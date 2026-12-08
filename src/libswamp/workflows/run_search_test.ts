@@ -675,6 +675,21 @@ Deno.test("workflowRunSearch: records the run selection as a child span with its
   });
 });
 
+Deno.test("workflowRunSearch: reads every workflow's run index under one span inside the run selection", async () => {
+  await withCapturedSpans(async (spans) => {
+    await collect<WorkflowRunSearchEvent>(
+      workflowRunSearch(createLibSwampContext(), makeDeps(), {}),
+    );
+    const selection = findSpan(spans, "swamp.workflow.run_selection");
+    const reads = spans.filter((s) =>
+      s.name === "swamp.workflow.run_index.read"
+    );
+    assertEquals(reads.length, 1);
+    assertEquals(isChildOf(reads[0], selection), true);
+    assertEquals(reads[0].attributes["workflow_runs.workflows"], 2);
+  });
+});
+
 Deno.test("workflowRunSearch: records the page size, limit and query on the span", async () => {
   await withCapturedSpans(async (spans) => {
     await collect<WorkflowRunSearchEvent>(

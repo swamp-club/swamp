@@ -20,7 +20,11 @@
 import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
 
-import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
+import {
+  setActiveSpanAttributes,
+  withGeneratorSpan,
+  withSpan,
+} from "../../infrastructure/tracing/mod.ts";
 import type { BehaviorWorkspace } from "../../domain/models/behavior_summary.ts";
 import type { Workflow } from "../../domain/workflows/workflow.ts";
 import { matchWorkflow } from "../../domain/workflows/workflow_match.ts";
@@ -109,7 +113,11 @@ export async function* workflowSearch(
       yield { kind: "resolving" };
 
       const [allWorkflows, workspace] = await Promise.all([
-        deps.findAllWorkflows(),
+        withSpan("swamp.workflow.definitions.load", {}, async (span) => {
+          const found = await deps.findAllWorkflows();
+          span.setAttribute("workflows.count", found.length);
+          return found;
+        }),
         lookUpCurrentWorkspace(ctx, deps.currentWorkspace),
       ]);
       const results: WorkflowSearchItem[] = allWorkflows.map((w) => {
@@ -135,6 +143,7 @@ export async function* workflowSearch(
         };
       });
 
+      setActiveSpanAttributes({ "search.results": results.length });
       yield {
         kind: "completed",
         data: {

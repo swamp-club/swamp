@@ -24,6 +24,7 @@ import { UserError } from "../../domain/errors.ts";
 import {
   setActiveSpanAttributes,
   withGeneratorSpan,
+  withSyncSpan,
 } from "../../infrastructure/tracing/mod.ts";
 import {
   parseRunTimeBound,
@@ -320,36 +321,44 @@ export async function* workflowRunSummary(
           triggerSources: input.triggerSources,
         },
       );
-      const readable: WorkflowRunSummaryRun[] = [];
-      for (const group of selection.groups) {
-        for (const run of group.runs) {
-          const duration = runDuration(run);
-          readable.push({
-            runId: run.summary.id,
-            workflowId: run.summary.workflowId,
-            workflowName: run.summary.workflowName,
-            status: run.summary.status,
-            ...(run.startedAt ? { startedAt: run.startedAt } : {}),
-            ...(duration !== undefined ? { duration } : {}),
-            ...(run.summary.triggerSource
-              ? { triggerSource: run.summary.triggerSource }
-              : {}),
-          });
-        }
-      }
+      const summarized = withSyncSpan(
+        "swamp.workflow.run_summary.aggregate",
+        {},
+        (span) => {
+          const readable: WorkflowRunSummaryRun[] = [];
+          for (const group of selection.groups) {
+            for (const run of group.runs) {
+              const duration = runDuration(run);
+              readable.push({
+                runId: run.summary.id,
+                workflowId: run.summary.workflowId,
+                workflowName: run.summary.workflowName,
+                status: run.summary.status,
+                ...(run.startedAt ? { startedAt: run.startedAt } : {}),
+                ...(duration !== undefined ? { duration } : {}),
+                ...(run.summary.triggerSource
+                  ? { triggerSource: run.summary.triggerSource }
+                  : {}),
+              });
+            }
+          }
+          span.setAttribute("workflow_runs.summarized", readable.length);
+          return {
+            runs: readable.length,
+            data: summarizeWorkflowRuns(readable, {
+              since,
+              until,
+              recentLimit: input.recentLimit,
+              timeline: input.timeline,
+            }),
+          };
+        },
+      );
       setActiveSpanAttributes({
         "workflow_runs.workflows": allWorkflows.length,
-        "workflow_runs.summarized": readable.length,
+        "workflow_runs.summarized": summarized.runs,
       });
-      yield {
-        kind: "completed",
-        data: summarizeWorkflowRuns(readable, {
-          since,
-          until,
-          recentLimit: input.recentLimit,
-          timeline: input.timeline,
-        }),
-      };
+      yield { kind: "completed", data: summarized.data };
     })(),
   );
 }

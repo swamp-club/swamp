@@ -256,10 +256,12 @@ out and the unit ran without the gate.
 
 ### Slow Dashboard Reads
 
-Five WebSocket requests each get a root SERVER span named `swamp.serve.request`:
-`workflow.history.get`, `workflow.history.logs`, `workflow.run.search`,
-`workflow.run.summary` and `workflow.approvals`. Other requests get none, and
-runs started over WebSocket keep their own traces. Attributes:
+These WebSocket requests each get a root SERVER span named
+`swamp.serve.request`: `workflow.search`, `workflow.history.get`,
+`workflow.history.logs`, `workflow.run.search`, `workflow.run.summary`,
+`workflow.approvals`, `model.output.search`, `model.usage.summary` and
+`model.method.history.search`. Other requests get none, and runs started over
+WebSocket keep their own traces. Attributes:
 
 - `swamp.serve.request.type` — the request type
 - `swamp.serve.connection.id` — random per WebSocket; group on it to see one
@@ -283,17 +285,22 @@ Under it:
 - `swamp.workflow.run_reference.resolve` (history reads) — the run lookup, with
   `workflow.lookup` (`id`, `prefix` or `name`) and `workflow.lookup.result`. A
   `prefix` lookup scans every run.
+- `workflow_search.total` and `workflow_search.results` (`workflow.search`) —
+  readable matches and the page sent
 - `swamp.serve.authorize` — collecting the resources to authorize
-  (`authorize.resources`), or filtering rows for approvals
-- the libswamp span (`swamp.workflow.history.get`, `.history.logs`,
+  (`authorize.resources`), or filtering rows for approvals and search
+  (`workflow_search.considered`, `workflow_search.readable`)
+- the libswamp span (`swamp.workflow.search`, `.history.get`, `.history.logs`,
   `.run_search`, `.run_summary`, `.approvals`) with `workflow.name`,
   `workflow.id`, `workflow.run_id` and counts. Its children:
   `swamp.workflow.step_outputs.resolve` (`step_outputs.resources_read`,
   `step_outputs.resources_denied`), `swamp.workflow.run_selection`
-  (`workflow_runs.workflows`, `.workflows_denied`, `.scanned`, `.matched`) and
+  (`workflow_runs.workflows`, `.workflows_denied`, `.scanned`, `.matched`),
+  `swamp.workflow.run_summary.aggregate` (`workflow_runs.summarized`) and
   `swamp.workflow.definitions.load` (`workflows.count`)
 - `swamp.serve.redact` and `swamp.serve.response.send` (serializing and
-  compressing the reply)
+  compressing the reply; `swamp.serve.response.bytes` is the uncompressed JSON
+  size)
 
 Run-record reads appear only on their slow paths:
 `swamp.workflow_runs.scan_all`, `.read_summaries`, `.index.repair`,
@@ -302,8 +309,10 @@ Run-record reads appear only on their slow paths:
 `workflow_runs.records_read` and `workflow_runs.bytes_read` (characters of the
 records read). Repair and rebuild record `workflow_runs.index.queue_wait_ms`,
 the wait behind other index work on the same workflow, such as run saves.
-Growing `records_read` across builds points to history growth; a fast index hit
-has no span at all.
+Growing `records_read` across builds points to history growth. A fast index hit
+has no span of its own: run selection reads every workflow's index under one
+`swamp.workflow.run_index.read` span, whose time beyond its `.index.load`
+children is the index stats and cache hits.
 
 ## Reference
 

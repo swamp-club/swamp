@@ -45,6 +45,7 @@ export {
   withRootSpan,
   withServerSpan,
   withSpan,
+  withSyncSpan,
 } from "./tracer.ts";
 export { extractTraceContext, injectTraceContext } from "./propagation.ts";
 export { shutdownObservability } from "./otel_shutdown.ts";
