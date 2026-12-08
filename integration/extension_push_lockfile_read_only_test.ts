@@ -55,6 +55,10 @@ import {
   createDenoInfoModuleGraphReader,
   DenoInfoModuleGraphReader,
 } from "../src/infrastructure/runtime/deno_info_module_graph_reader.ts";
+import {
+  bufferStartupWarnings,
+  initializeLogging,
+} from "../src/infrastructure/logging/logger.ts";
 
 import "../src/domain/models/models.ts";
 
@@ -469,17 +473,22 @@ async function loadModels(
   options?: {
     reconcileFirst?: boolean;
     afterReconcile?: () => Promise<void>;
+    // false leaves the logging config in place, such as the startup buffer
+    captureLogs?: boolean;
   },
 ): Promise<string[]> {
+  const captureLogs = options?.captureLogs ?? true;
   const records: LogRecord[] = [];
-  await configure({
-    sinks: { capture: (record: LogRecord) => records.push(record) },
-    loggers: [
-      { category: ["swamp"], lowestLevel: "warning", sinks: ["capture"] },
-      { category: ["logtape", "meta"], lowestLevel: "warning", sinks: [] },
-    ],
-    reset: true,
-  });
+  if (captureLogs) {
+    await configure({
+      sinks: { capture: (record: LogRecord) => records.push(record) },
+      loggers: [
+        { category: ["swamp"], lowestLevel: "warning", sinks: ["capture"] },
+        { category: ["logtape", "meta"], lowestLevel: "warning", sinks: [] },
+      ],
+      reset: true,
+    });
+  }
   try {
     const runtime: DenoRuntime = {
       ensureDeno: () => Promise.resolve(Deno.execPath()),
@@ -512,7 +521,7 @@ async function loadModels(
       createDenoInfoModuleGraphReader,
     ).buildIndex(modelsDir);
   } finally {
-    await reset();
+    if (captureLogs) await reset();
   }
   return records.map((r) =>
     r.message.map((part) => typeof part === "string" ? part : String(part))
@@ -629,6 +638,68 @@ Deno.test("loader lockfile: the first command's startup reconcile and model load
       assertEquals(catalog.findBySourcePath(entry)?.type_normalized, type);
       assertEquals((await Deno.stat(bundlePath)).mtime, epoch);
     });
+    assertEquals(await Deno.readTextFile(lockPath), MS_LOCK);
+  });
+});
+
+Deno.test("loader lockfile: the stale-lock warning a first command raises at startup survives a stdin JSON fallback that drops startup warnings", async () => {
+  await withProject({}, async (dir) => {
+    const type = loadedType();
+    const { modelsDir } = await writeLoadedLockExtension(dir, "^2.1.0", type);
+    const lockPath = join(modelsDir, "deno.lock");
+    await Deno.writeTextFile(lockPath, MS_LOCK);
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const original = {
+      log: console.log,
+      warn: console.warn,
+      error: console.error,
+    };
+    const capture = (lines: string[]) => (...args: unknown[]) => {
+      lines.push(args.map(String).join(" "));
+    };
+    console.log = capture(stdout);
+    console.warn = capture(stderr);
+    console.error = capture(stderr);
+    try {
+      await withCatalog(dir, async (catalog) => {
+        await bufferStartupWarnings({ _reset: true });
+        getLogger(["swamp", "startup-fallback-test"]).warn(
+          "a recurring startup warning",
+        );
+        await loadModels(dir, modelsDir, catalog, ENV, {
+          reconcileFirst: true,
+          captureLogs: false,
+        });
+        await initializeLogging({
+          logLevel: "info",
+          replayStartupWarnings: false,
+          _reset: true,
+          _logsConfig: { exporterKind: "none" },
+        });
+
+        const stale = stderr.filter((line) =>
+          line.includes("is loaded without it")
+        );
+        assertEquals(stale.length, 1, stderr.join("\n"));
+        assertStringIncludes(stale[0], lockPath);
+        assertStringIncludes(stale[0], "deno install --entrypoint");
+        assertEquals(
+          stderr.some((line) => line.includes("a recurring startup warning")),
+          false,
+        );
+        assertEquals(stdout, []);
+
+        stderr.length = 0;
+        await loadModels(dir, modelsDir, catalog, ENV, { captureLogs: false });
+        assertEquals(stderr, []);
+      });
+    } finally {
+      console.log = original.log;
+      console.warn = original.warn;
+      console.error = original.error;
+      await reset();
+    }
     assertEquals(await Deno.readTextFile(lockPath), MS_LOCK);
   });
 });

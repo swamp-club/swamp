@@ -21,7 +21,11 @@ A command with an Ink picker reads its mode from `searchOutputMode(ctx)`
 instead, which falls back to `"json"` when stdin is not a terminal. Mark that
 command with `withStdinJsonFallback` (from `src/cli/context.ts`) so startup
 hides its stderr notices off a terminal as `--json` does;
-`integration/stdin_json_fallback_rules_test.ts` fails without the mark.
+`integration/stdin_json_fallback_rules_test.ts` fails without the mark. A
+startup warning that no later run repeats (a stale `deno.lock`, a failed probe)
+is logged with `ONE_SHOT_WARNING_PROPERTY` from
+`src/infrastructure/logging/one_shot_warning.ts`, and the fallback still prints
+it.
 
 ## Which Stream
 

@@ -23,6 +23,7 @@
 import { assertEquals } from "@std/assert";
 import { getLogger } from "@logtape/logtape";
 import { bufferStartupWarnings, initializeLogging } from "./logger.ts";
+import { ONE_SHOT_WARNING_PROPERTY } from "./one_shot_warning.ts";
 
 Deno.test("bufferStartupWarnings: replays startup warnings once logging starts, drops info", async () => {
   const lines: string[] = [];
@@ -124,4 +125,85 @@ Deno.test("initializeLogging: replayStartupWarnings false drops buffered warning
     console.warn = original.warn;
     console.error = original.error;
   }
+});
+
+async function captureConsole(
+  fn: (lines: string[]) => Promise<void>,
+): Promise<void> {
+  const lines: string[] = [];
+  const original = {
+    log: console.log,
+    warn: console.warn,
+    error: console.error,
+  };
+  const capture = (...args: unknown[]) => {
+    lines.push(
+      args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(
+        " ",
+      ),
+    );
+  };
+  console.log = capture;
+  console.warn = capture;
+  console.error = capture;
+  try {
+    await fn(lines);
+  } finally {
+    console.log = original.log;
+    console.warn = original.warn;
+    console.error = original.error;
+  }
+}
+
+Deno.test("initializeLogging: replayStartupWarnings false still replays a one-shot warning", async () => {
+  await captureConsole(async (lines) => {
+    await bufferStartupWarnings({ _reset: true });
+    const logger = getLogger(["swamp", "startup-buffer-test"]);
+    logger.warn("plain startup warning to drop");
+    logger.with({ [ONE_SHOT_WARNING_PROPERTY]: true })
+      .warn("one-shot startup warning to keep");
+    logger.with({ [ONE_SHOT_WARNING_PROPERTY]: "true" })
+      .warn("non-boolean marker to drop");
+
+    await initializeLogging({
+      logLevel: "info",
+      replayStartupWarnings: false,
+      _logsConfig: { exporterKind: "none" },
+    });
+
+    assertEquals(
+      lines.filter((l) => l.includes("one-shot startup warning to keep"))
+        .length,
+      1,
+    );
+    assertEquals(
+      lines.filter((l) => l.includes("plain startup warning to drop")).length,
+      0,
+    );
+    assertEquals(
+      lines.filter((l) => l.includes("non-boolean marker to drop")).length,
+      0,
+    );
+  });
+});
+
+Deno.test("initializeLogging: JSON mode keeps a one-shot startup warning off the console", async () => {
+  await captureConsole(async (lines) => {
+    await bufferStartupWarnings({ _reset: true });
+    getLogger(["swamp", "startup-buffer-test"])
+      .with({ [ONE_SHOT_WARNING_PROPERTY]: true })
+      .warn("one-shot warning under json");
+
+    await initializeLogging({
+      logLevel: "info",
+      jsonMode: true,
+      replayStartupWarnings: false,
+      _logsConfig: { exporterKind: "none" },
+    });
+
+    assertEquals(
+      lines.filter((l) => l.includes("one-shot warning under json")).length,
+      0,
+    );
+  });
 });

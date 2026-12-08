@@ -21,7 +21,8 @@
 // isolate: a source that exits, hangs, prints or throws is probed in a host
 // process, siblings still index, a hang is recorded once
 
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertStringIncludes } from "@std/assert";
+import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { join } from "@std/path";
 import { ensureDir } from "@std/fs";
 import { ExtensionLoader } from "../src/domain/extensions/extension_loader.ts";
@@ -39,6 +40,7 @@ import { ExtensionRepository } from "../src/infrastructure/persistence/extension
 import { LockfileRepository } from "../src/infrastructure/persistence/lockfile_repository.ts";
 import { vaultTypeRegistry } from "../src/domain/vaults/vault_type_registry.ts";
 import type { DenoRuntime } from "../src/domain/runtime/deno_runtime.ts";
+import { ONE_SHOT_WARNING_PROPERTY } from "../src/infrastructure/logging/one_shot_warning.ts";
 
 import "../src/domain/models/models.ts";
 
@@ -238,6 +240,35 @@ Deno.test("startup reconcile indexes sources that exit, hang, print or throw at 
     assertEquals(vaultTypeRegistry.get(repo.typeOf("healthy")), undefined);
     assertEquals(vaultTypeRegistry.has(repo.typeOf("exit")), false);
     assertEquals(vaultTypeRegistry.has(repo.typeOf("hang")), false);
+  });
+});
+
+Deno.test("startup reconcile tells why a probed source is not indexed in a one-shot warning", async () => {
+  await withRepo(async (repo) => {
+    await repo.write("exit");
+    const records: LogRecord[] = [];
+    await configure({
+      sinks: { capture: (record: LogRecord) => records.push(record) },
+      loggers: [
+        { category: ["swamp"], lowestLevel: "warning", sinks: ["capture"] },
+        { category: ["logtape", "meta"], lowestLevel: "warning", sinks: [] },
+      ],
+      reset: true,
+    });
+    try {
+      await reconcile(repo);
+    } finally {
+      await reset();
+    }
+    const probeWarnings = records.filter((record) =>
+      record.message.join("").includes("exit.ts was not indexed")
+    );
+    assertEquals(probeWarnings.length, 1);
+    assertEquals(
+      probeWarnings[0].properties[ONE_SHOT_WARNING_PROPERTY],
+      true,
+    );
+    assertStringIncludes(probeWarnings[0].message.join(""), "exit.ts");
   });
 });
 
