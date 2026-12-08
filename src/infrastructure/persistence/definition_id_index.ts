@@ -315,6 +315,18 @@ export class DefinitionIdIndex
     if (await this.#insert(dirPath, fileName)) this.#noted++;
   }
 
+  // a known noted file is read again; the next listing reads the others
+  #forgetNotes(dirPath: string): void {
+    const notes = this.#notes.get(dirPath);
+    if (!notes) return;
+    this.#notes.delete(dirPath);
+    const files = this.#dirs.get(dirPath)?.files;
+    for (const fileName of notes.keys()) {
+      const known = files?.get(fileName);
+      if (known) known.fingerprint = undefined;
+    }
+  }
+
   // a note taken after this listing began may name a file its readdir missed
   async #applyNotes(dirPath: string, listedTicket: number): Promise<void> {
     const notes = this.#notes.get(dirPath);
@@ -447,8 +459,6 @@ export class DefinitionIdIndex
     );
   }
 
-  // returns the directories it left unrelisted although their stat moved or is
-  // too recent to trust
   async #check(
     phaseName: DiagnosticPhase,
     attributes: ObservationAttributes,
@@ -606,7 +616,6 @@ export class DefinitionIdIndex
     return inserted;
   }
 
-  // a listing that replaced this one since already says whether the file is there
   async #insert(dirPath: string, fileName: string): Promise<boolean> {
     const dir = this.#dirs.get(dirPath);
     if (!dir || dir.files.has(fileName)) return false;
@@ -625,6 +634,7 @@ export class DefinitionIdIndex
       [...dir.segments],
       live.isSymlink,
     );
+    // a listing that replaced this one since already says whether the file is there
     if (this.#dirs.get(dirPath) !== dir || dir.files.has(fileName)) {
       return false;
     }
@@ -632,7 +642,6 @@ export class DefinitionIdIndex
       id: found?.definition.id,
       name: found?.definition.name,
       owner: found && !live.isSymlink ? ownerOf(found) : undefined,
-      // taken before the read, so a write during it moves the stat
       fingerprint: live.isSymlink
         ? undefined
         : this.#settled(live.fingerprint, statAt) ?? undefined,
@@ -687,8 +696,7 @@ export class DefinitionIdIndex
             sharedSignal,
           );
         } catch (error) {
-          // the next listing reads every file the failed one would have noted
-          this.#notes.delete(path);
+          this.#forgetNotes(path);
           throw error;
         }
       },
@@ -983,14 +991,14 @@ export class DefinitionIdIndex
     return this.#lastCarry > this.#verifiedThrough;
   }
 
-  // joins a running pass only if no relist kept a file since it began
+  // joins a running pass only if no relist kept a file since it began, and a
+  // request never joins a sweep, which runs at its lower width
   async #verify(
     trigger: VerifyTrigger,
     signal: AbortSignal | undefined,
     origin?: Link,
   ): Promise<VerifyCounts> {
     const running = this.#verifying;
-    // a request never waits on a sweep, which runs at its lower width
     if (
       running && !running.read.signal.aborted &&
       running.ticket > this.#lastCarry &&

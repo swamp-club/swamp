@@ -1606,7 +1606,6 @@ Deno.test("DefinitionIdIndex: no sweep runs before the reverify interval, and a 
       const validates = spans.filter((s) =>
         s.name === "swamp.serve.definition_index.validate"
       );
-      // detached from the request
       assertEquals(verify.parentSpanId, undefined);
       assertEquals(
         verify.links.map((l) => l.context.spanId),
@@ -2704,6 +2703,40 @@ Deno.test("DefinitionIdIndex.noteWritten: a save noted during its directory's fi
       ["late"],
     );
     assert(!reads().includes(join(freshDir, "other.yaml")));
+  });
+});
+
+Deno.test("DefinitionIdIndex.noteWritten: a known file noted during a listing that fails is read again by the next lookup", async () => {
+  await withTempDir(async (dir) => {
+    const stats = countingStats();
+    await using fx = await deferredFixture(dir, stats.options);
+    const { typeDir, index, counter } = fx;
+    const added = join(typeDir, "added.yaml");
+    await writeDefinition(added, crypto.randomUUID(), "added");
+    const gate = Promise.withResolvers<void>();
+    counter.hold = gate.promise;
+    const controller = new AbortController();
+    const listing = index.begin(controller.signal);
+    await waitFor(
+      () => counter.paths.includes(added),
+      "the listing to read added.yaml",
+    );
+
+    const id = crypto.randomUUID();
+    const d0 = join(typeDir, "d0.yaml");
+    await replaceDefinition(d0, id, "d0");
+    await index.noteWritten(d0);
+    controller.abort();
+    counter.hold = undefined;
+    gate.resolve();
+    await assertRejects(() => listing);
+
+    const d1Stats = stats.of(join(typeDir, "d1.yaml"));
+    assertEquals(
+      (await index.findAllById(id)).map((f) => f.definition.name),
+      ["d0"],
+    );
+    assertEquals(stats.of(join(typeDir, "d1.yaml")), d1Stats);
   });
 });
 
