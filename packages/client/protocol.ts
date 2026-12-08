@@ -1796,7 +1796,7 @@ type SearchScopeWarning =
     readonly code: "workspace_not_searched";
     readonly workspace: string;
     readonly scope: "current_repo" | "workspaces";
-    /** current_repo only: the name this repo is registered under, absent when unregistered */
+    /** current_repo only: the name this repo is registered under, absent when unregistered or unknown */
     readonly currentWorkspace?: string;
   }
   | {

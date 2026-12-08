@@ -73,7 +73,7 @@ export interface ModelSearchDeps {
   >;
   isInternalType?: (type: string) => boolean;
   currentWorkspace?: () => Promise<BehaviorWorkspace | undefined>;
-  /** left out over serve, so a remote caller never learns the host's registry */
+  /** left out over serve, so a remote caller never learns the host's other workspaces */
   registeredWorkspaceNames?: () => Promise<readonly string[]>;
 }
 

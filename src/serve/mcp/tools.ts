@@ -1202,7 +1202,6 @@ function mcpScopeWarningText(
   }
 }
 
-// an older serve sends none; an unknown code or a malformed entry is dropped
 function scopeWarningsOf(
   payload: unknown,
   deps: McpToolDeps,

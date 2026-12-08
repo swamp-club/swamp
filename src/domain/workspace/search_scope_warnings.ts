@@ -40,7 +40,7 @@ export type SearchScopeWarning =
     readonly code: "workspace_not_searched";
     readonly workspace: string;
     readonly scope: "current_repo" | "workspaces";
-    /** current_repo only: the name this repo is registered under, absent when unregistered */
+    /** current_repo only: the name this repo is registered under, absent when unregistered or unknown */
     readonly currentWorkspace?: string;
   }
   | {
@@ -79,7 +79,7 @@ export interface SearchScopeInput {
   /**
    * Undefined when unknown, as over serve: then warnings name only the query's
    * values and the current repo's own name, and suggest nothing, so a remote
-   * caller learns nothing about the host's registry.
+   * caller learns nothing about the host's other workspaces.
    */
   readonly registered?: readonly string[];
   readonly searched: SearchedScope;
