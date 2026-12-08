@@ -541,6 +541,8 @@ Deno.test("commandNeedsLoaderSetup returns false for a cross-workspace behavior 
       ["workflow", "search", "deploy", "--workspace", "infra"],
       ["workflow", "search", "--workspace=infra"],
       ["workflow", "search", "--workspace", "infra", "--json"],
+      ["workflow", "list", "--all-workspaces"],
+      ["workflow", "list", "--workspace=infra"],
     ]
   ) {
     assertEquals(commandNeedsLoaderSetup(args), false, args.join(" "));
@@ -555,6 +557,7 @@ Deno.test("commandNeedsLoaderSetup still sets up loaders for a current-repo sear
     true,
   );
   assertEquals(commandNeedsLoaderSetup(["workflow", "search", "deploy"]), true);
+  assertEquals(commandNeedsLoaderSetup(["workflow", "list"]), true);
   assertEquals(
     commandNeedsLoaderSetup(["workflow", "get", "x", "--workspace", "infra"]),
     true,

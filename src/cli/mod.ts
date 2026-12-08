@@ -1121,7 +1121,8 @@ function isCrossWorkspaceSearch(commandInfo: CommandInvocationData): boolean {
     (commandInfo.subcommand === "search" ||
       commandInfo.subcommand === "list");
   const workflowSearch = commandInfo.command === "workflow" &&
-    commandInfo.subcommand === "search";
+    (commandInfo.subcommand === "search" ||
+      commandInfo.subcommand === "list");
   return (behaviorSearch || workflowSearch) &&
     commandInfo.optionKeys.some((key) =>
       key === "--all-workspaces" || key === "--workspace"
