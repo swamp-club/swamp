@@ -940,6 +940,17 @@ function filesOf(entries: readonly WalkedEntry[]): string[] {
   return entries.filter((entry) => !entry.dangling).map((entry) => entry.rel);
 }
 
+/** As the S3 and GCS datastores refuse a format they cannot read. */
+function formatRefusal(detail: string): Error {
+  return Object.assign(
+    new Error(`The datastore's format cannot be read: ${detail}`),
+    {
+      name: "DatastoreFormatUnsupportedError",
+      code: "datastore_format_unsupported",
+    },
+  );
+}
+
 /**
  * Creates an in-memory remote datastore. Connect one sync service per
  * simulated machine; they share the remote's content.
@@ -987,6 +998,40 @@ export function createInMemoryRemote(
   };
   const controlKey = (namespace: string | undefined, key: string) =>
     namespace ? `${namespace}/_control/${key}` : `_control/${key}`;
+  /**
+   * Models the S3 and GCS format gate over the marker the freeze writes: a
+   * marker at format 3 or more (by minReaderFormat, else format) refuses,
+   * unless it is a migration marker below format 3 whose nonce is the one
+   * given. An unparseable marker refuses too.
+   */
+  const assertFormatReadable = (migrationNonce: string | undefined): void => {
+    const bytes = controlRecords.get("_control/datastore-format");
+    if (bytes === undefined) return;
+    let marker: {
+      format?: unknown;
+      minReaderFormat?: unknown;
+      migrating?: { nonce?: unknown };
+    };
+    try {
+      marker = JSON.parse(new TextDecoder().decode(bytes));
+    } catch {
+      throw formatRefusal("the format marker is not valid JSON");
+    }
+    const format = typeof marker?.format === "number" ? marker.format : NaN;
+    const floor = typeof marker?.minReaderFormat === "number"
+      ? marker.minReaderFormat
+      : format;
+    if (!(floor >= 3)) return;
+    if (
+      format < 3 && migrationNonce !== undefined &&
+      marker.migrating?.nonce === migrationNonce
+    ) {
+      return;
+    }
+    throw formatRefusal(
+      `the datastore format marker needs reader format ${floor}`,
+    );
+  };
   // The writer lease, the lineage and the format marker stay at the root
   // whatever the namespace, as the extensions' move leaves them.
   const isDatastoreWideControlKey = (key: string) =>
@@ -1800,9 +1845,10 @@ export function createInMemoryRemote(
 
     function fetchContent(
       relPath: string,
-      _options?: DatastoreSyncOptions,
+      fetchOptions?: DatastoreSyncOptions,
     ): Promise<Uint8Array | null> {
       try {
+        assertFormatReadable(fetchOptions?.migrationNonce);
         const rel = toCacheRelative(relPath);
         if (rel === undefined || couldLeaveDatastore(relPath)) {
           throw new Error(`Path traversal rejected: ${relPath}`);
@@ -2038,6 +2084,7 @@ export function createInMemoryRemote(
       try {
         readOptions?.signal?.throwIfAborted();
         checkReachable("fetch", instance);
+        assertFormatReadable(readOptions?.migrationNonce);
         const ns = readOptions?.namespace || undefined;
         const prefix = ns === undefined ? "" : `${ns}/`;
         const roots = ns === undefined
@@ -2121,6 +2168,7 @@ export function createInMemoryRemote(
       try {
         options?.signal?.throwIfAborted();
         checkReachable("controlPlane", instance);
+        assertFormatReadable(options?.migrationNonce);
         const ns = options?.namespace || undefined;
         const skip = options?.skipPrefixes ?? [];
         const kept = (key: string) =>
