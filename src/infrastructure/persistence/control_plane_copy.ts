@@ -90,48 +90,58 @@ const equal = (a: Uint8Array, b: Uint8Array) =>
   a.byteLength === b.byteLength && a.every((byte, i) => byte === b[i]);
 
 /**
- * a key the target already holds with the same bytes is a resumed copy; other
- * bytes refuse. Every key is read back and compared before it counts
+ * every key is checked before any is written, so a conflict leaves the
+ * target untouched; equal bytes are a resumed copy. Each write is read back
  */
 export async function copyControlPlaneToStore(
   sourceDir: string,
   store: ControlPlaneStore,
   carried: readonly string[],
 ): Promise<{ readonly copied: number; readonly present: number }> {
-  let copied = 0;
-  let present = 0;
+  const source = new Map<string, Uint8Array>();
+  for (const key of carried) {
+    source.set(key, await Deno.readFile(join(sourceDir, "_control", key)));
+  }
+  const conflicts: string[] = [];
+  const absent: string[] = [];
+  for (const [key, bytes] of source) {
+    const held = await store.get(key);
+    if (held === null) absent.push(key);
+    else if (!equal(held, bytes)) conflicts.push(key);
+  }
+  if (conflicts.includes(TOKEN_SECRETS_KEY)) {
+    throw new ControlPlaneCopyError(
+      `The target already has another token secrets key, so this datastore's token secrets would be unreadable there. Nothing was copied. To join it, remove ${
+        join(sourceDir, "_control", "token-secrets")
+      }, run setup again, and mint those tokens again on the new datastore`,
+    );
+  }
+  if (conflicts.length > 0) {
+    throw new ControlPlaneCopyError(
+      `The target already holds ${conflicts.length} control-plane keys with other content: ${
+        conflicts.join(", ")
+      }. Nothing was copied. Keep the target's: remove those files under ${
+        join(sourceDir, "_control")
+      } and run setup again`,
+    );
+  }
   // the key first, so values never land beside another key
-  const ordered = [
-    ...carried.filter((k) => k === TOKEN_SECRETS_KEY),
-    ...carried.filter((k) => k !== TOKEN_SECRETS_KEY),
-  ];
-  for (const key of ordered) {
-    const bytes = await Deno.readFile(join(sourceDir, "_control", key));
-    let wrote: boolean;
-    if (store.putIfAbsent !== undefined) {
-      wrote = await store.putIfAbsent(key, bytes);
-    } else if (await store.get(key) === null) {
-      await store.put(key, bytes);
-      wrote = true;
-    } else {
-      wrote = false;
-    }
+  absent.sort((a, b) =>
+    a === TOKEN_SECRETS_KEY ? -1 : b === TOKEN_SECRETS_KEY ? 1 : 0
+  );
+  for (const key of absent) {
+    const bytes = source.get(key)!;
+    const wrote = store.putIfAbsent !== undefined
+      ? await store.putIfAbsent(key, bytes)
+      : (await store.put(key, bytes), true);
     const held = await store.get(key);
     if (held === null || !equal(held, bytes)) {
       throw new ControlPlaneCopyError(
         wrote
           ? `The control-plane key ${key} did not read back as written`
-          : key === TOKEN_SECRETS_KEY
-          ? `The target already has another token secrets key, so this datastore's token secrets would be unreadable there. To join it, remove ${
-            join(sourceDir, "_control", "token-secrets")
-          }, run setup again, and mint those tokens again on the new datastore`
-          : `The target already holds the control-plane key ${key} with other content. Keep the target's: remove ${
-            join(sourceDir, "_control", ...key.split("/"))
-          } and run setup again`,
+          : `The control-plane key ${key} was written by another setup while this one ran; run setup again`,
       );
     }
-    if (wrote) copied++;
-    else present++;
   }
-  return { copied, present };
+  return { copied: absent.length, present: source.size - absent.length };
 }

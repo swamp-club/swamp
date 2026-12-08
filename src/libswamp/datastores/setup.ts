@@ -1288,7 +1288,11 @@ export async function* datastoreSetupExtension(
 
           // a source holding only _control still pushes, which binds the
           // namespace its plane is reached through
-          const controlKeys = (await sourceControlKeys(sourceDir)).carried;
+          // serve keeps its plane in the repo's .swamp, whatever the datastore
+          // path or namespace
+          const controlDir = swampPath(input.repoDir);
+          const controlKeys = (await sourceControlKeys(controlDir)).carried;
+          let pushFailed = false;
           // always pass namespace so the extension scopes the push to
           // {namespace}/ on the remote
           if (
@@ -1313,6 +1317,7 @@ export async function* datastoreSetupExtension(
               );
               ctx.logger.debug`Push complete`;
             } catch (error) {
+              pushFailed = true;
               if (!(error instanceof SyncTimeoutError)) onlyTimeouts = false;
               const { summary } = summarizeSyncError(
                 "push",
@@ -1333,17 +1338,21 @@ export async function* datastoreSetupExtension(
               onlyTimeouts = false;
               errors.push(
                 `The ${controlKeys.length} control-plane keys in ${
-                  join(sourceDir, "_control")
+                  join(controlDir, "_control")
                 } were not carried over: ${reason}`,
               );
             };
             if (errors.length > 0) {
-              failed("the push did not finish");
+              failed(
+                pushFailed
+                  ? "the push did not finish"
+                  : "setup stopped at an earlier step",
+              );
             } else if (store === undefined) {
               failed(`${input.type} offers no control-plane store`);
             } else {
               try {
-                await copyControlPlaneToStore(sourceDir, store, controlKeys);
+                await copyControlPlaneToStore(controlDir, store, controlKeys);
               } catch (error) {
                 failed(error instanceof Error ? error.message : String(error));
               }
@@ -1413,7 +1422,9 @@ export async function* datastoreSetupExtension(
       }
 
       if (errors.length === 0 && migrationResult !== undefined) {
-        const { leftBehind } = await sourceControlKeys(sourceDir);
+        const { leftBehind } = await sourceControlKeys(
+          swampPath(input.repoDir),
+        );
         if (leftBehind.length > 0) {
           const groups = leftBehindGroups(leftBehind);
           yield {
@@ -1422,7 +1433,7 @@ export async function* datastoreSetupExtension(
               code: "control_plane_left_behind",
               message:
                 `${leftBehind.length} control-plane keys stay in ${
-                  join(sourceDir, "_control")
+                  join(swampPath(input.repoDir), "_control")
                 } (${
                   groups.map((g) => `${g.prefix} ${g.count}`).join(", ")
                 }): records of the runs the old serve was running, which a ` +

@@ -108,6 +108,7 @@ async function arrange(
 async function runSetup(
   repoDir: string,
   typeName: string,
+  extra: { outgoingDatastorePath?: string } = {},
 ): Promise<Extract<DatastoreSetupEvent, { kind: "completed" }>> {
   const events = await collect<DatastoreSetupEvent>(
     datastoreSetupExtension(
@@ -124,6 +125,7 @@ async function runSetup(
         repoId: "repo-4100",
         skipMigration: false,
         namespace: NS,
+        ...extra,
       },
     ),
   );
@@ -284,6 +286,38 @@ Deno.test("datastoreSetupExtension: a push that times out leaves the control pla
       assertEquals(
         await exists(join(repoDir, ".swamp", "_control", "approvals")),
         true,
+      );
+    } finally {
+      dispose();
+    }
+  });
+});
+
+Deno.test("datastoreSetupExtension: serve's plane in the repo's .swamp is carried when the data comes from a datastore elsewhere (swamp-club#5574)", async () => {
+  await withTempDir(async (dir) => {
+    const remote = createInMemoryRemote({ controlPlane: true });
+    const { typeName, dispose } = registerTestDatastoreType(remote);
+    try {
+      const { repoDir } = await arrange(dir, remote, false);
+      const outgoing = join(dir, "external-datastore");
+      await writeFile(join(outgoing, "data", "theirs", "b.json"), '{"b":1}');
+      await writeFile(
+        join(repoDir, ".swamp", "_control", "pending-runs", "run-1.json"),
+        '{"queued":true}',
+      );
+      const completed = await runSetup(repoDir, typeName, {
+        outgoingDatastorePath: outgoing,
+      });
+      assertEquals(completed.data.errors, []);
+      const teammate = remote.connect(join(dir, "check-cache"), {
+        instance: "check",
+      });
+      await teammate.pullChanged({ namespace: NS });
+      assertEquals(
+        new TextDecoder().decode(
+          (await teammate.controlPlaneStore!().get("pending-runs/run-1.json"))!,
+        ),
+        '{"queued":true}',
       );
     } finally {
       dispose();

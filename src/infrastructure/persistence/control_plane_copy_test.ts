@@ -139,8 +139,12 @@ Deno.test("copyControlPlaneToStore: another token key in the target refuses befo
     await assertRejects(
       () => copyControlPlaneToStore(dir, conflicting, CARRIED),
       ControlPlaneCopyError,
-      "Keep the target's: remove " +
-        join(dir, "_control", "pending-runs", "run-1.json"),
+      "1 control-plane keys with other content: pending-runs/run-1.json. Nothing was copied",
+    );
+    assertEquals(
+      [...conflicting.held.keys()],
+      ["pending-runs/run-1.json"],
+      "a conflict found first writes nothing",
     );
     await assertRejects(
       () =>
@@ -165,5 +169,13 @@ Deno.test("sourceControlKeys: a v3 datastore's own records in the same _control 
     "ns/_/pending-runs/p2": "namespaced",
   }, async (dir) => {
     assertEquals((await sourceControlKeys(dir)).carried, []);
+  });
+});
+
+Deno.test("sourceControlKeys: serve's import sentinel is the checkout's own, not a key to carry (swamp-club#5574)", async () => {
+  await withSource({
+    "migration/imported-to-datastore": "2026-12-08T00:00:00Z",
+  }, async (dir) => {
+    assertEquals(await sourceControlKeys(dir), { carried: [], leftBehind: [] });
   });
 });

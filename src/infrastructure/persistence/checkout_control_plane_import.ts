@@ -25,6 +25,7 @@
 
 import type { ControlPlaneStore } from "../../domain/datastore/control_plane_store.ts";
 import {
+  CHECKOUT_IMPORT_SENTINEL,
   isCarriedControlKey,
   TOKEN_SECRETS_KEY,
   TOKEN_SECRETS_PREFIX,
@@ -34,7 +35,7 @@ import type { AtomicControlPlaneStore } from "./control_plane_signal_wait_store.
 
 const logger = getSwampLogger(["serve", "control-plane"]);
 
-export const CHECKOUT_IMPORT_SENTINEL = "migration/imported-to-datastore";
+export { CHECKOUT_IMPORT_SENTINEL };
 
 export async function importCheckoutControlPlane(
   checkout: ControlPlaneStore,
@@ -47,7 +48,7 @@ export async function importCheckoutControlPlane(
     checkout,
     shared,
     keys.filter((key) =>
-      key !== CHECKOUT_IMPORT_SENTINEL && isCarriedControlKey(key) &&
+      isCarriedControlKey(key) &&
       !key.startsWith(TOKEN_SECRETS_PREFIX)
     ),
   );

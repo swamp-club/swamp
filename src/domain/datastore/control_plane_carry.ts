@@ -42,6 +42,9 @@ export const CONTROL_PLANE_NOT_CARRIED_PREFIXES: readonly string[] = [
   "quarantine-content/",
 ];
 
+/** written by serve's import into the checkout it moved; the checkout's own */
+export const CHECKOUT_IMPORT_SENTINEL = "migration/imported-to-datastore";
+
 export const TOKEN_SECRETS_PREFIX = "token-secrets/";
 /** moves before its values, which are unreadable beside another key */
 export const TOKEN_SECRETS_KEY = "token-secrets/encryption-key";
@@ -49,5 +52,6 @@ export const TOKEN_SECRETS_KEY = "token-secrets/encryption-key";
 /** the target keeps its own format marker; a .tmp is a write in progress */
 export function isCarriedControlKey(key: string): boolean {
   return !key.endsWith(".tmp") && key !== DATASTORE_FORMAT_MARKER_KEY &&
+    key !== CHECKOUT_IMPORT_SENTINEL &&
     !CONTROL_PLANE_NOT_CARRIED_PREFIXES.some((p) => key.startsWith(p));
 }
