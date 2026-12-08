@@ -172,6 +172,9 @@ const GUARDED_PINNED = [
   // takes no lock and writes no datastore state; every read it makes runs the
   // strict format read first, and the freeze checks the marker before it writes
   "src/cli/commands/datastore_migrate_v3.ts:bucketContext (x3)",
+  // resolves the v3 target's provider for the seed and switch, which the
+  // freeze guards; it opens nothing of its own
+  "src/cli/commands/datastore_migrate_v3.ts:migrateCommand (x3)",
   // only inspects the lock a live freeze would hold; writes no more than the
   // marker its own run replaced or wrote
   "src/infrastructure/datastore_v3/migration/migration_runner.ts:revertBucketRun",

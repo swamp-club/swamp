@@ -60,6 +60,11 @@ export interface BuiltV3Target {
   readonly floorsCarried: number;
 }
 
+/** where a build leaves its commit log in its staging directory */
+export function stagedCommitsDbPath(stagingDir: string): string {
+  return join(stagingDir, "commits.db");
+}
+
 export class MigrationBuildError extends Error {
   constructor(message: string) {
     super(message);
@@ -193,7 +198,7 @@ export async function buildV3Target(
   input: BuildV3TargetInput,
 ): Promise<BuiltV3Target> {
   await initializeV3Datastore(input.stagingDir, "swamp datastore migrate-v3");
-  const commitsDbPath = join(input.stagingDir, "commits.db");
+  const commitsDbPath = stagedCommitsDbPath(input.stagingDir);
   const store = SqliteCommitStore.open(commitsDbPath);
   const chunkStore = new ChunkStore(new FileSystemStorage(input.stagingDir));
   const byModel = new Map<string, NameRecords[]>();

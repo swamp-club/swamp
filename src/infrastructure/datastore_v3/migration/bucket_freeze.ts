@@ -141,11 +141,6 @@ export class BucketFreeze implements AsyncDisposable {
   }
 
   /** aborts once any check finds the hold lost or a v2 serve running */
-  /** the marker this freeze replaced, for a revert after the moved marker */
-  get priorMarker(): Uint8Array | null {
-    return this.#prior;
-  }
-
   /** each global lock this freeze holds, by namespace and nonce, to record before release */
   get heldLocks(): readonly {
     readonly namespace?: string;

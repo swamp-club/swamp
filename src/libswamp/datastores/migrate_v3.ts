@@ -27,7 +27,12 @@ export interface MigrateV3Excluded {
   readonly detail?: string;
 }
 
-export type MigrateV3Action = "rehearse" | "cutover" | "revert" | "verify";
+export type MigrateV3Action =
+  | "rehearse"
+  | "cutover"
+  | "revert"
+  | "verify"
+  | "finish";
 
 export interface MigrateV3Counts {
   readonly moved: Readonly<Record<string, number>>;
@@ -80,6 +85,31 @@ export interface MigrateV3CutoverData {
   readonly records: number;
   readonly changedSinceRehearsal: number;
   readonly freezeMs: number;
+  /** for a bucket datastore: the seed and the switch to its v3 prefix */
+  readonly bucket?: MigrateV3BucketSwitch;
+}
+
+export interface MigrateV3BucketSwitch {
+  readonly seedId: string;
+  /** where v2 readers are told the datastore moved */
+  readonly movedTo: string;
+  readonly commits: number;
+  /** the migrated log's last commit: later ones are v3's own */
+  readonly cursor: number;
+  /** v2's locks are kept against old binaries until they lapse */
+  readonly locksKept: boolean;
+  readonly warnings: readonly string[];
+}
+
+export interface MigrateV3FinishData {
+  readonly action: "finish";
+  readonly runId: string;
+  readonly outcome: "finished" | "reverted";
+  readonly cursor?: number;
+  /** v2 keys that changed after the freeze */
+  readonly lateWrites: readonly string[];
+  /** the fresh restore that counted v3's own commits, when one ran */
+  readonly restoreMs?: number;
 }
 
 export interface MigrateV3RevertData {
@@ -123,7 +153,8 @@ export type MigrateV3Data =
   | MigrateV3RehearseData
   | MigrateV3CutoverData
   | MigrateV3RevertData
-  | MigrateV3VerifyData;
+  | MigrateV3VerifyData
+  | MigrateV3FinishData;
 
 export type MigrateV3Event =
   | {
@@ -157,6 +188,9 @@ export interface MigrateV3Deps {
   readonly verify: (
     signal: AbortSignal,
   ) => Promise<Omit<MigrateV3VerifyData, "action">>;
+  readonly finish?: (
+    signal: AbortSignal,
+  ) => Promise<Omit<MigrateV3FinishData, "action">>;
 }
 
 export async function* datastoreMigrateV3(
@@ -209,6 +243,18 @@ export async function* datastoreMigrateV3(
             data: {
               action: "verify" as const,
               ...(await deps.verify(ctx.signal)),
+            },
+          };
+          return;
+        case "finish":
+          if (deps.finish === undefined) {
+            throw new Error("Internal error: finish has no implementation");
+          }
+          yield {
+            kind: "completed" as const,
+            data: {
+              action: "finish" as const,
+              ...(await deps.finish(ctx.signal)),
             },
           };
           return;

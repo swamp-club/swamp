@@ -17,9 +17,35 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { join } from "@std/path";
+import type { CustomDatastoreConfig } from "../../../domain/datastore/datastore_config.ts";
+import { V3_DATASTORE_FORMAT } from "../../../domain/datastore/datastore_format.ts";
 import type { DatastoreProvider } from "../../../domain/datastore/datastore_provider.ts";
+import { RepoPath } from "../../../domain/repo/repo_path.ts";
+import { RepoMarkerRepository } from "../../persistence/repo_marker_repository.ts";
+import { replicaRootOf } from "../litestream/replica_setting.ts";
+import {
+  assertV3BucketHost,
+  v3BucketLocalRoot,
+} from "../v3_datastore_binding.ts";
+import {
+  type BucketCutOverDeps,
+  bucketCutOverToBuilt,
+  type BucketRevertDeps,
+  MigrationRefusedError,
+  type MigrationRunRecord,
+  type MigrationSetup,
+  readFreezePointFile,
+  readMigrationRun,
+  type RevertReport,
+  runDirOf,
+  writeMigrationRun,
+} from "./migration_runner.ts";
+import { inspectPublishedV3, seedV3BucketDatastore } from "./v3_bucket_seed.ts";
+import { readFreezePointOnly } from "./v2_bucket_reader.ts";
+import { stagedCommitsDbPath } from "./v3_target_builder.ts";
 import { MAX_RETAIN_TTL_MS } from "../../../domain/datastore/distributed_lock.ts";
-import { UserError } from "../../../domain/errors.ts";
+import { markErrorPaths, UserError } from "../../../domain/errors.ts";
 import { getSwampLogger } from "../../logging/logger.ts";
 import { resolveV3ProviderReplica } from "../litestream/replica_target_resolver.ts";
 import { clearV3SeedMarker, restoreV3SeedMarker } from "../v3_bucket_setup.ts";
@@ -27,6 +53,7 @@ import {
   type BucketFreeze,
   type FreezeControlPlane,
   type FreezeReleaseOutcome,
+  GLOBAL_LOCK_KEY,
   restoreMarker,
 } from "./bucket_freeze.ts";
 import {
@@ -36,8 +63,6 @@ import {
 import type { V2BucketFreezePoint } from "./v2_bucket_reader.ts";
 
 const logger = getSwampLogger(["datastore", "v3", "migration", "switch"]);
-
-const GLOBAL_LOCK_KEY = ".datastore.lock";
 
 /** the states a bucket run passes through from its seed to its finish */
 export type BucketSwitchState =
@@ -88,6 +113,8 @@ export interface BucketSwitchRecord {
     readonly locks?: readonly RetainedLock[];
     readonly retainedUntil?: string;
   };
+  /** where the run moves v2 to, recorded before the seed */
+  readonly to?: BucketSwitchTarget;
   readonly markerState?: "migrating" | "moved" | "cleared";
   /** a finish found a late write and began going back: the seed is restored first */
   readonly finishReverting?: { readonly at: string };
@@ -429,4 +456,412 @@ function lockName(lock: { readonly namespace?: string }): string {
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** where a bucket run moves v2 to: the same type and credentials, another prefix */
+export interface BucketSwitchTarget {
+  /** absent keeps v2's bucket; needed when v2 has no prefix to stand beside */
+  readonly bucket?: string;
+  readonly prefix: string;
+}
+
+/** the v3 config a bucket run switches to: v2's own with bucket and prefix replaced */
+export function bucketTargetConfig(
+  source: CustomDatastoreConfig,
+  to: BucketSwitchTarget,
+): CustomDatastoreConfig {
+  const config = source.config as Record<string, unknown>;
+  const sourcePrefix = typeof config.prefix === "string"
+    ? config.prefix.replace(/^\/+|\/+$/g, "")
+    : "";
+  if (to.bucket === undefined && sourcePrefix === "") {
+    throw new UserError(
+      `The ${source.type} datastore has no prefix, so every prefix in its ` +
+        "bucket lies inside it: name a new bucket with --to-bucket. Nothing " +
+        "was changed.",
+    );
+  }
+  if (to.prefix.replace(/^\/+|\/+$/g, "") === "" && to.bucket === undefined) {
+    throw new UserError(
+      "--to-prefix may be empty only with --to-bucket. Nothing was changed.",
+    );
+  }
+  return {
+    ...source,
+    config: {
+      ...config,
+      ...(to.bucket !== undefined ? { bucket: to.bucket } : {}),
+      prefix: to.prefix,
+    },
+    format: V3_DATASTORE_FORMAT,
+  };
+}
+
+/** points .swamp.yaml at the v3 prefix, keeping every other key; returns what it replaced */
+async function switchRepoToBucket(
+  repoDir: string,
+  to: BucketSwitchTarget,
+): Promise<unknown> {
+  const repo = new RepoMarkerRepository();
+  const path = RepoPath.create(repoDir);
+  const marker = await repo.read(path);
+  if (marker === null) {
+    throw markErrorPaths(
+      new UserError(`${repoDir} is not a swamp repository`),
+      [repoDir],
+    );
+  }
+  const previous = marker.datastore ?? null;
+  const current = (previous ?? {}) as Record<string, unknown>;
+  marker.datastore = {
+    ...current,
+    config: {
+      ...(current.config as Record<string, unknown> | undefined),
+      ...(to.bucket !== undefined ? { bucket: to.bucket } : {}),
+      prefix: to.prefix,
+    },
+    format: V3_DATASTORE_FORMAT,
+  } as unknown as typeof marker.datastore;
+  await repo.write(path, marker);
+  return previous;
+}
+
+async function currentRepoDatastore(repoDir: string): Promise<unknown> {
+  const marker = await new RepoMarkerRepository().read(
+    RepoPath.create(repoDir),
+  );
+  return marker?.datastore ?? null;
+}
+
+async function restoreRepoDatastore(
+  repoDir: string,
+  previous: unknown,
+): Promise<void> {
+  const repo = new RepoMarkerRepository();
+  const path = RepoPath.create(repoDir);
+  const marker = await repo.read(path);
+  if (marker === null) {
+    throw markErrorPaths(
+      new UserError(`${repoDir} is not a swamp repository`),
+      [repoDir],
+    );
+  }
+  if (previous === null || previous === undefined) delete marker.datastore;
+  else marker.datastore = previous as typeof marker.datastore;
+  await repo.write(path, marker);
+}
+
+/** the run record's slice B view, persisted before each change */
+function runAccessOf(repoDir: string, runId: string): BucketRunAccess {
+  const read = async () => {
+    const run = await readMigrationRun(repoDir, runId);
+    if (run === undefined || run.bucket === undefined) {
+      throw new MigrationRefusedError(
+        `Migration run ${runId} has no bucket freeze recorded.`,
+      );
+    }
+    return run;
+  };
+  return {
+    load: async () => {
+      const run = await read();
+      const prior = run.bucket!.priorMarkerBase64;
+      return {
+        state: run.state,
+        nonce: run.bucket!.nonce,
+        priorMarker: prior === null
+          ? null
+          : Uint8Array.from(atob(prior), (c) => c.charCodeAt(0)),
+        bucket: run.bucket!.seedAndSwitch ?? {},
+      };
+    },
+    save: async (update) => {
+      const run = await read();
+      if (update.state !== undefined) run.state = update.state;
+      if (update.state === "reverted") {
+        run.reverted = { at: new Date().toISOString() };
+      }
+      run.bucket!.seedAndSwitch = {
+        ...run.bucket!.seedAndSwitch,
+        ...update.bucket,
+      };
+      await writeMigrationRun(repoDir, run);
+    },
+  };
+}
+
+/** what the CLI hands the switch, finish and revert for a bucket run */
+export interface BucketRunContext {
+  readonly repoDir: string;
+  readonly runId: string;
+  /** the v2 datastore's config, as the run froze it */
+  readonly source: CustomDatastoreConfig;
+  readonly v2: BucketSwitchDeps["v2"];
+  /** the read the freeze point came from, for the re-read */
+  readonly service: Parameters<typeof readFreezePointOnly>[0];
+  readonly say: (line: string) => void;
+  readonly signal: AbortSignal;
+}
+
+function switchDepsOf(
+  context: BucketRunContext,
+  to: BucketSwitchTarget,
+  v3Provider: DatastoreProvider,
+  frozen: V2BucketFreezePoint,
+  nonce: string,
+): BucketSwitchDeps {
+  const target = bucketTargetConfig(context.source, to);
+  const runDir = runDirOf(context.repoDir, context.runId);
+  return {
+    run: runAccessOf(context.repoDir, context.runId),
+    v2: context.v2,
+    v3: { provider: v3Provider, datastoreType: target.type },
+    frozen,
+    readNow: () =>
+      readFreezePointOnly(context.service, {
+        ...(context.source.namespace
+          ? { namespace: context.source.namespace }
+          : {}),
+        signal: context.signal,
+        migrationNonce: nonce,
+      }),
+    currentConfig: () => currentRepoDatastore(context.repoDir),
+    switchConfig: async () => {
+      await switchRepoToBucket(context.repoDir, to);
+    },
+    restoreConfig: (previous) =>
+      restoreRepoDatastore(context.repoDir, previous),
+    setAsideV3Copy: () =>
+      setAsideBucketCopy(context.repoDir, runDir, v3Provider, target.type),
+    inspectV3: (cursor) =>
+      inspectPublishedV3(
+        target,
+        cursor,
+        join(runDir, "inspect"),
+        context.signal,
+      ),
+    say: context.say,
+  };
+}
+
+/** the checkout's local copy of the v3 prefix, if one was made, goes into the run */
+async function setAsideBucketCopy(
+  repoDir: string,
+  runDir: string,
+  provider: DatastoreProvider,
+  datastoreType: string,
+): Promise<void> {
+  const root = v3BucketLocalRoot(
+    repoDir,
+    replicaRootOf(assertV3BucketHost(provider, datastoreType)).value,
+  );
+  try {
+    await Deno.stat(root);
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return;
+    throw error;
+  }
+  const aside = join(runDir, `v3-copy-${crypto.randomUUID()}`);
+  await Deno.mkdir(runDir, { recursive: true });
+  await Deno.rename(root, aside);
+}
+
+export interface BucketCutOverReport {
+  readonly freezeMs: number;
+  readonly seedId: string;
+  readonly movedTo: string;
+  readonly commits: number;
+  readonly cursor: number;
+  readonly locksKept: boolean;
+  readonly warnings: readonly string[];
+}
+
+/**
+ * the whole bucket cut-over: the build under the freeze, the scope checked
+ * again, the seed, then the switch. Before the switch is recorded a failure
+ * reopens v2 and returns the run to rehearsed; after it, the run is reverted
+ * at once, before the freeze lets go.
+ */
+export async function bucketCutOver(
+  setup: MigrationSetup,
+  deps: BucketCutOverDeps,
+  input: {
+    readonly context: Omit<BucketRunContext, "signal" | "say">;
+    readonly to: BucketSwitchTarget;
+    readonly v3Provider: DatastoreProvider;
+    /** the scope checks rehearse made, made again under the freeze */
+    readonly recheckScope: () => Promise<void>;
+    /** stands in for the Litestream-backed seed */
+    readonly seedForTesting?: typeof seedV3BucketDatastore;
+  },
+  options: { readonly signal: AbortSignal },
+): Promise<BucketCutOverReport> {
+  const target = bucketTargetConfig(input.context.source, input.to);
+  const started = performance.now();
+  const warnings: string[] = [];
+  const context: BucketRunContext = {
+    ...input.context,
+    say: (line) => warnings.push(line),
+    signal: options.signal,
+  };
+  const built = await bucketCutOverToBuilt(setup, deps, options);
+  const access = runAccessOf(setup.repoDir, setup.runId);
+  const switchDeps = switchDepsOf(
+    context,
+    input.to,
+    input.v3Provider,
+    built.freezePoint,
+    built.freeze.nonce,
+  );
+  let seeded: Awaited<ReturnType<typeof seedV3BucketDatastore>>;
+  try {
+    await input.recheckScope();
+    await built.freeze.assertHeld("after the scope was checked again");
+    await access.save({
+      state: "seeding",
+      bucket: { seed: { seedId: setup.runId }, to: input.to },
+    });
+    seeded = await (input.seedForTesting ?? seedV3BucketDatastore)({
+      seedDir: join(runDirOf(setup.repoDir, setup.runId), "seed"),
+      target,
+      source: input.context.source,
+      built: {
+        stagingDir: built.stagingDir,
+        commitsDbPath: stagedCommitsDbPath(built.stagingDir),
+      },
+      seedId: setup.runId,
+      writtenBy: deps.writtenBy,
+      signal: options.signal,
+      assertHeld: (step) => built.freeze.assertHeld(step),
+    });
+    await access.save({
+      state: "seeded",
+      bucket: {
+        seed: {
+          seedId: setup.runId,
+          logId: seeded.logId,
+          cursor: seeded.cursor,
+          ...(seeded.lineageFence !== undefined
+            ? { lineageFence: seeded.lineageFence }
+            : {}),
+          ...(seeded.writerFence !== undefined
+            ? { writerFence: seeded.writerFence }
+            : {}),
+        },
+      },
+    });
+  } catch (error) {
+    // nothing switched: v2 reopens, and a retry resumes the seed by run id
+    await built.freeze.release();
+    const run = await readMigrationRun(setup.repoDir, setup.runId);
+    if (run !== undefined) {
+      run.state = "rehearsed";
+      await writeMigrationRun(setup.repoDir, run);
+    }
+    throw error;
+  }
+  let outcome: FreezeReleaseOutcome;
+  try {
+    outcome = await switchBucketRun(built.freeze, switchDeps);
+  } catch (error) {
+    const state = (await access.load()).state;
+    if (state === "seeded") {
+      // the late-write check refused before any change
+      await built.freeze.release();
+      throw error;
+    }
+    try {
+      await revertSwitchedBucketRun(switchDeps);
+      await built.freeze.release();
+    } catch (rollback) {
+      throw new AggregateError(
+        [error, rollback],
+        `The switch stopped part-way and rolling it back failed too; run migrate-v3 revert --run ${setup.runId}.`,
+      );
+    }
+    throw error;
+  }
+  return {
+    freezeMs: Math.round(performance.now() - started),
+    seedId: setup.runId,
+    movedTo: movedToOf(input.v3Provider, target.type),
+    commits: seeded.commits,
+    cursor: seeded.cursor,
+    locksKept: outcome.locks.length > 0 &&
+      outcome.locks.every((lock) => lock.retained),
+    warnings,
+  };
+}
+
+/** finish for a run read from disk; the freeze point and nonce come from its record */
+export async function finishMigration(
+  context: BucketRunContext,
+  v3Provider: DatastoreProvider,
+): Promise<FinishOutcome> {
+  const run = await readMigrationRun(context.repoDir, context.runId);
+  const to = run?.bucket?.seedAndSwitch?.to;
+  if (
+    run === undefined || run.bucket === undefined || to === undefined ||
+    run.bucket.seedAndSwitch?.switch === undefined
+  ) {
+    throw new MigrationRefusedError(
+      `Migration run ${context.runId} has not switched a bucket datastore, so there is nothing to finish.`,
+    );
+  }
+  return await finishBucketRun(
+    switchDepsOf(
+      context,
+      to,
+      v3Provider,
+      await readFreezePointFile(context.repoDir, context.runId),
+      run.bucket.nonce,
+    ),
+  );
+}
+
+/** what revert needs beyond S3's checks for a seeded or switched run */
+export interface BucketSwitchRevertContext {
+  /** the v2 datastore's config, as the run froze it */
+  readonly source: CustomDatastoreConfig;
+  readonly service: BucketRunContext["service"];
+  /** the provider of the v3 prefix the run seeded */
+  readonly v3Provider: DatastoreProvider;
+}
+
+/** revert for a seeded or switched run, reached through revertBucketRun's checks */
+export async function revertSwitchedBucketRunFor(
+  repoDir: string,
+  run: MigrationRunRecord,
+  deps: BucketRevertDeps,
+): Promise<RevertReport> {
+  const to = run.bucket?.seedAndSwitch?.to;
+  const slice = deps.switchContext;
+  if (to === undefined || slice === undefined || run.bucket === undefined) {
+    throw new MigrationRefusedError(
+      `Migration run ${run.runId} is ${run.state}, but its v3 target is not recorded; revert it by hand. Nothing was changed.`,
+    );
+  }
+  const context: BucketRunContext = {
+    repoDir,
+    runId: run.runId,
+    source: slice.source,
+    v2: {
+      provider: deps.provider,
+      datastorePath: deps.datastorePath,
+      markerStore: deps.markerStore,
+    },
+    service: slice.service,
+    say: () => {},
+    signal: AbortSignal.timeout(10 * 60 * 1000),
+  };
+  await revertSwitchedBucketRun(
+    switchDepsOf(
+      context,
+      to,
+      slice.v3Provider,
+      await readFreezePointFile(repoDir, run.runId),
+      run.bucket.nonce,
+    ),
+  );
+  return { runId: run.runId, restored: [], finishedCutover: true };
 }

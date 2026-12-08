@@ -541,7 +541,7 @@ Deno.test("bucketCutOverToBuilt: a freeze that fails to write its marker leaves 
   });
 });
 
-Deno.test("cutOverMigration: a bucket source refuses until the seed and switch steps exist", async () => {
+Deno.test("cutOverMigration: a bucket source is refused, since its cut-over goes through bucketCutOver", async () => {
   await using w = await world();
   await assertRejects(
     () =>
@@ -549,6 +549,6 @@ Deno.test("cutOverMigration: a bucket source refuses until the seed and switch s
         signal: signal(),
       }),
     Error,
-    "seed and switch",
+    "bucketCutOver",
   );
 });
