@@ -766,7 +766,53 @@ The catalog fills incrementally:
    flight may have walked the disk before the pull, and only an invalidation's
    generation bump rejects it), or a refresh that fails invalidates the whole
    catalog instead. A runtime-data poll that pulled files still invalidates the
-   whole catalog, since its pull reports a count, not the paths it changed.
+   whole catalog, since its pull reports a count, not the paths it changed;
+   item 6 keeps serve's `data.query` from waiting on the rebuild that follows.
+6. **Stale reads while a rebuild walks**: a caller that passes
+   `allowStaleCatalog` (`EnsurePopulatedOptions.allowStale` for
+   `ensurePopulated`) does not wait for the backfill when the catalog is
+   unpopulated but was populated before. It starts a walk if none is in flight
+   (an overtaken one counts, since it still upserts what it walked) and reads
+   the rows already stored. Serve's `data.query` handler, and the MCP
+   `data_query` tool through it, are the only callers: a pull from another
+   checkout invalidates the catalog, and their reads would otherwise all stall
+   for one full walk. Every other read still waits: token, grant, delegation,
+   integration and worker lookups, so a revocation pulled from another instance
+   is seen before they answer; CEL `data.query` in run expressions; `data
+   search`, whose listing applies no stale-row filter; reports; GC; and every
+   CLI command. "Populated before" is the `populated_once` key in
+   `catalog_meta`, which holds the generation a population completed at; it
+   counts only while it names the current generation. `markPopulated` sets it,
+   and only this store's own invalidations and row clears carry it to the next
+   generation, so an invalidation by another connection in between, or by a
+   binary that predates the key (whose namespace migration knows nothing of it),
+   leaves it behind and reads wait until the next population. `invalidate({
+   rowsMoved: true })` drops it: serve's datastore setup and the CLI's namespace
+   migration call it because the rows then name paths that no longer hold them.
+   A schema rebuild that drops the table clears it too. So a catalog that never
+   held a complete walk, or whose rows moved, is never read stale. After a
+   stale-started walk fails, the next read on any service of the catalog waits
+   for its own walk, so a failure that persists reaches the caller instead of
+   leaving it on old rows. A stale reader sees data another checkout pushed once
+   the walk commits it; serve's own writes are visible at once through
+   write-through. `DataQueryService.stopBackfills()` aborts the walks of every
+   service on the catalog (between model directories on disk, between model
+   types and between the chunk transactions of the commit and the latest-flag
+   pass) and refuses new ones, so a stale read after it starts no walk and a
+   read that waits fails. Serve calls it before it closes the catalog and waits
+   at most 2 s, so one large model still walking cannot take the time of the
+   stages after it, such as the closing v3 replication sync; an aborted walk
+   writes nothing at its next check. A walk a stale reader starts roots its own
+   trace, since the reader replies before it ends. While a rebuild runs, a read
+   answered stale first yields the event loop for at least one turn, and for as
+   long as the last one ran up to 50 ms: the walk is thousands of small file
+   reads, and back-to-back queries would otherwise take the loop between every
+   one of them and stretch a sub-second rebuild past thirty seconds. Reads are
+   not serialized, so a slow one holds no other back, and a read that waits for
+   the walk is never paced.
+   One gap is accepted: when a pull both adds a record's new version and
+   removes its old version's file, a stale read drops the old row as absent
+   and returns no version of that record until the walk commits the new one.
 
 Every backfill path — full, scoped, and the unpopulated latest-marker refresh —
 indexes what `save()` write-through indexes, so a rebuilt catalog matches a live
@@ -799,8 +845,13 @@ marked populated only after the last chunk, so a part-rebuilt catalog still
 reads as unpopulated. Every `DataQueryService` on one catalog and data
 repository shares the backfill in flight, so the queries that find the catalog
 unpopulated walk the disk once between them; a backfill an invalidation
-overtook is not joined, since it cannot mark the catalog populated
-(swamp-club#4767).
+overtook is not joined by a caller that waits, since it cannot mark the catalog
+populated (swamp-club#4767), though a stale reader (item 6) joins it rather
+than starting a second walk. The population a caller waits on is traced:
+`swamp.data.catalog.populate` names its role (`ran`, `joined` or `stale`), and
+its `swamp.data.catalog.backfill` child carries the records walked, rows
+committed, per-phase durations and outcome (`populated`, `overtaken`,
+`aborted` or `failed`).
 Rows the walk finds are added or updated; rows it cannot see are left alone.
 This is critical for `hydrationStrategy: lazy`, where the local cache is
 incomplete on purpose: data lives in the remote datastore and is fetched on

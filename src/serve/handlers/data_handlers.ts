@@ -669,18 +669,22 @@ export async function handleDataQuery(
       principal,
       ctx,
     );
+    // owners are resolved from current definitions, not catalog completeness,
+    // so this read may use the rows already stored instead of stalling
     const deps: DataQueryDeps = {
       query: (pred, opts) =>
         queryService.query(pred, {
           ...opts,
           latestRunResolver,
           modelResolver,
+          allowStaleCatalog: true,
         }),
       queryPage: (pred, opts) =>
         queryService.queryPage(pred, {
           ...opts,
           latestRunResolver,
           modelResolver,
+          allowStaleCatalog: true,
         }),
       specNameFallback: (pred) => queryService.specNameFallback(pred),
     };
