@@ -7323,32 +7323,39 @@ Deno.test("DataQueryService.stopBackfills: waitMs bounds a walk that has not rea
   assertEquals(fx.catalog.isPopulated(), false, "the walk wrote nothing");
 });
 
-Deno.test("DataQueryService.query: stale reads beside a rebuild take turns, leaving the event loop a turn between them", async () => {
+Deno.test("DataQueryService.query: a stale read beside a rebuild leaves the event loop a turn before it reads", async () => {
   const fx = await invalidatedAfterPull("swamp-query-stale-paced-");
   using _cleanup = fx.cleanup;
   await fx.service.query("true", { allowStaleCatalog: true });
 
   const events: string[] = [];
-  const read = (label: string) => {
-    let first = true;
-    return fx.service.query("true", {
-      allowStaleCatalog: true,
-      include: () => {
-        if (first) {
-          first = false;
-          events.push(`${label} reads`);
-          if (label === "a") setTimeout(() => events.push("timer"), 0);
-        }
-        return Promise.resolve(true);
-      },
-    }).then(() => events.push(`${label} done`));
-  };
-  await Promise.all([read("a"), read("b")]);
-  assertEquals(events, ["a reads", "a done", "timer", "b reads", "b done"]);
+  setTimeout(() => events.push("timer"), 0);
+  await fx.service.query("true", {
+    allowStaleCatalog: true,
+    include: () => {
+      if (!events.includes("reads")) events.push("reads");
+      return Promise.resolve(true);
+    },
+  });
+  assertEquals(events, ["timer", "reads"]);
 
   const stopped = fx.service.stopBackfills();
   fx.release();
   await stopped;
+});
+
+Deno.test("DataQueryService.stopBackfills: reaches every service's walk on the catalog and refuses new ones", async () => {
+  const fx = await invalidatedAfterPull("swamp-query-stale-stop-all-");
+  using _cleanup = fx.cleanup;
+  const other = new DataQueryService(fx.catalog, fx.dataRepo);
+
+  const waiting = other.query('modelName == "late"');
+  await fx.state.entered.promise;
+  await fx.service.stopBackfills();
+  await assertRejects(() => waiting, DOMException);
+  await assertRejects(() => other.query('modelName == "late"'), DOMException);
+  assertEquals(fx.state.walks, 1, "the stopped catalog starts no walk");
+  assertEquals(fx.catalog.isPopulated(), false);
 });
 
 Deno.test("DataQueryService.query: a read that does not opt in is never paced", async () => {

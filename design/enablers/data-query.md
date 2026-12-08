@@ -781,30 +781,34 @@ The catalog fills incrementally:
    is seen before they answer; CEL `data.query` in run expressions; `data
    search`, whose listing applies no stale-row filter; reports; GC; and every
    CLI command. "Populated before" is the `populated_once` key in
-   `catalog_meta`. Only `markPopulated` sets it. An invalidation keeps it,
-   except `invalidate({ rowsMoved: true })`, which serve's datastore setup and
-   namespace migration and the CLI's namespace migration call because the rows
-   then name paths that no longer hold them; a schema rebuild that drops the
-   table clears it too. So a catalog that never held a complete walk, or whose
-   rows moved, is never read stale. After a stale-started walk fails, the next
-   read waits for its own walk, so a failure that persists reaches the caller
-   instead of leaving it on old rows. A stale reader sees data another
-   checkout pushed once the walk commits it; serve's own writes are visible at
-   once through write-through. `DataQueryService.stopBackfills()` aborts the
-   service's walks (between model directories on disk, between model types and
-   between the chunk transactions of the commit and the latest-flag pass); a
-   walk started after it is aborted at once, so a stale read after it starts
-   none and a read that waits fails. Serve calls it before it closes the catalog
-   and waits at most 2 s, so one large model still walking cannot take the time
-   of the stages after it, such as the closing v3 replication sync; an aborted
-   walk writes nothing at its next check. A walk a stale reader starts roots its
-   own trace, since the reader replies before it ends. While a rebuild runs,
-   stale reads take turns, and each leaves the event loop idle for as long as
-   it ran before the next starts: the walk is thousands of small file reads,
-   and back-to-back queries would otherwise take the loop between every one
-   of them and stretch a sub-second rebuild past thirty seconds. A read under
-   load then takes two to four times as long, and the rebuild barely longer
-   than it does unloaded.
+   `catalog_meta`, which holds the generation a population completed at; it
+   counts only while it names the current generation. `markPopulated` sets it,
+   and only this store's own invalidations and row clears carry it to the next
+   generation, so an invalidation by another connection in between, or by a
+   binary that predates the key (whose namespace migration knows nothing of it),
+   leaves it behind and reads wait until the next population. `invalidate({
+   rowsMoved: true })` drops it: serve's datastore setup and the CLI's namespace
+   migration call it because the rows then name paths that no longer hold them.
+   A schema rebuild that drops the table clears it too. So a catalog that never
+   held a complete walk, or whose rows moved, is never read stale. After a
+   stale-started walk fails, the next read waits for its own walk, so a failure
+   that persists reaches the caller instead of leaving it on old rows. A stale
+   reader sees data another checkout pushed once the walk commits it; serve's
+   own writes are visible at once through write-through.
+   `DataQueryService.stopBackfills()` aborts the walks of every service on the
+   catalog (between model directories on disk, between model types and between
+   the chunk transactions of the commit and the latest-flag pass) and refuses
+   new ones, so a stale read after it starts no walk and a read that waits
+   fails. Serve calls it before it closes the catalog and waits at most 2 s, so
+   one large model still walking cannot take the time of the stages after it,
+   such as the closing v3 replication sync; an aborted walk writes nothing at
+   its next check. A walk a stale reader starts roots its own trace, since the
+   reader replies before it ends. While a rebuild runs, a read answered stale
+   first leaves the event loop idle for as long as the last one ran, at most 50
+   ms: the walk is thousands of small file reads, and back-to-back queries would
+   otherwise take the loop between every one of them and stretch a sub-second
+   rebuild past thirty seconds. Reads are not serialized, so a slow one holds no
+   other back, and a read that waits for the walk is never paced.
    One gap is accepted: when a pull both adds a record's new version and
    removes its old version's file, a stale read drops the old row as absent
    and returns no version of that record until the walk commits the new one.

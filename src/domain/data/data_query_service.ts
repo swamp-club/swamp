@@ -214,6 +214,24 @@ interface BackfillWalk {
   settled: Promise<void>;
 }
 
+// per catalog, not per service: serve keeps several services on one catalog,
+// and a stop before the catalog closes must reach the walks of every one
+const walksByCatalog = new WeakMap<
+  CatalogStore,
+  { stopped: boolean; walks: Set<BackfillWalk> }
+>();
+
+function walksOf(catalog: CatalogStore) {
+  let state = walksByCatalog.get(catalog);
+  if (!state) {
+    state = { stopped: false, walks: new Set() };
+    walksByCatalog.set(catalog, state);
+  }
+  return state;
+}
+
+const STALE_READ_IDLE_CAP_MS = 50;
+
 export interface EnsurePopulatedOptions {
   /**
    * a catalog that was complete before is read as it stands while a walk
@@ -428,12 +446,9 @@ export class DataQueryService {
   private readonly foreignContentCache = new Map<string, Uint8Array>();
   private readonly filterStaleRows: boolean;
   private readonly backfill: boolean;
-  private readonly walks = new Set<BackfillWalk>();
-  private stopped = false;
   // a stale reader never sees a walk's error, so after a failed one the next
   // read waits, and a failure that persists reaches the caller
   private staleWalkFailed = false;
-  private staleTurn: Promise<void> = Promise.resolve();
   private staleIdleUntil = 0;
 
   constructor(
@@ -941,8 +956,9 @@ export class DataQueryService {
     }
   }
 
-  async ensurePopulated(options?: EnsurePopulatedOptions): Promise<void> {
-    if (this.catalogStore.isPopulated() || !this.backfill) return;
+  /** true when the read goes on with the catalog as it stands, without waiting */
+  async ensurePopulated(options?: EnsurePopulatedOptions): Promise<boolean> {
+    if (this.catalogStore.isPopulated() || !this.backfill) return false;
     const stale = options?.allowStale === true && !this.staleWalkFailed &&
       this.catalogStore.wasPopulated();
     await withSpan(
@@ -953,7 +969,9 @@ export class DataQueryService {
           span.setAttribute(POPULATE_ROLE, "stale");
           // a walk in flight, even an overtaken one, refreshes these rows, so
           // never a second; once stopped, a walk would outlive the catalog
-          if (!this.stopped && !this.backfillInFlight(true)) {
+          if (
+            !walksOf(this.catalogStore).stopped && !this.backfillInFlight(true)
+          ) {
             this.startBackfill(true);
           }
           return;
@@ -963,21 +981,24 @@ export class DataQueryService {
         await (inFlight ?? this.startBackfill(false));
       },
     );
+    return stale;
   }
 
-  /** resolves once the walks this service started have settled */
+  /** resolves once the walks on this catalog have settled */
   async backfillsSettled(): Promise<void> {
-    await Promise.all([...this.walks].map((walk) => walk.settled));
+    const { walks } = walksOf(this.catalogStore);
+    await Promise.all([...walks].map((walk) => walk.settled));
   }
 
   /**
-   * aborts this service's walks and any started after it; resolves once each
-   * settled or waitMs passed, as an aborted walk writes nothing past its next
-   * yield
+   * aborts every service's walks on this catalog and refuses new ones; resolves
+   * once each settled or waitMs passed, as an aborted walk writes nothing past
+   * its next yield
    */
   async stopBackfills(options?: { waitMs?: number }): Promise<void> {
-    this.stopped = true;
-    for (const walk of this.walks) walk.controller.abort();
+    const state = walksOf(this.catalogStore);
+    state.stopped = true;
+    for (const walk of state.walks) walk.controller.abort();
     const settled = this.backfillsSettled();
     if (options?.waitMs === undefined) return await settled;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1006,10 +1027,15 @@ export class DataQueryService {
   }
 
   private startBackfill(stale: boolean): Promise<void> {
+    const state = walksOf(this.catalogStore);
+    if (state.stopped) {
+      // the catalog is about to close, so a read that waits fails instead
+      return Promise.reject(
+        new DOMException("The data catalog is closing", "AbortError"),
+      );
+    }
     const generation = this.catalogStore.generation();
     const controller = new AbortController();
-    // the catalog is about to close, so a read that waits fails instead
-    if (this.stopped) controller.abort();
     const entry = {
       dataRepo: this.dataRepo,
       generation,
@@ -1037,9 +1063,9 @@ export class DataQueryService {
           logger
             .warn`Rebuilding the data catalog failed; queries answer from the previous catalog and the next one waits for a retry: ${error}`;
         },
-      ).finally(() => this.walks.delete(tracked)),
+      ).finally(() => state.walks.delete(tracked)),
     };
-    this.walks.add(tracked);
+    state.walks.add(tracked);
     return entry.promise;
   }
 
@@ -1062,44 +1088,32 @@ export class DataQueryService {
     predicate: string,
     options?: DataQueryOptions,
   ): Promise<DataRecord[] | unknown[]> {
-    return (await this.paced(options, () => this.runQuery(predicate, options)))
-      .results;
+    return (await this.runQuery(predicate, options)).results;
   }
 
   queryPage(
     predicate: string,
     options?: DataQueryOptions,
   ): Promise<DataQueryPage> {
-    return this.paced(options, () => this.runQuery(predicate, options));
+    return this.runQuery(predicate, options);
   }
 
-  // stale reads beside a rebuild take turns, each leaving the event loop idle
-  // as long as it ran, so back-to-back reads cannot starve the walk's file I/O
-  private async paced<T>(
-    options: DataQueryOptions | undefined,
-    run: () => Promise<T>,
-  ): Promise<T> {
-    if (!options?.allowStaleCatalog || !this.backfillInFlight(true)) {
-      return await run();
+  // a stale read beside a rebuild first leaves the event loop idle as long as
+  // the last one ran, capped, so back-to-back reads cannot starve the walk's I/O
+  private async paced<T>(run: () => Promise<T>): Promise<T> {
+    const idleMs = this.staleIdleUntil - performance.now();
+    if (idleMs > 0 && this.backfillInFlight(true)) {
+      await new Promise((resolve) => setTimeout(resolve, idleMs));
     }
-    const previous = this.staleTurn;
-    const turn = Promise.withResolvers<void>();
-    this.staleTurn = turn.promise;
+    const started = performance.now();
     try {
-      await previous;
-      const idleMs = this.staleIdleUntil - performance.now();
-      if (idleMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, idleMs));
-      }
-      const started = performance.now();
-      try {
-        return await run();
-      } finally {
-        const ended = performance.now();
-        this.staleIdleUntil = ended + (ended - started);
-      }
+      return await run();
     } finally {
-      turn.resolve();
+      const ended = performance.now();
+      this.staleIdleUntil = Math.max(
+        this.staleIdleUntil,
+        ended + Math.min(ended - started, STALE_READ_IDLE_CAP_MS),
+      );
     }
   }
 
@@ -1111,7 +1125,19 @@ export class DataQueryService {
     // resolve its runs fails without a backfill.
     const latestRuns = await this.resolveLatestRuns(predicate, options);
     const models = await this.resolveModels(predicate, options);
-    await this.ensurePopulated({ allowStale: options?.allowStaleCatalog });
+    const stale = await this.ensurePopulated({
+      allowStale: options?.allowStaleCatalog,
+    });
+    const match = () => this.matchPage(predicate, options, latestRuns, models);
+    return stale ? await this.paced(match) : await match();
+  }
+
+  private async matchPage(
+    predicate: string,
+    options: DataQueryOptions | undefined,
+    latestRuns: LatestRuns,
+    models: ResolvedModels,
+  ): Promise<DataQueryPage> {
     let results: DataRecord[] | unknown[];
     let last: QueryCursorPosition | undefined;
     // limit applies to returned records so hidden or stale rows never shorten a

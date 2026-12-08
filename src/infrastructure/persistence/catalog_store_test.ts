@@ -509,6 +509,41 @@ Deno.test("CatalogStore.wasPopulated: set by a population, kept by an invalidati
   }
 });
 
+Deno.test("CatalogStore.wasPopulated: an invalidation by a binary that predates it breaks it for good", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    store.markPopulated(store.generation());
+    store.clearRows(() => false);
+    store.invalidate();
+    assertEquals(store.wasPopulated(), true, "this store's changes carry it");
+
+    // what an older binary's invalidation writes: a new generation, no carry
+    const older = new DatabaseSync(tempDb.path);
+    try {
+      older.prepare(
+        "INSERT OR REPLACE INTO catalog_meta (key, value) VALUES ('generation', ?)",
+      ).run(String(store.generation() + 1));
+      older.prepare("DELETE FROM catalog_meta WHERE key = 'populated'").run();
+    } finally {
+      older.close();
+    }
+    assertEquals(store.wasPopulated(), false);
+    store.invalidate();
+    assertEquals(
+      store.wasPopulated(),
+      false,
+      "a later invalidation cannot mend it",
+    );
+
+    store.markPopulated(store.generation());
+    store.invalidate();
+    assertEquals(store.wasPopulated(), true, "the next population restores it");
+  } finally {
+    store.close();
+  }
+});
+
 Deno.test("CatalogStore.enforceUniqueLatestInChunks: an aborted signal stops the pass between chunks", async () => {
   using tempDb = makeTempDb();
   const store = new CatalogStore(tempDb.path);

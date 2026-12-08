@@ -1774,9 +1774,13 @@ export class CatalogStore {
     return this.readMeta("populated") === "true";
   }
 
-  /** true once a population has recorded it; kept by an invalidation unless the rows moved */
+  /**
+   * the key holds the generation a population completed at, and only this
+   * store's own invalidations carry it forward, so one from a binary that
+   * predates it (whatever it moved) leaves it behind and reads wait again
+   */
   wasPopulated(): boolean {
-    return this.readMeta(POPULATED_ONCE_KEY) === "true";
+    return this.readMeta(POPULATED_ONCE_KEY) === String(this.generation());
   }
 
   /**
@@ -1787,18 +1791,28 @@ export class CatalogStore {
   markPopulated(ifGeneration?: number): void {
     if (ifGeneration === undefined) {
       this.writeMeta("populated", "true");
-      this.writeMeta(POPULATED_ONCE_KEY, "true");
+      this.writeMeta(POPULATED_ONCE_KEY, String(this.generation()));
       return;
     }
     // One statement for both keys, so an invalidation or rebuild committed by
     // another connection cannot land between the generation check and a write.
     this.db.prepare(
       `INSERT OR REPLACE INTO catalog_meta (key, value)
-       SELECT key, 'true' FROM (SELECT 'populated' AS key UNION ALL SELECT ?)
+       SELECT key, value FROM (
+         SELECT 'populated' AS key, 'true' AS value UNION ALL SELECT ?, ?
+       )
        WHERE CAST(COALESCE(
          (SELECT value FROM catalog_meta WHERE key = 'generation'), '0'
        ) AS INTEGER) = ?`,
-    ).run(POPULATED_ONCE_KEY, ifGeneration);
+    ).run(POPULATED_ONCE_KEY, String(ifGeneration), ifGeneration);
+  }
+
+  // a no-op unless the key names the generation just left, so a change in
+  // between by another connection or an older binary breaks the chain
+  private carryPopulatedOnce(previous: number): void {
+    this.db.prepare(
+      "UPDATE catalog_meta SET value = ? WHERE key = ? AND value = ?",
+    ).run(String(previous + 1), POPULATED_ONCE_KEY, String(previous));
   }
 
   /**
@@ -1809,7 +1823,9 @@ export class CatalogStore {
     // Advance the generation first: a markPopulated holding the old
     // generation that lands after it is rejected, and one that lands before
     // it is undone by the delete below.
-    this.writeMeta("generation", String(this.generation() + 1));
+    const previous = this.generation();
+    this.writeMeta("generation", String(previous + 1));
+    if (options?.rowsMoved !== true) this.carryPopulatedOnce(previous);
     this.db.prepare(
       "DELETE FROM catalog_meta WHERE key IN ('populated', ?)",
     ).run(options?.rowsMoved === true ? POPULATED_ONCE_KEY : "populated");
@@ -1929,6 +1945,7 @@ export class CatalogStore {
     }
     const generation = this.generation() + 1;
     this.writeMeta("generation", String(generation));
+    this.carryPopulatedOnce(generation - 1);
     return generation;
   }
 
