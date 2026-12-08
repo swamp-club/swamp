@@ -179,3 +179,75 @@ Deno.test("guardV2Pushes: every sync-service method that writes the remote re-re
     undefined,
   );
 });
+
+function serviceWithState(state: {
+  dirty: boolean;
+  dirtyPaths: string[];
+  dirtyPathsOverflowed: boolean;
+}) {
+  let reads = 0;
+  let pushes = 0;
+  const provider = guardV2Pushes({
+    createLock: () => {
+      throw new Error("unused");
+    },
+    createSyncService: () => ({
+      localSyncState: () => Promise.resolve(state),
+      pushChanged: () => {
+        pushes++;
+        return Promise.resolve(0);
+      },
+      preparePush: () => Promise.resolve({ entries: [] }),
+    }),
+    datastoreControlPlaneStore: () => ({
+      get: () => {
+        reads++;
+        return Promise.resolve(bytes({ format: 2, movedTo: "s3://new" }));
+      },
+    }),
+  } as unknown as DatastoreProvider);
+  return {
+    sync: provider.createSyncService!("/repo", "/cache"),
+    reads: () => reads,
+    pushes: () => pushes,
+  };
+}
+
+Deno.test("guardV2Pushes: a push from a cache that reports nothing dirty skips the marker read, so a clean teardown adds no round trip (swamp-club#5506)", async () => {
+  const clean = serviceWithState({
+    dirty: false,
+    dirtyPaths: [],
+    dirtyPathsOverflowed: false,
+  });
+  await clean.sync.pushChanged();
+  assertEquals(clean.reads(), 0);
+  assertEquals(clean.pushes(), 1);
+  // the other writers run only with work, so they always read
+  await assertRejects(
+    () => clean.sync.preparePush!(),
+    DatastoreMovedOrMigratingError,
+  );
+  assertEquals(clean.reads(), 1);
+});
+
+Deno.test("guardV2Pushes: a push from a dirty cache reads the marker and refuses a moved datastore, writing nothing (swamp-club#5506)", async () => {
+  for (
+    const state of [
+      { dirty: true, dirtyPaths: [], dirtyPathsOverflowed: false },
+      {
+        dirty: false,
+        dirtyPaths: ["data/x/1/raw"],
+        dirtyPathsOverflowed: false,
+      },
+      { dirty: false, dirtyPaths: [], dirtyPathsOverflowed: true },
+    ]
+  ) {
+    const dirty = serviceWithState(state);
+    await assertRejects(
+      () => dirty.sync.pushChanged(),
+      DatastoreMovedOrMigratingError,
+    );
+    assertEquals(dirty.reads(), 1, JSON.stringify(state));
+    assertEquals(dirty.pushes(), 0);
+  }
+});

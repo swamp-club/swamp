@@ -7220,8 +7220,11 @@ writes and restores its marker through it, and the freeze requires it.
 
 The cost is one control-plane GET per write call. Against a local S3 emulator
 it took 2.7 ms at the median (3.2 ms at p95), beside 42 ms (87 ms) for a
-one-file push. A push with nothing to write, which never reached the remote
-before, now makes that one GET.
+one-file push. A `pushChanged` whose extension reports through `localSyncState`
+that nothing is dirty (no dirty flag, no dirty paths, no overflow) skips the
+read, so a clean command's teardown adds no round trip; it would write nothing
+anyway. An extension without `localSyncState` keeps the read. The other
+guarded methods always read: they run only when there is work.
 
 **After a crash.** The marker stays, failing closed: every guard-bearing client
 refuses the datastore. `swamp datastore migrate-v3 revert` clears it. By hand,

@@ -96,20 +96,44 @@ function guardService(
   service: DatastoreSyncService,
   readMarker: () => Promise<Uint8Array | null | "unreadable">,
 ): DatastoreSyncService {
-  return guardMethods(
-    service,
-    REMOTE_WRITES,
-    readMarker,
-    (property, value) =>
-      property === "controlPlaneStore"
-        ? (...args: unknown[]) =>
-          guardMethods(
-            value(...args) as object,
-            CONTROL_PLANE_WRITES,
-            readMarker,
-          )
-        : undefined,
-  );
+  return guardMethods(service, REMOTE_WRITES, readMarker, (property, value) => {
+    if (property === "controlPlaneStore") {
+      return (...args: unknown[]) =>
+        guardMethods(
+          value(...args) as object,
+          CONTROL_PLANE_WRITES,
+          readMarker,
+        );
+    }
+    if (property === "pushChanged") {
+      return async (...args: unknown[]) => {
+        // a clean cache pushes nothing: no read is added to every teardown
+        if (!(await reportsClean(service, args[0]))) {
+          refuseMovedOrMigrating(await readMarker());
+        }
+        return await value(...args);
+      };
+    }
+    return undefined;
+  });
+}
+
+/** only an extension that can say so, and says it has nothing to push */
+async function reportsClean(
+  service: DatastoreSyncService,
+  options: unknown,
+): Promise<boolean> {
+  if (typeof service.localSyncState !== "function") return false;
+  const namespace = (options as { namespace?: string } | undefined)?.namespace;
+  try {
+    const state = await service.localSyncState(
+      namespace === undefined ? undefined : { namespace },
+    );
+    return !state.dirty && state.dirtyPaths.length === 0 &&
+      !state.dirtyPathsOverflowed;
+  } catch {
+    return false;
+  }
 }
 
 /** `writes` re-read the marker before they run; every other member reaches `target` */
