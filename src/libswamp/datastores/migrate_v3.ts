@@ -53,6 +53,20 @@ export interface MigrateV3RehearseData {
   readonly walkMs: number;
   readonly buildMs: number;
   readonly verifyMs: number;
+  /** for a bucket datastore: how the cache was judged against the bucket */
+  readonly bucketRead?: MigrateV3BucketRead;
+}
+
+export interface MigrateV3BucketRead {
+  readonly trustedByVersion: number;
+  readonly trustedByMd5: number;
+  readonly fetched: number;
+  readonly droppedNoObject: number;
+  readonly droppedFromCache: number;
+  readonly indexDisagreements: number;
+  readonly controlPlaneFiles: number;
+  /** a rehearsal's read is advisory; it takes no lock */
+  readonly mode: "authoritative" | "rehearsal";
 }
 
 export interface MigrateV3CutoverData {

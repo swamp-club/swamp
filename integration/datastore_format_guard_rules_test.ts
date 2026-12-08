@@ -167,6 +167,9 @@ const GUARDED_PINNED = [
   // reads the target's marker first and goes on only for an empty prefix,
   // which it then marks format 3, or a prefix its own seed id marked
   "src/infrastructure/datastore_v3/migration/v3_bucket_seed.ts:seedV3BucketDatastore (x2)",
+  // takes no lock and writes nothing; every read it makes runs the strict
+  // format read first, and the freeze checks the marker before it writes
+  "src/cli/commands/datastore_migrate_v3.ts:bucketContext (x3)",
 ];
 
 Deno.test("every production path that opens a datastore is behind the format guard", async () => {

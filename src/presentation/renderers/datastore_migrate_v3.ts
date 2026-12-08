@@ -154,6 +154,19 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
             }s, verify ${seconds(data.verifyMs)}s)`;
             logger
               .info`Read ${data.filesRead} files, ${data.bytesRead} bytes`;
+            if (data.bucketRead !== undefined) {
+              const read = data.bucketRead;
+              logger
+                .info`From the bucket (${read.mode}, advisory): ${read.trustedByVersion} cached files trusted by version, ${read.trustedByMd5} by MD5, ${read.fetched} fetched; ${read.controlPlaneFiles} control-plane files`;
+              if (read.droppedNoObject > 0 || read.droppedFromCache > 0) {
+                logger
+                  .info`Left out: ${read.droppedNoObject} index entries with no object, ${read.droppedFromCache} cache files no longer in the index`;
+              }
+              if (read.indexDisagreements > 0) {
+                logger
+                  .warn`${read.indexDisagreements} objects differ from their index sha256; the objects' bytes were used`;
+              }
+            }
             logLeftBehind(logger, data.excluded);
             for (const refusal of data.refusals.slice(0, 20)) {
               logger.warn`Cannot move: ${refusal}`;

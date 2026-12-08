@@ -2211,6 +2211,7 @@ export {
 export {
   datastoreMigrateV3,
   type MigrateV3Action,
+  type MigrateV3BucketRead,
   type MigrateV3Counts,
   type MigrateV3CutoverData,
   type MigrateV3Data,
