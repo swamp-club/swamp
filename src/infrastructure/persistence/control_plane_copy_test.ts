@@ -156,3 +156,14 @@ Deno.test("sourceControlKeys: a datastore with no _control has none (swamp-club#
     assertEquals(await sourceControlKeys(dir), { carried: [], leftBehind: [] });
   });
 });
+
+Deno.test("sourceControlKeys: a v3 datastore's own records in the same _control are neither carried nor a reason to refuse (swamp-club#5574)", async () => {
+  await withSource({
+    "writer/fence-000000000001": "lease",
+    "writer.checkout.json": "{}",
+    "lineage/000000000001/started.json": "{}",
+    "ns/_/pending-runs/p2": "namespaced",
+  }, async (dir) => {
+    assertEquals((await sourceControlKeys(dir)).carried, []);
+  });
+});

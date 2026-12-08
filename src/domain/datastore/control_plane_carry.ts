@@ -26,6 +26,20 @@ import { DATASTORE_FORMAT_MARKER_KEY } from "./datastore_format.ts";
  */
 export const CONTROL_PLANE_NOT_CARRIED_PREFIXES: readonly string[] = [
   "active-runs/",
+  // a v3 datastore's own records, beside a checkout's plane when the datastore
+  // is .swamp; no v2 serve writes them
+  "writer/",
+  "writer-queue/",
+  "writer.checkout.json",
+  "lineage/",
+  "ns/",
+  "leases/",
+  "command-lease-ttls/",
+  "leader/",
+  "quarantine/",
+  "quarantine-accepted/",
+  "quarantine-discarded/",
+  "quarantine-content/",
 ];
 
 export const TOKEN_SECRETS_PREFIX = "token-secrets/";

@@ -157,3 +157,19 @@ Deno.test("importCheckoutControlPlane: of two checkouts moving at once, only the
   );
   assertEquals(await shared.get(`token-secrets/values/only-${theirs}`), null);
 });
+
+Deno.test("importCheckoutControlPlane: a v3 datastore's own records beside the checkout's plane stay where they are (swamp-club#5574)", async () => {
+  const checkout = memoryStore({
+    "pending-runs/p1": "pending",
+    "writer/fence-000000000001": "lease",
+    "writer.checkout.json": "{}",
+    "lineage/000000000001/started.json": "{}",
+    "ns/_/pending-runs/p2": "namespaced",
+    "leases/model-1": "lease",
+    "leader/current": "me",
+    "quarantine/x": "held",
+  });
+  const shared = memoryStore();
+  assertEquals(await importCheckoutControlPlane(checkout, shared), 1);
+  assertEquals([...shared.data.keys()], ["pending-runs/p1"]);
+});
