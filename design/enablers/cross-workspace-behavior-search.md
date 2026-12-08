@@ -210,7 +210,10 @@ nothing else from it:
   opens at once and is refused, so no open can hold a thread waiting for a
   writer.
 - It escapes control characters (`escapeControlCharacters`) in every name,
-  description and tag it prints in log and picker output.
+  description and tag it prints in log and picker output. A description keeps
+  its newlines and tabs (`escapeControlCharactersInText`): the picker pins the
+  summary above it and scrolls it, and the scrollback indents each line under
+  the summary.
 
 A workspace whose `.swamp.yaml` sets `datastore.managedConfig` keeps its
 definitions in the datastore's config folder. A repository built on such a

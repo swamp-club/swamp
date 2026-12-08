@@ -560,3 +560,97 @@ Deno.test({
     );
   },
 });
+
+function renderHeaderedPreview(headerRows: number, bodyRows: number) {
+  return render(
+    <SearchPicker<string>
+      items={["alpha"]}
+      initialQuery=""
+      selector={(item) => item}
+      renderResultLine={(item) => <Text>{item}</Text>}
+      renderPreviewHeader={() => (
+        <Box flexDirection="column">
+          {Array.from(
+            { length: headerRows },
+            (_, i) => <Text key={i}>head-{i}.</Text>,
+          )}
+        </Box>
+      )}
+      renderPreview={() => (
+        <Box flexDirection="column">
+          {Array.from(
+            { length: bodyRows },
+            (_, i) => <Text key={i}>row-{i}.</Text>,
+          )}
+        </Box>
+      )}
+      renderScrollback={() => "alpha"}
+      previewLineCount={() => bodyRows}
+      itemLabel="items"
+      onSelect={() => {}}
+      onCancel={() => {}}
+    />,
+  );
+}
+
+Deno.test({
+  name:
+    "SearchPicker: a preview header stays pinned while the body scrolls to its last row",
+  ...inkTestOptions,
+  fn: async () => {
+    const picker = renderHeaderedPreview(3, LONG_PREVIEW_ROWS);
+    await waitFor(
+      () => (picker.lastFrame() ?? "").includes("row-0."),
+      "the preview to draw",
+    );
+    const first = picker.lastFrame() ?? "";
+    assertStringIncludes(first, "more lines");
+    const last = `row-${LONG_PREVIEW_ROWS - 1}.`;
+    for (let i = 0; i < LONG_PREVIEW_ROWS; i++) {
+      const frame = picker.lastFrame() ?? "";
+      for (const head of ["head-0.", "head-1.", "head-2."]) {
+        assertStringIncludes(frame, head);
+      }
+      if (frame.includes(last)) break;
+      const frames = picker.frames.length;
+      picker.stdin.write("\x04");
+      await waitFor(() => picker.frames.length > frames, "a scrolled frame");
+    }
+    const bottom = picker.lastFrame() ?? "";
+    assertStringIncludes(bottom, last);
+    assertEquals(bottom.includes("more lines"), false);
+  },
+});
+
+Deno.test({
+  name:
+    "SearchPicker: a pane shorter than its header keeps one body row, and it scrolls",
+  ...inkTestOptions,
+  fn: async () => {
+    const picker = renderHeaderedPreview(LONG_PREVIEW_ROWS, 5);
+    await waitFor(
+      () => (picker.lastFrame() ?? "").includes("row-0."),
+      "the body row to draw",
+    );
+    assertEquals((picker.lastFrame() ?? "").includes("more lines"), false);
+    picker.stdin.write("\x04");
+    await waitFor(
+      () => (picker.lastFrame() ?? "").includes("row-1."),
+      "the body to scroll",
+    );
+    assertStringIncludes(picker.lastFrame() ?? "", "head-0.");
+  },
+});
+
+Deno.test({
+  name: "SearchPicker: a preview without a header shows no overflow hint",
+  ...inkTestOptions,
+  fn: async () => {
+    const picker = renderLongPreview(() => LONG_PREVIEW_ROWS, { preview: [] });
+    await waitFor(
+      () => (picker.lastFrame() ?? "").includes("row-0."),
+      "the preview to draw",
+    );
+    assertEquals((picker.lastFrame() ?? "").includes("more lines"), false);
+  },
+});
