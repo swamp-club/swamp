@@ -26,7 +26,7 @@ import type { RunHolder } from "./run_marker_store.ts";
 export interface PendingPublish {
   readonly file: string;
   readonly versions: readonly WrittenVersion[];
-  /** absent for a run that deferred its publish, which holds no lock */
+  /** absent means no liveness check: any sync may settle the record */
   readonly holder?: RunHolder;
 }
 

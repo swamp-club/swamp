@@ -35,7 +35,6 @@ export interface RunMarker {
   readonly modelType: string;
   readonly modelId: string;
   readonly pid: number;
-  /** processHostIdentity, so containers sharing a hostname are told apart */
   readonly host: string;
   /** the behavior lock's nonce while the run holds it */
   readonly nonce?: string;

@@ -3237,7 +3237,7 @@ export interface AcquireModelLocksOptions {
   lockHolderMarker?: Pick<LockHolderMarker, "awaitedLockIds" | "lockRelation">;
   /** a command's --timeout, which wins over the datastore's own deadline */
   syncTimeoutMsOverride?: number;
-  /** a recovery publish, which neither adopts dead runs nor marks itself */
+  /** a recovery publish writes no run markers of its own */
   settling?: boolean;
 }
 
@@ -4097,13 +4097,12 @@ const NO_RECORDED_VERSIONS: RecordedVersionsOutcome = {
   left: 0,
 };
 
-/** how long a run's lock is read to tell whether it is still held */
 const RUN_LIVENESS_READ_MS = 10_000;
 
 /**
  * a run is live while its behavior's lock holds the nonce it wrote; without a
- * nonce, while its process on this host runs. A lock that cannot be read in
- * time counts as held
+ * nonce, while its process on this host runs, and always from another host. A
+ * lock that cannot be read in time counts as held
  */
 async function isLiveRun(
   config: DatastoreConfig,
@@ -4132,7 +4131,6 @@ async function isLiveRun(
   }
 }
 
-/** a marker is dead when its run's push was not confirmed, or it is not live */
 async function deadRunMarkers(
   config: DatastoreConfig,
   cachePath: string,
@@ -4295,8 +4293,8 @@ export async function publishRecordedVersions(input: {
 }
 
 /**
- * opens the checkout without a lock and publishes its recorded versions; a v3
- * datastore keeps no such records, so it takes no writer lease here
+ * opens the checkout without a lock and publishes its recorded versions and
+ * dead runs; a v3 datastore keeps neither, so it takes no writer lease here
  */
 export async function publishRecordedVersionsBeforeSync(
   options: RequireRepoOptions & { syncTimeoutMsOverride?: number },
@@ -4578,14 +4576,25 @@ export async function acquireModelLocks(
   const markers: RunMarker[] = [];
   let pushAttempted = false;
   let pushConfirmed = false;
-  // a push confirmed only by finishing after its deadline read back nothing
-  // but the versions it was given
   let pushLate = false;
-  // a release with no push wrote nothing to publish
+  const ownHolder = (
+    w: { modelType: string; modelId: string },
+  ): RunHolder => {
+    const i = heldLockModels.findIndex((m) =>
+      m.modelType === w.modelType && m.modelId === w.modelId
+    );
+    const nonce = i === -1 ? undefined : heldLockTaken[i]?.nonce;
+    return {
+      pid: Deno.pid,
+      host: processHostIdentity(),
+      ...(nonce === undefined ? {} : { nonce }),
+    };
+  };
   const settleMarkers = async () => {
     if (markerCache === undefined) return;
     const ours = markers.splice(0);
     try {
+      // a release with no push wrote nothing to publish
       if (pushConfirmed || !pushAttempted) {
         await removeRunMarkers(markerCache, ours.map((m) => m.file));
       } else {
@@ -5117,7 +5126,11 @@ export async function acquireModelLocks(
           // nothing would read it back, so record the run's own such versions
           // for the next lock to read back before it pushes
           try {
-            await recordPendingPublish(cachePath, own);
+            await recordPendingPublish(
+              cachePath,
+              own,
+              own.length === 0 ? undefined : ownHolder(own[0]),
+            );
           } catch (recordError) {
             logger
               .warn`Recording the versions whose content could not be read back failed: ${recordError}`;
@@ -5185,21 +5198,11 @@ export async function acquireModelLocks(
     // to check
     const ownToPublish = toPublish.filter((w) => ownKeys.has(versionKey(w)));
     const { files: ownRecords, recorded: ownRecorded } =
-      await recordUnconfirmedVersions(cachePath, ownToPublish, (w) => {
-        const i = heldLockModels.findIndex((m) =>
-          m.modelType === w.modelType && m.modelId === w.modelId
-        );
-        const nonce = i === -1 ? undefined : heldLockTaken[i]?.nonce;
-        return {
-          pid: Deno.pid,
-          host: processHostIdentity(),
-          ...(nonce === undefined ? {} : { nonce }),
-        };
-      });
+      await recordUnconfirmedVersions(cachePath, ownToPublish, ownHolder);
     let ownUnconfirmed: readonly WrittenVersion[] = ownToPublish;
-    // the records go only once every version they name is confirmed published;
-    // a failed push keeps them for the next lock. Only the run's own versions
-    // fail the run
+    // deferred records go only once every version they name is confirmed
+    // published; a failed push keeps them for the next lock. Only the run's own
+    // versions fail the run
     let failure: unknown;
     let outcome: DeferredPublishOutcome = { published: 0, dropped };
     let deferredSettled = false;
@@ -5299,8 +5302,6 @@ export async function acquireModelLocks(
     }
   };
 
-  // a refusal that only names versions another clone wrote first still
-  // published the rest
   const confirmed = async <T>(fn: () => Promise<T>): Promise<T> => {
     pushAttempted = true;
     pushConfirmed = false;
@@ -5310,6 +5311,8 @@ export async function acquireModelLocks(
       pushConfirmed = true;
       return result;
     } catch (error) {
+      // a refusal that only names versions another clone wrote first still
+      // published the rest
       if (
         error instanceof DataVersionConflictError &&
         error.publishFailure === undefined
