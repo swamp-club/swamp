@@ -129,7 +129,7 @@ export interface V3SeedResult {
 export interface V3SeedProgress {
   readonly v: 1;
   readonly seedId: string;
-  /** the config's digest, never the config: it may hold credentials */
+  /** a digest of the bucket and prefix, never the config: it may hold credentials */
   readonly target: {
     readonly type: string;
     readonly configSha256: string;
@@ -174,7 +174,10 @@ export async function seedV3BucketDatastore(
   refuseNestedTarget(input.source, target);
   await Deno.mkdir(input.seedDir, { recursive: true, mode: 0o700 });
   const prior = await readV3SeedProgress(input.seedDir);
-  const configSha256 = digestOf(target.config);
+  const configSha256 = digestOf({
+    bucket: target.config.bucket,
+    prefix: target.config.prefix,
+  });
   if (prior !== undefined && prior.seedId !== seedId) {
     throw markErrorPaths(
       new V3SeedRefusedError(
@@ -357,11 +360,16 @@ function refuseNestedTarget(
   if (sourceBucket !== targetBucket) return;
   const from = prefixOf(source);
   const to = prefixOf(target);
-  if (from === "" || to === from || to.startsWith(`${from}/`)) {
+  if (
+    from === "" || to === "" || to === from || to.startsWith(`${from}/`) ||
+    from.startsWith(`${to}/`)
+  ) {
     throw new V3SeedRefusedError(
       from === ""
         ? `The v2 datastore has no prefix, so a v3 target in bucket ${targetBucket} would lie inside it; use a new bucket. Nothing was changed.`
-        : `The v3 target prefix ${to} lies inside the v2 datastore's prefix ${from}; use a sibling prefix. Nothing was changed.`,
+        : `The v3 target prefix ${
+          to === "" ? "(the bucket root)" : to
+        } and the v2 datastore's prefix ${from} overlap; use a sibling prefix. Nothing was changed.`,
     );
   }
 }
@@ -451,8 +459,9 @@ async function copyChunks(
       const missing = page.filter((sha) => !held.has(sha));
       present += page.length - missing.length;
       let next = 0;
+      let failed = false;
       const worker = async () => {
-        while (next < missing.length) {
+        while (next < missing.length && !failed) {
           const sha = missing[next++];
           const bytes = await local.get(ns, sha, signal);
           if (bytes === null) {
@@ -470,12 +479,19 @@ async function copyChunks(
           uploaded++;
         }
       };
-      await Promise.all(
+      // every worker settles before the first failure is thrown
+      const settled = await Promise.allSettled(
         Array.from(
           { length: Math.min(concurrency, missing.length) },
-          () => worker(),
+          () =>
+            worker().catch((error) => {
+              failed = true;
+              throw error;
+            }),
         ),
       );
+      const rejected = settled.find((r) => r.status === "rejected");
+      if (rejected !== undefined) throw rejected.reason;
       page = [];
     };
     for await (const chunk of local.list(ns, signal)) {

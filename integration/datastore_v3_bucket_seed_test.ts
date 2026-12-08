@@ -195,7 +195,7 @@ Deno.test({
 
 Deno.test({
   name:
-    "seedV3BucketDatastore: a target inside the v2 prefix, or in a prefix-less v2 bucket, is refused before any write (swamp-club#5507)",
+    "seedV3BucketDatastore: a target that overlaps the v2 prefix, either way, or in a prefix-less v2 bucket, is refused before any write (swamp-club#5507)",
   ignore: SIDECAR_TESTS_IGNORED,
   async fn() {
     await withWorld(async (world) => {
@@ -205,6 +205,8 @@ Deno.test({
           ["v2", "v2/v3"],
           ["v2", "v2"],
           ["", "v3"],
+          ["v2", ""],
+          ["team/v2", "team"],
         ] as const
       ) {
         await assertRejects(
@@ -346,6 +348,34 @@ Deno.test({
         V3SeedRefusedError,
       );
       assertStringIncludes(refused.message, "another");
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "seedV3BucketDatastore: a resume after the target's credentials changed goes on, since only the bucket and prefix name the target (swamp-club#5507)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withWorld(async (world) => {
+      await assertRejects(
+        () => world.seed({ stopAfterForTesting: "chunks" }),
+        V3SeedStoppedForTesting,
+      );
+      const rotated = world.target();
+      const result = await world.seed({
+        target: {
+          ...rotated,
+          config: { ...rotated.config, secretAccessKey: "rotated" },
+        },
+      });
+      assertEquals(result.commits > 0, true);
+      const moved = world.target("elsewhere");
+      await assertRejects(
+        () => world.seed({ target: moved }),
+        V3SeedRefusedError,
+        "another target",
+      );
     });
   },
 });
