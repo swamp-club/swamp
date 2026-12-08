@@ -21,6 +21,7 @@ import {
   assert,
   assertEquals,
   assertLess,
+  assertRejects,
   assertStringIncludes,
   assertThrows,
 } from "@std/assert";
@@ -503,6 +504,37 @@ Deno.test("CatalogStore.wasPopulated: set by a population, kept by an invalidati
     store.invalidate();
     assertEquals(store.isPopulated(), false);
     assertEquals(store.wasPopulated(), true);
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.enforceUniqueLatestInChunks: an aborted signal stops the pass between chunks", async () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    for (const name of ["a", "b", "c"]) {
+      store.upsert(makeRow({ data_name: name, id: `${name}-1`, version: 1 }));
+      store.upsert(makeRow({ data_name: name, id: `${name}-2`, version: 2 }));
+    }
+    const controller = new AbortController();
+    controller.abort();
+    await assertRejects(
+      () =>
+        store.enforceUniqueLatestInChunks(
+          computeLatestFlags,
+          1,
+          controller.signal,
+        ),
+      DOMException,
+    );
+    const latest = [...store.iterate()].filter((r) => r.is_latest === 1)
+      .map((r) => `${r.data_name}@${r.version}`).sort();
+    assertEquals(
+      latest,
+      ["a@2", "b@1", "b@2", "c@1", "c@2"],
+      "only the first chunk committed",
+    );
   } finally {
     store.close();
   }

@@ -2806,6 +2806,7 @@ export class CatalogStore {
   async enforceUniqueLatestInChunks(
     computeFlags: (rows: CatalogRow[]) => void,
     chunkRows: number = ITERATE_PAGE_SIZE,
+    signal?: AbortSignal,
   ): Promise<number> {
     const flagged = "(is_latest = 1 OR is_step_latest = 1)";
     const order =
@@ -2864,6 +2865,7 @@ export class CatalogStore {
       }
       if (done) return changed;
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      signal?.throwIfAborted();
     }
   }
 

@@ -7125,14 +7125,15 @@ async function invalidatedAfterPull(prefix: string) {
     state.walks++;
     state.entered.resolve();
     const signal = options?.signal;
-    await Promise.race([
-      gate.promise,
-      new Promise<never>((_, reject) => {
-        signal?.addEventListener("abort", () => reject(signal.reason), {
-          once: true,
-        });
-      }),
-    ]);
+    signal?.throwIfAborted();
+    const aborted = Promise.withResolvers<never>();
+    const onAbort = () => aborted.reject(signal?.reason);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      await Promise.race([gate.promise, aborted.promise]);
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+    }
     if (failWalks > 0) {
       failWalks--;
       throw new Error("walk failed");
@@ -7294,6 +7295,13 @@ Deno.test("DataQueryService.stopBackfills: aborts a walk still on disk, and stal
     "the aborted walk committed nothing",
   );
   assertEquals(fx.state.walks, 1, "a stale read after the stop starts no walk");
+  await assertRejects(
+    () => fx.service.query('modelName == "late"'),
+    DOMException,
+    undefined,
+    "a read that waits after the stop fails instead of walking",
+  );
+  assertEquals(fx.catalog.isPopulated(), false);
   await fx.service.backfillsSettled();
 });
 

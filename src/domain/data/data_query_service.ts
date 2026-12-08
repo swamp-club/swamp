@@ -969,8 +969,9 @@ export class DataQueryService {
   }
 
   /**
-   * aborts this service's walks, and stale reads after it start none; resolves
-   * once each settled or waitMs passed, as an aborted walk writes nothing more
+   * aborts this service's walks and any started after it; resolves once each
+   * settled or waitMs passed, as an aborted walk writes nothing past its next
+   * yield
    */
   async stopBackfills(options?: { waitMs?: number }): Promise<void> {
     this.stopped = true;
@@ -1005,6 +1006,8 @@ export class DataQueryService {
   private startBackfill(stale: boolean): Promise<void> {
     const generation = this.catalogStore.generation();
     const controller = new AbortController();
+    // the catalog is about to close, so a read that waits fails instead
+    if (this.stopped) controller.abort();
     const entry = {
       dataRepo: this.dataRepo,
       generation,
@@ -2395,7 +2398,11 @@ export class DataQueryService {
       await yieldToEventLoop();
       signal?.throwIfAborted();
     }
-    await this.catalogStore.enforceUniqueLatestInChunks(computeLatestFlags);
+    await this.catalogStore.enforceUniqueLatestInChunks(
+      computeLatestFlags,
+      undefined,
+      signal,
+    );
   }
 
   private backfillSync(): void {
