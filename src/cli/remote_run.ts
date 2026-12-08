@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { Utf8DecoderStream } from "../domain/utf8_stream_decoder.ts";
 import {
   ServerVersionReplySchema,
   WorkspaceSignInReplySchema,
@@ -1363,7 +1364,7 @@ export function readReplyFrame<T>(
 async function* ndjsonLines(
   body: ReadableStream<Uint8Array>,
 ): AsyncGenerator<string> {
-  const reader = body.pipeThrough(new TextDecoderStream()).getReader();
+  const reader = body.pipeThrough(new Utf8DecoderStream()).getReader();
   const pieces: string[] = [];
   try {
     while (true) {

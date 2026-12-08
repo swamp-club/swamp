@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { Utf8DecoderStream } from "../../domain/utf8_stream_decoder.ts";
 import { Command, EnumType } from "@cliffy/command";
 import { join, resolve } from "@std/path";
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
@@ -526,7 +527,7 @@ const appDevCommand = new Command()
       );
     }, APP_DEV_HEARTBEAT_MS);
     try {
-      const reader = child.stdout.pipeThrough(new TextDecoderStream())
+      const reader = child.stdout.pipeThrough(new Utf8DecoderStream())
         .getReader();
       let output = "";
       for (;;) {

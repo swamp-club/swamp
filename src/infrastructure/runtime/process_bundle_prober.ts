@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { Utf8DecoderStream } from "../../domain/utf8_stream_decoder.ts";
 import { getLogger } from "@logtape/logtape";
 import { dirname, fromFileUrl, join } from "@std/path";
 import { TextLineStream } from "@std/streams";
@@ -113,9 +114,9 @@ function startProbeHost(
   // Both pipes are read as long as the host lives, so a bundle that prints
   // a lot never blocks the host on a full pipe and gets blamed for the
   // stall.
-  const stdout = child.stdout.pipeThrough(new TextDecoderStream())
+  const stdout = child.stdout.pipeThrough(new Utf8DecoderStream())
     .pipeThrough(new TextLineStream()).getReader();
-  const stderr = child.stderr.pipeThrough(new TextDecoderStream())
+  const stderr = child.stderr.pipeThrough(new Utf8DecoderStream())
     .pipeThrough(new TextLineStream()).getReader();
   const readStdout = async () => {
     for (
