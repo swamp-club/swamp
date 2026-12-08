@@ -28,18 +28,29 @@ import {
   createBehaviorSummary,
 } from "../../domain/models/behavior_summary.ts";
 import type { BehaviorQuery } from "../../domain/models/behavior_query.ts";
+import type { WorkflowQuery } from "../../domain/workflows/workflow_query.ts";
+import {
+  createWorkflowSummary,
+  type WorkflowSummary,
+  workflowSummaryFromData,
+  workflowSummaryToData,
+} from "../../domain/workflows/workflow_summary.ts";
 import {
   behaviorFtsExpression,
   behaviorIndexedText,
+  workflowFtsExpression,
+  workflowIndexedReferences,
+  workflowIndexedText,
+  workflowUsesLookups,
 } from "./behavior_index_text.ts";
 import { useWalJournal } from "./sqlite_wal.ts";
 import type { RecordFingerprint } from "./workflow_run_index.ts";
 
 const logger = getLogger(["behavior-index"]);
 
-// rows hold parsed summaries, so a change to how a definition file parses
-// into one needs a new version, or old rows keep answering with the old parse
-export const BEHAVIOR_INDEX_VERSION = 2;
+// rows hold parsed summaries, so a change to how a definition or workflow file
+// parses into one needs a new version, or old rows keep answering with the old parse
+export const BEHAVIOR_INDEX_VERSION = 3;
 
 /** fixed when the file is built, so it never changes under an open handle */
 export type BehaviorIndexTextMatch = "fts5" | "plain";
@@ -111,6 +122,18 @@ export interface BehaviorIndexEntry {
   readonly definitionFile: string;
   readonly fingerprint: RecordFingerprint;
   readonly summary: BehaviorSummary;
+}
+
+/** the fingerprint read back is untrusted: check it with fingerprintMatches */
+export interface WorkflowIndexRow {
+  readonly fingerprint: unknown;
+  readonly summary: WorkflowSummary;
+}
+
+export interface WorkflowIndexEntry {
+  readonly workflowFile: string;
+  readonly fingerprint: RecordFingerprint;
+  readonly summary: WorkflowSummary;
 }
 
 export interface BehaviorIndexOptions {
@@ -275,16 +298,22 @@ function hasTable(db: DatabaseSync, name: string): boolean {
   ).get(name) !== undefined;
 }
 
+const ROW_TABLES = [
+  "behavior_rows",
+  "behavior_meta",
+  "workflow_rows",
+  "workflow_references",
+];
+const TEXT_TABLES = ["behavior_text", "workflow_text"];
+
 /** undefined unless the recorded mode and the tables agree */
 function readTextMatch(db: DatabaseSync): BehaviorIndexTextMatch | undefined {
-  if (!hasTable(db, "behavior_rows") || !hasTable(db, "behavior_meta")) {
-    return undefined;
-  }
+  if (!ROW_TABLES.every((table) => hasTable(db, table))) return undefined;
   const row = db.prepare("SELECT value FROM behavior_meta WHERE key = ?")
     .get(TEXT_MATCH_KEY);
-  const hasText = hasTable(db, "behavior_text");
-  if (row?.value === "fts5" && hasText) return "fts5";
-  if (row?.value === "plain" && !hasText) return "plain";
+  const texts = TEXT_TABLES.filter((table) => hasTable(db, table)).length;
+  if (row?.value === "fts5" && texts === TEXT_TABLES.length) return "fts5";
+  if (row?.value === "plain" && texts === 0) return "plain";
   return undefined;
 }
 
@@ -300,11 +329,22 @@ function createTextTable(db: DatabaseSync, fullTextSearch: boolean): boolean {
         content = '',
         contentless_delete = 1
       );
+      CREATE VIRTUAL TABLE workflow_text USING fts5(
+        id, name, description, tags,
+        tokenize = 'trigram case_sensitive 1',
+        content = '',
+        contentless_delete = 1
+      );
     `);
     return true;
   } catch (error) {
     if (isCorrupt(error) || isBusy(error)) throw error;
     logger.debug`Behavior index matches without FTS5: ${messageOf(error)}`;
+    // one mode covers both kinds, so a text table made before the failure goes
+    db.exec(`
+      DROP TABLE IF EXISTS behavior_text;
+      DROP TABLE IF EXISTS workflow_text;
+    `);
     return false;
   }
 }
@@ -349,12 +389,15 @@ function prepareSchema(
       ? readTextMatch(db)
       : undefined;
     if (textMatch === undefined) {
-      // an explicit rowid, which VACUUM keeps, since behavior_text rows are
-      // joined to these by rowid
+      // an explicit rowid, which VACUUM keeps, since text and reference
+      // rows are joined to these by rowid
       db.exec(`
         DROP TABLE IF EXISTS behavior_text;
         DROP TABLE IF EXISTS behavior_meta;
         DROP TABLE IF EXISTS behavior_rows;
+        DROP TABLE IF EXISTS workflow_text;
+        DROP TABLE IF EXISTS workflow_references;
+        DROP TABLE IF EXISTS workflow_rows;
         CREATE TABLE behavior_rows (
           id               INTEGER PRIMARY KEY,
           workspace_folder TEXT NOT NULL,
@@ -367,6 +410,22 @@ function prepareSchema(
           key   TEXT PRIMARY KEY,
           value TEXT NOT NULL
         );
+        CREATE TABLE workflow_rows (
+          id               INTEGER PRIMARY KEY,
+          workspace_folder TEXT NOT NULL,
+          workflow_file    TEXT NOT NULL,
+          fingerprint      TEXT NOT NULL,
+          summary          TEXT NOT NULL,
+          UNIQUE (workspace_folder, workflow_file)
+        );
+        CREATE TABLE workflow_references (
+          row_id INTEGER NOT NULL,
+          kind   TEXT NOT NULL,
+          value  TEXT NOT NULL
+        );
+        CREATE INDEX workflow_references_value
+          ON workflow_references (kind, value);
+        CREATE INDEX workflow_references_row ON workflow_references (row_id);
       `);
       textMatch = createTextTable(db, fullTextSearch) ? "fts5" : "plain";
       db.prepare("INSERT INTO behavior_meta (key, value) VALUES (?, ?)")
@@ -384,6 +443,12 @@ function prepareSchema(
 function storedSummary(summary: BehaviorSummary): string {
   // the registry owns the workspace name, which changes without the files
   const { workspace: _workspace, ...data } = behaviorSummaryToData(summary);
+  return JSON.stringify(data);
+}
+
+function storedWorkflowSummary(summary: WorkflowSummary): string {
+  // the registry owns the workspace name, which changes without the files
+  const { workspace: _workspace, ...data } = workflowSummaryToData(summary);
   return JSON.stringify(data);
 }
 
@@ -429,9 +494,25 @@ function collectRows(
   }
 }
 
+function collectWorkflowRows(
+  found: readonly Record<string, unknown>[],
+  workspace: BehaviorWorkspace,
+  rows: Map<string, WorkflowIndexRow>,
+): void {
+  for (const row of found) {
+    const file = parseJson(row.workflow_file);
+    const summary = workflowSummaryFromData(parseJson(row.summary));
+    if (summary === undefined || typeof file !== "string") continue;
+    rows.set(file, {
+      fingerprint: parseJson(row.fingerprint),
+      summary: createWorkflowSummary({ ...summary, workspace }),
+    });
+  }
+}
+
 /**
- * A cache of behavior summaries across workspaces; the YAML definitions stay
- * the only truth. Every operation answers a failure as a miss, never a throw.
+ * A cache of behavior and workflow summaries across workspaces; the YAML files
+ * stay the only truth. Every operation answers a failure as a miss, never a throw.
  */
 export class BehaviorIndex implements Disposable {
   #db: DatabaseSync | undefined;
@@ -523,6 +604,7 @@ export class BehaviorIndex implements Disposable {
           return { status: "unavailable", reason: "failed" };
         }
         db.prepare("SELECT rowid FROM behavior_text WHERE 0").all();
+        db.prepare("SELECT rowid FROM workflow_text WHERE 0").all();
       }
       return { status: "open", index: new BehaviorIndex(db, path, schema) };
     } catch (error) {
@@ -697,6 +779,195 @@ export class BehaviorIndex implements Disposable {
       db.prepare("DELETE FROM behavior_rows WHERE workspace_folder = ?")
         .run(storedKey(workspaceFolder));
     });
+  }
+
+  /** a row whose stored key or summary does not parse is left out */
+  workflowRowsFor(workspace: BehaviorWorkspace): Map<string, WorkflowIndexRow> {
+    const rows = new Map<string, WorkflowIndexRow>();
+    this.#read((db) => {
+      const found = db.prepare(
+        "SELECT workflow_file, fingerprint, summary FROM workflow_rows WHERE workspace_folder = ?",
+      ).all(storedKey(workspace.folder));
+      collectWorkflowRows(found, workspace, rows);
+    });
+    return rows;
+  }
+
+  /**
+   * By workspace folder, every row matchWorkflow would accept, and maybe more:
+   * matchWorkflow has the final say. Undefined when the index cannot answer,
+   * since an empty map means that nothing matches.
+   */
+  workflowCandidatesFor(
+    workspaces: readonly BehaviorWorkspace[],
+    query: WorkflowQuery,
+  ): Map<string, Map<string, WorkflowIndexRow>> | undefined {
+    const byKey = new Map<string, {
+      workspace: BehaviorWorkspace;
+      rows: Map<string, WorkflowIndexRow>;
+    }>();
+    for (const workspace of workspaces) {
+      byKey.set(storedKey(workspace.folder), { workspace, rows: new Map() });
+    }
+    const conditions = [
+      "workspace_folder IN (SELECT value FROM json_each(?))",
+    ];
+    const params: string[] = [JSON.stringify([...byKey.keys()])];
+    const expression = this.#textMatch === "fts5"
+      ? workflowFtsExpression(query)
+      : undefined;
+    if (expression !== undefined) {
+      conditions.push(
+        "id IN (SELECT rowid FROM workflow_text WHERE workflow_text MATCH ?)",
+      );
+      params.push(expression);
+    }
+    for (const lookup of workflowUsesLookups(query)) {
+      // a range rather than LIKE, so no character in the type is a wildcard
+      if (lookup.type === undefined) {
+        conditions.push(
+          "id IN (SELECT row_id FROM workflow_references WHERE kind = 'name' AND value = ?)",
+        );
+        params.push(lookup.name);
+      } else {
+        conditions.push(`id IN (SELECT row_id FROM workflow_references WHERE
+          (kind = 'name' AND value = ?) OR
+          (kind = 'type' AND (value = ? OR (value >= ? AND value < ?))))`);
+        params.push(
+          lookup.name,
+          lookup.type,
+          `${lookup.type}/`,
+          `${lookup.type}0`,
+        );
+      }
+    }
+    const completed = this.#read((db) => {
+      const found = db.prepare(`
+        SELECT workspace_folder, workflow_file, fingerprint, summary
+        FROM workflow_rows
+        WHERE ${conditions.join(" AND ")}
+      `).all(...params);
+      for (const row of found) {
+        const target = byKey.get(String(row.workspace_folder));
+        if (target !== undefined) {
+          collectWorkflowRows([row], target.workspace, target.rows);
+        }
+      }
+    });
+    if (!completed) return undefined;
+    return new Map(
+      [...byKey.values()].map((
+        { workspace, rows },
+      ) => [workspace.folder, rows]),
+    );
+  }
+
+  workflowWorkspaceFolders(): string[] {
+    const folders: string[] = [];
+    this.#read((db) => {
+      const found = db.prepare(
+        "SELECT DISTINCT workspace_folder FROM workflow_rows",
+      ).all();
+      for (const row of found) {
+        const folder = parseJson(row.workspace_folder);
+        if (typeof folder === "string") folders.push(folder);
+      }
+    });
+    return folders.sort();
+  }
+
+  upsertWorkflows(
+    workspaceFolder: string,
+    entries: readonly WorkflowIndexEntry[],
+  ): BehaviorIndexWrite {
+    if (entries.length === 0) return { written: true };
+    return this.#write((db) => {
+      const statement = db.prepare(`
+        INSERT INTO workflow_rows
+          (workspace_folder, workflow_file, fingerprint, summary)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT (workspace_folder, workflow_file) DO UPDATE SET
+          fingerprint = excluded.fingerprint,
+          summary = excluded.summary
+        RETURNING id
+      `);
+      const removeReferences = db.prepare(
+        "DELETE FROM workflow_references WHERE row_id = ?",
+      );
+      const insertReference = db.prepare(
+        "INSERT INTO workflow_references (row_id, kind, value) VALUES (?, ?, ?)",
+      );
+      const text = this.#textMatch === "fts5"
+        ? {
+          remove: db.prepare("DELETE FROM workflow_text WHERE rowid = ?"),
+          insert: db.prepare(`
+            INSERT INTO workflow_text (rowid, id, name, description, tags)
+            VALUES (?, ?, ?, ?, ?)
+          `),
+        }
+        : undefined;
+      for (const entry of entries) {
+        const row = statement.get(
+          storedKey(workspaceFolder),
+          storedKey(entry.workflowFile),
+          storedFingerprint(entry.fingerprint),
+          storedWorkflowSummary(entry.summary),
+        );
+        const id = row?.id;
+        if (typeof id !== "number") throw new Error("upsert returned no id");
+        removeReferences.run(id);
+        for (const key of workflowIndexedReferences(entry.summary)) {
+          insertReference.run(id, key.kind, key.value);
+        }
+        if (text === undefined) continue;
+        const indexed = workflowIndexedText(entry.summary);
+        text.remove.run(id);
+        text.insert.run(
+          id,
+          indexed.id,
+          indexed.name,
+          indexed.description,
+          indexed.tags,
+        );
+      }
+    });
+  }
+
+  deleteWorkflowFiles(
+    workspaceFolder: string,
+    workflowFiles: readonly string[],
+  ): BehaviorIndexWrite {
+    if (workflowFiles.length === 0) return { written: true };
+    return this.#write((db) => {
+      const rows =
+        "SELECT id FROM workflow_rows WHERE workspace_folder = ? AND workflow_file = ?";
+      const statements = this.#workflowDeletes(db, rows);
+      for (const file of workflowFiles) {
+        for (const statement of statements) {
+          statement.run(storedKey(workspaceFolder), storedKey(file));
+        }
+      }
+    });
+  }
+
+  deleteWorkflowWorkspace(workspaceFolder: string): BehaviorIndexWrite {
+    return this.#write((db) => {
+      const rows = "SELECT id FROM workflow_rows WHERE workspace_folder = ?";
+      for (const statement of this.#workflowDeletes(db, rows)) {
+        statement.run(storedKey(workspaceFolder));
+      }
+    });
+  }
+
+  /** text and references go before the rows that name them */
+  #workflowDeletes(db: DatabaseSync, rows: string) {
+    return [
+      ...(this.#textMatch === "fts5"
+        ? [db.prepare(`DELETE FROM workflow_text WHERE rowid IN (${rows})`)]
+        : []),
+      db.prepare(`DELETE FROM workflow_references WHERE row_id IN (${rows})`),
+      db.prepare(`DELETE FROM workflow_rows WHERE id IN (${rows})`),
+    ];
   }
 
   close(): void {

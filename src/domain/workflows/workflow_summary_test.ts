@@ -21,7 +21,9 @@ import { assertEquals } from "@std/assert";
 import { Workflow } from "./workflow.ts";
 import {
   createWorkflowSummary,
+  workflowSummaryFromData,
   workflowSummaryOf,
+  workflowSummaryToData,
 } from "./workflow_summary.ts";
 
 function workflowWith(
@@ -115,4 +117,61 @@ Deno.test("createWorkflowSummary: missing fields read as empty, and a __proto__ 
   assertEquals(summary.dynamicReferences, false);
   assertEquals(Object.keys(summary.tags), ["__proto__"]);
   assertEquals(summary.workspace, undefined);
+});
+
+Deno.test("workflowSummaryFromData: reads back what workflowSummaryToData wrote, through JSON", () => {
+  const summary = createWorkflowSummary({
+    workspace: { name: "infra", folder: "/w/infra" },
+    id: "id-1",
+    name: "deploy",
+    description: "ships it",
+    tags: { env: "prod", ["__proto__"]: "x" },
+    jobCount: 2,
+    stepCount: 5,
+    references: {
+      definitions: ["db"],
+      types: ["@swamp/aws/s3"],
+      workflows: ["child"],
+    },
+    dynamicReferences: true,
+  });
+  const read = workflowSummaryFromData(
+    JSON.parse(JSON.stringify(workflowSummaryToData(summary))),
+  );
+  assertEquals(read, summary);
+  assertEquals(Object.keys(read?.tags ?? {}).sort(), ["__proto__", "env"]);
+});
+
+Deno.test("workflowSummaryFromData: any wrong shape is undefined, never a partial summary", () => {
+  const good = workflowSummaryToData(
+    createWorkflowSummary({ id: "i", name: "n" }),
+  ) as unknown as Record<string, unknown>;
+  const bad: unknown[] = [
+    undefined,
+    null,
+    "summary",
+    [],
+    { ...good, id: 1 },
+    { ...good, name: undefined },
+    { ...good, description: 3 },
+    { ...good, tags: { k: 1 } },
+    { ...good, tags: [] },
+    { ...good, jobCount: -1 },
+    { ...good, stepCount: 1.5 },
+    { ...good, jobCount: "2" },
+    { ...good, dynamicReferences: "no" },
+    { ...good, references: undefined },
+    { ...good, references: { definitions: [], types: [1], workflows: [] } },
+    { ...good, references: { definitions: [], types: [] } },
+    { ...good, workspace: "infra" },
+    { ...good, workspace: { name: "infra" } },
+  ];
+  for (const data of bad) {
+    assertEquals(
+      workflowSummaryFromData(data),
+      undefined,
+      JSON.stringify(data),
+    );
+  }
+  assertEquals(workflowSummaryFromData(good)?.name, "n");
 });

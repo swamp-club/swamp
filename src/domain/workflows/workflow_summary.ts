@@ -134,3 +134,111 @@ export function workflowSummaryOf(
     dynamicReferences,
   });
 }
+
+/** a summary as plain JSON-safe data, for a cache to store */
+export interface WorkflowSummaryData {
+  workspace?: { name: string; folder: string };
+  id: string;
+  name: string;
+  description?: string;
+  tags: Record<string, string>;
+  jobCount: number;
+  stepCount: number;
+  references: { definitions: string[]; types: string[]; workflows: string[] };
+  dynamicReferences: boolean;
+}
+
+export function workflowSummaryToData(
+  summary: WorkflowSummary,
+): WorkflowSummaryData {
+  return {
+    ...(summary.workspace !== undefined
+      ? {
+        workspace: {
+          name: summary.workspace.name,
+          folder: summary.workspace.folder,
+        },
+      }
+      : {}),
+    id: summary.id,
+    name: summary.name,
+    ...(summary.description !== undefined
+      ? { description: summary.description }
+      : {}),
+    tags: Object.fromEntries(Object.entries(summary.tags)),
+    jobCount: summary.jobCount,
+    stepCount: summary.stepCount,
+    references: {
+      definitions: [...summary.references.definitions],
+      types: [...summary.references.types],
+      workflows: [...summary.references.workflows],
+    },
+    dynamicReferences: summary.dynamicReferences,
+  };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((v) => typeof v === "string");
+}
+
+function isCount(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0;
+}
+
+/**
+ * The summary stored as `data`, or undefined when it is not one. Stored
+ * summaries are not trusted, and are checked by hand like behavior summaries.
+ */
+export function workflowSummaryFromData(
+  data: unknown,
+): WorkflowSummary | undefined {
+  if (!isRecord(data)) return undefined;
+  const { id, name, description, tags, jobCount, stepCount } = data;
+  const { references, dynamicReferences, workspace } = data;
+  if (
+    typeof id !== "string" || typeof name !== "string" ||
+    (description !== undefined && typeof description !== "string") ||
+    !isRecord(tags) ||
+    !Object.values(tags).every((v) => typeof v === "string") ||
+    !isCount(jobCount) || !isCount(stepCount) ||
+    typeof dynamicReferences !== "boolean" || !isRecord(references) ||
+    !isStringArray(references.definitions) ||
+    !isStringArray(references.types) ||
+    !isStringArray(references.workflows)
+  ) {
+    return undefined;
+  }
+  if (
+    workspace !== undefined &&
+    (!isRecord(workspace) || typeof workspace.name !== "string" ||
+      typeof workspace.folder !== "string")
+  ) {
+    return undefined;
+  }
+  return createWorkflowSummary({
+    ...(workspace !== undefined
+      ? {
+        workspace: {
+          name: workspace.name as string,
+          folder: workspace.folder as string,
+        },
+      }
+      : {}),
+    id,
+    name,
+    ...(description !== undefined ? { description } : {}),
+    tags: tags as Record<string, string>,
+    jobCount,
+    stepCount,
+    references: {
+      definitions: references.definitions,
+      types: references.types,
+      workflows: references.workflows,
+    },
+    dynamicReferences,
+  });
+}

@@ -25,10 +25,13 @@ import {
   type DefinitionScanLimits,
   DefinitionScanSource,
   listDefinitionFiles,
+  listWorkflowFiles,
   liveFileReader,
   liveWorkflowReader,
   readListedDefinition,
+  readListedWorkflow,
   scanWorkspace,
+  statListedFile,
 } from "./definition_scan_source.ts";
 import type { WorkspaceBehaviors } from "../../domain/models/workspace_behavior_source.ts";
 
@@ -1105,5 +1108,36 @@ Deno.test("scanWorkspace: with behaviors off, models/ is never read", async () =
     assertEquals(names(scan.result), []);
     assert(scan.workflows?.kind === "scanned");
     assertEquals(scan.workflows.summaries.length, 2);
+  });
+});
+
+Deno.test("readListedWorkflow: a read workflow carries the stat of the file it opened", async () => {
+  await withTempDir(async (dir) => {
+    await repoWithBothKinds(dir);
+    const listing = await listWorkflowFiles(
+      join(dir, "workflows"),
+      DEFAULT_DEFINITION_SCAN_LIMITS,
+    );
+    assert(listing.kind === "listed");
+    const [file] = listing.files;
+    const read = await readListedWorkflow(file, dir, 1024 * 1024);
+    assertEquals(read.parse.kind, "workflow");
+    const stat = await statListedFile(file.path);
+    assert(read.fingerprint !== undefined);
+    assertEquals(read.fingerprint, stat.fingerprint);
+  });
+});
+
+Deno.test("readListedWorkflow: a file that cannot be read within the size limit carries no stat", async () => {
+  await withTempDir(async (dir) => {
+    await repoWithBothKinds(dir);
+    const listing = await listWorkflowFiles(
+      join(dir, "workflows"),
+      DEFAULT_DEFINITION_SCAN_LIMITS,
+    );
+    assert(listing.kind === "listed");
+    const read = await readListedWorkflow(listing.files[0], dir, 4);
+    assertEquals(read.parse.kind, "broken");
+    assertEquals(read.fingerprint, undefined);
   });
 });

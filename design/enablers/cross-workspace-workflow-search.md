@@ -6,9 +6,11 @@ last-verified: 2026-12-07 @ 803c3ec9a
 
 # Cross-workspace workflow search
 
-**Status:** Phase 1 has shipped: the query language and the current-repo
-matcher (swamp-club#5492), and `workflow search --all-workspaces` over a live
-scan (swamp-club#5482). The index and the start page have not started. It follows
+**Status:** Phases 1 and 2 have shipped: the query language and the
+current-repo matcher (swamp-club#5492), `workflow search --all-workspaces`
+(swamp-club#5482), and the index it now reads through, `IndexedWorkflowSource`
+(swamp-club#5483). Index narrowing is built but not on the CLI path; see
+[The index](#the-index). The start page has not started. It follows
 [cross-workspace behavior search](./cross-workspace-behavior-search.md), which
 left workflows out and named its port per primitive so this could follow.
 Phases 1 to 3 are swamp-club#5482, swamp-club#5483 and swamp-club#5484.
@@ -214,14 +216,48 @@ entry, absent when empty; log mode lists each partly searched workspace under
 
 ## The index
 
-`BehaviorIndex` gains a workflows table in the same SQLite file, keyed and
-healed by file stat exactly as behavior rows are, with an FTS5 trigram table
-over id, name, description and tag values. Static references go in a child
-table so `uses:` is answered by equality or a `value/` prefix on a plain
-column. Adding the table bumps the index's parse version, so every row is
-rebuilt once. `BehaviorIndex` keeps its name in phase 2, though it then holds
-workflows too: a rename touches every caller of the index and is a change of
-its own.
+`BehaviorIndex` holds workflow rows in the same SQLite file, in three tables
+of their own:
+
+- `workflow_rows`, keyed by workspace folder and the workflow file's path
+  relative to it, holding the summary and the file's fingerprint;
+- `workflow_references`, one row per recorded reference: a `name` key for a
+  definition or workflow name, lowercased, and a `type` key for a normalized
+  type;
+- `workflow_text`, a contentless FTS5 trigram table over id, name, description
+  and tag values, built only when the behavior text table is, under the one
+  text-match mode the file records.
+
+`IndexedWorkflowSource` reads through them as `IndexedBehaviorSource` does
+through the behavior rows, with the same rules: a row answers for a listed file
+only while a stat of the file matches it; a link, a stat too recent to trust,
+and a broken or empty file are never stored; a stopped scan changes no rows; a
+skipped or missing workspace loses its rows; a write blocked by another process
+is dropped, and holds writes for the rest of the search. The two sources share
+that handling, and the row check, through `indexed_source_support.ts`. Each
+source writes and forgets only its own kind's rows, so workflow rows of a
+workspace that is no longer registered stay until a workflow search runs. They
+are never returned, since a search reads only registered folders.
+
+`workflowCandidatesFor` narrows the rows as `candidatesFor` does for
+behaviors, and `matchWorkflow` has the final say over every candidate. Free
+text goes to FTS5 under the behavior rules. Each `uses:` value becomes a lookup
+on `workflow_references`: a `name` key equal to the value, lowercased, or a
+`type` key equal to the value's normalized type or in the range from that type
+plus `/` up to, not including, that type plus `0`. A range rather than `LIKE`
+keeps every character of the type literal. At most eight `uses:` values go to
+the index, longest first, and `matchWorkflow` checks the rest. Stored and
+queried keys take one mapping (lowercased, NUL replaced, lone surrogates made
+well formed), which can merge two keys but never split one, so a lookup only
+gains candidates. `tag:` and `workspace:` never reach the index. Like
+`candidatesFor`, it is not on the CLI path, since every listed file still needs
+a stat; it is kept for phase 4's host-level search.
+
+Adding the tables bumped the index's stored-form version to 3, so every row,
+behavior rows included, is rebuilt once.
+`behavior_index_parse_version_rules_test.ts` pins the workflow parse with the
+definition parse. `BehaviorIndex` keeps its name, though it now holds workflows
+too: a rename touches every caller of the index and is a change of its own.
 
 ## Application service
 
@@ -327,7 +363,7 @@ text reaches a task, brief or launch prompt.
 | Layer          | Path                                                                                   |
 | -------------- | -------------------------------------------------------------------------------------- |
 | Domain         | `src/domain/workflows/workflow_query.ts`, `workflow_summary.ts`, `workflow_match.ts`, `workspace_workflow_source.ts`; the tokenizer moves out of `src/domain/models/behavior_query.ts` into `src/domain/models/query_tokens.ts` |
-| Infrastructure | `definition_scan_source.ts` (combined walk), `workflow_file_parse.ts`, `workflow_scan_source.ts`, `behavior_index.ts` (workflows table) |
+| Infrastructure | `definition_scan_source.ts` (combined walk), `workflow_file_parse.ts`, `workflow_scan_source.ts`, `behavior_index.ts` (workflow tables), `indexed_workflow_source.ts`, `indexed_source_support.ts` |
 | Application    | `src/libswamp/workspace/cross_workspace_workflow_search.ts`, beside `cross_workspace_search.ts`; shared helpers in `cross_workspace_scan.ts` |
 | CLI            | `src/cli/commands/workflow_search.ts`, `src/presentation/renderers/workflow_search.tsx` |
 | Serve          | `src/serve/handlers/workflow_handlers.ts` (current-repo search moves onto `matchWorkflow`) |

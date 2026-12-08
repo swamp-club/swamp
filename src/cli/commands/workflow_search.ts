@@ -112,10 +112,11 @@ async function crossWorkspaceSearchAction(
     mode,
     picker ? { pickerQuery: query ?? "" } : { interactive: false },
   );
+  using deps = createCrossWorkspaceWorkflowSearchDeps();
   await consumeStream(
     crossWorkspaceWorkflowSearch(
       createLibSwampContext(),
-      createCrossWorkspaceWorkflowSearchDeps(),
+      deps,
       {
         query: picker ? emptyWorkflowQuery : parseWorkflowQuery(query ?? ""),
         scopeQuery: parseWorkflowQuery(query ?? ""),

@@ -400,6 +400,8 @@ export async function readListedDefinition(
 export interface ListedWorkflowRead {
   readonly parse: WorkflowFileParse;
   readonly bytes: number;
+  /** set only for a file whose bytes were read */
+  readonly fingerprint?: RecordFingerprint;
 }
 
 // workflows reuse blocks with aliases, so they are bounded where definitions are refused
@@ -423,6 +425,9 @@ export async function readListedWorkflow(
   return {
     parse: parseWorkflowText(read.text, { requireJobs: file.requireJobs }),
     bytes: read.bytes,
+    ...(read.fingerprint !== undefined
+      ? { fingerprint: read.fingerprint }
+      : {}),
   };
 }
 

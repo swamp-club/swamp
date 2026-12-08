@@ -17,13 +17,19 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { DatabaseSync } from "node:sqlite";
+import { assert, assertEquals } from "@std/assert";
 import { dirname, join } from "@std/path";
+import { emptyBehaviorQuery } from "../src/domain/models/behavior_query.ts";
 import {
   emptyWorkflowQuery,
   parseWorkflowQuery,
   type WorkflowQuery,
 } from "../src/domain/workflows/workflow_query.ts";
+import {
+  BehaviorIndex,
+  behaviorIndexPath,
+} from "../src/infrastructure/persistence/behavior_index.ts";
 import { DEFAULT_DEFINITION_SCAN_LIMITS } from "../src/infrastructure/persistence/definition_scan_source.ts";
 import { WorkspaceRegistryFileRepository } from "../src/infrastructure/persistence/workspace_registry_file_repository.ts";
 import { CompositeWorkflowRepository } from "../src/infrastructure/persistence/composite_workflow_repository.ts";
@@ -31,12 +37,20 @@ import { ExtensionWorkflowRepository } from "../src/infrastructure/persistence/e
 import { YamlWorkflowRepository } from "../src/infrastructure/persistence/yaml_workflow_repository.ts";
 import { createLibSwampContext } from "../src/libswamp/context.ts";
 import {
+  createCrossWorkspaceSearchDeps,
+  crossWorkspaceBehaviorSearch,
+  type CrossWorkspaceSearchData,
+} from "../src/libswamp/workspace/cross_workspace_search.ts";
+import {
   createCrossWorkspaceWorkflowSearchDeps,
   crossWorkspaceWorkflowSearch,
   type CrossWorkspaceWorkflowSearchData,
 } from "../src/libswamp/workspace/cross_workspace_workflow_search.ts";
 
 const ctx = createLibSwampContext();
+
+// files a test writes are always within the racy window of a real clock
+const settledClock = () => Date.now() + 60_000;
 
 async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
   const dir = await Deno.realPath(
@@ -93,11 +107,14 @@ async function run(
   dataDir: string,
   query: WorkflowQuery = emptyWorkflowQuery,
   maxFiles = 3,
+  options: { indexBusyTimeoutMs?: number } = {},
 ): Promise<CrossWorkspaceWorkflowSearchData> {
-  const deps = createCrossWorkspaceWorkflowSearchDeps({
+  using deps = createCrossWorkspaceWorkflowSearchDeps({
     configDir,
     dataDir,
     limits: { ...DEFAULT_DEFINITION_SCAN_LIMITS, maxFiles },
+    indexClock: settledClock,
+    ...options,
   });
   let last: unknown;
   for await (
@@ -151,6 +168,8 @@ Deno.test("crossWorkspaceWorkflowSearch: searches registered repos' workflows th
     });
 
     const data = await run(configDir, dataDir);
+    // the second search answers from the rows the first one wrote
+    assertEquals(await run(configDir, dataDir), data);
     assertEquals(
       data.results.map((r) => [r.workspace.name, r.name, r.trusted]),
       [
@@ -240,5 +259,121 @@ Deno.test("crossWorkspaceWorkflowSearch: a non-default workflowsDir finds the wo
       10,
     );
     assertEquals(s3.results.map((r) => r.name), ["release"]);
+  });
+});
+
+async function registerRepos(
+  configDir: string,
+  repos: Record<string, string>,
+): Promise<void> {
+  await new WorkspaceRegistryFileRepository(configDir).update((r) => {
+    for (const [name, path] of Object.entries(repos)) {
+      r.register({
+        name,
+        path,
+        createdAt: "2026-12-08T10:00:00.000Z",
+        origin: "imported",
+      });
+    }
+  });
+}
+
+Deno.test("createCrossWorkspaceWorkflowSearchDeps: with indexBusyTimeoutMs 0, a search against a write-locked index still answers in full", async () => {
+  await withTempDir(async (dir) => {
+    const configDir = join(dir, "config");
+    const dataDir = join(dir, "data");
+    const repo = join(dir, "repos", "infra");
+    await makeRepo(repo, {
+      "deploy": workflow("deploy", syncsS3),
+      "backup": workflow("backup", callsDb),
+    });
+    await registerRepos(configDir, { infra: repo });
+    // builds the file, so the blocking connection below has a schema
+    const built = BehaviorIndex.open(behaviorIndexPath(dataDir));
+    assert(built.status === "open");
+    built.index.close();
+    const blocker = new DatabaseSync(
+      await Deno.realPath(behaviorIndexPath(dataDir)),
+    );
+    try {
+      blocker.exec("BEGIN IMMEDIATE");
+      const data = await run(configDir, dataDir, emptyWorkflowQuery, 3, {
+        indexBusyTimeoutMs: 0,
+      });
+      assertEquals(data.results.map((r) => r.name), ["backup", "deploy"]);
+      assertEquals(data.skipped, []);
+      blocker.exec("ROLLBACK");
+    } finally {
+      blocker.close();
+    }
+  });
+});
+
+Deno.test("crossWorkspaceWorkflowSearch: forgets workflow rows of a workspace no longer registered", async () => {
+  await withTempDir(async (dir) => {
+    const configDir = join(dir, "config");
+    const dataDir = join(dir, "data");
+    const infra = join(dir, "repos", "infra");
+    const apps = join(dir, "repos", "apps");
+    await makeRepo(infra, { "deploy": workflow("deploy", callsDb) });
+    await makeRepo(apps, { "build": workflow("build", callsDb) });
+    await registerRepos(configDir, { infra, apps });
+    await run(configDir, dataDir);
+
+    await new WorkspaceRegistryFileRepository(configDir).update((r) =>
+      r.remove("apps")
+    );
+    const data = await run(configDir, dataDir);
+
+    assertEquals(data.results.map((r) => r.name), ["deploy"]);
+    const opened = BehaviorIndex.open(behaviorIndexPath(dataDir));
+    assert(opened.status === "open");
+    using index = opened.index;
+    assertEquals(index.workflowWorkspaceFolders(), [infra]);
+  });
+});
+
+Deno.test("crossWorkspaceWorkflowSearch and crossWorkspaceBehaviorSearch: share one index file and each stays correct", async () => {
+  await withTempDir(async (dir) => {
+    const configDir = join(dir, "config");
+    const dataDir = join(dir, "data");
+    const repo = join(dir, "repos", "infra");
+    await makeRepo(repo, { "deploy": workflow("deploy", callsDb) });
+    await write(
+      join(repo, "models", "t", "db.yaml"),
+      `id: ${crypto.randomUUID()}\nname: db\nversion: 1\n`,
+    );
+    await registerRepos(configDir, { infra: repo });
+
+    const behaviors = async () => {
+      using deps = createCrossWorkspaceSearchDeps({
+        configDir,
+        dataDir,
+        indexClock: settledClock,
+      });
+      let data: CrossWorkspaceSearchData | undefined;
+      for await (
+        const event of crossWorkspaceBehaviorSearch(ctx, deps, {
+          query: emptyBehaviorQuery,
+          workspaces: "all",
+        })
+      ) {
+        if (event.kind === "completed") data = event.data;
+      }
+      assert(data);
+      return data.results.map((r) => r.name);
+    };
+    const workflows = async () =>
+      (await run(configDir, dataDir)).results.map((r) => r.name);
+
+    for (let round = 0; round < 2; round++) {
+      assertEquals(await behaviors(), ["db"]);
+      assertEquals(await workflows(), ["deploy"]);
+    }
+    const opened = BehaviorIndex.open(behaviorIndexPath(dataDir));
+    assert(opened.status === "open");
+    using index = opened.index;
+    assertEquals(index.workspaceFolders(), [repo]);
+    assertEquals(index.workflowWorkspaceFolders(), [repo]);
   });
 });

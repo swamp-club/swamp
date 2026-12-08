@@ -488,6 +488,12 @@ registry's name on read. `PRAGMA user_version` holds the stored form's version.
 The file name stays the same across versions, so every swamp version sharing a
 data dir opens the same file, and no older file is left behind.
 
+The same file holds workflow rows for
+[cross-workspace workflow search](./cross-workspace-workflow-search.md#the-index),
+in tables of their own. One stored-form version covers both kinds, so a change
+to how either kind of file parses rebuilds every row. Each source writes and
+forgets only its own kind's rows.
+
 Two searches may write at once. The index runs in WAL mode with a busy timeout
 of one second, and each write is one transaction. A write still blocked after
 the timeout is dropped and reported, never thrown, so the next search parses

@@ -20,6 +20,8 @@
 import { assert, assertEquals } from "@std/assert";
 import { emptyBehaviorQuery } from "../../domain/models/behavior_query.ts";
 import { createBehaviorSummary } from "../../domain/models/behavior_summary.ts";
+import { emptyWorkflowQuery } from "../../domain/workflows/workflow_query.ts";
+import { createWorkflowSummary } from "../../domain/workflows/workflow_summary.ts";
 import {
   behaviorFtsExpression,
   behaviorIndexedText,
@@ -27,6 +29,11 @@ import {
   MAX_FTS_CHARACTERS,
   MAX_FTS_FRAGMENT_LENGTH,
   MAX_FTS_TERMS,
+  MAX_INDEXED_USES,
+  workflowFtsExpression,
+  workflowIndexedReferences,
+  workflowIndexedText,
+  workflowUsesLookups,
 } from "./behavior_index_text.ts";
 
 function terms(...values: string[]) {
@@ -160,4 +167,84 @@ Deno.test("behaviorIndexedText: replaces NUL, which SQLite text may cut at", () 
     description: "web\0server",
   }));
   assertEquals(text.description, "web�server");
+});
+
+Deno.test("workflowFtsExpression: selects terms exactly as behaviorFtsExpression does", () => {
+  const values = ["Web", "server", "ab", "naïve", 'say "hi"', "web"];
+  assertEquals(
+    workflowFtsExpression({ ...emptyWorkflowQuery, terms: values }),
+    behaviorFtsExpression(terms(...values)),
+  );
+  assertEquals(workflowFtsExpression(emptyWorkflowQuery), undefined);
+});
+
+Deno.test("workflowIndexedText: lowercases id, name, description and tag values, and replaces NUL", () => {
+  const text = workflowIndexedText(createWorkflowSummary({
+    id: "ID-1",
+    name: "Deploy\0X",
+    tags: { Env: "PROD", team: "Ops" },
+  }));
+  assertEquals(text, {
+    id: "id-1",
+    name: "deploy\ufffdx",
+    description: "",
+    tags: "prod\nops",
+  });
+});
+
+Deno.test("workflowIndexedReferences: one key per distinct name or type, lowercased", () => {
+  const keys = workflowIndexedReferences(createWorkflowSummary({
+    id: "i",
+    name: "n",
+    references: {
+      definitions: ["DB", "db"],
+      types: ["@swamp/AWS/s3"],
+      workflows: ["db", "Child"],
+    },
+  }));
+  assertEquals(
+    keys.map((k) => `${k.kind}:${k.value}`).sort(),
+    ["name:child", "name:db", "type:@swamp/aws/s3"],
+  );
+});
+
+Deno.test("workflowIndexedReferences: a lone surrogate is stored as the lookup sends it", () => {
+  const [key] = workflowIndexedReferences(createWorkflowSummary({
+    id: "i",
+    name: "n",
+    references: { definitions: ["a\ud800"] },
+  }));
+  const [lookup] = workflowUsesLookups({
+    ...emptyWorkflowQuery,
+    uses: ["A\ud800"],
+  });
+  assertEquals(key.value, lookup.name);
+  assertEquals(key.value, "a\ufffd");
+});
+
+Deno.test("workflowUsesLookups: a name key always, and a normalized type key when there is one", () => {
+  assertEquals(
+    workflowUsesLookups({
+      ...emptyWorkflowQuery,
+      uses: ["@Swamp/AWS::S3", "::"],
+    }),
+    [
+      { name: "@swamp/aws::s3", type: "@swamp/aws/s3" },
+      { name: "::" },
+    ],
+  );
+});
+
+Deno.test("workflowUsesLookups: at most the cap, longest first, repeats dropped", () => {
+  const uses = Array.from(
+    { length: MAX_INDEXED_USES + 3 },
+    (_, i) => "u".repeat(i + 1),
+  );
+  const lookups = workflowUsesLookups({
+    ...emptyWorkflowQuery,
+    uses: [...uses, uses[0]],
+  });
+  assertEquals(lookups.length, MAX_INDEXED_USES);
+  assertEquals(lookups[0].name, uses[uses.length - 1]);
+  assert(lookups.every((l) => l.name.length > 3));
 });

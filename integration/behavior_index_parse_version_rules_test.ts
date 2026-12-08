@@ -30,6 +30,8 @@ import {
 const PARSE_ENTRIES = [
   "src/infrastructure/persistence/definition_file_parse.ts",
   "src/domain/models/behavior_summary.ts",
+  "src/infrastructure/persistence/workflow_file_parse.ts",
+  "src/domain/workflows/workflow_summary.ts",
 ];
 // these decide whether a file is broken, and broken files keep no row
 const BROKEN_FILE_FUNCTIONS = [
@@ -58,16 +60,30 @@ const BROKEN_FILE_FUNCTIONS = [
     "readBoundedTextWithoutOpenFlags",
   ],
   ["src/infrastructure/persistence/definition_scan_source.ts", "readExactly"],
+  [
+    "src/infrastructure/persistence/definition_scan_source.ts",
+    "listedWorkflowOutcome",
+  ],
+  [
+    "src/infrastructure/persistence/definition_scan_source.ts",
+    "readListedWorkflow",
+  ],
+  [
+    "src/infrastructure/persistence/definition_scan_source.ts",
+    "aliasesExpandPast",
+  ],
 ] as const;
 // these set what a row stores and how it reads back
 const STORED_FORM_FUNCTIONS = [
   ["src/infrastructure/persistence/behavior_index.ts", "storedSummary"],
   ["src/infrastructure/persistence/behavior_index.ts", "collectRows"],
+  ["src/infrastructure/persistence/behavior_index.ts", "storedWorkflowSummary"],
+  ["src/infrastructure/persistence/behavior_index.ts", "collectWorkflowRows"],
 ] as const;
 
 const PINNED = {
-  version: 2,
-  digest: "58da140f6533e7f420c60b53b64173f771f4842ce52eb8b32b797bed0f0858e3",
+  version: 3,
+  digest: "88e9d0bf36078819c12ff85698327708f529c3bdf074b4c5f5f4a38bfcdded4d",
 };
 
 function functionSource(source: string, name: string): string {
@@ -130,13 +146,14 @@ async function parseDigest(): Promise<string> {
   return [...digest].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-Deno.test("behavior index: a change to how a definition parses into a stored summary is pinned with the stored-form version", async () => {
+Deno.test("behavior index: a change to how a definition or workflow parses into a stored summary is pinned with the stored-form version", async () => {
   const digest = await parseDigest();
   assertEquals(
     { version: BEHAVIOR_INDEX_VERSION, digest },
     PINNED,
-    "The code that parses a definition file into the summary a BehaviorIndex\n" +
-      "row stores has changed (or a library it uses was upgraded). A row is\n" +
+    "The code that parses a definition or workflow file into the summary a\n" +
+      "BehaviorIndex row stores has changed (or a library it uses was\n" +
+      "upgraded). A row is\n" +
       "served while its file's stat matches, so if this change could make any\n" +
       "file's summary differ, bump BEHAVIOR_INDEX_VERSION in behavior_index.ts\n" +
       "and pin both values here; old rows are then rebuilt. If no summary can\n" +
