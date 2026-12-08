@@ -954,7 +954,7 @@ export class DataQueryService {
     }
   }
 
-  /** true when the read goes on with the catalog as it stands, without waiting */
+  /** true when the read is answered stale */
   async ensurePopulated(options?: EnsurePopulatedOptions): Promise<boolean> {
     if (this.catalogStore.isPopulated() || !this.backfill) return false;
     const stale = options?.allowStale === true &&
@@ -983,7 +983,7 @@ export class DataQueryService {
     return stale;
   }
 
-  /** resolves once the walks on this catalog have settled */
+  /** covers every service's walks on this catalog, not only this one's */
   async backfillsSettled(): Promise<void> {
     const { walks } = walksOf(this.catalogStore);
     await Promise.all([...walks].map((walk) => walk.settled));

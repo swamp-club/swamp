@@ -1774,7 +1774,7 @@ export class CatalogStore {
     return this.readMeta("populated") === "true";
   }
 
-  /** the key holds the generation a population completed at, so it counts only while current */
+  /** invalidate and clearRows carry the key forward; a bump that skips the carry makes this false */
   wasPopulated(): boolean {
     return this.readMeta(POPULATED_ONCE_KEY) === String(this.generation());
   }
@@ -1804,7 +1804,7 @@ export class CatalogStore {
   }
 
   // a no-op unless the key names the generation just left, so a bump that
-  // skipped the carry (an older binary's) leaves the key behind for good
+  // skipped the carry (an older binary's) leaves it behind until a population
   private carryPopulatedOnce(previous: number): void {
     this.db.prepare(
       "UPDATE catalog_meta SET value = ? WHERE key = ? AND value = ?",
