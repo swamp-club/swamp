@@ -17,12 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-// deno-lint-ignore verbatim-module-syntax
 import React from "react";
 import { Box, Text } from "ink";
 import type { ScrollMetrics } from "./hooks/mod.ts";
 
 const INDENT = "  ";
+const SIMILAR_DIVIDER = "── similar ──";
 
 export interface ResultsListProps<T> {
   visibleItems: T[];
@@ -30,13 +30,21 @@ export interface ResultsListProps<T> {
   scrollMetrics: ScrollMetrics;
   renderLine: (item: T) => React.ReactElement;
   width: number;
+  /** the index of the first similar row, which a dim divider precedes */
+  dividerIndex?: number;
 }
 
 export function ResultsList<T>(
   props: ResultsListProps<T>,
 ): React.ReactElement {
-  const { visibleItems, selectedIndex, scrollMetrics, renderLine, width } =
-    props;
+  const {
+    visibleItems,
+    selectedIndex,
+    scrollMetrics,
+    renderLine,
+    width,
+    dividerIndex,
+  } = props;
 
   return (
     <Box flexDirection="column" width={width} overflow="hidden">
@@ -46,9 +54,9 @@ export function ResultsList<T>(
         </Text>
       )}
       {visibleItems.map((item, index) => {
-        const isSelected =
-          index + scrollMetrics.moreAboveCount === selectedIndex;
-        return (
+        const absoluteIndex = index + scrollMetrics.moreAboveCount;
+        const isSelected = absoluteIndex === selectedIndex;
+        const row = (
           <Box key={index} width={width} overflow="hidden">
             {isSelected
               ? (
@@ -65,6 +73,16 @@ export function ResultsList<T>(
                 </Text>
               )}
           </Box>
+        );
+        if (absoluteIndex !== dividerIndex) return row;
+        return (
+          <React.Fragment key={index}>
+            <Text dimColor wrap="truncate-end">
+              {INDENT}
+              {SIMILAR_DIVIDER}
+            </Text>
+            {row}
+          </React.Fragment>
         );
       })}
       {scrollMetrics.hasMoreBelow && (

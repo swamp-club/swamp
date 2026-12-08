@@ -22,6 +22,7 @@ import React, { useCallback, useMemo, useRef, useState } from "react";
 import { Box, render, Text, useApp, useInput } from "ink";
 import { Fzf, type FzfResultItem } from "fzf";
 import { suppressInkTtyErrors } from "../../output/ink_lifecycle.ts";
+import { type PickerMatch, similarDividerIndex } from "./picker_match.ts";
 
 const CURSOR = "\u258F";
 import {
@@ -45,8 +46,8 @@ export interface SearchPickerProps<T, D = T> {
   items: T[];
   initialQuery: string;
   selector: (item: T) => string;
-  /** replaces the fuzzy match over `selector`; returns the rows in order */
-  match?: (items: T[], query: string) => T[];
+  /** replaces the fuzzy match over `selector`; similar rows follow a divider */
+  match?: (items: T[], query: string) => PickerMatch<T>;
   renderResultLine: (item: T) => React.ReactElement;
   renderPreview: (
     item: T,
@@ -108,17 +109,31 @@ export function SearchPicker<T, D = T>(
     return new FzfCtor(items, { selector });
   }, [items, selector]);
 
-  const results: T[] = useMemo(
-    () => match ? match(items, query) : fzf.find(query).map((r) => r.item),
-    [fzf, match, items, query],
+  const { results, matchCount } = useMemo(() => {
+    if (!match) {
+      const rows = fzf.find(query).map((r) => r.item);
+      return { results: rows, matchCount: rows.length };
+    }
+    const { matches, similar } = match(items, query);
+    return { results: [...matches, ...similar], matchCount: matches.length };
+  }, [fzf, match, items, query]);
+  const similarCount = results.length - matchCount;
+  const dividerIndex = similarDividerIndex(
+    matchCount,
+    similarCount,
+    layout.resultsHeight,
   );
+  const listHeight = layout.resultsHeight -
+    (dividerIndex === undefined ? 0 : 1);
+  const countText = `${matchCount} / ${items.length}`;
+  const similarText = similarCount > 0 ? ` (+${similarCount} similar)` : "";
 
   const {
     selectedIndex,
     setSelectedIndex,
     visibleItems: visibleResults,
     scrollMetrics,
-  } = useScrollableList(results, layout.resultsHeight, [query], initialIndex);
+  } = useScrollableList(results, listHeight, [query], initialIndex);
 
   const highlightedItem = results.length > 0 && selectedIndex < results.length
     ? results[selectedIndex]
@@ -244,7 +259,8 @@ export function SearchPicker<T, D = T>(
         <Text color="gray">{CURSOR}</Text>
       </Box>
       <Text dimColor>
-        {results.length} / {items.length}
+        {countText}
+        {similarText}
       </Text>
     </Box>
   );
@@ -263,6 +279,7 @@ export function SearchPicker<T, D = T>(
         scrollMetrics={scrollMetrics}
         renderLine={renderResultLine}
         width={layout.resultsWidth}
+        dividerIndex={dividerIndex}
       />
     );
 
@@ -327,7 +344,8 @@ export function SearchPicker<T, D = T>(
         {/* Results count */}
         <Box marginTop={1}>
           <Text dimColor>
-            {results.length} / {items.length} {itemLabel}
+            {countText} {itemLabel}
+            {similarText}
           </Text>
         </Box>
 
@@ -366,7 +384,8 @@ export function SearchPicker<T, D = T>(
       {/* Results count */}
       <Box marginTop={1}>
         <Text dimColor>
-          {results.length} / {items.length} {itemLabel}
+          {countText} {itemLabel}
+          {similarText}
         </Text>
       </Box>
 
@@ -416,7 +435,7 @@ export async function renderInteractivePicker<T, D = T>(
     emptyHint?: (query: string) => React.ReactElement | undefined;
     actions?: ActionDef[];
     initialIndex?: number;
-    match?: (items: T[], query: string) => T[];
+    match?: (items: T[], query: string) => PickerMatch<T>;
   },
 ): Promise<PickerResult<T> | undefined> {
   let pendingScrollback: string | undefined;

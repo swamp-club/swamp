@@ -20,7 +20,6 @@
 // deno-lint-ignore verbatim-module-syntax
 import React from "react";
 import { Box, Text } from "ink";
-import { Fzf, type FzfResultItem } from "fzf";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import {
   filterWorkflowSearchItems as filterWorkflows,
@@ -41,6 +40,10 @@ import {
 import { renderInteractivePicker } from "./components/search_picker.tsx";
 import { renderMarkdownToTerminal } from "../markdown_renderer.ts";
 import { createSearchListRenderer } from "./search_result_list.ts";
+import {
+  type PickerMatch,
+  splitPickerMatches,
+} from "./components/picker_match.ts";
 import {
   parseWorkflowQuery,
   printWorkflowQuery,
@@ -78,36 +81,33 @@ export interface WorkflowSearchRenderer
   selectedAction(): string | undefined;
 }
 
-const FzfOf = Fzf as unknown as new <T>(
-  items: readonly T[],
-  options: { selector: (item: T) => string },
-) => { find(query: string): FzfResultItem<T>[] };
-
 const INDENT_2 = "  ";
 const DYNAMIC_REFERENCES_NOTE = "uses references decided at run time";
 
+// a description matches almost any query as a subsequence, and ids are UUIDs
 function workflowPickerLabel(item: WorkflowSearchItem): string {
-  return `${item.name} ${item.id} ${item.description ?? ""}`;
+  return item.name;
 }
 
-// fuzzy matches follow word matches so a dropped letter still finds its workflow
+// fuzzy matches are similar, so a dropped letter still finds its workflow
 export function matchWorkflowPickerItems(
   items: readonly WorkflowSearchItem[],
   queryText: string,
-): WorkflowSearchItem[] {
+): PickerMatch<WorkflowSearchItem> {
   const query = parseWorkflowQuery(queryText);
   const candidates = filterWorkflows(
     items,
     printWorkflowQuery({ ...query, terms: [] }),
   );
-  if (query.terms.length === 0) return candidates;
-  const words = filterWorkflows(candidates, queryText);
-  const matched = new Set(words);
-  const fuzzy = new FzfOf(
-    candidates.filter((item) => !matched.has(item)),
-    { selector: workflowPickerLabel },
-  ).find(query.terms.join(" ")).map((r) => r.item);
-  return [...words, ...fuzzy];
+  const words = query.terms.length === 0
+    ? candidates
+    : filterWorkflows(candidates, queryText);
+  return splitPickerMatches(
+    candidates,
+    words,
+    workflowPickerLabel,
+    query.terms,
+  );
 }
 
 function formatUses(item: { references?: WorkflowReferences }): string {
@@ -337,31 +337,31 @@ function crossWorkspaceResultKey(item: CrossWorkspaceWorkflowResult): string {
   return `${item.workspace.name}\u0000${item.id}`;
 }
 
+// a workspace name would match every row it holds; see workflowPickerLabel
 function crossWorkspacePickerLabel(item: CrossWorkspaceWorkflowResult): string {
-  return `${item.workspace.name} ${item.name} ${item.id} ${
-    item.description ?? ""
-  }`;
+  return item.name;
 }
 
 /**
- * Word matches keep the results' workspace grouping; fuzzy matches follow,
- * and filters hold for both.
+ * Word matches keep the results' workspace grouping; fuzzy matches are
+ * similar, and filters hold for both.
  */
 export function matchCrossWorkspaceWorkflowPickerItems(
   items: readonly CrossWorkspaceWorkflowResult[],
   queryText: string,
-): CrossWorkspaceWorkflowResult[] {
+): PickerMatch<CrossWorkspaceWorkflowResult> {
   const query = parseWorkflowQuery(queryText);
   const filtersOnly = { ...query, terms: [] };
   const candidates = items.filter((item) => matchWorkflow(filtersOnly, item));
-  if (query.terms.length === 0) return candidates;
-  const words = candidates.filter((item) => matchWorkflow(query, item));
-  const matched = new Set(words);
-  const fuzzy = new FzfOf(
-    candidates.filter((item) => !matched.has(item)),
-    { selector: crossWorkspacePickerLabel },
-  ).find(query.terms.join(" ")).map((r) => r.item);
-  return [...words, ...fuzzy];
+  const words = query.terms.length === 0
+    ? candidates
+    : candidates.filter((item) => matchWorkflow(query, item));
+  return splitPickerMatches(
+    candidates,
+    words,
+    crossWorkspacePickerLabel,
+    query.terms,
+  );
 }
 
 export function crossWorkspaceWorkflowSearchJson(

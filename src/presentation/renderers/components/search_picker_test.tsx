@@ -19,7 +19,7 @@
 
 // deno-lint-ignore verbatim-module-syntax
 import React, { useState } from "react";
-import { assertEquals, assertStringIncludes } from "@std/assert";
+import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { render } from "ink-testing-library";
 import { Box, Text, useInput } from "ink";
 import { waitFor } from "@swamp-club/swamp-testing";
@@ -358,7 +358,10 @@ Deno.test({
         items={["alpha", "bravo", "charlie"]}
         initialQuery="b"
         selector={(item) => item}
-        match={(items, query) => items.filter((item) => item.startsWith(query))}
+        match={(items, query) => ({
+          matches: items.filter((item) => item.startsWith(query)),
+          similar: [],
+        })}
         renderResultLine={(item) => <Text>{item}</Text>}
         renderPreview={(item) => <Text>{item}</Text>}
         renderScrollback={(item) => item}
@@ -382,5 +385,111 @@ Deno.test({
       "the rows to widen",
     );
     assertStringIncludes(picker.lastFrame() ?? "", "charlie");
+  },
+});
+
+function renderSplitPicker(
+  initialQuery: string,
+  onSelect: (item: string) => void = () => {},
+) {
+  return render(
+    <SearchPicker<string>
+      items={["alpha", "bravo", "charlie", "delta"]}
+      initialQuery={initialQuery}
+      selector={(item) => item}
+      match={(items, query) => ({
+        matches: items.filter((item) => item.startsWith(query)),
+        similar: query
+          ? items.filter((item) =>
+            !item.startsWith(query) && item.includes(query)
+          )
+          : [],
+      })}
+      renderResultLine={(item) => <Text>{item}</Text>}
+      renderPreview={(item) => <Text>{item}</Text>}
+      renderScrollback={(item) => item}
+      itemLabel="items"
+      onSelect={(item) => onSelect(item)}
+      onCancel={() => {}}
+    />,
+  );
+}
+
+Deno.test({
+  name:
+    "SearchPicker: the header counts matches only, and a divider precedes the similar rows",
+  ...inkTestOptions,
+  fn: async () => {
+    const picker = renderSplitPicker("a");
+    await waitFor(
+      () => (picker.lastFrame() ?? "").includes("delta"),
+      "the rows to draw",
+    );
+    const frame = picker.lastFrame() ?? "";
+    assertStringIncludes(frame, "1 / 4");
+    assertStringIncludes(frame, "(+3 similar)");
+    const divider = frame.indexOf("── similar ──");
+    assert(divider > frame.indexOf("alpha"), "the divider follows the match");
+    assert(divider < frame.indexOf("bravo"), "the divider precedes similar");
+  },
+});
+
+Deno.test({
+  name: "SearchPicker: without similar rows there is no divider or suffix",
+  ...inkTestOptions,
+  fn: async () => {
+    const picker = renderSplitPicker("");
+    await waitFor(
+      () => (picker.lastFrame() ?? "").includes("delta"),
+      "the rows to draw",
+    );
+    const frame = picker.lastFrame() ?? "";
+    assertStringIncludes(frame, "4 / 4");
+    assertEquals(frame.includes("similar"), false);
+  },
+});
+
+Deno.test({
+  name: "SearchPicker: arrowing past the divider selects the first similar row",
+  ...inkTestOptions,
+  fn: async () => {
+    const selected: string[] = [];
+    const picker = renderSplitPicker("a", (item) => selected.push(item));
+    await waitFor(
+      () => (picker.lastFrame() ?? "").includes("delta"),
+      "the rows to draw",
+    );
+    const before = picker.lastFrame();
+    picker.stdin.write("\x1b[B");
+    await waitFor(
+      () => picker.lastFrame() !== before,
+      "the highlight to move",
+    );
+    picker.stdin.write("\r");
+    await waitFor(() => selected.length > 0, "a selection");
+    assertEquals(selected[0], "bravo");
+  },
+});
+
+Deno.test({
+  name:
+    "SearchPicker: similar rows alone still list, and only no rows at all reads as no match",
+  ...inkTestOptions,
+  fn: async () => {
+    const similarOnly = renderSplitPicker("l");
+    await waitFor(
+      () => (similarOnly.lastFrame() ?? "").includes("delta"),
+      "the similar rows to draw",
+    );
+    const frame = similarOnly.lastFrame() ?? "";
+    assertStringIncludes(frame, "0 / 4");
+    assertStringIncludes(frame, "(+3 similar)");
+    assertEquals(frame.includes("No matching"), false);
+
+    const none = renderSplitPicker("zz");
+    await waitFor(
+      () => (none.lastFrame() ?? "").includes("No matching items found"),
+      "the empty state",
+    );
   },
 });
