@@ -411,15 +411,7 @@ Deno.test({
   ignore: SIDECAR_TESTS_IGNORED,
   async fn() {
     // another seed marks the prefix after this one judged it empty
-    let hidden = true;
     await withWorld(async (world) => {
-      const plane = world.remote.datastoreControlPlaneStore!();
-      await plane.put(
-        "datastore-format",
-        new TextEncoder().encode(
-          JSON.stringify({ format: 3, minReaderFormat: 3, seed: "run-other" }),
-        ),
-      );
       const refused = await assertRejects(
         () => world.seed(),
         UserError,
@@ -432,13 +424,21 @@ Deno.test({
     }, {
       wrapControlPlane: (store) => ({
         ...store,
-        get: (key, options) =>
-          hidden && key === "datastore-format"
-            ? Promise.resolve(null)
-            : store.get(key, options),
-        putIfAbsent: (key, data) => {
-          if (key === "datastore-format") hidden = false;
-          return store.putIfAbsent(key, data);
+        get: (key, options) => store.get(key, options),
+        putIfAbsent: async (key, data) => {
+          if (key === "datastore-format") {
+            await store.putIfAbsent(
+              key,
+              new TextEncoder().encode(
+                JSON.stringify({
+                  format: 3,
+                  minReaderFormat: 3,
+                  seed: "run-other",
+                }),
+              ),
+            );
+          }
+          return await store.putIfAbsent(key, data);
         },
         put: (key, data) => store.put(key, data),
         delete: (key) => store.delete(key),

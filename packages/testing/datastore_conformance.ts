@@ -659,6 +659,11 @@ export interface SyncServiceRoundTripFixture {
     key: string,
     bytes: Uint8Array,
   ) => void | Promise<void>;
+  /**
+   * Writes the datastore format marker (`_control/datastore-format`) out of
+   * band. Without it the migration-nonce cases are skipped.
+   */
+  putFormatMarker?: (bytes: Uint8Array) => void | Promise<void>;
   /** Releases the backend and the cache directories. */
   cleanup: () => Promise<void>;
 }
@@ -1776,6 +1781,7 @@ const ROUND_TRIP_CASES: readonly RoundTripCase[] = [
   ...migrationReadCases(false),
   ...migrationReadCases(true),
   ...controlPlaneReadCases(),
+  ...migrationNonceCases(),
 ];
 
 const NO_MIGRATION_READ =
@@ -1907,6 +1913,102 @@ async function controlPlaneOf(
     own,
     candidates: new Map(snapshot.rootCandidates.map((c) => [c.key, c])),
   };
+}
+
+/**
+ * The migration-nonce cases, one per read method so each can be broken alone:
+ * under a "migration in progress" marker the read passes only with that
+ * marker's own nonce, and a marker without `migrating` refuses even with one.
+ */
+function migrationNonceCases(): RoundTripCase[] {
+  const NONCE = "conformance-migration-nonce";
+  const encode = (value: unknown) =>
+    new TextEncoder().encode(JSON.stringify(value));
+  const migrating = encode({
+    format: 2,
+    minReaderFormat: 1000,
+    migrating: { startedAt: "2026-01-01T00:00:00.000Z", nonce: NONCE },
+  });
+  const moved = encode({ format: 2, minReaderFormat: 1000 });
+  const reads: {
+    name: string;
+    has: (service: DatastoreSyncService) => boolean;
+    read: (
+      fixture: SyncServiceRoundTripFixture,
+      objectKey: string,
+      migrationNonce: string | undefined,
+    ) => Promise<unknown>;
+  }[] = [
+    {
+      name: "migration-nonce-remote-index",
+      has: (service) => typeof service.readRemoteIndex === "function",
+      read: async (fixture, _key, migrationNonce) => {
+        const snapshot = await fixture.second.service.readRemoteIndex!({
+          migrationNonce,
+        });
+        for await (const _ of snapshot.entries) { /* drain */ }
+      },
+    },
+    {
+      name: "migration-nonce-control-plane",
+      has: (service) => typeof service.readControlPlane === "function",
+      read: async (fixture, _key, migrationNonce) => {
+        const snapshot = await fixture.second.service.readControlPlane!({
+          migrationNonce,
+        });
+        for await (const _ of snapshot.own) { /* drain */ }
+      },
+    },
+    {
+      name: "migration-nonce-fetch",
+      has: (service) => typeof service.fetchContent === "function",
+      read: (fixture, objectKey, migrationNonce) =>
+        fixture.second.service.fetchContent!(objectKey, { migrationNonce }),
+    },
+  ];
+  return reads.map(({ name, has, read }) => ({
+    name,
+    skip: (fixture) =>
+      !has(fixture.second.service)
+        ? `second.service has no ${name.replace("migration-nonce-", "")} read`
+        : fixture.putFormatMarker
+        ? undefined
+        : "the fixture cannot write the format marker",
+    run: async (fixture) => {
+      const rel = `${ROOT}/nonce/raw`;
+      await fixture.first.service.markDirty({ relPath: rel });
+      await writeLocal(fixture.first.cacheDir, rel, sampleBytes("nonce"));
+      await fixture.first.service.pushChanged();
+      await fixture.putFormatMarker!(migrating);
+      await read(fixture, rel, NONCE);
+      for (const wrong of [undefined, "another-nonce"]) {
+        await assertFormatRefusal(
+          () => read(fixture, rel, wrong),
+          `${name} must refuse the migration marker with nonce ${wrong}`,
+        );
+      }
+      await fixture.putFormatMarker!(moved);
+      await assertFormatRefusal(
+        () => read(fixture, rel, NONCE),
+        `${name} must refuse a marker without migrating, whatever the nonce`,
+      );
+    },
+  }));
+}
+
+/** core tells a format refusal from a transport failure only by this code */
+async function assertFormatRefusal(
+  read: () => Promise<unknown>,
+  message: string,
+): Promise<void> {
+  const error = await assertRejects(read, Error, undefined, message);
+  assertEquals(
+    (error as { code?: unknown }).code,
+    "datastore_format_unsupported",
+    `${message}, with the code datastore_format_unsupported, not ${
+      (error as Error).message
+    }`,
+  );
 }
 
 function controlPlaneReadCases(): RoundTripCase[] {

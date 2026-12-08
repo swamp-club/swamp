@@ -391,6 +391,8 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
     "src/libswamp/extensions/fmt.ts: createExtensionFmtDeps": TOOLING,
   },
   "temp": {
+    "src/cli/commands/datastore_migrate_v3.ts: refuseRootData":
+      "An empty cache directory for two bucket index reads, which write nothing to it; removed after.",
     "src/infrastructure/datastore_v3/migration/migration_runner.ts: defaultMigrationVerify":
       "A copy of the datastore's own records, made beside it to compare them and removed after; it holds nothing the datastore does not already store.",
     "src/infrastructure/datastore_v3/migration/migration_verify.ts: verifyMigration":
