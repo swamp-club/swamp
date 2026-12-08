@@ -1774,10 +1774,7 @@ export class CatalogStore {
     return this.readMeta("populated") === "true";
   }
 
-  /**
-   * true once a population completed since the schema was created; an
-   * invalidation keeps it unless the rows moved
-   */
+  /** true once a population has recorded it; kept by an invalidation unless the rows moved */
   wasPopulated(): boolean {
     return this.readMeta(POPULATED_ONCE_KEY) === "true";
   }
@@ -1793,24 +1790,20 @@ export class CatalogStore {
       this.writeMeta(POPULATED_ONCE_KEY, "true");
       return;
     }
-    // One statement, so an invalidation or rebuild committed by another
-    // connection cannot land between the generation check and the write.
-    const { changes } = this.db.prepare(
+    // One statement for both keys, so an invalidation or rebuild committed by
+    // another connection cannot land between the generation check and a write.
+    this.db.prepare(
       `INSERT OR REPLACE INTO catalog_meta (key, value)
-       SELECT 'populated', 'true'
+       SELECT key, 'true' FROM (SELECT 'populated' AS key UNION ALL SELECT ?)
        WHERE CAST(COALESCE(
          (SELECT value FROM catalog_meta WHERE key = 'generation'), '0'
        ) AS INTEGER) = ?`,
-    ).run(ifGeneration);
-    // a second write: a crash between the two only delays stale reads until
-    // the next population
-    if (Number(changes) > 0) this.writeMeta(POPULATED_ONCE_KEY, "true");
+    ).run(POPULATED_ONCE_KEY, ifGeneration);
   }
 
   /**
-   * rowsMoved, for a change that leaves rows naming paths that no longer hold
-   * them (a namespace migration, a new datastore), also forgets the catalog
-   * was ever complete, so no reader takes its rows as a whole earlier catalog
+   * rowsMoved, when rows name paths that no longer hold them (a namespace
+   * migration, a new datastore), also forgets the catalog was ever complete
    */
   invalidate(options?: { rowsMoved?: boolean }): void {
     // Advance the generation first: a markPopulated holding the old

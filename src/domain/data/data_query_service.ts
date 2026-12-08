@@ -32,7 +32,7 @@ import {
   querySortTagKey,
 } from "./query_sort.ts";
 import { isUnreadableContentError } from "../datastore/unreadable_content.ts";
-import { withSpan } from "../../infrastructure/tracing/mod.ts";
+import { runDetached, withSpan } from "../../infrastructure/tracing/mod.ts";
 import { isSafePathSegment } from "./foreign_catalog_export.ts";
 import {
   type ContentAvailability,
@@ -210,7 +210,7 @@ const POPULATE_ROLE = "swamp.data.catalog.populate.role";
 
 interface BackfillWalk {
   controller: AbortController;
-  /** never rejects: the walk's failure is logged here */
+  /** never rejects */
   settled: Promise<void>;
 }
 
@@ -949,9 +949,8 @@ export class DataQueryService {
       async (span) => {
         if (stale) {
           span.setAttribute(POPULATE_ROLE, "stale");
-          // any walk in flight, even an overtaken one, will refresh the rows
-          // a stale reader sees, so it never starts a second; once stopped,
-          // a new walk would outlive the catalog it writes to
+          // a walk in flight, even an overtaken one, refreshes these rows, so
+          // never a second; once stopped, a walk would outlive the catalog
           if (!this.stopped && !this.backfillInFlight(true)) {
             this.startBackfill(true);
           }
@@ -1001,16 +1000,16 @@ export class DataQueryService {
       generation,
       promise: Promise.resolve(),
     };
-    // the entry goes before the promise settles, so no caller joins a failed walk
-    entry.promise = this.backfillAsync(generation, controller.signal).finally(
-      () => {
-        if (backfillsByCatalog.get(this.catalogStore) === entry) {
-          backfillsByCatalog.delete(this.catalogStore);
-        }
-      },
-    );
+    const walk = () => this.backfillAsync(generation, controller.signal);
+    // a stale reader replies before the walk ends, so the walk roots its own
+    // trace; the entry goes before the promise settles, so none joins a failure
+    entry.promise = (stale ? runDetached(walk) : walk()).finally(() => {
+      if (backfillsByCatalog.get(this.catalogStore) === entry) {
+        backfillsByCatalog.delete(this.catalogStore);
+      }
+    });
     backfillsByCatalog.set(this.catalogStore, entry);
-    const walk: BackfillWalk = {
+    const tracked: BackfillWalk = {
       controller,
       settled: entry.promise.then(
         () => {
@@ -1023,9 +1022,9 @@ export class DataQueryService {
           logger
             .warn`Rebuilding the data catalog failed; queries answer from the previous catalog and the next one waits for a retry: ${error}`;
         },
-      ).finally(() => this.walks.delete(walk)),
+      ).finally(() => this.walks.delete(tracked)),
     };
-    this.walks.add(walk);
+    this.walks.add(tracked);
     return entry.promise;
   }
 
@@ -2212,9 +2211,8 @@ export class DataQueryService {
           const walked = performance.now();
           signal.throwIfAborted();
 
-          // Group by model type so we can yield to the event loop between
-          // types, giving V8 GC a chance to reclaim intermediate YAML/Zod
-          // allocations.
+          // grouped by type to yield between types, so V8 can reclaim parsing
+          // allocations
           const byType = new Map<
             string,
             Array<{ data: Data; modelType: ModelType; modelId: string }>

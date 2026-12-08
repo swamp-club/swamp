@@ -793,9 +793,11 @@ The catalog fills incrementally:
    once through write-through. `DataQueryService.stopBackfills()` aborts the
    service's walks between phases (after the disk walk, between model types and
    between chunk commits), and stale reads after it start no walk; serve calls
-   it in a bounded shutdown stage before it closes the catalog. A stale
-   reader's `swamp.data.catalog.populate` span ends at once, so the
-   `swamp.data.catalog.backfill` it started outlives its parent.
+   it in a bounded shutdown stage before it closes the catalog. A walk a stale
+   reader starts roots its own trace, since the reader replies before it ends.
+   One gap is accepted: when a pull both adds a record's new version and
+   removes its old version's file, a stale read drops the old row as absent
+   and returns no version of that record until the walk commits the new one.
 
 Every backfill path — full, scoped, and the unpopulated latest-marker refresh —
 indexes what `save()` write-through indexes, so a rebuilt catalog matches a live

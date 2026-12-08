@@ -508,6 +508,19 @@ Deno.test("CatalogStore.wasPopulated: set by a population, kept by an invalidati
   }
 });
 
+Deno.test("CatalogStore.invalidate: rowsMoved also forgets the catalog was complete", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    store.markPopulated(store.generation());
+    store.invalidate({ rowsMoved: true });
+    assertEquals(store.isPopulated(), false);
+    assertEquals(store.wasPopulated(), false);
+  } finally {
+    store.close();
+  }
+});
+
 Deno.test("CatalogStore.wasPopulated: an unconditional markPopulated sets it", () => {
   using tempDb = makeTempDb();
   const store = new CatalogStore(tempDb.path);
