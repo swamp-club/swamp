@@ -1985,11 +1985,11 @@ function migrationNonceCases(): RoundTripCase[] {
       await fixture.first.service.markDirty({ relPath: rel });
       await writeLocal(fixture.first.cacheDir, rel, sampleBytes("nonce"));
       await fixture.first.service.pushChanged();
-      await fixture.putFormatMarker!(migrating);
-      await read(fixture.second.service, rel, NONCE);
-      // an ordinary sync checks the marker once per service, so a refusal is
+      // an ordinary sync checks the marker once per service, so each read is
       // asked of one that has not checked yet, as a new process would be
       const fresh = () => fixture.reconnectSecond?.() ?? fixture.second.service;
+      await fixture.putFormatMarker!(migrating);
+      await read(fresh(), rel, NONCE);
       for (const wrong of [undefined, "another-nonce"]) {
         await assertFormatRefusal(
           () => read(fresh(), rel, wrong),
@@ -1997,7 +1997,7 @@ function migrationNonceCases(): RoundTripCase[] {
         );
       }
       await fixture.putFormatMarker!(movedByRun);
-      await read(fixture.second.service, rel, NONCE);
+      await read(fresh(), rel, NONCE);
       for (const wrong of [undefined, "another-nonce"]) {
         await assertFormatRefusal(
           () => read(fresh(), rel, wrong),
