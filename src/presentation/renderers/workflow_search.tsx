@@ -38,6 +38,12 @@ import {
   escapeControlCharactersInText,
 } from "../../domain/control_characters.ts";
 import { renderInteractivePicker } from "./components/search_picker.tsx";
+import {
+  type PreviewSections,
+  previewTextRowElements,
+  sectionedPreview,
+} from "./components/preview_pane.tsx";
+import { indentedTextLines } from "./components/preview_text.ts";
 import { renderMarkdownToTerminal } from "../markdown_renderer.ts";
 import { createSearchListRenderer } from "./search_result_list.ts";
 import {
@@ -480,38 +486,56 @@ export function renderCrossWorkspaceWorkflowResultLine(
   );
 }
 
-export function renderCrossWorkspaceWorkflowPreview(
+export function crossWorkspaceWorkflowPreviewSections(
   item: CrossWorkspaceWorkflowResult,
   width: number,
-): React.ReactElement {
+): PreviewSections {
   const innerWidth = Math.max(10, width - 1);
   const tags = formatTags(item.tags);
   const uses = formatUses(item);
-  return (
-    <Box flexDirection="column" marginLeft={1} width={innerWidth}>
-      <Text bold wrap="truncate-end">{esc(item.name)}</Text>
-      <Text dimColor wrap="truncate-end">
-        workspace: {esc(item.workspace.name)}
-        {item.trusted ? "" : " (untrusted)"}
-      </Text>
-      <Text dimColor wrap="truncate-end">
-        folder: {esc(item.workspace.folder)}
-      </Text>
-      <Text dimColor wrap="truncate-end">{countsText(item)}</Text>
-      {item.description !== undefined
-        ? <Text wrap="wrap">{esc(item.description)}</Text>
-        : null}
-      {tags ? <Text dimColor wrap="truncate-end">tags: {tags}</Text> : null}
-      {uses ? <Text dimColor wrap="truncate-end">uses: {uses}</Text> : null}
-      {item.dynamicReferences
-        ? (
-          <Text dimColor wrap="truncate-end">
-            {DYNAMIC_REFERENCES_NOTE}
-          </Text>
-        )
-        : null}
-    </Box>
-  );
+  const body: React.ReactElement[] = item.description !== undefined
+    ? previewTextRowElements(item.description, innerWidth, "desc")
+    : [];
+  if (tags) {
+    body.push(
+      <Text key="tags" dimColor wrap="truncate-end">tags: {tags}</Text>,
+    );
+  }
+  if (uses) {
+    body.push(
+      <Text key="uses" dimColor wrap="truncate-end">uses: {uses}</Text>,
+    );
+  }
+  if (item.dynamicReferences) {
+    body.push(
+      <Text key="dynamic" dimColor wrap="truncate-end">
+        {DYNAMIC_REFERENCES_NOTE}
+      </Text>,
+    );
+  }
+  return {
+    header: (
+      <Box flexDirection="column" marginLeft={1} width={innerWidth}>
+        <Text key="name" bold wrap="truncate-end">{esc(item.name)}</Text>
+        <Text key="workspace" dimColor wrap="truncate-end">
+          workspace: {esc(item.workspace.name)}
+          {item.trusted ? "" : " (untrusted)"}
+        </Text>
+        <Text key="folder" dimColor wrap="truncate-end">
+          folder: {esc(item.workspace.folder)}
+        </Text>
+        <Text key="counts" dimColor wrap="truncate-end">
+          {countsText(item)}
+        </Text>
+      </Box>
+    ),
+    body: (
+      <Box flexDirection="column" marginLeft={1} width={innerWidth}>
+        {body}
+      </Box>
+    ),
+    bodyRowCount: body.length,
+  };
 }
 
 export function renderCrossWorkspaceWorkflowScrollback(
@@ -526,7 +550,7 @@ export function renderCrossWorkspaceWorkflowScrollback(
     `${INDENT_2}folder: ${esc(item.workspace.folder)}`,
   ];
   if (item.description !== undefined) {
-    lines.push(`${INDENT_2}${esc(item.description)}`);
+    for (const line of indentedTextLines(item.description)) lines.push(line);
   }
   const tags = formatTags(item.tags);
   if (tags) lines.push(`${INDENT_2}tags: ${tags}`);
@@ -588,6 +612,7 @@ class InkCrossWorkspaceWorkflowSearchRenderer
           return;
         }
         const rowOptions = crossWorkspaceRowOptions(e.data.results);
+        const preview = sectionedPreview(crossWorkspaceWorkflowPreviewSections);
         const result = await renderInteractivePicker<
           CrossWorkspaceWorkflowResult,
           undefined
@@ -596,11 +621,12 @@ class InkCrossWorkspaceWorkflowSearchRenderer
           this.pickerQuery ?? e.data.query,
           crossWorkspacePickerLabel,
           (item) => renderCrossWorkspaceWorkflowResultLine(item, rowOptions),
-          (item, _detail, width) =>
-            renderCrossWorkspaceWorkflowPreview(item, width),
+          preview.renderPreview,
           (item) => renderCrossWorkspaceWorkflowScrollback(item),
           "workflows",
           {
+            renderPreviewHeader: preview.renderPreviewHeader,
+            previewLineCount: preview.previewLineCount,
             previewKeyFn: crossWorkspaceResultKey,
             commandName: "workflow search",
             match: matchCrossWorkspaceWorkflowPickerItems,

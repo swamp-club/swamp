@@ -65,6 +65,12 @@ import {
   renderInteractivePicker,
 } from "./components/search_picker.tsx";
 import {
+  type PreviewSections,
+  previewTextRowElements,
+  sectionedPreview,
+} from "./components/preview_pane.tsx";
+import { indentedTextLines } from "./components/preview_text.ts";
+import {
   formatMethodLines,
   formatSchemaAttributes,
   formatSchemaType,
@@ -76,6 +82,8 @@ import {
 } from "../command_surface.ts";
 
 const INDENT_2 = "  ";
+// an empty Text takes no row in Ink, so a blank row holds a space
+const BLANK_ROW = " ";
 const INDENT_4 = "    ";
 
 export type ModelPreviewFetcher = (
@@ -558,56 +566,76 @@ export function renderCrossWorkspaceResultLine(
   );
 }
 
-export function renderCrossWorkspacePreview(
+export function crossWorkspacePreviewSections(
   item: CrossWorkspaceBehaviorResult,
   builtInTypeDetail: BuiltInTypeDetailFetcher | undefined,
   width: number,
-): React.ReactElement {
+): PreviewSections {
   const innerWidth = Math.max(10, width - 1);
   const tags = formatTags(item.tags);
   const methods = builtInTypeDetail?.(item.type)?.methods ?? [];
-  return (
-    <Box flexDirection="column" marginLeft={1} width={innerWidth}>
-      <Text bold wrap="truncate-end">{esc(item.name)}</Text>
-      <Text dimColor wrap="truncate-end">
-        workspace: {esc(item.workspace.name)}
-        {item.trusted ? "" : " (untrusted)"}
-      </Text>
-      <Text dimColor wrap="truncate-end">
-        folder: {esc(item.workspace.folder)}
-      </Text>
-      <Text dimColor wrap="truncate-end">type: {esc(item.type)}</Text>
-      {item.typeVersion !== undefined
-        ? (
-          <Text dimColor wrap="truncate-end">
-            version: {esc(item.typeVersion)}
-          </Text>
-        )
-        : null}
-      {item.description !== undefined
-        ? <Text wrap="wrap">{esc(item.description)}</Text>
-        : null}
-      {tags ? <Text dimColor wrap="truncate-end">tags: {tags}</Text> : null}
-      {item.methodOverrides.length > 0
-        ? (
-          <Text dimColor wrap="truncate-end">
-            overrides: {item.methodOverrides.map(esc).join(", ")}
-          </Text>
-        )
-        : null}
-      {methods.length > 0 ? <Text /> : null}
-      {methods.length > 0
-        ? <Text color="cyan" bold wrap="truncate-end">Methods:</Text>
-        : null}
-      {methods.map((method) => (
+  const body: React.ReactElement[] = item.description !== undefined
+    ? previewTextRowElements(item.description, innerWidth, "desc")
+    : [];
+  if (tags) {
+    body.push(
+      <Text key="tags" dimColor wrap="truncate-end">tags: {tags}</Text>,
+    );
+  }
+  if (item.methodOverrides.length > 0) {
+    body.push(
+      <Text key="overrides" dimColor wrap="truncate-end">
+        overrides: {item.methodOverrides.map(esc).join(", ")}
+      </Text>,
+    );
+  }
+  if (methods.length > 0) {
+    body.push(<Text key="methods-gap">{BLANK_ROW}</Text>);
+    body.push(
+      <Text key="methods" color="cyan" bold wrap="truncate-end">
+        Methods:
+      </Text>,
+    );
+    for (const method of methods) {
+      body.push(
         <Text key={`m-${method.name}`} wrap="truncate-end">
           {INDENT_2}
           <Text color="cyan" bold>{esc(method.name)}</Text>
           <Text dimColor>- {esc(method.description)}</Text>
+        </Text>,
+      );
+    }
+  }
+  return {
+    header: (
+      <Box flexDirection="column" marginLeft={1} width={innerWidth}>
+        <Text key="name" bold wrap="truncate-end">{esc(item.name)}</Text>
+        <Text key="workspace" dimColor wrap="truncate-end">
+          workspace: {esc(item.workspace.name)}
+          {item.trusted ? "" : " (untrusted)"}
         </Text>
-      ))}
-    </Box>
-  );
+        <Text key="folder" dimColor wrap="truncate-end">
+          folder: {esc(item.workspace.folder)}
+        </Text>
+        <Text key="type" dimColor wrap="truncate-end">
+          type: {esc(item.type)}
+        </Text>
+        {item.typeVersion !== undefined
+          ? (
+            <Text key="version" dimColor wrap="truncate-end">
+              version: {esc(item.typeVersion)}
+            </Text>
+          )
+          : null}
+      </Box>
+    ),
+    body: (
+      <Box flexDirection="column" marginLeft={1} width={innerWidth}>
+        {body}
+      </Box>
+    ),
+    bodyRowCount: body.length,
+  };
 }
 
 export function renderCrossWorkspaceScrollback(
@@ -623,7 +651,7 @@ export function renderCrossWorkspaceScrollback(
     `${INDENT_2}folder: ${esc(item.workspace.folder)}`,
   ];
   if (item.description !== undefined) {
-    lines.push(`${INDENT_2}${esc(item.description)}`);
+    for (const line of indentedTextLines(item.description)) lines.push(line);
   }
   const tags = formatTags(item.tags);
   if (tags) lines.push(`${INDENT_2}tags: ${tags}`);
@@ -823,6 +851,11 @@ class InkCrossWorkspaceSearchRenderer implements CrossWorkspaceSearchRenderer {
         // picker mode sends an empty query, so no workspace: filter applies here
         if (writeUnsearchedWorkspaces(e.data, "definition", false)) return;
         const rowOptions = crossWorkspaceRowOptions(e.data.results);
+        const builtInTypeDetail = this.builtInTypeDetail;
+        const preview = sectionedPreview<CrossWorkspaceBehaviorResult>(
+          (item, width) =>
+            crossWorkspacePreviewSections(item, builtInTypeDetail, width),
+        );
         const result = await renderInteractivePicker<
           CrossWorkspaceBehaviorResult,
           undefined
@@ -831,12 +864,13 @@ class InkCrossWorkspaceSearchRenderer implements CrossWorkspaceSearchRenderer {
           this.pickerQuery ?? e.data.query,
           crossWorkspacePickerLabel,
           (item) => renderCrossWorkspaceResultLine(item, rowOptions),
-          (item, _detail, width) =>
-            renderCrossWorkspacePreview(item, this.builtInTypeDetail, width),
+          preview.renderPreview,
           (item) =>
             renderCrossWorkspaceScrollback(item, this.builtInTypeDetail),
           labels.itemLabel,
           {
+            renderPreviewHeader: preview.renderPreviewHeader,
+            previewLineCount: preview.previewLineCount,
             previewKeyFn: crossWorkspaceResultKey,
             commandName: labels.commandName,
             match: matchCrossWorkspacePickerItems,

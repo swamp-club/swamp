@@ -20,14 +20,17 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { stripAnsiCode } from "@std/fmt/colors";
 import { render } from "ink-testing-library";
+import type React from "react";
+import type { PreviewSections } from "./components/preview_pane.tsx";
+import { PREVIEW_TEXT_MAX_ROWS } from "./components/preview_text.ts";
 import {
   createCrossWorkspaceWorkflowSearchRenderer,
   createWorkflowSearchRenderer,
   crossWorkspaceUnsearchedFooter,
+  crossWorkspaceWorkflowPreviewSections,
   crossWorkspaceWorkflowSearchJson,
   matchCrossWorkspaceWorkflowPickerItems,
   matchWorkflowPickerItems,
-  renderCrossWorkspaceWorkflowPreview,
   renderCrossWorkspaceWorkflowResultLine,
   renderCrossWorkspaceWorkflowScrollback,
 } from "./workflow_search.tsx";
@@ -268,9 +271,7 @@ function crossData(
   };
 }
 
-function frameOf(
-  element: ReturnType<typeof renderCrossWorkspaceWorkflowPreview>,
-) {
+function frameOf(element: React.ReactElement) {
   const instance = render(element);
   try {
     return stripAnsiCode(instance.lastFrame() ?? "");
@@ -442,9 +443,13 @@ Deno.test("renderCrossWorkspaceWorkflowScrollback: lists the summary, what it us
   ]);
 });
 
-Deno.test("renderCrossWorkspaceWorkflowPreview: shows the summary and marks an untrusted workspace", () => {
-  const frame = frameOf(
-    renderCrossWorkspaceWorkflowPreview(
+function sectionsFrame(sections: PreviewSections): string {
+  return `${frameOf(sections.header)}\n${frameOf(sections.body)}`;
+}
+
+Deno.test("crossWorkspaceWorkflowPreviewSections: shows the summary and marks an untrusted workspace", () => {
+  const frame = sectionsFrame(
+    crossWorkspaceWorkflowPreviewSections(
       crossResult("infra", "deploy", {
         trusted: false,
         references: {
@@ -475,7 +480,7 @@ Deno.test("cross-workspace workflow output escapes control characters and termin
     workspace: { name: `ws${bad}`, folder: `/repos/f${bad}` },
   });
   const outputs = [
-    frameOf(renderCrossWorkspaceWorkflowPreview(hostile, 400)),
+    sectionsFrame(crossWorkspaceWorkflowPreviewSections(hostile, 400)),
     frameOf(
       renderCrossWorkspaceWorkflowResultLine(hostile, { showWorkspace: true }),
     ),
@@ -724,4 +729,66 @@ Deno.test("createCrossWorkspaceWorkflowSearchRenderer: non-interactive log ends 
     "Not searched:",
     "  infra: workflows from pulled extensions",
   ]);
+});
+
+const MULTI_LINE_DESCRIPTION = Array.from(
+  { length: 40 },
+  (_, i) =>
+    i % 5 === 4
+      ? ""
+      : i % 3 === 0
+      ? `\tindented line ${i}`
+      : `line ${i} of a long description`,
+).join("\n");
+
+function longDescription(lines: number): string {
+  return Array.from({ length: lines }, (_, i) => `l${i}`).join("\n");
+}
+
+Deno.test("crossWorkspaceWorkflowPreviewSections: a multi-line description keeps its line breaks, and the header is its own rows", () => {
+  const sections = crossWorkspaceWorkflowPreviewSections(
+    crossResult("infra", "deploy", {
+      description: MULTI_LINE_DESCRIPTION,
+      tags: { tier: "web" },
+    }),
+    61,
+  );
+  assertEquals(frameOf(sections.header).split("\n").map((l) => l.trim()), [
+    "deploy",
+    "workspace: infra",
+    "folder: /repos/infra",
+    "3 jobs, 7 steps",
+  ]);
+  const body = frameOf(sections.body);
+  assertEquals(body.includes("\\x0a"), false);
+  assertEquals(body.includes("\\x09"), false);
+  const rows = body.split("\n");
+  assertEquals(sections.bodyRowCount, 41);
+  assertEquals(rows.length, sections.bodyRowCount);
+  assertEquals(rows[3], "     indented line 3");
+  assertStringIncludes(rows[1], "line 1 of a long description");
+  assertStringIncludes(rows[40], "tags: tier=web");
+});
+
+Deno.test("crossWorkspaceWorkflowPreviewSections: a description past the row cap ends in a note, and the scrollback prints it whole", () => {
+  const item = crossResult("infra", "deploy", {
+    description: longDescription(PREVIEW_TEXT_MAX_ROWS * 4),
+  });
+  const sections = crossWorkspaceWorkflowPreviewSections(item, 61);
+  assertEquals(sections.bodyRowCount, PREVIEW_TEXT_MAX_ROWS);
+  assertStringIncludes(
+    frameOf(sections.body),
+    "the rest prints when you press Enter",
+  );
+  assertStringIncludes(
+    renderCrossWorkspaceWorkflowScrollback(item),
+    `  l${PREVIEW_TEXT_MAX_ROWS * 4 - 1}`,
+  );
+});
+
+Deno.test("renderCrossWorkspaceWorkflowScrollback: prints a multi-line description line by line, indented", () => {
+  const lines = renderCrossWorkspaceWorkflowScrollback(
+    crossResult("infra", "deploy", { description: "first\n\tsecond\n\nthird" }),
+  ).split("\n");
+  assertEquals(lines.slice(4, 8), ["  first", "      second", "", "  third"]);
 });

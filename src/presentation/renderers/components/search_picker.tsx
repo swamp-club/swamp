@@ -35,7 +35,7 @@ import { computePickerLayout } from "./picker_layout.ts";
 import type { ActionDef } from "./help_bar.tsx";
 import { HelpBar } from "./help_bar.tsx";
 import { ResultsList } from "./results_list.tsx";
-import { PreviewPane } from "./preview_pane.tsx";
+import { previewHeaderRowCount, PreviewPane } from "./preview_pane.tsx";
 import { BorderedSplitLayout, StackedLayout } from "./picker_borders.tsx";
 
 /**
@@ -56,6 +56,12 @@ export interface SearchPickerProps<T, D = T> {
     height: number,
   ) => React.ReactElement;
   renderScrollback: (item: T, detail: D | undefined) => string;
+  /** pinned rows (the element's children); `previewLineCount` excludes them */
+  renderPreviewHeader?: (
+    item: T,
+    detail: D | undefined,
+    width: number,
+  ) => React.ReactElement;
   /**
    * How many rows the preview renders at `width`, the width `renderPreview`
    * is given. Sets how far the preview scrolls; without it the scrollback's
@@ -85,6 +91,7 @@ export function SearchPicker<T, D = T>(
     renderResultLine,
     renderPreview,
     renderScrollback,
+    renderPreviewHeader,
     previewLineCount,
     fetchPreview,
     previewKeyFn,
@@ -169,10 +176,21 @@ export function SearchPicker<T, D = T>(
       layout.previewWidth,
     ],
   );
-  const previewContentHeight = Math.max(layout.previewHeight, contentLines);
+  const previewHeader = useMemo(
+    () =>
+      highlightedItem && renderPreviewHeader
+        ? renderPreviewHeader(highlightedItem, detail, layout.previewWidth)
+        : undefined,
+    [highlightedItem, detail, renderPreviewHeader, layout.previewWidth],
+  );
+  // derived in this render with the header the pane draws, so a key handled
+  // against this frame scrolls the body it shows
+  const previewBodyHeight = layout.previewHeight -
+    previewHeaderRowCount(previewHeader, layout.previewHeight);
+  const previewContentHeight = Math.max(previewBodyHeight, contentLines);
   const { scrollOffset, scrollUp, scrollDown } = usePreviewScroll(
     previewContentHeight,
-    layout.previewHeight,
+    previewBodyHeight,
     highlightedItem,
   );
 
@@ -298,6 +316,7 @@ export function SearchPicker<T, D = T>(
         width={layout.previewWidth}
         height={layout.previewHeight}
         scrollOffset={scrollOffset}
+        header={previewHeader}
         renderPreview={renderPreview}
       />
     )
@@ -433,6 +452,11 @@ export async function renderInteractivePicker<T, D = T>(
   renderScrollback: (item: T, detail: D | undefined) => string,
   itemLabel: string,
   options?: {
+    renderPreviewHeader?: (
+      item: T,
+      detail: D | undefined,
+      width: number,
+    ) => React.ReactElement;
     previewLineCount?: (
       item: T,
       detail: D | undefined,
@@ -466,6 +490,7 @@ export async function renderInteractivePicker<T, D = T>(
       renderResultLine={renderResultLine}
       renderPreview={renderPreview}
       renderScrollback={renderScrollback}
+      renderPreviewHeader={options?.renderPreviewHeader}
       previewLineCount={options?.previewLineCount}
       fetchPreview={options?.fetchPreview}
       previewKeyFn={options?.previewKeyFn}

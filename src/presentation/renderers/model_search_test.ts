@@ -20,6 +20,9 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { stripAnsiCode } from "@std/fmt/colors";
 import { render } from "ink-testing-library";
+import type React from "react";
+import type { PreviewSections } from "./components/preview_pane.tsx";
+import { PREVIEW_TEXT_MAX_ROWS } from "./components/preview_text.ts";
 import { captureLog } from "./search_list_test_helpers.ts";
 import { parseBehaviorQuery } from "../../domain/models/behavior_query.ts";
 import { matchBehavior } from "../../domain/models/behavior_match.ts";
@@ -35,6 +38,7 @@ import {
   type BuiltInTypeDetailFetcher,
   createCrossWorkspaceSearchRenderer,
   createModelSearchRenderer,
+  crossWorkspacePreviewSections,
   crossWorkspaceResultKey,
   crossWorkspaceSearchFooter,
   crossWorkspaceSearchJson,
@@ -44,7 +48,6 @@ import {
   type ModelSearchFetchers,
   modelSearchPickerLabels,
   type ModelTypeDetailFetcher,
-  renderCrossWorkspacePreview,
   renderCrossWorkspaceResultLine,
   renderCrossWorkspaceScrollback,
 } from "./model_search.tsx";
@@ -422,7 +425,7 @@ function crossData(
   };
 }
 
-function frameOf(element: ReturnType<typeof renderCrossWorkspacePreview>) {
+function frameOf(element: React.ReactElement) {
   const instance = render(element);
   try {
     return stripAnsiCode(instance.lastFrame() ?? "");
@@ -643,9 +646,13 @@ Deno.test("renderCrossWorkspaceScrollback: includes the definition id, and metho
   assertEquals(ext.includes("methods:"), false);
 });
 
-Deno.test("renderCrossWorkspacePreview: shows the summary, marks an untrusted workspace and lists built-in methods only", () => {
-  const frame = frameOf(
-    renderCrossWorkspacePreview(
+function sectionsFrame(sections: PreviewSections): string {
+  return `${frameOf(sections.header)}\n${frameOf(sections.body)}`;
+}
+
+Deno.test("crossWorkspacePreviewSections: shows the summary, marks an untrusted workspace and lists built-in methods only", () => {
+  const frame = sectionsFrame(
+    crossWorkspacePreviewSections(
       crossResult("apps", "api", {
         trusted: false,
         typeVersion: "2",
@@ -671,8 +678,8 @@ Deno.test("renderCrossWorkspacePreview: shows the summary, marks an untrusted wo
   ) {
     assertStringIncludes(frame, text);
   }
-  const ext = frameOf(
-    renderCrossWorkspacePreview(
+  const ext = sectionsFrame(
+    crossWorkspacePreviewSections(
       crossResult("apps", "api", { type: "@someone/ext" }),
       stubBuiltIn,
       80,
@@ -688,7 +695,7 @@ Deno.test("cross-workspace output escapes control characters and terminal escape
     tags: { "k\x1b[2J": "v\r" },
   });
   const outputs = [
-    frameOf(renderCrossWorkspacePreview(hostile, undefined, 200)),
+    sectionsFrame(crossWorkspacePreviewSections(hostile, undefined, 200)),
     frameOf(
       renderCrossWorkspaceResultLine(hostile, { showWorkspace: true }),
     ),
@@ -903,4 +910,56 @@ Deno.test("createCrossWorkspaceSearchRenderer: non-interactive log escapes contr
   );
   assertEquals(lines[0].includes("\x07"), false);
   assertStringIncludes(lines[0], "web");
+});
+
+Deno.test("crossWorkspacePreviewSections: a multi-line description keeps its line breaks, and the header is its own rows", () => {
+  const sections = crossWorkspacePreviewSections(
+    crossResult("apps", "api", {
+      typeVersion: "2",
+      description: "first\n\tsecond\n\nthird",
+    }),
+    stubBuiltIn,
+    61,
+  );
+  assertEquals(frameOf(sections.header).split("\n").map((l) => l.trim()), [
+    "api",
+    "workspace: apps",
+    "folder: /repos/apps",
+    "type: command/shell",
+    "version: 2",
+  ]);
+  const rows = frameOf(sections.body).split("\n");
+  assertEquals(rows.length, sections.bodyRowCount);
+  assertEquals(rows.slice(0, 4).map((r) => r.trimEnd()), [
+    " first",
+    "     second",
+    "",
+    " third",
+  ]);
+  assertStringIncludes(rows.join("\n"), "Methods:");
+  assertEquals(rows.join("\n").includes("\\x0a"), false);
+});
+
+Deno.test("crossWorkspacePreviewSections: a description past the row cap ends in a note, and the scrollback prints it whole", () => {
+  const lines = PREVIEW_TEXT_MAX_ROWS * 4;
+  const item = crossResult("apps", "api", {
+    description: Array.from({ length: lines }, (_, i) => `l${i}`).join("\n"),
+  });
+  const sections = crossWorkspacePreviewSections(item, undefined, 61);
+  assertEquals(sections.bodyRowCount, PREVIEW_TEXT_MAX_ROWS);
+  assertStringIncludes(
+    frameOf(sections.body),
+    "the rest prints when you press Enter",
+  );
+  assertStringIncludes(
+    renderCrossWorkspaceScrollback(item),
+    `  l${lines - 1}`,
+  );
+});
+
+Deno.test("renderCrossWorkspaceScrollback: prints a multi-line description line by line, indented", () => {
+  const lines = renderCrossWorkspaceScrollback(
+    crossResult("apps", "api", { description: "first\n\tsecond\n\nthird" }),
+  ).split("\n");
+  assertEquals(lines.slice(4, 8), ["  first", "      second", "", "  third"]);
 });
