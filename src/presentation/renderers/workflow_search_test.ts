@@ -394,32 +394,30 @@ Deno.test("crossWorkspaceSearchFooter: names broken workflow files as workflow f
   assertEquals(lines, ["Unreadable workflow files:", "  infra: 2"]);
 });
 
-Deno.test("renderCrossWorkspaceWorkflowResultLine: a padded workspace column, the untrusted marker before the name, and the counts", () => {
+Deno.test("renderCrossWorkspaceWorkflowResultLine: the name, the counts, then the workspace, with the untrusted glyph before the name", () => {
   const untrusted = frameOf(
     renderCrossWorkspaceWorkflowResultLine(
       crossResult("ab", "deploy", { trusted: false }),
-      5,
+      { showWorkspace: true },
     ),
   );
-  assertEquals(untrusted, "ab    untrusted deploy (3 jobs, 7 steps)");
+  assertEquals(untrusted, "! deploy  (3 jobs, 7 steps)  ab");
   const trusted = frameOf(
-    renderCrossWorkspaceWorkflowResultLine(
-      crossResult("ab", "deploy"),
-      5,
-      true,
-    ),
+    renderCrossWorkspaceWorkflowResultLine(crossResult("ab", "deploy"), {
+      trustColumn: true,
+      showWorkspace: true,
+    }),
   );
-  assertEquals(trusted, "ab              deploy (3 jobs, 7 steps)");
+  assertEquals(trusted, "  deploy  (3 jobs, 7 steps)  ab");
 });
 
 Deno.test("renderCrossWorkspaceWorkflowResultLine: one job and one step read in the singular", () => {
   const line = frameOf(
     renderCrossWorkspaceWorkflowResultLine(
       crossResult("ab", "deploy", { jobCount: 1, stepCount: 1 }),
-      2,
     ),
   );
-  assertEquals(line, "ab deploy (1 job, 1 step)");
+  assertEquals(line, "deploy  (1 job, 1 step)");
 });
 
 Deno.test("renderCrossWorkspaceWorkflowScrollback: lists the summary, what it uses and a dynamic-reference note", () => {
@@ -478,7 +476,9 @@ Deno.test("cross-workspace workflow output escapes control characters and termin
   });
   const outputs = [
     frameOf(renderCrossWorkspaceWorkflowPreview(hostile, 400)),
-    frameOf(renderCrossWorkspaceWorkflowResultLine(hostile, 4)),
+    frameOf(
+      renderCrossWorkspaceWorkflowResultLine(hostile, { showWorkspace: true }),
+    ),
     renderCrossWorkspaceWorkflowScrollback(hostile),
   ];
   for (const output of outputs) {

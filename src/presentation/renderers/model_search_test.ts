@@ -595,26 +595,37 @@ Deno.test("crossWorkspaceSearchFooter: prints a plain phrase for each skip reaso
   ]);
 });
 
-Deno.test("renderCrossWorkspaceResultLine: starts with a padded workspace column", () => {
+Deno.test("renderCrossWorkspaceResultLine: leads with the name, then the type, then the workspace", () => {
   const frame = frameOf(
-    renderCrossWorkspaceResultLine(crossResult("infra", "web"), 8),
+    renderCrossWorkspaceResultLine(crossResult("infra", "web"), {
+      showWorkspace: true,
+    }),
   );
-  assertEquals(frame, "infra    web (command/shell)");
+  assertEquals(frame, "web  (command/shell)  infra");
 });
 
 Deno.test("renderCrossWorkspaceResultLine: marks an untrusted result before its name, and pads trusted rows when the column is shown", () => {
   const untrusted = frameOf(
     renderCrossWorkspaceResultLine(
       crossResult("apps", "api", { trusted: false }),
-      5,
-      true,
+      { trustColumn: true, showWorkspace: true },
     ),
   );
   const trusted = frameOf(
-    renderCrossWorkspaceResultLine(crossResult("infra", "web"), 5, true),
+    renderCrossWorkspaceResultLine(crossResult("infra", "web"), {
+      trustColumn: true,
+      showWorkspace: true,
+    }),
   );
-  assertEquals(untrusted, "apps  untrusted api (command/shell)");
-  assertEquals(trusted, "infra           web (command/shell)");
+  assertEquals(untrusted, "! api  (command/shell)  apps");
+  assertEquals(trusted, "  web  (command/shell)  infra");
+});
+
+Deno.test("renderCrossWorkspaceResultLine: leaves the workspace out for results from one workspace", () => {
+  const frame = frameOf(
+    renderCrossWorkspaceResultLine(crossResult("infra", "web")),
+  );
+  assertEquals(frame, "web  (command/shell)");
 });
 
 Deno.test("renderCrossWorkspaceScrollback: includes the definition id, and method names only for built-in types", () => {
@@ -678,7 +689,9 @@ Deno.test("cross-workspace output escapes control characters and terminal escape
   });
   const outputs = [
     frameOf(renderCrossWorkspacePreview(hostile, undefined, 200)),
-    frameOf(renderCrossWorkspaceResultLine(hostile, 4)),
+    frameOf(
+      renderCrossWorkspaceResultLine(hostile, { showWorkspace: true }),
+    ),
     renderCrossWorkspaceScrollback(hostile),
     // line 0 is the footer's own colored heading
     crossWorkspaceSearchFooter(crossData([], {

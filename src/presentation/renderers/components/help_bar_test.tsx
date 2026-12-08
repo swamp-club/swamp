@@ -54,3 +54,30 @@ Deno.test({
     assertEquals(lastFrame(), "Enter open  Esc quit");
   },
 });
+
+Deno.test({
+  name: "HelpBar: a legend follows the picker's hints",
+  ...inkTestOptions,
+  fn: () => {
+    const { lastFrame } = render(
+      <HelpBar hasPreview={false} legend="! untrusted workspace" />,
+    );
+
+    assertEquals(
+      lastFrame(),
+      "↑/↓ navigate  Enter select  Esc cancel  ! untrusted workspace",
+    );
+  },
+});
+
+Deno.test({
+  name: "HelpBar: keys mode leaves the legend out",
+  ...inkTestOptions,
+  fn: () => {
+    const { lastFrame } = render(
+      <HelpBar hasPreview keys={["Enter open"]} legend="! untrusted" />,
+    );
+
+    assertEquals(lastFrame(), "Enter open");
+  },
+});
